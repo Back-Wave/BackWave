@@ -37,7 +37,7 @@ Preconditions:
 
 - The list shows the first 8 characters of the job id and `…`. Match the link on that prefix.
 - The `Wire Name` combobox lists every registered job type, also types with no jobs yet.
-- The Jobs list rows have both the `Cancel` and `Requeue` buttons. The job detail page has a `Cancel` button for a job that is not terminal, but no `Requeue` button.
+- A Jobs list row shows one action button that depends on the job's state: `Requeue` for a Dead-Lettered or Quarantined job, `Cancel` for a job that is not terminal, and no button for a Succeeded or Cancelled job. The job detail page has a `Cancel` button for a job that is not terminal, but no `Requeue` button.
 - The `Job ID` box jumps to one job. A valid job id opens that job's detail page. It does not narrow the list.
 - A Scheduled job with a due time in the past runs at once. Use `seconds=600` so that the job stays Scheduled while you click.
 - The Transition Log lists the newest transition first.
