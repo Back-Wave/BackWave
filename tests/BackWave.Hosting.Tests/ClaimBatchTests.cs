@@ -29,8 +29,49 @@ public class ClaimBatchTests
         Assert.Equal(128, largest);
     }
 
+    [Fact]
+    public async Task A_group_with_the_default_claim_batch_still_claims_32_jobs_per_call_without_a_warning()
+    {
+        var logs = new CapturingLoggerProvider();
+
+        var largest = await LargestClaimAsync(new InMemoryJobStore(), "claim-default", maxClaimBatch: null, poolSize: 128, logs);
+
+        Assert.Equal(32, largest);
+        Assert.DoesNotContain(logs.Entries, e => e.EventId == ClaimBatchAboveStoreBound);
+    }
+
+    [Fact]
+    public async Task A_group_claim_batch_above_the_store_ceiling_starts_with_a_warning_and_claims_the_ceiling()
+    {
+        var logs = new CapturingLoggerProvider();
+        var store = new InMemoryJobStore(new StoreBounds { MaxClaimBatch = 64 });
+
+        var largest = await LargestClaimAsync(store, "claim-over-ceiling", maxClaimBatch: 128, poolSize: 128, logs);
+
+        Assert.Equal(64, largest);
+        var warning = Assert.Single(logs.Entries, e => e.EventId == ClaimBatchAboveStoreBound);
+        Assert.Equal(LogLevel.Warning, warning.Level);
+        Assert.Contains("'claim-over-ceiling' claims up to 128 jobs per poll", warning.Message);
+        Assert.Contains("the store returns at most 64 jobs per claim", warning.Message);
+        Assert.Contains("set Bounds.MaxClaimBatch in the store options to 128 or more", warning.Message);
+    }
+
+    [Fact]
+    public async Task A_claim_batch_that_the_pool_size_keeps_under_the_store_ceiling_starts_without_a_warning()
+    {
+        var logs = new CapturingLoggerProvider();
+        var store = new InMemoryJobStore(new StoreBounds { MaxClaimBatch = 64 });
+
+        var largest = await LargestClaimAsync(store, "claim-pool-capped", maxClaimBatch: 128, poolSize: 40, logs);
+
+        Assert.Equal(40, largest);
+        Assert.DoesNotContain(logs.Entries, e => e.EventId == ClaimBatchAboveStoreBound);
+    }
+
+    private const int ClaimBatchAboveStoreBound = 2006;
+
     private static async Task<int> LargestClaimAsync(
-        IJobStore store, string group, int maxClaimBatch, int poolSize, CapturingLoggerProvider? logs = null)
+        IJobStore store, string group, int? maxClaimBatch, int poolSize, CapturingLoggerProvider? logs = null)
     {
         var claims = new List<int>();
         using var listener = new ActivityListener
@@ -61,18 +102,18 @@ public class ClaimBatchTests
         }
         builder.Services.AddSingleton<HandledCount>();
         builder.Services.AddTransient<IJobHandler<PingJob>, CountingHandler>();
+        var options = new WorkerGroupOptions
+        {
+            Name = group,
+            Policy = new DispatchPolicy.Strict(["default"]),
+            PollInterval = TimeSpan.FromMilliseconds(25),
+            LeaseDuration = TimeSpan.FromSeconds(30),
+            PoolSize = poolSize,
+        };
         builder.Services.AddBackWave(backwave => backwave
             .UseStore(store)
             .UseRegistry(registry)
-            .AddWorkerGroup(new WorkerGroupOptions
-            {
-                Name = group,
-                Policy = new DispatchPolicy.Strict(["default"]),
-                PollInterval = TimeSpan.FromMilliseconds(25),
-                LeaseDuration = TimeSpan.FromSeconds(30),
-                MaxClaimBatch = maxClaimBatch,
-                PoolSize = poolSize,
-            }));
+            .AddWorkerGroup(maxClaimBatch is { } batch ? options with { MaxClaimBatch = batch } : options));
         await using var app = builder.Build();
 
         var client = app.Services.GetRequiredService<BackWaveClient>();

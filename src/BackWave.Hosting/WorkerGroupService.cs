@@ -188,6 +188,14 @@ internal sealed class WorkerGroupService(
     // </summary>
     public override Task StartAsync(CancellationToken cancellationToken)
     {
+        // A warning and not a throw: the store clamps the claim safely, and an app that starts today must keep starting.
+        var groupClaim = Math.Min(options.MaxClaimBatch, options.PoolSize);
+        var storeCeiling = store.Bounds.MaxClaimBatch;
+        if (groupClaim > storeCeiling)
+        {
+            HostingLog.ClaimBatchAboveStoreBound(
+                logger, options.Name, groupClaim, options.MaxClaimBatch, options.PoolSize, storeCeiling);
+        }
         health.ReportStarted(options.Name, _workerId);
         return base.StartAsync(cancellationToken);
     }

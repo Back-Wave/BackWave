@@ -176,6 +176,10 @@ _Avoid_: Rate limit (N-per-minute is a different, unbuilt thing), semaphore
 A node stops claiming when its Worker pool has no free Worker — node-local flow control enforced in the Node Driver (claims never exceed free capacity), not the Shell. Distinct from the Concurrency Limit, which is cluster-wide and per-Queue.
 _Avoid_: Rate limit, throttle (both imply a time-based cap; Backpressure is a capacity cap)
 
+**Claim Batch**:
+The jobs one claim returns to a Pump. Three limits set its size, and the smallest wins: the Worker Group's `MaxClaimBatch` (default 32), its free Workers, and the store's claim ceiling (`StoreBounds.MaxClaimBatch`, default 256). The group's value sets throughput. The store's ceiling only keeps one claim statement bounded, and several Worker Groups can share one store. A group whose full Claim Batch is above the ceiling logs a warning when it starts.
+_Avoid_: Fetch size, prefetch (a Claim Batch leases every job it returns)
+
 **Unwritten Outcome**:
 A finished job whose outcome write has not answered yet. It still holds its Lease and counts toward its Queue's Concurrency Limit, so it runs again if its Pump crashes. A Worker Group's outcome headroom (`UnwrittenOutcomeSlots`) is extra slots that only Unwritten Outcomes can fill, so its Workers take new jobs while a write is in flight. A failed write closes the headroom until a write lands again.
 _Avoid_: Pending outcome (the job is no longer pending), buffered outcome (the rows of the write in flight count too)

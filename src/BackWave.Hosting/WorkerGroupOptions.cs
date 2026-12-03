@@ -49,8 +49,12 @@ public sealed record WorkerGroupOptions
     public int Pumps { get; init; } = 1;
 
     /// <summary>
-    /// The maximum number of jobs claimed in a single poll. Capped at <see cref="PoolSize"/> in
-    /// practice, since a group never claims more than it can run. Defaults to 32.
+    /// The maximum number of jobs claimed in a single poll. Defaults to 32. Two limits also apply. A group never
+    /// claims more than <see cref="PoolSize"/>, because it never claims more than it can run. The store never
+    /// returns more than its <see cref="BackWave.Storage.StoreBounds.MaxClaimBatch"/> ceiling, 256 by default.
+    /// When the smaller of this value and <see cref="PoolSize"/> is above the store's ceiling, the group logs a
+    /// warning when it starts and each claim returns at most the ceiling. To claim more, raise
+    /// <c>Bounds.MaxClaimBatch</c> in the store options.
     /// </summary>
     public int MaxClaimBatch { get; init; } = 32;
 

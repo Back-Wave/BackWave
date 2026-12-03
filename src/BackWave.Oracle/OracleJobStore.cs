@@ -103,9 +103,10 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
         return reader;
     }
 
-    // How many rows a page read buffers per fetch trip. Borrowed from the claim batch, the size class the
-    // store already treats as one unit of work.
-    private int LobFetchWindowRows => options.Bounds.MaxClaimBatch;
+    // How many rows a page read buffers per fetch trip. A fixed count and not StoreBounds.MaxClaimBatch: that
+    // bound is a claim ceiling an operator raises for claim size, and raising it must not grow the buffer of
+    // every monitor page. 32 is the claim batch a Worker Group asks for by default.
+    private const int LobFetchWindowRows = 32;
 
     // A read that can match at most one row - a primary-key lookup - wants no more window than that.
     private const int SingleRow = 1;
@@ -595,7 +596,10 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
                 claim.Parameters.Add(Str("queue", queue));
                 claim.Parameters.Add(Tstz("now", request.Now));
                 claim.Parameters.Add(Int("take", take));
-                await using var reader = await ExecuteLobReaderAsync(claim, options.Bounds.MaxPayloadBytes, LobFetchWindowRows, cancellationToken).ConfigureAwait(false);
+                // A claim of up to 32 rows keeps the page window. A larger claim gets a window of take rows, so it
+                // does not need more fetch trips than the byte cap on one window makes necessary.
+                var claimWindowRows = Math.Max(take, LobFetchWindowRows);
+                await using var reader = await ExecuteLobReaderAsync(claim, options.Bounds.MaxPayloadBytes, claimWindowRows, cancellationToken).ConfigureAwait(false);
                 while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
                 {
                     var job = ReadJob(reader);

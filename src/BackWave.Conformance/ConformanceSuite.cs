@@ -452,11 +452,11 @@ public abstract class ConformanceSuite
     }
 
     /// <summary>
-    /// Certifies that a store with the default bounds returns a whole batch of 128 jobs in one claim, so a
-    /// Worker Group that asks for more than 32 gets what it asks for.
+    /// Certifies that a claim of 128 jobs returns 128, or the store's own claim ceiling when that is smaller,
+    /// so a Worker Group that asks for more than 32 gets what it asks for.
     /// </summary>
     [Fact]
-    public async Task Clause_5_2_Claim_ReturnsABatchOf128_UnderTheDefaultBounds()
+    public async Task Clause_5_2_Claim_ReturnsABatchOf128_UpToTheStoreClaimCeiling()
     {
         const int batch = 128;
         var store = await CreateStoreAsync();
@@ -464,11 +464,12 @@ public abstract class ConformanceSuite
         {
             await store.EnqueueAsync(Job(), now: T0);
         }
+        var expected = Math.Min(batch, store.Bounds.MaxClaimBatch);
 
         var claimed = await ClaimAsync(store, T0, maxJobs: batch);
 
-        Assert.Equal(batch, claimed.Count);
-        Assert.Equal(batch, claimed.Select(job => job.JobId).Distinct().Count());
+        Assert.Equal(expected, claimed.Count);
+        Assert.Equal(expected, claimed.Select(job => job.JobId).Distinct().Count());
     }
 
     /// <summary>

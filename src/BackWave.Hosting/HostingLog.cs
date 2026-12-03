@@ -42,6 +42,16 @@ internal static partial class HostingLog
             + "UnclassifiedStoreFaults is Degrade, so the group keeps running, degraded, and retries on the next poll.")]
     internal static partial void UnclassifiedStoreFaultDegraded(ILogger logger, string worker_group, Exception exception);
 
+    [LoggerMessage(EventId = 2006, Level = LogLevel.Warning,
+        Message = "BackWave Worker Group '{worker_group}' claims up to {group_claim} jobs per poll (MaxClaimBatch "
+            + "{max_claim_batch}, PoolSize {pool_size}), but the store returns at most {store_max_claim_batch} jobs "
+            + "per claim (StoreBounds.MaxClaimBatch). To claim {group_claim}, set Bounds.MaxClaimBatch in the store "
+            + "options to {group_claim} or more, if the store accepts that value. To silence this warning, set the "
+            + "group's MaxClaimBatch to {store_max_claim_batch} or less.")]
+    internal static partial void ClaimBatchAboveStoreBound(
+        ILogger logger, string worker_group, int group_claim, int max_claim_batch, int pool_size,
+        int store_max_claim_batch);
+
     [LoggerMessage(EventId = 2002, Level = LogLevel.Error,
         Message = "BackWave Worker Group '{worker_group}' job {job_id} produced a Job Output of {actual_bytes} bytes, "
             + "which exceeds the store's {max_output_bytes}-byte bound; the job is dead-lettered and the group keeps "

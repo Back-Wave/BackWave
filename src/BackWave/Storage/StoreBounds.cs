@@ -28,8 +28,14 @@ public sealed record StoreBounds
     /// </summary>
     public int MaxTagValueLength { get; init; } = 200;
 
-    /// <summary>The most jobs a single claim call may return. A larger request is clamped down to this.</summary>
-    public int MaxClaimBatch { get; init; } = 32;
+    /// <summary>
+    /// The most jobs a single claim call may return. A larger request is clamped down to this. This is a
+    /// safety ceiling that keeps one claim statement and its result set bounded. It does not set throughput:
+    /// each Worker Group sets its own claim size with its <c>MaxClaimBatch</c> option, and several groups can
+    /// share one store. A group whose claim size is above this ceiling gets a warning when it starts. Defaults
+    /// to 256.
+    /// </summary>
+    public int MaxClaimBatch { get; init; } = 256;
 
     /// <summary>The most parents a single job may declare. An enqueue exceeding it is rejected.</summary>
     public int MaxParentsPerJob { get; init; } = 16;
