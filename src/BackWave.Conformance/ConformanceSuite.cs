@@ -452,6 +452,26 @@ public abstract class ConformanceSuite
     }
 
     /// <summary>
+    /// Certifies that a store with the default bounds returns a whole batch of 128 jobs in one claim, so a
+    /// Worker Group that asks for more than 32 gets what it asks for.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_2_Claim_ReturnsABatchOf128_UnderTheDefaultBounds()
+    {
+        const int batch = 128;
+        var store = await CreateStoreAsync();
+        for (var i = 0; i <= batch; i++)
+        {
+            await store.EnqueueAsync(Job(), now: T0);
+        }
+
+        var claimed = await ClaimAsync(store, T0, maxJobs: batch);
+
+        Assert.Equal(batch, claimed.Count);
+        Assert.Equal(batch, claimed.Select(job => job.JobId).Distinct().Count());
+    }
+
+    /// <summary>
     /// Certifies that jobs with identical due times are claimed in enqueue order — the deterministic
     /// tiebreak.
     /// </summary>
