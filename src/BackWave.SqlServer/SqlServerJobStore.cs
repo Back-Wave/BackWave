@@ -1082,11 +1082,12 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
             await FailpointAsync("report-outcome", cancellationToken).ConfigureAwait(false);
 
             var parents = new List<Guid>();
-            await using (var withChildren = Cmd(
-                $"SELECT DISTINCT parent_id FROM backwave.job_parents WHERE parent_id IN ({ParameterList("p", terminalIds.Count)})",
-                connection, transaction))
+            foreach (var slice in terminalIds.Chunk(MaxIdsPerCommand))
             {
-                AddIdList(withChildren, "p", terminalIds);
+                await using var withChildren = Cmd(
+                    $"SELECT DISTINCT parent_id FROM backwave.job_parents WHERE parent_id IN ({ParameterList("p", slice.Length)})",
+                    connection, transaction);
+                AddIdList(withChildren, "p", slice);
                 await using var reader = await withChildren.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
                 while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
                 {
@@ -4117,18 +4118,21 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         {
             return result;
         }
-        await using var command = Cmd(
-            $"SELECT job_id, [key], [value] FROM backwave.job_tags WHERE job_id IN ({ParameterList("id", jobIds.Count)})",
-            connection);
-        AddIdList(command, "id", jobIds);
-        await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        foreach (var slice in jobIds.Chunk(MaxIdsPerCommand))
         {
-            var jobId = reader.GetGuid(0);
-            var key = reader.GetString(1);
-            var value = reader.GetString(2);
-            var tag = key.Length == 0 ? JobTag.Label(value) : JobTag.Keyed(key, value);
-            result[jobId] = (result.TryGetValue(jobId, out var existing) ? existing : JobTags.Empty).With(tag);
+            await using var command = Cmd(
+                $"SELECT job_id, [key], [value] FROM backwave.job_tags WHERE job_id IN ({ParameterList("id", slice.Length)})",
+                connection);
+            AddIdList(command, "id", slice);
+            await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                var jobId = reader.GetGuid(0);
+                var key = reader.GetString(1);
+                var value = reader.GetString(2);
+                var tag = key.Length == 0 ? JobTag.Label(value) : JobTag.Keyed(key, value);
+                result[jobId] = (result.TryGetValue(jobId, out var existing) ? existing : JobTags.Empty).With(tag);
+            }
         }
         return result;
     }
@@ -4145,6 +4149,10 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
             .ConfigureAwait(false);
         return [.. jobs.Select(j => j with { Tags = tags.TryGetValue(j.JobId, out var set) ? set : JobTags.Empty })];
     }
+
+    // SQL Server accepts at most 2,100 parameters in one command (error 8003). A longer id list is sent in
+    // slices of this many ids.
+    private const int MaxIdsPerCommand = 2_000;
 
     // "@p0, @p1, …" — SqlClient has no array parameters; the lists are bounded (§7).
     private static string ParameterList(string prefix, int count)

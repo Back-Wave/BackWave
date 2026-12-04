@@ -103,9 +103,10 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
         return reader;
     }
 
-    // How many rows a page read buffers per fetch trip. Borrowed from the claim batch, the size class the
-    // store already treats as one unit of work.
-    private int LobFetchWindowRows => options.Bounds.MaxClaimBatch;
+    // How many rows a page read buffers per fetch trip. A fixed count and not StoreBounds.MaxClaimBatch: that
+    // bound is a claim ceiling an operator raises for claim size, and raising it must not grow the buffer of
+    // every monitor page. 32 is the claim batch a Worker Group asks for by default.
+    private const int LobFetchWindowRows = 32;
 
     // A read that can match at most one row - a primary-key lookup - wants no more window than that.
     private const int SingleRow = 1;
@@ -151,7 +152,7 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
     public JobHistoryPolicy HistoryPolicy => _historyPolicy;
 
     /// <inheritdoc/>
-    public StoreBounds Bounds { get; } = RejectTagBoundsWiderThanColumn(options.Bounds);
+    public StoreBounds Bounds { get; } = RejectClaimBatchPastInListLimit(RejectTagBoundsWiderThanColumn(options.Bounds));
 
     // The job_tags key/value columns are VARCHAR2(256 CHAR) and the schema is BackWave's to version,
     // so on this adapter the tag bounds can only be tightened. A wider bound would pass the enqueue
@@ -166,6 +167,21 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
             throw new ArgumentException(
                 $"MaxTagKeyLength and MaxTagValueLength cannot exceed {TagColumnLength} on Oracle: the job_tags " +
                 $"key and value columns are VARCHAR2({TagColumnLength} CHAR). These bounds can only be tightened on this adapter.",
+                nameof(options));
+        }
+        return bounds;
+    }
+
+    // The claim leases its rows with one UPDATE ... WHERE job_id IN (...) list, and Oracle accepts at most
+    // MaxInListIds expressions in one list (ORA-01795). A larger claim ceiling would fail every full claim, so
+    // reject it when the store is created.
+    private static StoreBounds RejectClaimBatchPastInListLimit(StoreBounds bounds)
+    {
+        if (bounds.MaxClaimBatch > MaxInListIds)
+        {
+            throw new ArgumentException(
+                $"MaxClaimBatch cannot exceed {MaxInListIds} on Oracle: a claim leases its jobs with one IN list, " +
+                $"and Oracle accepts at most {MaxInListIds} expressions in a list (ORA-01795).",
                 nameof(options));
         }
         return bounds;
@@ -595,7 +611,10 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
                 claim.Parameters.Add(Str("queue", queue));
                 claim.Parameters.Add(Tstz("now", request.Now));
                 claim.Parameters.Add(Int("take", take));
-                await using var reader = await ExecuteLobReaderAsync(claim, options.Bounds.MaxPayloadBytes, LobFetchWindowRows, cancellationToken).ConfigureAwait(false);
+                // A claim of up to 32 rows keeps the page window. A larger claim gets a window of take rows, so it
+                // does not need more fetch trips than the byte cap on one window makes necessary.
+                var claimWindowRows = Math.Max(take, LobFetchWindowRows);
+                await using var reader = await ExecuteLobReaderAsync(claim, options.Bounds.MaxPayloadBytes, claimWindowRows, cancellationToken).ConfigureAwait(false);
                 while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
                 {
                     var job = ReadJob(reader);

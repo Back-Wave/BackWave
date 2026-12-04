@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using BackWave;
+using BackWave.Benchmarks.Diagnostics;
 using BackWave.Benchmarks.Workload;
 using BackWave.Core;
 using BackWave.Generated;
@@ -28,6 +29,8 @@ public abstract class BackWaveTarget : IBenchmarkTarget
     private IHost? _runHost;
     private WorkerGroupOptions? _runWorkerOptions;
     private int _runWorkerGroupCount = 1;
+    private ClaimSizeRecorder? _claimSizes;
+    private int _largestClaim;
 
     private readonly List<TimeSpan> _enqueueLatencies = [];
     private readonly TimeSpan _drainPollInterval = TimeSpan.FromMilliseconds(10);
@@ -60,6 +63,8 @@ public abstract class BackWaveTarget : IBenchmarkTarget
                 ["retry-policy"] = "no retries exercised (100% happy-path workload)",
                 // Surfaced architecture — the product, won fairly, not hidden.
                 ["claim-strategy"] = $"batch-claim up to {workers.MaxClaimBatch} per poll, {ClaimStrategy} (architectural)",
+                // Measured, not configured: the pool size and the store's claim bound can both cut the batch above.
+                ["claim-batch-ran"] = _largestClaim > 0 ? $"largest claim {_largestClaim} jobs" : "not measured (no run yet)",
                 ["serialization"] = "source-generated, no reflection (architectural)",
             };
         }
@@ -141,6 +146,7 @@ public abstract class BackWaveTarget : IBenchmarkTarget
         // churn), not process spin-up (ADR 0027 §2). The window, opened by the orchestrator right after this
         // returns, sees the pump already claiming.
         _runHost = BuildPumpHost(spec);
+        _claimSizes = new ClaimSizeRecorder();
         return _runHost.StartAsync(cancellationToken);
     }
 
@@ -204,6 +210,9 @@ public abstract class BackWaveTarget : IBenchmarkTarget
             return;
         }
 
+        _largestClaim = _claimSizes?.Largest ?? 0;
+        _claimSizes?.Dispose();
+        _claimSizes = null;
         await _runHost.StopAsync(cancellationToken).ConfigureAwait(false);
         if (_runHost is IAsyncDisposable asyncHost)
         {
@@ -231,6 +240,7 @@ public abstract class BackWaveTarget : IBenchmarkTarget
     /// <inheritdoc/>
     public virtual async ValueTask DisposeAsync()
     {
+        _claimSizes?.Dispose();
         if (_runHost is not null)
         {
             await _runHost.StopAsync().ConfigureAwait(false);

@@ -452,6 +452,27 @@ public abstract class ConformanceSuite
     }
 
     /// <summary>
+    /// Certifies that a claim of 128 jobs returns 128, or the store's own claim ceiling when that is smaller,
+    /// so a Worker Group that asks for more than 32 gets what it asks for.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_2_Claim_ReturnsABatchOf128_UpToTheStoreClaimCeiling()
+    {
+        const int batch = 128;
+        var store = await CreateStoreAsync();
+        for (var i = 0; i <= batch; i++)
+        {
+            await store.EnqueueAsync(Job(), now: T0);
+        }
+        var expected = Math.Min(batch, store.Bounds.MaxClaimBatch);
+
+        var claimed = await ClaimAsync(store, T0, maxJobs: batch);
+
+        Assert.Equal(expected, claimed.Count);
+        Assert.Equal(expected, claimed.Select(job => job.JobId).Distinct().Count());
+    }
+
+    /// <summary>
     /// Certifies that jobs with identical due times are claimed in enqueue order — the deterministic
     /// tiebreak.
     /// </summary>

@@ -30,6 +30,9 @@ public sealed class OracleLobPrefetchTests
     // 9 KB the driver actually reserves.
     private const int ScalarAllowance = 16 * 1024;
 
+    // The rows a page read buffers per fetch trip, the store's fixed page window.
+    private const int PageWindowRows = 32;
+
     private static NewJob Job(ReadOnlyMemory<byte> payload = default, string queue = "prefetch") =>
         new(Guid.NewGuid(), "prefetch-test", payload, queue, T0);
 
@@ -165,8 +168,8 @@ public sealed class OracleLobPrefetchTests
         // The fetch size is the bytes the driver may hold in flight for one read command, so it is the
         // adapter's memory ceiling. It has to be bounded by the row SHAPE, and the shape is bounded
         // because every LOB column in it is prefetched at a cap the store already enforces. A jobs row
-        // carries two of them, both capped at MaxPayloadBytes, and the window is one claim batch wide.
-        var shape = (long)Bounds.MaxClaimBatch * ((2L * Bounds.MaxPayloadBytes) + ScalarAllowance);
+        // carries two of them, both capped at MaxPayloadBytes, and the window is PageWindowRows wide.
+        var shape = (long)PageWindowRows * ((2L * Bounds.MaxPayloadBytes) + ScalarAllowance);
 
         long fullPage;
         using (var scope = OracleRoundTrips.Observe())
@@ -179,14 +182,46 @@ public sealed class OracleLobPrefetchTests
         // The page size must not enter it. A window sized from the rows a query returns rather than from
         // the row it returns them in would make the widest page the widest buffer, which is the memory
         // the cap exists to rule out: 200 rows at the payload cap is a 26 MB buffer. Instead the page
-        // arrives in windows of MaxClaimBatch rows, so a page seven times longer asks for no more memory.
+        // arrives in windows of PageWindowRows rows, so a page seven times longer asks for no more memory.
         long shortPage;
         using (var scope = OracleRoundTrips.Observe())
         {
-            await store.ListJobsAsync(new JobQuery { MaxResults = Bounds.MaxClaimBatch });
+            await store.ListJobsAsync(new JobQuery { MaxResults = PageWindowRows });
             shortPage = scope.FetchWindowBytes;
         }
         Assert.Equal(fullPage, shortPage);
+    }
+
+    [Fact]
+    public async Task Raising_the_claim_ceiling_does_not_grow_the_buffer_of_a_page_read()
+    {
+        var store = await OracleTestDatabase.CreateFreshStoreAsync();
+        for (var i = 0; i < Bounds.MaxMonitorPageSize; i++)
+        {
+            Assert.Equal(EnqueueResult.Ok, await store.EnqueueAsync(Job(), T0));
+        }
+        var raised = new OracleJobStore(new OracleStoreOptions
+        {
+            ConnectionString = OracleTestDatabase.ConnectionString,
+            Bounds = new StoreBounds { MaxClaimBatch = 1_000 },
+        });
+
+        // StoreBounds.MaxClaimBatch is the claim ceiling an operator raises so a Worker Group can claim more
+        // jobs at once. A monitor page reads in the same windows whatever that ceiling is.
+        long atDefault;
+        using (var scope = OracleRoundTrips.Observe())
+        {
+            await store.ListJobsAsync(new JobQuery { MaxResults = Bounds.MaxMonitorPageSize });
+            atDefault = scope.FetchWindowBytes;
+        }
+        long atRaised;
+        using (var scope = OracleRoundTrips.Observe())
+        {
+            await raised.ListJobsAsync(new JobQuery { MaxResults = Bounds.MaxMonitorPageSize });
+            atRaised = scope.FetchWindowBytes;
+        }
+        Assert.Equal(atDefault, atRaised);
+        Assert.InRange(atRaised, 1, (long)PageWindowRows * ((2L * Bounds.MaxPayloadBytes) + ScalarAllowance));
     }
 
     [Fact]
