@@ -203,7 +203,7 @@ public sealed class OracleLobPrefetchTests
         var raised = new OracleJobStore(new OracleStoreOptions
         {
             ConnectionString = OracleTestDatabase.ConnectionString,
-            Bounds = new StoreBounds { MaxClaimBatch = 4 * Bounds.MaxClaimBatch },
+            Bounds = new StoreBounds { MaxClaimBatch = 1_000 },
         });
 
         // StoreBounds.MaxClaimBatch is the claim ceiling an operator raises so a Worker Group can claim more

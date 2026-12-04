@@ -152,7 +152,7 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
     public JobHistoryPolicy HistoryPolicy => _historyPolicy;
 
     /// <inheritdoc/>
-    public StoreBounds Bounds { get; } = RejectTagBoundsWiderThanColumn(options.Bounds);
+    public StoreBounds Bounds { get; } = RejectClaimBatchPastInListLimit(RejectTagBoundsWiderThanColumn(options.Bounds));
 
     // The job_tags key/value columns are VARCHAR2(256 CHAR) and the schema is BackWave's to version,
     // so on this adapter the tag bounds can only be tightened. A wider bound would pass the enqueue
@@ -167,6 +167,21 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
             throw new ArgumentException(
                 $"MaxTagKeyLength and MaxTagValueLength cannot exceed {TagColumnLength} on Oracle: the job_tags " +
                 $"key and value columns are VARCHAR2({TagColumnLength} CHAR). These bounds can only be tightened on this adapter.",
+                nameof(options));
+        }
+        return bounds;
+    }
+
+    // The claim leases its rows with one UPDATE ... WHERE job_id IN (...) list, and Oracle accepts at most
+    // MaxInListIds expressions in one list (ORA-01795). A larger claim ceiling would fail every full claim, so
+    // reject it when the store is created.
+    private static StoreBounds RejectClaimBatchPastInListLimit(StoreBounds bounds)
+    {
+        if (bounds.MaxClaimBatch > MaxInListIds)
+        {
+            throw new ArgumentException(
+                $"MaxClaimBatch cannot exceed {MaxInListIds} on Oracle: a claim leases its jobs with one IN list, " +
+                $"and Oracle accepts at most {MaxInListIds} expressions in a list (ORA-01795).",
                 nameof(options));
         }
         return bounds;

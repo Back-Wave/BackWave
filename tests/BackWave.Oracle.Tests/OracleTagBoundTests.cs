@@ -37,4 +37,19 @@ public sealed class OracleTagBoundTests
         Assert.Equal(256, store.Bounds.MaxTagKeyLength);
         Assert.Equal(200, store.Bounds.MaxTagValueLength);
     }
+
+    [Fact]
+    public void ClaimBatchPastTheInListLimit_IsRejectedWhenTheStoreIsCreated()
+    {
+        var exception = Assert.Throws<ArgumentException>(() => Store(new StoreBounds { MaxClaimBatch = 1_001 }));
+        Assert.Contains("MaxClaimBatch", exception.Message);
+        Assert.Contains("ORA-01795", exception.Message);
+    }
+
+    [Fact]
+    public void ClaimBatchAtTheInListLimit_IsAccepted()
+    {
+        var store = Store(new StoreBounds { MaxClaimBatch = 1_000 });
+        Assert.Equal(1_000, store.Bounds.MaxClaimBatch);
+    }
 }
