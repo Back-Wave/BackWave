@@ -205,8 +205,10 @@ public sealed class LatencyProxy : IAsyncDisposable
     {
         await foreach (var segment in segments.ReadAllAsync(cancellationToken).ConfigureAwait(false))
         {
-            var remaining = _delay - Stopwatch.GetElapsedTime(segment.ArrivedAt);
-            if (remaining > TimeSpan.Zero)
+            // A loop, because the timer behind Task.Delay can fire a little before the Stopwatch shows the
+            // wait as complete. One wait could then release the segment just under the setting.
+            TimeSpan remaining;
+            while ((remaining = _delay - Stopwatch.GetElapsedTime(segment.ArrivedAt)) > TimeSpan.Zero)
             {
                 // Rounded up, because Task.Delay truncates a TimeSpan to whole milliseconds. A segment
                 // always spends a little time in the channel, so the remainder at the 1ms floor is always
