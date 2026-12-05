@@ -57,6 +57,8 @@
                       ReferenceOutputAssembly="false" />
     <ProjectReference Include="..\BackWave.Benchmarks.ActaHost\BackWave.Benchmarks.ActaHost.csproj"
                       ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\BackWave.Benchmarks.WolverineHost\BackWave.Benchmarks.WolverineHost.csproj"
+                      ReferenceOutputAssembly="false" />
   </ItemGroup>
 
   <Target Name="StageJobMasterHost" AfterTargets="Build">
@@ -95,6 +97,19 @@
     </ItemGroup>
     <Copy SourceFiles="@(MassTransitHostFiles)"
           DestinationFiles="@(MassTransitHostFiles->'$(OutDir)masstransit-host\%(RecursiveDir)%(Filename)%(Extension)')"
+          SkipUnchangedFiles="true" />
+  </Target>
+
+  <Target Name="StageWolverineHost" AfterTargets="Build">
+    <MSBuild Projects="..\BackWave.Benchmarks.WolverineHost\BackWave.Benchmarks.WolverineHost.csproj"
+             Targets="GetTargetPath" Properties="Configuration=$(Configuration)">
+      <Output TaskParameter="TargetOutputs" PropertyName="WolverineHostTargetPath" />
+    </MSBuild>
+    <ItemGroup>
+      <WolverineHostFiles Include="$([System.IO.Path]::GetDirectoryName($(WolverineHostTargetPath)))\**\*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(WolverineHostFiles)"
+          DestinationFiles="@(WolverineHostFiles->'$(OutDir)wolverine-host\%(RecursiveDir)%(Filename)%(Extension)')"
           SkipUnchangedFiles="true" />
   </Target>
 

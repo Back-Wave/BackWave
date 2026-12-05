@@ -25,12 +25,14 @@ variable to use another server.
 | `jobmaster-postgres` | JobMaster 0.0.11-alpha | `BACKWAVE_JOBMASTER_POSTGRES_DSN` | `jobmaster_test` |
 | `masstransit-postgres` | MassTransit 8.5.12, SQL transport | `BACKWAVE_MASSTRANSIT_POSTGRES_DSN` | `masstransit_test` |
 | `acta-postgres` | Acta 1.0.0-rc.15 (release candidate) | `BACKWAVE_ACTA_POSTGRES_DSN` | `acta_test` |
+| `wolverine-postgres` | Wolverine 6.67.0, Postgres queue transport | `BACKWAVE_WOLVERINE_POSTGRES_DSN` | `wolverine_test` |
 
-TickerQ, JobMaster, MassTransit, and Acta run in their own host processes, `BackWave.Benchmarks.TickerQHost`,
-`BackWave.Benchmarks.JobMasterHost`, `BackWave.Benchmarks.MassTransitHost`, and `BackWave.Benchmarks.ActaHost`,
+TickerQ, JobMaster, MassTransit, Acta, and Wolverine run in their own host processes, `BackWave.Benchmarks.TickerQHost`,
+`BackWave.Benchmarks.JobMasterHost`, `BackWave.Benchmarks.MassTransitHost`, `BackWave.Benchmarks.ActaHost`, and
+`BackWave.Benchmarks.WolverineHost`,
 so that their package graphs stay apart from the harness. For example, the MassTransit SQL transport needs
 Dapper 2.1.89 or later, and Hangfire.PostgreSql in the harness runs on Dapper 2.0.123. Acta.Postgres needs
-Npgsql 10.0.3 or later, and the harness runs Npgsql 9.0.3. A build of the harness also builds the four hosts
+Npgsql 10.0.3 or later, and the harness runs Npgsql 9.0.3. A build of the harness also builds the five hosts
 and copies them next to it. The harness talks to each host over stdin and stdout.
 
 TickerQ and JobMaster get a fresh host process for each run, so their JIT and EF Core query caches are cold
@@ -146,4 +148,9 @@ recorded in the result's `DiagnosticKnobs` and makes the result unpublishable.
 | `BACKWAVE_MASSTRANSIT_POLLING_MS` | `1000` | MassTransit SQL endpoint `PollingInterval` |
 | `BACKWAVE_MASSTRANSIT_CONNECTION_LIMIT` | slot count | MassTransit SQL transport `ConnectionLimit` |
 | `BACKWAVE_ACTA_MAX_CONCURRENT_EXECUTORS` | slot count | Acta worker `MaxConcurrentExecutors` |
+| `BACKWAVE_WOLVERINE_MAX_PARALLEL` | slot count | Wolverine listener `MaximumParallelMessages` |
+| `BACKWAVE_WOLVERINE_BATCH` | `20` | Wolverine listener `MaximumMessagesToReceive` |
+| `BACKWAVE_WOLVERINE_LISTENERS` | `1` | Wolverine listener `ListenerCount` |
+| `BACKWAVE_WOLVERINE_POLLING_MS` | `5000` | Wolverine listener `PollingInterval` |
+| `BACKWAVE_WOLVERINE_NOTIFICATIONS` | `0` | `1` turns on Wolverine `EnableQueueNotifications` (LISTEN/NOTIFY) |
 | `BACKWAVE_BENCH_DB_TRACE` | off | A file path. Writes one CSV row for each Npgsql and BackWave Postgres span. Diagnostic, because it slows every call |
