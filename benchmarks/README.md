@@ -120,6 +120,22 @@ diagnostic variable engaged, and says so next to the system name. A paced round 
 producers delivered 98% of the offered rate and the system completed jobs at 98% of it too, not counting one
 median end-to-end latency at the end of the window. `benchmarks/results/` is in `.gitignore`.
 
+Wolverine runs on 6.67.0 (WolverineFx, MIT) with its Postgres queue transport. Wolverine is a message bus with
+a durable inbox and outbox, not a job scheduler. The target sends one message to one queue for each job, and one
+static handler handles it. A Postgres queue has no inline send mode, so each `IMessageBus.SendAsync` writes an
+outbox row, and a sending agent moves it to the queue table. The listener endpoint is Durable, the Postgres queue
+default: a poll moves rows into the inbox, and Wolverine marks them Handled in batches. The host compiles the
+handler at runtime through `WolverineFx.RuntimeCompilation`.
+
+Wolverine's defaults drain about 79 jobs/s: a listener takes 20 messages per poll, then waits 250 ms after a full
+batch. So the target sets four listener values. A grid over batch size, listener count, polling, and notifications
+picked them: 1,000 messages per poll, 4 listeners, a 25 ms poll, and LISTEN/NOTIFY on. These settings gave the best
+paced-50 latency. A 5 s poll did not raise the drain throughput, and it raised the paced latency to seconds. All
+listeners share one receiver, so `MaximumParallelMessages`, set to the slot count, caps the whole endpoint. Every
+other setting is the Wolverine default. The host builds one Wolverine host for each cell. Before the timed window
+opens, it holds an EXCLUSIVE lock on the queue table, so no poll takes a message early. A run ends when the queue
+table and the outbox are empty and every inbox row is Handled.
+
 ## Tuning and diagnostic variables
 
 Every variable is optional. The default is the setting that the battery uses. A diagnostic variable is
@@ -149,8 +165,8 @@ recorded in the result's `DiagnosticKnobs` and makes the result unpublishable.
 | `BACKWAVE_MASSTRANSIT_CONNECTION_LIMIT` | slot count | MassTransit SQL transport `ConnectionLimit` |
 | `BACKWAVE_ACTA_MAX_CONCURRENT_EXECUTORS` | slot count | Acta worker `MaxConcurrentExecutors` |
 | `BACKWAVE_WOLVERINE_MAX_PARALLEL` | slot count | Wolverine listener `MaximumParallelMessages` |
-| `BACKWAVE_WOLVERINE_BATCH` | `20` | Wolverine listener `MaximumMessagesToReceive` |
-| `BACKWAVE_WOLVERINE_LISTENERS` | `1` | Wolverine listener `ListenerCount` |
-| `BACKWAVE_WOLVERINE_POLLING_MS` | `5000` | Wolverine listener `PollingInterval` |
-| `BACKWAVE_WOLVERINE_NOTIFICATIONS` | `0` | `1` turns on Wolverine `EnableQueueNotifications` (LISTEN/NOTIFY) |
+| `BACKWAVE_WOLVERINE_BATCH` | `1000` | Wolverine listener `MaximumMessagesToReceive` |
+| `BACKWAVE_WOLVERINE_LISTENERS` | `4` | Wolverine listener `ListenerCount` |
+| `BACKWAVE_WOLVERINE_POLLING_MS` | `25` | Wolverine listener `PollingInterval` |
+| `BACKWAVE_WOLVERINE_NOTIFICATIONS` | `1` | `0` turns off Wolverine `EnableQueueNotifications` (LISTEN/NOTIFY) |
 | `BACKWAVE_BENCH_DB_TRACE` | off | A file path. Writes one CSV row for each Npgsql and BackWave Postgres span. Diagnostic, because it slows every call |

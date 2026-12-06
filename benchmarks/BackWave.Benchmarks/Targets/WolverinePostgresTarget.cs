@@ -6,7 +6,11 @@ using Npgsql;
 
 namespace BackWave.Benchmarks.Targets;
 
-/// <summary>The Wolverine settings one run uses, each overridable by a <c>BACKWAVE_WOLVERINE_*</c> variable.</summary>
+/// <summary>
+/// The Wolverine settings one run uses, each overridable by a <c>BACKWAVE_WOLVERINE_*</c> variable. The defaults are the
+/// settings that the battery uses: the best paced-50 latency of a grid over batch size, listener count, polling, and
+/// notifications. Wolverine's own defaults (20 messages per poll, one listener, a 5 s poll) drain about 79 jobs/s.
+/// </summary>
 internal sealed record WolverineTuning(
     int MaximumParallelMessages,
     int MaximumMessagesToReceive,
@@ -16,10 +20,10 @@ internal sealed record WolverineTuning(
 {
     public static WolverineTuning FromEnvironment(int workerCount) => new(
         MaximumParallelMessages: ReadInt(WolverineHostProtocol.MaxParallelEnvVar, workerCount),
-        MaximumMessagesToReceive: ReadInt(WolverineHostProtocol.BatchSizeEnvVar, 20),
-        ListenerCount: ReadInt(WolverineHostProtocol.ListenerCountEnvVar, 1),
-        PollingInterval: TimeSpan.FromMilliseconds(ReadInt(WolverineHostProtocol.PollingMsEnvVar, 5000)),
-        QueueNotifications: ReadInt(WolverineHostProtocol.NotificationsEnvVar, 0) != 0);
+        MaximumMessagesToReceive: ReadInt(WolverineHostProtocol.BatchSizeEnvVar, 1000),
+        ListenerCount: ReadInt(WolverineHostProtocol.ListenerCountEnvVar, 4),
+        PollingInterval: TimeSpan.FromMilliseconds(ReadInt(WolverineHostProtocol.PollingMsEnvVar, 25)),
+        QueueNotifications: ReadInt(WolverineHostProtocol.NotificationsEnvVar, 1) != 0);
 
     private static int ReadInt(string name, int fallback)
         => int.TryParse(System.Environment.GetEnvironmentVariable(name), NumberStyles.Integer, CultureInfo.InvariantCulture, out var value)
