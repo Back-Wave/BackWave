@@ -3351,21 +3351,29 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         // UPDLOCK would not, so READPAST skips a row an append is filling, and a later append waits for
         // this batch and then finds no row. The job check runs as its own statement after the lock, so its
         // snapshot sees every append that committed before it. In one DELETE, the check reads the version
-        // from before the lock wait and deletes a row an append just committed a job into.
+        // from before the lock wait and deletes a row an append just committed a job into. The candidates
+        // are read without a lock and then locked by key seek: an XLOCK on the scan that filters them is
+        // held to commit on every row it reads, so it would block appends and cancels on every live
+        // workflow for the whole batch.
         await using var transaction = (SqlTransaction)await connection
             .BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
         await using var prune = Cmd(
             """
+            DECLARE @candidates TABLE (workflow_id uniqueidentifier PRIMARY KEY);
+            INSERT INTO @candidates (workflow_id)
+            SELECT w.workflow_id FROM backwave.workflows w
+            WHERE NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id);
             DECLARE @empty TABLE (workflow_id uniqueidentifier PRIMARY KEY);
             INSERT INTO @empty (workflow_id)
-            SELECT w.workflow_id FROM backwave.workflows w WITH (XLOCK, ROWLOCK, READPAST)
-            WHERE NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id);
-            DELETE w FROM backwave.workflows w
+            SELECT w.workflow_id FROM @candidates c
+            JOIN backwave.workflows w WITH (XLOCK, ROWLOCK, READPAST, FORCESEEK) ON w.workflow_id = c.workflow_id;
+            DELETE w FROM backwave.workflows w WITH (FORCESEEK)
             JOIN @empty e ON e.workflow_id = w.workflow_id
             WHERE NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id);
             """,
             connection, transaction);
         await prune.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
+        await FailpointAsync("workflow-prune", cancellationToken).ConfigureAwait(false);
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
 
         return purged;

@@ -3297,6 +3297,7 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
             prune.Parameters.AddWithValue("ids", candidates.ToArray());
             await prune.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
         }
+        await FailpointAsync("workflow-prune", cancellationToken).ConfigureAwait(false);
         await transaction.CommitCountedAsync(cancellationToken).ConfigureAwait(false);
     }
 

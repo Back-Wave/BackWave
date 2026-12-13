@@ -7024,6 +7024,63 @@ public abstract partial class ConformanceSuite
     private static readonly TimeSpan PurgeAppendRaceWindow = TimeSpan.FromSeconds(2);
 
     /// <summary>
+    /// Certifies that the retention sweep's workflow cleanup holds no lock on a live workflow: while a
+    /// sweep that is deleting an empty workflow row has not yet committed, a cancel on an unrelated live
+    /// workflow completes without waiting for it.
+    /// </summary>
+    [Fact]
+    public async Task Clause_Workflow_Retention_OpenCleanup_DoesNotBlockACancelOnALiveWorkflow()
+    {
+        var arrived = new SemaphoreSlim(0);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sweeper = await CreateInterleavingStoreAsync(async (name, _) =>
+        {
+            if (name != "workflow-prune")
+            {
+                return;
+            }
+            arrived.Release();
+            await release.Task;
+        });
+        if (!Provided(ConformanceCapabilities.ForcedInterleaving, sweeper, nameof(CreateInterleavingStoreAsync)))
+        {
+            return; // race not simulable on this store (see CreateInterleavingStoreAsync)
+        }
+        var store = await CreateStoreAsync(); // truncates for a clean slate, then reads back the same DB
+
+        // A drained workflow the sweep empties and deletes, and a live one nobody has claimed.
+        var drainedId = Guid.NewGuid();
+        await store.EnqueueWorkflowAsync(Workflow(drainedId, [WorkflowMember()]), T0);
+        var claim = Assert.Single(await ClaimAsync(store, T0));
+        await store.ReportOutcomeAsync(claim.JobId, "w1", claim.Attempt, new JobOutcome.Success(), T0);
+        var liveId = Guid.NewGuid();
+        await store.EnqueueWorkflowAsync(Workflow(liveId, [WorkflowMember()]), T0);
+
+        var sweep = Task.Run(async () =>
+            await sweeper!.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0, maxJobs: 32));
+        await AssertParkedAsync(arrived, "the sweep");
+        var cancel = Task.Run(async () => await store.MarkWorkflowCancelledAsync(liveId, T0));
+        var first = await Task.WhenAny(cancel, Task.Delay(OpenCleanupCancelWindow));
+        release.SetResult();
+        await sweep;
+
+        Assert.True(first == cancel, "a cancel on a live workflow waited for the sweep's cleanup to commit");
+        Assert.True(await cancel);
+        Assert.Null(await store.GetWorkflowAsync(drainedId));
+        Assert.NotNull(await store.GetWorkflowAsync(liveId));
+    }
+
+    // A cancel on an unrelated workflow takes milliseconds. Anything near this means it waited on a lock.
+    private static readonly TimeSpan OpenCleanupCancelWindow = TimeSpan.FromSeconds(5);
+
+    // How long a clause waits for a parked operation to reach its failpoint. An operation that returns
+    // before its failpoint never signals, so the wait fails the clause instead of hanging the suite.
+    private static readonly TimeSpan ParkTimeout = TimeSpan.FromSeconds(30);
+
+    private static async Task AssertParkedAsync(SemaphoreSlim arrived, string operation)
+        => Assert.True(await arrived.WaitAsync(ParkTimeout), $"{operation} never reached its failpoint");
+
+    /// <summary>
     /// Certifies that a drained workflow is purged whole under its worst member's class: with one
     /// dead-lettered and one succeeded member, the succeeded-or-cancelled pass leaves both members
     /// even past the drain instant, and the dead-lettered-or-quarantined pass removes both members

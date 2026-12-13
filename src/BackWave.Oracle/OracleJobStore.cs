@@ -3555,6 +3555,7 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
         {
             await prune.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
         }
+        await FailpointAsync("workflow-prune", cancellationToken).ConfigureAwait(false);
         await pruneTransaction.CommitAsync(cancellationToken).ConfigureAwait(false);
 
         return purged;
