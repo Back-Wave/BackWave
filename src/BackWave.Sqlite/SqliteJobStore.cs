@@ -1184,10 +1184,10 @@ public sealed class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultCl
         // the lock ordering the other adapters order for, but the batch below assigns each Transition
         // Log position by this list's index, so an unordered read would give one hand-back a different
         // observer stream order on every replay.
-        var held = new List<(Guid JobId, int Attempt)>();
+        var held = new List<(Guid JobId, int Attempt, bool CancelRequested)>();
         await using (var select = Cmd(
             $"""
-            SELECT job_id, attempt FROM backwave_jobs
+            SELECT job_id, attempt, cancel_requested FROM backwave_jobs
             WHERE state = {(int)JobState.Leased} AND lease_owner = $owner
             ORDER BY job_id
             """,
@@ -1197,7 +1197,7 @@ public sealed class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultCl
             await using var reader = await select.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
-                held.Add((SqliteValueCodec.ToGuid(reader.GetString(0)), reader.GetInt32(1)));
+                held.Add((SqliteValueCodec.ToGuid(reader.GetString(0)), reader.GetInt32(1), reader.GetBoolean(2)));
             }
         }
 
@@ -1207,32 +1207,30 @@ public sealed class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultCl
             return 0;
         }
 
-        // The claim already counted the Attempt, so the hand-back leaves it alone; a clean stop
-        // skips the backoff but not the ceiling.
+        // The claim already counted the Attempt, so the hand-back leaves it alone.
         //
         // Transition Log (§5.12): one entry per relinquished job for its resulting state, at its
         // unchanged Attempt, atomic with the state writes. Built in this same pass, because the
         // ceiling is the policy's answer and asking it twice for one job invites two answers.
         var readyIds = new List<string>();
-        var deadLettered = new List<RelinquishRow>();
+        var ended = new List<RelinquishRow>();
         var transitions = new List<(Guid JobId, JobState State, int Attempt, string? FailureDetail)>(held.Count);
-        foreach (var (jobId, attempt) in held)
+        foreach (var (jobId, attempt, cancelRequested) in held)
         {
-            if (disposition.NextAttemptAt(attempt, now) is not null)
+            var decision = LeaseEnd.Relinquish(attempt, cancelRequested, now, disposition);
+            if (decision is LeaseEnd.Retry)
             {
                 readyIds.Add(SqliteValueCodec.ToText(jobId));
                 transitions.Add((jobId, JobState.Scheduled, attempt, null));
             }
-            else
+            else if (decision is LeaseEnd.End end)
             {
-                deadLettered.Add(new RelinquishRow(
-                    SqliteValueCodec.ToText(jobId),
-                    $"Lease relinquished on attempt {attempt} (attempt ceiling reached)."));
-                transitions.Add((jobId, JobState.DeadLettered, attempt, null));
+                ended.Add(new RelinquishRow(SqliteValueCodec.ToText(jobId), (int)end.State, end.Cause));
+                transitions.Add((jobId, end.State, attempt, null));
             }
         }
 
-        // Recorded before the dead-letter cascade below, so the relinquished parent's own entry takes
+        // Recorded before the latch cascade below, so the relinquished parent's own entry takes
         // a lower observer_log_position than the entries that cascade cancels its gated children.
         // Parent before child is the order every other store hands a reader, and an Observer walks by
         // position, so the adapter it runs against must not decide what it sees happen first. The move
@@ -1262,14 +1260,17 @@ public sealed class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultCl
             await ready.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        if (deadLettered.Count > 0)
+        if (ended.Count > 0)
         {
-            // The cause names the job's own Attempt, so it is per-row: the correlated json_each
-            // lookup supplies each row its own text inside the one statement.
-            await using var deadLetter = Cmd(
-                $"""
+            // The state and the cause are per-row (the cause names the job's own Attempt): the
+            // correlated json_each lookups supply each row its own values inside the one statement.
+            await using var terminal = Cmd(
+                """
                 UPDATE backwave_jobs
-                SET state = {(int)JobState.DeadLettered}, lease_owner = NULL, lease_expiry = NULL,
+                SET state = (
+                        SELECT json_extract(d.value, '$.State') FROM json_each($rows) d
+                        WHERE json_extract(d.value, '$.JobId') = backwave_jobs.job_id),
+                    lease_owner = NULL, lease_expiry = NULL, cancel_requested = 0,
                     terminal_at = $now,
                     terminal_cause = (
                         SELECT json_extract(d.value, '$.Cause') FROM json_each($rows) d
@@ -1277,18 +1278,18 @@ public sealed class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultCl
                 WHERE job_id IN (SELECT json_extract(value, '$.JobId') FROM json_each($rows))
                 """,
                 connection, transaction);
-            deadLetter.Parameters.AddWithValue("$now", SqliteValueCodec.ToTicks(now));
-            deadLetter.Parameters.AddWithValue("$rows", JsonSerializer.Serialize(deadLettered));
-            await deadLetter.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
+            terminal.Parameters.AddWithValue("$now", SqliteValueCodec.ToTicks(now));
+            terminal.Parameters.AddWithValue("$rows", JsonSerializer.Serialize(ended));
+            await terminal.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
 
-            // Crash after the dead-letter write, before the latch cascade: rollback must leave the worker
+            // Crash after the terminal write, before the latch cascade: rollback must leave the worker
             // holding every lease it started with and every child latch un-resolved (invariant I2).
             await FailpointAsync("lease-relinquish", cancellationToken).ConfigureAwait(false);
 
-            foreach (var row in deadLettered)
+            foreach (var row in ended)
             {
                 await ResolveChildLatchesAsync(
-                    connection, transaction, SqliteValueCodec.ToGuid(row.JobId), JobState.DeadLettered, now, cancellationToken)
+                    connection, transaction, SqliteValueCodec.ToGuid(row.JobId), (JobState)row.State, now, cancellationToken)
                     .ConfigureAwait(false);
             }
         }
@@ -1821,9 +1822,9 @@ public sealed class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultCl
         return (long)(await reserve.ExecuteScalarCountedAsync(cancellationToken).ConfigureAwait(false))!;
     }
 
-    // The set-valued dead-letter row for the hand-back UPDATE, serialized to JSON and unpacked by
+    // The set-valued terminal row for the hand-back UPDATE, serialized to JSON and unpacked by
     // json_each; the property names are the json_extract '$.X' paths above.
-    private sealed record RelinquishRow(string JobId, string Cause);
+    private sealed record RelinquishRow(string JobId, int State, string Cause);
 
     // ── §5.7 Schedules & minting ────────────────────────────────────────────────
 
