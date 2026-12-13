@@ -2900,7 +2900,15 @@ public sealed class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultCl
                 members.Add(ReadJob(reader));
             }
         }
-        var hydrated = await WithTagsAsync(connection, members, cancellationToken).ConfigureAwait(false);
+        var tags = new Dictionary<Guid, JobTags>();
+        await using (var tagRows = Cmd(
+            "SELECT t.job_id, t.key, t.value FROM backwave_job_tags t " +
+            "JOIN backwave_jobs j ON j.job_id = t.job_id WHERE j.workflow_id = $id", connection))
+        {
+            tagRows.Parameters.AddWithValue("$id", SqliteValueCodec.ToText(workflowId));
+            await ReadTagsAsync(tagRows, tags, cancellationToken).ConfigureAwait(false);
+        }
+        var hydrated = WithTags(members, tags);
 
         var edges = new List<WorkflowEdge>();
         await using (var edgeRows = Cmd(
@@ -3563,17 +3571,24 @@ public sealed class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultCl
             {
                 command.Parameters.AddWithValue(name, value);
             }
-            await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-            {
-                var jobId = SqliteValueCodec.ToGuid(reader.GetString(0));
-                var key = reader.GetString(1);
-                var value = reader.GetString(2);
-                var tag = key.Length == 0 ? JobTag.Label(value) : JobTag.Keyed(key, value);
-                result[jobId] = (result.TryGetValue(jobId, out var existing) ? existing : JobTags.Empty).With(tag);
-            }
+            await ReadTagsAsync(command, result, cancellationToken).ConfigureAwait(false);
         }
         return result;
+    }
+
+    /// <summary>Reads (job_id, key, value) tag rows into <paramref name="tags"/>.</summary>
+    private static async Task ReadTagsAsync(
+        SqliteCommand command, Dictionary<Guid, JobTags> tags, CancellationToken cancellationToken)
+    {
+        await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            var jobId = SqliteValueCodec.ToGuid(reader.GetString(0));
+            var key = reader.GetString(1);
+            var value = reader.GetString(2);
+            var tag = key.Length == 0 ? JobTag.Label(value) : JobTag.Keyed(key, value);
+            tags[jobId] = (tags.TryGetValue(jobId, out var existing) ? existing : JobTags.Empty).With(tag);
+        }
     }
 
     // SQLite rejects a statement with more than 32,766 parameters, and binding a parameter by name scans
@@ -3589,8 +3604,11 @@ public sealed class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultCl
         }
         var tags = await HydrateTagsAsync(connection, [.. jobs.Select(j => j.JobId)], cancellationToken)
             .ConfigureAwait(false);
-        return [.. jobs.Select(j => j with { Tags = tags.TryGetValue(j.JobId, out var set) ? set : JobTags.Empty })];
+        return WithTags(jobs, tags);
     }
+
+    private static IReadOnlyList<JobRecord> WithTags(IReadOnlyList<JobRecord> jobs, Dictionary<Guid, JobTags> tags)
+        => [.. jobs.Select(j => j with { Tags = tags.TryGetValue(j.JobId, out var set) ? set : JobTags.Empty })];
 
     // ── helpers ─────────────────────────────────────────────────────────────────
 
