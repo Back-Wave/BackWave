@@ -78,7 +78,6 @@ public sealed class ScopeAttributesTests
 
         Assert.Single(original);
         Assert.Equal("EU", extended["tenant.region"]);
-        Assert.NotEqual("eu", extended["tenant.region"]);
         Assert.False(extended.ContainsKey("TENANT"));
     }
 }
