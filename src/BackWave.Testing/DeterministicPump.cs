@@ -68,6 +68,8 @@ internal sealed class DeterministicPump(
     // the store persists it only on a Success outcome (a superseded or failed Attempt discards it).
     private readonly Dictionary<(Guid JobId, int Attempt), ReadOnlyMemory<byte>> _bufferedOutput = [];
 
+    public bool HasWorkInFlight => _inFlight.Count > 0;
+
     // Polls for due work at `now` and drains everything that can finish.
     public Task PumpAsync(DateTimeOffset now) => DriveAsync(new NodeEvent.PollDue(now), now);
 
