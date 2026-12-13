@@ -176,18 +176,16 @@ public sealed class InMemoryJobStore(
                 var def = pendingWorkflows[i].Def;
                 // Existing members of an append target: committed members plus any added by a
                 // preceding pending workflow with the same id (create-then-append within one txn).
-                var existingMembers = def.IsAppend
-                    ? (HashSet<Guid>)
-                        [.. MembersOfLocked(def.WorkflowId),
-                         .. pendingWorkflows.Take(i).Where(w => w.Def.WorkflowId == def.WorkflowId)
-                            .SelectMany(w => w.Def.Members.Select(m => m.JobId))]
-                    : EmptyGuidSet;
+                var pendingMembers = pendingWorkflows.Take(i).Where(w => w.Def.WorkflowId == def.WorkflowId)
+                    .SelectMany(w => w.Def.Members.Select(m => m.JobId))
+                    .ToHashSet();
                 var result = ValidateWorkflowLocked(
                     def,
                     jobExists: id => _jobs.ContainsKey(id) || plainJobIds.Contains(id) || precedingMemberIds.Contains(id),
                     workflowExists: id => _workflows.ContainsKey(id)
                         || pendingWorkflows.Take(i).Any(w => w.Def.WorkflowId == id),
-                    existingMembers: existingMembers);
+                    isExistingMember: id => def.IsAppend
+                        && (IsMemberLocked(id, def.WorkflowId) || pendingMembers.Contains(id)));
                 if (result != WorkflowEnqueueResult.Ok)
                 {
                     throw new InvalidOperationException(
@@ -427,7 +425,7 @@ public sealed class InMemoryJobStore(
                     workflow,
                     jobExists: id => _jobs.ContainsKey(id) || memoryTransaction.HasPending(id),
                     workflowExists: id => _workflows.ContainsKey(id) || memoryTransaction.HasPendingWorkflow(id),
-                    existingMembers: workflow.IsAppend ? MembersOfLocked(workflow.WorkflowId) : EmptyGuidSet);
+                    isExistingMember: id => workflow.IsAppend && IsMemberLocked(id, workflow.WorkflowId));
                 if (result == WorkflowEnqueueResult.Ok)
                 {
                     memoryTransaction.AddPendingWorkflow(workflow, now);
@@ -440,7 +438,7 @@ public sealed class InMemoryJobStore(
         {
             var result = ValidateWorkflowLocked(
                 workflow, jobExists: _jobs.ContainsKey, workflowExists: _workflows.ContainsKey,
-                existingMembers: workflow.IsAppend ? MembersOfLocked(workflow.WorkflowId) : EmptyGuidSet);
+                isExistingMember: id => workflow.IsAppend && IsMemberLocked(id, workflow.WorkflowId));
             if (result == WorkflowEnqueueResult.Ok)
             {
                 ApplyWorkflowLocked(workflow, now);
@@ -464,11 +462,9 @@ public sealed class InMemoryJobStore(
         }
     }
 
-    private static readonly HashSet<Guid> EmptyGuidSet = [];
-
-    /// <summary>The id set of the jobs currently carrying <paramref name="workflowId"/> (caller holds the gate).</summary>
-    private HashSet<Guid> MembersOfLocked(Guid workflowId)
-        => [.. _jobs.Values.Where(j => j.WorkflowId == workflowId).Select(j => j.JobId)];
+    /// <summary>Whether job <paramref name="jobId"/> is a member of <paramref name="workflowId"/> (caller holds the gate).</summary>
+    private bool IsMemberLocked(Guid jobId, Guid workflowId)
+        => _jobs.TryGetValue(jobId, out var job) && job.WorkflowId == workflowId;
 
     /// <summary>
     /// The admission rules for a whole workflow, shared by the direct and buffered
@@ -479,7 +475,7 @@ public sealed class InMemoryJobStore(
     /// </summary>
     private WorkflowEnqueueResult ValidateWorkflowLocked(
         WorkflowDefinition workflow, Func<Guid, bool> jobExists, Func<Guid, bool> workflowExists,
-        IReadOnlySet<Guid> existingMembers)
+        Func<Guid, bool> isExistingMember)
     {
         if (workflow.Members.Count == 0)
         {
@@ -503,7 +499,7 @@ public sealed class InMemoryJobStore(
 
         // Containment (ADR 0023): a member's gating parent must be a member of THIS Workflow. On the
         // creation path that means another member of this same batch; on the append path it may also
-        // be an already-existing member. Build the allowed-parent id set (new members ∪ existing).
+        // be an already-existing member.
         var memberIds = new HashSet<Guid>();
         foreach (var member in workflow.Members)
         {
@@ -512,9 +508,6 @@ public sealed class InMemoryJobStore(
                 return WorkflowEnqueueResult.DuplicateMember; // the same JobId twice in one batch
             }
         }
-        var allowedParents = new HashSet<Guid>(memberIds);
-        allowedParents.UnionWith(existingMembers);
-
         foreach (var member in workflow.Members)
         {
             if (jobExists(member.JobId))
@@ -537,7 +530,7 @@ public sealed class InMemoryJobStore(
             {
                 return WorkflowEnqueueResult.TooManyParents;
             }
-            if (member.Parents.Any(p => !allowedParents.Contains(p)))
+            if (member.Parents.Any(p => !memberIds.Contains(p) && !isExistingMember(p)))
             {
                 return WorkflowEnqueueResult.ContainmentViolation;
             }

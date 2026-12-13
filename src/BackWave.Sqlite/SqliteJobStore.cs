@@ -2536,8 +2536,10 @@ public sealed class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultCl
         var allowedParents = new HashSet<Guid>(newMemberIds);
         if (workflow.IsAppend)
         {
+            var namedOutsideBatch = workflow.Members.SelectMany(m => m.Parents).Where(p => !newMemberIds.Contains(p))
+                .Distinct().ToList();
             allowedParents.UnionWith(
-                await MembersOfAsync(connection, transaction, workflow.WorkflowId, cancellationToken)
+                await ExistingMembersAsync(connection, transaction, workflow.WorkflowId, namedOutsideBatch, cancellationToken)
                     .ConfigureAwait(false));
         }
 
@@ -2672,17 +2674,28 @@ public sealed class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultCl
         return await command.ExecuteScalarCountedAsync(cancellationToken).ConfigureAwait(false) is not null;
     }
 
-    private async ValueTask<HashSet<Guid>> MembersOfAsync(
-        SqliteConnection connection, SqliteTransaction transaction, Guid workflowId, CancellationToken cancellationToken)
+    /// <summary>The ids among <paramref name="jobIds"/> that are already members of the workflow.</summary>
+    private async ValueTask<HashSet<Guid>> ExistingMembersAsync(
+        SqliteConnection connection, SqliteTransaction transaction, Guid workflowId, IReadOnlyList<Guid> jobIds,
+        CancellationToken cancellationToken)
     {
         var members = new HashSet<Guid>();
-        await using var command = Cmd(
-            "SELECT job_id FROM backwave_jobs WHERE workflow_id = $id", connection, transaction);
-        command.Parameters.AddWithValue("$id", SqliteValueCodec.ToText(workflowId));
-        await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        foreach (var slice in jobIds.Chunk(MaxIdsPerCommand))
         {
-            members.Add(SqliteValueCodec.ToGuid(reader.GetString(0)));
+            var (placeholders, ids) = IdPlaceholders(slice, "$j");
+            await using var command = Cmd(
+                $"SELECT job_id FROM backwave_jobs WHERE job_id IN ({placeholders}) AND workflow_id = $id",
+                connection, transaction);
+            command.Parameters.AddWithValue("$id", SqliteValueCodec.ToText(workflowId));
+            foreach (var (name, value) in ids)
+            {
+                command.Parameters.AddWithValue(name, value);
+            }
+            await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                members.Add(SqliteValueCodec.ToGuid(reader.GetString(0)));
+            }
         }
         return members;
     }

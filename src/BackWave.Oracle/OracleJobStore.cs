@@ -3008,12 +3008,14 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
                 return WorkflowEnqueueResult.DuplicateMember; // the same JobId twice in one batch
             }
         }
-        // Allowed parents: new members plus (on append) the existing members of this Workflow.
+        // Allowed parents: new members plus (on append) the existing members of this Workflow that the batch names.
         var allowedParents = new HashSet<Guid>(newMemberIds);
         if (workflow.IsAppend)
         {
+            var namedOutsideBatch = workflow.Members.SelectMany(m => m.Parents).Where(p => !newMemberIds.Contains(p))
+                .Distinct().ToList();
             allowedParents.UnionWith(
-                await MembersOfAsync(connection, transaction, workflow.WorkflowId, cancellationToken)
+                await ExistingMembersAsync(connection, transaction, workflow.WorkflowId, namedOutsideBatch, cancellationToken)
                     .ConfigureAwait(false));
         }
 
@@ -3182,17 +3184,24 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
         return await command.ExecuteScalarCountedAsync(cancellationToken).ConfigureAwait(false) is not null;
     }
 
-    private async ValueTask<HashSet<Guid>> MembersOfAsync(
-        OracleConnection connection, OracleTransaction transaction, Guid workflowId, CancellationToken cancellationToken)
+    /// <summary>The ids among <paramref name="jobIds"/> that are already members of the workflow.</summary>
+    private async ValueTask<HashSet<Guid>> ExistingMembersAsync(
+        OracleConnection connection, OracleTransaction transaction, Guid workflowId, IReadOnlyList<Guid> jobIds,
+        CancellationToken cancellationToken)
     {
         var members = new HashSet<Guid>();
-        await using var command = Cmd(
-            "SELECT job_id FROM backwave.jobs WHERE workflow_id = :id", connection, transaction);
-        command.Parameters.Add(Raw("id", workflowId));
-        await using var reader = (OracleDataReader)await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        foreach (var slice in jobIds.Chunk(MaxInListIds))
         {
-            members.Add(ReadGuid(reader, 0));
+            await using var command = Cmd(
+                $"SELECT job_id FROM backwave.jobs WHERE job_id IN ({ParameterList("p", slice.Length)}) AND workflow_id = :id",
+                connection, transaction);
+            AddIdList(command, "p", slice);
+            command.Parameters.Add(Raw("id", workflowId));
+            await using var reader = (OracleDataReader)await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                members.Add(ReadGuid(reader, 0));
+            }
         }
         return members;
     }

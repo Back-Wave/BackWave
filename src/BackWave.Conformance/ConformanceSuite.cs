@@ -6563,6 +6563,41 @@ public abstract class ConformanceSuite
     }
 
     /// <summary>
+    /// Certifies that an append accepts as a parent only a job that is already a member of the same
+    /// workflow, however many such members one append names. A plain job or a member of another workflow
+    /// is a containment violation, and the rejected append leaves nothing behind.
+    /// </summary>
+    [Fact]
+    public async Task Clause_Workflow_Append_AcceptsOnlyExistingMembersOfTheSameWorkflowAsParents()
+    {
+        var store = await CreateStoreAsync();
+        var workflowId = Guid.NewGuid();
+        var existing = Enumerable.Range(0, 2_001).Select(_ => WorkflowMember()).ToList();
+        Assert.Equal(WorkflowEnqueueResult.Ok, await store.EnqueueWorkflowAsync(Workflow(workflowId, existing), T0));
+        var otherWorkflowMember = WorkflowMember();
+        Assert.Equal(WorkflowEnqueueResult.Ok,
+            await store.EnqueueWorkflowAsync(Workflow(Guid.NewGuid(), [otherWorkflowMember]), T0));
+        var plain = Job();
+        Assert.Equal(EnqueueResult.Ok, await store.EnqueueAsync(plain, T0));
+
+        foreach (var outsider in new[] { otherWorkflowMember.JobId, plain.JobId })
+        {
+            var child = WorkflowMember() with { Parents = [existing[0].JobId, outsider] };
+            Assert.Equal(WorkflowEnqueueResult.ContainmentViolation,
+                await store.EnqueueWorkflowAsync(Workflow(workflowId, [child], isAppend: true), T0));
+            Assert.Null(await store.GetJobAsync(child.JobId));
+        }
+
+        List<NewJob> appended = [.. existing.Chunk(16).Select(parents =>
+            WorkflowMember() with { Parents = [.. parents.Select(p => p.JobId)] })];
+        Assert.Equal(WorkflowEnqueueResult.Ok,
+            await store.EnqueueWorkflowAsync(Workflow(workflowId, appended, isAppend: true), T0));
+        var graph = await store.GetWorkflowAsync(workflowId);
+        Assert.Equal(existing.Count + appended.Count, graph!.Members.Count);
+        Assert.Equal(existing.Count, graph.Edges.Count);
+    }
+
+    /// <summary>
     /// Certifies that one failed member dominates the projection: the drained workflow's status is
     /// Failed.
     /// </summary>
