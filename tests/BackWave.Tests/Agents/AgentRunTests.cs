@@ -83,6 +83,50 @@ public sealed class AgentRunTests
         Assert.Equal("B", ((SlotOutput.Continued)Decode(committed!.Value)).Next);
     }
 
+    [Theory]
+    [InlineData("complete", AgentRunStatus.Completed, null)]
+    [InlineData("fail", AgentRunStatus.Failed, "failed on retry")]
+    public async Task AStaleContinue_ThenARetryThatEndsTheRun_LeavesTheOrphanSuccessorANoOp(
+        string retry, AgentRunStatus expected, string? reason)
+    {
+        var host = new AgentTestHost();
+        var runId = await host.Agents.StartAsync<FlipAgent, RouteState>(new RouteState(retry));
+
+        var stale = await host.RunAttemptWithoutOutcomeAsync("stale-worker");
+        Assert.Equal("After", ((SlotOutput.Continued)Decode(stale.Output)).Next);
+        await host.DrainAsync();
+
+        var run = await host.Agents.GetRunAsync(runId);
+        Assert.Equal(expected, run!.Status);
+        Assert.Equal(reason, run.FailureReason);
+        Assert.Equal(["Decide"], run.History.Select(h => h.Node));
+        var slots = await host.SlotsAsync(runId);
+        Assert.Equal(2, slots.Count);
+        Assert.All(slots, s => Assert.Equal(JobState.Succeeded, s.State));
+        var orphan = slots.Single(s => s.JobId != stale.Job.JobId);
+        Assert.Null(await host.Harness.Store.GetJobOutputAsync(orphan.JobId));
+        Assert.DoesNotContain(host.Log.Runs, r => r.Node == "After");
+    }
+
+    [Fact]
+    public async Task AStaleContinue_ThenARetryThatDeadLetters_FailsTheRun_AndTheOrphanSuccessorNeverRuns()
+    {
+        var host = new AgentTestHost();
+        var runId = await host.Agents.StartAsync<FlipAgent, RouteState>(new RouteState("throw"));
+
+        var stale = await host.RunAttemptWithoutOutcomeAsync("stale-worker");
+        await host.DrainAsync();
+
+        var run = await host.Agents.GetRunAsync(runId);
+        Assert.Equal(AgentRunStatus.Failed, run!.Status);
+        Assert.StartsWith("Node 'Decide' ended DeadLettered", run.FailureReason);
+        Assert.Equal(["Decide"], run.History.Select(h => h.Node));
+        var slots = await host.SlotsAsync(runId);
+        Assert.Equal(JobState.DeadLettered, slots.Single(s => s.JobId == stale.Job.JobId).State);
+        Assert.NotEqual(JobState.DeadLettered, slots.Single(s => s.JobId != stale.Job.JobId).State);
+        Assert.DoesNotContain(host.Log.Runs, r => r.Node == "After");
+    }
+
     [Fact]
     public async Task AKillAfterTheStatePut_LeavesAnOrphanBlob_AndTheRetryContinuesTheRun()
     {

@@ -107,3 +107,28 @@ public partial class RefuseAgent
     [AgentNode(Start = true)]
     public NodeResult<RouteState> Check(RouteState state) => Fail($"refused {state.Path}");
 }
+
+/// <summary>Continues on its first attempt. A retry does what the state's path names: complete, fail, or throw.</summary>
+[Agent("flip")]
+public partial class FlipAgent(NodeLog log)
+{
+    [AgentNode(Start = true)]
+    public NodeResult<RouteState> Decide(RouteState state, AgentContext context)
+    {
+        log.Ran(context);
+        return (context.Attempt, state.Path) switch
+        {
+            (1, _) => Next.After(state),
+            (_, "complete") => Complete(new RouteState("completed on retry")),
+            (_, "fail") => Fail("failed on retry"),
+            _ => throw new InvalidOperationException("the retry throws"),
+        };
+    }
+
+    [AgentNode]
+    public NodeResult<RouteState> After(RouteState state, AgentContext context)
+    {
+        log.Ran(context);
+        return Complete(new RouteState("after"));
+    }
+}

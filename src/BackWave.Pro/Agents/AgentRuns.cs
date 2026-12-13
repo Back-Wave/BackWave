@@ -5,12 +5,17 @@ namespace BackWave.Pro.Agents;
 /// <summary>The decisions of an agent run, as pure functions of committed data.</summary>
 internal static class AgentRuns
 {
-    /// <summary>The node a slot runs and the state it reads: the start node for the root, else the parent's committed route.</summary>
-    public static (string Node, StateAddress State) Resolve(AgentSlot slot, AgentSeed seed, string startNode, SlotOutput? parentOutput)
+    /// <summary>
+    /// The node a slot runs and the state it reads: the start node for the root, else the parent's committed
+    /// route. Null when the parent's committed output ended the run: a stale attempt of the parent continued
+    /// and appended this slot, then a retry ended the run, so this slot does nothing.
+    /// </summary>
+    public static (string Node, StateAddress State)? Resolve(AgentSlot slot, AgentSeed seed, string startNode, SlotOutput? parentOutput)
         => (slot.Parent, parentOutput) switch
         {
             (null, _) => (startNode, seed.Input),
             (_, SlotOutput.Continued continued) => (continued.Next, continued.State),
+            (_, SlotOutput.Completed or SlotOutput.Failed) => null,
             (var parent, _) => throw new InvalidOperationException(
                 $"Agent run {seed.RunId}: slot parent {parent} committed no route to continue from."),
         };
@@ -34,7 +39,8 @@ internal static class AgentRuns
 
     /// <summary>
     /// The run's status from its chain of slots, root first, each with its committed output when it has one.
-    /// The Core workflow status is never read.
+    /// A slot's successor counts only when the slot's committed output carries the run on, so a successor
+    /// that a stale attempt appended is ignored. The Core workflow status is never read.
     /// </summary>
     public static RunProjection Project(AgentSeed seed, string startNode, IReadOnlyList<(JobRecord Slot, SlotOutput? Output)> chain)
     {
@@ -44,19 +50,19 @@ internal static class AgentRuns
         foreach (var (slot, output) in chain)
         {
             history.Add(new AgentNodeExecution(slot.JobId, output?.Node ?? next));
-            switch (output)
+            if (output is SlotOutput.Completed completed)
             {
-                case SlotOutput.Continued c:
-                    state = c.State;
-                    next = c.Next;
-                    break;
-                case SlotOutput.Completed c:
-                    state = c.State;
-                    break;
+                state = completed.State;
             }
+            if (output is not SlotOutput.Continued continued)
+            {
+                break;
+            }
+            state = continued.State;
+            next = continued.Next;
         }
 
-        var (last, lastOutput) = chain[^1];
+        var (last, lastOutput) = chain[history.Count - 1];
         var (status, reason) = (last.State, lastOutput) switch
         {
             (JobState.Succeeded, SlotOutput.Completed) => (AgentRunStatus.Completed, null),

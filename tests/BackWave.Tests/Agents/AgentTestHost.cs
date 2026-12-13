@@ -22,7 +22,8 @@ internal sealed class AgentTestHost
             .Add<ResearchAgent>(o => o.Json(AgentTestJson.Default))
             .Add<RouteAgent>(o => o.Json(AgentTestJson.Default))
             .Add<BigAgent>(o => o.Json(AgentTestJson.Default))
-            .Add<RefuseAgent>(o => o.Json(AgentTestJson.Default)));
+            .Add<RefuseAgent>(o => o.Json(AgentTestJson.Default))
+            .Add<FlipAgent>(o => o.Json(AgentTestJson.Default)));
         Services = services.BuildServiceProvider();
         Registry = new JobRegistry(Services.GetServices<JobRegistration>());
         Harness = new BackWaveHarness(Registry, Services, new BackWaveHarnessOptions

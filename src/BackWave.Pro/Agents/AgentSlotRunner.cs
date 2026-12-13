@@ -7,7 +7,8 @@ namespace BackWave.Pro.Agents;
 /// <summary>
 /// Runs one <c>agent-slot</c> attempt: read the committed route, run the node, put the new state, set the
 /// output to its address, and append the successor when the node continued. The fenced outcome write that
-/// follows decides which attempt's output counts.
+/// follows decides which attempt's output counts. A slot whose parent's committed output ended the run
+/// succeeds with no output and appends nothing.
 /// </summary>
 internal sealed class AgentSlotRunner(AgentCatalog catalog)
 {
@@ -29,7 +30,10 @@ internal sealed class AgentSlotRunner(AgentCatalog catalog)
                 .ConfigureAwait(false);
             parentOutput = read.HasOutput ? read.Output : null;
         }
-        var (node, input) = AgentRuns.Resolve(slot, seed, agent.Definition.StartNode, parentOutput);
+        if (AgentRuns.Resolve(slot, seed, agent.Definition.StartNode, parentOutput) is not var (node, input))
+        {
+            return;
+        }
 
         var state = await ReadStateAsync(blobs, seed, workflowId, input, cancellationToken).ConfigureAwait(false);
         var step = await agent.RunNodeAsync(
