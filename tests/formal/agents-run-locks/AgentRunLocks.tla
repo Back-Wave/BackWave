@@ -8,9 +8,17 @@
 (* holds), agents-0006 (dispatch decision transaction), agents-0008        *)
 (* (budget anchors), agents-0016 (ContinueRunAsync), issue 0311 (the       *)
 (* cancel marker rejects an append) and issue 0313 (expiry of a            *)
-(* cancel-requested job ends Cancelled). No adapter code exists yet, so    *)
-(* each action cites the design, and the Core actions cite the Postgres    *)
-(* adapter at main 4af8ba8.                                                *)
+(* cancel-requested job ends Cancelled). No Agents adapter code exists     *)
+(* yet, so each Agents action cites the design. The Core actions cite the  *)
+(* Postgres adapter at main 2612754, and the 0311 marker read and write    *)
+(* cite all three adapters there.                                          *)
+(*                                                                         *)
+(* The run's rendezvous is its inbox row "I" (ADR 0063 as amended on       *)
+(* 2026-12-13): a row of its own, keyed by the run, not a workflows row.   *)
+(* PostSignalAsync, DecideAsync, ContinueRunAsync, and hold release lock   *)
+(* it first. Inside a caller transaction, PostSignalAsync comes before any *)
+(* other write to that run's rows. The earlier design locked the           *)
+(* segment's workflows row (mutant RunLockOnWorkflows).                    *)
 (*                                                                         *)
 (* Steps:                                                                  *)
 (*  - A session asks for one row lock in one mode ("acq"). It gets the     *)
@@ -26,10 +34,10 @@
 (*                                                                         *)
 (* Lock modes per adapter:                                                 *)
 (*  - Postgres: KS (FOR KEY SHARE, and every foreign-key check), SH (FOR   *)
-(*    SHARE), NKU (FOR NO KEY UPDATE), UPD (FOR UPDATE, DELETE, insert of  *)
-(*    a key).                                                              *)
-(*  - SQL Server: S (foreign-key check, short unless HOLDLOCK), U          *)
-(*    (UPDLOCK), X (write).                                                *)
+(*    SHARE), NKU (FOR NO KEY UPDATE, and an UPDATE of non-key columns),   *)
+(*    UPD (FOR UPDATE, DELETE, insert of a key).                           *)
+(*  - SQL Server: S (foreign-key check, short unless HOLDLOCK or           *)
+(*    REPEATABLEREAD), U (UPDLOCK), X (write).                             *)
 (*  - Oracle: X (FOR UPDATE and every row write), D (DELETE: a child       *)
 (*    insert that references the row waits for it), FK (a child insert,    *)
 (*    which waits only for D).                                             *)
@@ -41,8 +49,11 @@
 (*    successor X = Derive(N, "next")), dispatches, appends, and reports   *)
 (*    while two signals are posted, a hold is released, the run is         *)
 (*    cancelled, the lease lapses and expires, and a second attempt runs.  *)
-(*  - "Drain": the same slot, while one signal is posted, the run is       *)
-(*    cancelled, and the drained segment is purged.                        *)
+(*    The post of g1 runs in a caller transaction that also appends a      *)
+(*    member to the run's current segment.                                 *)
+(*  - "Drain": the same slot, while one signal is posted (g1, in the same  *)
+(*    caller transaction), the run is cancelled, and the drained segment   *)
+(*    is purged.                                                           *)
 (*  - "RollOver": the roll-over slot X of W1 runs ContinueRunAsync into    *)
 (*    W2 with root R, while a signal is posted, W1 is cancelled, a second  *)
 (*    attempt of X runs, R decides and dispatches, and W1 is purged. The   *)
@@ -56,9 +67,10 @@ CONSTANTS Adapter, Scenario, Mutants, MaxAttempts, Operators
 ASSUME Adapter \in {"Postgres", "SqlServer", "Oracle"}
 ASSUME Scenario \in {"Wait", "Drain", "RollOver"}
 ASSUME Mutants \subseteq {"PostReversed", "DecideNoRunLock", "ContinueNoMarkerCheck",
-                          "AppendNoMarkerLock", "MarkerNoKeyLock", "ExpireIgnoresCancel",
+                          "AppendNoMarkerLock", "AppendKeyShare", "ExpireIgnoresCancel",
                           "CancelInOneTransaction", "PostNoRunLock", "PostNoRecheck",
-                          "ContinueFreshId", "ReserveBudgetFirst"}
+                          "ContinueFreshId", "ReserveBudgetFirst", "RunLockOnWorkflows",
+                          "PostAfterCallerAppend"}
 ASSUME MaxAttempts \in 1..3
 ASSUME Cardinality(Operators) = 2
 
@@ -68,7 +80,8 @@ None == "none"
 Segs == {"W1", "W2", "W3"}
 Jobs == {"N", "X", "R", "Y", "R3"}
 Sigs == {"g1", "g2"}
-Rows == Segs \cup Jobs \cup Sigs \cup {"B"}
+\* "I" is the run's inbox row. "B" is its run-scoped budget row.
+Rows == Segs \cup Jobs \cup Sigs \cup {"B", "I"}
 Workers == {"w1", "w2"}
 Sessions == Workers \cup Operators
 
@@ -82,14 +95,22 @@ IdOrder == <<"X", "N", "Y", "R", "R3">>
 SigOrder == <<"g1", "g2">>
 
 \* ----- Lock modes -----
-\* Run-row lock of every inbox, hold, and continue op (0340, 0341, 0342 item 2).
+\* The run lock of every inbox, hold, and continue op (0340, 0341, 0342 item 2):
+\* the run's inbox row, or the segment's workflows row in the earlier design.
+RunRow(w) == IF Has("RunLockOnWorkflows") THEN w ELSE "I"
 RunLock == CASE Adapter = "Postgres" -> "NKU" [] Adapter = "SqlServer" -> "U" [] OTHER -> "X"
-\* The 0311 marker write. On Postgres it must be FOR UPDATE: a plain UPDATE of a
-\* non-key column takes only NKU, which does not conflict with the KS of an append.
-MarkWrite == IF Adapter = "Postgres" THEN (IF Has("MarkerNoKeyLock") THEN "NKU" ELSE "UPD") ELSE "X"
-\* The 0311 marker read of an append, held to commit. Postgres FOR KEY SHARE,
-\* SQL Server WITH (HOLDLOCK), Oracle FOR UPDATE (Oracle has no shared row lock).
-MarkRead == CASE Adapter = "Postgres" -> "KS" [] Adapter = "SqlServer" -> "S" [] OTHER -> "X"
+\* The 0311 marker write, MarkWorkflowCancelledAsync in its own transaction: a plain
+\* UPDATE ... SET cancelled_at = COALESCE(...) on every adapter (PostgresJobStore.cs:2886,
+\* SqlServerJobStore.cs:2974, OracleJobStore.cs:3160). On Postgres it takes NKU.
+MarkWrite == IF Adapter = "Postgres" THEN "NKU" ELSE "X"
+\* The 0311 marker read of an append, LockAppendTargetAsync, held to commit: Postgres
+\* FOR SHARE (PostgresJobStore.cs:2869), SQL Server WITH (REPEATABLEREAD, ROWLOCK)
+\* (SqlServerJobStore.cs:2956), Oracle FOR UPDATE (OracleJobStore.cs:3143; Oracle has
+\* no shared row lock). FOR SHARE conflicts with the NKU of the plain UPDATE. FOR KEY
+\* SHARE does not (mutant AppendKeyShare).
+MarkRead == CASE Adapter = "Postgres" -> (IF Has("AppendKeyShare") THEN "KS" ELSE "SH")
+              [] Adapter = "SqlServer" -> "S"
+              [] OTHER -> "X"
 RowWrite == IF Adapter = "Postgres" THEN "UPD" ELSE "X"
 BudgetLock == CASE Adapter = "Postgres" -> "UPD" [] Adapter = "SqlServer" -> "U" [] OTHER -> "X"
 Ins == RowWrite
@@ -110,7 +131,7 @@ Conflict(a, b) ==
 
 NoWant == [row |-> None, mode |-> None, keep |-> FALSE, next |-> None]
 Idle == [op |-> "idle", pc |-> "idle", j |-> None, a |-> 0, w |-> None, g |-> None, k |-> None,
-         todo |-> <<>>, moved |-> {}, want |-> NoWant, dec |-> None]
+         todo |-> <<>>, moved |-> {}, want |-> NoWant, dec |-> None, ca |-> FALSE]
 
 Absent(p) == [ex |-> FALSE, seg |-> "W1", st |-> None, att |-> 0, lapsed |-> FALSE, creq |-> FALSE,
               due |-> None, parent |-> p, kind |-> None]
@@ -244,15 +265,16 @@ Crash(s) ==
     /\ sess' = [sess EXCEPT ![s] = Idle]
     /\ UNCHANGED <<dbv, locks, queue, opsLeft>>
 
-(* DecideAsync (agents-0004): lock the run row; read back the slot's claim or
-   hold; else, if the attempt is live, not cancel-requested, and the segment
-   has no marker, claim the lowest pending signal; else append the hold
-   successor (the Core enqueue locks its parent row, PostgresJobStore.cs:334-337)
-   and insert the hold row. *)
+(* DecideAsync (agents-0004): lock the run's inbox row; read back the slot's
+   claim or hold; else, if the attempt is live, not cancel-requested, and the
+   segment has no marker (a plain read), claim the lowest pending signal; else
+   append the hold successor through the Core append (the 0311 marker read of
+   LockAppendTargetAsync, the existence read, then the parent row lock of the
+   Core enqueue, PostgresJobStore.cs:334-337) and insert the hold row. *)
 DecideBegin(s) ==
     /\ S(s).pc = "decide"
     /\ LET rec == [S(s) EXCEPT !.pc = "d_check", !.w = job[Jb(s)].seg] IN
-         IF Has("DecideNoRunLock") THEN Go(s, rec) ELSE Ask(s, rec, rec.w, RunLock, TRUE)
+         IF Has("DecideNoRunLock") THEN Go(s, rec) ELSE Ask(s, rec, RunRow(rec.w), RunLock, TRUE)
     /\ UNCHANGED <<dbv, opsLeft>>
 
 DecideCheck(s) ==
@@ -267,7 +289,16 @@ DecideCheck(s) ==
             [] Pending(w) # {} ->
                  Ask(s, [S(s) EXCEPT !.pc = "d_claim", !.g = Pick(Pending(w))], Pick(Pending(w)), RowWrite, TRUE)
             [] OTHER ->
-                 Ask(s, [S(s) EXCEPT !.pc = "d_hold1"], j, RowWrite, TRUE)
+                 Ask(s, [S(s) EXCEPT !.pc = "d_mark"], w, MarkRead, TRUE)
+    /\ UNCHANGED <<dbv, opsLeft>>
+
+\* The marker read of the hold successor's append, then its existence read
+\* (JobExistsAsync, a plain read: an existing member returns DuplicateMember).
+DecideMark(s) ==
+    /\ S(s).pc = "d_mark"
+    /\ IF seg[S(s).w].marker \/ job[Succ(Jb(s))].ex
+       THEN Finish(s, Idle)
+       ELSE Ask(s, [S(s) EXCEPT !.pc = "d_hold1"], Jb(s), RowWrite, TRUE)
     /\ UNCHANGED <<dbv, opsLeft>>
 
 \* UPDATE agent_signals SET consumed_by = @slot WHERE ... AND consumed_by IS NULL,
@@ -346,9 +377,11 @@ T1Commit(s) ==
     /\ UNCHANGED <<dbv, opsLeft>>
 
 (* The slot's Core append of its continue successor at the end of the handler
-   (EnqueueWorkflowCoreAsync, PostgresJobStore.cs:2711-2860), with the 0311
-   fix: read the marker under a lock held to commit, then lock the parent row
-   (EnqueueCoreAsync 334-337), insert the member (foreign key to the segment). *)
+   (EnqueueWorkflowCoreAsync, PostgresJobStore.cs:2711-2862), with the 0311
+   fix: read the marker under a lock held to commit (LockAppendTargetAsync,
+   2726 and 2865-2876), read whether the member exists (JobExistsAsync, a
+   plain read), then lock the parent row (EnqueueCoreAsync 334-337), insert
+   the member (foreign key to the segment). *)
 AppendBegin(s) ==
     /\ S(s).pc = "append"
     /\ LET rec == [S(s) EXCEPT !.pc = "a_check", !.w = job[Jb(s)].seg] IN
@@ -357,8 +390,8 @@ AppendBegin(s) ==
 
 AppendCheck(s) ==
     /\ S(s).pc = "a_check"
-    /\ IF seg[S(s).w].marker
-       THEN Finish(s, [S(s) EXCEPT !.pc = "outcome"])  \* the new WorkflowCancelled result
+    /\ IF seg[S(s).w].marker \/ job[Succ(Jb(s))].ex
+       THEN Finish(s, [S(s) EXCEPT !.pc = "outcome"])  \* WorkflowCancelled or DuplicateMember
        ELSE Ask(s, [S(s) EXCEPT !.pc = "a_ins"], Jb(s), RowWrite, TRUE)
     /\ UNCHANGED <<dbv, opsLeft>>
 
@@ -411,13 +444,20 @@ OutKids(s) ==
             /\ UNCHANGED job
     /\ UNCHANGED <<seg, sig, hold, bud, flagCancel, opsLeft>>
 
-(* ContinueRunAsync (agents-0016, issue 0333 item 3): lock the old segment's
-   run row, refuse on the marker, create the next segment and its root (a
-   repeat gets DuplicateWorkflow), move unconsumed signals in order, repoint
-   the run-scoped budget row. *)
+(* ContinueRunAsync (agents-0016, issue 0333 item 3): lock the run's inbox
+   row, read the old segment's marker under the 0311 marker-read lock and
+   refuse on it, create the next segment and its root (a repeat gets
+   DuplicateWorkflow), move unconsumed signals in order, repoint the
+   run-scoped budget row. *)
 ContBegin(s) ==
     /\ S(s).pc = "continue"
-    /\ Ask(s, [S(s) EXCEPT !.pc = "k_check"], "W1", RunLock, TRUE)
+    /\ Ask(s, [S(s) EXCEPT !.pc = "k_mark"], RunRow("W1"), RunLock, TRUE)
+    /\ UNCHANGED <<dbv, opsLeft>>
+
+ContMark(s) ==
+    /\ S(s).pc = "k_mark"
+    /\ IF Has("ContinueNoMarkerCheck") THEN Go(s, [S(s) EXCEPT !.pc = "k_check"])
+                                       ELSE Ask(s, [S(s) EXCEPT !.pc = "k_check"], "W1", MarkRead, TRUE)
     /\ UNCHANGED <<dbv, opsLeft>>
 
 ContCheck(s) ==
@@ -477,23 +517,38 @@ StartOp(s, o) ==
     /\ UNCHANGED <<dbv, locks, queue>>
 
 (* PostSignalAsync (agents-0004): find the current segment (agents-0016:
-   the one with no continue successor, lock it, check again), lock the run
-   row, reject RunEnded, insert the signal, reschedule every Wait hold's
-   successor to now. *)
+   the one with no continue successor, lock the run, check again), lock the
+   run's inbox row, reject RunEnded, insert the signal, reschedule every Wait
+   hold's successor to now. The post of g1 runs in a caller transaction that
+   also appends a member with no parents to the current segment: the 0311
+   marker read of that append is its only lock on an existing row. The rule
+   puts the post before that write; mutant PostAfterCallerAppend puts it
+   after. *)
+CallerTx(s) == S(s).op = "post_g1"
+
 PostRead(s) ==
     /\ S(s).pc = "p_read"
     /\ LET cur == CurrentSeg
            hs == HoldSucc(cur)
-           rec == [S(s) EXCEPT !.pc = "p_run", !.w = cur, !.k = None]
+           rec == [S(s) EXCEPT !.pc = IF CallerTx(s) /\ Has("PostAfterCallerAppend") THEN "p_cw" ELSE "p_run",
+                               !.w = cur, !.k = None, !.ca = FALSE]
        IN IF Has("PostReversed") /\ hs # {}
           THEN Ask(s, [rec EXCEPT !.k = OneOf(hs)], OneOf(hs), RowWrite, TRUE)
           ELSE Go(s, rec)
     /\ UNCHANGED <<dbv, opsLeft>>
 
+\* The caller's append: the marker read of LockAppendTargetAsync, held to commit.
+\* ca marks the locks of the caller's own write, which are not the post's.
+PostCallerAppend(s) ==
+    /\ S(s).pc = "p_cw"
+    /\ Ask(s, [S(s) EXCEPT !.pc = IF Has("PostAfterCallerAppend") THEN "p_run" ELSE "p_commit", !.ca = TRUE],
+           S(s).w, MarkRead, TRUE)
+    /\ UNCHANGED <<dbv, opsLeft>>
+
 PostRun(s) ==
     /\ S(s).pc = "p_run"
     /\ IF Has("PostNoRunLock") THEN Go(s, [S(s) EXCEPT !.pc = "p_check"])
-                               ELSE Ask(s, [S(s) EXCEPT !.pc = "p_check"], S(s).w, RunLock, TRUE)
+                               ELSE Ask(s, [S(s) EXCEPT !.pc = "p_check"], RunRow(S(s).w), RunLock, TRUE)
     /\ UNCHANGED <<dbv, opsLeft>>
 
 PostCheck(s) ==
@@ -509,9 +564,10 @@ PostCheck(s) ==
 
 PostWake(s) ==
     /\ S(s).pc = "p_wake"
-    /\ LET hs == {k \in HoldSucc(S(s).w) : job[k].due = "far"} IN
-         IF hs = {} THEN Go(s, [S(s) EXCEPT !.pc = "p_commit", !.k = None])
-                    ELSE Ask(s, [S(s) EXCEPT !.pc = "p_commit", !.k = OneOf(hs)], OneOf(hs), RowWrite, TRUE)
+    /\ LET hs == {k \in HoldSucc(S(s).w) : job[k].due = "far"}
+           nx == IF CallerTx(s) /\ ~Has("PostAfterCallerAppend") THEN "p_cw" ELSE "p_commit"
+       IN IF hs = {} THEN Go(s, [S(s) EXCEPT !.pc = nx, !.k = None])
+                     ELSE Ask(s, [S(s) EXCEPT !.pc = nx, !.k = OneOf(hs)], OneOf(hs), RowWrite, TRUE)
     /\ UNCHANGED <<dbv, opsLeft>>
 
 PostCommit(s) ==
@@ -522,10 +578,10 @@ PostCommit(s) ==
     /\ Finish(s, Idle)
     /\ UNCHANGED <<seg, hold, bud, flagCancel, opsLeft>>
 
-\* Enable or release of a hold (agents-0004): under the run row, reschedule the held successor.
+\* Enable or release of a hold (agents-0004): under the run's inbox row, reschedule the held successor.
 RelRead(s) ==
     /\ S(s).pc = "r_read"
-    /\ Ask(s, [S(s) EXCEPT !.pc = "r_check", !.w = CurrentSeg], CurrentSeg, RunLock, TRUE)
+    /\ Ask(s, [S(s) EXCEPT !.pc = "r_check", !.w = CurrentSeg], RunRow(CurrentSeg), RunLock, TRUE)
     /\ UNCHANGED <<dbv, opsLeft>>
 
 RelCheck(s) ==
@@ -542,11 +598,13 @@ RelCommit(s) ==
     /\ Finish(s, Idle)
     /\ UNCHANGED <<seg, sig, hold, bud, flagCancel, opsLeft>>
 
-(* Cancel of one segment, the 0311 fix: commit the marker under the run row
-   first, then read the members and cancel each in its own CancelJobAsync
-   transaction (PostgresJobStore.cs:1718-1776), which locks the job row and
-   then its children. The agent-control-sweep cancels every segment of the
-   run, W2 included (agents-0016). *)
+(* Cancel of one segment, the 0311 fix (CancelWorkflowAsync,
+   WorkflowOperatorExtensions.cs:51-80): commit the marker first, a plain
+   UPDATE of the segment's workflows row in its own transaction
+   (MarkWorkflowCancelledAsync), then read the members and cancel each in its
+   own CancelJobAsync transaction (PostgresJobStore.cs:1718-1776), which
+   locks the job row and then its children. The agent-control-sweep cancels
+   every segment of the run, W2 included (agents-0016). *)
 CancelLock(s) ==
     /\ S(s).pc = "c_lock"
     /\ IF ~seg[S(s).w].ex THEN Go(s, Idle)
@@ -661,7 +719,7 @@ ExpireKids(s) ==
     /\ Finish(s, Idle)
     /\ UNCHANGED <<seg, sig, hold, bud, flagCancel, opsLeft>>
 
-(* Purge (PurgeTerminalJobsAsync, PostgresJobStore.cs:3170-3227): statement 1
+(* Purge (PurgeTerminalAsync, PostgresJobStore.cs:3196-3256): statement 1
    deletes the jobs of drained workflows, FOR UPDATE SKIP LOCKED; statement 2,
    its own transaction, deletes each workflows row with no jobs. The delete
    cascades to the agents rows of that segment: signals, holds, reservations,
@@ -716,12 +774,14 @@ PurgeCasc(s) ==
 -----------------------------------------------------------------------------
 Step(s) ==
     \/ Acquire(s)
-    \/ DecideBegin(s) \/ DecideCheck(s) \/ DecideClaim(s) \/ DecideHold1(s) \/ DecideHold2(s)
+    \/ DecideBegin(s) \/ DecideCheck(s) \/ DecideMark(s) \/ DecideClaim(s) \/ DecideHold1(s)
+    \/ DecideHold2(s)
     \/ T1Begin(s) \/ T1Budget(s) \/ T1Live(s) \/ T1Fk(s) \/ T1Commit(s)
     \/ AppendBegin(s) \/ AppendCheck(s) \/ AppendIns(s) \/ AppendFk(s) \/ AppendCommit(s)
     \/ OutBegin(s) \/ OutFence(s) \/ OutKids(s)
-    \/ ContBegin(s) \/ ContCheck(s) \/ ContRoot(s) \/ ContMove(s) \/ ContCommit(s)
-    \/ PostRead(s) \/ PostRun(s) \/ PostCheck(s) \/ PostWake(s) \/ PostCommit(s)
+    \/ ContBegin(s) \/ ContMark(s) \/ ContCheck(s) \/ ContRoot(s) \/ ContMove(s) \/ ContCommit(s)
+    \/ PostRead(s) \/ PostCallerAppend(s) \/ PostRun(s) \/ PostCheck(s) \/ PostWake(s)
+    \/ PostCommit(s)
     \/ RelRead(s) \/ RelCheck(s) \/ RelCommit(s)
     \/ CancelLock(s) \/ CancelMark(s) \/ CancelRead(s) \/ CancelJob0(s) \/ CancelJob1(s)
     \/ CancelJob2(s) \/ CancelOne(s)
@@ -784,10 +844,14 @@ NoLostWakeup ==
 NoStrandedSignal == \A g \in Sigs : (sig[g].ex /\ sig[g].by = None) => ~Continued(sig[g].seg)
 
 \* A held signal post or hold release never blocks the marker read or the
-\* foreign-key check of an append (0340-0342 acceptance).
+\* foreign-key check of an append, the hold successor's append included
+\* (0340-0342 acceptance). The locks of the caller's own append in the post's
+\* transaction (ca) are not the post's.
 PostDoesNotBlockAppend ==
     \A s \in Workers :
-        (S(s).pc = "acq" /\ S(s).want.next \in {"a_check", "a_commit"})
-            => ~\E t \in Operators : WaitsFor(s, t) /\ S(t).op \in {"post_g1", "post_g2", "release"}
+        (S(s).pc = "acq" /\ S(s).want.next \in {"a_check", "a_commit", "d_mark"})
+            => ~\E t \in Operators : /\ WaitsFor(s, t)
+                                      /\ S(t).op \in {"post_g1", "post_g2", "release"}
+                                      /\ ~S(t).ca
 
 =============================================================================

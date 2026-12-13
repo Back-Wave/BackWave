@@ -34,16 +34,16 @@ tests/formal/agents-budget/check.sh --all
 
 ## Results
 
-TLC 1.7.4 through `tlc.sh` (5 workers on 10 cores, 4 GB heap), `-deadlock` (deadlock is the `NoDeadlock` invariant) and `-checkpoint 0`. The safety configs use symmetry over the two workers. The liveness configs do not, because TLC's liveness check is not sound under symmetry. Measured on 2026-12-13 on a shared Mac with load averages between 25 and 230, so the wall-clock seconds are only a rough guide.
+TLC 1.7.4 through `tlc.sh` (5 workers on 10 cores, 4 GB heap), `-deadlock` (deadlock is the `NoDeadlock` invariant) and `-checkpoint 0`. The safety configs use symmetry over the two workers. The liveness configs do not, because TLC's liveness check is not sound under symmetry. Measured again on 2026-12-13 on a shared Mac with load averages between 14 and 60, so the wall-clock seconds are only a rough guide.
 
 | Config | Slots | `MaxLives` | Rules | Expect | Result | Distinct states | Seconds |
 |---|---|---|---|---|---|---|---|
-| `budget.cfg` | `J1`, `J2` | 1 | `NoDeadlock`, `HardSafety`, `ChargeOnce`, `ReserveOnlyLive`, `ReclaimSeesDeadAttempt` | pass | pass | 11,949,642 | 162 |
+| `budget.cfg` | `J1`, `J2` | 1 | `NoDeadlock`, `HardSafety`, `ChargeOnce`, `ReserveOnlyLive`, `ReclaimSeesDeadAttempt` | pass | pass | 11,949,642 | 269 |
 | `liveness.cfg` | `J1` | 1 | `NoLeak` | pass | pass | 23,419 | 3 |
-| `requeue.cfg` | `J1` | 2 | `NoDeadlock`, `HardSafety`, `ChargeOnce` | pass | pass | 1,011,822 | 25 |
-| `requeue-liveness.cfg` | `J1` | 2 | `NoLeak` | pass | pass | 1,989,700 | 936 |
-| `requeue-fence.cfg` | `J1`, `J2` | 2 | `ReserveOnlyLive` | `ReserveOnlyLive` | `ReserveOnlyLive` | 6,533 | 1 |
-| `requeue-reclaim.cfg` | `J1`, `J2` | 2 | `ReclaimSeesDeadAttempt` | `ReclaimSeesDeadAttempt` | `ReclaimSeesDeadAttempt` | 10,522 | 2 |
+| `requeue.cfg` | `J1` | 2 | `NoDeadlock`, `HardSafety`, `ChargeOnce` | pass | pass | 1,011,822 | 16 |
+| `requeue-liveness.cfg` | `J1` | 2 | `NoLeak` | pass | pass | 1,989,700 | 385 |
+| `requeue-fence.cfg` | `J1`, `J2` | 2 | `ReserveOnlyLive` | `ReserveOnlyLive` | `ReserveOnlyLive` | 8,856 | 1 |
+| `requeue-reclaim.cfg` | `J1`, `J2` | 2 | `ReclaimSeesDeadAttempt` | `ReclaimSeesDeadAttempt` | `ReclaimSeesDeadAttempt` | 6,915 | 1 |
 
 The liveness configs and `requeue.cfg` use the slot `J1` only. It draws from both budgets, so the budget rows still lock in sorted order across two rows. With both slots, `requeue.cfg` passed 25 million distinct states and was still growing.
 
@@ -59,20 +59,20 @@ So a requeue that resets `attempt` breaks the attempt-live fence of agents-0008.
 
 ## Mutants
 
-Each mutant plants one break, and TLC shows that its rule fails.
+Each mutant plants one break, and TLC shows that its rule fails. A failing config stops at the first violation that a TLC worker finds, so its distinct-state count changes from run to run.
 
 | Mutant config | Break | Rule that fails | Distinct states | Seconds |
 |---|---|---|---|---|
-| `unsorted-locks.cfg` | slot `J1` locks its budget rows in reverse key order | `NoDeadlock` | 33,499 | 1 |
-| `no-live-check.cfg` | reserve does not read the attempt-live state | `ReserveOnlyLive` | 447 | 1 |
-| `no-live-check-budget.cfg` | the same, checking only the budget rules | none (pass, expected) | 27,127,393 | 456 |
-| `sum-before-lock.cfg` | reserve sums the live bounds before it locks the budget rows | `HardSafety` | 106,001 | 2 |
-| `settle-no-cas.cfg` | settle charges without the once-only CAS | `ChargeOnce` | 78,015 | 2 |
+| `unsorted-locks.cfg` | slot `J1` locks its budget rows in reverse key order | `NoDeadlock` | 36,520 | 2 |
+| `no-live-check.cfg` | reserve does not read the attempt-live state | `ReserveOnlyLive` | 239 | 1 |
+| `no-live-check-budget.cfg` | the same, checking only the budget rules | none (pass, expected) | 27,127,393 | 329 |
+| `sum-before-lock.cfg` | reserve sums the live bounds before it locks the budget rows | `HardSafety` | 102,070 | 2 |
+| `settle-no-cas.cfg` | settle charges without the once-only CAS | `ChargeOnce` | 84,996 | 3 |
 | `reclaim-needs-expired-lease.cfg` | reclaim needs an expired lease row, not only a dead attempt | `NoLeak` | 23,419 | 2 |
 
 ### Finding: the attempt-live check guards the fence, not the budget
 
-Issue 0338 expects a missing attempt-live check to break `HardSafety` or `ChargeOnce`. It does not. `no-live-check-budget.cfg` removes the check and passes `HardSafety`, `ChargeOnce`, and `NoDeadlock` on the full state space. `HardSafety` rests on the sum taken under the budget row locks: a zombie's reservation is counted like any other, so it cannot overspend. `ChargeOnce` rests on the settle CAS. Without the check, only `ReserveOnlyLive` fails: a lease-lost zombie reserves, dispatches, and spends real money inside the limit. The check is still needed, but its rule is the zombie fence, and the issue's acceptance should name `ReserveOnlyLive`.
+Issue 0338 first expected a missing attempt-live check to break `HardSafety` or `ChargeOnce`. It does not. `no-live-check-budget.cfg` removes the check and passes `HardSafety`, `ChargeOnce`, and `NoDeadlock` on the full state space. `HardSafety` rests on the sum taken under the budget row locks: a zombie's reservation is counted like any other, so it cannot overspend. `ChargeOnce` rests on the settle CAS. Without the check, only `ReserveOnlyLive` fails: a lease-lost zombie reserves, dispatches, and spends real money inside the limit. The check is still needed, but its rule is the zombie fence. The issue's acceptance now names `ReserveOnlyLive`.
 
 ## Abstractions
 
@@ -80,5 +80,5 @@ Issue 0338 expects a missing attempt-live check to break `HardSafety` or `Charge
 - Each attempt makes one governed call with bound 1 and an actual of 0 or 1, so every caller bound holds. A bound that the actual passes (`BoundExceeded`) is not modeled.
 - A reservation id is minted per call and named `<<slot, life, attempt>>`, where `life` counts requeues. The store keeps only the slot and the attempt.
 - Every row lock is exclusive (Postgres `FOR UPDATE`, SQL Server `UPDLOCK`, Oracle `FOR UPDATE`; SQLite and In-Memory have one writer). The job rows are written by single statements and are never locked by a budget transaction. The live check is a plain read.
-- The decision insert of the dispatch transaction is not modeled. `agents-run-locks` checks its lock order against the run-row operations. Ids derived from the slot `JobId` (count budgets), Soft budgets, the creation of template budget rows, and the purge of a run before its reclaim are not modeled.
+- The decision insert of the dispatch transaction is not modeled. `agents-run-locks` checks its lock order against the inbox and segment row operations. Ids derived from the slot `JobId` (count budgets), Soft budgets, the creation of template budget rows, and the purge of a run before its reclaim are not modeled.
 - The outcome fence uses the true attempt, so a zombie of an earlier life never completes a later one. The lease-fencing model owns that fence.
