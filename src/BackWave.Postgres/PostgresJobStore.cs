@@ -1584,10 +1584,10 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
 
         // Fenced on the lease itself: only rows this worker still holds, still Leased, so a job that
         // already reported an outcome is never revived.
-        var held = new List<(Guid JobId, int Attempt, string Queue)>();
+        var held = new List<(Guid JobId, int Attempt, string Queue, bool CancelRequested)>();
         await using (var select = Cmd(
             """
-            SELECT job_id, attempt, queue FROM backwave.jobs
+            SELECT job_id, attempt, queue, cancel_requested FROM backwave.jobs
             WHERE state = 2 AND lease_owner = @owner
             ORDER BY job_id
             FOR UPDATE
@@ -1598,7 +1598,7 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
             await using var reader = await select.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
-                held.Add((reader.GetGuid(0), reader.GetInt32(1), reader.GetString(2)));
+                held.Add((reader.GetGuid(0), reader.GetInt32(1), reader.GetString(2), reader.GetBoolean(3)));
             }
         }
 
@@ -1609,29 +1609,32 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
         }
 
         // The claim already counted the Attempt, so the hand-back leaves it alone: a clean stop
-        // skips the backoff but not the ceiling.
+        // skips the backoff but not the ceiling. A pending cancel ends the job Cancelled.
         //
         // Transition Log (§5.12): one entry per relinquished job for its resulting state, at its
         // unchanged Attempt, atomic with the state writes. Built in this same pass, because the
         // ceiling is the policy's answer and asking it twice for one job invites two answers.
         var readyIds = new List<Guid>();
         var readyQueues = new SortedSet<string>(StringComparer.Ordinal);
-        var deadIds = new List<Guid>();
-        var deadCauses = new List<string>();
+        var endIds = new List<Guid>();
+        var endStates = new List<int>();
+        var endCauses = new List<string>();
         var transitions = new List<(Guid JobId, JobState State, int Attempt, string? FailureDetail)>(held.Count);
-        foreach (var (jobId, attempt, queue) in held)
+        foreach (var (jobId, attempt, queue, cancelRequested) in held)
         {
-            if (disposition.NextAttemptAt(attempt, now) is not null)
+            switch (LeaseEnd.Relinquish(attempt, cancelRequested, now, disposition))
             {
-                readyIds.Add(jobId);
-                readyQueues.Add(queue);
-                transitions.Add((jobId, JobState.Scheduled, attempt, null));
-            }
-            else
-            {
-                deadIds.Add(jobId);
-                deadCauses.Add($"Lease relinquished on attempt {attempt} (attempt ceiling reached).");
-                transitions.Add((jobId, JobState.DeadLettered, attempt, null));
+                case LeaseEnd.Retry:
+                    readyIds.Add(jobId);
+                    readyQueues.Add(queue);
+                    transitions.Add((jobId, JobState.Scheduled, attempt, null));
+                    break;
+                case LeaseEnd.End end:
+                    endIds.Add(jobId);
+                    endStates.Add((int)end.State);
+                    endCauses.Add(end.Cause);
+                    transitions.Add((jobId, end.State, attempt, null));
+                    break;
             }
         }
 
@@ -1672,34 +1675,36 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
             }
         }
 
-        if (deadIds.Count > 0)
+        if (endIds.Count > 0)
         {
-            await using var deadLetter = Cmd(
+            await using var end = Cmd(
                 """
                 UPDATE backwave.jobs j
-                SET state = 5, lease_owner = NULL, lease_expiry = NULL, terminal_at = @now, terminal_cause = d.cause
-                FROM unnest(@ids::uuid[], @causes::text[]) AS d(job_id, cause)
+                SET state = d.state, lease_owner = NULL, lease_expiry = NULL, cancel_requested = false,
+                    terminal_at = @now, terminal_cause = d.cause
+                FROM unnest(@ids::uuid[], @states::int[], @causes::text[]) AS d(job_id, state, cause)
                 WHERE j.job_id = d.job_id
                 """,
                 connection, transaction);
-            deadLetter.Parameters.AddWithValue("now", now.ToUniversalTime());
-            deadLetter.Parameters.AddWithValue("ids", deadIds.ToArray());
-            deadLetter.Parameters.AddWithValue("causes", deadCauses.ToArray());
-            await deadLetter.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
+            end.Parameters.AddWithValue("now", now.ToUniversalTime());
+            end.Parameters.AddWithValue("ids", endIds.ToArray());
+            end.Parameters.AddWithValue("states", endStates.ToArray());
+            end.Parameters.AddWithValue("causes", endCauses.ToArray());
+            await end.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
 
-            // Crash after the dead-letter write, before the latch cascade: the hand-back opens the
+            // Crash after the terminal write, before the latch cascade: the hand-back opens the
             // same torn-write window the expiry sweep does, so it gets the same seam under its own
             // name (issue 0034, invariant I2).
             await FailpointAsync("lease-relinquish", cancellationToken).ConfigureAwait(false);
 
-            // Latch resolution touches only dead-lettered jobs that actually parent a
-            // Dependency, exactly as the expiry path does (§5.6, I2).
+            // Latch resolution touches only ended jobs that actually parent a Dependency,
+            // exactly as the expiry path does (§5.6, I2).
             var parents = new List<Guid>();
             await using (var withChildren = Cmd(
                 "SELECT DISTINCT parent_id FROM backwave.job_parents WHERE parent_id = ANY(@ids)",
                 connection, transaction))
             {
-                withChildren.Parameters.AddWithValue("ids", deadIds.ToArray());
+                withChildren.Parameters.AddWithValue("ids", endIds.ToArray());
                 await using var reader = await withChildren.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
                 while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
                 {
@@ -1709,7 +1714,8 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
             parents.Sort(); // deterministic lock order, as everywhere else (issue 0032)
             foreach (var parentId in parents)
             {
-                await ResolveChildLatchesAsync(connection, transaction, parentId, JobState.DeadLettered, now, cancellationToken)
+                var parentState = (JobState)endStates[endIds.IndexOf(parentId)];
+                await ResolveChildLatchesAsync(connection, transaction, parentId, parentState, now, cancellationToken)
                     .ConfigureAwait(false);
             }
         }
