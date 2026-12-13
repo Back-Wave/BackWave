@@ -263,8 +263,7 @@ public sealed class BackWaveHarness
         await _pump.PumpAsync(Now).ConfigureAwait(false); // time-based effects (e.g. retention) at the target instant
     }
 
-    // Heartbeat ticks, every third of the lease as in a Worker Group, count only while a handler runs,
-    // so an idle advance still takes one step per due instant.
+    // Heartbeat ticks count only while a handler runs, so an idle advance steps once per due instant.
     private DateTimeOffset? NextStopAfter(DateTimeOffset now)
     {
         var activity = Store.NextActivityAfter(now);

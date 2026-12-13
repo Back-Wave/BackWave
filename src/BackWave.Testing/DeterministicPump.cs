@@ -38,6 +38,8 @@ internal sealed class DeterministicPump(
 
     private readonly List<InFlight> _inFlight = [];
 
+    private readonly HandlerSynchronizationContext _handlers = new();
+
     // The events still to step. A field, not a drive's local, so the empty completions a throwing store
     // call leaves behind are stepped by the next drive, as the production pump's channel keeps them.
     private readonly Queue<NodeEvent> _events = new();
@@ -106,12 +108,12 @@ internal sealed class DeterministicPump(
             // its finally blocks run, then its outcome event is collected like any other.
             foreach (var cancelling in _inFlight.Where(f => f.Cancellation.IsCancellationRequested))
             {
-                await cancelling.Execution;
+                await _handlers.RunUntilCompletedAsync(cancelling.Execution);
             }
 
-            // Give started executions a chance to finish synchronously, then turn every
-            // completed one into its outcome event. Repeat until nothing more completes.
-            await Task.Yield();
+            // Run every handler continuation that is ready, then turn every completed
+            // execution into its outcome event. Repeat until nothing more completes.
+            _handlers.RunPosted();
             var completed = _inFlight.Where(f => f.Execution.IsCompleted).ToList();
             if (completed.Count == 0)
             {
@@ -267,7 +269,8 @@ internal sealed class DeterministicPump(
                         var ambient = Activity.Current;
                         var activity = BackWaveDiagnostics.StartProcess(execute.Job, _consumerGroup);
                         Activity.Current = ambient;
-                        var execution = RunHandlerAsync(routed.Registration, execute.Job, routed.Payload, context, activity, cancellation.Token);
+                        var execution = _handlers.Start(() => RunHandlerAsync(
+                            routed.Registration, execute.Job, routed.Payload, context, activity, cancellation.Token));
                         _inFlight.Add(new InFlight(execute.Job, execution, cancellation, context, activity));
                         // The execution entered the pool: occupy a worker slot (backwave.worker.slots.active),
                         // released when the flight completes or is abandoned.
