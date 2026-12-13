@@ -232,7 +232,7 @@ public class WorkflowCancelAppendTests
         var append = h.Client.WorkflowAppend(wfId).Then(new ReceiptStep("late"));
         var error = await Assert.ThrowsAsync<InvalidOperationException>(async () => await append.EnqueueAsync());
 
-        Assert.Contains("WorkflowCancelled", error.Message, StringComparison.Ordinal);
+        Assert.Contains(nameof(WorkflowEnqueueResult.WorkflowCancelled), error.Message, StringComparison.Ordinal);
         var graph = await h.Monitor.GetWorkflowAsync(wfId);
         Assert.Single(graph!.Members);
         Assert.Equal(WorkflowStatus.Cancelled, graph.Status);

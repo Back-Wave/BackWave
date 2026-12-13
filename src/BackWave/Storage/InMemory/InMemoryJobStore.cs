@@ -448,6 +448,21 @@ public sealed class InMemoryJobStore(
         }
     }
 
+    /// <inheritdoc/>
+    public ValueTask<bool> MarkWorkflowCancelledAsync(
+        Guid workflowId, DateTimeOffset now, CancellationToken cancellationToken = default)
+    {
+        lock (_gate)
+        {
+            if (!_workflows.TryGetValue(workflowId, out var workflow))
+            {
+                return ValueTask.FromResult(false);
+            }
+            _workflows[workflowId] = workflow with { CancelledAt = workflow.CancelledAt ?? now };
+            return ValueTask.FromResult(true);
+        }
+    }
+
     private static readonly HashSet<Guid> EmptyGuidSet = [];
 
     /// <summary>The id set of the jobs currently carrying <paramref name="workflowId"/> (caller holds the gate).</summary>
@@ -474,6 +489,10 @@ public sealed class InMemoryJobStore(
             if (!workflowExists(workflow.WorkflowId))
             {
                 return WorkflowEnqueueResult.WorkflowNotFound; // nothing to append to
+            }
+            if (_workflows.TryGetValue(workflow.WorkflowId, out var target) && target.CancelledAt is not null)
+            {
+                return WorkflowEnqueueResult.WorkflowCancelled;
             }
         }
         else if (workflowExists(workflow.WorkflowId))

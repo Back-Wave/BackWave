@@ -3709,6 +3709,9 @@ internal sealed class FaultInjectingStore(IJobStore inner, Func<string, bool> sh
         CancellationToken cancellationToken = default)
         => inner.EnqueueWorkflowAsync(workflow, now, transaction, cancellationToken);
 
+    public ValueTask<bool> MarkWorkflowCancelledAsync(Guid workflowId, DateTimeOffset now, CancellationToken cancellationToken = default)
+        => inner.MarkWorkflowCancelledAsync(workflowId, now, cancellationToken);
+
     public ValueTask<IReadOnlyList<WorkflowSnapshot>> ListWorkflowsAsync(CancellationToken cancellationToken = default)
         => inner.ListWorkflowsAsync(cancellationToken);
 
@@ -3910,6 +3913,9 @@ internal sealed class FenceDroppingStore(IJobStore inner) : IJobStore
         WorkflowDefinition workflow, DateTimeOffset now, System.Data.Common.DbTransaction? transaction = null,
         CancellationToken cancellationToken = default)
         => inner.EnqueueWorkflowAsync(workflow, now, transaction, cancellationToken);
+
+    public ValueTask<bool> MarkWorkflowCancelledAsync(Guid workflowId, DateTimeOffset now, CancellationToken cancellationToken = default)
+        => inner.MarkWorkflowCancelledAsync(workflowId, now, cancellationToken);
 
     public ValueTask<IReadOnlyList<WorkflowSnapshot>> ListWorkflowsAsync(CancellationToken cancellationToken = default)
         => inner.ListWorkflowsAsync(cancellationToken);

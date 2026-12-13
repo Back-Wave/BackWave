@@ -37,8 +37,9 @@ public enum WorkflowRetentionPolicy
 }
 
 /// <summary>
-/// The stored workflow row: identity and configuration only. A workflow's status is never stored
-/// here — it is always derived from member states by <see cref="WorkflowStatusProjection"/>.
+/// The stored workflow row: identity, configuration, and the operator's cancel mark. A workflow's
+/// status is never stored here. It is always derived from member states by
+/// <see cref="WorkflowStatusProjection"/>.
 /// </summary>
 public sealed record WorkflowRecord
 {
@@ -60,6 +61,12 @@ public sealed record WorkflowRecord
     /// resume), so this is the only link back to the original.
     /// </summary>
     public Guid? RestartedFrom { get; init; }
+
+    /// <summary>
+    /// When an operator cancelled the workflow, or null if nobody has. A cancelled workflow takes no
+    /// new members: every later append is rejected with <see cref="WorkflowEnqueueResult.WorkflowCancelled"/>.
+    /// </summary>
+    public DateTimeOffset? CancelledAt { get; init; }
 }
 
 /// <summary>One structural dependency edge inside a workflow: <paramref name="Child"/> depends on <paramref name="Parent"/>.</summary>
@@ -221,6 +228,9 @@ public enum WorkflowEnqueueResult
 
     /// <summary>A member's tag key or value exceeds the store's tag length bound; nothing was created (never truncated).</summary>
     TagTooLong,
+
+    /// <summary>An append targeted a workflow that an operator cancelled. A cancelled workflow takes no new members.</summary>
+    WorkflowCancelled,
 }
 
 /// <summary>

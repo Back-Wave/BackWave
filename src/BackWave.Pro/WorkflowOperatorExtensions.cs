@@ -26,12 +26,12 @@ public sealed record WorkflowCancelResult(bool Found, int CancelledImmediately, 
 public static class WorkflowOperatorExtensions
 {
     /// <summary>
-    /// Cancels a whole workflow by cancelling each of its members that is still running at the moment
-    /// of the call — a one-time snapshot, not a standing rule, so a member that starts after this
-    /// returns is unaffected. Members that have already finished are left untouched. Each per-member
-    /// cancel is recorded against the acting operator. Because an operator cancel produces no failed
-    /// members, the workflow's derived status reads as cancelled rather than failed. A running member
-    /// cancels cooperatively, exactly as a single-job cancel does.
+    /// Cancels a whole workflow. It first marks the workflow as cancelled, so the store rejects every
+    /// later append to it, then cancels each member that is still running. Members that have already
+    /// finished are left untouched. Each per-member cancel is recorded against the acting operator.
+    /// Because an operator cancel produces no failed members, the workflow's derived status reads as
+    /// cancelled rather than failed. A running member cancels cooperatively, exactly as a single-job
+    /// cancel does, and an append it makes after the mark fails.
     /// </summary>
     /// <param name="operator">The operator surface the cancellation is applied through.</param>
     /// <param name="workflowId">The id of the workflow to cancel.</param>
@@ -47,15 +47,19 @@ public static class WorkflowOperatorExtensions
         CancellationToken cancellationToken = default)
     {
         var instant = now ?? @operator.Clock.GetUtcNow();
+        if (!await @operator.Store.MarkWorkflowCancelledAsync(workflowId, instant, cancellationToken).ConfigureAwait(false))
+        {
+            return WorkflowCancelResult.NotFound;
+        }
+
+        // A member that terminates between the read and its cancel comes back NotCancellable and is
+        // counted as neither.
         var graph = await @operator.Store.GetWorkflowAsync(workflowId, cancellationToken).ConfigureAwait(false);
         if (graph is null)
         {
             return WorkflowCancelResult.NotFound;
         }
 
-        // Snapshot fan-out: cancel each member non-terminal in the graph read above. A member that
-        // terminates between the read and its cancel simply comes back NotCancellable and is counted
-        // as neither — no latch, no re-read.
         var cancelledImmediately = 0;
         var cancellationRequested = 0;
         foreach (var member in graph.Members)
