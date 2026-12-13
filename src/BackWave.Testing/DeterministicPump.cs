@@ -259,6 +259,9 @@ internal sealed class DeterministicPump(
                             // The running step's Wire Name so the typed SetOutput accessor can reject a
                             // handler that tries to emit output for a step other than the one it runs.
                             RunningWireName = routed.Registration.WireName,
+                            Store = store,
+                            Clock = _clock,
+                            WorkflowId = execute.Job.WorkflowId,
                         };
                         // Open the process span here, then restore the ambient Activity: the span is held
                         // open past handler return (settled on the outcome report), so it must not leak

@@ -91,4 +91,12 @@ public enum ConformanceCapabilities
     /// list nothing.
     /// </summary>
     PumpStatuses = 1 << 10,
+
+    /// <summary>
+    /// The store implements <see cref="IStateBlobStore"/>. Declaring it proves a state blob is stored once
+    /// and never replaced, reads back byte for byte, respects <see cref="StoreBounds.MaxStateBlobBytes"/>,
+    /// needs an existing workflow but no lease, and is deleted with its workflow's last member. A store
+    /// that does not implement the interface leaves it undeclared, and the clauses are skipped.
+    /// </summary>
+    StateBlobs = 1 << 11,
 }

@@ -1378,6 +1378,9 @@ internal sealed class WorkerGroupService(
                         // The running step's Wire Name so the typed SetOutput accessor can reject a
                         // handler that tries to emit output for a step other than the one it runs.
                         RunningWireName = routed.Registration.WireName,
+                        Store = store,
+                        Clock = _clock,
+                        WorkflowId = job.WorkflowId,
                     };
                     // Monotonic start for the messaging.process.duration histogram, read off the pump's
                     // injected clock so it measures virtual time under a test clock and system time in

@@ -1,0 +1,134 @@
+using System.Text.Json.Serialization;
+using BackWave.Pro.Agents;
+
+namespace BackWave.Tests.Agents;
+
+public sealed record ResearchState(string Objective, int Round, List<string> Notes);
+
+public sealed record RouteState(string Path);
+
+public sealed record BigState(string Text);
+
+[JsonSerializable(typeof(ResearchState))]
+[JsonSerializable(typeof(RouteState))]
+[JsonSerializable(typeof(BigState))]
+public partial class AgentTestJson : JsonSerializerContext;
+
+/// <summary>Counts node executions per attempt so a test can see what ran.</summary>
+public sealed class NodeLog
+{
+    private readonly List<(string Node, int Attempt)> _runs = [];
+
+    public IReadOnlyList<(string Node, int Attempt)> Runs
+    {
+        get
+        {
+            lock (_runs)
+            {
+                return [.. _runs];
+            }
+        }
+    }
+
+    public void Ran(AgentContext context)
+    {
+        lock (_runs)
+        {
+            _runs.Add((context.Node, context.Attempt));
+        }
+    }
+}
+
+/// <summary>Plans, then researches and evaluates until three rounds are done.</summary>
+[Agent("research", Version = 2)]
+public partial class ResearchAgent(NodeLog log)
+{
+    [AgentNode(Start = true)]
+    public NodeResult<ResearchState> Plan(ResearchState state, AgentContext context)
+    {
+        log.Ran(context);
+        return Next.Research(state with { Notes = [.. state.Notes, "plan"] });
+    }
+
+    [AgentNode]
+    public Task<NodeResult<ResearchState>> Research(ResearchState state, AgentContext context)
+    {
+        log.Ran(context);
+        var round = state.Round + 1;
+        return Task.FromResult(Next.Evaluate(state with { Round = round, Notes = [.. state.Notes, $"research {round} attempt {context.Attempt}"] }));
+    }
+
+    [AgentNode]
+    public ValueTask<NodeResult<ResearchState>> Evaluate(ResearchState state, AgentContext context)
+    {
+        log.Ran(context);
+        return ValueTask.FromResult(state.Round < 3 ? Next.Research(state) : Complete(state with { Notes = [.. state.Notes, "done"] }));
+    }
+}
+
+/// <summary>Takes route A on its first attempt and route B on every later one.</summary>
+[Agent("route")]
+public partial class RouteAgent(NodeLog log)
+{
+    [AgentNode(Start = true)]
+    public NodeResult<RouteState> Decide(RouteState state, AgentContext context)
+    {
+        log.Ran(context);
+        return context.Attempt == 1 ? Next.A(state) : Next.B(state);
+    }
+
+    [AgentNode]
+    public NodeResult<RouteState> A(RouteState state, AgentContext context)
+    {
+        log.Ran(context);
+        return Complete(new RouteState("A"));
+    }
+
+    [AgentNode]
+    public NodeResult<RouteState> B(RouteState state, AgentContext context)
+    {
+        log.Ran(context);
+        return Complete(new RouteState("B"));
+    }
+}
+
+/// <summary>Appends one character to a large state and completes.</summary>
+[Agent("big")]
+public partial class BigAgent
+{
+    [AgentNode(Start = true)]
+    public NodeResult<BigState> Grow(BigState state) => Complete(new BigState(state.Text + "!"));
+}
+
+/// <summary>Fails the run with a reason.</summary>
+[Agent("refuse")]
+public partial class RefuseAgent
+{
+    [AgentNode(Start = true)]
+    public NodeResult<RouteState> Check(RouteState state) => Fail($"refused {state.Path}");
+}
+
+/// <summary>Continues on its first attempt. A retry does what the state's path names: complete, fail, or throw.</summary>
+[Agent("flip")]
+public partial class FlipAgent(NodeLog log)
+{
+    [AgentNode(Start = true)]
+    public NodeResult<RouteState> Decide(RouteState state, AgentContext context)
+    {
+        log.Ran(context);
+        return (context.Attempt, state.Path) switch
+        {
+            (1, _) => Next.After(state),
+            (_, "complete") => Complete(new RouteState("completed on retry")),
+            (_, "fail") => Fail("failed on retry"),
+            _ => throw new InvalidOperationException("the retry throws"),
+        };
+    }
+
+    [AgentNode]
+    public NodeResult<RouteState> After(RouteState state, AgentContext context)
+    {
+        log.Ran(context);
+        return Complete(new RouteState("after"));
+    }
+}

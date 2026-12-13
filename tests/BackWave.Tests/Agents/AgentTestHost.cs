@@ -1,0 +1,98 @@
+using BackWave.Jobs;
+using BackWave.Pro.Agents;
+using BackWave.Storage;
+using BackWave.Testing;
+using Microsoft.Extensions.DependencyInjection;
+
+namespace BackWave.Tests.Agents;
+
+/// <summary>A harness with every test agent registered through UseAgents.</summary>
+internal sealed class AgentTestHost
+{
+    public static readonly TimeSpan LeaseDuration = TimeSpan.FromSeconds(30);
+
+    public AgentTestHost(IAgentEntropy? entropy = null, int maxAttempts = 3)
+    {
+        var services = new ServiceCollection().AddSingleton<NodeLog>();
+        if (entropy is not null)
+        {
+            services.AddSingleton(entropy);
+        }
+        services.UseAgents(agents => agents
+            .Add<ResearchAgent>(o => o.Json(AgentTestJson.Default))
+            .Add<RouteAgent>(o => o.Json(AgentTestJson.Default))
+            .Add<BigAgent>(o => o.Json(AgentTestJson.Default))
+            .Add<RefuseAgent>(o => o.Json(AgentTestJson.Default))
+            .Add<FlipAgent>(o => o.Json(AgentTestJson.Default)));
+        Services = services.BuildServiceProvider();
+        Registry = new JobRegistry(Services.GetServices<JobRegistration>());
+        Harness = new BackWaveHarness(Registry, Services, new BackWaveHarnessOptions
+        {
+            RetryPolicy = new Core.RetryPolicy { MaxAttempts = maxAttempts },
+        });
+        Agents = Harness.Client.Agents(Services);
+    }
+
+    public IServiceProvider Services { get; }
+
+    public JobRegistry Registry { get; }
+
+    public BackWaveHarness Harness { get; }
+
+    public IAgentClient Agents { get; }
+
+    public NodeLog Log => Services.GetRequiredService<NodeLog>();
+
+    /// <summary>Runs everything due now and everything a retry or a lease expiry makes due in the next hour.</summary>
+    public Task DrainAsync() => Harness.AdvanceAsync(TimeSpan.FromHours(1));
+
+    /// <summary>
+    /// Claims the run's due slot as another worker and runs one attempt of it to the end of its handler,
+    /// without reporting the outcome: the worker that would report it was killed, or it lost its lease.
+    /// </summary>
+    public async Task<OrphanAttempt> RunAttemptWithoutOutcomeAsync(string workerId)
+    {
+        var claimed = await Harness.Store.ClaimAsync(
+            new ClaimRequest(workerId, ["default"], 1, LeaseDuration, Harness.Now));
+        var job = Assert.Single(claimed);
+        var registration = Registry.Registrations.Single(r => r.WireName == job.WireName);
+        var context = new JobContext
+        {
+            JobId = job.JobId,
+            Attempt = job.Attempt,
+            DependencyResolver = new StoreDependencyResolver(Harness.Store),
+            Payload = job.Payload,
+            Registry = Registry,
+            RunningWireName = job.WireName,
+            Store = Harness.Store,
+            Clock = Harness.Client.Clock,
+            WorkflowId = job.WorkflowId,
+        };
+        using (var scope = Services.CreateScope())
+        {
+            await registration.Execute(scope.ServiceProvider, registration.Deserialize(job.Payload), context, CancellationToken.None);
+        }
+        return new OrphanAttempt(job, workerId, context.BufferedOutput!.Value);
+    }
+
+    public async Task<IReadOnlyList<JobRecord>> SlotsAsync(Guid runId)
+        => (await Harness.Store.GetWorkflowAsync(runId))!.Members;
+}
+
+internal sealed record OrphanAttempt(JobRecord Job, string WorkerId, ReadOnlyMemory<byte> Output);
+
+/// <summary>Fixed run identities, so a test can predict a run's addresses.</summary>
+internal sealed class FixedEntropy : IAgentEntropy
+{
+    public Guid RunId { get; } = Guid.Parse("0193a1b2-0000-7000-8000-000000000001");
+
+    public Guid RootSlotId { get; } = Guid.Parse("0193a1b2-0000-7000-8000-000000000002");
+
+    public byte[] RunKey { get; } = [.. Enumerable.Range(1, 32).Select(i => (byte)i)];
+
+    public Guid NewRunId() => RunId;
+
+    public Guid NewRootSlotId() => RootSlotId;
+
+    public byte[] NewRunKey() => RunKey;
+}

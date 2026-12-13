@@ -1,0 +1,40 @@
+using Microsoft.CodeAnalysis;
+
+namespace BackWave.SourceGenerators;
+
+internal static class AgentDiagnostics
+{
+    private const string Category = "BackWave";
+
+    public static readonly DiagnosticDescriptor InvalidAgentClass = new(
+        "BW0020",
+        "Invalid [Agent] class",
+        "[Agent] class '{0}' {1}",
+        Category,
+        DiagnosticSeverity.Error,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor StartNode = new(
+        "BW0021",
+        "An agent needs exactly one start node",
+        "Agent '{0}' must mark exactly one [AgentNode] with Start = true, and it marks {1}",
+        Category,
+        DiagnosticSeverity.Error,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor InvalidAgentMember = new(
+        "BW0022",
+        "Invalid [AgentNode] method or reserved member name",
+        "{0} '{1}' {2}",
+        Category,
+        DiagnosticSeverity.Error,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor NodeWithoutAgent = new(
+        "BW0023",
+        "[AgentNode] outside an [Agent] class",
+        "[AgentNode] method '{0}' is in a class without [Agent], so it is never a node. Add [Agent(\"name\")] to the class, or remove [AgentNode].",
+        Category,
+        DiagnosticSeverity.Error,
+        isEnabledByDefault: true);
+}

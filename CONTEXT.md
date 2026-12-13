@@ -190,7 +190,8 @@ _Avoid_: Continuation (retired — was both mechanism and user concept; now spli
 
 **Workflow**:
 The user-facing grouping and identity over a set of jobs connected by Dependency edges: a name, a sortable ID, a graph view, and lifecycle operations (e.g. cancel-all-non-terminal). Lives entirely **above** the determinism boundary — the Core never reads it and the Simulator records none, exactly like a Tag or Failure Detail. Its status (Running / Succeeded / Failed / Cancelled) is always a *projection* derived from member-job states, never authoritative stored state (the stored Workflow row holds only identity, config, and the operator's cancel mark). A job belongs to **at most one** Workflow; every gating parent of a member must be a member of the *same* Workflow (store-enforced at enqueue). Because edges stay static per job, a Workflow may grow by **appending new jobs** but never by rewriting an existing job's dependencies — as dynamic as River and Hangfire, never the durable-execution, result-driven graph of Temporal — a dependent may *read* an ancestor's Job Output, but output never reshapes the graph. Appending live work to a drained Workflow legitimately reopens its derived status. A cancelled Workflow takes no new jobs: an operator cancel marks the Workflow row before it cancels the members, and the store rejects every later append.
-_Avoid_: Durable execution / workflow engine (no signals, waits, conditionals, step results, or replay), Continuation (retired term), Dynamic/result-driven graph, Batch (Hangfire's term)
+BackWave Pro Agents go one step further above the boundary: an Agent Run appends its next Slot from a Slot's committed Job Output and waits for a Signal. The Core still never reshapes a graph, reads output to schedule, or replays code.
+_Avoid_: Durable execution / workflow engine (no replay; signals, waits, and result-driven appends exist only in Pro Agents, above the boundary), Continuation (retired term), Dynamic/result-driven graph (outside Pro Agents), Batch (Hangfire's term), Agent Run (an agent's whole execution, which can span several Workflows)
 
 **Workflow Input** *(Workflows v2 design term — the immutable seed of the typed builder)*:
 The optional, immutable, build-time seed a Workflow is constructed with (`Workflow<TInput>(seed)`) — the constant, workflow-wide data every member can read, the args a developer would otherwise copy into every job's payload. Carried by **baking it into each member job's payload at enqueue** (no new storage mechanism, no `Workflows`-row read), read by a handler via `ctx.Input<TInput>()` and kept **distinct** from the step's own payload. Set once, never rewritten — so it stays entirely **above** the determinism boundary and is *not* durable-execution shared state: it is the opposite of a threaded, step-mutated context. A Workflow with no seed is valid. It is **not** how a step reads an upstream result — that is **Job Output**, pulled per typed step reference (`ctx.Output<TStep, TOut>()`); Workflow Input is only the constant given at the start.
@@ -275,8 +276,8 @@ The opaque diagnostic text — exception type, message, stack trace — the Shel
 _Avoid_: Error, terminal cause (TerminalCause is *why a terminal state was reached*; Failure Detail is the diagnostics of one failed attempt)
 
 **Job Output**:
-The opaque blob a handler optionally emits on success — the success-side twin of Failure Detail. A handler buffers it through `JobContext` during an Attempt; the store writes it to a column on the **job row** (not the Transition Log) atomically with the Succeeded transition, riding the same `(workerId, attempt)` Effect-Once fence as Failure Detail and the runtime Tag delta, so a fenced-out outcome discards it and no isolated node persists split-brain output. It is independent of Job History Policy — unlike Failure Detail, output is functional data a dependent must read, so recording history Off must not erase it. The Core never reads it, so it never crosses the determinism boundary; the Simulator records none. A job reads the output of its transitive **Dependency** ancestors on demand (lazy, by node name within a Workflow or by JobId for a raw dependency) — never a non-ancestor sibling's, because only an ancestor has the happens-before guarantee (its latch fired before this job was released) that the output is already written. Absence is a normal read result: a parent may have failed, been Cancelled, or simply emitted nothing (on-any-terminal dependents routinely run past non-success parents). Bounded by `MaxOutputBytes`, and over-limit output is **rejected, not truncated** (unlike Failure Detail) — a clipped serialized blob is undeserializable, so silent truncation would be data corruption. Viewing in the Dashboard is gated behind ViewSensitiveData; the in-process accessor a handler calls is ungated (it is the pipeline consuming its own data). Reading an ancestor's terminal state alongside its output is allowed — that is a handler branching on already-decided state, not BackWave altering the graph. Not durable execution: nothing is replayed, the graph stays static, and BackWave never reads output to make a scheduling decision.
-_Avoid_: Step result / message passing (no channel, signal, or delivery — it is persisted data a dependent pulls), Result-driven graph (the graph never changes in response to output), Return value (buffered on the context, not returned from the handler signature)
+The opaque blob a handler optionally emits on success — the success-side twin of Failure Detail. A handler buffers it through `JobContext` during an Attempt; the store writes it to a column on the **job row** (not the Transition Log) atomically with the Succeeded transition, riding the same `(workerId, attempt)` Effect-Once fence as Failure Detail and the runtime Tag delta, so a fenced-out outcome discards it and no isolated node persists split-brain output. It is independent of Job History Policy — unlike Failure Detail, output is functional data a dependent must read, so recording history Off must not erase it. The Core never reads it, so it never crosses the determinism boundary; the Simulator records none. A job reads the output of its transitive **Dependency** ancestors on demand (lazy, by node name within a Workflow or by JobId for a raw dependency) — never a non-ancestor sibling's, because only an ancestor has the happens-before guarantee (its latch fired before this job was released) that the output is already written. Absence is a normal read result: a parent may have failed, been Cancelled, or simply emitted nothing (on-any-terminal dependents routinely run past non-success parents). Bounded by `MaxOutputBytes`, and over-limit output is **rejected, not truncated** (unlike Failure Detail) — a clipped serialized blob is undeserializable, so silent truncation would be data corruption. Viewing in the Dashboard is gated behind ViewSensitiveData; the in-process accessor a handler calls is ungated (it is the pipeline consuming its own data). Reading an ancestor's terminal state alongside its output is allowed — that is a handler branching on already-decided state, not BackWave altering the graph. Not durable execution: nothing is replayed, each job's edges stay static, and the Core never reads output to make a scheduling decision. Above the boundary, a BackWave Pro Agent Run appends its next Slot from a Slot's committed output; that is the one place output shapes what is appended, and the Core still sees only static edges.
+_Avoid_: Step result / message passing (no channel, signal, or delivery — it is persisted data a dependent pulls; a Signal is a separate Pro Agents concept), Result-driven graph (outside Pro Agents the graph never changes in response to output), Return value (buffered on the context, not returned from the handler signature)
 
 **Dead-Lettered**:
 The terminal state of a job that exhausted its attempt ceiling. Distinct from **Quarantined** (couldn't be routed or decoded); dead-lettered jobs ran and kept failing.
@@ -291,7 +292,7 @@ A committed snapshot of every registered Wire Name, verified by a shipped test h
 
 **Quarantined**:
 The explicit state of a stored job that cannot be routed — its Wire Name has no registered handler or its payload no longer deserializes. Loud and visible in monitoring; never a silent retry loop.
-_Avoid_: Orphaned, poison (poison implies execution failures; quarantine is routing/decoding failure)
+_Avoid_: Orphaned, poison (poison implies execution failures; quarantine is routing/decoding failure), Agent Quarantine (the Control verb that freezes an Agent Run)
 
 **Virtual Time**:
 A controllable clock that tests advance explicitly, letting years of schedule activity run in milliseconds. The Core never reads the wall clock.
@@ -307,6 +308,66 @@ _Avoid_: End-to-end encryption / operator-blind encryption (operators with ViewS
 **MCP Server**:
 The BackWave Pro surface (`BackWave.Pro.Mcp`) that lets AI agents operate on jobs over the Model Context Protocol: a streamable-HTTP endpoint mounted in the consumer's host app under a path prefix (default `/backwave-mcp`, like the Dashboard) serving 24 tools that wrap the public Monitor reads and audited Operator writes 1:1 — plus the Workflow tools — never a new capability, only a new surface. Same delegation authorization as the Dashboard: host-supplied per-action callbacks, view defaults allow, writes and sensitive data default deny, every write audit-stamped via `ResolveActor`; tools the caller is denied are hidden from the tool list. Entirely Pro by discussed exception to the capabilities-Pro/surfaces-free rule; soft-fail like all Pro — fully functional unlicensed, with no license nag in tool results. No job creation: consumers enqueue through their own app/API.
 _Avoid_: Agent API (it speaks the standard MCP protocol, not a bespoke API), Free surface (the one discussed tier exception), Copilot/assistant (BackWave ships tools; the model and the agent are the consumer's).
+
+**Agent Run**:
+One execution of a BackWave Pro agent definition, from start to end, made of one or more Segments. Its run id stays the same across every Segment.
+_Avoid_: Workflow (one Segment of the run, not the run), instance
+
+**Segment**:
+One Workflow that holds a contiguous part of an Agent Run. A long run rolls over into a new Segment, so no single Workflow grows without bound.
+_Avoid_: Run (a Segment is only part of one), page
+
+**Slot**:
+A job that runs one node of an Agent Run, or a pass-through job that fans out, delays, holds, or rolls over without running a node. Every Slot is appended only from committed data.
+_Avoid_: Step (a Workflows v2 term), task
+
+**Node Execution**:
+One Slot that runs a node, the same across all of its Attempts.
+_Avoid_: Step (a Workflows v2 term), Attempt (one try of a Node Execution)
+
+**Rerun**:
+An Operator Action that cancels a Node Execution and runs the same node again from its last committed state, as a new Node Execution linked to the old one.
+_Avoid_: Restart (Workflow Restart makes a brand-new Workflow), Retry (a new Attempt of the same Node Execution)
+
+**Signal**:
+A durable message that an app posts to an Agent Run, consumed once by the Slot that waits for it. A Signal that arrives before the run waits is kept until the run consumes it.
+_Avoid_: Event, Wake-Up Hint (a hint carries no data and may be lost)
+
+**Hold**:
+The decision that an Agent Run waits, for a Signal, a pause, or an Agent Quarantine, without holding a worker.
+_Avoid_: Sleep, block (no worker waits)
+
+**Control**:
+A durable operator rule that applies one verb (cancel, disable, drain, revoke, or quarantine) at one level, such as a run, a definition, a Scope Attribute, or everything. When several Controls match a run, the most restrictive one wins.
+_Avoid_: Operator Action (a one-time act; a Control is a standing rule), setting
+
+**Drain**:
+The Control verb that lets the Agent Runs in its scope finish while no new run starts there.
+_Avoid_: Drained Workflow (a Workflow whose members are all terminal)
+
+**Drained Workflow**:
+A Workflow whose members are all terminal. Its retention window starts at that point.
+_Avoid_: Drain (the Control verb that stops new Agent Runs while existing ones finish)
+
+**Agent Quarantine**:
+The Control verb that freezes an Agent Run or a scope: no node runs, no effect goes out, and Signals wait, until a permitted operator releases it.
+_Avoid_: Quarantined (the job state of a job that cannot be routed or decoded)
+
+**Scope Attributes**:
+Immutable key/value pairs that an app attaches to an Agent Run at start, such as `tenant=acme`. Controls, budgets, and policies select runs by them.
+_Avoid_: Tag (for display only, and a Control never reads one), tenancy
+
+**Governed Effect**:
+A protected action that a node only proposes. A governed step checks it against current authority, records the decision, and only then dispatches it.
+_Avoid_: Tool call (an ordinary call a node makes itself, outside governance), side effect
+
+**Capability**:
+A named permission that a Governed Effect requires, such as `payments.refund`. An agent holds it through a grant, and it is checked at dispatch.
+_Avoid_: Store Capability (an optional interface a Storage Adapter implements)
+
+**Store Capability**:
+An optional interface that a Storage Adapter implements beyond the mandatory Storage Contract, found at runtime, such as the Wake-Up Hint source or the state blob store. A feature that needs one refuses to start without it.
+_Avoid_: Capability (a permission a Governed Effect requires)
 
 ## Example dialogue
 
