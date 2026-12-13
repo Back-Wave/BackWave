@@ -175,9 +175,10 @@ public abstract partial class ConformanceSuite
     }
 
     /// <summary>
-    /// Certifies that control rows outlive the workflows they name: a purge never deletes one. The cleanup
-    /// then deletes exactly the run rows whose workflow is gone and the execution rows whose job is gone, and
-    /// keeps the rows of live runs and every row at a wider scope.
+    /// Certifies that control rows outlive the runs they name: a purge never deletes one. The cleanup then
+    /// deletes exactly the run rows whose run has no <see cref="RunAttribute.RunKey"/> index row left and the
+    /// execution rows whose job is gone, and keeps the rows of live runs and every row at a wider scope. A run
+    /// is found by its index row, never by a workflow id, so a run whose workflow has another id keeps its rows.
     /// </summary>
     [Fact]
     public async Task Clause_5_18_AgentControls_RowsOutliveTheirRun_UntilTheCleanupDeletesTheOrphans()
@@ -187,10 +188,14 @@ public abstract partial class ConformanceSuite
         {
             return;
         }
-        var (liveRun, liveSlot) = await LeaseWaitingSlotAsync(store);
-        var goneRun = Guid.NewGuid();
+        var index = Assert.IsAssignableFrom<IRunIndexStore>(store);
+        var (liveRun, goneRun) = (Guid.NewGuid(), Guid.NewGuid());
+        var liveSlot = WorkflowMember(dueTime: T0.AddDays(10));
         var goneSlot = WorkflowMember();
-        await store.EnqueueWorkflowAsync(Workflow(goneRun, [goneSlot]), T0);
+        Assert.Equal(WorkflowEnqueueResult.Ok, await index.StartRunAsync(
+            Workflow(Guid.NewGuid(), [liveSlot]), T0, BlobAddress(30), BlobContent(4), [new(RunAttribute.RunKey, liveRun.ToString("D"))]));
+        Assert.Equal(WorkflowEnqueueResult.Ok, await index.StartRunAsync(
+            Workflow(Guid.NewGuid(), [goneSlot]), T0, BlobAddress(31), BlobContent(4), [new(RunAttribute.RunKey, goneRun.ToString("D"))]));
         var orphans = new[]
         {
             Control(ControlVerb.Drain, "run", goneRun.ToString("D"), ControlScopeKind.Level),

@@ -214,9 +214,10 @@ internal static class AgentControlRules
     /// What <paramref name="active"/> decide for <paramref name="subject"/> at <paramref name="point"/>. The
     /// mode is the most restrictive of every row that applies there: Cancel, then Quarantine, Disable, Drain,
     /// and Proceed. A drain refuses a start but never a child start, and ends a running run only at the run or
-    /// execution level. A capability is revoked by a revoke, by a disable or quarantine of the capability, and
-    /// by a drain of the capability for runs that started after it, and an effect checks the capability it
-    /// needs against that set. A revoke never changes the mode. The order and repeats of the rows change nothing.
+    /// execution level; an execution drain lets that execution run and ends the run at the slot after it. A
+    /// capability is revoked by a revoke, by a disable or quarantine of the capability, and by a drain of the
+    /// capability for runs that started after it, and an effect checks the capability it needs against that
+    /// set. A revoke never changes the mode. The order and repeats of the rows change nothing.
     /// </summary>
     /// <param name="point">Where the decision is made.</param>
     /// <param name="subject">The run.</param>
@@ -258,7 +259,7 @@ internal static class AgentControlRules
                 _ => (AgentControlMode.Proceed, row.ScopeValue),
             };
         }
-        if (!Matches(subject, row))
+        if (!Matches(subject, row) || (row.Verb == ControlVerb.Drain && IsExecutionOf(subject.Execution, row)))
         {
             return (AgentControlMode.Proceed, null);
         }
@@ -279,6 +280,13 @@ internal static class AgentControlRules
         ControlPoint.NodeStart => row is { ScopeKind: ControlScopeKind.Level, ScopeKey: ControlLevels.Run or ControlLevels.Execution },
         _ => false,
     };
+
+    /// <summary>
+    /// True when <paramref name="row"/> names the deciding slot itself. A drain lets that execution finish,
+    /// so it ends the run only at the slot that continues from it.
+    /// </summary>
+    private static bool IsExecutionOf(Guid? execution, ControlRow row)
+        => row is { ScopeKind: ControlScopeKind.Level, ScopeKey: ControlLevels.Execution } && row.ScopeValue == execution?.ToString("D");
 
     private static bool Matches(ControlSubject subject, ControlRow row) => row.ScopeKind switch
     {

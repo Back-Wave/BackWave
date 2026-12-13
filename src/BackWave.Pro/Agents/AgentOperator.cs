@@ -31,8 +31,9 @@ public sealed class AgentOperator
     /// <summary>
     /// Applies a control. It holds at every node start in this process at once, and in every process within
     /// 5 seconds; a run start reads it at once. A cancel also enqueues the sweep that cancels every run in
-    /// its scope, twice, the second pass at least 5 seconds after the first. Applying the same request again
-    /// changes nothing.
+    /// its scope, twice, the second pass at least 5 seconds after the first. A drain of a run or an execution
+    /// enqueues the sweep that wakes the run's waiting slots, from 5 seconds on, so the next one ends the run
+    /// as drained. Applying the same request again changes nothing.
     /// </summary>
     /// <param name="request">The control.</param>
     /// <param name="cancellationToken">Cancels the request.</param>
@@ -40,6 +41,10 @@ public sealed class AgentOperator
     /// <exception cref="UnauthorizedAccessException">The verb's gate denied the request, or is not set.</exception>
     /// <exception cref="ArgumentException">
     /// <see cref="AgentControlRequest.Capability"/> is set for a verb other than revoke, or for a capability scope.
+    /// </exception>
+    /// <exception cref="NotSupportedException">
+    /// The request is a cancel at capability scope. Runs do not record the capabilities they use yet, so it
+    /// would match no run.
     /// </exception>
     /// <exception cref="InvalidOperationException">A control with the request's id and other content exists.</exception>
     public async ValueTask<AgentControl> ApplyControlAsync(AgentControlRequest request, CancellationToken cancellationToken = default)
@@ -50,6 +55,12 @@ public sealed class AgentOperator
             throw new ArgumentException(
                 "A control names a capability only for a revoke below the capability level. A capability scope names its capability itself.",
                 nameof(request));
+        }
+        if (request is { Verb: ControlVerb.Cancel, Scope.Key: ControlLevels.Capability })
+        {
+            throw new NotSupportedException(
+                "A cancel at capability scope would match no run, because runs do not record the capabilities they use yet. " +
+                "Disable, quarantine, or drain the capability instead, or cancel at another scope.");
         }
         await AuthorizeAsync(request.Verb, new AgentOperatorRequest.Apply(request), cancellationToken).ConfigureAwait(false);
 
@@ -65,9 +76,9 @@ public sealed class AgentOperator
             Actor = request.Actor,
             Reason = request.Reason,
         };
-        var sweep = request.Verb == ControlVerb.Cancel ? AgentControlSweep.First(request.ControlId, _catalog.Queue, now) : null;
+        var sweep = AgentControlSweep.First(request, _catalog.Queue, now);
         var applied = await _controls.ApplyControlAsync(control, sweep, now, cancellationToken: cancellationToken).ConfigureAwait(false);
-        AgentControlSnapshot.For(_controls).Invalidate();
+        AgentControlSnapshot.For(_controls).Invalidate(await _controls.ReadControlEpochAsync(cancellationToken).ConfigureAwait(false));
         return applied == ControlApplyResult.Conflict
             ? throw new InvalidOperationException($"Control {request.ControlId} already exists with other content.")
             : AgentControl.Of((await _controls.GetControlAsync(request.ControlId, cancellationToken).ConfigureAwait(false))!);
@@ -101,7 +112,7 @@ public sealed class AgentOperator
                 $"Control {controlId} is a {row.Verb}, which is never lifted. A revoke ends only with a new grant, and a quarantine only with a release.");
         }
         var lifted = await _controls.LiftControlAsync(controlId, actor, _clock.GetUtcNow(), cancellationToken: cancellationToken).ConfigureAwait(false);
-        AgentControlSnapshot.For(_controls).Invalidate();
+        AgentControlSnapshot.For(_controls).Invalidate(await _controls.ReadControlEpochAsync(cancellationToken).ConfigureAwait(false));
         return lifted;
     }
 
@@ -127,18 +138,12 @@ public sealed class AgentOperator
     public async ValueTask<AgentControlDecision?> ExplainAsync(Guid runId, CancellationToken cancellationToken = default)
     {
         await AuthorizeAsync(null, new AgentOperatorRequest.Explain(runId), cancellationToken).ConfigureAwait(false);
-        if (await _store.GetWorkflowAsync(runId, cancellationToken).ConfigureAwait(false) is not { } graph)
+        if (await _store.GetWorkflowAsync(runId, cancellationToken).ConfigureAwait(false) is not { } graph
+            || AgentRuns.Root(graph) is not (_, var seed))
         {
             return null;
         }
-        var slots = graph.Members.Where(m => m.WireName == AgentSlot.WireName).ToList();
-        var gated = graph.Edges.Select(e => e.Child).ToHashSet();
-        if (slots.FirstOrDefault(m => !gated.Contains(m.JobId)) is not { } root)
-        {
-            return null;
-        }
-        var seed = JsonSerializer.Deserialize(AgentSlot.RawSeed(root.Payload), AgentJson.Default.AgentSeed)!;
-        var live = slots.FirstOrDefault(m => !m.State.IsTerminal());
+        var live = graph.Members.FirstOrDefault(m => m.WireName == AgentSlot.WireName && !m.State.IsTerminal());
         var parent = live is null ? null : JsonSerializer.Deserialize(live.Payload.Span, AgentJson.Default.AgentSlot)!.Parent;
         var controls = await _controls.ReadControlsAsync(cancellationToken).ConfigureAwait(false);
         return AgentControlRules.Decide(ControlPoint.NodeStart, AgentRuns.Subject(seed, live?.JobId, parent), controls.Active);
@@ -226,7 +231,11 @@ public sealed class AgentControlGates
     /// <summary>Decides whether a revoke control may be applied.</summary>
     public Func<AgentOperatorRequest, CancellationToken, ValueTask<bool>>? AuthorizeRevoke { get; set; }
 
-    /// <summary>Decides whether the controls may be listed, a run explained, or a scope's drain status read.</summary>
+    /// <summary>
+    /// Decides whether the controls may be listed, a run explained, or a scope's drain status read. A list
+    /// request carries no scope and returns the controls of every scope, every tenant's included, so allow it
+    /// only to an operator who may see them all.
+    /// </summary>
     public Func<AgentOperatorRequest, CancellationToken, ValueTask<bool>>? AuthorizeView { get; set; }
 }
 

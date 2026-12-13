@@ -121,7 +121,7 @@ public sealed partial class InMemoryJobStore : IAgentControlStore
             var orphaned = _controls.Values
                 .Where(c => c.ScopeKind == ControlScopeKind.Level && (c.ScopeKey, Guid.TryParse(c.ScopeValue, out var id)) switch
                 {
-                    ("run", true) => !_workflows.ContainsKey(id),
+                    ("run", true) => !_runIndex.ContainsKey((RunAttribute.RunKey, c.ScopeValue)),
                     ("execution", true) => !_jobs.ContainsKey(id),
                     _ => false,
                 })

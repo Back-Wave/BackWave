@@ -24,6 +24,7 @@ public sealed class AgentControlsConformanceGateTests
         IgnoresTheCallersTransaction,
         CascadesWithThePurge,
         IgnoresTheScopeKind,
+        KeysARunControlOnTheWorkflow,
         RacesTheEpoch,
     }
 
@@ -46,6 +47,7 @@ public sealed class AgentControlsConformanceGateTests
         { Fault.IgnoresTheCallersTransaction, "job and transaction" },
         { Fault.CascadesWithThePurge, "orphans" },
         { Fault.IgnoresTheScopeKind, "orphans" },
+        { Fault.KeysARunControlOnTheWorkflow, "orphans" },
         { Fault.RacesTheEpoch, "concurrent" },
     };
 
@@ -127,7 +129,7 @@ public sealed class AgentControlsConformanceGateTests
     /// The In-Memory store's controls with one planted fault. With <see cref="Fault.None"/> every call forwards
     /// unchanged. A fault that loses an epoch move or a row hides it from the reads.
     /// </summary>
-    private sealed class PlantedControlStore(InMemoryJobStore memory, Fault fault) : DelegatingJobStore(memory), IJobStore, IAgentControlStore
+    private sealed class PlantedControlStore(InMemoryJobStore memory, Fault fault) : DelegatingJobStore(memory), IJobStore, IAgentControlStore, IRunIndexStore
     {
         private readonly HashSet<Guid> _hidden = [];
         private readonly Dictionary<Guid, long> _racedEpochs = [];
@@ -209,17 +211,15 @@ public sealed class AgentControlsConformanceGateTests
         public async ValueTask<int> DeleteOrphanedControlsAsync(CancellationToken cancellationToken = default)
         {
             var deleted = await memory.DeleteOrphanedControlsAsync(cancellationToken);
-            if (fault != Fault.IgnoresTheScopeKind)
+            if (fault is not (Fault.IgnoresTheScopeKind or Fault.KeysARunControlOnTheWorkflow))
             {
                 return deleted;
             }
+            var kind = fault == Fault.IgnoresTheScopeKind ? ControlScopeKind.Attribute : ControlScopeKind.Level;
             foreach (var control in (await memory.ReadControlsAsync(cancellationToken)).Active)
             {
-                var gone = (control.ScopeKind, control.ScopeKey, Guid.TryParse(control.ScopeValue, out var id)) switch
-                {
-                    (ControlScopeKind.Attribute, "run", true) => await memory.GetWorkflowAsync(id, cancellationToken) is null,
-                    _ => false,
-                };
+                var gone = control.ScopeKind == kind && control.ScopeKey == "run" && Guid.TryParse(control.ScopeValue, out var id)
+                    && await memory.GetWorkflowAsync(id, cancellationToken) is null;
                 if (gone && HideOnce(control.ControlId))
                 {
                     deleted++;
@@ -238,6 +238,14 @@ public sealed class AgentControlsConformanceGateTests
             }
             return purged;
         }
+
+        public ValueTask<WorkflowEnqueueResult> StartRunAsync(
+            WorkflowDefinition workflow, DateTimeOffset now, ReadOnlyMemory<byte> stateAddress, ReadOnlyMemory<byte> state,
+            IReadOnlyCollection<RunAttribute> attributes, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            => memory.StartRunAsync(workflow, now, stateAddress, state, attributes, transaction, cancellationToken);
+
+        public ValueTask<IReadOnlyList<Guid>> FindRunsAsync(string key, string value, Guid? after, int limit, CancellationToken cancellationToken = default)
+            => memory.FindRunsAsync(key, value, after, limit, cancellationToken);
 
         private bool HideOnce(Guid controlId)
         {

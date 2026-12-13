@@ -9,10 +9,9 @@ namespace BackWave.Pro.Agents;
 /// states, sets the output to their addresses, and appends its successor when the run goes on. A pass-through
 /// slot appends the branches and the join of a committed fan-out, or the successor of a committed delay. A
 /// waiting slot asks the signal inbox for its decision, and runs the suspended node again with the signal or
-/// the timeout, or holds. Before a slot runs a node or decides a wait, it reads the controls: a cancel or a
-/// drain ends the run there, and a revoke reaches the node through its context. A slot whose parent's
-/// committed output ended the run does nothing. The fenced outcome write that follows decides which
-/// attempt's output counts.
+/// the timeout, or holds. Before a slot does any of this, it reads the controls: a cancel or a drain ends the
+/// run there, and a revoke reaches the node through its context. A slot whose parent's committed output
+/// ended the run does nothing. The fenced outcome write that follows decides which attempt's output counts.
 /// </summary>
 internal sealed class AgentSlotRunner(AgentCatalog catalog)
 {
@@ -40,9 +39,9 @@ internal sealed class AgentSlotRunner(AgentCatalog catalog)
 
         var work = AgentRuns.Resolve(slot, seed, agent.Definition.StartNode, parentOutput);
         IReadOnlyList<string> revoked = [];
-        if (work is SlotWork.RunNode or SlotWork.RunBranch or SlotWork.Wait)
+        if (work is not SlotWork.NoOp)
         {
-            var controls = await AgentControlSnapshot.For((IAgentControlStore)store).ReadAsync(clock.GetUtcNow(), cancellationToken)
+            var controls = await AgentControlSnapshot.For((IAgentControlStore)store).ReadAsync(clock, cancellationToken)
                 .ConfigureAwait(false);
             var decision = AgentControlRules.Decide(ControlPoint.NodeStart, AgentRuns.Subject(seed, context.JobId, slot.Parent), controls.Active);
             if (AgentRuns.EndOf(decision) is { } end)

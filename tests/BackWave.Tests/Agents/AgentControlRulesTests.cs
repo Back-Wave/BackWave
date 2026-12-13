@@ -10,13 +10,16 @@ public sealed class AgentControlRulesTests
     private static readonly Guid Execution = Guid.Parse("0193a1b2-0000-7000-8000-00000000000b");
     private static readonly Guid Parent = Guid.Parse("0193a1b2-0000-7000-8000-00000000000c");
 
-    /// <summary>A run that every scope of the table matches: its run, execution, deployment, definition, capability, and attribute.</summary>
+    /// <summary>
+    /// A run that every scope of the table matches: its run, the execution its deciding slot continues from,
+    /// its deployment, definition, capability, and attribute.
+    /// </summary>
     private static readonly ControlSubject Subject = new(
         Run, Execution, Parent, "eu-1", "research", new Dictionary<string, string> { ["tenant"] = "acme" }, ["payments"], StartEpoch: 10);
 
     private static readonly (string Name, AgentControlScope Scope)[] Scopes =
     [
-        ("execution", AgentControlScope.Execution(Execution)),
+        ("execution", AgentControlScope.Execution(Parent)),
         ("run", AgentControlScope.Run(Run)),
         ("deployment", AgentControlScope.Deployment("eu-1")),
         ("definition", AgentControlScope.Definition("research")),
@@ -84,6 +87,16 @@ public sealed class AgentControlRulesTests
         }
 
         Assert.Equal(Golden.ReplaceLineEndings("\n"), string.Join("\n", lines));
+    }
+
+    [Fact]
+    public void AnExecutionDrain_LetsThatExecutionRun_AndEndsTheRunAtTheSlotAfterIt()
+    {
+        var onItself = Row(ControlVerb.Drain, AgentControlScope.Execution(Execution));
+
+        Assert.Equal(AgentControlMode.Proceed, AgentControlRules.Decide(ControlPoint.NodeStart, Subject, [onItself]).Mode);
+        Assert.Equal(AgentControlMode.Drain, AgentControlRules.Decide(ControlPoint.NodeStart, Subject with { Execution = Guid.NewGuid(), Parent = Execution }, [onItself]).Mode);
+        Assert.Equal(AgentControlMode.Cancel, AgentControlRules.Decide(ControlPoint.NodeStart, Subject, [Row(ControlVerb.Cancel, AgentControlScope.Execution(Execution))]).Mode);
     }
 
     [Fact]

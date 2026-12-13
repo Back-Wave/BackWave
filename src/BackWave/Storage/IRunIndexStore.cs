@@ -84,6 +84,12 @@ public interface IRunIndexStore
 /// <summary>One index row of a run: a key and a value, both compared ordinally and case-sensitively.</summary>
 public sealed record RunAttribute
 {
+    /// <summary>
+    /// The key of the row that names the run a workflow belongs to. Its value is the run id in <c>"D"</c>
+    /// format. A run whose work spans several workflows has this row on each of them.
+    /// </summary>
+    public const string RunKey = "$run";
+
     /// <summary>The longest key a store accepts, in characters.</summary>
     public const int MaxKeyLength = 64;
 

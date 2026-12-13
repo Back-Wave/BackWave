@@ -262,7 +262,7 @@ internal sealed record RunSlot(JobRecord Job, AgentSlot Payload, SlotOutput? Out
 /// <summary>The run index keys BackWave writes at run start. They start with <c>$</c>, so no scope attribute can collide.</summary>
 internal static class ReservedKeys
 {
-    public const string Run = "$run";
+    public const string Run = RunAttribute.RunKey;
 
     public const string Deployment = "$deployment";
 

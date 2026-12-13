@@ -6,6 +6,7 @@ using BackWave.Storage;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 
 namespace BackWave.Pro.Agents;
 
@@ -186,8 +187,11 @@ internal sealed class AgentsStartupCheck(IJobStore store) : IHostedLifecycleServ
     public Task StoppedAsync(CancellationToken cancellationToken) => Task.CompletedTask;
 }
 
-/// <summary>Deletes, once an hour, the run and execution controls whose run is gone. Control rows outlive their runs.</summary>
-internal sealed class AgentControlCleanup(IJobStore store) : BackgroundService
+/// <summary>
+/// Deletes, once an hour, the run and execution controls whose run is gone. Control rows outlive their runs.
+/// A store error is logged, and the next hour tries again.
+/// </summary>
+internal sealed class AgentControlCleanup(IJobStore store, ILogger<AgentControlCleanup> logger) : BackgroundService
 {
     public static readonly TimeSpan Interval = TimeSpan.FromHours(1);
 
@@ -200,7 +204,17 @@ internal sealed class AgentControlCleanup(IJobStore store) : BackgroundService
         using var timer = new PeriodicTimer(Interval);
         do
         {
-            await controls.DeleteOrphanedControlsAsync(stoppingToken).ConfigureAwait(false);
+            try
+            {
+                await controls.DeleteOrphanedControlsAsync(stoppingToken).ConfigureAwait(false);
+            }
+            catch (Exception) when (stoppingToken.IsCancellationRequested)
+            {
+            }
+            catch (Exception exception)
+            {
+                AgentLog.ControlCleanupFailed(logger, exception);
+            }
         }
         while (await timer.WaitForNextTickAsync(stoppingToken).ConfigureAwait(false));
     }

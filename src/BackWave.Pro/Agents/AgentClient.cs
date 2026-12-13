@@ -1,4 +1,5 @@
 using System.Text.Json;
+using BackWave.Operations;
 using BackWave.Storage;
 
 namespace BackWave.Pro.Agents;
@@ -12,7 +13,10 @@ public interface IAgentClient
     /// <param name="state">The state the start node receives.</param>
     /// <param name="options">Who starts the run and what it is about, or null.</param>
     /// <param name="cancellationToken">Cancels the start.</param>
-    /// <returns>The new run's id.</returns>
+    /// <returns>
+    /// The new run's id. When a cancel of the run's scope commits while the run starts, the run is cancelled
+    /// at once and reads Cancelled.
+    /// </returns>
     /// <exception cref="AgentStartRefusedException">
     /// A cancel, quarantine, disable, or drain control matches the run. The controls are read fresh, not from
     /// this process's copy. Nothing of the run is stored.
@@ -228,9 +232,34 @@ internal sealed class AgentClient(IJobStore store, TimeProvider clock, AgentCata
         var started = await index.StartRunAsync(
             new WorkflowDefinition { WorkflowId = runId, Name = definition.Name, Members = [root] },
             now, seed.Input.Bytes, stateBytes, AgentRuns.IndexRows(seed), cancellationToken: cancellationToken).ConfigureAwait(false);
-        return started is WorkflowEnqueueResult.Ok
-            ? runId
-            : throw new InvalidOperationException($"Starting agent run {runId} returned {started}.");
+        if (started is not WorkflowEnqueueResult.Ok)
+        {
+            throw new InvalidOperationException($"Starting agent run {runId} returned {started}.");
+        }
+        await CancelIfACancelCameFirstAsync(seed, controls.Epoch, cancellationToken).ConfigureAwait(false);
+        return runId;
+    }
+
+    /// <summary>
+    /// Cancels the run just started when a cancel of its scope committed between the start's read of the
+    /// controls and its commit. The cancel's sweep may have paged the scope before the run was in it.
+    /// </summary>
+    private async ValueTask CancelIfACancelCameFirstAsync(AgentSeed seed, long readAt, CancellationToken cancellationToken)
+    {
+        var controls = (IAgentControlStore)store;
+        if (await controls.ReadControlEpochAsync(cancellationToken).ConfigureAwait(false) == readAt)
+        {
+            return;
+        }
+        var subject = AgentRuns.Subject(seed, null, null);
+        var cancel = (await controls.ReadControlsAsync(cancellationToken).ConfigureAwait(false)).Active
+            .FirstOrDefault(row => row.Verb == ControlVerb.Cancel
+                && AgentControlRules.Decide(ControlPoint.RunStart, subject, [row]).Mode == AgentControlMode.Cancel);
+        if (cancel is not null)
+        {
+            await new BackWaveOperator(store, clock).CancelWorkflowAsync(seed.RunId, cancel.Actor, cancellationToken: cancellationToken)
+                .ConfigureAwait(false);
+        }
     }
 
     public async ValueTask<AgentRun?> GetRunAsync(Guid runId, CancellationToken cancellationToken = default)

@@ -10,7 +10,8 @@ namespace BackWave.Storage;
 /// one, in the same transaction, and the row it applies records the epoch it moved to. A process can then
 /// read the epoch alone to learn whether its copy of the active controls is current. Control rows are
 /// operator configuration: deleting a workflow never deletes them. <see cref="DeleteOrphanedControlsAsync"/>
-/// deletes the run and execution rows whose run is gone.
+/// deletes the run and execution rows whose run is gone. A store that implements this interface also
+/// implements <see cref="IRunIndexStore"/>.
 /// </para>
 /// </summary>
 public interface IAgentControlStore
@@ -74,8 +75,9 @@ public interface IAgentControlStore
     ValueTask<ControlRow?> GetControlAsync(Guid controlId, CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Deletes every run-level row whose workflow no longer exists and every execution-level row whose job
-    /// no longer exists, active or lifted. Rows at any other scope are kept. It does not move the epoch: a
+    /// Deletes every run-level row whose run has no <see cref="RunAttribute.RunKey"/> index row left, and every
+    /// execution-level row whose job no longer exists, active or lifted. A run is found by its index row, never
+    /// by a workflow id. Rows at any other scope are kept. It does not move the epoch: a
     /// deleted row matched nothing that still runs.
     /// </summary>
     /// <param name="cancellationToken">Cancels the request.</param>
