@@ -6,6 +6,8 @@ using BackWave.Storage;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace BackWave.Pro.Agents;
 
@@ -13,9 +15,11 @@ namespace BackWave.Pro.Agents;
 public static class AgentsServiceCollectionExtensions
 {
     /// <summary>
-    /// Registers the agents of this host, the <c>agent-slot</c> job that runs their nodes, and
-    /// <see cref="IAgentClient"/>. Call it once, next to <c>AddBackWave</c>. The host fails to start when
-    /// the configured store does not keep state blobs and index runs.
+    /// Registers the agents of this host, the <c>agent-slot</c> job that runs their nodes, the
+    /// <c>agent-control-sweep</c> job that cancels the runs of a cancel control, an hourly cleanup of the
+    /// controls of runs that are gone, and <see cref="IAgentClient"/>. Call it once, next to
+    /// <c>AddBackWave</c>. The host fails to start when the configured store does not keep state blobs,
+    /// index runs, keep a signal inbox, and keep controls.
     /// </summary>
     /// <param name="services">The service collection.</param>
     /// <param name="configure">Adds the agents.</param>
@@ -52,8 +56,18 @@ public static class AgentsServiceCollectionExtensions
             Serialize = job => JsonSerializer.SerializeToUtf8Bytes((AgentSlot)job, AgentJson.Default.AgentSlot),
             Execute = (sp, job, context, ct) => sp.GetRequiredService<AgentSlotRunner>().RunAsync(sp, (AgentSlot)job, context, ct),
         });
+        services.AddSingleton(new JobRegistration
+        {
+            WireName = AgentControlSweep.WireName,
+            JobType = typeof(AgentControlSweep),
+            Queue = catalog.Queue,
+            Deserialize = payload => JsonSerializer.Deserialize(payload.Span, AgentJson.Default.AgentControlSweep)!,
+            Serialize = job => AgentControlSweep.Payload((AgentControlSweep)job),
+            Execute = (_, job, context, ct) => ((AgentControlSweep)job).RunAsync(context, catalog.Queue, ct),
+        });
         services.AddSingleton<IAgentClient>(sp => sp.GetRequiredService<BackWaveClient>().Agents(sp));
         services.AddSingleton<IHostedService, AgentsStartupCheck>();
+        services.AddSingleton<IHostedService, AgentControlCleanup>();
         return services;
     }
 
@@ -63,12 +77,15 @@ public static class AgentsServiceCollectionExtensions
     /// <returns>The agent client.</returns>
     public static IAgentClient Agents(this BackWaveClient client, IServiceProvider services)
         => new AgentClient(
-            client.Store, client.Clock, services.GetRequiredService<AgentCatalog>(), services.GetRequiredService<IAgentEntropy>());
+            client.Store, client.Clock, services.GetRequiredService<AgentCatalog>(), services.GetRequiredService<IAgentEntropy>(),
+            services.GetService<ILogger<AgentClient>>() ?? NullLogger<AgentClient>.Instance);
 }
 
 /// <summary>Adds agents in <c>UseAgents</c>.</summary>
 public sealed class AgentsBuilder
 {
+    private static readonly TimeSpan MaxSignalRetention = TimeSpan.FromDays(365);
+
     private readonly IServiceCollection _services;
     private readonly List<(Type, RegisteredAgent)> _agents = [];
 
@@ -79,6 +96,29 @@ public sealed class AgentsBuilder
 
     /// <summary>The queue the <c>agent-slot</c> jobs run on. Defaults to <c>"default"</c>.</summary>
     public string Queue { get; set; } = "default";
+
+    /// <summary>
+    /// An optional check that <see cref="IAgentClient.SignalAsync{TSignal}"/> runs before it posts. Return
+    /// false to reject the signal, for example from a sender who may not answer this run; the post then
+    /// returns <see cref="AgentSignalResult.Rejected"/> and stores nothing. It is advice that rejects early:
+    /// the post asserts the sender, and the check is the app's own.
+    /// </summary>
+    public Func<AgentSignalRequest, CancellationToken, ValueTask<bool>>? CheckSignal { get; set; }
+
+    /// <summary>
+    /// How long a posted signal counts. A signal that no node takes in this time is never taken, and it no
+    /// longer counts toward the run's inbox limit or for dedupe, so a retry with its dedupe key posts it again.
+    /// The time runs while the run is held: a signal posted during a delay, quarantine, or disable longer than
+    /// this expires before the run can take it, so set it longer than the longest such hold. It is deleted
+    /// with the run. Defaults to 7 days; at most 365 days.
+    /// </summary>
+    public TimeSpan SignalRetention { get; set; } = TimeSpan.FromDays(7);
+
+    /// <summary>
+    /// The gates of the <see cref="AgentOperator"/> calls. Every gate denies until it is set, so an operator
+    /// call does nothing until the app allows it.
+    /// </summary>
+    public AgentControlGates Controls { get; } = new();
 
     /// <summary>Adds an agent class. Its constructor dependencies resolve from DI, once per node attempt.</summary>
     /// <typeparam name="TAgent">An <see cref="AgentAttribute"/> class.</typeparam>
@@ -103,7 +143,9 @@ public sealed class AgentsBuilder
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(DeploymentId);
         ArgumentException.ThrowIfNullOrWhiteSpace(Queue);
-        return new AgentCatalog(DeploymentId, Queue, _agents);
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(SignalRetention, TimeSpan.Zero);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(SignalRetention, MaxSignalRetention);
+        return new AgentCatalog(DeploymentId, Queue, _agents, SignalRetention, CheckSignal, Controls);
     }
 }
 
@@ -151,4 +193,37 @@ internal sealed class AgentsStartupCheck(IJobStore store) : IHostedLifecycleServ
     public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
 
     public Task StoppedAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+}
+
+/// <summary>
+/// Deletes, once an hour, the run and execution controls whose run is gone. Control rows outlive their runs.
+/// A store error is logged, and the next hour tries again.
+/// </summary>
+internal sealed class AgentControlCleanup(IJobStore store, ILogger<AgentControlCleanup> logger) : BackgroundService
+{
+    public static readonly TimeSpan Interval = TimeSpan.FromHours(1);
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        if (store is not IAgentControlStore controls)
+        {
+            return;
+        }
+        using var timer = new PeriodicTimer(Interval);
+        do
+        {
+            try
+            {
+                await controls.DeleteOrphanedControlsAsync(stoppingToken).ConfigureAwait(false);
+            }
+            catch (Exception) when (stoppingToken.IsCancellationRequested)
+            {
+            }
+            catch (Exception exception)
+            {
+                AgentLog.ControlCleanupFailed(logger, exception);
+            }
+        }
+        while (await timer.WaitForNextTickAsync(stoppingToken).ConfigureAwait(false));
+    }
 }

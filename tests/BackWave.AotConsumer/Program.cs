@@ -62,12 +62,16 @@ var harness = new BackWaveHarness(new JobRegistry(provider.GetServices<JobRegist
 var agentClient = harness.Client.Agents(provider);
 var runId = await agentClient.StartAsync<CountAgent, Counter>(new Counter(0));
 await harness.AdvanceAsync(TimeSpan.FromMinutes(1));
+var waiting = await agentClient.GetRunAsync(runId);
+Require(waiting?.Status == AgentRunStatus.Waiting, $"The agent run is {waiting?.Status}, not Waiting for its signal");
+Require(await agentClient.SignalAsync(runId, new Proceed(10), "proceed") == AgentSignalResult.Posted, "The signal was not posted");
+await harness.AdvanceAsync(TimeSpan.FromMinutes(1));
 var run = await agentClient.GetRunAsync(runId);
 Require(run?.Status == AgentRunStatus.Completed, $"The agent run ended {run?.Status}, not Completed");
-Require(run!.History.Count == 4, $"The agent run executed {run.History.Count} nodes, not 4");
-Require(run.State.Deserialize(AgentJsonContext.Default.Counter)!.Value == 3, "The agent run did not count to 3");
+Require(run!.History.Count == 5, $"The agent run executed {run.History.Count} nodes, not 5");
+Require(run.State.Deserialize(AgentJsonContext.Default.Counter)!.Value == 13, "The agent run did not count to 3 and add the signal's 10");
 
-Console.WriteLine("Every job round-tripped through its generated codec, and an agent ran to completion.");
+Console.WriteLine("Every job round-tripped through its generated codec, and an agent ran to completion through a signal.");
 return 0;
 
 static void Require(bool condition, string failure)

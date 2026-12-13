@@ -28,6 +28,11 @@ internal abstract record NodeStep
         public override IEnumerable<byte[]> States => [State];
     }
 
+    public sealed record Suspend(string WaitKey, DateTimeOffset? Deadline, byte[] State) : NodeStep
+    {
+        public override IEnumerable<byte[]> States => [State];
+    }
+
     public sealed record Complete(byte[] State) : NodeStep
     {
         public override IEnumerable<byte[]> States => [State];
@@ -59,13 +64,17 @@ internal abstract class RegisteredAgent
     public abstract AgentDefinition Definition { get; }
 
     /// <summary>
-    /// Runs <paramref name="node"/>, and reads <paramref name="clock"/> after it returns, so a delay counts
-    /// from the end of the node. A join node also receives each branch's result, with the state bytes of
-    /// every completed branch.
+    /// Runs <paramref name="node"/>, and reads <paramref name="clock"/> after it returns, so a delay or a
+    /// timeout counts from the end of the node. A join node also receives each branch's result, with the
+    /// state bytes of every completed branch. A woken node receives its signal or its timeout.
     /// </summary>
     public abstract ValueTask<NodeStep> RunNodeAsync(
         IServiceProvider services, string node, ReadOnlyMemory<byte> state, AgentContext context, TimeProvider clock,
-        IReadOnlyDictionary<string, (BranchResult Result, ReadOnlyMemory<byte> State)>? joined = null);
+        IReadOnlyDictionary<string, (BranchResult Result, ReadOnlyMemory<byte> State)>? joined = null, AgentWake? wake = null);
+
+    /// <summary>The serializer of <typeparamref name="TSignal"/> in this agent's context, or null when it does not list it.</summary>
+    public abstract JsonTypeInfo<TSignal>? FindSignalTypeInfo<TSignal>()
+        where TSignal : IAgentSignal;
 }
 
 internal sealed class RegisteredAgent<TState>(AgentDefinition<TState> definition, JsonTypeInfo<TState> state)
@@ -75,9 +84,12 @@ internal sealed class RegisteredAgent<TState>(AgentDefinition<TState> definition
 
     public byte[] Serialize(TState value) => JsonSerializer.SerializeToUtf8Bytes(value, state);
 
+    public override JsonTypeInfo<TSignal>? FindSignalTypeInfo<TSignal>()
+        => AgentJson.FindSignalTypeInfo<TSignal>(state.Options);
+
     public override async ValueTask<NodeStep> RunNodeAsync(
         IServiceProvider services, string node, ReadOnlyMemory<byte> bytes, AgentContext context, TimeProvider clock,
-        IReadOnlyDictionary<string, (BranchResult Result, ReadOnlyMemory<byte> State)>? joined = null)
+        IReadOnlyDictionary<string, (BranchResult Result, ReadOnlyMemory<byte> State)>? joined = null, AgentWake? wake = null)
     {
         if (!definition.Nodes.TryGetValue(node, out var run))
         {
@@ -87,6 +99,8 @@ internal sealed class RegisteredAgent<TState>(AgentDefinition<TState> definition
         {
             context.JoinedBranches = joined.ToDictionary(b => b.Key, b => Outcome(b.Value.Result, b.Value.State), StringComparer.Ordinal);
         }
+        context.Wake = wake;
+        context.Json = state.Options;
         var input = JsonSerializer.Deserialize(bytes.Span, state)!;
         var result = await run(services, input, context).ConfigureAwait(false);
         return Lower(result, clock.GetUtcNow());
@@ -101,7 +115,7 @@ internal sealed class RegisteredAgent<TState>(AgentDefinition<TState> definition
         NodeResult<TState>.Delay d => new NodeStep.Delay(d.DueAt(now), Known(d.Then.Node), Serialize(d.Then.State)),
         NodeResult<TState>.Complete c => new NodeStep.Complete(Serialize(c.State)),
         NodeResult<TState>.Fail f => new NodeStep.Fail(f.Reason),
-        NodeResult<TState>.Suspend => throw NotYet("Suspend"),
+        NodeResult<TState>.Suspend s => new NodeStep.Suspend(s.WaitKey, s.DeadlineAt(now), Serialize(s.State)),
         NodeResult<TState>.StartChild => throw NotYet("StartChild"),
         NodeResult<TState>.Effect => throw NotYet("Effect"),
         null => throw new InvalidOperationException($"A node of agent '{definition.Name}' returned null."),

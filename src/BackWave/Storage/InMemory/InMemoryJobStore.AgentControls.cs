@@ -1,0 +1,229 @@
+using System.Data.Common;
+
+namespace BackWave.Storage.InMemory;
+
+public sealed partial class InMemoryJobStore : IAgentControlStore
+{
+    // Control rows by id, kept apart from the workflows: deleting a workflow never deletes them.
+    private readonly Dictionary<Guid, ControlRow> _controls = [];
+    private long _controlEpoch;
+
+    /// <inheritdoc/>
+    public ValueTask<ControlApplyResult> ApplyControlAsync(
+        NewControl control, NewJob? job, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(control);
+        if (transaction is not null)
+        {
+            var memoryTransaction = Enlist(transaction);
+            lock (_gate)
+            {
+                var result = PlanApplyLocked(control, memoryTransaction.PendingControls);
+                if (result == ControlApplyResult.Applied)
+                {
+                    if (job is not null)
+                    {
+                        var enqueued = ValidateLocked(job, id => _jobs.ContainsKey(id) || memoryTransaction.HasPending(id));
+                        if (enqueued != EnqueueResult.Ok)
+                        {
+                            throw new InvalidOperationException($"The job {job.JobId} of control {control.ControlId} cannot be enqueued: {enqueued}.");
+                        }
+                        memoryTransaction.AddPending(job, now);
+                    }
+                    memoryTransaction.AddPendingControl(new PendingControl.Apply(control, now));
+                }
+                return ValueTask.FromResult(result);
+            }
+        }
+
+        lock (_gate)
+        {
+            var result = PlanApplyLocked(control, []);
+            if (result != ControlApplyResult.Applied)
+            {
+                return ValueTask.FromResult(result);
+            }
+            if (job is not null)
+            {
+                var enqueued = EnqueueLocked(job, now);
+                if (enqueued != EnqueueResult.Ok)
+                {
+                    throw new InvalidOperationException($"The job {job.JobId} of control {control.ControlId} cannot be enqueued: {enqueued}.");
+                }
+            }
+            ApplyControlLocked(control, now);
+            return ValueTask.FromResult(result);
+        }
+    }
+
+    /// <inheritdoc/>
+    public ValueTask<ControlLiftResult> LiftControlAsync(
+        Guid controlId, string actor, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(actor);
+        if (transaction is not null)
+        {
+            var memoryTransaction = Enlist(transaction);
+            lock (_gate)
+            {
+                var result = PlanLiftLocked(controlId, memoryTransaction.PendingControls);
+                if (result == ControlLiftResult.Lifted)
+                {
+                    memoryTransaction.AddPendingControl(new PendingControl.Lift(controlId, actor, now));
+                }
+                return ValueTask.FromResult(result);
+            }
+        }
+
+        lock (_gate)
+        {
+            var result = PlanLiftLocked(controlId, []);
+            if (result == ControlLiftResult.Lifted)
+            {
+                LiftControlLocked(controlId, actor, now);
+            }
+            return ValueTask.FromResult(result);
+        }
+    }
+
+    /// <inheritdoc/>
+    public ValueTask<ControlSet> ReadControlsAsync(CancellationToken cancellationToken = default)
+    {
+        lock (_gate)
+        {
+            return ValueTask.FromResult(new ControlSet(_controlEpoch, [.. _controls.Values.Where(c => c.LiftedAt is null)]));
+        }
+    }
+
+    /// <inheritdoc/>
+    public ValueTask<long> ReadControlEpochAsync(CancellationToken cancellationToken = default)
+    {
+        lock (_gate)
+        {
+            return ValueTask.FromResult(_controlEpoch);
+        }
+    }
+
+    /// <inheritdoc/>
+    public ValueTask<ControlRow?> GetControlAsync(Guid controlId, CancellationToken cancellationToken = default)
+    {
+        lock (_gate)
+        {
+            return ValueTask.FromResult(_controls.GetValueOrDefault(controlId));
+        }
+    }
+
+    /// <inheritdoc/>
+    public ValueTask<int> DeleteOrphanedControlsAsync(CancellationToken cancellationToken = default)
+    {
+        lock (_gate)
+        {
+            var orphaned = _controls.Values
+                .Where(c => c.ScopeKind == ControlScopeKind.Level && (c.ScopeKey, Guid.TryParse(c.ScopeValue, out var id)) switch
+                {
+                    ("run", true) => !_runIndex.ContainsKey((RunAttribute.RunKey, c.ScopeValue)),
+                    ("execution", true) => !_jobs.ContainsKey(id),
+                    _ => false,
+                })
+                .Select(c => c.ControlId)
+                .ToList();
+            foreach (var id in orphaned)
+            {
+                _controls.Remove(id);
+            }
+            return ValueTask.FromResult(orphaned.Count);
+        }
+    }
+
+    private InMemoryTransaction Enlist(DbTransaction transaction)
+        => transaction is InMemoryTransaction memoryTransaction && memoryTransaction.Store == this
+            ? memoryTransaction
+            : throw new ArgumentException(
+                "The In-Memory Store only enlists in transactions created by its own BeginTransaction().", nameof(transaction));
+
+    private ControlApplyResult PlanApplyLocked(NewControl control, IReadOnlyList<PendingControl> buffered)
+    {
+        var existing = _controls.TryGetValue(control.ControlId, out var row)
+            ? Unapplied(row)
+            : buffered.OfType<PendingControl.Apply>().FirstOrDefault(a => a.Control.ControlId == control.ControlId)?.Control;
+        return existing is null ? ControlApplyResult.Applied
+            : existing == control ? ControlApplyResult.AlreadyPresent
+            : ControlApplyResult.Conflict;
+    }
+
+    private ControlLiftResult PlanLiftLocked(Guid controlId, IReadOnlyList<PendingControl> buffered)
+    {
+        if (buffered.OfType<PendingControl.Lift>().Any(l => l.ControlId == controlId))
+        {
+            return ControlLiftResult.AlreadyLifted;
+        }
+        return _controls.TryGetValue(controlId, out var row) ? row.LiftedAt is null ? ControlLiftResult.Lifted : ControlLiftResult.AlreadyLifted
+            : buffered.OfType<PendingControl.Apply>().Any(a => a.Control.ControlId == controlId) ? ControlLiftResult.Lifted
+            : ControlLiftResult.NotFound;
+    }
+
+    /// <summary>Fails the commit when a buffered control write no longer holds. The caller must hold the gate.</summary>
+    private void ValidatePendingControlsLocked(IReadOnlyList<PendingControl> pending)
+    {
+        for (var i = 0; i < pending.Count; i++)
+        {
+            var preceding = pending.Take(i).ToList();
+            var holds = pending[i] switch
+            {
+                PendingControl.Apply apply => PlanApplyLocked(apply.Control, preceding) == ControlApplyResult.Applied,
+                PendingControl.Lift lift => PlanLiftLocked(lift.ControlId, preceding) == ControlLiftResult.Lifted,
+                _ => false,
+            };
+            if (!holds)
+            {
+                throw new InvalidOperationException($"Transactional control commit failed: {pending[i]} no longer applies.");
+            }
+        }
+    }
+
+    private void ApplyPendingControlLocked(PendingControl pending)
+    {
+        switch (pending)
+        {
+            case PendingControl.Apply apply:
+                ApplyControlLocked(apply.Control, apply.Now);
+                break;
+            case PendingControl.Lift lift:
+                LiftControlLocked(lift.ControlId, lift.Actor, lift.Now);
+                break;
+        }
+    }
+
+    private void ApplyControlLocked(NewControl control, DateTimeOffset now)
+        => _controls.Add(control.ControlId, new ControlRow
+        {
+            ControlId = control.ControlId,
+            ScopeKind = control.ScopeKind,
+            ScopeKey = control.ScopeKey,
+            ScopeValue = control.ScopeValue,
+            Verb = control.Verb,
+            Capability = control.Capability,
+            Actor = control.Actor,
+            Reason = control.Reason,
+            CreatedAt = now,
+            Epoch = ++_controlEpoch,
+        });
+
+    private void LiftControlLocked(Guid controlId, string actor, DateTimeOffset now)
+    {
+        _controls[controlId] = _controls[controlId] with { LiftedAt = now, LiftedBy = actor };
+        _controlEpoch++;
+    }
+
+    private static NewControl Unapplied(ControlRow row) => new()
+    {
+        ControlId = row.ControlId,
+        ScopeKind = row.ScopeKind,
+        ScopeKey = row.ScopeKey,
+        ScopeValue = row.ScopeValue,
+        Verb = row.Verb,
+        Capability = row.Capability,
+        Actor = row.Actor,
+        Reason = row.Reason,
+    };
+}

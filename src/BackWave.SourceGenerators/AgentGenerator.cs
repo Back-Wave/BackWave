@@ -11,17 +11,20 @@ namespace BackWave.SourceGenerators;
 /// <summary>
 /// Emits, for every [Agent] partial class, its IAgent implementation: the static definition with one
 /// delegate per [AgentNode] method, a typed Next.&lt;Node&gt;(state) per node, FanOut, Delay,
-/// Complete(state), and Fail(reason). Nodes resolve the agent from the attempt's service provider. No reflection.
+/// Suspend.For&lt;TSignal&gt;, Complete(state), and Fail(reason). Nodes resolve the agent from the attempt's
+/// service provider. For every [AgentSignal] partial record, emits its IAgentSignal name. No reflection.
 /// </summary>
 [Generator(LanguageNames.CSharp)]
 public sealed class AgentGenerator : IIncrementalGenerator
 {
     private const string AgentAttributeName = "BackWave.Pro.Agents.AgentAttribute";
     private const string NodeAttributeName = "BackWave.Pro.Agents.AgentNodeAttribute";
+    private const string SignalAttributeName = "BackWave.Pro.Agents.AgentSignalAttribute";
+    private const int MaxSignalNameLength = 128;
     private const string AgentsNamespace = "BackWave.Pro.Agents";
 
     private static readonly ImmutableHashSet<string> ReservedNames =
-        ImmutableHashSet.Create("Next", "Complete", "Fail", "FanOut", "Delay", "Definition", "Resolve");
+        ImmutableHashSet.Create("Next", "Complete", "Fail", "FanOut", "Delay", "Suspend", "Definition", "Resolve");
 
     public void Initialize(IncrementalGeneratorInitializationContext context)
     {
@@ -54,6 +57,86 @@ public sealed class AgentGenerator : IIncrementalGenerator
                     ctx.TargetSymbol.Name))
             .Where(static diagnostic => diagnostic is not null);
         context.RegisterSourceOutput(orphanNodes, static (spc, diagnostic) => spc.ReportDiagnostic(diagnostic!.ToDiagnostic()));
+
+        var signals = context.SyntaxProvider.ForAttributeWithMetadataName(
+            SignalAttributeName,
+            predicate: static (node, _) => node is ClassDeclarationSyntax or RecordDeclarationSyntax,
+            transform: static (ctx, _) => ParseSignal(ctx));
+        context.RegisterSourceOutput(signals, static (spc, result) =>
+        {
+            if (result.Diagnostic is { } diagnostic)
+            {
+                spc.ReportDiagnostic(diagnostic.ToDiagnostic());
+            }
+            if (result.Model is { } model)
+            {
+                spc.AddSource(model.HintName, EmitSignal(model));
+            }
+        });
+
+        var signalModels = signals.Select(static (result, _) => result.Model).Where(static model => model is not null).Collect();
+        context.RegisterSourceOutput(signalModels, static (spc, models) =>
+        {
+            foreach (var shared in models.GroupBy(model => model!.Name, StringComparer.Ordinal).Where(group => group.Count() > 1))
+            {
+                foreach (var model in shared)
+                {
+                    var others = string.Join(", ", shared.Where(other => other != model).Select(other => $"'{other!.TypeName}'"));
+                    spc.ReportDiagnostic(DiagnosticInfo.Create(AgentDiagnostics.SharedSignalName, model!.Location, model.TypeName, model.Name, others)
+                        .ToDiagnostic());
+                }
+            }
+        });
+    }
+
+    private static SignalParseResult ParseSignal(GeneratorAttributeSyntaxContext context)
+    {
+        var type = (INamedTypeSymbol)context.TargetSymbol;
+        var declaration = (TypeDeclarationSyntax)context.TargetNode;
+        var attribute = context.Attributes[0];
+        var name = attribute.ConstructorArguments.Length == 1 ? attribute.ConstructorArguments[0].Value as string : null;
+
+        string? problem = null;
+        if (declaration is not RecordDeclarationSyntax || type.IsValueType)
+        {
+            problem = "must be a record class";
+        }
+        else if (!declaration.Modifiers.Any(SyntaxKind.PartialKeyword))
+        {
+            problem = "must be partial, so the generator can add its signal name";
+        }
+        else if (type.IsGenericType || type.ContainingType is not null || type.IsAbstract)
+        {
+            problem = "must be a non-generic, non-nested, non-abstract record";
+        }
+        else if (string.IsNullOrEmpty(name) || name!.Length > MaxSignalNameLength)
+        {
+            problem = $"needs a signal name of 1 to {MaxSignalNameLength} characters, its stable identity in storage";
+        }
+        if (problem is not null)
+        {
+            return new SignalParseResult(null, DiagnosticInfo.Create(
+                AgentDiagnostics.InvalidAgentSignal, LocationInfo.CreateFrom(declaration.GetLocation()), type.Name, problem));
+        }
+        var ns = type.ContainingNamespace.IsGlobalNamespace ? null : type.ContainingNamespace.ToDisplayString();
+        return new SignalParseResult(new SignalModel(ns, type.Name, name!, LocationInfo.CreateFrom(declaration.GetLocation())), null);
+    }
+
+    private static string EmitSignal(SignalModel model)
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine("// <auto-generated/>");
+        sb.AppendLine("#nullable enable");
+        if (model.Namespace is not null)
+        {
+            sb.AppendLine($"namespace {model.Namespace};");
+        }
+        sb.AppendLine();
+        sb.AppendLine($"partial record {model.TypeName} : global::BackWave.Pro.Agents.IAgentSignal");
+        sb.AppendLine("{");
+        sb.AppendLine($"    static string global::BackWave.Pro.Agents.IAgentSignal.SignalName => {Literal(model.Name)};");
+        sb.AppendLine("}");
+        return sb.ToString();
     }
 
     private static AgentParseResult Parse(GeneratorAttributeSyntaxContext context)
@@ -248,6 +331,13 @@ public sealed class AgentGenerator : IIncrementalGenerator
         sb.AppendLine();
         sb.AppendLine($"    private static {result} Delay(global::System.DateTimeOffset until, {result} then) => new {result}.Delay(until, then {asNext});");
         sb.AppendLine();
+        sb.AppendLine("    private static class Suspend");
+        sb.AppendLine("    {");
+        sb.AppendLine($"        public static {result} For<TSignal>({state} state, global::System.TimeSpan? timeout = null)");
+        sb.AppendLine("            where TSignal : class, global::BackWave.Pro.Agents.IAgentSignal");
+        sb.AppendLine($"            => {result}.Suspend.For<TSignal>(state, timeout);");
+        sb.AppendLine("    }");
+        sb.AppendLine();
         sb.AppendLine("    private static class Next");
         sb.AppendLine("    {");
         foreach (var node in model.Nodes)
@@ -278,3 +368,10 @@ internal sealed record AgentModel(
 }
 
 internal sealed record AgentParseResult(AgentModel? Model, EquatableArray<DiagnosticInfo> Diagnostics);
+
+internal sealed record SignalModel(string? Namespace, string TypeName, string Name, LocationInfo? Location)
+{
+    public string HintName => $"{(Namespace is null ? "" : Namespace + ".")}{TypeName}.AgentSignal.g.cs";
+}
+
+internal sealed record SignalParseResult(SignalModel? Model, DiagnosticInfo? Diagnostic);

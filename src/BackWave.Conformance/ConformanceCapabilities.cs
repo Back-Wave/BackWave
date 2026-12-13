@@ -108,4 +108,24 @@ public enum ConformanceCapabilities
     /// skipped.
     /// </summary>
     RunIndex = 1 << 12,
+
+    /// <summary>
+    /// The store implements <see cref="ISignalInboxStore"/>. Declaring it proves a signal posted before its
+    /// slot waits is claimed when the slot decides, a decision is keyed by the slot so a signal is claimed
+    /// once, dedupe and the per-run cap hold, an ended run takes no signal, a post wakes the waiting slot even
+    /// in a caller transaction, the deadline and expiry count right, and the rows are deleted with the
+    /// workflow's last member. A store that does not implement the interface leaves it undeclared, and the
+    /// clauses are skipped.
+    /// </summary>
+    SignalInbox = 1 << 13,
+
+    /// <summary>
+    /// The store implements <see cref="IAgentControlStore"/>. Declaring it proves every apply and lift moves the
+    /// control epoch by one in the same transaction, an apply is keyed by its control id and enqueues its job
+    /// with the row, a caller transaction commits or rolls back all of it, and control rows outlive their run
+    /// until the cleanup deletes the orphans. A store that declares it also implements
+    /// <see cref="IRunIndexStore"/>, which the cleanup finds runs by. A store that does not implement the
+    /// interface leaves it undeclared, and the clauses are skipped.
+    /// </summary>
+    AgentControls = 1 << 14,
 }

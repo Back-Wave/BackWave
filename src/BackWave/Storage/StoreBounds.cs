@@ -102,6 +102,19 @@ public sealed record StoreBounds
     public int MaxStateBlobBytes { get; init; } = 16 * 1024 * 1024;
 
     /// <summary>
+    /// The largest signal payload a store with <see cref="ISignalInboxStore"/> accepts, in bytes. An
+    /// over-limit post is rejected, never truncated. Defaults to 64 KiB.
+    /// </summary>
+    public int MaxSignalPayloadBytes { get; init; } = 65_536;
+
+    /// <summary>
+    /// The most unconsumed signals that have not expired one run may hold in a store with
+    /// <see cref="ISignalInboxStore"/>. A post past it returns <see cref="SignalPostResult.InboxFull"/>.
+    /// Defaults to 256.
+    /// </summary>
+    public int MaxPendingSignalsPerRun { get; init; } = 256;
+
+    /// <summary>
     /// Clamps a failure-detail string to <see cref="MaxFailureDetailBytes"/> UTF-8 bytes, truncating
     /// (never rejecting) so every store bounds it identically. Null and already-short detail pass
     /// through untouched. Truncation is byte-exact and never splits a UTF-8 code point, so the result

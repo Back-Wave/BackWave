@@ -1,3 +1,6 @@
+using System.Text.Json;
+using System.Text.Json.Serialization.Metadata;
+
 namespace BackWave.Pro.Agents;
 
 /// <summary>The context a node runs in: which run, which node execution, and which attempt.</summary>
@@ -23,7 +26,33 @@ public sealed class AgentContext(Guid runId, Guid executionId, int attempt, stri
     /// <summary>Signaled when the attempt should stop.</summary>
     public CancellationToken CancellationToken { get; } = cancellationToken;
 
+    /// <summary>
+    /// The capabilities the controls took away from this run when the node started, sorted. <c>*</c> stands
+    /// for every capability.
+    /// </summary>
+    public IReadOnlyList<string> Revoked { get; internal init; } = [];
+
     internal object? JoinedBranches { get; set; }
+
+    internal AgentWake? Wake { get; set; }
+
+    internal JsonSerializerOptions? Json { get; set; }
+
+    /// <summary>
+    /// True when the node runs again after a <see cref="NodeResult{TState}.Suspend"/> whose timeout passed
+    /// before its signal came.
+    /// </summary>
+    public bool TimedOut => Wake is AgentWake.TimedOut;
+
+    /// <summary>The signal this node waited for, when it runs again after a <see cref="NodeResult{TState}.Suspend"/>.</summary>
+    /// <typeparam name="TSignal">The signal record the node suspended for.</typeparam>
+    /// <returns>The signal, or null when the node did not wake with a <typeparamref name="TSignal"/>.</returns>
+    /// <exception cref="InvalidOperationException">The agent's <c>JsonSerializerContext</c> does not list <typeparamref name="TSignal"/>.</exception>
+    public TSignal? Signal<TSignal>()
+        where TSignal : class, IAgentSignal
+        => Wake is AgentWake.Signal signal && signal.WaitKey == TSignal.SignalName
+            ? JsonSerializer.Deserialize(signal.Payload.Span, AgentJson.SignalTypeInfo<TSignal>(Json!))
+            : null;
 
     /// <summary>The outcome of every branch of the fan-out this node joins, by branch name.</summary>
     /// <typeparam name="TState">The agent's state type.</typeparam>

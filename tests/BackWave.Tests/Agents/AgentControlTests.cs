@@ -1,0 +1,776 @@
+using System.Data.Common;
+using System.Security.Cryptography;
+using System.Text.Json;
+using BackWave.Operations;
+using BackWave.Pro;
+using BackWave.Pro.Agents;
+using BackWave.Storage;
+using BackWave.Storage.InMemory;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
+
+namespace BackWave.Tests.Agents;
+
+public sealed class AgentControlTests
+{
+    private static readonly ApprovalState Forever = new("forever", null);
+
+    private static AgentStartOptions Tenant(string tenant) => new() { Attributes = ScopeAttributes.Empty.With("tenant", tenant) };
+
+    private static AgentControlRequest Control(ControlVerb verb, AgentControlScope scope, string? capability = null)
+        => new() { Verb = verb, Scope = scope, Capability = capability, Actor = "alice", Reason = "incident" };
+
+    [Theory]
+    [InlineData(ControlVerb.Cancel, AgentControlMode.Cancel)]
+    [InlineData(ControlVerb.Quarantine, AgentControlMode.Quarantine)]
+    [InlineData(ControlVerb.Disable, AgentControlMode.Disable)]
+    [InlineData(ControlVerb.Drain, AgentControlMode.Drain)]
+    public async Task ARunStart_IsRefusedUnderAControlOfItsScope_AndStoresNothing(ControlVerb verb, AgentControlMode mode)
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        await host.Operator.ApplyControlAsync(Control(verb, AgentControlScope.Attribute("tenant", "acme")));
+
+        var refused = await Assert.ThrowsAsync<AgentStartRefusedException>(
+            async () => await host.Agents.StartAsync<TickerAgent, TickState>(new TickState(0, 0), Tenant("acme")));
+
+        Assert.Equal(mode, refused.Decision.Mode);
+        Assert.Empty(await host.Harness.Store.FindRunsAsync("tenant", "acme", null, 10));
+        var other = await host.Agents.StartAsync<TickerAgent, TickState>(new TickState(0, 0), Tenant("globex"));
+        await host.DrainAsync();
+        Assert.Equal(AgentRunStatus.Completed, (await host.Agents.GetRunAsync(other))!.Status);
+    }
+
+    [Fact]
+    public async Task ARevoke_LetsTheRunGoOn_AndTheNodeSeesTheCapabilityTakenAway()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<TickerAgent, TickState>(new TickState(0, 2));
+        await host.Harness.RunDueAsync();
+
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Revoke, AgentControlScope.Run(runId), "payments"));
+        await host.DrainAsync();
+
+        Assert.Equal(AgentRunStatus.Completed, (await host.Agents.GetRunAsync(runId))!.Status);
+        Assert.Equal(["tick 0", "tick 1 without payments", "tick 2 without payments"], host.Log.Notes);
+    }
+
+    [Fact]
+    public async Task AControlCommittedElsewhereAtT_HoldsAtEveryNodeStartFromTPlusFiveSeconds()
+    {
+        var host = new AgentTestHost();
+        var runId = await host.Agents.StartAsync<TickerAgent, TickState>(new TickState(0, 100));
+        var started = host.Harness.Now;
+        await host.Harness.AdvanceAsync(TimeSpan.FromSeconds(10.5));
+        Assert.Equal(11, host.Log.Notes.Count);
+
+        var committedAt = host.Harness.Now;
+        var drain = AgentControlScope.Run(runId);
+        await host.Harness.Store.ApplyControlAsync(
+            new NewControl
+            {
+                ControlId = Guid.NewGuid(),
+                ScopeKind = drain.Kind,
+                ScopeKey = drain.Key,
+                ScopeValue = drain.Value,
+                Verb = ControlVerb.Drain,
+                Actor = "another process",
+                Reason = "rollout",
+            },
+            null, committedAt);
+        await host.Harness.AdvanceAsync(TimeSpan.FromMinutes(1));
+
+        Assert.Equal(AgentRunStatus.Drained, (await host.Agents.GetRunAsync(runId))!.Status);
+        var lastTick = int.Parse(host.Log.Notes[^1]["tick ".Length..]);
+        Assert.True(started + lastTick * TickerAgent.Interval < committedAt + AgentControlSnapshot.MaxAge,
+            $"tick {lastTick} started {started + lastTick * TickerAgent.Interval:O}, after the control held from {committedAt + AgentControlSnapshot.MaxAge:O}");
+    }
+
+    [Fact]
+    public async Task ASlotASweepWakesBeforeItsDueTime_ReadsTheControlsFresh()
+    {
+        var host = new AgentTestHost();
+        var runId = await host.Agents.StartAsync<SleeperAgent, RouteState>(new RouteState("start"));
+        await host.Harness.AdvanceAsync(TimeSpan.FromSeconds(1));
+        Assert.Equal(AgentRunStatus.Waiting, (await host.Agents.GetRunAsync(runId))!.Status);
+
+        var drain = AgentControlScope.Run(runId);
+        var controlId = Guid.NewGuid();
+        await host.Harness.Store.ApplyControlAsync(
+            new NewControl
+            {
+                ControlId = controlId,
+                ScopeKind = drain.Kind,
+                ScopeKey = drain.Key,
+                ScopeValue = drain.Value,
+                Verb = ControlVerb.Drain,
+                Actor = "another process",
+                Reason = "rollout",
+            },
+            AgentControlSweep.First(controlId, "default", host.Harness.Now), host.Harness.Now);
+        await host.Harness.AdvanceAsync(TimeSpan.FromSeconds(1));
+
+        Assert.Equal(AgentRunStatus.Drained, (await host.Agents.GetRunAsync(runId))!.Status);
+        Assert.Equal(["Sleep"], host.Log.Runs.Select(r => r.Node));
+    }
+
+    [Fact]
+    public async Task AControlAppliedThroughThisProcess_HoldsAtTheNextNodeStart()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<TickerAgent, TickState>(new TickState(0, 100));
+        await host.Harness.AdvanceAsync(TimeSpan.FromSeconds(10.5));
+
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Drain, AgentControlScope.Run(runId)));
+        await host.Harness.AdvanceAsync(TimeSpan.FromMinutes(1));
+
+        Assert.Equal(AgentRunStatus.Drained, (await host.Agents.GetRunAsync(runId))!.Status);
+        Assert.Equal("tick 10", host.Log.Notes[^1]);
+    }
+
+    [Fact]
+    public async Task AScopeCancel_EndsAWaitingRunOfItsScope_RefusesNewStarts_AndALiftOnlyReopensStarts()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var acme = await host.Agents.StartAsync<ApproverAgent, ApprovalState>(Forever, Tenant("acme"));
+        var globex = await host.Agents.StartAsync<ApproverAgent, ApprovalState>(Forever, Tenant("globex"));
+        await host.DrainAsync();
+        Assert.Equal(AgentRunStatus.Waiting, (await host.Agents.GetRunAsync(acme))!.Status);
+
+        var cancel = await host.Operator.ApplyControlAsync(Control(ControlVerb.Cancel, AgentControlScope.Attribute("tenant", "acme")));
+        await host.DrainAsync();
+
+        Assert.Equal(AgentRunStatus.Cancelled, (await host.Agents.GetRunAsync(acme))!.Status);
+        Assert.Equal(AgentRunStatus.Waiting, (await host.Agents.GetRunAsync(globex))!.Status);
+        await Assert.ThrowsAsync<AgentStartRefusedException>(async () => await host.Agents.StartAsync<ApproverAgent, ApprovalState>(Forever, Tenant("acme")));
+
+        Assert.Equal(ControlLiftResult.Lifted, await host.Operator.LiftControlAsync(cancel.ControlId, "bob"));
+        await host.Agents.StartAsync<ApproverAgent, ApprovalState>(Forever, Tenant("acme"));
+        Assert.Equal(AgentRunStatus.Cancelled, (await host.Agents.GetRunAsync(acme))!.Status);
+    }
+
+    [Fact]
+    public async Task ARunStartedWhileTheFirstSweepPaged_IsCancelledByTheSecond()
+    {
+        var host = new AgentTestHost();
+        var store = host.Harness.Store;
+        var warm = await host.Agents.StartAsync<ApproverAgent, ApprovalState>(Forever);
+        await host.Harness.RunDueAsync();
+
+        using var racing = store.BeginTransaction();
+        var late = await StartRunAsync(host, racing, Tenant("acme"));
+        var scope = AgentControlScope.Attribute("tenant", "acme");
+        var controlId = Guid.NewGuid();
+        await store.ApplyControlAsync(
+            new NewControl
+            {
+                ControlId = controlId,
+                ScopeKind = scope.Kind,
+                ScopeKey = scope.Key,
+                ScopeValue = scope.Value,
+                Verb = ControlVerb.Cancel,
+                Actor = "another process",
+                Reason = "incident",
+            },
+            AgentControlSweep.First(controlId, "default", host.Harness.Now), host.Harness.Now);
+        await host.Harness.RunDueAsync();
+        racing.Commit();
+        await host.Harness.RunDueAsync();
+        Assert.Equal(AgentRunStatus.Waiting, (await host.Agents.GetRunAsync(late))!.Status);
+
+        await host.Harness.AdvanceAsync(AgentControlSnapshot.MaxAge);
+
+        Assert.Equal(AgentRunStatus.Cancelled, (await host.Agents.GetRunAsync(late))!.Status);
+        Assert.Equal(AgentRunStatus.Waiting, (await host.Agents.GetRunAsync(warm))!.Status);
+    }
+
+    [Fact]
+    public async Task AKeyedTagThatAHandlerAdds_DoesNotBringARunUnderTheControlOfThatAttribute()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var tagged = await host.Agents.StartAsync<TickerAgent, TickState>(new TickState(0, 2));
+        var attempt = await host.RunAttemptWithoutOutcomeAsync("w1");
+        Assert.Equal(OutcomeResult.Applied, await host.Harness.Store.ReportOutcomeAsync(
+            attempt.Job.JobId, "w1", attempt.Job.Attempt, new JobOutcome.Success(), host.Harness.Now,
+            addedTags: JobTags.From([JobTag.Keyed("tenant", "acme")]), output: attempt.Output));
+        Assert.Contains(JobTag.Keyed("tenant", "acme"), (await host.Harness.Store.GetJobAsync(attempt.Job.JobId))!.Tags);
+        var attributed = await host.Agents.StartAsync<TickerAgent, TickState>(new TickState(0, 2), Tenant("acme"));
+
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Cancel, AgentControlScope.Attribute("tenant", "acme")));
+        await host.DrainAsync();
+
+        Assert.Equal(AgentRunStatus.Completed, (await host.Agents.GetRunAsync(tagged))!.Status);
+        Assert.Equal(AgentRunStatus.Cancelled, (await host.Agents.GetRunAsync(attributed))!.Status);
+    }
+
+    [Fact]
+    public async Task CancellingOneExecution_ReadsCancelledForTheRun()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<SleeperAgent, RouteState>(new RouteState("start"));
+        await host.DrainAsync();
+        var waiting = (await host.SlotsAsync(runId)).Single(s => !s.State.IsTerminal());
+
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Cancel, AgentControlScope.Execution(waiting.JobId)));
+        await host.DrainAsync();
+
+        Assert.Equal(JobState.Cancelled, (await host.Harness.Store.GetJobAsync(waiting.JobId))!.State);
+        Assert.Equal(AgentRunStatus.Cancelled, (await host.Agents.GetRunAsync(runId))!.Status);
+    }
+
+    [Fact]
+    public async Task ARunCancelledWhileANodeRuns_ReadsCancelled_WhenTheNodeCannotAppendItsSuccessor()
+    {
+        var host = new AgentTestHost();
+        var runId = await host.Agents.StartAsync<TickerAgent, TickState>(new TickState(0, 5));
+
+        var attempt = await host.RunAttemptWithoutOutcomeAsync("w1", afterClaim: async _ =>
+            await new BackWaveOperator(host.Harness.Store, host.Harness.Client.Clock).CancelWorkflowAsync(runId, "operator"));
+        await host.Harness.Store.ReportOutcomeAsync(
+            attempt.Job.JobId, "w1", attempt.Job.Attempt, new JobOutcome.Success(), host.Harness.Now, output: attempt.Output);
+
+        Assert.Equal(AgentRunStatus.Cancelled, (await host.Agents.GetRunAsync(runId))!.Status);
+        Assert.Single(await host.SlotsAsync(runId));
+    }
+
+    [Fact]
+    public async Task ARunCancelledWhileItsWokenSlotRuns_ReadsCancelled_AndTakesNoSignal()
+    {
+        var host = new AgentTestHost();
+        var runId = await host.Agents.StartAsync<ApproverAgent, ApprovalState>(Forever);
+        await host.DrainAsync();
+        await host.Agents.SignalAsync(runId, new Approve(true, "alice"), "alice");
+
+        var attempt = await host.RunAttemptWithoutOutcomeAsync("w1", afterClaim: async _ =>
+            await new BackWaveOperator(host.Harness.Store, host.Harness.Client.Clock).CancelWorkflowAsync(runId, "operator"));
+        await host.Harness.Store.ReportOutcomeAsync(
+            attempt.Job.JobId, "w1", attempt.Job.Attempt, new JobOutcome.Success(), host.Harness.Now, output: attempt.Output);
+
+        Assert.Equal(AgentRunStatus.Cancelled, (await host.Agents.GetRunAsync(runId))!.Status);
+        Assert.Null(Assert.Single(await host.Harness.Store.ListSignalsAsync(runId)).ConsumedBy);
+    }
+
+    [Fact]
+    public async Task ADrainedRunReadsDrained_AndTheDrainStatusIsEmptyWhenTheScopesLastRunEnds()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var shortRun = await host.Agents.StartAsync<TickerAgent, TickState>(new TickState(0, 3), Tenant("acme"));
+        var longRun = await host.Agents.StartAsync<TickerAgent, TickState>(new TickState(0, 1_000), Tenant("acme"));
+        var scope = AgentControlScope.Attribute("tenant", "acme");
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Drain, scope));
+        Assert.Equal(new AgentDrainStatus(2), await host.Operator.DrainStatusAsync(scope));
+        await Assert.ThrowsAsync<AgentStartRefusedException>(async () => await host.Agents.StartAsync<TickerAgent, TickState>(new TickState(0, 1), Tenant("acme")));
+
+        await host.Harness.AdvanceAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(AgentRunStatus.Completed, (await host.Agents.GetRunAsync(shortRun))!.Status);
+        var stillRunning = await host.Operator.DrainStatusAsync(scope);
+        Assert.False(stillRunning.Empty);
+        Assert.Equal(1, stillRunning.LiveRuns);
+
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Drain, AgentControlScope.Run(longRun)));
+        await host.Harness.AdvanceAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(AgentRunStatus.Drained, (await host.Agents.GetRunAsync(longRun))!.Status);
+        Assert.True((await host.Operator.DrainStatusAsync(scope)).Empty);
+        var explained = (await host.Operator.ExplainAsync(longRun))!;
+        Assert.Equal(AgentControlMode.Drain, explained.Mode);
+        Assert.Contains(explained.Reasons, r => r.StartsWith($"Drain run {longRun:D}", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task WithNoGateSet_EveryOperatorCallIsDenied()
+    {
+        var host = new AgentTestHost();
+        var runId = await host.Agents.StartAsync<TickerAgent, TickState>(new TickState(0, 1));
+        var @operator = host.Operator;
+        var existing = Guid.NewGuid();
+        await host.Harness.Store.ApplyControlAsync(
+            new NewControl
+            {
+                ControlId = existing,
+                ScopeKind = ControlScopeKind.Level,
+                ScopeKey = "global",
+                ScopeValue = "*",
+                Verb = ControlVerb.Drain,
+                Actor = "alice",
+                Reason = "maintenance",
+            },
+            null, host.Harness.Now);
+
+        foreach (var verb in Enum.GetValues<ControlVerb>())
+        {
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(async () => await @operator.ApplyControlAsync(Control(verb, AgentControlScope.Global)));
+        }
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(async () => await @operator.LiftControlAsync(existing, "bob"));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(async () => await @operator.LiftControlAsync(Guid.NewGuid(), "bob"));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(async () => await @operator.ListControlsAsync());
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(async () => await @operator.ExplainAsync(runId));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(async () => await @operator.DrainStatusAsync(AgentControlScope.Global));
+        Assert.Equal(1, await host.Harness.Store.ReadControlEpochAsync());
+    }
+
+    [Fact]
+    public async Task AGateReceivesTheRequest_SoATenantAdminControlsOnlyItsOwnTenant()
+    {
+        var host = new AgentTestHost(gates: gates => gates.AuthorizeDisable = (request, _) => ValueTask.FromResult(
+            request is AgentOperatorRequest.Apply { Control.Scope: { Key: "tenant", Value: "acme" } }));
+
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Attribute("tenant", "acme")));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(async () =>
+            await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Attribute("tenant", "globex"))));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(async () =>
+            await host.Operator.ApplyControlAsync(Control(ControlVerb.Cancel, AgentControlScope.Attribute("tenant", "acme"))));
+
+        Assert.Single((await host.Harness.Store.ReadControlsAsync()).Active);
+    }
+
+    [Fact]
+    public async Task ARevokeOrAQuarantine_IsNeverLifted_AndAnApplyIsKeyedByItsControlId()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var revoke = Control(ControlVerb.Revoke, AgentControlScope.Global, "payments");
+        var first = await host.Operator.ApplyControlAsync(revoke);
+        var again = await host.Operator.ApplyControlAsync(revoke);
+        var quarantine = await host.Operator.ApplyControlAsync(Control(ControlVerb.Quarantine, AgentControlScope.Global));
+
+        Assert.Equal(first, again);
+        await Assert.ThrowsAsync<InvalidOperationException>(async () => await host.Operator.LiftControlAsync(first.ControlId, "bob"));
+        await Assert.ThrowsAsync<InvalidOperationException>(async () => await host.Operator.LiftControlAsync(quarantine.ControlId, "bob"));
+        await Assert.ThrowsAsync<InvalidOperationException>(async () => await host.Operator.ApplyControlAsync(revoke with { Reason = "other" }));
+        await Assert.ThrowsAsync<ArgumentException>(async () => await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Global, "payments")));
+        Assert.Equal(2, (await host.Operator.ListControlsAsync()).Count);
+    }
+
+    [Fact]
+    public async Task TheCleanup_DeletesTheControlsOfAPurgedRun_AndKeepsTheScopeControls()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<TickerAgent, TickState>(new TickState(0, 0));
+        await host.DrainAsync();
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Drain, AgentControlScope.Run(runId)));
+        var scope = await host.Operator.ApplyControlAsync(Control(ControlVerb.Drain, AgentControlScope.Attribute("tenant", "acme")));
+        await host.Harness.Store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, host.Harness.Now.AddDays(1), 100);
+        var cleanup = new AgentControlCleanup(host.Harness.Store, NullLogger<AgentControlCleanup>.Instance);
+
+        await cleanup.StartAsync(CancellationToken.None);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        while ((await host.Operator.ListControlsAsync()).Count > 1)
+        {
+            await Task.Delay(10, timeout.Token);
+        }
+        await cleanup.StopAsync(CancellationToken.None);
+
+        Assert.Equal([scope.ControlId], (await host.Operator.ListControlsAsync()).Select(c => c.ControlId));
+    }
+
+    [Theory]
+    [InlineData(ControlVerb.Cancel, AgentRunStatus.Cancelled)]
+    [InlineData(ControlVerb.Drain, AgentRunStatus.Drained)]
+    public async Task AnExecutionControl_AppliedWhileItsNodeDelays_EndsTheRunAtThePassThroughSlot(ControlVerb verb, AgentRunStatus status)
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<TickerAgent, TickState>(new TickState(0, 100));
+        var attempt = await host.RunAttemptWithoutOutcomeAsync("w1");
+
+        await host.Operator.ApplyControlAsync(Control(verb, AgentControlScope.Execution(attempt.Job.JobId)));
+        await ReportSuccessAsync(host, attempt);
+        await host.Harness.AdvanceAsync(TimeSpan.FromSeconds(20));
+
+        Assert.Equal(status, (await host.Agents.GetRunAsync(runId))!.Status);
+        Assert.Equal(["tick 0"], host.Log.Notes);
+        Assert.All(await host.SlotsAsync(runId), slot => Assert.True(slot.State.IsTerminal()));
+    }
+
+    [Theory]
+    [InlineData(ControlVerb.Cancel, AgentRunStatus.Cancelled)]
+    [InlineData(ControlVerb.Drain, AgentRunStatus.Drained)]
+    public async Task AnExecutionControl_AppliedWhileItsNodeFansOut_EndsTheRunAtThePassThroughSlot(ControlVerb verb, AgentRunStatus status)
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<SurveyAgent, SurveyState>(new SurveyState("", []));
+        var attempt = await host.RunAttemptWithoutOutcomeAsync("w1");
+
+        await host.Operator.ApplyControlAsync(Control(verb, AgentControlScope.Execution(attempt.Job.JobId)));
+        await ReportSuccessAsync(host, attempt);
+        await host.DrainAsync();
+
+        Assert.Equal(status, (await host.Agents.GetRunAsync(runId))!.Status);
+        Assert.Empty(host.Log.Runs);
+        Assert.Equal(2, (await host.SlotsAsync(runId)).Count);
+    }
+
+    [Fact]
+    public async Task AnExecutionDrainAppliedBeforeItsSlotStarts_LetsThatNodeFinish_AndEndsTheRunAfterIt()
+    {
+        var entropy = new FixedEntropy();
+        var host = new AgentTestHost(entropy, gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<TickerAgent, TickState>(new TickState(0, 100));
+
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Drain, AgentControlScope.Execution(entropy.RootSlotId)));
+        await host.Harness.AdvanceAsync(TimeSpan.FromSeconds(20));
+
+        Assert.Equal(AgentRunStatus.Drained, (await host.Agents.GetRunAsync(runId))!.Status);
+        Assert.Equal(["tick 0"], host.Log.Notes);
+    }
+
+    [Fact]
+    public async Task ACancelAtCapabilityScope_IsRejected_AndTheOtherVerbsThereAreApplied()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+
+        var rejected = await Assert.ThrowsAsync<NotSupportedException>(async () =>
+            await host.Operator.ApplyControlAsync(Control(ControlVerb.Cancel, AgentControlScope.Capability("payments"))));
+
+        Assert.Contains("capabilit", rejected.Message);
+        Assert.Empty(await host.Operator.ListControlsAsync());
+        foreach (var verb in new[] { ControlVerb.Disable, ControlVerb.Quarantine, ControlVerb.Drain })
+        {
+            await host.Operator.ApplyControlAsync(Control(verb, AgentControlScope.Capability("payments")));
+        }
+        Assert.Equal(3, (await host.Operator.ListControlsAsync()).Count);
+    }
+
+    [Fact]
+    public async Task ARunDrain_EndsARunThatWaitsForASignalWithNoDeadline()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<ApproverAgent, ApprovalState>(Forever);
+        await host.DrainAsync();
+        Assert.Equal(AgentRunStatus.Waiting, (await host.Agents.GetRunAsync(runId))!.Status);
+
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Drain, AgentControlScope.Run(runId)));
+        await host.DrainAsync();
+
+        Assert.Equal(AgentRunStatus.Drained, (await host.Agents.GetRunAsync(runId))!.Status);
+        Assert.True((await host.Operator.DrainStatusAsync(AgentControlScope.Run(runId))).Empty);
+        Assert.Empty(host.Log.Notes);
+    }
+
+    [Fact]
+    public async Task AScopeAttributeNamedCapability_IsAnAttribute_NotTheCapabilityLevel()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var scope = AgentControlScope.Attribute("capability", "payments");
+
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Cancel, scope));
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Revoke, scope, capability: "email"));
+
+        Assert.Equal(2, (await host.Operator.ListControlsAsync()).Count);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AnExecutionDrain_EndsARunThatWaitsForASignalWithNoDeadline_AtTheFirstSweep(bool ofTheSlotItWaitsIn)
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<ApproverAgent, ApprovalState>(Forever);
+        await host.DrainAsync();
+        var waiting = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Waiting, waiting.Status);
+        var execution = ofTheSlotItWaitsIn
+            ? Assert.Single(await host.SlotsAsync(runId), slot => !slot.State.IsTerminal()).JobId
+            : Assert.Single(waiting.History).ExecutionId;
+        var scope = AgentControlScope.Execution(execution);
+
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Drain, scope));
+        await host.Harness.AdvanceAsync(AgentControlSnapshot.MaxAge + TimeSpan.FromSeconds(1));
+
+        Assert.Equal(AgentRunStatus.Drained, (await host.Agents.GetRunAsync(runId))!.Status);
+        Assert.True((await host.Operator.DrainStatusAsync(scope)).Empty);
+        Assert.Empty(host.Log.Notes);
+    }
+
+    [Fact]
+    public async Task AnExecutionDrainOfTheNodeThatDelayed_EndsTheRunBeforeTheDelayedNode()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<SleeperAgent, RouteState>(new RouteState("start"));
+        await host.DrainAsync();
+        var delayed = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Waiting, delayed.Status);
+        var sleep = delayed.History[0];
+        Assert.Equal("Sleep", sleep.Node);
+        var scope = AgentControlScope.Execution(sleep.ExecutionId);
+
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Drain, scope));
+        await host.DrainAsync();
+
+        Assert.Equal(AgentRunStatus.Drained, (await host.Agents.GetRunAsync(runId))!.Status);
+        Assert.True((await host.Operator.DrainStatusAsync(scope)).Empty);
+        Assert.Equal(["Sleep"], host.Log.Runs.Select(r => r.Node));
+    }
+
+    [Fact]
+    public async Task ARunStartedWhileACancelOfItsScopeCommits_CancelsItself()
+    {
+        var entropy = new RacingEntropy();
+        var host = new AgentTestHost(entropy);
+        entropy.BeforeRootSlot = () => host.Harness.Store.ApplyControlAsync(
+            new NewControl
+            {
+                ControlId = Guid.NewGuid(),
+                ScopeKind = ControlScopeKind.Attribute,
+                ScopeKey = "tenant",
+                ScopeValue = "acme",
+                Verb = ControlVerb.Cancel,
+                Actor = "another process",
+                Reason = "incident",
+            },
+            null, host.Harness.Now).AsTask();
+
+        var runId = await host.Agents.StartAsync<TickerAgent, TickState>(new TickState(0, 5), Tenant("acme"));
+
+        Assert.Equal(AgentRunStatus.Cancelled, (await host.Agents.GetRunAsync(runId))!.Status);
+        Assert.Equal(JobState.Cancelled, Assert.Single(await host.SlotsAsync(runId)).State);
+    }
+
+    [Fact]
+    public async Task AStoreErrorAfterTheRunCommits_DoesNotFailTheStart_AndTheRunGoesOn()
+    {
+        var host = new AgentTestHost();
+        var store = new PostCommitFailingStore(host.Harness.Store);
+        var client = new AgentClient(
+            store, host.Harness.Client.Clock, host.Services.GetRequiredService<AgentCatalog>(), host.Services.GetRequiredService<IAgentEntropy>(),
+            NullLogger<AgentClient>.Instance);
+
+        var runId = await client.StartAsync<TickerAgent, TickState>(new TickState(0, 2));
+
+        Assert.True(store.Started);
+        await host.DrainAsync();
+        Assert.Equal(AgentRunStatus.Completed, (await host.Agents.GetRunAsync(runId))!.Status);
+    }
+
+    [Fact]
+    public async Task TheControlCopy_AgesByElapsedTime_NotByTheWallClock()
+    {
+        var store = new InMemoryJobStore();
+        var clock = new SteppedClock { Wall = DateTimeOffset.UnixEpoch.AddYears(56) };
+        var snapshot = AgentControlSnapshot.For(store);
+        Assert.Empty((await snapshot.ReadAsync(clock, fresh: false, CancellationToken.None)).Active);
+        await store.ApplyControlAsync(Control(ControlVerb.Drain), null, clock.Wall);
+
+        clock.Elapsed = TimeSpan.FromSeconds(6);
+        clock.Wall += TimeSpan.FromSeconds(3);
+
+        Assert.Single((await snapshot.ReadAsync(clock, fresh: false, CancellationToken.None)).Active);
+    }
+
+    [Fact]
+    public async Task AnInvalidate_IsNotUndoneByAReadThatStartedBeforeIt()
+    {
+        var store = new SlowReadStore(new InMemoryJobStore());
+        var clock = new SteppedClock { Wall = DateTimeOffset.UnixEpoch.AddYears(56) };
+        var snapshot = AgentControlSnapshot.For(store);
+        var slowRead = snapshot.ReadAsync(clock, fresh: false, CancellationToken.None).AsTask();
+        await store.Reading.Task;
+
+        await store.ApplyControlAsync(Control(ControlVerb.Drain), null, clock.Wall);
+        snapshot.Invalidate(await store.ReadControlEpochAsync());
+        store.Release.SetResult();
+        Assert.Empty((await slowRead).Active);
+
+        Assert.Single((await snapshot.ReadAsync(clock, fresh: false, CancellationToken.None)).Active);
+    }
+
+    [Fact]
+    public async Task TheCleanup_LogsAStoreError_AndKeepsRunning()
+    {
+        var store = new FailingCleanupStore(new InMemoryJobStore());
+        var cleanup = new AgentControlCleanup(store, NullLogger<AgentControlCleanup>.Instance);
+
+        await cleanup.StartAsync(CancellationToken.None);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        await store.Called.Task.WaitAsync(timeout.Token);
+        await Task.Delay(50, timeout.Token);
+
+        Assert.False(cleanup.ExecuteTask!.IsCompleted);
+        await cleanup.StopAsync(CancellationToken.None);
+    }
+
+    private static Task ReportSuccessAsync(AgentTestHost host, OrphanAttempt attempt)
+        => host.Harness.Store.ReportOutcomeAsync(
+            attempt.Job.JobId, attempt.WorkerId, attempt.Job.Attempt, new JobOutcome.Success(), host.Harness.Now, output: attempt.Output).AsTask();
+
+    private static NewControl Control(ControlVerb verb) => new()
+    {
+        ControlId = Guid.NewGuid(),
+        ScopeKind = ControlScopeKind.Level,
+        ScopeKey = "global",
+        ScopeValue = "*",
+        Verb = verb,
+        Actor = "alice",
+        Reason = "incident",
+    };
+
+    /// <summary>Random run identities, with a hook that runs after the run start read the controls.</summary>
+    private sealed class RacingEntropy : IAgentEntropy
+    {
+        public Func<Task> BeforeRootSlot { get; set; } = () => Task.CompletedTask;
+
+        public Guid NewRunId() => Guid.NewGuid();
+
+        public Guid NewRootSlotId()
+        {
+            BeforeRootSlot().GetAwaiter().GetResult();
+            return Guid.NewGuid();
+        }
+
+        public byte[] NewRunKey() => RandomNumberGenerator.GetBytes(32);
+    }
+
+    /// <summary>A clock whose wall time and elapsed time a test sets apart, as a wall clock that steps would.</summary>
+    private sealed class SteppedClock : TimeProvider
+    {
+        public DateTimeOffset Wall { get; set; }
+
+        public TimeSpan Elapsed { get; set; }
+
+        public override DateTimeOffset GetUtcNow() => Wall;
+
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+
+        public override long GetTimestamp() => Elapsed.Ticks;
+    }
+
+    /// <summary>A control store whose first full read of the controls waits for the test after it has read them.</summary>
+    private sealed class SlowReadStore(InMemoryJobStore inner) : IAgentControlStore
+    {
+        public TaskCompletionSource Reading { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public async ValueTask<ControlSet> ReadControlsAsync(CancellationToken cancellationToken = default)
+        {
+            var read = await inner.ReadControlsAsync(cancellationToken);
+            if (Reading.TrySetResult())
+            {
+                await Release.Task;
+            }
+            return read;
+        }
+
+        public ValueTask<ControlApplyResult> ApplyControlAsync(
+            NewControl control, NewJob? job, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            => inner.ApplyControlAsync(control, job, now, transaction, cancellationToken);
+
+        public ValueTask<ControlLiftResult> LiftControlAsync(
+            Guid controlId, string actor, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            => inner.LiftControlAsync(controlId, actor, now, transaction, cancellationToken);
+
+        public ValueTask<long> ReadControlEpochAsync(CancellationToken cancellationToken = default) => inner.ReadControlEpochAsync(cancellationToken);
+
+        public ValueTask<ControlRow?> GetControlAsync(Guid controlId, CancellationToken cancellationToken = default)
+            => inner.GetControlAsync(controlId, cancellationToken);
+
+        public ValueTask<int> DeleteOrphanedControlsAsync(CancellationToken cancellationToken = default)
+            => inner.DeleteOrphanedControlsAsync(cancellationToken);
+    }
+
+    /// <summary>A store whose every read of the control epoch fails once a run has started, as a database that went down would.</summary>
+    private sealed class PostCommitFailingStore(InMemoryJobStore inner)
+        : DelegatingJobStore(inner), IStateBlobStore, IRunIndexStore, ISignalInboxStore, IAgentControlStore
+    {
+        public bool Started { get; private set; }
+
+        public async ValueTask<WorkflowEnqueueResult> StartRunAsync(
+            WorkflowDefinition workflow, DateTimeOffset now, ReadOnlyMemory<byte> stateAddress, ReadOnlyMemory<byte> state,
+            IReadOnlyCollection<RunAttribute> attributes, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+        {
+            var started = await inner.StartRunAsync(workflow, now, stateAddress, state, attributes, transaction, cancellationToken);
+            Started = true;
+            return started;
+        }
+
+        public ValueTask<long> ReadControlEpochAsync(CancellationToken cancellationToken = default)
+            => Started ? throw new TimeoutException("The database did not answer.") : inner.ReadControlEpochAsync(cancellationToken);
+
+        public ValueTask<IReadOnlyList<Guid>> FindRunsAsync(string key, string value, Guid? after, int limit, CancellationToken cancellationToken = default)
+            => inner.FindRunsAsync(key, value, after, limit, cancellationToken);
+
+        public ValueTask<StateBlobPutResult> PutStateBlobAsync(
+            Guid workflowId, ReadOnlyMemory<byte> address, ReadOnlyMemory<byte> content, DbTransaction? transaction = null,
+            CancellationToken cancellationToken = default)
+            => inner.PutStateBlobAsync(workflowId, address, content, transaction, cancellationToken);
+
+        public ValueTask<ReadOnlyMemory<byte>?> GetStateBlobAsync(Guid workflowId, ReadOnlyMemory<byte> address, CancellationToken cancellationToken = default)
+            => inner.GetStateBlobAsync(workflowId, address, cancellationToken);
+
+        public ValueTask<SignalPostResult> PostSignalAsync(
+            SignalPost signal, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            => inner.PostSignalAsync(signal, now, transaction, cancellationToken);
+
+        public ValueTask<WaitDecision> DecideAsync(WaitRequest request, DateTimeOffset now, CancellationToken cancellationToken = default)
+            => inner.DecideAsync(request, now, cancellationToken);
+
+        public ValueTask<IReadOnlyList<InboxSignal>> ListSignalsAsync(Guid workflowId, CancellationToken cancellationToken = default)
+            => inner.ListSignalsAsync(workflowId, cancellationToken);
+
+        public ValueTask<IReadOnlyList<RunHold>> ListHoldsAsync(Guid workflowId, CancellationToken cancellationToken = default)
+            => inner.ListHoldsAsync(workflowId, cancellationToken);
+
+        public ValueTask<ControlApplyResult> ApplyControlAsync(
+            NewControl control, NewJob? job, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            => inner.ApplyControlAsync(control, job, now, transaction, cancellationToken);
+
+        public ValueTask<ControlLiftResult> LiftControlAsync(
+            Guid controlId, string actor, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            => inner.LiftControlAsync(controlId, actor, now, transaction, cancellationToken);
+
+        public ValueTask<ControlSet> ReadControlsAsync(CancellationToken cancellationToken = default) => inner.ReadControlsAsync(cancellationToken);
+
+        public ValueTask<ControlRow?> GetControlAsync(Guid controlId, CancellationToken cancellationToken = default)
+            => inner.GetControlAsync(controlId, cancellationToken);
+
+        public ValueTask<int> DeleteOrphanedControlsAsync(CancellationToken cancellationToken = default)
+            => inner.DeleteOrphanedControlsAsync(cancellationToken);
+    }
+
+    /// <summary>A store whose cleanup of orphaned controls fails, as a database that is down would.</summary>
+    private sealed class FailingCleanupStore(InMemoryJobStore inner) : DelegatingJobStore(inner), IAgentControlStore
+    {
+        public TaskCompletionSource Called { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public ValueTask<int> DeleteOrphanedControlsAsync(CancellationToken cancellationToken = default)
+        {
+            Called.TrySetResult();
+            throw new TimeoutException("The database did not answer.");
+        }
+
+        public ValueTask<ControlApplyResult> ApplyControlAsync(
+            NewControl control, NewJob? job, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            => inner.ApplyControlAsync(control, job, now, transaction, cancellationToken);
+
+        public ValueTask<ControlLiftResult> LiftControlAsync(
+            Guid controlId, string actor, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            => inner.LiftControlAsync(controlId, actor, now, transaction, cancellationToken);
+
+        public ValueTask<ControlSet> ReadControlsAsync(CancellationToken cancellationToken = default) => inner.ReadControlsAsync(cancellationToken);
+
+        public ValueTask<long> ReadControlEpochAsync(CancellationToken cancellationToken = default) => inner.ReadControlEpochAsync(cancellationToken);
+
+        public ValueTask<ControlRow?> GetControlAsync(Guid controlId, CancellationToken cancellationToken = default)
+            => inner.GetControlAsync(controlId, cancellationToken);
+    }
+
+    /// <summary>
+    /// Starts a run of the approver in <paramref name="transaction"/>, as a start that read the controls before
+    /// a cancel committed and wrote the run after the first sweep paged.
+    /// </summary>
+    private static async Task<Guid> StartRunAsync(AgentTestHost host, InMemoryTransaction transaction, AgentStartOptions options)
+    {
+        var runId = Guid.NewGuid();
+        var runKey = new byte[32];
+        var state = JsonSerializer.SerializeToUtf8Bytes(Forever, AgentTestJson.Default.ApprovalState);
+        var seed = new AgentSeed(
+            runId, "approver", 1, "default", "approver", null, null, options.Attributes,
+            await host.Harness.Store.ReadControlEpochAsync(), host.Harness.Now, runKey, StateAddress.Of(runKey, state));
+        var root = new NewJob(Guid.NewGuid(), AgentSlot.WireName, AgentSlot.Payload(null, JsonSerializer.SerializeToUtf8Bytes(seed, AgentJson.Default.AgentSeed)), "default", host.Harness.Now)
+        {
+            Tags = AgentRuns.Tags(seed),
+        };
+        Assert.Equal(WorkflowEnqueueResult.Ok, await host.Harness.Store.StartRunAsync(
+            new WorkflowDefinition { WorkflowId = runId, Name = "approver", Members = [root] }, host.Harness.Now, seed.Input.Bytes, state,
+            AgentRuns.IndexRows(seed), transaction));
+        return runId;
+    }
+}

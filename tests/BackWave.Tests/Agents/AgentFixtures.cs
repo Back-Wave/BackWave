@@ -11,11 +11,31 @@ public sealed record BigState(string Text);
 
 public sealed record SurveyState(string Source, List<string> Found);
 
+public sealed record ApprovalState(string Request, string? Outcome);
+
+public sealed record TickState(int Ticks, int Limit);
+
+[AgentSignal("approve")]
+public sealed partial record Approve(bool Approved, string By);
+
+[AgentSignal("unlisted")]
+public sealed partial record Unlisted(string Text);
+
 [JsonSerializable(typeof(ResearchState))]
 [JsonSerializable(typeof(RouteState))]
 [JsonSerializable(typeof(BigState))]
 [JsonSerializable(typeof(SurveyState))]
+[JsonSerializable(typeof(ApprovalState))]
+[JsonSerializable(typeof(Approve))]
+[JsonSerializable(typeof(TickState))]
 public partial class AgentTestJson : JsonSerializerContext;
+
+/// <summary>Names properties in camel case and lists signals of its own, so a signal it writes reads wrong elsewhere.</summary>
+[JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
+[JsonSerializable(typeof(RouteState))]
+[JsonSerializable(typeof(Approve))]
+[JsonSerializable(typeof(Unlisted))]
+public partial class CamelTestJson : JsonSerializerContext;
 
 /// <summary>Counts node executions per attempt so a test can see what ran.</summary>
 public sealed class NodeLog
@@ -33,11 +53,32 @@ public sealed class NodeLog
         }
     }
 
+    private readonly List<string> _notes = [];
+
+    public IReadOnlyList<string> Notes
+    {
+        get
+        {
+            lock (_runs)
+            {
+                return [.. _notes];
+            }
+        }
+    }
+
     public void Ran(AgentContext context)
     {
         lock (_runs)
         {
             _runs.Add((context.Node, context.Attempt));
+        }
+    }
+
+    public void Note(string note)
+    {
+        lock (_runs)
+        {
+            _notes.Add(note);
         }
     }
 }
@@ -257,4 +298,54 @@ public partial class SlowSleeperAgent(ManualClock clock)
     [AgentNode]
     public NodeResult<RouteState> Wake(RouteState state, AgentContext context)
         => context.Attempt == 1 ? throw new InvalidOperationException("the first wake fails") : Complete(state);
+}
+
+/// <summary>
+/// Asks for approval and waits two days for it, or until it comes when the request is "forever". Ends with
+/// who answered, or with the timeout.
+/// </summary>
+[Agent("approver")]
+public partial class ApproverAgent(NodeLog log)
+{
+    public static readonly TimeSpan Patience = TimeSpan.FromDays(2);
+
+    [AgentNode(Start = true)]
+    public NodeResult<ApprovalState> Ask(ApprovalState state, AgentContext context)
+    {
+        log.Ran(context);
+        if (context.TimedOut)
+        {
+            log.Note("timed out");
+            return Complete(state with { Outcome = "timed out" });
+        }
+        if (context.Signal<Approve>() is { } answer)
+        {
+            var outcome = $"{(answer.Approved ? "approved" : "denied")} by {answer.By}";
+            log.Note(outcome);
+            return Complete(state with { Outcome = outcome });
+        }
+        return Suspend.For<Approve>(state, state.Request == "forever" ? null : Patience);
+    }
+}
+
+/// <summary>Ticks once a second until its limit, noting each tick and any capability the controls took away.</summary>
+[Agent("ticker")]
+public partial class TickerAgent(NodeLog log)
+{
+    public static readonly TimeSpan Interval = TimeSpan.FromSeconds(1);
+
+    [AgentNode(Start = true)]
+    public NodeResult<TickState> Tick(TickState state, AgentContext context)
+    {
+        log.Note(context.Revoked.Count == 0 ? $"tick {state.Ticks}" : $"tick {state.Ticks} without {string.Join(",", context.Revoked)}");
+        return state.Ticks < state.Limit ? Delay(Interval, Next.Tick(state with { Ticks = state.Ticks + 1 })) : Complete(state);
+    }
+}
+
+/// <summary>Completes at once. Its serializer is <see cref="CamelTestJson"/>.</summary>
+[Agent("camel")]
+public partial class CamelAgent
+{
+    [AgentNode(Start = true)]
+    public NodeResult<RouteState> Start(RouteState state) => Complete(state);
 }

@@ -1,3 +1,4 @@
+using System.Text.Json;
 using BackWave.Storage;
 
 namespace BackWave.Pro.Agents;
@@ -26,6 +27,12 @@ internal abstract record SlotWork
     public sealed record Release(DateTimeOffset Until, Route Then) : SlotWork;
 
     /// <summary>
+    /// A waiting slot: it takes a signal on <paramref name="WaitKey"/> or times out at
+    /// <paramref name="Deadline"/>, and then runs <paramref name="Then"/>, or it holds.
+    /// </summary>
+    public sealed record Wait(string WaitKey, DateTimeOffset? Deadline, Route Then) : SlotWork;
+
+    /// <summary>
     /// A slot whose parent's committed output ended the run: a stale attempt of the parent appended it, then
     /// a retry completed or failed, or a join whose fork ended without committing. It succeeds with no output
     /// and appends nothing.
@@ -45,7 +52,9 @@ internal static class AgentRuns
             (_, null, SlotOutput.Released r) => new SlotWork.RunNode(r.Then.Node, r.Then.State),
             (_, null, SlotOutput.FannedOut f) => new SlotWork.Fork(f.Branches, f.Then),
             (_, null, SlotOutput.Delayed d) => new SlotWork.Release(d.Until, d.Then),
-            (_, null, SlotOutput.Completed or SlotOutput.Failed or null) => new SlotWork.NoOp(),
+            (_, null, SlotOutput.Suspended w) => new SlotWork.Wait(w.WaitKey, w.Deadline, w.Then),
+            (_, null, SlotOutput.Held h) => new SlotWork.Wait(h.WaitKey, h.Deadline, h.Then),
+            (_, null, SlotOutput.Completed or SlotOutput.Failed or SlotOutput.Ended or null) => new SlotWork.NoOp(),
             (var fork, null, SlotOutput.Forked f) => new SlotWork.RunNode(f.Then.Node, f.Then.State, fork, [.. f.Branches.Select(b => b.Name)]),
             (_, { } name, SlotOutput.Forked f) when f.Branches.FirstOrDefault(b => b.Name == name) is { } branch
                 => new SlotWork.RunBranch(name, branch.Node, branch.State),
@@ -70,18 +79,28 @@ internal static class AgentRuns
             [.. f.Branches.Select(b => new BranchRoute(b.Name, b.Node, StateAddress.Of(runKey, b.State)))],
             new Route(f.Then, StateAddress.Of(runKey, f.ThenState))),
         NodeStep.Delay d => new SlotOutput.Delayed(node, d.Until, new Route(d.Next, StateAddress.Of(runKey, d.State))),
+        NodeStep.Suspend w => new SlotOutput.Suspended(node, w.WaitKey, w.Deadline, new Route(node, StateAddress.Of(runKey, w.State))),
         NodeStep.Complete c => new SlotOutput.Completed(node, StateAddress.Of(runKey, c.State)),
         NodeStep.Fail f => new SlotOutput.Failed(node, input, f.Reason),
         _ => throw new InvalidOperationException($"Unknown node step {step.GetType().Name}."),
     };
 
+    /// <summary>How a node-start decision ends the run, or null when the node runs.</summary>
+    public static RunEnd? EndOf(AgentControlDecision decision) => decision.Mode switch
+    {
+        AgentControlMode.Cancel => RunEnd.Cancelled,
+        AgentControlMode.Drain => RunEnd.Drained,
+        _ => null,
+    };
+
     /// <summary>True when a node's output needs the one due-now successor that carries the run on.</summary>
     public static bool AppendsSuccessor(SlotOutput output)
-        => output is SlotOutput.Continued or SlotOutput.FannedOut or SlotOutput.Delayed;
+        => output is SlotOutput.Continued or SlotOutput.FannedOut or SlotOutput.Delayed or SlotOutput.Suspended;
 
     /// <summary>True when a slot's committed output carries the run on to the slot it appended.</summary>
     public static bool CarriesTheRunOn(SlotOutput? output)
-        => output is SlotOutput.Continued or SlotOutput.FannedOut or SlotOutput.Delayed or SlotOutput.Forked or SlotOutput.Released;
+        => output is SlotOutput.Continued or SlotOutput.FannedOut or SlotOutput.Delayed or SlotOutput.Forked or SlotOutput.Released
+            or SlotOutput.Suspended or SlotOutput.Held;
 
     /// <summary>The one successor of <paramref name="slotId"/>, due at <paramref name="due"/>, gated on its success, with a lineage id.</summary>
     public static NewJob Successor(Guid slotId, ReadOnlySpan<byte> rawSeed, string queue, JobTags tags, DateTimeOffset due)
@@ -124,11 +143,20 @@ internal static class AgentRuns
         (JobState.Succeeded, SlotOutput.Completed c) => new BranchResult.Completed(c.State),
         (JobState.Succeeded, SlotOutput.Failed f) => new BranchResult.Failed(f.Reason),
         (JobState.DeadLettered or JobState.Quarantined, _) => new BranchResult.Failed($"The branch ended {branch.State}: {branch.TerminalCause}"),
-        (JobState.Cancelled, _) => new BranchResult.Skipped(),
+        (JobState.Cancelled, _) or (JobState.Succeeded, SlotOutput.Ended) => new BranchResult.Skipped(),
         _ => throw new InvalidOperationException($"Branch slot {branch.JobId} is {branch.State} with output {output?.GetType().Name}, which a join cannot read."),
     };
 
-    /// <summary>The run's index rows: its scope attributes and the reserved keys that find it by run, deployment, and definition.</summary>
+    /// <summary>The root slot of <paramref name="graph"/> and the seed of its run, or null when the workflow is not an agent run.</summary>
+    public static (JobRecord Root, AgentSeed Seed)? Root(WorkflowGraph graph)
+    {
+        var gated = graph.Edges.Select(e => e.Child).ToHashSet();
+        return graph.Members.FirstOrDefault(m => m.WireName == AgentSlot.WireName && !gated.Contains(m.JobId)) is { } root
+            ? (root, JsonSerializer.Deserialize(AgentSlot.RawSeed(root.Payload), AgentJson.Default.AgentSeed)!)
+            : null;
+    }
+
+    /// <summary>The run's index rows: its scope attributes and the reserved keys that find it by run, deployment, definition, and as one of every run.</summary>
     public static IReadOnlyList<RunAttribute> IndexRows(AgentSeed seed)
         =>
         [
@@ -136,7 +164,15 @@ internal static class AgentRuns
             new(ReservedKeys.Run, seed.RunId.ToString("D")),
             new(ReservedKeys.Deployment, seed.Deployment),
             new(ReservedKeys.Definition, seed.Definition),
+            new(ReservedKeys.All, "*"),
         ];
+
+    /// <summary>
+    /// The facts the controls match <paramref name="seed"/>'s run on, at <paramref name="execution"/>, which
+    /// continues from <paramref name="parent"/> and, before it, <paramref name="passedThrough"/>.
+    /// </summary>
+    public static ControlSubject Subject(AgentSeed seed, Guid? execution, Guid? parent, IReadOnlyCollection<Guid>? passedThrough = null)
+        => new(seed.RunId, execution, parent, passedThrough ?? [], seed.Deployment, seed.Definition, seed.Attributes, [], seed.StartEpoch);
 
     /// <summary>The Keyed Tags every slot of the run carries: its scope attributes, for display only.</summary>
     public static JobTags Tags(AgentSeed seed) => JobTags.From(seed.Attributes.Select(pair => JobTag.Keyed(pair.Key, pair.Value)));
@@ -158,9 +194,13 @@ internal static class AgentRuns
         while (true)
         {
             work = Resolve(current.Payload, seed, startNode, current.Payload.Parent is { } parent ? slots[parent].Output : null);
-            if (work is SlotWork.RunNode run)
+            if (work is SlotWork.RunNode run && current.Output is not SlotOutput.Ended)
             {
                 history.Add(new AgentNodeExecution(current.Job.JobId, run.Node));
+            }
+            else if (work is SlotWork.Wait woke && current.Output is not (null or SlotOutput.Held or SlotOutput.Ended))
+            {
+                history.Add(new AgentNodeExecution(current.Job.JobId, woke.Then.Node));
             }
             switch (current.Output)
             {
@@ -175,6 +215,9 @@ internal static class AgentRuns
                     break;
                 case SlotOutput.Delayed d:
                     state = d.Then.State;
+                    break;
+                case SlotOutput.Suspended w:
+                    state = w.Then.State;
                     break;
                 case SlotOutput.Forked f:
                     foreach (var branch in f.Branches)
@@ -201,11 +244,15 @@ internal static class AgentRuns
         {
             (JobState.Succeeded, SlotOutput.Completed) => (AgentRunStatus.Completed, null, null),
             (JobState.Succeeded, SlotOutput.Failed f) => (AgentRunStatus.Failed, f.Reason, null),
+            (JobState.Succeeded, SlotOutput.Ended e) => (e.End == RunEnd.Drained ? AgentRunStatus.Drained : AgentRunStatus.Cancelled, null, null),
             (JobState.DeadLettered or JobState.Quarantined, _) => (AgentRunStatus.Failed,
                 $"{(work is SlotWork.RunNode n ? $"Node '{n.Node}'" : "A pass-through slot")} ended {last.State}: {last.TerminalCause}", null),
             (JobState.Cancelled, _) => (AgentRunStatus.Cancelled, (string?)null, (AgentWait?)null),
             (JobState.Scheduled, _) when delayed && last.Attempt == 0 && last.DueTime > now
                 => (AgentRunStatus.Waiting, null, new AgentWait(AgentWaitReason.Delay, last.DueTime)),
+            (JobState.Scheduled, null) when work is SlotWork.Wait waiting && current.Payload.Parent is { } holder
+                && slots[holder].Output is SlotOutput.Held && last.Attempt == 0 && last.DueTime > now
+                => (AgentRunStatus.Waiting, null, new AgentWait(AgentWaitReason.Signal, waiting.Deadline, waiting.WaitKey)),
             _ => (AgentRunStatus.Running, null, null),
         };
         return new RunProjection(status, reason, wait, state, history);
@@ -218,11 +265,15 @@ internal sealed record RunSlot(JobRecord Job, AgentSlot Payload, SlotOutput? Out
 /// <summary>The run index keys BackWave writes at run start. They start with <c>$</c>, so no scope attribute can collide.</summary>
 internal static class ReservedKeys
 {
-    public const string Run = "$run";
+    public const string Run = RunAttribute.RunKey;
 
     public const string Deployment = "$deployment";
 
     public const string Definition = "$definition";
+
+    public const string Capability = "$cap";
+
+    public const string All = "$all";
 }
 
 internal sealed record RunProjection(

@@ -39,13 +39,25 @@ public sealed class AgentGeneratorTests
                 public NodeResult<S> Pause(S state) => state.N > 0
                     ? Delay(System.TimeSpan.FromMinutes(state.N), Next.First(state))
                     : Delay(System.DateTimeOffset.UnixEpoch, Next.Second(state));
+
+                [AgentNode]
+                public NodeResult<S> Ask(S state, AgentContext context) => context.Signal<Go>() is { } go
+                    ? Next.First(state with { N = go.Steps })
+                    : state.N > 0 ? Suspend.For<Go>(state, System.TimeSpan.FromDays(1)) : Suspend.For<Go>(state);
             }
+
+            [AgentSignal("go")]
+            public sealed partial record Go(int Steps);
 
             public static class Probe
             {
                 public static AgentDefinition Read() => Read<DemoAgent>();
 
+                public static string Name() => NameOf<Go>();
+
                 private static AgentDefinition Read<T>() where T : IAgent<S> => T.Definition;
+
+                private static string NameOf<T>() where T : IAgentSignal => T.SignalName;
             }
             """);
 
@@ -110,6 +122,7 @@ public sealed class AgentGeneratorTests
     [InlineData("private readonly string Resolve = \"\";")]
     [InlineData("public void Fail() { }")]
     [InlineData("private sealed class Definition;")]
+    [InlineData("public static int Suspend() => 0;")]
     public void AnyMemberWithAReservedName_ReportsBW0022(string member)
     {
         var diagnostic = Assert.Single(Run(Usings + """
@@ -124,6 +137,63 @@ public sealed class AgentGeneratorTests
         Assert.Equal("BW0022", diagnostic.Id);
         Assert.StartsWith("Member '", diagnostic.GetMessage(), StringComparison.Ordinal);
         Assert.Contains("Rename it", diagnostic.GetMessage(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ASignalRecord_GetsItsNameFromTheAttribute()
+    {
+        var (generator, compilation) = Run(Usings + """
+            [AgentSignal("approve-scope")]
+            public sealed partial record ApproveScope(bool Approved);
+
+            public static class Probe
+            {
+                public static string Name() => NameOf<ApproveScope>();
+
+                private static string NameOf<T>() where T : IAgentSignal => T.SignalName;
+            }
+            """);
+
+        Assert.Empty(generator);
+        Assert.DoesNotContain(compilation, d => d.Severity == DiagnosticSeverity.Error);
+    }
+
+    [Theory]
+    [InlineData("[AgentSignal(\"x\")] public sealed record NotPartial(int A);", "must be partial")]
+    [InlineData("[AgentSignal(\"x\")] public partial class NotARecord;", "must be a record class")]
+    [InlineData("[AgentSignal(\"x\")] public partial record struct Value(int A);", "must be a record class")]
+    [InlineData("[AgentSignal(\"x\")] public partial record Generic<T>(T A);", "non-generic")]
+    [InlineData("public partial class Outer { [AgentSignal(\"x\")] public partial record Inner; }", "non-nested")]
+    [InlineData("[AgentSignal(\"\")] public partial record Empty;", "signal name of 1 to 128")]
+    public void AnInvalidSignal_ReportsBW0024(string declaration, string reason)
+    {
+        var diagnostic = Assert.Single(Run(Usings + declaration).Generator);
+
+        Assert.Equal("BW0024", diagnostic.Id);
+        Assert.Contains(reason, diagnostic.GetMessage(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void TwoSignalsWithOneName_WarnBW0025OnEach_SinceTwoAgentsMayEachListOne()
+    {
+        var diagnostics = Run(Usings + """
+            [AgentSignal("approve")] public sealed partial record Approve(bool Yes);
+            [AgentSignal("approve")] public sealed partial record AlsoApprove(string By);
+            [AgentSignal("reject")] public sealed partial record Reject(string Why);
+            """).Generator;
+
+        Assert.Equal(2, diagnostics.Count);
+        Assert.All(diagnostics, d => Assert.Equal(("BW0025", DiagnosticSeverity.Warning), (d.Id, d.Severity)));
+        Assert.Contains(diagnostics, d => d.GetMessage().Contains("'Approve'", StringComparison.Ordinal) && d.GetMessage().Contains("AlsoApprove", StringComparison.Ordinal));
+        Assert.Contains(diagnostics, d => d.GetMessage().Contains("'AlsoApprove'", StringComparison.Ordinal) && d.GetMessage().Contains("Approve", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void ASignalNameLongerThanAWaitKey_ReportsBW0024()
+    {
+        var diagnostic = Assert.Single(Run(Usings + $"[AgentSignal(\"{new string('n', 129)}\")] public partial record Long;").Generator);
+
+        Assert.Equal("BW0024", diagnostic.Id);
     }
 
     [Fact]

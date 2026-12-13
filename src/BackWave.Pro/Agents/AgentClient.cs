@@ -1,5 +1,7 @@
 using System.Text.Json;
+using BackWave.Operations;
 using BackWave.Storage;
+using Microsoft.Extensions.Logging;
 
 namespace BackWave.Pro.Agents;
 
@@ -11,8 +13,16 @@ public interface IAgentClient
     /// <typeparam name="TState">The agent's state type.</typeparam>
     /// <param name="state">The state the start node receives.</param>
     /// <param name="options">Who starts the run and what it is about, or null.</param>
-    /// <param name="cancellationToken">Cancels the start.</param>
-    /// <returns>The new run's id.</returns>
+    /// <param name="cancellationToken">Cancels the start until the run is stored.</param>
+    /// <returns>
+    /// The new run's id, once the run is stored, even when a later step of the start fails. When a cancel of
+    /// the run's scope commits while the run starts, the run is cancelled at once and reads Cancelled; if that
+    /// check fails, it is logged, and the cancel's second sweep or a node start ends the run.
+    /// </returns>
+    /// <exception cref="AgentStartRefusedException">
+    /// A cancel, quarantine, disable, or drain control matches the run. The controls are read fresh, not from
+    /// this process's copy. Nothing of the run is stored.
+    /// </exception>
     /// <exception cref="InvalidOperationException">
     /// The agent is not registered, the store lacks an Agents capability, or the store rejected the run.
     /// Nothing of the run is stored.
@@ -39,7 +49,67 @@ public interface IAgentClient
     /// No agent run has this id, the run's agent is not registered in this host, or the store does not keep state blobs.
     /// </exception>
     ValueTask<AgentRun> WaitAsync(Guid runId, TimeSpan? pollInterval = null, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Posts <paramref name="signal"/> to a run, serialized with the run's own agent's
+    /// <c>JsonSerializerContext</c>. A node that suspended for a <typeparamref name="TSignal"/> takes it and
+    /// runs again; a signal that comes before the run suspends waits in the run's inbox for
+    /// <see cref="AgentsBuilder.SignalRetention"/>; once it expires untaken, a post with its dedupe key posts it
+    /// again. Each signal is taken once. A repeat with the same
+    /// <paramref name="dedupeKey"/> and the same content is harmless, so a sender can retry until it gets an
+    /// answer. The controls are read fresh, not from this process's copy.
+    /// </summary>
+    /// <typeparam name="TSignal">An <see cref="AgentSignalAttribute"/> record.</typeparam>
+    /// <param name="runId">The run to signal.</param>
+    /// <param name="signal">The signal.</param>
+    /// <param name="dedupeKey">The sender's key for this signal, 1 to 128 characters, unique per run.</param>
+    /// <param name="sender">Who sends the signal, or null. Stored with the signal as the poster states it.</param>
+    /// <param name="cancellationToken">Cancels the post.</param>
+    /// <returns>What happened to the signal.</returns>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="dedupeKey"/> is empty or too long, or the serialized signal is larger than the store's
+    /// <c>MaxSignalPayloadBytes</c>. Nothing is stored.
+    /// </exception>
+    /// <exception cref="InvalidOperationException">
+    /// The id is a workflow that is not an agent run, the run's agent is not registered in this host, or it
+    /// does not list <typeparamref name="TSignal"/> in its <c>JsonSerializerContext</c>. Nothing is stored.
+    /// </exception>
+    ValueTask<AgentSignalResult> SignalAsync<TSignal>(
+        Guid runId, TSignal signal, string dedupeKey, string? sender = null, CancellationToken cancellationToken = default)
+        where TSignal : class, IAgentSignal;
 }
+
+/// <summary>What <see cref="IAgentClient.SignalAsync{TSignal}"/> did with a signal.</summary>
+public enum AgentSignalResult
+{
+    /// <summary>The run's inbox took the signal, and a node that waits for it runs.</summary>
+    Posted,
+
+    /// <summary>The run already has this signal, with the same dedupe key and content. The waiting node is woken again.</summary>
+    AlreadyPresent,
+
+    /// <summary>The run already has a signal with this dedupe key and other content. Nothing changed.</summary>
+    Conflict,
+
+    /// <summary>The run already holds the most signals it may hold that no node has taken. Nothing changed.</summary>
+    InboxFull,
+
+    /// <summary>No run has this id, or the run has ended or was cancelled. Nothing changed.</summary>
+    RunEnded,
+
+    /// <summary>The app's <see cref="AgentsBuilder.CheckSignal"/> rejected the signal. Nothing changed.</summary>
+    Rejected,
+
+    /// <summary>A cancel control matches the run, so it takes no more signals. Nothing changed.</summary>
+    Refused,
+}
+
+/// <summary>A signal that <see cref="IAgentClient.SignalAsync{TSignal}"/> is about to post, as <see cref="AgentsBuilder.CheckSignal"/> sees it.</summary>
+/// <param name="RunId">The run the signal is for.</param>
+/// <param name="Signal">The signal's name.</param>
+/// <param name="DedupeKey">The sender's key for the signal.</param>
+/// <param name="Sender">Who the poster says sends the signal, or null.</param>
+public sealed record AgentSignalRequest(Guid RunId, string Signal, string DedupeKey, string? Sender);
 
 /// <summary>Who starts a run and what it is about.</summary>
 public sealed record AgentStartOptions
@@ -69,8 +139,11 @@ public enum AgentRunStatus
     /// <summary>A node failed the run, or a node kept failing until its attempts ran out.</summary>
     Failed,
 
-    /// <summary>A node of the run was cancelled.</summary>
+    /// <summary>A node of the run was cancelled, or a cancel control ended the run.</summary>
     Cancelled,
+
+    /// <summary>A drain control ended the run before its next node.</summary>
+    Drained,
 }
 
 /// <summary>Why a run waits.</summary>
@@ -78,12 +151,16 @@ public enum AgentWaitReason
 {
     /// <summary>A node delayed the run.</summary>
     Delay,
+
+    /// <summary>A node suspended the run until a signal comes.</summary>
+    Signal,
 }
 
 /// <summary>What a waiting run waits for.</summary>
 /// <param name="Reason">Why it waits.</param>
-/// <param name="Until">When the wait ends.</param>
-public sealed record AgentWait(AgentWaitReason Reason, DateTimeOffset Until);
+/// <param name="Until">When the wait ends without a signal, or null when it waits until the signal comes.</param>
+/// <param name="WaitKey">For a signal, the name of the signal the run waits for.</param>
+public sealed record AgentWait(AgentWaitReason Reason, DateTimeOffset? Until, string? WaitKey = null);
 
 /// <summary>One node execution of a run: the slot that ran it, the node, and the fan-out branch it ran in.</summary>
 /// <param name="ExecutionId">The node execution, the same across its attempts.</param>
@@ -122,7 +199,8 @@ public sealed record AgentRun
     public required JsonElement State { get; init; }
 }
 
-internal sealed class AgentClient(IJobStore store, TimeProvider clock, AgentCatalog catalog, IAgentEntropy entropy) : IAgentClient
+internal sealed class AgentClient(
+    IJobStore store, TimeProvider clock, AgentCatalog catalog, IAgentEntropy entropy, ILogger<AgentClient> logger) : IAgentClient
 {
     public async ValueTask<Guid> StartAsync<TAgent, TState>(
         TState state, AgentStartOptions? options = null, CancellationToken cancellationToken = default)
@@ -139,10 +217,16 @@ internal sealed class AgentClient(IJobStore store, TimeProvider clock, AgentCata
         var runKey = entropy.NewRunKey();
         var stateBytes = agent.Serialize(state);
         var definition = agent.Definition;
+        var controls = await ((IAgentControlStore)store).ReadControlsAsync(cancellationToken).ConfigureAwait(false);
         var seed = new AgentSeed(
             runId, definition.Name, definition.Version, catalog.Deployment, definition.Name,
-            options?.Principal, options?.Subject, options?.Attributes ?? ScopeAttributes.Empty, StartEpoch: 0, now, runKey,
+            options?.Principal, options?.Subject, options?.Attributes ?? ScopeAttributes.Empty, controls.Epoch, now, runKey,
             StateAddress.Of(runKey, stateBytes));
+        var decision = AgentControlRules.Decide(ControlPoint.RunStart, AgentRuns.Subject(seed, null, null), controls.Active);
+        if (decision.Mode != AgentControlMode.Proceed)
+        {
+            throw new AgentStartRefusedException(definition.Name, decision);
+        }
         var rawSeed = JsonSerializer.SerializeToUtf8Bytes(seed, AgentJson.Default.AgentSeed);
 
         var root = new NewJob(entropy.NewRootSlotId(), AgentSlot.WireName, AgentSlot.Payload(null, rawSeed), catalog.Queue, now)
@@ -152,23 +236,51 @@ internal sealed class AgentClient(IJobStore store, TimeProvider clock, AgentCata
         var started = await index.StartRunAsync(
             new WorkflowDefinition { WorkflowId = runId, Name = definition.Name, Members = [root] },
             now, seed.Input.Bytes, stateBytes, AgentRuns.IndexRows(seed), cancellationToken: cancellationToken).ConfigureAwait(false);
-        return started is WorkflowEnqueueResult.Ok
-            ? runId
-            : throw new InvalidOperationException($"Starting agent run {runId} returned {started}.");
+        if (started is not WorkflowEnqueueResult.Ok)
+        {
+            throw new InvalidOperationException($"Starting agent run {runId} returned {started}.");
+        }
+        try
+        {
+            await CancelIfACancelCameFirstAsync(seed, controls.Epoch).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            AgentLog.StartCancelCheckFailed(logger, exception, runId);
+        }
+        return runId;
+    }
+
+    /// <summary>
+    /// Cancels the run just started when a cancel of its scope committed between the start's read of the
+    /// controls and its commit. The cancel's sweep may have paged the scope before the run was in it. The run
+    /// has committed, so the caller's token no longer stops this.
+    /// </summary>
+    private async ValueTask CancelIfACancelCameFirstAsync(AgentSeed seed, long readAt)
+    {
+        var controls = (IAgentControlStore)store;
+        if (await controls.ReadControlEpochAsync(CancellationToken.None).ConfigureAwait(false) == readAt)
+        {
+            return;
+        }
+        var subject = AgentRuns.Subject(seed, null, null);
+        var cancel = (await controls.ReadControlsAsync(CancellationToken.None).ConfigureAwait(false)).Active
+            .FirstOrDefault(row => row.Verb == ControlVerb.Cancel
+                && AgentControlRules.Decide(ControlPoint.RunStart, subject, [row]).Mode == AgentControlMode.Cancel);
+        if (cancel is not null)
+        {
+            await new BackWaveOperator(store, clock).CancelWorkflowAsync(seed.RunId, cancel.Actor, cancellationToken: CancellationToken.None)
+                .ConfigureAwait(false);
+        }
     }
 
     public async ValueTask<AgentRun?> GetRunAsync(Guid runId, CancellationToken cancellationToken = default)
     {
-        if (await store.GetWorkflowAsync(runId, cancellationToken).ConfigureAwait(false) is not { } graph)
+        if (await store.GetWorkflowAsync(runId, cancellationToken).ConfigureAwait(false) is not { } graph
+            || AgentRuns.Root(graph) is not (var root, var seed))
         {
             return null;
         }
-        var gated = graph.Edges.Select(e => e.Child).ToHashSet();
-        if (graph.Members.FirstOrDefault(m => m.WireName == AgentSlot.WireName && !gated.Contains(m.JobId)) is not { } root)
-        {
-            return null;
-        }
-        var seed = JsonSerializer.Deserialize(AgentSlot.RawSeed(root.Payload), AgentJson.Default.AgentSeed)!;
         var startNode = catalog.Find(seed.Definition).Definition.StartNode;
 
         var slots = new Dictionary<Guid, RunSlot>();
@@ -194,6 +306,59 @@ internal sealed class AgentClient(IJobStore store, TimeProvider clock, AgentCata
             Wait = projection.Wait,
             History = projection.History,
             State = document.RootElement.Clone(),
+        };
+    }
+
+    public async ValueTask<AgentSignalResult> SignalAsync<TSignal>(
+        Guid runId, TSignal signal, string dedupeKey, string? sender = null, CancellationToken cancellationToken = default)
+        where TSignal : class, IAgentSignal
+    {
+        ArgumentNullException.ThrowIfNull(signal);
+        if (!AgentCatalog.HasCapabilities(store))
+        {
+            throw AgentCatalog.MissingCapability(store);
+        }
+        if (await store.GetWorkflowAsync(runId, cancellationToken).ConfigureAwait(false) is not { } graph)
+        {
+            return AgentSignalResult.RunEnded;
+        }
+        var (_, seed) = AgentRuns.Root(graph) ?? throw new InvalidOperationException($"Workflow {runId} is not an agent run, so it takes no signal.");
+        var info = catalog.Find(seed.Definition).FindSignalTypeInfo<TSignal>() ?? throw new InvalidOperationException(
+            $"Agent '{seed.Definition}' of run {runId} does not list signal {typeof(TSignal).Name} in its JsonSerializerContext. " +
+            $"Add [JsonSerializable(typeof({typeof(TSignal).Name}))] to the context of the agent that waits for it.");
+        var payload = JsonSerializer.SerializeToUtf8Bytes(signal, info);
+        var controls = await ((IAgentControlStore)store).ReadControlsAsync(cancellationToken).ConfigureAwait(false);
+        if (AgentControlRules.Decide(ControlPoint.SignalAccept, AgentRuns.Subject(seed, null, null), controls.Active).Mode == AgentControlMode.Cancel)
+        {
+            return AgentSignalResult.Refused;
+        }
+        if (catalog.CheckSignal is { } check
+            && !await check(new AgentSignalRequest(runId, TSignal.SignalName, dedupeKey, sender), cancellationToken).ConfigureAwait(false))
+        {
+            return AgentSignalResult.Rejected;
+        }
+        var now = clock.GetUtcNow();
+        var posted = await ((ISignalInboxStore)store).PostSignalAsync(
+            new SignalPost
+            {
+                RunId = runId,
+                WorkflowId = runId,
+                SignalId = Guid.NewGuid(),
+                WaitKey = TSignal.SignalName,
+                DedupeKey = dedupeKey,
+                Payload = payload,
+                Sender = sender,
+                ExpiresAt = now + catalog.SignalRetention,
+            },
+            now, cancellationToken: cancellationToken).ConfigureAwait(false);
+        return posted switch
+        {
+            SignalPostResult.Posted => AgentSignalResult.Posted,
+            SignalPostResult.AlreadyPresent => AgentSignalResult.AlreadyPresent,
+            SignalPostResult.Conflict => AgentSignalResult.Conflict,
+            SignalPostResult.InboxFull => AgentSignalResult.InboxFull,
+            SignalPostResult.RunEnded => AgentSignalResult.RunEnded,
+            _ => throw new InvalidOperationException($"Posting a signal to agent run {runId} returned {posted}."),
         };
     }
 

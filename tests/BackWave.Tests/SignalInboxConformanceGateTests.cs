@@ -1,0 +1,472 @@
+using System.Data;
+using System.Data.Common;
+using BackWave.Conformance;
+using BackWave.Storage;
+using BackWave.Storage.InMemory;
+using Xunit.Abstractions;
+using Xunit.Sdk;
+
+namespace BackWave.Tests;
+
+/// <summary>
+/// Proves the signal inbox clauses can fail. Each planted fault breaks one guarantee of an otherwise correct
+/// store and must turn its clause red; the same store with no fault passes every clause, so each red comes
+/// from the planted fault alone. A store without the capability skips the clauses and says so.
+/// </summary>
+public sealed class SignalInboxConformanceGateTests
+{
+    public enum Fault
+    {
+        None,
+        NeverClaims,
+        ClaimsAgainOnEveryCall,
+        DedupesByKeyOnly,
+        IgnoresTheCap,
+        PostsToAnEndedRun,
+        HoldsAfterTheCancelMark,
+        DoesNotWake,
+        TimesOutEarly,
+        CountsALateSignal,
+        ClaimsAnExpiredSignal,
+        DecidesForASlotThatIsNotLeased,
+        ClaimsForACancelRequestedSlot,
+        KeepsRowsAfterPurge,
+        KeepsHoldsAfterPurge,
+        DeletesRowsWhileTheRunWaits,
+        IgnoresTheCallersTransaction,
+        WakesOnlyTheHoldsItSawAtTheCall,
+        RacesConcurrentClaims,
+        AcceptsAnOversizedPayload,
+        ForgetsATimeout,
+        TimesOutACancelRequestedSlot,
+        WakesOnARepeatOfAConsumedSignal,
+        AuditsTheWake,
+        CountsAnExpiredSignalTowardTheCap,
+        KeysTheRunOnTheWorkflow,
+        FailsTheCommitOfARepeatInOneTransaction,
+        DedupesAnExpiredSignal,
+    }
+
+    private static readonly Dictionary<string, Func<ConformanceSuite, Task>> Clauses = new()
+    {
+        ["early signal"] = s => s.Clause_5_17_SignalInbox_AnEarlySignal_IsClaimedWhenTheSlotDecides(),
+        ["keyed by slot"] = s => s.Clause_5_17_SignalInbox_ADecision_IsKeyedByTheSlot_AndReadBackOnEveryCall(),
+        ["dedupe"] = s => s.Clause_5_17_SignalInbox_ARepeatIsAlreadyPresent_AndAChangedPayloadConflicts(),
+        ["cap"] = s => s.Clause_5_17_SignalInbox_ThePendingSignalPastTheCap_IsInboxFull(),
+        ["ended run"] = s => s.Clause_5_17_SignalInbox_AnEndedRun_TakesNoSignalAndNoHold(),
+        ["expired cap"] = s => s.Clause_5_17_SignalInbox_AnExpiredSignal_DoesNotCountTowardTheCap(),
+        ["per run"] = s => s.Clause_5_17_SignalInbox_DedupeAndTheCap_SpanEveryWorkflowOfTheRun(),
+        ["wake"] = s => s.Clause_5_17_SignalInbox_APost_WakesTheWaitingSuccessor_AndARepeatWakesOnlyWhileItsSignalIsPending(),
+        ["deadline"] = s => s.Clause_5_17_SignalInbox_TheDeadline_TimesOutAtItNotBefore_AndCountsOnlySignalsReceivedByIt(),
+        ["timeout"] = s => s.Clause_5_17_SignalInbox_ATimeout_IsReadBackOnEveryCall_EvenAfterAQualifyingSignalLands(),
+        ["expiry"] = s => s.Clause_5_17_SignalInbox_AnExpiredSignal_IsNeverClaimed(),
+        ["expired dedupe"] = s => s.Clause_5_17_SignalInbox_AnExpiredSignalNoSlotTook_IsAbsentForDedupe(),
+        ["live slot"] = s => s.Clause_5_17_SignalInbox_ASlotThatIsNotLeased_DecidesNothing_AndOneWithAPendingCancel_EndsTheRun(),
+        ["purge"] = s => s.Clause_5_17_SignalInbox_AWaitingRun_KeepsItsRowsUntilItsLastMemberIsPurged(),
+        ["caller transaction"] = s => s.Clause_5_17_SignalInbox_APostCommitsAndRollsBackWithTheCallersTransaction(),
+        ["repeat in a transaction"] = s => s.Clause_5_17_SignalInbox_ARepeatInTheSameCallersTransaction_IsAlreadyPresent_AndCommits(),
+        ["racing decision"] = s => s.Clause_5_17_SignalInbox_APostOpenInACallerTransaction_NeverLosesTheWakeOfARacingDecision(),
+        ["concurrent claims"] = s => s.Clause_5_17_SignalInbox_ConcurrentDecisions_ClaimASignalOnce(),
+        ["bounds"] = s => s.Clause_5_17_SignalInbox_APayloadOrKeyOverItsBound_IsRejected(),
+    };
+
+    public static TheoryData<Fault, string> PlantedFaults => new()
+    {
+        { Fault.NeverClaims, "early signal" },
+        { Fault.ClaimsAgainOnEveryCall, "keyed by slot" },
+        { Fault.DedupesByKeyOnly, "dedupe" },
+        { Fault.IgnoresTheCap, "cap" },
+        { Fault.PostsToAnEndedRun, "ended run" },
+        { Fault.HoldsAfterTheCancelMark, "ended run" },
+        { Fault.DoesNotWake, "wake" },
+        { Fault.TimesOutEarly, "deadline" },
+        { Fault.CountsALateSignal, "deadline" },
+        { Fault.ClaimsAnExpiredSignal, "expiry" },
+        { Fault.DecidesForASlotThatIsNotLeased, "live slot" },
+        { Fault.ClaimsForACancelRequestedSlot, "live slot" },
+        { Fault.KeepsRowsAfterPurge, "purge" },
+        { Fault.KeepsHoldsAfterPurge, "purge" },
+        { Fault.DeletesRowsWhileTheRunWaits, "purge" },
+        { Fault.IgnoresTheCallersTransaction, "caller transaction" },
+        { Fault.WakesOnlyTheHoldsItSawAtTheCall, "racing decision" },
+        { Fault.RacesConcurrentClaims, "concurrent claims" },
+        { Fault.AcceptsAnOversizedPayload, "bounds" },
+        { Fault.ForgetsATimeout, "timeout" },
+        { Fault.TimesOutACancelRequestedSlot, "live slot" },
+        { Fault.WakesOnARepeatOfAConsumedSignal, "wake" },
+        { Fault.AuditsTheWake, "wake" },
+        { Fault.CountsAnExpiredSignalTowardTheCap, "expired cap" },
+        { Fault.KeysTheRunOnTheWorkflow, "per run" },
+        { Fault.FailsTheCommitOfARepeatInOneTransaction, "repeat in a transaction" },
+        { Fault.DedupesAnExpiredSignal, "expired dedupe" },
+    };
+
+    public static TheoryData<string> EveryClause => [.. Clauses.Keys];
+
+    [Theory]
+    [MemberData(nameof(PlantedFaults))]
+    public async Task APlantedFault_TurnsItsClauseRed(Fault fault, string clause)
+    {
+        var suite = new PlantedSuite(fault);
+
+        await Assert.ThrowsAnyAsync<XunitException>(() => Clauses[clause](suite));
+    }
+
+    [Theory]
+    [MemberData(nameof(EveryClause))]
+    public async Task TheUnfaultedStore_PassesEveryClause(string clause)
+    {
+        var output = new RecordingOutput();
+
+        await Clauses[clause](new PlantedSuite(Fault.None, output));
+
+        Assert.Empty(output.Lines);
+    }
+
+    [Theory]
+    [MemberData(nameof(EveryClause))]
+    public async Task AStoreWithoutTheCapability_SkipsEveryClause_AndSaysSo(string clause)
+    {
+        var output = new RecordingOutput();
+
+        await Clauses[clause](new WithoutSignalInbox(output));
+
+        var line = Assert.Single(output.Lines);
+        Assert.StartsWith("skipped: SignalInbox not declared", line);
+    }
+
+    [Fact]
+    public async Task DeclaringTheCapability_ForAStoreWithoutIt_FailsTheClause()
+    {
+        var suite = new WithoutSignalInbox(new RecordingOutput(), ConformanceCapabilities.SignalInbox);
+
+        var failure = await Assert.ThrowsAsync<FailException>(suite.Clause_5_17_SignalInbox_AnEarlySignal_IsClaimedWhenTheSlotDecides);
+
+        Assert.Contains(nameof(ISignalInboxStore), failure.Message);
+    }
+
+    [Fact]
+    public async Task AStoreWithTheCapability_ThatDoesNotDeclareIt_FailsTheClause()
+    {
+        var suite = new PlantedSuite(Fault.None, new RecordingOutput(), ConformanceCapabilities.None);
+
+        var failure = await Assert.ThrowsAsync<FailException>(suite.Clause_5_17_SignalInbox_AnEarlySignal_IsClaimedWhenTheSlotDecides);
+
+        Assert.Contains("does not declare SignalInbox", failure.Message);
+    }
+
+    private sealed class PlantedSuite(Fault fault, ITestOutputHelper? output = null, ConformanceCapabilities? capabilities = null)
+        : ConformanceSuite(output ?? new RecordingOutput())
+    {
+        protected override ConformanceCapabilities Capabilities => capabilities ?? ConformanceCapabilities.SignalInbox;
+
+        protected override ValueTask<IJobStore> CreateStoreAsync(JobHistoryPolicy historyPolicy)
+        {
+            var bounds = fault switch
+            {
+                Fault.IgnoresTheCap => StoreBounds.Default with { MaxPendingSignalsPerRun = 1_000 },
+                Fault.AcceptsAnOversizedPayload => StoreBounds.Default with { MaxSignalPayloadBytes = 1 << 20 },
+                _ => StoreBounds.Default,
+            };
+            return ValueTask.FromResult<IJobStore>(new PlantedInboxStore(new InMemoryJobStore(bounds, historyPolicy), fault));
+        }
+
+        protected override DbTransaction BeginTransaction(IJobStore store)
+            => new PlantedTransaction(((PlantedInboxStore)store).Memory.BeginTransaction());
+    }
+
+    private sealed class WithoutSignalInbox(ITestOutputHelper output, ConformanceCapabilities capabilities = ConformanceCapabilities.None)
+        : ConformanceSuite(output)
+    {
+        protected override ConformanceCapabilities Capabilities => capabilities;
+
+        protected override ValueTask<IJobStore> CreateStoreAsync(JobHistoryPolicy historyPolicy)
+            => ValueTask.FromResult<IJobStore>(new DelegatingJobStore(new InMemoryJobStore(historyPolicy: historyPolicy)));
+    }
+
+    /// <summary>A caller transaction over an In-Memory one that runs the planted store's deferred work after it commits.</summary>
+    private sealed class PlantedTransaction(InMemoryTransaction inner) : DbTransaction
+    {
+        public InMemoryTransaction Inner => inner;
+
+        public List<Func<Task>> AfterCommit { get; } = [];
+
+        public override IsolationLevel IsolationLevel => inner.IsolationLevel;
+
+        protected override DbConnection? DbConnection => null;
+
+        public override void Commit()
+        {
+            inner.Commit();
+            foreach (var action in AfterCommit)
+            {
+                action().GetAwaiter().GetResult();
+            }
+        }
+
+        public override void Rollback() => inner.Rollback();
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                inner.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+    }
+
+    /// <summary>
+    /// The In-Memory store's signal inbox with one planted fault. With <see cref="Fault.None"/> every call
+    /// forwards to the In-Memory store unchanged. Signals and holds a fault invents live in a shadow list that
+    /// the reads add to the store's own rows.
+    /// </summary>
+    private sealed class PlantedInboxStore(InMemoryJobStore memory, Fault fault) : DelegatingJobStore(memory), IJobStore, ISignalInboxStore
+    {
+        private readonly List<InboxSignal> _shadowSignals = [];
+        private readonly List<RunHold> _shadowHolds = [];
+        private readonly Dictionary<Guid, IReadOnlyList<InboxSignal>> _lastSeen = [];
+        private readonly Dictionary<Guid, IReadOnlyList<RunHold>> _lastSeenHolds = [];
+        private readonly HashSet<(DbTransaction, string)> _postedInTransaction = [];
+        private bool _purged;
+        private readonly TaskCompletionSource _twoRacersRead = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _racersThatRead;
+
+        public InMemoryJobStore Memory => memory;
+
+        StoreBounds IJobStore.Bounds => StoreBounds.Default;
+
+        public async ValueTask<SignalPostResult> PostSignalAsync(
+            SignalPost signal, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+        {
+            var inner = (transaction as PlantedTransaction)?.Inner ?? transaction;
+            switch (fault)
+            {
+                case Fault.KeysTheRunOnTheWorkflow:
+                    return await memory.PostSignalAsync(signal with { RunId = signal.WorkflowId }, now, inner, cancellationToken);
+                case Fault.CountsAnExpiredSignalTowardTheCap:
+                    var unconsumed = (await memory.ListSignalsAsync(signal.WorkflowId, cancellationToken)).Count(s => s.ConsumedBy is null);
+                    return unconsumed >= StoreBounds.Default.MaxPendingSignalsPerRun
+                        ? SignalPostResult.InboxFull
+                        : await memory.PostSignalAsync(signal, now, inner, cancellationToken);
+                case Fault.WakesOnARepeatOfAConsumedSignal or Fault.AuditsTheWake:
+                    var repeated = await memory.PostSignalAsync(signal, now, inner, cancellationToken);
+                    if ((fault, repeated) is (Fault.WakesOnARepeatOfAConsumedSignal, SignalPostResult.AlreadyPresent)
+                        or (Fault.AuditsTheWake, SignalPostResult.Posted or SignalPostResult.AlreadyPresent))
+                    {
+                        foreach (var (_, successor, due) in await DueTimesAsync(signal.WorkflowId, cancellationToken))
+                        {
+                            if (fault == Fault.AuditsTheWake ? due == now : due > now)
+                            {
+                                await memory.RescheduleAsync(successor, now, "planted-fault", now, cancellationToken: cancellationToken);
+                            }
+                        }
+                    }
+                    return repeated;
+                case Fault.FailsTheCommitOfARepeatInOneTransaction when transaction is PlantedTransaction planted:
+                    if (!_postedInTransaction.Add((planted, signal.DedupeKey)))
+                    {
+                        planted.AfterCommit.Add(() => throw new InvalidOperationException("The post now returns Posted, not AlreadyPresent."));
+                    }
+                    break;
+                case Fault.DedupesAnExpiredSignal:
+                    var expired = (await memory.ListSignalsAsync(signal.WorkflowId, cancellationToken))
+                        .Any(s => s.DedupeKey == signal.DedupeKey && s.ConsumedBy is null && s.ExpiresAt <= now);
+                    return expired ? SignalPostResult.AlreadyPresent : await memory.PostSignalAsync(signal, now, inner, cancellationToken);
+                case Fault.DedupesByKeyOnly:
+                    var same = (await memory.ListSignalsAsync(signal.WorkflowId, cancellationToken)).Any(s => s.DedupeKey == signal.DedupeKey);
+                    return same ? SignalPostResult.AlreadyPresent : await memory.PostSignalAsync(signal, now, inner, cancellationToken);
+                case Fault.PostsToAnEndedRun:
+                    var posted = await memory.PostSignalAsync(signal, now, inner, cancellationToken);
+                    if (posted == SignalPostResult.RunEnded && await memory.GetWorkflowAsync(signal.WorkflowId, cancellationToken) is not null)
+                    {
+                        lock (_shadowSignals)
+                        {
+                            _shadowSignals.Add(Invented(signal, now));
+                        }
+                        return SignalPostResult.Posted;
+                    }
+                    return posted;
+                case Fault.DoesNotWake:
+                    var before = await DueTimesAsync(signal.WorkflowId, cancellationToken);
+                    var result = await memory.PostSignalAsync(signal, now, inner, cancellationToken);
+                    await RestoreAsync(before, now, cancellationToken);
+                    return result;
+                case Fault.IgnoresTheCallersTransaction:
+                    return await memory.PostSignalAsync(signal, now, cancellationToken: cancellationToken);
+                case Fault.WakesOnlyTheHoldsItSawAtTheCall when transaction is PlantedTransaction planted:
+                    var seen = (await memory.ListHoldsAsync(signal.WorkflowId, cancellationToken)).Select(h => h.DecidingSlotId).ToHashSet();
+                    planted.AfterCommit.Add(async () =>
+                    {
+                        var unseen = (await DueTimesAsync(signal.WorkflowId, cancellationToken)).Where(d => !seen.Contains(d.Slot)).ToList();
+                        await memory.PostSignalAsync(signal, now, cancellationToken: cancellationToken);
+                        await RestoreAsync(unseen, now, cancellationToken);
+                    });
+                    return SignalPostResult.Posted;
+            }
+            return await memory.PostSignalAsync(signal, now, inner, cancellationToken);
+        }
+
+        public async ValueTask<WaitDecision> DecideAsync(WaitRequest request, DateTimeOffset now, CancellationToken cancellationToken = default)
+        {
+            var pending = (await memory.ListSignalsAsync(request.WorkflowId, cancellationToken))
+                .FirstOrDefault(s => s.ConsumedBy is null && s.WaitKey == request.WaitKey);
+            switch (fault)
+            {
+                case Fault.NeverClaims when pending is not null:
+                    return await HoldAsync(request, now, cancellationToken);
+                case Fault.TimesOutEarly when request.Deadline is { } early && now >= early.AddMinutes(-1):
+                    return new WaitDecision.TimedOut();
+                case Fault.TimesOutACancelRequestedSlot when request.Deadline is { } passed && now >= passed
+                    && await memory.GetJobAsync(request.SlotId, cancellationToken) is { CancelRequested: true }:
+                    return new WaitDecision.TimedOut();
+                case Fault.RacesConcurrentClaims:
+                    if (Interlocked.Increment(ref _racersThatRead) >= 2)
+                    {
+                        _twoRacersRead.TrySetResult();
+                    }
+                    await _twoRacersRead.Task.WaitAsync(cancellationToken);
+                    break;
+            }
+
+            var decided = await memory.DecideAsync(request, now, cancellationToken);
+            var slot = await memory.GetJobAsync(request.SlotId, cancellationToken);
+            return (fault, decided) switch
+            {
+                (Fault.HoldsAfterTheCancelMark, WaitDecision.RunEnded) => Shadow(request, now),
+                (Fault.DecidesForASlotThatIsNotLeased, WaitDecision.NotLive) => Shadow(request, now),
+                (Fault.ClaimsAgainOnEveryCall, WaitDecision.Claimed) when pending is not null
+                    => new WaitDecision.Claimed(pending with { ConsumedBy = request.SlotId }),
+                (Fault.CountsALateSignal, WaitDecision.TimedOut) when pending is not null => new WaitDecision.Claimed(pending),
+                (Fault.ClaimsAnExpiredSignal, WaitDecision.Held) when pending is { ExpiresAt: not null } => new WaitDecision.Claimed(pending),
+                (Fault.ClaimsForACancelRequestedSlot, WaitDecision.RunEnded) when pending is not null && slot is { CancelRequested: true }
+                    => new WaitDecision.Claimed(pending),
+                (Fault.ForgetsATimeout, WaitDecision.TimedOut) when pending is not null && pending.ReceivedAt <= request.Deadline
+                    => new WaitDecision.Claimed(pending),
+                (Fault.RacesConcurrentClaims, WaitDecision.Held) when pending is not null => new WaitDecision.Claimed(pending with { ConsumedBy = request.SlotId }),
+                _ => decided,
+            };
+        }
+
+        public async ValueTask<IReadOnlyList<InboxSignal>> ListSignalsAsync(Guid workflowId, CancellationToken cancellationToken = default)
+        {
+            var signals = await memory.ListSignalsAsync(workflowId, cancellationToken);
+            lock (_shadowSignals)
+            {
+                if (fault == Fault.DeletesRowsWhileTheRunWaits && _purged)
+                {
+                    return [];
+                }
+                if (fault == Fault.KeepsRowsAfterPurge)
+                {
+                    if (signals.Count > 0)
+                    {
+                        _lastSeen[workflowId] = signals;
+                    }
+                    else if (_lastSeen.TryGetValue(workflowId, out var kept))
+                    {
+                        return kept;
+                    }
+                }
+                return [.. signals, .. _shadowSignals.Where(s => s.WorkflowId == workflowId)];
+            }
+        }
+
+        public async ValueTask<IReadOnlyList<RunHold>> ListHoldsAsync(Guid workflowId, CancellationToken cancellationToken = default)
+        {
+            var holds = await memory.ListHoldsAsync(workflowId, cancellationToken);
+            lock (_shadowSignals)
+            {
+                if (fault == Fault.KeepsHoldsAfterPurge)
+                {
+                    if (holds.Count > 0)
+                    {
+                        _lastSeenHolds[workflowId] = holds;
+                    }
+                    else if (_lastSeenHolds.TryGetValue(workflowId, out var kept))
+                    {
+                        return kept;
+                    }
+                }
+                return [.. holds, .. _shadowHolds.Where(h => h.WorkflowId == workflowId)];
+            }
+        }
+
+        ValueTask<int> IJobStore.PurgeTerminalAsync(
+            TerminalStateClass stateClass, DateTimeOffset terminalBefore, int maxJobs, CancellationToken cancellationToken)
+        {
+            _purged = true;
+            return memory.PurgeTerminalAsync(stateClass, terminalBefore, maxJobs, cancellationToken);
+        }
+
+        private async ValueTask<WaitDecision> HoldAsync(WaitRequest request, DateTimeOffset now, CancellationToken cancellationToken)
+        {
+            await memory.EnqueueWorkflowAsync(
+                new WorkflowDefinition { WorkflowId = request.WorkflowId, Members = [request.Successor], IsAppend = true }, now,
+                cancellationToken: cancellationToken);
+            return Shadow(request, now);
+        }
+
+        private WaitDecision.Held Shadow(WaitRequest request, DateTimeOffset now)
+        {
+            var hold = new RunHold
+            {
+                WorkflowId = request.WorkflowId,
+                DecidingSlotId = request.SlotId,
+                SuccessorJobId = request.Successor.JobId,
+                Reason = HoldReason.Wait,
+                WaitKey = request.WaitKey,
+                Deadline = request.Deadline,
+                DecidedAt = now,
+            };
+            lock (_shadowSignals)
+            {
+                _shadowHolds.Add(hold);
+            }
+            return new WaitDecision.Held(hold);
+        }
+
+        private async ValueTask<List<(Guid Slot, Guid Successor, DateTimeOffset Due)>> DueTimesAsync(Guid workflowId, CancellationToken cancellationToken)
+        {
+            var due = new List<(Guid, Guid, DateTimeOffset)>();
+            foreach (var hold in await memory.ListHoldsAsync(workflowId, cancellationToken))
+            {
+                if (await memory.GetJobAsync(hold.SuccessorJobId, cancellationToken) is { } successor)
+                {
+                    due.Add((hold.DecidingSlotId, hold.SuccessorJobId, successor.DueTime));
+                }
+            }
+            return due;
+        }
+
+        private async ValueTask RestoreAsync(IEnumerable<(Guid Slot, Guid Successor, DateTimeOffset Due)> dueTimes, DateTimeOffset now, CancellationToken cancellationToken)
+        {
+            foreach (var (_, successor, due) in dueTimes)
+            {
+                await memory.RescheduleAsync(successor, due, "planted-fault", now, cancellationToken: cancellationToken);
+            }
+        }
+
+        private static InboxSignal Invented(SignalPost signal, DateTimeOffset now) => new()
+        {
+            Sequence = long.MaxValue,
+            RunId = signal.RunId,
+            WorkflowId = signal.WorkflowId,
+            SignalId = signal.SignalId,
+            WaitKey = signal.WaitKey,
+            DedupeKey = signal.DedupeKey,
+            PayloadHash = ReadOnlyMemory<byte>.Empty,
+            Payload = signal.Payload,
+            ReceivedAt = now,
+        };
+    }
+
+    private sealed class RecordingOutput : ITestOutputHelper
+    {
+        public List<string> Lines { get; } = [];
+
+        public void WriteLine(string message) => Lines.Add(message);
+
+        public void WriteLine(string format, params object[] args) => Lines.Add(string.Format(format, args));
+    }
+}

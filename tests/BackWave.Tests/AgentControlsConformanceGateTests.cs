@@ -1,0 +1,267 @@
+using System.Data.Common;
+using BackWave.Conformance;
+using BackWave.Storage;
+using BackWave.Storage.InMemory;
+using Xunit.Abstractions;
+using Xunit.Sdk;
+
+namespace BackWave.Tests;
+
+/// <summary>
+/// Proves the agent controls clauses can fail. Each planted fault breaks one guarantee of an otherwise correct
+/// store and must turn its clause red; the same store with no fault passes every clause, so each red comes
+/// from the planted fault alone. A store without the capability skips the clauses and says so.
+/// </summary>
+public sealed class AgentControlsConformanceGateTests
+{
+    public enum Fault
+    {
+        None,
+        ApplyLeavesTheEpoch,
+        ReappliesARepeat,
+        LiftLeavesTheEpoch,
+        DropsTheJob,
+        IgnoresTheCallersTransaction,
+        CascadesWithThePurge,
+        IgnoresTheScopeKind,
+        KeysARunControlOnTheWorkflow,
+        RacesTheEpoch,
+    }
+
+    private static readonly Dictionary<string, Func<ConformanceSuite, Task>> Clauses = new()
+    {
+        ["epoch"] = s => s.Clause_5_18_AgentControls_AnApply_MovesTheEpoch_AndTheRowRecordsIt(),
+        ["repeat"] = s => s.Clause_5_18_AgentControls_ARepeatIsAlreadyPresent_AndOtherContentConflicts(),
+        ["lift"] = s => s.Clause_5_18_AgentControls_ALift_MovesTheEpoch_AndOnlyOnce(),
+        ["job and transaction"] = s => s.Clause_5_18_AgentControls_TheApplysJob_AndTheCallersTransaction_CommitWithTheRow(),
+        ["orphans"] = s => s.Clause_5_18_AgentControls_RowsOutliveTheirRun_UntilTheCleanupDeletesTheOrphans(),
+        ["concurrent"] = s => s.Clause_5_18_AgentControls_ConcurrentApplies_EachGetTheirOwnEpoch(),
+    };
+
+    public static TheoryData<Fault, string> PlantedFaults => new()
+    {
+        { Fault.ApplyLeavesTheEpoch, "epoch" },
+        { Fault.ReappliesARepeat, "repeat" },
+        { Fault.LiftLeavesTheEpoch, "lift" },
+        { Fault.DropsTheJob, "job and transaction" },
+        { Fault.IgnoresTheCallersTransaction, "job and transaction" },
+        { Fault.CascadesWithThePurge, "orphans" },
+        { Fault.IgnoresTheScopeKind, "orphans" },
+        { Fault.KeysARunControlOnTheWorkflow, "orphans" },
+        { Fault.RacesTheEpoch, "concurrent" },
+    };
+
+    public static TheoryData<string> EveryClause => [.. Clauses.Keys];
+
+    [Theory]
+    [MemberData(nameof(PlantedFaults))]
+    public async Task APlantedFault_TurnsItsClauseRed(Fault fault, string clause)
+    {
+        var suite = new PlantedSuite(fault);
+
+        await Assert.ThrowsAnyAsync<XunitException>(() => Clauses[clause](suite));
+    }
+
+    [Theory]
+    [MemberData(nameof(EveryClause))]
+    public async Task TheUnfaultedStore_PassesEveryClause(string clause)
+    {
+        var output = new RecordingOutput();
+
+        await Clauses[clause](new PlantedSuite(Fault.None, output));
+
+        Assert.Empty(output.Lines);
+    }
+
+    [Theory]
+    [MemberData(nameof(EveryClause))]
+    public async Task AStoreWithoutTheCapability_SkipsEveryClause_AndSaysSo(string clause)
+    {
+        var output = new RecordingOutput();
+
+        await Clauses[clause](new WithoutAgentControls(output));
+
+        var line = Assert.Single(output.Lines);
+        Assert.StartsWith("skipped: AgentControls not declared", line);
+    }
+
+    [Fact]
+    public async Task DeclaringTheCapability_ForAStoreWithoutIt_FailsTheClause()
+    {
+        var suite = new WithoutAgentControls(new RecordingOutput(), ConformanceCapabilities.AgentControls);
+
+        var failure = await Assert.ThrowsAsync<FailException>(suite.Clause_5_18_AgentControls_AnApply_MovesTheEpoch_AndTheRowRecordsIt);
+
+        Assert.Contains(nameof(IAgentControlStore), failure.Message);
+    }
+
+    [Fact]
+    public async Task AStoreWithTheCapability_ThatDoesNotDeclareIt_FailsTheClause()
+    {
+        var suite = new PlantedSuite(Fault.None, new RecordingOutput(), ConformanceCapabilities.None);
+
+        var failure = await Assert.ThrowsAsync<FailException>(suite.Clause_5_18_AgentControls_AnApply_MovesTheEpoch_AndTheRowRecordsIt);
+
+        Assert.Contains("does not declare AgentControls", failure.Message);
+    }
+
+    private sealed class PlantedSuite(Fault fault, ITestOutputHelper? output = null, ConformanceCapabilities? capabilities = null)
+        : ConformanceSuite(output ?? new RecordingOutput())
+    {
+        protected override ConformanceCapabilities Capabilities => capabilities ?? ConformanceCapabilities.AgentControls;
+
+        protected override ValueTask<IJobStore> CreateStoreAsync(JobHistoryPolicy historyPolicy)
+            => ValueTask.FromResult<IJobStore>(new PlantedControlStore(new InMemoryJobStore(historyPolicy: historyPolicy), fault));
+
+        protected override DbTransaction BeginTransaction(IJobStore store) => ((PlantedControlStore)store).Memory.BeginTransaction();
+    }
+
+    private sealed class WithoutAgentControls(ITestOutputHelper output, ConformanceCapabilities capabilities = ConformanceCapabilities.None)
+        : ConformanceSuite(output)
+    {
+        protected override ConformanceCapabilities Capabilities => capabilities;
+
+        protected override ValueTask<IJobStore> CreateStoreAsync(JobHistoryPolicy historyPolicy)
+            => ValueTask.FromResult<IJobStore>(new DelegatingJobStore(new InMemoryJobStore(historyPolicy: historyPolicy)));
+    }
+
+    /// <summary>
+    /// The In-Memory store's controls with one planted fault. With <see cref="Fault.None"/> every call forwards
+    /// unchanged. A fault that loses an epoch move or a row hides it from the reads.
+    /// </summary>
+    private sealed class PlantedControlStore(InMemoryJobStore memory, Fault fault) : DelegatingJobStore(memory), IJobStore, IAgentControlStore, IRunIndexStore
+    {
+        private readonly HashSet<Guid> _hidden = [];
+        private readonly Dictionary<Guid, long> _racedEpochs = [];
+        private readonly TaskCompletionSource _twoRacersRead = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _racersThatRead;
+        private long _lostEpochs;
+
+        public InMemoryJobStore Memory => memory;
+
+        public async ValueTask<ControlApplyResult> ApplyControlAsync(
+            NewControl control, NewJob? job, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+        {
+            switch (fault)
+            {
+                case Fault.DropsTheJob:
+                    return await memory.ApplyControlAsync(control, null, now, transaction, cancellationToken);
+                case Fault.IgnoresTheCallersTransaction:
+                    return await memory.ApplyControlAsync(control, job, now, cancellationToken: cancellationToken);
+                case Fault.RacesTheEpoch:
+                    var seen = await memory.ReadControlEpochAsync(cancellationToken);
+                    if (Interlocked.Increment(ref _racersThatRead) >= 2)
+                    {
+                        _twoRacersRead.TrySetResult();
+                    }
+                    await _twoRacersRead.Task.WaitAsync(cancellationToken);
+                    var raced = await memory.ApplyControlAsync(control, job, now, transaction, cancellationToken);
+                    lock (_hidden)
+                    {
+                        _racedEpochs[control.ControlId] = seen + 1;
+                    }
+                    return raced;
+            }
+            var applied = await memory.ApplyControlAsync(control, job, now, transaction, cancellationToken);
+            switch (fault, applied)
+            {
+                case (Fault.ApplyLeavesTheEpoch, ControlApplyResult.Applied):
+                    Interlocked.Increment(ref _lostEpochs);
+                    break;
+                case (Fault.ReappliesARepeat, not ControlApplyResult.Applied):
+                    if (job is not null)
+                    {
+                        await memory.EnqueueAsync(job, now, cancellationToken: cancellationToken);
+                    }
+                    return ControlApplyResult.Applied;
+            }
+            return applied;
+        }
+
+        public async ValueTask<ControlLiftResult> LiftControlAsync(
+            Guid controlId, string actor, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+        {
+            var lifted = await memory.LiftControlAsync(controlId, actor, now, transaction, cancellationToken);
+            if (fault == Fault.LiftLeavesTheEpoch && lifted == ControlLiftResult.Lifted)
+            {
+                Interlocked.Increment(ref _lostEpochs);
+            }
+            return lifted;
+        }
+
+        public async ValueTask<ControlSet> ReadControlsAsync(CancellationToken cancellationToken = default)
+        {
+            var read = await memory.ReadControlsAsync(cancellationToken);
+            lock (_hidden)
+            {
+                var active = read.Active.Where(c => !_hidden.Contains(c.ControlId))
+                    .Select(c => _racedEpochs.TryGetValue(c.ControlId, out var raced) ? c with { Epoch = raced } : c)
+                    .ToList();
+                var epoch = _racedEpochs.Count > 0 ? _racedEpochs.Values.Max() : read.Epoch - Interlocked.Read(ref _lostEpochs);
+                return new ControlSet(epoch, active);
+            }
+        }
+
+        public async ValueTask<long> ReadControlEpochAsync(CancellationToken cancellationToken = default)
+            => (await ReadControlsAsync(cancellationToken)).Epoch;
+
+        public ValueTask<ControlRow?> GetControlAsync(Guid controlId, CancellationToken cancellationToken = default)
+            => memory.GetControlAsync(controlId, cancellationToken);
+
+        public async ValueTask<int> DeleteOrphanedControlsAsync(CancellationToken cancellationToken = default)
+        {
+            var deleted = await memory.DeleteOrphanedControlsAsync(cancellationToken);
+            if (fault is not (Fault.IgnoresTheScopeKind or Fault.KeysARunControlOnTheWorkflow))
+            {
+                return deleted;
+            }
+            var kind = fault == Fault.IgnoresTheScopeKind ? ControlScopeKind.Attribute : ControlScopeKind.Level;
+            foreach (var control in (await memory.ReadControlsAsync(cancellationToken)).Active)
+            {
+                var gone = control.ScopeKind == kind && control.ScopeKey == "run" && Guid.TryParse(control.ScopeValue, out var id)
+                    && await memory.GetWorkflowAsync(id, cancellationToken) is null;
+                if (gone && HideOnce(control.ControlId))
+                {
+                    deleted++;
+                }
+            }
+            return deleted;
+        }
+
+        async ValueTask<int> IJobStore.PurgeTerminalAsync(
+            TerminalStateClass stateClass, DateTimeOffset terminalBefore, int maxJobs, CancellationToken cancellationToken)
+        {
+            var purged = await memory.PurgeTerminalAsync(stateClass, terminalBefore, maxJobs, cancellationToken);
+            if (fault == Fault.CascadesWithThePurge)
+            {
+                await memory.DeleteOrphanedControlsAsync(cancellationToken);
+            }
+            return purged;
+        }
+
+        public ValueTask<WorkflowEnqueueResult> StartRunAsync(
+            WorkflowDefinition workflow, DateTimeOffset now, ReadOnlyMemory<byte> stateAddress, ReadOnlyMemory<byte> state,
+            IReadOnlyCollection<RunAttribute> attributes, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            => memory.StartRunAsync(workflow, now, stateAddress, state, attributes, transaction, cancellationToken);
+
+        public ValueTask<IReadOnlyList<Guid>> FindRunsAsync(string key, string value, Guid? after, int limit, CancellationToken cancellationToken = default)
+            => memory.FindRunsAsync(key, value, after, limit, cancellationToken);
+
+        private bool HideOnce(Guid controlId)
+        {
+            lock (_hidden)
+            {
+                return _hidden.Add(controlId);
+            }
+        }
+    }
+
+    private sealed class RecordingOutput : ITestOutputHelper
+    {
+        public List<string> Lines { get; } = [];
+
+        public void WriteLine(string message) => Lines.Add(message);
+
+        public void WriteLine(string format, params object[] args) => Lines.Add(string.Format(format, args));
+    }
+}

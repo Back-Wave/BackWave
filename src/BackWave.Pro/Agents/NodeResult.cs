@@ -3,11 +3,12 @@ namespace BackWave.Pro.Agents;
 /// <summary>
 /// What a node decided: the closed set of eight results. A node returns <see cref="Continue"/> to run
 /// another node with new state, <see cref="FanOut"/> to run named branches in parallel and then a join
-/// node, <see cref="Delay"/> to run the next node later, <see cref="Complete"/> to end the run with its
-/// final state, or <see cref="Fail"/> to end the run as failed. Inside an agent class, use the generated
-/// <c>Next.&lt;Node&gt;(state)</c>, <c>FanOut(...)</c>, <c>Delay(...)</c>, <c>Complete(state)</c>, and
-/// <c>Fail(reason)</c> rather than these constructors. <see cref="Suspend"/>, <see cref="StartChild"/>,
-/// and <see cref="Effect"/> are not supported yet and cannot be created.
+/// node, <see cref="Delay"/> to run the next node later, <see cref="Suspend"/> to wait for a signal,
+/// <see cref="Complete"/> to end the run with its final state, or <see cref="Fail"/> to end the run as
+/// failed. Inside an agent class, use the generated <c>Next.&lt;Node&gt;(state)</c>, <c>FanOut(...)</c>,
+/// <c>Delay(...)</c>, <c>Suspend.For&lt;TSignal&gt;(...)</c>, <c>Complete(state)</c>, and
+/// <c>Fail(reason)</c> rather than these constructors. <see cref="StartChild"/> and <see cref="Effect"/>
+/// are not supported yet and cannot be created.
 /// </summary>
 /// <typeparam name="TState">The agent's state type.</typeparam>
 public abstract class NodeResult<TState>
@@ -135,12 +136,49 @@ public abstract class NodeResult<TState>
             => Until ?? (For!.Value > DateTimeOffset.MaxValue - now ? DateTimeOffset.MaxValue : now + For.Value);
     }
 
-    /// <summary>Wait for a signal. Not supported yet.</summary>
+    /// <summary>
+    /// Wait for a signal of one type, then run the same node again with <see cref="State"/>. The node reads
+    /// the signal with <see cref="AgentContext.Signal{TSignal}"/>, or sees <see cref="AgentContext.TimedOut"/>
+    /// when the timeout passed first. The run reads Waiting until then and needs no worker. A signal posted
+    /// before the run suspends waits in its inbox and is taken at once. Inside an agent class, use the
+    /// generated <c>Suspend.For&lt;TSignal&gt;(state, timeout)</c>.
+    /// </summary>
     public sealed class Suspend : NodeResult<TState>
     {
-        internal Suspend()
+        private Suspend(string waitKey, TState state, TimeSpan? timeout)
         {
+            WaitKey = waitKey;
+            State = state;
+            Timeout = timeout;
         }
+
+        /// <summary>The name of the signal the run waits for.</summary>
+        public string WaitKey { get; }
+
+        /// <summary>The state the node receives when it runs again.</summary>
+        public TState State { get; }
+
+        /// <summary>How long to wait for the signal, or null to wait until it comes.</summary>
+        public TimeSpan? Timeout { get; }
+
+        /// <summary>Waits for a <typeparamref name="TSignal"/>, then runs the same node again with <paramref name="state"/>.</summary>
+        /// <typeparam name="TSignal">An <see cref="AgentSignalAttribute"/> record.</typeparam>
+        /// <param name="state">The state the node receives when it runs again.</param>
+        /// <param name="timeout">How long to wait, zero or more, or null to wait until the signal comes.</param>
+        /// <returns>The result.</returns>
+        /// <exception cref="ArgumentOutOfRangeException"><paramref name="timeout"/> is negative.</exception>
+        public static Suspend For<TSignal>(TState state, TimeSpan? timeout = null)
+            where TSignal : class, IAgentSignal
+        {
+            if (timeout is { } wait)
+            {
+                ArgumentOutOfRangeException.ThrowIfLessThan(wait, TimeSpan.Zero, nameof(timeout));
+            }
+            return new Suspend(TSignal.SignalName, state, timeout);
+        }
+
+        internal DateTimeOffset? DeadlineAt(DateTimeOffset now)
+            => Timeout is { } wait ? (wait > DateTimeOffset.MaxValue - now ? DateTimeOffset.MaxValue : now + wait) : null;
     }
 
     /// <summary>Start a child run. Not supported yet.</summary>
