@@ -8,7 +8,9 @@
 #        tests/formal/check-configs.sh <Spec.tla> --mutants         the planted breaks in mutants/
 #        tests/formal/check-configs.sh <Spec.tla> --all             both
 #        tests/formal/check-configs.sh <Spec.tla> --config <name>   one config
-# Exits 0 only when every config ends as it expects.
+# Exits 0 only when every config ends as it expects. The seconds count from when the run takes the
+# TLC lock. The TLC logs are deleted at the end, unless a config did not end as expected or
+# KEEP_TLC_LOGS=1 is set.
 set -euo pipefail
 
 if [[ $# -lt 1 ]]; then
@@ -39,16 +41,31 @@ esac
 
 logs="$(mktemp -d "${TMPDIR:-/tmp}/$(basename "$spec" .tla).XXXXXX")"
 mismatches=0
+pid=""
+cleanup() {
+  [[ -z "$pid" ]] || kill "$pid" 2>/dev/null || true
+  if [[ $mismatches -eq 0 && "${KEEP_TLC_LOGS:-}" != 1 ]]; then
+    rm -rf "$logs"
+  else
+    echo "TLC output for each config: $logs"
+  fi
+}
+trap cleanup EXIT
 printf '%-56s %-24s %-24s %12s %6s\n' config expect got distinct secs
 for cfg in "${cfgs[@]}"; do
   rel="${cfg#"$here"/}"
   expect="$(sed -n 's/^\\\* expect: *//p' "$cfg" | head -n 1)"
   log="$logs/${rel//\//_}.out"
+  TLC_LOG="$log" "$tlc" "$spec" -config "$rel" -deadlock -checkpoint 0 &
+  pid=$!
+  # tlc.sh creates the log only once it holds the lock, so the clock skips the wait.
+  while [[ ! -e "$log" ]] && kill -0 "$pid" 2>/dev/null; do sleep 1; done
   start=$SECONDS
   set +e
-  TLC_LOG="$log" "$tlc" "$spec" -config "$rel" -deadlock -checkpoint 0
+  wait "$pid"
   code=$?
   set -e
+  pid=""
   secs=$((SECONDS - start))
   if [[ $code -eq 0 ]] && grep -q 'No error has been found' "$log"; then
     got=pass
@@ -71,7 +88,6 @@ for cfg in "${cfgs[@]}"; do
     tail -n 20 "$log" | sed 's/^/    | /'
   fi
 done
-echo "TLC output for each config: $logs"
 if [[ $mismatches -gt 0 ]]; then
   echo "$mismatches config(s) did not end as expected." >&2
   exit 1

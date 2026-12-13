@@ -7,11 +7,14 @@
 (* The design is in backwave-admin docs: agents-0004 (signal inbox and     *)
 (* holds), agents-0006 (dispatch decision transaction), agents-0008        *)
 (* (budget anchors), agents-0016 (ContinueRunAsync), issue 0311 (the       *)
-(* cancel marker rejects an append) and issue 0313 (expiry of a            *)
-(* cancel-requested job ends Cancelled). No Agents adapter code exists     *)
-(* yet, so each Agents action cites the design. The Core actions cite the  *)
-(* Postgres adapter at main 2612754, and the 0311 marker read and write    *)
-(* cite all three adapters there.                                          *)
+(* cancel marker rejects an append), issue 0313 (expiry of a              *)
+(* cancel-requested job ends Cancelled), issue 0330 (purge deletes the     *)
+(* budget and reservation rows itself), issue 0350 (purge locks, then      *)
+(* checks for jobs), and 0340-0342 (the signal insert's foreign-key lock). *)
+(* No Agents adapter code exists yet, so each Agents action cites the      *)
+(* design. The Core actions cite the Postgres adapter at main 2612754,     *)
+(* the 0311 marker read and write cite all three adapters there, and       *)
+(* expiry cites main 0b3c06d, which has the 0313 fix.                      *)
 (*                                                                         *)
 (* The run's rendezvous is its inbox row "I" (ADR 0063 as amended on       *)
 (* 2026-12-13): a row of its own, keyed by the run, not a workflows row.   *)
@@ -24,7 +27,9 @@
 (*  - A session asks for one row lock in one mode ("acq"). It gets the     *)
 (*    lock when no other session holds a conflicting mode. On SQL Server   *)
 (*    it also waits for every earlier conflicting request in the row's     *)
-(*    queue, because the SQL Server lock manager grants in FIFO order.     *)
+(*    queue, because the SQL Server lock manager grants in FIFO order. A   *)
+(*    conversion, by a session that already holds a lock on the row, is    *)
+(*    served before the waiting requests.                                  *)
 (*    A foreign-key check on SQL Server and Oracle waits for its lock but  *)
 (*    does not keep it.                                                    *)
 (*  - Writes are buffered in the session and applied at its commit, so a   *)
@@ -37,10 +42,13 @@
 (*    SHARE), NKU (FOR NO KEY UPDATE, and an UPDATE of non-key columns),   *)
 (*    UPD (FOR UPDATE, DELETE, insert of a key).                           *)
 (*  - SQL Server: S (foreign-key check, short unless HOLDLOCK or           *)
-(*    REPEATABLEREAD), U (UPDLOCK), X (write).                             *)
+(*    REPEATABLEREAD), U (UPDLOCK), X (write), XD (DELETE of a parent      *)
+(*    row: it also waits for an uncommitted child row), FKC (an            *)
+(*    uncommitted child row: it is taken like S and then blocks only XD).  *)
 (*  - Oracle: X (FOR UPDATE and every row write), D (DELETE: a child       *)
 (*    insert that references the row waits for it), FK (a child insert,    *)
-(*    which waits only for D).                                             *)
+(*    which waits only for D, and an uncommitted child row, which only D   *)
+(*    waits for).                                                          *)
 (*  - SQLite (BEGIN IMMEDIATE) and In-Memory (_gate) have one writer at a  *)
 (*    time, so they cannot deadlock and are not modeled.                   *)
 (*                                                                         *)
@@ -52,8 +60,11 @@
 (*    The post of g1 runs in a caller transaction that also appends a      *)
 (*    member to the run's current segment.                                 *)
 (*  - "Drain": the same slot, while one signal is posted (g1, in the same  *)
-(*    caller transaction), the run is cancelled, and the drained segment   *)
-(*    is purged.                                                           *)
+(*    caller transaction, whose append inserts member C), the run is       *)
+(*    cancelled, the reclaim sweeper charges a dead attempt's reservation, *)
+(*    and the drained segment is purged.                                   *)
+(*  - "Claim": two slots N and P of W1 decide at once while two signals    *)
+(*    are posted, so two slots compete for one signal.                     *)
 (*  - "RollOver": the roll-over slot X of W1 runs ContinueRunAsync into    *)
 (*    W2 with root R, while a signal is posted, W1 is cancelled, a second  *)
 (*    attempt of X runs, R decides and dispatches, and W1 is purged. The   *)
@@ -65,12 +76,14 @@ EXTENDS Integers, FiniteSets, Sequences, TLC
 CONSTANTS Adapter, Scenario, Mutants, MaxAttempts, Operators
 
 ASSUME Adapter \in {"Postgres", "SqlServer", "Oracle"}
-ASSUME Scenario \in {"Wait", "Drain", "RollOver"}
+ASSUME Scenario \in {"Wait", "Drain", "RollOver", "Claim"}
 ASSUME Mutants \subseteq {"PostReversed", "DecideNoRunLock", "ContinueNoMarkerCheck",
                           "AppendNoMarkerLock", "AppendKeyShare", "ExpireIgnoresCancel",
                           "CancelInOneTransaction", "PostNoRunLock", "PostNoRecheck",
                           "ContinueFreshId", "ReserveBudgetFirst", "RunLockOnWorkflows",
-                          "PostAfterCallerAppend"}
+                          "PostAfterCallerAppend", "PurgeAsIs", "PurgeByCascade",
+                          "PostNoSegmentRecheck", "DecideNoClaimCheck", "DecideNoMarkerLock",
+                          "PurgeUpdLock", "PurgeNoInboxLock"}
 ASSUME MaxAttempts \in 1..3
 ASSUME Cardinality(Operators) = 2
 
@@ -78,10 +91,13 @@ Has(m) == m \in Mutants
 None == "none"
 
 Segs == {"W1", "W2", "W3"}
-Jobs == {"N", "X", "R", "Y", "R3"}
+\* P is a second deciding slot of W1 (scenario Claim). C is the member that the
+\* caller transaction of the post of g1 appends (scenario Drain).
+Jobs == {"N", "X", "R", "Y", "R3", "P", "C"}
 Sigs == {"g1", "g2"}
-\* "I" is the run's inbox row. "B" is its run-scoped budget row.
-Rows == Segs \cup Jobs \cup Sigs \cup {"B", "I"}
+\* "I" is the run's inbox row. "B" is its run-scoped budget row. "V" is a
+\* reservation line (agent_budget_reservations), keyed to its segment.
+Rows == Segs \cup Jobs \cup Sigs \cup {"B", "I", "V"}
 Workers == {"w1", "w2"}
 Sessions == Workers \cup Operators
 
@@ -91,7 +107,7 @@ Succ(j) == CASE j = "N" -> "X" [] j = "R" -> "Y" [] OTHER -> None
 \* W3 and R3 exist only under the ContinueFreshId mutant.
 RootOf(w) == IF w = "W3" THEN "R3" ELSE "R"
 \* Job ids are Derive hashes, so their sort order is unrelated to the graph.
-IdOrder == <<"X", "N", "Y", "R", "R3">>
+IdOrder == <<"X", "C", "N", "Y", "P", "R", "R3">>
 SigOrder == <<"g1", "g2">>
 
 \* ----- Lock modes -----
@@ -114,24 +130,40 @@ MarkRead == CASE Adapter = "Postgres" -> (IF Has("AppendKeyShare") THEN "KS" ELS
 RowWrite == IF Adapter = "Postgres" THEN "UPD" ELSE "X"
 BudgetLock == CASE Adapter = "Postgres" -> "UPD" [] Adapter = "SqlServer" -> "U" [] OTHER -> "X"
 Ins == RowWrite
-Del == CASE Adapter = "Postgres" -> "UPD" [] Adapter = "SqlServer" -> "X" [] OTHER -> "D"
+Del == CASE Adapter = "Postgres" -> "UPD" [] Adapter = "SqlServer" -> "XD" [] OTHER -> "D"
 FK == CASE Adapter = "Postgres" -> "KS" [] Adapter = "SqlServer" -> "S" [] OTHER -> "FK"
 FKHeld == Adapter = "Postgres"
+\* The signal insert's foreign-key lock on the segment row, held to commit
+\* (0340-0342): on Postgres the FOR KEY SHARE of the check; on SQL Server and
+\* Oracle the uncommitted child row, which a delete of the parent waits for.
+PostFK == CASE Adapter = "Postgres" -> "KS" [] Adapter = "SqlServer" -> "FKC" [] OTHER -> "FK"
+\* Purge statement 2 with the issue 0350 fix locks the candidate workflows row
+\* first: FOR UPDATE on Postgres and Oracle, UPDLOCK, HOLDLOCK on SQL Server.
+\* Mutant PurgeUpdLock keeps that U lock; the configs take XLOCK (see the README).
+PurgeLockMode == CASE Adapter = "Postgres" -> "UPD"
+                   [] Adapter = "SqlServer" -> (IF Has("PurgeUpdLock") THEN "U" ELSE "X")
+                   [] OTHER -> "X"
 
-Rank(m) == CASE m \in {"KS", "S", "FK"} -> 1 [] m = "SH" -> 2 [] m \in {"NKU", "U"} -> 3
+\* FKC is no read lock, so it covers no other mode.
+Rank(m) == CASE m = "FKC" -> 0 [] m \in {"KS", "S", "FK"} -> 1 [] m = "SH" -> 2 [] m \in {"NKU", "U"} -> 3
              [] m \in {"UPD", "X"} -> 4 [] OTHER -> 5
 
+\* a is held (or asked for earlier), b is asked for.
 Conflict(a, b) ==
     CASE Adapter = "Postgres" ->
             \/ "UPD" \in {a, b}
             \/ a = "NKU" /\ b \in {"SH", "NKU"}
             \/ b = "NKU" /\ a \in {"SH", "NKU"}
-      [] Adapter = "SqlServer" -> "X" \in {a, b} \/ (a = "U" /\ b = "U")
+      [] Adapter = "SqlServer" ->
+            IF a = "FKC" THEN b = "XD"
+            ELSE IF b = "FKC" THEN a \in {"X", "XD"}
+            ELSE {a, b} \cap {"X", "XD"} # {} \/ (a = "U" /\ b = "U")
       [] OTHER -> "D" \in {a, b} \/ (a = "X" /\ b = "X")
 
-NoWant == [row |-> None, mode |-> None, keep |-> FALSE, next |-> None]
+NoWant == [row |-> None, mode |-> None, keep |-> FALSE, next |-> None, tag |-> FALSE]
+\* cw: the <<row, mode>> locks that the caller's own append took in a post's transaction.
 Idle == [op |-> "idle", pc |-> "idle", j |-> None, a |-> 0, w |-> None, g |-> None, k |-> None,
-         todo |-> <<>>, moved |-> {}, want |-> NoWant, dec |-> None, ca |-> FALSE]
+         todo |-> <<>>, moved |-> {}, want |-> NoWant, dec |-> None, cw |-> {}]
 
 Absent(p) == [ex |-> FALSE, seg |-> "W1", st |-> None, att |-> 0, lapsed |-> FALSE, creq |-> FALSE,
               due |-> None, parent |-> p, kind |-> None]
@@ -143,14 +175,16 @@ VARIABLES
     sig,         \* agent_signals rows: segment, consumed_by
     hold,        \* agent_holds: slot j decided to hold
     bud,         \* the run-scoped agent_budgets row, keyed to its segment
+    resv,        \* the reservation line V: segment, state, slot, attempt
+    claims,      \* history: every <<signal, slot>> claim that committed
     flagCancel,  \* history: a commit added live work after a cancel marker
     locks,       \* row -> set of <<session, mode>>
     queue,       \* row -> waiting sessions in arrival order
     sess,
     opsLeft
 
-dbv == <<job, seg, sig, hold, bud, flagCancel>>
-vars == <<job, seg, sig, hold, bud, flagCancel, locks, queue, sess, opsLeft>>
+dbv == <<job, seg, sig, hold, bud, resv, claims, flagCancel>>
+vars == <<job, seg, sig, hold, bud, resv, claims, flagCancel, locks, queue, sess, opsLeft>>
 
 NonTerminal(st) == st \in {"Awaiting", "Scheduled", "Leased"}
 Live(j, a) == job[j].ex /\ job[j].st = "Leased" /\ job[j].att = a /\ ~job[j].lapsed
@@ -164,29 +198,41 @@ ChildState(p) == IF NonTerminal(job[p].st) THEN "Awaiting"
                  ELSE IF job[p].st = "Succeeded" THEN "Scheduled" ELSE "Cancelled"
 Members(w) == InOrder(IdOrder, {j \in Jobs : job[j].ex /\ job[j].seg = w /\ NonTerminal(job[j].st)})
 CurrentSeg == IF seg["W2"].ex THEN "W2" ELSE "W1"
-Claimable == IF Scenario = "RollOver" THEN {"X", "R"} ELSE {"N"}
+\* Every job row of the segment is terminal (purge statement 1, and RunEnded of a post).
+Drained(w) == seg[w].ex /\ \A j \in Jobs : (job[j].ex /\ job[j].seg = w) => ~NonTerminal(job[j].st)
+Claimable == CASE Scenario = "RollOver" -> {"X", "R"} [] Scenario = "Claim" -> {"N", "P"} [] OTHER -> {"N"}
 
 \* ----- Lock machinery -----
 Covered(s, r, m) == \E h \in locks[r] : h[1] = s /\ Rank(h[2]) >= Rank(m)
 OthersConflict(s, r, m) == \E h \in locks[r] : h[1] # s /\ Conflict(h[2], m)
 Ahead(s, r) == {queue[r][i] : i \in {i \in 1..Len(queue[r]) :
                     \E n \in (i + 1)..Len(queue[r]) : queue[r][n] = s}}
+\* On SQL Server a new request waits for every earlier conflicting request in
+\* the row's queue. A conversion (the session already holds a lock on the row)
+\* is served before the waiting requests.
+Queued(s, t, r, m) ==
+    /\ Adapter = "SqlServer"
+    /\ ~\E h \in locks[r] : h[1] = s
+    /\ t \in Ahead(s, r)
+    /\ Conflict(sess[t].want.mode, m)
 Grantable(s) ==
     LET w == sess[s].want IN
     /\ ~OthersConflict(s, w.row, w.mode)
-    /\ Adapter = "SqlServer" => \A t \in Ahead(s, w.row) : ~Conflict(sess[t].want.mode, w.mode)
+    /\ ~\E t \in Sessions : Queued(s, t, w.row, w.mode)
 ReleaseAll(s) == [r \in Rows |-> {h \in locks[r] : h[1] # s}]
 
 Go(s, rec) == /\ sess' = [sess EXCEPT ![s] = rec]
               /\ UNCHANGED <<locks, queue>>
-\* Ask for row r in mode m, then continue at rec.pc.
-Ask(s, rec, r, m, keep) ==
+\* Ask for row r in mode m, then continue at rec.pc. tag marks a lock of the
+\* caller's own append in a post's transaction.
+AskT(s, rec, r, m, keep, tag) ==
     IF Covered(s, r, m)
     THEN Go(s, rec)
     ELSE /\ sess' = [sess EXCEPT ![s] = [rec EXCEPT !.pc = "acq",
-                        !.want = [row |-> r, mode |-> m, keep |-> keep, next |-> rec.pc]]]
+                        !.want = [row |-> r, mode |-> m, keep |-> keep, next |-> rec.pc, tag |-> tag]]]
          /\ queue' = IF Adapter = "SqlServer" THEN [queue EXCEPT ![r] = Append(@, s)] ELSE queue
          /\ UNCHANGED locks
+Ask(s, rec, r, m, keep) == AskT(s, rec, r, m, keep, FALSE)
 \* Commit or roll back: release every lock, continue with rec.
 Finish(s, rec) == /\ locks' = ReleaseAll(s)
                   /\ sess' = [sess EXCEPT ![s] = rec]
@@ -198,7 +244,8 @@ Acquire(s) ==
     /\ LET w == sess[s].want IN
          /\ locks' = IF w.keep THEN [locks EXCEPT ![w.row] = @ \cup {<<s, w.mode>>}] ELSE locks
          /\ queue' = [queue EXCEPT ![w.row] = SelectSeq(@, LAMBDA x : x # s)]
-         /\ sess' = [sess EXCEPT ![s].pc = w.next, ![s].want = NoWant]
+         /\ sess' = [sess EXCEPT ![s].pc = w.next, ![s].want = NoWant,
+                                  ![s].cw = IF w.tag THEN @ \cup {<<w.row, w.mode>>} ELSE @]
     /\ UNCHANGED <<dbv, opsLeft>>
 
 S(s) == sess[s]
@@ -213,6 +260,9 @@ Init ==
                   [] Scenario = "RollOver" /\ j = "N" ->
                         [ex |-> TRUE, seg |-> "W1", st |-> "Succeeded", att |-> 1, lapsed |-> FALSE,
                          creq |-> FALSE, due |-> "now", parent |-> None, kind |-> "node"]
+                  [] Scenario = "Claim" /\ j = "P" ->
+                        [ex |-> TRUE, seg |-> "W1", st |-> "Leased", att |-> 1, lapsed |-> FALSE,
+                         creq |-> FALSE, due |-> "now", parent |-> None, kind |-> "node"]
                   [] Scenario = "RollOver" /\ j = "X" ->
                         [ex |-> TRUE, seg |-> "W1", st |-> "Leased", att |-> 1, lapsed |-> FALSE,
                          creq |-> FALSE, due |-> "now", parent |-> "N", kind |-> "rollover"]
@@ -223,17 +273,22 @@ Init ==
                              ELSE [ex |-> FALSE, seg |-> "W1", by |-> None]]
     /\ hold = [j \in Jobs |-> FALSE]
     /\ bud = [ex |-> TRUE, seg |-> "W1"]
+    /\ resv = [ex |-> FALSE, seg |-> "W1", st |-> None, j |-> None, a |-> 0]
+    /\ claims = IF Scenario = "RollOver" THEN {<<"g1", "N">>} ELSE {}
     /\ flagCancel = FALSE
     /\ locks = [r \in Rows |-> {}]
     /\ queue = [r \in Rows |-> <<>>]
     /\ sess = [s \in Sessions |->
-                 IF s = "w1"
-                 THEN [Idle EXCEPT !.op = "attempt", !.a = 1,
-                         !.j = IF Scenario = "RollOver" THEN "X" ELSE "N",
-                         !.pc = IF Scenario = "RollOver" THEN "continue" ELSE "decide"]
-                 ELSE Idle]
+                 CASE s = "w1"
+                      -> [Idle EXCEPT !.op = "attempt", !.a = 1,
+                            !.j = IF Scenario = "RollOver" THEN "X" ELSE "N",
+                            !.pc = IF Scenario = "RollOver" THEN "continue" ELSE "decide"]
+                   [] s = "w2" /\ Scenario = "Claim"
+                      -> [Idle EXCEPT !.op = "attempt", !.a = 1, !.j = "P", !.pc = "decide"]
+                   [] OTHER -> Idle]
     /\ opsLeft = CASE Scenario = "Wait" -> {"post_g1", "post_g2", "release", "cancel_W1"}
-                   [] Scenario = "Drain" -> {"post_g1", "cancel_W1", "purge"}
+                   [] Scenario = "Drain" -> {"post_g1", "cancel_W1", "purge", "reclaim"}
+                   [] Scenario = "Claim" -> {"post_g1", "post_g2"}
                    [] OTHER -> {"post_g2", "cancel_W1", "purge"}
 
 -----------------------------------------------------------------------------
@@ -243,7 +298,7 @@ Init ==
 Lapse(j) ==
     /\ job[j].ex /\ job[j].st = "Leased" /\ ~job[j].lapsed
     /\ job' = [job EXCEPT ![j].lapsed = TRUE]
-    /\ UNCHANGED <<seg, sig, hold, bud, flagCancel, locks, queue, sess, opsLeft>>
+    /\ UNCHANGED <<seg, sig, hold, bud, resv, claims, flagCancel, locks, queue, sess, opsLeft>>
 
 \* Core claim: one statement, FOR UPDATE SKIP LOCKED (PostgresJobStore.cs:633-661).
 Claim(s, j) ==
@@ -256,7 +311,7 @@ Claim(s, j) ==
     /\ job' = [job EXCEPT ![j].st = "Leased", ![j].att = @ + 1, ![j].lapsed = FALSE]
     /\ sess' = [sess EXCEPT ![s] = [Idle EXCEPT !.op = "attempt", !.j = j, !.a = job[j].att + 1,
                                       !.pc = IF job[j].kind = "rollover" THEN "continue" ELSE "decide"]]
-    /\ UNCHANGED <<seg, sig, hold, bud, flagCancel, locks, queue, opsLeft>>
+    /\ UNCHANGED <<seg, sig, hold, bud, resv, claims, flagCancel, locks, queue, opsLeft>>
 
 \* A worker dies between transactions. Its lease lapses later.
 Crash(s) ==
@@ -288,6 +343,10 @@ DecideCheck(s) ==
                  Finish(s, Idle)
             [] Pending(w) # {} ->
                  Ask(s, [S(s) EXCEPT !.pc = "d_claim", !.g = Pick(Pending(w))], Pick(Pending(w)), RowWrite, TRUE)
+            [] Succ(j) = None ->
+                 Finish(s, Idle)  \* P's hold path has N's shape and is not modeled
+            [] Has("DecideNoMarkerLock") ->
+                 Go(s, [S(s) EXCEPT !.pc = "d_mark"])
             [] OTHER ->
                  Ask(s, [S(s) EXCEPT !.pc = "d_mark"], w, MarkRead, TRUE)
     /\ UNCHANGED <<dbv, opsLeft>>
@@ -296,22 +355,24 @@ DecideCheck(s) ==
 \* (JobExistsAsync, a plain read: an existing member returns DuplicateMember).
 DecideMark(s) ==
     /\ S(s).pc = "d_mark"
-    /\ IF seg[S(s).w].marker \/ job[Succ(Jb(s))].ex
+    /\ IF ~seg[S(s).w].ex \/ seg[S(s).w].marker \/ job[Succ(Jb(s))].ex
        THEN Finish(s, Idle)
        ELSE Ask(s, [S(s) EXCEPT !.pc = "d_hold1"], Jb(s), RowWrite, TRUE)
     /\ UNCHANGED <<dbv, opsLeft>>
 
 \* UPDATE agent_signals SET consumed_by = @slot WHERE ... AND consumed_by IS NULL,
-\* checked again on the locked row.
+\* checked again on the locked row. Mutant DecideNoClaimCheck drops the
+\* consumed_by IS NULL clause.
 DecideClaim(s) ==
     /\ S(s).pc = "d_claim"
     /\ LET g == S(s).g IN
-         IF sig[g].ex /\ sig[g].by = None /\ sig[g].seg = S(s).w
+         IF sig[g].ex /\ (sig[g].by = None \/ Has("DecideNoClaimCheck")) /\ sig[g].seg = S(s).w
          THEN /\ sig' = [sig EXCEPT ![g].by = Jb(s)]
+              /\ claims' = claims \cup {<<g, Jb(s)>>}
               /\ Finish(s, [S(s) EXCEPT !.pc = "t1"])
          ELSE /\ Go(s, [S(s) EXCEPT !.pc = "d_check"])
-              /\ UNCHANGED sig
-    /\ UNCHANGED <<job, seg, hold, bud, flagCancel, opsLeft>>
+              /\ UNCHANGED <<sig, claims>>
+    /\ UNCHANGED <<job, seg, hold, bud, resv, flagCancel, opsLeft>>
 
 DecideHold1(s) ==
     /\ S(s).pc = "d_hold1"
@@ -331,14 +392,15 @@ DecideHold2(s) ==
                /\ hold' = [hold EXCEPT ![j] = TRUE]
                /\ flagCancel' = (flagCancel \/ seg[w].marker)
                /\ Finish(s, [S(s) EXCEPT !.pc = "outcome"])
-    /\ UNCHANGED <<seg, sig, bud, opsLeft>>
+    /\ UNCHANGED <<seg, sig, bud, resv, claims, opsLeft>>
 
 (* Dispatch decision transaction T1 (agents-0006 step 3, agents-0008 Reserve):
    lock the segment's workflows row in the mode that a foreign-key check
    needs, held to commit, then lock the budget anchor rows, check the attempt
    is live (a plain read in the conditional insert), insert the reservation
-   lines (foreign key to the segment's workflows row) and the decision row (no
-   foreign key). The design as written (mutant ReserveBudgetFirst) locks the
+   line V (foreign key to the segment's workflows row) and the decision row (no
+   foreign key). Only the first T1 of a scenario inserts V: a later line has
+   the same lock shape. The design as written (mutant ReserveBudgetFirst) locks the
    budget rows first, and only the foreign key of the reservation insert
    reaches the segment row. That order deadlocks with purge, whose delete of
    the segment row cascades into the run-scoped budget row. *)
@@ -368,13 +430,23 @@ T1Live(s) ==
 
 T1Fk(s) ==
     /\ S(s).pc = "t1_fk"
-    /\ Ask(s, [S(s) EXCEPT !.pc = "t1_commit"], job[Jb(s)].seg, FK, FKHeld)
+    /\ IF resv.ex
+       THEN Ask(s, [S(s) EXCEPT !.pc = "t1_commit"], job[Jb(s)].seg, FK, FKHeld)
+       ELSE Ask(s, [S(s) EXCEPT !.pc = "t1_fk2"], "V", Ins, TRUE)
+    /\ UNCHANGED <<dbv, opsLeft>>
+
+T1Fk2(s) ==
+    /\ S(s).pc = "t1_fk2"
+    /\ Ask(s, [S(s) EXCEPT !.pc = "t1_commit", !.dec = "V"], job[Jb(s)].seg, FK, FKHeld)
     /\ UNCHANGED <<dbv, opsLeft>>
 
 T1Commit(s) ==
     /\ S(s).pc = "t1_commit"
-    /\ Finish(s, [S(s) EXCEPT !.pc = IF Jb(s) = "N" THEN "append" ELSE "outcome"])
-    /\ UNCHANGED <<dbv, opsLeft>>
+    /\ resv' = IF S(s).dec = "V" /\ ~resv.ex
+                THEN [ex |-> TRUE, seg |-> job[Jb(s)].seg, st |-> "Reserved", j |-> Jb(s), a |-> S(s).a]
+                ELSE resv
+    /\ Finish(s, [S(s) EXCEPT !.pc = IF Jb(s) = "N" THEN "append" ELSE "outcome", !.dec = None])
+    /\ UNCHANGED <<job, seg, sig, hold, bud, claims, flagCancel, opsLeft>>
 
 (* The slot's Core append of its continue successor at the end of the handler
    (EnqueueWorkflowCoreAsync, PostgresJobStore.cs:2711-2862), with the 0311
@@ -390,8 +462,8 @@ AppendBegin(s) ==
 
 AppendCheck(s) ==
     /\ S(s).pc = "a_check"
-    /\ IF seg[S(s).w].marker \/ job[Succ(Jb(s))].ex
-       THEN Finish(s, [S(s) EXCEPT !.pc = "outcome"])  \* WorkflowCancelled or DuplicateMember
+    /\ IF ~seg[S(s).w].ex \/ seg[S(s).w].marker \/ job[Succ(Jb(s))].ex
+       THEN Finish(s, [S(s) EXCEPT !.pc = "outcome"])  \* WorkflowNotFound, WorkflowCancelled, DuplicateMember
        ELSE Ask(s, [S(s) EXCEPT !.pc = "a_ins"], Jb(s), RowWrite, TRUE)
     /\ UNCHANGED <<dbv, opsLeft>>
 
@@ -414,7 +486,7 @@ AppendCommit(s) ==
                        lapsed |-> FALSE, creq |-> FALSE, due |-> "now", parent |-> j, kind |-> "next"]]
          /\ flagCancel' = (flagCancel \/ seg[S(s).w].marker)
     /\ Finish(s, [S(s) EXCEPT !.pc = "outcome"])
-    /\ UNCHANGED <<seg, sig, hold, bud, opsLeft>>
+    /\ UNCHANGED <<seg, sig, hold, bud, resv, claims, opsLeft>>
 
 (* ReportOutcome success: the fenced UPDATE of the job row, then the child
    latches, children locked in sorted id order (PostgresJobStore.cs:1195-1340). *)
@@ -442,7 +514,7 @@ OutKids(s) ==
             /\ Finish(s, Idle)
        ELSE /\ Ask(s, [S(s) EXCEPT !.todo = Tail(S(s).todo)], Head(S(s).todo), RowWrite, TRUE)
             /\ UNCHANGED job
-    /\ UNCHANGED <<seg, sig, hold, bud, flagCancel, opsLeft>>
+    /\ UNCHANGED <<seg, sig, hold, bud, resv, claims, flagCancel, opsLeft>>
 
 (* ContinueRunAsync (agents-0016, issue 0333 item 3): lock the run's inbox
    row, read the old segment's marker under the 0311 marker-read lock and
@@ -463,7 +535,7 @@ ContMark(s) ==
 ContCheck(s) ==
     /\ S(s).pc = "k_check"
     /\ LET nw == IF Has("ContinueFreshId") /\ S(s).a > 1 THEN "W3" ELSE "W2" IN
-         CASE seg["W1"].marker /\ ~Has("ContinueNoMarkerCheck") ->
+         CASE ~seg["W1"].ex \/ (seg["W1"].marker /\ ~Has("ContinueNoMarkerCheck")) ->
                 Finish(s, [S(s) EXCEPT !.pc = "outcome"])
            [] seg[nw].ex ->
                 Finish(s, [S(s) EXCEPT !.pc = "outcome"])  \* DuplicateWorkflow
@@ -497,15 +569,19 @@ ContCommit(s) ==
          /\ bud' = IF bud.ex /\ bud.seg = "W1" THEN [bud EXCEPT !.seg = w] ELSE bud
          /\ flagCancel' = (flagCancel \/ seg["W1"].marker)
     /\ Finish(s, [S(s) EXCEPT !.pc = "outcome"])
-    /\ UNCHANGED <<hold, opsLeft>>
+    /\ UNCHANGED <<hold, resv, claims, opsLeft>>
 
 -----------------------------------------------------------------------------
 (* Operators and sweepers *)
+
+\* The reclaim sweeper's plain read: a Reserved line whose attempt the store sees as dead.
+Reclaimable == resv.ex /\ resv.st = "Reserved" /\ ~Live(resv.j, resv.a)
 
 StartOp(s, o) ==
     /\ s \in Operators /\ S(s).op = "idle"
     /\ o \in opsLeft
     /\ o = "cancel_W2" => seg["W2"].ex
+    /\ o = "reclaim" => Reclaimable
     /\ opsLeft' = opsLeft \ {o}
     /\ sess' = [sess EXCEPT ![s] =
                  CASE o = "post_g1" -> [Idle EXCEPT !.op = o, !.pc = "p_read", !.g = "g1"]
@@ -513,36 +589,54 @@ StartOp(s, o) ==
                    [] o = "release" -> [Idle EXCEPT !.op = o, !.pc = "r_read"]
                    [] o = "cancel_W1" -> [Idle EXCEPT !.op = o, !.pc = "c_lock", !.w = "W1"]
                    [] o = "cancel_W2" -> [Idle EXCEPT !.op = o, !.pc = "c_lock", !.w = "W2"]
+                   [] o = "reclaim" -> [Idle EXCEPT !.op = o, !.pc = "v_budget"]
                    [] OTHER -> [Idle EXCEPT !.op = o, !.pc = "u_jobs"]]
     /\ UNCHANGED <<dbv, locks, queue>>
 
-(* PostSignalAsync (agents-0004): find the current segment (agents-0016:
-   the one with no continue successor, lock the run, check again), lock the
-   run's inbox row, reject RunEnded, insert the signal, reschedule every Wait
-   hold's successor to now. The post of g1 runs in a caller transaction that
-   also appends a member with no parents to the current segment: the 0311
-   marker read of that append is its only lock on an existing row. The rule
-   puts the post before that write; mutant PostAfterCallerAppend puts it
-   after. *)
-CallerTx(s) == S(s).op = "post_g1"
+(* PostSignalAsync (agents-0004, 0340-0342): find the current segment
+   (agents-0016: the one with no continue successor, lock the run, check
+   again), lock the run's inbox row, reject RunEnded (the segment is gone,
+   cancelled, or drained), insert the signal, whose foreign-key check locks
+   the segment row until commit, reschedule every Wait hold's successor to
+   now. At commit, a segment that purge deleted meanwhile makes the post
+   return RunEnded, not a foreign-key error (mutant PostNoSegmentRecheck).
+   The post of g1 in Wait and Drain runs in a caller transaction that also
+   appends member C with no parents to the current segment: the 0311 marker
+   read, then the member insert, whose foreign-key check the marker-read
+   lock covers. A rejected caller append rolls the transaction back. The
+   rule puts the post before that write; mutant PostAfterCallerAppend puts
+   it after. *)
+CallerTx(s) == S(s).op = "post_g1" /\ Scenario \in {"Wait", "Drain"}
+\* C is a job row only in Drain, where purge runs. In Wait the caller append keeps its lock only.
+CallerMember == Scenario = "Drain"
 
 PostRead(s) ==
     /\ S(s).pc = "p_read"
     /\ LET cur == CurrentSeg
            hs == HoldSucc(cur)
            rec == [S(s) EXCEPT !.pc = IF CallerTx(s) /\ Has("PostAfterCallerAppend") THEN "p_cw" ELSE "p_run",
-                               !.w = cur, !.k = None, !.ca = FALSE]
+                               !.w = cur, !.k = None, !.dec = None, !.cw = {}]
        IN IF Has("PostReversed") /\ hs # {}
           THEN Ask(s, [rec EXCEPT !.k = OneOf(hs)], OneOf(hs), RowWrite, TRUE)
           ELSE Go(s, rec)
     /\ UNCHANGED <<dbv, opsLeft>>
 
 \* The caller's append: the marker read of LockAppendTargetAsync, held to commit.
-\* ca marks the locks of the caller's own write, which are not the post's.
 PostCallerAppend(s) ==
     /\ S(s).pc = "p_cw"
-    /\ Ask(s, [S(s) EXCEPT !.pc = IF Has("PostAfterCallerAppend") THEN "p_run" ELSE "p_commit", !.ca = TRUE],
-           S(s).w, MarkRead, TRUE)
+    /\ AskT(s, [S(s) EXCEPT !.pc = "p_cm"], S(s).w, MarkRead, TRUE, TRUE)
+    /\ UNCHANGED <<dbv, opsLeft>>
+
+PostCallerMember(s) ==
+    /\ S(s).pc = "p_cm"
+    /\ LET w == S(s).w
+           nx == IF Has("PostAfterCallerAppend") THEN "p_run" ELSE "p_commit"
+       IN CASE ~seg[w].ex \/ seg[w].marker ->
+                 Finish(s, Idle)  \* WorkflowNotFound or WorkflowCancelled: the caller rolls back
+            [] CallerMember ->
+                 AskT(s, [S(s) EXCEPT !.pc = nx, !.dec = "C"], "C", Ins, TRUE, TRUE)
+            [] OTHER ->
+                 Go(s, [S(s) EXCEPT !.pc = nx])
     /\ UNCHANGED <<dbv, opsLeft>>
 
 PostRun(s) ==
@@ -556,10 +650,16 @@ PostCheck(s) ==
     /\ LET w == S(s).w IN
          CASE w = "W1" /\ seg["W2"].ex /\ ~Has("PostNoRecheck") ->
                 Finish(s, [S(s) EXCEPT !.pc = "p_read"])  \* continued meanwhile: retry on the new segment
-           [] ~seg[w].ex \/ seg[w].marker ->
+           [] ~seg[w].ex \/ seg[w].marker \/ Drained(w) ->
                 Finish(s, Idle)  \* RunEnded
            [] OTHER ->
-                Ask(s, [S(s) EXCEPT !.pc = "p_wake"], S(s).g, Ins, TRUE)
+                Ask(s, [S(s) EXCEPT !.pc = "p_fk"], S(s).g, Ins, TRUE)
+    /\ UNCHANGED <<dbv, opsLeft>>
+
+\* The foreign-key check of the signal insert, held to commit.
+PostFk(s) ==
+    /\ S(s).pc = "p_fk"
+    /\ Ask(s, [S(s) EXCEPT !.pc = "p_wake"], S(s).w, PostFK, TRUE)
     /\ UNCHANGED <<dbv, opsLeft>>
 
 PostWake(s) ==
@@ -572,11 +672,23 @@ PostWake(s) ==
 
 PostCommit(s) ==
     /\ S(s).pc = "p_commit"
-    /\ sig' = [sig EXCEPT ![S(s).g] = [ex |-> TRUE, seg |-> S(s).w, by |-> None]]
-    /\ LET k == S(s).k IN
-         job' = IF k # None /\ job[k].ex /\ NonTerminal(job[k].st) THEN [job EXCEPT ![k].due = "now"] ELSE job
-    /\ Finish(s, Idle)
-    /\ UNCHANGED <<seg, hold, bud, flagCancel, opsLeft>>
+    /\ LET w == S(s).w
+           k == S(s).k
+           c == S(s).dec = "C"
+       IN IF ~seg[w].ex /\ ~Has("PostNoSegmentRecheck")
+          THEN /\ Finish(s, Idle)  \* purge won: RunEnded, the caller rolls back
+               /\ UNCHANGED <<job, sig, flagCancel>>
+          ELSE /\ sig' = [sig EXCEPT ![S(s).g] = [ex |-> TRUE, seg |-> w, by |-> None]]
+               /\ job' = [i \in Jobs |->
+                           CASE i = k /\ k # None /\ job[i].ex /\ NonTerminal(job[i].st) ->
+                                  [job[i] EXCEPT !.due = "now"]
+                             [] i = "C" /\ c ->
+                                  [ex |-> TRUE, seg |-> w, st |-> "Scheduled", att |-> 0, lapsed |-> FALSE,
+                                   creq |-> FALSE, due |-> "now", parent |-> None, kind |-> "caller"]
+                             [] OTHER -> job[i]]
+               /\ flagCancel' = (flagCancel \/ (c /\ seg[w].marker))
+               /\ Finish(s, Idle)
+    /\ UNCHANGED <<seg, hold, bud, resv, claims, opsLeft>>
 
 \* Enable or release of a hold (agents-0004): under the run's inbox row, reschedule the held successor.
 RelRead(s) ==
@@ -596,7 +708,7 @@ RelCommit(s) ==
     /\ S(s).pc = "r_commit"
     /\ job' = IF NonTerminal(job[S(s).k].st) THEN [job EXCEPT ![S(s).k].due = "now"] ELSE job
     /\ Finish(s, Idle)
-    /\ UNCHANGED <<seg, sig, hold, bud, flagCancel, opsLeft>>
+    /\ UNCHANGED <<seg, sig, hold, bud, resv, claims, flagCancel, opsLeft>>
 
 (* Cancel of one segment, the 0311 fix (CancelWorkflowAsync,
    WorkflowOperatorExtensions.cs:51-80): commit the marker first, a plain
@@ -618,7 +730,7 @@ CancelMark(s) ==
             /\ UNCHANGED seg
        ELSE /\ seg' = [seg EXCEPT ![S(s).w].marker = TRUE]
             /\ Finish(s, [S(s) EXCEPT !.pc = "c_read"])
-    /\ UNCHANGED <<job, sig, hold, bud, flagCancel, opsLeft>>
+    /\ UNCHANGED <<job, sig, hold, bud, resv, claims, flagCancel, opsLeft>>
 
 CancelRead(s) ==
     /\ S(s).pc = "c_read"
@@ -652,13 +764,13 @@ CancelJob1(s) ==
            [] OTHER ->
                 /\ Finish(s, [S(s) EXCEPT !.pc = "c_job0"])
                 /\ UNCHANGED job
-    /\ UNCHANGED <<seg, sig, hold, bud, flagCancel, opsLeft>>
+    /\ UNCHANGED <<seg, sig, hold, bud, resv, claims, flagCancel, opsLeft>>
 
 CancelJob2(s) ==
     /\ S(s).pc = "c_job2"
     /\ job' = CancelledWith(S(s).k)
     /\ Finish(s, [S(s) EXCEPT !.pc = "c_job0"])
-    /\ UNCHANGED <<seg, sig, hold, bud, flagCancel, opsLeft>>
+    /\ UNCHANGED <<seg, sig, hold, bud, resv, claims, flagCancel, opsLeft>>
 
 \* Mutant: marker and member fan-out in one transaction, members in job-id order.
 CancelOne(s) ==
@@ -674,11 +786,13 @@ CancelOne(s) ==
             /\ Finish(s, Idle)
        ELSE /\ Ask(s, [S(s) EXCEPT !.todo = Tail(S(s).todo)], Head(S(s).todo), RowWrite, TRUE)
             /\ UNCHANGED <<seg, job>>
-    /\ UNCHANGED <<sig, hold, bud, flagCancel, opsLeft>>
+    /\ UNCHANGED <<sig, hold, bud, resv, claims, flagCancel, opsLeft>>
 
 (* ExpireLeases with the 0313 fix: SKIP LOCKED on the job row; a lapsed lease
    with a pending cancel ends Cancelled and cancels its gated children; else
-   retry, or dead-letter at MaxAttempts (PostgresJobStore.cs:1412-1511). *)
+   retry, or dead-letter at MaxAttempts (ExpireLeasesUntracedAsync,
+   PostgresJobStore.cs:1412-1556, and ExpiredLease.Decide, ExpiredLease.cs:22,
+   at main 0b3c06d). *)
 StartExpire(s, j) ==
     /\ s \in Operators /\ S(s).op = "idle"
     /\ job[j].ex /\ job[j].st = "Leased" /\ job[j].lapsed
@@ -711,20 +825,47 @@ ExpireCheck(s) ==
                  /\ job' = Expired(k, target)
                  /\ flagCancel' = (flagCancel \/ (target = "Scheduled" /\ job[k].creq))
                  /\ Finish(s, Idle)
-    /\ UNCHANGED <<seg, sig, hold, bud, opsLeft>>
+    /\ UNCHANGED <<seg, sig, hold, bud, resv, claims, opsLeft>>
 
 ExpireKids(s) ==
     /\ S(s).pc = "e_kids"
     /\ job' = Expired(S(s).k, S(s).dec)
     /\ Finish(s, Idle)
-    /\ UNCHANGED <<seg, sig, hold, bud, flagCancel, opsLeft>>
+    /\ UNCHANGED <<seg, sig, hold, bud, resv, claims, flagCancel, opsLeft>>
 
-(* Purge (PurgeTerminalAsync, PostgresJobStore.cs:3196-3256): statement 1
-   deletes the jobs of drained workflows, FOR UPDATE SKIP LOCKED; statement 2,
-   its own transaction, deletes each workflows row with no jobs. The delete
-   cascades to the agents rows of that segment: signals, holds, reservations,
-   and the run-scoped budget row while it points there. *)
-Drained(w) == seg[w].ex /\ \A j \in Jobs : (job[j].ex /\ job[j].seg = w) => ~NonTerminal(job[j].st)
+(* The reclaim sweeper (agents-0008): lock the budget row, then the
+   reservation row, then CAS Reserved to Reclaimed. Settle and release lock
+   the same two rows in the same order, so they are not modeled apart. *)
+ReclaimBudget(s) ==
+    /\ S(s).pc = "v_budget"
+    /\ Ask(s, [S(s) EXCEPT !.pc = "v_line"], "B", BudgetLock, TRUE)
+    /\ UNCHANGED <<dbv, opsLeft>>
+
+ReclaimLine(s) ==
+    /\ S(s).pc = "v_line"
+    /\ Ask(s, [S(s) EXCEPT !.pc = "v_commit"], "V", RowWrite, TRUE)
+    /\ UNCHANGED <<dbv, opsLeft>>
+
+ReclaimCommit(s) ==
+    /\ S(s).pc = "v_commit"
+    /\ resv' = IF resv.ex /\ resv.st = "Reserved" THEN [resv EXCEPT !.st = "Reclaimed"] ELSE resv
+    /\ Finish(s, Idle)
+    /\ UNCHANGED <<job, seg, sig, hold, bud, claims, flagCancel, opsLeft>>
+
+(* Purge (PurgeTerminalAsync, PostgresJobStore.cs:3196-3256 at 2612754):
+   statement 1 deletes the jobs of drained workflows, FOR UPDATE SKIP LOCKED;
+   statement 2, its own transaction, deletes the workflows rows with no jobs.
+   The design (issue 0350) has statement 2 lock each candidate workflows row
+   first, then check for jobs in a new statement, and skip the row when a job
+   is there. For a run segment it locks the run's inbox row before the
+   workflows row (mutant PurgeNoInboxLock leaves it out). The real statement 2 is one DELETE ... WHERE NOT EXISTS (jobs):
+   under READ COMMITTED it evaluates NOT EXISTS before it waits on the row
+   lock and deletes the row anyway (mutant PurgeAsIs, Postgres measured by
+   the 0337 review gate). Purge then deletes the segment's run-scoped budget
+   row and reservation line itself, in the reclaim's order (issue 0330),
+   then the workflows row, which cascades to the signals and holds. Mutant
+   PurgeByCascade leaves the budget row and the reservation line to the
+   cascade, after the signals: reservation lines, then the budget row. *)
 
 PurgeJobs(s) ==
     /\ S(s).pc = "u_jobs"
@@ -732,7 +873,7 @@ PurgeJobs(s) ==
                  IF job[j].ex /\ Drained(job[j].seg) /\ ~\E h \in locks[j] : h[1] # s /\ Conflict(h[2], Del)
                  THEN [job[j] EXCEPT !.ex = FALSE] ELSE job[j]]
     /\ Go(s, [S(s) EXCEPT !.pc = "u_wf"])
-    /\ UNCHANGED <<seg, sig, hold, bud, flagCancel, opsLeft>>
+    /\ UNCHANGED <<seg, sig, hold, bud, resv, claims, flagCancel, opsLeft>>
 
 NoJobsIn(w) == ~\E j \in Jobs : job[j].ex /\ job[j].seg = w
 
@@ -741,22 +882,51 @@ PurgeWf(s) ==
     /\ LET empty == {w \in Segs : seg[w].ex /\ NoJobsIn(w)} IN
          IF empty = {}
          THEN Go(s, Idle)
-         ELSE \E w \in empty : Go(s, [S(s) EXCEPT !.pc = "u_lock", !.w = w])
+         ELSE \E w \in empty : Go(s, [S(s) EXCEPT !.pc = "u_inbox", !.w = w])
+    /\ UNCHANGED <<dbv, opsLeft>>
+
+\* The run's inbox row before the segment row, as every run transaction does.
+\* Mutant PurgeNoInboxLock starts at the segment row; PurgeAsIs, the Core
+\* statement, knows no inbox row.
+PurgeInbox(s) ==
+    /\ S(s).pc = "u_inbox"
+    /\ IF Has("PurgeNoInboxLock") \/ Has("PurgeAsIs")
+       THEN Go(s, [S(s) EXCEPT !.pc = "u_lock"])
+       ELSE Ask(s, [S(s) EXCEPT !.pc = "u_lock"], RunRow(S(s).w), RunLock, TRUE)
     /\ UNCHANGED <<dbv, opsLeft>>
 
 PurgeLock(s) ==
     /\ S(s).pc = "u_lock"
-    /\ Ask(s, [S(s) EXCEPT !.pc = "u_casc0"], S(s).w, Del, TRUE)
+    /\ Ask(s, [S(s) EXCEPT !.pc = "u_check"], S(s).w, IF Has("PurgeAsIs") THEN Del ELSE PurgeLockMode, TRUE)
+    /\ UNCHANGED <<dbv, opsLeft>>
+
+\* The new statement after the lock. PurgeAsIs has no such statement: its
+\* NOT EXISTS was read before the wait.
+PurgeCheck(s) ==
+    /\ S(s).pc = "u_check"
+    /\ LET w == S(s).w
+           own == IF Has("PurgeByCascade") THEN <<>>
+                  ELSE (IF bud.ex /\ bud.seg = w THEN <<"B">> ELSE <<>>)
+                       \o (IF resv.ex /\ resv.seg = w THEN <<"V">> ELSE <<>>)
+       IN IF ~seg[w].ex \/ (~NoJobsIn(w) /\ ~Has("PurgeAsIs"))
+          THEN Finish(s, Idle)
+          ELSE Go(s, [S(s) EXCEPT !.pc = "u_own", !.todo = own])
+    /\ UNCHANGED <<dbv, opsLeft>>
+
+PurgeOwn(s) ==
+    /\ S(s).pc = "u_own"
+    /\ IF S(s).todo = <<>>
+       THEN Ask(s, [S(s) EXCEPT !.pc = "u_casc0"], S(s).w, Del, TRUE)
+       ELSE Ask(s, [S(s) EXCEPT !.todo = Tail(S(s).todo)], Head(S(s).todo), Del, TRUE)
     /\ UNCHANGED <<dbv, opsLeft>>
 
 PurgeCasc0(s) ==
     /\ S(s).pc = "u_casc0"
     /\ LET w == S(s).w IN
-         IF ~NoJobsIn(w) \/ ~seg[w].ex
-         THEN Finish(s, Idle)
-         ELSE Go(s, [S(s) EXCEPT !.pc = "u_casc",
-                       !.todo = InOrder(SigOrder, {g \in Sigs : sig[g].ex /\ sig[g].seg = w})
-                                \o (IF bud.ex /\ bud.seg = w THEN <<"B">> ELSE <<>>)])
+         Go(s, [S(s) EXCEPT !.pc = "u_casc",
+                  !.todo = InOrder(SigOrder, {g \in Sigs : sig[g].ex /\ sig[g].seg = w})
+                           \o (IF Has("PurgeByCascade") /\ resv.ex /\ resv.seg = w THEN <<"V">> ELSE <<>>)
+                           \o (IF Has("PurgeByCascade") /\ bud.ex /\ bud.seg = w THEN <<"B">> ELSE <<>>)])
     /\ UNCHANGED <<dbv, opsLeft>>
 
 PurgeCasc(s) ==
@@ -766,27 +936,30 @@ PurgeCasc(s) ==
          THEN /\ seg' = [seg EXCEPT ![w].ex = FALSE]
               /\ sig' = [g \in Sigs |-> IF sig[g].ex /\ sig[g].seg = w THEN [sig[g] EXCEPT !.ex = FALSE] ELSE sig[g]]
               /\ bud' = IF bud.ex /\ bud.seg = w THEN [bud EXCEPT !.ex = FALSE] ELSE bud
+              /\ resv' = IF resv.ex /\ resv.seg = w THEN [resv EXCEPT !.ex = FALSE] ELSE resv
               /\ Finish(s, Idle)
          ELSE /\ Ask(s, [S(s) EXCEPT !.todo = Tail(S(s).todo)], Head(S(s).todo), Del, TRUE)
-              /\ UNCHANGED <<seg, sig, bud>>
-    /\ UNCHANGED <<job, hold, flagCancel, opsLeft>>
+              /\ UNCHANGED <<seg, sig, bud, resv>>
+    /\ UNCHANGED <<job, hold, claims, flagCancel, opsLeft>>
 
 -----------------------------------------------------------------------------
 Step(s) ==
     \/ Acquire(s)
     \/ DecideBegin(s) \/ DecideCheck(s) \/ DecideMark(s) \/ DecideClaim(s) \/ DecideHold1(s)
     \/ DecideHold2(s)
-    \/ T1Begin(s) \/ T1Budget(s) \/ T1Live(s) \/ T1Fk(s) \/ T1Commit(s)
+    \/ T1Begin(s) \/ T1Budget(s) \/ T1Live(s) \/ T1Fk(s) \/ T1Fk2(s) \/ T1Commit(s)
     \/ AppendBegin(s) \/ AppendCheck(s) \/ AppendIns(s) \/ AppendFk(s) \/ AppendCommit(s)
     \/ OutBegin(s) \/ OutFence(s) \/ OutKids(s)
     \/ ContBegin(s) \/ ContMark(s) \/ ContCheck(s) \/ ContRoot(s) \/ ContMove(s) \/ ContCommit(s)
-    \/ PostRead(s) \/ PostCallerAppend(s) \/ PostRun(s) \/ PostCheck(s) \/ PostWake(s)
-    \/ PostCommit(s)
+    \/ PostRead(s) \/ PostCallerAppend(s) \/ PostCallerMember(s) \/ PostRun(s) \/ PostCheck(s)
+    \/ PostFk(s) \/ PostWake(s) \/ PostCommit(s)
     \/ RelRead(s) \/ RelCheck(s) \/ RelCommit(s)
     \/ CancelLock(s) \/ CancelMark(s) \/ CancelRead(s) \/ CancelJob0(s) \/ CancelJob1(s)
     \/ CancelJob2(s) \/ CancelOne(s)
     \/ ExpireCheck(s) \/ ExpireKids(s)
-    \/ PurgeJobs(s) \/ PurgeWf(s) \/ PurgeLock(s) \/ PurgeCasc0(s) \/ PurgeCasc(s)
+    \/ ReclaimBudget(s) \/ ReclaimLine(s) \/ ReclaimCommit(s)
+    \/ PurgeJobs(s) \/ PurgeWf(s) \/ PurgeInbox(s) \/ PurgeLock(s) \/ PurgeCheck(s) \/ PurgeOwn(s) \/ PurgeCasc0(s)
+    \/ PurgeCasc(s)
     \/ Crash(s)
     \/ \E j \in Jobs : Claim(s, j) \/ StartExpire(s, j)
     \/ \E o \in opsLeft : StartOp(s, o)
@@ -810,7 +983,7 @@ WaitsFor(s, t) ==
     /\ S(s).pc = "acq"
     /\ LET w == S(s).want IN
          \/ \E h \in locks[w.row] : h[1] = t /\ Conflict(h[2], w.mode)
-         \/ Adapter = "SqlServer" /\ t \in Ahead(s, w.row) /\ Conflict(sess[t].want.mode, w.mode)
+         \/ Queued(s, t, w.row, w.mode)
 
 RECURSIVE Reach(_, _)
 Reach(s, n) == IF n = 0 THEN {}
@@ -820,9 +993,20 @@ Reach(s, n) == IF n = 0 THEN {}
 NoDeadlock == \A s \in Sessions : s \notin Reach(s, Cardinality(Sessions))
 
 \* A slot has one decision: at most one claimed signal, and never a claim and a hold.
-\* A signal row has one consumed_by, so a signal is consumed by at most one slot.
-SignalConsumedOnce ==
+OneDecisionPerSlot ==
     \A j \in Jobs : Cardinality({g \in Sigs : sig[g].ex /\ sig[g].by = j}) + (IF hold[j] THEN 1 ELSE 0) <= 1
+
+\* A signal is claimed by at most one slot over the whole history, so a claim
+\* that overwrites another slot's consumed_by fails it.
+SignalConsumedOnce == \A g \in Sigs : Cardinality({c \in claims : c[1] = g}) <= 1
+
+\* Every job, signal, reservation line, and run-scoped budget row points at
+\* a segment that exists (issue 0350).
+RowsHaveSegment ==
+    /\ \A j \in Jobs : job[j].ex => seg[job[j].seg].ex
+    /\ \A g \in Sigs : sig[g].ex => seg[sig[g].seg].ex
+    /\ resv.ex => seg[resv.seg].ex
+    /\ bud.ex => seg[bud.seg].ex
 
 \* A segment that has a continue successor runs nothing but its roll-over slot,
 \* and the run has one segment without a successor.
@@ -845,13 +1029,18 @@ NoStrandedSignal == \A g \in Sigs : (sig[g].ex /\ sig[g].by = None) => ~Continue
 
 \* A held signal post or hold release never blocks the marker read or the
 \* foreign-key check of an append, the hold successor's append included
-\* (0340-0342 acceptance). The locks of the caller's own append in the post's
-\* transaction (ca) are not the post's.
+\* (0340-0342 acceptance). The locks that the caller's own append took in the
+\* post's transaction (cw, and a tagged request) are not the post's.
+PostBlocks(s, t) ==
+    LET w == S(s).want IN
+    \/ \E h \in locks[w.row] : h[1] = t /\ Conflict(h[2], w.mode) /\ <<w.row, h[2]>> \notin S(t).cw
+    \/ Queued(s, t, w.row, w.mode) /\ ~S(t).want.tag
+
 PostDoesNotBlockAppend ==
     \A s \in Workers :
         (S(s).pc = "acq" /\ S(s).want.next \in {"a_check", "a_commit", "d_mark"})
-            => ~\E t \in Operators : /\ WaitsFor(s, t)
+            => ~\E t \in Operators : /\ s # t
                                       /\ S(t).op \in {"post_g1", "post_g2", "release"}
-                                      /\ ~S(t).ca
+                                      /\ PostBlocks(s, t)
 
 =============================================================================

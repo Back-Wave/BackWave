@@ -28,22 +28,22 @@ tests/formal/agents-budget/check.sh --all
 | `HardSafety` | `consumed` plus the live bounds never pass a Hard limit, when every caller bound holds. | A Hard budget overspends. |
 | `ChargeOnce` | Each reservation is charged once: its actual when settled (also after a reclaim), its bound when reclaimed, and nothing otherwise. `consumed` is the sum of those charges. | A call is charged twice, or not at all. |
 | `NoDeadlock` | No cycle of sessions that wait for each other. | The database kills one transaction as a deadlock victim. |
-| `ReserveOnlyLive` | A reservation is inserted only by the attempt that holds the live lease. | A lease-lost zombie reserves and dispatches. |
-| `ReclaimSeesDeadAttempt` | The store sees every truly dead attempt's reservation as dead. | Reclaim waits for a reservation that it should charge now. |
+| `ReserveOnlyLive` | A reservation is inserted only by the attempt that holds the live lease. With `MaxLives = 1` it reads the predicate that guards the insert, so it fails only when that guard is gone (`no-live-check.cfg`) or with `MaxLives = 2`. | A lease-lost zombie reserves and dispatches. |
+| `ReclaimSeesDeadAttempt` | The store sees every truly dead attempt's reservation as dead. It can fail only with `MaxLives = 2`: with one life the store's attempt is the true attempt, so the rule is true by construction, and `budget.cfg` does not check it. | Reclaim waits for a reservation that it should charge now. |
 | `NoLeak` (temporal) | Every reservation of a dead attempt is reclaimed, settled, or released in the end. Needs a sweeper that keeps running, leases that lapse and expire, and open transactions that finish. | A bound stays reserved forever and the budget denies. |
 
 ## Results
 
-TLC 1.7.4 through `tlc.sh` (5 workers on 10 cores, 4 GB heap), `-deadlock` (deadlock is the `NoDeadlock` invariant) and `-checkpoint 0`. The safety configs use symmetry over the two workers. The liveness configs do not, because TLC's liveness check is not sound under symmetry. Measured again on 2026-12-13 on a shared Mac with load averages between 14 and 60, so the wall-clock seconds are only a rough guide.
+TLC 1.7.4 through `tlc.sh` (5 workers on 10 cores, 4 GB heap), `-deadlock` (deadlock is the `NoDeadlock` invariant) and `-checkpoint 0`. The safety configs use symmetry over the two workers. The liveness configs do not, because TLC's liveness check is not sound under symmetry. Measured again on 2026-12-13 on a shared Mac, so the wall-clock seconds are only a rough guide. The seconds count from when the run takes the TLC lock.
 
 | Config | Slots | `MaxLives` | Rules | Expect | Result | Distinct states | Seconds |
 |---|---|---|---|---|---|---|---|
-| `budget.cfg` | `J1`, `J2` | 1 | `NoDeadlock`, `HardSafety`, `ChargeOnce`, `ReserveOnlyLive`, `ReclaimSeesDeadAttempt` | pass | pass | 11,949,642 | 269 |
-| `liveness.cfg` | `J1` | 1 | `NoLeak` | pass | pass | 23,419 | 3 |
-| `requeue.cfg` | `J1` | 2 | `NoDeadlock`, `HardSafety`, `ChargeOnce` | pass | pass | 1,011,822 | 16 |
-| `requeue-liveness.cfg` | `J1` | 2 | `NoLeak` | pass | pass | 1,989,700 | 385 |
-| `requeue-fence.cfg` | `J1`, `J2` | 2 | `ReserveOnlyLive` | `ReserveOnlyLive` | `ReserveOnlyLive` | 8,856 | 1 |
-| `requeue-reclaim.cfg` | `J1`, `J2` | 2 | `ReclaimSeesDeadAttempt` | `ReclaimSeesDeadAttempt` | `ReclaimSeesDeadAttempt` | 6,915 | 1 |
+| `budget.cfg` | `J1`, `J2` | 1 | `NoDeadlock`, `HardSafety`, `ChargeOnce`, `ReserveOnlyLive` | pass | pass | 11,949,642 | 161 |
+| `liveness.cfg` | `J1` | 1 | `NoLeak` | pass | pass | 23,419 | 2 |
+| `requeue.cfg` | `J1` | 2 | `NoDeadlock`, `HardSafety`, `ChargeOnce` | pass | pass | 1,011,822 | 18 |
+| `requeue-liveness.cfg` | `J1` | 2 | `NoLeak` | pass | pass | 1,989,700 | 476 |
+| `requeue-fence.cfg` | `J1`, `J2` | 2 | `ReserveOnlyLive` | `ReserveOnlyLive` | `ReserveOnlyLive` | 7,731 | 0 |
+| `requeue-reclaim.cfg` | `J1`, `J2` | 2 | `ReclaimSeesDeadAttempt` | `ReclaimSeesDeadAttempt` | `ReclaimSeesDeadAttempt` | 5,794 | 0 |
 
 The liveness configs and `requeue.cfg` use the slot `J1` only. It draws from both budgets, so the budget rows still lock in sorted order across two rows. With both slots, `requeue.cfg` passed 25 million distinct states and was still growing.
 
@@ -51,7 +51,7 @@ The liveness configs and `requeue.cfg` use the slot `J1` only. It draws from bot
 
 An operator requeue sets `attempt` back to 0, so the next claim makes attempt 1 again. The store keys a reservation by the slot and the attempt, so it cannot tell a zombie of the earlier life from the new attempt 1.
 
-- `HardSafety`, `ChargeOnce`, `NoDeadlock`, and `NoLeak` still hold with requeue (`requeue.cfg`, `requeue-liveness.cfg`). The zombie's reservation is still counted under the budget locks, so it cannot overspend a Hard budget.
+- With one slot, `J1`, `HardSafety`, `ChargeOnce`, `NoDeadlock`, and `NoLeak` still hold with requeue (`requeue.cfg`, `requeue-liveness.cfg`). The zombie's reservation is still counted under the budget locks, so it cannot overspend a Hard budget. With `J1` alone, `HardSafety` on `bA` (limit 2) follows from `bC` (limit 1), because `J1` charges both equally. So the check shows `HardSafety` on one budget row. The run with both slots, where `J2` charges `bA` alone, did not finish (see above).
 - `ReserveOnlyLive` fails (`requeue-fence.cfg`, 15 states). Attempt 1 of slot `J2` in life 0 begins a reservation and locks the budget rows. Its lease lapses and expires, attempt 2 crashes, the job expires to dead-letter, and the operator requeues it. A worker claims it as attempt 1 of life 1. The zombie's attempt-live read now sees (`J2`, attempt 1) leased and inserts its reservation. A lease-lost zombie reserves and dispatches.
 - `ReclaimSeesDeadAttempt` fails (`requeue-reclaim.cfg`, 15 states). The same steps leave the zombie's reservation keyed (`J2`, attempt 1). The reclaim sweeper reads that attempt as live and does not charge it until the new attempt 1 ends.
 
@@ -63,12 +63,12 @@ Each mutant plants one break, and TLC shows that its rule fails. A failing confi
 
 | Mutant config | Break | Rule that fails | Distinct states | Seconds |
 |---|---|---|---|---|
-| `unsorted-locks.cfg` | slot `J1` locks its budget rows in reverse key order | `NoDeadlock` | 36,520 | 2 |
-| `no-live-check.cfg` | reserve does not read the attempt-live state | `ReserveOnlyLive` | 239 | 1 |
-| `no-live-check-budget.cfg` | the same, checking only the budget rules | none (pass, expected) | 27,127,393 | 329 |
-| `sum-before-lock.cfg` | reserve sums the live bounds before it locks the budget rows | `HardSafety` | 102,070 | 2 |
-| `settle-no-cas.cfg` | settle charges without the once-only CAS | `ChargeOnce` | 84,996 | 3 |
-| `reclaim-needs-expired-lease.cfg` | reclaim needs an expired lease row, not only a dead attempt | `NoLeak` | 23,419 | 2 |
+| `unsorted-locks.cfg` | slot `J1` locks its budget rows in reverse key order | `NoDeadlock` | 31,371 | 0 |
+| `no-live-check.cfg` | reserve does not read the attempt-live state | `ReserveOnlyLive` | 285 | 0 |
+| `no-live-check-budget.cfg` | the same, checking only the budget rules | none (pass, expected) | 27,127,393 | 363 |
+| `sum-before-lock.cfg` | reserve sums the live bounds before it locks the budget rows | `HardSafety` | 103,386 | 1 |
+| `settle-no-cas.cfg` | settle charges without the once-only CAS | `ChargeOnce` | 79,101 | 1 |
+| `reclaim-needs-expired-lease.cfg` | reclaim needs an expired lease row, not only a dead attempt | `NoLeak` | 23,419 | 1 |
 
 ### Finding: the attempt-live check guards the fence, not the budget
 
