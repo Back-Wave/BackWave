@@ -42,6 +42,30 @@ public sealed class AgentsStartupTests
         Assert.Contains("blue green", error.Message);
     }
 
+    [Theory]
+    [InlineData(366)]
+    [InlineData(-1)]
+    public void ASignalRetentionOverAYear_IsRejected_SoNoPostOverflowsItsExpiry(int days)
+    {
+        var retention = days < 0 ? TimeSpan.MaxValue : TimeSpan.FromDays(days);
+
+        var error = Assert.Throws<ArgumentOutOfRangeException>(() => new ServiceCollection().UseAgents(a =>
+        {
+            a.SignalRetention = retention;
+            a.Add<BigAgent>(o => o.Json(AgentTestJson.Default));
+        }));
+
+        Assert.Equal(nameof(AgentsBuilder.SignalRetention), error.ParamName);
+    }
+
+    [Fact]
+    public void ASignalRetentionOfAYear_IsAccepted()
+        => new ServiceCollection().UseAgents(a =>
+        {
+            a.SignalRetention = TimeSpan.FromDays(365);
+            a.Add<BigAgent>(o => o.Json(AgentTestJson.Default));
+        });
+
     [Fact]
     public async Task HostStart_Fails_WhenTheStoreCannotGateAJoinOnEveryBranch()
     {

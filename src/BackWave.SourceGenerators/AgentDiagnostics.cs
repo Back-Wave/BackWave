@@ -45,4 +45,12 @@ internal static class AgentDiagnostics
         Category,
         DiagnosticSeverity.Error,
         isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor SharedSignalName = new(
+        "BW0025",
+        "Two [AgentSignal] records share a signal name",
+        "[AgentSignal] type '{0}' has the signal name '{1}', and {2} has it too. An agent whose JsonSerializerContext lists both cannot tell them apart, because a waiting node takes a signal by its name. Give each signal its own name, unless each belongs to a different agent.",
+        Category,
+        DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
 }

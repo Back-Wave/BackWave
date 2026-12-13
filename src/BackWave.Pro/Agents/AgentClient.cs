@@ -1,6 +1,7 @@
 using System.Text.Json;
 using BackWave.Operations;
 using BackWave.Storage;
+using Microsoft.Extensions.Logging;
 
 namespace BackWave.Pro.Agents;
 
@@ -12,10 +13,11 @@ public interface IAgentClient
     /// <typeparam name="TState">The agent's state type.</typeparam>
     /// <param name="state">The state the start node receives.</param>
     /// <param name="options">Who starts the run and what it is about, or null.</param>
-    /// <param name="cancellationToken">Cancels the start.</param>
+    /// <param name="cancellationToken">Cancels the start until the run is stored.</param>
     /// <returns>
-    /// The new run's id. When a cancel of the run's scope commits while the run starts, the run is cancelled
-    /// at once and reads Cancelled.
+    /// The new run's id, once the run is stored, even when a later step of the start fails. When a cancel of
+    /// the run's scope commits while the run starts, the run is cancelled at once and reads Cancelled; if that
+    /// check fails, it is logged, and the cancel's second sweep or a node start ends the run.
     /// </returns>
     /// <exception cref="AgentStartRefusedException">
     /// A cancel, quarantine, disable, or drain control matches the run. The controls are read fresh, not from
@@ -52,7 +54,8 @@ public interface IAgentClient
     /// Posts <paramref name="signal"/> to a run, serialized with the run's own agent's
     /// <c>JsonSerializerContext</c>. A node that suspended for a <typeparamref name="TSignal"/> takes it and
     /// runs again; a signal that comes before the run suspends waits in the run's inbox for
-    /// <see cref="AgentsBuilder.SignalRetention"/>. Each signal is taken once. A repeat with the same
+    /// <see cref="AgentsBuilder.SignalRetention"/>; once it expires untaken, a post with its dedupe key posts it
+    /// again. Each signal is taken once. A repeat with the same
     /// <paramref name="dedupeKey"/> and the same content is harmless, so a sender can retry until it gets an
     /// answer. The controls are read fresh, not from this process's copy.
     /// </summary>
@@ -196,7 +199,8 @@ public sealed record AgentRun
     public required JsonElement State { get; init; }
 }
 
-internal sealed class AgentClient(IJobStore store, TimeProvider clock, AgentCatalog catalog, IAgentEntropy entropy) : IAgentClient
+internal sealed class AgentClient(
+    IJobStore store, TimeProvider clock, AgentCatalog catalog, IAgentEntropy entropy, ILogger<AgentClient> logger) : IAgentClient
 {
     public async ValueTask<Guid> StartAsync<TAgent, TState>(
         TState state, AgentStartOptions? options = null, CancellationToken cancellationToken = default)
@@ -236,28 +240,36 @@ internal sealed class AgentClient(IJobStore store, TimeProvider clock, AgentCata
         {
             throw new InvalidOperationException($"Starting agent run {runId} returned {started}.");
         }
-        await CancelIfACancelCameFirstAsync(seed, controls.Epoch, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await CancelIfACancelCameFirstAsync(seed, controls.Epoch).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            AgentLog.StartCancelCheckFailed(logger, exception, runId);
+        }
         return runId;
     }
 
     /// <summary>
     /// Cancels the run just started when a cancel of its scope committed between the start's read of the
-    /// controls and its commit. The cancel's sweep may have paged the scope before the run was in it.
+    /// controls and its commit. The cancel's sweep may have paged the scope before the run was in it. The run
+    /// has committed, so the caller's token no longer stops this.
     /// </summary>
-    private async ValueTask CancelIfACancelCameFirstAsync(AgentSeed seed, long readAt, CancellationToken cancellationToken)
+    private async ValueTask CancelIfACancelCameFirstAsync(AgentSeed seed, long readAt)
     {
         var controls = (IAgentControlStore)store;
-        if (await controls.ReadControlEpochAsync(cancellationToken).ConfigureAwait(false) == readAt)
+        if (await controls.ReadControlEpochAsync(CancellationToken.None).ConfigureAwait(false) == readAt)
         {
             return;
         }
         var subject = AgentRuns.Subject(seed, null, null);
-        var cancel = (await controls.ReadControlsAsync(cancellationToken).ConfigureAwait(false)).Active
+        var cancel = (await controls.ReadControlsAsync(CancellationToken.None).ConfigureAwait(false)).Active
             .FirstOrDefault(row => row.Verb == ControlVerb.Cancel
                 && AgentControlRules.Decide(ControlPoint.RunStart, subject, [row]).Mode == AgentControlMode.Cancel);
         if (cancel is not null)
         {
-            await new BackWaveOperator(store, clock).CancelWorkflowAsync(seed.RunId, cancel.Actor, cancellationToken: cancellationToken)
+            await new BackWaveOperator(store, clock).CancelWorkflowAsync(seed.RunId, cancel.Actor, cancellationToken: CancellationToken.None)
                 .ConfigureAwait(false);
         }
     }

@@ -44,6 +44,7 @@ public sealed class SignalInboxConformanceGateTests
         CountsAnExpiredSignalTowardTheCap,
         KeysTheRunOnTheWorkflow,
         FailsTheCommitOfARepeatInOneTransaction,
+        DedupesAnExpiredSignal,
     }
 
     private static readonly Dictionary<string, Func<ConformanceSuite, Task>> Clauses = new()
@@ -59,6 +60,7 @@ public sealed class SignalInboxConformanceGateTests
         ["deadline"] = s => s.Clause_5_17_SignalInbox_TheDeadline_TimesOutAtItNotBefore_AndCountsOnlySignalsReceivedByIt(),
         ["timeout"] = s => s.Clause_5_17_SignalInbox_ATimeout_IsReadBackOnEveryCall_EvenAfterAQualifyingSignalLands(),
         ["expiry"] = s => s.Clause_5_17_SignalInbox_AnExpiredSignal_IsNeverClaimed(),
+        ["expired dedupe"] = s => s.Clause_5_17_SignalInbox_AnExpiredSignalNoSlotTook_IsAbsentForDedupe(),
         ["live slot"] = s => s.Clause_5_17_SignalInbox_ASlotThatIsNotLeased_DecidesNothing_AndOneWithAPendingCancel_EndsTheRun(),
         ["purge"] = s => s.Clause_5_17_SignalInbox_AWaitingRun_KeepsItsRowsUntilItsLastMemberIsPurged(),
         ["caller transaction"] = s => s.Clause_5_17_SignalInbox_APostCommitsAndRollsBackWithTheCallersTransaction(),
@@ -96,6 +98,7 @@ public sealed class SignalInboxConformanceGateTests
         { Fault.CountsAnExpiredSignalTowardTheCap, "expired cap" },
         { Fault.KeysTheRunOnTheWorkflow, "per run" },
         { Fault.FailsTheCommitOfARepeatInOneTransaction, "repeat in a transaction" },
+        { Fault.DedupesAnExpiredSignal, "expired dedupe" },
     };
 
     public static TheoryData<string> EveryClause => [.. Clauses.Keys];
@@ -266,6 +269,10 @@ public sealed class SignalInboxConformanceGateTests
                         planted.AfterCommit.Add(() => throw new InvalidOperationException("The post now returns Posted, not AlreadyPresent."));
                     }
                     break;
+                case Fault.DedupesAnExpiredSignal:
+                    var expired = (await memory.ListSignalsAsync(signal.WorkflowId, cancellationToken))
+                        .Any(s => s.DedupeKey == signal.DedupeKey && s.ConsumedBy is null && s.ExpiresAt <= now);
+                    return expired ? SignalPostResult.AlreadyPresent : await memory.PostSignalAsync(signal, now, inner, cancellationToken);
                 case Fault.DedupesByKeyOnly:
                     var same = (await memory.ListSignalsAsync(signal.WorkflowId, cancellationToken)).Any(s => s.DedupeKey == signal.DedupeKey);
                     return same ? SignalPostResult.AlreadyPresent : await memory.PostSignalAsync(signal, now, inner, cancellationToken);

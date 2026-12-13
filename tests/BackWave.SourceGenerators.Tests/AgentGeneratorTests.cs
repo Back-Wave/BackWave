@@ -174,7 +174,7 @@ public sealed class AgentGeneratorTests
     }
 
     [Fact]
-    public void TwoSignalsWithOneName_ReportBW0024OnEach()
+    public void TwoSignalsWithOneName_WarnBW0025OnEach_SinceTwoAgentsMayEachListOne()
     {
         var diagnostics = Run(Usings + """
             [AgentSignal("approve")] public sealed partial record Approve(bool Yes);
@@ -183,7 +183,7 @@ public sealed class AgentGeneratorTests
             """).Generator;
 
         Assert.Equal(2, diagnostics.Count);
-        Assert.All(diagnostics, d => Assert.Equal("BW0024", d.Id));
+        Assert.All(diagnostics, d => Assert.Equal(("BW0025", DiagnosticSeverity.Warning), (d.Id, d.Severity)));
         Assert.Contains(diagnostics, d => d.GetMessage().Contains("'Approve'", StringComparison.Ordinal) && d.GetMessage().Contains("AlsoApprove", StringComparison.Ordinal));
         Assert.Contains(diagnostics, d => d.GetMessage().Contains("'AlsoApprove'", StringComparison.Ordinal) && d.GetMessage().Contains("Approve", StringComparison.Ordinal));
     }

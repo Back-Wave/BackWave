@@ -15,7 +15,7 @@ public sealed class AgentControlRulesTests
     /// its deployment, definition, capability, and attribute.
     /// </summary>
     private static readonly ControlSubject Subject = new(
-        Run, Execution, Parent, "eu-1", "research", new Dictionary<string, string> { ["tenant"] = "acme" }, ["payments"], StartEpoch: 10);
+        Run, Execution, Parent, [], "eu-1", "research", new Dictionary<string, string> { ["tenant"] = "acme" }, ["payments"], StartEpoch: 10);
 
     private static readonly (string Name, AgentControlScope Scope)[] Scopes =
     [

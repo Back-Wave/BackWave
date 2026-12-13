@@ -22,8 +22,10 @@ public interface ISignalInboxStore
 {
     /// <summary>
     /// Posts a signal to a run, unless the run has ended, the run's inbox is full, or a signal with the same
-    /// dedupe key was posted before. A new signal, or a repeat of the same one, moves the delayed successor of
-    /// every wait hold on the signal's wait key to <paramref name="now"/>, so the waiting slot runs.
+    /// dedupe key was posted before. A signal that expired before any slot took it does not count as posted
+    /// before: a post with its dedupe key stores the new signal in its place. A new signal, or a repeat of the
+    /// same one, moves the delayed successor of every wait hold on the signal's wait key to
+    /// <paramref name="now"/>, so the waiting slot runs.
     /// </summary>
     /// <param name="signal">The signal and the run and workflow it is for.</param>
     /// <param name="now">When the signal was received. A wait with a deadline counts only a signal received by it.</param>
@@ -37,8 +39,9 @@ public interface ISignalInboxStore
     /// <param name="cancellationToken">Cancels the request.</param>
     /// <returns>
     /// <see cref="SignalPostResult.Posted"/> when this call stored the signal;
-    /// <see cref="SignalPostResult.AlreadyPresent"/> when the run already has a signal with the same dedupe key,
-    /// wait key, and payload (the wake runs again while that signal is unconsumed and has not expired);
+    /// <see cref="SignalPostResult.AlreadyPresent"/> when the run already has a signal with the same dedupe key
+    /// that a slot took or that has not expired at <paramref name="now"/>, and the same wait key and payload
+    /// (the wake runs again while that signal is unconsumed and has not expired);
     /// <see cref="SignalPostResult.Conflict"/> when that signal has another wait key or payload;
     /// <see cref="SignalPostResult.InboxFull"/> when the run already has
     /// <see cref="StoreBounds.MaxPendingSignalsPerRun"/> unconsumed signals that have not expired at

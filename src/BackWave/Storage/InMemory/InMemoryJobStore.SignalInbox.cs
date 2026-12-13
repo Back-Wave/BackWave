@@ -75,11 +75,12 @@ public sealed partial class InMemoryJobStore : ISignalInboxStore
             return (SignalPostResult.RunEnded, []);
         }
         var ofRun = _signals.Values.SelectMany(s => s).Where(s => s.RunId == signal.RunId)
-            .Select(s => (s.DedupeKey, s.WaitKey, Hash: s.PayloadHash.ToArray(), Pending: s.ConsumedBy is null && Counts(s.ExpiresAt, now)))
+            .Select(s => (s.DedupeKey, s.WaitKey, Hash: s.PayloadHash.ToArray(), Pending: s.ConsumedBy is null && Counts(s.ExpiresAt, now),
+                Present: s.ConsumedBy is not null || Counts(s.ExpiresAt, now)))
             .Concat(buffered.Where(p => p.Result == SignalPostResult.Posted && p.Signal.RunId == signal.RunId)
-                .Select(p => (p.Signal.DedupeKey, p.Signal.WaitKey, p.Hash, Pending: Counts(p.Signal.ExpiresAt, now))))
+                .Select(p => (p.Signal.DedupeKey, p.Signal.WaitKey, p.Hash, Pending: Counts(p.Signal.ExpiresAt, now), Present: Counts(p.Signal.ExpiresAt, now))))
             .ToList();
-        if (ofRun.FirstOrDefault(s => s.DedupeKey == signal.DedupeKey) is { DedupeKey: not null } same)
+        if (ofRun.FirstOrDefault(s => s.Present && s.DedupeKey == signal.DedupeKey) is { DedupeKey: not null } same)
         {
             return same.WaitKey == signal.WaitKey && same.Hash.AsSpan().SequenceEqual(hash)
                 ? (SignalPostResult.AlreadyPresent, same.Pending ? WakesLocked(signal.WorkflowId, signal.WaitKey, now) : [])
@@ -103,6 +104,10 @@ public sealed partial class InMemoryJobStore : ISignalInboxStore
     {
         if (result == SignalPostResult.Posted)
         {
+            foreach (var signals in _signals.Values)
+            {
+                signals.RemoveAll(s => s.RunId == signal.RunId && s.DedupeKey == signal.DedupeKey);
+            }
             SignalsOfLocked(signal.WorkflowId).Add(new InboxSignal
             {
                 Sequence = ++_nextSignalSequence,

@@ -43,8 +43,8 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass)
     /// <summary>
     /// Sweeps the control's scope, unless the control was lifted. A cancel cancels every run in the scope, or
     /// the one slot of an execution: a run cancel marks the run's workflow and cancels each member that has
-    /// not ended, a waiting successor too. A drain moves every waiting slot of the run, or every waiting slot
-    /// that continues from the execution, to now.
+    /// not ended, a waiting successor too. A drain moves every waiting slot of the run, or the slot the run is
+    /// at from the execution on, to now.
     /// </summary>
     public async Task RunAsync(JobContext context, string queue, CancellationToken cancellationToken)
     {
@@ -105,7 +105,7 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass)
 
     /// <summary>
     /// Moves to now every slot of <paramref name="workflowId"/> that waits for a later due time, or, for an
-    /// execution, every such slot that continues from it. A slot that already runs or ended is left alone.
+    /// execution, the slot the run is at from it on. A slot that already runs or ended is left alone.
     /// </summary>
     private static async ValueTask WakeAsync(
         BackWaveOperator @operator, Guid workflowId, Guid? execution, string actor, CancellationToken cancellationToken)
@@ -115,14 +115,38 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass)
             return;
         }
         var now = @operator.Clock.GetUtcNow();
-        var continuing = execution is { } from ? graph.Edges.Where(e => e.Parent == from).Select(e => e.Child).ToHashSet() : null;
-        foreach (var member in graph.Members)
+        IEnumerable<JobRecord> members = graph.Members;
+        if (execution is { } named)
         {
-            if (member.State is JobState.Scheduled or JobState.AwaitingParent && member.DueTime > now
-                && (continuing is null || continuing.Contains(member.JobId)))
+            members = await ContinuationAsync(@operator.Store, graph, named, cancellationToken).ConfigureAwait(false) is { } live ? [live] : [];
+        }
+        foreach (var member in members)
+        {
+            if (member.State is JobState.Scheduled or JobState.AwaitingParent && member.DueTime > now)
             {
                 await @operator.RescheduleAsync(member.JobId, now, actor, now: now, cancellationToken: cancellationToken).ConfigureAwait(false);
             }
         }
+    }
+
+    /// <summary>
+    /// The slot the run is at from <paramref name="named"/> on: <paramref name="named"/> itself while it has
+    /// not ended, or else the slot after it, past every slot that only held a wait or released a delay. Null
+    /// when the run did not go on from it.
+    /// </summary>
+    private static async ValueTask<JobRecord?> ContinuationAsync(IJobStore store, WorkflowGraph graph, Guid named, CancellationToken cancellationToken)
+    {
+        var members = graph.Members.ToDictionary(m => m.JobId);
+        var slot = members.GetValueOrDefault(named);
+        while (slot is { } ended && ended.State.IsTerminal())
+        {
+            if (ended.JobId != named
+                && await AgentSlotRunner.ReadOutputAsync(store, ended, cancellationToken).ConfigureAwait(false) is not (SlotOutput.Held or SlotOutput.Released))
+            {
+                return null;
+            }
+            slot = members.GetValueOrDefault(LineageIds.Derive(ended.JobId, LineageIds.Next));
+        }
+        return slot;
     }
 }

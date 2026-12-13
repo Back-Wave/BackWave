@@ -50,13 +50,14 @@ public sealed class AgentOperator
     public async ValueTask<AgentControl> ApplyControlAsync(AgentControlRequest request, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(request);
-        if (request.Capability is not null && (request.Verb != ControlVerb.Revoke || request.Scope.Key == ControlLevels.Capability))
+        if (request.Capability is not null
+            && (request.Verb != ControlVerb.Revoke || request.Scope is { Kind: ControlScopeKind.Level, Key: ControlLevels.Capability }))
         {
             throw new ArgumentException(
                 "A control names a capability only for a revoke below the capability level. A capability scope names its capability itself.",
                 nameof(request));
         }
-        if (request is { Verb: ControlVerb.Cancel, Scope.Key: ControlLevels.Capability })
+        if (request is { Verb: ControlVerb.Cancel, Scope: { Kind: ControlScopeKind.Level, Key: ControlLevels.Capability } })
         {
             throw new NotSupportedException(
                 "A cancel at capability scope would match no run, because runs do not record the capabilities they use yet. " +
@@ -145,8 +146,14 @@ public sealed class AgentOperator
         }
         var live = graph.Members.FirstOrDefault(m => m.WireName == AgentSlot.WireName && !m.State.IsTerminal());
         var parent = live is null ? null : JsonSerializer.Deserialize(live.Payload.Span, AgentJson.Default.AgentSlot)!.Parent;
+        IReadOnlyList<Guid> passedThrough = [];
+        if (parent is { } from && await _store.GetJobAsync(from, cancellationToken).ConfigureAwait(false) is { } parentJob)
+        {
+            var parentOutput = await AgentSlotRunner.ReadOutputAsync(_store, parentJob, cancellationToken).ConfigureAwait(false);
+            passedThrough = await AgentSlotRunner.PassedThroughAsync(_store, from, parentOutput, cancellationToken).ConfigureAwait(false);
+        }
         var controls = await _controls.ReadControlsAsync(cancellationToken).ConfigureAwait(false);
-        return AgentControlRules.Decide(ControlPoint.NodeStart, AgentRuns.Subject(seed, live?.JobId, parent), controls.Active);
+        return AgentControlRules.Decide(ControlPoint.NodeStart, AgentRuns.Subject(seed, live?.JobId, parent, passedThrough), controls.Active);
     }
 
     /// <summary>Counts the runs in <paramref name="scope"/> that have not ended, so a drain can tell when its scope is empty.</summary>

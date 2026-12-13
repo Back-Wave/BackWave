@@ -7,6 +7,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace BackWave.Pro.Agents;
 
@@ -76,12 +77,15 @@ public static class AgentsServiceCollectionExtensions
     /// <returns>The agent client.</returns>
     public static IAgentClient Agents(this BackWaveClient client, IServiceProvider services)
         => new AgentClient(
-            client.Store, client.Clock, services.GetRequiredService<AgentCatalog>(), services.GetRequiredService<IAgentEntropy>());
+            client.Store, client.Clock, services.GetRequiredService<AgentCatalog>(), services.GetRequiredService<IAgentEntropy>(),
+            services.GetService<ILogger<AgentClient>>() ?? NullLogger<AgentClient>.Instance);
 }
 
 /// <summary>Adds agents in <c>UseAgents</c>.</summary>
 public sealed class AgentsBuilder
 {
+    private static readonly TimeSpan MaxSignalRetention = TimeSpan.FromDays(365);
+
     private readonly IServiceCollection _services;
     private readonly List<(Type, RegisteredAgent)> _agents = [];
 
@@ -103,7 +107,10 @@ public sealed class AgentsBuilder
 
     /// <summary>
     /// How long a posted signal counts. A signal that no node takes in this time is never taken, and it no
-    /// longer counts toward the run's inbox limit. It is deleted with the run. Defaults to 7 days.
+    /// longer counts toward the run's inbox limit or for dedupe, so a retry with its dedupe key posts it again.
+    /// The time runs while the run is held: a signal posted during a delay, quarantine, or disable longer than
+    /// this expires before the run can take it, so set it longer than the longest such hold. It is deleted
+    /// with the run. Defaults to 7 days; at most 365 days.
     /// </summary>
     public TimeSpan SignalRetention { get; set; } = TimeSpan.FromDays(7);
 
@@ -137,6 +144,7 @@ public sealed class AgentsBuilder
         ArgumentException.ThrowIfNullOrWhiteSpace(DeploymentId);
         ArgumentException.ThrowIfNullOrWhiteSpace(Queue);
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(SignalRetention, TimeSpan.Zero);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(SignalRetention, MaxSignalRetention);
         return new AgentCatalog(DeploymentId, Queue, _agents, SignalRetention, CheckSignal, Controls);
     }
 }

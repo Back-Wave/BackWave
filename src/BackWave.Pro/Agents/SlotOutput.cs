@@ -38,8 +38,8 @@ internal abstract record SlotOutput
     /// <summary>A pass-through slot appended the branches and the join of a fan-out.</summary>
     public sealed record Forked(IReadOnlyList<BranchRoute> Branches, Route Then) : SlotOutput;
 
-    /// <summary>A pass-through slot appended the delayed successor that runs <paramref name="Then"/>.</summary>
-    public sealed record Released(Route Then) : SlotOutput;
+    /// <summary>A pass-through slot appended the successor that runs <paramref name="Then"/>, due at <paramref name="Until"/>.</summary>
+    public sealed record Released(DateTimeOffset Until, Route Then) : SlotOutput;
 
     /// <summary>
     /// <paramref name="Node"/> suspended the run until a signal on <paramref name="WaitKey"/> or

@@ -396,6 +396,43 @@ public abstract partial class ConformanceSuite
         Assert.Empty(await inbox.ListHoldsAsync(workflowId));
     }
 
+    /// <summary>
+    /// Certifies that an expired signal no slot took is absent for dedupe: from its expiry on, a post with its
+    /// dedupe key, with any content, is Posted, stores a fresh signal in its place, and wakes the waiting
+    /// successor. A signal a slot took stays present after its expiry, so a repeat of it is AlreadyPresent.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_17_SignalInbox_AnExpiredSignalNoSlotTook_IsAbsentForDedupe()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesSignalInbox(store, out var inbox))
+        {
+            return;
+        }
+        var (taken, consumer) = await LeaseWaitingSlotAsync(store);
+        var reply = Signal(taken, "reply", expiresAt: T0.AddSeconds(10));
+        await inbox.PostSignalAsync(reply, T0);
+        Assert.IsType<WaitDecision.Claimed>(await inbox.DecideAsync(WaitFor(taken, consumer.JobId), T0));
+        Assert.Equal(SignalPostResult.AlreadyPresent, await inbox.PostSignalAsync(reply with { SignalId = Guid.NewGuid() }, T0.AddSeconds(20)));
+        Assert.Single(await inbox.ListSignalsAsync(taken));
+
+        var (workflowId, slot) = await LeaseWaitingSlotAsync(store);
+        var expiry = T0.AddSeconds(10);
+        Assert.Equal(SignalPostResult.Posted, await inbox.PostSignalAsync(Signal(workflowId, "reply", content: 7, expiresAt: expiry), T0));
+        var request = WaitFor(workflowId, slot.JobId);
+        Assert.IsType<WaitDecision.Held>(await inbox.DecideAsync(request, expiry));
+        await SucceedAsync(store, slot, expiry);
+
+        var repost = Signal(workflowId, "reply", content: 8, expiresAt: expiry.AddMinutes(10));
+        Assert.Equal(SignalPostResult.Posted, await inbox.PostSignalAsync(repost, expiry.AddSeconds(1)));
+
+        var stored = Assert.Single(await inbox.ListSignalsAsync(workflowId));
+        Assert.Equal(repost.SignalId, stored.SignalId);
+        Assert.Equal(new byte[] { 8, 9 }, stored.Payload.ToArray());
+        Assert.Equal(expiry.AddSeconds(1), (await store.GetJobAsync(request.Successor.JobId))!.DueTime);
+        Assert.Equal(SignalPostResult.AlreadyPresent, await inbox.PostSignalAsync(repost with { SignalId = Guid.NewGuid() }, expiry.AddSeconds(1)));
+    }
+
     /// <summary>Certifies that a signal is never claimed at or after its expiry, and is claimed before it.</summary>
     [Fact]
     public async Task Clause_5_17_SignalInbox_AnExpiredSignal_IsNeverClaimed()

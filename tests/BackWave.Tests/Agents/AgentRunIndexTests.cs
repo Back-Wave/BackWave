@@ -4,6 +4,7 @@ using BackWave.Pro.Agents;
 using BackWave.Storage;
 using BackWave.Storage.InMemory;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace BackWave.Tests.Agents;
 
@@ -97,7 +98,8 @@ public sealed class AgentRunIndexTests
     {
         var host = new AgentTestHost();
         var store = new IndexOnlyStore((InMemoryJobStore)host.Harness.Store);
-        var agents = new AgentClient(store, host.Harness.Client.Clock, host.Services.GetRequiredService<AgentCatalog>(), new FixedEntropy());
+        var agents = new AgentClient(
+            store, host.Harness.Client.Clock, host.Services.GetRequiredService<AgentCatalog>(), new FixedEntropy(), NullLogger<AgentClient>.Instance);
 
         var error = await Assert.ThrowsAsync<InvalidOperationException>(() => agents.StartAsync<BigAgent, BigState>(new BigState("x")).AsTask());
 

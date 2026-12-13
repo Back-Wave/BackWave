@@ -167,9 +167,12 @@ internal static class AgentRuns
             new(ReservedKeys.All, "*"),
         ];
 
-    /// <summary>The facts the controls match <paramref name="seed"/>'s run on, at <paramref name="execution"/>, which continues from <paramref name="parent"/>.</summary>
-    public static ControlSubject Subject(AgentSeed seed, Guid? execution, Guid? parent)
-        => new(seed.RunId, execution, parent, seed.Deployment, seed.Definition, seed.Attributes, [], seed.StartEpoch);
+    /// <summary>
+    /// The facts the controls match <paramref name="seed"/>'s run on, at <paramref name="execution"/>, which
+    /// continues from <paramref name="parent"/> and, before it, <paramref name="passedThrough"/>.
+    /// </summary>
+    public static ControlSubject Subject(AgentSeed seed, Guid? execution, Guid? parent, IReadOnlyCollection<Guid>? passedThrough = null)
+        => new(seed.RunId, execution, parent, passedThrough ?? [], seed.Deployment, seed.Definition, seed.Attributes, [], seed.StartEpoch);
 
     /// <summary>The Keyed Tags every slot of the run carries: its scope attributes, for display only.</summary>
     public static JobTags Tags(AgentSeed seed) => JobTags.From(seed.Attributes.Select(pair => JobTag.Keyed(pair.Key, pair.Value)));

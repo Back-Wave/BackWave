@@ -82,9 +82,7 @@ public sealed class AgentGenerator : IIncrementalGenerator
                 foreach (var model in shared)
                 {
                     var others = string.Join(", ", shared.Where(other => other != model).Select(other => $"'{other!.TypeName}'"));
-                    spc.ReportDiagnostic(DiagnosticInfo.Create(
-                        AgentDiagnostics.InvalidAgentSignal, model!.Location, model.TypeName,
-                        $"has the signal name '{model.Name}', and {others} has it too. Give each signal its own name: a waiting node takes a signal by its name")
+                    spc.ReportDiagnostic(DiagnosticInfo.Create(AgentDiagnostics.SharedSignalName, model!.Location, model.TypeName, model.Name, others)
                         .ToDiagnostic());
                 }
             }

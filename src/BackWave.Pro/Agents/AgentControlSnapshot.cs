@@ -24,11 +24,14 @@ internal sealed class AgentControlSnapshot
 
     public static AgentControlSnapshot For(IAgentControlStore store) => PerStore.GetValue(store, s => new AgentControlSnapshot(s));
 
-    /// <summary>The active controls, read at most <see cref="MaxAge"/> ago as <paramref name="clock"/> measures elapsed time.</summary>
-    public async ValueTask<ControlSet> ReadAsync(TimeProvider clock, CancellationToken cancellationToken)
+    /// <summary>
+    /// The active controls, read at most <see cref="MaxAge"/> ago as <paramref name="clock"/> measures elapsed
+    /// time, or, when <paramref name="fresh"/>, checked against the store now.
+    /// </summary>
+    public async ValueTask<ControlSet> ReadAsync(TimeProvider clock, bool fresh, CancellationToken cancellationToken)
     {
         var current = Volatile.Read(ref _current);
-        if (current is not null && current.Controls.Epoch >= Interlocked.Read(ref _minimumEpoch)
+        if (!fresh && current is not null && current.Controls.Epoch >= Interlocked.Read(ref _minimumEpoch)
             && clock.GetElapsedTime(current.CheckedAt) is var age && age >= TimeSpan.Zero && age < MaxAge)
         {
             return current.Controls;
