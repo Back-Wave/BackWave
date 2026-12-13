@@ -686,7 +686,8 @@ public interface IJobStore
     /// and a repeat keeps the first instant. It changes no member: the Workflow Cancel operator action
     /// marks the workflow first and then cancels each live member. Implementations MUST order an append
     /// that races the mark against it: the append either sees the mark, or commits before the mark
-    /// does, so a member read after this returns holds every member that an append added.
+    /// does, so a member read after this returns holds every member that an append added. A future
+    /// in-place Workflow Retry must clear the mark, or every append to the retried workflow fails.
     /// </summary>
     /// <param name="workflowId">The id of the workflow to mark.</param>
     /// <param name="now">The current instant, recorded as the cancel instant (the store must not read its own clock).</param>

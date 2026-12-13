@@ -39,6 +39,7 @@ public static class WorkflowOperatorExtensions
     /// <param name="now">The instant to stamp the actions with. Defaults to the current instant.</param>
     /// <param name="cancellationToken">Cancels the request.</param>
     /// <returns>Whether the workflow existed and how many members were cancelled immediately versus asked to stop cooperatively.</returns>
+    /// <exception cref="NotSupportedException">The operator's store does not implement the workflow cancel mark.</exception>
     public static async ValueTask<WorkflowCancelResult> CancelWorkflowAsync(
         this BackWaveOperator @operator,
         Guid workflowId,

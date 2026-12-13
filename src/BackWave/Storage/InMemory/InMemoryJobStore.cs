@@ -39,6 +39,7 @@ public sealed class InMemoryJobStore(
     // scanning _jobs for the WorkflowId scalar, so there is no separate membership index to keep.
     private readonly Dictionary<Guid, WorkflowRecord> _workflows = [];
     private readonly Dictionary<Guid, List<WorkflowEdge>> _workflowEdges = [];
+    private readonly HashSet<Guid> _cancelledWorkflows = [];
     private readonly Dictionary<string, int?> _queueLimits = new(StringComparer.Ordinal);
     private readonly HashSet<string> _pausedQueues = new(StringComparer.Ordinal);
     private readonly List<OperatorAuditRecord> _audit = [];
@@ -454,11 +455,11 @@ public sealed class InMemoryJobStore(
     {
         lock (_gate)
         {
-            if (!_workflows.TryGetValue(workflowId, out var workflow))
+            if (!_workflows.ContainsKey(workflowId))
             {
                 return ValueTask.FromResult(false);
             }
-            _workflows[workflowId] = workflow with { CancelledAt = workflow.CancelledAt ?? now };
+            _cancelledWorkflows.Add(workflowId);
             return ValueTask.FromResult(true);
         }
     }
@@ -490,7 +491,7 @@ public sealed class InMemoryJobStore(
             {
                 return WorkflowEnqueueResult.WorkflowNotFound; // nothing to append to
             }
-            if (_workflows.TryGetValue(workflow.WorkflowId, out var target) && target.CancelledAt is not null)
+            if (_cancelledWorkflows.Contains(workflow.WorkflowId))
             {
                 return WorkflowEnqueueResult.WorkflowCancelled;
             }
@@ -1758,6 +1759,7 @@ public sealed class InMemoryJobStore(
                 {
                     _workflows.Remove(wf);
                     _workflowEdges.Remove(wf);
+                    _cancelledWorkflows.Remove(wf);
                 }
             }
             return ValueTask.FromResult(purgeable.Count);

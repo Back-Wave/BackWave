@@ -6639,8 +6639,8 @@ public abstract class ConformanceSuite
 
     /// <summary>
     /// Certifies that an append still open in a caller transaction when the cancel mark runs ends in
-    /// one of two ways: the mark waits for the append to commit, so a read after the mark holds the
-    /// appended member, or the mark returns first and the append then commits nothing.
+    /// one of two ways: the append commits and a read right after the mark holds the appended member,
+    /// or the commit fails and the append inserts nothing.
     /// </summary>
     [Fact]
     public async Task Clause_Workflow_CancelMarkRacingAnOpenAppend_NeverLeavesAnUnseenMember()
@@ -6659,20 +6659,26 @@ public abstract class ConformanceSuite
         Assert.Equal(WorkflowEnqueueResult.Ok,
             await store.EnqueueWorkflowAsync(Workflow(workflowId, [appended], isAppend: true), T0, transaction));
 
-        var mark = Task.Run(async () => await store.MarkWorkflowCancelledAsync(workflowId, T0));
-        if (await Task.WhenAny(mark, Task.Delay(TimeSpan.FromMilliseconds(500))) == mark)
+        var mark = Task.Run(async () =>
         {
-            Assert.True(await mark);
-            Assert.DoesNotContain(
-                (await store.GetWorkflowAsync(workflowId))!.Members, m => m.JobId == appended.JobId);
-            _ = Record.Exception(transaction.Commit);
+            var marked = await store.MarkWorkflowCancelledAsync(workflowId, T0);
+            return (marked, seenByCancel: await store.GetWorkflowAsync(workflowId));
+        });
+        // Give the mark time to run against the open append. The outcome below, not this wait,
+        // decides which result is valid.
+        await Task.WhenAny(mark, Task.Delay(TimeSpan.FromMilliseconds(500)));
+        var commitError = Record.Exception(transaction.Commit);
+        var (marked, seenByCancel) = await mark;
+
+        Assert.True(marked);
+        if (commitError is not null)
+        {
             Assert.Null(await store.GetJobAsync(appended.JobId));
         }
         else
         {
-            transaction.Commit();
-            Assert.True(await mark);
             Assert.Contains((await store.GetWorkflowAsync(workflowId))!.Members, m => m.JobId == appended.JobId);
+            Assert.Contains(seenByCancel!.Members, m => m.JobId == appended.JobId);
         }
     }
 
