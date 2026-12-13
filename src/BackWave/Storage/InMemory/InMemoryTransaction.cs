@@ -13,6 +13,7 @@ public sealed class InMemoryTransaction : DbTransaction
     private readonly List<(NewJob Job, DateTimeOffset Now)> _pending = [];
     private readonly List<(WorkflowDefinition Def, DateTimeOffset Now)> _pendingWorkflows = [];
     private readonly List<PendingReschedule> _pendingReschedules = [];
+    private readonly List<PendingStateBlob> _pendingStateBlobs = [];
     private bool _completed;
 
     internal InMemoryTransaction(InMemoryJobStore store) => Store = store;
@@ -54,15 +55,25 @@ public sealed class InMemoryTransaction : DbTransaction
         _pendingReschedules.Add(reschedule);
     }
 
+    internal bool HasPendingStateBlob(Guid workflowId, string address)
+        => _pendingStateBlobs.Any(b => b.WorkflowId == workflowId && b.Address == address);
+
+    internal void AddPendingStateBlob(PendingStateBlob blob)
+    {
+        ThrowIfCompleted();
+        _pendingStateBlobs.Add(blob);
+    }
+
     /// <inheritdoc/>
     public override void Commit()
     {
         ThrowIfCompleted();
-        Store.CommitTransaction(_pending, _pendingWorkflows, _pendingReschedules, PendingJobs);
+        Store.CommitTransaction(_pending, _pendingWorkflows, _pendingReschedules, PendingJobs, _pendingStateBlobs);
         _completed = true;
         _pending.Clear();
         _pendingWorkflows.Clear();
         _pendingReschedules.Clear();
+        _pendingStateBlobs.Clear();
     }
 
     /// <inheritdoc/>
@@ -73,6 +84,7 @@ public sealed class InMemoryTransaction : DbTransaction
         _pending.Clear();
         _pendingWorkflows.Clear();
         _pendingReschedules.Clear();
+        _pendingStateBlobs.Clear();
     }
 
     /// <inheritdoc/>
@@ -101,3 +113,6 @@ public sealed class InMemoryTransaction : DbTransaction
 /// </summary>
 internal readonly record struct PendingReschedule(
     Guid JobId, DateTimeOffset DueTime, string Actor, DateTimeOffset Now, JobRecord? Seen);
+
+/// <summary>One state blob put buffered in an <see cref="InMemoryTransaction"/> until it commits.</summary>
+internal readonly record struct PendingStateBlob(Guid WorkflowId, string Address, byte[] Content);

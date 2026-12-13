@@ -15,7 +15,7 @@ namespace BackWave.Storage.InMemory;
 /// <param name="historyPolicy">How much of each job's transition log to record; the full log by default.</param>
 public sealed class InMemoryJobStore(
     StoreBounds? bounds = null, JobHistoryPolicy historyPolicy = JobHistoryPolicy.TransitionsAndFailureDetail)
-    : IJobStore
+    : IJobStore, IStateBlobStore
 {
     private readonly StoreBounds _bounds = bounds ?? StoreBounds.Default;
 
@@ -41,6 +41,10 @@ public sealed class InMemoryJobStore(
     private readonly Dictionary<Guid, WorkflowRecord> _workflows = [];
     private readonly Dictionary<Guid, List<WorkflowEdge>> _workflowEdges = [];
     private readonly HashSet<Guid> _cancelledWorkflows = [];
+
+    // Insert-only state blobs per workflow, keyed by the hex of the 32-byte address. Removed only with
+    // their workflow.
+    private readonly Dictionary<Guid, Dictionary<string, byte[]>> _stateBlobs = [];
     private readonly Dictionary<string, int?> _queueLimits = new(StringComparer.Ordinal);
     private readonly HashSet<string> _pausedQueues = new(StringComparer.Ordinal);
     private readonly List<OperatorAuditRecord> _audit = [];
@@ -142,7 +146,8 @@ public sealed class InMemoryJobStore(
         IReadOnlyList<(NewJob Job, DateTimeOffset Now)> pending,
         IReadOnlyList<(WorkflowDefinition Def, DateTimeOffset Now)> pendingWorkflows,
         IReadOnlyList<PendingReschedule> pendingReschedules,
-        IEnumerable<NewJob> pendingJobs)
+        IEnumerable<NewJob> pendingJobs,
+        IReadOnlyList<PendingStateBlob> pendingStateBlobs)
     {
         lock (_gate)
         {
@@ -225,6 +230,16 @@ public sealed class InMemoryJobStore(
                 }
             }
 
+            foreach (var blob in pendingStateBlobs)
+            {
+                if (!_workflows.ContainsKey(blob.WorkflowId)
+                    && !pendingWorkflows.Any(w => !w.Def.IsAppend && w.Def.WorkflowId == blob.WorkflowId))
+                {
+                    throw new InvalidOperationException(
+                        $"Transactional state blob commit failed for workflow {blob.WorkflowId}: it no longer exists.");
+                }
+            }
+
             // Apply Workflows first so a plain pending job may legitimately depend on a member.
             foreach (var (def, now) in pendingWorkflows)
             {
@@ -239,6 +254,11 @@ public sealed class InMemoryJobStore(
                     throw new InvalidOperationException(
                         $"Transactional Enqueue commit failed for job {job.JobId}: {applied}.");
                 }
+            }
+
+            foreach (var blob in pendingStateBlobs)
+            {
+                PutStateBlobLocked(blob.WorkflowId, blob.Address, blob.Content);
             }
 
             // Reschedules go last, so one may move a job enqueued earlier in the same transaction.
@@ -397,6 +417,82 @@ public sealed class InMemoryJobStore(
         JobState? state = parentStates.Any(s => s is null) ? null : FirstState(job.Mode, parentStates.Select(s => s!.Value)).State;
         resolved[jobId] = state;
         return state;
+    }
+
+    // ── State blobs ──────────────────────────────────────────────────────────────
+
+    /// <inheritdoc/>
+    public ValueTask<StateBlobPutResult> PutStateBlobAsync(
+        Guid workflowId, ReadOnlyMemory<byte> address, ReadOnlyMemory<byte> content,
+        DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+    {
+        StateBlobAddress.Validate(address);
+        if (content.Length > _bounds.MaxStateBlobBytes)
+        {
+            throw new StateBlobTooLargeException(workflowId, content.Length, _bounds.MaxStateBlobBytes);
+        }
+        var key = Convert.ToHexString(address.Span);
+
+        if (transaction is not null)
+        {
+            if (transaction is not InMemoryTransaction memoryTransaction || memoryTransaction.Store != this)
+            {
+                throw new ArgumentException(
+                    "The In-Memory Store only enlists in transactions created by its own BeginTransaction().",
+                    nameof(transaction));
+            }
+
+            lock (_gate)
+            {
+                if (!_workflows.ContainsKey(workflowId) && !memoryTransaction.HasPendingWorkflow(workflowId))
+                {
+                    return ValueTask.FromResult(StateBlobPutResult.WorkflowNotFound);
+                }
+                if (HasStateBlobLocked(workflowId, key) || memoryTransaction.HasPendingStateBlob(workflowId, key))
+                {
+                    return ValueTask.FromResult(StateBlobPutResult.AlreadyPresent);
+                }
+                memoryTransaction.AddPendingStateBlob(new PendingStateBlob(workflowId, key, content.ToArray()));
+                return ValueTask.FromResult(StateBlobPutResult.Stored);
+            }
+        }
+
+        lock (_gate)
+        {
+            if (!_workflows.ContainsKey(workflowId))
+            {
+                return ValueTask.FromResult(StateBlobPutResult.WorkflowNotFound);
+            }
+            return ValueTask.FromResult(PutStateBlobLocked(workflowId, key, content.ToArray()));
+        }
+    }
+
+    /// <inheritdoc/>
+    public ValueTask<ReadOnlyMemory<byte>?> GetStateBlobAsync(
+        Guid workflowId, ReadOnlyMemory<byte> address, CancellationToken cancellationToken = default)
+    {
+        StateBlobAddress.Validate(address);
+        lock (_gate)
+        {
+            return ValueTask.FromResult(
+                _stateBlobs.TryGetValue(workflowId, out var blobs)
+                && blobs.TryGetValue(Convert.ToHexString(address.Span), out var content)
+                    ? (ReadOnlyMemory<byte>?)content.ToArray()
+                    : null);
+        }
+    }
+
+    private bool HasStateBlobLocked(Guid workflowId, string address)
+        => _stateBlobs.TryGetValue(workflowId, out var blobs) && blobs.ContainsKey(address);
+
+    private StateBlobPutResult PutStateBlobLocked(Guid workflowId, string address, byte[] content)
+    {
+        if (!_stateBlobs.TryGetValue(workflowId, out var blobs))
+        {
+            blobs = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+            _stateBlobs[workflowId] = blobs;
+        }
+        return blobs.TryAdd(address, content) ? StateBlobPutResult.Stored : StateBlobPutResult.AlreadyPresent;
     }
 
     // ── Workflows (ADR 0023) ─────────────────────────────────────────────────────
@@ -1756,6 +1852,7 @@ public sealed class InMemoryJobStore(
                     _workflows.Remove(wf);
                     _workflowEdges.Remove(wf);
                     _cancelledWorkflows.Remove(wf);
+                    _stateBlobs.Remove(wf);
                 }
             }
             return ValueTask.FromResult(purgeable.Count);

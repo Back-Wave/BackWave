@@ -41,7 +41,7 @@ namespace BackWave.Conformance;
 /// }
 /// </code>
 /// </example>
-public abstract class ConformanceSuite
+public abstract partial class ConformanceSuite
 {
     private readonly ITestOutputHelper? _output;
 
@@ -2652,7 +2652,7 @@ public abstract class ConformanceSuite
     /// <see cref="ConformanceCapabilities.FaultInjection"/> in <see cref="Capabilities"/>; those tests
     /// fail when the two disagree.
     /// </summary>
-    /// <param name="failpoint">The failpoint to arm: "claim", "enqueue", "report-outcome", "mint-due", "lease-expiry", or "lease-relinquish".</param>
+    /// <param name="failpoint">The failpoint to arm: "claim", "enqueue", "report-outcome", "mint-due", "lease-expiry", "lease-relinquish", or "state-blob-put" (a store that also implements <see cref="IStateBlobStore"/>).</param>
     /// <returns>The fault-armed store over this test's database, or null when interruption is not simulable on this store.</returns>
     protected virtual ValueTask<IJobStore?> CreateFaultArmedStoreAsync(string failpoint)
         => new((IJobStore?)null);

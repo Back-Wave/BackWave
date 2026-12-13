@@ -95,6 +95,13 @@ public sealed record StoreBounds
     public int MaxOutputBytes { get; init; } = 65_536;
 
     /// <summary>
+    /// The largest state blob a store with <see cref="IStateBlobStore"/> accepts, in bytes. Like
+    /// <see cref="MaxOutputBytes"/>, this one rejects rather than truncates: a clipped state cannot be
+    /// read back. Defaults to 16 MiB.
+    /// </summary>
+    public int MaxStateBlobBytes { get; init; } = 16 * 1024 * 1024;
+
+    /// <summary>
     /// Clamps a failure-detail string to <see cref="MaxFailureDetailBytes"/> UTF-8 bytes, truncating
     /// (never rejecting) so every store bounds it identically. Null and already-short detail pass
     /// through untouched. Truncation is byte-exact and never splits a UTF-8 code point, so the result
