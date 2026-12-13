@@ -27,7 +27,7 @@ public sealed class AgentGenerator : IIncrementalGenerator
     {
         var agents = context.SyntaxProvider.ForAttributeWithMetadataName(
             AgentAttributeName,
-            predicate: static (node, _) => node is ClassDeclarationSyntax,
+            predicate: static (node, _) => node is ClassDeclarationSyntax or RecordDeclarationSyntax,
             transform: static (ctx, _) => Parse(ctx));
 
         context.RegisterSourceOutput(agents, static (spc, result) =>
@@ -65,7 +65,11 @@ public sealed class AgentGenerator : IIncrementalGenerator
         var version = attribute.NamedArguments.FirstOrDefault(a => a.Key == "Version").Value.Value as int? ?? 1;
 
         string? classProblem = null;
-        if (!((ClassDeclarationSyntax)context.TargetNode).Modifiers.Any(SyntaxKind.PartialKeyword))
+        if (context.TargetNode is RecordDeclarationSyntax)
+        {
+            classProblem = "must be a class, not a record";
+        }
+        else if (!((ClassDeclarationSyntax)context.TargetNode).Modifiers.Any(SyntaxKind.PartialKeyword))
         {
             classProblem = "must be partial, so the generator can add its definition";
         }
@@ -90,22 +94,33 @@ public sealed class AgentGenerator : IIncrementalGenerator
         var nodes = new List<AgentNodeModel>();
         string? stateFqn = null;
         var starts = new List<string>();
-        foreach (var method in type.GetMembers().OfType<IMethodSymbol>())
+        foreach (var member in type.GetMembers())
         {
-            var nodeAttribute = method.GetAttributes().FirstOrDefault(a => a.AttributeClass?.ToDisplayString() == NodeAttributeName);
-            if (nodeAttribute is null)
+            var location = LocationInfo.CreateFrom(member.Locations.FirstOrDefault() ?? Location.None);
+            var nodeAttribute = member.GetAttributes().FirstOrDefault(a => a.AttributeClass?.ToDisplayString() == NodeAttributeName);
+            var kind = nodeAttribute is null ? "Member" : "[AgentNode] method";
+            if (ReservedNames.Contains(member.Name))
+            {
+                diagnostics.Add(DiagnosticInfo.Create(AgentDiagnostics.InvalidAgentMember, location, kind, member.Name,
+                    $"has a name the generator uses for its own members. Rename it from '{member.Name}'"));
+                continue;
+            }
+            if (nodeAttribute is null || member is not IMethodSymbol method)
             {
                 continue;
             }
-            var location = LocationInfo.CreateFrom(method.Locations.FirstOrDefault() ?? Location.None);
             var (node, problem) = ParseNode(method);
             if (node is not null && stateFqn is not null && node.StateFqn != stateFqn)
             {
                 problem = $"takes state '{node.StateFqn}', but the agent's other nodes take '{stateFqn}'. Every node takes the same state type";
             }
+            if (node is not null && nodes.Any(n => n.Name == node.Name))
+            {
+                problem = "has the name of another node. Node names are unique, so a node cannot be overloaded";
+            }
             if (problem is not null)
             {
-                diagnostics.Add(DiagnosticInfo.Create(AgentDiagnostics.InvalidAgentNode, location, method.Name, problem));
+                diagnostics.Add(DiagnosticInfo.Create(AgentDiagnostics.InvalidAgentMember, location, kind, method.Name, problem));
                 continue;
             }
             stateFqn = node!.StateFqn;
@@ -134,10 +149,6 @@ public sealed class AgentGenerator : IIncrementalGenerator
 
     private static (AgentNodeModel? Node, string? Problem) ParseNode(IMethodSymbol method)
     {
-        if (ReservedNames.Contains(method.Name))
-        {
-            return (null, $"has a name the generator uses for its own members. Rename it from '{method.Name}'");
-        }
         if (method.IsStatic || method.IsGenericMethod || method.DeclaredAccessibility is not (Accessibility.Public or Accessibility.Internal))
         {
             return (null, "must be a public or internal, non-static, non-generic method");

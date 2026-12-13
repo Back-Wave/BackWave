@@ -49,6 +49,7 @@ public sealed class AgentGeneratorTests
     [InlineData("public class Plain { [AgentNode(Start = true)] public NodeResult<S> A(S s) => null!; }", "must be partial")]
     [InlineData("public partial class Many<T> { [AgentNode(Start = true)] public NodeResult<S> A(S s) => null!; }", "non-generic")]
     [InlineData("public partial class Unnamed { [AgentNode(Start = true)] public NodeResult<S> A(S s) => null!; }", "non-empty agent name")]
+    [InlineData("public partial record Rec { [AgentNode(Start = true)] public NodeResult<S> A(S s) => null!; }", "not a record")]
     public void AnInvalidAgentClass_ReportsBW0020(string declaration, string reason)
     {
         var attribute = declaration.Contains("Unnamed", StringComparison.Ordinal) ? "[Agent(\"\")]" : "[Agent(\"x\")]";
@@ -77,6 +78,7 @@ public sealed class AgentGeneratorTests
     [InlineData("public static NodeResult<S> A(S s) => null!;", "non-static")]
     [InlineData("public NodeResult<S> Complete(S s) => null!;", "Rename it")]
     [InlineData("public NodeResult<string> A(string s) => null!;", "Every node takes the same state type")]
+    [InlineData("public NodeResult<S> Begin(S s, AgentContext context) => null!;", "cannot be overloaded")]
     public void AnInvalidNodeMethod_ReportsBW0022(string node, string reason)
     {
         var diagnostic = Assert.Single(Run(Usings + """
@@ -91,6 +93,27 @@ public sealed class AgentGeneratorTests
 
         Assert.Equal("BW0022", diagnostic.Id);
         Assert.Contains(reason, diagnostic.GetMessage(), StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("public int Next { get; set; }")]
+    [InlineData("private readonly string Resolve = \"\";")]
+    [InlineData("public void Fail() { }")]
+    [InlineData("private sealed class Definition;")]
+    public void AnyMemberWithAReservedName_ReportsBW0022(string member)
+    {
+        var diagnostic = Assert.Single(Run(Usings + """
+            [Agent("x")]
+            public partial class X
+            {
+                [AgentNode(Start = true)]
+                public NodeResult<S> Begin(S s) => null!;
+
+            """ + member + "\n}").Generator);
+
+        Assert.Equal("BW0022", diagnostic.Id);
+        Assert.StartsWith("Member '", diagnostic.GetMessage(), StringComparison.Ordinal);
+        Assert.Contains("Rename it", diagnostic.GetMessage(), StringComparison.Ordinal);
     }
 
     [Fact]

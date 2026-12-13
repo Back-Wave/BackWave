@@ -22,10 +22,10 @@ internal static class AgentDiagnostics
         DiagnosticSeverity.Error,
         isEnabledByDefault: true);
 
-    public static readonly DiagnosticDescriptor InvalidAgentNode = new(
+    public static readonly DiagnosticDescriptor InvalidAgentMember = new(
         "BW0022",
-        "Invalid [AgentNode] method",
-        "[AgentNode] method '{0}' {1}",
+        "Invalid [AgentNode] method or reserved member name",
+        "{0} '{1}' {2}",
         Category,
         DiagnosticSeverity.Error,
         isEnabledByDefault: true);

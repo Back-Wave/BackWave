@@ -16,5 +16,5 @@ BW0018  | BackWave | Warning  | System.Text.Json attribute on a scalar payload m
 BW0019  | BackWave | Warning  | [JsonConverter] on a [Job] payload with only scalar members
 BW0020  | BackWave | Error    | Invalid [Agent] class
 BW0021  | BackWave | Error    | An agent needs exactly one start node
-BW0022  | BackWave | Error    | Invalid [AgentNode] method
+BW0022  | BackWave | Error    | Invalid [AgentNode] method or reserved member name
 BW0023  | BackWave | Error    | [AgentNode] outside an [Agent] class
