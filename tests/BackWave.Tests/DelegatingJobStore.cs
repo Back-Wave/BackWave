@@ -140,6 +140,9 @@ internal class DelegatingJobStore(IJobStore inner) : IJobStore
     public ValueTask<WorkflowGraph?> GetWorkflowAsync(Guid workflowId, CancellationToken cancellationToken = default)
         => inner.GetWorkflowAsync(workflowId, cancellationToken);
 
+    public ValueTask<bool> MarkWorkflowCancelledAsync(Guid workflowId, DateTimeOffset now, CancellationToken cancellationToken = default)
+        => inner.MarkWorkflowCancelledAsync(workflowId, now, cancellationToken);
+
     public ValueTask<int> PurgeTerminalAsync(
         TerminalStateClass stateClass, DateTimeOffset terminalBefore, int maxJobs, CancellationToken cancellationToken = default)
         => inner.PurgeTerminalAsync(stateClass, terminalBefore, maxJobs, cancellationToken);
