@@ -37,8 +37,26 @@ public sealed class WriteReceiptHandler : IJobHandler<WriteReceipt>
     }
 }
 
+public sealed record ExportReport(string Name);
+
+public sealed class ExportReportHandler(ExportGate gate) : IJobHandler<ExportReport>
+{
+    public async Task HandleAsync(ExportReport job, JobContext context, CancellationToken cancellationToken)
+    {
+        gate.Started.Add(context.Attempt);
+        await gate.Finish.Task.WaitAsync(cancellationToken);
+    }
+}
+
+public sealed class ExportGate
+{
+    public List<int> Started { get; } = [];
+    public TaskCompletionSource Finish { get; } = new();
+}
+
 [JsonSerializable(typeof(SendInvoice))]
 [JsonSerializable(typeof(WriteReceipt))]
+[JsonSerializable(typeof(ExportReport))]
 internal sealed partial class HarnessJsonContext : JsonSerializerContext;
 
 public class BackWaveHarnessTests
@@ -223,6 +241,33 @@ public class BackWaveHarnessTests
 
         await harness.AdvanceAsync(TimeSpan.FromDays(14));
         Assert.Null(await harness.Monitor.GetJobAsync(deadLettered));
+    }
+
+    [Fact]
+    public async Task AHandlerThatRunsForThreeLeaseDurations_KeepsItsLeaseAndSucceeds()
+    {
+        var services = new ServiceCollection()
+            .AddSingleton<ExportGate>()
+            .AddTransient<IJobHandler<ExportReport>, ExportReportHandler>()
+            .BuildServiceProvider();
+        var registry = new JobRegistry(
+        [
+            JobRegistration.Create<ExportReport, ExportReportHandler>(
+                "export-report", HarnessJsonContext.Default.ExportReport),
+        ]);
+        var harness = new BackWaveHarness(registry, services);
+        var gate = services.GetRequiredService<ExportGate>();
+
+        var jobId = await harness.EnqueueAsync(new ExportReport("yearly"));
+        await harness.RunDueAsync();
+        await harness.AdvanceAsync(TimeSpan.FromMinutes(3));
+        gate.Finish.SetResult();
+        await harness.RunDueAsync();
+
+        var job = await harness.Monitor.GetJobAsync(jobId);
+        Assert.Equal(JobState.Succeeded, job!.State);
+        Assert.Equal(1, job.Attempt);
+        Assert.Equal([1], gate.Started);
     }
 
     [Fact]
