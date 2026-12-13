@@ -1451,6 +1451,53 @@ public abstract class ConformanceSuite
         Assert.Equal(JobState.Cancelled, (await store.GetJobAsync(childB.JobId))!.State);
     }
 
+    /// <summary>
+    /// Certifies that the expiry sweep honors a pending cancel: a lapsed lease whose job has a cancel
+    /// requested ends Cancelled, logged at its claimed Attempt with its on-success children cancelled,
+    /// and never runs again, even with attempts left or at the ceiling. A lapsed lease in the same sweep
+    /// with no cancel requested still retries.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_5_ExpiredLease_WithACancelRequested_EndsCancelled_NeverRetries()
+    {
+        var store = await CreateStoreAsync();
+        var cancelled = Job();
+        var retried = Job();
+        await store.EnqueueAsync(cancelled, now: T0);
+        await store.EnqueueAsync(retried, now: T0);
+        var child = Job() with { Parents = [cancelled.JobId] };
+        await store.EnqueueAsync(child, now: T0);
+        Assert.Equal(2, (await ClaimAsync(store, T0)).Count); // attempt 1 of 2 each
+        Assert.Equal(CancelResult.CancellationRequested, await store.CancelJobAsync(cancelled.JobId, "operator", T0));
+
+        var afterExpiry = T0 + Lease + TimeSpan.FromSeconds(1);
+        Assert.Equal(2, await store.ExpireLeasesAsync(afterExpiry, maxJobs: 32, DefaultQueues, TwoAttempts));
+
+        var job = await store.GetJobAsync(cancelled.JobId);
+        Assert.Equal(JobState.Cancelled, job!.State);
+        Assert.Equal(1, job.Attempt);
+        Assert.Null(job.LeaseOwner);
+        Assert.Null(job.LeaseExpiry);
+        Assert.False(job.CancelRequested);
+        Assert.Equal(afterExpiry, job.TerminalAt);
+        Assert.Equal("Lease expired on attempt 1 (cancel requested).", job.TerminalCause);
+        var last = (await store.GetJobHistoryAsync(cancelled.JobId))[^1];
+        Assert.Equal((JobState.Cancelled, 1), (last.State, last.Attempt));
+        Assert.Equal(JobState.Cancelled, (await store.GetJobAsync(child.JobId))!.State);
+        Assert.Equal(JobState.Scheduled, (await store.GetJobAsync(retried.JobId))!.State);
+
+        var reclaimed = Assert.Single(await ClaimAsync(store, afterExpiry.AddMinutes(2)));
+        Assert.Equal(retried.JobId, reclaimed.JobId);
+
+        // At the attempt ceiling the cancel still wins over the dead-letter.
+        Assert.Equal(CancelResult.CancellationRequested, await store.CancelJobAsync(retried.JobId, "operator", afterExpiry.AddMinutes(2)));
+        var ceilingExpiry = afterExpiry.AddMinutes(2) + Lease + TimeSpan.FromSeconds(1);
+        Assert.Equal(1, await store.ExpireLeasesAsync(ceilingExpiry, maxJobs: 32, DefaultQueues, TwoAttempts));
+        var atCeiling = await store.GetJobAsync(retried.JobId);
+        Assert.Equal(JobState.Cancelled, atCeiling!.State);
+        Assert.Equal("Lease expired on attempt 2 (cancel requested).", atCeiling.TerminalCause);
+    }
+
     // ── §5.5.1 RelinquishLeases ───────────────────────────────────────────────────
 
     // The documented default for a store that declares it omits the optional hand-back: the call

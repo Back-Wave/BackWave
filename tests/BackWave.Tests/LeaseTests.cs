@@ -189,6 +189,30 @@ public class LeaseTests
     }
 
     [Fact]
+    public async Task CancellingAnExecutingJob_WhoseWorkerDies_EndsCancelledAtExpiry_NeverRunsAgain()
+    {
+        var cluster = new Cluster();
+        var crashed = cluster.AddNode("node-a");
+        var healthy = cluster.AddNode("node-b");
+
+        var jobId = await cluster.Client.EnqueueAsync(new SyncInventory("sku-6"), dueTime: T0);
+        await crashed.Pump.PumpAsync(T0);
+
+        // The operator cancels the running job, then node A dies before it heartbeats.
+        var result = await new BackWaveOperator(cluster.Store).CancelJobAsync(jobId, "operator-cancel", T0.AddSeconds(5));
+        Assert.Equal(CancelResult.CancellationRequested, result);
+
+        var afterExpiry = T0 + Lease + TimeSpan.FromSeconds(1);
+        await healthy.Pump.PumpAsync(afterExpiry);
+        Assert.Equal(JobState.Cancelled, (await cluster.Store.GetJobAsync(jobId))!.State);
+
+        cluster.Gate.Release.SetResult();
+        await healthy.Pump.PumpAsync(afterExpiry + TimeSpan.FromMinutes(5));
+        Assert.Equal([1], cluster.Gate.Started);
+        Assert.Equal(JobState.Cancelled, (await cluster.Store.GetJobAsync(jobId))!.State);
+    }
+
+    [Fact]
     public async Task CancellingAPendingJob_CancelsImmediately_NeverRuns()
     {
         var cluster = new Cluster();
