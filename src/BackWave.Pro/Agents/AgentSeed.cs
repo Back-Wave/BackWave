@@ -43,9 +43,7 @@ internal sealed record AgentSlot(Guid? Parent)
 {
     public const string WireName = "agent-slot";
 
-    private const string SeedKey = "$backwave.workflowInput";
-
-    private static readonly byte[] SeedKeyUtf8 = Encoding.UTF8.GetBytes(SeedKey);
+    private static readonly byte[] SeedKeyUtf8 = Encoding.UTF8.GetBytes(WorkflowInputEnvelope.InputKey);
 
     /// <summary>A slot payload holding <paramref name="parent"/> and the raw <paramref name="seed"/> JSON verbatim.</summary>
     public static byte[] Payload(Guid? parent, ReadOnlySpan<byte> seed)

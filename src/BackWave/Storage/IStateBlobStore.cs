@@ -25,7 +25,8 @@ public interface IStateBlobStore
     /// <param name="content">The bytes to store. At most <see cref="StoreBounds.MaxStateBlobBytes"/> bytes.</param>
     /// <param name="transaction">
     /// Optional. When supplied, the put commits or rolls back with the caller's transaction, and it may
-    /// target a workflow created earlier in the same transaction.
+    /// target a workflow created earlier in the same transaction. The result is then provisional:
+    /// <see cref="StateBlobPutResult.Stored"/> means the blob is stored only if the transaction commits.
     /// </param>
     /// <param name="cancellationToken">Cancels the request.</param>
     /// <returns>

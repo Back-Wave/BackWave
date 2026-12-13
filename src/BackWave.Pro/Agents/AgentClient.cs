@@ -22,6 +22,9 @@ public interface IAgentClient
     /// <param name="cancellationToken">Cancels the read.</param>
     /// <returns>The run, or null when no agent run has this id.</returns>
     /// <exception cref="AgentStateIntegrityException">The run's latest state does not match its address.</exception>
+    /// <exception cref="InvalidOperationException">
+    /// The run's agent is not registered in this host, or the store does not keep state blobs.
+    /// </exception>
     ValueTask<AgentRun?> GetRunAsync(Guid runId, CancellationToken cancellationToken = default);
 
     /// <summary>Reads the run until it is no longer <see cref="AgentRunStatus.Running"/>.</summary>
@@ -29,7 +32,9 @@ public interface IAgentClient
     /// <param name="pollInterval">How long to wait between reads. Defaults to 1 second.</param>
     /// <param name="cancellationToken">Stops the wait.</param>
     /// <returns>The run in its final status.</returns>
-    /// <exception cref="InvalidOperationException">No agent run has this id.</exception>
+    /// <exception cref="InvalidOperationException">
+    /// No agent run has this id, the run's agent is not registered in this host, or the store does not keep state blobs.
+    /// </exception>
     ValueTask<AgentRun> WaitAsync(Guid runId, TimeSpan? pollInterval = null, CancellationToken cancellationToken = default);
 }
 

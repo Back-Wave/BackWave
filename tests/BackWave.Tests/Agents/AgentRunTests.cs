@@ -285,15 +285,15 @@ public sealed class AgentRunTests
     }
 
     [Fact]
-    public void AResultThatIsNotSupportedYet_ThrowsAndNamesTheIssueThatAddsIt()
+    public void AResultThatIsNotSupportedYet_Throws()
     {
         var agent = (RegisteredAgent<RouteState>)RouteAgent.Definition.Bind(AgentTestJson.Default);
 
-        Assert.Contains("0322", Assert.Throws<NotSupportedException>(() => agent.Lower(new NodeResult<RouteState>.FanOut())).Message);
-        Assert.Contains("0322", Assert.Throws<NotSupportedException>(() => agent.Lower(new NodeResult<RouteState>.Delay())).Message);
-        Assert.Contains("0323", Assert.Throws<NotSupportedException>(() => agent.Lower(new NodeResult<RouteState>.Suspend())).Message);
-        Assert.Contains("0332", Assert.Throws<NotSupportedException>(() => agent.Lower(new NodeResult<RouteState>.StartChild())).Message);
-        Assert.Contains("0328", Assert.Throws<NotSupportedException>(() => agent.Lower(new NodeResult<RouteState>.Effect())).Message);
+        Assert.Throws<NotSupportedException>(() => agent.Lower(new NodeResult<RouteState>.FanOut()));
+        Assert.Throws<NotSupportedException>(() => agent.Lower(new NodeResult<RouteState>.Delay()));
+        Assert.Throws<NotSupportedException>(() => agent.Lower(new NodeResult<RouteState>.Suspend()));
+        Assert.Throws<NotSupportedException>(() => agent.Lower(new NodeResult<RouteState>.StartChild()));
+        Assert.Throws<NotSupportedException>(() => agent.Lower(new NodeResult<RouteState>.Effect()));
         Assert.Throws<InvalidOperationException>(() => agent.Lower(new NodeResult<RouteState>.Continue("Nowhere", new RouteState("x"))));
     }
 

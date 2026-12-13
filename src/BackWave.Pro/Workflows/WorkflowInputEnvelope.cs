@@ -21,7 +21,7 @@ internal static class WorkflowInputEnvelope
     // a property keeps the object shape the step decoder tolerates while carrying the metadata alongside.
     // Splice refuses to run on a step whose own payload already claims a property in this namespace.
     private const string ReservedPrefix = "$backwave.";
-    private const string InputKey = "$backwave.workflowInput";
+    internal const string InputKey = "$backwave.workflowInput";
     // The parent-wire-names key is shared with Core, which reads it back at execute to emit the
     // backwave.workflow.after span tag; keep the two in lockstep by referencing the one constant.
     private const string AfterKey = BackWaveDiagnostics.WorkflowAfterPayloadKey;

@@ -54,15 +54,15 @@ internal sealed class RegisteredAgent<TState>(AgentDefinition<TState> definition
         NodeResult<TState>.Continue c => new NodeStep.Continue(c.Node, Serialize(c.State)),
         NodeResult<TState>.Complete c => new NodeStep.Complete(Serialize(c.State)),
         NodeResult<TState>.Fail f => new NodeStep.Fail(f.Reason),
-        NodeResult<TState>.FanOut => throw NotYet("FanOut", "0322"),
-        NodeResult<TState>.Delay => throw NotYet("Delay", "0322"),
-        NodeResult<TState>.Suspend => throw NotYet("Suspend", "0323"),
-        NodeResult<TState>.StartChild => throw NotYet("StartChild", "0332"),
-        NodeResult<TState>.Effect => throw NotYet("Effect", "0328"),
+        NodeResult<TState>.FanOut => throw NotYet("FanOut"),
+        NodeResult<TState>.Delay => throw NotYet("Delay"),
+        NodeResult<TState>.Suspend => throw NotYet("Suspend"),
+        NodeResult<TState>.StartChild => throw NotYet("StartChild"),
+        NodeResult<TState>.Effect => throw NotYet("Effect"),
         null => throw new InvalidOperationException($"A node of agent '{definition.Name}' returned null."),
         _ => throw new InvalidOperationException($"Unknown node result {result.GetType().Name}."),
     };
 
-    private static NotSupportedException NotYet(string result, string issue)
-        => new($"NodeResult.{result} is not supported yet. Issue {issue} adds it.");
+    private static NotSupportedException NotYet(string result)
+        => new($"NodeResult.{result} is not supported yet.");
 }
