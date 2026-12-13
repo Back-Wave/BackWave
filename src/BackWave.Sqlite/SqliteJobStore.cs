@@ -2536,8 +2536,10 @@ public sealed class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultCl
         var allowedParents = new HashSet<Guid>(newMemberIds);
         if (workflow.IsAppend)
         {
+            var namedOutsideBatch = workflow.Members.SelectMany(m => m.Parents).Where(p => !newMemberIds.Contains(p))
+                .Distinct().ToList();
             allowedParents.UnionWith(
-                await MembersOfAsync(connection, transaction, workflow.WorkflowId, cancellationToken)
+                await ExistingMembersAsync(connection, transaction, workflow.WorkflowId, namedOutsideBatch, cancellationToken)
                     .ConfigureAwait(false));
         }
 
@@ -2672,17 +2674,28 @@ public sealed class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultCl
         return await command.ExecuteScalarCountedAsync(cancellationToken).ConfigureAwait(false) is not null;
     }
 
-    private async ValueTask<HashSet<Guid>> MembersOfAsync(
-        SqliteConnection connection, SqliteTransaction transaction, Guid workflowId, CancellationToken cancellationToken)
+    /// <summary>The ids among <paramref name="jobIds"/> that are already members of the workflow.</summary>
+    private async ValueTask<HashSet<Guid>> ExistingMembersAsync(
+        SqliteConnection connection, SqliteTransaction transaction, Guid workflowId, IReadOnlyList<Guid> jobIds,
+        CancellationToken cancellationToken)
     {
         var members = new HashSet<Guid>();
-        await using var command = Cmd(
-            "SELECT job_id FROM backwave_jobs WHERE workflow_id = $id", connection, transaction);
-        command.Parameters.AddWithValue("$id", SqliteValueCodec.ToText(workflowId));
-        await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        foreach (var slice in jobIds.Chunk(MaxIdsPerCommand))
         {
-            members.Add(SqliteValueCodec.ToGuid(reader.GetString(0)));
+            var (placeholders, ids) = IdPlaceholders(slice, "$j");
+            await using var command = Cmd(
+                $"SELECT job_id FROM backwave_jobs WHERE job_id IN ({placeholders}) AND workflow_id = $id",
+                connection, transaction);
+            command.Parameters.AddWithValue("$id", SqliteValueCodec.ToText(workflowId));
+            foreach (var (name, value) in ids)
+            {
+                command.Parameters.AddWithValue(name, value);
+            }
+            await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                members.Add(SqliteValueCodec.ToGuid(reader.GetString(0)));
+            }
         }
         return members;
     }
@@ -2887,7 +2900,15 @@ public sealed class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultCl
                 members.Add(ReadJob(reader));
             }
         }
-        var hydrated = await WithTagsAsync(connection, members, cancellationToken).ConfigureAwait(false);
+        var tags = new Dictionary<Guid, JobTags>();
+        await using (var tagRows = Cmd(
+            "SELECT t.job_id, t.key, t.value FROM backwave_job_tags t " +
+            "JOIN backwave_jobs j ON j.job_id = t.job_id WHERE j.workflow_id = $id", connection))
+        {
+            tagRows.Parameters.AddWithValue("$id", SqliteValueCodec.ToText(workflowId));
+            await ReadTagsAsync(tagRows, tags, cancellationToken).ConfigureAwait(false);
+        }
+        var hydrated = WithTags(members, tags);
 
         var edges = new List<WorkflowEdge>();
         await using (var edgeRows = Cmd(
@@ -3541,17 +3562,24 @@ public sealed class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultCl
         SqliteConnection connection, IReadOnlyList<Guid> jobIds, CancellationToken cancellationToken)
     {
         var result = new Dictionary<Guid, JobTags>();
-        if (jobIds.Count == 0)
+        foreach (var slice in jobIds.Chunk(MaxIdsPerCommand))
         {
-            return result;
+            var (placeholders, ids) = IdPlaceholders(slice, "$j");
+            await using var command = Cmd(
+                $"SELECT job_id, key, value FROM backwave_job_tags WHERE job_id IN ({placeholders})", connection);
+            foreach (var (name, value) in ids)
+            {
+                command.Parameters.AddWithValue(name, value);
+            }
+            await ReadTagsAsync(command, result, cancellationToken).ConfigureAwait(false);
         }
-        var (placeholders, ids) = IdPlaceholders(jobIds, "$j");
-        await using var command = Cmd(
-            $"SELECT job_id, key, value FROM backwave_job_tags WHERE job_id IN ({placeholders})", connection);
-        foreach (var (name, value) in ids)
-        {
-            command.Parameters.AddWithValue(name, value);
-        }
+        return result;
+    }
+
+    /// <summary>Reads (job_id, key, value) tag rows into <paramref name="tags"/>.</summary>
+    private static async Task ReadTagsAsync(
+        SqliteCommand command, Dictionary<Guid, JobTags> tags, CancellationToken cancellationToken)
+    {
         await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
@@ -3559,10 +3587,13 @@ public sealed class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultCl
             var key = reader.GetString(1);
             var value = reader.GetString(2);
             var tag = key.Length == 0 ? JobTag.Label(value) : JobTag.Keyed(key, value);
-            result[jobId] = (result.TryGetValue(jobId, out var existing) ? existing : JobTags.Empty).With(tag);
+            tags[jobId] = (tags.TryGetValue(jobId, out var existing) ? existing : JobTags.Empty).With(tag);
         }
-        return result;
     }
+
+    // SQLite rejects a statement with more than 32,766 parameters, and binding a parameter by name scans
+    // every name before it, so a longer id list is sent in slices of this many ids.
+    private const int MaxIdsPerCommand = 500;
 
     private async Task<IReadOnlyList<JobRecord>> WithTagsAsync(
         SqliteConnection connection, IReadOnlyList<JobRecord> jobs, CancellationToken cancellationToken)
@@ -3573,8 +3604,11 @@ public sealed class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultCl
         }
         var tags = await HydrateTagsAsync(connection, [.. jobs.Select(j => j.JobId)], cancellationToken)
             .ConfigureAwait(false);
-        return [.. jobs.Select(j => j with { Tags = tags.TryGetValue(j.JobId, out var set) ? set : JobTags.Empty })];
+        return WithTags(jobs, tags);
     }
+
+    private static IReadOnlyList<JobRecord> WithTags(IReadOnlyList<JobRecord> jobs, Dictionary<Guid, JobTags> tags)
+        => [.. jobs.Select(j => j with { Tags = tags.TryGetValue(j.JobId, out var set) ? set : JobTags.Empty })];
 
     // ── helpers ─────────────────────────────────────────────────────────────────
 
