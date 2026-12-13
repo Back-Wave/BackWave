@@ -900,12 +900,29 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
                             command.Parameters.Add(Blob("output", output!.Value));
                         }
                     }), 3),
+            // A Failure reads cancel_requested from the row it updates: with a cancel pending the job
+            // ends Cancelled, whatever the Core asked for, and keeps its due_time and retry_cause.
             JobOutcome.Failure { NextDueTime: { } retryAt } =>
-                ("state = 0, due_time = :retryAt, lease_owner = NULL, lease_expiry = NULL, retry_cause = 1",
-                    command => command.Parameters.Add(Tstz("retryAt", retryAt)), 0),
+                ("state = CASE WHEN cancel_requested = 1 THEN 4 ELSE 0 END, " +
+                 "due_time = CASE WHEN cancel_requested = 1 THEN due_time ELSE :retryAt END, " +
+                 "retry_cause = CASE WHEN cancel_requested = 1 THEN retry_cause ELSE 1 END, " +
+                 "terminal_at = CASE WHEN cancel_requested = 1 THEN :now ELSE terminal_at END, " +
+                 "terminal_cause = CASE WHEN cancel_requested = 1 THEN :cancelCause ELSE terminal_cause END, " +
+                 "cancel_requested = 0, lease_owner = NULL, lease_expiry = NULL",
+                    command =>
+                    {
+                        command.Parameters.Add(Tstz("retryAt", retryAt));
+                        command.Parameters.Add(Clob("cancelCause", LeaseEnd.FailedWithACancel(attempt).Cause));
+                    }, 0),
             JobOutcome.Failure failure =>
-                ("state = 5, lease_owner = NULL, lease_expiry = NULL, terminal_at = :now, terminal_cause = :cause",
-                    command => command.Parameters.Add(Clob("cause", failure.Error)), 5),
+                ("state = CASE WHEN cancel_requested = 1 THEN 4 ELSE 5 END, " +
+                 "terminal_cause = CASE WHEN cancel_requested = 1 THEN :cancelCause ELSE :cause END, " +
+                 "cancel_requested = 0, lease_owner = NULL, lease_expiry = NULL, terminal_at = :now",
+                    command =>
+                    {
+                        command.Parameters.Add(Clob("cause", failure.Error));
+                        command.Parameters.Add(Clob("cancelCause", LeaseEnd.FailedWithACancel(attempt).Cause));
+                    }, 5),
             JobOutcome.Cancelled cancelled =>
                 ("state = 4, lease_owner = NULL, lease_expiry = NULL, cancel_requested = 0, " +
                  "terminal_at = :now, terminal_cause = :cause",
@@ -919,13 +936,15 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         await using var transaction = await BeginAsync(connection, cancellationToken).ConfigureAwait(false);
 
-        // Fenced UPDATE: Oracle returns no OUTPUT, but the target state is already known, so the affected
-        // rowcount is the whole verdict - 0 means the (workerId, attempt, live-lease) fence failed.
+        // Fenced UPDATE: the affected rowcount is the whole verdict - 0 means the (workerId, attempt,
+        // live-lease) fence failed. Every outcome but a Failure knows its target state already; a Failure
+        // hands back the state it wrote, on the same round trip.
+        var written = outcome is JobOutcome.Failure ? OutLong("written") : null;
         await using var update = Cmd(
             $"""
             UPDATE backwave.jobs SET {sql}
             WHERE job_id = :id AND state = 2 AND lease_owner = :worker AND attempt = :attempt
-              AND lease_expiry > :now
+              AND lease_expiry > :now{(written is null ? string.Empty : "\nRETURNING state INTO :written")}
             """,
             connection, transaction);
         update.Parameters.Add(Raw("id", jobId));
@@ -933,13 +952,17 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
         update.Parameters.Add(Int("attempt", attempt));
         update.Parameters.Add(Tstz("now", now));
         configure(update);
+        if (written is not null)
+        {
+            update.Parameters.Add(written);
+        }
 
         if (await update.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false) == 0)
         {
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
             return OutcomeResult.StaleLease; // the (workerId, attempt) fence
         }
-        var newState = (JobState)newStateValue;
+        var newState = (JobState)(written is null ? newStateValue : ((OracleDecimal)written.Value).ToInt32());
 
         // Job Tags delta: the runtime Tags the handler buffered ride the SAME fenced transaction - applied
         // only because the fence held. Effect-Once; set semantics make re-adding an identical Tag a no-op.
@@ -1055,10 +1078,10 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
         // block each other, which is why the ids are sorted. A fixed order across nodes turns what would
         // be a deadlock into a wait.
         var ids = (IReadOnlyList<Guid>)[.. batch.Select(row => row.JobId).Distinct().Order()];
-        var live = new Dictionary<Guid, (string? Owner, int Attempt)>(ids.Count);
+        var live = new Dictionary<Guid, (string? Owner, int Attempt, bool CancelRequested)>(ids.Count);
         await using (var fence = Cmd(
             $"""
-            SELECT job_id, lease_owner, attempt FROM backwave.jobs
+            SELECT job_id, lease_owner, attempt, cancel_requested FROM backwave.jobs
             WHERE job_id IN ({ParameterList("j", ids.Count)}) AND state = 2 AND lease_expiry > :now
             FOR UPDATE
             """,
@@ -1070,13 +1093,15 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
                 .ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
-                live[ReadGuid(reader, 0)] = (reader.IsDBNull(1) ? null : reader.GetString(1), reader.GetInt32(2));
+                live[ReadGuid(reader, 0)] = (
+                    reader.IsDBNull(1) ? null : reader.GetString(1), reader.GetInt32(2), reader.GetInt32(3) != 0);
             }
         }
 
         // The verdict, per batch row, against the locked values. A job named twice in one batch resolves
         // as the per-row loop resolved it: the FIRST matching row wins the write, and every row naming
-        // that job reports Applied.
+        // that job reports Applied. A Failure row whose job has cancel_requested set, read under the same
+        // lock, is written Cancelled, so the transition and the latch cascade below see Cancelled too.
         var matched = new Dictionary<Guid, int>(ids.Count);
         var writes = new List<OutcomeRow>(ids.Count);
         for (var i = 0; i < count; i++)
@@ -1084,14 +1109,20 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
             var report = batch[i];
             if (!live.TryGetValue(report.JobId, out var leased)
                 || !string.Equals(leased.Owner, report.WorkerId, StringComparison.Ordinal)
-                || leased.Attempt != report.Attempt
-                || !matched.TryAdd(report.JobId, targets[i].State))
+                || leased.Attempt != report.Attempt)
+            {
+                continue;
+            }
+            var target = leased.CancelRequested && report.Outcome is JobOutcome.Failure
+                ? (State: 4, LeaseEnd.FailedWithACancel(report.Attempt).Cause, Due: null, TerminalAt: now)
+                : targets[i];
+            if (!matched.TryAdd(report.JobId, target.State))
             {
                 continue;
             }
             writes.Add(new OutcomeRow(
                 Convert.ToHexString(report.JobId.ToByteArray()), report.WorkerId, report.Attempt,
-                targets[i].State, targets[i].Cause, Iso(targets[i].Due), Iso(targets[i].TerminalAt)));
+                target.State, target.Cause, Iso(target.Due), Iso(target.TerminalAt)));
         }
 
         // One set-based write over the matched rows. MERGE rather than an updatable join, because Oracle
@@ -1662,10 +1693,10 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
 
         // Fenced on the lease itself: only rows this worker still holds, still Leased, so a job that
         // already reported an outcome is never revived.
-        var held = new List<(Guid JobId, int Attempt)>();
+        var held = new List<(Guid JobId, int Attempt, bool CancelRequested)>();
         await using (var select = Cmd(
             $"""
-            SELECT job_id, attempt FROM backwave.jobs
+            SELECT job_id, attempt, cancel_requested FROM backwave.jobs
             WHERE state = {(int)JobState.Leased} AND lease_owner = :owner
             ORDER BY job_id
             FOR UPDATE
@@ -1676,7 +1707,7 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
             await using var reader = (OracleDataReader)await select.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
-                held.Add((ReadGuid(reader, 0), reader.GetInt32(1)));
+                held.Add((ReadGuid(reader, 0), reader.GetInt32(1), reader.GetInt32(2) != 0));
             }
         }
 
@@ -1687,29 +1718,30 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
         }
 
         // The claim already counted the Attempt, so the hand-back leaves it alone: a clean stop skips
-        // the backoff but not the ceiling.
+        // the backoff but not the ceiling, and ends the job Cancelled when a cancel is pending.
         //
         // Transition Log: one entry per relinquished job for its resulting state, at its unchanged
         // Attempt, atomic with the state writes. Built in this same pass, because the ceiling is the
         // policy's answer and asking it twice for one job invites two answers.
         var ready = new List<Guid>();
-        var deadLettered = new List<(Guid JobId, string Cause)>();
+        var ended = new List<(Guid JobId, JobState State, string Cause)>();
         var transitions = new List<(Guid JobId, JobState State, int Attempt, string? FailureDetail)>(held.Count);
-        foreach (var (jobId, attempt) in held)
+        foreach (var (jobId, attempt, cancelRequested) in held)
         {
-            if (disposition.NextAttemptAt(attempt, now) is not null)
+            switch (LeaseEnd.Relinquish(attempt, cancelRequested, now, disposition))
             {
-                ready.Add(jobId);
-                transitions.Add((jobId, JobState.Scheduled, attempt, null));
-            }
-            else
-            {
-                deadLettered.Add((jobId, $"Lease relinquished on attempt {attempt} (attempt ceiling reached)."));
-                transitions.Add((jobId, JobState.DeadLettered, attempt, null));
+                case LeaseEnd.Retry:
+                    ready.Add(jobId);
+                    transitions.Add((jobId, JobState.Scheduled, attempt, null));
+                    break;
+                case LeaseEnd.End end:
+                    ended.Add((jobId, end.State, end.Cause));
+                    transitions.Add((jobId, end.State, attempt, null));
+                    break;
             }
         }
 
-        // Recorded before the dead-letter cascade below, so the relinquished parent's own entry takes
+        // Recorded before the latch cascade below, so the relinquished parent's own entry takes
         // a lower observer_log_position than the entries that cascade cancels its gated children.
         // Parent before child is the order every other store hands a reader, and an Observer walks by
         // position, so the adapter it runs against must not decide what it sees happen first. The move
@@ -1745,37 +1777,38 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
             await restore.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        if (deadLettered.Count > 0)
+        if (ended.Count > 0)
         {
-            await using (var deadLetter = Cmd(
-                $"""
+            await using (var end = Cmd(
+                """
                 MERGE INTO backwave.jobs j
-                USING (SELECT HEXTORAW(d.job_hex) AS job_id, d.cause
+                USING (SELECT HEXTORAW(d.job_hex) AS job_id, d.state, d.cause
                        FROM JSON_TABLE(:payload, '$[*]' COLUMNS (
                                 job_hex VARCHAR2(32) PATH '$.JobHex',
+                                state NUMBER(10) PATH '$.State',
                                 cause CLOB PATH '$.Cause')) d) d
                 ON (j.job_id = d.job_id)
                 WHEN MATCHED THEN UPDATE SET
-                    j.state = {(int)JobState.DeadLettered}, j.lease_owner = NULL, j.lease_expiry = NULL,
+                    j.state = d.state, j.lease_owner = NULL, j.lease_expiry = NULL, j.cancel_requested = 0,
                     j.terminal_at = :now, j.terminal_cause = d.cause
                 """,
                 connection, transaction))
             {
-                deadLetter.Parameters.Add(Clob("payload", JsonSerializer.Serialize(
-                    deadLettered.Select(d => new DeadLetterRow(Convert.ToHexString(d.JobId.ToByteArray()), d.Cause)))));
-                deadLetter.Parameters.Add(Tstz("now", now));
-                await deadLetter.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
+                end.Parameters.Add(Clob("payload", JsonSerializer.Serialize(
+                    ended.Select(e => new EndRow(Convert.ToHexString(e.JobId.ToByteArray()), (int)e.State, e.Cause)))));
+                end.Parameters.Add(Tstz("now", now));
+                await end.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
             }
 
-            // Crash after the dead-letter write, before the latch cascade: rollback must leave the worker
+            // Crash after the terminal write, before the latch cascade: rollback must leave the worker
             // holding every lease it started with and every child latch un-resolved.
             await FailpointAsync("lease-relinquish", cancellationToken).ConfigureAwait(false);
 
-            // Latch resolution touches only dead-lettered jobs that actually parent a Dependency, exactly
-            // as the expiry path does. The set rides the same JSON_TABLE shape the writes above use,
+            // Latch resolution touches only ended jobs that actually parent a Dependency, exactly as the
+            // expiry path does. The set rides the same JSON_TABLE shape the writes above use,
             // because a clean stop hands back every lease the worker holds and that count has no cap -
             // a bind list would raise ORA-01795 past 1000 and lapse the whole hand-back to the sweep.
-            var deadIds = deadLettered.Select(d => d.JobId).ToList();
+            var endedIds = ended.Select(e => e.JobId).ToList();
             var parents = new List<Guid>();
             await using (var withChildren = Cmd(
                 """
@@ -1787,7 +1820,7 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
                 connection, transaction))
             {
                 withChildren.Parameters.Add(Clob("payload", JsonSerializer.Serialize(
-                    deadIds.Select(id => new IdRow(Convert.ToHexString(id.ToByteArray()))))));
+                    endedIds.Select(id => new IdRow(Convert.ToHexString(id.ToByteArray()))))));
                 await using var reader = (OracleDataReader)await withChildren.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
                 while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
                 {
@@ -1797,7 +1830,8 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
             parents.Sort(); // deterministic lock order, as everywhere else
             foreach (var parentId in parents)
             {
-                await ResolveChildLatchesAsync(connection, transaction, parentId, JobState.DeadLettered, now, cancellationToken)
+                var parentState = ended.Find(e => e.JobId == parentId).State;
+                await ResolveChildLatchesAsync(connection, transaction, parentId, parentState, now, cancellationToken)
                     .ConfigureAwait(false);
             }
         }
@@ -4395,8 +4429,6 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
     // The set-valued disposition rows for the lease sweep's two MERGE statements. JobHex is the job id in
     // the same byte order every other bind uses (Guid.ToByteArray), because JSON has no RAW literal.
     private sealed record RescheduleRow(string JobHex, string? Due);
-
-    private sealed record DeadLetterRow(string JobHex, string Cause);
 
     private sealed record EndRow(string JobHex, int State, string Cause);
 
