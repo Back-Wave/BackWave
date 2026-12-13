@@ -1,0 +1,259 @@
+using System.Collections.Generic;
+using System.Collections.Immutable;
+using System.Linq;
+using System.Text;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
+
+namespace BackWave.SourceGenerators;
+
+/// <summary>
+/// Emits, for every [Agent] partial class, its IAgent implementation: the static definition with one
+/// delegate per [AgentNode] method, a typed Next.&lt;Node&gt;(state) per node, and Complete(state) and
+/// Fail(reason). Nodes resolve the agent from the attempt's service provider. No reflection.
+/// </summary>
+[Generator(LanguageNames.CSharp)]
+public sealed class AgentGenerator : IIncrementalGenerator
+{
+    private const string AgentAttributeName = "BackWave.Pro.Agents.AgentAttribute";
+    private const string NodeAttributeName = "BackWave.Pro.Agents.AgentNodeAttribute";
+    private const string AgentsNamespace = "BackWave.Pro.Agents";
+
+    private static readonly ImmutableHashSet<string> ReservedNames =
+        ImmutableHashSet.Create("Next", "Complete", "Fail", "Definition", "Resolve");
+
+    public void Initialize(IncrementalGeneratorInitializationContext context)
+    {
+        var agents = context.SyntaxProvider.ForAttributeWithMetadataName(
+            AgentAttributeName,
+            predicate: static (node, _) => node is ClassDeclarationSyntax,
+            transform: static (ctx, _) => Parse(ctx));
+
+        context.RegisterSourceOutput(agents, static (spc, result) =>
+        {
+            foreach (var diagnostic in result.Diagnostics)
+            {
+                spc.ReportDiagnostic(diagnostic.ToDiagnostic());
+            }
+            if (result.Model is { } model)
+            {
+                spc.AddSource(model.HintName, Emit(model));
+            }
+        });
+
+        var orphanNodes = context.SyntaxProvider.ForAttributeWithMetadataName(
+            NodeAttributeName,
+            predicate: static (_, _) => true,
+            transform: static (ctx, _) => ctx.TargetSymbol.ContainingType.GetAttributes()
+                .Any(a => a.AttributeClass?.ToDisplayString() == AgentAttributeName)
+                ? null
+                : DiagnosticInfo.Create(
+                    AgentDiagnostics.NodeWithoutAgent,
+                    LocationInfo.CreateFrom(ctx.TargetNode.GetLocation()),
+                    ctx.TargetSymbol.Name))
+            .Where(static diagnostic => diagnostic is not null);
+        context.RegisterSourceOutput(orphanNodes, static (spc, diagnostic) => spc.ReportDiagnostic(diagnostic!.ToDiagnostic()));
+    }
+
+    private static AgentParseResult Parse(GeneratorAttributeSyntaxContext context)
+    {
+        var type = (INamedTypeSymbol)context.TargetSymbol;
+        var classLocation = LocationInfo.CreateFrom(context.TargetNode.GetLocation());
+        var attribute = context.Attributes[0];
+        var name = attribute.ConstructorArguments.Length == 1 ? attribute.ConstructorArguments[0].Value as string : null;
+        var version = attribute.NamedArguments.FirstOrDefault(a => a.Key == "Version").Value.Value as int? ?? 1;
+
+        string? classProblem = null;
+        if (!((ClassDeclarationSyntax)context.TargetNode).Modifiers.Any(SyntaxKind.PartialKeyword))
+        {
+            classProblem = "must be partial, so the generator can add its definition";
+        }
+        else if (type.IsGenericType || type.ContainingType is not null || type.IsStatic || type.IsAbstract)
+        {
+            classProblem = "must be a non-generic, non-nested, non-static, non-abstract class";
+        }
+        else if (string.IsNullOrWhiteSpace(name))
+        {
+            classProblem = "needs a non-empty agent name, its stable identity in storage";
+        }
+        else if (version < 1)
+        {
+            classProblem = "needs a Version of 1 or more";
+        }
+        if (classProblem is not null)
+        {
+            return new AgentParseResult(null, Single(DiagnosticInfo.Create(AgentDiagnostics.InvalidAgentClass, classLocation, type.Name, classProblem)));
+        }
+
+        var diagnostics = new List<DiagnosticInfo>();
+        var nodes = new List<AgentNodeModel>();
+        string? stateFqn = null;
+        var starts = new List<string>();
+        foreach (var method in type.GetMembers().OfType<IMethodSymbol>())
+        {
+            var nodeAttribute = method.GetAttributes().FirstOrDefault(a => a.AttributeClass?.ToDisplayString() == NodeAttributeName);
+            if (nodeAttribute is null)
+            {
+                continue;
+            }
+            var location = LocationInfo.CreateFrom(method.Locations.FirstOrDefault() ?? Location.None);
+            var (node, problem) = ParseNode(method);
+            if (node is not null && stateFqn is not null && node.StateFqn != stateFqn)
+            {
+                problem = $"takes state '{node.StateFqn}', but the agent's other nodes take '{stateFqn}'. Every node takes the same state type";
+            }
+            if (problem is not null)
+            {
+                diagnostics.Add(DiagnosticInfo.Create(AgentDiagnostics.InvalidAgentNode, location, method.Name, problem));
+                continue;
+            }
+            stateFqn = node!.StateFqn;
+            nodes.Add(node);
+            if (nodeAttribute.NamedArguments.Any(a => a.Key == "Start" && a.Value.Value is true))
+            {
+                starts.Add(method.Name);
+            }
+        }
+
+        if (diagnostics.Count > 0)
+        {
+            return new AgentParseResult(null, new EquatableArray<DiagnosticInfo>(diagnostics.ToImmutableArray()));
+        }
+        if (starts.Count != 1)
+        {
+            return new AgentParseResult(null, Single(DiagnosticInfo.Create(
+                AgentDiagnostics.StartNode, classLocation, name!, starts.Count.ToString(System.Globalization.CultureInfo.InvariantCulture))));
+        }
+
+        var ns = type.ContainingNamespace.IsGlobalNamespace ? null : type.ContainingNamespace.ToDisplayString();
+        var model = new AgentModel(
+            ns, type.Name, name!, version, stateFqn!, starts[0], new EquatableArray<AgentNodeModel>(nodes.ToImmutableArray()));
+        return new AgentParseResult(model, default);
+    }
+
+    private static (AgentNodeModel? Node, string? Problem) ParseNode(IMethodSymbol method)
+    {
+        if (ReservedNames.Contains(method.Name))
+        {
+            return (null, $"has a name the generator uses for its own members. Rename it from '{method.Name}'");
+        }
+        if (method.IsStatic || method.IsGenericMethod || method.DeclaredAccessibility is not (Accessibility.Public or Accessibility.Internal))
+        {
+            return (null, "must be a public or internal, non-static, non-generic method");
+        }
+
+        var (returnKind, resultState) = ReturnShape(method.ReturnType);
+        if (resultState is null)
+        {
+            return (null, "must return NodeResult<TState>, Task<NodeResult<TState>>, or ValueTask<NodeResult<TState>>");
+        }
+
+        var parameters = method.Parameters;
+        var takesContext = parameters.Length == 2 && IsAgentsType(parameters[1].Type, "AgentContext");
+        if (parameters.Length is not (1 or 2) || (parameters.Length == 2 && !takesContext))
+        {
+            return (null, "must take the state, and optionally an AgentContext after it");
+        }
+        if (!SymbolEqualityComparer.Default.Equals(parameters[0].Type, resultState))
+        {
+            return (null, $"takes '{parameters[0].Type.ToDisplayString()}' but returns NodeResult<{resultState.ToDisplayString()}>. A node takes the state type it returns");
+        }
+
+        return (new AgentNodeModel(method.Name, resultState.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat), takesContext, returnKind), null);
+    }
+
+    private static (NodeReturn Kind, ITypeSymbol? State) ReturnShape(ITypeSymbol returnType)
+    {
+        if (returnType is not INamedTypeSymbol { TypeArguments.Length: 1 } named)
+        {
+            return (NodeReturn.Direct, null);
+        }
+        if (IsAgentsType(named, "NodeResult"))
+        {
+            return (NodeReturn.Direct, named.TypeArguments[0]);
+        }
+        var wrapper = named.ConstructedFrom.ToDisplayString();
+        var kind = wrapper switch
+        {
+            "System.Threading.Tasks.Task<TResult>" => NodeReturn.Task,
+            "System.Threading.Tasks.ValueTask<TResult>" => NodeReturn.ValueTask,
+            _ => (NodeReturn?)null,
+        };
+        return kind is { } k && named.TypeArguments[0] is INamedTypeSymbol inner && IsAgentsType(inner, "NodeResult")
+            ? (k, inner.TypeArguments[0])
+            : (NodeReturn.Direct, null);
+    }
+
+    private static bool IsAgentsType(ITypeSymbol type, string name)
+        => type.Name == name && type.ContainingNamespace?.ToDisplayString() == AgentsNamespace;
+
+    private static EquatableArray<DiagnosticInfo> Single(DiagnosticInfo diagnostic)
+        => new(ImmutableArray.Create(diagnostic));
+
+    private static string Emit(AgentModel model)
+    {
+        var state = model.StateFqn;
+        var result = $"global::BackWave.Pro.Agents.NodeResult<{state}>";
+        var self = model.Namespace is null ? $"global::{model.ClassName}" : $"global::{model.Namespace}.{model.ClassName}";
+        var sb = new StringBuilder();
+        sb.AppendLine("// <auto-generated/>");
+        sb.AppendLine("#nullable enable");
+        if (model.Namespace is not null)
+        {
+            sb.AppendLine($"namespace {model.Namespace};");
+        }
+        sb.AppendLine();
+        sb.AppendLine($"partial class {model.ClassName} : global::BackWave.Pro.Agents.IAgent<{state}>");
+        sb.AppendLine("{");
+        sb.AppendLine($"    public static global::BackWave.Pro.Agents.AgentDefinition Definition {{ get; }} =");
+        sb.AppendLine($"        new global::BackWave.Pro.Agents.AgentDefinition<{state}>(");
+        sb.AppendLine($"            {Literal(model.Name)}, {model.Version}, {Literal(model.StartNode)},");
+        sb.AppendLine($"            new global::System.Collections.Generic.Dictionary<string, global::BackWave.Pro.Agents.AgentNode<{state}>>");
+        sb.AppendLine("            {");
+        foreach (var node in model.Nodes)
+        {
+            var call = $"Resolve(services).{node.Name}(state{(node.TakesContext ? ", context" : "")})";
+            var body = node.Return == NodeReturn.ValueTask ? call : $"new global::System.Threading.Tasks.ValueTask<{result}>({call})";
+            sb.AppendLine($"                [{Literal(node.Name)}] = static (services, state, context) => {body},");
+        }
+        sb.AppendLine("            });");
+        sb.AppendLine();
+        sb.AppendLine($"    private static {self} Resolve(global::System.IServiceProvider services)");
+        sb.AppendLine($"        => ({self}?)services.GetService(typeof({self}))");
+        sb.AppendLine($"           ?? throw new global::System.InvalidOperationException({Literal($"Agent {model.ClassName} is not registered. Add it with UseAgents.")});");
+        sb.AppendLine();
+        sb.AppendLine($"    private static {result} Complete({state} state) => new {result}.Complete(state);");
+        sb.AppendLine();
+        sb.AppendLine($"    private static {result} Fail(string reason) => new {result}.Fail(reason);");
+        sb.AppendLine();
+        sb.AppendLine("    private static class Next");
+        sb.AppendLine("    {");
+        foreach (var node in model.Nodes)
+        {
+            sb.AppendLine($"        public static {result} {node.Name}({state} state) => new {result}.Continue({Literal(node.Name)}, state);");
+        }
+        sb.AppendLine("    }");
+        sb.AppendLine("}");
+        return sb.ToString();
+    }
+
+    private static string Literal(string value) => SymbolDisplay.FormatLiteral(value, quote: true);
+}
+
+internal enum NodeReturn
+{
+    Direct,
+    Task,
+    ValueTask,
+}
+
+internal sealed record AgentNodeModel(string Name, string StateFqn, bool TakesContext, NodeReturn Return);
+
+internal sealed record AgentModel(
+    string? Namespace, string ClassName, string Name, int Version, string StateFqn, string StartNode, EquatableArray<AgentNodeModel> Nodes)
+{
+    public string HintName => $"{(Namespace is null ? "" : Namespace + ".")}{ClassName}.Agent.g.cs";
+}
+
+internal sealed record AgentParseResult(AgentModel? Model, EquatableArray<DiagnosticInfo> Diagnostics);

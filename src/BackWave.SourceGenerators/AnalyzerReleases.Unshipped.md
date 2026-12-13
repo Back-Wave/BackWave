@@ -14,3 +14,7 @@ BW0016  | BackWave | Error    | [JsonConverter] on a [Job] payload with delegate
 BW0017  | BackWave | Error    | Type the job codec needs is not listed in any JsonSerializerContext
 BW0018  | BackWave | Warning  | System.Text.Json attribute on a scalar payload member
 BW0019  | BackWave | Warning  | [JsonConverter] on a [Job] payload with only scalar members
+BW0020  | BackWave | Error    | Invalid [Agent] class
+BW0021  | BackWave | Error    | An agent needs exactly one start node
+BW0022  | BackWave | Error    | Invalid [AgentNode] method
+BW0023  | BackWave | Error    | [AgentNode] outside an [Agent] class

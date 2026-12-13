@@ -1,6 +1,10 @@
 using System.Text;
 using System.Text.Json;
 using BackWave.AotConsumer;
+using BackWave.Jobs;
+using BackWave.Pro.Agents;
+using BackWave.Testing;
+using Microsoft.Extensions.DependencyInjection;
 
 var mixed = new Mixed(
     "order-1",
@@ -51,7 +55,19 @@ var bucketBack = BucketWire.Deserialize(bucketBytes);
 Require(bucketBack.Buckets["north"].Single().Shade == Shade.Pale, "Bucket.Buckets did not round-trip");
 Require(bucketBytes.AsSpan().SequenceEqual(BucketWire.Serialize(bucketBack)), "Bucket did not round-trip");
 
-Console.WriteLine("Every job round-tripped through its generated codec.");
+var services = new ServiceCollection();
+services.UseAgents(agents => agents.Add<CountAgent>(o => o.Json(AgentJsonContext.Default)));
+var provider = services.BuildServiceProvider();
+var harness = new BackWaveHarness(new JobRegistry(provider.GetServices<JobRegistration>()), provider);
+var agentClient = harness.Client.Agents(provider);
+var runId = await agentClient.StartAsync<CountAgent, Counter>(new Counter(0));
+await harness.AdvanceAsync(TimeSpan.FromMinutes(1));
+var run = await agentClient.GetRunAsync(runId);
+Require(run?.Status == AgentRunStatus.Completed, $"The agent run ended {run?.Status}, not Completed");
+Require(run!.History.Count == 4, $"The agent run executed {run.History.Count} nodes, not 4");
+Require(run.State.Deserialize(AgentJsonContext.Default.Counter)!.Value == 3, "The agent run did not count to 3");
+
+Console.WriteLine("Every job round-tripped through its generated codec, and an agent ran to completion.");
 return 0;
 
 static void Require(bool condition, string failure)

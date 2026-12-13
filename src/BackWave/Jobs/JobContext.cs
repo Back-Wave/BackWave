@@ -58,6 +58,21 @@ public sealed class JobContext
     /// </summary>
     internal string? RunningWireName { get; init; }
 
+    /// <summary>
+    /// The store the running job lives in, or null on a context not built for handler execution. Lets the
+    /// Pro agent layer append to the job's workflow and keep its state; an ordinary handler never needs it.
+    /// </summary>
+    internal IJobStore? Store { get; init; }
+
+    /// <summary>
+    /// The clock the running node stamps its writes with, or null on a context not built for handler
+    /// execution. Virtual Time under the test harness.
+    /// </summary>
+    internal TimeProvider? Clock { get; init; }
+
+    /// <summary>The workflow the running job is a member of, or null when it is not a workflow member.</summary>
+    internal Guid? WorkflowId { get; init; }
+
     private JobTags _bufferedTags = JobTags.Empty;
 
     /// <summary>

@@ -1,0 +1,54 @@
+using BackWave.Pro.Agents;
+using BackWave.Storage;
+using BackWave.Storage.InMemory;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+
+namespace BackWave.Tests.Agents;
+
+public sealed class AgentsStartupTests
+{
+    [Fact]
+    public async Task HostStart_Fails_WhenTheStoreKeepsNoStateBlobs()
+    {
+        using var host = BuildHost(new DelegatingJobStore(new InMemoryJobStore()));
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => host.StartAsync());
+
+        Assert.Contains(nameof(IStateBlobStore), error.Message);
+        Assert.Contains(nameof(DelegatingJobStore), error.Message);
+    }
+
+    [Fact]
+    public async Task HostStart_Succeeds_WhenTheStoreKeepsStateBlobs()
+    {
+        using var host = BuildHost(new InMemoryJobStore());
+
+        await host.StartAsync();
+        await host.StopAsync();
+    }
+
+    [Fact]
+    public void UseAgents_Twice_Throws()
+    {
+        var services = new ServiceCollection();
+        services.UseAgents(a => a.Add<BigAgent>(o => o.Json(AgentTestJson.Default)));
+
+        Assert.Throws<InvalidOperationException>(() => services.UseAgents(a => a.Add<RouteAgent>(o => o.Json(AgentTestJson.Default))));
+    }
+
+    [Fact]
+    public void AnAgentWithoutASerializer_OrWithOneThatDoesNotListItsState_IsRejected()
+    {
+        Assert.Throws<InvalidOperationException>(() => new ServiceCollection().UseAgents(a => a.Add<BigAgent>(_ => { })));
+        var error = Assert.Throws<InvalidOperationException>(
+            () => new ServiceCollection().UseAgents(a => a.Add<BigAgent>(o => o.Json(AgentJson.Default))));
+        Assert.Contains(nameof(BigState), error.Message);
+    }
+
+    private static IHost BuildHost(IJobStore store) => new HostBuilder()
+        .ConfigureServices(services => services
+            .AddSingleton(store)
+            .UseAgents(a => a.Add<BigAgent>(o => o.Json(AgentTestJson.Default))))
+        .Build();
+}

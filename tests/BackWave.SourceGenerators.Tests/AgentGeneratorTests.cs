@@ -1,0 +1,115 @@
+using BackWave.SourceGenerators;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+
+namespace BackWave.SourceGenerators.Tests;
+
+public sealed class AgentGeneratorTests
+{
+    private const string Usings = """
+        using System.Threading.Tasks;
+        using BackWave.Pro.Agents;
+
+        namespace Demo;
+
+        public sealed record S(int N);
+
+        """;
+
+    [Fact]
+    public void AValidAgent_GeneratesADefinitionAndTypedResults_ThatCompile()
+    {
+        var (generator, compilation) = Run(Usings + """
+            [Agent("demo", Version = 3)]
+            public partial class DemoAgent
+            {
+                [AgentNode(Start = true)]
+                public NodeResult<S> First(S state) => Next.Second(state);
+
+                [AgentNode]
+                public Task<NodeResult<S>> Second(S state, AgentContext context) => Task.FromResult(Next.Third(state));
+
+                [AgentNode]
+                public ValueTask<NodeResult<S>> Third(S state) => new(state.N > 0 ? Complete(state) : Fail("empty"));
+            }
+
+            public static class Probe
+            {
+                public static AgentDefinition Read() => Read<DemoAgent>();
+
+                private static AgentDefinition Read<T>() where T : IAgent<S> => T.Definition;
+            }
+            """);
+
+        Assert.Empty(generator);
+        Assert.DoesNotContain(compilation, d => d.Severity == DiagnosticSeverity.Error);
+    }
+
+    [Theory]
+    [InlineData("public class Plain { [AgentNode(Start = true)] public NodeResult<S> A(S s) => null!; }", "must be partial")]
+    [InlineData("public partial class Many<T> { [AgentNode(Start = true)] public NodeResult<S> A(S s) => null!; }", "non-generic")]
+    [InlineData("public partial class Unnamed { [AgentNode(Start = true)] public NodeResult<S> A(S s) => null!; }", "non-empty agent name")]
+    public void AnInvalidAgentClass_ReportsBW0020(string declaration, string reason)
+    {
+        var attribute = declaration.Contains("Unnamed", StringComparison.Ordinal) ? "[Agent(\"\")]" : "[Agent(\"x\")]";
+
+        var diagnostic = Assert.Single(Run(Usings + attribute + "\n" + declaration).Generator);
+
+        Assert.Equal("BW0020", diagnostic.Id);
+        Assert.Contains(reason, diagnostic.GetMessage(), StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("[AgentNode] public NodeResult<S> A(S s) => null!;", "0")]
+    [InlineData("[AgentNode(Start = true)] public NodeResult<S> A(S s) => null!; [AgentNode(Start = true)] public NodeResult<S> B(S s) => null!;", "2")]
+    public void AnAgentWithoutExactlyOneStartNode_ReportsBW0021(string nodes, string count)
+    {
+        var diagnostic = Assert.Single(Run(Usings + "[Agent(\"x\")] public partial class X { " + nodes + " }").Generator);
+
+        Assert.Equal("BW0021", diagnostic.Id);
+        Assert.Contains($"marks {count}", diagnostic.GetMessage(), StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("public int A(S s) => 0;", "must return NodeResult")]
+    [InlineData("public NodeResult<S> A(S s, int extra) => null!;", "optionally an AgentContext")]
+    [InlineData("public NodeResult<S> A(string s) => null!;", "takes the state type it returns")]
+    [InlineData("public static NodeResult<S> A(S s) => null!;", "non-static")]
+    [InlineData("public NodeResult<S> Complete(S s) => null!;", "Rename it")]
+    [InlineData("public NodeResult<string> A(string s) => null!;", "Every node takes the same state type")]
+    public void AnInvalidNodeMethod_ReportsBW0022(string node, string reason)
+    {
+        var diagnostic = Assert.Single(Run(Usings + """
+            [Agent("x")]
+            public partial class X
+            {
+                [AgentNode(Start = true)]
+                public NodeResult<S> Begin(S s) => null!;
+
+                [AgentNode]
+            """ + node + "\n}").Generator);
+
+        Assert.Equal("BW0022", diagnostic.Id);
+        Assert.Contains(reason, diagnostic.GetMessage(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ANodeOutsideAnAgentClass_ReportsBW0023()
+    {
+        var diagnostic = Assert.Single(Run(Usings + "public class Y { [AgentNode] public NodeResult<S> A(S s) => null!; }").Generator);
+
+        Assert.Equal("BW0023", diagnostic.Id);
+    }
+
+    private static (IReadOnlyList<Diagnostic> Generator, IReadOnlyList<Diagnostic> Compilation) Run(string source)
+    {
+        var compilation = CSharpCompilation.Create(
+            "AgentGeneratorTests",
+            [CSharpSyntaxTree.ParseText(source)],
+            GeneratorHarness.MetadataReferences,
+            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, nullableContextOptions: NullableContextOptions.Enable));
+        CSharpGeneratorDriver.Create(new AgentGenerator())
+            .RunGeneratorsAndUpdateCompilation(compilation, out var output, out var diagnostics);
+        return (diagnostics, output.GetDiagnostics());
+    }
+}

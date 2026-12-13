@@ -1,0 +1,140 @@
+using System.Diagnostics.CodeAnalysis;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using BackWave.Jobs;
+using BackWave.Storage;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Hosting;
+
+namespace BackWave.Pro.Agents;
+
+/// <summary>Registers BackWave Agents.</summary>
+public static class AgentsServiceCollectionExtensions
+{
+    /// <summary>
+    /// Registers the agents of this host, the <c>agent-slot</c> job that runs their nodes, and
+    /// <see cref="IAgentClient"/>. Call it once, next to <c>AddBackWave</c>. The host fails to start when
+    /// the configured store does not keep state blobs.
+    /// </summary>
+    /// <param name="services">The service collection.</param>
+    /// <param name="configure">Adds the agents.</param>
+    /// <returns>The same service collection.</returns>
+    /// <exception cref="InvalidOperationException">UseAgents was already called on this collection.</exception>
+    /// <example>
+    /// <code>
+    /// builder.Services.UseAgents(agents => agents
+    ///     .Add&lt;ResearchAgent&gt;(o => o.Json(AppJsonContext.Default)));
+    /// </code>
+    /// </example>
+    public static IServiceCollection UseAgents(this IServiceCollection services, Action<AgentsBuilder> configure)
+    {
+        ArgumentNullException.ThrowIfNull(services);
+        ArgumentNullException.ThrowIfNull(configure);
+        if (services.Any(d => d.ServiceType == typeof(AgentCatalog)))
+        {
+            throw new InvalidOperationException("UseAgents was already called. Add every agent in one UseAgents call.");
+        }
+
+        var builder = new AgentsBuilder(services);
+        configure(builder);
+        var catalog = builder.Build();
+
+        services.AddSingleton(catalog);
+        services.AddSingleton<AgentSlotRunner>();
+        services.TryAddSingleton<IAgentEntropy, RandomAgentEntropy>();
+        services.AddSingleton(new JobRegistration
+        {
+            WireName = AgentSlot.WireName,
+            JobType = typeof(AgentSlot),
+            Queue = catalog.Queue,
+            Deserialize = payload => JsonSerializer.Deserialize(payload.Span, AgentJson.Default.AgentSlot)!,
+            Serialize = job => JsonSerializer.SerializeToUtf8Bytes((AgentSlot)job, AgentJson.Default.AgentSlot),
+            Execute = (sp, job, context, ct) => sp.GetRequiredService<AgentSlotRunner>().RunAsync(sp, (AgentSlot)job, context, ct),
+        });
+        services.AddSingleton<IAgentClient>(sp => sp.GetRequiredService<BackWaveClient>().Agents(sp));
+        services.AddSingleton<IHostedService, AgentsStartupCheck>();
+        return services;
+    }
+
+    /// <summary>The agent client over this BackWave client's store and clock.</summary>
+    /// <param name="client">The BackWave client.</param>
+    /// <param name="services">The service provider that <c>UseAgents</c> registered into.</param>
+    /// <returns>The agent client.</returns>
+    public static IAgentClient Agents(this BackWaveClient client, IServiceProvider services)
+        => new AgentClient(
+            client.Store, client.Clock, services.GetRequiredService<AgentCatalog>(), services.GetRequiredService<IAgentEntropy>());
+}
+
+/// <summary>Adds agents in <c>UseAgents</c>.</summary>
+public sealed class AgentsBuilder
+{
+    private readonly IServiceCollection _services;
+    private readonly List<(Type, RegisteredAgent)> _agents = [];
+
+    internal AgentsBuilder(IServiceCollection services) => _services = services;
+
+    /// <summary>The deployment every run started in this host records. Defaults to <c>"default"</c>.</summary>
+    public string DeploymentId { get; set; } = "default";
+
+    /// <summary>The queue the <c>agent-slot</c> jobs run on. Defaults to <c>"default"</c>.</summary>
+    public string Queue { get; set; } = "default";
+
+    /// <summary>Adds an agent class. Its constructor dependencies resolve from DI, once per node attempt.</summary>
+    /// <typeparam name="TAgent">An <see cref="AgentAttribute"/> class.</typeparam>
+    /// <param name="configure">Sets the agent's state serializer.</param>
+    /// <returns>This builder.</returns>
+    /// <exception cref="InvalidOperationException">No serializer was set, or it does not list the state type.</exception>
+    public AgentsBuilder Add<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TAgent>(
+        Action<AgentOptions> configure)
+        where TAgent : class, IAgent
+    {
+        ArgumentNullException.ThrowIfNull(configure);
+        var options = new AgentOptions();
+        configure(options);
+        var json = options.JsonContext ?? throw new InvalidOperationException(
+            $"Agent {typeof(TAgent).Name} has no state serializer. Call o.Json(yourJsonSerializerContext).");
+        _agents.Add((typeof(TAgent), TAgent.Definition.Bind(json)));
+        _services.TryAddScoped<TAgent>();
+        return this;
+    }
+
+    internal AgentCatalog Build()
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(DeploymentId);
+        ArgumentException.ThrowIfNullOrWhiteSpace(Queue);
+        return new AgentCatalog(DeploymentId, Queue, _agents);
+    }
+}
+
+/// <summary>The options of one agent.</summary>
+public sealed class AgentOptions
+{
+    internal JsonSerializerContext? JsonContext { get; private set; }
+
+    /// <summary>The source-generated serializer context that lists the agent's state type.</summary>
+    /// <param name="context">The context.</param>
+    /// <returns>These options.</returns>
+    public AgentOptions Json(JsonSerializerContext context)
+    {
+        JsonContext = context ?? throw new ArgumentNullException(nameof(context));
+        return this;
+    }
+}
+
+/// <summary>Fails host start, before any worker starts, when the store does not keep state blobs.</summary>
+internal sealed class AgentsStartupCheck(IJobStore store) : IHostedLifecycleService
+{
+    public Task StartingAsync(CancellationToken cancellationToken)
+        => store is IStateBlobStore ? Task.CompletedTask : throw AgentCatalog.MissingCapability(store);
+
+    public Task StartAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+    public Task StartedAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+    public Task StoppingAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+    public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+    public Task StoppedAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+}

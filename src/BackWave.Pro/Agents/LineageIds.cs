@@ -1,0 +1,25 @@
+using System.Security.Cryptography;
+using System.Text;
+
+namespace BackWave.Pro.Agents;
+
+/// <summary>Derives a slot's job id from its parent slot's job id and a label, so every retry derives the same id.</summary>
+internal static class LineageIds
+{
+    /// <summary>The label of the one successor a continuing slot appends.</summary>
+    public const string Next = "next";
+
+    /// <summary>A version 8 UUID from SHA-256 over the parent id and the label.</summary>
+    public static Guid Derive(Guid parent, string label)
+    {
+        Span<byte> input = stackalloc byte[16 + Encoding.UTF8.GetMaxByteCount(label.Length)];
+        parent.TryWriteBytes(input, bigEndian: true, out _);
+        var length = 16 + Encoding.UTF8.GetBytes(label, input[16..]);
+
+        Span<byte> hash = stackalloc byte[SHA256.HashSizeInBytes];
+        SHA256.HashData(input[..length], hash);
+        hash[6] = (byte)((hash[6] & 0x0F) | 0x80);
+        hash[8] = (byte)((hash[8] & 0x3F) | 0x80);
+        return new Guid(hash[..16], bigEndian: true);
+    }
+}

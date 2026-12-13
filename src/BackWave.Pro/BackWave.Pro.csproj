@@ -23,6 +23,7 @@
     <!-- The relocated Workflow orchestration attaches to the free client/operator via extension
          methods that reach their internal store/registry/clock, so Pro must see BackWave internals. -->
     <InternalsVisibleTo Include="BackWave.Pro.Tests" />
+    <InternalsVisibleTo Include="BackWave.Tests" />
     <InternalsVisibleTo Include="BackWave.Pro.Dashboard.Tests" />
     <InternalsVisibleTo Include="BackWave.Pro.Mcp.Tests" />
     <InternalsVisibleTo Include="BackWave.Pro.LicenseTool" />
