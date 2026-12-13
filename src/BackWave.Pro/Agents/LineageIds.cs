@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Security.Cryptography;
 using System.Text;
 
@@ -12,14 +13,27 @@ internal static class LineageIds
     /// <summary>A version 8 UUID from SHA-256 over the parent id and the label.</summary>
     public static Guid Derive(Guid parent, string label)
     {
-        Span<byte> input = stackalloc byte[16 + Encoding.UTF8.GetMaxByteCount(label.Length)];
-        parent.TryWriteBytes(input, bigEndian: true, out _);
-        var length = 16 + Encoding.UTF8.GetBytes(label, input[16..]);
+        const int MaxStackBytes = 256;
+        var size = 16 + Encoding.UTF8.GetMaxByteCount(label.Length);
+        var rented = size > MaxStackBytes ? ArrayPool<byte>.Shared.Rent(size) : null;
+        try
+        {
+            var input = rented is null ? stackalloc byte[MaxStackBytes] : rented;
+            parent.TryWriteBytes(input, bigEndian: true, out _);
+            var length = 16 + Encoding.UTF8.GetBytes(label, input[16..]);
 
-        Span<byte> hash = stackalloc byte[SHA256.HashSizeInBytes];
-        SHA256.HashData(input[..length], hash);
-        hash[6] = (byte)((hash[6] & 0x0F) | 0x80);
-        hash[8] = (byte)((hash[8] & 0x3F) | 0x80);
-        return new Guid(hash[..16], bigEndian: true);
+            Span<byte> hash = stackalloc byte[SHA256.HashSizeInBytes];
+            SHA256.HashData(input[..length], hash);
+            hash[6] = (byte)((hash[6] & 0x0F) | 0x80);
+            hash[8] = (byte)((hash[8] & 0x3F) | 0x80);
+            return new Guid(hash[..16], bigEndian: true);
+        }
+        finally
+        {
+            if (rented is not null)
+            {
+                ArrayPool<byte>.Shared.Return(rented);
+            }
+        }
     }
 }

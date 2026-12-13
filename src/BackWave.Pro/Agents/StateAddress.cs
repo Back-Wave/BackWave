@@ -31,7 +31,7 @@ internal readonly record struct StateAddress
 
     public bool Equals(StateAddress other) => _bytes.AsSpan().SequenceEqual(other._bytes);
 
-    public override int GetHashCode() => BitConverter.ToInt32(_bytes, 0);
+    public override int GetHashCode() => _bytes is null ? 0 : BitConverter.ToInt32(_bytes, 0);
 
     public override string ToString() => Convert.ToHexString(_bytes);
 }

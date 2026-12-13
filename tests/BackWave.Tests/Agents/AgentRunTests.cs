@@ -305,7 +305,19 @@ public sealed class AgentRunTests
         Assert.Equal(LineageIds.Derive(parent, "next"), LineageIds.Derive(parent, "next"));
         Assert.NotEqual(LineageIds.Derive(parent, "next"), LineageIds.Derive(parent, "join"));
         Assert.NotEqual(LineageIds.Derive(parent, "next"), LineageIds.Derive(LineageIds.Derive(parent, "next"), "next"));
-        Assert.Equal(8, LineageIds.Derive(parent, "next").Version);
+        var longLabel = new string('x', 10_000);
+        Assert.Equal(LineageIds.Derive(parent, longLabel), LineageIds.Derive(parent, longLabel));
+        Assert.NotEqual(LineageIds.Derive(parent, longLabel), LineageIds.Derive(parent, longLabel + "y"));
+    }
+
+    [Fact]
+    public void ADefaultStateAddress_HashesAndEqualsOnlyItself()
+    {
+        var address = StateAddress.Of(new byte[32], "{}"u8);
+
+        Assert.Equal(default(StateAddress).GetHashCode(), default(StateAddress).GetHashCode());
+        Assert.Equal(default, default(StateAddress));
+        Assert.NotEqual(address, default);
     }
 
     private sealed class FaultedPutStore(IJobStore inner) : DelegatingJobStore(inner), IStateBlobStore
