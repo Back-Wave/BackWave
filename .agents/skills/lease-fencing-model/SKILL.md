@@ -67,22 +67,22 @@ tests/formal/lease-fencing/check.sh
 
 The first run needs network access, and Java 11 or later or mise. `tests/formal/tlc.sh` downloads the pinned tla2tools.jar and checks its hash, and with no Java it installs a JDK with mise.
 
-It runs TLC on every config in `tests/formal/lease-fencing/` and prints one row per config: the expected result, the result, the distinct states, and the seconds. Each config's first line, `\* expect: pass` or `\* expect: <Rule>`, says what it must end with. The script exits 0 only when every row matches. Add `--mutants` for the planted breaks in `mutants/` or `--all` for both. Run `--all` after you change the model. Each config that passes takes about 2 to 3 minutes on Oracle and SQL Server and about 3 to 13 minutes on Postgres, and every other config takes a few seconds. With the default 5 workers on a 10-core Mac, `--all` took 31 minutes 28 seconds at a load average of about 7 to 12 (2026-11-26), and `postgres.cfg` alone took 12 minutes 43 seconds of that. Run `uptime` first, because load slows every config. Add `--config <name>` to run one config, for example `--config oracle.cfg` or `--config mutants/claim-no-lock-oracle.cfg`.
+It runs TLC on every config in `tests/formal/lease-fencing/` and prints one row per config: the expected result, the result, the distinct states, and the seconds. Each config's first line, `\* expect: pass` or `\* expect: <Rule>`, says what it must end with. The script exits 0 only when every row matches. Add `--mutants` for the planted breaks in `mutants/` or `--all` for both. Run `--all` after you change the model. Each config that passes takes about 1 to 7 minutes on Oracle and SQL Server and about 5 to 13 minutes on Postgres, and every other config takes a few seconds. With the default 5 workers on a 10-core Mac, `--all` took 31 minutes 28 seconds at a load average of about 7 to 12 (2026-11-26), and `postgres.cfg` alone took 12 minutes 43 seconds of that. Run `uptime` first, because load slows every config. Add `--config <name>` to run one config, for example `--config oracle.cfg` or `--config mutants/claim-no-lock-oracle.cfg`.
 
 `tlc.sh` runs one TLC process at a time on the machine, from any checkout. A second run prints `Waiting for the TLC run of PID <pid> to finish` and starts when the first ends. The seconds the script prints include that wait. Each run uses half the CPU cores and a 4 GiB heap. Set `TLC_WORKERS` (a number, or `auto` for every core) or `TLC_HEAP` (an `-Xmx` value such as `8g`) to change that.
 
 When TLC exits with a code other than 0 or 12, the row reads `error:<code>` and the script prints the last 20 lines of TLC's output under it, which name the reason, such as a Java error.
 
-The baseline at the sync commit: every row matches, and the adapter configs pass with these distinct-state counts. A count that changes without a model change means the bounds or the TLC version changed. On 2026-12-13, at a load average of about 700 from other work on the machine, the `-cancel` configs took 707 seconds (SQL Server), 683 (Oracle), and 1,628 (Postgres). TLC keeps its state queue on disk, so check `df -h /` first: the `-cancel` configs need a few GiB free.
+The baseline at the sync commit: every row matches, and the adapter configs pass with these distinct-state counts. A count that changes without a model change means the bounds or the TLC version changed. On 2026-12-13, at a load average of about 15 to 30 from other work on the machine, TLC itself took 74 seconds on `sqlserver.cfg`, 222 on `oracle.cfg`, 283 on `postgres.cfg`, 73 on `sqlserver-cancel.cfg`, 412 on `oracle-cancel.cfg`, and 535 on `postgres-cancel.cfg`. The seconds that `check.sh` prints also include any wait for another TLC run, which on a shared machine can be tens of minutes. TLC keeps its state queue on disk, so check `df -h /` first: the `-cancel` configs need a few GiB free.
 
 | Config | Distinct states |
 |---|---|
 | `oracle.cfg` | 14,110,656 |
 | `postgres.cfg` | 19,599,230 |
 | `sqlserver.cfg` | 2,698,212 |
-| `oracle-cancel.cfg` | 56,605,996 |
-| `postgres-cancel.cfg` | 54,972,573 |
-| `sqlserver-cancel.cfg` | 8,734,444 |
+| `oracle-cancel.cfg` | 36,600,508 |
+| `postgres-cancel.cfg` | 33,908,862 |
+| `sqlserver-cancel.cfg` | 7,394,420 |
 
 Read every result with the pstack `/statechart` skill. A violation comes back as its shortest path in plain steps, and a pass comes back as a chart of the states. The raw TLC output of each config is in the folder that `check.sh` prints last.
 
