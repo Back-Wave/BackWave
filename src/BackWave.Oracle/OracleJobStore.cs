@@ -1535,13 +1535,13 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
         var transitions = new List<(Guid JobId, JobState State, int Attempt, string? FailureDetail)>(expired.Count);
         foreach (var (jobId, attempt, cancelRequested) in expired)
         {
-            switch (ExpiredLease.Decide(attempt, cancelRequested, now, disposition))
+            switch (LeaseEnd.Expire(attempt, cancelRequested, now, disposition))
             {
-                case ExpiredLease.Retry retry:
+                case LeaseEnd.Retry retry:
                     retries.Add((jobId, retry.DueTime));
                     transitions.Add((jobId, JobState.Scheduled, attempt, null));
                     break;
-                case ExpiredLease.End end:
+                case LeaseEnd.End end:
                     ended.Add((jobId, end.State, end.Cause));
                     transitions.Add((jobId, end.State, attempt, null));
                     break;

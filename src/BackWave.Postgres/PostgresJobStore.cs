@@ -1464,14 +1464,14 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
         var transitions = new List<(Guid JobId, JobState State, int Attempt, string? FailureDetail)>(expired.Count);
         foreach (var (jobId, attempt, cancelRequested) in expired)
         {
-            switch (ExpiredLease.Decide(attempt, cancelRequested, now, disposition))
+            switch (LeaseEnd.Expire(attempt, cancelRequested, now, disposition))
             {
-                case ExpiredLease.Retry retry:
+                case LeaseEnd.Retry retry:
                     retryIds.Add(jobId);
                     retryDueTimes.Add(retry.DueTime.ToUniversalTime());
                     transitions.Add((jobId, JobState.Scheduled, attempt, null));
                     break;
-                case ExpiredLease.End end:
+                case LeaseEnd.End end:
                     endIds.Add(jobId);
                     endStates.Add((int)end.State);
                     endCauses.Add(end.Cause);

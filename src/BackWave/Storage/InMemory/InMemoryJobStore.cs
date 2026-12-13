@@ -1153,21 +1153,26 @@ public sealed partial class InMemoryJobStore(
                     LeaseExpiry = null,
                     TerminalAt = now,
                 },
-                JobOutcome.Failure { NextDueTime: { } retryAt } => job with
+                JobOutcome.Failure failure => LeaseEnd.Fail(attempt, job.CancelRequested, failure) switch
                 {
-                    State = JobState.Scheduled,
-                    DueTime = retryAt,
-                    LeaseOwner = null,
-                    LeaseExpiry = null,
-                    RetryCause = RetryCause.HandlerFailed,
-                },
-                JobOutcome.Failure failure => job with
-                {
-                    State = JobState.DeadLettered,
-                    LeaseOwner = null,
-                    LeaseExpiry = null,
-                    TerminalAt = now,
-                    TerminalCause = failure.Error,
+                    LeaseEnd.Retry retry => job with
+                    {
+                        State = JobState.Scheduled,
+                        DueTime = retry.DueTime,
+                        LeaseOwner = null,
+                        LeaseExpiry = null,
+                        RetryCause = RetryCause.HandlerFailed,
+                    },
+                    LeaseEnd.End end => job with
+                    {
+                        State = end.State,
+                        LeaseOwner = null,
+                        LeaseExpiry = null,
+                        CancelRequested = false,
+                        TerminalAt = now,
+                        TerminalCause = end.Cause,
+                    },
+                    _ => throw new UnreachableException(),
                 },
                 JobOutcome.Cancelled cancelled => job with
                 {
@@ -1307,9 +1312,9 @@ public sealed partial class InMemoryJobStore(
 
             foreach (var job in dueForExpiry)
             {
-                var next = ExpiredLease.Decide(job.Attempt, job.CancelRequested, now, disposition) switch
+                var next = LeaseEnd.Expire(job.Attempt, job.CancelRequested, now, disposition) switch
                 {
-                    ExpiredLease.Retry retry => job with
+                    LeaseEnd.Retry retry => job with
                     {
                         State = JobState.Scheduled,
                         DueTime = retry.DueTime,
@@ -1317,7 +1322,7 @@ public sealed partial class InMemoryJobStore(
                         LeaseExpiry = null,
                         RetryCause = RetryCause.LeaseExpired,
                     },
-                    ExpiredLease.End end => job with
+                    LeaseEnd.End end => job with
                     {
                         State = end.State,
                         LeaseOwner = null,
@@ -1357,27 +1362,30 @@ public sealed partial class InMemoryJobStore(
 
             foreach (var job in held)
             {
-                // The claim already counted this Attempt, so the hand-back leaves it alone; the
-                // clean stop skips the backoff but not the ceiling.
-                var next = disposition.NextAttemptAt(job.Attempt, now) is null
-                    ? job with
-                    {
-                        State = JobState.DeadLettered,
-                        LeaseOwner = null,
-                        LeaseExpiry = null,
-                        TerminalAt = now,
-                        TerminalCause = $"Lease relinquished on attempt {job.Attempt} (attempt ceiling reached).",
-                    }
-                    : job with
+                // The claim already counted this Attempt, so the hand-back leaves it alone.
+                var next = LeaseEnd.Relinquish(job.Attempt, job.CancelRequested, now, disposition) switch
+                {
+                    LeaseEnd.Retry retry => job with
                     {
                         State = JobState.Scheduled,
-                        DueTime = now,
+                        DueTime = retry.DueTime,
                         LeaseOwner = null,
                         LeaseExpiry = null,
-                    };
+                    },
+                    LeaseEnd.End end => job with
+                    {
+                        State = end.State,
+                        LeaseOwner = null,
+                        LeaseExpiry = null,
+                        CancelRequested = false,
+                        TerminalAt = now,
+                        TerminalCause = end.Cause,
+                    },
+                    _ => throw new UnreachableException(),
+                };
                 _jobs[next.JobId] = next;
                 RecordTransition(next.JobId, next.State, next.Attempt, now);
-                if (next.State == JobState.DeadLettered)
+                if (next.State != JobState.Scheduled)
                 {
                     ResolveChildLatches(next.JobId, next.State, now);
                 }

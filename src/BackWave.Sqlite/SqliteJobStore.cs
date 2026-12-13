@@ -1065,8 +1065,8 @@ public sealed class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultCl
         var transitions = new List<(Guid JobId, JobState State, int Attempt, string? FailureDetail)>(expired.Count);
         foreach (var (jobId, attempt, cancelRequested) in expired)
         {
-            var decision = ExpiredLease.Decide(attempt, cancelRequested, now, disposition);
-            if (decision is ExpiredLease.Retry retry)
+            var decision = LeaseEnd.Expire(attempt, cancelRequested, now, disposition);
+            if (decision is LeaseEnd.Retry retry)
             {
                 await using var reschedule = Cmd(
                     $"""
@@ -1081,7 +1081,7 @@ public sealed class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultCl
                 await reschedule.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
                 transitions.Add((jobId, JobState.Scheduled, attempt, null));
             }
-            else if (decision is ExpiredLease.End end)
+            else if (decision is LeaseEnd.End end)
             {
                 await using var terminal = Cmd(
                     """
