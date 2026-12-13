@@ -1488,10 +1488,10 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
         // inner subquery and locked in the outer select. The outer WHERE repeats the lease predicates so
         // that SKIP LOCKED skips a row whose state or lease_expiry changed after the statement snapshot.
         var queueParams = string.Join(", ", queues.Select((_, i) => $":q{i}"));
-        var expired = new List<(Guid JobId, int Attempt)>();
+        var expired = new List<(Guid JobId, int Attempt, bool CancelRequested)>();
         await using (var select = Cmd(
             $"""
-            SELECT job_id, attempt FROM backwave.jobs
+            SELECT job_id, attempt, cancel_requested FROM backwave.jobs
             WHERE state = {(int)JobState.Leased} AND lease_expiry <= :now AND job_id IN (
                 SELECT job_id FROM (
                     SELECT job_id FROM backwave.jobs
@@ -1513,43 +1513,39 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
             await using var reader = (OracleDataReader)await select.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
-                expired.Add((ReadGuid(reader, 0), reader.GetInt32(1)));
+                expired.Add((ReadGuid(reader, 0), reader.GetInt32(1), reader.GetInt32(2) != 0));
             }
         }
 
-        // Partition by the disposition (pure data): retry at a backoff instant, or dead-letter at the
-        // ceiling. The claim already counted the Attempt, so expiry just disposes it.
-        var retries = new List<(Guid JobId, DateTimeOffset Due)>();
-        var deadLettered = new List<(Guid JobId, string Cause)>();
-        foreach (var (jobId, attempt) in expired)
-        {
-            if (disposition.NextAttemptAt(attempt, now) is { } retryAt)
-            {
-                retries.Add((jobId, retryAt));
-            }
-            else
-            {
-                deadLettered.Add((jobId, $"Lease expired on attempt {attempt} (attempt ceiling reached)."));
-            }
-        }
-
-        // Transition Log: one entry per expired job for its resulting state - Scheduled (rescheduled) or
-        // DeadLettered (ceiling) - at its post-claim Attempt, atomic with the disposition writes. Batched,
-        // so a wide sweep does not undo the two statements below with one insert per job.
+        // Partition by the disposition (pure data): retry at a backoff instant, or end the job,
+        // Cancelled when a cancel is pending and Dead-Lettered at the ceiling.
         //
-        // Recorded before the dead-letter cascade below, so the expired parent's own entry takes a
+        // Transition Log: one entry per expired job for its resulting state - Scheduled, Cancelled, or
+        // DeadLettered - at its post-claim Attempt, atomic with the disposition writes. Batched, so a
+        // wide sweep does not undo the two statements below with one insert per job.
+        //
+        // Recorded before the latch cascade below, so the expired parent's own entry takes a
         // lower observer_log_position than the entries that cascade cancels its gated children.
         // Parent before child is the order every other store hands a reader, and an Observer walks
         // by position, so the adapter it runs against must not decide what it sees happen first.
         // The move is free: the expired set is Leased and the cascade touches only AwaitingParent
         // children, so the two never name the same job and no per-job ordinal shifts.
+        var retries = new List<(Guid JobId, DateTimeOffset Due)>();
+        var ended = new List<(Guid JobId, JobState State, string Cause)>();
         var transitions = new List<(Guid JobId, JobState State, int Attempt, string? FailureDetail)>(expired.Count);
-        foreach (var (jobId, attempt) in expired)
+        foreach (var (jobId, attempt, cancelRequested) in expired)
         {
-            var resulting = disposition.NextAttemptAt(attempt, now) is not null
-                ? JobState.Scheduled
-                : JobState.DeadLettered;
-            transitions.Add((jobId, resulting, attempt, null));
+            switch (ExpiredLease.Decide(attempt, cancelRequested, now, disposition))
+            {
+                case ExpiredLease.Retry retry:
+                    retries.Add((jobId, retry.DueTime));
+                    transitions.Add((jobId, JobState.Scheduled, attempt, null));
+                    break;
+                case ExpiredLease.End end:
+                    ended.Add((jobId, end.State, end.Cause));
+                    transitions.Add((jobId, end.State, attempt, null));
+                    break;
+            }
         }
         await RecordTransitionsBatchAsync(connection, transaction, transitions, now, cancellationToken)
             .ConfigureAwait(false);
@@ -1581,42 +1577,43 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
             await reschedule.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        if (deadLettered.Count > 0)
+        if (ended.Count > 0)
         {
-            await using (var deadLetter = Cmd(
+            await using (var end = Cmd(
                 """
                 MERGE INTO backwave.jobs j
-                USING (SELECT HEXTORAW(d.job_hex) AS job_id, d.cause
+                USING (SELECT HEXTORAW(d.job_hex) AS job_id, d.state, d.cause
                        FROM JSON_TABLE(:payload, '$[*]' COLUMNS (
                                 job_hex VARCHAR2(32) PATH '$.JobHex',
+                                state NUMBER(10) PATH '$.State',
                                 cause CLOB PATH '$.Cause')) d) d
                 ON (j.job_id = d.job_id)
                 WHEN MATCHED THEN UPDATE SET
-                    j.state = 5, j.lease_owner = NULL, j.lease_expiry = NULL,
+                    j.state = d.state, j.lease_owner = NULL, j.lease_expiry = NULL, j.cancel_requested = 0,
                     j.terminal_at = :now, j.terminal_cause = d.cause
                 """,
                 connection, transaction))
             {
-                deadLetter.Parameters.Add(Clob("payload", JsonSerializer.Serialize(
-                    deadLettered.Select(d => new DeadLetterRow(Convert.ToHexString(d.JobId.ToByteArray()), d.Cause)))));
-                deadLetter.Parameters.Add(Tstz("now", now));
-                await deadLetter.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
+                end.Parameters.Add(Clob("payload", JsonSerializer.Serialize(
+                    ended.Select(e => new EndRow(Convert.ToHexString(e.JobId.ToByteArray()), (int)e.State, e.Cause)))));
+                end.Parameters.Add(Tstz("now", now));
+                await end.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
             }
 
-            // Crash after the dead-letter write, before the latch cascade: rollback must leave the parent
+            // Crash after the terminal write, before the latch cascade: rollback must leave the parent
             // leased and every child latch un-resolved.
             await FailpointAsync("lease-expiry", cancellationToken).ConfigureAwait(false);
 
-            // Latch resolution touches only dead-lettered jobs that actually parent a Dependency - one
-            // lookup for the whole set, then cascade just those. The common no-children sweep adds zero
+            // Latch resolution touches only ended jobs that actually parent a Dependency - one lookup
+            // for the whole set, then cascade just those. The common no-children sweep adds zero
             // per-job statements.
-            var deadIds = deadLettered.Select(d => d.JobId).ToList();
+            var endedIds = ended.Select(e => e.JobId).ToList();
             var parents = new List<Guid>();
             await using (var withChildren = Cmd(
-                $"SELECT DISTINCT parent_id FROM backwave.job_parents WHERE parent_id IN ({ParameterList("p", deadIds.Count)})",
+                $"SELECT DISTINCT parent_id FROM backwave.job_parents WHERE parent_id IN ({ParameterList("p", endedIds.Count)})",
                 connection, transaction))
             {
-                AddIdList(withChildren, "p", deadIds);
+                AddIdList(withChildren, "p", endedIds);
                 await using var reader = (OracleDataReader)await withChildren.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
                 while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
                 {
@@ -1626,7 +1623,8 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
             parents.Sort(); // deterministic lock order, as everywhere else
             foreach (var parentId in parents)
             {
-                await ResolveChildLatchesAsync(connection, transaction, parentId, JobState.DeadLettered, now, cancellationToken)
+                var parentState = ended.Find(e => e.JobId == parentId).State;
+                await ResolveChildLatchesAsync(connection, transaction, parentId, parentState, now, cancellationToken)
                     .ConfigureAwait(false);
             }
         }
@@ -4378,6 +4376,8 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
     private sealed record RescheduleRow(string JobHex, string? Due);
 
     private sealed record DeadLetterRow(string JobHex, string Cause);
+
+    private sealed record EndRow(string JobHex, int State, string Cause);
 
     // The set-valued id row for the statements whose only payload is a job id, serialized the same way.
     private sealed record IdRow(string JobHex);
