@@ -238,3 +238,22 @@ public partial class SecondThoughtsAgent(NodeLog log)
         return Complete(new RouteState("after"));
     }
 }
+
+/// <summary>Works for ten minutes of the clock, then delays the run for an hour.</summary>
+[Agent("slow-sleeper")]
+public partial class SlowSleeperAgent(ManualClock clock)
+{
+    public static readonly TimeSpan Work = TimeSpan.FromMinutes(10);
+
+    public static readonly TimeSpan Nap = TimeSpan.FromHours(1);
+
+    [AgentNode(Start = true)]
+    public NodeResult<RouteState> Sleep(RouteState state)
+    {
+        clock.Advance(Work);
+        return Delay(Nap, Next.Wake(state));
+    }
+
+    [AgentNode]
+    public NodeResult<RouteState> Wake(RouteState state) => Complete(state);
+}

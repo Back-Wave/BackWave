@@ -1,6 +1,7 @@
 using System.Text.Json;
 using BackWave.Pro.Agents;
 using BackWave.Storage;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace BackWave.Tests.Agents;
 
@@ -54,6 +55,20 @@ public sealed class AgentFanOutAndDelayTests
         Assert.All(slots, s => Assert.Equal(JobState.Succeeded, s.State));
         Assert.Null(await host.Harness.Store.GetJobOutputAsync(slots.Single(s => s.JobId != stale.Job.JobId).JobId));
         Assert.DoesNotContain(host.Log.Runs, r => r.Node == "After");
+    }
+
+    [Fact]
+    public async Task ADelay_CountsFromWhenTheNodeReturned_NotFromWhenItsAttemptStarted()
+    {
+        var host = new AgentTestHost();
+        var clock = host.Services.GetRequiredService<ManualClock>();
+        clock.Now = host.Harness.Now;
+        await host.Agents.StartAsync<SlowSleeperAgent, RouteState>(new RouteState("x"));
+
+        var attempt = await host.RunAttemptWithoutOutcomeAsync("slow-worker", clock);
+
+        var delayed = Assert.IsType<SlotOutput.Delayed>(Decode(attempt.Output));
+        Assert.Equal(host.Harness.Now + SlowSleeperAgent.Work + SlowSleeperAgent.Nap, delayed.Until);
     }
 
     [Fact]

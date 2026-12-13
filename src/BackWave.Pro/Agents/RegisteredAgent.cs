@@ -59,11 +59,12 @@ internal abstract class RegisteredAgent
     public abstract AgentDefinition Definition { get; }
 
     /// <summary>
-    /// Runs <paramref name="node"/>. A join node also receives each branch's result, with the state bytes of
+    /// Runs <paramref name="node"/>, and reads <paramref name="clock"/> after it returns, so a delay counts
+    /// from the end of the node. A join node also receives each branch's result, with the state bytes of
     /// every completed branch.
     /// </summary>
     public abstract ValueTask<NodeStep> RunNodeAsync(
-        IServiceProvider services, string node, ReadOnlyMemory<byte> state, AgentContext context, DateTimeOffset now,
+        IServiceProvider services, string node, ReadOnlyMemory<byte> state, AgentContext context, TimeProvider clock,
         IReadOnlyDictionary<string, (BranchResult Result, ReadOnlyMemory<byte> State)>? joined = null);
 }
 
@@ -75,7 +76,7 @@ internal sealed class RegisteredAgent<TState>(AgentDefinition<TState> definition
     public byte[] Serialize(TState value) => JsonSerializer.SerializeToUtf8Bytes(value, state);
 
     public override async ValueTask<NodeStep> RunNodeAsync(
-        IServiceProvider services, string node, ReadOnlyMemory<byte> bytes, AgentContext context, DateTimeOffset now,
+        IServiceProvider services, string node, ReadOnlyMemory<byte> bytes, AgentContext context, TimeProvider clock,
         IReadOnlyDictionary<string, (BranchResult Result, ReadOnlyMemory<byte> State)>? joined = null)
     {
         if (!definition.Nodes.TryGetValue(node, out var run))
@@ -88,7 +89,7 @@ internal sealed class RegisteredAgent<TState>(AgentDefinition<TState> definition
         }
         var input = JsonSerializer.Deserialize(bytes.Span, state)!;
         var result = await run(services, input, context).ConfigureAwait(false);
-        return Lower(result, now);
+        return Lower(result, clock.GetUtcNow());
     }
 
     /// <summary>Lowers a node's result to a step, refusing a route to a node the agent does not have.</summary>

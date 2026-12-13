@@ -18,7 +18,7 @@ internal sealed class AgentSlotRunner(AgentCatalog catalog)
         var store = context.Store ?? throw new InvalidOperationException("An agent slot runs only on a handler-execution context.");
         var blobs = store as IStateBlobStore ?? throw AgentCatalog.MissingCapability(store);
         var workflowId = context.WorkflowId ?? throw new InvalidOperationException($"Agent slot {context.JobId} is not a workflow member.");
-        var now = (context.Clock ?? TimeProvider.System).GetUtcNow();
+        var clock = context.Clock ?? TimeProvider.System;
 
         var rawSeed = AgentSlot.RawSeed(context.Payload!.Value);
         var seed = JsonSerializer.Deserialize(rawSeed, AgentJson.Default.AgentSeed)!;
@@ -39,18 +39,19 @@ internal sealed class AgentSlotRunner(AgentCatalog catalog)
                 return;
             case SlotWork.Fork fork:
                 context.SetOutput(new SlotOutput.Forked(fork.Branches, fork.Then), AgentJson.Default.SlotOutput);
+                var forkedAt = clock.GetUtcNow();
                 await AppendAsync(
-                    store, seed, workflowId, AgentRuns.ForkMembers(context.JobId, fork.Branches, rawSeed, catalog.Queue, tags, now), now,
+                    store, seed, workflowId, AgentRuns.ForkMembers(context.JobId, fork.Branches, rawSeed, catalog.Queue, tags, forkedAt), forkedAt,
                     cancellationToken).ConfigureAwait(false);
                 return;
             case SlotWork.Release release:
                 context.SetOutput(new SlotOutput.Released(release.Then), AgentJson.Default.SlotOutput);
                 await AppendAsync(
-                    store, seed, workflowId, [AgentRuns.Successor(context.JobId, rawSeed, catalog.Queue, tags, release.Until)], now,
+                    store, seed, workflowId, [AgentRuns.Successor(context.JobId, rawSeed, catalog.Queue, tags, release.Until)], clock.GetUtcNow(),
                     cancellationToken).ConfigureAwait(false);
                 return;
             case SlotWork.RunBranch branch:
-                var branchStep = await RunNodeAsync(services, agent, blobs, seed, workflowId, context, branch.Node, branch.State, null, now, cancellationToken)
+                var branchStep = await RunNodeAsync(services, agent, blobs, seed, workflowId, context, branch.Node, branch.State, null, clock, cancellationToken)
                     .ConfigureAwait(false);
                 await CommitAsync(blobs, seed, workflowId, context, branch.Node, branch.State, AgentRuns.InBranch(branch.Node, branchStep), cancellationToken)
                     .ConfigureAwait(false);
@@ -59,13 +60,14 @@ internal sealed class AgentSlotRunner(AgentCatalog catalog)
                 var joined = run.JoinOf is { } forkId
                     ? await ReadBranchesAsync(store, blobs, seed, workflowId, forkId, run.Branches!, cancellationToken).ConfigureAwait(false)
                     : null;
-                var step = await RunNodeAsync(services, agent, blobs, seed, workflowId, context, run.Node, run.State, joined, now, cancellationToken)
+                var step = await RunNodeAsync(services, agent, blobs, seed, workflowId, context, run.Node, run.State, joined, clock, cancellationToken)
                     .ConfigureAwait(false);
                 var output = await CommitAsync(blobs, seed, workflowId, context, run.Node, run.State, step, cancellationToken).ConfigureAwait(false);
                 if (AgentRuns.AppendsSuccessor(output))
                 {
+                    var appendedAt = clock.GetUtcNow();
                     await AppendAsync(
-                        store, seed, workflowId, [AgentRuns.Successor(context.JobId, rawSeed, catalog.Queue, tags, now)], now,
+                        store, seed, workflowId, [AgentRuns.Successor(context.JobId, rawSeed, catalog.Queue, tags, appendedAt)], appendedAt,
                         cancellationToken).ConfigureAwait(false);
                 }
                 return;
@@ -74,12 +76,12 @@ internal sealed class AgentSlotRunner(AgentCatalog catalog)
 
     private static async ValueTask<NodeStep> RunNodeAsync(
         IServiceProvider services, RegisteredAgent agent, IStateBlobStore blobs, AgentSeed seed, Guid workflowId, JobContext context,
-        string node, StateAddress input, IReadOnlyDictionary<string, (BranchResult, ReadOnlyMemory<byte>)>? joined, DateTimeOffset now,
+        string node, StateAddress input, IReadOnlyDictionary<string, (BranchResult, ReadOnlyMemory<byte>)>? joined, TimeProvider clock,
         CancellationToken cancellationToken)
     {
         var state = await ReadStateAsync(blobs, seed, workflowId, input, cancellationToken).ConfigureAwait(false);
         return await agent.RunNodeAsync(
-            services, node, state, new AgentContext(seed.RunId, context.JobId, context.Attempt, node, cancellationToken), now, joined)
+            services, node, state, new AgentContext(seed.RunId, context.JobId, context.Attempt, node, cancellationToken), clock, joined)
             .ConfigureAwait(false);
     }
 
