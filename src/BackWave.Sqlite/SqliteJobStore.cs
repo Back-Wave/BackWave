@@ -3541,28 +3541,31 @@ public sealed class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultCl
         SqliteConnection connection, IReadOnlyList<Guid> jobIds, CancellationToken cancellationToken)
     {
         var result = new Dictionary<Guid, JobTags>();
-        if (jobIds.Count == 0)
+        foreach (var slice in jobIds.Chunk(MaxIdsPerCommand))
         {
-            return result;
-        }
-        var (placeholders, ids) = IdPlaceholders(jobIds, "$j");
-        await using var command = Cmd(
-            $"SELECT job_id, key, value FROM backwave_job_tags WHERE job_id IN ({placeholders})", connection);
-        foreach (var (name, value) in ids)
-        {
-            command.Parameters.AddWithValue(name, value);
-        }
-        await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-        {
-            var jobId = SqliteValueCodec.ToGuid(reader.GetString(0));
-            var key = reader.GetString(1);
-            var value = reader.GetString(2);
-            var tag = key.Length == 0 ? JobTag.Label(value) : JobTag.Keyed(key, value);
-            result[jobId] = (result.TryGetValue(jobId, out var existing) ? existing : JobTags.Empty).With(tag);
+            var (placeholders, ids) = IdPlaceholders(slice, "$j");
+            await using var command = Cmd(
+                $"SELECT job_id, key, value FROM backwave_job_tags WHERE job_id IN ({placeholders})", connection);
+            foreach (var (name, value) in ids)
+            {
+                command.Parameters.AddWithValue(name, value);
+            }
+            await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                var jobId = SqliteValueCodec.ToGuid(reader.GetString(0));
+                var key = reader.GetString(1);
+                var value = reader.GetString(2);
+                var tag = key.Length == 0 ? JobTag.Label(value) : JobTag.Keyed(key, value);
+                result[jobId] = (result.TryGetValue(jobId, out var existing) ? existing : JobTags.Empty).With(tag);
+            }
         }
         return result;
     }
+
+    // SQLite rejects a statement with more than 32,766 parameters, and binding a parameter by name scans
+    // every name before it, so a longer id list is sent in slices of this many ids.
+    private const int MaxIdsPerCommand = 500;
 
     private async Task<IReadOnlyList<JobRecord>> WithTagsAsync(
         SqliteConnection connection, IReadOnlyList<JobRecord> jobs, CancellationToken cancellationToken)
