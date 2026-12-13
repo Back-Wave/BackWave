@@ -291,6 +291,30 @@ public class TransactionalEnqueueTests
     }
 
     [Fact]
+    public async Task TransactionalStateBlobPut_FailsTheWholeCommit_WhenItsWorkflowWasPurgedFirst()
+    {
+        var fixture = CreateFixture();
+        var workflowId = Guid.NewGuid();
+        var member = new NewJob(Guid.NewGuid(), "order-receipt", "{}"u8.ToArray(), "default", T0);
+        await fixture.Store.EnqueueWorkflowAsync(new WorkflowDefinition { WorkflowId = workflowId, Members = [member] }, T0);
+        var sibling = new NewJob(Guid.NewGuid(), "order-receipt", "{}"u8.ToArray(), "default", T0);
+        var address = new byte[StateBlobAddress.Length];
+
+        using var transaction = fixture.Store.BeginTransaction();
+        Assert.Equal(EnqueueResult.Ok, await fixture.Store.EnqueueAsync(sibling, now: T0, transaction));
+        Assert.Equal(StateBlobPutResult.Stored,
+            await fixture.Store.PutStateBlobAsync(workflowId, address, "{}"u8.ToArray(), transaction));
+
+        Assert.Equal(CancelResult.CancelledImmediately, await fixture.Store.CancelJobAsync(member.JobId, "bob", T0));
+        Assert.Equal(1, await fixture.Store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0, 10));
+        Assert.Null(await fixture.Store.GetWorkflowAsync(workflowId));
+
+        Assert.Throws<InvalidOperationException>(() => transaction.Commit());
+        Assert.Null(await fixture.Store.GetJobAsync(sibling.JobId));
+        Assert.Null(await fixture.Store.GetStateBlobAsync(workflowId, address));
+    }
+
+    [Fact]
     public async Task TransactionalReschedule_OfABufferedChild_IsNotReschedulable_WhenItsParentWasPurged()
     {
         // The parent is gone, so the buffered child can never commit. The call must say so, not throw.

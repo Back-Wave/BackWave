@@ -223,6 +223,8 @@ public abstract partial class ConformanceSuite
             await blobs.PutStateBlobAsync(workflowId, tooLong, BlobContent(10)));
         await Assert.ThrowsAnyAsync<ArgumentException>(async () =>
             await blobs.GetStateBlobAsync(workflowId, BlobContent(StateBlobAddress.Length - 1)));
+        await Assert.ThrowsAnyAsync<ArgumentException>(async () =>
+            await blobs.GetStateBlobAsync(workflowId, tooLong));
         Assert.Null(await blobs.GetStateBlobAsync(workflowId, tooLong.AsMemory(0, StateBlobAddress.Length)));
     }
 
@@ -254,7 +256,7 @@ public abstract partial class ConformanceSuite
     /// <summary>
     /// Certifies that a workflow's blobs live exactly as long as the workflow: the retention sweep keeps them
     /// while any member remains and deletes them with the last member, after which a put reports
-    /// WorkflowNotFound.
+    /// WorkflowNotFound. The blobs of another workflow that is still running stay.
     /// </summary>
     [Fact]
     public async Task Clause_5_15_StateBlobs_BlobsAreDeletedWithTheWorkflowsLastMember()
@@ -268,6 +270,9 @@ public abstract partial class ConformanceSuite
         await store.EnqueueWorkflowAsync(Workflow(workflowId, [WorkflowMember(), WorkflowMember()]), T0);
         var address = BlobAddress(14);
         await blobs.PutStateBlobAsync(workflowId, address, BlobContent(10));
+        var running = Guid.NewGuid();
+        await store.EnqueueWorkflowAsync(Workflow(running, [WorkflowMember(dueTime: T0.AddDays(1))]), T0);
+        await blobs.PutStateBlobAsync(running, address, BlobContent(10, seed: 1));
         foreach (var claimed in await ClaimAsync(store, T0))
         {
             await store.ReportOutcomeAsync(claimed.JobId, "w1", claimed.Attempt, new JobOutcome.Success(), T0);
@@ -279,6 +284,7 @@ public abstract partial class ConformanceSuite
         Assert.Equal(1, await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0.AddHours(1), maxJobs: 1));
         Assert.Null(await blobs.GetStateBlobAsync(workflowId, address));
         Assert.Equal(StateBlobPutResult.WorkflowNotFound, await blobs.PutStateBlobAsync(workflowId, address, BlobContent(10)));
+        Assert.Equal(BlobContent(10, seed: 1), (await blobs.GetStateBlobAsync(running, address))!.Value.ToArray());
     }
 
     /// <summary>
@@ -298,11 +304,18 @@ public abstract partial class ConformanceSuite
         {
             return;
         }
+        if (armed is not IStateBlobStore armedBlobs)
+        {
+            Assert.Fail(
+                $"{nameof(CreateFaultArmedStoreAsync)} returned a {armed.GetType().Name}, which does not implement "
+                + $"{nameof(IStateBlobStore)}. Return a fault-armed store that keeps state blobs.");
+            return;
+        }
         var workflowId = await CreateBlobWorkflowAsync(store);
         var address = BlobAddress(15);
 
         await Assert.ThrowsAsync<FaultInjectedException>(async () =>
-            await ((IStateBlobStore)armed).PutStateBlobAsync(workflowId, address, BlobContent(10)));
+            await armedBlobs.PutStateBlobAsync(workflowId, address, BlobContent(10)));
 
         Assert.Null(await blobs.GetStateBlobAsync(workflowId, address));
         Assert.Equal(StateBlobPutResult.Stored, await blobs.PutStateBlobAsync(workflowId, address, BlobContent(10)));
