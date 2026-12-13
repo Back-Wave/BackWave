@@ -76,7 +76,8 @@ ASSUME Adapter \in {"Postgres", "SqlServer", "Oracle"}
 ASSUME Mutants \subseteq {"OwnerOnlyFence", "ClaimNoDueRecheck", "ClaimNoOuterDue",
                           "RelinquishNoLeasedCheck", "OutcomeKeepsOwner", "ClaimNoLock",
                           "ExpireNoOuterWhere", "ExpireNoOuterOrder", "OrdinalFromSnapshot",
-                          "NoWindowCheck", "LegacyWriterNoBridge", "ExpireIgnoresCancel"}
+                          "NoWindowCheck", "LegacyWriterNoBridge", "ExpireIgnoresCancel",
+                          "RelinquishIgnoresCancel", "OutcomeIgnoresCancel"}
 ASSUME ReportPaths \subseteq {"Single", "Batch"} /\ ReportPaths # {}
 ASSUME LeaseTicks >= 1
 ASSUME TransitionCap >= 1
@@ -324,18 +325,20 @@ ClaimCommit(s) ==
 
 -----------------------------------------------------------------------------
 (* Single path, all adapters: one fenced UPDATE of one row.
-     Postgres  PostgresJobStore.cs:890-893 (ReportOutcomeUntracedAsync, from 831)
-     SQL Server  SqlServerJobStore.cs:842-845 (ReportOutcomeUntracedAsync, from 782)
-     Oracle  OracleJobStore.cs:926-928 (ReportOutcomeUntracedAsync, from 867)
+     Postgres  PostgresJobStore.cs:905-908 (ReportOutcomeUntracedAsync, from 831)
+     SQL Server  SqlServerJobStore.cs:859-862 (ReportOutcomeUntracedAsync, from 782)
+     Oracle  OracleJobStore.cs (ReportOutcomeUntracedAsync)
      WHERE job_id = @id AND state = 2 AND lease_owner = @worker
        AND attempt = @attempt AND lease_expiry > @now
    Batch path (ReportOutcomesAsync):
-     Postgres  PostgresJobStore.cs:1100-1108, 1120-1124, 1133-1141, 1145-1161
-       (OutcomeCommandSql; ReportOutcomesUntracedAsync from 954 runs it as
-       one implicit transaction, 1061, or inside a transaction, 1163):
+     Postgres  PostgresJobStore.cs:1118-1126, 1138-1142, 1154-1164,
+       1166-1174, 1178-1194 (OutcomeCommandSql; ReportOutcomesUntracedAsync
+       from 970 runs it as one implicit transaction, 1079, or inside a
+       transaction, 1196):
        SELECT ... FROM jobs j, unnest(...) d WHERE <fence> ORDER BY j.job_id
          FOR NO KEY UPDATE OF j;
-       WITH d AS (unnest(...)), gate AS (...),
+       WITH d AS (SELECT ... j.cancel_requested ... FROM unnest(...)
+                  JOIN jobs j), gate AS (...),
          written AS (UPDATE jobs j ... FROM d, gate
                      WHERE NOT gate.gated AND <fence>), <transitions> ...
        Lock = the waiting lock with the EvalPlanQual re-check of the fence;
@@ -346,24 +349,36 @@ ClaimCommit(s) ==
        after the output, tag, and latch statements, which the model does
        not have. A write the gate holds back is a Rollback; the caller
        then reports the batch again in the transaction form.
-     SQL Server  SqlServerJobStore.cs:995-1019 (from 908):
+     SQL Server  SqlServerJobStore.cs:1015-1044 (from 925):
        INSERT INTO @batch ... INNER LOOP JOIN jobs j WITH (UPDLOCK, ROWLOCK)
          WHERE <fence>;   UPDATE j ... FROM @batch d INNER LOOP JOIN jobs j
        Lock = the U-locked fence read; Commit = the unfenced UPDATE.
-     Oracle  OracleJobStore.cs:1060-1064, 1083-1090, 1109-1134 (from 989):
+     Oracle  OracleJobStore.cs (ReportOutcomesUntracedAsync):
        SELECT ... WHERE job_id IN (...) AND state = 2 AND lease_expiry > :now
        FOR UPDATE;  the C# verdict on owner and attempt;  MERGE ... WHEN
        MATCHED ... WHERE <fence>.  Lock = the FOR UPDATE read; Commit = the
        MERGE with its fence, on the locked row.
-   A retry goes back to Scheduled with due = @now (zero backoff), or to
+   A Failure goes back to Scheduled with due = @now (zero backoff), or to
    DeadLettered at the ceiling (NodeDriver.cs:153-155 decides from the run's
-   attempt). *)
+   attempt). A Failure reads cancel_requested of the row it writes and,
+   with the flag set, writes Cancelled and clears the flag, whatever the
+   Core asked for (LeaseEnd.Fail and LeaseEnd.FailedWithACancel). The
+   single UPDATE reads it in its SET, on the row it writes (Postgres
+   870-890, SQL Server 822-842). The Postgres batch reads it in the d CTE
+   of the write statement, whose snapshot follows the row locks. The SQL
+   Server batch reads it in the U-locked fence read (1016-1020), and the
+   Oracle MERGE in its write. In the model every row the batch writes is
+   locked from that read to the write, because one worker has one session.
+   So the value is that of the latest committed row when the write runs,
+   which ApplyOutcome reads. *)
 
-Kinds == {"Succeeded", "Retry"}
+Kinds == {"Succeeded", "Failure"}
 
-OutcomeState(kind, a) ==
-    IF kind = "Succeeded" THEN Succeeded
-    ELSE IF a >= MaxAttempts THEN DeadLettered ELSE Scheduled
+OutcomeState(kind, a, cancelRead) ==
+    CASE kind = "Succeeded" -> Succeeded
+      [] cancelRead -> Cancelled
+      [] a >= MaxAttempts -> DeadLettered
+      [] OTHER -> Scheduled
 
 Fence(r, w, a, at) ==
     /\ r.state = Leased
@@ -375,15 +390,18 @@ ContractFence(r, w, a, at) ==
     r.state = Leased /\ r.owner = w /\ r.attempt = a /\ Unlapsed(r, at)
 
 ApplyOutcome(s, j, w, a, kind, at) ==
-    LET st == OutcomeState(kind, a)
+    LET st == OutcomeState(kind, a, row[j].cancel /\ ~Has("OutcomeIgnoresCancel"))
         keep == Has("OutcomeKeepsOwner") /\ st = Succeeded
     IN /\ row' = [row EXCEPT ![j] = Record(s, [@ EXCEPT !.state = st,
                                                         !.owner = IF keep THEN @ ELSE NoOwner,
                                                         !.expiry = NoExpiry,
+                                                        !.cancel = IF st = Cancelled THEN FALSE ELSE @,
                                                         !.due = IF st = Scheduled THEN at ELSE @])]
        /\ liveLeases' = [liveLeases EXCEPT ![j] = EndLease(j)]
        /\ firstTerminal' = [firstTerminal EXCEPT ![j] = NoteTerminal(j, st)]
-       /\ brokenRules' = brokenRules \cup Check(ContractFence(row[j], w, a, at), "OutcomeFenced")
+       /\ brokenRules' = brokenRules
+             \cup Check(ContractFence(row[j], w, a, at), "OutcomeFenced")
+             \cup Check(kind = "Failure" /\ row[j].cancel => st = Cancelled, "LeaseEndHonorsCancel")
 
 DropRun(w, j, a) == unreported' = [unreported EXCEPT ![w] = @ \ {<<j, a>>}]
 
@@ -477,11 +495,12 @@ HeartbeatCommit(s) ==
     /\ UNCHANGED <<now, unreported, liveLeases, firstTerminal, brokenRules>>
 
 -----------------------------------------------------------------------------
-(* A job with a cancel requested ends Cancelled and the flag clears.
-   Otherwise, below the ceiling the job goes back to Scheduled at @now
-   (zero backoff); at the ceiling it dead-letters. The attempt and the
-   cancel_requested that the read returns decide (ExpiredLease.cs,
-   RetryPolicy.cs:166-167).
+(* A lease that ends without a success, by the expiry sweep or by
+   RelinquishLeases. A job with a cancel requested ends Cancelled and the
+   flag clears. Otherwise, below the ceiling the job goes back to Scheduled
+   at @now (zero backoff); at the ceiling it dead-letters. The attempt and
+   the cancel_requested that the locking read returns decide (LeaseEnd.Expire
+   and LeaseEnd.Relinquish, RetryPolicy.cs:166-167).
 
    Postgres  PostgresJobStore.cs:1430-1435, 1497-1499, 1512-1515 (from 1412)
      SELECT job_id, attempt, cancel_requested ... WHERE state = 2
@@ -510,55 +529,61 @@ ExpireBegin(s) ==
          /\ Begin(s, "Expire", at, ExpirePick(at), "none")
     /\ UNCHANGED <<now, row, lockOf, unreported, liveLeases, firstTerminal, brokenRules>>
 
-\* LockRow in skip mode, plus the cancel_requested value that the locking
-\* read returns.
+\* Visits row j: locks it when locks holds, and keeps the cancel_requested
+\* value that the locking read returns when readsCancel holds.
+LockReadingCancel(s, j, locks, readsCancel) ==
+    /\ lockOf' = IF locks THEN [lockOf EXCEPT ![j] = s] ELSE lockOf
+    /\ sess' = [sess EXCEPT ![s].todo = @ \ {j},
+                            ![s].held = IF locks THEN @ \cup {j} ELSE @,
+                            ![s].cancelSeen = IF locks /\ readsCancel /\ row[j].cancel THEN @ \cup {j} ELSE @]
+
+\* LockRow in skip mode, reading cancel_requested.
 ExpireLock(s) ==
     /\ sess[s].op = "Expire"
     /\ \E j \in sess[s].todo :
-         LET locks == Free(j, s) /\ ExpireRecheck(s, j, sess[s].at)
-             seen == row[j].cancel /\ ~Has("ExpireIgnoresCancel")
-         IN /\ lockOf' = IF locks THEN [lockOf EXCEPT ![j] = s] ELSE lockOf
-            /\ sess' = [sess EXCEPT ![s].todo = @ \ {j},
-                                    ![s].held = IF locks THEN @ \cup {j} ELSE @,
-                                    ![s].cancelSeen = IF locks /\ seen THEN @ \cup {j} ELSE @]
+         LockReadingCancel(s, j, Free(j, s) /\ ExpireRecheck(s, j, sess[s].at), ~Has("ExpireIgnoresCancel"))
     /\ UNCHANGED <<now, row, unreported, liveLeases, firstTerminal, brokenRules>>
 
-Expired(s, j, at) ==
+\* A row read with the flag set ends Cancelled, so a retry or a dead-letter
+\* keeps the flag as it was: unset in the code, and set under the
+\* IgnoresCancel mutants, as the old code left it.
+LeaseEnded(s, j, at) ==
     LET st == IF j \in sess[s].cancelSeen THEN Cancelled
               ELSE IF row[j].attempt >= MaxAttempts THEN DeadLettered ELSE Scheduled
     IN Record(s, [row[j] EXCEPT !.state = st, !.owner = NoOwner, !.expiry = NoExpiry,
-                                !.cancel = IF st = Scheduled THEN @ ELSE FALSE,
+                                !.cancel = IF st = Cancelled THEN FALSE ELSE @,
                                 !.due = IF st = Scheduled THEN at ELSE row[j].due])
 
-Disposed(s, j, at) ==
-    LET st == IF row[j].attempt >= MaxAttempts THEN DeadLettered ELSE Scheduled
-    IN Record(s, [row[j] EXCEPT !.state = st, !.owner = NoOwner, !.expiry = NoExpiry,
-                                !.due = IF st = Scheduled THEN at ELSE row[j].due])
+HonorsCancel(s, H, at) == \A j \in H : row[j].cancel => LeaseEnded(s, j, at).state = Cancelled
 
 ExpireCommit(s) ==
     /\ sess[s].op = "Expire"
     /\ sess[s].todo = {}
     /\ LET me == sess[s]
            H == me.held
-       IN /\ row' = [j \in Jobs |-> IF j \in H THEN Expired(s, j, me.at) ELSE row[j]]
+       IN /\ row' = [j \in Jobs |-> IF j \in H THEN LeaseEnded(s, j, me.at) ELSE row[j]]
           /\ liveLeases' = [j \in Jobs |-> IF j \in H THEN EndLease(j) ELSE liveLeases[j]]
           /\ firstTerminal' = [j \in Jobs |->
-                            IF j \in H THEN NoteTerminal(j, Expired(s, j, me.at).state) ELSE firstTerminal[j]]
+                            IF j \in H THEN NoteTerminal(j, LeaseEnded(s, j, me.at).state) ELSE firstTerminal[j]]
           /\ brokenRules' = brokenRules
                 \cup Check(\A j \in H : row[j].state = Leased /\ Lapsed(row[j], me.at), "ExpireOnce")
-                \cup Check(\A j \in H : row[j].cancel => Expired(s, j, me.at).state = Cancelled,
-                           "ExpireHonorsCancel")
+                \cup Check(HonorsCancel(s, H, me.at), "LeaseEndHonorsCancel")
     /\ Finish(s)
     /\ UNCHANGED <<now, unreported>>
 
 -----------------------------------------------------------------------------
-(* Postgres  PostgresJobStore.cs:1589-1593, 1655-1657, 1678-1680 (from 1576)
-     SELECT ... WHERE state = 2 AND lease_owner = @owner ... FOR UPDATE
-   SQL Server  SqlServerJobStore.cs:1506-1509, 1567-1568, 1583 (from 1491)
-     SELECT ... WITH (UPDLOCK, ROWLOCK) WHERE state = 2 AND lease_owner = @owner
-   Oracle  OracleJobStore.cs:1667-1671, 1732-1739, 1754-1760 (from 1654)
-     SELECT ... WHERE state = 2 AND lease_owner = :owner ... FOR UPDATE
-   Each then writes the locked rows by id. The lock waits. *)
+(* Postgres  PostgresJobStore.cs:1623-1626, 1691-1694, 1714-1718 (from 1609)
+     SELECT job_id, attempt, queue, cancel_requested ... WHERE state = 2
+       AND lease_owner = @owner ... FOR UPDATE
+   SQL Server  SqlServerJobStore.cs:1531-1534, 1592-1596, 1608-1613 (from 1516)
+     SELECT job_id, attempt, cancel_requested ... WITH (UPDLOCK, ROWLOCK)
+       WHERE state = 2 AND lease_owner = @owner
+   Oracle  OracleJobStore.cs (RelinquishLeasesUntracedAsync)
+     SELECT ... cancel_requested ... WHERE state = 2 AND lease_owner = :owner
+       ... FOR UPDATE
+   Each then writes the locked rows by id: Cancelled with the flag cleared
+   for a row read with it set, else Scheduled, or DeadLettered at the
+   ceiling. The lock waits. *)
 
 RelinquishHolds(j, w) ==
     IF Has("RelinquishNoLeasedCheck")
@@ -575,9 +600,12 @@ RelinquishBegin(s) ==
                                             !.todo = RelinquishPick(WorkerOf(s))]]
     /\ UNCHANGED <<now, row, lockOf, unreported, liveLeases, firstTerminal, brokenRules>>
 
+\* LockRow in wait mode, reading cancel_requested.
 RelinquishLock(s) ==
     /\ sess[s].op = "Relinquish"
-    /\ \E j \in sess[s].todo : LockRow(s, j, "wait", RelinquishHolds(j, WorkerOf(s)))
+    /\ \E j \in sess[s].todo :
+         /\ Free(j, s)
+         /\ LockReadingCancel(s, j, RelinquishHolds(j, WorkerOf(s)), ~Has("RelinquishIgnoresCancel"))
     /\ UNCHANGED <<now, row, unreported, liveLeases, firstTerminal, brokenRules>>
 
 RelinquishCommit(s) ==
@@ -586,12 +614,13 @@ RelinquishCommit(s) ==
     /\ LET me == sess[s]
            w == WorkerOf(s)
            H == me.held
-       IN /\ row' = [j \in Jobs |-> IF j \in H THEN Disposed(s, j, me.at) ELSE row[j]]
+       IN /\ row' = [j \in Jobs |-> IF j \in H THEN LeaseEnded(s, j, me.at) ELSE row[j]]
           /\ liveLeases' = [j \in Jobs |-> IF j \in H THEN EndLease(j) ELSE liveLeases[j]]
           /\ firstTerminal' = [j \in Jobs |->
-                            IF j \in H THEN NoteTerminal(j, Disposed(s, j, me.at).state) ELSE firstTerminal[j]]
-          /\ brokenRules' = brokenRules \cup
-                Check(\A j \in H : row[j].state = Leased /\ row[j].owner = w, "RelinquishOnlyHeld")
+                            IF j \in H THEN NoteTerminal(j, LeaseEnded(s, j, me.at).state) ELSE firstTerminal[j]]
+          /\ brokenRules' = brokenRules
+                \cup Check(\A j \in H : row[j].state = Leased /\ row[j].owner = w, "RelinquishOnlyHeld")
+                \cup Check(HonorsCancel(s, H, me.at), "LeaseEndHonorsCancel")
     /\ Finish(s)
     /\ UNCHANGED <<now, unreported>>
 
@@ -725,7 +754,7 @@ ClaimOnlyDue == "ClaimOnlyDue" \notin brokenRules
 
 ExpireOnce == "ExpireOnce" \notin brokenRules
 
-ExpireHonorsCancel == "ExpireHonorsCancel" \notin brokenRules
+LeaseEndHonorsCancel == "LeaseEndHonorsCancel" \notin brokenRules
 
 RelinquishOnlyHeld == "RelinquishOnlyHeld" \notin brokenRules
 
