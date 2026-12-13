@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using System.Text.Json.Serialization.Metadata;
 using BackWave.Storage;
 
 namespace BackWave.Pro.Agents;
@@ -9,8 +10,11 @@ internal sealed class AgentCatalog
     private readonly Dictionary<string, RegisteredAgent> _byName;
     private readonly Dictionary<Type, RegisteredAgent> _byType;
 
-    public AgentCatalog(string deployment, string queue, IReadOnlyList<(Type AgentType, RegisteredAgent Agent)> agents)
+    public AgentCatalog(
+        string deployment, string queue, IReadOnlyList<(Type AgentType, RegisteredAgent Agent)> agents,
+        Func<AgentSignalRequest, CancellationToken, ValueTask<bool>>? checkSignal = null)
     {
+        CheckSignal = checkSignal;
         RequireIndexValue(deployment, "The deployment id");
         Deployment = deployment;
         Queue = queue;
@@ -32,6 +36,14 @@ internal sealed class AgentCatalog
 
     public string Queue { get; }
 
+    public Func<AgentSignalRequest, CancellationToken, ValueTask<bool>>? CheckSignal { get; }
+
+    /// <summary>The serializer of <typeparamref name="TSignal"/> from the first registered agent whose context lists it.</summary>
+    public JsonTypeInfo<TSignal> SignalTypeInfo<TSignal>() where TSignal : IAgentSignal
+        => _byName.Values.Select(agent => agent.FindSignalTypeInfo<TSignal>()).FirstOrDefault(info => info is not null)
+           ?? throw new InvalidOperationException(
+               $"No registered agent lists signal {typeof(TSignal).Name} in its JsonSerializerContext. Add [JsonSerializable(typeof({typeof(TSignal).Name}))] to the context of the agent that waits for it.");
+
     public RegisteredAgent Find(string name) => _byName.TryGetValue(name, out var agent)
         ? agent
         : throw new InvalidOperationException($"No agent named '{name}' is registered in this host. Register it with UseAgents.");
@@ -40,14 +52,19 @@ internal sealed class AgentCatalog
         => _byType.GetValueOrDefault(typeof(TAgent)) as RegisteredAgent<TState>
            ?? throw new InvalidOperationException($"Agent {typeof(TAgent).Name} is not registered. Add it with UseAgents(a => a.Add<{typeof(TAgent).Name}>(...)).");
 
-    public static bool HasCapabilities(IJobStore store) => store is IStateBlobStore and IRunIndexStore;
+    public static bool HasCapabilities(IJobStore store) => store is IStateBlobStore and IRunIndexStore and ISignalInboxStore;
 
     public static InvalidOperationException MissingCapability(IJobStore store)
     {
-        string?[] missing = [store is IStateBlobStore ? null : nameof(IStateBlobStore), store is IRunIndexStore ? null : nameof(IRunIndexStore)];
+        string?[] missing =
+        [
+            store is IStateBlobStore ? null : nameof(IStateBlobStore),
+            store is IRunIndexStore ? null : nameof(IRunIndexStore),
+            store is ISignalInboxStore ? null : nameof(ISignalInboxStore),
+        ];
         return new(
-            $"BackWave Agents needs a store that keeps state blobs and indexes runs, and {store.GetType().Name} does not " +
-            $"implement {string.Join(" or ", missing.OfType<string>())}. Use a store that implements both.");
+            $"BackWave Agents needs a store that keeps state blobs, indexes runs, and keeps a signal inbox, and {store.GetType().Name} does not " +
+            $"implement {string.Join(" or ", missing.OfType<string>())}. Use a store that implements all three.");
     }
 
     private static void RequireIndexValue(string value, string what)

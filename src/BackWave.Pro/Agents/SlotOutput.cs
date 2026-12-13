@@ -15,6 +15,8 @@ namespace BackWave.Pro.Agents;
 [JsonDerivedType(typeof(Delayed), "delayed")]
 [JsonDerivedType(typeof(Forked), "forked")]
 [JsonDerivedType(typeof(Released), "released")]
+[JsonDerivedType(typeof(Suspended), "suspended")]
+[JsonDerivedType(typeof(Held), "held")]
 internal abstract record SlotOutput
 {
     /// <summary><paramref name="Node"/> continued the run at <paramref name="Next"/> with the state at <paramref name="State"/>.</summary>
@@ -37,6 +39,15 @@ internal abstract record SlotOutput
 
     /// <summary>A pass-through slot appended the delayed successor that runs <paramref name="Then"/>.</summary>
     public sealed record Released(Route Then) : SlotOutput;
+
+    /// <summary>
+    /// <paramref name="Node"/> suspended the run until a signal on <paramref name="WaitKey"/> or
+    /// <paramref name="Deadline"/>, then <paramref name="Then"/> runs it again.
+    /// </summary>
+    public sealed record Suspended(string Node, string WaitKey, DateTimeOffset? Deadline, Route Then) : SlotOutput;
+
+    /// <summary>A waiting slot held: it appended the delayed successor that waits on for <paramref name="WaitKey"/>.</summary>
+    public sealed record Held(string WaitKey, DateTimeOffset? Deadline, Route Then) : SlotOutput;
 }
 
 /// <summary>A node to run and the address of the state it receives.</summary>

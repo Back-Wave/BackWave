@@ -11,10 +11,20 @@ public sealed record BigState(string Text);
 
 public sealed record SurveyState(string Source, List<string> Found);
 
+public sealed record ApprovalState(string Request, string? Outcome);
+
+[AgentSignal("approve")]
+public sealed partial record Approve(bool Approved, string By);
+
+[AgentSignal("unlisted")]
+public sealed partial record Unlisted(string Text);
+
 [JsonSerializable(typeof(ResearchState))]
 [JsonSerializable(typeof(RouteState))]
 [JsonSerializable(typeof(BigState))]
 [JsonSerializable(typeof(SurveyState))]
+[JsonSerializable(typeof(ApprovalState))]
+[JsonSerializable(typeof(Approve))]
 public partial class AgentTestJson : JsonSerializerContext;
 
 /// <summary>Counts node executions per attempt so a test can see what ran.</summary>
@@ -33,11 +43,32 @@ public sealed class NodeLog
         }
     }
 
+    private readonly List<string> _notes = [];
+
+    public IReadOnlyList<string> Notes
+    {
+        get
+        {
+            lock (_runs)
+            {
+                return [.. _notes];
+            }
+        }
+    }
+
     public void Ran(AgentContext context)
     {
         lock (_runs)
         {
             _runs.Add((context.Node, context.Attempt));
+        }
+    }
+
+    public void Note(string note)
+    {
+        lock (_runs)
+        {
+            _notes.Add(note);
         }
     }
 }
@@ -257,4 +288,32 @@ public partial class SlowSleeperAgent(ManualClock clock)
     [AgentNode]
     public NodeResult<RouteState> Wake(RouteState state, AgentContext context)
         => context.Attempt == 1 ? throw new InvalidOperationException("the first wake fails") : Complete(state);
+}
+
+/// <summary>
+/// Asks for approval and waits two days for it, or until it comes when the request is "forever". Ends with
+/// who answered, or with the timeout.
+/// </summary>
+[Agent("approver")]
+public partial class ApproverAgent(NodeLog log)
+{
+    public static readonly TimeSpan Patience = TimeSpan.FromDays(2);
+
+    [AgentNode(Start = true)]
+    public NodeResult<ApprovalState> Ask(ApprovalState state, AgentContext context)
+    {
+        log.Ran(context);
+        if (context.TimedOut)
+        {
+            log.Note("timed out");
+            return Complete(state with { Outcome = "timed out" });
+        }
+        if (context.Signal<Approve>() is { } answer)
+        {
+            var outcome = $"{(answer.Approved ? "approved" : "denied")} by {answer.By}";
+            log.Note(outcome);
+            return Complete(state with { Outcome = outcome });
+        }
+        return Suspend.For<Approve>(state, state.Request == "forever" ? null : Patience);
+    }
 }

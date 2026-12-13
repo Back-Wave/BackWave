@@ -1,0 +1,278 @@
+using System.Data.Common;
+
+namespace BackWave.Storage;
+
+/// <summary>
+/// An optional store capability (detected at runtime as <c>store is ISignalInboxStore</c>, like
+/// <see cref="IStateBlobStore"/>) that keeps the signals posted to a run and the run's wait decisions.
+/// BackWave Agents posts every signal through <see cref="PostSignalAsync"/>, and a waiting slot decides
+/// through <see cref="DecideAsync"/> whether it takes a signal, times out, or waits on.
+/// <para>
+/// A signal is an insert-only fact. A wait decision, a claimed signal or a hold, is keyed by the deciding
+/// slot's job id, not by its attempt, so every attempt of the slot reads the same decision back and a
+/// signal is consumed at most once. Every post and every decision of one workflow is serialized: a SQL
+/// store locks the workflow's row first. Signals and holds are deleted only with their workflow.
+/// </para>
+/// </summary>
+public interface ISignalInboxStore
+{
+    /// <summary>
+    /// Posts a signal to a run, unless the run has ended, the run's inbox is full, or a signal with the same
+    /// dedupe key was posted before. A new signal, or a repeat of the same one, moves the delayed successor of
+    /// every wait hold on the signal's wait key to <paramref name="now"/>, so the waiting slot runs.
+    /// </summary>
+    /// <param name="signal">The signal and the run and workflow it is for.</param>
+    /// <param name="now">When the signal was received. A wait with a deadline counts only a signal received by it.</param>
+    /// <param name="transaction">
+    /// Optional. When supplied, the signal and its wake commit or roll back with the caller's transaction,
+    /// and the result is provisional. A store whose <see cref="IJobStore.SupportsTransactionalEnqueue"/> is
+    /// <c>false</c> rejects a non-null transaction.
+    /// </param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>
+    /// <see cref="SignalPostResult.Posted"/> when this call stored the signal;
+    /// <see cref="SignalPostResult.AlreadyPresent"/> when the run already has a signal with the same dedupe key,
+    /// wait key, and payload (the wake runs again);
+    /// <see cref="SignalPostResult.Conflict"/> when that signal has another wait key or payload;
+    /// <see cref="SignalPostResult.InboxFull"/> when the run already has
+    /// <see cref="StoreBounds.MaxPendingSignalsPerRun"/> unconsumed signals; or
+    /// <see cref="SignalPostResult.RunEnded"/> when the workflow is gone, was cancelled, or has no live member.
+    /// Only <see cref="SignalPostResult.Posted"/> stores anything.
+    /// </returns>
+    /// <exception cref="ArgumentNullException"><paramref name="signal"/> is null.</exception>
+    /// <exception cref="ArgumentException">
+    /// The wait key or the dedupe key is empty or longer than <see cref="InboxSignal.MaxKeyLength"/>, the
+    /// payload is larger than <see cref="StoreBounds.MaxSignalPayloadBytes"/>, or <paramref name="transaction"/>
+    /// is not a transaction of this store. Nothing is stored.
+    /// </exception>
+    /// <exception cref="NotSupportedException">
+    /// A <paramref name="transaction"/> was supplied to a store that does not support transactional writes.
+    /// </exception>
+    ValueTask<SignalPostResult> PostSignalAsync(
+        SignalPost signal, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Decides what waiting slot <see cref="WaitRequest.SlotId"/> does, in one transaction of its own that
+    /// commits before the slot writes any output. In order: return the signal the slot claimed before, or the
+    /// hold it wrote before; else, when the slot is leased and has no pending cancel, claim the lowest-sequence
+    /// unconsumed signal on the wait key that was received by the deadline and has not expired; else, at or
+    /// after the deadline, report a timeout and write nothing; else append the successor and write a wait
+    /// hold.
+    /// </summary>
+    /// <param name="request">The waiting slot, its wait key and deadline, and the successor to append when it holds.</param>
+    /// <param name="now">The instant of the decision.</param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>
+    /// <see cref="WaitDecision.Claimed"/>, <see cref="WaitDecision.Held"/>, or <see cref="WaitDecision.TimedOut"/>;
+    /// <see cref="WaitDecision.NotLive"/> when the slot has no earlier decision and is not leased (nothing is
+    /// written); or <see cref="WaitDecision.RunEnded"/> when the workflow is gone or was cancelled before the
+    /// hold (nothing is written).
+    /// </returns>
+    /// <exception cref="ArgumentNullException"><paramref name="request"/> is null.</exception>
+    /// <exception cref="ArgumentException">The wait key is empty or longer than <see cref="InboxSignal.MaxKeyLength"/>.</exception>
+    /// <exception cref="InvalidOperationException">The store rejected the successor for a reason other than a cancelled workflow.</exception>
+    ValueTask<WaitDecision> DecideAsync(WaitRequest request, DateTimeOffset now, CancellationToken cancellationToken = default);
+
+    /// <summary>Reads every signal posted to a workflow, in sequence order.</summary>
+    /// <param name="workflowId">The workflow.</param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>The workflow's signals, consumed or not; empty when it has none or is gone.</returns>
+    ValueTask<IReadOnlyList<InboxSignal>> ListSignalsAsync(Guid workflowId, CancellationToken cancellationToken = default);
+
+    /// <summary>Reads every hold a workflow's slots wrote, in the order they were written.</summary>
+    /// <param name="workflowId">The workflow.</param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>The workflow's holds; empty when it has none or is gone.</returns>
+    ValueTask<IReadOnlyList<RunHold>> ListHoldsAsync(Guid workflowId, CancellationToken cancellationToken = default);
+}
+
+/// <summary>A signal to post to a run.</summary>
+public sealed record SignalPost
+{
+    /// <summary>The run. The dedupe key is unique per run.</summary>
+    public required Guid RunId { get; init; }
+
+    /// <summary>The workflow (segment) of the run that receives the signal.</summary>
+    public required Guid WorkflowId { get; init; }
+
+    /// <summary>The signal's own id.</summary>
+    public required Guid SignalId { get; init; }
+
+    /// <summary>What the signal answers: the key a waiting slot waits on. Compared ordinally.</summary>
+    public required string WaitKey { get; init; }
+
+    /// <summary>The sender's key for this signal. A repeat with the same key is the same signal.</summary>
+    public required string DedupeKey { get; init; }
+
+    /// <summary>The signal's content.</summary>
+    public required ReadOnlyMemory<byte> Payload { get; init; }
+
+    /// <summary>Who the poster says sent the signal, or null.</summary>
+    public string? Sender { get; init; }
+
+    /// <summary>When the signal stops counting, or null when it never does.</summary>
+    public DateTimeOffset? ExpiresAt { get; init; }
+}
+
+/// <summary>A signal as stored in a run's inbox.</summary>
+public sealed record InboxSignal
+{
+    /// <summary>The longest wait key or dedupe key a store accepts, in characters.</summary>
+    public const int MaxKeyLength = 128;
+
+    /// <summary>The store's order of the signal: a later post has a higher sequence.</summary>
+    public required long Sequence { get; init; }
+
+    /// <summary>The run.</summary>
+    public required Guid RunId { get; init; }
+
+    /// <summary>The workflow (segment) that holds the signal.</summary>
+    public required Guid WorkflowId { get; init; }
+
+    /// <summary>The signal's own id.</summary>
+    public required Guid SignalId { get; init; }
+
+    /// <summary>The key a waiting slot waits on.</summary>
+    public required string WaitKey { get; init; }
+
+    /// <summary>The sender's key for this signal.</summary>
+    public required string DedupeKey { get; init; }
+
+    /// <summary>The SHA-256 of <see cref="Payload"/>.</summary>
+    public required ReadOnlyMemory<byte> PayloadHash { get; init; }
+
+    /// <summary>The signal's content.</summary>
+    public required ReadOnlyMemory<byte> Payload { get; init; }
+
+    /// <summary>Who the poster said sent the signal, or null.</summary>
+    public string? Sender { get; init; }
+
+    /// <summary>When the store received the signal.</summary>
+    public required DateTimeOffset ReceivedAt { get; init; }
+
+    /// <summary>When the signal stops counting, or null.</summary>
+    public DateTimeOffset? ExpiresAt { get; init; }
+
+    /// <summary>The slot that claimed the signal, or null while it is pending.</summary>
+    public Guid? ConsumedBy { get; init; }
+
+    /// <summary>What the claiming slot did with the signal, or null while it is pending.</summary>
+    public SignalDisposition? Disposition { get; init; }
+
+    /// <summary>When the signal was claimed, or null while it is pending.</summary>
+    public DateTimeOffset? ConsumedAt { get; init; }
+}
+
+/// <summary>What a claiming slot did with a signal.</summary>
+public enum SignalDisposition
+{
+    /// <summary>The slot took the signal and passed it to its node.</summary>
+    Consumed,
+}
+
+/// <summary>The result of <see cref="ISignalInboxStore.PostSignalAsync"/>.</summary>
+public enum SignalPostResult
+{
+    /// <summary>This call stored the signal and woke the slots that wait on its key.</summary>
+    Posted,
+
+    /// <summary>The run already has this signal: the same dedupe key, wait key, and payload. The wake ran again.</summary>
+    AlreadyPresent,
+
+    /// <summary>The run already has a signal with this dedupe key and another wait key or payload. Nothing changed.</summary>
+    Conflict,
+
+    /// <summary>The run already has the most unconsumed signals it may hold. Nothing changed.</summary>
+    InboxFull,
+
+    /// <summary>The workflow is gone, was cancelled, or has no live member. Nothing changed.</summary>
+    RunEnded,
+}
+
+/// <summary>What a waiting slot asks <see cref="ISignalInboxStore.DecideAsync"/>.</summary>
+public sealed record WaitRequest
+{
+    /// <summary>The workflow (segment) of the waiting slot.</summary>
+    public required Guid WorkflowId { get; init; }
+
+    /// <summary>The waiting slot. Its decision is keyed by this id.</summary>
+    public required Guid SlotId { get; init; }
+
+    /// <summary>The key the slot waits on.</summary>
+    public required string WaitKey { get; init; }
+
+    /// <summary>
+    /// The slot that runs next when the slot holds: due at the deadline, or far in the future, and gated
+    /// on the waiting slot. A post moves it to now.
+    /// </summary>
+    public required NewJob Successor { get; init; }
+
+    /// <summary>When the wait times out, or null when it never does.</summary>
+    public DateTimeOffset? Deadline { get; init; }
+}
+
+/// <summary>What a waiting slot does, as <see cref="ISignalInboxStore.DecideAsync"/> decided it.</summary>
+public abstract record WaitDecision
+{
+    private WaitDecision()
+    {
+    }
+
+    /// <summary>The slot claimed <see cref="Signal"/>, now or on an earlier attempt.</summary>
+    /// <param name="Signal">The claimed signal.</param>
+    public sealed record Claimed(InboxSignal Signal) : WaitDecision;
+
+    /// <summary>The slot holds, now or since an earlier attempt: its successor waits for a signal or the deadline.</summary>
+    /// <param name="Hold">The hold.</param>
+    public sealed record Held(RunHold Hold) : WaitDecision;
+
+    /// <summary>The deadline has passed and no signal counts. Nothing was written.</summary>
+    public sealed record TimedOut : WaitDecision;
+
+    /// <summary>The slot has no earlier decision and is not leased, so it decides nothing. Nothing was written.</summary>
+    public sealed record NotLive : WaitDecision;
+
+    /// <summary>The workflow is gone or was cancelled. Nothing was written.</summary>
+    public sealed record RunEnded : WaitDecision;
+}
+
+/// <summary>A hold: a slot's decision that the run waits, with the delayed successor that runs when it is released.</summary>
+public sealed record RunHold
+{
+    /// <summary>The workflow (segment) of the deciding slot.</summary>
+    public required Guid WorkflowId { get; init; }
+
+    /// <summary>The slot that decided to hold.</summary>
+    public required Guid DecidingSlotId { get; init; }
+
+    /// <summary>The delayed successor that runs when the hold is released or its deadline comes.</summary>
+    public required Guid SuccessorJobId { get; init; }
+
+    /// <summary>Why the run waits.</summary>
+    public required HoldReason Reason { get; init; }
+
+    /// <summary>The key a wait hold waits on, or null for another reason.</summary>
+    public string? WaitKey { get; init; }
+
+    /// <summary>The control that paused or quarantined the run, or null for a wait.</summary>
+    public Guid? ControlId { get; init; }
+
+    /// <summary>When the successor is due without a release, or null when it never is.</summary>
+    public DateTimeOffset? Deadline { get; init; }
+
+    /// <summary>When the slot decided to hold.</summary>
+    public required DateTimeOffset DecidedAt { get; init; }
+}
+
+/// <summary>Why a run waits.</summary>
+public enum HoldReason
+{
+    /// <summary>The run waits for a signal on a wait key.</summary>
+    Wait,
+
+    /// <summary>A disable control paused the run.</summary>
+    Paused,
+
+    /// <summary>A quarantine control froze the run.</summary>
+    Quarantined,
+}

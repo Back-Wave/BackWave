@@ -15,7 +15,7 @@ public static class AgentsServiceCollectionExtensions
     /// <summary>
     /// Registers the agents of this host, the <c>agent-slot</c> job that runs their nodes, and
     /// <see cref="IAgentClient"/>. Call it once, next to <c>AddBackWave</c>. The host fails to start when
-    /// the configured store does not keep state blobs and index runs.
+    /// the configured store does not keep state blobs, index runs, and keep a signal inbox.
     /// </summary>
     /// <param name="services">The service collection.</param>
     /// <param name="configure">Adds the agents.</param>
@@ -80,6 +80,14 @@ public sealed class AgentsBuilder
     /// <summary>The queue the <c>agent-slot</c> jobs run on. Defaults to <c>"default"</c>.</summary>
     public string Queue { get; set; } = "default";
 
+    /// <summary>
+    /// An optional check that <see cref="IAgentClient.SignalAsync{TSignal}"/> runs before it posts. Return
+    /// false to reject the signal, for example from a sender who may not answer this run; the post then
+    /// returns <see cref="AgentSignalResult.Rejected"/> and stores nothing. It is advice that rejects early:
+    /// the post asserts the sender, and the check is the app's own.
+    /// </summary>
+    public Func<AgentSignalRequest, CancellationToken, ValueTask<bool>>? CheckSignal { get; set; }
+
     /// <summary>Adds an agent class. Its constructor dependencies resolve from DI, once per node attempt.</summary>
     /// <typeparam name="TAgent">An <see cref="AgentAttribute"/> class.</typeparam>
     /// <param name="configure">Sets the agent's state serializer.</param>
@@ -103,7 +111,7 @@ public sealed class AgentsBuilder
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(DeploymentId);
         ArgumentException.ThrowIfNullOrWhiteSpace(Queue);
-        return new AgentCatalog(DeploymentId, Queue, _agents);
+        return new AgentCatalog(DeploymentId, Queue, _agents, CheckSignal);
     }
 }
 

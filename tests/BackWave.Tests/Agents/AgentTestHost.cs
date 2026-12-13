@@ -11,7 +11,9 @@ internal sealed class AgentTestHost
 {
     public static readonly TimeSpan LeaseDuration = TimeSpan.FromSeconds(30);
 
-    public AgentTestHost(IAgentEntropy? entropy = null, int maxAttempts = 3, StoreBounds? bounds = null)
+    public AgentTestHost(
+        IAgentEntropy? entropy = null, int maxAttempts = 3, StoreBounds? bounds = null,
+        Func<AgentSignalRequest, CancellationToken, ValueTask<bool>>? checkSignal = null)
     {
         var services = new ServiceCollection().AddSingleton<NodeLog>().AddSingleton<ManualClock>();
         if (entropy is not null)
@@ -19,6 +21,7 @@ internal sealed class AgentTestHost
             services.AddSingleton(entropy);
         }
         services.UseAgents(agents => agents
+            .CheckingSignals(checkSignal)
             .Add<ResearchAgent>(o => o.Json(AgentTestJson.Default))
             .Add<RouteAgent>(o => o.Json(AgentTestJson.Default))
             .Add<BigAgent>(o => o.Json(AgentTestJson.Default))
@@ -28,7 +31,8 @@ internal sealed class AgentTestHost
             .Add<WanderingSurveyAgent>(o => o.Json(AgentTestJson.Default))
             .Add<SleeperAgent>(o => o.Json(AgentTestJson.Default))
             .Add<SecondThoughtsAgent>(o => o.Json(AgentTestJson.Default))
-            .Add<SlowSleeperAgent>(o => o.Json(AgentTestJson.Default)));
+            .Add<SlowSleeperAgent>(o => o.Json(AgentTestJson.Default))
+            .Add<ApproverAgent>(o => o.Json(AgentTestJson.Default)));
         Services = services.BuildServiceProvider();
         Registry = new JobRegistry(Services.GetServices<JobRegistration>());
         Harness = new BackWaveHarness(Registry, Services, new BackWaveHarnessOptions
@@ -111,4 +115,13 @@ public sealed class ManualClock : TimeProvider
     public void Advance(TimeSpan by) => Now += by;
 
     public override DateTimeOffset GetUtcNow() => Now;
+}
+
+internal static class AgentsBuilderTestExtensions
+{
+    public static AgentsBuilder CheckingSignals(this AgentsBuilder builder, Func<AgentSignalRequest, CancellationToken, ValueTask<bool>>? check)
+    {
+        builder.CheckSignal = check;
+        return builder;
+    }
 }

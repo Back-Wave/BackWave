@@ -37,4 +37,12 @@ internal static class AgentDiagnostics
         Category,
         DiagnosticSeverity.Error,
         isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor InvalidAgentSignal = new(
+        "BW0024",
+        "Invalid [AgentSignal] record",
+        "[AgentSignal] type '{0}' {1}",
+        Category,
+        DiagnosticSeverity.Error,
+        isEnabledByDefault: true);
 }

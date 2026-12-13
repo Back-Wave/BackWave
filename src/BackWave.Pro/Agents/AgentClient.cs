@@ -39,7 +39,58 @@ public interface IAgentClient
     /// No agent run has this id, the run's agent is not registered in this host, or the store does not keep state blobs.
     /// </exception>
     ValueTask<AgentRun> WaitAsync(Guid runId, TimeSpan? pollInterval = null, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Posts <paramref name="signal"/> to a run. A node that suspended for a <typeparamref name="TSignal"/>
+    /// takes it and runs again; a signal that comes before the run suspends waits in the run's inbox. Each
+    /// signal is taken once. A repeat with the same <paramref name="dedupeKey"/> and the same content is
+    /// harmless, so a sender can retry until it gets an answer.
+    /// </summary>
+    /// <typeparam name="TSignal">An <see cref="AgentSignalAttribute"/> record.</typeparam>
+    /// <param name="runId">The run to signal.</param>
+    /// <param name="signal">The signal.</param>
+    /// <param name="dedupeKey">The sender's key for this signal, 1 to 128 characters, unique per run.</param>
+    /// <param name="sender">Who sends the signal, or null. Stored with the signal as the poster states it.</param>
+    /// <param name="cancellationToken">Cancels the post.</param>
+    /// <returns>What happened to the signal.</returns>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="dedupeKey"/> is empty or too long, or the serialized signal is larger than the store's
+    /// <c>MaxSignalPayloadBytes</c>. Nothing is stored.
+    /// </exception>
+    /// <exception cref="InvalidOperationException">No registered agent lists <typeparamref name="TSignal"/> in its <c>JsonSerializerContext</c>.</exception>
+    ValueTask<AgentSignalResult> SignalAsync<TSignal>(
+        Guid runId, TSignal signal, string dedupeKey, string? sender = null, CancellationToken cancellationToken = default)
+        where TSignal : class, IAgentSignal;
 }
+
+/// <summary>What <see cref="IAgentClient.SignalAsync{TSignal}"/> did with a signal.</summary>
+public enum AgentSignalResult
+{
+    /// <summary>The run's inbox took the signal, and a node that waits for it runs.</summary>
+    Posted,
+
+    /// <summary>The run already has this signal, with the same dedupe key and content. The waiting node is woken again.</summary>
+    AlreadyPresent,
+
+    /// <summary>The run already has a signal with this dedupe key and other content. Nothing changed.</summary>
+    Conflict,
+
+    /// <summary>The run already holds the most signals it may hold that no node has taken. Nothing changed.</summary>
+    InboxFull,
+
+    /// <summary>No run has this id, or the run has ended or was cancelled. Nothing changed.</summary>
+    RunEnded,
+
+    /// <summary>The app's <see cref="AgentsBuilder.CheckSignal"/> rejected the signal. Nothing changed.</summary>
+    Rejected,
+}
+
+/// <summary>A signal that <see cref="IAgentClient.SignalAsync{TSignal}"/> is about to post, as <see cref="AgentsBuilder.CheckSignal"/> sees it.</summary>
+/// <param name="RunId">The run the signal is for.</param>
+/// <param name="Signal">The signal's name.</param>
+/// <param name="DedupeKey">The sender's key for the signal.</param>
+/// <param name="Sender">Who the poster says sends the signal, or null.</param>
+public sealed record AgentSignalRequest(Guid RunId, string Signal, string DedupeKey, string? Sender);
 
 /// <summary>Who starts a run and what it is about.</summary>
 public sealed record AgentStartOptions
@@ -78,12 +129,16 @@ public enum AgentWaitReason
 {
     /// <summary>A node delayed the run.</summary>
     Delay,
+
+    /// <summary>A node suspended the run until a signal comes.</summary>
+    Signal,
 }
 
 /// <summary>What a waiting run waits for.</summary>
 /// <param name="Reason">Why it waits.</param>
-/// <param name="Until">When the wait ends.</param>
-public sealed record AgentWait(AgentWaitReason Reason, DateTimeOffset Until);
+/// <param name="Until">When the wait ends without a signal, or null when it waits until the signal comes.</param>
+/// <param name="WaitKey">For a signal, the name of the signal the run waits for.</param>
+public sealed record AgentWait(AgentWaitReason Reason, DateTimeOffset? Until, string? WaitKey = null);
 
 /// <summary>One node execution of a run: the slot that ran it, the node, and the fan-out branch it ran in.</summary>
 /// <param name="ExecutionId">The node execution, the same across its attempts.</param>
@@ -194,6 +249,41 @@ internal sealed class AgentClient(IJobStore store, TimeProvider clock, AgentCata
             Wait = projection.Wait,
             History = projection.History,
             State = document.RootElement.Clone(),
+        };
+    }
+
+    public async ValueTask<AgentSignalResult> SignalAsync<TSignal>(
+        Guid runId, TSignal signal, string dedupeKey, string? sender = null, CancellationToken cancellationToken = default)
+        where TSignal : class, IAgentSignal
+    {
+        ArgumentNullException.ThrowIfNull(signal);
+        var inbox = store as ISignalInboxStore ?? throw AgentCatalog.MissingCapability(store);
+        var payload = JsonSerializer.SerializeToUtf8Bytes(signal, catalog.SignalTypeInfo<TSignal>());
+        if (catalog.CheckSignal is { } check
+            && !await check(new AgentSignalRequest(runId, TSignal.SignalName, dedupeKey, sender), cancellationToken).ConfigureAwait(false))
+        {
+            return AgentSignalResult.Rejected;
+        }
+        var posted = await inbox.PostSignalAsync(
+            new SignalPost
+            {
+                RunId = runId,
+                WorkflowId = runId,
+                SignalId = Guid.NewGuid(),
+                WaitKey = TSignal.SignalName,
+                DedupeKey = dedupeKey,
+                Payload = payload,
+                Sender = sender,
+            },
+            clock.GetUtcNow(), cancellationToken: cancellationToken).ConfigureAwait(false);
+        return posted switch
+        {
+            SignalPostResult.Posted => AgentSignalResult.Posted,
+            SignalPostResult.AlreadyPresent => AgentSignalResult.AlreadyPresent,
+            SignalPostResult.Conflict => AgentSignalResult.Conflict,
+            SignalPostResult.InboxFull => AgentSignalResult.InboxFull,
+            SignalPostResult.RunEnded => AgentSignalResult.RunEnded,
+            _ => throw new InvalidOperationException($"Posting a signal to agent run {runId} returned {posted}."),
         };
     }
 

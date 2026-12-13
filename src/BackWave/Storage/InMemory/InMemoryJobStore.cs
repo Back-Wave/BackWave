@@ -13,7 +13,7 @@ namespace BackWave.Storage.InMemory;
 /// </summary>
 /// <param name="bounds">The size and batch limits to enforce; the default bounds when null.</param>
 /// <param name="historyPolicy">How much of each job's transition log to record; the full log by default.</param>
-public sealed class InMemoryJobStore(
+public sealed partial class InMemoryJobStore(
     StoreBounds? bounds = null, JobHistoryPolicy historyPolicy = JobHistoryPolicy.TransitionsAndFailureDetail)
     : IJobStore, IStateBlobStore, IRunIndexStore
 {
@@ -153,7 +153,8 @@ public sealed class InMemoryJobStore(
         IReadOnlyList<PendingReschedule> pendingReschedules,
         IEnumerable<NewJob> pendingJobs,
         IReadOnlyList<PendingStateBlob> pendingStateBlobs,
-        IReadOnlyList<PendingRunIndex> pendingRunIndexes)
+        IReadOnlyList<PendingRunIndex> pendingRunIndexes,
+        IReadOnlyList<PendingSignal> pendingSignals)
     {
         lock (_gate)
         {
@@ -246,6 +247,11 @@ public sealed class InMemoryJobStore(
                 }
             }
 
+            foreach (var signal in pendingSignals)
+            {
+                ValidatePendingSignalLocked(signal);
+            }
+
             // Apply Workflows first so a plain pending job may legitimately depend on a member.
             foreach (var (def, now) in pendingWorkflows)
             {
@@ -271,6 +277,11 @@ public sealed class InMemoryJobStore(
             foreach (var run in pendingRunIndexes)
             {
                 IndexRunLocked(run.WorkflowId, run.Attributes);
+            }
+
+            foreach (var signal in pendingSignals)
+            {
+                ApplyPendingSignalLocked(signal);
             }
 
             // Reschedules go last, so one may move a job enqueued earlier in the same transaction.
@@ -1984,6 +1995,7 @@ public sealed class InMemoryJobStore(
                     _cancelledWorkflows.Remove(wf);
                     _stateBlobs.Remove(wf);
                     RemoveRunIndexLocked(wf);
+                    RemoveInboxLocked(wf);
                 }
             }
             return ValueTask.FromResult(purgeable.Count);

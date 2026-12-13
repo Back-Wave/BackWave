@@ -18,3 +18,4 @@ BW0020  | BackWave | Error    | Invalid [Agent] class
 BW0021  | BackWave | Error    | An agent needs exactly one start node
 BW0022  | BackWave | Error    | Invalid [AgentNode] method or reserved member name
 BW0023  | BackWave | Error    | [AgentNode] outside an [Agent] class
+BW0024  | BackWave | Error    | Invalid [AgentSignal] record
