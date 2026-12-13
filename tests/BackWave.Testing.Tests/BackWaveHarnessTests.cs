@@ -262,9 +262,15 @@ public class BackWaveHarnessTests
         await harness.RunDueAsync();
         await harness.AdvanceAsync(TimeSpan.FromMinutes(3));
         gate.Finish.SetResult();
-        await harness.RunDueAsync();
 
+        // The released handler resumes on another thread, so collect it on a later harness call.
         var job = await harness.Monitor.GetJobAsync(jobId);
+        for (var poll = 0; poll < 500 && job!.State == JobState.Leased; poll++)
+        {
+            await Task.Delay(10);
+            await harness.RunDueAsync();
+            job = await harness.Monitor.GetJobAsync(jobId);
+        }
         Assert.Equal(JobState.Succeeded, job!.State);
         Assert.Equal(1, job.Attempt);
         Assert.Equal([1], gate.Started);
