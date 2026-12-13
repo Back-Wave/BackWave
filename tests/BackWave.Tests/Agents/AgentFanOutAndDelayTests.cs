@@ -33,6 +33,29 @@ public sealed class AgentFanOutAndDelayTests
         Assert.Single(host.Log.Runs, r => r.Node == "Merge");
     }
 
+    [Theory]
+    [InlineData("fan-out")]
+    [InlineData("delay")]
+    public async Task AStaleFanOutOrDelay_ThenARetryThatCompletes_LeavesTheOrphanPassThroughANoOp(string first)
+    {
+        var host = new AgentTestHost();
+        var runId = await host.Agents.StartAsync<SecondThoughtsAgent, RouteState>(new RouteState(first));
+
+        var stale = await host.RunAttemptWithoutOutcomeAsync("stale-worker");
+        Assert.True(AgentRuns.AppendsSuccessor(Decode(stale.Output)));
+        await host.DrainAsync();
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Completed, run.Status);
+        Assert.Equal("completed on retry", run.State.Deserialize(AgentTestJson.Default.RouteState)!.Path);
+        Assert.Equal(["Decide"], run.History.Select(h => h.Node));
+        var slots = await host.SlotsAsync(runId);
+        Assert.Equal(2, slots.Count);
+        Assert.All(slots, s => Assert.Equal(JobState.Succeeded, s.State));
+        Assert.Null(await host.Harness.Store.GetJobOutputAsync(slots.Single(s => s.JobId != stale.Job.JobId).JobId));
+        Assert.DoesNotContain(host.Log.Runs, r => r.Node == "After");
+    }
+
     [Fact]
     public async Task ACancelledBranch_ReadsAsSkipped_NotFailed()
     {

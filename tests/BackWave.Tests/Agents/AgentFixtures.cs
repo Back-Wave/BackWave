@@ -214,3 +214,27 @@ public partial class SleeperAgent(NodeLog log)
         return Complete(state with { Path = state.Path + " and woke" });
     }
 }
+
+/// <summary>Fans out or delays on its first attempt, as the state's path names, and completes on a retry.</summary>
+[Agent("second-thoughts")]
+public partial class SecondThoughtsAgent(NodeLog log)
+{
+    [AgentNode(Start = true)]
+    public NodeResult<RouteState> Decide(RouteState state, AgentContext context)
+    {
+        log.Ran(context);
+        return (context.Attempt, state.Path) switch
+        {
+            (1, "fan-out") => FanOut(Next.After(state), ("only", Next.After(state))),
+            (1, _) => Delay(TimeSpan.FromMinutes(5), Next.After(state)),
+            _ => Complete(new RouteState("completed on retry")),
+        };
+    }
+
+    [AgentNode]
+    public NodeResult<RouteState> After(RouteState state, AgentContext context)
+    {
+        log.Ran(context);
+        return Complete(new RouteState("after"));
+    }
+}
