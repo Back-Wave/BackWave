@@ -27,7 +27,8 @@ internal abstract record SlotWork
 
     /// <summary>
     /// A slot whose parent's committed output ended the run: a stale attempt of the parent appended it, then
-    /// a retry completed or failed. It succeeds with no output and appends nothing.
+    /// a retry completed or failed, or a join whose fork ended without committing. It succeeds with no output
+    /// and appends nothing.
     /// </summary>
     public sealed record NoOp : SlotWork;
 }
@@ -44,7 +45,7 @@ internal static class AgentRuns
             (_, null, SlotOutput.Released r) => new SlotWork.RunNode(r.Then.Node, r.Then.State),
             (_, null, SlotOutput.FannedOut f) => new SlotWork.Fork(f.Branches, f.Then),
             (_, null, SlotOutput.Delayed d) => new SlotWork.Release(d.Until, d.Then),
-            (_, null, SlotOutput.Completed or SlotOutput.Failed) => new SlotWork.NoOp(),
+            (_, null, SlotOutput.Completed or SlotOutput.Failed or null) => new SlotWork.NoOp(),
             (var fork, null, SlotOutput.Forked f) => new SlotWork.RunNode(f.Then.Node, f.Then.State, fork, [.. f.Branches.Select(b => b.Name)]),
             (_, { } name, SlotOutput.Forked f) when f.Branches.FirstOrDefault(b => b.Name == name) is { } branch
                 => new SlotWork.RunBranch(name, branch.Node, branch.State),

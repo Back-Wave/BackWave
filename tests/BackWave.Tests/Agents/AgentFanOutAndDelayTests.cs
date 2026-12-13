@@ -154,6 +154,23 @@ public sealed class AgentFanOutAndDelayTests
     }
 
     [Fact]
+    public async Task AForkThatDeadLettersAfterItsAppend_LeavesAJoinThatEndsWithoutRetrying()
+    {
+        var host = new AgentTestHost(maxAttempts: 1);
+        var runId = await host.Agents.StartAsync<SurveyAgent, SurveyState>(Survey);
+        await RunWithOutcomeAsync(host, "plan-worker");
+
+        var killed = await host.RunAttemptWithoutOutcomeAsync("killed-worker");
+        await host.DrainAsync();
+
+        Assert.Equal(JobState.DeadLettered, (await host.Harness.Store.GetJobAsync(killed.Job.JobId))!.State);
+        var join = (await host.Harness.Store.GetJobAsync(LineageIds.Derive(killed.Job.JobId, LineageIds.Join)))!;
+        Assert.Equal((JobState.Succeeded, 1), (join.State, join.Attempt));
+        Assert.Equal(AgentRunStatus.Failed, (await host.Agents.GetRunAsync(runId))!.Status);
+        Assert.DoesNotContain(host.Log.Runs, r => r.Node == "Merge");
+    }
+
+    [Fact]
     public async Task ABranchNodeThatContinues_FailsItsBranch()
     {
         var host = new AgentTestHost();

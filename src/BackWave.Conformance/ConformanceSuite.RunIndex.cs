@@ -145,10 +145,10 @@ public abstract partial class ConformanceSuite
         {
             await store.ReportOutcomeAsync(claimed.JobId, "w1", claimed.Attempt, new JobOutcome.Success(), T0);
         }
-        var both = (IReadOnlyList<Guid>)[.. new[] { purged, kept }.Order()];
-
         Assert.Equal(1, await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0.AddHours(1), maxJobs: 1));
-        Assert.Equal(both, await index.FindRunsAsync("tenant", "acme", null, 10));
+        Assert.True(
+            new HashSet<Guid> { purged, kept }.SetEquals(await index.FindRunsAsync("tenant", "acme", null, 10)),
+            "Purging one member of a two-member run deleted its index rows before the run's last member.");
 
         Assert.Equal(1, await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0.AddHours(1), maxJobs: 1));
         Assert.Equal([kept], await index.FindRunsAsync("tenant", "acme", null, 10));
@@ -298,6 +298,14 @@ public abstract partial class ConformanceSuite
             transaction.Rollback();
         }
         await AssertNoRunAsync(store, index, blobs, rolledBack, BlobAddress(31), "rolled-back");
+
+        var disposed = Guid.NewGuid();
+        using (var transaction = BeginTransaction(store))
+        {
+            Assert.Equal(WorkflowEnqueueResult.Ok, await index.StartRunAsync(
+                Workflow(disposed, [WorkflowMember()]), T0, BlobAddress(32), BlobContent(10), [new("tenant", "disposed")], transaction));
+        }
+        await AssertNoRunAsync(store, index, blobs, disposed, BlobAddress(32), "disposed");
 
         var committed = Guid.NewGuid();
         using (var transaction = BeginTransaction(store))

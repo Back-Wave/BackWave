@@ -79,12 +79,17 @@ public sealed class RunIndexConformanceGateTests
         Assert.Empty(output.Lines);
     }
 
-    [Fact]
-    public async Task AStoreThatPagesInSqlServerUniqueidentifierOrder_PassesThePagingClause()
+    // Random ids land in either order, so each clause runs several times to expose a Guid-order assumption.
+    [Theory]
+    [MemberData(nameof(EveryClause))]
+    public async Task AStoreThatPagesInSqlServerUniqueidentifierOrder_PassesEveryClause(string clause)
     {
         var output = new RecordingOutput();
 
-        await Clauses["pages"](new PlantedSuite(Fault.None, output, pagesInSqlServerOrder: true));
+        for (var run = 0; run < (clause == "pages" ? 1 : 16); run++)
+        {
+            await Clauses[clause](new PlantedSuite(Fault.None, output, pagesInSqlServerOrder: true));
+        }
 
         Assert.Empty(output.Lines);
     }
@@ -265,6 +270,7 @@ public sealed class RunIndexConformanceGateTests
         private async ValueTask<IReadOnlyList<Guid>> FindInSqlServerOrderAsync(
             string key, string value, Guid? after, int limit, CancellationToken cancellationToken)
         {
+            ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
             var all = new List<Guid>();
             Guid? cursor = null;
             while (await memory.FindRunsAsync(key, value, cursor, memory.Bounds.MaxMonitorPageSize, cancellationToken) is { Count: > 0 } page)
