@@ -3967,8 +3967,8 @@ public abstract partial class ConformanceSuite
         var enqueueB = Task.Run(async () => await store.EnqueueWorkflowAsync(createB, T0));
 
         // Hold both past their existence checks, then loose them to race the inserts.
-        await arrived.WaitAsync();
-        await arrived.WaitAsync();
+        await AssertParkedAsync(arrived, "the first create");
+        await AssertParkedAsync(arrived, "the second create");
         release.SetResult();
 
         var results = await Task.WhenAll(enqueueA, enqueueB); // throws here (RED) if the loser raises a raw PK error
@@ -4008,8 +4008,8 @@ public abstract partial class ConformanceSuite
         var enqueueA = Task.Run(async () => await store.EnqueueWorkflowAsync(createA, T0));
         var enqueueB = Task.Run(async () => await store.EnqueueWorkflowAsync(createB, T0));
 
-        await arrived.WaitAsync();
-        await arrived.WaitAsync();
+        await AssertParkedAsync(arrived, "the first create");
+        await AssertParkedAsync(arrived, "the second create");
         release.SetResult();
 
         var results = await Task.WhenAll(enqueueA, enqueueB); // throws here (RED) if the loser re-throws "commit failed"
@@ -6994,7 +6994,7 @@ public abstract partial class ConformanceSuite
         var appended = WorkflowMember("appended");
         var appendTask = Task.Run(async () =>
             await appender.EnqueueWorkflowAsync(Workflow(workflowId, [appended], isAppend: true), T0));
-        await arrived.WaitAsync();
+        await AssertParkedAsync(arrived, "the append");
         var purgeTask = Task.Run(async () =>
             await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0, maxJobs: 32));
         await Task.WhenAny(purgeTask, Task.Delay(PurgeAppendRaceWindow));
