@@ -797,8 +797,9 @@ public abstract partial class ConformanceSuite
 
     /// <summary>
     /// Certifies the scan a lift or a release runs: across workflows it finds exactly the holds its control
-    /// wrote whose successor still waits past the given instant, every one once across pages of one, and no
-    /// hold of another control or of a wait. A successor due by then, or one that ran, is not found.
+    /// wrote whose successor still waits past the given instant, every one once across pages of one, in
+    /// the store's order of the deciding slot's id, and no hold of another control or of a wait. A successor due by then,
+    /// or one that ran, is not found.
     /// </summary>
     [Fact]
     public async Task Clause_5_17_SignalInbox_ControlHolds_AreFoundByTheirControl_WhileTheirSuccessorWaits()
@@ -810,7 +811,7 @@ public abstract partial class ConformanceSuite
         }
         var (control, other) = (Guid.NewGuid(), Guid.NewGuid());
         var held = new List<ControlHoldRequest>();
-        foreach (var holdBy in new[] { control, control, control, other })
+        foreach (var holdBy in new[] { control, control, control, control, other })
         {
             var (workflowId, slot) = await LeaseWaitingSlotAsync(store);
             var request = HoldFor(workflowId, slot.JobId, holdBy);
@@ -828,14 +829,16 @@ public abstract partial class ConformanceSuite
 
         var found = new List<RunHold>();
         Guid? after = null;
-        while (await inbox.FindControlHoldsAsync(control, T0.AddMinutes(1), after, 1) is { Count: > 0 } page)
+        for (var pages = 0; pages < 4 && await inbox.FindControlHoldsAsync(control, T0.AddMinutes(1), after, 1) is { Count: > 0 } page; pages++)
         {
             found.Add(Assert.Single(page));
             after = page[^1].DecidingSlotId;
         }
 
-        Assert.Equal(held[0].SlotId, Assert.Single(found).DecidingSlotId);
-        Assert.Equal(2, (await inbox.FindControlHoldsAsync(control, T0, null, 10)).Count);
+        var onePage = await inbox.FindControlHoldsAsync(control, T0.AddMinutes(1), null, 10);
+        Assert.Equal(new[] { held[0].SlotId, held[3].SlotId }.Order(), found.Select(h => h.DecidingSlotId).Order());
+        Assert.Equal(onePage, found);
+        Assert.Equal(3, (await inbox.FindControlHoldsAsync(control, T0, null, 10)).Count);
         Assert.Empty(await inbox.FindControlHoldsAsync(Guid.NewGuid(), T0, null, 10));
     }
 

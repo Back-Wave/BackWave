@@ -36,7 +36,7 @@ public interface IAgentClient
     /// <returns>The run, or null when no agent run has this id.</returns>
     /// <exception cref="AgentStateIntegrityException">The run's latest state does not match its address.</exception>
     /// <exception cref="InvalidOperationException">
-    /// The run's agent is not registered in this host, or the store does not keep state blobs.
+    /// The run's agent is not registered in this host, or the store does not keep state blobs or agent controls.
     /// </exception>
     ValueTask<AgentRun?> GetRunAsync(Guid runId, CancellationToken cancellationToken = default);
 
@@ -58,7 +58,8 @@ public interface IAgentClient
     /// again. Each signal is taken once. A repeat with the same
     /// <paramref name="dedupeKey"/> and the same content is harmless, so a sender can retry until it gets an
     /// answer. The controls are read fresh, not from this process's copy. Only a cancel refuses the signal: a
-    /// run that a disable or a quarantine holds keeps it in its inbox and takes it after the lift or the release.
+    /// run that a disable or a quarantine holds keeps it in its inbox and takes it after the lift or the release,
+    /// while it has not expired (<see cref="AgentsBuilder.SignalRetention"/>).
     /// </summary>
     /// <typeparam name="TSignal">An <see cref="AgentSignalAttribute"/> record.</typeparam>
     /// <param name="runId">The run to signal.</param>
@@ -301,7 +302,9 @@ internal sealed class AgentClient(
             slots.Add(member.JobId, new RunSlot(member, payload, output));
         }
 
-        var projection = AgentRuns.Project(seed, startNode, root.JobId, slots, clock.GetUtcNow());
+        var controlStore = store as IAgentControlStore ?? throw AgentCatalog.MissingCapability(store);
+        var controls = await AgentControlSnapshot.For(controlStore).ReadAsync(clock, fresh: false, cancellationToken).ConfigureAwait(false);
+        var projection = AgentRuns.Project(seed, startNode, root.JobId, slots, clock.GetUtcNow(), controls.Active);
         var blobs = store as IStateBlobStore ?? throw AgentCatalog.MissingCapability(store);
         var state = await AgentSlotRunner.ReadStateAsync(blobs, seed, runId, projection.State, cancellationToken).ConfigureAwait(false);
         using var document = JsonDocument.Parse(state);

@@ -183,10 +183,12 @@ internal static class AgentRuns
     /// output. The walk follows the run's chain from the root: a fork's branches come after it, by their
     /// committed order, and the chain goes on at its join. It goes on only from a slot whose committed output
     /// carries the run on, so a successor that a stale attempt appended is ignored. The Core workflow status
-    /// is never read.
+    /// is never read. A run that waits for a signal while one of the <paramref name="active"/> controls holds
+    /// it at its waiting slot waits for the lift or the release instead.
     /// </summary>
     public static RunProjection Project(
-        AgentSeed seed, string startNode, Guid rootId, IReadOnlyDictionary<Guid, RunSlot> slots, DateTimeOffset now)
+        AgentSeed seed, string startNode, Guid rootId, IReadOnlyDictionary<Guid, RunSlot> slots, DateTimeOffset now,
+        IReadOnlyCollection<ControlRow> active)
     {
         var history = new List<AgentNodeExecution>();
         var state = seed.Input;
@@ -253,13 +255,38 @@ internal static class AgentRuns
             (JobState.Scheduled, _) when delayed && last.Attempt == 0 && last.DueTime > now
                 => (AgentRunStatus.Waiting, null, new AgentWait(AgentWaitReason.Delay, last.DueTime)),
             (JobState.Scheduled, null) when parentOutput is SlotOutput.Paused paused && last.Attempt == 0 && last.DueTime > now
-                => (AgentRunStatus.Waiting, null,
-                    new AgentWait(paused.Reason == HoldReason.Quarantined ? AgentWaitReason.Quarantined : AgentWaitReason.Paused, null)),
+                => (AgentRunStatus.Waiting, null, HeldBy(paused.Reason)),
             (JobState.Scheduled, null) when work is SlotWork.Wait waiting && parentOutput is SlotOutput.Held && last.Attempt == 0 && last.DueTime > now
                 => (AgentRunStatus.Waiting, null, new AgentWait(AgentWaitReason.Signal, waiting.Deadline, waiting.WaitKey)),
             _ => (AgentRunStatus.Running, null, null),
         };
+        if (wait is { Reason: AgentWaitReason.Signal }
+            && AgentControlRules.HoldOf(ControlPoint.NodeStart, Subject(seed, last.JobId, current.Payload.Parent, PassedThrough(slots, current.Payload.Parent)), active)
+                is { } hold)
+        {
+            wait = HeldBy(hold.Reason);
+        }
         return new RunProjection(status, reason, wait, state, history);
+    }
+
+    private static AgentWait HeldBy(HoldReason reason)
+        => new(reason == HoldReason.Quarantined ? AgentWaitReason.Quarantined : AgentWaitReason.Paused, null);
+
+    /// <summary>
+    /// The slots before <paramref name="parent"/> that the run passed through to reach it, as
+    /// <see cref="AgentSlotRunner.PassedThroughAsync"/> reads them from the store.
+    /// </summary>
+    private static List<Guid> PassedThrough(IReadOnlyDictionary<Guid, RunSlot> slots, Guid? parent)
+    {
+        var passedThrough = new List<Guid>();
+        var slot = parent is { } from ? slots[from] : null;
+        while (slot is { Output: SlotOutput.Held or SlotOutput.Released or SlotOutput.Paused, Payload.Parent: { } before }
+               && slots.TryGetValue(before, out var beforeSlot))
+        {
+            passedThrough.Add(before);
+            slot = beforeSlot;
+        }
+        return passedThrough;
     }
 }
 

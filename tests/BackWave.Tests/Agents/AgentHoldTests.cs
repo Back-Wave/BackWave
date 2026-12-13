@@ -59,7 +59,7 @@ public sealed class AgentHoldTests
             {
                 if (liftFirst)
                 {
-                    await host.Harness.Store.LiftControlAsync(disable.ControlId, "bob", host.Harness.Now);
+                    await host.Harness.Store.LiftControlAsync(disable.ControlId, "bob", null, host.Harness.Now);
                     return await hold();
                 }
                 var held = await hold();
@@ -87,7 +87,7 @@ public sealed class AgentHoldTests
         {
             AroundHold = async hold =>
             {
-                await host.Harness.Store.LiftControlAsync(disable.ControlId, "bob", host.Harness.Now);
+                await host.Harness.Store.LiftControlAsync(disable.ControlId, "bob", null, host.Harness.Now);
                 await hold();
                 throw new TimeoutException("The worker died after the hold.");
             },
@@ -327,15 +327,224 @@ public sealed class AgentHoldTests
         Assert.Equal(["docs: completed with docs result", "web: completed with web result"], found[1..]);
     }
 
+    [Theory]
+    [InlineData(ControlVerb.Disable)]
+    [InlineData(ControlVerb.Quarantine)]
+    public async Task ALiftOrARelease_ResumesTheHeldRuns_FromItsSweep_EvenWhenTheOperatorCannotScanTheHolds(ControlVerb verb)
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runs = new[]
+        {
+            await host.Agents.StartAsync<TickerAgent, TickState>(new TickState(0, 2)),
+            await host.Agents.StartAsync<TickerAgent, TickState>(new TickState(0, 2)),
+        };
+        await host.Harness.RunDueAsync();
+        var control = await host.Operator.ApplyControlAsync(Control(verb, AgentControlScope.Global));
+        await host.DrainAsync();
+        var store = new HookedHoldStore(host.Harness.Store) { FailHoldScans = true };
+        var @operator = new BackWaveOperator(store, host.Harness.Client.Clock).Agents(host.Services);
+
+        var lifted = verb == ControlVerb.Quarantine
+            ? await @operator.ReleaseQuarantineAsync(control.ControlId, "bob")
+            : await @operator.LiftControlAsync(control.ControlId, "bob");
+        await host.DrainAsync();
+
+        Assert.Equal(ControlLiftResult.Lifted, lifted);
+        foreach (var run in runs)
+        {
+            Assert.Equal(AgentRunStatus.Completed, (await host.Agents.GetRunAsync(run))!.Status);
+        }
+        Assert.Equal(6, host.Log.Notes.Count);
+    }
+
+    [Fact]
+    public async Task ALiftOfAGlobalDisable_ResumesEveryHeldRun_PastOnePageOfHolds()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runs = new List<Guid>();
+        for (var i = 0; i < 150; i++)
+        {
+            runs.Add(await host.Agents.StartAsync<TickerAgent, TickState>(new TickState(0, 1)));
+        }
+        await host.Harness.RunDueAsync();
+        var disable = await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Global));
+        await host.DrainAsync();
+        Assert.Equal(150, (await host.Harness.Store.FindControlHoldsAsync(disable.ControlId, host.Harness.Now, null, 1_000)).Count);
+
+        await host.Operator.LiftControlAsync(disable.ControlId, "bob");
+        await host.DrainAsync();
+
+        foreach (var run in runs)
+        {
+            Assert.Equal(AgentRunStatus.Completed, (await host.Agents.GetRunAsync(run))!.Status);
+        }
+        Assert.Equal(300, host.Log.Notes.Count);
+    }
+
+    [Theory]
+    [InlineData(ControlVerb.Disable, AgentWaitReason.Paused)]
+    [InlineData(ControlVerb.Quarantine, AgentWaitReason.Quarantined)]
+    public async Task ARunWaitingForASignal_ReadsHeld_AsSoonAsAControlHoldsIt(ControlVerb verb, AgentWaitReason reason)
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<ApproverAgent, ApprovalState>(Forever);
+        await host.DrainAsync();
+        Assert.Equal(AgentWaitReason.Signal, (await host.Agents.GetRunAsync(runId))!.Wait!.Reason);
+
+        await host.Operator.ApplyControlAsync(Control(verb, AgentControlScope.Run(runId)));
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Waiting, run.Status);
+        Assert.Equal(new AgentWait(reason, null), run.Wait);
+    }
+
+    [Fact]
+    public async Task AnExecutionCancel_OnTheSlotThatHoldsAQuarantinedRun_CancelsTheRun()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<TickerAgent, TickState>(new TickState(0, 2));
+        await host.Harness.RunDueAsync();
+        var quarantine = await host.Operator.ApplyControlAsync(Control(ControlVerb.Quarantine, AgentControlScope.Run(runId)));
+        await host.DrainAsync();
+        var holding = Assert.Single(await host.Harness.Store.ListHoldsAsync(runId)).DecidingSlotId;
+
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Cancel, AgentControlScope.Execution(holding)));
+        await host.DrainAsync();
+
+        Assert.Equal(AgentRunStatus.Cancelled, (await host.Agents.GetRunAsync(runId))!.Status);
+        await host.Operator.ReleaseQuarantineAsync(quarantine.ControlId, "carol");
+        await host.DrainAsync();
+        Assert.Equal(AgentRunStatus.Cancelled, (await host.Agents.GetRunAsync(runId))!.Status);
+        Assert.Equal(["tick 0"], host.Log.Notes);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ADisableAndAQuarantine_HoldTheRunUntilBothEnd_InEitherOrder(bool releaseFirst)
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<TickerAgent, TickState>(new TickState(0, 2));
+        await host.Harness.RunDueAsync();
+        var disable = await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Run(runId)));
+        var quarantine = await host.Operator.ApplyControlAsync(Control(ControlVerb.Quarantine, AgentControlScope.Run(runId)));
+        await host.DrainAsync();
+        Assert.Equal(AgentWaitReason.Quarantined, (await host.Agents.GetRunAsync(runId))!.Wait!.Reason);
+        var slots = (await host.SlotsAsync(runId)).Count;
+
+        if (releaseFirst)
+        {
+            await host.Operator.ReleaseQuarantineAsync(quarantine.ControlId, "carol");
+            await host.DrainAsync();
+            Assert.Equal(AgentWaitReason.Paused, (await host.Agents.GetRunAsync(runId))!.Wait!.Reason);
+            Assert.Equal(slots + 1, (await host.SlotsAsync(runId)).Count);
+            await host.Operator.LiftControlAsync(disable.ControlId, "bob");
+        }
+        else
+        {
+            await host.Operator.LiftControlAsync(disable.ControlId, "bob");
+            await host.DrainAsync();
+            Assert.Equal(AgentWaitReason.Quarantined, (await host.Agents.GetRunAsync(runId))!.Wait!.Reason);
+            Assert.Equal(slots, (await host.SlotsAsync(runId)).Count);
+            await host.Operator.ReleaseQuarantineAsync(quarantine.ControlId, "carol");
+        }
+        Assert.Equal(["tick 0"], host.Log.Notes);
+        await host.DrainAsync();
+
+        Assert.Equal(AgentRunStatus.Completed, (await host.Agents.GetRunAsync(runId))!.Status);
+        Assert.Equal(ThreeTicks, host.Log.Notes);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ACancelWhileTheRunIsHeld_EndsItCancelled_AndALaterReleaseRunsNothing(bool global)
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<TickerAgent, TickState>(new TickState(0, 2));
+        await host.Harness.RunDueAsync();
+        var quarantine = await host.Operator.ApplyControlAsync(Control(ControlVerb.Quarantine, AgentControlScope.Run(runId)));
+        await host.DrainAsync();
+
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Cancel, global ? AgentControlScope.Global : AgentControlScope.Run(runId)));
+        await host.DrainAsync();
+        Assert.Equal(AgentRunStatus.Cancelled, (await host.Agents.GetRunAsync(runId))!.Status);
+
+        await host.Operator.ReleaseQuarantineAsync(quarantine.ControlId, "carol");
+        await host.DrainAsync();
+        Assert.Equal(AgentRunStatus.Cancelled, (await host.Agents.GetRunAsync(runId))!.Status);
+        Assert.Equal(["tick 0"], host.Log.Notes);
+    }
+
+    [Fact]
+    public async Task ARunDrainWhileTheRunIsHeld_KeepsItPaused_AndEndsItDrainedAfterTheLift()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<TickerAgent, TickState>(new TickState(0, 2));
+        await host.Harness.RunDueAsync();
+        var disable = await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Run(runId)));
+        await host.DrainAsync();
+
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Drain, AgentControlScope.Run(runId)));
+        await host.DrainAsync();
+        Assert.Equal(new AgentWait(AgentWaitReason.Paused, null), (await host.Agents.GetRunAsync(runId))!.Wait);
+
+        await host.Operator.LiftControlAsync(disable.ControlId, "bob");
+        await host.DrainAsync();
+        Assert.Equal(AgentRunStatus.Drained, (await host.Agents.GetRunAsync(runId))!.Status);
+        Assert.Equal(["tick 0"], host.Log.Notes);
+    }
+
+    [Fact]
+    public async Task TheOperator_RefusesAStoreWithoutASignalInbox_BeforeItLiftsAnything()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var disable = await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Global));
+        var store = new ControlsOnlyStore(host.Harness.Store);
+
+        var refused = Assert.Throws<InvalidOperationException>(() => new BackWaveOperator(store, host.Harness.Client.Clock).Agents(host.Services));
+
+        Assert.Contains(nameof(ISignalInboxStore), refused.Message);
+        Assert.Null((await host.Harness.Store.GetControlAsync(disable.ControlId))!.LiftedAt);
+    }
+
     private static Task ReportSuccessAsync(AgentTestHost host, OrphanAttempt attempt)
         => host.Harness.Store.ReportOutcomeAsync(
             attempt.Job.JobId, attempt.WorkerId, attempt.Job.Attempt, new JobOutcome.Success(), host.Harness.Now, output: attempt.Output).AsTask();
 
-    /// <summary>The In-Memory store, with a hook around every control hold, so a test can commit a lift on either side of it.</summary>
+    /// <summary>A store that keeps controls but no signal inbox.</summary>
+    private sealed class ControlsOnlyStore(InMemoryJobStore inner) : DelegatingJobStore(inner), IAgentControlStore
+    {
+        public ValueTask<ControlApplyResult> ApplyControlAsync(
+            NewControl control, NewJob? job, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            => inner.ApplyControlAsync(control, job, now, transaction, cancellationToken);
+
+        public ValueTask<ControlLiftResult> LiftControlAsync(
+            Guid controlId, string actor, NewJob? job, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            => inner.LiftControlAsync(controlId, actor, job, now, transaction, cancellationToken);
+
+        public ValueTask<ControlSet> ReadControlsAsync(CancellationToken cancellationToken = default) => inner.ReadControlsAsync(cancellationToken);
+
+        public ValueTask<long> ReadControlEpochAsync(CancellationToken cancellationToken = default) => inner.ReadControlEpochAsync(cancellationToken);
+
+        public ValueTask<ControlRow?> GetControlAsync(Guid controlId, CancellationToken cancellationToken = default)
+            => inner.GetControlAsync(controlId, cancellationToken);
+
+        public ValueTask<int> DeleteOrphanedControlsAsync(CancellationToken cancellationToken = default)
+            => inner.DeleteOrphanedControlsAsync(cancellationToken);
+    }
+
+    /// <summary>
+    /// The In-Memory store, with a hook around every control hold, so a test can commit a lift on either side of it,
+    /// and a switch that fails every scan for the holds of a control.
+    /// </summary>
     private sealed class HookedHoldStore(InMemoryJobStore inner)
         : DelegatingJobStore(inner), IStateBlobStore, IRunIndexStore, ISignalInboxStore, IAgentControlStore
     {
-        public required Func<Func<Task<WaitDecision>>, Task<WaitDecision>> AroundHold { get; init; }
+        public Func<Func<Task<WaitDecision>>, Task<WaitDecision>> AroundHold { get; init; } = hold => hold();
+
+        /// <summary>Fails every scan for the holds of a control, as a database that went down after the lift would.</summary>
+        public bool FailHoldScans { get; init; }
 
         public async ValueTask<WaitDecision> HoldAsync(
             ControlHoldRequest request, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
@@ -343,7 +552,9 @@ public sealed class AgentHoldTests
 
         public ValueTask<IReadOnlyList<RunHold>> FindControlHoldsAsync(
             Guid controlId, DateTimeOffset now, Guid? after, int limit, CancellationToken cancellationToken = default)
-            => inner.FindControlHoldsAsync(controlId, now, after, limit, cancellationToken);
+            => FailHoldScans
+                ? throw new TimeoutException("The database did not answer.")
+                : inner.FindControlHoldsAsync(controlId, now, after, limit, cancellationToken);
 
         public ValueTask<WorkflowEnqueueResult> StartRunAsync(
             WorkflowDefinition workflow, DateTimeOffset now, ReadOnlyMemory<byte> stateAddress, ReadOnlyMemory<byte> state,
@@ -379,8 +590,8 @@ public sealed class AgentHoldTests
             => inner.ApplyControlAsync(control, job, now, transaction, cancellationToken);
 
         public ValueTask<ControlLiftResult> LiftControlAsync(
-            Guid controlId, string actor, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
-            => inner.LiftControlAsync(controlId, actor, now, transaction, cancellationToken);
+            Guid controlId, string actor, NewJob? job, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            => inner.LiftControlAsync(controlId, actor, job, now, transaction, cancellationToken);
 
         public ValueTask<ControlSet> ReadControlsAsync(CancellationToken cancellationToken = default) => inner.ReadControlsAsync(cancellationToken);
 

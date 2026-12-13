@@ -31,7 +31,7 @@ public sealed class AgentOperator
     internal AgentOperator(IJobStore store, TimeProvider clock, AgentCatalog catalog)
     {
         _store = store;
-        _controls = store as IAgentControlStore ?? throw AgentCatalog.MissingCapability(store);
+        _controls = AgentCatalog.HasCapabilities(store) ? (IAgentControlStore)store : throw AgentCatalog.MissingCapability(store);
         _clock = clock;
         _catalog = catalog;
     }
@@ -94,10 +94,11 @@ public sealed class AgentOperator
     }
 
     /// <summary>
-    /// Lifts a disable, a drain, or a cancel. A lifted disable then moves the held slot of every run it paused
-    /// to now, so each run resumes once; a run that paused while the lift committed resumes itself. A lifted
+    /// Lifts a disable, a drain, or a cancel. The lift of a disable enqueues, in its own transaction, the sweep
+    /// that moves the held slot of every run the disable paused to now, so each run resumes once, also when
+    /// this process stops after the lift; a run that paused while the lift committed resumes itself. A lifted
     /// scope cancel stops refusing new starts; runs it cancelled stay cancelled. Lifting a control that is
-    /// already lifted changes nothing, except that a disable resumes any run it still holds.
+    /// already lifted changes nothing.
     /// </summary>
     /// <param name="controlId">The control to lift.</param>
     /// <param name="actor">Who lifts it.</param>
@@ -122,20 +123,19 @@ public sealed class AgentOperator
             throw new InvalidOperationException(
                 $"Control {controlId} is a {row.Verb}, which is never lifted. A revoke ends only with a new grant, and a quarantine only with a release.");
         }
-        var lifted = await _controls.LiftControlAsync(controlId, actor, _clock.GetUtcNow(), cancellationToken: cancellationToken).ConfigureAwait(false);
+        var now = _clock.GetUtcNow();
+        var resume = row.Verb == ControlVerb.Disable ? AgentControlSweep.ResumePass(controlId, _catalog.Queue, now) : null;
+        var lifted = await _controls.LiftControlAsync(controlId, actor, resume, now, cancellationToken: cancellationToken).ConfigureAwait(false);
         AgentControlSnapshot.For(_controls).Invalidate(await _controls.ReadControlEpochAsync(cancellationToken).ConfigureAwait(false));
-        if (row.Verb == ControlVerb.Disable)
-        {
-            await ResumeHeldRunsAsync(controlId, actor, cancellationToken).ConfigureAwait(false);
-        }
         return lifted;
     }
 
     /// <summary>
-    /// Ends a quarantine: lifts it, then moves the held slot of every run it froze to now, so each run resumes
-    /// once and takes the signals posted meanwhile, in order. A run that froze while the release committed
-    /// resumes itself. Releasing a quarantine that is already released changes nothing, except that it
-    /// resumes any run the quarantine still holds. Only this call ends a quarantine.
+    /// Ends a quarantine: lifts it and enqueues, in the same transaction, the sweep that moves the held slot of
+    /// every run it froze to now, so each run resumes once, also when this process stops after the release.
+    /// Each run then takes the signals posted meanwhile, in order, while they have not expired
+    /// (<see cref="AgentsBuilder.SignalRetention"/>). A run that froze while the release committed resumes
+    /// itself. Releasing a quarantine that is already released changes nothing. Only this call ends a quarantine.
     /// </summary>
     /// <param name="controlId">The quarantine to release.</param>
     /// <param name="actor">Who releases it.</param>
@@ -161,27 +161,11 @@ public sealed class AgentOperator
         {
             throw new InvalidOperationException($"Control {controlId} is a {row.Verb}, not a quarantine. Lift it with LiftControlAsync.");
         }
-        var released = await _controls.LiftControlAsync(controlId, actor, _clock.GetUtcNow(), cancellationToken: cancellationToken).ConfigureAwait(false);
+        var now = _clock.GetUtcNow();
+        var released = await _controls.LiftControlAsync(controlId, actor, AgentControlSweep.ResumePass(controlId, _catalog.Queue, now), now, cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
         AgentControlSnapshot.For(_controls).Invalidate(await _controls.ReadControlEpochAsync(cancellationToken).ConfigureAwait(false));
-        await ResumeHeldRunsAsync(controlId, actor, cancellationToken).ConfigureAwait(false);
         return released;
-    }
-
-    /// <summary>Moves to now the held slot of every run that <paramref name="controlId"/> holds.</summary>
-    private async ValueTask ResumeHeldRunsAsync(Guid controlId, string actor, CancellationToken cancellationToken)
-    {
-        var inbox = (ISignalInboxStore)_store;
-        Guid? after = null;
-        while (await inbox.FindControlHoldsAsync(controlId, _clock.GetUtcNow(), after, PageSize, cancellationToken).ConfigureAwait(false)
-               is { Count: > 0 } page)
-        {
-            foreach (var hold in page)
-            {
-                var now = _clock.GetUtcNow();
-                await _store.RescheduleAsync(hold.SuccessorJobId, now, actor, now, cancellationToken: cancellationToken).ConfigureAwait(false);
-            }
-            after = page[^1].DecidingSlotId;
-        }
     }
 
     /// <summary>Reads every active control.</summary>
@@ -363,7 +347,10 @@ public static class AgentOperatorExtensions
     /// <param name="operator">The operator.</param>
     /// <param name="services">The service provider that <c>UseAgents</c> registered into.</param>
     /// <returns>The agent operator.</returns>
-    /// <exception cref="InvalidOperationException">The operator's store does not keep agent controls.</exception>
+    /// <exception cref="InvalidOperationException">
+    /// The operator's store lacks a capability BackWave Agents needs: state blobs, the run index, the signal
+    /// inbox, or agent controls.
+    /// </exception>
     public static AgentOperator Agents(this BackWaveOperator @operator, IServiceProvider services)
         => new(@operator.Store, @operator.Clock, services.GetRequiredService<AgentCatalog>());
 }

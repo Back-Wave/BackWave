@@ -105,8 +105,9 @@ public abstract partial class ConformanceSuite
     }
 
     /// <summary>
-    /// Certifies that a lift marks the row lifted with who and when, moves the epoch, and drops it from the
-    /// active read. A second lift is AlreadyLifted and an unknown id NotFound; neither moves the epoch.
+    /// Certifies that a lift marks the row lifted with who and when, moves the epoch, enqueues its job, and
+    /// drops the row from the active read. A second lift is AlreadyLifted and an unknown id NotFound; neither
+    /// moves the epoch or enqueues its job.
     /// </summary>
     [Fact]
     public async Task Clause_5_18_AgentControls_ALift_MovesTheEpoch_AndOnlyOnce()
@@ -119,20 +120,25 @@ public abstract partial class ConformanceSuite
         var control = Control();
         await controls.ApplyControlAsync(control, null, T0);
 
-        Assert.Equal(ControlLiftResult.Lifted, await controls.LiftControlAsync(control.ControlId, "bob", T0.AddMinutes(1)));
-        Assert.Equal(ControlLiftResult.AlreadyLifted, await controls.LiftControlAsync(control.ControlId, "carol", T0.AddMinutes(2)));
-        Assert.Equal(ControlLiftResult.NotFound, await controls.LiftControlAsync(Guid.NewGuid(), "carol", T0.AddMinutes(2)));
+        var (liftJob, repeatJob, unknownJob) = (Job(), Job(), Job());
+
+        Assert.Equal(ControlLiftResult.Lifted, await controls.LiftControlAsync(control.ControlId, "bob", liftJob, T0.AddMinutes(1)));
+        Assert.Equal(ControlLiftResult.AlreadyLifted, await controls.LiftControlAsync(control.ControlId, "carol", repeatJob, T0.AddMinutes(2)));
+        Assert.Equal(ControlLiftResult.NotFound, await controls.LiftControlAsync(Guid.NewGuid(), "carol", unknownJob, T0.AddMinutes(2)));
 
         var read = await controls.ReadControlsAsync();
         Assert.Equal(2, read.Epoch);
         Assert.Empty(read.Active);
         var lifted = (await controls.GetControlAsync(control.ControlId))!;
         Assert.Equal((T0.AddMinutes(1), "bob", 1L), (lifted.LiftedAt!.Value, lifted.LiftedBy!, lifted.Epoch));
+        Assert.NotNull(await store.GetJobAsync(liftJob.JobId));
+        Assert.Null(await store.GetJobAsync(repeatJob.JobId));
+        Assert.Null(await store.GetJobAsync(unknownJob.JobId));
     }
 
     /// <summary>
-    /// Certifies that the job an apply carries is enqueued in the apply's transaction: present after an apply,
-    /// and with a caller transaction, the row, the epoch, and the job all commit or all roll back.
+    /// Certifies that the job an apply or a lift carries is enqueued in its transaction: present after an
+    /// apply, and with a caller transaction, the row, the epoch, and the jobs all commit or all roll back.
     /// </summary>
     [Fact]
     public async Task Clause_5_18_AgentControls_TheApplysJob_AndTheCallersTransaction_CommitWithTheRow()
@@ -151,19 +157,20 @@ public abstract partial class ConformanceSuite
         }
 
         var rolledBack = Control();
-        var rolledBackJob = Job();
+        var (rolledBackJob, rolledBackLiftJob) = (Job(), Job());
         using (var transaction = BeginTransaction(store))
         {
             Assert.Equal(ControlApplyResult.Applied, await controls.ApplyControlAsync(rolledBack, rolledBackJob, T0, transaction));
-            Assert.Equal(ControlLiftResult.Lifted, await controls.LiftControlAsync(rolledBack.ControlId, "bob", T0, transaction));
+            Assert.Equal(ControlLiftResult.Lifted, await controls.LiftControlAsync(rolledBack.ControlId, "bob", rolledBackLiftJob, T0, transaction));
             transaction.Rollback();
         }
         Assert.Null(await controls.GetControlAsync(rolledBack.ControlId));
         Assert.Null(await store.GetJobAsync(rolledBackJob.JobId));
+        Assert.Null(await store.GetJobAsync(rolledBackLiftJob.JobId));
         Assert.Equal(1, await controls.ReadControlEpochAsync());
 
         var committed = Control();
-        var committedJob = Job();
+        var (committedJob, committedLiftJob) = (Job(), Job());
         using (var transaction = BeginTransaction(store))
         {
             Assert.Equal(ControlApplyResult.Applied, await controls.ApplyControlAsync(committed, committedJob, T0, transaction));
@@ -172,6 +179,23 @@ public abstract partial class ConformanceSuite
         Assert.NotNull(await controls.GetControlAsync(committed.ControlId));
         Assert.NotNull(await store.GetJobAsync(committedJob.JobId));
         Assert.Equal(2, await controls.ReadControlEpochAsync());
+
+        var liftedInTransaction = (await controls.GetControlAsync(committed.ControlId))!.ControlId;
+        using (var transaction = BeginTransaction(store))
+        {
+            Assert.Equal(ControlLiftResult.Lifted, await controls.LiftControlAsync(liftedInTransaction, "bob", committedLiftJob, T0, transaction));
+            transaction.Rollback();
+        }
+        Assert.Null((await controls.GetControlAsync(liftedInTransaction))!.LiftedAt);
+        Assert.Null(await store.GetJobAsync(committedLiftJob.JobId));
+        using (var transaction = BeginTransaction(store))
+        {
+            Assert.Equal(ControlLiftResult.Lifted, await controls.LiftControlAsync(liftedInTransaction, "bob", committedLiftJob, T0, transaction));
+            transaction.Commit();
+        }
+        Assert.NotNull((await controls.GetControlAsync(liftedInTransaction))!.LiftedAt);
+        Assert.NotNull(await store.GetJobAsync(committedLiftJob.JobId));
+        Assert.Equal(3, await controls.ReadControlEpochAsync());
     }
 
     /// <summary>

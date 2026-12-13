@@ -656,8 +656,8 @@ public sealed class AgentControlTests
             => inner.ApplyControlAsync(control, job, now, transaction, cancellationToken);
 
         public ValueTask<ControlLiftResult> LiftControlAsync(
-            Guid controlId, string actor, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
-            => inner.LiftControlAsync(controlId, actor, now, transaction, cancellationToken);
+            Guid controlId, string actor, NewJob? job, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            => inner.LiftControlAsync(controlId, actor, job, now, transaction, cancellationToken);
 
         public ValueTask<long> ReadControlEpochAsync(CancellationToken cancellationToken = default) => inner.ReadControlEpochAsync(cancellationToken);
 
@@ -723,8 +723,8 @@ public sealed class AgentControlTests
             => inner.ApplyControlAsync(control, job, now, transaction, cancellationToken);
 
         public ValueTask<ControlLiftResult> LiftControlAsync(
-            Guid controlId, string actor, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
-            => inner.LiftControlAsync(controlId, actor, now, transaction, cancellationToken);
+            Guid controlId, string actor, NewJob? job, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            => inner.LiftControlAsync(controlId, actor, job, now, transaction, cancellationToken);
 
         public ValueTask<ControlSet> ReadControlsAsync(CancellationToken cancellationToken = default) => inner.ReadControlsAsync(cancellationToken);
 
@@ -751,8 +751,8 @@ public sealed class AgentControlTests
             => inner.ApplyControlAsync(control, job, now, transaction, cancellationToken);
 
         public ValueTask<ControlLiftResult> LiftControlAsync(
-            Guid controlId, string actor, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
-            => inner.LiftControlAsync(controlId, actor, now, transaction, cancellationToken);
+            Guid controlId, string actor, NewJob? job, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            => inner.LiftControlAsync(controlId, actor, job, now, transaction, cancellationToken);
 
         public ValueTask<ControlSet> ReadControlsAsync(CancellationToken cancellationToken = default) => inner.ReadControlsAsync(cancellationToken);
 

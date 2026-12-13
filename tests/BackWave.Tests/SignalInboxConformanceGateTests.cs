@@ -54,6 +54,9 @@ public sealed class SignalInboxConformanceGateTests
         FindsAHoldWhoseSuccessorIsDue,
         HoldsWithoutALiveSuccessor,
         IgnoresTheCallersTransactionForAHold,
+        IgnoresTheScanCursor,
+        HoldsForACancelRequestedSlot,
+        PurgesTheEndedMembersOfAHeldRun,
     }
 
     private static readonly Dictionary<string, Func<ConformanceSuite, Task>> Clauses = new()
@@ -123,6 +126,10 @@ public sealed class SignalInboxConformanceGateTests
         { Fault.FindsAHoldWhoseSuccessorIsDue, "control hold scan" },
         { Fault.HoldsWithoutALiveSuccessor, "held purge" },
         { Fault.IgnoresTheCallersTransactionForAHold, "control hold transaction" },
+        { Fault.IgnoresTheScanCursor, "control hold scan" },
+        { Fault.HoldsForACancelRequestedSlot, "live control hold" },
+        { Fault.PurgesTheEndedMembersOfAHeldRun, "held purge" },
+        { Fault.DeletesRowsWhileTheRunWaits, "held purge" },
     };
 
     public static TheoryData<string> EveryClause => [.. Clauses.Keys];
@@ -393,13 +400,17 @@ public sealed class SignalInboxConformanceGateTests
             {
                 case Fault.AcceptsAWaitReasonForAControlHold when request.Reason == HoldReason.Wait:
                     return await memory.HoldAsync(request with { Reason = HoldReason.Paused }, now, inner, cancellationToken);
-                case Fault.HoldsAgainOnEveryCall or Fault.HoldsOverAnEarlierClaim or Fault.HoldsForASlotThatIsNotLeased:
+                case Fault.HoldsAgainOnEveryCall or Fault.HoldsOverAnEarlierClaim or Fault.HoldsForASlotThatIsNotLeased
+                    or Fault.HoldsForACancelRequestedSlot:
                     var decided = await memory.HoldAsync(request, now, inner, cancellationToken);
                     return (fault, decided) switch
                     {
                         (Fault.HoldsAgainOnEveryCall, WaitDecision.Held { Hold: var earlier }) when earlier.ControlId != request.ControlId
                             => Shadow(request, now),
                         (Fault.HoldsOverAnEarlierClaim, WaitDecision.Claimed) or (Fault.HoldsForASlotThatIsNotLeased, WaitDecision.NotLive)
+                            => Shadow(request, now),
+                        (Fault.HoldsForACancelRequestedSlot, WaitDecision.RunEnded)
+                            when await memory.GetJobAsync(request.SlotId, cancellationToken) is { CancelRequested: true }
                             => Shadow(request, now),
                         _ => decided,
                     };
@@ -423,6 +434,10 @@ public sealed class SignalInboxConformanceGateTests
         public async ValueTask<IReadOnlyList<RunHold>> FindControlHoldsAsync(
             Guid controlId, DateTimeOffset now, Guid? after, int limit, CancellationToken cancellationToken = default)
         {
+            if (fault is Fault.IgnoresTheScanCursor)
+            {
+                return await memory.FindControlHoldsAsync(controlId, now, null, limit, cancellationToken);
+            }
             if (fault is not (Fault.FindsHoldsOfEveryControl or Fault.FindsAHoldWhoseSuccessorIsDue))
             {
                 return await memory.FindControlHoldsAsync(controlId, now, after, limit, cancellationToken);
@@ -491,6 +506,14 @@ public sealed class SignalInboxConformanceGateTests
                 }
                 return [.. holds, .. _shadowHolds.Where(h => h.WorkflowId == workflowId)];
             }
+        }
+
+        async ValueTask<WorkflowGraph?> IJobStore.GetWorkflowAsync(Guid workflowId, CancellationToken cancellationToken)
+        {
+            var graph = await memory.GetWorkflowAsync(workflowId, cancellationToken);
+            return fault == Fault.PurgesTheEndedMembersOfAHeldRun && _purged && graph is not null
+                ? graph with { Members = [.. graph.Members.Where(m => !m.State.IsTerminal())] }
+                : graph;
         }
 
         ValueTask<int> IJobStore.PurgeTerminalAsync(
