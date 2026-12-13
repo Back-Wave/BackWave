@@ -1792,10 +1792,10 @@ internal sealed class Simulator(SimulationOptions options, FaultPlan? faultPlan 
     }
 
     /// <summary>
-    /// The jobs with a pending cancel request whose lease has lapsed by <paramref name="now"/> in the
-    /// swept <paramref name="queues"/>: the ones the sweep may reach. Drops jobs that have ended.
+    /// The Leased jobs with a pending cancel request that <paramref name="reachable"/> selects: the ones
+    /// an expiry sweep or a hand-back may end. Drops jobs that have ended.
     /// </summary>
-    private List<Guid> LapsedLeasesWithACancel(DateTimeOffset now, IReadOnlyList<string> queues)
+    private List<Guid> LeasesWithACancel(Func<JobRecord, bool> reachable)
     {
         var due = new List<Guid>();
         foreach (var jobId in _cancelRequested.ToList())
@@ -1805,7 +1805,7 @@ internal sealed class Simulator(SimulationOptions options, FaultPlan? faultPlan 
             {
                 _cancelRequested.Remove(jobId);
             }
-            else if (job is { State: JobState.Leased, CancelRequested: true } && job.LeaseExpiry <= now && queues.Contains(job.Queue))
+            else if (job is { State: JobState.Leased, CancelRequested: true } && reachable(job))
             {
                 due.Add(jobId);
             }
@@ -1814,18 +1814,19 @@ internal sealed class Simulator(SimulationOptions options, FaultPlan? faultPlan 
     }
 
     /// <summary>
-    /// Expiry-Honors-Cancel: a sweep either leaves a lapsed lease with a pending cancel Leased (it did
-    /// not reach the row) or ends the job Cancelled. A retry would run the job again after the cancel.
+    /// Lease-End-Honors-Cancel: a lease with a pending cancel that ends by <paramref name="how"/> ends
+    /// Cancelled, or stays Leased when the call did not reach the row. A retry would run the job again
+    /// after the cancel.
     /// </summary>
-    private void CheckExpiryHonorsCancel(List<Guid> cancelsDue)
+    private void CheckLeaseEndHonorsCancel(List<Guid> cancelsDue, string how)
     {
         foreach (var jobId in cancelsDue)
         {
             var job = Get(_store.GetJobAsync(jobId))!;
             Invariant(
-                InvariantId.ExpiryHonorsCancel,
+                InvariantId.LeaseEndHonorsCancel,
                 job.State is JobState.Leased or JobState.Cancelled,
-                $"job {jobId} had a pending cancel and a lapsed lease, and the expiry sweep moved it to {job.State}");
+                $"job {jobId} had a pending cancel, and {how} moved it to {job.State}");
         }
     }
 
@@ -2020,9 +2021,10 @@ internal sealed class Simulator(SimulationOptions options, FaultPlan? faultPlan 
                     // Migration-Liveness Oracle must then flag the stranded job. Real regimes always sweep.
                     if (!options.SabotageMigrationSweep)
                     {
-                        var cancelsDue = LapsedLeasesWithACancel(NodeNow(nodeIndex), expire.Queues);
-                        _leasesExpired += Get(_nodeFaulty[nodeIndex].ExpireLeasesAsync(NodeNow(nodeIndex), expire.MaxJobs, expire.Queues, expire.Disposition));
-                        CheckExpiryHonorsCancel(cancelsDue);
+                        var sweepNow = NodeNow(nodeIndex);
+                        var cancelsDue = LeasesWithACancel(job => job.LeaseExpiry <= sweepNow && expire.Queues.Contains(job.Queue));
+                        _leasesExpired += Get(_nodeFaulty[nodeIndex].ExpireLeasesAsync(sweepNow, expire.MaxJobs, expire.Queues, expire.Disposition));
+                        CheckLeaseEndHonorsCancel(cancelsDue, "the expiry sweep");
                     }
                     break;
 
@@ -2396,6 +2398,10 @@ internal sealed class Simulator(SimulationOptions options, FaultPlan? faultPlan 
         {
             _cooperativeCancels++;
         }
+        if (result == OutcomeResult.Applied && outcome is JobOutcome.Failure && pre is { CancelRequested: true })
+        {
+            CheckLeaseEndHonorsCancel([jobId], "a failed attempt");
+        }
     }
 
     /// <summary>Drives one node event, absorbing a transient store fault as a retry-next-tick no-op.</summary>
@@ -2723,9 +2729,12 @@ internal sealed class Simulator(SimulationOptions options, FaultPlan? faultPlan 
         {
             try
             {
+                var workerId = $"node-{nodeIndex}";
+                var cancelsDue = LeasesWithACancel(job => job.LeaseOwner == workerId);
                 _leasesRelinquished += Get(_nodeFaulty[nodeIndex].RelinquishLeasesAsync(
-                    $"node-{nodeIndex}", _now, _retryPolicy.ToDisposition()));
+                    workerId, _now, _retryPolicy.ToDisposition()));
                 node.RelinquishLanded = true;
+                CheckLeaseEndHonorsCancel(cancelsDue, "the clean-stop hand-back");
             }
             catch (SimTransientFault)
             {
