@@ -30,7 +30,7 @@ public interface IAgentClient
     /// </exception>
     ValueTask<AgentRun?> GetRunAsync(Guid runId, CancellationToken cancellationToken = default);
 
-    /// <summary>Reads the run until it is no longer <see cref="AgentRunStatus.Running"/>.</summary>
+    /// <summary>Reads the run until it ends: until it is neither <see cref="AgentRunStatus.Running"/> nor <see cref="AgentRunStatus.Waiting"/>.</summary>
     /// <param name="runId">The run to wait for.</param>
     /// <param name="pollInterval">How long to wait between reads. Defaults to 1 second.</param>
     /// <param name="cancellationToken">Stops the wait.</param>
@@ -60,6 +60,9 @@ public enum AgentRunStatus
     /// <summary>A node is due or running.</summary>
     Running,
 
+    /// <summary>The run waits, for the reason in <see cref="AgentRun.Wait"/>, and needs no worker until then.</summary>
+    Waiting,
+
     /// <summary>A node completed the run.</summary>
     Completed,
 
@@ -70,10 +73,23 @@ public enum AgentRunStatus
     Cancelled,
 }
 
-/// <summary>One node execution of a run: the slot that ran it and the node.</summary>
+/// <summary>Why a run waits.</summary>
+public enum AgentWaitReason
+{
+    /// <summary>A node delayed the run.</summary>
+    Delay,
+}
+
+/// <summary>What a waiting run waits for.</summary>
+/// <param name="Reason">Why it waits.</param>
+/// <param name="Until">When the wait ends.</param>
+public sealed record AgentWait(AgentWaitReason Reason, DateTimeOffset Until);
+
+/// <summary>One node execution of a run: the slot that ran it, the node, and the fan-out branch it ran in.</summary>
 /// <param name="ExecutionId">The node execution, the same across its attempts.</param>
 /// <param name="Node">The node it ran.</param>
-public sealed record AgentNodeExecution(Guid ExecutionId, string Node);
+/// <param name="Branch">The fan-out branch it ran as, or null on the run's main chain.</param>
+public sealed record AgentNodeExecution(Guid ExecutionId, string Node, string? Branch = null);
 
 /// <summary>A run as committed so far.</summary>
 public sealed record AgentRun
@@ -96,7 +112,10 @@ public sealed record AgentRun
     /// <summary>Why the run failed, when <see cref="Status"/> is <see cref="AgentRunStatus.Failed"/>.</summary>
     public string? FailureReason { get; init; }
 
-    /// <summary>Every node execution so far, first to last.</summary>
+    /// <summary>What the run waits for, when <see cref="Status"/> is <see cref="AgentRunStatus.Waiting"/>.</summary>
+    public AgentWait? Wait { get; init; }
+
+    /// <summary>Every node execution so far, first to last. A fan-out's branches come before its join node.</summary>
     public required IReadOnlyList<AgentNodeExecution> History { get; init; }
 
     /// <summary>The latest committed state, as JSON. Deserialize it with the agent's state type.</summary>
@@ -140,7 +159,6 @@ internal sealed class AgentClient(IJobStore store, TimeProvider clock, AgentCata
         {
             return null;
         }
-        var members = graph.Members.ToDictionary(m => m.JobId);
         var gated = graph.Edges.Select(e => e.Child).ToHashSet();
         if (graph.Members.FirstOrDefault(m => m.WireName == AgentSlot.WireName && !gated.Contains(m.JobId)) is not { } root)
         {
@@ -149,19 +167,15 @@ internal sealed class AgentClient(IJobStore store, TimeProvider clock, AgentCata
         var seed = JsonSerializer.Deserialize(AgentSlot.RawSeed(root.Payload), AgentJson.Default.AgentSeed)!;
         var startNode = catalog.Find(seed.Definition).Definition.StartNode;
 
-        var chain = new List<(JobRecord, SlotOutput?)>();
-        for (var slot = root; slot is not null; members.TryGetValue(LineageIds.Derive(slot.JobId, LineageIds.Next), out slot))
+        var slots = new Dictionary<Guid, RunSlot>();
+        foreach (var member in graph.Members.Where(m => m.WireName == AgentSlot.WireName))
         {
-            SlotOutput? output = null;
-            if (slot.State == JobState.Succeeded
-                && await store.GetJobOutputAsync(slot.JobId, cancellationToken).ConfigureAwait(false) is { Length: > 0 } bytes)
-            {
-                output = JsonSerializer.Deserialize(bytes.Span, AgentJson.Default.SlotOutput);
-            }
-            chain.Add((slot, output));
+            var payload = JsonSerializer.Deserialize(member.Payload.Span, AgentJson.Default.AgentSlot)!;
+            var output = await AgentSlotRunner.ReadOutputAsync(store, member, cancellationToken).ConfigureAwait(false);
+            slots.Add(member.JobId, new RunSlot(member, payload, output));
         }
 
-        var projection = AgentRuns.Project(seed, startNode, chain);
+        var projection = AgentRuns.Project(seed, startNode, root.JobId, slots, clock.GetUtcNow());
         var blobs = store as IStateBlobStore ?? throw AgentCatalog.MissingCapability(store);
         var state = await AgentSlotRunner.ReadStateAsync(blobs, seed, runId, projection.State, cancellationToken).ConfigureAwait(false);
         using var document = JsonDocument.Parse(state);
@@ -173,6 +187,7 @@ internal sealed class AgentClient(IJobStore store, TimeProvider clock, AgentCata
             Attributes = ScopeAttributes.From(seed.Attributes),
             Status = projection.Status,
             FailureReason = projection.FailureReason,
+            Wait = projection.Wait,
             History = projection.History,
             State = document.RootElement.Clone(),
         };
@@ -184,7 +199,7 @@ internal sealed class AgentClient(IJobStore store, TimeProvider clock, AgentCata
         {
             var run = await GetRunAsync(runId, cancellationToken).ConfigureAwait(false)
                 ?? throw new InvalidOperationException($"No agent run has id {runId}.");
-            if (run.Status != AgentRunStatus.Running)
+            if (run.Status is not (AgentRunStatus.Running or AgentRunStatus.Waiting))
             {
                 return run;
             }

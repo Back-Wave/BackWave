@@ -10,8 +10,8 @@ namespace BackWave.SourceGenerators;
 
 /// <summary>
 /// Emits, for every [Agent] partial class, its IAgent implementation: the static definition with one
-/// delegate per [AgentNode] method, a typed Next.&lt;Node&gt;(state) per node, and Complete(state) and
-/// Fail(reason). Nodes resolve the agent from the attempt's service provider. No reflection.
+/// delegate per [AgentNode] method, a typed Next.&lt;Node&gt;(state) per node, FanOut, Delay,
+/// Complete(state), and Fail(reason). Nodes resolve the agent from the attempt's service provider. No reflection.
 /// </summary>
 [Generator(LanguageNames.CSharp)]
 public sealed class AgentGenerator : IIncrementalGenerator
@@ -21,7 +21,7 @@ public sealed class AgentGenerator : IIncrementalGenerator
     private const string AgentsNamespace = "BackWave.Pro.Agents";
 
     private static readonly ImmutableHashSet<string> ReservedNames =
-        ImmutableHashSet.Create("Next", "Complete", "Fail", "Definition", "Resolve");
+        ImmutableHashSet.Create("Next", "Complete", "Fail", "FanOut", "Delay", "Definition", "Resolve");
 
     public void Initialize(IncrementalGeneratorInitializationContext context)
     {
@@ -237,6 +237,16 @@ public sealed class AgentGenerator : IIncrementalGenerator
         sb.AppendLine($"    private static {result} Complete({state} state) => new {result}.Complete(state);");
         sb.AppendLine();
         sb.AppendLine($"    private static {result} Fail(string reason) => new {result}.Fail(reason);");
+        sb.AppendLine();
+        var asNext = $"as {result}.Continue ?? throw new global::System.ArgumentException({Literal("A fan-out or a delay runs a node; pass Next.<Node>(state).")})";
+        sb.AppendLine($"    private static {result} FanOut({result} then, params (string Name, {result} Start)[] branches)");
+        sb.AppendLine($"        => new {result}.FanOut(");
+        sb.AppendLine($"            global::System.Linq.Enumerable.Select(branches, static b => (b.Name, b.Start {asNext})),");
+        sb.AppendLine($"            then {asNext});");
+        sb.AppendLine();
+        sb.AppendLine($"    private static {result} Delay(global::System.TimeSpan delay, {result} then) => new {result}.Delay(delay, then {asNext});");
+        sb.AppendLine();
+        sb.AppendLine($"    private static {result} Delay(global::System.DateTimeOffset until, {result} then) => new {result}.Delay(until, then {asNext});");
         sb.AppendLine();
         sb.AppendLine("    private static class Next");
         sb.AppendLine("    {");

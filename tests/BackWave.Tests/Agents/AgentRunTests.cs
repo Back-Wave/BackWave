@@ -271,12 +271,10 @@ public sealed class AgentRunTests
     {
         var agent = (RegisteredAgent<RouteState>)RouteAgent.Definition.Bind(AgentTestJson.Default);
 
-        Assert.Throws<NotSupportedException>(() => agent.Lower(new NodeResult<RouteState>.FanOut()));
-        Assert.Throws<NotSupportedException>(() => agent.Lower(new NodeResult<RouteState>.Delay()));
-        Assert.Throws<NotSupportedException>(() => agent.Lower(new NodeResult<RouteState>.Suspend()));
-        Assert.Throws<NotSupportedException>(() => agent.Lower(new NodeResult<RouteState>.StartChild()));
-        Assert.Throws<NotSupportedException>(() => agent.Lower(new NodeResult<RouteState>.Effect()));
-        Assert.Throws<InvalidOperationException>(() => agent.Lower(new NodeResult<RouteState>.Continue("Nowhere", new RouteState("x"))));
+        Assert.Throws<NotSupportedException>(() => agent.Lower(new NodeResult<RouteState>.Suspend(), DateTimeOffset.UnixEpoch));
+        Assert.Throws<NotSupportedException>(() => agent.Lower(new NodeResult<RouteState>.StartChild(), DateTimeOffset.UnixEpoch));
+        Assert.Throws<NotSupportedException>(() => agent.Lower(new NodeResult<RouteState>.Effect(), DateTimeOffset.UnixEpoch));
+        Assert.Throws<InvalidOperationException>(() => agent.Lower(new NodeResult<RouteState>.Continue("Nowhere", new RouteState("x")), DateTimeOffset.UnixEpoch));
     }
 
     [Fact]

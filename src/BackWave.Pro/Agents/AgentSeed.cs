@@ -35,18 +35,19 @@ internal sealed record AgentSeed(
     StateAddress Input);
 
 /// <summary>
-/// The payload of an <c>agent-slot</c> job: only the parent slot's id, and the raw seed under the reserved
-/// Workflow Input key.
+/// The payload of an <c>agent-slot</c> job: only the parent slot's id, the branch name of a fan-out branch,
+/// and the raw seed under the reserved Workflow Input key.
 /// </summary>
 /// <param name="Parent">The slot whose committed output this slot continues from, or null for the root slot.</param>
-internal sealed record AgentSlot(Guid? Parent)
+/// <param name="Branch">The branch this slot runs, under its parent's committed fan-out, or null.</param>
+internal sealed record AgentSlot(Guid? Parent, string? Branch = null)
 {
     public const string WireName = "agent-slot";
 
     private static readonly byte[] SeedKeyUtf8 = Encoding.UTF8.GetBytes(WorkflowInputEnvelope.InputKey);
 
-    /// <summary>A slot payload holding <paramref name="parent"/> and the raw <paramref name="seed"/> JSON verbatim.</summary>
-    public static byte[] Payload(Guid? parent, ReadOnlySpan<byte> seed)
+    /// <summary>A slot payload holding <paramref name="parent"/>, <paramref name="branch"/>, and the raw <paramref name="seed"/> JSON verbatim.</summary>
+    public static byte[] Payload(Guid? parent, ReadOnlySpan<byte> seed, string? branch = null)
     {
         var buffer = new ArrayBufferWriter<byte>();
         using (var writer = new Utf8JsonWriter(buffer))
@@ -60,6 +61,10 @@ internal sealed record AgentSlot(Guid? Parent)
             else
             {
                 writer.WriteNullValue();
+            }
+            if (branch is not null)
+            {
+                writer.WriteString("branch", branch);
             }
             writer.WritePropertyName(SeedKeyUtf8);
             writer.WriteRawValue(seed, skipInputValidation: true);

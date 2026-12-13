@@ -5,10 +5,11 @@ using BackWave.Storage;
 namespace BackWave.Pro.Agents;
 
 /// <summary>
-/// Runs one <c>agent-slot</c> attempt: read the committed route, run the node, put the new state, set the
-/// output to its address, and append the successor when the node continued. The fenced outcome write that
-/// follows decides which attempt's output counts. A slot whose parent's committed output ended the run
-/// succeeds with no output and appends nothing.
+/// Runs one <c>agent-slot</c> attempt. A node slot reads its committed route, runs the node, puts the new
+/// states, sets the output to their addresses, and appends its successor when the run goes on. A pass-through
+/// slot appends the branches and the join of a committed fan-out, or the successor of a committed delay. A
+/// slot whose parent's committed output ended the run does nothing. The fenced outcome write that follows
+/// decides which attempt's output counts.
 /// </summary>
 internal sealed class AgentSlotRunner(AgentCatalog catalog)
 {
@@ -17,11 +18,12 @@ internal sealed class AgentSlotRunner(AgentCatalog catalog)
         var store = context.Store ?? throw new InvalidOperationException("An agent slot runs only on a handler-execution context.");
         var blobs = store as IStateBlobStore ?? throw AgentCatalog.MissingCapability(store);
         var workflowId = context.WorkflowId ?? throw new InvalidOperationException($"Agent slot {context.JobId} is not a workflow member.");
-        var clock = context.Clock ?? TimeProvider.System;
+        var now = (context.Clock ?? TimeProvider.System).GetUtcNow();
 
         var rawSeed = AgentSlot.RawSeed(context.Payload!.Value);
         var seed = JsonSerializer.Deserialize(rawSeed, AgentJson.Default.AgentSeed)!;
         var agent = catalog.Find(seed.Definition);
+        var tags = AgentRuns.Tags(seed);
 
         SlotOutput? parentOutput = null;
         if (slot.Parent is { } parent)
@@ -30,34 +32,105 @@ internal sealed class AgentSlotRunner(AgentCatalog catalog)
                 .ConfigureAwait(false);
             parentOutput = read.HasOutput ? read.Output : null;
         }
-        if (AgentRuns.Resolve(slot, seed, agent.Definition.StartNode, parentOutput) is not var (node, input))
+
+        switch (AgentRuns.Resolve(slot, seed, agent.Definition.StartNode, parentOutput))
         {
-            return;
+            case SlotWork.NoOp:
+                return;
+            case SlotWork.Fork fork:
+                context.SetOutput(new SlotOutput.Forked(fork.Branches, fork.Then), AgentJson.Default.SlotOutput);
+                await AppendAsync(
+                    store, seed, workflowId, AgentRuns.ForkMembers(context.JobId, fork.Branches, rawSeed, catalog.Queue, tags, now), now,
+                    cancellationToken).ConfigureAwait(false);
+                return;
+            case SlotWork.Release release:
+                context.SetOutput(new SlotOutput.Released(release.Then), AgentJson.Default.SlotOutput);
+                await AppendAsync(
+                    store, seed, workflowId, [AgentRuns.Successor(context.JobId, rawSeed, catalog.Queue, tags, release.Until)], now,
+                    cancellationToken).ConfigureAwait(false);
+                return;
+            case SlotWork.RunBranch branch:
+                var branchStep = await RunNodeAsync(services, agent, blobs, seed, workflowId, context, branch.Node, branch.State, null, now, cancellationToken)
+                    .ConfigureAwait(false);
+                await CommitAsync(blobs, seed, workflowId, context, branch.Node, branch.State, AgentRuns.InBranch(branch.Node, branchStep), cancellationToken)
+                    .ConfigureAwait(false);
+                return;
+            case SlotWork.RunNode run:
+                var joined = run.JoinOf is { } forkId
+                    ? await ReadBranchesAsync(store, blobs, seed, workflowId, forkId, run.Branches!, cancellationToken).ConfigureAwait(false)
+                    : null;
+                var step = await RunNodeAsync(services, agent, blobs, seed, workflowId, context, run.Node, run.State, joined, now, cancellationToken)
+                    .ConfigureAwait(false);
+                var output = await CommitAsync(blobs, seed, workflowId, context, run.Node, run.State, step, cancellationToken).ConfigureAwait(false);
+                if (AgentRuns.AppendsSuccessor(output))
+                {
+                    await AppendAsync(
+                        store, seed, workflowId, [AgentRuns.Successor(context.JobId, rawSeed, catalog.Queue, tags, now)], now,
+                        cancellationToken).ConfigureAwait(false);
+                }
+                return;
         }
+    }
 
+    private static async ValueTask<NodeStep> RunNodeAsync(
+        IServiceProvider services, RegisteredAgent agent, IStateBlobStore blobs, AgentSeed seed, Guid workflowId, JobContext context,
+        string node, StateAddress input, IReadOnlyDictionary<string, (BranchResult, ReadOnlyMemory<byte>)>? joined, DateTimeOffset now,
+        CancellationToken cancellationToken)
+    {
         var state = await ReadStateAsync(blobs, seed, workflowId, input, cancellationToken).ConfigureAwait(false);
-        var step = await agent.RunNodeAsync(
-            services, node, state, new AgentContext(seed.RunId, context.JobId, context.Attempt, node, cancellationToken))
+        return await agent.RunNodeAsync(
+            services, node, state, new AgentContext(seed.RunId, context.JobId, context.Attempt, node, cancellationToken), now, joined)
             .ConfigureAwait(false);
+    }
 
-        StateAddress? written = step switch
+    /// <summary>Puts every state of <paramref name="step"/>, then sets the slot's output to their addresses.</summary>
+    private static async ValueTask<SlotOutput> CommitAsync(
+        IStateBlobStore blobs, AgentSeed seed, Guid workflowId, JobContext context, string node, StateAddress input, NodeStep step,
+        CancellationToken cancellationToken)
+    {
+        foreach (var state in step.States)
         {
-            NodeStep.Continue c => await PutStateAsync(blobs, seed, workflowId, c.State, cancellationToken).ConfigureAwait(false),
-            NodeStep.Complete c => await PutStateAsync(blobs, seed, workflowId, c.State, cancellationToken).ConfigureAwait(false),
-            _ => null,
-        };
-        context.SetOutput(AgentRuns.Output(node, input, step, written), AgentJson.Default.SlotOutput);
+            await PutStateAsync(blobs, seed, workflowId, state, cancellationToken).ConfigureAwait(false);
+        }
+        var output = AgentRuns.Output(node, input, step, seed.RunKey);
+        context.SetOutput(output, AgentJson.Default.SlotOutput);
+        return output;
+    }
 
-        if (step is NodeStep.Continue)
+    private static async ValueTask<IReadOnlyDictionary<string, (BranchResult, ReadOnlyMemory<byte>)>> ReadBranchesAsync(
+        IJobStore store, IStateBlobStore blobs, AgentSeed seed, Guid workflowId, Guid fork, IReadOnlyList<string> names,
+        CancellationToken cancellationToken)
+    {
+        var joined = new Dictionary<string, (BranchResult, ReadOnlyMemory<byte>)>(StringComparer.Ordinal);
+        foreach (var name in names)
         {
-            var successor = AgentRuns.Successor(context.JobId, rawSeed, catalog.Queue, AgentRuns.Tags(seed), clock.GetUtcNow());
-            var appended = await store.EnqueueWorkflowAsync(
-                new WorkflowDefinition { WorkflowId = workflowId, Members = [successor], IsAppend = true },
-                clock.GetUtcNow(), cancellationToken: cancellationToken).ConfigureAwait(false);
-            if (appended is not (WorkflowEnqueueResult.Ok or WorkflowEnqueueResult.DuplicateMember))
-            {
-                throw new InvalidOperationException($"Agent run {seed.RunId}: appending the next slot returned {appended}.");
-            }
+            var id = LineageIds.Branch(fork, name);
+            var branch = await store.GetJobAsync(id, cancellationToken).ConfigureAwait(false)
+                ?? throw new InvalidOperationException($"Agent run {seed.RunId}: fan-out branch '{name}' ({id}) does not exist.");
+            var result = AgentRuns.BranchResultOf(branch, await ReadOutputAsync(store, branch, cancellationToken).ConfigureAwait(false));
+            var state = result is BranchResult.Completed completed
+                ? await ReadStateAsync(blobs, seed, workflowId, completed.State, cancellationToken).ConfigureAwait(false)
+                : ReadOnlyMemory<byte>.Empty;
+            joined.Add(name, (result, state));
+        }
+        return joined;
+    }
+
+    internal static async ValueTask<SlotOutput?> ReadOutputAsync(IJobStore store, JobRecord slot, CancellationToken cancellationToken)
+        => slot.State == JobState.Succeeded
+           && await store.GetJobOutputAsync(slot.JobId, cancellationToken).ConfigureAwait(false) is { Length: > 0 } bytes
+            ? JsonSerializer.Deserialize(bytes.Span, AgentJson.Default.SlotOutput)
+            : null;
+
+    private static async ValueTask AppendAsync(
+        IJobStore store, AgentSeed seed, Guid workflowId, IReadOnlyList<NewJob> members, DateTimeOffset now, CancellationToken cancellationToken)
+    {
+        var appended = await store.EnqueueWorkflowAsync(
+            new WorkflowDefinition { WorkflowId = workflowId, Members = members, IsAppend = true }, now,
+            cancellationToken: cancellationToken).ConfigureAwait(false);
+        if (appended is not (WorkflowEnqueueResult.Ok or WorkflowEnqueueResult.DuplicateMember))
+        {
+            throw new InvalidOperationException($"Agent run {seed.RunId}: appending {members.Count} slot(s) returned {appended}.");
         }
     }
 

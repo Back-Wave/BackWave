@@ -31,6 +31,14 @@ public sealed class AgentGeneratorTests
 
                 [AgentNode]
                 public ValueTask<NodeResult<S>> Third(S state) => new(state.N > 0 ? Complete(state) : Fail("empty"));
+
+                [AgentNode]
+                public NodeResult<S> Spread(S state) => FanOut(Next.Third(state), ("a", Next.First(state)), ("b", Next.Second(state)));
+
+                [AgentNode]
+                public NodeResult<S> Pause(S state) => state.N > 0
+                    ? Delay(System.TimeSpan.FromMinutes(state.N), Next.First(state))
+                    : Delay(System.DateTimeOffset.UnixEpoch, Next.Second(state));
             }
 
             public static class Probe
@@ -77,6 +85,8 @@ public sealed class AgentGeneratorTests
     [InlineData("public NodeResult<S> A(string s) => null!;", "takes the state type it returns")]
     [InlineData("public static NodeResult<S> A(S s) => null!;", "non-static")]
     [InlineData("public NodeResult<S> Complete(S s) => null!;", "Rename it")]
+    [InlineData("public NodeResult<S> FanOut(S s) => null!;", "Rename it")]
+    [InlineData("public NodeResult<S> Delay(S s) => null!;", "Rename it")]
     [InlineData("public NodeResult<string> A(string s) => null!;", "Every node takes the same state type")]
     [InlineData("public NodeResult<S> Begin(S s, AgentContext context) => null!;", "cannot be overloaded")]
     public void AnInvalidNodeMethod_ReportsBW0022(string node, string reason)

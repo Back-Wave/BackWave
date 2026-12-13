@@ -1,0 +1,169 @@
+using System.Text.Json;
+using BackWave.Pro.Agents;
+using BackWave.Storage;
+
+namespace BackWave.Tests.Agents;
+
+public sealed class AgentFanOutAndDelayTests
+{
+    private static readonly SurveyState Survey = new("", []);
+
+    [Fact]
+    public async Task AThreeBranchFanOutWithOneFailedBranch_JoinsOneFailedAndTwoCompleted_AndTheRunContinues()
+    {
+        var host = new AgentTestHost(maxAttempts: 2);
+        var runId = await host.Agents.StartAsync<SurveyAgent, SurveyState>(Survey);
+
+        await host.Harness.RunDueAsync();
+        Assert.Equal(AgentRunStatus.Running, (await host.Agents.GetRunAsync(runId))!.Status);
+
+        await host.DrainAsync();
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Completed, run.Status);
+        Assert.Equal(WorkflowStatus.Failed, (await host.Harness.Store.GetWorkflowAsync(runId))!.Status);
+        var found = run.State.Deserialize(AgentTestJson.Default.SurveyState)!.Found;
+        Assert.Equal(3, found.Count);
+        Assert.StartsWith("broken: failed (The branch ended DeadLettered", found[0]);
+        Assert.Equal(["docs: completed with docs result", "web: completed with web result"], found[1..]);
+        Assert.Equal(
+            [("Plan", null), ("Search", "web"), ("Search", "docs"), ("Explode", "broken"), ("Merge", null), ("Report", null)],
+            run.History.Select(h => (h.Node, h.Branch)));
+        Assert.Equal(2, host.Log.Runs.Count(r => r.Node == "Explode"));
+        Assert.Single(host.Log.Runs, r => r.Node == "Merge");
+    }
+
+    [Fact]
+    public async Task ACancelledBranch_ReadsAsSkipped_NotFailed()
+    {
+        var host = new AgentTestHost();
+        var runId = await host.Agents.StartAsync<SurveyAgent, SurveyState>(Survey);
+        await RunWithOutcomeAsync(host, "plan-worker");
+        var fork = await RunWithOutcomeAsync(host, "fork-worker");
+
+        var broken = LineageIds.Branch(fork.Job.JobId, "broken");
+        Assert.Equal(CancelResult.CancelledImmediately, await host.Harness.Store.CancelJobAsync(broken, "operator", host.Harness.Now));
+        await host.DrainAsync();
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Completed, run.Status);
+        Assert.Equal(
+            ["broken: skipped", "docs: completed with docs result", "web: completed with web result"],
+            run.State.Deserialize(AgentTestJson.Default.SurveyState)!.Found);
+        Assert.DoesNotContain(host.Log.Runs, r => r.Node == "Explode");
+    }
+
+    [Fact]
+    public async Task AKillAfterTheForkAppend_RetriesIntoDuplicateMember_AndLeavesExactlyThreeBranchesAndOneJoin()
+    {
+        var host = new AgentTestHost(maxAttempts: 2);
+        var runId = await host.Agents.StartAsync<SurveyAgent, SurveyState>(Survey);
+        await RunWithOutcomeAsync(host, "plan-worker");
+
+        var killed = await host.RunAttemptWithoutOutcomeAsync("killed-worker");
+        var forked = Assert.IsType<SlotOutput.Forked>(Decode(killed.Output));
+        var retried = await host.Harness.Store.EnqueueWorkflowAsync(
+            new WorkflowDefinition
+            {
+                WorkflowId = runId,
+                Members = AgentRuns.ForkMembers(
+                    killed.Job.JobId, forked.Branches, AgentSlot.RawSeed(killed.Job.Payload), "default", JobTags.Empty, host.Harness.Now),
+                IsAppend = true,
+            },
+            host.Harness.Now);
+        Assert.Equal(WorkflowEnqueueResult.DuplicateMember, retried);
+
+        await host.DrainAsync();
+
+        Assert.Equal(AgentRunStatus.Completed, (await host.Agents.GetRunAsync(runId))!.Status);
+        var fork = (await host.Harness.Store.GetJobAsync(killed.Job.JobId))!;
+        Assert.Equal((JobState.Succeeded, 2), (fork.State, fork.Attempt));
+        var slots = (await host.SlotsAsync(runId)).Select(s => s.JobId).ToHashSet();
+        Assert.Equal(7, slots.Count);
+        Assert.Equal(3, new[] { "web", "docs", "broken" }.Count(name => slots.Contains(LineageIds.Branch(fork.JobId, name))));
+        Assert.Contains(LineageIds.Derive(fork.JobId, LineageIds.Join), slots);
+        Assert.Single(host.Log.Runs, r => r.Node == "Merge");
+    }
+
+    [Fact]
+    public async Task ABranchNodeThatContinues_FailsItsBranch()
+    {
+        var host = new AgentTestHost();
+        var runId = await host.Agents.StartAsync<WanderingSurveyAgent, SurveyState>(Survey);
+
+        await host.DrainAsync();
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Completed, run.Status);
+        var reason = Assert.Single(run.State.Deserialize(AgentTestJson.Default.SurveyState)!.Found);
+        Assert.Contains("Node 'Wander' ran as a fan-out branch", reason);
+    }
+
+    [Fact]
+    public void AFanOut_NeedsOneToSixteenUniquelyNamedBranches_ToNodesTheAgentHas()
+    {
+        var start = new NodeResult<SurveyState>.Continue("Search", Survey);
+        var join = new NodeResult<SurveyState>.Continue("Merge", Survey);
+        static IEnumerable<(string, NodeResult<SurveyState>.Continue)> Named(NodeResult<SurveyState>.Continue start, params string[] names)
+            => names.Select(n => (n, start));
+
+        Assert.Throws<ArgumentException>(() => new NodeResult<SurveyState>.FanOut([], join));
+        Assert.Throws<ArgumentException>(() => new NodeResult<SurveyState>.FanOut(Named(start, [.. Enumerable.Range(0, 17).Select(i => $"b{i}")]), join));
+        Assert.Throws<ArgumentException>(() => new NodeResult<SurveyState>.FanOut(Named(start, "a", "a"), join));
+        Assert.Throws<ArgumentException>(() => new NodeResult<SurveyState>.FanOut(Named(start, ""), join));
+        Assert.Throws<ArgumentException>(() => new NodeResult<SurveyState>.FanOut(Named(start, new string('b', 65)), join));
+        Assert.Equal(16, new NodeResult<SurveyState>.FanOut(Named(start, [.. Enumerable.Range(0, 16).Select(i => $"b{i}")]), join).Branches.Count);
+
+        var agent = (RegisteredAgent<SurveyState>)SurveyAgent.Definition.Bind(AgentTestJson.Default);
+        var nowhere = new NodeResult<SurveyState>.Continue("Nowhere", Survey);
+        Assert.Throws<InvalidOperationException>(() => agent.Lower(new NodeResult<SurveyState>.FanOut(Named(nowhere, "a"), join), DateTimeOffset.UnixEpoch));
+        Assert.Throws<InvalidOperationException>(() => agent.Lower(new NodeResult<SurveyState>.FanOut(Named(start, "a"), nowhere), DateTimeOffset.UnixEpoch));
+        Assert.Throws<InvalidOperationException>(() => agent.Lower(new NodeResult<SurveyState>.Delay(TimeSpan.Zero, nowhere), DateTimeOffset.UnixEpoch));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new NodeResult<SurveyState>.Delay(TimeSpan.FromSeconds(-1), join));
+    }
+
+    [Fact]
+    public async Task ADelayedSuccessor_WaitsUnclaimedUntilItsDueTime_AndNoPurgeDeletesTheRunMeanwhile()
+    {
+        var host = new AgentTestHost();
+        var started = host.Harness.Now;
+        var runId = await host.Agents.StartAsync<SleeperAgent, RouteState>(new RouteState("start"));
+
+        await host.Harness.RunDueAsync();
+
+        var waiting = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Waiting, waiting.Status);
+        Assert.Equal(new AgentWait(AgentWaitReason.Delay, started + SleeperAgent.Nap), waiting.Wait);
+        Assert.Equal(["Sleep", "Wake"], waiting.History.Select(h => h.Node));
+        var slots = await host.SlotsAsync(runId);
+        Assert.Equal(3, slots.Count);
+        var drained = slots.Where(s => s.State == JobState.Succeeded).Max(s => s.TerminalAt!.Value);
+
+        Assert.Empty(await host.Harness.Store.ClaimAsync(new ClaimRequest(
+            "eager-worker", ["default"], 10, AgentTestHost.LeaseDuration, started + SleeperAgent.Nap - TimeSpan.FromSeconds(1))));
+        var tenYearsOn = drained.AddYears(10);
+        Assert.Equal(0, await host.Harness.Store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, tenYearsOn, 500));
+        Assert.Equal(0, await host.Harness.Store.PurgeTerminalAsync(TerminalStateClass.DeadLetteredOrQuarantined, tenYearsOn, 500));
+        Assert.Equal(3, (await host.SlotsAsync(runId)).Count);
+        Assert.DoesNotContain(host.Log.Runs, r => r.Node == "Wake");
+
+        await host.Harness.AdvanceAsync(SleeperAgent.Nap + TimeSpan.FromMinutes(1));
+
+        var woke = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Completed, woke.Status);
+        Assert.Null(woke.Wait);
+        Assert.Equal("slept and woke", woke.State.Deserialize(AgentTestJson.Default.RouteState)!.Path);
+        Assert.Single(host.Log.Runs, r => r.Node == "Wake");
+    }
+
+    private static async Task<OrphanAttempt> RunWithOutcomeAsync(AgentTestHost host, string workerId)
+    {
+        var attempt = await host.RunAttemptWithoutOutcomeAsync(workerId);
+        Assert.Equal(OutcomeResult.Applied, await host.Harness.Store.ReportOutcomeAsync(
+            attempt.Job.JobId, workerId, attempt.Job.Attempt, new JobOutcome.Success(), host.Harness.Now, output: attempt.Output));
+        return attempt;
+    }
+
+    private static SlotOutput Decode(ReadOnlyMemory<byte> output)
+        => JsonSerializer.Deserialize(output.Span, AgentJson.Default.SlotOutput)!;
+}

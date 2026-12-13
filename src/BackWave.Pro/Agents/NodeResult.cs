@@ -2,11 +2,12 @@ namespace BackWave.Pro.Agents;
 
 /// <summary>
 /// What a node decided: the closed set of eight results. A node returns <see cref="Continue"/> to run
-/// another node with new state, <see cref="Complete"/> to end the run with its final state, or
-/// <see cref="Fail"/> to end the run as failed. Inside an agent class, use the generated
-/// <c>Next.&lt;Node&gt;(state)</c>, <c>Complete(state)</c>, and <c>Fail(reason)</c> rather than these
-/// constructors. <see cref="FanOut"/>, <see cref="Delay"/>, <see cref="Suspend"/>,
-/// <see cref="StartChild"/>, and <see cref="Effect"/> are not supported yet and cannot be created.
+/// another node with new state, <see cref="FanOut"/> to run named branches in parallel and then a join
+/// node, <see cref="Delay"/> to run the next node later, <see cref="Complete"/> to end the run with its
+/// final state, or <see cref="Fail"/> to end the run as failed. Inside an agent class, use the generated
+/// <c>Next.&lt;Node&gt;(state)</c>, <c>FanOut(...)</c>, <c>Delay(...)</c>, <c>Complete(state)</c>, and
+/// <c>Fail(reason)</c> rather than these constructors. <see cref="Suspend"/>, <see cref="StartChild"/>,
+/// and <see cref="Effect"/> are not supported yet and cannot be created.
 /// </summary>
 /// <typeparam name="TState">The agent's state type.</typeparam>
 public abstract class NodeResult<TState>
@@ -43,20 +44,94 @@ public abstract class NodeResult<TState>
         public string Reason { get; } = reason;
     }
 
-    /// <summary>Run named branches in parallel and join them. Not supported yet.</summary>
+    /// <summary>
+    /// Run named branches in parallel, then <see cref="Then"/> once every branch has ended. Each branch runs
+    /// one node, which completes or fails the branch. The join node reads every branch's outcome with
+    /// <see cref="AgentContext.Branches{TState}"/>, and the run goes on from the join node's result.
+    /// </summary>
     public sealed class FanOut : NodeResult<TState>
     {
-        internal FanOut()
+        /// <summary>The most branches one fan-out can run.</summary>
+        public const int MaxBranches = 16;
+
+        /// <summary>The longest branch name, in characters.</summary>
+        public const int MaxBranchNameLength = 64;
+
+        /// <summary>Creates a fan-out.</summary>
+        /// <param name="branches">
+        /// Each branch's unique name, 1 to <see cref="MaxBranchNameLength"/> characters, and the node and state it starts with.
+        /// </param>
+        /// <param name="then">The join node, and the state it receives with the branch outcomes.</param>
+        /// <exception cref="ArgumentException">
+        /// There are no branches or more than <see cref="MaxBranches"/>, a name is empty or too long, or two branches share a name.
+        /// </exception>
+        public FanOut(IEnumerable<(string Name, Continue Start)> branches, Continue then)
         {
+            ArgumentNullException.ThrowIfNull(branches);
+            ArgumentNullException.ThrowIfNull(then);
+            var byName = new Dictionary<string, Continue>(StringComparer.Ordinal);
+            foreach (var (name, start) in branches)
+            {
+                if (string.IsNullOrEmpty(name) || name.Length > MaxBranchNameLength)
+                {
+                    throw new ArgumentException($"A branch name is 1 to {MaxBranchNameLength} characters; got '{name}'.", nameof(branches));
+                }
+                ArgumentNullException.ThrowIfNull(start, nameof(branches));
+                if (!byName.TryAdd(name, start))
+                {
+                    throw new ArgumentException($"Two branches of a fan-out are named '{name}'. A branch name must be unique.", nameof(branches));
+                }
+            }
+            if (byName.Count is 0 or > MaxBranches)
+            {
+                throw new ArgumentException($"A fan-out runs 1 to {MaxBranches} branches, not {byName.Count}.", nameof(branches));
+            }
+            Branches = byName;
+            Then = then;
         }
+
+        /// <summary>Each branch's start, by branch name.</summary>
+        public IReadOnlyDictionary<string, Continue> Branches { get; }
+
+        /// <summary>The join node and its state.</summary>
+        public Continue Then { get; }
     }
 
-    /// <summary>Run the next node after a delay. Not supported yet.</summary>
+    /// <summary>Run <see cref="Then"/> after a delay. The run reads Waiting until then and needs no worker.</summary>
     public sealed class Delay : NodeResult<TState>
     {
-        internal Delay()
+        /// <summary>Run <paramref name="then"/> once <paramref name="delay"/> has passed from now.</summary>
+        /// <param name="delay">How long to wait, zero or more.</param>
+        /// <param name="then">The node to run after the delay, and its state.</param>
+        /// <exception cref="ArgumentOutOfRangeException"><paramref name="delay"/> is negative.</exception>
+        public Delay(TimeSpan delay, Continue then)
         {
+            ArgumentOutOfRangeException.ThrowIfLessThan(delay, TimeSpan.Zero);
+            ArgumentNullException.ThrowIfNull(then);
+            For = delay;
+            Then = then;
         }
+
+        /// <summary>Run <paramref name="then"/> at <paramref name="until"/>.</summary>
+        /// <param name="until">When to run it. An instant in the past runs it at once.</param>
+        /// <param name="then">The node to run, and its state.</param>
+        public Delay(DateTimeOffset until, Continue then)
+        {
+            ArgumentNullException.ThrowIfNull(then);
+            Until = until;
+            Then = then;
+        }
+
+        /// <summary>How long to wait, when the delay was given as a duration.</summary>
+        public TimeSpan? For { get; }
+
+        /// <summary>When to run, when the delay was given as an instant.</summary>
+        public DateTimeOffset? Until { get; }
+
+        /// <summary>The node to run after the delay, and its state.</summary>
+        public Continue Then { get; }
+
+        internal DateTimeOffset DueAt(DateTimeOffset now) => Until ?? now + For!.Value;
     }
 
     /// <summary>Wait for a signal. Not supported yet.</summary>
