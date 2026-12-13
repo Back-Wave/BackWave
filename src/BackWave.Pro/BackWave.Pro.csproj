@@ -12,6 +12,7 @@
     <Description>BackWave Pro: revenue-gated add-on features (Workflows). Free to use under $1M annual revenue; a license is required above that.</Description>
     <PackageTags>$(PackageTags);workflows;orchestration;fan-out;pro</PackageTags>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <IsAotCompatible>true</IsAotCompatible>
     <!-- Pro ships under the commercial EULA; the free packages default to LICENSE.md. Require explicit
          license acceptance at install for the commercial terms (the free packages leave it off). -->
     <PackageLicenseFile>LICENSE-PRO.md</PackageLicenseFile>

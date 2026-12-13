@@ -86,7 +86,7 @@ internal static class WorkflowInputEnvelope
             var array = new JsonArray();
             foreach (var wireName in afterWireNames)
             {
-                array.Add(wireName);
+                array.Add((JsonNode?)wireName);
             }
             obj[AfterKey] = array;
         }
@@ -95,11 +95,22 @@ internal static class WorkflowInputEnvelope
             var array = new JsonArray();
             foreach (var traceContext in afterTraceContexts)
             {
-                array.Add(traceContext);
+                array.Add((JsonNode?)traceContext);
             }
             obj[AfterTraceKey] = array;
         }
-        return JsonSerializer.SerializeToUtf8Bytes(obj);
+        return ToUtf8Bytes(obj);
+    }
+
+    /// <summary>Writes <paramref name="node"/> as compact UTF-8 JSON.</summary>
+    internal static byte[] ToUtf8Bytes(JsonNode node)
+    {
+        var buffer = new System.Buffers.ArrayBufferWriter<byte>();
+        using (var writer = new Utf8JsonWriter(buffer))
+        {
+            node.WriteTo(writer);
+        }
+        return buffer.WrittenSpan.ToArray();
     }
 
     /// <summary>
