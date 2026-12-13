@@ -43,6 +43,16 @@ public sealed class AgentsStartupTests
     }
 
     [Fact]
+    public async Task HostStart_Fails_WhenTheStoreCannotGateAJoinOnEveryBranch()
+    {
+        using var host = BuildHost(new InMemoryJobStore(new StoreBounds { MaxParentsPerJob = NodeResult<object>.FanOut.MaxBranches - 1 }));
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => host.StartAsync());
+
+        Assert.Contains(nameof(StoreBounds.MaxParentsPerJob), error.Message);
+    }
+
+    [Fact]
     public async Task HostStart_Succeeds_WhenTheStoreKeepsStateBlobsAndIndexesRuns()
     {
         using var host = BuildHost(new InMemoryJobStore());

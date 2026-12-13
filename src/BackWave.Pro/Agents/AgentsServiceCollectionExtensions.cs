@@ -122,11 +122,25 @@ public sealed class AgentOptions
     }
 }
 
-/// <summary>Fails host start, before any worker starts, when the store lacks an Agents capability.</summary>
+/// <summary>
+/// Fails host start, before any worker starts, when the store lacks an Agents capability or cannot gate a
+/// join on every branch of the largest fan-out.
+/// </summary>
 internal sealed class AgentsStartupCheck(IJobStore store) : IHostedLifecycleService
 {
     public Task StartingAsync(CancellationToken cancellationToken)
-        => AgentCatalog.HasCapabilities(store) ? Task.CompletedTask : throw AgentCatalog.MissingCapability(store);
+    {
+        if (!AgentCatalog.HasCapabilities(store))
+        {
+            throw AgentCatalog.MissingCapability(store);
+        }
+        const int maxBranches = NodeResult<object>.FanOut.MaxBranches;
+        return store.Bounds.MaxParentsPerJob >= maxBranches
+            ? Task.CompletedTask
+            : throw new InvalidOperationException(
+                $"BackWave Agents gates a fan-out's join on up to {maxBranches} branches, and {store.GetType().Name} allows " +
+                $"{store.Bounds.MaxParentsPerJob} parents per job. Set its MaxParentsPerJob to {maxBranches} or more.");
+    }
 
     public Task StartAsync(CancellationToken cancellationToken) => Task.CompletedTask;
 

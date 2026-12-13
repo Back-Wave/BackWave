@@ -239,7 +239,7 @@ public partial class SecondThoughtsAgent(NodeLog log)
     }
 }
 
-/// <summary>Works for ten minutes of the clock, then delays the run for an hour.</summary>
+/// <summary>Works for ten minutes of the clock, then delays the run for an hour. Its first wake fails.</summary>
 [Agent("slow-sleeper")]
 public partial class SlowSleeperAgent(ManualClock clock)
 {
@@ -255,5 +255,6 @@ public partial class SlowSleeperAgent(ManualClock clock)
     }
 
     [AgentNode]
-    public NodeResult<RouteState> Wake(RouteState state) => Complete(state);
+    public NodeResult<RouteState> Wake(RouteState state, AgentContext context)
+        => context.Attempt == 1 ? throw new InvalidOperationException("the first wake fails") : Complete(state);
 }

@@ -131,7 +131,8 @@ public abstract class NodeResult<TState>
         /// <summary>The node to run after the delay, and its state.</summary>
         public Continue Then { get; }
 
-        internal DateTimeOffset DueAt(DateTimeOffset now) => Until ?? now + For!.Value;
+        internal DateTimeOffset DueAt(DateTimeOffset now)
+            => Until ?? (For!.Value > DateTimeOffset.MaxValue - now ? DateTimeOffset.MaxValue : now + For.Value);
     }
 
     /// <summary>Wait for a signal. Not supported yet.</summary>

@@ -72,6 +72,36 @@ public sealed class AgentFanOutAndDelayTests
     }
 
     [Fact]
+    public async Task ADelayedNodeInRetryBackoff_ReadsAsRunning_NotWaitingOnTheDelay()
+    {
+        var host = new AgentTestHost();
+        var runId = await host.Agents.StartAsync<SlowSleeperAgent, RouteState>(new RouteState("x"));
+        await host.Harness.RunDueAsync();
+        Assert.Equal(AgentWaitReason.Delay, (await host.Agents.GetRunAsync(runId))!.Wait!.Reason);
+
+        await host.Harness.AdvanceAsync(SlowSleeperAgent.Nap);
+
+        var wake = (await host.SlotsAsync(runId)).Single(s => s.State == JobState.Scheduled);
+        Assert.Equal(1, wake.Attempt);
+        Assert.True(wake.DueTime > host.Harness.Now);
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Running, run.Status);
+        Assert.Null(run.Wait);
+    }
+
+    [Fact]
+    public void ADelayPastTheLastInstant_IsDueAtTheLastInstant()
+    {
+        var agent = (RegisteredAgent<RouteState>)RouteAgent.Definition.Bind(AgentTestJson.Default);
+
+        var step = agent.Lower(
+            new NodeResult<RouteState>.Delay(TimeSpan.MaxValue, new NodeResult<RouteState>.Continue("B", new RouteState("x"))),
+            DateTimeOffset.UtcNow);
+
+        Assert.Equal(DateTimeOffset.MaxValue, Assert.IsType<NodeStep.Delay>(step).Until);
+    }
+
+    [Fact]
     public async Task ACancelledBranch_ReadsAsSkipped_NotFailed()
     {
         var host = new AgentTestHost();

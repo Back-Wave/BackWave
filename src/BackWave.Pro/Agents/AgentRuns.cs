@@ -203,7 +203,7 @@ internal static class AgentRuns
             (JobState.DeadLettered or JobState.Quarantined, _) => (AgentRunStatus.Failed,
                 $"{(work is SlotWork.RunNode n ? $"Node '{n.Node}'" : "A pass-through slot")} ended {last.State}: {last.TerminalCause}", null),
             (JobState.Cancelled, _) => (AgentRunStatus.Cancelled, (string?)null, (AgentWait?)null),
-            (JobState.Scheduled, _) when delayed && last.DueTime > now
+            (JobState.Scheduled, _) when delayed && last.Attempt == 0 && last.DueTime > now
                 => (AgentRunStatus.Waiting, null, new AgentWait(AgentWaitReason.Delay, last.DueTime)),
             _ => (AgentRunStatus.Running, null, null),
         };

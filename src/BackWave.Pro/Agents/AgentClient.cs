@@ -129,7 +129,11 @@ internal sealed class AgentClient(IJobStore store, TimeProvider clock, AgentCata
         where TAgent : IAgent<TState>
     {
         var agent = catalog.Find<TAgent, TState>();
-        var index = store as IRunIndexStore ?? throw AgentCatalog.MissingCapability(store);
+        if (!AgentCatalog.HasCapabilities(store))
+        {
+            throw AgentCatalog.MissingCapability(store);
+        }
+        var index = (IRunIndexStore)store;
         var now = clock.GetUtcNow();
         var runId = entropy.NewRunId();
         var runKey = entropy.NewRunKey();
@@ -184,7 +188,7 @@ internal sealed class AgentClient(IJobStore store, TimeProvider clock, AgentCata
             RunId = runId,
             Agent = seed.Definition,
             Version = seed.Version,
-            Attributes = ScopeAttributes.From(seed.Attributes),
+            Attributes = ScopeAttributes.FromSeed(seed.Attributes),
             Status = projection.Status,
             FailureReason = projection.FailureReason,
             Wait = projection.Wait,

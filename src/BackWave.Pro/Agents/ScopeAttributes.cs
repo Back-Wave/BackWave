@@ -70,6 +70,17 @@ public sealed class ScopeAttributes : IReadOnlyDictionary<string, string>
         return pairs.Aggregate(Empty, (attributes, pair) => attributes.With(pair.Key, pair.Value));
     }
 
+    /// <summary>The attributes a run's seed recorded at start, taken as they are: they were checked then.</summary>
+    internal static ScopeAttributes FromSeed(IReadOnlyDictionary<string, string> pairs)
+    {
+        var sorted = new SortedDictionary<string, string>(StringComparer.Ordinal);
+        foreach (var (key, value) in pairs)
+        {
+            sorted.Add(key, value);
+        }
+        return new ScopeAttributes(sorted);
+    }
+
     /// <inheritdoc/>
     public string this[string key] => _pairs[key];
 
