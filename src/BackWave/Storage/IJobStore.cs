@@ -664,7 +664,9 @@ public interface IJobStore
     /// record). Members land like ordinary jobs, so a member with gating parents starts in
     /// AwaitingParent. Implementations MUST enforce intra-workflow containment here — every gating
     /// parent of a member must itself be a member of the same workflow, else
-    /// <see cref="WorkflowEnqueueResult.ContainmentViolation"/>. When <paramref name="transaction"/>
+    /// <see cref="WorkflowEnqueueResult.ContainmentViolation"/>. They MUST reject an append to a workflow
+    /// marked by <see cref="MarkWorkflowCancelledAsync"/> with
+    /// <see cref="WorkflowEnqueueResult.WorkflowCancelled"/>. When <paramref name="transaction"/>
     /// is supplied the whole graph MUST commit or roll back atomically with the caller's own writes;
     /// a store whose <see cref="SupportsTransactionalEnqueue"/> is <c>false</c> MUST reject a non-null
     /// transaction loudly.
@@ -677,6 +679,25 @@ public interface IJobStore
     ValueTask<WorkflowEnqueueResult> EnqueueWorkflowAsync(
         WorkflowDefinition workflow, DateTimeOffset now, DbTransaction? transaction = null,
         CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Marks a workflow as cancelled by an operator, so that every later append to it is rejected with
+    /// <see cref="WorkflowEnqueueResult.WorkflowCancelled"/> and inserts nothing. The mark is permanent,
+    /// and a repeat keeps the first instant. It changes no member: the Workflow Cancel operator action
+    /// marks the workflow first and then cancels each live member. Implementations MUST order an append
+    /// that races the mark against it: the append either sees the mark, or commits before the mark
+    /// does, so a member read after this returns holds every member that an append added. A future
+    /// in-place Workflow Retry must clear the mark, or every append to the retried workflow fails.
+    /// </summary>
+    /// <param name="workflowId">The id of the workflow to mark.</param>
+    /// <param name="now">The current instant, recorded as the cancel instant (the store must not read its own clock).</param>
+    /// <param name="cancellationToken">Cancels the operation.</param>
+    /// <returns><see langword="true"/> when the workflow exists and is now marked; <see langword="false"/> when no workflow has the id.</returns>
+    /// <exception cref="NotSupportedException">The store does not implement the cancel mark.</exception>
+    ValueTask<bool> MarkWorkflowCancelledAsync(
+        Guid workflowId, DateTimeOffset now, CancellationToken cancellationToken = default)
+        => throw new NotSupportedException(
+            $"{GetType().Name} does not implement MarkWorkflowCancelledAsync. Implement it to support the Workflow Cancel operator action.");
 
     /// <summary>
     /// Reads every workflow, oldest first by creation time, for monitoring — each with its derived

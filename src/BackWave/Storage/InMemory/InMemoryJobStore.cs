@@ -39,6 +39,7 @@ public sealed class InMemoryJobStore(
     // scanning _jobs for the WorkflowId scalar, so there is no separate membership index to keep.
     private readonly Dictionary<Guid, WorkflowRecord> _workflows = [];
     private readonly Dictionary<Guid, List<WorkflowEdge>> _workflowEdges = [];
+    private readonly HashSet<Guid> _cancelledWorkflows = [];
     private readonly Dictionary<string, int?> _queueLimits = new(StringComparer.Ordinal);
     private readonly HashSet<string> _pausedQueues = new(StringComparer.Ordinal);
     private readonly List<OperatorAuditRecord> _audit = [];
@@ -448,6 +449,21 @@ public sealed class InMemoryJobStore(
         }
     }
 
+    /// <inheritdoc/>
+    public ValueTask<bool> MarkWorkflowCancelledAsync(
+        Guid workflowId, DateTimeOffset now, CancellationToken cancellationToken = default)
+    {
+        lock (_gate)
+        {
+            if (!_workflows.ContainsKey(workflowId))
+            {
+                return ValueTask.FromResult(false);
+            }
+            _cancelledWorkflows.Add(workflowId);
+            return ValueTask.FromResult(true);
+        }
+    }
+
     private static readonly HashSet<Guid> EmptyGuidSet = [];
 
     /// <summary>The id set of the jobs currently carrying <paramref name="workflowId"/> (caller holds the gate).</summary>
@@ -474,6 +490,10 @@ public sealed class InMemoryJobStore(
             if (!workflowExists(workflow.WorkflowId))
             {
                 return WorkflowEnqueueResult.WorkflowNotFound; // nothing to append to
+            }
+            if (_cancelledWorkflows.Contains(workflow.WorkflowId))
+            {
+                return WorkflowEnqueueResult.WorkflowCancelled;
             }
         }
         else if (workflowExists(workflow.WorkflowId))
@@ -1739,6 +1759,7 @@ public sealed class InMemoryJobStore(
                 {
                     _workflows.Remove(wf);
                     _workflowEdges.Remove(wf);
+                    _cancelledWorkflows.Remove(wf);
                 }
             }
             return ValueTask.FromResult(purgeable.Count);

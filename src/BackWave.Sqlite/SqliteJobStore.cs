@@ -2511,16 +2511,16 @@ public sealed class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultCl
             return (WorkflowEnqueueResult.EmptyWorkflow, hintQueues);
         }
 
-        var workflowExists = await WorkflowExistsAsync(connection, transaction, workflow.WorkflowId, cancellationToken)
-            .ConfigureAwait(false);
         if (workflow.IsAppend)
         {
-            if (!workflowExists)
+            var target = await AppendTargetAsync(connection, transaction, workflow.WorkflowId, cancellationToken)
+                .ConfigureAwait(false);
+            if (target != WorkflowEnqueueResult.Ok)
             {
-                return (WorkflowEnqueueResult.WorkflowNotFound, hintQueues); // nothing to append to
+                return (target, hintQueues);
             }
         }
-        else if (workflowExists)
+        else if (await WorkflowExistsAsync(connection, transaction, workflow.WorkflowId, cancellationToken).ConfigureAwait(false))
         {
             return (WorkflowEnqueueResult.DuplicateWorkflow, hintQueues);
         }
@@ -2624,6 +2624,34 @@ public sealed class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultCl
         }
 
         return (WorkflowEnqueueResult.Ok, hintQueues);
+    }
+
+    private async ValueTask<WorkflowEnqueueResult> AppendTargetAsync(
+        SqliteConnection connection, SqliteTransaction transaction, Guid workflowId, CancellationToken cancellationToken)
+    {
+        await using var command = Cmd(
+            "SELECT cancelled_at FROM backwave_workflows WHERE workflow_id = $id", connection, transaction);
+        command.Parameters.AddWithValue("$id", SqliteValueCodec.ToText(workflowId));
+        return await command.ExecuteScalarCountedAsync(cancellationToken).ConfigureAwait(false) switch
+        {
+            null => WorkflowEnqueueResult.WorkflowNotFound,
+            DBNull => WorkflowEnqueueResult.Ok,
+            _ => WorkflowEnqueueResult.WorkflowCancelled,
+        };
+    }
+
+    /// <inheritdoc/>
+    public async ValueTask<bool> MarkWorkflowCancelledAsync(
+        Guid workflowId, DateTimeOffset now, CancellationToken cancellationToken = default)
+    {
+        await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
+        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        await using var command = Cmd(
+            "UPDATE backwave_workflows SET cancelled_at = COALESCE(cancelled_at, $now) WHERE workflow_id = $id",
+            connection);
+        command.Parameters.AddWithValue("$id", SqliteValueCodec.ToText(workflowId));
+        command.Parameters.AddWithValue("$now", SqliteValueCodec.ToTicks(now));
+        return await command.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false) == 1;
     }
 
     private async ValueTask<bool> WorkflowExistsAsync(

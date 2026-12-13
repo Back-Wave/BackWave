@@ -6610,6 +6610,79 @@ public abstract class ConformanceSuite
     }
 
     /// <summary>
+    /// Certifies that an append to a workflow marked cancelled is rejected and inserts nothing, that a
+    /// repeat mark still reports the workflow, and that marking an unknown workflow reports it absent.
+    /// </summary>
+    [Fact]
+    public async Task Clause_Workflow_AppendToACancelledWorkflow_IsRejected_AndInsertsNothing()
+    {
+        var store = await CreateStoreAsync();
+        var workflowId = Guid.NewGuid();
+        var first = WorkflowMember("first");
+        await store.EnqueueWorkflowAsync(Workflow(workflowId, [first]), T0);
+
+        Assert.True(await store.MarkWorkflowCancelledAsync(workflowId, T0));
+        Assert.True(await store.MarkWorkflowCancelledAsync(workflowId, T0.AddMinutes(1)));
+        Assert.False(await store.MarkWorkflowCancelledAsync(Guid.NewGuid(), T0));
+
+        var late = WorkflowMember("late");
+        var lateChild = WorkflowMember("late-child") with { Parents = [first.JobId] };
+        Assert.Equal(WorkflowEnqueueResult.WorkflowCancelled,
+            await store.EnqueueWorkflowAsync(Workflow(workflowId, [late, lateChild], isAppend: true), T0.AddMinutes(2)));
+
+        Assert.Null(await store.GetJobAsync(late.JobId));
+        Assert.Null(await store.GetJobAsync(lateChild.JobId));
+        var graph = await store.GetWorkflowAsync(workflowId);
+        Assert.Equal([first.JobId], graph!.Members.Select(m => m.JobId));
+        Assert.Empty(graph.Edges);
+    }
+
+    /// <summary>
+    /// Certifies that an append still open in a caller transaction when the cancel mark runs ends in
+    /// one of two ways: the append commits and a read right after the mark holds the appended member,
+    /// or the commit fails and the append inserts nothing.
+    /// </summary>
+    [Fact]
+    public async Task Clause_Workflow_CancelMarkRacingAnOpenAppend_NeverLeavesAnUnseenMember()
+    {
+        var store = await CreateStoreAsync();
+        if (!store.SupportsTransactionalEnqueue)
+        {
+            return;
+        }
+
+        var workflowId = Guid.NewGuid();
+        await store.EnqueueWorkflowAsync(Workflow(workflowId, [WorkflowMember("first")]), T0);
+        var appended = WorkflowMember("appended");
+
+        using var transaction = BeginTransaction(store);
+        Assert.Equal(WorkflowEnqueueResult.Ok,
+            await store.EnqueueWorkflowAsync(Workflow(workflowId, [appended], isAppend: true), T0, transaction));
+
+        var mark = Task.Run(async () =>
+        {
+            var marked = await store.MarkWorkflowCancelledAsync(workflowId, T0);
+            return (marked, seenByCancel: await store.GetWorkflowAsync(workflowId));
+        });
+        // Give the mark time to run against the open append. The outcome below, not this wait,
+        // decides which result is valid.
+        await Task.WhenAny(mark, Task.Delay(TimeSpan.FromMilliseconds(500)));
+        var commitError = Record.Exception(transaction.Commit);
+        var (marked, seenByCancel) = await mark;
+
+        Assert.True(marked);
+        if (commitError is not null)
+        {
+            Assert.Null(await store.GetJobAsync(appended.JobId));
+        }
+        else
+        {
+            Assert.Contains((await store.GetWorkflowAsync(workflowId))!.Members, m => m.JobId == appended.JobId);
+            Assert.Contains(seenByCancel!.Members, m => m.JobId == appended.JobId);
+        }
+    }
+
+    /// <summary>
     /// Certifies that the workflow listing returns workflows oldest first with their name, member
     /// count, and projected status.
     /// </summary>

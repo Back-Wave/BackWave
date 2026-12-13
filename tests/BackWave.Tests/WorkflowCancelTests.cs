@@ -167,3 +167,88 @@ public class WorkflowCancelTests
         Assert.Same(WorkflowCancelResult.NotFound, result);
     }
 }
+
+/// <summary>
+/// A cancelled workflow takes no new work: an append after the cancel, through the typed Pro front
+/// door, is rejected and inserts nothing, also when the append comes from a member that was still
+/// running when the operator cancelled.
+/// </summary>
+public class WorkflowCancelAppendTests
+{
+    private sealed class CancelThenAppend
+    {
+        public Guid WorkflowId { get; set; }
+        public BackWaveHarness? Harness { get; set; }
+        public Exception? AppendError { get; set; }
+    }
+
+    private sealed class CancelThenAppendHandler(CancelThenAppend probe) : IJobHandler<ChargeStep>
+    {
+        public async Task HandleAsync(ChargeStep job, JobContext context, CancellationToken ct)
+        {
+            var h = probe.Harness!;
+            await new BackWaveOperator(h.Store).CancelWorkflowAsync(probe.WorkflowId, "operator", h.Now, ct);
+            try
+            {
+                await h.Client.WorkflowAppend(probe.WorkflowId).Then(new ReceiptStep("follow-up")).EnqueueAsync(cancellationToken: ct);
+            }
+            catch (InvalidOperationException e)
+            {
+                probe.AppendError = e;
+            }
+        }
+    }
+
+    private static BackWaveHarness NewHarness(out V2Recorder recorder, out CancelThenAppend probe)
+    {
+        var services = new ServiceCollection()
+            .AddSingleton<V2Recorder>()
+            .AddSingleton<CancelThenAppend>()
+            .AddTransient<IJobHandler<ChargeStep>, CancelThenAppendHandler>()
+            .AddTransient<IJobHandler<ReceiptStep>, ReceiptStepHandler>()
+            .BuildServiceProvider();
+        var registry = new JobRegistry(
+        [
+            JobRegistration.Create<ChargeStep, CancelThenAppendHandler>("v2-charge", WorkflowsV2JsonContext.Default.ChargeStep),
+            JobRegistration.Create<ReceiptStep, ReceiptStepHandler>("v2-receipt", WorkflowsV2JsonContext.Default.ReceiptStep),
+        ]);
+        recorder = services.GetRequiredService<V2Recorder>();
+        probe = services.GetRequiredService<CancelThenAppend>();
+        var harness = new BackWaveHarness(registry, services, new BackWaveHarnessOptions
+        {
+            RetryPolicy = new Core.RetryPolicy { MaxAttempts = 1 },
+        });
+        probe.Harness = harness;
+        return harness;
+    }
+
+    [Fact]
+    public async Task Append_AfterCancelReturns_IsRejected_AndInsertsNothing()
+    {
+        var h = NewHarness(out _, out _);
+        var wfId = await h.Client.Workflow("flow").Then(new ReceiptStep("first")).EnqueueAsync();
+        await new BackWaveOperator(h.Store).CancelWorkflowAsync(wfId, "operator", h.Now);
+
+        var append = h.Client.WorkflowAppend(wfId).Then(new ReceiptStep("late"));
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(async () => await append.EnqueueAsync());
+
+        Assert.Contains(nameof(WorkflowEnqueueResult.WorkflowCancelled), error.Message, StringComparison.Ordinal);
+        var graph = await h.Monitor.GetWorkflowAsync(wfId);
+        Assert.Single(graph!.Members);
+        Assert.Equal(WorkflowStatus.Cancelled, graph.Status);
+    }
+
+    [Fact]
+    public async Task Append_FromAMemberRunningWhenTheWorkflowIsCancelled_IsRejected_AndNoFollowUpRuns()
+    {
+        var h = NewHarness(out var recorder, out var probe);
+        probe.WorkflowId = await h.Client.Workflow("flow").Then(new ChargeStep("first")).EnqueueAsync();
+
+        await h.AdvanceAsync(TimeSpan.Zero);
+        await h.AdvanceAsync(TimeSpan.FromMinutes(1));
+
+        Assert.IsType<InvalidOperationException>(probe.AppendError);
+        Assert.Empty(recorder.Ran);
+        Assert.Single((await h.Monitor.GetWorkflowAsync(probe.WorkflowId))!.Members);
+    }
+}

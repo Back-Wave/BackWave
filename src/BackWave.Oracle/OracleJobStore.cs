@@ -2986,16 +2986,16 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
             return WorkflowEnqueueResult.EmptyWorkflow;
         }
 
-        var workflowExists = await WorkflowExistsAsync(connection, transaction, workflow.WorkflowId, cancellationToken)
-            .ConfigureAwait(false);
         if (workflow.IsAppend)
         {
-            if (!workflowExists)
+            var target = await LockAppendTargetAsync(connection, transaction, workflow.WorkflowId, cancellationToken)
+                .ConfigureAwait(false);
+            if (target != WorkflowEnqueueResult.Ok)
             {
-                return WorkflowEnqueueResult.WorkflowNotFound; // nothing to append to
+                return target;
             }
         }
-        else if (workflowExists)
+        else if (await WorkflowExistsAsync(connection, transaction, workflow.WorkflowId, cancellationToken).ConfigureAwait(false))
         {
             return WorkflowEnqueueResult.DuplicateWorkflow;
         }
@@ -3132,6 +3132,36 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
         }
 
         return WorkflowEnqueueResult.Ok;
+    }
+
+    // Oracle has no shared row lock, so appends to one workflow run one at a time. The lock orders the
+    // append against a cancel mark until the append commits.
+    private async ValueTask<WorkflowEnqueueResult> LockAppendTargetAsync(
+        OracleConnection connection, OracleTransaction transaction, Guid workflowId, CancellationToken cancellationToken)
+    {
+        await using var command = Cmd(
+            "SELECT cancelled_at FROM backwave.workflows WHERE workflow_id = :id FOR UPDATE", connection, transaction);
+        command.Parameters.Add(Raw("id", workflowId));
+        return await command.ExecuteScalarCountedAsync(cancellationToken).ConfigureAwait(false) switch
+        {
+            null => WorkflowEnqueueResult.WorkflowNotFound,
+            DBNull => WorkflowEnqueueResult.Ok,
+            _ => WorkflowEnqueueResult.WorkflowCancelled,
+        };
+    }
+
+    /// <inheritdoc/>
+    public async ValueTask<bool> MarkWorkflowCancelledAsync(
+        Guid workflowId, DateTimeOffset now, CancellationToken cancellationToken = default)
+    {
+        await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
+        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        await using var command = Cmd(
+            "UPDATE backwave.workflows SET cancelled_at = COALESCE(cancelled_at, :now) WHERE workflow_id = :id",
+            connection);
+        command.Parameters.Add(Raw("id", workflowId));
+        command.Parameters.Add(Tstz("now", now));
+        return await command.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false) == 1;
     }
 
     private async ValueTask<bool> WorkflowExistsAsync(
@@ -3487,19 +3517,21 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
         command.Parameters.Add(Int("dead", stateClass == TerminalStateClass.DeadLetteredOrQuarantined ? 1 : 0));
         command.Parameters.Add(Int("max", Math.Min(maxJobs, options.Bounds.MaxPurgeBatch)));
         var purged = await command.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
 
         // When a Workflow's last member is purged, drop its now-orphaned identity row (structural edges
-        // cascade via FK) so the tables never leak rows for Workflows with no surviving jobs.
+        // cascade via FK) so the tables never leak rows for Workflows with no surviving jobs. It runs after
+        // the job delete commits: an append holds its workflow row while it locks parent job rows, so one
+        // transaction that held deleted job rows while it waited on a workflow row could deadlock with it.
         await using (var prune = Cmd(
             """
             DELETE FROM backwave.workflows w
             WHERE NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id)
             """,
-            connection, transaction))
+            connection))
         {
             await prune.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
         }
-        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
 
         return purged;
     }
