@@ -907,7 +907,7 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
                  "due_time = CASE WHEN cancel_requested = 1 THEN due_time ELSE :retryAt END, " +
                  "retry_cause = CASE WHEN cancel_requested = 1 THEN retry_cause ELSE 1 END, " +
                  "terminal_at = CASE WHEN cancel_requested = 1 THEN :now ELSE terminal_at END, " +
-                 "terminal_cause = CASE WHEN cancel_requested = 1 THEN :cancelCause ELSE terminal_cause END, " +
+                 "terminal_cause = CASE WHEN cancel_requested = 1 THEN TO_CLOB(:cancelCause) ELSE terminal_cause END, " +
                  "cancel_requested = 0, lease_owner = NULL, lease_expiry = NULL",
                     command =>
                     {
@@ -916,7 +916,7 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
                     }, 0),
             JobOutcome.Failure failure =>
                 ("state = CASE WHEN cancel_requested = 1 THEN 4 ELSE 5 END, " +
-                 "terminal_cause = CASE WHEN cancel_requested = 1 THEN :cancelCause ELSE :cause END, " +
+                 "terminal_cause = CASE WHEN cancel_requested = 1 THEN TO_CLOB(:cancelCause) ELSE TO_CLOB(:cause) END, " +
                  "cancel_requested = 0, lease_owner = NULL, lease_expiry = NULL, terminal_at = :now",
                     command =>
                     {
