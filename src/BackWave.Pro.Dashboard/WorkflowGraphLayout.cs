@@ -138,19 +138,24 @@ internal static class WorkflowGraphLayout
     private static IReadOnlyList<JobSnapshot> TopologicalOrder(WorkflowView workflow)
     {
         var byId = workflow.Members.ToDictionary(m => m.JobId);
-        var remainingParents = workflow.Members.ToDictionary(
-            m => m.JobId, m => workflow.Edges.Count(e => e.Child == m.JobId && byId.ContainsKey(e.Parent)));
-        var childrenOf = workflow.Edges
-            .Where(e => byId.ContainsKey(e.Parent) && byId.ContainsKey(e.Child))
+        var memberEdges = workflow.Edges.Where(e => byId.ContainsKey(e.Parent) && byId.ContainsKey(e.Child)).ToList();
+        var remainingParents = workflow.Members.ToDictionary(m => m.JobId, _ => 0);
+        foreach (var e in memberEdges)
+        {
+            remainingParents[e.Child]++;
+        }
+        var childrenOf = memberEdges
             .GroupBy(e => e.Parent)
             .ToDictionary(g => g.Key, g => g.Select(e => e.Child).ToList());
 
         var ready = new Queue<JobSnapshot>(workflow.Members.Where(m => remainingParents[m.JobId] == 0));
         var ordered = new List<JobSnapshot>(workflow.Members.Count);
+        var placed = new HashSet<Guid>();
         while (ready.Count > 0)
         {
             var node = ready.Dequeue();
             ordered.Add(node);
+            placed.Add(node.JobId);
             if (!childrenOf.TryGetValue(node.JobId, out var children)) continue;
             foreach (var child in children)
             {
@@ -162,7 +167,7 @@ internal static class WorkflowGraphLayout
         }
         foreach (var member in workflow.Members)
         {
-            if (!ordered.Contains(member)) ordered.Add(member);
+            if (!placed.Contains(member.JobId)) ordered.Add(member);
         }
         return ordered;
     }
