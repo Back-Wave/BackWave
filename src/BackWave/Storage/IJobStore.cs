@@ -233,10 +233,14 @@ public interface IJobStore
     /// <paramref name="now"/>) in the given <paramref name="queues"/>. Because the original claim
     /// already counted the Attempt, each expired job is either rescheduled at the backoff instant
     /// carried by <paramref name="disposition"/> or, once its attempt ceiling is reached,
-    /// Dead-Lettered. Implementations MUST dispose each expired lease exactly once even when several
-    /// nodes sweep concurrently, and MUST treat <paramref name="disposition"/> as pure data, never
-    /// as executable code. Restricting the sweep to the caller's served Queues lets a job's own
-    /// policy govern regardless of which node performs the sweep.
+    /// Dead-Lettered. An expired job with a pending cancel request is Cancelled instead, whatever its
+    /// Attempt, because its worker is gone and cannot cancel it cooperatively: the store MUST clear
+    /// the request, append the Cancelled transition, and resolve the job's dependent latches as a
+    /// cancel does, so the job never runs again. Implementations MUST dispose each expired lease
+    /// exactly once even when several nodes sweep concurrently, and MUST treat
+    /// <paramref name="disposition"/> as pure data, never as executable code. Restricting the sweep to
+    /// the caller's served Queues lets a job's own policy govern regardless of which node performs
+    /// the sweep.
     /// </summary>
     /// <param name="now">The current instant; a lease is expired when its expiry is at or before this.</param>
     /// <param name="maxJobs">The maximum number of expired leases to dispose in this call, bounding the sweep.</param>
@@ -289,10 +293,10 @@ public interface IJobStore
     /// <summary>
     /// Requests cancellation of one job. A job not yet running (Scheduled or AwaitingParent)
     /// transitions to Cancelled immediately; a job currently leased instead has its
-    /// cancellation-requested flag set and cancels cooperatively when its worker next heartbeats. A
-    /// job already terminal cannot be cancelled. Implementations MUST append the operator audit
-    /// record naming <paramref name="actor"/> atomically with the effect, so the audit trail and the
-    /// state change can never disagree.
+    /// cancellation-requested flag set and cancels cooperatively when its worker next heartbeats, or
+    /// at the expiry sweep when its lease lapses first. A job already terminal cannot be cancelled.
+    /// Implementations MUST append the operator audit record naming <paramref name="actor"/>
+    /// atomically with the effect, so the audit trail and the state change can never disagree.
     /// </summary>
     /// <param name="jobId">The id of the job to cancel.</param>
     /// <param name="actor">Who requested the cancellation; recorded in the audit log.</param>
