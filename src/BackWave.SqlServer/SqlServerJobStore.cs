@@ -817,12 +817,29 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
                             command.Parameters.Add("output", SqlDbType.VarBinary, -1).Value = output!.Value.ToArray();
                         }
                     })),
+            // A Failure reads cancel_requested from the row it updates: with a cancel pending the job
+            // ends Cancelled, whatever the Core asked for, and keeps its due_time and retry_cause.
             JobOutcome.Failure { NextDueTime: { } retryAt } =>
-                ("state = 0, due_time = @retryAt, lease_owner = NULL, lease_expiry = NULL, retry_cause = 1",
-                    command => command.Parameters.AddWithValue("retryAt", retryAt)),
+                ("state = CASE WHEN cancel_requested = 1 THEN 4 ELSE 0 END, " +
+                 "due_time = CASE WHEN cancel_requested = 1 THEN due_time ELSE @retryAt END, " +
+                 "lease_owner = NULL, lease_expiry = NULL, cancel_requested = 0, " +
+                 "retry_cause = CASE WHEN cancel_requested = 1 THEN retry_cause ELSE 1 END, " +
+                 "terminal_at = CASE WHEN cancel_requested = 1 THEN @now ELSE terminal_at END, " +
+                 "terminal_cause = CASE WHEN cancel_requested = 1 THEN @cancelCause ELSE terminal_cause END",
+                    command =>
+                    {
+                        command.Parameters.AddWithValue("retryAt", retryAt);
+                        command.Parameters.AddWithValue("cancelCause", LeaseEnd.FailedWithACancel(attempt).Cause);
+                    }),
             JobOutcome.Failure failure =>
-                ("state = 5, lease_owner = NULL, lease_expiry = NULL, terminal_at = @now, terminal_cause = @cause",
-                    command => command.Parameters.AddWithValue("cause", failure.Error)),
+                ("state = CASE WHEN cancel_requested = 1 THEN 4 ELSE 5 END, " +
+                 "lease_owner = NULL, lease_expiry = NULL, cancel_requested = 0, terminal_at = @now, " +
+                 "terminal_cause = CASE WHEN cancel_requested = 1 THEN @cancelCause ELSE @cause END",
+                    command =>
+                    {
+                        command.Parameters.AddWithValue("cause", failure.Error);
+                        command.Parameters.AddWithValue("cancelCause", LeaseEnd.FailedWithACancel(attempt).Cause);
+                    }),
             JobOutcome.Cancelled cancelled =>
                 ("state = 4, lease_owner = NULL, lease_expiry = NULL, cancel_requested = 0, " +
                  "terminal_at = @now, terminal_cause = @cause",
@@ -958,8 +975,10 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
             var detail = row.Outcome is JobOutcome.Failure && _historyPolicy == JobHistoryPolicy.TransitionsAndFailureDetail
                 ? options.Bounds.ClampFailureDetail(row.FailureDetail)
                 : null;
+            var cancelCause = row.Outcome is JobOutcome.Failure ? LeaseEnd.FailedWithACancel(row.Attempt).Cause : null;
             rows[i] = new OutcomeRow(
-                row.JobId, row.WorkerId, row.Attempt, target.State, target.Cause, target.Due, target.TerminalAt, detail);
+                row.JobId, row.WorkerId, row.Attempt, target.State, target.Cause, target.Due, target.TerminalAt, detail,
+                cancelCause);
         }
         var payload = JsonSerializer.Serialize(rows);
 
@@ -974,7 +993,8 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         // applied row via OUTPUT, keyed by job id. due_time moves only for a retry row (COALESCE keeps
         // it for everyone else); cancel_requested clears only for a Cancelled row (CASE).
         // terminal_at/terminal_cause carry per-row (null for a retry). retry_cause records a
-        // handler-failure retry and is left alone on every terminal row.
+        // handler-failure retry and is left alone on every terminal row. A Failure row whose job has
+        // cancel_requested set, read under the same UPDLOCK as the fence, enters @batch as Cancelled.
         //
         // Transition Log (§5.12): one entry per fenced row for its resulting state at this Attempt,
         // written between the fence and the UPDATE - see the note in ExpireLeasesUntracedAsync. The
@@ -993,12 +1013,17 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
                 job_id uniqueidentifier PRIMARY KEY, state int, attempt int, detail nvarchar(max),
                 cause nvarchar(max), due datetimeoffset, terminal_at datetimeoffset);
             INSERT INTO @batch (job_id, state, attempt, detail, cause, due, terminal_at)
-            SELECT d.job_id, d.state, d.attempt, d.detail, d.cause, d.due, d.terminal_at
+            SELECT d.job_id,
+                CASE WHEN j.cancel_requested = 1 AND d.cancel_cause IS NOT NULL THEN 4 ELSE d.state END,
+                d.attempt, d.detail,
+                CASE WHEN j.cancel_requested = 1 AND d.cancel_cause IS NOT NULL THEN d.cancel_cause ELSE d.cause END,
+                CASE WHEN j.cancel_requested = 1 AND d.cancel_cause IS NOT NULL THEN NULL ELSE d.due END,
+                CASE WHEN j.cancel_requested = 1 AND d.cancel_cause IS NOT NULL THEN @now ELSE d.terminal_at END
             FROM OPENJSON(@payload)
                 WITH (job_id uniqueidentifier '$.JobId', worker nvarchar(450) '$.WorkerId',
                       attempt int '$.Attempt', state int '$.State', cause nvarchar(max) '$.Cause',
                       due datetimeoffset '$.Due', terminal_at datetimeoffset '$.TerminalAt',
-                      detail nvarchar(max) '$.Detail') d
+                      detail nvarchar(max) '$.Detail', cancel_cause nvarchar(max) '$.CancelCause') d
             INNER LOOP JOIN backwave.jobs j WITH (UPDLOCK, ROWLOCK) ON j.job_id = d.job_id
             WHERE j.state = 2 AND j.lease_owner = d.worker AND j.attempt = d.attempt
               AND j.lease_expiry > @now;
@@ -1126,7 +1151,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
     // Property names are the OPENJSON '$.X' paths above; the CLR types map to the WITH column types.
     private sealed record OutcomeRow(
         Guid JobId, string WorkerId, int Attempt, int State, string? Cause,
-        DateTimeOffset? Due, DateTimeOffset? TerminalAt, string? Detail);
+        DateTimeOffset? Due, DateTimeOffset? TerminalAt, string? Detail, string? CancelCause);
 
     /// <summary>
     /// The latch (invariant I2), inside the same transaction as the terminal transition.
@@ -1500,10 +1525,10 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
 
         // Fenced on the lease itself: only rows this worker still holds, still Leased, so a job that
         // already reported an outcome is never revived.
-        var held = new List<(Guid JobId, int Attempt)>();
+        var held = new List<(Guid JobId, int Attempt, bool CancelRequested)>();
         await using (var select = Cmd(
             """
-            SELECT job_id, attempt
+            SELECT job_id, attempt, cancel_requested
             FROM backwave.jobs WITH (UPDLOCK, ROWLOCK)
             WHERE state = 2 AND lease_owner = @owner
             ORDER BY job_id
@@ -1514,7 +1539,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
             await using var reader = await select.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
-                held.Add((reader.GetGuid(0), reader.GetInt32(1)));
+                held.Add((reader.GetGuid(0), reader.GetInt32(1), reader.GetBoolean(2)));
             }
         }
 
@@ -1525,25 +1550,26 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         }
 
         // The claim already counted the Attempt, so the hand-back leaves it alone: a clean stop
-        // skips the backoff but not the ceiling.
+        // skips the backoff but not the ceiling, and ends the job Cancelled when a cancel is pending.
         //
         // Transition Log (§5.12): one entry per relinquished job for its resulting state, at its
         // unchanged Attempt, atomic with the state writes. Built in this same pass, because the
         // ceiling is the policy's answer and asking it twice for one job invites two answers.
         var ready = new List<Guid>();
-        var deadLettered = new List<DeadLetterRow>();
+        var ended = new List<EndedRow>();
         var transitions = new List<(Guid JobId, JobState State, int Attempt, string? FailureDetail)>(held.Count);
-        foreach (var (jobId, attempt) in held)
+        foreach (var (jobId, attempt, cancelRequested) in held)
         {
-            if (disposition.NextAttemptAt(attempt, now) is not null)
+            switch (LeaseEnd.Relinquish(attempt, cancelRequested, now, disposition))
             {
-                ready.Add(jobId);
-                transitions.Add((jobId, JobState.Scheduled, attempt, null));
-            }
-            else
-            {
-                deadLettered.Add(new DeadLetterRow(jobId, $"Lease relinquished on attempt {attempt} (attempt ceiling reached)."));
-                transitions.Add((jobId, JobState.DeadLettered, attempt, null));
+                case LeaseEnd.Retry:
+                    ready.Add(jobId);
+                    transitions.Add((jobId, JobState.Scheduled, attempt, null));
+                    break;
+                case LeaseEnd.End end:
+                    ended.Add(new EndedRow(jobId, (int)end.State, end.Cause));
+                    transitions.Add((jobId, end.State, attempt, null));
+                    break;
             }
         }
 
@@ -1575,27 +1601,29 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
             await restore.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        if (deadLettered.Count > 0)
+        if (ended.Count > 0)
         {
-            var payload = JsonSerializer.Serialize(deadLettered);
-            await using var deadLetter = Cmd(
+            var payload = JsonSerializer.Serialize(ended);
+            await using var end = Cmd(
                 """
-                UPDATE j SET state = 5, lease_owner = NULL, lease_expiry = NULL, terminal_at = @now, terminal_cause = d.cause
-                FROM OPENJSON(@payload) WITH (job_id uniqueidentifier '$.JobId', cause nvarchar(max) '$.Cause') d
+                UPDATE j SET state = d.state, lease_owner = NULL, lease_expiry = NULL, cancel_requested = 0,
+                    terminal_at = @now, terminal_cause = d.cause
+                FROM OPENJSON(@payload)
+                    WITH (job_id uniqueidentifier '$.JobId', state int '$.State', cause nvarchar(max) '$.Cause') d
                 INNER LOOP JOIN backwave.jobs j ON j.job_id = d.job_id
                 """,
                 connection, transaction);
-            deadLetter.Parameters.AddWithValue("now", now);
-            deadLetter.Parameters.Add("payload", SqlDbType.NVarChar, -1).Value = payload;
-            await deadLetter.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
+            end.Parameters.AddWithValue("now", now);
+            end.Parameters.Add("payload", SqlDbType.NVarChar, -1).Value = payload;
+            await end.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
 
-            // Crash after the dead-letter write, before the latch cascade: the hand-back opens the
+            // Crash after the terminal write, before the latch cascade: the hand-back opens the
             // same torn-write window the expiry sweep does, so it gets the same seam under its own
             // name (issue 0034, invariant I2).
             await FailpointAsync("lease-relinquish", cancellationToken).ConfigureAwait(false);
 
-            // Latch resolution touches only dead-lettered jobs that actually parent a
-            // Dependency, exactly as the expiry path does (§5.6, I2).
+            // Latch resolution touches only ended jobs that actually parent a Dependency, exactly
+            // as the expiry path does (§5.6, I2).
             var parents = new List<Guid>();
             await using (var withChildren = Cmd(
                 """
@@ -1614,7 +1642,8 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
             parents.Sort(); // deterministic lock order, as everywhere else (issue 0032)
             foreach (var parentId in parents)
             {
-                await ResolveChildLatchesAsync(connection, transaction, parentId, JobState.DeadLettered, now, cancellationToken)
+                var parentState = (JobState)ended.Find(e => e.JobId == parentId)!.State;
+                await ResolveChildLatchesAsync(connection, transaction, parentId, parentState, now, cancellationToken)
                     .ConfigureAwait(false);
             }
         }
@@ -1623,8 +1652,8 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         return held.Count;
     }
 
-    // The set-valued payload row for the hand-back's dead-letter UPDATE and its parent lookup.
-    private sealed record DeadLetterRow(Guid JobId, string Cause);
+    // The set-valued payload row for the hand-back's terminal UPDATE and its parent lookup.
+    private sealed record EndedRow(Guid JobId, int State, string Cause);
 
     // ── §5.8 Cancel ─────────────────────────────────────────────────────────────
 
