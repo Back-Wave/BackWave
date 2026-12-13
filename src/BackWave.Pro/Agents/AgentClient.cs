@@ -126,7 +126,16 @@ internal sealed class AgentClient(IJobStore store, TimeProvider clock, AgentCata
         {
             throw new InvalidOperationException($"Starting agent run {runId} returned {created}.");
         }
-        await AgentSlotRunner.PutStateAsync(blobs, seed, runId, stateBytes, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await AgentSlotRunner.PutStateAsync(blobs, seed, runId, stateBytes, cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            // Ends the waiting root so the failed run is purged like any finished workflow.
+            await store.CancelJobAsync(root.JobId, StartActor, now, CancellationToken.None).ConfigureAwait(false);
+            throw;
+        }
         var released = await store.RescheduleAsync(root.JobId, now, StartActor, now, cancellationToken: cancellationToken)
             .ConfigureAwait(false);
         return released is RescheduleResult.Rescheduled

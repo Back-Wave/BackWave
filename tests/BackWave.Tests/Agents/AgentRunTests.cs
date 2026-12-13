@@ -161,7 +161,7 @@ public sealed class AgentRunTests
     }
 
     [Fact]
-    public async Task AStartWhoseStatePutFails_LeavesNoSlotThatCanRun()
+    public async Task AStartWhoseStatePutFails_EndsItsRootSoNothingRuns()
     {
         var host = new AgentTestHost();
         var store = new FaultedPutStore(host.Harness.Store);
@@ -171,9 +171,11 @@ public sealed class AgentRunTests
         await Assert.ThrowsAsync<IOException>(() => agents.StartAsync<ResearchAgent, ResearchState>(Objective).AsTask());
         await host.DrainAsync();
 
-        var root = Assert.Single(await host.SlotsAsync(new FixedEntropy().RunId));
-        Assert.Equal(JobState.Scheduled, root.State);
+        var runId = new FixedEntropy().RunId;
+        var root = Assert.Single(await host.SlotsAsync(runId));
+        Assert.Equal(JobState.Cancelled, root.State);
         Assert.Empty(host.Log.Runs);
+        Assert.Equal(WorkflowStatus.Cancelled, (await host.Harness.Store.GetWorkflowAsync(runId))!.Status);
     }
 
     [Fact]

@@ -272,7 +272,7 @@ public abstract partial class ConformanceSuite
         await blobs.PutStateBlobAsync(workflowId, address, BlobContent(10));
         var running = Guid.NewGuid();
         await store.EnqueueWorkflowAsync(Workflow(running, [WorkflowMember(dueTime: T0.AddDays(1))]), T0);
-        await blobs.PutStateBlobAsync(running, address, BlobContent(10, seed: 1));
+        Assert.Equal(StateBlobPutResult.Stored, await blobs.PutStateBlobAsync(running, address, BlobContent(10, seed: 1)));
         foreach (var claimed in await ClaimAsync(store, T0))
         {
             await store.ReportOutcomeAsync(claimed.JobId, "w1", claimed.Attempt, new JobOutcome.Success(), T0);
@@ -284,7 +284,9 @@ public abstract partial class ConformanceSuite
         Assert.Equal(1, await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0.AddHours(1), maxJobs: 1));
         Assert.Null(await blobs.GetStateBlobAsync(workflowId, address));
         Assert.Equal(StateBlobPutResult.WorkflowNotFound, await blobs.PutStateBlobAsync(workflowId, address, BlobContent(10)));
-        Assert.Equal(BlobContent(10, seed: 1), (await blobs.GetStateBlobAsync(running, address))!.Value.ToArray());
+        var survivor = await blobs.GetStateBlobAsync(running, address);
+        Assert.NotNull(survivor);
+        Assert.Equal(BlobContent(10, seed: 1), survivor.Value.ToArray());
     }
 
     /// <summary>
