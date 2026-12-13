@@ -3346,14 +3346,27 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         var purged = await command.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
 
         // When a Workflow's last member is purged, drop its now-orphaned identity row (structural edges
-        // cascade via FK) so the tables never leak rows for Workflows with no surviving jobs.
+        // cascade via FK) so the tables never leak rows for Workflows with no surviving jobs. An append
+        // holds a shared lock on its workflow row until it commits. XLOCK conflicts with that lock, where
+        // UPDLOCK would not, so READPAST skips a row an append is filling, and a later append waits for
+        // this batch and then finds no row. The job check runs as its own statement after the lock, so its
+        // snapshot sees every append that committed before it. In one DELETE, the check reads the version
+        // from before the lock wait and deletes a row an append just committed a job into.
+        await using var transaction = (SqlTransaction)await connection
+            .BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
         await using var prune = Cmd(
             """
+            DECLARE @empty TABLE (workflow_id uniqueidentifier PRIMARY KEY);
+            INSERT INTO @empty (workflow_id)
+            SELECT w.workflow_id FROM backwave.workflows w WITH (XLOCK, ROWLOCK, READPAST)
+            WHERE NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id);
             DELETE w FROM backwave.workflows w
-            WHERE NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id)
+            JOIN @empty e ON e.workflow_id = w.workflow_id
+            WHERE NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id);
             """,
-            connection);
+            connection, transaction);
         await prune.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
 
         return purged;
     }
