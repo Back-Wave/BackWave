@@ -222,7 +222,7 @@ public sealed partial class InMemoryJobStore : ISignalInboxStore
             var append = new WorkflowDefinition { WorkflowId = request.WorkflowId, Members = [request.Successor], IsAppend = true }
                 .WithDistinctParents();
             var appended = ValidateWorkflowLocked(
-                append, jobExists: _jobs.ContainsKey, workflowExists: _workflows.ContainsKey, existingMembers: MembersOfLocked(request.WorkflowId));
+                append, jobExists: _jobs.ContainsKey, workflowExists: _workflows.ContainsKey, isExistingMember: id => IsMemberLocked(id, request.WorkflowId));
             switch (appended)
             {
                 case WorkflowEnqueueResult.Ok:
