@@ -608,7 +608,7 @@ public sealed class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultCl
         }
         await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
 
-        var (sql, configure) = BuildOutcomeUpdate(outcome, output);
+        var (sql, configure) = BuildOutcomeUpdate(outcome, attempt, output);
 
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         await using var transaction = (SqliteTransaction)connection.BeginTransaction(deferred: false);
@@ -665,11 +665,12 @@ public sealed class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultCl
     // The per-row fenced SET clause and its parameter binding, shared by the singular path above and
     // the batch loop below so neither can drift from the §5.6 semantics: Success → Succeeded (output
     // folded into the SET only on a Success carrying a blob); a Failure with a retry instant →
-    // Scheduled at that instant; a Failure at the ceiling → Dead-Lettered; Cancelled clears the
+    // Scheduled at that instant; a Failure at the ceiling → Dead-Lettered; a Failure on a job with a
+    // cancel requested → Cancelled, read from the row the UPDATE fences; Cancelled clears the
     // cancellation flag; Unroutable → Quarantined. Output over the cap is rejected by the caller
     // BEFORE any write, so the SET never persists a clipped blob.
     private static (string Sql, Action<SqliteCommand> Configure) BuildOutcomeUpdate(
-        JobOutcome outcome, ReadOnlyMemory<byte>? output)
+        JobOutcome outcome, int attempt, ReadOnlyMemory<byte>? output)
     {
         var writeOutput = outcome is JobOutcome.Success && output is { };
         return outcome switch
@@ -685,11 +686,30 @@ public sealed class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultCl
                         }
                     })),
             JobOutcome.Failure { NextDueTime: { } retryAt } =>
-                ($"state = {(int)JobState.Scheduled}, due_time = $retryAt, lease_owner = NULL, lease_expiry = NULL, retry_cause = {(int)RetryCause.HandlerFailed}",
-                    command => command.Parameters.AddWithValue("$retryAt", SqliteValueCodec.ToTicks(retryAt))),
+                ($"""
+                  state = CASE WHEN cancel_requested = 1 THEN {(int)JobState.Cancelled} ELSE {(int)JobState.Scheduled} END,
+                  due_time = CASE WHEN cancel_requested = 1 THEN due_time ELSE $retryAt END,
+                  retry_cause = CASE WHEN cancel_requested = 1 THEN retry_cause ELSE {(int)RetryCause.HandlerFailed} END,
+                  terminal_at = CASE WHEN cancel_requested = 1 THEN $now ELSE terminal_at END,
+                  terminal_cause = CASE WHEN cancel_requested = 1 THEN $cancelCause ELSE terminal_cause END,
+                  lease_owner = NULL, lease_expiry = NULL, cancel_requested = 0
+                  """,
+                    command =>
+                    {
+                        command.Parameters.AddWithValue("$retryAt", SqliteValueCodec.ToTicks(retryAt));
+                        command.Parameters.AddWithValue("$cancelCause", LeaseEnd.FailedWithACancel(attempt).Cause);
+                    }),
             JobOutcome.Failure failure =>
-                ($"state = {(int)JobState.DeadLettered}, lease_owner = NULL, lease_expiry = NULL, terminal_at = $now, terminal_cause = $cause",
-                    command => command.Parameters.AddWithValue("$cause", failure.Error)),
+                ($"""
+                  state = CASE WHEN cancel_requested = 1 THEN {(int)JobState.Cancelled} ELSE {(int)JobState.DeadLettered} END,
+                  terminal_cause = CASE WHEN cancel_requested = 1 THEN $cancelCause ELSE $cause END,
+                  lease_owner = NULL, lease_expiry = NULL, cancel_requested = 0, terminal_at = $now
+                  """,
+                    command =>
+                    {
+                        command.Parameters.AddWithValue("$cause", failure.Error);
+                        command.Parameters.AddWithValue("$cancelCause", LeaseEnd.FailedWithACancel(attempt).Cause);
+                    }),
             JobOutcome.Cancelled cancelled =>
                 ($"state = {(int)JobState.Cancelled}, lease_owner = NULL, lease_expiry = NULL, cancel_requested = 0, "
                  + "terminal_at = $now, terminal_cause = $cause",
@@ -761,7 +781,7 @@ public sealed class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultCl
         var matched = new Dictionary<Guid, int>();
         foreach (var row in batch)
         {
-            var (sql, configure) = BuildOutcomeUpdate(row.Outcome, row.Output);
+            var (sql, configure) = BuildOutcomeUpdate(row.Outcome, row.Attempt, row.Output);
             int newState;
             await using (var update = Cmd(
                 $"""
