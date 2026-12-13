@@ -146,6 +146,35 @@ public sealed class AgentControlRulesTests
     }
 
     [Fact]
+    public void AHold_IsSetByTheOldestControlOfTheMode_AndOnlyADisableOrAQuarantineHolds()
+    {
+        var older = Row(ControlVerb.Disable, AgentControlScope.Attribute("tenant", "acme"), epoch: 3);
+        var newer = Row(ControlVerb.Disable, AgentControlScope.Global, epoch: 7);
+        var quarantine = Row(ControlVerb.Quarantine, AgentControlScope.Run(Run), epoch: 9);
+
+        Assert.Equal((HoldReason.Paused, older.ControlId), AgentControlRules.HoldOf(ControlPoint.NodeStart, Subject, [newer, older]));
+        Assert.Equal((HoldReason.Quarantined, quarantine.ControlId), AgentControlRules.HoldOf(ControlPoint.NodeStart, Subject, [older, quarantine, newer]));
+        foreach (var verb in new[] { ControlVerb.Cancel, ControlVerb.Drain, ControlVerb.Revoke })
+        {
+            Assert.Null(AgentControlRules.HoldOf(ControlPoint.NodeStart, Subject, [Row(verb, AgentControlScope.Run(Run))]));
+        }
+        Assert.Null(AgentControlRules.HoldOf(ControlPoint.NodeStart, Subject, [Row(ControlVerb.Disable, AgentControlScope.Capability("payments"))]));
+        Assert.Null(AgentControlRules.HoldOf(ControlPoint.NodeStart, Subject, [older, Row(ControlVerb.Cancel, AgentControlScope.Global)]));
+    }
+
+    [Fact]
+    public void AnExecutionDisableOrQuarantine_HoldsTheSlotsThatPassThroughItsHold()
+    {
+        var through = Subject with { Execution = Guid.NewGuid(), Parent = Guid.NewGuid(), PassedThrough = [Execution] };
+
+        foreach (var verb in new[] { ControlVerb.Disable, ControlVerb.Quarantine })
+        {
+            Assert.NotNull(AgentControlRules.HoldOf(ControlPoint.NodeStart, through, [Row(verb, AgentControlScope.Execution(Execution))]));
+        }
+        Assert.Equal(AgentControlMode.Proceed, AgentControlRules.Decide(ControlPoint.NodeStart, through, [Row(ControlVerb.Cancel, AgentControlScope.Execution(Execution))]).Mode);
+    }
+
+    [Fact]
     public void AddingARow_NeverRelaxes()
         => Cases.Sample(c =>
         {

@@ -41,9 +41,13 @@ public interface IAgentControlStore
     ValueTask<ControlApplyResult> ApplyControlAsync(
         NewControl control, NewJob? job, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default);
 
-    /// <summary>Marks an active control lifted by <paramref name="actor"/> and moves the epoch on by one, in one transaction.</summary>
+    /// <summary>
+    /// Marks an active control lifted by <paramref name="actor"/>, moves the epoch on by one, and enqueues
+    /// <paramref name="job"/>, all in one transaction.
+    /// </summary>
     /// <param name="controlId">The control to lift.</param>
     /// <param name="actor">Who lifts it.</param>
+    /// <param name="job">A job to enqueue with the lift, or null. Not enqueued when the result is not <see cref="ControlLiftResult.Lifted"/>.</param>
     /// <param name="now">The instant the row records as its lift time.</param>
     /// <param name="transaction">Optional, as in <see cref="ApplyControlAsync"/>.</param>
     /// <param name="cancellationToken">Cancels the request.</param>
@@ -56,7 +60,7 @@ public interface IAgentControlStore
     /// A <paramref name="transaction"/> was supplied to a store that does not support transactional writes.
     /// </exception>
     ValueTask<ControlLiftResult> LiftControlAsync(
-        Guid controlId, string actor, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default);
+        Guid controlId, string actor, NewJob? job, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default);
 
     /// <summary>Reads the epoch and every active control in one consistent read.</summary>
     /// <param name="cancellationToken">Cancels the request.</param>
@@ -203,7 +207,7 @@ public enum ControlApplyResult
 /// <summary>What <see cref="IAgentControlStore.LiftControlAsync"/> did.</summary>
 public enum ControlLiftResult
 {
-    /// <summary>The control was active and is now lifted, and the epoch moved.</summary>
+    /// <summary>The control was active and is now lifted, the epoch moved, and the job was enqueued.</summary>
     Lifted,
 
     /// <summary>The control was already lifted. Nothing changed.</summary>

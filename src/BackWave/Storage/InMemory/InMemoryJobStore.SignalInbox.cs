@@ -170,33 +170,12 @@ public sealed partial class InMemoryJobStore : ISignalInboxStore
         RequireKey(request.WaitKey, nameof(WaitRequest.WaitKey));
         lock (_gate)
         {
-            if (!_workflows.ContainsKey(request.WorkflowId))
+            if (EarlierOrEndedLocked(request.WorkflowId, request.SlotId) is { } decided)
             {
-                return ValueTask.FromResult<WaitDecision>(new WaitDecision.RunEnded());
-            }
-            var signals = SignalsOfLocked(request.WorkflowId);
-            if (signals.FirstOrDefault(s => s.ConsumedBy == request.SlotId) is { } claimed)
-            {
-                return ValueTask.FromResult<WaitDecision>(new WaitDecision.Claimed(claimed));
-            }
-            var holds = HoldsOfLocked(request.WorkflowId);
-            if (holds.FirstOrDefault(h => h.DecidingSlotId == request.SlotId) is { } held)
-            {
-                return ValueTask.FromResult<WaitDecision>(new WaitDecision.Held(held));
-            }
-            if (_timeouts.TryGetValue(request.WorkflowId, out var timedOut) && timedOut.Contains(request.SlotId))
-            {
-                return ValueTask.FromResult<WaitDecision>(new WaitDecision.TimedOut());
-            }
-            if (!_jobs.TryGetValue(request.SlotId, out var slot) || slot.WorkflowId != request.WorkflowId || slot.State != JobState.Leased)
-            {
-                return ValueTask.FromResult<WaitDecision>(new WaitDecision.NotLive());
-            }
-            if (slot.CancelRequested)
-            {
-                return ValueTask.FromResult<WaitDecision>(new WaitDecision.RunEnded());
+                return ValueTask.FromResult(decided);
             }
 
+            var signals = SignalsOfLocked(request.WorkflowId);
             var next = signals.FindIndex(s => s.ConsumedBy is null && s.WaitKey == request.WaitKey
                 && (request.Deadline is not { } deadline || s.ReceivedAt <= deadline)
                 && Counts(s.ExpiresAt, now));
@@ -209,7 +188,7 @@ public sealed partial class InMemoryJobStore : ISignalInboxStore
             }
             if (request.Deadline is { } due && now >= due)
             {
-                if (timedOut is null)
+                if (!_timeouts.TryGetValue(request.WorkflowId, out var timedOut))
                 {
                     timedOut = [];
                     _timeouts[request.WorkflowId] = timedOut;
@@ -219,24 +198,7 @@ public sealed partial class InMemoryJobStore : ISignalInboxStore
                 return ValueTask.FromResult<WaitDecision>(new WaitDecision.TimedOut());
             }
 
-            var append = new WorkflowDefinition { WorkflowId = request.WorkflowId, Members = [request.Successor], IsAppend = true }
-                .WithDistinctParents();
-            var appended = ValidateWorkflowLocked(
-                append, jobExists: _jobs.ContainsKey, workflowExists: _workflows.ContainsKey, isExistingMember: id => IsMemberLocked(id, request.WorkflowId));
-            switch (appended)
-            {
-                case WorkflowEnqueueResult.Ok:
-                    ApplyWorkflowLocked(append, now);
-                    break;
-                case WorkflowEnqueueResult.DuplicateMember:
-                    break;
-                case WorkflowEnqueueResult.WorkflowCancelled or WorkflowEnqueueResult.WorkflowNotFound:
-                    return ValueTask.FromResult<WaitDecision>(new WaitDecision.RunEnded());
-                default:
-                    throw new InvalidOperationException(
-                        $"The wait successor {request.Successor.JobId} of slot {request.SlotId} was rejected: {appended}.");
-            }
-            var hold = new RunHold
+            return ValueTask.FromResult(HoldLocked(request.Successor, new RunHold
             {
                 WorkflowId = request.WorkflowId,
                 DecidingSlotId = request.SlotId,
@@ -245,10 +207,149 @@ public sealed partial class InMemoryJobStore : ISignalInboxStore
                 WaitKey = request.WaitKey,
                 Deadline = request.Deadline,
                 DecidedAt = now,
-            };
-            holds.Add(hold);
-            BumpInboxVersionLocked(request.WorkflowId);
-            return ValueTask.FromResult<WaitDecision>(new WaitDecision.Held(hold));
+            }, now));
+        }
+    }
+
+    /// <inheritdoc/>
+    public ValueTask<WaitDecision> HoldAsync(
+        ControlHoldRequest request, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        if (request.Reason is not (HoldReason.Paused or HoldReason.Quarantined))
+        {
+            throw new ArgumentException($"A control holds a run as Paused or Quarantined, not {request.Reason}.", nameof(request));
+        }
+        var memoryTransaction = transaction is null ? null : Enlist(transaction);
+        lock (_gate)
+        {
+            if (memoryTransaction?.PendingHolds.FirstOrDefault(p => p.Request.SlotId == request.SlotId) is { } buffered)
+            {
+                return ValueTask.FromResult<WaitDecision>(new WaitDecision.Held(ControlHold(buffered.Request, buffered.Now)));
+            }
+            if (EarlierOrEndedLocked(request.WorkflowId, request.SlotId) is { } decided)
+            {
+                return ValueTask.FromResult(decided);
+            }
+            if (memoryTransaction is null)
+            {
+                return ValueTask.FromResult(HoldLocked(request.Successor, ControlHold(request, now), now));
+            }
+            if (_cancelledWorkflows.Contains(request.WorkflowId))
+            {
+                return ValueTask.FromResult<WaitDecision>(new WaitDecision.RunEnded());
+            }
+            memoryTransaction.AddPendingHold(new PendingHold(request, now, InboxVersionLocked(request.WorkflowId), _jobs[request.SlotId]));
+            return ValueTask.FromResult<WaitDecision>(new WaitDecision.Held(ControlHold(request, now)));
+        }
+    }
+
+    /// <inheritdoc/>
+    public ValueTask<IReadOnlyList<RunHold>> FindControlHoldsAsync(
+        Guid controlId, DateTimeOffset now, Guid? after, int limit, CancellationToken cancellationToken = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
+        limit = Math.Min(limit, _bounds.MaxMonitorPageSize);
+        lock (_gate)
+        {
+            return ValueTask.FromResult<IReadOnlyList<RunHold>>(
+            [
+                .. _holds.Values.SelectMany(h => h)
+                    .Where(h => h.ControlId == controlId && (after is not { } last || h.DecidingSlotId.CompareTo(last) > 0)
+                        && _jobs.TryGetValue(h.SuccessorJobId, out var successor) && IsReschedulable(successor.State) && successor.DueTime > now)
+                    .OrderBy(h => h.DecidingSlotId)
+                    .Take(limit),
+            ]);
+        }
+    }
+
+    /// <summary>
+    /// The decision the slot made before, or, when it made none, why it cannot decide now: the workflow is
+    /// gone, the slot is not leased, or it has a pending cancel. Null when the slot is live and undecided.
+    /// The caller must hold the gate.
+    /// </summary>
+    private WaitDecision? EarlierOrEndedLocked(Guid workflowId, Guid slotId)
+    {
+        if (!_workflows.ContainsKey(workflowId))
+        {
+            return new WaitDecision.RunEnded();
+        }
+        if (SignalsOfLocked(workflowId).FirstOrDefault(s => s.ConsumedBy == slotId) is { } claimed)
+        {
+            return new WaitDecision.Claimed(claimed);
+        }
+        if (HoldsOfLocked(workflowId).FirstOrDefault(h => h.DecidingSlotId == slotId) is { } held)
+        {
+            return new WaitDecision.Held(held);
+        }
+        if (_timeouts.TryGetValue(workflowId, out var timedOut) && timedOut.Contains(slotId))
+        {
+            return new WaitDecision.TimedOut();
+        }
+        if (!_jobs.TryGetValue(slotId, out var slot) || slot.WorkflowId != workflowId || slot.State != JobState.Leased)
+        {
+            return new WaitDecision.NotLive();
+        }
+        return slot.CancelRequested ? new WaitDecision.RunEnded() : null;
+    }
+
+    /// <summary>Appends <paramref name="successor"/> and writes <paramref name="hold"/>. The caller must hold the gate.</summary>
+    private WaitDecision HoldLocked(NewJob successor, RunHold hold, DateTimeOffset now)
+    {
+        var append = new WorkflowDefinition { WorkflowId = hold.WorkflowId, Members = [successor], IsAppend = true }
+            .WithDistinctParents();
+        var appended = ValidateWorkflowLocked(
+            append, jobExists: _jobs.ContainsKey, workflowExists: _workflows.ContainsKey, isExistingMember: id => IsMemberLocked(id, hold.WorkflowId));
+        switch (appended)
+        {
+            case WorkflowEnqueueResult.Ok:
+                ApplyWorkflowLocked(append, now);
+                break;
+            case WorkflowEnqueueResult.DuplicateMember:
+                break;
+            case WorkflowEnqueueResult.WorkflowCancelled or WorkflowEnqueueResult.WorkflowNotFound:
+                return new WaitDecision.RunEnded();
+            default:
+                throw new InvalidOperationException(
+                    $"The successor {successor.JobId} of slot {hold.DecidingSlotId} was rejected: {appended}.");
+        }
+        HoldsOfLocked(hold.WorkflowId).Add(hold);
+        BumpInboxVersionLocked(hold.WorkflowId);
+        return new WaitDecision.Held(hold);
+    }
+
+    private static RunHold ControlHold(ControlHoldRequest request, DateTimeOffset now) => new()
+    {
+        WorkflowId = request.WorkflowId,
+        DecidingSlotId = request.SlotId,
+        SuccessorJobId = request.Successor.JobId,
+        Reason = request.Reason,
+        ControlId = request.ControlId,
+        DecidedAt = now,
+    };
+
+    /// <summary>
+    /// Fails the commit when a buffered hold no longer holds: the workflow's inbox moved, or the slot changed,
+    /// since the call. A SQL store holds the run's inbox row until the commit, so neither can happen there.
+    /// The caller must hold the gate.
+    /// </summary>
+    private void ValidatePendingHoldLocked(PendingHold pending)
+    {
+        var (request, seen) = (pending.Request, pending.Slot);
+        if (InboxVersionLocked(request.WorkflowId) != pending.InboxVersion || !_workflows.ContainsKey(request.WorkflowId)
+            || !_jobs.TryGetValue(request.SlotId, out var slot) || slot.State != seen.State || slot.Attempt != seen.Attempt
+            || slot.CancelRequested || _cancelledWorkflows.Contains(request.WorkflowId))
+        {
+            throw new InvalidOperationException(
+                $"Transactional hold commit failed for slot {request.SlotId}: its run or the slot changed since the hold.");
+        }
+    }
+
+    private void ApplyPendingHoldLocked(PendingHold pending)
+    {
+        if (HoldLocked(pending.Request.Successor, ControlHold(pending.Request, pending.Now), pending.Now) is not WaitDecision.Held)
+        {
+            throw new InvalidOperationException($"Transactional hold commit failed for slot {pending.Request.SlotId}: the run ended.");
         }
     }
 

@@ -146,10 +146,10 @@ public enum AgentControlMode
     /// <summary>Refuse the start, or end the run as drained.</summary>
     Drain,
 
-    /// <summary>Refuse the start, or pause the run.</summary>
+    /// <summary>Refuse the start, or pause the run until the disable is lifted.</summary>
     Disable,
 
-    /// <summary>Refuse the start, or freeze the run.</summary>
+    /// <summary>Refuse the start, or freeze the run until the quarantine is released.</summary>
     Quarantine,
 
     /// <summary>Refuse the start, or end the run as cancelled.</summary>
@@ -180,8 +180,8 @@ internal enum ControlPoint
 /// <param name="Execution">The slot deciding, or null before the run has one.</param>
 /// <param name="Parent">The slot the deciding slot continues from, or null.</param>
 /// <param name="PassedThrough">
-/// When the parent only held a wait or released a delay, the slots before it that the run passed through,
-/// back to the node that suspended or delayed the run. Empty otherwise.
+/// When the parent only held a wait, released a delay, or held for a control, the slots before it that the
+/// run passed through, back to the node whose output the run goes on from. Empty otherwise.
 /// </param>
 /// <param name="Deployment">The deployment the run started in.</param>
 /// <param name="Definition">The agent definition.</param>
@@ -219,7 +219,8 @@ internal static class AgentControlRules
     /// mode is the most restrictive of every row that applies there: Cancel, then Quarantine, Disable, Drain,
     /// and Proceed. A drain refuses a start but never a child start, and ends a running run only at the run or
     /// execution level; an execution drain lets that execution run and ends the run at the slot after it, past
-    /// the slots that only held a wait or released a delay. A
+    /// the slots that only held a wait, released a delay, or held for a control. An execution disable or
+    /// quarantine holds the run at that execution and past those slots too. A
     /// capability is revoked by a revoke, by a disable or quarantine of the capability, and by a drain of the
     /// capability for runs that started after it, and an effect checks the capability it needs against that
     /// set. A revoke never changes the mode. The order and repeats of the rows change nothing.
@@ -279,6 +280,22 @@ internal static class AgentControlRules
         };
     }
 
+    /// <summary>
+    /// The hold the active controls put <paramref name="subject"/> under at <paramref name="point"/>: Paused
+    /// when the mode is Disable and Quarantined when it is Quarantine, by the oldest active control that sets
+    /// that mode. Null when the mode does not hold. A capability disable or quarantine never holds.
+    /// </summary>
+    public static (HoldReason Reason, Guid ControlId)? HoldOf(ControlPoint point, ControlSubject subject, IReadOnlyCollection<ControlRow> active)
+    {
+        var mode = Decide(point, subject, active).Mode;
+        if (mode is not (AgentControlMode.Disable or AgentControlMode.Quarantine))
+        {
+            return null;
+        }
+        var holding = active.Where(row => Decide(point, subject, [row]).Mode == mode).MinBy(row => (row.Epoch, row.ControlId))!;
+        return (mode == AgentControlMode.Quarantine ? HoldReason.Quarantined : HoldReason.Paused, holding.ControlId);
+    }
+
     private static bool DrainApplies(ControlPoint point, ControlRow row) => point switch
     {
         ControlPoint.RunStart => true,
@@ -303,7 +320,8 @@ internal static class AgentControlRules
         _ => row.ScopeKey switch
         {
             ControlLevels.Execution => row.ScopeValue == subject.Execution?.ToString("D") || row.ScopeValue == subject.Parent?.ToString("D")
-                || (row.Verb == ControlVerb.Drain && subject.PassedThrough.Any(slot => row.ScopeValue == slot.ToString("D"))),
+                || (row.Verb is ControlVerb.Drain or ControlVerb.Disable or ControlVerb.Quarantine
+                    && subject.PassedThrough.Any(slot => row.ScopeValue == slot.ToString("D"))),
             ControlLevels.Run => row.ScopeValue == subject.RunId.ToString("D"),
             ControlLevels.Deployment => row.ScopeValue == subject.Deployment,
             ControlLevels.Definition => row.ScopeValue == subject.Definition,

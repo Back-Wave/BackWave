@@ -6,14 +6,16 @@ namespace BackWave.Storage;
 /// An optional store capability (detected at runtime as <c>store is ISignalInboxStore</c>, like
 /// <see cref="IStateBlobStore"/>) that keeps the signals posted to a run and the run's wait decisions.
 /// BackWave Agents posts every signal through <see cref="PostSignalAsync"/>, and a waiting slot decides
-/// through <see cref="DecideAsync"/> whether it takes a signal, times out, or waits on.
+/// through <see cref="DecideAsync"/> whether it takes a signal, times out, or waits on. A slot that a disable
+/// or a quarantine control holds writes its hold through <see cref="HoldAsync"/>, and a lift or a release
+/// finds the holds of its control through <see cref="FindControlHoldsAsync"/>.
 /// <para>
 /// A signal is an insert-only fact. A wait decision, a claimed signal, a hold, or a timeout, is keyed by the
 /// deciding slot's job id, not by its attempt, so every attempt of the slot reads the same decision back and
 /// a signal is consumed at most once. Signals, holds, and timeouts are deleted only with their workflow.
 /// </para>
 /// <para>
-/// Every post and every decision of one run is serialized on the run's inbox row: a row of its own, keyed by
+/// Every post, decision, and hold of one run is serialized on the run's inbox row: a row of its own, keyed by
 /// the run, that each of these calls locks first. A SQL store never takes this lock on the workflow row, so
 /// it never conflicts with the lock an append takes on the workflow row.
 /// </para>
@@ -82,6 +84,59 @@ public interface ISignalInboxStore
     /// <exception cref="ArgumentException">The wait key is empty or longer than <see cref="InboxSignal.MaxKeyLength"/>.</exception>
     /// <exception cref="InvalidOperationException">The store rejected the successor for a reason other than a cancelled workflow.</exception>
     ValueTask<WaitDecision> DecideAsync(WaitRequest request, DateTimeOffset now, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Holds the run at slot <see cref="ControlHoldRequest.SlotId"/> for a disable or a quarantine control,
+    /// in one transaction of its own unless <paramref name="transaction"/> is supplied. In order: return the
+    /// signal the slot claimed before, the hold it wrote before, whatever its reason, or the timeout it got
+    /// before; else, when the slot is not leased, hold nothing; else, when the slot has a pending cancel,
+    /// report the run ended; else append the successor and write a hold with the request's reason and
+    /// control. A post never moves the successor of such a hold. Only a lift or a release of its control does.
+    /// </summary>
+    /// <param name="request">The holding slot, its successor, and the control that holds it.</param>
+    /// <param name="now">The instant of the hold.</param>
+    /// <param name="transaction">
+    /// Optional. When supplied, the hold and its successor commit or roll back with the caller's transaction,
+    /// and the result is provisional. A store whose <see cref="IJobStore.SupportsTransactionalEnqueue"/> is
+    /// <c>false</c> rejects a non-null transaction.
+    /// </param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>
+    /// <see cref="WaitDecision.Held"/> with the new or earlier hold; <see cref="WaitDecision.Claimed"/> or
+    /// <see cref="WaitDecision.TimedOut"/> when the slot decided so before; <see cref="WaitDecision.NotLive"/>
+    /// when the slot has no earlier decision and is not leased; or <see cref="WaitDecision.RunEnded"/> when the
+    /// workflow is gone, the slot has a pending cancel, or the workflow was cancelled before the hold. Only a
+    /// new hold writes anything.
+    /// </returns>
+    /// <exception cref="ArgumentNullException"><paramref name="request"/> is null.</exception>
+    /// <exception cref="ArgumentException">
+    /// The reason is not <see cref="HoldReason.Paused"/> or <see cref="HoldReason.Quarantined"/>, or
+    /// <paramref name="transaction"/> is not a transaction of this store.
+    /// </exception>
+    /// <exception cref="NotSupportedException">
+    /// A <paramref name="transaction"/> was supplied to a store that does not support transactional writes.
+    /// </exception>
+    /// <exception cref="InvalidOperationException">The store rejected the successor for a reason other than a cancelled workflow.</exception>
+    ValueTask<WaitDecision> HoldAsync(
+        ControlHoldRequest request, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Reads one page of the holds that <paramref name="controlId"/> wrote, in every workflow, whose successor
+    /// still waits: it is Scheduled or AwaitingParent and due after <paramref name="now"/>. The page is in a
+    /// total order on the deciding slot's id that the store defines and keeps the same across pages.
+    /// </summary>
+    /// <param name="controlId">The disable or quarantine control.</param>
+    /// <param name="now">A successor due at or before this instant no longer waits.</param>
+    /// <param name="after">The deciding slot id of the last hold of the previous page, or null for the first page.</param>
+    /// <param name="limit">
+    /// The largest page to return, at least 1. A larger value than <see cref="StoreBounds.MaxMonitorPageSize"/>
+    /// is clamped down to it.
+    /// </param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>Up to <paramref name="limit"/> holds after <paramref name="after"/>; empty past the last.</returns>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="limit"/> is less than 1.</exception>
+    ValueTask<IReadOnlyList<RunHold>> FindControlHoldsAsync(
+        Guid controlId, DateTimeOffset now, Guid? after, int limit, CancellationToken cancellationToken = default);
 
     /// <summary>Reads every signal posted to a workflow, in sequence order.</summary>
     /// <param name="workflowId">The workflow.</param>
@@ -221,7 +276,32 @@ public sealed record WaitRequest
     public DateTimeOffset? Deadline { get; init; }
 }
 
-/// <summary>What a waiting slot does, as <see cref="ISignalInboxStore.DecideAsync"/> decided it.</summary>
+/// <summary>What a slot asks <see cref="ISignalInboxStore.HoldAsync"/> when a control holds the run.</summary>
+public sealed record ControlHoldRequest
+{
+    /// <summary>The workflow (segment) of the holding slot.</summary>
+    public required Guid WorkflowId { get; init; }
+
+    /// <summary>The holding slot. Its decision is keyed by this id.</summary>
+    public required Guid SlotId { get; init; }
+
+    /// <summary>
+    /// The slot that runs next when the hold is released: due far in the future, and gated on the holding
+    /// slot. A lift or a release of the control moves it to now.
+    /// </summary>
+    public required NewJob Successor { get; init; }
+
+    /// <summary><see cref="HoldReason.Paused"/> for a disable, or <see cref="HoldReason.Quarantined"/> for a quarantine.</summary>
+    public required HoldReason Reason { get; init; }
+
+    /// <summary>The control that holds the run.</summary>
+    public required Guid ControlId { get; init; }
+}
+
+/// <summary>
+/// What a waiting or held slot does, as <see cref="ISignalInboxStore.DecideAsync"/> or
+/// <see cref="ISignalInboxStore.HoldAsync"/> decided it.
+/// </summary>
 public abstract record WaitDecision
 {
     private WaitDecision()

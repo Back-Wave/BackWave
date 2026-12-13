@@ -13,10 +13,16 @@ namespace BackWave.Pro.Agents;
 /// for a drain, when every process reads the drain. The first pass enqueues the second at least
 /// <see cref="AgentControlSnapshot.MaxAge"/> after it, so a run that started or held while the first pass
 /// paged is caught by the second.
+/// <para>
+/// A resume pass is the one pass of a lifted disable or a released quarantine, which the lift enqueues in its
+/// own transaction, due at once. It moves the held slot of every run the control holds to now, so each run
+/// resumes once. A run that holds after the lift commits reads the lift itself and resumes, so one pass is enough.
+/// </para>
 /// </summary>
-/// <param name="ControlId">The cancel or drain control.</param>
-/// <param name="Pass">1 or 2.</param>
-internal sealed record AgentControlSweep(Guid ControlId, int Pass)
+/// <param name="ControlId">The cancel, drain, disable, or quarantine control.</param>
+/// <param name="Pass">1 or 2. A resume pass is pass 1.</param>
+/// <param name="Resume">True for a resume pass.</param>
+internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume = false)
 {
     public const string WireName = "agent-control-sweep";
 
@@ -38,24 +44,35 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass)
     public static NewJob First(Guid controlId, string queue, DateTimeOffset due)
         => new(LineageIds.Derive(controlId, "sweep"), WireName, Payload(new AgentControlSweep(controlId, 1)), queue, due);
 
+    /// <summary>The resume pass of the lift of <paramref name="controlId"/>, due at <paramref name="now"/>, with an id derived from the control.</summary>
+    public static NewJob ResumePass(Guid controlId, string queue, DateTimeOffset now)
+        => new(LineageIds.Derive(controlId, "resume"), WireName, Payload(new AgentControlSweep(controlId, 1, Resume: true)), queue, now);
+
     public static byte[] Payload(AgentControlSweep sweep) => JsonSerializer.SerializeToUtf8Bytes(sweep, AgentJson.Default.AgentControlSweep);
 
     /// <summary>
     /// Sweeps the control's scope, unless the control was lifted. A cancel cancels every run in the scope, or
-    /// the one slot of an execution: a run cancel marks the run's workflow and cancels each member that has
-    /// not ended, a waiting successor too. A drain moves every waiting slot of the run, or the slot the run is
-    /// at from the execution on, to now.
+    /// the slot of an execution and the slot after it: a run cancel marks the run's workflow
+    /// and cancels each member that has not ended, a waiting successor too. A drain moves every waiting slot of
+    /// the run, or the slot the run is at from the execution on, to now. A resume pass resumes the runs the
+    /// lifted control holds.
     /// </summary>
     public async Task RunAsync(JobContext context, string queue, CancellationToken cancellationToken)
     {
         var store = context.Store ?? throw new InvalidOperationException("A control sweep runs only on a handler-execution context.");
         var clock = context.Clock ?? TimeProvider.System;
-        if (await ((IAgentControlStore)store).GetControlAsync(ControlId, cancellationToken).ConfigureAwait(false) is not { LiftedAt: null } control)
+        var @operator = new BackWaveOperator(store, clock);
+        var row = await ((IAgentControlStore)store).GetControlAsync(ControlId, cancellationToken).ConfigureAwait(false);
+        if (Resume)
+        {
+            await ResumeAsync(@operator, row?.LiftedBy ?? WireName, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+        if (row is not { LiftedAt: null } control)
         {
             return;
         }
 
-        var @operator = new BackWaveOperator(store, clock);
         var scope = AgentControlScope.Of(control);
         if (scope.IndexRow is not { } index)
         {
@@ -70,6 +87,8 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass)
             else
             {
                 await @operator.CancelJobAsync(execution, control.Actor, cancellationToken: cancellationToken).ConfigureAwait(false);
+                await @operator.CancelJobAsync(LineageIds.Derive(execution, LineageIds.Next), control.Actor, cancellationToken: cancellationToken)
+                    .ConfigureAwait(false);
             }
         }
         else
@@ -103,6 +122,23 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass)
         }
     }
 
+    /// <summary>Moves to now the held slot of every run that the control holds.</summary>
+    private async ValueTask ResumeAsync(BackWaveOperator @operator, string actor, CancellationToken cancellationToken)
+    {
+        var inbox = (ISignalInboxStore)@operator.Store;
+        Guid? after = null;
+        while (await inbox.FindControlHoldsAsync(ControlId, @operator.Clock.GetUtcNow(), after, PageSize, cancellationToken).ConfigureAwait(false)
+               is { Count: > 0 } page)
+        {
+            foreach (var hold in page)
+            {
+                var now = @operator.Clock.GetUtcNow();
+                await @operator.RescheduleAsync(hold.SuccessorJobId, now, actor, now: now, cancellationToken: cancellationToken).ConfigureAwait(false);
+            }
+            after = page[^1].DecidingSlotId;
+        }
+    }
+
     /// <summary>
     /// Moves to now every slot of <paramref name="workflowId"/> that waits for a later due time, or, for an
     /// execution, the slot the run is at from it on. A slot that already runs or ended is left alone.
@@ -131,7 +167,8 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass)
 
     /// <summary>
     /// The slot the run is at from <paramref name="named"/> on: <paramref name="named"/> itself while it has
-    /// not ended, or else the slot after it, past every slot that only held a wait or released a delay. Null
+    /// not ended, or else the slot after it, past every slot that only held a wait, released a delay, or held
+    /// for a control. Null
     /// when the run did not go on from it.
     /// </summary>
     private static async ValueTask<JobRecord?> ContinuationAsync(IJobStore store, WorkflowGraph graph, Guid named, CancellationToken cancellationToken)
@@ -141,7 +178,7 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass)
         while (slot is { } ended && ended.State.IsTerminal())
         {
             if (ended.JobId != named
-                && await AgentSlotRunner.ReadOutputAsync(store, ended, cancellationToken).ConfigureAwait(false) is not (SlotOutput.Held or SlotOutput.Released))
+                && await AgentSlotRunner.ReadOutputAsync(store, ended, cancellationToken).ConfigureAwait(false) is not (SlotOutput.Held or SlotOutput.Released or SlotOutput.Paused))
             {
                 return null;
             }

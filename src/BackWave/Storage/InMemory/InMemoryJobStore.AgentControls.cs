@@ -58,7 +58,7 @@ public sealed partial class InMemoryJobStore : IAgentControlStore
 
     /// <inheritdoc/>
     public ValueTask<ControlLiftResult> LiftControlAsync(
-        Guid controlId, string actor, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+        Guid controlId, string actor, NewJob? job, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrEmpty(actor);
         if (transaction is not null)
@@ -69,6 +69,15 @@ public sealed partial class InMemoryJobStore : IAgentControlStore
                 var result = PlanLiftLocked(controlId, memoryTransaction.PendingControls);
                 if (result == ControlLiftResult.Lifted)
                 {
+                    if (job is not null)
+                    {
+                        var enqueued = ValidateLocked(job, id => _jobs.ContainsKey(id) || memoryTransaction.HasPending(id));
+                        if (enqueued != EnqueueResult.Ok)
+                        {
+                            throw new InvalidOperationException($"The job {job.JobId} of the lift of control {controlId} cannot be enqueued: {enqueued}.");
+                        }
+                        memoryTransaction.AddPending(job, now);
+                    }
                     memoryTransaction.AddPendingControl(new PendingControl.Lift(controlId, actor, now));
                 }
                 return ValueTask.FromResult(result);
@@ -78,10 +87,19 @@ public sealed partial class InMemoryJobStore : IAgentControlStore
         lock (_gate)
         {
             var result = PlanLiftLocked(controlId, []);
-            if (result == ControlLiftResult.Lifted)
+            if (result != ControlLiftResult.Lifted)
             {
-                LiftControlLocked(controlId, actor, now);
+                return ValueTask.FromResult(result);
             }
+            if (job is not null)
+            {
+                var enqueued = EnqueueLocked(job, now);
+                if (enqueued != EnqueueResult.Ok)
+                {
+                    throw new InvalidOperationException($"The job {job.JobId} of the lift of control {controlId} cannot be enqueued: {enqueued}.");
+                }
+            }
+            LiftControlLocked(controlId, actor, now);
             return ValueTask.FromResult(result);
         }
     }

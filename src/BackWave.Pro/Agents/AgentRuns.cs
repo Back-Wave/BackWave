@@ -54,6 +54,7 @@ internal static class AgentRuns
             (_, null, SlotOutput.Delayed d) => new SlotWork.Release(d.Until, d.Then),
             (_, null, SlotOutput.Suspended w) => new SlotWork.Wait(w.WaitKey, w.Deadline, w.Then),
             (_, null, SlotOutput.Held h) => new SlotWork.Wait(h.WaitKey, h.Deadline, h.Then),
+            (_, null, SlotOutput.Paused p) => Resolve(slot with { Parent = p.From }, seed, startNode, p.Resume),
             (_, null, SlotOutput.Completed or SlotOutput.Failed or SlotOutput.Ended or null) => new SlotWork.NoOp(),
             (var fork, null, SlotOutput.Forked f) => new SlotWork.RunNode(f.Then.Node, f.Then.State, fork, [.. f.Branches.Select(b => b.Name)]),
             (_, { } name, SlotOutput.Forked f) when f.Branches.FirstOrDefault(b => b.Name == name) is { } branch
@@ -100,7 +101,7 @@ internal static class AgentRuns
     /// <summary>True when a slot's committed output carries the run on to the slot it appended.</summary>
     public static bool CarriesTheRunOn(SlotOutput? output)
         => output is SlotOutput.Continued or SlotOutput.FannedOut or SlotOutput.Delayed or SlotOutput.Forked or SlotOutput.Released
-            or SlotOutput.Suspended or SlotOutput.Held;
+            or SlotOutput.Suspended or SlotOutput.Held or SlotOutput.Paused;
 
     /// <summary>The one successor of <paramref name="slotId"/>, due at <paramref name="due"/>, gated on its success, with a lineage id.</summary>
     public static NewJob Successor(Guid slotId, ReadOnlySpan<byte> rawSeed, string queue, JobTags tags, DateTimeOffset due)
@@ -182,10 +183,12 @@ internal static class AgentRuns
     /// output. The walk follows the run's chain from the root: a fork's branches come after it, by their
     /// committed order, and the chain goes on at its join. It goes on only from a slot whose committed output
     /// carries the run on, so a successor that a stale attempt appended is ignored. The Core workflow status
-    /// is never read.
+    /// is never read. A run that waits for a signal while one of the <paramref name="active"/> controls holds
+    /// it at its waiting slot waits for the lift or the release instead.
     /// </summary>
     public static RunProjection Project(
-        AgentSeed seed, string startNode, Guid rootId, IReadOnlyDictionary<Guid, RunSlot> slots, DateTimeOffset now)
+        AgentSeed seed, string startNode, Guid rootId, IReadOnlyDictionary<Guid, RunSlot> slots, DateTimeOffset now,
+        IReadOnlyCollection<ControlRow> active)
     {
         var history = new List<AgentNodeExecution>();
         var state = seed.Input;
@@ -194,11 +197,11 @@ internal static class AgentRuns
         while (true)
         {
             work = Resolve(current.Payload, seed, startNode, current.Payload.Parent is { } parent ? slots[parent].Output : null);
-            if (work is SlotWork.RunNode run && current.Output is not SlotOutput.Ended)
+            if (work is SlotWork.RunNode run && current.Output is not (SlotOutput.Ended or SlotOutput.Paused))
             {
                 history.Add(new AgentNodeExecution(current.Job.JobId, run.Node));
             }
-            else if (work is SlotWork.Wait woke && current.Output is not (null or SlotOutput.Held or SlotOutput.Ended))
+            else if (work is SlotWork.Wait woke && current.Output is not (null or SlotOutput.Held or SlotOutput.Ended or SlotOutput.Paused))
             {
                 history.Add(new AgentNodeExecution(current.Job.JobId, woke.Then.Node));
             }
@@ -239,7 +242,8 @@ internal static class AgentRuns
         }
 
         var last = current.Job;
-        var delayed = work is SlotWork.RunNode && current.Payload.Parent is { } from && slots[from].Output is SlotOutput.Released;
+        var parentOutput = current.Payload.Parent is { } from ? slots[from].Output : null;
+        var delayed = work is SlotWork.RunNode && parentOutput is SlotOutput.Released;
         var (status, reason, wait) = (last.State, current.Output) switch
         {
             (JobState.Succeeded, SlotOutput.Completed) => (AgentRunStatus.Completed, null, null),
@@ -250,12 +254,39 @@ internal static class AgentRuns
             (JobState.Cancelled, _) => (AgentRunStatus.Cancelled, (string?)null, (AgentWait?)null),
             (JobState.Scheduled, _) when delayed && last.Attempt == 0 && last.DueTime > now
                 => (AgentRunStatus.Waiting, null, new AgentWait(AgentWaitReason.Delay, last.DueTime)),
-            (JobState.Scheduled, null) when work is SlotWork.Wait waiting && current.Payload.Parent is { } holder
-                && slots[holder].Output is SlotOutput.Held && last.Attempt == 0 && last.DueTime > now
+            (JobState.Scheduled, null) when parentOutput is SlotOutput.Paused paused && last.Attempt == 0 && last.DueTime > now
+                => (AgentRunStatus.Waiting, null, HeldBy(paused.Reason)),
+            (JobState.Scheduled, null) when work is SlotWork.Wait waiting && parentOutput is SlotOutput.Held && last.Attempt == 0 && last.DueTime > now
                 => (AgentRunStatus.Waiting, null, new AgentWait(AgentWaitReason.Signal, waiting.Deadline, waiting.WaitKey)),
             _ => (AgentRunStatus.Running, null, null),
         };
+        if (wait is { Reason: AgentWaitReason.Signal }
+            && AgentControlRules.HoldOf(ControlPoint.NodeStart, Subject(seed, last.JobId, current.Payload.Parent, PassedThrough(slots, current.Payload.Parent)), active)
+                is { } hold)
+        {
+            wait = HeldBy(hold.Reason);
+        }
         return new RunProjection(status, reason, wait, state, history);
+    }
+
+    private static AgentWait HeldBy(HoldReason reason)
+        => new(reason == HoldReason.Quarantined ? AgentWaitReason.Quarantined : AgentWaitReason.Paused, null);
+
+    /// <summary>
+    /// The slots before <paramref name="parent"/> that the run passed through to reach it, as
+    /// <see cref="AgentSlotRunner.PassedThroughAsync"/> reads them from the store.
+    /// </summary>
+    private static List<Guid> PassedThrough(IReadOnlyDictionary<Guid, RunSlot> slots, Guid? parent)
+    {
+        var passedThrough = new List<Guid>();
+        var slot = parent is { } from ? slots[from] : null;
+        while (slot is { Output: SlotOutput.Held or SlotOutput.Released or SlotOutput.Paused, Payload.Parent: { } before }
+               && slots.TryGetValue(before, out var beforeSlot))
+        {
+            passedThrough.Add(before);
+            slot = beforeSlot;
+        }
+        return passedThrough;
     }
 }
 

@@ -45,6 +45,18 @@ public sealed class SignalInboxConformanceGateTests
         KeysTheRunOnTheWorkflow,
         FailsTheCommitOfARepeatInOneTransaction,
         DedupesAnExpiredSignal,
+        HoldsAgainOnEveryCall,
+        AcceptsAWaitReasonForAControlHold,
+        HoldsOverAnEarlierClaim,
+        HoldsForASlotThatIsNotLeased,
+        WakesAControlHold,
+        FindsHoldsOfEveryControl,
+        FindsAHoldWhoseSuccessorIsDue,
+        HoldsWithoutALiveSuccessor,
+        IgnoresTheCallersTransactionForAHold,
+        IgnoresTheScanCursor,
+        HoldsForACancelRequestedSlot,
+        PurgesTheEndedMembersOfAHeldRun,
     }
 
     private static readonly Dictionary<string, Func<ConformanceSuite, Task>> Clauses = new()
@@ -68,6 +80,12 @@ public sealed class SignalInboxConformanceGateTests
         ["racing decision"] = s => s.Clause_5_17_SignalInbox_APostOpenInACallerTransaction_NeverLosesTheWakeOfARacingDecision(),
         ["concurrent claims"] = s => s.Clause_5_17_SignalInbox_ConcurrentDecisions_ClaimASignalOnce(),
         ["bounds"] = s => s.Clause_5_17_SignalInbox_APayloadOrKeyOverItsBound_IsRejected(),
+        ["control hold"] = s => s.Clause_5_17_SignalInbox_AControlHold_AppendsItsSuccessor_AndIsReadBackOnEveryCall(),
+        ["live control hold"] = s => s.Clause_5_17_SignalInbox_AControlHold_ReadsBackTheSlotsEarlierClaim_AndOnlyALiveSlotHolds(),
+        ["no wake of a control hold"] = s => s.Clause_5_17_SignalInbox_APost_NeverWakesAControlHold(),
+        ["control hold scan"] = s => s.Clause_5_17_SignalInbox_ControlHolds_AreFoundByTheirControl_WhileTheirSuccessorWaits(),
+        ["held purge"] = s => s.Clause_5_17_SignalInbox_AHeldRun_KeepsEveryRowThroughAPurge(),
+        ["control hold transaction"] = s => s.Clause_5_17_SignalInbox_AControlHoldCommitsAndRollsBackWithTheCallersTransaction(),
     };
 
     public static TheoryData<Fault, string> PlantedFaults => new()
@@ -99,6 +117,19 @@ public sealed class SignalInboxConformanceGateTests
         { Fault.KeysTheRunOnTheWorkflow, "per run" },
         { Fault.FailsTheCommitOfARepeatInOneTransaction, "repeat in a transaction" },
         { Fault.DedupesAnExpiredSignal, "expired dedupe" },
+        { Fault.HoldsAgainOnEveryCall, "control hold" },
+        { Fault.AcceptsAWaitReasonForAControlHold, "control hold" },
+        { Fault.HoldsOverAnEarlierClaim, "live control hold" },
+        { Fault.HoldsForASlotThatIsNotLeased, "live control hold" },
+        { Fault.WakesAControlHold, "no wake of a control hold" },
+        { Fault.FindsHoldsOfEveryControl, "control hold scan" },
+        { Fault.FindsAHoldWhoseSuccessorIsDue, "control hold scan" },
+        { Fault.HoldsWithoutALiveSuccessor, "held purge" },
+        { Fault.IgnoresTheCallersTransactionForAHold, "control hold transaction" },
+        { Fault.IgnoresTheScanCursor, "control hold scan" },
+        { Fault.HoldsForACancelRequestedSlot, "live control hold" },
+        { Fault.PurgesTheEndedMembersOfAHeldRun, "held purge" },
+        { Fault.DeletesRowsWhileTheRunWaits, "held purge" },
     };
 
     public static TheoryData<string> EveryClause => [.. Clauses.Keys];
@@ -228,6 +259,8 @@ public sealed class SignalInboxConformanceGateTests
         private readonly Dictionary<Guid, IReadOnlyList<InboxSignal>> _lastSeen = [];
         private readonly Dictionary<Guid, IReadOnlyList<RunHold>> _lastSeenHolds = [];
         private readonly HashSet<(DbTransaction, string)> _postedInTransaction = [];
+        private readonly HashSet<Guid> _workflowIds = [];
+        private readonly List<(Guid WorkflowId, Guid Successor)> _controlHoldSuccessors = [];
         private bool _purged;
         private readonly TaskCompletionSource _twoRacersRead = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private int _racersThatRead;
@@ -294,6 +327,13 @@ public sealed class SignalInboxConformanceGateTests
                     return result;
                 case Fault.IgnoresTheCallersTransaction:
                     return await memory.PostSignalAsync(signal, now, cancellationToken: cancellationToken);
+                case Fault.WakesAControlHold:
+                    var woke = await memory.PostSignalAsync(signal, now, inner, cancellationToken);
+                    foreach (var (_, successor) in _controlHoldSuccessors.Where(h => h.WorkflowId == signal.WorkflowId))
+                    {
+                        await memory.RescheduleAsync(successor, now, "planted-fault", now, cancellationToken: cancellationToken);
+                    }
+                    return woke;
                 case Fault.WakesOnlyTheHoldsItSawAtTheCall when transaction is PlantedTransaction planted:
                     var seen = (await memory.ListHoldsAsync(signal.WorkflowId, cancellationToken)).Select(h => h.DecidingSlotId).ToHashSet();
                     planted.AfterCommit.Add(async () =>
@@ -348,6 +388,82 @@ public sealed class SignalInboxConformanceGateTests
             };
         }
 
+        public async ValueTask<WaitDecision> HoldAsync(
+            ControlHoldRequest request, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+        {
+            var inner = (transaction as PlantedTransaction)?.Inner ?? transaction;
+            lock (_shadowSignals)
+            {
+                _workflowIds.Add(request.WorkflowId);
+            }
+            switch (fault)
+            {
+                case Fault.AcceptsAWaitReasonForAControlHold when request.Reason == HoldReason.Wait:
+                    return await memory.HoldAsync(request with { Reason = HoldReason.Paused }, now, inner, cancellationToken);
+                case Fault.HoldsAgainOnEveryCall or Fault.HoldsOverAnEarlierClaim or Fault.HoldsForASlotThatIsNotLeased
+                    or Fault.HoldsForACancelRequestedSlot:
+                    var decided = await memory.HoldAsync(request, now, inner, cancellationToken);
+                    return (fault, decided) switch
+                    {
+                        (Fault.HoldsAgainOnEveryCall, WaitDecision.Held { Hold: var earlier }) when earlier.ControlId != request.ControlId
+                            => Shadow(request, now),
+                        (Fault.HoldsOverAnEarlierClaim, WaitDecision.Claimed) or (Fault.HoldsForASlotThatIsNotLeased, WaitDecision.NotLive)
+                            => Shadow(request, now),
+                        (Fault.HoldsForACancelRequestedSlot, WaitDecision.RunEnded)
+                            when await memory.GetJobAsync(request.SlotId, cancellationToken) is { CancelRequested: true }
+                            => Shadow(request, now),
+                        _ => decided,
+                    };
+                case Fault.WakesAControlHold:
+                    var held = await memory.HoldAsync(request, now, inner, cancellationToken);
+                    lock (_shadowSignals)
+                    {
+                        _controlHoldSuccessors.Add((request.WorkflowId, request.Successor.JobId));
+                    }
+                    return held;
+                case Fault.HoldsWithoutALiveSuccessor:
+                    var cancelled = await memory.HoldAsync(request, now, inner, cancellationToken);
+                    await memory.CancelJobAsync(request.Successor.JobId, "planted-fault", now, cancellationToken);
+                    return cancelled;
+                case Fault.IgnoresTheCallersTransactionForAHold:
+                    return await memory.HoldAsync(request, now, cancellationToken: cancellationToken);
+            }
+            return await memory.HoldAsync(request, now, inner, cancellationToken);
+        }
+
+        public async ValueTask<IReadOnlyList<RunHold>> FindControlHoldsAsync(
+            Guid controlId, DateTimeOffset now, Guid? after, int limit, CancellationToken cancellationToken = default)
+        {
+            if (fault is Fault.IgnoresTheScanCursor)
+            {
+                return await memory.FindControlHoldsAsync(controlId, now, null, limit, cancellationToken);
+            }
+            if (fault is not (Fault.FindsHoldsOfEveryControl or Fault.FindsAHoldWhoseSuccessorIsDue))
+            {
+                return await memory.FindControlHoldsAsync(controlId, now, after, limit, cancellationToken);
+            }
+            var found = new List<RunHold>();
+            List<Guid> workflowIds;
+            lock (_shadowSignals)
+            {
+                workflowIds = [.. _workflowIds];
+            }
+            foreach (var workflowId in workflowIds)
+            {
+                foreach (var hold in await memory.ListHoldsAsync(workflowId, cancellationToken))
+                {
+                    var successor = await memory.GetJobAsync(hold.SuccessorJobId, cancellationToken);
+                    if (hold.Reason != HoldReason.Wait && (after is not { } last || hold.DecidingSlotId.CompareTo(last) > 0)
+                        && (fault != Fault.FindsAHoldWhoseSuccessorIsDue || hold.ControlId == controlId)
+                        && (fault != Fault.FindsHoldsOfEveryControl || successor?.DueTime > now))
+                    {
+                        found.Add(hold);
+                    }
+                }
+            }
+            return [.. found.OrderBy(h => h.DecidingSlotId).Take(limit)];
+        }
+
         public async ValueTask<IReadOnlyList<InboxSignal>> ListSignalsAsync(Guid workflowId, CancellationToken cancellationToken = default)
         {
             var signals = await memory.ListSignalsAsync(workflowId, cancellationToken);
@@ -392,6 +508,14 @@ public sealed class SignalInboxConformanceGateTests
             }
         }
 
+        async ValueTask<WorkflowGraph?> IJobStore.GetWorkflowAsync(Guid workflowId, CancellationToken cancellationToken)
+        {
+            var graph = await memory.GetWorkflowAsync(workflowId, cancellationToken);
+            return fault == Fault.PurgesTheEndedMembersOfAHeldRun && _purged && graph is not null
+                ? graph with { Members = [.. graph.Members.Where(m => !m.State.IsTerminal())] }
+                : graph;
+        }
+
         ValueTask<int> IJobStore.PurgeTerminalAsync(
             TerminalStateClass stateClass, DateTimeOffset terminalBefore, int maxJobs, CancellationToken cancellationToken)
         {
@@ -405,6 +529,24 @@ public sealed class SignalInboxConformanceGateTests
                 new WorkflowDefinition { WorkflowId = request.WorkflowId, Members = [request.Successor], IsAppend = true }, now,
                 cancellationToken: cancellationToken);
             return Shadow(request, now);
+        }
+
+        private WaitDecision.Held Shadow(ControlHoldRequest request, DateTimeOffset now)
+        {
+            var hold = new RunHold
+            {
+                WorkflowId = request.WorkflowId,
+                DecidingSlotId = request.SlotId,
+                SuccessorJobId = request.Successor.JobId,
+                Reason = request.Reason,
+                ControlId = request.ControlId,
+                DecidedAt = now,
+            };
+            lock (_shadowSignals)
+            {
+                _shadowHolds.Add(hold);
+            }
+            return new WaitDecision.Held(hold);
         }
 
         private WaitDecision.Held Shadow(WaitRequest request, DateTimeOffset now)

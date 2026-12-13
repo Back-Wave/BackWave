@@ -26,6 +26,7 @@ public sealed class AgentControlsConformanceGateTests
         IgnoresTheScopeKind,
         KeysARunControlOnTheWorkflow,
         RacesTheEpoch,
+        EnqueuesTheJobOfARepeatLift,
     }
 
     private static readonly Dictionary<string, Func<ConformanceSuite, Task>> Clauses = new()
@@ -49,6 +50,8 @@ public sealed class AgentControlsConformanceGateTests
         { Fault.IgnoresTheScopeKind, "orphans" },
         { Fault.KeysARunControlOnTheWorkflow, "orphans" },
         { Fault.RacesTheEpoch, "concurrent" },
+        { Fault.DropsTheJob, "lift" },
+        { Fault.EnqueuesTheJobOfARepeatLift, "lift" },
     };
 
     public static TheoryData<string> EveryClause => [.. Clauses.Keys];
@@ -179,12 +182,22 @@ public sealed class AgentControlsConformanceGateTests
         }
 
         public async ValueTask<ControlLiftResult> LiftControlAsync(
-            Guid controlId, string actor, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            Guid controlId, string actor, NewJob? job, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
         {
-            var lifted = await memory.LiftControlAsync(controlId, actor, now, transaction, cancellationToken);
-            if (fault == Fault.LiftLeavesTheEpoch && lifted == ControlLiftResult.Lifted)
+            var lifted = fault switch
             {
-                Interlocked.Increment(ref _lostEpochs);
+                Fault.DropsTheJob => await memory.LiftControlAsync(controlId, actor, null, now, transaction, cancellationToken),
+                Fault.IgnoresTheCallersTransaction => await memory.LiftControlAsync(controlId, actor, job, now, cancellationToken: cancellationToken),
+                _ => await memory.LiftControlAsync(controlId, actor, job, now, transaction, cancellationToken),
+            };
+            switch (fault, lifted)
+            {
+                case (Fault.LiftLeavesTheEpoch, ControlLiftResult.Lifted):
+                    Interlocked.Increment(ref _lostEpochs);
+                    break;
+                case (Fault.EnqueuesTheJobOfARepeatLift, ControlLiftResult.AlreadyLifted) when job is not null:
+                    await memory.EnqueueAsync(job, now, cancellationToken: cancellationToken);
+                    break;
             }
             return lifted;
         }

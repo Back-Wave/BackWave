@@ -683,4 +683,219 @@ public abstract partial class ConformanceSuite
             Signal(workflowId, longKey, waitKey: longKey) with { Payload = BlobContent(max, seed: 9) }, T0));
         Assert.Equal(BlobContent(max, seed: 9), Assert.Single(await inbox.ListSignalsAsync(workflowId)).Payload.ToArray());
     }
+
+    private static ControlHoldRequest HoldFor(Guid workflowId, Guid slotId, Guid controlId, HoldReason reason = HoldReason.Paused)
+        => new()
+        {
+            WorkflowId = workflowId,
+            SlotId = slotId,
+            Successor = WorkflowMember(dueTime: FarFuture) with { Parents = [slotId] },
+            Reason = reason,
+            ControlId = controlId,
+        };
+
+    /// <summary>
+    /// Certifies a control hold: it appends the successor and writes one hold with the control and the
+    /// reason, and no wait key or deadline. It is keyed by the slot: a later hold or decision of the slot,
+    /// for another control too, reads the same hold back and writes nothing. A wait reason is rejected.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_17_SignalInbox_AControlHold_AppendsItsSuccessor_AndIsReadBackOnEveryCall()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesSignalInbox(store, out var inbox))
+        {
+            return;
+        }
+        var (workflowId, slot) = await LeaseWaitingSlotAsync(store);
+        var request = HoldFor(workflowId, slot.JobId, Guid.NewGuid(), HoldReason.Quarantined);
+        await Assert.ThrowsAnyAsync<ArgumentException>(async () => await inbox.HoldAsync(request with { Reason = HoldReason.Wait }, T0));
+
+        var held = Assert.IsType<WaitDecision.Held>(await inbox.HoldAsync(request, T0)).Hold;
+        var again = Assert.IsType<WaitDecision.Held>(await inbox.HoldAsync(HoldFor(workflowId, slot.JobId, Guid.NewGuid()), T0.AddSeconds(1))).Hold;
+        var decided = Assert.IsType<WaitDecision.Held>(await inbox.DecideAsync(WaitFor(workflowId, slot.JobId), T0.AddSeconds(2))).Hold;
+
+        Assert.Equal(
+            (workflowId, slot.JobId, request.Successor.JobId, HoldReason.Quarantined, (Guid?)request.ControlId, (string?)null, (DateTimeOffset?)null, T0),
+            (held.WorkflowId, held.DecidingSlotId, held.SuccessorJobId, held.Reason, held.ControlId, held.WaitKey, held.Deadline, held.DecidedAt));
+        Assert.Equal(held, again);
+        Assert.Equal(held, decided);
+        Assert.Equal(held, Assert.Single(await inbox.ListHoldsAsync(workflowId)));
+        var successor = (await store.GetJobAsync(request.Successor.JobId))!;
+        Assert.Equal((JobState.AwaitingParent, FarFuture), (successor.State, successor.DueTime));
+        Assert.Equal(2, (await store.GetWorkflowAsync(workflowId))!.Members.Count);
+    }
+
+    /// <summary>
+    /// Certifies that a control hold reads back the slot's earlier claim and writes nothing, and that only a
+    /// live slot holds: a slot that is not leased holds nothing, and a leased slot with a pending cancel ends
+    /// the run. None of them writes a hold or appends a successor.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_17_SignalInbox_AControlHold_ReadsBackTheSlotsEarlierClaim_AndOnlyALiveSlotHolds()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesSignalInbox(store, out var inbox))
+        {
+            return;
+        }
+        var (claimed, claimer) = await LeaseWaitingSlotAsync(store);
+        var answer = Signal(claimed, "answer");
+        await inbox.PostSignalAsync(answer, T0);
+        Assert.IsType<WaitDecision.Claimed>(await inbox.DecideAsync(WaitFor(claimed, claimer.JobId), T0));
+        var afterClaim = HoldFor(claimed, claimer.JobId, Guid.NewGuid());
+
+        Assert.Equal(answer.SignalId, Assert.IsType<WaitDecision.Claimed>(await inbox.HoldAsync(afterClaim, T0.AddSeconds(1))).Signal.SignalId);
+        Assert.Empty(await inbox.ListHoldsAsync(claimed));
+        Assert.Null(await store.GetJobAsync(afterClaim.Successor.JobId));
+
+        var idleWorkflow = Guid.NewGuid();
+        var idle = WorkflowMember(dueTime: T0.AddDays(1));
+        await store.EnqueueWorkflowAsync(Workflow(idleWorkflow, [idle]), T0);
+        var notLeased = HoldFor(idleWorkflow, idle.JobId, Guid.NewGuid());
+        Assert.IsType<WaitDecision.NotLive>(await inbox.HoldAsync(notLeased, T0));
+        Assert.Empty(await inbox.ListHoldsAsync(idleWorkflow));
+        Assert.Null(await store.GetJobAsync(notLeased.Successor.JobId));
+
+        var (cancelling, slot) = await LeaseWaitingSlotAsync(store);
+        Assert.Equal(CancelResult.CancellationRequested, await store.CancelJobAsync(slot.JobId, "operator", T0));
+        var cancelled = HoldFor(cancelling, slot.JobId, Guid.NewGuid());
+        Assert.IsType<WaitDecision.RunEnded>(await inbox.HoldAsync(cancelled, T0));
+        Assert.Empty(await inbox.ListHoldsAsync(cancelling));
+        Assert.Null(await store.GetJobAsync(cancelled.Successor.JobId));
+    }
+
+    /// <summary>
+    /// Certifies that a post never wakes a control hold: signals on any key leave its successor where the hold
+    /// put it, and stay pending in the inbox, while a wait hold of another run on the same key is woken.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_17_SignalInbox_APost_NeverWakesAControlHold()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesSignalInbox(store, out var inbox))
+        {
+            return;
+        }
+        var (workflowId, slot) = await LeaseWaitingSlotAsync(store);
+        var hold = HoldFor(workflowId, slot.JobId, Guid.NewGuid(), HoldReason.Quarantined);
+        Assert.IsType<WaitDecision.Held>(await inbox.HoldAsync(hold, T0));
+        await SucceedAsync(store, slot, T0);
+        var (waiting, waiter) = await LeaseWaitingSlotAsync(store);
+        var wait = WaitFor(waiting, waiter.JobId);
+        Assert.IsType<WaitDecision.Held>(await inbox.DecideAsync(wait, T0));
+        await SucceedAsync(store, waiter, T0);
+
+        Assert.Equal(SignalPostResult.Posted, await inbox.PostSignalAsync(Signal(workflowId, "one"), T0.AddMinutes(1)));
+        Assert.Equal(SignalPostResult.Posted, await inbox.PostSignalAsync(Signal(workflowId, "two", waitKey: "other"), T0.AddMinutes(2)));
+        Assert.Equal(SignalPostResult.Posted, await inbox.PostSignalAsync(Signal(waiting, "three"), T0.AddMinutes(3)));
+
+        Assert.Equal(FarFuture, (await store.GetJobAsync(hold.Successor.JobId))!.DueTime);
+        Assert.All(await inbox.ListSignalsAsync(workflowId), s => Assert.Null(s.ConsumedBy));
+        Assert.Equal(T0.AddMinutes(3), (await store.GetJobAsync(wait.Successor.JobId))!.DueTime);
+    }
+
+    /// <summary>
+    /// Certifies the scan a lift or a release runs: across workflows it finds exactly the holds its control
+    /// wrote whose successor still waits past the given instant, every one once across pages of one, in
+    /// the store's order of the deciding slot's id, and no hold of another control or of a wait. A successor due by then,
+    /// or one that ran, is not found.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_17_SignalInbox_ControlHolds_AreFoundByTheirControl_WhileTheirSuccessorWaits()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesSignalInbox(store, out var inbox))
+        {
+            return;
+        }
+        var (control, other) = (Guid.NewGuid(), Guid.NewGuid());
+        var held = new List<ControlHoldRequest>();
+        foreach (var holdBy in new[] { control, control, control, control, other })
+        {
+            var (workflowId, slot) = await LeaseWaitingSlotAsync(store);
+            var request = HoldFor(workflowId, slot.JobId, holdBy);
+            Assert.IsType<WaitDecision.Held>(await inbox.HoldAsync(request, T0));
+            await SucceedAsync(store, slot, T0);
+            held.Add(request);
+        }
+        var (waiting, waiter) = await LeaseWaitingSlotAsync(store);
+        Assert.IsType<WaitDecision.Held>(await inbox.DecideAsync(WaitFor(waiting, waiter.JobId), T0));
+        var released = held[1].Successor.JobId;
+        Assert.Equal(RescheduleResult.Rescheduled, await store.RescheduleAsync(released, T0.AddMinutes(1), "operator", T0.AddMinutes(1)));
+        var ran = held[2].Successor.JobId;
+        Assert.Equal(RescheduleResult.Rescheduled, await store.RescheduleAsync(ran, T0, "operator", T0));
+        Assert.Equal(ran, Assert.Single(await ClaimAsync(store, T0)).JobId);
+
+        var found = new List<RunHold>();
+        Guid? after = null;
+        for (var pages = 0; pages < 4 && await inbox.FindControlHoldsAsync(control, T0.AddMinutes(1), after, 1) is { Count: > 0 } page; pages++)
+        {
+            found.Add(Assert.Single(page));
+            after = page[^1].DecidingSlotId;
+        }
+
+        var onePage = await inbox.FindControlHoldsAsync(control, T0.AddMinutes(1), null, 10);
+        Assert.Equal(new[] { held[0].SlotId, held[3].SlotId }.Order(), found.Select(h => h.DecidingSlotId).Order());
+        Assert.Equal(onePage, found);
+        Assert.Equal(3, (await inbox.FindControlHoldsAsync(control, T0, null, 10)).Count);
+        Assert.Empty(await inbox.FindControlHoldsAsync(Guid.NewGuid(), T0, null, 10));
+    }
+
+    /// <summary>
+    /// Certifies that a held run keeps its rows: while the held successor waits, a purge ten years out deletes
+    /// nothing, and the workflow, its members, its signals, and its hold stay.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_17_SignalInbox_AHeldRun_KeepsEveryRowThroughAPurge()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesSignalInbox(store, out var inbox))
+        {
+            return;
+        }
+        var (workflowId, slot) = await LeaseWaitingSlotAsync(store);
+        Assert.IsType<WaitDecision.Held>(await inbox.HoldAsync(HoldFor(workflowId, slot.JobId, Guid.NewGuid()), T0));
+        await SucceedAsync(store, slot, T0);
+        await inbox.PostSignalAsync(Signal(workflowId, "pending"), T0);
+
+        Assert.Equal(0, await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0.AddYears(10), maxJobs: 32));
+
+        Assert.Equal(2, (await store.GetWorkflowAsync(workflowId))!.Members.Count);
+        Assert.Single(await inbox.ListSignalsAsync(workflowId));
+        Assert.Single(await inbox.ListHoldsAsync(workflowId));
+    }
+
+    /// <summary>
+    /// Certifies that a control hold in a caller transaction commits or rolls back with it: after a rollback
+    /// there is no hold and no successor, and the slot holds again; after a commit the hold and its successor
+    /// are stored.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_17_SignalInbox_AControlHoldCommitsAndRollsBackWithTheCallersTransaction()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesSignalInbox(store, out var inbox) || !store.SupportsTransactionalEnqueue)
+        {
+            return;
+        }
+        var (workflowId, slot) = await LeaseWaitingSlotAsync(store);
+        var rolledBack = HoldFor(workflowId, slot.JobId, Guid.NewGuid());
+        using (var transaction = BeginTransaction(store))
+        {
+            Assert.IsType<WaitDecision.Held>(await inbox.HoldAsync(rolledBack, T0, transaction));
+            transaction.Rollback();
+        }
+        Assert.Empty(await inbox.ListHoldsAsync(workflowId));
+        Assert.Null(await store.GetJobAsync(rolledBack.Successor.JobId));
+
+        var committed = HoldFor(workflowId, slot.JobId, Guid.NewGuid());
+        using (var transaction = BeginTransaction(store))
+        {
+            Assert.IsType<WaitDecision.Held>(await inbox.HoldAsync(committed, T0, transaction));
+            transaction.Commit();
+        }
+        Assert.Equal(committed.ControlId, Assert.Single(await inbox.ListHoldsAsync(workflowId)).ControlId);
+        Assert.NotNull(await store.GetJobAsync(committed.Successor.JobId));
+    }
 }

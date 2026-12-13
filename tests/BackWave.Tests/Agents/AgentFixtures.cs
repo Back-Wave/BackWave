@@ -15,6 +15,8 @@ public sealed record ApprovalState(string Request, string? Outcome);
 
 public sealed record TickState(int Ticks, int Limit);
 
+public sealed record CollectState(List<string> Answers, int Wanted);
+
 [AgentSignal("approve")]
 public sealed partial record Approve(bool Approved, string By);
 
@@ -28,6 +30,7 @@ public sealed partial record Unlisted(string Text);
 [JsonSerializable(typeof(ApprovalState))]
 [JsonSerializable(typeof(Approve))]
 [JsonSerializable(typeof(TickState))]
+[JsonSerializable(typeof(CollectState))]
 public partial class AgentTestJson : JsonSerializerContext;
 
 /// <summary>Names properties in camel case and lists signals of its own, so a signal it writes reads wrong elsewhere.</summary>
@@ -348,4 +351,21 @@ public partial class CamelAgent
 {
     [AgentNode(Start = true)]
     public NodeResult<RouteState> Start(RouteState state) => Complete(state);
+}
+
+/// <summary>Waits for one answer after another, noting who sent each, until it has the number it wants.</summary>
+[Agent("collector")]
+public partial class CollectorAgent(NodeLog log)
+{
+    [AgentNode(Start = true)]
+    public NodeResult<CollectState> Collect(CollectState state, AgentContext context)
+    {
+        log.Ran(context);
+        if (context.Signal<Approve>() is { } answer)
+        {
+            log.Note(answer.By);
+            state = state with { Answers = [.. state.Answers, answer.By] };
+        }
+        return state.Answers.Count < state.Wanted ? Suspend.For<Approve>(state, null) : Complete(state);
+    }
 }

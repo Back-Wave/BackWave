@@ -6,10 +6,18 @@ using Microsoft.Extensions.DependencyInjection;
 namespace BackWave.Pro.Agents;
 
 /// <summary>
-/// The operator controls of BackWave Agents: apply and lift a control, list the active controls, explain
-/// what holds a run, and ask whether a drained scope is empty. Get it with <c>operator.Agents(services)</c>.
-/// Every call first asks the gate that <see cref="AgentsBuilder.Controls"/> sets for it, and a call whose
-/// gate is not set is denied.
+/// The operator controls of BackWave Agents: apply and lift a control, release a quarantine, list the active
+/// controls, explain what holds a run, and ask whether a drained scope is empty. Get it with
+/// <c>operator.Agents(services)</c>. Every call first asks the gate that <see cref="AgentsBuilder.Controls"/>
+/// sets for it, and a call whose gate is not set is denied.
+/// <para>
+/// What each verb does to a run in its scope: a cancel ends it. A quarantine freezes it and a disable pauses
+/// it at its next node start, until a release or a lift; signals posted meanwhile wait in its inbox. A drain
+/// refuses new starts. A drain of a deployment, a definition, a scope attribute, or everything lets the runs
+/// that already started run to their end, waiting runs included; only a drain of one run or one execution
+/// ends a running or waiting run, as Drained. A revoke takes a capability away. A control at capability scope
+/// takes that capability away and never pauses a run.
+/// </para>
 /// </summary>
 public sealed class AgentOperator
 {
@@ -23,7 +31,7 @@ public sealed class AgentOperator
     internal AgentOperator(IJobStore store, TimeProvider clock, AgentCatalog catalog)
     {
         _store = store;
-        _controls = store as IAgentControlStore ?? throw AgentCatalog.MissingCapability(store);
+        _controls = AgentCatalog.HasCapabilities(store) ? (IAgentControlStore)store : throw AgentCatalog.MissingCapability(store);
         _clock = clock;
         _catalog = catalog;
     }
@@ -86,8 +94,12 @@ public sealed class AgentOperator
     }
 
     /// <summary>
-    /// Lifts a disable, a drain, or a cancel. A lifted scope cancel stops refusing new starts; runs it
-    /// cancelled stay cancelled.
+    /// Lifts a disable, a drain, or a cancel. The lift of a disable enqueues, in its own transaction, the sweep
+    /// that moves the held slot of every run the disable paused to now, so each run resumes once, also when
+    /// this process stops after the lift; a run that paused while the lift committed resumes itself. A lifted
+    /// scope cancel stops refusing new starts; runs it cancelled stay cancelled. Lifting a control that is
+    /// already lifted changes nothing. If the resume sweep, an <c>agent-control-sweep</c> job, dead-letters,
+    /// requeue it with <see cref="BackWaveOperator.RequeueAsync"/>.
     /// </summary>
     /// <param name="controlId">The control to lift.</param>
     /// <param name="actor">Who lifts it.</param>
@@ -112,9 +124,51 @@ public sealed class AgentOperator
             throw new InvalidOperationException(
                 $"Control {controlId} is a {row.Verb}, which is never lifted. A revoke ends only with a new grant, and a quarantine only with a release.");
         }
-        var lifted = await _controls.LiftControlAsync(controlId, actor, _clock.GetUtcNow(), cancellationToken: cancellationToken).ConfigureAwait(false);
+        var now = _clock.GetUtcNow();
+        var resume = row.Verb == ControlVerb.Disable ? AgentControlSweep.ResumePass(controlId, _catalog.Queue, now) : null;
+        var lifted = await _controls.LiftControlAsync(controlId, actor, resume, now, cancellationToken: cancellationToken).ConfigureAwait(false);
         AgentControlSnapshot.For(_controls).Invalidate(await _controls.ReadControlEpochAsync(cancellationToken).ConfigureAwait(false));
         return lifted;
+    }
+
+    /// <summary>
+    /// Ends a quarantine: lifts it and enqueues, in the same transaction, the sweep that moves the held slot of
+    /// every run it froze to now, so each run resumes once, also when this process stops after the release.
+    /// Each run then takes the signals posted meanwhile, in order, while they have not expired
+    /// (<see cref="AgentsBuilder.SignalRetention"/>). A run that froze while the release committed resumes
+    /// itself. Releasing a quarantine that is already released changes nothing. Only this call ends a quarantine.
+    /// If the resume sweep, an <c>agent-control-sweep</c> job, dead-letters, requeue it with
+    /// <see cref="BackWaveOperator.RequeueAsync"/>.
+    /// </summary>
+    /// <param name="controlId">The quarantine to release.</param>
+    /// <param name="actor">Who releases it.</param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>Whether the quarantine was released, was already released, or does not exist.</returns>
+    /// <exception cref="UnauthorizedAccessException">
+    /// The <see cref="AgentControlGates.AuthorizeRelease"/> gate denied the request, or is not set. The gate
+    /// that applies a quarantine never allows its release.
+    /// </exception>
+    /// <exception cref="InvalidOperationException">The control is not a quarantine.</exception>
+    public async ValueTask<ControlLiftResult> ReleaseQuarantineAsync(Guid controlId, string actor, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(actor);
+        var row = await _controls.GetControlAsync(controlId, cancellationToken).ConfigureAwait(false);
+        await AuthorizeAsync(
+            _catalog.Controls.AuthorizeRelease, nameof(AgentControlGates.AuthorizeRelease),
+            new AgentOperatorRequest.Release(controlId, row is null ? null : AgentControl.Of(row), actor), cancellationToken).ConfigureAwait(false);
+        if (row is null)
+        {
+            return ControlLiftResult.NotFound;
+        }
+        if (row.Verb != ControlVerb.Quarantine)
+        {
+            throw new InvalidOperationException($"Control {controlId} is a {row.Verb}, not a quarantine. Lift it with LiftControlAsync.");
+        }
+        var now = _clock.GetUtcNow();
+        var released = await _controls.LiftControlAsync(controlId, actor, AgentControlSweep.ResumePass(controlId, _catalog.Queue, now), now, cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
+        AgentControlSnapshot.For(_controls).Invalidate(await _controls.ReadControlEpochAsync(cancellationToken).ConfigureAwait(false));
+        return released;
     }
 
     /// <summary>Reads every active control.</summary>
@@ -195,7 +249,7 @@ public sealed class AgentOperator
         => await _store.GetWorkflowAsync(runId, cancellationToken).ConfigureAwait(false) is { } graph
            && graph.Members.Any(m => !m.State.IsTerminal());
 
-    private async ValueTask AuthorizeAsync(ControlVerb? verb, AgentOperatorRequest request, CancellationToken cancellationToken)
+    private ValueTask AuthorizeAsync(ControlVerb? verb, AgentOperatorRequest request, CancellationToken cancellationToken)
     {
         var gates = _catalog.Controls;
         var (gate, name) = verb switch
@@ -207,6 +261,12 @@ public sealed class AgentOperator
             ControlVerb.Revoke => (gates.AuthorizeRevoke, nameof(AgentControlGates.AuthorizeRevoke)),
             _ => (gates.AuthorizeView, nameof(AgentControlGates.AuthorizeView)),
         };
+        return AuthorizeAsync(gate, name, request, cancellationToken);
+    }
+
+    private static async ValueTask AuthorizeAsync(
+        Func<AgentOperatorRequest, CancellationToken, ValueTask<bool>>? gate, string name, AgentOperatorRequest request, CancellationToken cancellationToken)
+    {
         if (gate is null || !await gate(request, cancellationToken).ConfigureAwait(false))
         {
             throw new UnauthorizedAccessException(
@@ -226,7 +286,7 @@ public sealed class AgentControlGates
     /// <summary>Decides whether a cancel control may be applied or lifted.</summary>
     public Func<AgentOperatorRequest, CancellationToken, ValueTask<bool>>? AuthorizeCancel { get; set; }
 
-    /// <summary>Decides whether a quarantine control may be applied.</summary>
+    /// <summary>Decides whether a quarantine control may be applied. It never allows a release.</summary>
     public Func<AgentOperatorRequest, CancellationToken, ValueTask<bool>>? AuthorizeQuarantine { get; set; }
 
     /// <summary>Decides whether a disable control may be applied or lifted.</summary>
@@ -237,6 +297,9 @@ public sealed class AgentControlGates
 
     /// <summary>Decides whether a revoke control may be applied.</summary>
     public Func<AgentOperatorRequest, CancellationToken, ValueTask<bool>>? AuthorizeRevoke { get; set; }
+
+    /// <summary>Decides whether a quarantine may be released, the only way a quarantine ends.</summary>
+    public Func<AgentOperatorRequest, CancellationToken, ValueTask<bool>>? AuthorizeRelease { get; set; }
 
     /// <summary>
     /// Decides whether the controls may be listed, a run explained, or a scope's drain status read. A list
@@ -258,6 +321,9 @@ public abstract record AgentOperatorRequest
 
     /// <summary>A lift of <paramref name="ControlId"/> by <paramref name="Actor"/>. <paramref name="Control"/> is null when no control has the id.</summary>
     public sealed record Lift(Guid ControlId, AgentControl? Control, string Actor) : AgentOperatorRequest;
+
+    /// <summary>A release of quarantine <paramref name="ControlId"/> by <paramref name="Actor"/>. <paramref name="Control"/> is null when no control has the id.</summary>
+    public sealed record Release(Guid ControlId, AgentControl? Control, string Actor) : AgentOperatorRequest;
 
     /// <summary>A read of the active controls.</summary>
     public sealed record List : AgentOperatorRequest;
@@ -284,7 +350,10 @@ public static class AgentOperatorExtensions
     /// <param name="operator">The operator.</param>
     /// <param name="services">The service provider that <c>UseAgents</c> registered into.</param>
     /// <returns>The agent operator.</returns>
-    /// <exception cref="InvalidOperationException">The operator's store does not keep agent controls.</exception>
+    /// <exception cref="InvalidOperationException">
+    /// The operator's store lacks a capability BackWave Agents needs: state blobs, the run index, the signal
+    /// inbox, or agent controls.
+    /// </exception>
     public static AgentOperator Agents(this BackWaveOperator @operator, IServiceProvider services)
         => new(@operator.Store, @operator.Clock, services.GetRequiredService<AgentCatalog>());
 }

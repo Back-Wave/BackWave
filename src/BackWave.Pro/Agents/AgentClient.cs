@@ -30,13 +30,18 @@ public interface IAgentClient
     ValueTask<Guid> StartAsync<TAgent, TState>(TState state, AgentStartOptions? options = null, CancellationToken cancellationToken = default)
         where TAgent : IAgent<TState>;
 
-    /// <summary>Reads a run's status, the nodes it ran, and its latest committed state.</summary>
+    /// <summary>
+    /// Reads a run's status, the nodes it ran, and its latest committed state. The status reflects the agent
+    /// controls up to the age of the controls cache, 5 seconds, when the control changed in another process. A
+    /// run that waits on a delay keeps its <see cref="AgentWaitReason.Delay"/> status under a disable or a
+    /// quarantine, and holds when the delay ends.
+    /// </summary>
     /// <param name="runId">The run to read.</param>
     /// <param name="cancellationToken">Cancels the read.</param>
     /// <returns>The run, or null when no agent run has this id.</returns>
     /// <exception cref="AgentStateIntegrityException">The run's latest state does not match its address.</exception>
     /// <exception cref="InvalidOperationException">
-    /// The run's agent is not registered in this host, or the store does not keep state blobs.
+    /// The run's agent is not registered in this host, or the store does not keep state blobs or agent controls.
     /// </exception>
     ValueTask<AgentRun?> GetRunAsync(Guid runId, CancellationToken cancellationToken = default);
 
@@ -57,7 +62,9 @@ public interface IAgentClient
     /// <see cref="AgentsBuilder.SignalRetention"/>; once it expires untaken, a post with its dedupe key posts it
     /// again. Each signal is taken once. A repeat with the same
     /// <paramref name="dedupeKey"/> and the same content is harmless, so a sender can retry until it gets an
-    /// answer. The controls are read fresh, not from this process's copy.
+    /// answer. The controls are read fresh, not from this process's copy. Only a cancel refuses the signal: a
+    /// run that a disable or a quarantine holds keeps it in its inbox and takes it after the lift or the release,
+    /// while it has not expired (<see cref="AgentsBuilder.SignalRetention"/>).
     /// </summary>
     /// <typeparam name="TSignal">An <see cref="AgentSignalAttribute"/> record.</typeparam>
     /// <param name="runId">The run to signal.</param>
@@ -82,7 +89,7 @@ public interface IAgentClient
 /// <summary>What <see cref="IAgentClient.SignalAsync{TSignal}"/> did with a signal.</summary>
 public enum AgentSignalResult
 {
-    /// <summary>The run's inbox took the signal, and a node that waits for it runs.</summary>
+    /// <summary>The run's inbox took the signal, and a node that waits for it runs, once no disable or quarantine holds the run.</summary>
     Posted,
 
     /// <summary>The run already has this signal, with the same dedupe key and content. The waiting node is woken again.</summary>
@@ -154,11 +161,20 @@ public enum AgentWaitReason
 
     /// <summary>A node suspended the run until a signal comes.</summary>
     Signal,
+
+    /// <summary>A disable control paused the run before its next node. Lifting the disable resumes it.</summary>
+    Paused,
+
+    /// <summary>
+    /// A quarantine control froze the run before its next node. Only <see cref="AgentOperator.ReleaseQuarantineAsync"/>
+    /// resumes it. Signals posted meanwhile wait in its inbox, in order.
+    /// </summary>
+    Quarantined,
 }
 
 /// <summary>What a waiting run waits for.</summary>
 /// <param name="Reason">Why it waits.</param>
-/// <param name="Until">When the wait ends without a signal, or null when it waits until the signal comes.</param>
+/// <param name="Until">When the wait ends without a signal, or null when it waits until the signal, the lift, or the release comes.</param>
 /// <param name="WaitKey">For a signal, the name of the signal the run waits for.</param>
 public sealed record AgentWait(AgentWaitReason Reason, DateTimeOffset? Until, string? WaitKey = null);
 
@@ -291,7 +307,9 @@ internal sealed class AgentClient(
             slots.Add(member.JobId, new RunSlot(member, payload, output));
         }
 
-        var projection = AgentRuns.Project(seed, startNode, root.JobId, slots, clock.GetUtcNow());
+        var controlStore = store as IAgentControlStore ?? throw AgentCatalog.MissingCapability(store);
+        var controls = await AgentControlSnapshot.For(controlStore).ReadAsync(clock, fresh: false, cancellationToken).ConfigureAwait(false);
+        var projection = AgentRuns.Project(seed, startNode, root.JobId, slots, clock.GetUtcNow(), controls.Active);
         var blobs = store as IStateBlobStore ?? throw AgentCatalog.MissingCapability(store);
         var state = await AgentSlotRunner.ReadStateAsync(blobs, seed, runId, projection.State, cancellationToken).ConfigureAwait(false);
         using var document = JsonDocument.Parse(state);

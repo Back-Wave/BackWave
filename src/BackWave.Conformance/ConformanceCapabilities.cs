@@ -113,8 +113,9 @@ public enum ConformanceCapabilities
     /// The store implements <see cref="ISignalInboxStore"/>. Declaring it proves a signal posted before its
     /// slot waits is claimed when the slot decides, a decision is keyed by the slot so a signal is claimed
     /// once, dedupe and the per-run cap hold, an ended run takes no signal, a post wakes the waiting slot even
-    /// in a caller transaction, the deadline and expiry count right, and the rows are deleted with the
-    /// workflow's last member. A store that does not implement the interface leaves it undeclared, and the
+    /// in a caller transaction, the deadline and expiry count right, a control hold is keyed by the slot, is
+    /// never woken by a post, and is found by its control while its successor waits, and the rows are deleted
+    /// with the workflow's last member. A store that does not implement the interface leaves it undeclared, and the
     /// clauses are skipped.
     /// </summary>
     SignalInbox = 1 << 13,
