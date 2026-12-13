@@ -1,6 +1,6 @@
 ---
 name: lease-fencing-model
-description: TLA+ model of lease fencing in the Postgres, SQL Server, and Oracle job stores (Claim, Heartbeat, ExpireLeases, RelinquishLeases, ReportOutcome(s), Reschedule) and the Transition Log ordinals and cap they write, checked with TLC at the level of SQL statements and row locks. Use when a change touches the SQL, locking, or transaction shape of those methods, to check a lease race, or to read a model result.
+description: TLA+ model of lease fencing in the Postgres, SQL Server, and Oracle job stores (Claim, Heartbeat, ExpireLeases, RelinquishLeases, ReportOutcome(s), Reschedule, and the cancel request on a leased job) and the Transition Log ordinals and cap they write, checked with TLC at the level of SQL statements and row locks. Use when a change touches the SQL, locking, or transaction shape of those methods, to check a lease race, or to read a model result.
 ---
 
 # Lease fencing model
@@ -17,15 +17,16 @@ Each rule is a TLA+ invariant. The harm is what a user sees when the rule breaks
 | `OutcomeFenced` | An outcome write lands only on the reporter's live lease: `Leased`, same owner, same attempt, not expired at the call's `@now`. | A stale or late outcome completes or fails another run of the job. |
 | `ClaimOnlyDue` | A claim leases only rows that are due at the claim's `@now`. A claim of a row that is not `Scheduled` breaks `SingleLease` or `TerminalStays` instead. | A job runs before its due time, for example after a Reschedule moved it. |
 | `ExpireOnce` | An expiry sweep writes only rows that are `Leased` and lapsed at the sweep's `@now`. | A finished run is reset, or a renewed lease is taken from a running worker. |
+| `ExpireHonorsCancel` | An expiry sweep writes `Cancelled` to every row whose committed `cancel_requested` is set when the sweep commits. | An operator's cancel is lost: the job retries and runs again after its worker died. |
 | `RelinquishOnlyHeld` | A relinquish writes only leases the calling worker holds. | A finished or foreign job goes back to `Scheduled`. |
-| `TerminalStays` | A job that reached `Succeeded` or `DeadLettered` stays there. | A finished job runs again. |
+| `TerminalStays` | A job that reached `Succeeded`, `Cancelled`, or `DeadLettered` stays there. | A finished job runs again. |
 | `NoHalt` | The Oracle claim's C# due check (`Invariant.Halt`) never fires. | The node fail-stops. |
 | `OwnerOnlyWhileLeased` | `lease_owner` and `lease_expiry` are set exactly when the state is `Leased`. | None by itself. It makes `lease_owner = @owner` imply `Leased`, so the `state = 2` guard in RelinquishLeases is a second guard. |
 | `LogOrdered` | A job's Transition Log ordinals rise in commit order. | Job history and the Transition Observer show a job's transitions out of order. |
 | `LogCapped` | A job keeps at most `MaxTransitionsPerJob` log rows. | The log grows past its storage bound. |
 | `NoOrdinalCollision` | The Postgres one-statement claim never inserts an ordinal that the log already holds. | The claim fails with a primary-key error, because it no longer catches one. |
 
-Bounds: 2 jobs (symmetric), 2 sessions for workers `w1` and `w2`, `MaxAttempts` 2, a lease of 2 ticks, a clock from 0 to 2, a call `@now` that can lag the clock by 1 tick, both outcome paths, and a `MaxTransitionsPerJob` (`TransitionCap`) of 1. A pass covers these bounds and the abstractions in the spec header, not the whole system.
+Bounds: 2 jobs (symmetric), 2 sessions for workers `w1` and `w2`, `MaxAttempts` 2, a lease of 2 ticks, a clock from 0 to 2, a call `@now` that can lag the clock by 1 tick, both outcome paths, and a `MaxTransitionsPerJob` (`TransitionCap`) of 1. The `-cancel` configs (`postgres-cancel.cfg`, `sqlserver-cancel.cfg`, `oracle-cancel.cfg`) set `CancelRequests = TRUE`, so either session can also request a cancel on a leased job, and check the single outcome path only, which keeps the state space small enough to run. The three adapter configs set `CancelRequests = FALSE` and keep both outcome paths. A pass covers these bounds and the abstractions in the spec header, not the whole system.
 
 ## Does the change touch the model
 
@@ -33,25 +34,27 @@ The model describes the code at the sync commit, the last commit that changed `L
 
 | Operation | Postgres `PostgresJobStore.cs` | SQL Server `SqlServerJobStore.cs` | Oracle `OracleJobStore.cs` | Model actions |
 |---|---|---|---|---|
-| Claim | `ClaimUntracedAsync` 487, path choice 503-510; one-statement claim `ClaimInOneStatementAsync` 535, SQL 107-113; transaction claim `ClaimInTransactionAsync` 559, SQL 618, transition insert 625-628; `ClaimCandidates` 633-642, `ClaimUpdate` 649-661 | `ClaimQueueAsync` 492, SQL 564-583 | `ClaimUntracedAsync` 498, SQL 581-592, due check 610-621, write 629-634 | `ClaimBegin`, `ClaimLock`, `ClaimCommit` |
-| ReportOutcome | `ReportOutcomeUntracedAsync` 831, SQL 890-893 | `ReportOutcomeUntracedAsync` 782, SQL 842-845 | `ReportOutcomeUntracedAsync` 848, SQL 907-909 | `ReportUpdate` |
-| ReportOutcomes | `ReportOutcomesUntracedAsync` 954, path choice 981-984; `TryReportOutcomesInOneRoundTripAsync` 1061; `ReportOutcomesInTransactionAsync` 1163; SQL `OutcomeCommandSql` 1100-1108, `OutcomeFence` 1120-1124, `LockOutcomeRows` 1133-1141, `OutcomeWrite` 1145-1161 | `ReportOutcomesUntracedAsync` 908, SQL 995-1019 | `ReportOutcomesUntracedAsync` 970, SQL 1041-1045, 1064-1071, 1090-1115 | `ReportLock`, `ReportCommit` |
-| Heartbeat | `HeartbeatAsync` 1358, SQL 1367-1369 | `HeartbeatAsync` 1250, SQL 1266-1272 | `HeartbeatAsync` 1375, SQL 1400-1403, 1419 | `HeartbeatUpdate`, `HeartbeatLock`, `HeartbeatCommit` |
-| ExpireLeases | `ExpireLeasesUntracedAsync` 1412, SQL 1430-1435, 1494-1496, 1509-1511 | `ExpireLeasesUntracedAsync` 1315, SQL 1335-1338, 1401, 1419 | `ExpireLeasesUntracedAsync` 1452, SQL 1473-1484, 1547-1556, 1565-1577 | `ExpireBegin`, `ExpireLock`, `ExpireCommit` |
-| RelinquishLeases | `RelinquishLeasesUntracedAsync` 1570, SQL 1583-1587, 1649-1651, 1672-1674 | `RelinquishLeasesUntracedAsync` 1486, SQL 1501-1504, 1562-1563, 1578 | `RelinquishLeasesUntracedAsync` 1637, SQL 1650-1654, 1715-1722, 1737-1743 | `RelinquishBegin`, `RelinquishLock`, `RelinquishCommit` |
-| Reschedule | `RescheduleCoreAsync` 1845, SQL 1860-1867 | `RescheduleCoreAsync` 1757, SQL 1767-1769 | `RescheduleCoreAsync` 1920, SQL 1936-1941 | `RescheduleLock`, `RescheduleCommit` |
-| Transition Log | `TransitionLogCtes` 672-692, `RecordTransitionsBatchAsync` 2054 | `RecordTransitionsBatchAsync` 2015 | `RecordTransitionsBatchAsync` 2177 | `LogAppend`, `Record`, in `ClaimCommit`, `ApplyOutcome`, `ExpireCommit`, `RelinquishCommit` |
+| Claim | `ClaimUntracedAsync` 487, path choice 503-510; one-statement claim `ClaimInOneStatementAsync` 535, SQL 107-113; transaction claim `ClaimInTransactionAsync` 559, SQL 618, transition insert 625-628; `ClaimCandidates` 633-642, `ClaimUpdate` 649-661 | `ClaimQueueAsync` 492, SQL 564-583 | `ClaimUntracedAsync` 514, SQL 597-608, due check 629-640, write 648-653 | `ClaimBegin`, `ClaimLock`, `ClaimCommit` |
+| ReportOutcome | `ReportOutcomeUntracedAsync` 831, SQL 890-893 | `ReportOutcomeUntracedAsync` 782, SQL 842-845 | `ReportOutcomeUntracedAsync` 867, SQL 926-928 | `ReportUpdate` |
+| ReportOutcomes | `ReportOutcomesUntracedAsync` 954, path choice 981-984; `TryReportOutcomesInOneRoundTripAsync` 1061; `ReportOutcomesInTransactionAsync` 1163; SQL `OutcomeCommandSql` 1100-1108, `OutcomeFence` 1120-1124, `LockOutcomeRows` 1133-1141, `OutcomeWrite` 1145-1161 | `ReportOutcomesUntracedAsync` 908, SQL 995-1019 | `ReportOutcomesUntracedAsync` 989, SQL 1060-1064, 1083-1090, 1109-1134 | `ReportLock`, `ReportCommit` |
+| Heartbeat | `HeartbeatAsync` 1358, SQL 1367-1369 | `HeartbeatAsync` 1251, SQL 1267-1273 | `HeartbeatAsync` 1394, SQL 1419-1422, 1438 | `HeartbeatUpdate`, `HeartbeatLock`, `HeartbeatCommit` |
+| ExpireLeases | `ExpireLeasesUntracedAsync` 1412, SQL 1430-1435, 1497-1499, 1512-1515 | `ExpireLeasesUntracedAsync` 1316, SQL 1336-1339, 1403, 1421-1422 | `ExpireLeasesUntracedAsync` 1471, SQL 1492-1503, 1562-1571, 1583-1593 | `ExpireBegin`, `ExpireLock`, `ExpireCommit` |
+| RelinquishLeases | `RelinquishLeasesUntracedAsync` 1576, SQL 1589-1593, 1655-1657, 1678-1680 | `RelinquishLeasesUntracedAsync` 1491, SQL 1506-1509, 1567-1568, 1583 | `RelinquishLeasesUntracedAsync` 1654, SQL 1667-1671, 1732-1739, 1754-1760 | `RelinquishBegin`, `RelinquishLock`, `RelinquishCommit` |
+| Reschedule | `RescheduleCoreAsync` 1851, SQL 1866-1873 | `RescheduleCoreAsync` 1762, SQL 1772-1774 | `RescheduleCoreAsync` 1937, SQL 1953-1958 | `RescheduleLock`, `RescheduleCommit` |
+| CancelJob (Leased branch) | `CancelJobAsync` 1724, SQL 1734, 1769 | `CancelJobAsync` 1632, SQL 1643, 1678 | `CancelJobAsync` 1812, SQL 1822, 1857 | `CancelLock`, `CancelCommit` |
+| Transition Log | `TransitionLogCtes` 672-692, `RecordTransitionsBatchAsync` 2060 | `RecordTransitionsBatchAsync` 2020 | `RecordTransitionsBatchAsync` 2194 | `LogAppend`, `Record`, in `ClaimCommit`, `ApplyOutcome`, `ExpireCommit`, `RelinquishCommit` |
 
 The model also depends on these facts. A change to any of them touches the model too:
 
 - `src/BackWave.SqlServer/SqlServerMigrator.cs:260` turns on READ_COMMITTED_SNAPSHOT.
 - `src/BackWave/Core/RetryPolicy.cs:56-57` (`RetryPolicy.NextAttemptAt`) and `166-167` (`RetryDisposition.NextAttemptAt`) dead-letter when the failed attempt reaches `MaxAttempts`.
+- `src/BackWave/Storage/ExpiredLease.cs` (`ExpiredLease.Decide`) ends an expired lease with `cancel_requested` set as `Cancelled`, before it asks the retry policy.
 - `src/BackWave/Driver/NodeDriver.cs:153-155` picks the outcome from the run's attempt, through a per-job `[Retry]` override or the Worker Group policy.
 
 To list the commits since the sync commit that touched covered code:
 
 ```sh
-git log --oneline "$(git log -1 --format=%H -- tests/formal/lease-fencing/LeaseFencing.tla)"..HEAD -- src/BackWave.Postgres/PostgresJobStore.cs src/BackWave.SqlServer/SqlServerJobStore.cs src/BackWave.Oracle/OracleJobStore.cs src/BackWave.SqlServer/SqlServerMigrator.cs src/BackWave/Core/RetryPolicy.cs src/BackWave/Driver/NodeDriver.cs
+git log --oneline "$(git log -1 --format=%H -- tests/formal/lease-fencing/LeaseFencing.tla)"..HEAD -- src/BackWave.Postgres/PostgresJobStore.cs src/BackWave.SqlServer/SqlServerJobStore.cs src/BackWave.Oracle/OracleJobStore.cs src/BackWave.SqlServer/SqlServerMigrator.cs src/BackWave/Core/RetryPolicy.cs src/BackWave/Driver/NodeDriver.cs src/BackWave/Storage/ExpiredLease.cs
 ```
 
 A commit touches the model when it changes a cited statement, its `WHERE`, its lock hints, its transaction, the statements sent as one command, or the order of statements inside one transaction. A change elsewhere in these files needs only new line numbers.
@@ -70,13 +73,16 @@ It runs TLC on every config in `tests/formal/lease-fencing/` and prints one row 
 
 When TLC exits with a code other than 0 or 12, the row reads `error:<code>` and the script prints the last 20 lines of TLC's output under it, which name the reason, such as a Java error.
 
-The baseline at the sync commit: every row matches, and the three adapter configs pass with these distinct-state counts. A count that changes without a model change means the bounds or the TLC version changed.
+The baseline at the sync commit: every row matches, and the adapter configs pass with these distinct-state counts. A count that changes without a model change means the bounds or the TLC version changed. On 2026-12-13, at a load average of about 700 from other work on the machine, the `-cancel` configs took 707 seconds (SQL Server), 683 (Oracle), and 1,628 (Postgres). TLC keeps its state queue on disk, so check `df -h /` first: the `-cancel` configs need a few GiB free.
 
 | Config | Distinct states |
 |---|---|
 | `oracle.cfg` | 14,110,656 |
 | `postgres.cfg` | 19,599,230 |
 | `sqlserver.cfg` | 2,698,212 |
+| `oracle-cancel.cfg` | 56,605,996 |
+| `postgres-cancel.cfg` | 54,972,573 |
+| `sqlserver-cancel.cfg` | 8,734,444 |
 
 Read every result with the pstack `/statechart` skill. A violation comes back as its shortest path in plain steps, and a pass comes back as a chart of the states. The raw TLC output of each config is in the folder that `check.sh` prints last.
 
@@ -118,6 +124,7 @@ Each config in `mutants/` plants one break and must end on the rule named in its
 | `ordinal-from-snapshot-postgres` | One-statement claim without the row-version filter; a collision rolls back, as the catch before `c0f2e3c` did | `LogOrdered` |
 | `no-window-check-postgres` | One-statement claim without the filter, with the ordinal read from the locked row (a per-job counter) and the prune from the snapshot | `LogCapped` |
 | `legacy-writer-no-bridge-postgres` | Filter and ordinal on a per-job counter that a release N-1 node (session 2) does not move, with no bridge trigger | `LogOrdered` |
+| `expire-ignores-cancel-{postgres,sqlserver,oracle}` | ExpireLeases decides from the attempt alone and ignores `cancel_requested`, as the code was at `4af8ba8` | `ExpireHonorsCancel` |
 
 Some mutant configs leave out a rule that would break first:
 
@@ -128,14 +135,14 @@ A mutant that passes removes a second guard. `relinquish-no-leased-check-postgre
 
 ## Oracle SKIP LOCKED rule
 
-The Oracle claim (`OracleJobStore.cs:581-592`) and the Oracle expiry sweep (1473-1484) pick their rows in a `ROWNUM` subquery and lock them in an outer `SELECT ... FOR UPDATE SKIP LOCKED`. The model uses this rule for that lock (`LockLevelCols` and `SnapshotCurrent` in the spec):
+The Oracle claim (`OracleJobStore.cs:597-608`) and the Oracle expiry sweep (1492-1503) pick their rows in a `ROWNUM` subquery and lock them in an outer `SELECT ... FOR UPDATE SKIP LOCKED`. The model uses this rule for that lock (`LockLevelCols` and `SnapshotCurrent` in the spec):
 
 - A row that another session holds is skipped.
 - A row is skipped when a column that the locking query level reads changed after the statement snapshot. The locking level is the outer select: its select list, its `WHERE`, and its `ORDER BY`.
 - A row where only other columns changed is locked, and it returns its latest values. This includes a column that only the `ROWNUM` subquery reads.
 - The statement does not restart.
 
-The claim selects every column but `output`, and `output` is written only together with a Success state, so any change makes it skip the row. The sweep selects `job_id, attempt`, repeats `state = 2 AND lease_expiry <= :now` in its outer `WHERE`, and orders by `lease_expiry`. Every write that ends or renews a lease changes `lease_expiry`, so the outer predicates keep the sweep off a row that an outcome, a heartbeat, or another sweep committed after the snapshot. The outer `ORDER BY lease_expiry` does the same on its own. Without both, the sweep locks a row that an outcome wrote after the snapshot and writes it back to `Scheduled`, so a `Succeeded` job can run again. The mutant `expire-no-outer-where-and-order-oracle` shows this, and the probe case `noorder` measures the lock. The probe case `outerwhere` measures that a column read only in the outer `WHERE` also makes SKIP LOCKED skip the row.
+The claim selects every column but `output`, and `output` is written only together with a Success state, so any change makes it skip the row. The sweep selects `job_id, attempt, cancel_requested`, so a cancel request that commits after the snapshot makes it skip the row, and the next sweep takes it. It repeats `state = 2 AND lease_expiry <= :now` in its outer `WHERE`, and orders by `lease_expiry`. Every write that ends or renews a lease changes `lease_expiry`, so the outer predicates keep the sweep off a row that an outcome, a heartbeat, or another sweep committed after the snapshot. The outer `ORDER BY lease_expiry` does the same on its own. Without both, the sweep locks a row that an outcome wrote after the snapshot and writes it back to `Scheduled`, so a `Succeeded` job can run again. The mutant `expire-no-outer-where-and-order-oracle` shows this, and the probe case `noorder` measures the lock. The probe case `outerwhere` measures that a column read only in the outer `WHERE` also makes SKIP LOCKED skip the row.
 
 Evidence: measured on Oracle XE 21.3 (`gvenzl/oracle-xe:21-slim`) and Oracle Free 23.26 (`gvenzl/oracle-free:23-slim`) on 2026-11-25. Inferred for 19c, the oldest version the adapter supports. Each probe container needs about 20 GiB of free disk, so check `df -h /` first. Measure it again with:
 
@@ -184,6 +191,6 @@ Run the probe again before you trust the rule in these cases:
 
 ## Not covered
 
-The Core driver loop, Enqueue, Concurrency Limits and the queue locks of a limited queue, slot accounting, AwaitingParent and the fan-in latches, Cancel, Requeue, the transition writes of the child latches, Mint and the trigger schedule, the Commit Horizon, SQLite, and the in-memory store. The model has no child edges, so the child-edge gate of the Postgres outcome command never holds a write back. A write it holds back ends like a rollback, and the caller runs the batch again in a transaction, which the model reaches as a rollback and a new report. Each worker has one database session, so the calls of one worker never overlap, as they can on separate connections. Retry backoff is zero ticks, and a Reschedule moves the due time by one tick. Liveness is not checked.
+The Core driver loop, Enqueue, Concurrency Limits and the queue locks of a limited queue, slot accounting, AwaitingParent and the fan-in latches, Cancel of a job that is not Leased and the worker's cooperative Cancelled outcome, Requeue, the transition writes of the child latches, Mint and the trigger schedule, the Commit Horizon, SQLite, and the in-memory store. The model has no child edges, so the child-edge gate of the Postgres outcome command never holds a write back. A write it holds back ends like a rollback, and the caller runs the batch again in a transaction, which the model reaches as a rollback and a new report. Each worker has one database session, so the calls of one worker never overlap, as they can on separate connections. Retry backoff is zero ticks, and a Reschedule moves the due time by one tick. Liveness is not checked.
 
 When the code changed without a rerun of this check, use the pstack `/maintain-formal-verification-skill` skill to bring the model back in line.

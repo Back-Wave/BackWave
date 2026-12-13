@@ -1331,10 +1331,10 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         // READPAST makes concurrent sweeps dispose disjoint sets: exactly-once disposal.
         // Scoped to the caller's served Queues so each group applies its own policy (§5.5).
         var queueParams = string.Join(", ", queues.Select((_, i) => $"@q{i}"));
-        var expired = new List<(Guid JobId, int Attempt)>();
+        var expired = new List<(Guid JobId, int Attempt, bool CancelRequested)>();
         await using (var select = Cmd(
             $"""
-            SELECT TOP (@max) job_id, attempt
+            SELECT TOP (@max) job_id, attempt, cancel_requested
             FROM backwave.jobs WITH (UPDLOCK, READPAST, ROWLOCK)
             WHERE state = 2 AND lease_expiry <= @now AND queue IN ({queueParams})
             ORDER BY lease_expiry
@@ -1350,34 +1350,35 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
             await using var reader = await select.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
-                expired.Add((reader.GetGuid(0), reader.GetInt32(1)));
+                expired.Add((reader.GetGuid(0), reader.GetInt32(1), reader.GetBoolean(2)));
             }
         }
 
-        // Partition by the disposition (pure data): retry at a backoff instant, or dead-letter
-        // at the ceiling. The claim already counted the Attempt, so expiry just disposes it.
+        // Partition by the disposition (pure data): retry at a backoff instant, or end the job,
+        // Cancelled when a cancel is pending and Dead-Lettered at the ceiling.
         //
         // Transition Log (§5.12): one entry per expired job for its resulting state -
-        // Scheduled (rescheduled) or DeadLettered (ceiling) - at its post-claim Attempt
+        // Scheduled, Cancelled, or DeadLettered - at its post-claim Attempt
         // (expiry counts as the already-claimed Attempt), atomic with the disposition writes.
         // Batched, so a wide sweep does not undo the two set-based UPDATEs below with one
         // insert per job. Each job appears once here (job_id is the key), so its ordinal holds.
         // Built in this same pass, because the ceiling is the policy's answer and asking it
         // twice for one job invites two answers.
         var retries = new List<(Guid JobId, DateTimeOffset Due)>();
-        var deadLettered = new List<(Guid JobId, string Cause)>();
+        var ended = new List<(Guid JobId, JobState State, string Cause)>();
         var transitions = new List<(Guid JobId, JobState State, int Attempt, string? FailureDetail)>(expired.Count);
-        foreach (var (jobId, attempt) in expired)
+        foreach (var (jobId, attempt, cancelRequested) in expired)
         {
-            if (disposition.NextAttemptAt(attempt, now) is { } retryAt)
+            switch (ExpiredLease.Decide(attempt, cancelRequested, now, disposition))
             {
-                retries.Add((jobId, retryAt));
-                transitions.Add((jobId, JobState.Scheduled, attempt, null));
-            }
-            else
-            {
-                deadLettered.Add((jobId, $"Lease expired on attempt {attempt} (attempt ceiling reached)."));
-                transitions.Add((jobId, JobState.DeadLettered, attempt, null));
+                case ExpiredLease.Retry retry:
+                    retries.Add((jobId, retry.DueTime));
+                    transitions.Add((jobId, JobState.Scheduled, attempt, null));
+                    break;
+                case ExpiredLease.End end:
+                    ended.Add((jobId, end.State, end.Cause));
+                    transitions.Add((jobId, end.State, attempt, null));
+                    break;
             }
         }
 
@@ -1391,7 +1392,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         // concurrent sweeps pass through each other. Writing it last instead puts the same scan behind
         // every other sweeper's X locks, and two sweeps then deadlock on jobs (§5.5).
         // Set-based disposition: one UPDATE joins the whole retry set to a VALUES list of
-        // (job_id, due_time), one more does the dead-letter set - O(1) statements, not one per job.
+        // (job_id, due_time), one more does the ended set - O(1) statements, not one per job.
         // Both put the VALUES list first and hint INNER LOOP JOIN so each seeks the clustered PK per
         // row and locks only its own jobs. See the note on the fenced outcome UPDATE above.
         if (retries.Count > 0)
@@ -1412,40 +1413,42 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
             await reschedule.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        if (deadLettered.Count > 0)
+        if (ended.Count > 0)
         {
-            var rows = string.Join(", ", deadLettered.Select((_, i) => $"(@did{i}, @dcause{i})"));
-            await using var deadLetter = Cmd(
+            var rows = string.Join(", ", ended.Select((_, i) => $"(@did{i}, @dstate{i}, @dcause{i})"));
+            await using var end = Cmd(
                 $"""
-                UPDATE j SET state = 5, lease_owner = NULL, lease_expiry = NULL, terminal_at = @now, terminal_cause = d.cause
-                FROM (VALUES {rows}) AS d(job_id, cause)
+                UPDATE j SET state = d.state, lease_owner = NULL, lease_expiry = NULL, cancel_requested = 0,
+                    terminal_at = @now, terminal_cause = d.cause
+                FROM (VALUES {rows}) AS d(job_id, state, cause)
                 INNER LOOP JOIN backwave.jobs j ON j.job_id = d.job_id
                 """,
                 connection, transaction);
-            deadLetter.Parameters.AddWithValue("now", now);
-            for (var i = 0; i < deadLettered.Count; i++)
+            end.Parameters.AddWithValue("now", now);
+            for (var i = 0; i < ended.Count; i++)
             {
-                deadLetter.Parameters.Add($"did{i}", SqlDbType.UniqueIdentifier).Value = deadLettered[i].JobId;
-                deadLetter.Parameters.Add($"dcause{i}", SqlDbType.NVarChar).Value = deadLettered[i].Cause;
+                end.Parameters.Add($"did{i}", SqlDbType.UniqueIdentifier).Value = ended[i].JobId;
+                end.Parameters.Add($"dstate{i}", SqlDbType.Int).Value = (int)ended[i].State;
+                end.Parameters.Add($"dcause{i}", SqlDbType.NVarChar).Value = ended[i].Cause;
             }
-            await deadLetter.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
+            await end.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
 
-            // Crash after the dead-letter write, before the latch cascade: rollback must leave the
+            // Crash after the terminal write, before the latch cascade: rollback must leave the
             // parent leased and every child latch un-resolved (issue 0034, invariant I2).
             await FailpointAsync("lease-expiry", cancellationToken).ConfigureAwait(false);
 
-            // Latch resolution touches only dead-lettered jobs that actually parent a
-            // Dependency — one lookup for the whole set, then cascade just those (§5.6, I2).
-            // The common no-children sweep adds zero per-job statements.
+            // Latch resolution touches only ended jobs that actually parent a Dependency - one
+            // lookup for the whole set, then cascade just those (§5.6, I2). The common
+            // no-children sweep adds zero per-job statements.
             var parents = new List<Guid>();
-            var inList = string.Join(", ", deadLettered.Select((_, i) => $"@p{i}"));
+            var inList = string.Join(", ", ended.Select((_, i) => $"@p{i}"));
             await using (var withChildren = Cmd(
                 $"SELECT DISTINCT parent_id FROM backwave.job_parents WHERE parent_id IN ({inList})",
                 connection, transaction))
             {
-                for (var i = 0; i < deadLettered.Count; i++)
+                for (var i = 0; i < ended.Count; i++)
                 {
-                    withChildren.Parameters.Add($"p{i}", SqlDbType.UniqueIdentifier).Value = deadLettered[i].JobId;
+                    withChildren.Parameters.Add($"p{i}", SqlDbType.UniqueIdentifier).Value = ended[i].JobId;
                 }
                 await using var reader = await withChildren.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
                 while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
@@ -1456,7 +1459,8 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
             parents.Sort(); // deterministic lock order, as everywhere else (issue 0032)
             foreach (var parentId in parents)
             {
-                await ResolveChildLatchesAsync(connection, transaction, parentId, JobState.DeadLettered, now, cancellationToken)
+                var parentState = ended.Find(e => e.JobId == parentId).State;
+                await ResolveChildLatchesAsync(connection, transaction, parentId, parentState, now, cancellationToken)
                     .ConfigureAwait(false);
             }
         }

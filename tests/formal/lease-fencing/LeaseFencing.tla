@@ -69,22 +69,25 @@ CONSTANTS
     MaxTime,
     MaxNowLag,
     ReportPaths,
-    TransitionCap
+    TransitionCap,
+    CancelRequests
 
 ASSUME Adapter \in {"Postgres", "SqlServer", "Oracle"}
 ASSUME Mutants \subseteq {"OwnerOnlyFence", "ClaimNoDueRecheck", "ClaimNoOuterDue",
                           "RelinquishNoLeasedCheck", "OutcomeKeepsOwner", "ClaimNoLock",
                           "ExpireNoOuterWhere", "ExpireNoOuterOrder", "OrdinalFromSnapshot",
-                          "NoWindowCheck", "LegacyWriterNoBridge"}
+                          "NoWindowCheck", "LegacyWriterNoBridge", "ExpireIgnoresCancel"}
 ASSUME ReportPaths \subseteq {"Single", "Batch"} /\ ReportPaths # {}
 ASSUME LeaseTicks >= 1
 ASSUME TransitionCap >= 1
+ASSUME CancelRequests \in BOOLEAN
 
 Scheduled == 0
 Leased == 2
 Succeeded == 3
+Cancelled == 4
 DeadLettered == 5
-Terminal == {Succeeded, DeadLettered}
+Terminal == {Succeeded, Cancelled, DeadLettered}
 
 NoOwner == "none"
 NotTerminal == -1
@@ -96,7 +99,8 @@ WorkerOf(s) == IF s % 2 = 1 THEN "w1" ELSE "w2"
 Has(m) == m \in Mutants
 
 Idle == [op |-> "Idle", at |-> 0, todo |-> {}, held |-> {}, job |-> "none", att |-> 0, kind |-> "none",
-         lockLevelSnap |-> [j \in {} |-> NoExpiry], form |-> "none", snap |-> [j \in {} |-> NoExpiry]]
+         lockLevelSnap |-> [j \in {} |-> NoExpiry], form |-> "none", snap |-> [j \in {} |-> NoExpiry],
+         cancelSeen |-> {}]
 
 VARIABLES
     now,
@@ -138,11 +142,11 @@ LockRow(s, j, mode, recheckPasses) ==
                      /\ UNCHANGED lockOf
 
 \* The claim selects every column but output (JobColumns,
-\* OracleJobStore.cs:4181-4184). output is written only with a Success state.
-\* The sweep selects attempt, filters on state and lease_expiry in its outer
-\* WHERE, and orders by lease_expiry (1475, 1476, 1483).
+\* OracleJobStore.cs:4198-4201). output is written only with a Success state.
+\* The sweep selects attempt and cancel_requested, filters on state and
+\* lease_expiry in its outer WHERE, and orders by lease_expiry (1494, 1495, 1502).
 ExpireLockCols ==
-    {"attempt"}
+    {"attempt", "cancel"}
     \cup (IF Has("ExpireNoOuterWhere") THEN {} ELSE {"state", "expiry"})
     \cup (IF Has("ExpireNoOuterOrder") THEN {} ELSE {"expiry"})
 
@@ -220,7 +224,7 @@ Record(s, r) == LogAppend(s, r, MaxOrd(r.log) + 1, LogRange(r.log))
      UPDATE j ... FROM @batch c INNER LOOP JOIN backwave.jobs j
      The UPDLOCK read tests each row on its latest committed version when
      it reaches it; Lock makes that test.
-   Oracle  OracleJobStore.cs:581-592, 610-621, 629-634 (ClaimUntracedAsync, from 498)
+   Oracle  OracleJobStore.cs:597-608, 629-640, 648-653 (ClaimUntracedAsync, from 514)
      SELECT ... WHERE state = 0 AND due_time <= :now AND job_id IN (
        SELECT ... WHERE state = 0 AND due_time <= :now ... ROWNUM <= :take)
      FOR UPDATE SKIP LOCKED;  then the C# row checks halt on a locked row
@@ -242,7 +246,7 @@ ClaimRecheck(s, j, at) ==
       [] OTHER -> row[j].state = Scheduled /\ row[j].due <= at
 
 \* The Oracle C# checks on the row the locking read returned
-\* (OracleJobStore.cs:610-621).
+\* (OracleJobStore.cs:629-640).
 ClaimHalts(j, at) ==
     /\ Adapter = "Oracle" /\ ~Has("ClaimNoLock")
     /\ \/ row[j].state # Scheduled
@@ -322,7 +326,7 @@ ClaimCommit(s) ==
 (* Single path, all adapters: one fenced UPDATE of one row.
      Postgres  PostgresJobStore.cs:890-893 (ReportOutcomeUntracedAsync, from 831)
      SQL Server  SqlServerJobStore.cs:842-845 (ReportOutcomeUntracedAsync, from 782)
-     Oracle  OracleJobStore.cs:907-909 (ReportOutcomeUntracedAsync, from 848)
+     Oracle  OracleJobStore.cs:926-928 (ReportOutcomeUntracedAsync, from 867)
      WHERE job_id = @id AND state = 2 AND lease_owner = @worker
        AND attempt = @attempt AND lease_expiry > @now
    Batch path (ReportOutcomesAsync):
@@ -346,7 +350,7 @@ ClaimCommit(s) ==
        INSERT INTO @batch ... INNER LOOP JOIN jobs j WITH (UPDLOCK, ROWLOCK)
          WHERE <fence>;   UPDATE j ... FROM @batch d INNER LOOP JOIN jobs j
        Lock = the U-locked fence read; Commit = the unfenced UPDATE.
-     Oracle  OracleJobStore.cs:1041-1045, 1064-1071, 1090-1115 (from 970):
+     Oracle  OracleJobStore.cs:1060-1064, 1083-1090, 1109-1134 (from 989):
        SELECT ... WHERE job_id IN (...) AND state = 2 AND lease_expiry > :now
        FOR UPDATE;  the C# verdict on owner and attempt;  MERGE ... WHEN
        MATCHED ... WHERE <fence>.  Lock = the FOR UPDATE read; Commit = the
@@ -436,10 +440,10 @@ ReportCommit(s) ==
 
 -----------------------------------------------------------------------------
 (* Postgres  PostgresJobStore.cs:1367-1369 (HeartbeatAsync, from 1358)
-   SQL Server  SqlServerJobStore.cs:1266-1272 (HeartbeatAsync, from 1250)
+   SQL Server  SqlServerJobStore.cs:1267-1273 (HeartbeatAsync, from 1251)
      One UPDATE: SET lease_expiry = @expiry
        WHERE state = 2 AND lease_owner = @worker AND lease_expiry > @now
-   Oracle  OracleJobStore.cs:1400-1403, 1419 (HeartbeatAsync, from 1375)
+   Oracle  OracleJobStore.cs:1419-1422, 1438 (HeartbeatAsync, from 1394)
      SELECT ... WHERE job_id IN (...) AND state = 2 AND lease_owner = :worker
        AND lease_expiry > :now FOR UPDATE;  UPDATE ... SET lease_expiry *)
 
@@ -473,18 +477,21 @@ HeartbeatCommit(s) ==
     /\ UNCHANGED <<now, unreported, liveLeases, firstTerminal, brokenRules>>
 
 -----------------------------------------------------------------------------
-(* Below the ceiling the job goes back to Scheduled at @now (zero
-   backoff); at the ceiling it dead-letters.
-   The attempt the read returns decides (RetryPolicy.cs:166-167).
+(* A job with a cancel requested ends Cancelled and the flag clears.
+   Otherwise, below the ceiling the job goes back to Scheduled at @now
+   (zero backoff); at the ceiling it dead-letters. The attempt and the
+   cancel_requested that the read returns decide (ExpiredLease.cs,
+   RetryPolicy.cs:166-167).
 
-   Postgres  PostgresJobStore.cs:1430-1435, 1494-1496, 1509-1511 (from 1412)
-     SELECT job_id, attempt ... WHERE state = 2 AND lease_expiry <= @now
-       ... FOR UPDATE SKIP LOCKED;  UPDATE ... by id (retry, dead-letter)
-   SQL Server  SqlServerJobStore.cs:1335-1338, 1401, 1419 (from 1315)
+   Postgres  PostgresJobStore.cs:1430-1435, 1497-1499, 1512-1515 (from 1412)
+     SELECT job_id, attempt, cancel_requested ... WHERE state = 2
+       AND lease_expiry <= @now ... FOR UPDATE SKIP LOCKED;
+       UPDATE ... by id (retry, then Cancelled or dead-letter)
+   SQL Server  SqlServerJobStore.cs:1336-1339, 1403, 1421-1422 (from 1316)
      SELECT TOP (@max) ... WITH (UPDLOCK, READPAST, ROWLOCK)
        WHERE state = 2 AND lease_expiry <= @now;  UPDATE j ... by id
-   Oracle  OracleJobStore.cs:1473-1484, 1547-1556, 1565-1577 (from 1452)
-     SELECT job_id, attempt FROM jobs
+   Oracle  OracleJobStore.cs:1492-1503, 1562-1571, 1583-1593 (from 1471)
+     SELECT job_id, attempt, cancel_requested FROM jobs
        WHERE state = 2 AND lease_expiry <= :now AND job_id IN (
        SELECT ... WHERE state = 2 AND lease_expiry <= :now ... ROWNUM <= :max)
      ORDER BY lease_expiry FOR UPDATE SKIP LOCKED;  MERGE ... by id, no fence *)
@@ -503,10 +510,25 @@ ExpireBegin(s) ==
          /\ Begin(s, "Expire", at, ExpirePick(at), "none")
     /\ UNCHANGED <<now, row, lockOf, unreported, liveLeases, firstTerminal, brokenRules>>
 
+\* LockRow in skip mode, plus the cancel_requested value that the locking
+\* read returns.
 ExpireLock(s) ==
     /\ sess[s].op = "Expire"
-    /\ \E j \in sess[s].todo : LockRow(s, j, "skip", ExpireRecheck(s, j, sess[s].at))
+    /\ \E j \in sess[s].todo :
+         LET locks == Free(j, s) /\ ExpireRecheck(s, j, sess[s].at)
+             seen == row[j].cancel /\ ~Has("ExpireIgnoresCancel")
+         IN /\ lockOf' = IF locks THEN [lockOf EXCEPT ![j] = s] ELSE lockOf
+            /\ sess' = [sess EXCEPT ![s].todo = @ \ {j},
+                                    ![s].held = IF locks THEN @ \cup {j} ELSE @,
+                                    ![s].cancelSeen = IF locks /\ seen THEN @ \cup {j} ELSE @]
     /\ UNCHANGED <<now, row, unreported, liveLeases, firstTerminal, brokenRules>>
+
+Expired(s, j, at) ==
+    LET st == IF j \in sess[s].cancelSeen THEN Cancelled
+              ELSE IF row[j].attempt >= MaxAttempts THEN DeadLettered ELSE Scheduled
+    IN Record(s, [row[j] EXCEPT !.state = st, !.owner = NoOwner, !.expiry = NoExpiry,
+                                !.cancel = IF st = Scheduled THEN @ ELSE FALSE,
+                                !.due = IF st = Scheduled THEN at ELSE row[j].due])
 
 Disposed(s, j, at) ==
     LET st == IF row[j].attempt >= MaxAttempts THEN DeadLettered ELSE Scheduled
@@ -518,21 +540,23 @@ ExpireCommit(s) ==
     /\ sess[s].todo = {}
     /\ LET me == sess[s]
            H == me.held
-       IN /\ row' = [j \in Jobs |-> IF j \in H THEN Disposed(s, j, me.at) ELSE row[j]]
+       IN /\ row' = [j \in Jobs |-> IF j \in H THEN Expired(s, j, me.at) ELSE row[j]]
           /\ liveLeases' = [j \in Jobs |-> IF j \in H THEN EndLease(j) ELSE liveLeases[j]]
           /\ firstTerminal' = [j \in Jobs |->
-                            IF j \in H THEN NoteTerminal(j, Disposed(s, j, me.at).state) ELSE firstTerminal[j]]
-          /\ brokenRules' = brokenRules \cup
-                Check(\A j \in H : row[j].state = Leased /\ Lapsed(row[j], me.at), "ExpireOnce")
+                            IF j \in H THEN NoteTerminal(j, Expired(s, j, me.at).state) ELSE firstTerminal[j]]
+          /\ brokenRules' = brokenRules
+                \cup Check(\A j \in H : row[j].state = Leased /\ Lapsed(row[j], me.at), "ExpireOnce")
+                \cup Check(\A j \in H : row[j].cancel => Expired(s, j, me.at).state = Cancelled,
+                           "ExpireHonorsCancel")
     /\ Finish(s)
     /\ UNCHANGED <<now, unreported>>
 
 -----------------------------------------------------------------------------
-(* Postgres  PostgresJobStore.cs:1583-1587, 1649-1651, 1672-1674 (from 1570)
+(* Postgres  PostgresJobStore.cs:1589-1593, 1655-1657, 1678-1680 (from 1576)
      SELECT ... WHERE state = 2 AND lease_owner = @owner ... FOR UPDATE
-   SQL Server  SqlServerJobStore.cs:1501-1504, 1562-1563, 1578 (from 1486)
+   SQL Server  SqlServerJobStore.cs:1506-1509, 1567-1568, 1583 (from 1491)
      SELECT ... WITH (UPDLOCK, ROWLOCK) WHERE state = 2 AND lease_owner = @owner
-   Oracle  OracleJobStore.cs:1650-1654, 1715-1722, 1737-1743 (from 1637)
+   Oracle  OracleJobStore.cs:1667-1671, 1732-1739, 1754-1760 (from 1654)
      SELECT ... WHERE state = 2 AND lease_owner = :owner ... FOR UPDATE
    Each then writes the locked rows by id. The lock waits. *)
 
@@ -575,12 +599,12 @@ RelinquishCommit(s) ==
 (* The lock and the guard are one step; the commit can come later, because
    a caller transaction holds the row lock until it commits.
 
-   Postgres  PostgresJobStore.cs:1860-1867 (RescheduleCoreAsync, from 1845)
+   Postgres  PostgresJobStore.cs:1866-1873 (RescheduleCoreAsync, from 1851)
      WITH old AS (SELECT ... WHERE job_id = @id AND state IN (0, 1) FOR UPDATE)
      UPDATE ... SET due_time = @due FROM old
-   SQL Server  SqlServerJobStore.cs:1767-1769 (RescheduleCoreAsync, from 1757)
+   SQL Server  SqlServerJobStore.cs:1772-1774 (RescheduleCoreAsync, from 1762)
      UPDATE ... SET due_time = @due WHERE job_id = @id AND state IN (0, 1)
-   Oracle  OracleJobStore.cs:1936-1941 (RescheduleCoreAsync, from 1920)
+   Oracle  OracleJobStore.cs:1953-1958 (RescheduleCoreAsync, from 1937)
      SELECT due_time ... WHERE job_id = :id AND state IN (0, 1) FOR UPDATE;
      UPDATE ... SET due_time = :due WHERE job_id = :id *)
 
@@ -597,6 +621,38 @@ RescheduleLock(s) ==
 RescheduleCommit(s) ==
     /\ sess[s].op = "Reschedule"
     /\ row' = [row EXCEPT ![sess[s].job].due = sess[s].at + 1]
+    /\ Finish(s)
+    /\ UNCHANGED <<now, unreported, liveLeases, firstTerminal, brokenRules>>
+
+-----------------------------------------------------------------------------
+(* CancelJobAsync on a Leased job, the branch that sets the flag. The lock
+   waits and reads the latest row. A job that is not Leased takes the
+   other branches, which the model leaves out.
+
+   Postgres  PostgresJobStore.cs:1734, 1769 (CancelJobAsync, from 1724)
+     SELECT state, attempt ... WHERE job_id = @id FOR UPDATE;
+     UPDATE ... SET cancel_requested = true WHERE job_id = @id
+   SQL Server  SqlServerJobStore.cs:1643, 1678 (CancelJobAsync, from 1632)
+     SELECT state, attempt ... WITH (UPDLOCK, ROWLOCK) WHERE job_id = @id;
+     UPDATE ... SET cancel_requested = 1 WHERE job_id = @id
+   Oracle  OracleJobStore.cs:1822, 1857 (CancelJobAsync, from 1812)
+     SELECT state, attempt ... WHERE job_id = :id FOR UPDATE;
+     UPDATE ... SET cancel_requested = 1 WHERE job_id = :id *)
+
+CancelLock(s) ==
+    /\ CancelRequests
+    /\ sess[s].op = "Idle"
+    /\ \E j \in Jobs :
+         /\ lockOf[j] = NoSession
+         /\ row[j].state = Leased
+         /\ ~row[j].cancel
+         /\ lockOf' = [lockOf EXCEPT ![j] = s]
+         /\ sess' = [sess EXCEPT ![s] = [Idle EXCEPT !.op = "Cancel", !.held = {j}, !.job = j]]
+    /\ UNCHANGED <<now, row, unreported, liveLeases, firstTerminal, brokenRules>>
+
+CancelCommit(s) ==
+    /\ sess[s].op = "Cancel"
+    /\ row' = [row EXCEPT ![sess[s].job].cancel = TRUE]
     /\ Finish(s)
     /\ UNCHANGED <<now, unreported, liveLeases, firstTerminal, brokenRules>>
 
@@ -622,7 +678,8 @@ Done ==
 Init ==
     /\ now = 0
     /\ row = [j \in Jobs |-> [state |-> Scheduled, attempt |-> 0, owner |-> NoOwner,
-                              expiry |-> NoExpiry, due |-> 0, log |-> <<0>>, counter |-> 0]]
+                              expiry |-> NoExpiry, due |-> 0, log |-> <<0>>, counter |-> 0,
+                              cancel |-> FALSE]]
     /\ lockOf = [j \in Jobs |-> NoSession]
     /\ sess = [s \in Sessions |-> Idle]
     /\ unreported = [w \in Workers |-> {}]
@@ -640,6 +697,7 @@ Next ==
          \/ ExpireBegin(s) \/ ExpireLock(s) \/ ExpireCommit(s)
          \/ RelinquishBegin(s) \/ RelinquishLock(s) \/ RelinquishCommit(s)
          \/ RescheduleLock(s) \/ RescheduleCommit(s)
+         \/ CancelLock(s) \/ CancelCommit(s)
          \/ Rollback(s)
 
 Spec == Init /\ [][Next]_vars
@@ -651,11 +709,13 @@ JobSymmetry == Permutations(Jobs)
 TypeOK ==
     /\ now \in 0..MaxTime
     /\ \A j \in Jobs :
-         /\ row[j].state \in {Scheduled, Leased, Succeeded, DeadLettered}
+         /\ row[j].state \in {Scheduled, Leased, Succeeded, Cancelled, DeadLettered}
          /\ row[j].owner \in Workers \cup {NoOwner}
+         /\ row[j].cancel \in BOOLEAN
          /\ lockOf[j] \in Sessions \cup {NoSession}
     /\ \A s \in Sessions :
-         sess[s].op \in {"Idle", "Claim", "Report", "Heartbeat", "Expire", "Relinquish", "Reschedule"}
+         sess[s].op \in {"Idle", "Claim", "Report", "Heartbeat", "Expire", "Relinquish", "Reschedule",
+                         "Cancel"}
 
 SingleLease == \A j \in Jobs : Cardinality(liveLeases[j]) <= 1
 
@@ -664,6 +724,8 @@ OutcomeFenced == "OutcomeFenced" \notin brokenRules
 ClaimOnlyDue == "ClaimOnlyDue" \notin brokenRules
 
 ExpireOnce == "ExpireOnce" \notin brokenRules
+
+ExpireHonorsCancel == "ExpireHonorsCancel" \notin brokenRules
 
 RelinquishOnlyHeld == "RelinquishOnlyHeld" \notin brokenRules
 

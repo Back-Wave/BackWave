@@ -762,6 +762,9 @@ internal sealed class Simulator(SimulationOptions options, FaultPlan? faultPlan 
     // a cancel the latch already fired.
     private readonly HashSet<Guid> _cancelTargets = [];
     private readonly HashSet<Guid> _dependencyCancelled = [];
+    // Expiry-Honors-Cancel: jobs the operator asked to cancel while Leased, kept until they end. A
+    // failed attempt can retry with the request still pending, so a job stays here across leases.
+    private readonly HashSet<Guid> _cancelRequested = [];
     // Legal-transition oracle (§3): the last Transition Log entry validated per tracked job. The walk
     // reads a job's history only when its (State, Attempt) changed since the previous step, so each
     // recorded edge is checked once and the walk stays off the hot path. Truncation past
@@ -1781,9 +1784,48 @@ internal sealed class Simulator(SimulationOptions options, FaultPlan? faultPlan 
                 break;
             case CancelResult.CancellationRequested:
                 _operatorCancelRequests++;
+                _cancelRequested.Add(jobId);
                 RecordCancelTarget(jobId);
                 RecordIssuedAudit(OperatorAction.Cancel, jobId.ToString());
                 break;
+        }
+    }
+
+    /// <summary>
+    /// The jobs with a pending cancel request whose lease has lapsed by <paramref name="now"/> in the
+    /// swept <paramref name="queues"/>: the ones the sweep may reach. Drops jobs that have ended.
+    /// </summary>
+    private List<Guid> LapsedLeasesWithACancel(DateTimeOffset now, IReadOnlyList<string> queues)
+    {
+        var due = new List<Guid>();
+        foreach (var jobId in _cancelRequested.ToList())
+        {
+            var job = Get(_store.GetJobAsync(jobId))!;
+            if (job.State.IsTerminal())
+            {
+                _cancelRequested.Remove(jobId);
+            }
+            else if (job is { State: JobState.Leased, CancelRequested: true } && job.LeaseExpiry <= now && queues.Contains(job.Queue))
+            {
+                due.Add(jobId);
+            }
+        }
+        return due;
+    }
+
+    /// <summary>
+    /// Expiry-Honors-Cancel: a sweep either leaves a lapsed lease with a pending cancel Leased (it did
+    /// not reach the row) or ends the job Cancelled. A retry would run the job again after the cancel.
+    /// </summary>
+    private void CheckExpiryHonorsCancel(List<Guid> cancelsDue)
+    {
+        foreach (var jobId in cancelsDue)
+        {
+            var job = Get(_store.GetJobAsync(jobId))!;
+            Invariant(
+                InvariantId.ExpiryHonorsCancel,
+                job.State is JobState.Leased or JobState.Cancelled,
+                $"job {jobId} had a pending cancel and a lapsed lease, and the expiry sweep moved it to {job.State}");
         }
     }
 
@@ -1978,7 +2020,9 @@ internal sealed class Simulator(SimulationOptions options, FaultPlan? faultPlan 
                     // Migration-Liveness Oracle must then flag the stranded job. Real regimes always sweep.
                     if (!options.SabotageMigrationSweep)
                     {
+                        var cancelsDue = LapsedLeasesWithACancel(NodeNow(nodeIndex), expire.Queues);
                         _leasesExpired += Get(_nodeFaulty[nodeIndex].ExpireLeasesAsync(NodeNow(nodeIndex), expire.MaxJobs, expire.Queues, expire.Disposition));
+                        CheckExpiryHonorsCancel(cancelsDue);
                     }
                     break;
 

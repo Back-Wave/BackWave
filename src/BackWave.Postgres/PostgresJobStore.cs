@@ -1425,10 +1425,10 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
 
         // SKIP LOCKED makes concurrent sweeps dispose disjoint sets: exactly-once disposal.
         // Scoped to the caller's served Queues so each group applies its own policy (§5.5).
-        var expired = new List<(Guid JobId, int Attempt)>();
+        var expired = new List<(Guid JobId, int Attempt, bool CancelRequested)>();
         await using (var select = Cmd(
             """
-            SELECT job_id, attempt FROM backwave.jobs
+            SELECT job_id, attempt, cancel_requested FROM backwave.jobs
             WHERE state = 2 AND lease_expiry <= @now AND queue = ANY(@queues)
             ORDER BY lease_expiry
             LIMIT @max
@@ -1442,15 +1442,15 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
             await using var reader = await select.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
-                expired.Add((reader.GetGuid(0), reader.GetInt32(1)));
+                expired.Add((reader.GetGuid(0), reader.GetInt32(1), reader.GetBoolean(2)));
             }
         }
 
-        // Partition by the disposition (pure data): retry at a backoff instant, or dead-letter
-        // at the ceiling. The claim already counted the Attempt, so expiry just disposes it.
+        // Partition by the disposition (pure data): retry at a backoff instant, or end the job,
+        // Cancelled when a cancel is pending and Dead-Lettered at the ceiling.
         //
         // Transition Log (§5.12): one entry per expired job for its resulting state -
-        // Scheduled (rescheduled) or DeadLettered (ceiling) - at its post-claim Attempt
+        // Scheduled, Cancelled, or DeadLettered - at its post-claim Attempt
         // (expiry counts as the already-claimed Attempt), atomic with the disposition writes.
         // Batched, so a wide sweep does not undo the two set-based UPDATEs below with one
         // insert per job. Each job appears once here (job_id is the key), so its ordinal holds.
@@ -1458,22 +1458,25 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
         // twice for one job invites two answers.
         var retryIds = new List<Guid>();
         var retryDueTimes = new List<DateTimeOffset>();
-        var deadIds = new List<Guid>();
-        var deadCauses = new List<string>();
+        var endIds = new List<Guid>();
+        var endStates = new List<int>();
+        var endCauses = new List<string>();
         var transitions = new List<(Guid JobId, JobState State, int Attempt, string? FailureDetail)>(expired.Count);
-        foreach (var (jobId, attempt) in expired)
+        foreach (var (jobId, attempt, cancelRequested) in expired)
         {
-            if (disposition.NextAttemptAt(attempt, now) is { } retryAt)
+            switch (ExpiredLease.Decide(attempt, cancelRequested, now, disposition))
             {
-                retryIds.Add(jobId);
-                retryDueTimes.Add(retryAt.ToUniversalTime());
-                transitions.Add((jobId, JobState.Scheduled, attempt, null));
-            }
-            else
-            {
-                deadIds.Add(jobId);
-                deadCauses.Add($"Lease expired on attempt {attempt} (attempt ceiling reached).");
-                transitions.Add((jobId, JobState.DeadLettered, attempt, null));
+                case ExpiredLease.Retry retry:
+                    retryIds.Add(jobId);
+                    retryDueTimes.Add(retry.DueTime.ToUniversalTime());
+                    transitions.Add((jobId, JobState.Scheduled, attempt, null));
+                    break;
+                case ExpiredLease.End end:
+                    endIds.Add(jobId);
+                    endStates.Add((int)end.State);
+                    endCauses.Add(end.Cause);
+                    transitions.Add((jobId, end.State, attempt, null));
+                    break;
             }
         }
 
@@ -1486,7 +1489,7 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
         await RecordTransitionsBatchAsync(connection, transaction, transitions, now, cancellationToken)
             .ConfigureAwait(false);
 
-        // Set-based disposition: one UPDATE for the whole retry set, one for the dead-letter set
+        // Set-based disposition: one UPDATE for the whole retry set, one for the ended set
         // — O(1) statements, not one per job. The per-row due_time/cause ride in as arrays.
         if (retryIds.Count > 0)
         {
@@ -1503,34 +1506,36 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
             await reschedule.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        if (deadIds.Count > 0)
+        if (endIds.Count > 0)
         {
-            await using var deadLetter = Cmd(
+            await using var end = Cmd(
                 """
                 UPDATE backwave.jobs j
-                SET state = 5, lease_owner = NULL, lease_expiry = NULL, terminal_at = @now, terminal_cause = d.cause
-                FROM unnest(@ids::uuid[], @causes::text[]) AS d(job_id, cause)
+                SET state = d.state, lease_owner = NULL, lease_expiry = NULL, cancel_requested = false,
+                    terminal_at = @now, terminal_cause = d.cause
+                FROM unnest(@ids::uuid[], @states::int[], @causes::text[]) AS d(job_id, state, cause)
                 WHERE j.job_id = d.job_id
                 """,
                 connection, transaction);
-            deadLetter.Parameters.AddWithValue("now", now.ToUniversalTime());
-            deadLetter.Parameters.AddWithValue("ids", deadIds.ToArray());
-            deadLetter.Parameters.AddWithValue("causes", deadCauses.ToArray());
-            await deadLetter.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
+            end.Parameters.AddWithValue("now", now.ToUniversalTime());
+            end.Parameters.AddWithValue("ids", endIds.ToArray());
+            end.Parameters.AddWithValue("states", endStates.ToArray());
+            end.Parameters.AddWithValue("causes", endCauses.ToArray());
+            await end.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
 
-            // Crash after the dead-letter write, before the latch cascade: rollback must leave the
+            // Crash after the terminal write, before the latch cascade: rollback must leave the
             // parent leased and every child latch un-resolved (issue 0034, invariant I2).
             await FailpointAsync("lease-expiry", cancellationToken).ConfigureAwait(false);
 
-            // Latch resolution touches only dead-lettered jobs that actually parent a
-            // Dependency — one lookup for the whole set, then cascade just those (§5.6, I2).
-            // The common no-children sweep adds zero per-job statements.
+            // Latch resolution touches only ended jobs that actually parent a Dependency - one
+            // lookup for the whole set, then cascade just those (§5.6, I2). The common
+            // no-children sweep adds zero per-job statements.
             var parents = new List<Guid>();
             await using (var withChildren = Cmd(
                 "SELECT DISTINCT parent_id FROM backwave.job_parents WHERE parent_id = ANY(@ids)",
                 connection, transaction))
             {
-                withChildren.Parameters.AddWithValue("ids", deadIds.ToArray());
+                withChildren.Parameters.AddWithValue("ids", endIds.ToArray());
                 await using var reader = await withChildren.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
                 while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
                 {
@@ -1540,7 +1545,8 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
             parents.Sort(); // deterministic lock order, as everywhere else (issue 0032)
             foreach (var parentId in parents)
             {
-                await ResolveChildLatchesAsync(connection, transaction, parentId, JobState.DeadLettered, now, cancellationToken)
+                var parentState = (JobState)endStates[endIds.IndexOf(parentId)];
+                await ResolveChildLatchesAsync(connection, transaction, parentId, parentState, now, cancellationToken)
                     .ConfigureAwait(false);
             }
         }

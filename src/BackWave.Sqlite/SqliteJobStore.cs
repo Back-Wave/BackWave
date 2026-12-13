@@ -1037,11 +1037,11 @@ public sealed class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultCl
 
         // Whole-writer serialization disposes the expired set whole; scoped to the caller's served
         // Queues so each group applies its own policy (§5.5).
-        var expired = new List<(Guid JobId, int Attempt)>();
+        var expired = new List<(Guid JobId, int Attempt, bool CancelRequested)>();
         var (queuePlaceholders, queueParams) = ValuePlaceholders(queues, "$q");
         await using (var select = Cmd(
             $"""
-            SELECT job_id, attempt FROM backwave_jobs
+            SELECT job_id, attempt, cancel_requested FROM backwave_jobs
             WHERE state = {(int)JobState.Leased} AND lease_expiry <= $now AND queue IN ({queuePlaceholders})
             ORDER BY lease_expiry
             LIMIT $max
@@ -1057,14 +1057,16 @@ public sealed class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultCl
             await using var reader = await select.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
-                expired.Add((SqliteValueCodec.ToGuid(reader.GetString(0)), reader.GetInt32(1)));
+                expired.Add((SqliteValueCodec.ToGuid(reader.GetString(0)), reader.GetInt32(1), reader.GetBoolean(2)));
             }
         }
 
-        var deadLetteredParents = new List<Guid>();
-        foreach (var (jobId, attempt) in expired)
+        var ended = new List<(Guid JobId, JobState State)>();
+        var transitions = new List<(Guid JobId, JobState State, int Attempt, string? FailureDetail)>(expired.Count);
+        foreach (var (jobId, attempt, cancelRequested) in expired)
         {
-            if (disposition.NextAttemptAt(attempt, now) is { } retryAt)
+            var decision = ExpiredLease.Decide(attempt, cancelRequested, now, disposition);
+            if (decision is ExpiredLease.Retry retry)
             {
                 await using var reschedule = Cmd(
                     $"""
@@ -1074,59 +1076,54 @@ public sealed class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultCl
                     WHERE job_id = $id
                     """,
                     connection, transaction);
-                reschedule.Parameters.AddWithValue("$due", SqliteValueCodec.ToTicks(retryAt));
+                reschedule.Parameters.AddWithValue("$due", SqliteValueCodec.ToTicks(retry.DueTime));
                 reschedule.Parameters.AddWithValue("$id", SqliteValueCodec.ToText(jobId));
                 await reschedule.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
+                transitions.Add((jobId, JobState.Scheduled, attempt, null));
             }
-            else
+            else if (decision is ExpiredLease.End end)
             {
-                await using var deadLetter = Cmd(
-                    $"""
+                await using var terminal = Cmd(
+                    """
                     UPDATE backwave_jobs
-                    SET state = {(int)JobState.DeadLettered}, lease_owner = NULL, lease_expiry = NULL,
+                    SET state = $state, lease_owner = NULL, lease_expiry = NULL, cancel_requested = 0,
                         terminal_at = $now, terminal_cause = $cause
                     WHERE job_id = $id
                     """,
                     connection, transaction);
-                deadLetter.Parameters.AddWithValue("$now", SqliteValueCodec.ToTicks(now));
-                deadLetter.Parameters.AddWithValue("$cause", $"Lease expired on attempt {attempt} (attempt ceiling reached).");
-                deadLetter.Parameters.AddWithValue("$id", SqliteValueCodec.ToText(jobId));
-                await deadLetter.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
-                deadLetteredParents.Add(jobId);
+                terminal.Parameters.AddWithValue("$state", (int)end.State);
+                terminal.Parameters.AddWithValue("$now", SqliteValueCodec.ToTicks(now));
+                terminal.Parameters.AddWithValue("$cause", end.Cause);
+                terminal.Parameters.AddWithValue("$id", SqliteValueCodec.ToText(jobId));
+                await terminal.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
+                ended.Add((jobId, end.State));
+                transitions.Add((jobId, end.State, attempt, null));
             }
         }
 
         // Transition Log (§5.12): one entry per expired job for its resulting state — at its
         // post-claim Attempt — atomic with the disposition writes.
         // Batched into one insert, so a wide sweep does not add an insert per job on top of the
-        // dispositions above. Those stay a row at a time: a reschedule and a dead-letter write
+        // dispositions above. Those stay a row at a time: a reschedule and a terminal write
         // different columns. Each job appears once here (job_id is the key), so its ordinal holds.
         //
-        // Recorded before the dead-letter cascade below, so the expired parent's own entry takes a
+        // Recorded before the latch cascade below, so the expired parent's own entry takes a
         // lower observer_log_position than the entries that cascade cancels its gated children.
         // Parent before child is the order every other store hands a reader, and an Observer walks
         // by position, so the adapter it runs against must not decide what it sees happen first.
         // The move is free: the expired set is Leased and the cascade touches only AwaitingParent
         // children, so the two never name the same job and no per-job ordinal shifts.
-        var transitions = new List<(Guid JobId, JobState State, int Attempt, string? FailureDetail)>(expired.Count);
-        foreach (var (jobId, attempt) in expired)
-        {
-            var resulting = disposition.NextAttemptAt(attempt, now) is not null
-                ? JobState.Scheduled
-                : JobState.DeadLettered;
-            transitions.Add((jobId, resulting, attempt, null));
-        }
         await RecordTransitionsBatchAsync(connection, transaction, transitions, now, cancellationToken)
             .ConfigureAwait(false);
 
-        if (deadLetteredParents.Count > 0)
+        if (ended.Count > 0)
         {
-            // Crash after the dead-letter writes, before the latch cascade: rollback must leave the
+            // Crash after the terminal writes, before the latch cascade: rollback must leave the
             // parent leased and every child latch un-resolved (issue 0034, invariant I2).
             await FailpointAsync("lease-expiry", cancellationToken).ConfigureAwait(false);
-            foreach (var parentId in deadLetteredParents)
+            foreach (var (parentId, parentState) in ended)
             {
-                await ResolveChildLatchesAsync(connection, transaction, parentId, JobState.DeadLettered, now, cancellationToken)
+                await ResolveChildLatchesAsync(connection, transaction, parentId, parentState, now, cancellationToken)
                     .ConfigureAwait(false);
             }
         }
