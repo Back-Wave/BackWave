@@ -91,6 +91,9 @@ public sealed record AgentRun
 
 internal sealed class AgentClient(IJobStore store, TimeProvider clock, AgentCatalog catalog, IAgentEntropy entropy) : IAgentClient
 {
+    /// <summary>The actor the audit record of a run start's reschedule names.</summary>
+    internal const string StartActor = "backwave-agents";
+
     public async ValueTask<Guid> StartAsync<TAgent, TState>(
         TState state, AgentStartOptions? options = null, CancellationToken cancellationToken = default)
         where TAgent : IAgent<TState>
@@ -108,7 +111,9 @@ internal sealed class AgentClient(IJobStore store, TimeProvider clock, AgentCata
             StateAddress.Of(runKey, stateBytes));
         var rawSeed = JsonSerializer.SerializeToUtf8Bytes(seed, AgentJson.Default.AgentSeed);
 
-        var root = new NewJob(entropy.NewRootSlotId(), AgentSlot.WireName, AgentSlot.Payload(null, rawSeed), catalog.Queue, now);
+        // The root waits until its state is stored, so a failed put leaves no slot that can run.
+        var root = new NewJob(
+            entropy.NewRootSlotId(), AgentSlot.WireName, AgentSlot.Payload(null, rawSeed), catalog.Queue, DateTimeOffset.MaxValue);
         var created = await store.EnqueueWorkflowAsync(
             new WorkflowDefinition { WorkflowId = runId, Name = definition.Name, Members = [root] },
             now, cancellationToken: cancellationToken).ConfigureAwait(false);
@@ -117,7 +122,11 @@ internal sealed class AgentClient(IJobStore store, TimeProvider clock, AgentCata
             throw new InvalidOperationException($"Starting agent run {runId} returned {created}.");
         }
         await AgentSlotRunner.PutStateAsync(blobs, seed, runId, stateBytes, cancellationToken).ConfigureAwait(false);
-        return runId;
+        var released = await store.RescheduleAsync(root.JobId, now, StartActor, now, cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
+        return released is RescheduleResult.Rescheduled
+            ? runId
+            : throw new InvalidOperationException($"Starting agent run {runId}: making its first slot due returned {released}.");
     }
 
     public async ValueTask<AgentRun?> GetRunAsync(Guid runId, CancellationToken cancellationToken = default)

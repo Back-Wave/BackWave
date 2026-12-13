@@ -1,7 +1,9 @@
+using System.Data.Common;
 using System.Text;
 using System.Text.Json;
 using BackWave.Pro.Agents;
 using BackWave.Storage;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace BackWave.Tests.Agents;
 
@@ -159,6 +161,22 @@ public sealed class AgentRunTests
     }
 
     [Fact]
+    public async Task AStartWhoseStatePutFails_LeavesNoSlotThatCanRun()
+    {
+        var host = new AgentTestHost();
+        var store = new FaultedPutStore(host.Harness.Store);
+        var agents = new AgentClient(
+            store, host.Harness.Client.Clock, host.Services.GetRequiredService<AgentCatalog>(), new FixedEntropy());
+
+        await Assert.ThrowsAsync<IOException>(() => agents.StartAsync<ResearchAgent, ResearchState>(Objective).AsTask());
+        await host.DrainAsync();
+
+        var root = Assert.Single(await host.SlotsAsync(new FixedEntropy().RunId));
+        Assert.Equal(JobState.Scheduled, root.State);
+        Assert.Empty(host.Log.Runs);
+    }
+
+    [Fact]
     public async Task AOneMebibyteState_RoundTrips_ByReference()
     {
         var host = new AgentTestHost();
@@ -288,6 +306,18 @@ public sealed class AgentRunTests
         Assert.NotEqual(LineageIds.Derive(parent, "next"), LineageIds.Derive(parent, "join"));
         Assert.NotEqual(LineageIds.Derive(parent, "next"), LineageIds.Derive(LineageIds.Derive(parent, "next"), "next"));
         Assert.Equal(8, LineageIds.Derive(parent, "next").Version);
+    }
+
+    private sealed class FaultedPutStore(IJobStore inner) : DelegatingJobStore(inner), IStateBlobStore
+    {
+        public ValueTask<StateBlobPutResult> PutStateBlobAsync(
+            Guid workflowId, ReadOnlyMemory<byte> address, ReadOnlyMemory<byte> content,
+            DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            => throw new IOException("the connection dropped before the state was stored");
+
+        public ValueTask<ReadOnlyMemory<byte>?> GetStateBlobAsync(
+            Guid workflowId, ReadOnlyMemory<byte> address, CancellationToken cancellationToken = default)
+            => ((IStateBlobStore)Inner).GetStateBlobAsync(workflowId, address, cancellationToken);
     }
 
     private static SlotOutput Decode(ReadOnlyMemory<byte> output)
