@@ -52,7 +52,7 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
 
     /// <summary>
     /// Sweeps the control's scope, unless the control was lifted. A cancel cancels every run in the scope, or
-    /// the slot of an execution and the slot the run is at from it on: a run cancel marks the run's workflow
+    /// the slot of an execution and the slot after it: a run cancel marks the run's workflow
     /// and cancels each member that has not ended, a waiting successor too. A drain moves every waiting slot of
     /// the run, or the slot the run is at from the execution on, to now. A resume pass resumes the runs the
     /// lifted control holds.
@@ -87,13 +87,8 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
             else
             {
                 await @operator.CancelJobAsync(execution, control.Actor, cancellationToken: cancellationToken).ConfigureAwait(false);
-                if (await store.GetJobAsync(execution, cancellationToken).ConfigureAwait(false) is { WorkflowId: { } workflowId }
-                    && await store.GetWorkflowAsync(workflowId, cancellationToken).ConfigureAwait(false) is { } graph
-                    && await ContinuationAsync(store, graph, execution, cancellationToken).ConfigureAwait(false) is { } continuation
-                    && continuation.JobId != execution)
-                {
-                    await @operator.CancelJobAsync(continuation.JobId, control.Actor, cancellationToken: cancellationToken).ConfigureAwait(false);
-                }
+                await @operator.CancelJobAsync(LineageIds.Derive(execution, LineageIds.Next), control.Actor, cancellationToken: cancellationToken)
+                    .ConfigureAwait(false);
             }
         }
         else

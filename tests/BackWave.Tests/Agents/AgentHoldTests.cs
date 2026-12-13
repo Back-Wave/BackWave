@@ -418,6 +418,45 @@ public sealed class AgentHoldTests
         Assert.Equal(["tick 0"], host.Log.Notes);
     }
 
+    [Fact]
+    public async Task AnExecutionCancel_OnAnEndedNodeWhoseRunWaitsOnADelay_LeavesTheRunGoingOn()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<TickerAgent, TickState>(new TickState(0, 2));
+        await host.Harness.RunDueAsync();
+        var ended = (await host.Agents.GetRunAsync(runId))!.History[0].ExecutionId;
+        Assert.Equal(AgentWaitReason.Delay, (await host.Agents.GetRunAsync(runId))!.Wait!.Reason);
+
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Cancel, AgentControlScope.Execution(ended)));
+        Assert.Equal(AgentControlMode.Proceed, (await host.Operator.ExplainAsync(runId))!.Mode);
+        await host.Harness.RunDueAsync();
+
+        Assert.Equal(AgentWaitReason.Delay, (await host.Agents.GetRunAsync(runId))!.Wait!.Reason);
+        await host.DrainAsync();
+        Assert.Equal(AgentRunStatus.Completed, (await host.Agents.GetRunAsync(runId))!.Status);
+        Assert.Equal(ThreeTicks, host.Log.Notes);
+    }
+
+    [Fact]
+    public async Task AnExecutionCancel_OnAnEndedNodeWhoseRunWaitsOnASignal_LeavesTheRunGoingOn()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<ApproverAgent, ApprovalState>(Forever);
+        await host.DrainAsync();
+        var ended = (await host.Agents.GetRunAsync(runId))!.History[0].ExecutionId;
+        Assert.Equal(AgentWaitReason.Signal, (await host.Agents.GetRunAsync(runId))!.Wait!.Reason);
+
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Cancel, AgentControlScope.Execution(ended)));
+        Assert.Equal(AgentControlMode.Proceed, (await host.Operator.ExplainAsync(runId))!.Mode);
+        await host.DrainAsync();
+
+        Assert.Equal(AgentWaitReason.Signal, (await host.Agents.GetRunAsync(runId))!.Wait!.Reason);
+        Assert.Equal(AgentSignalResult.Posted, await host.Agents.SignalAsync(runId, new Approve(true, "alice"), "alice"));
+        await host.DrainAsync();
+        Assert.Equal(AgentRunStatus.Completed, (await host.Agents.GetRunAsync(runId))!.Status);
+        Assert.Equal(["approved by alice"], host.Log.Notes);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

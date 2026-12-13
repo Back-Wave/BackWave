@@ -98,7 +98,8 @@ public sealed class AgentOperator
     /// that moves the held slot of every run the disable paused to now, so each run resumes once, also when
     /// this process stops after the lift; a run that paused while the lift committed resumes itself. A lifted
     /// scope cancel stops refusing new starts; runs it cancelled stay cancelled. Lifting a control that is
-    /// already lifted changes nothing.
+    /// already lifted changes nothing. If the resume sweep, an <c>agent-control-sweep</c> job, dead-letters,
+    /// requeue it with <see cref="BackWaveOperator.RequeueAsync"/>.
     /// </summary>
     /// <param name="controlId">The control to lift.</param>
     /// <param name="actor">Who lifts it.</param>
@@ -136,6 +137,8 @@ public sealed class AgentOperator
     /// Each run then takes the signals posted meanwhile, in order, while they have not expired
     /// (<see cref="AgentsBuilder.SignalRetention"/>). A run that froze while the release committed resumes
     /// itself. Releasing a quarantine that is already released changes nothing. Only this call ends a quarantine.
+    /// If the resume sweep, an <c>agent-control-sweep</c> job, dead-letters, requeue it with
+    /// <see cref="BackWaveOperator.RequeueAsync"/>.
     /// </summary>
     /// <param name="controlId">The quarantine to release.</param>
     /// <param name="actor">Who releases it.</param>

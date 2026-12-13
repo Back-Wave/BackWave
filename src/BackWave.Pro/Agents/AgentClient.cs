@@ -30,7 +30,12 @@ public interface IAgentClient
     ValueTask<Guid> StartAsync<TAgent, TState>(TState state, AgentStartOptions? options = null, CancellationToken cancellationToken = default)
         where TAgent : IAgent<TState>;
 
-    /// <summary>Reads a run's status, the nodes it ran, and its latest committed state.</summary>
+    /// <summary>
+    /// Reads a run's status, the nodes it ran, and its latest committed state. The status reflects the agent
+    /// controls up to the age of the controls cache, 5 seconds, when the control changed in another process. A
+    /// run that waits on a delay keeps its <see cref="AgentWaitReason.Delay"/> status under a disable or a
+    /// quarantine, and holds when the delay ends.
+    /// </summary>
     /// <param name="runId">The run to read.</param>
     /// <param name="cancellationToken">Cancels the read.</param>
     /// <returns>The run, or null when no agent run has this id.</returns>
