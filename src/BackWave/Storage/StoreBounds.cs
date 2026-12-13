@@ -44,7 +44,7 @@ public sealed record StoreBounds
     /// <summary>The largest page size a monitor listing may request. A larger request is clamped down to this.</summary>
     public int MaxMonitorPageSize { get; init; } = 200;
 
-    /// <summary>The most jobs a single purge call removes. A larger request is clamped down to this.</summary>
+    /// <summary>The most jobs a single purge call removes, and the most emptied workflow rows its cleanup deletes; later calls take the rest. A larger request is clamped down to this.</summary>
     public int MaxPurgeBatch { get; init; } = 500;
 
     /// <summary>

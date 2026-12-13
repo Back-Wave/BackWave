@@ -3257,17 +3257,51 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
         command.Parameters.AddWithValue("max", Math.Min(maxJobs, _options.Bounds.MaxPurgeBatch));
         var purged = await command.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
 
-        // When a Workflow's last member is purged, drop its now-orphaned identity row (structural edges
-        // cascade via FK) so the tables never leak rows for Workflows with no surviving jobs.
-        await using var prune = Cmd(
-            """
-            DELETE FROM backwave.workflows w
-            WHERE NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id)
-            """,
-            connection);
-        await prune.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
-
+        await PruneEmptyWorkflowsAsync(connection, cancellationToken).ConfigureAwait(false);
         return purged;
+    }
+
+    // When a Workflow's last member is purged, drop its now-orphaned identity row (structural edges
+    // cascade via FK) so the tables never leak rows for Workflows with no surviving jobs. An append holds
+    // FOR SHARE on its workflow row until it commits, so the lock skips a row an append is filling, and a
+    // later append waits for this one and then finds no row. The job check runs as its own statement after
+    // the lock, so its snapshot sees every append that committed before it. In one DELETE, the check uses
+    // the snapshot from before the lock wait and deletes a row an append just committed a job into. Each
+    // sweep takes at most MaxPurgeBatch rows, and later sweeps take the rest of a backlog.
+    private async Task PruneEmptyWorkflowsAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
+    {
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        var candidates = new List<Guid>();
+        await using (var lockEmpty = Cmd(
+            """
+            SELECT w.workflow_id FROM backwave.workflows w
+            WHERE NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id)
+            LIMIT @max
+            FOR UPDATE SKIP LOCKED
+            """,
+            connection, transaction))
+        {
+            lockEmpty.Parameters.AddWithValue("max", _options.Bounds.MaxPurgeBatch);
+            await using var reader = await lockEmpty.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                candidates.Add(reader.GetGuid(0));
+            }
+        }
+        if (candidates.Count > 0)
+        {
+            await using var prune = Cmd(
+                """
+                DELETE FROM backwave.workflows w
+                WHERE w.workflow_id = ANY(@ids)
+                  AND NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id)
+                """,
+                connection, transaction);
+            prune.Parameters.AddWithValue("ids", candidates.ToArray());
+            await prune.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
+        }
+        await FailpointAsync("workflow-prune", cancellationToken).ConfigureAwait(false);
+        await transaction.CommitCountedAsync(cancellationToken).ConfigureAwait(false);
     }
 
     // ── §5.13 Observer-delivery capability (ADR 0017) ────────────────────────────

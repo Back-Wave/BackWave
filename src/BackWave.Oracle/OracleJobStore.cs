@@ -3530,15 +3530,36 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
         // cascade via FK) so the tables never leak rows for Workflows with no surviving jobs. It runs after
         // the job delete commits: an append holds its workflow row while it locks parent job rows, so one
         // transaction that held deleted job rows while it waited on a workflow row could deadlock with it.
+        // An append holds FOR UPDATE on its workflow row until it commits, so SKIP LOCKED passes over a row
+        // an append is filling, and a later append waits for this one and then finds no row. The job check
+        // runs as its own statement after the lock, so its snapshot sees every append that committed before
+        // it. In one DELETE, the check reads as of the statement start and deletes a row an append just
+        // committed a job into. Each sweep takes at most MaxPurgeBatch rows, and later sweeps take the rest
+        // of a backlog.
+        await using var pruneTransaction = await BeginAsync(connection, cancellationToken).ConfigureAwait(false);
         await using (var prune = Cmd(
             """
-            DELETE FROM backwave.workflows w
-            WHERE NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id)
+            DECLARE
+                TYPE workflow_ids IS TABLE OF RAW(16);
+                candidates workflow_ids;
+            BEGIN
+                SELECT w.workflow_id BULK COLLECT INTO candidates FROM backwave.workflows w
+                WHERE NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id)
+                  AND ROWNUM <= :max
+                FOR UPDATE SKIP LOCKED;
+                FORALL i IN 1 .. candidates.COUNT
+                    DELETE FROM backwave.workflows w
+                    WHERE w.workflow_id = candidates(i)
+                      AND NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id);
+            END;
             """,
-            connection))
+            connection, pruneTransaction))
         {
+            prune.Parameters.Add(Int("max", options.Bounds.MaxPurgeBatch));
             await prune.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
         }
+        await FailpointAsync("workflow-prune", cancellationToken).ConfigureAwait(false);
+        await pruneTransaction.CommitAsync(cancellationToken).ConfigureAwait(false);
 
         return purged;
     }
