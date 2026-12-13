@@ -86,16 +86,16 @@ TLC 1.7.4 through `tlc.sh` (5 workers on 10 cores, 4 GB heap, Temurin 21), `-dea
 | Config | Adapter | Scenario | Expect | Result | Distinct states | Seconds |
 |---|---|---|---|---|---|---|
 | `postgres-wait.cfg` | Postgres | Wait | pass | pass | 2,777,532 | 64 |
-| `sqlserver-wait.cfg` | SQL Server | Wait | pass | pass | 2,954,634 | 94 |
+| `sqlserver-wait.cfg` | SQL Server | Wait | pass | pass | 2,954,634 | 181 |
 | `oracle-wait.cfg` | Oracle | Wait | pass | pass | 2,469,966 | 56 |
 | `postgres-drain.cfg` | Postgres | Drain | pass | pass | 892,313 | 21 |
-| `sqlserver-drain.cfg` | SQL Server | Drain | pass | pass | 946,752 | 23 |
+| `sqlserver-drain.cfg` | SQL Server | Drain | pass | pass | 946,752 | 24 |
 | `oracle-drain.cfg` | Oracle | Drain | pass | pass | 856,159 | 19 |
 | `postgres-rollover.cfg` | Postgres | RollOver | pass | pass | 6,751,095 | 158 |
-| `sqlserver-rollover.cfg` | SQL Server | RollOver | pass | pass | 7,277,727 | 183 |
+| `sqlserver-rollover.cfg` | SQL Server | RollOver | pass | pass | 7,277,727 | 312 |
 | `oracle-rollover.cfg` | Oracle | RollOver | pass | pass | 6,882,672 | 162 |
 | `postgres-claim.cfg` | Postgres | Claim | pass | pass | 4,871,092 | 115 |
-| `sqlserver-claim.cfg` | SQL Server | Claim | pass | pass | 5,140,637 | 129 |
+| `sqlserver-claim.cfg` | SQL Server | Claim | pass | pass | 5,140,637 | 194 |
 | `oracle-claim.cfg` | Oracle | Claim | pass | pass | 4,498,248 | 107 |
 
 Every rule, `PostDoesNotBlockAppend` and `RowsHaveSegment` included, holds on every adapter. A plain `UPDATE` marker write is safe on Postgres because the append reads the marker `FOR SHARE`.
@@ -106,30 +106,30 @@ As designed (agents-0008), T1 first locks the budget rows and then inserts the d
 
 1. `N` (attempt 1) decides and claims `g1`.
 2. T1 locks the budget row `B`, and its attempt-live read passes.
-3. The lease lapses. Expiry retries `N`, attempt 2 lapses too, and expiry dead-letters it. `W1` is now drained.
+3. The lease lapses. Expiry retries `N`, attempt 2 lapses too, and expiry ends `N` (dead-lettered, or Cancelled after a cancel). `W1` is now drained.
 4. Purge deletes the job rows, locks the inbox row and `W1`, and then waits for `B`, which T1 holds.
 5. T1 asks for the foreign-key lock on `W1`, which purge holds. Deadlock.
 
-The same cycle shows on SQL Server. On Oracle it no longer shows (`reserve-budget-first-oracle.cfg` passes): the foreign-key check of a child insert waits only for a delete of the parent, and the decided purge holds `W1` `FOR UPDATE` while it deletes `B`, so T1 gets its foreign-key check and commits first. With the earlier purge, which deleted `W1` first, it showed on Oracle too. In practice the T1 transaction must stay open for the purge retention window, so it is rare. The database then picks a victim, and T1 would fail `AttemptNotLive` anyway. The smallest fix is that T1 locks the segment row first, in the foreign-key mode, and holds it to commit (the table row "T1, first lock"). All configs above model the fixed order.
+The same cycle shows on SQL Server. On Oracle it no longer shows (`reserve-budget-first-oracle.cfg` passes): the foreign-key check of a child insert waits only for a delete of the parent (inferred from Oracle documentation, not measured, so a measurement can flip this expectation back), and the decided purge holds `W1` `FOR UPDATE` while it deletes `B`, so T1 gets its foreign-key check and commits first. With the earlier purge, which deleted `W1` first, it showed on Oracle too. In practice the T1 transaction must stay open for the purge retention window, so it is rare. The database then picks a victim, and T1 would fail `AttemptNotLive` anyway. The smallest fix is that T1 locks the segment row first, in the foreign-key mode, and holds it to commit (the table row "T1, first lock"). All configs above model the fixed order.
 
 ### Finding: purge as written deletes a workflows row that an append is filling (issue 0350)
 
 The real purge statement 2 is one `DELETE FROM workflows w WHERE NOT EXISTS (jobs of w)`. Under READ COMMITTED it evaluates `NOT EXISTS` before it waits on the row lock, and then deletes the row anyway. Mutant `PurgeAsIs` models that statement. `mutants/purge-as-is-postgres.cfg` fails `RowsHaveSegment`:
 
 1. `N` (attempt 1) decides to hold: under the inbox row it reads the marker of `W1` `FOR SHARE` for the append of its hold successor `X`.
-2. The lease lapses. Expiry retries `N`, attempt 2 lapses too, and expiry dead-letters it. `W1` is drained.
+2. The lease lapses. Expiry retries `N`, attempt 2 lapses too, and expiry ends `N` (dead-lettered, or Cancelled after a cancel). `W1` is drained.
 3. Purge statement 1 deletes `N`. Statement 2 reads `W1` as empty and waits for attempt 1's `FOR SHARE`.
 4. Attempt 1 inserts `X` (as Cancelled, because its parent ended) and commits. Purge deletes `W1`. `X` refers to a workflow that no longer exists.
 
 Any append into a drained workflow has this shape, the caller append of `C` included. An append to a drained workflow is allowed, because it reopens the workflow.
 
-The review gate reproduced this on Postgres 17. SQL Server, Oracle, and SQLite are not checked against a database. With the issue 0350 design (lock the row, then check for jobs in a new statement), every adapter config passes `RowsHaveSegment`.
+The review gate reproduced this on Postgres 17. SQL Server, Oracle, and SQLite are not checked against a database. With the issue 0350 design (lock the row, then check for jobs in a new statement), every adapter config passes `RowsHaveSegment`. Only the Drain configs reach the branch where purge finds a job after its lock, so Drain alone exercises the issue 0350 check.
 
 ### Finding: a purge that relies on the cascade deadlocks with reclaim (issue 0330)
 
 Reclaim and settle lock the budget row, then the reservation line. A purge that leaves both rows to the foreign-key cascade deletes them in the cascade's order. On Postgres that is the trigger creation order, and with the reservation lines first, `mutants/purge-by-cascade-postgres.cfg` fails `NoDeadlock`:
 
-1. `N` claims `g1`, and T1 inserts its reservation line `V`. `N` then lapses, and expiry dead-letters it. `W1` is drained.
+1. `N` claims `g1`, and T1 inserts its reservation line `V`. `N` then lapses, and expiry ends `N` (dead-lettered, or Cancelled after a cancel). `W1` is drained.
 2. The reclaim sweeper reads `V` as Reserved for a dead attempt and locks `B`.
 3. Purge locks and deletes `W1`, and the cascade locks `V` and asks for `B`.
 4. Reclaim asks for `V`. Deadlock.
@@ -141,22 +141,29 @@ Reclaim targets exactly these dead attempts, so this race is the normal case. Wi
 The decided purge (issues 0350 and 0330) starts at the segment's `workflows` row. On SQL Server and Oracle that deadlocks with a caller transaction that posts a signal and then appends to the same segment, the order that the lock-order rule requires. `mutants/purge-no-inbox-lock-oracle.cfg` fails `NoDeadlock`:
 
 1. The caller transaction posts `g1`: it locks the inbox row, inserts `g1`, and leaves the uncommitted signal row under `W1`.
-2. `N` lapses twice, and expiry dead-letters it. Purge statement 1 deletes `N`.
+2. `N` lapses twice, and expiry ends `N` (dead-lettered, or Cancelled after a cancel). Purge statement 1 deletes `N`.
 3. Purge takes `W1` `FOR UPDATE`, finds no jobs, and deletes `B`. Then its delete of `W1` waits for the uncommitted signal row.
 4. The caller's append asks for `W1` `FOR UPDATE` (the 0311 marker read) and waits for purge. Deadlock.
 
-`mutants/purge-no-inbox-lock-sqlserver.cfg` fails the same way, with `XLOCK`. Postgres passes (`purge-no-inbox-lock-postgres.cfg`): the signal insert's `FOR KEY SHARE` conflicts with purge's `FOR UPDATE`, so purge waits at its first lock. The configs lock the run's inbox row before the `workflows` row, as every other run transaction does. Purge then waits for the whole post, and a post that comes after purge sees the segment gone under the inbox row and returns `RunEnded`. The cost: Core purge must know the inbox row of an agent run's segment. The other fix, a post whose signal insert locks the segment row against `FOR UPDATE`, is not possible on Oracle without blocking appends, because Oracle has no shared row lock.
+`mutants/purge-no-inbox-lock-sqlserver.cfg` fails the same way, with `XLOCK`. Postgres passes (`purge-no-inbox-lock-postgres.cfg`): the signal insert's `FOR KEY SHARE` conflicts with purge's `FOR UPDATE`, so purge waits at its first lock. All three configs also check `RowsHaveSegment`, and none fails it: without the inbox row, the issue 0350 lock alone still keeps every row's segment, so these configs also stand for the purge of a workflow that is not an agent run. On SQL Server and Oracle that rule holds with `NoDeadlock` left out too (957,721 and 872,265 distinct states), so `NoDeadlock` is the only rule that these two configs can fail. The configs lock the run's inbox row before the `workflows` row, as every other run transaction does. Purge then waits for the whole post, and a post that comes after purge sees the segment gone under the inbox row and returns `RunEnded`. The cost: Core purge must know the inbox row of an agent run's segment. The other fix, a post whose signal insert locks the segment row against `FOR UPDATE`, is not possible on Oracle without blocking appends, because Oracle has no shared row lock.
 
 ### Finding: on SQL Server, purge must lock the segment row with XLOCK, not UPDLOCK
 
-Issue 0350 names `UPDLOCK, HOLDLOCK` for the first lock of purge on SQL Server. A U lock is compatible with the shared lock that T1 holds on the segment row (`WITH (HOLDLOCK)`), so both get the row. `mutants/purge-updlock-sqlserver.cfg` fails `NoDeadlock`:
+The earlier text of issue 0350 named `UPDLOCK, HOLDLOCK` for the first lock of purge on SQL Server. A U lock is compatible with the shared lock that T1 holds on the segment row (`WITH (HOLDLOCK)`), so both get the row. `mutants/purge-updlock-sqlserver.cfg` fails `NoDeadlock`:
 
 1. `N` claims `g1`, and T1 takes its shared lock on `W1`.
-2. The lease lapses, and expiry dead-letters `N`. Purge statement 1 deletes `N`.
+2. The lease lapses, and expiry ends `N` (dead-lettered, or Cancelled after a cancel). Purge statement 1 deletes `N`.
 3. Purge takes U on `W1`, finds no jobs, and deletes `B`.
 4. T1 asks for `B` and waits for purge. Purge asks to delete `W1` and waits for T1's shared lock. Deadlock.
 
-The configs take `XLOCK, ROWLOCK` instead, which conflicts with T1's shared lock, so purge and T1 take `W1` one at a time. Postgres `FOR UPDATE` and Oracle `FOR UPDATE` already conflict with T1's lock. The other fix, `UPDLOCK` in T1, would serialize the dispatch transactions of a segment on SQL Server, as on Oracle.
+A purge with no inbox row to wait on, such as the purge of a plain Core workflow, also leaves an append without its workflow under `UPDLOCK`. `mutants/purge-updlock-no-inbox-sqlserver.cfg` (mutants `PurgeNoInboxLock` and `PurgeUpdLock`) fails `RowsHaveSegment`:
+
+1. `N` decides to hold: it reads the marker of `W1` under a shared lock for the append of its hold successor `X`.
+2. The lease lapses. Expiry retries `N`, attempt 2 lapses too, and expiry ends `N` (dead-lettered, or Cancelled after a cancel). Purge statement 1 deletes `N`.
+3. Purge takes U on `W1`, which the shared lock allows, finds no jobs, and deletes `B`.
+4. Attempt 1 inserts `X` and commits. Purge deletes `W1`. `X` refers to a workflow that no longer exists.
+
+So `UPDLOCK` both deadlocks with T1 and, without the inbox row, leaves an append without its workflow. The configs take `XLOCK, ROWLOCK` instead, which conflicts with T1's shared lock and with the append's marker read, so purge and T1 take `W1` one at a time. Postgres `FOR UPDATE` and Oracle `FOR UPDATE` already conflict with T1's lock. The other fix, `UPDLOCK` in T1, would serialize the dispatch transactions of a segment on SQL Server, as on Oracle.
 
 ### A post that loses to purge returns RunEnded
 
@@ -171,7 +178,7 @@ Each mutant plants one break, and TLC shows that its rule fails. All run on the 
 | Mutant config | Break | Rule that fails | Distinct states | Seconds |
 |---|---|---|---|---|
 | `post-reversed-postgres.cfg` | `PostSignalAsync` locks a hold successor's job row before the inbox row | `NoDeadlock` | 37,184 | 1 |
-| `post-reversed-sqlserver.cfg` | the same, SQL Server modes | `NoDeadlock` | 43,799 | 1 |
+| `post-reversed-sqlserver.cfg` | the same, SQL Server modes | `NoDeadlock` | 41,608 | 3 |
 | `post-reversed-oracle.cfg` | the same, Oracle modes | `NoDeadlock` | 37,945 | 1 |
 | `decide-no-run-lock-postgres.cfg` | `DecideAsync` does not lock the inbox row | `OneDecisionPerSlot` | 297,030 | 7 |
 | `decide-no-claim-check-postgres.cfg` | scenario Claim: the claim drops `consumed_by IS NULL` | none (pass, expected) | 4,871,092 | 136 |
@@ -180,7 +187,7 @@ Each mutant plants one break, and TLC shows that its rule fails. All run on the 
 | `decide-no-marker-lock-oracle.cfg` | the same, Oracle modes | `NoAppendAfterCancel` | 12,205 | 0 |
 | `continue-no-marker-check-postgres.cfg` | `ContinueRunAsync` does not read the cancel marker | `NoAppendAfterCancel` | 10,045 | 1 |
 | `reserve-budget-first-postgres.cfg` | T1 as designed: budget rows before the segment row | `NoDeadlock` | 344,182 | 8 |
-| `reserve-budget-first-sqlserver.cfg` | the same, SQL Server modes | `NoDeadlock` | 369,301 | 11 |
+| `reserve-budget-first-sqlserver.cfg` | the same, SQL Server modes | `NoDeadlock` | 372,087 | 13 |
 | `reserve-budget-first-oracle.cfg` | the same, Oracle modes | none (pass, expected) | 876,327 | 22 |
 | `append-no-marker-lock-postgres.cfg` | the append reads the marker without a held lock | `NoAppendAfterCancel` | 595,585 | 12 |
 | `append-key-share-postgres.cfg` | the append reads the marker `FOR KEY SHARE`, with the plain `UPDATE` marker write | `NoAppendAfterCancel` | 17,573 | 1 |
@@ -193,14 +200,15 @@ Each mutant plants one break, and TLC shows that its rule fails. All run on the 
 | `run-lock-on-workflows-postgres.cfg` | the earlier design: the run lock is the segment's `workflows` row | `PostDoesNotBlockAppend` | 180,383 | 4 |
 | `run-lock-on-workflows-oracle.cfg` | the same, Oracle modes | `PostDoesNotBlockAppend` | 175,886 | 4 |
 | `post-after-caller-append-postgres.cfg` | the caller transaction appends to the run before it posts | none (pass, expected) | 2,486,891 | 85 |
-| `post-after-caller-append-sqlserver.cfg` | the same, SQL Server modes | `NoDeadlock` | 4,667 | 0 |
+| `post-after-caller-append-sqlserver.cfg` | the same, SQL Server modes | `NoDeadlock` | 5,599 | 1 |
 | `post-after-caller-append-oracle.cfg` | the same, Oracle modes | `NoDeadlock` | 2,439 | 0 |
 | `purge-as-is-postgres.cfg` | purge statement 2 as written: no check for jobs after the row lock (issue 0350) | `RowsHaveSegment` | 100,656 | 3 |
 | `purge-by-cascade-postgres.cfg` | purge leaves the reservation line and the budget row to the cascade (issue 0330) | `NoDeadlock` | 656,779 | 21 |
-| `purge-updlock-sqlserver.cfg` | purge statement 2 locks the segment row `UPDLOCK`, as issue 0350 names | `NoDeadlock` | 333,875 | 8 |
-| `purge-no-inbox-lock-postgres.cfg` | purge statement 2 starts at the segment row, without the run's inbox row | none (pass, expected) | 900,535 | 21 |
-| `purge-no-inbox-lock-sqlserver.cfg` | the same, SQL Server modes | `NoDeadlock` | 77,692 | 2 |
-| `purge-no-inbox-lock-oracle.cfg` | the same, Oracle modes | `NoDeadlock` | 73,318 | 1 |
+| `purge-updlock-sqlserver.cfg` | purge statement 2 locks the segment row `UPDLOCK`, as the earlier text of issue 0350 named | `NoDeadlock` | 336,743 | 9 |
+| `purge-updlock-no-inbox-sqlserver.cfg` | the `UPDLOCK` purge with no inbox row, as in the purge of a plain Core workflow | `RowsHaveSegment` | 117,482 | 4 |
+| `purge-no-inbox-lock-postgres.cfg` | purge statement 2 starts at the segment row, without the run's inbox row (also checks `RowsHaveSegment`) | none (pass, expected) | 900,535 | 28 |
+| `purge-no-inbox-lock-sqlserver.cfg` | the same, SQL Server modes | `NoDeadlock` | 80,756 | 3 |
+| `purge-no-inbox-lock-oracle.cfg` | the same, Oracle modes | `NoDeadlock` | 76,344 | 3 |
 
 A failing config stops at the first violation that a TLC worker finds, so its distinct-state count changes from run to run.
 
@@ -219,7 +227,8 @@ The three faults that issue 0337 names are `post-reversed-*` (reversed lock orde
 - Scenario `Claim`: two slots of `W1`, `N` and `P`, decide at once while two signals are posted, and their leases lapse and expire. The woken hold successor `X` cannot be the second decider: it is scheduled only after `N` succeeds, so it never decides at the same time as `N`. `P`'s hold path has `N`'s shape and is not modeled: a `P` with no pending signal ends its attempt.
 - A transaction does not roll back in the middle, and a worker crashes only between transactions. A rollback releases locks and creates no new wait. A caller append that the marker rejects rolls back the whole caller transaction, the post included.
 - Postgres row locks are not queued, so a compatible request is granted while a conflicting one waits. SQL Server grants new requests in FIFO order and serves a conversion (a session that already holds a lock on the row) before them. Oracle row locks are exclusive, and a child insert waits only for an uncommitted delete of the parent row (inferred from Oracle documentation, not measured).
-- On SQL Server and Oracle, a delete of a parent row with `ON DELETE CASCADE` waits for an uncommitted child insert. The model shows this as a lock that the post's signal insert holds on the segment row and that conflicts only with the delete (inferred, not measured).
+- On SQL Server and Oracle, a delete of a parent row with `ON DELETE CASCADE` waits for an uncommitted child insert. The model shows this as a lock that the post's signal insert holds on the segment row and that conflicts only with the delete (inferred, not measured). On SQL Server that lock does not make a later request of the post on the segment row a conversion, because the real post holds no lock on that row after its insert.
+- Purge waits at its row locks. The issue 0350 fix skips a locked row instead (`READPAST` on SQL Server, `SKIP LOCKED` on Postgres and Oracle) and leaves it to a later sweep. The model keeps the wait, because every run with the skip is already a run of the model: a lock that is free is granted in the same step, and a skipped row is a purge that runs statement 2 for that segment later, which the model also explores. A skip only removes waits, so it cannot add a deadlock or a broken rule. The purge counterexamples of the decided design wait at a later step, the delete or the cascade, which the skip does not change. `PurgeAsIs` models the statement as written, which waits.
 - Only the first T1 of a scenario inserts the reservation line `V`. A later attempt's line has the same lock shape. Settle and release lock the budget row and then the reservation line, as reclaim does, so only reclaim is modeled.
 - SQLite (`BEGIN IMMEDIATE`) and In-Memory (`_gate`) have one writer at a time. They cannot deadlock, and every operation is atomic, so they are not modeled.
 - Signal dedupe, the inbox cap, the per-run HMAC key, the state blobs, the index rows, and the audit rows are not modeled. Only their locks would matter, and the inbox row already serializes them.

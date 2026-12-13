@@ -138,8 +138,8 @@ FKHeld == Adapter = "Postgres"
 \* Oracle the uncommitted child row, which a delete of the parent waits for.
 PostFK == CASE Adapter = "Postgres" -> "KS" [] Adapter = "SqlServer" -> "FKC" [] OTHER -> "FK"
 \* Purge statement 2 with the issue 0350 fix locks the candidate workflows row
-\* first: FOR UPDATE on Postgres and Oracle, UPDLOCK, HOLDLOCK on SQL Server.
-\* Mutant PurgeUpdLock keeps that U lock; the configs take XLOCK (see the README).
+\* first: FOR UPDATE on Postgres and Oracle, XLOCK, ROWLOCK on SQL Server.
+\* Mutant PurgeUpdLock takes the U lock that the earlier text of 0350 named.
 PurgeLockMode == CASE Adapter = "Postgres" -> "UPD"
                    [] Adapter = "SqlServer" -> (IF Has("PurgeUpdLock") THEN "U" ELSE "X")
                    [] OTHER -> "X"
@@ -209,10 +209,11 @@ Ahead(s, r) == {queue[r][i] : i \in {i \in 1..Len(queue[r]) :
                     \E n \in (i + 1)..Len(queue[r]) : queue[r][n] = s}}
 \* On SQL Server a new request waits for every earlier conflicting request in
 \* the row's queue. A conversion (the session already holds a lock on the row)
-\* is served before the waiting requests.
+\* is served before the waiting requests. FKC stands for the post's uncommitted
+\* child row, not a lock on the segment row, so it makes no conversion.
 Queued(s, t, r, m) ==
     /\ Adapter = "SqlServer"
-    /\ ~\E h \in locks[r] : h[1] = s
+    /\ ~\E h \in locks[r] : h[1] = s /\ h[2] # "FKC"
     /\ t \in Ahead(s, r)
     /\ Conflict(sess[t].want.mode, m)
 Grantable(s) ==
