@@ -13,7 +13,10 @@ public interface IAgentClient
     /// <param name="options">Who starts the run and what it is about, or null.</param>
     /// <param name="cancellationToken">Cancels the start.</param>
     /// <returns>The new run's id.</returns>
-    /// <exception cref="InvalidOperationException">The agent is not registered, or the store does not keep state blobs.</exception>
+    /// <exception cref="InvalidOperationException">
+    /// The agent is not registered, the store lacks an Agents capability, or the store rejected the run.
+    /// Nothing of the run is stored.
+    /// </exception>
     ValueTask<Guid> StartAsync<TAgent, TState>(TState state, AgentStartOptions? options = null, CancellationToken cancellationToken = default)
         where TAgent : IAgent<TState>;
 
@@ -46,6 +49,9 @@ public sealed record AgentStartOptions
 
     /// <summary>What the run is about, for example a ticket id.</summary>
     public string? Subject { get; init; }
+
+    /// <summary>The run's scope attributes, for example <c>tenant=acme</c>. They never change after the start.</summary>
+    public ScopeAttributes Attributes { get; init; } = ScopeAttributes.Empty;
 }
 
 /// <summary>Where a run is.</summary>
@@ -81,6 +87,9 @@ public sealed record AgentRun
     /// <summary>The definition version the run started on.</summary>
     public required int Version { get; init; }
 
+    /// <summary>The scope attributes the run started with.</summary>
+    public required ScopeAttributes Attributes { get; init; }
+
     /// <summary>Where the run is.</summary>
     public required AgentRunStatus Status { get; init; }
 
@@ -96,15 +105,12 @@ public sealed record AgentRun
 
 internal sealed class AgentClient(IJobStore store, TimeProvider clock, AgentCatalog catalog, IAgentEntropy entropy) : IAgentClient
 {
-    /// <summary>The actor the audit record of a run start's reschedule names.</summary>
-    internal const string StartActor = "backwave-agents";
-
     public async ValueTask<Guid> StartAsync<TAgent, TState>(
         TState state, AgentStartOptions? options = null, CancellationToken cancellationToken = default)
         where TAgent : IAgent<TState>
     {
         var agent = catalog.Find<TAgent, TState>();
-        var blobs = store as IStateBlobStore ?? throw AgentCatalog.MissingCapability(store);
+        var index = store as IRunIndexStore ?? throw AgentCatalog.MissingCapability(store);
         var now = clock.GetUtcNow();
         var runId = entropy.NewRunId();
         var runKey = entropy.NewRunKey();
@@ -112,35 +118,20 @@ internal sealed class AgentClient(IJobStore store, TimeProvider clock, AgentCata
         var definition = agent.Definition;
         var seed = new AgentSeed(
             runId, definition.Name, definition.Version, catalog.Deployment, definition.Name,
-            options?.Principal, options?.Subject, new Dictionary<string, string>(), StartEpoch: 0, now, runKey,
+            options?.Principal, options?.Subject, options?.Attributes ?? ScopeAttributes.Empty, StartEpoch: 0, now, runKey,
             StateAddress.Of(runKey, stateBytes));
         var rawSeed = JsonSerializer.SerializeToUtf8Bytes(seed, AgentJson.Default.AgentSeed);
 
-        // The root waits until its state is stored, so a failed put leaves no slot that can run.
-        var root = new NewJob(
-            entropy.NewRootSlotId(), AgentSlot.WireName, AgentSlot.Payload(null, rawSeed), catalog.Queue, DateTimeOffset.MaxValue);
-        var created = await store.EnqueueWorkflowAsync(
+        var root = new NewJob(entropy.NewRootSlotId(), AgentSlot.WireName, AgentSlot.Payload(null, rawSeed), catalog.Queue, now)
+        {
+            Tags = AgentRuns.Tags(seed),
+        };
+        var started = await index.StartRunAsync(
             new WorkflowDefinition { WorkflowId = runId, Name = definition.Name, Members = [root] },
-            now, cancellationToken: cancellationToken).ConfigureAwait(false);
-        if (created is not WorkflowEnqueueResult.Ok)
-        {
-            throw new InvalidOperationException($"Starting agent run {runId} returned {created}.");
-        }
-        try
-        {
-            await AgentSlotRunner.PutStateAsync(blobs, seed, runId, stateBytes, cancellationToken).ConfigureAwait(false);
-        }
-        catch
-        {
-            // Ends the waiting root so the failed run is purged like any finished workflow.
-            await store.CancelJobAsync(root.JobId, StartActor, now, CancellationToken.None).ConfigureAwait(false);
-            throw;
-        }
-        var released = await store.RescheduleAsync(root.JobId, now, StartActor, now, cancellationToken: cancellationToken)
-            .ConfigureAwait(false);
-        return released is RescheduleResult.Rescheduled
+            now, seed.Input.Bytes, stateBytes, AgentRuns.IndexRows(seed), cancellationToken).ConfigureAwait(false);
+        return started is WorkflowEnqueueResult.Ok
             ? runId
-            : throw new InvalidOperationException($"Starting agent run {runId}: making its first slot due returned {released}.");
+            : throw new InvalidOperationException($"Starting agent run {runId} returned {started}.");
     }
 
     public async ValueTask<AgentRun?> GetRunAsync(Guid runId, CancellationToken cancellationToken = default)
@@ -179,6 +170,7 @@ internal sealed class AgentClient(IJobStore store, TimeProvider clock, AgentCata
             RunId = runId,
             Agent = seed.Definition,
             Version = seed.Version,
+            Attributes = ScopeAttributes.From(seed.Attributes),
             Status = projection.Status,
             FailureReason = projection.FailureReason,
             History = projection.History,

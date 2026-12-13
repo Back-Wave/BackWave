@@ -1,0 +1,305 @@
+using System.Diagnostics.CodeAnalysis;
+using System.Runtime.CompilerServices;
+using BackWave.Storage;
+
+namespace BackWave.Conformance;
+
+public abstract partial class ConformanceSuite
+{
+    // ── §5.16 Run index ─────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// Gates a run index clause on <see cref="ConformanceCapabilities.RunIndex"/>. Fails the clause when the
+    /// declaration and the store disagree, in either direction, or when the store indexes runs but keeps no
+    /// state blobs; otherwise writes the "skipped" line when the capability is not declared.
+    /// </summary>
+    private bool ProvidesRunIndex(
+        IJobStore store, [NotNullWhen(true)] out IRunIndexStore? index, [NotNullWhen(true)] out IStateBlobStore? blobs,
+        [CallerMemberName] string clause = "")
+    {
+        index = store as IRunIndexStore;
+        blobs = store as IStateBlobStore;
+        var declared = Capabilities.HasFlag(ConformanceCapabilities.RunIndex);
+        if (declared && index is null)
+        {
+            Assert.Fail(
+                $"{clause}: {nameof(Capabilities)} declares {ConformanceCapabilities.RunIndex}, but the store does "
+                + $"not implement {nameof(IRunIndexStore)}. Implement it, or drop "
+                + $"{ConformanceCapabilities.RunIndex} from {nameof(Capabilities)}.");
+        }
+        if (index is not null && !declared)
+        {
+            Assert.Fail(
+                $"{clause}: the store implements {nameof(IRunIndexStore)}, but {nameof(Capabilities)} does not "
+                + $"declare {ConformanceCapabilities.RunIndex}. Add {ConformanceCapabilities.RunIndex} to "
+                + $"{nameof(Capabilities)}.");
+        }
+        if (index is not null && blobs is null)
+        {
+            Assert.Fail(
+                $"{clause}: the store implements {nameof(IRunIndexStore)} but not {nameof(IStateBlobStore)}. A run "
+                + "start stores the run's initial state blob, so a store that indexes runs must keep state blobs.");
+        }
+        return Declares(ConformanceCapabilities.RunIndex, clause);
+    }
+
+    /// <summary>
+    /// Certifies that a run start writes all of its parts: the workflow with a claimable root member, the
+    /// initial state blob, and one index row per distinct attribute, including a key with two values. An
+    /// exact duplicate row is indexed once.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_16_RunIndex_ARunStart_WritesTheWorkflowTheBlobAndTheRows()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesRunIndex(store, out var index, out var blobs))
+        {
+            return;
+        }
+        var runId = Guid.NewGuid();
+        var root = WorkflowMember();
+        var state = BlobContent(300, seed: 4);
+        RunAttribute[] attributes =
+            [new("tenant", "acme"), new("$cap", "mail.send"), new("$cap", "files.read"), new("tenant", "acme")];
+
+        Assert.Equal(WorkflowEnqueueResult.Ok, await index.StartRunAsync(Workflow(runId, [root]), T0, BlobAddress(20), state, attributes));
+
+        Assert.Equal(root.JobId, Assert.Single((await store.GetWorkflowAsync(runId))!.Members).JobId);
+        Assert.Equal(root.JobId, Assert.Single(await ClaimAsync(store, T0)).JobId);
+        Assert.Equal(state, Assert.NotNull(await blobs.GetStateBlobAsync(runId, BlobAddress(20))).ToArray());
+        Assert.Equal([runId], await index.FindRunsAsync("tenant", "acme", null, 10));
+        Assert.Equal([runId], await index.FindRunsAsync("$cap", "mail.send", null, 10));
+        Assert.Equal([runId], await index.FindRunsAsync("$cap", "files.read", null, 10));
+    }
+
+    /// <summary>
+    /// Certifies that a rejected run start writes nothing: a second start of an existing run leaves the
+    /// first run's blob and rows alone and adds none of its own; a workflow the store rejects, a state blob
+    /// over the cap, and an append each leave no workflow, no blob, and no index row.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_16_RunIndex_ARejectedRunStart_WritesNothing()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesRunIndex(store, out var index, out var blobs))
+        {
+            return;
+        }
+        var runId = Guid.NewGuid();
+        await index.StartRunAsync(Workflow(runId, [WorkflowMember()]), T0, BlobAddress(21), BlobContent(10), [new("tenant", "first")]);
+
+        Assert.Equal(WorkflowEnqueueResult.DuplicateWorkflow, await index.StartRunAsync(
+            Workflow(runId, [WorkflowMember()]), T0, BlobAddress(22), BlobContent(10), [new("tenant", "second")]));
+        Assert.Equal([runId], await index.FindRunsAsync("tenant", "first", null, 10));
+        Assert.Empty(await index.FindRunsAsync("tenant", "second", null, 10));
+        Assert.Null(await blobs.GetStateBlobAsync(runId, BlobAddress(22)));
+        Assert.Single((await store.GetWorkflowAsync(runId))!.Members);
+
+        var unknownParent = WorkflowMember() with { Parents = [Guid.NewGuid()] };
+        var rejected = Guid.NewGuid();
+        Assert.NotEqual(WorkflowEnqueueResult.Ok, await index.StartRunAsync(
+            Workflow(rejected, [WorkflowMember(), unknownParent]), T0, BlobAddress(23), BlobContent(10), [new("tenant", "rejected")]));
+        await AssertNoRunAsync(store, index, blobs, rejected, BlobAddress(23), "rejected");
+
+        var tooLarge = Guid.NewGuid();
+        await Assert.ThrowsAsync<StateBlobTooLargeException>(async () => await index.StartRunAsync(
+            Workflow(tooLarge, [WorkflowMember()]), T0, BlobAddress(24), BlobContent(store.Bounds.MaxStateBlobBytes + 1),
+            [new("tenant", "too-large")]));
+        await AssertNoRunAsync(store, index, blobs, tooLarge, BlobAddress(24), "too-large");
+
+        await Assert.ThrowsAnyAsync<ArgumentException>(async () => await index.StartRunAsync(
+            Workflow(runId, [WorkflowMember()], isAppend: true), T0, BlobAddress(25), BlobContent(10), [new("tenant", "append")]));
+        Assert.Empty(await index.FindRunsAsync("tenant", "append", null, 10));
+        Assert.Null(await blobs.GetStateBlobAsync(runId, BlobAddress(25)));
+        Assert.Single((await store.GetWorkflowAsync(runId))!.Members);
+    }
+
+    private static async Task AssertNoRunAsync(
+        IJobStore store, IRunIndexStore index, IStateBlobStore blobs, Guid runId, byte[] address, string tenant)
+    {
+        Assert.Null(await store.GetWorkflowAsync(runId));
+        Assert.Null(await blobs.GetStateBlobAsync(runId, address));
+        Assert.Empty(await index.FindRunsAsync("tenant", tenant, null, 10));
+    }
+
+    /// <summary>
+    /// Certifies that a run's index rows live exactly as long as its workflow: the retention sweep keeps them
+    /// while any member remains and deletes them with the last member, and another run's row under the same
+    /// key and value stays.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_16_RunIndex_RowsAreDeletedWithTheWorkflowsLastMember()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesRunIndex(store, out var index, out _))
+        {
+            return;
+        }
+        var purged = Guid.NewGuid();
+        await index.StartRunAsync(
+            Workflow(purged, [WorkflowMember(), WorkflowMember()]), T0, BlobAddress(26), BlobContent(10), [new("tenant", "acme")]);
+        var kept = Guid.NewGuid();
+        await index.StartRunAsync(
+            Workflow(kept, [WorkflowMember(dueTime: T0.AddDays(1))]), T0, BlobAddress(26), BlobContent(10), [new("tenant", "acme")]);
+        foreach (var claimed in await ClaimAsync(store, T0))
+        {
+            await store.ReportOutcomeAsync(claimed.JobId, "w1", claimed.Attempt, new JobOutcome.Success(), T0);
+        }
+        var both = (IReadOnlyList<Guid>)[.. new[] { purged, kept }.Order()];
+
+        Assert.Equal(1, await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0.AddHours(1), maxJobs: 1));
+        Assert.Equal(both, await index.FindRunsAsync("tenant", "acme", null, 10));
+
+        Assert.Equal(1, await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0.AddHours(1), maxJobs: 1));
+        Assert.Equal([kept], await index.FindRunsAsync("tenant", "acme", null, 10));
+    }
+
+    /// <summary>
+    /// Certifies that the lookup pages through 10,000 runs of one key and value in ascending workflow id
+    /// order, with no duplicate and no gap and none of another value's runs, that a page after any id starts
+    /// at the next indexed id, and that the page after the last id is empty.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_16_RunIndex_TheLookupPagesTenThousandRuns_InOrder_WithNoDuplicateAndNoGap()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesRunIndex(store, out var index, out _))
+        {
+            return;
+        }
+        var acme = new List<Guid>();
+        for (var i = 0; i < 10_010; i++)
+        {
+            var runId = Guid.NewGuid();
+            var tenant = i % 1_001 == 0 ? "other" : "acme";
+            Assert.Equal(WorkflowEnqueueResult.Ok, await index.StartRunAsync(
+                Workflow(runId, [WorkflowMember(dueTime: T0.AddDays(1))]), T0, BlobAddress(27), BlobContent(1), [new("tenant", tenant)]));
+            if (tenant == "acme")
+            {
+                acme.Add(runId);
+            }
+        }
+        Assert.Equal(10_000, acme.Count);
+        acme.Sort();
+        var pageSize = store.Bounds.MaxMonitorPageSize;
+
+        var found = new List<Guid>();
+        Guid? after = null;
+        while (await index.FindRunsAsync("tenant", "acme", after, pageSize) is { Count: > 0 } page)
+        {
+            Assert.True(page.Count <= pageSize);
+            Assert.Equal(page.Order(), page);
+            Assert.True(after is null || page[0].CompareTo(after.Value) > 0);
+            found.AddRange(page);
+            after = page[^1];
+        }
+        Assert.Equal(acme, found);
+
+        var between = acme[4_999];
+        Assert.Equal(acme[5_000], (await index.FindRunsAsync("tenant", "acme", between, 1))[0]);
+        var unindexed = Guid.NewGuid();
+        var next = acme.FirstOrDefault(id => id.CompareTo(unindexed) > 0);
+        IReadOnlyList<Guid> afterUnindexed = next == default ? [] : [next];
+        Assert.Equal(afterUnindexed, await index.FindRunsAsync("tenant", "acme", unindexed, 1));
+        Assert.Empty(await index.FindRunsAsync("tenant", "acme", acme[^1], pageSize));
+    }
+
+    /// <summary>
+    /// Certifies that the lookup matches the key and the value exactly: ordinally, case-sensitively, and with
+    /// no trimming.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_16_RunIndex_TheLookupMatchesTheKeyAndTheValueExactly()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesRunIndex(store, out var index, out _))
+        {
+            return;
+        }
+        var lower = Guid.NewGuid();
+        var upper = Guid.NewGuid();
+        var otherKey = Guid.NewGuid();
+        await index.StartRunAsync(Workflow(lower, [WorkflowMember()]), T0, BlobAddress(28), BlobContent(1), [new("tenant", "acme")]);
+        await index.StartRunAsync(Workflow(upper, [WorkflowMember()]), T0, BlobAddress(28), BlobContent(1), [new("tenant", "Acme")]);
+        await index.StartRunAsync(Workflow(otherKey, [WorkflowMember()]), T0, BlobAddress(28), BlobContent(1), [new("Tenant", "acme")]);
+
+        Assert.Equal([lower], await index.FindRunsAsync("tenant", "acme", null, 10));
+        Assert.Equal([upper], await index.FindRunsAsync("tenant", "Acme", null, 10));
+        Assert.Equal([otherKey], await index.FindRunsAsync("Tenant", "acme", null, 10));
+        Assert.Empty(await index.FindRunsAsync("tenant", "ACME", null, 10));
+        Assert.Empty(await index.FindRunsAsync("tenant", "acme ", null, 10));
+    }
+
+    /// <summary>
+    /// Certifies that a page size below 1 or above <see cref="StoreBounds.MaxMonitorPageSize"/> is rejected
+    /// with an <see cref="ArgumentOutOfRangeException"/>.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_16_RunIndex_APageSizeOutOfRange_IsRejected()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesRunIndex(store, out var index, out _))
+        {
+            return;
+        }
+
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(async () => await index.FindRunsAsync("tenant", "acme", null, 0));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(async () =>
+            await index.FindRunsAsync("tenant", "acme", null, store.Bounds.MaxMonitorPageSize + 1));
+        Assert.Empty(await index.FindRunsAsync("tenant", "acme", null, store.Bounds.MaxMonitorPageSize));
+    }
+
+    /// <summary>
+    /// Certifies that a run start interrupted before commit writes nothing, and that a retried start writes
+    /// everything.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_16_RunIndex_ARunStartInterruptedBeforeCommit_WritesNothing()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesRunIndex(store, out var index, out var blobs))
+        {
+            return;
+        }
+        var armed = await CreateFaultArmedStoreAsync("run-start");
+        if (!Provided(ConformanceCapabilities.FaultInjection, armed, nameof(CreateFaultArmedStoreAsync)))
+        {
+            return;
+        }
+        var runId = Guid.NewGuid();
+        var workflow = Workflow(runId, [WorkflowMember()]);
+
+        await Assert.ThrowsAsync<FaultInjectedException>(async () => await ((IRunIndexStore)armed).StartRunAsync(
+            workflow, T0, BlobAddress(29), BlobContent(10), [new("tenant", "faulted")]));
+        await AssertNoRunAsync(store, index, blobs, runId, BlobAddress(29), "faulted");
+
+        Assert.Equal(WorkflowEnqueueResult.Ok, await index.StartRunAsync(workflow, T0, BlobAddress(29), BlobContent(10), [new("tenant", "faulted")]));
+        Assert.Equal([runId], await index.FindRunsAsync("tenant", "faulted", null, 10));
+    }
+
+    /// <summary>
+    /// Certifies that concurrent starts of one run write it once: exactly one start reports Ok, every other
+    /// reports DuplicateWorkflow, and only the winner's index row exists.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_16_RunIndex_ConcurrentStartsOfOneRun_WriteItOnce()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesRunIndex(store, out var index, out _))
+        {
+            return;
+        }
+        var runId = Guid.NewGuid();
+
+        var results = await Task.WhenAll(Enumerable.Range(0, 8).Select(i => Task.Run(async () => await index.StartRunAsync(
+            Workflow(runId, [WorkflowMember()]), T0, BlobAddress(30), BlobContent(10), [new("tenant", $"t{i}")]))));
+
+        var winner = Assert.Single(Enumerable.Range(0, 8), i => results[i] == WorkflowEnqueueResult.Ok);
+        Assert.All(results.Where(r => r != WorkflowEnqueueResult.Ok), r => Assert.Equal(WorkflowEnqueueResult.DuplicateWorkflow, r));
+        for (var i = 0; i < 8; i++)
+        {
+            IReadOnlyList<Guid> expected = i == winner ? [runId] : [];
+            Assert.Equal(expected, await index.FindRunsAsync("tenant", $"t{i}", null, 10));
+        }
+    }
+}

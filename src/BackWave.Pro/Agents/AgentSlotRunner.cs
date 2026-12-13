@@ -50,7 +50,7 @@ internal sealed class AgentSlotRunner(AgentCatalog catalog)
 
         if (step is NodeStep.Continue)
         {
-            var successor = AgentRuns.Successor(context.JobId, rawSeed, catalog.Queue, clock.GetUtcNow());
+            var successor = AgentRuns.Successor(context.JobId, rawSeed, catalog.Queue, AgentRuns.Tags(seed), clock.GetUtcNow());
             var appended = await store.EnqueueWorkflowAsync(
                 new WorkflowDefinition { WorkflowId = workflowId, Members = [successor], IsAppend = true },
                 clock.GetUtcNow(), cancellationToken: cancellationToken).ConfigureAwait(false);

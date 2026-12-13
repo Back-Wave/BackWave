@@ -11,7 +11,7 @@ internal sealed class AgentTestHost
 {
     public static readonly TimeSpan LeaseDuration = TimeSpan.FromSeconds(30);
 
-    public AgentTestHost(IAgentEntropy? entropy = null, int maxAttempts = 3)
+    public AgentTestHost(IAgentEntropy? entropy = null, int maxAttempts = 3, StoreBounds? bounds = null)
     {
         var services = new ServiceCollection().AddSingleton<NodeLog>();
         if (entropy is not null)
@@ -29,6 +29,7 @@ internal sealed class AgentTestHost
         Harness = new BackWaveHarness(Registry, Services, new BackWaveHarnessOptions
         {
             RetryPolicy = new Core.RetryPolicy { MaxAttempts = maxAttempts },
+            Bounds = bounds,
         });
         Agents = Harness.Client.Agents(Services);
     }

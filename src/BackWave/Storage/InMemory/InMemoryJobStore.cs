@@ -15,7 +15,7 @@ namespace BackWave.Storage.InMemory;
 /// <param name="historyPolicy">How much of each job's transition log to record; the full log by default.</param>
 public sealed class InMemoryJobStore(
     StoreBounds? bounds = null, JobHistoryPolicy historyPolicy = JobHistoryPolicy.TransitionsAndFailureDetail)
-    : IJobStore, IStateBlobStore
+    : IJobStore, IStateBlobStore, IRunIndexStore
 {
     private readonly StoreBounds _bounds = bounds ?? StoreBounds.Default;
 
@@ -45,6 +45,11 @@ public sealed class InMemoryJobStore(
     // Insert-only state blobs per workflow, keyed by the hex of the 32-byte address. Removed only with
     // their workflow.
     private readonly Dictionary<Guid, Dictionary<string, byte[]>> _stateBlobs = [];
+
+    // The run index: workflow ids per (key, value) in Guid order for paging, and each workflow's rows so
+    // they are removed with it.
+    private readonly Dictionary<(string Key, string Value), SortedSet<Guid>> _runIndex = [];
+    private readonly Dictionary<Guid, HashSet<RunAttribute>> _runAttributes = [];
     private readonly Dictionary<string, int?> _queueLimits = new(StringComparer.Ordinal);
     private readonly HashSet<string> _pausedQueues = new(StringComparer.Ordinal);
     private readonly List<OperatorAuditRecord> _audit = [];
@@ -493,6 +498,88 @@ public sealed class InMemoryJobStore(
             _stateBlobs[workflowId] = blobs;
         }
         return blobs.TryAdd(address, content) ? StateBlobPutResult.Stored : StateBlobPutResult.AlreadyPresent;
+    }
+
+    // ── Run index ────────────────────────────────────────────────────────────────
+
+    /// <inheritdoc/>
+    public ValueTask<WorkflowEnqueueResult> StartRunAsync(
+        WorkflowDefinition workflow, DateTimeOffset now, ReadOnlyMemory<byte> stateAddress, ReadOnlyMemory<byte> state,
+        IReadOnlyCollection<RunAttribute> attributes, CancellationToken cancellationToken = default)
+    {
+        if (workflow.IsAppend)
+        {
+            throw new ArgumentException("A run starts a new workflow, so its definition cannot be an append.", nameof(workflow));
+        }
+        StateBlobAddress.Validate(stateAddress);
+        if (state.Length > _bounds.MaxStateBlobBytes)
+        {
+            throw new StateBlobTooLargeException(workflow.WorkflowId, state.Length, _bounds.MaxStateBlobBytes);
+        }
+        if (attributes.Any(a => a is null))
+        {
+            throw new ArgumentException("A run's attributes hold a null.", nameof(attributes));
+        }
+        workflow = workflow.WithDistinctParents();
+
+        lock (_gate)
+        {
+            var result = ValidateWorkflowLocked(
+                workflow, jobExists: _jobs.ContainsKey, workflowExists: _workflows.ContainsKey, existingMembers: EmptyGuidSet);
+            if (result != WorkflowEnqueueResult.Ok)
+            {
+                return ValueTask.FromResult(result);
+            }
+            ApplyWorkflowLocked(workflow, now);
+            PutStateBlobLocked(workflow.WorkflowId, Convert.ToHexString(stateAddress.Span), state.ToArray());
+            _runAttributes[workflow.WorkflowId] = [.. attributes];
+            foreach (var attribute in attributes)
+            {
+                if (!_runIndex.TryGetValue((attribute.Key, attribute.Value), out var runs))
+                {
+                    runs = [];
+                    _runIndex[(attribute.Key, attribute.Value)] = runs;
+                }
+                runs.Add(workflow.WorkflowId);
+            }
+            return ValueTask.FromResult(WorkflowEnqueueResult.Ok);
+        }
+    }
+
+    /// <inheritdoc/>
+    public ValueTask<IReadOnlyList<Guid>> FindRunsAsync(
+        string key, string value, Guid? after, int limit, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(key);
+        ArgumentNullException.ThrowIfNull(value);
+        ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(limit, _bounds.MaxMonitorPageSize);
+        lock (_gate)
+        {
+            if (!_runIndex.TryGetValue((key, value), out var runs) || (after is { } last && last.CompareTo(runs.Max) >= 0))
+            {
+                return ValueTask.FromResult<IReadOnlyList<Guid>>([]);
+            }
+            var tail = after is { } from ? runs.GetViewBetween(from, runs.Max).Where(id => id != from) : runs;
+            return ValueTask.FromResult<IReadOnlyList<Guid>>([.. tail.Take(limit)]);
+        }
+    }
+
+    private void RemoveRunIndexLocked(Guid workflowId)
+    {
+        if (!_runAttributes.Remove(workflowId, out var attributes))
+        {
+            return;
+        }
+        foreach (var attribute in attributes)
+        {
+            var runs = _runIndex[(attribute.Key, attribute.Value)];
+            runs.Remove(workflowId);
+            if (runs.Count == 0)
+            {
+                _runIndex.Remove((attribute.Key, attribute.Value));
+            }
+        }
     }
 
     // ── Workflows (ADR 0023) ─────────────────────────────────────────────────────
@@ -1853,6 +1940,7 @@ public sealed class InMemoryJobStore(
                     _workflowEdges.Remove(wf);
                     _cancelledWorkflows.Remove(wf);
                     _stateBlobs.Remove(wf);
+                    RemoveRunIndexLocked(wf);
                 }
             }
             return ValueTask.FromResult(purgeable.Count);

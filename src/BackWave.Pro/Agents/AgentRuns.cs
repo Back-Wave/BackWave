@@ -30,12 +30,26 @@ internal static class AgentRuns
     };
 
     /// <summary>The successor a continuing slot appends: due now, gated on this slot's success, with a lineage id.</summary>
-    public static NewJob Successor(Guid slotId, ReadOnlySpan<byte> rawSeed, string queue, DateTimeOffset now)
+    public static NewJob Successor(Guid slotId, ReadOnlySpan<byte> rawSeed, string queue, JobTags tags, DateTimeOffset now)
         => new(LineageIds.Derive(slotId, LineageIds.Next), AgentSlot.WireName, AgentSlot.Payload(slotId, rawSeed), queue, now)
         {
             Parents = [slotId],
             Mode = DependencyMode.OnSuccess,
+            Tags = tags,
         };
+
+    /// <summary>The run's index rows: its scope attributes and the reserved keys that find it by run, deployment, and definition.</summary>
+    public static IReadOnlyList<RunAttribute> IndexRows(AgentSeed seed)
+        =>
+        [
+            .. seed.Attributes.Select(pair => new RunAttribute(pair.Key, pair.Value)),
+            new(ReservedKeys.Run, seed.RunId.ToString("D")),
+            new(ReservedKeys.Deployment, seed.Deployment),
+            new(ReservedKeys.Definition, seed.Definition),
+        ];
+
+    /// <summary>The Keyed Tags every slot of the run carries: its scope attributes, for display only.</summary>
+    public static JobTags Tags(AgentSeed seed) => JobTags.From(seed.Attributes.Select(pair => JobTag.Keyed(pair.Key, pair.Value)));
 
     /// <summary>
     /// The run's status from its chain of slots, root first, each with its committed output when it has one.
@@ -74,6 +88,16 @@ internal static class AgentRuns
         };
         return new RunProjection(status, reason, state, history);
     }
+}
+
+/// <summary>The run index keys BackWave writes at run start. They start with <c>$</c>, so no scope attribute can collide.</summary>
+internal static class ReservedKeys
+{
+    public const string Run = "$run";
+
+    public const string Deployment = "$deployment";
+
+    public const string Definition = "$definition";
 }
 
 internal sealed record RunProjection(

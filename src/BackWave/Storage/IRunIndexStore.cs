@@ -1,0 +1,91 @@
+namespace BackWave.Storage;
+
+/// <summary>
+/// An optional store capability (detected at runtime as <c>store is IRunIndexStore</c>, like
+/// <see cref="IStateBlobStore"/>) that indexes runs by key/value attribute, so a scope-wide operator
+/// action can find every run in a scope. BackWave Agents starts every run through
+/// <see cref="StartRunAsync"/> and finds runs with <see cref="FindRunsAsync"/>.
+/// <para>
+/// An index row is <c>(key, value, workflow id)</c>. Rows are written only by
+/// <see cref="StartRunAsync"/>, in the same transaction as the run's workflow, root member, and initial
+/// state blob, and are deleted only with their workflow. A store that implements this interface also
+/// implements <see cref="IStateBlobStore"/>.
+/// </para>
+/// </summary>
+public interface IRunIndexStore
+{
+    /// <summary>
+    /// Creates <paramref name="workflow"/>, stores <paramref name="state"/> under
+    /// <paramref name="stateAddress"/> in it, and writes its <paramref name="attributes"/> as index rows,
+    /// all in one transaction. When the workflow is rejected, nothing is written: no workflow, no blob, and
+    /// no index row.
+    /// </summary>
+    /// <param name="workflow">The new workflow with its root members. Must not be an append.</param>
+    /// <param name="now">The enqueue instant of the workflow's members.</param>
+    /// <param name="stateAddress">The initial state blob's address. Exactly 32 bytes.</param>
+    /// <param name="state">The initial state blob. At most <see cref="StoreBounds.MaxStateBlobBytes"/> bytes.</param>
+    /// <param name="attributes">
+    /// The index rows of the run. A key may repeat with different values; an exact duplicate row is written once.
+    /// </param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>
+    /// <see cref="WorkflowEnqueueResult.Ok"/> when everything was written, else the reason the workflow was
+    /// rejected, for example <see cref="WorkflowEnqueueResult.DuplicateWorkflow"/>.
+    /// </returns>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="workflow"/> is an append, <paramref name="stateAddress"/> is not 32 bytes, or
+    /// <paramref name="attributes"/> holds a null. Nothing is written.
+    /// </exception>
+    /// <exception cref="StateBlobTooLargeException">
+    /// <paramref name="state"/> is larger than <see cref="StoreBounds.MaxStateBlobBytes"/>. Nothing is written.
+    /// </exception>
+    ValueTask<WorkflowEnqueueResult> StartRunAsync(
+        WorkflowDefinition workflow, DateTimeOffset now, ReadOnlyMemory<byte> stateAddress, ReadOnlyMemory<byte> state,
+        IReadOnlyCollection<RunAttribute> attributes, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Reads one page of the workflows indexed under <paramref name="key"/> = <paramref name="value"/>, in
+    /// ascending <see cref="Guid.CompareTo(Guid)"/> order of the workflow id (the ordinal order of its
+    /// lowercase "D" string). Keys and values match ordinally and case-sensitively.
+    /// </summary>
+    /// <param name="key">The attribute key.</param>
+    /// <param name="value">The attribute value.</param>
+    /// <param name="after">The last workflow id of the previous page, or null for the first page.</param>
+    /// <param name="limit">The largest page to return, 1 to <see cref="StoreBounds.MaxMonitorPageSize"/>.</param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>Up to <paramref name="limit"/> workflow ids after <paramref name="after"/>; empty past the last.</returns>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="limit"/> is out of range.</exception>
+    ValueTask<IReadOnlyList<Guid>> FindRunsAsync(
+        string key, string value, Guid? after, int limit, CancellationToken cancellationToken = default);
+}
+
+/// <summary>One index row of a run: a key and a value, both compared ordinally and case-sensitively.</summary>
+public sealed record RunAttribute
+{
+    /// <summary>The longest key a store accepts, in characters.</summary>
+    public const int MaxKeyLength = 64;
+
+    /// <summary>The longest value a store accepts, in characters.</summary>
+    public const int MaxValueLength = 128;
+
+    /// <summary>Creates a row.</summary>
+    /// <param name="key">1 to <see cref="MaxKeyLength"/> characters.</param>
+    /// <param name="value">1 to <see cref="MaxValueLength"/> characters.</param>
+    /// <exception cref="ArgumentException">The key or the value is empty or too long.</exception>
+    public RunAttribute(string key, string value)
+    {
+        Key = Require(key, MaxKeyLength, nameof(key));
+        Value = Require(value, MaxValueLength, nameof(value));
+    }
+
+    /// <summary>The attribute key.</summary>
+    public string Key { get; }
+
+    /// <summary>The attribute value.</summary>
+    public string Value { get; }
+
+    private static string Require(string text, int maxLength, string name)
+        => string.IsNullOrEmpty(text) || text.Length > maxLength
+            ? throw new ArgumentException($"A run attribute {name} must be 1 to {maxLength} characters; got {text?.Length ?? 0}.", name)
+            : text;
+}

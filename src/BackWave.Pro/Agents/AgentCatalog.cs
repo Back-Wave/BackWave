@@ -11,12 +11,14 @@ internal sealed class AgentCatalog
 
     public AgentCatalog(string deployment, string queue, IReadOnlyList<(Type AgentType, RegisteredAgent Agent)> agents)
     {
+        RequireIndexValue(deployment, "The deployment id");
         Deployment = deployment;
         Queue = queue;
         _byName = new(StringComparer.Ordinal);
         _byType = [];
         foreach (var (type, agent) in agents)
         {
+            RequireIndexValue(agent.Definition.Name, "The agent name");
             if (!_byName.TryAdd(agent.Definition.Name, agent))
             {
                 throw new InvalidOperationException(
@@ -38,9 +40,24 @@ internal sealed class AgentCatalog
         => _byType.GetValueOrDefault(typeof(TAgent)) as RegisteredAgent<TState>
            ?? throw new InvalidOperationException($"Agent {typeof(TAgent).Name} is not registered. Add it with UseAgents(a => a.Add<{typeof(TAgent).Name}>(...)).");
 
-    public static InvalidOperationException MissingCapability(IJobStore store) => new(
-        $"BackWave Agents needs a store that keeps state blobs, and {store.GetType().Name} does not. " +
-        $"Use a store that implements {nameof(IStateBlobStore)}.");
+    public static bool HasCapabilities(IJobStore store) => store is IStateBlobStore and IRunIndexStore;
+
+    public static InvalidOperationException MissingCapability(IJobStore store)
+    {
+        string?[] missing = [store is IStateBlobStore ? null : nameof(IStateBlobStore), store is IRunIndexStore ? null : nameof(IRunIndexStore)];
+        return new(
+            $"BackWave Agents needs a store that keeps state blobs and indexes runs, and {store.GetType().Name} does not " +
+            $"implement {string.Join(" or ", missing.OfType<string>())}. Use a store that implements both.");
+    }
+
+    private static void RequireIndexValue(string value, string what)
+    {
+        if (!ScopeAttributes.IsValue(value))
+        {
+            throw new InvalidOperationException(
+                $"{what} '{value}' cannot index a run. It must be 1 to {ScopeAttributes.MaxValueLength} visible ASCII characters, with no space.");
+        }
+    }
 }
 
 /// <summary>Mints the random identities of a new run. Tests replace it to make a run predictable.</summary>
