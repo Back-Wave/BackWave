@@ -549,7 +549,7 @@ public sealed class InMemoryJobStore(
                     workflow,
                     jobExists: id => _jobs.ContainsKey(id) || memoryTransaction.HasPending(id),
                     workflowExists: id => _workflows.ContainsKey(id) || memoryTransaction.HasPendingWorkflow(id),
-                    existingMembers: EmptyGuidSet);
+                    isExistingMember: static _ => false);
                 if (result == WorkflowEnqueueResult.Ok)
                 {
                     memoryTransaction.AddPendingWorkflow(workflow, now);
@@ -563,7 +563,7 @@ public sealed class InMemoryJobStore(
         lock (_gate)
         {
             var result = ValidateWorkflowLocked(
-                workflow, jobExists: _jobs.ContainsKey, workflowExists: _workflows.ContainsKey, existingMembers: EmptyGuidSet);
+                workflow, jobExists: _jobs.ContainsKey, workflowExists: _workflows.ContainsKey, isExistingMember: static _ => false);
             if (result != WorkflowEnqueueResult.Ok)
             {
                 return ValueTask.FromResult(result);
