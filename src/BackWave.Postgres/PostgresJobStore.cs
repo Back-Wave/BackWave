@@ -2721,16 +2721,16 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
             return WorkflowEnqueueResult.EmptyWorkflow;
         }
 
-        var workflowExists = await WorkflowExistsAsync(connection, transaction, workflow.WorkflowId, cancellationToken)
-            .ConfigureAwait(false);
         if (workflow.IsAppend)
         {
-            if (!workflowExists)
+            var target = await LockAppendTargetAsync(connection, transaction, workflow.WorkflowId, cancellationToken)
+                .ConfigureAwait(false);
+            if (target != WorkflowEnqueueResult.Ok)
             {
-                return WorkflowEnqueueResult.WorkflowNotFound; // nothing to append to
+                return target;
             }
         }
-        else if (workflowExists)
+        else if (await WorkflowExistsAsync(connection, transaction, workflow.WorkflowId, cancellationToken).ConfigureAwait(false))
         {
             return WorkflowEnqueueResult.DuplicateWorkflow;
         }
@@ -2859,6 +2859,35 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
         }
 
         return WorkflowEnqueueResult.Ok;
+    }
+
+    // The share lock orders the append against a cancel mark until the append commits.
+    private async ValueTask<WorkflowEnqueueResult> LockAppendTargetAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid workflowId, CancellationToken cancellationToken)
+    {
+        await using var command = Cmd(
+            "SELECT cancelled_at FROM backwave.workflows WHERE workflow_id = @id FOR SHARE", connection, transaction);
+        command.Parameters.AddWithValue("id", workflowId);
+        return await command.ExecuteScalarCountedAsync(cancellationToken).ConfigureAwait(false) switch
+        {
+            null => WorkflowEnqueueResult.WorkflowNotFound,
+            DBNull => WorkflowEnqueueResult.Ok,
+            _ => WorkflowEnqueueResult.WorkflowCancelled,
+        };
+    }
+
+    /// <inheritdoc/>
+    public async ValueTask<bool> MarkWorkflowCancelledAsync(
+        Guid workflowId, DateTimeOffset now, CancellationToken cancellationToken = default)
+    {
+        await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
+        await using var connection = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var command = Cmd(
+            "UPDATE backwave.workflows SET cancelled_at = COALESCE(cancelled_at, @now) WHERE workflow_id = @id",
+            connection);
+        command.Parameters.AddWithValue("id", workflowId);
+        command.Parameters.AddWithValue("now", now.ToUniversalTime());
+        return await command.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false) == 1;
     }
 
     private async ValueTask<bool> WorkflowExistsAsync(
