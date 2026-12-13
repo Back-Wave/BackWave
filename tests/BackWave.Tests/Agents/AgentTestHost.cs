@@ -11,9 +11,9 @@ internal sealed class AgentTestHost
 {
     public static readonly TimeSpan LeaseDuration = TimeSpan.FromSeconds(30);
 
-    public AgentTestHost(IAgentEntropy? entropy = null, int maxAttempts = 3)
+    public AgentTestHost(IAgentEntropy? entropy = null, int maxAttempts = 3, StoreBounds? bounds = null)
     {
-        var services = new ServiceCollection().AddSingleton<NodeLog>();
+        var services = new ServiceCollection().AddSingleton<NodeLog>().AddSingleton<ManualClock>();
         if (entropy is not null)
         {
             services.AddSingleton(entropy);
@@ -23,12 +23,18 @@ internal sealed class AgentTestHost
             .Add<RouteAgent>(o => o.Json(AgentTestJson.Default))
             .Add<BigAgent>(o => o.Json(AgentTestJson.Default))
             .Add<RefuseAgent>(o => o.Json(AgentTestJson.Default))
-            .Add<FlipAgent>(o => o.Json(AgentTestJson.Default)));
+            .Add<FlipAgent>(o => o.Json(AgentTestJson.Default))
+            .Add<SurveyAgent>(o => o.Json(AgentTestJson.Default))
+            .Add<WanderingSurveyAgent>(o => o.Json(AgentTestJson.Default))
+            .Add<SleeperAgent>(o => o.Json(AgentTestJson.Default))
+            .Add<SecondThoughtsAgent>(o => o.Json(AgentTestJson.Default))
+            .Add<SlowSleeperAgent>(o => o.Json(AgentTestJson.Default)));
         Services = services.BuildServiceProvider();
         Registry = new JobRegistry(Services.GetServices<JobRegistration>());
         Harness = new BackWaveHarness(Registry, Services, new BackWaveHarnessOptions
         {
             RetryPolicy = new Core.RetryPolicy { MaxAttempts = maxAttempts },
+            Bounds = bounds,
         });
         Agents = Harness.Client.Agents(Services);
     }
@@ -50,7 +56,7 @@ internal sealed class AgentTestHost
     /// Claims the run's due slot as another worker and runs one attempt of it to the end of its handler,
     /// without reporting the outcome: the worker that would report it was killed, or it lost its lease.
     /// </summary>
-    public async Task<OrphanAttempt> RunAttemptWithoutOutcomeAsync(string workerId)
+    public async Task<OrphanAttempt> RunAttemptWithoutOutcomeAsync(string workerId, TimeProvider? clock = null)
     {
         var claimed = await Harness.Store.ClaimAsync(
             new ClaimRequest(workerId, ["default"], 1, LeaseDuration, Harness.Now));
@@ -65,7 +71,7 @@ internal sealed class AgentTestHost
             Registry = Registry,
             RunningWireName = job.WireName,
             Store = Harness.Store,
-            Clock = Harness.Client.Clock,
+            Clock = clock ?? Harness.Client.Clock,
             WorkflowId = job.WorkflowId,
         };
         using (var scope = Services.CreateScope())
@@ -95,4 +101,14 @@ internal sealed class FixedEntropy : IAgentEntropy
     public Guid NewRootSlotId() => RootSlotId;
 
     public byte[] NewRunKey() => RunKey;
+}
+
+/// <summary>A clock that moves only when a test or a node moves it.</summary>
+public sealed class ManualClock : TimeProvider
+{
+    public DateTimeOffset Now { get; set; }
+
+    public void Advance(TimeSpan by) => Now += by;
+
+    public override DateTimeOffset GetUtcNow() => Now;
 }

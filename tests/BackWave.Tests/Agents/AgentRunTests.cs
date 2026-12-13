@@ -1,9 +1,7 @@
-using System.Data.Common;
 using System.Text;
 using System.Text.Json;
 using BackWave.Pro.Agents;
 using BackWave.Storage;
-using Microsoft.Extensions.DependencyInjection;
 
 namespace BackWave.Tests.Agents;
 
@@ -48,7 +46,7 @@ public sealed class AgentRunTests
 
         var lost = await host.RunAttemptWithoutOutcomeAsync("lost-worker");
         var successor = AgentRuns.Successor(
-            lost.Job.JobId, AgentSlot.RawSeed(lost.Job.Payload), "default", host.Harness.Now);
+            lost.Job.JobId, AgentSlot.RawSeed(lost.Job.Payload), "default", JobTags.Empty, host.Harness.Now);
         var retried = await host.Harness.Store.EnqueueWorkflowAsync(
             new WorkflowDefinition { WorkflowId = runId, Members = [successor], IsAppend = true }, host.Harness.Now);
         Assert.Equal(WorkflowEnqueueResult.DuplicateMember, retried);
@@ -158,24 +156,6 @@ public sealed class AgentRunTests
             Assert.NotEqual(orphan, committed switch { SlotOutput.Continued c => c.State, SlotOutput.Completed c => c.State, _ => default });
         }
         Assert.NotNull(await blobs.GetStateBlobAsync(runId, orphan.Bytes));
-    }
-
-    [Fact]
-    public async Task AStartWhoseStatePutFails_EndsItsRootSoNothingRuns()
-    {
-        var host = new AgentTestHost();
-        var store = new FaultedPutStore(host.Harness.Store);
-        var agents = new AgentClient(
-            store, host.Harness.Client.Clock, host.Services.GetRequiredService<AgentCatalog>(), new FixedEntropy());
-
-        await Assert.ThrowsAsync<IOException>(() => agents.StartAsync<ResearchAgent, ResearchState>(Objective).AsTask());
-        await host.DrainAsync();
-
-        var runId = new FixedEntropy().RunId;
-        var root = Assert.Single(await host.SlotsAsync(runId));
-        Assert.Equal(JobState.Cancelled, root.State);
-        Assert.Empty(host.Log.Runs);
-        Assert.Equal(WorkflowStatus.Cancelled, (await host.Harness.Store.GetWorkflowAsync(runId))!.Status);
     }
 
     [Fact]
@@ -291,12 +271,10 @@ public sealed class AgentRunTests
     {
         var agent = (RegisteredAgent<RouteState>)RouteAgent.Definition.Bind(AgentTestJson.Default);
 
-        Assert.Throws<NotSupportedException>(() => agent.Lower(new NodeResult<RouteState>.FanOut()));
-        Assert.Throws<NotSupportedException>(() => agent.Lower(new NodeResult<RouteState>.Delay()));
-        Assert.Throws<NotSupportedException>(() => agent.Lower(new NodeResult<RouteState>.Suspend()));
-        Assert.Throws<NotSupportedException>(() => agent.Lower(new NodeResult<RouteState>.StartChild()));
-        Assert.Throws<NotSupportedException>(() => agent.Lower(new NodeResult<RouteState>.Effect()));
-        Assert.Throws<InvalidOperationException>(() => agent.Lower(new NodeResult<RouteState>.Continue("Nowhere", new RouteState("x"))));
+        Assert.Throws<NotSupportedException>(() => agent.Lower(new NodeResult<RouteState>.Suspend(), DateTimeOffset.UnixEpoch));
+        Assert.Throws<NotSupportedException>(() => agent.Lower(new NodeResult<RouteState>.StartChild(), DateTimeOffset.UnixEpoch));
+        Assert.Throws<NotSupportedException>(() => agent.Lower(new NodeResult<RouteState>.Effect(), DateTimeOffset.UnixEpoch));
+        Assert.Throws<InvalidOperationException>(() => agent.Lower(new NodeResult<RouteState>.Continue("Nowhere", new RouteState("x")), DateTimeOffset.UnixEpoch));
     }
 
     [Fact]
@@ -320,18 +298,6 @@ public sealed class AgentRunTests
         Assert.Equal(default(StateAddress).GetHashCode(), default(StateAddress).GetHashCode());
         Assert.Equal(default, default(StateAddress));
         Assert.NotEqual(address, default);
-    }
-
-    private sealed class FaultedPutStore(IJobStore inner) : DelegatingJobStore(inner), IStateBlobStore
-    {
-        public ValueTask<StateBlobPutResult> PutStateBlobAsync(
-            Guid workflowId, ReadOnlyMemory<byte> address, ReadOnlyMemory<byte> content,
-            DbTransaction? transaction = null, CancellationToken cancellationToken = default)
-            => throw new IOException("the connection dropped before the state was stored");
-
-        public ValueTask<ReadOnlyMemory<byte>?> GetStateBlobAsync(
-            Guid workflowId, ReadOnlyMemory<byte> address, CancellationToken cancellationToken = default)
-            => ((IStateBlobStore)Inner).GetStateBlobAsync(workflowId, address, cancellationToken);
     }
 
     private static SlotOutput Decode(ReadOnlyMemory<byte> output)

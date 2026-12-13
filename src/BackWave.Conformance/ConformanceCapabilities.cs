@@ -99,4 +99,13 @@ public enum ConformanceCapabilities
     /// that does not implement the interface leaves it undeclared, and the clauses are skipped.
     /// </summary>
     StateBlobs = 1 << 11,
+
+    /// <summary>
+    /// The store implements <see cref="IRunIndexStore"/>. Declaring it proves a run start writes its
+    /// workflow, initial state blob, and index rows together or not at all, the lookup by key and value is
+    /// exact and pages in order with no duplicate and no gap, and the rows are deleted with the workflow's
+    /// last member. A store that does not implement the interface leaves it undeclared, and the clauses are
+    /// skipped.
+    /// </summary>
+    RunIndex = 1 << 12,
 }

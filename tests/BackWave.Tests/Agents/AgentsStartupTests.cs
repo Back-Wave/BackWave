@@ -20,7 +20,40 @@ public sealed class AgentsStartupTests
     }
 
     [Fact]
-    public async Task HostStart_Succeeds_WhenTheStoreKeepsStateBlobs()
+    public async Task HostStart_Fails_WhenTheStoreIndexesNoRuns()
+    {
+        using var host = BuildHost(new BlobsOnlyStore(new InMemoryJobStore()));
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => host.StartAsync());
+
+        Assert.Contains(nameof(IRunIndexStore), error.Message);
+        Assert.DoesNotContain(nameof(IStateBlobStore), error.Message);
+    }
+
+    [Fact]
+    public void ADeploymentIdThatCannotIndexARun_IsRejected()
+    {
+        var error = Assert.Throws<InvalidOperationException>(() => new ServiceCollection().UseAgents(a =>
+        {
+            a.DeploymentId = "blue green";
+            a.Add<BigAgent>(o => o.Json(AgentTestJson.Default));
+        }));
+
+        Assert.Contains("blue green", error.Message);
+    }
+
+    [Fact]
+    public async Task HostStart_Fails_WhenTheStoreCannotGateAJoinOnEveryBranch()
+    {
+        using var host = BuildHost(new InMemoryJobStore(new StoreBounds { MaxParentsPerJob = NodeResult<object>.FanOut.MaxBranches - 1 }));
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => host.StartAsync());
+
+        Assert.Contains(nameof(StoreBounds.MaxParentsPerJob), error.Message);
+    }
+
+    [Fact]
+    public async Task HostStart_Succeeds_WhenTheStoreKeepsStateBlobsAndIndexesRuns()
     {
         using var host = BuildHost(new InMemoryJobStore());
 
@@ -44,6 +77,18 @@ public sealed class AgentsStartupTests
         var error = Assert.Throws<InvalidOperationException>(
             () => new ServiceCollection().UseAgents(a => a.Add<BigAgent>(o => o.Json(AgentJson.Default))));
         Assert.Contains(nameof(BigState), error.Message);
+    }
+
+    private sealed class BlobsOnlyStore(InMemoryJobStore memory) : DelegatingJobStore(memory), IStateBlobStore
+    {
+        public ValueTask<StateBlobPutResult> PutStateBlobAsync(
+            Guid workflowId, ReadOnlyMemory<byte> address, ReadOnlyMemory<byte> content,
+            System.Data.Common.DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            => memory.PutStateBlobAsync(workflowId, address, content, transaction, cancellationToken);
+
+        public ValueTask<ReadOnlyMemory<byte>?> GetStateBlobAsync(
+            Guid workflowId, ReadOnlyMemory<byte> address, CancellationToken cancellationToken = default)
+            => memory.GetStateBlobAsync(workflowId, address, cancellationToken);
     }
 
     private static IHost BuildHost(IJobStore store) => new HostBuilder()

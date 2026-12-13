@@ -14,6 +14,7 @@ public sealed class InMemoryTransaction : DbTransaction
     private readonly List<(WorkflowDefinition Def, DateTimeOffset Now)> _pendingWorkflows = [];
     private readonly List<PendingReschedule> _pendingReschedules = [];
     private readonly List<PendingStateBlob> _pendingStateBlobs = [];
+    private readonly List<PendingRunIndex> _pendingRunIndexes = [];
     private bool _completed;
 
     internal InMemoryTransaction(InMemoryJobStore store) => Store = store;
@@ -64,16 +65,23 @@ public sealed class InMemoryTransaction : DbTransaction
         _pendingStateBlobs.Add(blob);
     }
 
+    internal void AddPendingRunIndex(PendingRunIndex run)
+    {
+        ThrowIfCompleted();
+        _pendingRunIndexes.Add(run);
+    }
+
     /// <inheritdoc/>
     public override void Commit()
     {
         ThrowIfCompleted();
-        Store.CommitTransaction(_pending, _pendingWorkflows, _pendingReschedules, PendingJobs, _pendingStateBlobs);
+        Store.CommitTransaction(_pending, _pendingWorkflows, _pendingReschedules, PendingJobs, _pendingStateBlobs, _pendingRunIndexes);
         _completed = true;
         _pending.Clear();
         _pendingWorkflows.Clear();
         _pendingReschedules.Clear();
         _pendingStateBlobs.Clear();
+        _pendingRunIndexes.Clear();
     }
 
     /// <inheritdoc/>
@@ -85,6 +93,7 @@ public sealed class InMemoryTransaction : DbTransaction
         _pendingWorkflows.Clear();
         _pendingReschedules.Clear();
         _pendingStateBlobs.Clear();
+        _pendingRunIndexes.Clear();
     }
 
     /// <inheritdoc/>
@@ -116,3 +125,6 @@ internal readonly record struct PendingReschedule(
 
 /// <summary>One state blob put buffered in an <see cref="InMemoryTransaction"/> until it commits.</summary>
 internal readonly record struct PendingStateBlob(Guid WorkflowId, string Address, byte[] Content);
+
+/// <summary>One run's index rows buffered in an <see cref="InMemoryTransaction"/> until it commits.</summary>
+internal readonly record struct PendingRunIndex(Guid WorkflowId, RunAttribute[] Attributes);

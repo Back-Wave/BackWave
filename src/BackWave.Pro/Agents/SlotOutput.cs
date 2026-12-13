@@ -3,21 +3,44 @@ using System.Text.Json.Serialization;
 namespace BackWave.Pro.Agents;
 
 /// <summary>
-/// What a slot committed as its Job Output: the node it ran and that node's decision. The state goes by
-/// address. The successor and the run status are read only from this committed output.
+/// What a slot committed as its Job Output: the node it ran and that node's decision, or what a
+/// pass-through slot appended. States go by address. The successors and the run status are read only from
+/// this committed output.
 /// </summary>
 [JsonPolymorphic(TypeDiscriminatorPropertyName = "kind")]
 [JsonDerivedType(typeof(Continued), "continued")]
 [JsonDerivedType(typeof(Completed), "completed")]
 [JsonDerivedType(typeof(Failed), "failed")]
-internal abstract record SlotOutput(string Node)
+[JsonDerivedType(typeof(FannedOut), "fannedOut")]
+[JsonDerivedType(typeof(Delayed), "delayed")]
+[JsonDerivedType(typeof(Forked), "forked")]
+[JsonDerivedType(typeof(Released), "released")]
+internal abstract record SlotOutput
 {
-    /// <summary>The run goes on at <paramref name="Next"/> with the state at <paramref name="State"/>.</summary>
-    public sealed record Continued(string Node, string Next, StateAddress State) : SlotOutput(Node);
+    /// <summary><paramref name="Node"/> continued the run at <paramref name="Next"/> with the state at <paramref name="State"/>.</summary>
+    public sealed record Continued(string Node, string Next, StateAddress State) : SlotOutput;
 
-    /// <summary>The run ended with the state at <paramref name="State"/>.</summary>
-    public sealed record Completed(string Node, StateAddress State) : SlotOutput(Node);
+    /// <summary><paramref name="Node"/> ended the run, or its branch, with the state at <paramref name="State"/>.</summary>
+    public sealed record Completed(string Node, StateAddress State) : SlotOutput;
 
-    /// <summary>The run failed for <paramref name="Reason"/>. <paramref name="State"/> is the state the node received.</summary>
-    public sealed record Failed(string Node, StateAddress State, string Reason) : SlotOutput(Node);
+    /// <summary><paramref name="Node"/> failed the run, or its branch, for <paramref name="Reason"/>. <paramref name="State"/> is the state it received.</summary>
+    public sealed record Failed(string Node, StateAddress State, string Reason) : SlotOutput;
+
+    /// <summary><paramref name="Node"/> fanned out to <paramref name="Branches"/>, joined at <paramref name="Then"/>.</summary>
+    public sealed record FannedOut(string Node, IReadOnlyList<BranchRoute> Branches, Route Then) : SlotOutput;
+
+    /// <summary><paramref name="Node"/> delayed the run until <paramref name="Until"/>, then <paramref name="Then"/>.</summary>
+    public sealed record Delayed(string Node, DateTimeOffset Until, Route Then) : SlotOutput;
+
+    /// <summary>A pass-through slot appended the branches and the join of a fan-out.</summary>
+    public sealed record Forked(IReadOnlyList<BranchRoute> Branches, Route Then) : SlotOutput;
+
+    /// <summary>A pass-through slot appended the delayed successor that runs <paramref name="Then"/>.</summary>
+    public sealed record Released(Route Then) : SlotOutput;
 }
+
+/// <summary>A node to run and the address of the state it receives.</summary>
+internal sealed record Route(string Node, StateAddress State);
+
+/// <summary>A fan-out branch: its name, and the node and state it starts with.</summary>
+internal sealed record BranchRoute(string Name, string Node, StateAddress State);

@@ -9,9 +9,12 @@ public sealed record RouteState(string Path);
 
 public sealed record BigState(string Text);
 
+public sealed record SurveyState(string Source, List<string> Found);
+
 [JsonSerializable(typeof(ResearchState))]
 [JsonSerializable(typeof(RouteState))]
 [JsonSerializable(typeof(BigState))]
+[JsonSerializable(typeof(SurveyState))]
 public partial class AgentTestJson : JsonSerializerContext;
 
 /// <summary>Counts node executions per attempt so a test can see what ran.</summary>
@@ -131,4 +134,127 @@ public partial class FlipAgent(NodeLog log)
         log.Ran(context);
         return Complete(new RouteState("after"));
     }
+}
+
+/// <summary>Searches three sources in parallel, one of which always throws, and merges what each branch reports.</summary>
+[Agent("survey")]
+public partial class SurveyAgent(NodeLog log)
+{
+    [AgentNode(Start = true)]
+    public NodeResult<SurveyState> Plan(SurveyState state) => FanOut(
+        Next.Merge(state),
+        ("web", Next.Search(state with { Source = "web" })),
+        ("docs", Next.Search(state with { Source = "docs" })),
+        ("broken", Next.Explode(state)));
+
+    [AgentNode]
+    public NodeResult<SurveyState> Search(SurveyState state, AgentContext context)
+    {
+        log.Ran(context);
+        return Complete(state with { Found = [$"{state.Source} result"] });
+    }
+
+    [AgentNode]
+    public NodeResult<SurveyState> Explode(SurveyState state, AgentContext context)
+    {
+        log.Ran(context);
+        throw new InvalidOperationException("the search engine is down");
+    }
+
+    [AgentNode]
+    public NodeResult<SurveyState> Merge(SurveyState state, AgentContext context)
+    {
+        log.Ran(context);
+        var outcomes = context.Branches<SurveyState>()!.OrderBy(b => b.Key, StringComparer.Ordinal).Select(b => b.Value switch
+        {
+            BranchOutcome<SurveyState>.Completed c => $"{b.Key}: completed with {string.Join(", ", c.State.Found)}",
+            BranchOutcome<SurveyState>.Failed f => $"{b.Key}: failed ({f.Reason})",
+            BranchOutcome<SurveyState>.Skipped => $"{b.Key}: skipped",
+            _ => throw new InvalidOperationException(),
+        });
+        return Next.Report(state with { Found = [.. outcomes] });
+    }
+
+    [AgentNode]
+    public NodeResult<SurveyState> Report(SurveyState state) => Complete(state);
+}
+
+/// <summary>Fans out to a branch whose node continues instead of ending its branch.</summary>
+[Agent("wandering-survey")]
+public partial class WanderingSurveyAgent
+{
+    [AgentNode(Start = true)]
+    public NodeResult<SurveyState> Plan(SurveyState state) => FanOut(Next.Merge(state), ("lost", Next.Wander(state)));
+
+    [AgentNode]
+    public NodeResult<SurveyState> Wander(SurveyState state) => Next.Merge(state);
+
+    [AgentNode]
+    public NodeResult<SurveyState> Merge(SurveyState state, AgentContext context)
+        => Complete(state with { Found = [.. context.Branches<SurveyState>()!.Select(b => b.Value is BranchOutcome<SurveyState>.Failed f ? f.Reason : "not failed")] });
+}
+
+/// <summary>Waits thirty days, then wakes and completes.</summary>
+[Agent("sleeper")]
+public partial class SleeperAgent(NodeLog log)
+{
+    public static readonly TimeSpan Nap = TimeSpan.FromDays(30);
+
+    [AgentNode(Start = true)]
+    public NodeResult<RouteState> Sleep(RouteState state, AgentContext context)
+    {
+        log.Ran(context);
+        return Delay(Nap, Next.Wake(state with { Path = "slept" }));
+    }
+
+    [AgentNode]
+    public NodeResult<RouteState> Wake(RouteState state, AgentContext context)
+    {
+        log.Ran(context);
+        return Complete(state with { Path = state.Path + " and woke" });
+    }
+}
+
+/// <summary>Fans out or delays on its first attempt, as the state's path names, and completes on a retry.</summary>
+[Agent("second-thoughts")]
+public partial class SecondThoughtsAgent(NodeLog log)
+{
+    [AgentNode(Start = true)]
+    public NodeResult<RouteState> Decide(RouteState state, AgentContext context)
+    {
+        log.Ran(context);
+        return (context.Attempt, state.Path) switch
+        {
+            (1, "fan-out") => FanOut(Next.After(state), ("only", Next.After(state))),
+            (1, _) => Delay(TimeSpan.FromMinutes(5), Next.After(state)),
+            _ => Complete(new RouteState("completed on retry")),
+        };
+    }
+
+    [AgentNode]
+    public NodeResult<RouteState> After(RouteState state, AgentContext context)
+    {
+        log.Ran(context);
+        return Complete(new RouteState("after"));
+    }
+}
+
+/// <summary>Works for ten minutes of the clock, then delays the run for an hour. Its first wake fails.</summary>
+[Agent("slow-sleeper")]
+public partial class SlowSleeperAgent(ManualClock clock)
+{
+    public static readonly TimeSpan Work = TimeSpan.FromMinutes(10);
+
+    public static readonly TimeSpan Nap = TimeSpan.FromHours(1);
+
+    [AgentNode(Start = true)]
+    public NodeResult<RouteState> Sleep(RouteState state)
+    {
+        clock.Advance(Work);
+        return Delay(Nap, Next.Wake(state));
+    }
+
+    [AgentNode]
+    public NodeResult<RouteState> Wake(RouteState state, AgentContext context)
+        => context.Attempt == 1 ? throw new InvalidOperationException("the first wake fails") : Complete(state);
 }

@@ -15,7 +15,7 @@ public static class AgentsServiceCollectionExtensions
     /// <summary>
     /// Registers the agents of this host, the <c>agent-slot</c> job that runs their nodes, and
     /// <see cref="IAgentClient"/>. Call it once, next to <c>AddBackWave</c>. The host fails to start when
-    /// the configured store does not keep state blobs.
+    /// the configured store does not keep state blobs and index runs.
     /// </summary>
     /// <param name="services">The service collection.</param>
     /// <param name="configure">Adds the agents.</param>
@@ -122,11 +122,25 @@ public sealed class AgentOptions
     }
 }
 
-/// <summary>Fails host start, before any worker starts, when the store does not keep state blobs.</summary>
+/// <summary>
+/// Fails host start, before any worker starts, when the store lacks an Agents capability or cannot gate a
+/// join on every branch of the largest fan-out.
+/// </summary>
 internal sealed class AgentsStartupCheck(IJobStore store) : IHostedLifecycleService
 {
     public Task StartingAsync(CancellationToken cancellationToken)
-        => store is IStateBlobStore ? Task.CompletedTask : throw AgentCatalog.MissingCapability(store);
+    {
+        if (!AgentCatalog.HasCapabilities(store))
+        {
+            throw AgentCatalog.MissingCapability(store);
+        }
+        const int maxBranches = NodeResult<object>.FanOut.MaxBranches;
+        return store.Bounds.MaxParentsPerJob >= maxBranches
+            ? Task.CompletedTask
+            : throw new InvalidOperationException(
+                $"BackWave Agents gates a fan-out's join on up to {maxBranches} branches, and {store.GetType().Name} allows " +
+                $"{store.Bounds.MaxParentsPerJob} parents per job. Set its MaxParentsPerJob to {maxBranches} or more.");
+    }
 
     public Task StartAsync(CancellationToken cancellationToken) => Task.CompletedTask;
 
