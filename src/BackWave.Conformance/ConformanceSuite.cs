@@ -6968,6 +6968,62 @@ public abstract partial class ConformanceSuite
     }
 
     /// <summary>
+    /// Certifies that the retention sweep never deletes a workflow row that a concurrent append is
+    /// committing a job into: when an append into a drained workflow races the sweep, either the append
+    /// commits and the workflow survives with its new member, or the sweep wins and the append returns
+    /// WorkflowNotFound. No job is left pointing at a missing workflow.
+    /// </summary>
+    [Fact]
+    public async Task Clause_Workflow_Retention_RacingAnAppend_LeavesNoJobPointingAtAMissingWorkflow()
+    {
+        var parked = await ParkedWorkflowCreateStoreAsync(CreateInterleavingStoreAsync);
+        if (!Provided(ConformanceCapabilities.ForcedInterleaving, parked, nameof(CreateInterleavingStoreAsync)))
+        {
+            return; // race not simulable on this store (see CreateInterleavingStoreAsync)
+        }
+        var (appender, arrived, release) = parked.Value;
+        var store = await CreateStoreAsync(); // truncates for a clean slate, then reads back the same DB
+
+        // A drained workflow whose only member succeeded at T0, so a sweep at T0 purges it whole.
+        var workflowId = Guid.NewGuid();
+        await store.EnqueueWorkflowAsync(Workflow(workflowId, [WorkflowMember()]), T0);
+        var claim = Assert.Single(await ClaimAsync(store, T0));
+        await store.ReportOutcomeAsync(claim.JobId, "w1", claim.Attempt, new JobOutcome.Success(), T0);
+
+        // Park the append past its read of the workflow row, then run the sweep while it is parked.
+        var appended = WorkflowMember("appended");
+        var appendTask = Task.Run(async () =>
+            await appender.EnqueueWorkflowAsync(Workflow(workflowId, [appended], isAppend: true), T0));
+        await arrived.WaitAsync();
+        var purgeTask = Task.Run(async () =>
+            await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0, maxJobs: 32));
+        await Task.WhenAny(purgeTask, Task.Delay(PurgeAppendRaceWindow));
+
+        release.SetResult();
+        var appendResult = await appendTask;
+        await purgeTask;
+
+        var job = await store.GetJobAsync(appended.JobId);
+        var workflow = await store.GetWorkflowAsync(workflowId);
+        if (appendResult == WorkflowEnqueueResult.Ok)
+        {
+            Assert.Equal(workflowId, job?.WorkflowId);
+            Assert.True(workflow is not null, "the sweep deleted a workflow row that an append committed a job into");
+            Assert.Contains(workflow!.Members, m => m.JobId == appended.JobId);
+        }
+        else
+        {
+            Assert.Equal(WorkflowEnqueueResult.WorkflowNotFound, appendResult);
+            Assert.Null(job);
+            Assert.Null(workflow);
+        }
+    }
+
+    // How long the race clause gives a sweep to finish while an append is parked. A sweep that waits on
+    // the append's lock is still waiting when the append is released, which is the window the race needs.
+    private static readonly TimeSpan PurgeAppendRaceWindow = TimeSpan.FromSeconds(2);
+
+    /// <summary>
     /// Certifies that a drained workflow is purged whole under its worst member's class: with one
     /// dead-lettered and one succeeded member, the succeeded-or-cancelled pass leaves both members
     /// even past the drain instant, and the dead-lettered-or-quarantined pass removes both members
