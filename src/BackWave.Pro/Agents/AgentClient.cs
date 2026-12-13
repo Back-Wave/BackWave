@@ -13,6 +13,10 @@ public interface IAgentClient
     /// <param name="options">Who starts the run and what it is about, or null.</param>
     /// <param name="cancellationToken">Cancels the start.</param>
     /// <returns>The new run's id.</returns>
+    /// <exception cref="AgentStartRefusedException">
+    /// A cancel, quarantine, disable, or drain control matches the run. The controls are read fresh, not from
+    /// this process's copy. Nothing of the run is stored.
+    /// </exception>
     /// <exception cref="InvalidOperationException">
     /// The agent is not registered, the store lacks an Agents capability, or the store rejected the run.
     /// Nothing of the run is stored.
@@ -120,8 +124,11 @@ public enum AgentRunStatus
     /// <summary>A node failed the run, or a node kept failing until its attempts ran out.</summary>
     Failed,
 
-    /// <summary>A node of the run was cancelled.</summary>
+    /// <summary>A node of the run was cancelled, or a cancel control ended the run.</summary>
     Cancelled,
+
+    /// <summary>A drain control ended the run before its next node.</summary>
+    Drained,
 }
 
 /// <summary>Why a run waits.</summary>
@@ -194,10 +201,16 @@ internal sealed class AgentClient(IJobStore store, TimeProvider clock, AgentCata
         var runKey = entropy.NewRunKey();
         var stateBytes = agent.Serialize(state);
         var definition = agent.Definition;
+        var controls = await ((IAgentControlStore)store).ReadControlsAsync(cancellationToken).ConfigureAwait(false);
         var seed = new AgentSeed(
             runId, definition.Name, definition.Version, catalog.Deployment, definition.Name,
-            options?.Principal, options?.Subject, options?.Attributes ?? ScopeAttributes.Empty, StartEpoch: 0, now, runKey,
+            options?.Principal, options?.Subject, options?.Attributes ?? ScopeAttributes.Empty, controls.Epoch, now, runKey,
             StateAddress.Of(runKey, stateBytes));
+        var decision = AgentControlRules.Decide(ControlPoint.RunStart, AgentRuns.Subject(seed, null, null), controls.Active);
+        if (decision.Mode != AgentControlMode.Proceed)
+        {
+            throw new AgentStartRefusedException(definition.Name, decision);
+        }
         var rawSeed = JsonSerializer.SerializeToUtf8Bytes(seed, AgentJson.Default.AgentSeed);
 
         var root = new NewJob(entropy.NewRootSlotId(), AgentSlot.WireName, AgentSlot.Payload(null, rawSeed), catalog.Queue, now)

@@ -13,9 +13,11 @@ namespace BackWave.Pro.Agents;
 public static class AgentsServiceCollectionExtensions
 {
     /// <summary>
-    /// Registers the agents of this host, the <c>agent-slot</c> job that runs their nodes, and
-    /// <see cref="IAgentClient"/>. Call it once, next to <c>AddBackWave</c>. The host fails to start when
-    /// the configured store does not keep state blobs, index runs, and keep a signal inbox.
+    /// Registers the agents of this host, the <c>agent-slot</c> job that runs their nodes, the
+    /// <c>agent-control-sweep</c> job that cancels the runs of a cancel control, an hourly cleanup of the
+    /// controls of runs that are gone, and <see cref="IAgentClient"/>. Call it once, next to
+    /// <c>AddBackWave</c>. The host fails to start when the configured store does not keep state blobs,
+    /// index runs, keep a signal inbox, and keep controls.
     /// </summary>
     /// <param name="services">The service collection.</param>
     /// <param name="configure">Adds the agents.</param>
@@ -52,8 +54,18 @@ public static class AgentsServiceCollectionExtensions
             Serialize = job => JsonSerializer.SerializeToUtf8Bytes((AgentSlot)job, AgentJson.Default.AgentSlot),
             Execute = (sp, job, context, ct) => sp.GetRequiredService<AgentSlotRunner>().RunAsync(sp, (AgentSlot)job, context, ct),
         });
+        services.AddSingleton(new JobRegistration
+        {
+            WireName = AgentControlSweep.WireName,
+            JobType = typeof(AgentControlSweep),
+            Queue = catalog.Queue,
+            Deserialize = payload => JsonSerializer.Deserialize(payload.Span, AgentJson.Default.AgentControlSweep)!,
+            Serialize = job => AgentControlSweep.Payload((AgentControlSweep)job),
+            Execute = (_, job, context, ct) => ((AgentControlSweep)job).RunAsync(context, catalog.Queue, ct),
+        });
         services.AddSingleton<IAgentClient>(sp => sp.GetRequiredService<BackWaveClient>().Agents(sp));
         services.AddSingleton<IHostedService, AgentsStartupCheck>();
+        services.AddSingleton<IHostedService, AgentControlCleanup>();
         return services;
     }
 
@@ -88,6 +100,12 @@ public sealed class AgentsBuilder
     /// </summary>
     public Func<AgentSignalRequest, CancellationToken, ValueTask<bool>>? CheckSignal { get; set; }
 
+    /// <summary>
+    /// The gates of the <see cref="AgentOperator"/> calls. Every gate denies until it is set, so an operator
+    /// call does nothing until the app allows it.
+    /// </summary>
+    public AgentControlGates Controls { get; } = new();
+
     /// <summary>Adds an agent class. Its constructor dependencies resolve from DI, once per node attempt.</summary>
     /// <typeparam name="TAgent">An <see cref="AgentAttribute"/> class.</typeparam>
     /// <param name="configure">Sets the agent's state serializer.</param>
@@ -111,7 +129,7 @@ public sealed class AgentsBuilder
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(DeploymentId);
         ArgumentException.ThrowIfNullOrWhiteSpace(Queue);
-        return new AgentCatalog(DeploymentId, Queue, _agents, CheckSignal);
+        return new AgentCatalog(DeploymentId, Queue, _agents, CheckSignal, Controls);
     }
 }
 
@@ -159,4 +177,24 @@ internal sealed class AgentsStartupCheck(IJobStore store) : IHostedLifecycleServ
     public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
 
     public Task StoppedAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+}
+
+/// <summary>Deletes, once an hour, the run and execution controls whose run is gone. Control rows outlive their runs.</summary>
+internal sealed class AgentControlCleanup(IJobStore store) : BackgroundService
+{
+    public static readonly TimeSpan Interval = TimeSpan.FromHours(1);
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        if (store is not IAgentControlStore controls)
+        {
+            return;
+        }
+        using var timer = new PeriodicTimer(Interval);
+        do
+        {
+            await controls.DeleteOrphanedControlsAsync(stoppingToken).ConfigureAwait(false);
+        }
+        while (await timer.WaitForNextTickAsync(stoppingToken).ConfigureAwait(false));
+    }
 }

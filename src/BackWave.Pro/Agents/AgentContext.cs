@@ -26,6 +26,12 @@ public sealed class AgentContext(Guid runId, Guid executionId, int attempt, stri
     /// <summary>Signaled when the attempt should stop.</summary>
     public CancellationToken CancellationToken { get; } = cancellationToken;
 
+    /// <summary>
+    /// The capabilities the controls took away from this run when the node started, sorted. <c>*</c> stands
+    /// for every capability.
+    /// </summary>
+    public IReadOnlyList<string> Revoked { get; internal init; } = [];
+
     internal object? JoinedBranches { get; set; }
 
     internal AgentWake? Wake { get; set; }

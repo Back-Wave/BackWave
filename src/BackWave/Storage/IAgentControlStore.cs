@@ -1,0 +1,212 @@
+using System.Data.Common;
+
+namespace BackWave.Storage;
+
+/// <summary>
+/// An optional store capability (detected at runtime as <c>store is IAgentControlStore</c>, like
+/// <see cref="IRunIndexStore"/>) that keeps the operator controls of BackWave Agents and one control epoch.
+/// <para>
+/// A control is a row that applies one verb at one scope. Every apply and every lift moves the epoch on by
+/// one, in the same transaction, and the row it applies records the epoch it moved to. A process can then
+/// read the epoch alone to learn whether its copy of the active controls is current. Control rows are
+/// operator configuration: deleting a workflow never deletes them. <see cref="DeleteOrphanedControlsAsync"/>
+/// deletes the run and execution rows whose run is gone.
+/// </para>
+/// </summary>
+public interface IAgentControlStore
+{
+    /// <summary>
+    /// Writes <paramref name="control"/> as an active row, moves the epoch on by one, and enqueues
+    /// <paramref name="job"/>, all in one transaction. A repeat of the same control id is harmless.
+    /// </summary>
+    /// <param name="control">The control. Its id is the caller's, so a retry of the same apply writes nothing new.</param>
+    /// <param name="job">A job to enqueue with the row, or null. Not enqueued when the result is not <see cref="ControlApplyResult.Applied"/>.</param>
+    /// <param name="now">The instant the row records as its creation time.</param>
+    /// <param name="transaction">
+    /// Optional. When supplied, the row, the epoch, and the job commit or roll back with the caller's
+    /// transaction, and the result is provisional. A store whose <see cref="IJobStore.SupportsTransactionalEnqueue"/>
+    /// is <c>false</c> rejects a non-null transaction.
+    /// </param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>
+    /// <see cref="ControlApplyResult.Applied"/> when the row was written; <see cref="ControlApplyResult.AlreadyPresent"/>
+    /// when a row with this id and the same content exists; <see cref="ControlApplyResult.Conflict"/> when a
+    /// row with this id has other content. Only <see cref="ControlApplyResult.Applied"/> moves the epoch.
+    /// </returns>
+    /// <exception cref="ArgumentException"><paramref name="transaction"/> is not a transaction of this store.</exception>
+    /// <exception cref="NotSupportedException">
+    /// A <paramref name="transaction"/> was supplied to a store that does not support transactional writes.
+    /// </exception>
+    ValueTask<ControlApplyResult> ApplyControlAsync(
+        NewControl control, NewJob? job, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default);
+
+    /// <summary>Marks an active control lifted by <paramref name="actor"/> and moves the epoch on by one, in one transaction.</summary>
+    /// <param name="controlId">The control to lift.</param>
+    /// <param name="actor">Who lifts it.</param>
+    /// <param name="now">The instant the row records as its lift time.</param>
+    /// <param name="transaction">Optional, as in <see cref="ApplyControlAsync"/>.</param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>
+    /// <see cref="ControlLiftResult.Lifted"/>, or <see cref="ControlLiftResult.AlreadyLifted"/> or
+    /// <see cref="ControlLiftResult.NotFound"/>, which change nothing and leave the epoch where it is.
+    /// </returns>
+    /// <exception cref="ArgumentException"><paramref name="transaction"/> is not a transaction of this store.</exception>
+    /// <exception cref="NotSupportedException">
+    /// A <paramref name="transaction"/> was supplied to a store that does not support transactional writes.
+    /// </exception>
+    ValueTask<ControlLiftResult> LiftControlAsync(
+        Guid controlId, string actor, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default);
+
+    /// <summary>Reads the epoch and every active control in one consistent read.</summary>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>The epoch and the rows that were active at it, in no particular order.</returns>
+    ValueTask<ControlSet> ReadControlsAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>Reads the epoch alone: 0 before the first apply, then one more for every apply and lift.</summary>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>The current epoch.</returns>
+    ValueTask<long> ReadControlEpochAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>Reads one control, active or lifted.</summary>
+    /// <param name="controlId">The control to read.</param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>The row, or null when no row has this id.</returns>
+    ValueTask<ControlRow?> GetControlAsync(Guid controlId, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Deletes every run-level row whose workflow no longer exists and every execution-level row whose job
+    /// no longer exists, active or lifted. Rows at any other scope are kept. It does not move the epoch: a
+    /// deleted row matched nothing that still runs.
+    /// </summary>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>How many rows were deleted.</returns>
+    ValueTask<int> DeleteOrphanedControlsAsync(CancellationToken cancellationToken = default);
+}
+
+/// <summary>The five control verbs, from the most restrictive mode to the one that never changes the mode.</summary>
+public enum ControlVerb
+{
+    /// <summary>Ends what it matches and refuses new starts.</summary>
+    Cancel,
+
+    /// <summary>Freezes what it matches until a release.</summary>
+    Quarantine,
+
+    /// <summary>Pauses what it matches and refuses new starts, until it is lifted.</summary>
+    Disable,
+
+    /// <summary>Refuses new starts and lets what runs finish.</summary>
+    Drain,
+
+    /// <summary>Takes away a capability from what it matches. It never pauses or ends anything.</summary>
+    Revoke,
+}
+
+/// <summary>How a control names its scope.</summary>
+public enum ControlScopeKind
+{
+    /// <summary>A fixed level: the key is <c>execution</c>, <c>run</c>, <c>deployment</c>, <c>definition</c>, <c>capability</c>, or <c>global</c>.</summary>
+    Level,
+
+    /// <summary>An app-defined scope attribute: the key and value of one attribute pair.</summary>
+    Attribute,
+}
+
+/// <summary>A control to apply.</summary>
+public sealed record NewControl
+{
+    /// <summary>The control's id, chosen by the caller.</summary>
+    public required Guid ControlId { get; init; }
+
+    /// <summary>Whether the scope is a fixed level or an attribute pair.</summary>
+    public required ControlScopeKind ScopeKind { get; init; }
+
+    /// <summary>The level name, or the attribute key.</summary>
+    public required string ScopeKey { get; init; }
+
+    /// <summary>What the level or attribute must equal to match, for example a run id or <c>tenant</c>'s value.</summary>
+    public required string ScopeValue { get; init; }
+
+    /// <summary>The verb.</summary>
+    public required ControlVerb Verb { get; init; }
+
+    /// <summary>For a revoke, the capability it takes away, or null for every capability. Null for other verbs.</summary>
+    public string? Capability { get; init; }
+
+    /// <summary>Who applies it.</summary>
+    public required string Actor { get; init; }
+
+    /// <summary>Why.</summary>
+    public required string Reason { get; init; }
+}
+
+/// <summary>A control as stored.</summary>
+public sealed record ControlRow
+{
+    /// <summary>The control's id.</summary>
+    public required Guid ControlId { get; init; }
+
+    /// <summary>Whether the scope is a fixed level or an attribute pair.</summary>
+    public required ControlScopeKind ScopeKind { get; init; }
+
+    /// <summary>The level name, or the attribute key.</summary>
+    public required string ScopeKey { get; init; }
+
+    /// <summary>What the level or attribute must equal to match.</summary>
+    public required string ScopeValue { get; init; }
+
+    /// <summary>The verb.</summary>
+    public required ControlVerb Verb { get; init; }
+
+    /// <summary>For a revoke, the capability it takes away, or null for every capability.</summary>
+    public string? Capability { get; init; }
+
+    /// <summary>Who applied it.</summary>
+    public required string Actor { get; init; }
+
+    /// <summary>Why.</summary>
+    public required string Reason { get; init; }
+
+    /// <summary>When it was applied.</summary>
+    public required DateTimeOffset CreatedAt { get; init; }
+
+    /// <summary>The epoch its apply moved to.</summary>
+    public required long Epoch { get; init; }
+
+    /// <summary>When it was lifted, or null while it is active.</summary>
+    public DateTimeOffset? LiftedAt { get; init; }
+
+    /// <summary>Who lifted it, or null while it is active.</summary>
+    public string? LiftedBy { get; init; }
+}
+
+/// <summary>The control epoch and the controls that were active at it.</summary>
+/// <param name="Epoch">The epoch.</param>
+/// <param name="Active">The active rows.</param>
+public sealed record ControlSet(long Epoch, IReadOnlyList<ControlRow> Active);
+
+/// <summary>What <see cref="IAgentControlStore.ApplyControlAsync"/> did.</summary>
+public enum ControlApplyResult
+{
+    /// <summary>The row was written, the epoch moved, and the job was enqueued.</summary>
+    Applied,
+
+    /// <summary>A row with this id and the same content exists. Nothing changed.</summary>
+    AlreadyPresent,
+
+    /// <summary>A row with this id and other content exists. Nothing changed.</summary>
+    Conflict,
+}
+
+/// <summary>What <see cref="IAgentControlStore.LiftControlAsync"/> did.</summary>
+public enum ControlLiftResult
+{
+    /// <summary>The control was active and is now lifted, and the epoch moved.</summary>
+    Lifted,
+
+    /// <summary>The control was already lifted. Nothing changed.</summary>
+    AlreadyLifted,
+
+    /// <summary>No control has this id. Nothing changed.</summary>
+    NotFound,
+}

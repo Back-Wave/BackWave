@@ -1,0 +1,242 @@
+using System.Diagnostics.CodeAnalysis;
+using System.Runtime.CompilerServices;
+using BackWave.Storage;
+
+namespace BackWave.Conformance;
+
+public abstract partial class ConformanceSuite
+{
+    // ── §5.18 Agent controls ────────────────────────────────────────────────────
+
+    /// <summary>
+    /// Gates an agent controls clause on <see cref="ConformanceCapabilities.AgentControls"/>. Fails the clause
+    /// when the declaration and the store disagree, in either direction; otherwise writes the "skipped" line
+    /// when the capability is not declared.
+    /// </summary>
+    private bool ProvidesAgentControls(
+        IJobStore store, [NotNullWhen(true)] out IAgentControlStore? controls, [CallerMemberName] string clause = "")
+    {
+        controls = store as IAgentControlStore;
+        var declared = Capabilities.HasFlag(ConformanceCapabilities.AgentControls);
+        if (declared && controls is null)
+        {
+            Assert.Fail(
+                $"{clause}: {nameof(Capabilities)} declares {ConformanceCapabilities.AgentControls}, but the store does "
+                + $"not implement {nameof(IAgentControlStore)}. Implement it, or drop "
+                + $"{ConformanceCapabilities.AgentControls} from {nameof(Capabilities)}.");
+        }
+        if (controls is not null && !declared)
+        {
+            Assert.Fail(
+                $"{clause}: the store implements {nameof(IAgentControlStore)}, but {nameof(Capabilities)} does not "
+                + $"declare {ConformanceCapabilities.AgentControls}. Add {ConformanceCapabilities.AgentControls} to "
+                + $"{nameof(Capabilities)}.");
+        }
+        return Declares(ConformanceCapabilities.AgentControls, clause);
+    }
+
+    private static NewControl Control(
+        ControlVerb verb = ControlVerb.Disable, string scopeKey = "tenant", string scopeValue = "acme",
+        ControlScopeKind kind = ControlScopeKind.Attribute, string reason = "incident")
+        => new()
+        {
+            ControlId = Guid.NewGuid(),
+            ScopeKind = kind,
+            ScopeKey = scopeKey,
+            ScopeValue = scopeValue,
+            Verb = verb,
+            Actor = "alice",
+            Reason = reason,
+        };
+
+    /// <summary>
+    /// Certifies that an apply writes an active row with the epoch it moved to, one more than before, and that
+    /// the epoch alone and the full read agree. The epoch starts at 0.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_18_AgentControls_AnApply_MovesTheEpoch_AndTheRowRecordsIt()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesAgentControls(store, out var controls))
+        {
+            return;
+        }
+        Assert.Equal(0, await controls.ReadControlEpochAsync());
+        var first = Control();
+        var second = Control(ControlVerb.Revoke, "run", Guid.NewGuid().ToString("D"), ControlScopeKind.Level) with { Capability = "payments" };
+
+        Assert.Equal(ControlApplyResult.Applied, await controls.ApplyControlAsync(first, null, T0));
+        Assert.Equal(ControlApplyResult.Applied, await controls.ApplyControlAsync(second, null, T0.AddSeconds(1)));
+
+        Assert.Equal(2, await controls.ReadControlEpochAsync());
+        var read = await controls.ReadControlsAsync();
+        Assert.Equal(2, read.Epoch);
+        Assert.Equal([1L, 2L], read.Active.OrderBy(c => c.Epoch).Select(c => c.Epoch));
+        var stored = (await controls.GetControlAsync(second.ControlId))!;
+        Assert.Equal(
+            (second.ScopeKind, second.ScopeKey, second.ScopeValue, second.Verb, second.Capability, second.Actor, second.Reason, T0.AddSeconds(1), 2L, (DateTimeOffset?)null),
+            (stored.ScopeKind, stored.ScopeKey, stored.ScopeValue, stored.Verb, stored.Capability, stored.Actor, stored.Reason, stored.CreatedAt, stored.Epoch, stored.LiftedAt));
+    }
+
+    /// <summary>
+    /// Certifies that an apply is keyed by its control id: the same control again is AlreadyPresent, other
+    /// content under the same id is a Conflict, and neither moves the epoch or enqueues its job.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_18_AgentControls_ARepeatIsAlreadyPresent_AndOtherContentConflicts()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesAgentControls(store, out var controls))
+        {
+            return;
+        }
+        var control = Control();
+        Assert.Equal(ControlApplyResult.Applied, await controls.ApplyControlAsync(control, null, T0));
+        var repeatJob = Job();
+        var conflictJob = Job();
+
+        Assert.Equal(ControlApplyResult.AlreadyPresent, await controls.ApplyControlAsync(control, repeatJob, T0.AddSeconds(1)));
+        Assert.Equal(ControlApplyResult.Conflict, await controls.ApplyControlAsync(control with { Reason = "other" }, conflictJob, T0.AddSeconds(2)));
+
+        Assert.Equal(1, await controls.ReadControlEpochAsync());
+        Assert.Equal("incident", Assert.Single((await controls.ReadControlsAsync()).Active).Reason);
+        Assert.Null(await store.GetJobAsync(repeatJob.JobId));
+        Assert.Null(await store.GetJobAsync(conflictJob.JobId));
+    }
+
+    /// <summary>
+    /// Certifies that a lift marks the row lifted with who and when, moves the epoch, and drops it from the
+    /// active read. A second lift is AlreadyLifted and an unknown id NotFound; neither moves the epoch.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_18_AgentControls_ALift_MovesTheEpoch_AndOnlyOnce()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesAgentControls(store, out var controls))
+        {
+            return;
+        }
+        var control = Control();
+        await controls.ApplyControlAsync(control, null, T0);
+
+        Assert.Equal(ControlLiftResult.Lifted, await controls.LiftControlAsync(control.ControlId, "bob", T0.AddMinutes(1)));
+        Assert.Equal(ControlLiftResult.AlreadyLifted, await controls.LiftControlAsync(control.ControlId, "carol", T0.AddMinutes(2)));
+        Assert.Equal(ControlLiftResult.NotFound, await controls.LiftControlAsync(Guid.NewGuid(), "carol", T0.AddMinutes(2)));
+
+        var read = await controls.ReadControlsAsync();
+        Assert.Equal(2, read.Epoch);
+        Assert.Empty(read.Active);
+        var lifted = (await controls.GetControlAsync(control.ControlId))!;
+        Assert.Equal((T0.AddMinutes(1), "bob", 1L), (lifted.LiftedAt!.Value, lifted.LiftedBy!, lifted.Epoch));
+    }
+
+    /// <summary>
+    /// Certifies that the job an apply carries is enqueued in the apply's transaction: present after an apply,
+    /// and with a caller transaction, the row, the epoch, and the job all commit or all roll back.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_18_AgentControls_TheApplysJob_AndTheCallersTransaction_CommitWithTheRow()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesAgentControls(store, out var controls))
+        {
+            return;
+        }
+        var direct = Job();
+        await controls.ApplyControlAsync(Control(), direct, T0);
+        Assert.NotNull(await store.GetJobAsync(direct.JobId));
+        if (!store.SupportsTransactionalEnqueue)
+        {
+            return;
+        }
+
+        var rolledBack = Control();
+        var rolledBackJob = Job();
+        using (var transaction = BeginTransaction(store))
+        {
+            Assert.Equal(ControlApplyResult.Applied, await controls.ApplyControlAsync(rolledBack, rolledBackJob, T0, transaction));
+            Assert.Equal(ControlLiftResult.Lifted, await controls.LiftControlAsync(rolledBack.ControlId, "bob", T0, transaction));
+            transaction.Rollback();
+        }
+        Assert.Null(await controls.GetControlAsync(rolledBack.ControlId));
+        Assert.Null(await store.GetJobAsync(rolledBackJob.JobId));
+        Assert.Equal(1, await controls.ReadControlEpochAsync());
+
+        var committed = Control();
+        var committedJob = Job();
+        using (var transaction = BeginTransaction(store))
+        {
+            Assert.Equal(ControlApplyResult.Applied, await controls.ApplyControlAsync(committed, committedJob, T0, transaction));
+            transaction.Commit();
+        }
+        Assert.NotNull(await controls.GetControlAsync(committed.ControlId));
+        Assert.NotNull(await store.GetJobAsync(committedJob.JobId));
+        Assert.Equal(2, await controls.ReadControlEpochAsync());
+    }
+
+    /// <summary>
+    /// Certifies that control rows outlive the workflows they name: a purge never deletes one. The cleanup
+    /// then deletes exactly the run rows whose workflow is gone and the execution rows whose job is gone, and
+    /// keeps the rows of live runs and every row at a wider scope.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_18_AgentControls_RowsOutliveTheirRun_UntilTheCleanupDeletesTheOrphans()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesAgentControls(store, out var controls))
+        {
+            return;
+        }
+        var (liveRun, liveSlot) = await LeaseWaitingSlotAsync(store);
+        var goneRun = Guid.NewGuid();
+        var goneSlot = WorkflowMember();
+        await store.EnqueueWorkflowAsync(Workflow(goneRun, [goneSlot]), T0);
+        var orphans = new[]
+        {
+            Control(ControlVerb.Drain, "run", goneRun.ToString("D"), ControlScopeKind.Level),
+            Control(ControlVerb.Cancel, "execution", goneSlot.JobId.ToString("D"), ControlScopeKind.Level),
+        };
+        var kept = new[]
+        {
+            Control(ControlVerb.Drain, "run", liveRun.ToString("D"), ControlScopeKind.Level),
+            Control(ControlVerb.Cancel, "execution", liveSlot.JobId.ToString("D"), ControlScopeKind.Level),
+            Control(ControlVerb.Disable, "deployment", goneRun.ToString("D"), ControlScopeKind.Level),
+            Control(ControlVerb.Disable, "run", goneRun.ToString("D")),
+        };
+        foreach (var control in orphans.Concat(kept))
+        {
+            await controls.ApplyControlAsync(control, null, T0);
+        }
+        var goneLeased = Assert.Single(await ClaimAsync(store, T0));
+        await SucceedAsync(store, goneLeased, T0);
+
+        Assert.Equal(1, await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0.AddDays(1), maxJobs: 32));
+        Assert.Equal(6, (await controls.ReadControlsAsync()).Active.Count);
+
+        Assert.Equal(2, await controls.DeleteOrphanedControlsAsync());
+        Assert.Equal(
+            kept.Select(c => c.ControlId).Order(),
+            (await controls.ReadControlsAsync()).Active.Select(c => c.ControlId).Order());
+        Assert.Equal(0, await controls.DeleteOrphanedControlsAsync());
+        Assert.Equal(6, await controls.ReadControlEpochAsync());
+    }
+
+    /// <summary>Certifies that concurrent applies each move the epoch by one: every row gets its own epoch, and none is lost.</summary>
+    [Fact]
+    public async Task Clause_5_18_AgentControls_ConcurrentApplies_EachGetTheirOwnEpoch()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesAgentControls(store, out var controls))
+        {
+            return;
+        }
+        const int writers = 16;
+
+        await Task.WhenAll(Enumerable.Range(0, writers).Select(i => Task.Run(async () =>
+            await controls.ApplyControlAsync(Control(scopeValue: $"tenant-{i}"), null, T0))));
+
+        var read = await controls.ReadControlsAsync();
+        Assert.Equal(writers, read.Epoch);
+        Assert.Equal(Enumerable.Range(1, writers).Select(e => (long)e), read.Active.Select(c => c.Epoch).Order());
+    }
+}

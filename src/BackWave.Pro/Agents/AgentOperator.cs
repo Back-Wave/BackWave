@@ -1,0 +1,274 @@
+using System.Text.Json;
+using BackWave.Operations;
+using BackWave.Storage;
+using Microsoft.Extensions.DependencyInjection;
+
+namespace BackWave.Pro.Agents;
+
+/// <summary>
+/// The operator controls of BackWave Agents: apply and lift a control, list the active controls, explain
+/// what holds a run, and ask whether a drained scope is empty. Get it with <c>operator.Agents(services)</c>.
+/// Every call first asks the gate that <see cref="AgentsBuilder.Controls"/> sets for it, and a call whose
+/// gate is not set is denied.
+/// </summary>
+public sealed class AgentOperator
+{
+    private const int PageSize = 100;
+
+    private readonly IJobStore _store;
+    private readonly IAgentControlStore _controls;
+    private readonly TimeProvider _clock;
+    private readonly AgentCatalog _catalog;
+
+    internal AgentOperator(IJobStore store, TimeProvider clock, AgentCatalog catalog)
+    {
+        _store = store;
+        _controls = store as IAgentControlStore ?? throw AgentCatalog.MissingCapability(store);
+        _clock = clock;
+        _catalog = catalog;
+    }
+
+    /// <summary>
+    /// Applies a control. It holds at every node start in this process at once, and in every process within
+    /// 5 seconds; a run start reads it at once. A cancel also enqueues the sweep that cancels every run in
+    /// its scope, twice, the second pass at least 5 seconds after the first. Applying the same request again
+    /// changes nothing.
+    /// </summary>
+    /// <param name="request">The control.</param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>The control as stored.</returns>
+    /// <exception cref="UnauthorizedAccessException">The verb's gate denied the request, or is not set.</exception>
+    /// <exception cref="ArgumentException">
+    /// <see cref="AgentControlRequest.Capability"/> is set for a verb other than revoke, or for a capability scope.
+    /// </exception>
+    /// <exception cref="InvalidOperationException">A control with the request's id and other content exists.</exception>
+    public async ValueTask<AgentControl> ApplyControlAsync(AgentControlRequest request, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        if (request.Capability is not null && (request.Verb != ControlVerb.Revoke || request.Scope.Key == ControlLevels.Capability))
+        {
+            throw new ArgumentException(
+                "A control names a capability only for a revoke below the capability level. A capability scope names its capability itself.",
+                nameof(request));
+        }
+        await AuthorizeAsync(request.Verb, new AgentOperatorRequest.Apply(request), cancellationToken).ConfigureAwait(false);
+
+        var now = _clock.GetUtcNow();
+        var control = new NewControl
+        {
+            ControlId = request.ControlId,
+            ScopeKind = request.Scope.Kind,
+            ScopeKey = request.Scope.Key,
+            ScopeValue = request.Scope.Value,
+            Verb = request.Verb,
+            Capability = request.Capability,
+            Actor = request.Actor,
+            Reason = request.Reason,
+        };
+        var sweep = request.Verb == ControlVerb.Cancel ? AgentControlSweep.First(request.ControlId, _catalog.Queue, now) : null;
+        var applied = await _controls.ApplyControlAsync(control, sweep, now, cancellationToken: cancellationToken).ConfigureAwait(false);
+        AgentControlSnapshot.For(_controls).Invalidate();
+        return applied == ControlApplyResult.Conflict
+            ? throw new InvalidOperationException($"Control {request.ControlId} already exists with other content.")
+            : AgentControl.Of((await _controls.GetControlAsync(request.ControlId, cancellationToken).ConfigureAwait(false))!);
+    }
+
+    /// <summary>
+    /// Lifts a disable, a drain, or a cancel. A lifted scope cancel stops refusing new starts; runs it
+    /// cancelled stay cancelled.
+    /// </summary>
+    /// <param name="controlId">The control to lift.</param>
+    /// <param name="actor">Who lifts it.</param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>Whether the control was lifted, was already lifted, or does not exist.</returns>
+    /// <exception cref="UnauthorizedAccessException">
+    /// The gate of the control's verb denied the request, or is not set. For an unknown id, the view gate decides.
+    /// </exception>
+    /// <exception cref="InvalidOperationException">The control is a revoke, which is never lifted, or a quarantine, which only a release ends.</exception>
+    public async ValueTask<ControlLiftResult> LiftControlAsync(Guid controlId, string actor, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(actor);
+        if (await _controls.GetControlAsync(controlId, cancellationToken).ConfigureAwait(false) is not { } row)
+        {
+            await AuthorizeAsync(null, new AgentOperatorRequest.Lift(controlId, null, actor), cancellationToken).ConfigureAwait(false);
+            return ControlLiftResult.NotFound;
+        }
+        var control = AgentControl.Of(row);
+        await AuthorizeAsync(row.Verb, new AgentOperatorRequest.Lift(controlId, control, actor), cancellationToken).ConfigureAwait(false);
+        if (row.Verb is ControlVerb.Revoke or ControlVerb.Quarantine)
+        {
+            throw new InvalidOperationException(
+                $"Control {controlId} is a {row.Verb}, which is never lifted. A revoke ends only with a new grant, and a quarantine only with a release.");
+        }
+        var lifted = await _controls.LiftControlAsync(controlId, actor, _clock.GetUtcNow(), cancellationToken: cancellationToken).ConfigureAwait(false);
+        AgentControlSnapshot.For(_controls).Invalidate();
+        return lifted;
+    }
+
+    /// <summary>Reads every active control.</summary>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>The active controls, oldest first.</returns>
+    /// <exception cref="UnauthorizedAccessException">The view gate denied the request, or is not set.</exception>
+    public async ValueTask<IReadOnlyList<AgentControl>> ListControlsAsync(CancellationToken cancellationToken = default)
+    {
+        await AuthorizeAsync(null, new AgentOperatorRequest.List(), cancellationToken).ConfigureAwait(false);
+        var controls = await _controls.ReadControlsAsync(cancellationToken).ConfigureAwait(false);
+        return [.. controls.Active.OrderBy(c => c.Epoch).Select(AgentControl.Of)];
+    }
+
+    /// <summary>
+    /// Explains which active controls hold a run, and why, as its next node start would decide from the
+    /// controls as they are now.
+    /// </summary>
+    /// <param name="runId">The run.</param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>The decision, or null when no agent run has this id.</returns>
+    /// <exception cref="UnauthorizedAccessException">The view gate denied the request, or is not set.</exception>
+    public async ValueTask<AgentControlDecision?> ExplainAsync(Guid runId, CancellationToken cancellationToken = default)
+    {
+        await AuthorizeAsync(null, new AgentOperatorRequest.Explain(runId), cancellationToken).ConfigureAwait(false);
+        if (await _store.GetWorkflowAsync(runId, cancellationToken).ConfigureAwait(false) is not { } graph)
+        {
+            return null;
+        }
+        var slots = graph.Members.Where(m => m.WireName == AgentSlot.WireName).ToList();
+        var gated = graph.Edges.Select(e => e.Child).ToHashSet();
+        if (slots.FirstOrDefault(m => !gated.Contains(m.JobId)) is not { } root)
+        {
+            return null;
+        }
+        var seed = JsonSerializer.Deserialize(AgentSlot.RawSeed(root.Payload), AgentJson.Default.AgentSeed)!;
+        var live = slots.FirstOrDefault(m => !m.State.IsTerminal());
+        var parent = live is null ? null : JsonSerializer.Deserialize(live.Payload.Span, AgentJson.Default.AgentSlot)!.Parent;
+        var controls = await _controls.ReadControlsAsync(cancellationToken).ConfigureAwait(false);
+        return AgentControlRules.Decide(ControlPoint.NodeStart, AgentRuns.Subject(seed, live?.JobId, parent), controls.Active);
+    }
+
+    /// <summary>Counts the runs in <paramref name="scope"/> that have not ended, so a drain can tell when its scope is empty.</summary>
+    /// <param name="scope">The scope.</param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>How many runs in the scope still run or wait.</returns>
+    /// <exception cref="UnauthorizedAccessException">The view gate denied the request, or is not set.</exception>
+    public async ValueTask<AgentDrainStatus> DrainStatusAsync(AgentControlScope scope, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(scope);
+        await AuthorizeAsync(null, new AgentOperatorRequest.DrainStatus(scope), cancellationToken).ConfigureAwait(false);
+        var live = 0;
+        if (scope.IndexRow is not { } index)
+        {
+            var slot = await _store.GetJobAsync(Guid.Parse(scope.Value), cancellationToken).ConfigureAwait(false);
+            if (slot?.WorkflowId is { } run && await IsLiveAsync(run, cancellationToken).ConfigureAwait(false))
+            {
+                live++;
+            }
+            return new AgentDrainStatus(live);
+        }
+        var runs = (IRunIndexStore)_store;
+        Guid? after = null;
+        while (await runs.FindRunsAsync(index.Key, index.Value, after, PageSize, cancellationToken).ConfigureAwait(false) is { Count: > 0 } page)
+        {
+            foreach (var run in page)
+            {
+                if (await IsLiveAsync(run, cancellationToken).ConfigureAwait(false))
+                {
+                    live++;
+                }
+            }
+            after = page[^1];
+        }
+        return new AgentDrainStatus(live);
+    }
+
+    private async ValueTask<bool> IsLiveAsync(Guid runId, CancellationToken cancellationToken)
+        => await _store.GetWorkflowAsync(runId, cancellationToken).ConfigureAwait(false) is { } graph
+           && graph.Members.Any(m => !m.State.IsTerminal());
+
+    private async ValueTask AuthorizeAsync(ControlVerb? verb, AgentOperatorRequest request, CancellationToken cancellationToken)
+    {
+        var gates = _catalog.Controls;
+        var (gate, name) = verb switch
+        {
+            ControlVerb.Cancel => (gates.AuthorizeCancel, nameof(AgentControlGates.AuthorizeCancel)),
+            ControlVerb.Quarantine => (gates.AuthorizeQuarantine, nameof(AgentControlGates.AuthorizeQuarantine)),
+            ControlVerb.Disable => (gates.AuthorizeDisable, nameof(AgentControlGates.AuthorizeDisable)),
+            ControlVerb.Drain => (gates.AuthorizeDrain, nameof(AgentControlGates.AuthorizeDrain)),
+            ControlVerb.Revoke => (gates.AuthorizeRevoke, nameof(AgentControlGates.AuthorizeRevoke)),
+            _ => (gates.AuthorizeView, nameof(AgentControlGates.AuthorizeView)),
+        };
+        if (gate is null || !await gate(request, cancellationToken).ConfigureAwait(false))
+        {
+            throw new UnauthorizedAccessException(
+                $"The {name} gate {(gate is null ? "is not set, so it denies every request" : "denied this request")}. " +
+                $"Set AgentsBuilder.Controls.{name} in UseAgents to allow it.");
+        }
+    }
+}
+
+/// <summary>
+/// The gates of the <see cref="AgentOperator"/> calls, one per verb and one for the reads. Each receives the
+/// request, so an app can let a tenant admin control only the runs of its own tenant. A gate that is not set
+/// denies every request.
+/// </summary>
+public sealed class AgentControlGates
+{
+    /// <summary>Decides whether a cancel control may be applied or lifted.</summary>
+    public Func<AgentOperatorRequest, CancellationToken, ValueTask<bool>>? AuthorizeCancel { get; set; }
+
+    /// <summary>Decides whether a quarantine control may be applied.</summary>
+    public Func<AgentOperatorRequest, CancellationToken, ValueTask<bool>>? AuthorizeQuarantine { get; set; }
+
+    /// <summary>Decides whether a disable control may be applied or lifted.</summary>
+    public Func<AgentOperatorRequest, CancellationToken, ValueTask<bool>>? AuthorizeDisable { get; set; }
+
+    /// <summary>Decides whether a drain control may be applied or lifted.</summary>
+    public Func<AgentOperatorRequest, CancellationToken, ValueTask<bool>>? AuthorizeDrain { get; set; }
+
+    /// <summary>Decides whether a revoke control may be applied.</summary>
+    public Func<AgentOperatorRequest, CancellationToken, ValueTask<bool>>? AuthorizeRevoke { get; set; }
+
+    /// <summary>Decides whether the controls may be listed, a run explained, or a scope's drain status read.</summary>
+    public Func<AgentOperatorRequest, CancellationToken, ValueTask<bool>>? AuthorizeView { get; set; }
+}
+
+/// <summary>An <see cref="AgentOperator"/> call, as its gate sees it.</summary>
+public abstract record AgentOperatorRequest
+{
+    private AgentOperatorRequest()
+    {
+    }
+
+    /// <summary>An apply of <paramref name="Control"/>.</summary>
+    public sealed record Apply(AgentControlRequest Control) : AgentOperatorRequest;
+
+    /// <summary>A lift of <paramref name="ControlId"/> by <paramref name="Actor"/>. <paramref name="Control"/> is null when no control has the id.</summary>
+    public sealed record Lift(Guid ControlId, AgentControl? Control, string Actor) : AgentOperatorRequest;
+
+    /// <summary>A read of the active controls.</summary>
+    public sealed record List : AgentOperatorRequest;
+
+    /// <summary>An explanation of the controls that hold <paramref name="RunId"/>.</summary>
+    public sealed record Explain(Guid RunId) : AgentOperatorRequest;
+
+    /// <summary>A read of how many runs in <paramref name="Scope"/> have not ended.</summary>
+    public sealed record DrainStatus(AgentControlScope Scope) : AgentOperatorRequest;
+}
+
+/// <summary>How many runs of a scope have not ended.</summary>
+/// <param name="LiveRuns">The runs that still run or wait.</param>
+public sealed record AgentDrainStatus(int LiveRuns)
+{
+    /// <summary>True when every run of the scope has ended.</summary>
+    public bool Empty => LiveRuns == 0;
+}
+
+/// <summary>Gets the <see cref="AgentOperator"/> of an operator.</summary>
+public static class AgentOperatorExtensions
+{
+    /// <summary>The agent controls over this operator's store and clock, with the gates <c>UseAgents</c> set.</summary>
+    /// <param name="operator">The operator.</param>
+    /// <param name="services">The service provider that <c>UseAgents</c> registered into.</param>
+    /// <returns>The agent operator.</returns>
+    /// <exception cref="InvalidOperationException">The operator's store does not keep agent controls.</exception>
+    public static AgentOperator Agents(this BackWaveOperator @operator, IServiceProvider services)
+        => new(@operator.Store, @operator.Clock, services.GetRequiredService<AgentCatalog>());
+}

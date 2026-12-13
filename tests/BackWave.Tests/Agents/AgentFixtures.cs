@@ -13,6 +13,8 @@ public sealed record SurveyState(string Source, List<string> Found);
 
 public sealed record ApprovalState(string Request, string? Outcome);
 
+public sealed record TickState(int Ticks, int Limit);
+
 [AgentSignal("approve")]
 public sealed partial record Approve(bool Approved, string By);
 
@@ -25,6 +27,7 @@ public sealed partial record Unlisted(string Text);
 [JsonSerializable(typeof(SurveyState))]
 [JsonSerializable(typeof(ApprovalState))]
 [JsonSerializable(typeof(Approve))]
+[JsonSerializable(typeof(TickState))]
 public partial class AgentTestJson : JsonSerializerContext;
 
 /// <summary>Counts node executions per attempt so a test can see what ran.</summary>
@@ -315,5 +318,19 @@ public partial class ApproverAgent(NodeLog log)
             return Complete(state with { Outcome = outcome });
         }
         return Suspend.For<Approve>(state, state.Request == "forever" ? null : Patience);
+    }
+}
+
+/// <summary>Ticks once a second until its limit, noting each tick and any capability the controls took away.</summary>
+[Agent("ticker")]
+public partial class TickerAgent(NodeLog log)
+{
+    public static readonly TimeSpan Interval = TimeSpan.FromSeconds(1);
+
+    [AgentNode(Start = true)]
+    public NodeResult<TickState> Tick(TickState state, AgentContext context)
+    {
+        log.Note(context.Revoked.Count == 0 ? $"tick {state.Ticks}" : $"tick {state.Ticks} without {string.Join(",", context.Revoked)}");
+        return state.Ticks < state.Limit ? Delay(Interval, Next.Tick(state with { Ticks = state.Ticks + 1 })) : Complete(state);
     }
 }

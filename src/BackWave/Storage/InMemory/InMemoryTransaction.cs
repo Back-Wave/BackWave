@@ -16,6 +16,7 @@ public sealed class InMemoryTransaction : DbTransaction
     private readonly List<PendingStateBlob> _pendingStateBlobs = [];
     private readonly List<PendingRunIndex> _pendingRunIndexes = [];
     private readonly List<PendingSignal> _pendingSignals = [];
+    private readonly List<PendingControl> _pendingControls = [];
     private bool _completed;
 
     internal InMemoryTransaction(InMemoryJobStore store) => Store = store;
@@ -80,11 +81,19 @@ public sealed class InMemoryTransaction : DbTransaction
         _pendingSignals.Add(signal);
     }
 
+    internal IReadOnlyList<PendingControl> PendingControls => _pendingControls;
+
+    internal void AddPendingControl(PendingControl control)
+    {
+        ThrowIfCompleted();
+        _pendingControls.Add(control);
+    }
+
     /// <inheritdoc/>
     public override void Commit()
     {
         ThrowIfCompleted();
-        Store.CommitTransaction(_pending, _pendingWorkflows, _pendingReschedules, PendingJobs, _pendingStateBlobs, _pendingRunIndexes, _pendingSignals);
+        Store.CommitTransaction(_pending, _pendingWorkflows, _pendingReschedules, PendingJobs, _pendingStateBlobs, _pendingRunIndexes, _pendingSignals, _pendingControls);
         _completed = true;
         _pending.Clear();
         _pendingWorkflows.Clear();
@@ -92,6 +101,7 @@ public sealed class InMemoryTransaction : DbTransaction
         _pendingStateBlobs.Clear();
         _pendingRunIndexes.Clear();
         _pendingSignals.Clear();
+        _pendingControls.Clear();
     }
 
     /// <inheritdoc/>
@@ -105,6 +115,7 @@ public sealed class InMemoryTransaction : DbTransaction
         _pendingStateBlobs.Clear();
         _pendingRunIndexes.Clear();
         _pendingSignals.Clear();
+        _pendingControls.Clear();
     }
 
     /// <inheritdoc/>
@@ -146,3 +157,15 @@ internal readonly record struct PendingRunIndex(Guid WorkflowId, RunAttribute[] 
 /// </summary>
 internal sealed record PendingSignal(
     SignalPost Signal, byte[] Hash, DateTimeOffset Now, SignalPostResult Result, long InboxVersion, JobRecord[] Wakes);
+
+/// <summary>A control write buffered in a transaction: an apply or a lift.</summary>
+internal abstract record PendingControl
+{
+    private PendingControl()
+    {
+    }
+
+    public sealed record Apply(NewControl Control, DateTimeOffset Now) : PendingControl;
+
+    public sealed record Lift(Guid ControlId, string Actor, DateTimeOffset Now) : PendingControl;
+}

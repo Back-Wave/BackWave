@@ -1,4 +1,5 @@
 using BackWave.Jobs;
+using BackWave.Operations;
 using BackWave.Pro.Agents;
 using BackWave.Storage;
 using BackWave.Testing;
@@ -13,26 +14,31 @@ internal sealed class AgentTestHost
 
     public AgentTestHost(
         IAgentEntropy? entropy = null, int maxAttempts = 3, StoreBounds? bounds = null,
-        Func<AgentSignalRequest, CancellationToken, ValueTask<bool>>? checkSignal = null)
+        Func<AgentSignalRequest, CancellationToken, ValueTask<bool>>? checkSignal = null, Action<AgentControlGates>? gates = null)
     {
         var services = new ServiceCollection().AddSingleton<NodeLog>().AddSingleton<ManualClock>();
         if (entropy is not null)
         {
             services.AddSingleton(entropy);
         }
-        services.UseAgents(agents => agents
-            .CheckingSignals(checkSignal)
-            .Add<ResearchAgent>(o => o.Json(AgentTestJson.Default))
-            .Add<RouteAgent>(o => o.Json(AgentTestJson.Default))
-            .Add<BigAgent>(o => o.Json(AgentTestJson.Default))
-            .Add<RefuseAgent>(o => o.Json(AgentTestJson.Default))
-            .Add<FlipAgent>(o => o.Json(AgentTestJson.Default))
-            .Add<SurveyAgent>(o => o.Json(AgentTestJson.Default))
-            .Add<WanderingSurveyAgent>(o => o.Json(AgentTestJson.Default))
-            .Add<SleeperAgent>(o => o.Json(AgentTestJson.Default))
-            .Add<SecondThoughtsAgent>(o => o.Json(AgentTestJson.Default))
-            .Add<SlowSleeperAgent>(o => o.Json(AgentTestJson.Default))
-            .Add<ApproverAgent>(o => o.Json(AgentTestJson.Default)));
+        services.UseAgents(agents =>
+        {
+            agents.CheckSignal = checkSignal;
+            gates?.Invoke(agents.Controls);
+            agents
+                .Add<ResearchAgent>(o => o.Json(AgentTestJson.Default))
+                .Add<RouteAgent>(o => o.Json(AgentTestJson.Default))
+                .Add<BigAgent>(o => o.Json(AgentTestJson.Default))
+                .Add<RefuseAgent>(o => o.Json(AgentTestJson.Default))
+                .Add<FlipAgent>(o => o.Json(AgentTestJson.Default))
+                .Add<SurveyAgent>(o => o.Json(AgentTestJson.Default))
+                .Add<WanderingSurveyAgent>(o => o.Json(AgentTestJson.Default))
+                .Add<SleeperAgent>(o => o.Json(AgentTestJson.Default))
+                .Add<SecondThoughtsAgent>(o => o.Json(AgentTestJson.Default))
+                .Add<SlowSleeperAgent>(o => o.Json(AgentTestJson.Default))
+                .Add<ApproverAgent>(o => o.Json(AgentTestJson.Default))
+                .Add<TickerAgent>(o => o.Json(AgentTestJson.Default));
+        });
         Services = services.BuildServiceProvider();
         Registry = new JobRegistry(Services.GetServices<JobRegistration>());
         Harness = new BackWaveHarness(Registry, Services, new BackWaveHarnessOptions
@@ -53,6 +59,16 @@ internal sealed class AgentTestHost
 
     public NodeLog Log => Services.GetRequiredService<NodeLog>();
 
+    /// <summary>The agent controls of this host, through an operator on its store and clock.</summary>
+    public AgentOperator Operator => new BackWaveOperator(Harness.Store, Harness.Client.Clock).Agents(Services);
+
+    /// <summary>Every gate of the agent controls allows every request.</summary>
+    public static void AllowEverything(AgentControlGates gates)
+    {
+        gates.AuthorizeCancel = gates.AuthorizeQuarantine = gates.AuthorizeDisable = gates.AuthorizeDrain =
+            gates.AuthorizeRevoke = gates.AuthorizeView = (_, _) => ValueTask.FromResult(true);
+    }
+
     /// <summary>Runs everything due now and everything a retry or a lease expiry makes due in the next hour.</summary>
     public Task DrainAsync() => Harness.AdvanceAsync(TimeSpan.FromHours(1));
 
@@ -60,11 +76,15 @@ internal sealed class AgentTestHost
     /// Claims the run's due slot as another worker and runs one attempt of it to the end of its handler,
     /// without reporting the outcome: the worker that would report it was killed, or it lost its lease.
     /// </summary>
-    public async Task<OrphanAttempt> RunAttemptWithoutOutcomeAsync(string workerId, TimeProvider? clock = null)
+    public async Task<OrphanAttempt> RunAttemptWithoutOutcomeAsync(string workerId, TimeProvider? clock = null, Func<JobRecord, Task>? afterClaim = null)
     {
         var claimed = await Harness.Store.ClaimAsync(
             new ClaimRequest(workerId, ["default"], 1, LeaseDuration, Harness.Now));
         var job = Assert.Single(claimed);
+        if (afterClaim is not null)
+        {
+            await afterClaim(job);
+        }
         var registration = Registry.Registrations.Single(r => r.WireName == job.WireName);
         var context = new JobContext
         {
@@ -115,13 +135,4 @@ public sealed class ManualClock : TimeProvider
     public void Advance(TimeSpan by) => Now += by;
 
     public override DateTimeOffset GetUtcNow() => Now;
-}
-
-internal static class AgentsBuilderTestExtensions
-{
-    public static AgentsBuilder CheckingSignals(this AgentsBuilder builder, Func<AgentSignalRequest, CancellationToken, ValueTask<bool>>? check)
-    {
-        builder.CheckSignal = check;
-        return builder;
-    }
 }
