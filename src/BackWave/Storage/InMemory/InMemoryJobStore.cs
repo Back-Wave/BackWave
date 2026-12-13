@@ -46,8 +46,8 @@ public sealed class InMemoryJobStore(
     // their workflow.
     private readonly Dictionary<Guid, Dictionary<string, byte[]>> _stateBlobs = [];
 
-    // The run index: workflow ids per (key, value) in Guid order for paging, and each workflow's rows so
-    // they are removed with it.
+    // The run index: workflow ids per (key, value) in Guid.CompareTo order, this store's page order, and
+    // each workflow's rows so they are removed with it.
     private readonly Dictionary<(string Key, string Value), SortedSet<Guid>> _runIndex = [];
     private readonly Dictionary<Guid, HashSet<RunAttribute>> _runAttributes = [];
     private readonly Dictionary<string, int?> _queueLimits = new(StringComparer.Ordinal);
@@ -152,7 +152,8 @@ public sealed class InMemoryJobStore(
         IReadOnlyList<(WorkflowDefinition Def, DateTimeOffset Now)> pendingWorkflows,
         IReadOnlyList<PendingReschedule> pendingReschedules,
         IEnumerable<NewJob> pendingJobs,
-        IReadOnlyList<PendingStateBlob> pendingStateBlobs)
+        IReadOnlyList<PendingStateBlob> pendingStateBlobs,
+        IReadOnlyList<PendingRunIndex> pendingRunIndexes)
     {
         lock (_gate)
         {
@@ -264,6 +265,12 @@ public sealed class InMemoryJobStore(
             foreach (var blob in pendingStateBlobs)
             {
                 PutStateBlobLocked(blob.WorkflowId, blob.Address, blob.Content);
+            }
+
+            // A pending run's workflow was created in the same transaction and validated above.
+            foreach (var run in pendingRunIndexes)
+            {
+                IndexRunLocked(run.WorkflowId, run.Attributes);
             }
 
             // Reschedules go last, so one may move a job enqueued earlier in the same transaction.
@@ -505,8 +512,12 @@ public sealed class InMemoryJobStore(
     /// <inheritdoc/>
     public ValueTask<WorkflowEnqueueResult> StartRunAsync(
         WorkflowDefinition workflow, DateTimeOffset now, ReadOnlyMemory<byte> stateAddress, ReadOnlyMemory<byte> state,
-        IReadOnlyCollection<RunAttribute> attributes, CancellationToken cancellationToken = default)
+        IReadOnlyCollection<RunAttribute> attributes, DbTransaction? transaction = null,
+        CancellationToken cancellationToken = default)
     {
+        ArgumentNullException.ThrowIfNull(workflow);
+        ArgumentNullException.ThrowIfNull(attributes);
+        RunAttribute[] rows = [.. attributes];
         if (workflow.IsAppend)
         {
             throw new ArgumentException("A run starts a new workflow, so its definition cannot be an append.", nameof(workflow));
@@ -516,11 +527,38 @@ public sealed class InMemoryJobStore(
         {
             throw new StateBlobTooLargeException(workflow.WorkflowId, state.Length, _bounds.MaxStateBlobBytes);
         }
-        if (attributes.Any(a => a is null))
+        if (rows.Any(a => a is null))
         {
             throw new ArgumentException("A run's attributes hold a null.", nameof(attributes));
         }
         workflow = workflow.WithDistinctParents();
+        var address = Convert.ToHexString(stateAddress.Span);
+
+        if (transaction is not null)
+        {
+            if (transaction is not InMemoryTransaction memoryTransaction || memoryTransaction.Store != this)
+            {
+                throw new ArgumentException(
+                    "The In-Memory Store only enlists in transactions created by its own BeginTransaction().",
+                    nameof(transaction));
+            }
+
+            lock (_gate)
+            {
+                var result = ValidateWorkflowLocked(
+                    workflow,
+                    jobExists: id => _jobs.ContainsKey(id) || memoryTransaction.HasPending(id),
+                    workflowExists: id => _workflows.ContainsKey(id) || memoryTransaction.HasPendingWorkflow(id),
+                    existingMembers: EmptyGuidSet);
+                if (result == WorkflowEnqueueResult.Ok)
+                {
+                    memoryTransaction.AddPendingWorkflow(workflow, now);
+                    memoryTransaction.AddPendingStateBlob(new PendingStateBlob(workflow.WorkflowId, address, state.ToArray()));
+                    memoryTransaction.AddPendingRunIndex(new PendingRunIndex(workflow.WorkflowId, rows));
+                }
+                return ValueTask.FromResult(result);
+            }
+        }
 
         lock (_gate)
         {
@@ -531,18 +569,23 @@ public sealed class InMemoryJobStore(
                 return ValueTask.FromResult(result);
             }
             ApplyWorkflowLocked(workflow, now);
-            PutStateBlobLocked(workflow.WorkflowId, Convert.ToHexString(stateAddress.Span), state.ToArray());
-            _runAttributes[workflow.WorkflowId] = [.. attributes];
-            foreach (var attribute in attributes)
-            {
-                if (!_runIndex.TryGetValue((attribute.Key, attribute.Value), out var runs))
-                {
-                    runs = [];
-                    _runIndex[(attribute.Key, attribute.Value)] = runs;
-                }
-                runs.Add(workflow.WorkflowId);
-            }
+            PutStateBlobLocked(workflow.WorkflowId, address, state.ToArray());
+            IndexRunLocked(workflow.WorkflowId, rows);
             return ValueTask.FromResult(WorkflowEnqueueResult.Ok);
+        }
+    }
+
+    private void IndexRunLocked(Guid workflowId, RunAttribute[] rows)
+    {
+        _runAttributes[workflowId] = [.. rows];
+        foreach (var row in rows)
+        {
+            if (!_runIndex.TryGetValue((row.Key, row.Value), out var runs))
+            {
+                runs = [];
+                _runIndex[(row.Key, row.Value)] = runs;
+            }
+            runs.Add(workflowId);
         }
     }
 
@@ -553,7 +596,7 @@ public sealed class InMemoryJobStore(
         ArgumentNullException.ThrowIfNull(key);
         ArgumentNullException.ThrowIfNull(value);
         ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
-        ArgumentOutOfRangeException.ThrowIfGreaterThan(limit, _bounds.MaxMonitorPageSize);
+        limit = Math.Min(limit, _bounds.MaxMonitorPageSize);
         lock (_gate)
         {
             if (!_runIndex.TryGetValue((key, value), out var runs) || (after is { } last && last.CompareTo(runs.Max) >= 0))

@@ -1,3 +1,5 @@
+using System.Data.Common;
+
 namespace BackWave.Storage;
 
 /// <summary>
@@ -6,10 +8,10 @@ namespace BackWave.Storage;
 /// action can find every run in a scope. BackWave Agents starts every run through
 /// <see cref="StartRunAsync"/> and finds runs with <see cref="FindRunsAsync"/>.
 /// <para>
-/// An index row is <c>(key, value, workflow id)</c>. Rows are written only by
-/// <see cref="StartRunAsync"/>, in the same transaction as the run's workflow, root member, and initial
-/// state blob, and are deleted only with their workflow. A store that implements this interface also
-/// implements <see cref="IStateBlobStore"/>.
+/// An index row is <c>(key, value, workflow id)</c>. A run's rows are written in the same transaction as
+/// the workflow they point at, for example by <see cref="StartRunAsync"/> with the run's workflow, root
+/// member, and initial state blob, and are deleted only with that workflow. A store that implements this
+/// interface also implements <see cref="IStateBlobStore"/>.
 /// </para>
 /// </summary>
 public interface IRunIndexStore
@@ -27,34 +29,54 @@ public interface IRunIndexStore
     /// <param name="attributes">
     /// The index rows of the run. A key may repeat with different values; an exact duplicate row is written once.
     /// </param>
+    /// <param name="transaction">
+    /// Optional. When supplied, everything commits or rolls back with the caller's transaction, and the
+    /// result is provisional: <see cref="WorkflowEnqueueResult.Ok"/> means the run is written only if the
+    /// transaction commits. A store whose <see cref="IJobStore.SupportsTransactionalEnqueue"/> is
+    /// <c>false</c> rejects a non-null transaction.
+    /// </param>
     /// <param name="cancellationToken">Cancels the request.</param>
     /// <returns>
     /// <see cref="WorkflowEnqueueResult.Ok"/> when everything was written, else the reason the workflow was
     /// rejected, for example <see cref="WorkflowEnqueueResult.DuplicateWorkflow"/>.
     /// </returns>
+    /// <exception cref="ArgumentNullException"><paramref name="workflow"/> or <paramref name="attributes"/> is null.</exception>
     /// <exception cref="ArgumentException">
-    /// <paramref name="workflow"/> is an append, <paramref name="stateAddress"/> is not 32 bytes, or
-    /// <paramref name="attributes"/> holds a null. Nothing is written.
+    /// <paramref name="workflow"/> is an append, <paramref name="stateAddress"/> is not 32 bytes,
+    /// <paramref name="attributes"/> holds a null, or <paramref name="transaction"/> is not a transaction of
+    /// this store. Nothing is written.
+    /// </exception>
+    /// <exception cref="NotSupportedException">
+    /// A <paramref name="transaction"/> was supplied to a store that does not support transactional writes.
     /// </exception>
     /// <exception cref="StateBlobTooLargeException">
     /// <paramref name="state"/> is larger than <see cref="StoreBounds.MaxStateBlobBytes"/>. Nothing is written.
     /// </exception>
     ValueTask<WorkflowEnqueueResult> StartRunAsync(
         WorkflowDefinition workflow, DateTimeOffset now, ReadOnlyMemory<byte> stateAddress, ReadOnlyMemory<byte> state,
-        IReadOnlyCollection<RunAttribute> attributes, CancellationToken cancellationToken = default);
+        IReadOnlyCollection<RunAttribute> attributes, DbTransaction? transaction = null,
+        CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Reads one page of the workflows indexed under <paramref name="key"/> = <paramref name="value"/>, in
-    /// ascending <see cref="Guid.CompareTo(Guid)"/> order of the workflow id (the ordinal order of its
-    /// lowercase "D" string). Keys and values match ordinally and case-sensitively.
+    /// Reads one page of the workflows indexed under <paramref name="key"/> = <paramref name="value"/>, in a
+    /// total order on the workflow id that the store defines and keeps the same across pages. It is the
+    /// store's native sort order of the id, which need not be <see cref="Guid.CompareTo(Guid)"/>. Paging
+    /// from null to an empty page returns every indexed workflow once. Keys and values match ordinally and
+    /// case-sensitively.
     /// </summary>
     /// <param name="key">The attribute key.</param>
     /// <param name="value">The attribute value.</param>
-    /// <param name="after">The last workflow id of the previous page, or null for the first page.</param>
-    /// <param name="limit">The largest page to return, 1 to <see cref="StoreBounds.MaxMonitorPageSize"/>.</param>
+    /// <param name="after">
+    /// The last workflow id of the previous page, or null for the first page. The page holds only ids after
+    /// it in the store's order, never <paramref name="after"/> itself.
+    /// </param>
+    /// <param name="limit">
+    /// The largest page to return, at least 1. A larger value than <see cref="StoreBounds.MaxMonitorPageSize"/>
+    /// is clamped down to it.
+    /// </param>
     /// <param name="cancellationToken">Cancels the request.</param>
     /// <returns>Up to <paramref name="limit"/> workflow ids after <paramref name="after"/>; empty past the last.</returns>
-    /// <exception cref="ArgumentOutOfRangeException"><paramref name="limit"/> is out of range.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="limit"/> is less than 1.</exception>
     ValueTask<IReadOnlyList<Guid>> FindRunsAsync(
         string key, string value, Guid? after, int limit, CancellationToken cancellationToken = default);
 }

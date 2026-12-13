@@ -147,7 +147,7 @@ internal sealed class AgentClient(IJobStore store, TimeProvider clock, AgentCata
         };
         var started = await index.StartRunAsync(
             new WorkflowDefinition { WorkflowId = runId, Name = definition.Name, Members = [root] },
-            now, seed.Input.Bytes, stateBytes, AgentRuns.IndexRows(seed), cancellationToken).ConfigureAwait(false);
+            now, seed.Input.Bytes, stateBytes, AgentRuns.IndexRows(seed), cancellationToken: cancellationToken).ConfigureAwait(false);
         return started is WorkflowEnqueueResult.Ok
             ? runId
             : throw new InvalidOperationException($"Starting agent run {runId} returned {started}.");

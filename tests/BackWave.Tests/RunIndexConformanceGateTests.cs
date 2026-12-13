@@ -1,4 +1,5 @@
 using System.Data.Common;
+using System.Data.SqlTypes;
 using BackWave.Conformance;
 using BackWave.Storage;
 using BackWave.Storage.InMemory;
@@ -22,9 +23,11 @@ public sealed class RunIndexConformanceGateTests
         KeepsRowsAfterPurge,
         RepeatsTheCursorRow,
         MatchesCaseInsensitively,
-        AcceptsAnyPageSize,
+        AcceptsAPageSizeOfZero,
+        IgnoresThePageCap,
         TearsAFaultedStart,
         RacesConcurrentStarts,
+        IgnoresTheCallersTransaction,
     }
 
     private static readonly Dictionary<string, Func<ConformanceSuite, Task>> Clauses = new()
@@ -32,10 +35,11 @@ public sealed class RunIndexConformanceGateTests
         ["writes every part"] = s => s.Clause_5_16_RunIndex_ARunStart_WritesTheWorkflowTheBlobAndTheRows(),
         ["rejected start"] = s => s.Clause_5_16_RunIndex_ARejectedRunStart_WritesNothing(),
         ["deleted with workflow"] = s => s.Clause_5_16_RunIndex_RowsAreDeletedWithTheWorkflowsLastMember(),
-        ["pages in order"] = s => s.Clause_5_16_RunIndex_TheLookupPagesTenThousandRuns_InOrder_WithNoDuplicateAndNoGap(),
+        ["pages"] = s => s.Clause_5_16_RunIndex_TheLookupPagesTenThousandRuns_WithNoDuplicateAndNoGap(),
         ["exact match"] = s => s.Clause_5_16_RunIndex_TheLookupMatchesTheKeyAndTheValueExactly(),
-        ["page size"] = s => s.Clause_5_16_RunIndex_APageSizeOutOfRange_IsRejected(),
+        ["page size"] = s => s.Clause_5_16_RunIndex_APageSizeBelowOne_IsRejected_AndOneAboveTheCap_IsClamped(),
         ["faulted start"] = s => s.Clause_5_16_RunIndex_ARunStartInterruptedBeforeCommit_WritesNothing(),
+        ["caller transaction"] = s => s.Clause_5_16_RunIndex_ARunStartCommitsAndRollsBackWithTheCallersTransaction(),
         ["concurrent starts"] = s => s.Clause_5_16_RunIndex_ConcurrentStartsOfOneRun_WriteItOnce(),
     };
 
@@ -44,10 +48,12 @@ public sealed class RunIndexConformanceGateTests
         { Fault.StartsWithoutTheBlob, "writes every part" },
         { Fault.IndexesARejectedStart, "rejected start" },
         { Fault.KeepsRowsAfterPurge, "deleted with workflow" },
-        { Fault.RepeatsTheCursorRow, "pages in order" },
+        { Fault.RepeatsTheCursorRow, "pages" },
         { Fault.MatchesCaseInsensitively, "exact match" },
-        { Fault.AcceptsAnyPageSize, "page size" },
+        { Fault.AcceptsAPageSizeOfZero, "page size" },
+        { Fault.IgnoresThePageCap, "page size" },
         { Fault.TearsAFaultedStart, "faulted start" },
+        { Fault.IgnoresTheCallersTransaction, "caller transaction" },
         { Fault.RacesConcurrentStarts, "concurrent starts" },
     };
 
@@ -69,6 +75,16 @@ public sealed class RunIndexConformanceGateTests
         var output = new RecordingOutput();
 
         await Clauses[clause](new PlantedSuite(Fault.None, output));
+
+        Assert.Empty(output.Lines);
+    }
+
+    [Fact]
+    public async Task AStoreThatPagesInSqlServerUniqueidentifierOrder_PassesThePagingClause()
+    {
+        var output = new RecordingOutput();
+
+        await Clauses["pages"](new PlantedSuite(Fault.None, output, pagesInSqlServerOrder: true));
 
         Assert.Empty(output.Lines);
     }
@@ -105,7 +121,8 @@ public sealed class RunIndexConformanceGateTests
         Assert.Contains("does not declare RunIndex", failure.Message);
     }
 
-    private sealed class PlantedSuite(Fault fault, ITestOutputHelper? output = null, ConformanceCapabilities? capabilities = null)
+    private sealed class PlantedSuite(
+        Fault fault, ITestOutputHelper? output = null, ConformanceCapabilities? capabilities = null, bool pagesInSqlServerOrder = false)
         : ConformanceSuite(output ?? new RecordingOutput())
     {
         protected override ConformanceCapabilities Capabilities
@@ -115,9 +132,11 @@ public sealed class RunIndexConformanceGateTests
 
         protected override ValueTask<IJobStore> CreateStoreAsync(JobHistoryPolicy historyPolicy)
         {
-            _store = new PlantedRunIndexStore(new InMemoryJobStore(historyPolicy: historyPolicy), fault);
+            _store = new PlantedRunIndexStore(new InMemoryJobStore(historyPolicy: historyPolicy), fault, pagesInSqlServerOrder: pagesInSqlServerOrder);
             return ValueTask.FromResult<IJobStore>(_store);
         }
+
+        protected override DbTransaction BeginTransaction(IJobStore store) => _store!.Memory.BeginTransaction();
 
         protected override ValueTask<IJobStore?> CreateFaultArmedStoreAsync(string failpoint)
             => ValueTask.FromResult<IJobStore?>(new PlantedRunIndexStore(_store!.Memory, fault, armed: true));
@@ -135,18 +154,22 @@ public sealed class RunIndexConformanceGateTests
     /// <summary>
     /// The In-Memory store's run index with one planted fault. With <see cref="Fault.None"/> every call
     /// forwards to the In-Memory store unchanged. Rows a fault writes outside the store live in a shadow
-    /// index that the lookup adds to the store's own rows.
+    /// index that the lookup adds to the store's own rows. With <paramref name="pagesInSqlServerOrder"/>, the
+    /// lookup pages in the order SQL Server sorts a <c>uniqueidentifier</c>, which is not Guid order.
     /// </summary>
-    private sealed class PlantedRunIndexStore(InMemoryJobStore memory, Fault fault, bool armed = false)
+    private sealed class PlantedRunIndexStore(InMemoryJobStore memory, Fault fault, bool armed = false, bool pagesInSqlServerOrder = false)
         : DelegatingJobStore(memory), IRunIndexStore, IStateBlobStore
     {
         private readonly Dictionary<(string, string), SortedSet<Guid>> _shadow = [];
+        private readonly TaskCompletionSource _twoRacersReadAbsent = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _racersThatRead;
 
         public InMemoryJobStore Memory => memory;
 
         public async ValueTask<WorkflowEnqueueResult> StartRunAsync(
             WorkflowDefinition workflow, DateTimeOffset now, ReadOnlyMemory<byte> stateAddress, ReadOnlyMemory<byte> state,
-            IReadOnlyCollection<RunAttribute> attributes, CancellationToken cancellationToken = default)
+            IReadOnlyCollection<RunAttribute> attributes, DbTransaction? transaction = null,
+            CancellationToken cancellationToken = default)
         {
             if (armed && fault != Fault.TearsAFaultedStart)
             {
@@ -163,8 +186,12 @@ public sealed class RunIndexConformanceGateTests
                     return created;
                 case Fault.RacesConcurrentStarts:
                     var absent = await memory.GetWorkflowAsync(workflow.WorkflowId, cancellationToken) is null;
-                    await Task.Delay(50, cancellationToken);
-                    var raced = await memory.StartRunAsync(workflow, now, stateAddress, state, attributes, cancellationToken);
+                    if (Interlocked.Increment(ref _racersThatRead) >= 2)
+                    {
+                        _twoRacersReadAbsent.TrySetResult();
+                    }
+                    await _twoRacersReadAbsent.Task.WaitAsync(cancellationToken);
+                    var raced = await memory.StartRunAsync(workflow, now, stateAddress, state, attributes, cancellationToken: cancellationToken);
                     if (absent && raced == WorkflowEnqueueResult.DuplicateWorkflow)
                     {
                         Shadow(workflow.WorkflowId, attributes);
@@ -174,7 +201,7 @@ public sealed class RunIndexConformanceGateTests
                 case Fault.IndexesARejectedStart:
                     try
                     {
-                        var started = await memory.StartRunAsync(workflow, now, stateAddress, state, attributes, cancellationToken);
+                        var started = await memory.StartRunAsync(workflow, now, stateAddress, state, attributes, cancellationToken: cancellationToken);
                         if (started != WorkflowEnqueueResult.Ok)
                         {
                             Shadow(workflow.WorkflowId, attributes);
@@ -186,9 +213,11 @@ public sealed class RunIndexConformanceGateTests
                         Shadow(workflow.WorkflowId, attributes);
                         throw;
                     }
+                case Fault.IgnoresTheCallersTransaction:
+                    return await memory.StartRunAsync(workflow, now, stateAddress, state, attributes, cancellationToken: cancellationToken);
             }
 
-            var result = await memory.StartRunAsync(workflow, now, stateAddress, state, attributes, cancellationToken);
+            var result = await memory.StartRunAsync(workflow, now, stateAddress, state, attributes, transaction, cancellationToken);
             if (fault == Fault.KeepsRowsAfterPurge && result == WorkflowEnqueueResult.Ok)
             {
                 Shadow(workflow.WorkflowId, attributes);
@@ -203,9 +232,19 @@ public sealed class RunIndexConformanceGateTests
         public async ValueTask<IReadOnlyList<Guid>> FindRunsAsync(
             string key, string value, Guid? after, int limit, CancellationToken cancellationToken = default)
         {
-            if (fault == Fault.AcceptsAnyPageSize)
+            if (fault == Fault.AcceptsAPageSizeOfZero)
             {
-                limit = Math.Clamp(limit, 1, memory.Bounds.MaxMonitorPageSize);
+                limit = Math.Max(limit, 1);
+            }
+            if (fault == Fault.IgnoresThePageCap && limit > memory.Bounds.MaxMonitorPageSize)
+            {
+                var first = await memory.FindRunsAsync(key, value, after, limit, cancellationToken);
+                var rest = first.Count > 0 ? await memory.FindRunsAsync(key, value, first[^1], limit, cancellationToken) : [];
+                return [.. first, .. rest.Take(limit - first.Count)];
+            }
+            if (pagesInSqlServerOrder)
+            {
+                return await FindInSqlServerOrderAsync(key, value, after, Math.Min(limit, memory.Bounds.MaxMonitorPageSize), cancellationToken);
             }
             if (fault == Fault.MatchesCaseInsensitively)
             {
@@ -221,6 +260,21 @@ public sealed class RunIndexConformanceGateTests
                 return page;
             }
             return [.. page.Concat(shadowed).Distinct().Where(id => after is null || id.CompareTo(after.Value) > 0).Order().Take(limit)];
+        }
+
+        private async ValueTask<IReadOnlyList<Guid>> FindInSqlServerOrderAsync(
+            string key, string value, Guid? after, int limit, CancellationToken cancellationToken)
+        {
+            var all = new List<Guid>();
+            Guid? cursor = null;
+            while (await memory.FindRunsAsync(key, value, cursor, memory.Bounds.MaxMonitorPageSize, cancellationToken) is { Count: > 0 } page)
+            {
+                all.AddRange(page);
+                cursor = page[^1];
+            }
+            var ordered = all.OrderBy(id => new SqlGuid(id)).ToList();
+            var start = after is { } from ? ordered.FindIndex(id => new SqlGuid(id).CompareTo(new SqlGuid(from)) > 0) : 0;
+            return start < 0 ? [] : [.. ordered.Skip(start).Take(limit)];
         }
 
         public ValueTask<StateBlobPutResult> PutStateBlobAsync(

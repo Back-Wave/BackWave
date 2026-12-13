@@ -155,19 +155,20 @@ public abstract partial class ConformanceSuite
     }
 
     /// <summary>
-    /// Certifies that the lookup pages through 10,000 runs of one key and value in ascending workflow id
-    /// order, with no duplicate and no gap and none of another value's runs, that a page after any id starts
-    /// at the next indexed id, and that the page after the last id is empty.
+    /// Certifies that the lookup pages through 10,000 runs of one key and value in the store's own total order
+    /// on the workflow id, which need not be <see cref="Guid.CompareTo(Guid)"/>: the walk returns every run
+    /// once and none of another value's runs, a page never holds its <c>after</c> id, a page after any id
+    /// starts at the id that followed it in the walk, and the page after the last id is empty.
     /// </summary>
     [Fact]
-    public async Task Clause_5_16_RunIndex_TheLookupPagesTenThousandRuns_InOrder_WithNoDuplicateAndNoGap()
+    public async Task Clause_5_16_RunIndex_TheLookupPagesTenThousandRuns_WithNoDuplicateAndNoGap()
     {
         var store = await CreateStoreAsync();
         if (!ProvidesRunIndex(store, out var index, out _))
         {
             return;
         }
-        var acme = new List<Guid>();
+        var acme = new HashSet<Guid>();
         for (var i = 0; i < 10_010; i++)
         {
             var runId = Guid.NewGuid();
@@ -180,28 +181,23 @@ public abstract partial class ConformanceSuite
             }
         }
         Assert.Equal(10_000, acme.Count);
-        acme.Sort();
         var pageSize = store.Bounds.MaxMonitorPageSize;
 
         var found = new List<Guid>();
         Guid? after = null;
         while (await index.FindRunsAsync("tenant", "acme", after, pageSize) is { Count: > 0 } page)
         {
-            Assert.True(page.Count <= pageSize);
-            Assert.Equal(page.Order(), page);
-            Assert.True(after is null || page[0].CompareTo(after.Value) > 0);
+            Assert.True(page.Count <= pageSize, $"A page holds {page.Count} ids, more than the limit {pageSize}.");
+            Assert.True(after is null || !page.Contains(after.Value), $"The page after {after} holds {after} itself.");
             found.AddRange(page);
+            Assert.True(found.Count <= acme.Count, $"The walk returned {found.Count} ids for {acme.Count} indexed runs.");
             after = page[^1];
         }
-        Assert.Equal(acme, found);
+        Assert.Equal(found.Count, found.Distinct().Count());
+        Assert.True(acme.SetEquals(found), "The walk did not return exactly the runs indexed under tenant=acme.");
 
-        var between = acme[4_999];
-        Assert.Equal(acme[5_000], (await index.FindRunsAsync("tenant", "acme", between, 1))[0]);
-        var unindexed = Guid.NewGuid();
-        var next = acme.FirstOrDefault(id => id.CompareTo(unindexed) > 0);
-        IReadOnlyList<Guid> afterUnindexed = next == default ? [] : [next];
-        Assert.Equal(afterUnindexed, await index.FindRunsAsync("tenant", "acme", unindexed, 1));
-        Assert.Empty(await index.FindRunsAsync("tenant", "acme", acme[^1], pageSize));
+        Assert.Equal([found[5_000]], await index.FindRunsAsync("tenant", "acme", found[4_999], 1));
+        Assert.Empty(await index.FindRunsAsync("tenant", "acme", found[^1], pageSize));
     }
 
     /// <summary>
@@ -231,22 +227,27 @@ public abstract partial class ConformanceSuite
     }
 
     /// <summary>
-    /// Certifies that a page size below 1 or above <see cref="StoreBounds.MaxMonitorPageSize"/> is rejected
-    /// with an <see cref="ArgumentOutOfRangeException"/>.
+    /// Certifies that a page size below 1 is rejected with an <see cref="ArgumentOutOfRangeException"/>, and
+    /// that one above <see cref="StoreBounds.MaxMonitorPageSize"/> is clamped down to it.
     /// </summary>
     [Fact]
-    public async Task Clause_5_16_RunIndex_APageSizeOutOfRange_IsRejected()
+    public async Task Clause_5_16_RunIndex_APageSizeBelowOne_IsRejected_AndOneAboveTheCap_IsClamped()
     {
         var store = await CreateStoreAsync();
         if (!ProvidesRunIndex(store, out var index, out _))
         {
             return;
         }
+        var max = store.Bounds.MaxMonitorPageSize;
+        for (var i = 0; i <= max; i++)
+        {
+            await index.StartRunAsync(
+                Workflow(Guid.NewGuid(), [WorkflowMember(dueTime: T0.AddDays(1))]), T0, BlobAddress(32), BlobContent(1), [new("tenant", "many")]);
+        }
 
-        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(async () => await index.FindRunsAsync("tenant", "acme", null, 0));
-        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(async () =>
-            await index.FindRunsAsync("tenant", "acme", null, store.Bounds.MaxMonitorPageSize + 1));
-        Assert.Empty(await index.FindRunsAsync("tenant", "acme", null, store.Bounds.MaxMonitorPageSize));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(async () => await index.FindRunsAsync("tenant", "many", null, 0));
+        Assert.Equal(max, (await index.FindRunsAsync("tenant", "many", null, max + 1)).Count);
+        Assert.Equal(max, (await index.FindRunsAsync("tenant", "many", null, int.MaxValue)).Count);
     }
 
     /// <summary>
@@ -275,6 +276,39 @@ public abstract partial class ConformanceSuite
 
         Assert.Equal(WorkflowEnqueueResult.Ok, await index.StartRunAsync(workflow, T0, BlobAddress(29), BlobContent(10), [new("tenant", "faulted")]));
         Assert.Equal([runId], await index.FindRunsAsync("tenant", "faulted", null, 10));
+    }
+
+    /// <summary>
+    /// Certifies that a run start in the caller's transaction is all-or-nothing with it: a rolled-back start
+    /// writes no workflow, no blob, and no index row, and a committed start writes all three.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_16_RunIndex_ARunStartCommitsAndRollsBackWithTheCallersTransaction()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesRunIndex(store, out var index, out var blobs) || !store.SupportsTransactionalEnqueue)
+        {
+            return;
+        }
+        var rolledBack = Guid.NewGuid();
+        using (var transaction = BeginTransaction(store))
+        {
+            Assert.Equal(WorkflowEnqueueResult.Ok, await index.StartRunAsync(
+                Workflow(rolledBack, [WorkflowMember()]), T0, BlobAddress(31), BlobContent(10), [new("tenant", "rolled-back")], transaction));
+            transaction.Rollback();
+        }
+        await AssertNoRunAsync(store, index, blobs, rolledBack, BlobAddress(31), "rolled-back");
+
+        var committed = Guid.NewGuid();
+        using (var transaction = BeginTransaction(store))
+        {
+            Assert.Equal(WorkflowEnqueueResult.Ok, await index.StartRunAsync(
+                Workflow(committed, [WorkflowMember()]), T0, BlobAddress(31), BlobContent(10), [new("tenant", "committed")], transaction));
+            transaction.Commit();
+        }
+        Assert.Single((await store.GetWorkflowAsync(committed))!.Members);
+        Assert.Equal(BlobContent(10), (await blobs.GetStateBlobAsync(committed, BlobAddress(31)))!.Value.ToArray());
+        Assert.Equal([committed], await index.FindRunsAsync("tenant", "committed", null, 10));
     }
 
     /// <summary>
