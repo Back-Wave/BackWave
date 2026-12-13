@@ -3534,7 +3534,8 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
         // an append is filling, and a later append waits for this one and then finds no row. The job check
         // runs as its own statement after the lock, so its snapshot sees every append that committed before
         // it. In one DELETE, the check reads as of the statement start and deletes a row an append just
-        // committed a job into.
+        // committed a job into. Each sweep takes at most MaxPurgeBatch rows, and later sweeps take the rest
+        // of a backlog.
         await using var pruneTransaction = await BeginAsync(connection, cancellationToken).ConfigureAwait(false);
         await using (var prune = Cmd(
             """
@@ -3544,6 +3545,7 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
             BEGIN
                 SELECT w.workflow_id BULK COLLECT INTO candidates FROM backwave.workflows w
                 WHERE NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id)
+                  AND ROWNUM <= :max
                 FOR UPDATE SKIP LOCKED;
                 FORALL i IN 1 .. candidates.COUNT
                     DELETE FROM backwave.workflows w
@@ -3553,6 +3555,7 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
             """,
             connection, pruneTransaction))
         {
+            prune.Parameters.Add(Int("max", options.Bounds.MaxPurgeBatch));
             await prune.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
         }
         await FailpointAsync("workflow-prune", cancellationToken).ConfigureAwait(false);

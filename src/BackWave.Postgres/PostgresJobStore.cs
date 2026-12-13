@@ -3266,7 +3266,8 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
     // FOR SHARE on its workflow row until it commits, so the lock skips a row an append is filling, and a
     // later append waits for this one and then finds no row. The job check runs as its own statement after
     // the lock, so its snapshot sees every append that committed before it. In one DELETE, the check uses
-    // the snapshot from before the lock wait and deletes a row an append just committed a job into.
+    // the snapshot from before the lock wait and deletes a row an append just committed a job into. Each
+    // sweep takes at most MaxPurgeBatch rows, and later sweeps take the rest of a backlog.
     private async Task PruneEmptyWorkflowsAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
     {
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
@@ -3275,10 +3276,12 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
             """
             SELECT w.workflow_id FROM backwave.workflows w
             WHERE NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id)
+            LIMIT @max
             FOR UPDATE SKIP LOCKED
             """,
             connection, transaction))
         {
+            lockEmpty.Parameters.AddWithValue("max", _options.Bounds.MaxPurgeBatch);
             await using var reader = await lockEmpty.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
