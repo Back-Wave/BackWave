@@ -40,7 +40,8 @@ internal sealed class AgentTestHost
                 .Add<SecondThoughtsAgent>(o => o.Json(AgentTestJson.Default))
                 .Add<SlowSleeperAgent>(o => o.Json(AgentTestJson.Default))
                 .Add<ApproverAgent>(o => o.Json(AgentTestJson.Default))
-                .Add<TickerAgent>(o => o.Json(AgentTestJson.Default));
+                .Add<TickerAgent>(o => o.Json(AgentTestJson.Default))
+                .Add<CollectorAgent>(o => o.Json(AgentTestJson.Default));
         });
         Services = services.BuildServiceProvider();
         Registry = new JobRegistry(Services.GetServices<JobRegistration>());
@@ -69,7 +70,7 @@ internal sealed class AgentTestHost
     public static void AllowEverything(AgentControlGates gates)
     {
         gates.AuthorizeCancel = gates.AuthorizeQuarantine = gates.AuthorizeDisable = gates.AuthorizeDrain =
-            gates.AuthorizeRevoke = gates.AuthorizeView = (_, _) => ValueTask.FromResult(true);
+            gates.AuthorizeRevoke = gates.AuthorizeRelease = gates.AuthorizeView = (_, _) => ValueTask.FromResult(true);
     }
 
     /// <summary>Runs everything due now and everything a retry or a lease expiry makes due in the next hour.</summary>
@@ -79,7 +80,8 @@ internal sealed class AgentTestHost
     /// Claims the run's due slot as another worker and runs one attempt of it to the end of its handler,
     /// without reporting the outcome: the worker that would report it was killed, or it lost its lease.
     /// </summary>
-    public async Task<OrphanAttempt> RunAttemptWithoutOutcomeAsync(string workerId, TimeProvider? clock = null, Func<JobRecord, Task>? afterClaim = null)
+    public async Task<OrphanAttempt> RunAttemptWithoutOutcomeAsync(
+        string workerId, TimeProvider? clock = null, Func<JobRecord, Task>? afterClaim = null, IJobStore? store = null)
     {
         var claimed = await Harness.Store.ClaimAsync(
             new ClaimRequest(workerId, ["default"], 1, LeaseDuration, Harness.Now));
@@ -97,7 +99,7 @@ internal sealed class AgentTestHost
             Payload = job.Payload,
             Registry = Registry,
             RunningWireName = job.WireName,
-            Store = Harness.Store,
+            Store = store ?? Harness.Store,
             Clock = clock ?? Harness.Client.Clock,
             WorkflowId = job.WorkflowId,
         };

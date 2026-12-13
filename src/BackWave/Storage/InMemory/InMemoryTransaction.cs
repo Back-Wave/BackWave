@@ -17,6 +17,7 @@ public sealed class InMemoryTransaction : DbTransaction
     private readonly List<PendingRunIndex> _pendingRunIndexes = [];
     private readonly List<PendingSignal> _pendingSignals = [];
     private readonly List<PendingControl> _pendingControls = [];
+    private readonly List<PendingHold> _pendingHolds = [];
     private bool _completed;
 
     internal InMemoryTransaction(InMemoryJobStore store) => Store = store;
@@ -89,11 +90,19 @@ public sealed class InMemoryTransaction : DbTransaction
         _pendingControls.Add(control);
     }
 
+    internal IReadOnlyList<PendingHold> PendingHolds => _pendingHolds;
+
+    internal void AddPendingHold(PendingHold hold)
+    {
+        ThrowIfCompleted();
+        _pendingHolds.Add(hold);
+    }
+
     /// <inheritdoc/>
     public override void Commit()
     {
         ThrowIfCompleted();
-        Store.CommitTransaction(_pending, _pendingWorkflows, _pendingReschedules, PendingJobs, _pendingStateBlobs, _pendingRunIndexes, _pendingSignals, _pendingControls);
+        Store.CommitTransaction(_pending, _pendingWorkflows, _pendingReschedules, PendingJobs, _pendingStateBlobs, _pendingRunIndexes, _pendingSignals, _pendingControls, _pendingHolds);
         _completed = true;
         _pending.Clear();
         _pendingWorkflows.Clear();
@@ -102,6 +111,7 @@ public sealed class InMemoryTransaction : DbTransaction
         _pendingRunIndexes.Clear();
         _pendingSignals.Clear();
         _pendingControls.Clear();
+        _pendingHolds.Clear();
     }
 
     /// <inheritdoc/>
@@ -116,6 +126,7 @@ public sealed class InMemoryTransaction : DbTransaction
         _pendingRunIndexes.Clear();
         _pendingSignals.Clear();
         _pendingControls.Clear();
+        _pendingHolds.Clear();
     }
 
     /// <inheritdoc/>
@@ -157,6 +168,12 @@ internal readonly record struct PendingRunIndex(Guid WorkflowId, RunAttribute[] 
 /// </summary>
 internal sealed record PendingSignal(
     SignalPost Signal, byte[] Hash, DateTimeOffset Now, SignalPostResult Result, long InboxVersion, JobRecord[] Wakes);
+
+/// <summary>
+/// One control hold buffered in an <see cref="InMemoryTransaction"/> until it commits, with the inbox version
+/// it saw and the holding slot as the call saw it.
+/// </summary>
+internal sealed record PendingHold(ControlHoldRequest Request, DateTimeOffset Now, long InboxVersion, JobRecord Slot);
 
 /// <summary>A control write buffered in a transaction: an apply or a lift.</summary>
 internal abstract record PendingControl

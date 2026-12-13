@@ -1,4 +1,5 @@
 using System.Text.Json.Serialization;
+using BackWave.Storage;
 
 namespace BackWave.Pro.Agents;
 
@@ -18,6 +19,7 @@ namespace BackWave.Pro.Agents;
 [JsonDerivedType(typeof(Suspended), "suspended")]
 [JsonDerivedType(typeof(Held), "held")]
 [JsonDerivedType(typeof(Ended), "ended")]
+[JsonDerivedType(typeof(Paused), "paused")]
 internal abstract record SlotOutput
 {
     /// <summary><paramref name="Node"/> continued the run at <paramref name="Next"/> with the state at <paramref name="State"/>.</summary>
@@ -52,6 +54,13 @@ internal abstract record SlotOutput
 
     /// <summary>A control ended the run here, before the slot ran its node, for <paramref name="Reasons"/>.</summary>
     public sealed record Ended(RunEnd End, IReadOnlyList<string> Reasons) : SlotOutput;
+
+    /// <summary>
+    /// Control <paramref name="ControlId"/> held the run here, before the slot did its work. The slot appended
+    /// the delayed successor that does that work, from <paramref name="Resume"/>, the committed output of
+    /// <paramref name="From"/>, once the control is lifted or released. Both are null when the root slot held.
+    /// </summary>
+    public sealed record Paused(HoldReason Reason, Guid ControlId, Guid? From, SlotOutput? Resume) : SlotOutput;
 }
 
 /// <summary>How a control ended a run.</summary>

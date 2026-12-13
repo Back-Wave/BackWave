@@ -1,0 +1,395 @@
+using System.Data.Common;
+using System.Text.Json;
+using BackWave.Operations;
+using BackWave.Pro;
+using BackWave.Pro.Agents;
+using BackWave.Storage;
+using BackWave.Storage.InMemory;
+
+namespace BackWave.Tests.Agents;
+
+public sealed class AgentHoldTests
+{
+    private static readonly ApprovalState Forever = new("forever", null);
+
+    private static readonly string[] ThreeTicks = ["tick 0", "tick 1", "tick 2"];
+
+    private static AgentControlRequest Control(ControlVerb verb, AgentControlScope scope)
+        => new() { Verb = verb, Scope = scope, Actor = "alice", Reason = "incident" };
+
+    private static AgentStartOptions Tenant(string tenant) => new() { Attributes = ScopeAttributes.Empty.With("tenant", tenant) };
+
+    [Fact]
+    public async Task ADisable_PausesTheRunAtItsNextNodeStart_AndALiftResumesItOnce()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<TickerAgent, TickState>(new TickState(0, 2));
+        await host.Harness.RunDueAsync();
+        var disable = await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Run(runId)));
+
+        await host.DrainAsync();
+
+        var paused = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Waiting, paused.Status);
+        Assert.Equal(new AgentWait(AgentWaitReason.Paused, null), paused.Wait);
+        Assert.Equal(["tick 0"], host.Log.Notes);
+        var hold = Assert.Single(await host.Harness.Store.ListHoldsAsync(runId));
+        Assert.Equal((HoldReason.Paused, disable.ControlId), (hold.Reason, hold.ControlId));
+
+        Assert.Equal(ControlLiftResult.Lifted, await host.Operator.LiftControlAsync(disable.ControlId, "bob"));
+        await host.DrainAsync();
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Completed, run.Status);
+        Assert.Equal(ThreeTicks, host.Log.Notes);
+        Assert.Equal(["Tick", "Tick", "Tick"], run.History.Select(h => h.Node));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ALift_ResumesTheRunOnce_WhetherItCommitsBeforeOrAfterTheHoldIsWritten(bool liftFirst)
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<TickerAgent, TickState>(new TickState(0, 2));
+        var disable = await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Run(runId)));
+        var store = new HookedHoldStore(host.Harness.Store)
+        {
+            AroundHold = async hold =>
+            {
+                if (liftFirst)
+                {
+                    await host.Harness.Store.LiftControlAsync(disable.ControlId, "bob", host.Harness.Now);
+                    return await hold();
+                }
+                var held = await hold();
+                await host.Operator.LiftControlAsync(disable.ControlId, "bob");
+                return held;
+            },
+        };
+
+        var attempt = await host.RunAttemptWithoutOutcomeAsync("w1", store: store);
+        await ReportSuccessAsync(host, attempt);
+        await host.DrainAsync();
+
+        Assert.Equal(AgentRunStatus.Completed, (await host.Agents.GetRunAsync(runId))!.Status);
+        Assert.Equal(ThreeTicks, host.Log.Notes);
+        Assert.Single(await host.Harness.Store.ListHoldsAsync(runId));
+    }
+
+    [Fact]
+    public async Task ARetryOfASlotThatHeld_ReadsItsHoldBack_AndResumesWhenTheLiftCameFirst()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<TickerAgent, TickState>(new TickState(0, 2));
+        var disable = await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Run(runId)));
+        var store = new HookedHoldStore(host.Harness.Store)
+        {
+            AroundHold = async hold =>
+            {
+                await host.Harness.Store.LiftControlAsync(disable.ControlId, "bob", host.Harness.Now);
+                await hold();
+                throw new TimeoutException("The worker died after the hold.");
+            },
+        };
+
+        await Assert.ThrowsAsync<TimeoutException>(() => host.RunAttemptWithoutOutcomeAsync("w1", store: store));
+        await host.DrainAsync();
+
+        Assert.Equal(AgentRunStatus.Completed, (await host.Agents.GetRunAsync(runId))!.Status);
+        Assert.Equal(ThreeTicks, host.Log.Notes);
+    }
+
+    [Fact]
+    public async Task AWakeThatFindsTheRunStillHeld_HoldsItAgainWithOneMoreSlot_AndNothingElse()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<TickerAgent, TickState>(new TickState(0, 2));
+        await host.Harness.RunDueAsync();
+        var disable = await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Run(runId)));
+        await host.DrainAsync();
+        var before = await host.SlotsAsync(runId);
+        var held = before.Single(s => !s.State.IsTerminal());
+
+        await new BackWaveOperator(host.Harness.Store, host.Harness.Client.Clock).RescheduleAsync(held.JobId, host.Harness.Now, "someone");
+        await host.DrainAsync();
+
+        var after = await host.SlotsAsync(runId);
+        Assert.Equal(before.Count + 1, after.Count);
+        Assert.Equal(new AgentWait(AgentWaitReason.Paused, null), (await host.Agents.GetRunAsync(runId))!.Wait);
+        Assert.Equal(["tick 0"], host.Log.Notes);
+        Assert.Equal(2, (await host.Harness.Store.ListHoldsAsync(runId)).Count);
+
+        await host.Operator.LiftControlAsync(disable.ControlId, "bob");
+        await host.DrainAsync();
+        Assert.Equal(AgentRunStatus.Completed, (await host.Agents.GetRunAsync(runId))!.Status);
+        Assert.Equal(ThreeTicks, host.Log.Notes);
+    }
+
+    [Fact]
+    public async Task AQuarantinedWaitingRun_HoldsAPostedSignal_AndTakesItAfterTheRelease()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<ApproverAgent, ApprovalState>(Forever);
+        await host.DrainAsync();
+        var quarantine = await host.Operator.ApplyControlAsync(Control(ControlVerb.Quarantine, AgentControlScope.Run(runId)));
+
+        Assert.Equal(AgentSignalResult.Posted, await host.Agents.SignalAsync(runId, new Approve(true, "alice"), "alice"));
+        await host.DrainAsync();
+
+        var frozen = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Waiting, frozen.Status);
+        Assert.Equal(new AgentWait(AgentWaitReason.Quarantined, null), frozen.Wait);
+        Assert.Null(Assert.Single(await host.Harness.Store.ListSignalsAsync(runId)).ConsumedBy);
+        Assert.Empty(host.Log.Notes);
+
+        Assert.Equal(ControlLiftResult.Lifted, await host.Operator.ReleaseQuarantineAsync(quarantine.ControlId, "carol"));
+        await host.DrainAsync();
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Completed, run.Status);
+        Assert.Equal(["approved by alice"], host.Log.Notes);
+        Assert.Equal(run.History[^1].ExecutionId, Assert.Single(await host.Harness.Store.ListSignalsAsync(runId)).ConsumedBy);
+    }
+
+    [Fact]
+    public async Task ThreeSignalsPostedDuringAQuarantine_AreTakenInOrderAfterTheRelease_AndOnlyTheFirstSpendsASlot()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<CollectorAgent, CollectState>(new CollectState([], 3));
+        await host.DrainAsync();
+        var quarantine = await host.Operator.ApplyControlAsync(Control(ControlVerb.Quarantine, AgentControlScope.Run(runId)));
+        var waiting = (await host.SlotsAsync(runId)).Count;
+
+        foreach (var sender in new[] { "ann", "ben", "cat" })
+        {
+            Assert.Equal(AgentSignalResult.Posted, await host.Agents.SignalAsync(runId, new Approve(true, sender), sender));
+            await host.DrainAsync();
+        }
+
+        Assert.Equal(waiting + 1, (await host.SlotsAsync(runId)).Count);
+        Assert.Equal(AgentWaitReason.Quarantined, (await host.Agents.GetRunAsync(runId))!.Wait!.Reason);
+        Assert.Empty(host.Log.Notes);
+
+        await host.Operator.ReleaseQuarantineAsync(quarantine.ControlId, "carol");
+        await host.DrainAsync();
+
+        Assert.Equal(AgentRunStatus.Completed, (await host.Agents.GetRunAsync(runId))!.Status);
+        Assert.Equal(["ann", "ben", "cat"], host.Log.Notes);
+    }
+
+    [Fact]
+    public async Task AReleaseWithoutTheReleasePermission_IsDenied_AndTheRunStaysHeld()
+    {
+        var host = new AgentTestHost(gates: gates =>
+        {
+            AgentTestHost.AllowEverything(gates);
+            gates.AuthorizeRelease = null;
+        });
+        var runId = await host.Agents.StartAsync<TickerAgent, TickState>(new TickState(0, 2));
+        var quarantine = await host.Operator.ApplyControlAsync(Control(ControlVerb.Quarantine, AgentControlScope.Run(runId)));
+        await host.DrainAsync();
+
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(async () => await host.Operator.ReleaseQuarantineAsync(quarantine.ControlId, "mallory"));
+        await Assert.ThrowsAsync<InvalidOperationException>(async () => await host.Operator.LiftControlAsync(quarantine.ControlId, "mallory"));
+        await host.DrainAsync();
+
+        Assert.Equal(new AgentWait(AgentWaitReason.Quarantined, null), (await host.Agents.GetRunAsync(runId))!.Wait);
+        Assert.Empty(host.Log.Notes);
+        Assert.Null((await host.Harness.Store.GetControlAsync(quarantine.ControlId))!.LiftedAt);
+    }
+
+    [Fact]
+    public async Task ARelease_IsAskedOfItsOwnGate_WithTheRequest_AndEndsOnlyAQuarantine()
+    {
+        var asked = new List<AgentOperatorRequest>();
+        var host = new AgentTestHost(gates: gates =>
+        {
+            AgentTestHost.AllowEverything(gates);
+            gates.AuthorizeRelease = (request, _) =>
+            {
+                asked.Add(request);
+                return ValueTask.FromResult(request is AgentOperatorRequest.Release { Actor: "carol" });
+            };
+        });
+        var quarantine = await host.Operator.ApplyControlAsync(Control(ControlVerb.Quarantine, AgentControlScope.Global));
+        var disable = await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Global));
+
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(async () => await host.Operator.ReleaseQuarantineAsync(quarantine.ControlId, "mallory"));
+        await Assert.ThrowsAsync<InvalidOperationException>(async () => await host.Operator.ReleaseQuarantineAsync(disable.ControlId, "carol"));
+        Assert.Equal(ControlLiftResult.NotFound, await host.Operator.ReleaseQuarantineAsync(Guid.NewGuid(), "carol"));
+        Assert.Equal(ControlLiftResult.Lifted, await host.Operator.ReleaseQuarantineAsync(quarantine.ControlId, "carol"));
+        Assert.Equal(ControlLiftResult.AlreadyLifted, await host.Operator.ReleaseQuarantineAsync(quarantine.ControlId, "carol"));
+
+        var first = Assert.IsType<AgentOperatorRequest.Release>(asked[0]);
+        Assert.Equal((quarantine.ControlId, quarantine, "mallory"), (first.ControlId, first.Control, first.Actor));
+        Assert.Equal([disable.ControlId], (await host.Operator.ListControlsAsync()).Select(c => c.ControlId));
+    }
+
+    [Fact]
+    public async Task APurgeDuringAHold_DeletesNoRowOfTheRun()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<TickerAgent, TickState>(new TickState(0, 2));
+        await host.Harness.RunDueAsync();
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Quarantine, AgentControlScope.Run(runId)));
+        await host.DrainAsync();
+        var slots = (await host.SlotsAsync(runId)).Count;
+
+        Assert.Equal(0, await host.Harness.Store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, host.Harness.Now.AddYears(10), maxJobs: 1_000));
+
+        Assert.Equal(slots, (await host.SlotsAsync(runId)).Count);
+        Assert.Single(await host.Harness.Store.ListHoldsAsync(runId));
+        Assert.Equal(AgentWaitReason.Quarantined, (await host.Agents.GetRunAsync(runId))!.Wait!.Reason);
+    }
+
+    [Fact]
+    public async Task AGlobalDisable_StopsEveryStart_AndHoldsEveryRunningRunAtItsNextNodeStart()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var acme = await host.Agents.StartAsync<TickerAgent, TickState>(new TickState(0, 2), Tenant("acme"));
+        var globex = await host.Agents.StartAsync<TickerAgent, TickState>(new TickState(0, 2), Tenant("globex"));
+        await host.Harness.RunDueAsync();
+
+        var disable = await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Global));
+        var refused = await Assert.ThrowsAsync<AgentStartRefusedException>(
+            async () => await host.Agents.StartAsync<TickerAgent, TickState>(new TickState(0, 2), Tenant("initech")));
+        await host.DrainAsync();
+
+        Assert.Equal(AgentControlMode.Disable, refused.Decision.Mode);
+        Assert.Empty(await host.Harness.Store.FindRunsAsync("tenant", "initech", null, 10));
+        foreach (var run in new[] { acme, globex })
+        {
+            Assert.Equal(new AgentWait(AgentWaitReason.Paused, null), (await host.Agents.GetRunAsync(run))!.Wait);
+        }
+        Assert.Equal(["tick 0", "tick 0"], host.Log.Notes);
+
+        await host.Operator.LiftControlAsync(disable.ControlId, "bob");
+        await host.DrainAsync();
+
+        Assert.Equal(AgentRunStatus.Completed, (await host.Agents.GetRunAsync(acme))!.Status);
+        Assert.Equal(AgentRunStatus.Completed, (await host.Agents.GetRunAsync(globex))!.Status);
+        Assert.Equal(6, host.Log.Notes.Count);
+    }
+
+    [Fact]
+    public async Task AnExecutionDisable_HoldsThatExecution_ThroughEveryWake_UntilItIsLifted()
+    {
+        var entropy = new FixedEntropy();
+        var host = new AgentTestHost(entropy, gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<TickerAgent, TickState>(new TickState(0, 2));
+        var secondTick = LineageIds.Derive(LineageIds.Derive(entropy.RootSlotId, LineageIds.Next), LineageIds.Next);
+        var disable = await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Execution(secondTick)));
+        await host.DrainAsync();
+        Assert.Equal(["tick 0"], host.Log.Notes);
+
+        var @operator = new BackWaveOperator(host.Harness.Store, host.Harness.Client.Clock);
+        for (var wake = 0; wake < 2; wake++)
+        {
+            var held = (await host.SlotsAsync(runId)).Single(s => !s.State.IsTerminal());
+            await @operator.RescheduleAsync(held.JobId, host.Harness.Now, "someone");
+            await host.DrainAsync();
+        }
+
+        Assert.Equal(new AgentWait(AgentWaitReason.Paused, null), (await host.Agents.GetRunAsync(runId))!.Wait);
+        Assert.Equal(["tick 0"], host.Log.Notes);
+        Assert.Equal(3, (await host.Harness.Store.ListHoldsAsync(runId)).Count);
+
+        await host.Operator.LiftControlAsync(disable.ControlId, "bob");
+        await host.DrainAsync();
+
+        Assert.Equal(AgentRunStatus.Completed, (await host.Agents.GetRunAsync(runId))!.Status);
+        Assert.Equal(ThreeTicks, host.Log.Notes);
+    }
+
+    [Fact]
+    public async Task ADisableAppliedWhileAFanOutRuns_LetsItsBranchesFinish_AndHoldsTheRunAtTheJoin()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<SurveyAgent, SurveyState>(new SurveyState("", []));
+        await ReportSuccessAsync(host, await host.RunAttemptWithoutOutcomeAsync("w1"));
+        await ReportSuccessAsync(host, await host.RunAttemptWithoutOutcomeAsync("w1"));
+
+        var disable = await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Run(runId)));
+        await host.DrainAsync();
+
+        Assert.Equal(new AgentWait(AgentWaitReason.Paused, null), (await host.Agents.GetRunAsync(runId))!.Wait);
+        Assert.DoesNotContain("Merge", host.Log.Runs.Select(r => r.Node));
+        Assert.Equal(2, host.Log.Runs.Count(r => r.Node == "Search"));
+
+        await host.Operator.LiftControlAsync(disable.ControlId, "bob");
+        await host.DrainAsync();
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Completed, run.Status);
+        var found = run.State.Deserialize(AgentTestJson.Default.SurveyState)!.Found;
+        Assert.StartsWith("broken: failed (The branch ended DeadLettered", found[0]);
+        Assert.Equal(["docs: completed with docs result", "web: completed with web result"], found[1..]);
+    }
+
+    private static Task ReportSuccessAsync(AgentTestHost host, OrphanAttempt attempt)
+        => host.Harness.Store.ReportOutcomeAsync(
+            attempt.Job.JobId, attempt.WorkerId, attempt.Job.Attempt, new JobOutcome.Success(), host.Harness.Now, output: attempt.Output).AsTask();
+
+    /// <summary>The In-Memory store, with a hook around every control hold, so a test can commit a lift on either side of it.</summary>
+    private sealed class HookedHoldStore(InMemoryJobStore inner)
+        : DelegatingJobStore(inner), IStateBlobStore, IRunIndexStore, ISignalInboxStore, IAgentControlStore
+    {
+        public required Func<Func<Task<WaitDecision>>, Task<WaitDecision>> AroundHold { get; init; }
+
+        public async ValueTask<WaitDecision> HoldAsync(
+            ControlHoldRequest request, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            => await AroundHold(() => inner.HoldAsync(request, now, transaction, cancellationToken).AsTask());
+
+        public ValueTask<IReadOnlyList<RunHold>> FindControlHoldsAsync(
+            Guid controlId, DateTimeOffset now, Guid? after, int limit, CancellationToken cancellationToken = default)
+            => inner.FindControlHoldsAsync(controlId, now, after, limit, cancellationToken);
+
+        public ValueTask<WorkflowEnqueueResult> StartRunAsync(
+            WorkflowDefinition workflow, DateTimeOffset now, ReadOnlyMemory<byte> stateAddress, ReadOnlyMemory<byte> state,
+            IReadOnlyCollection<RunAttribute> attributes, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            => inner.StartRunAsync(workflow, now, stateAddress, state, attributes, transaction, cancellationToken);
+
+        public ValueTask<IReadOnlyList<Guid>> FindRunsAsync(string key, string value, Guid? after, int limit, CancellationToken cancellationToken = default)
+            => inner.FindRunsAsync(key, value, after, limit, cancellationToken);
+
+        public ValueTask<StateBlobPutResult> PutStateBlobAsync(
+            Guid workflowId, ReadOnlyMemory<byte> address, ReadOnlyMemory<byte> content, DbTransaction? transaction = null,
+            CancellationToken cancellationToken = default)
+            => inner.PutStateBlobAsync(workflowId, address, content, transaction, cancellationToken);
+
+        public ValueTask<ReadOnlyMemory<byte>?> GetStateBlobAsync(Guid workflowId, ReadOnlyMemory<byte> address, CancellationToken cancellationToken = default)
+            => inner.GetStateBlobAsync(workflowId, address, cancellationToken);
+
+        public ValueTask<SignalPostResult> PostSignalAsync(
+            SignalPost signal, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            => inner.PostSignalAsync(signal, now, transaction, cancellationToken);
+
+        public ValueTask<WaitDecision> DecideAsync(WaitRequest request, DateTimeOffset now, CancellationToken cancellationToken = default)
+            => inner.DecideAsync(request, now, cancellationToken);
+
+        public ValueTask<IReadOnlyList<InboxSignal>> ListSignalsAsync(Guid workflowId, CancellationToken cancellationToken = default)
+            => inner.ListSignalsAsync(workflowId, cancellationToken);
+
+        public ValueTask<IReadOnlyList<RunHold>> ListHoldsAsync(Guid workflowId, CancellationToken cancellationToken = default)
+            => inner.ListHoldsAsync(workflowId, cancellationToken);
+
+        public ValueTask<ControlApplyResult> ApplyControlAsync(
+            NewControl control, NewJob? job, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            => inner.ApplyControlAsync(control, job, now, transaction, cancellationToken);
+
+        public ValueTask<ControlLiftResult> LiftControlAsync(
+            Guid controlId, string actor, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            => inner.LiftControlAsync(controlId, actor, now, transaction, cancellationToken);
+
+        public ValueTask<ControlSet> ReadControlsAsync(CancellationToken cancellationToken = default) => inner.ReadControlsAsync(cancellationToken);
+
+        public ValueTask<long> ReadControlEpochAsync(CancellationToken cancellationToken = default) => inner.ReadControlEpochAsync(cancellationToken);
+
+        public ValueTask<ControlRow?> GetControlAsync(Guid controlId, CancellationToken cancellationToken = default)
+            => inner.GetControlAsync(controlId, cancellationToken);
+
+        public ValueTask<int> DeleteOrphanedControlsAsync(CancellationToken cancellationToken = default)
+            => inner.DeleteOrphanedControlsAsync(cancellationToken);
+    }
+}

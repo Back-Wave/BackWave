@@ -57,7 +57,8 @@ public interface IAgentClient
     /// <see cref="AgentsBuilder.SignalRetention"/>; once it expires untaken, a post with its dedupe key posts it
     /// again. Each signal is taken once. A repeat with the same
     /// <paramref name="dedupeKey"/> and the same content is harmless, so a sender can retry until it gets an
-    /// answer. The controls are read fresh, not from this process's copy.
+    /// answer. The controls are read fresh, not from this process's copy. Only a cancel refuses the signal: a
+    /// run that a disable or a quarantine holds keeps it in its inbox and takes it after the lift or the release.
     /// </summary>
     /// <typeparam name="TSignal">An <see cref="AgentSignalAttribute"/> record.</typeparam>
     /// <param name="runId">The run to signal.</param>
@@ -82,7 +83,7 @@ public interface IAgentClient
 /// <summary>What <see cref="IAgentClient.SignalAsync{TSignal}"/> did with a signal.</summary>
 public enum AgentSignalResult
 {
-    /// <summary>The run's inbox took the signal, and a node that waits for it runs.</summary>
+    /// <summary>The run's inbox took the signal, and a node that waits for it runs, once no disable or quarantine holds the run.</summary>
     Posted,
 
     /// <summary>The run already has this signal, with the same dedupe key and content. The waiting node is woken again.</summary>
@@ -154,11 +155,20 @@ public enum AgentWaitReason
 
     /// <summary>A node suspended the run until a signal comes.</summary>
     Signal,
+
+    /// <summary>A disable control paused the run before its next node. Lifting the disable resumes it.</summary>
+    Paused,
+
+    /// <summary>
+    /// A quarantine control froze the run before its next node. Only <see cref="AgentOperator.ReleaseQuarantineAsync"/>
+    /// resumes it. Signals posted meanwhile wait in its inbox, in order.
+    /// </summary>
+    Quarantined,
 }
 
 /// <summary>What a waiting run waits for.</summary>
 /// <param name="Reason">Why it waits.</param>
-/// <param name="Until">When the wait ends without a signal, or null when it waits until the signal comes.</param>
+/// <param name="Until">When the wait ends without a signal, or null when it waits until the signal, the lift, or the release comes.</param>
 /// <param name="WaitKey">For a signal, the name of the signal the run waits for.</param>
 public sealed record AgentWait(AgentWaitReason Reason, DateTimeOffset? Until, string? WaitKey = null);
 

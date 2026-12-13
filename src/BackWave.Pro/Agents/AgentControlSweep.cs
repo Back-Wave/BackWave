@@ -131,7 +131,8 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass)
 
     /// <summary>
     /// The slot the run is at from <paramref name="named"/> on: <paramref name="named"/> itself while it has
-    /// not ended, or else the slot after it, past every slot that only held a wait or released a delay. Null
+    /// not ended, or else the slot after it, past every slot that only held a wait, released a delay, or held
+    /// for a control. Null
     /// when the run did not go on from it.
     /// </summary>
     private static async ValueTask<JobRecord?> ContinuationAsync(IJobStore store, WorkflowGraph graph, Guid named, CancellationToken cancellationToken)
@@ -141,7 +142,7 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass)
         while (slot is { } ended && ended.State.IsTerminal())
         {
             if (ended.JobId != named
-                && await AgentSlotRunner.ReadOutputAsync(store, ended, cancellationToken).ConfigureAwait(false) is not (SlotOutput.Held or SlotOutput.Released))
+                && await AgentSlotRunner.ReadOutputAsync(store, ended, cancellationToken).ConfigureAwait(false) is not (SlotOutput.Held or SlotOutput.Released or SlotOutput.Paused))
             {
                 return null;
             }

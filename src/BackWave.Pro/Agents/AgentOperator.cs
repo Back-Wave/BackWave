@@ -6,10 +6,18 @@ using Microsoft.Extensions.DependencyInjection;
 namespace BackWave.Pro.Agents;
 
 /// <summary>
-/// The operator controls of BackWave Agents: apply and lift a control, list the active controls, explain
-/// what holds a run, and ask whether a drained scope is empty. Get it with <c>operator.Agents(services)</c>.
-/// Every call first asks the gate that <see cref="AgentsBuilder.Controls"/> sets for it, and a call whose
-/// gate is not set is denied.
+/// The operator controls of BackWave Agents: apply and lift a control, release a quarantine, list the active
+/// controls, explain what holds a run, and ask whether a drained scope is empty. Get it with
+/// <c>operator.Agents(services)</c>. Every call first asks the gate that <see cref="AgentsBuilder.Controls"/>
+/// sets for it, and a call whose gate is not set is denied.
+/// <para>
+/// What each verb does to a run in its scope: a cancel ends it. A quarantine freezes it and a disable pauses
+/// it at its next node start, until a release or a lift; signals posted meanwhile wait in its inbox. A drain
+/// refuses new starts. A drain of a deployment, a definition, a scope attribute, or everything lets the runs
+/// that already started run to their end, waiting runs included; only a drain of one run or one execution
+/// ends a running or waiting run, as Drained. A revoke takes a capability away. A control at capability scope
+/// takes that capability away and never pauses a run.
+/// </para>
 /// </summary>
 public sealed class AgentOperator
 {
@@ -86,8 +94,10 @@ public sealed class AgentOperator
     }
 
     /// <summary>
-    /// Lifts a disable, a drain, or a cancel. A lifted scope cancel stops refusing new starts; runs it
-    /// cancelled stay cancelled.
+    /// Lifts a disable, a drain, or a cancel. A lifted disable then moves the held slot of every run it paused
+    /// to now, so each run resumes once; a run that paused while the lift committed resumes itself. A lifted
+    /// scope cancel stops refusing new starts; runs it cancelled stay cancelled. Lifting a control that is
+    /// already lifted changes nothing, except that a disable resumes any run it still holds.
     /// </summary>
     /// <param name="controlId">The control to lift.</param>
     /// <param name="actor">Who lifts it.</param>
@@ -114,7 +124,64 @@ public sealed class AgentOperator
         }
         var lifted = await _controls.LiftControlAsync(controlId, actor, _clock.GetUtcNow(), cancellationToken: cancellationToken).ConfigureAwait(false);
         AgentControlSnapshot.For(_controls).Invalidate(await _controls.ReadControlEpochAsync(cancellationToken).ConfigureAwait(false));
+        if (row.Verb == ControlVerb.Disable)
+        {
+            await ResumeHeldRunsAsync(controlId, actor, cancellationToken).ConfigureAwait(false);
+        }
         return lifted;
+    }
+
+    /// <summary>
+    /// Ends a quarantine: lifts it, then moves the held slot of every run it froze to now, so each run resumes
+    /// once and takes the signals posted meanwhile, in order. A run that froze while the release committed
+    /// resumes itself. Releasing a quarantine that is already released changes nothing, except that it
+    /// resumes any run the quarantine still holds. Only this call ends a quarantine.
+    /// </summary>
+    /// <param name="controlId">The quarantine to release.</param>
+    /// <param name="actor">Who releases it.</param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>Whether the quarantine was released, was already released, or does not exist.</returns>
+    /// <exception cref="UnauthorizedAccessException">
+    /// The <see cref="AgentControlGates.AuthorizeRelease"/> gate denied the request, or is not set. The gate
+    /// that applies a quarantine never allows its release.
+    /// </exception>
+    /// <exception cref="InvalidOperationException">The control is not a quarantine.</exception>
+    public async ValueTask<ControlLiftResult> ReleaseQuarantineAsync(Guid controlId, string actor, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(actor);
+        var row = await _controls.GetControlAsync(controlId, cancellationToken).ConfigureAwait(false);
+        await AuthorizeAsync(
+            _catalog.Controls.AuthorizeRelease, nameof(AgentControlGates.AuthorizeRelease),
+            new AgentOperatorRequest.Release(controlId, row is null ? null : AgentControl.Of(row), actor), cancellationToken).ConfigureAwait(false);
+        if (row is null)
+        {
+            return ControlLiftResult.NotFound;
+        }
+        if (row.Verb != ControlVerb.Quarantine)
+        {
+            throw new InvalidOperationException($"Control {controlId} is a {row.Verb}, not a quarantine. Lift it with LiftControlAsync.");
+        }
+        var released = await _controls.LiftControlAsync(controlId, actor, _clock.GetUtcNow(), cancellationToken: cancellationToken).ConfigureAwait(false);
+        AgentControlSnapshot.For(_controls).Invalidate(await _controls.ReadControlEpochAsync(cancellationToken).ConfigureAwait(false));
+        await ResumeHeldRunsAsync(controlId, actor, cancellationToken).ConfigureAwait(false);
+        return released;
+    }
+
+    /// <summary>Moves to now the held slot of every run that <paramref name="controlId"/> holds.</summary>
+    private async ValueTask ResumeHeldRunsAsync(Guid controlId, string actor, CancellationToken cancellationToken)
+    {
+        var inbox = (ISignalInboxStore)_store;
+        Guid? after = null;
+        while (await inbox.FindControlHoldsAsync(controlId, _clock.GetUtcNow(), after, PageSize, cancellationToken).ConfigureAwait(false)
+               is { Count: > 0 } page)
+        {
+            foreach (var hold in page)
+            {
+                var now = _clock.GetUtcNow();
+                await _store.RescheduleAsync(hold.SuccessorJobId, now, actor, now, cancellationToken: cancellationToken).ConfigureAwait(false);
+            }
+            after = page[^1].DecidingSlotId;
+        }
     }
 
     /// <summary>Reads every active control.</summary>
@@ -195,7 +262,7 @@ public sealed class AgentOperator
         => await _store.GetWorkflowAsync(runId, cancellationToken).ConfigureAwait(false) is { } graph
            && graph.Members.Any(m => !m.State.IsTerminal());
 
-    private async ValueTask AuthorizeAsync(ControlVerb? verb, AgentOperatorRequest request, CancellationToken cancellationToken)
+    private ValueTask AuthorizeAsync(ControlVerb? verb, AgentOperatorRequest request, CancellationToken cancellationToken)
     {
         var gates = _catalog.Controls;
         var (gate, name) = verb switch
@@ -207,6 +274,12 @@ public sealed class AgentOperator
             ControlVerb.Revoke => (gates.AuthorizeRevoke, nameof(AgentControlGates.AuthorizeRevoke)),
             _ => (gates.AuthorizeView, nameof(AgentControlGates.AuthorizeView)),
         };
+        return AuthorizeAsync(gate, name, request, cancellationToken);
+    }
+
+    private static async ValueTask AuthorizeAsync(
+        Func<AgentOperatorRequest, CancellationToken, ValueTask<bool>>? gate, string name, AgentOperatorRequest request, CancellationToken cancellationToken)
+    {
         if (gate is null || !await gate(request, cancellationToken).ConfigureAwait(false))
         {
             throw new UnauthorizedAccessException(
@@ -226,7 +299,7 @@ public sealed class AgentControlGates
     /// <summary>Decides whether a cancel control may be applied or lifted.</summary>
     public Func<AgentOperatorRequest, CancellationToken, ValueTask<bool>>? AuthorizeCancel { get; set; }
 
-    /// <summary>Decides whether a quarantine control may be applied.</summary>
+    /// <summary>Decides whether a quarantine control may be applied. It never allows a release.</summary>
     public Func<AgentOperatorRequest, CancellationToken, ValueTask<bool>>? AuthorizeQuarantine { get; set; }
 
     /// <summary>Decides whether a disable control may be applied or lifted.</summary>
@@ -237,6 +310,9 @@ public sealed class AgentControlGates
 
     /// <summary>Decides whether a revoke control may be applied.</summary>
     public Func<AgentOperatorRequest, CancellationToken, ValueTask<bool>>? AuthorizeRevoke { get; set; }
+
+    /// <summary>Decides whether a quarantine may be released, the only way a quarantine ends.</summary>
+    public Func<AgentOperatorRequest, CancellationToken, ValueTask<bool>>? AuthorizeRelease { get; set; }
 
     /// <summary>
     /// Decides whether the controls may be listed, a run explained, or a scope's drain status read. A list
@@ -258,6 +334,9 @@ public abstract record AgentOperatorRequest
 
     /// <summary>A lift of <paramref name="ControlId"/> by <paramref name="Actor"/>. <paramref name="Control"/> is null when no control has the id.</summary>
     public sealed record Lift(Guid ControlId, AgentControl? Control, string Actor) : AgentOperatorRequest;
+
+    /// <summary>A release of quarantine <paramref name="ControlId"/> by <paramref name="Actor"/>. <paramref name="Control"/> is null when no control has the id.</summary>
+    public sealed record Release(Guid ControlId, AgentControl? Control, string Actor) : AgentOperatorRequest;
 
     /// <summary>A read of the active controls.</summary>
     public sealed record List : AgentOperatorRequest;
