@@ -248,9 +248,9 @@ public sealed partial class InMemoryJobStore(
                 }
             }
 
-            foreach (var signal in pendingSignals)
+            for (var i = 0; i < pendingSignals.Count; i++)
             {
-                ValidatePendingSignalLocked(signal);
+                ValidatePendingSignalLocked(pendingSignals[i], [.. pendingSignals.Take(i)]);
             }
 
             ValidatePendingControlsLocked(pendingControls);

@@ -60,10 +60,10 @@ public abstract partial class ConformanceSuite
         };
 
     private static SignalPost Signal(
-        Guid workflowId, string dedupeKey, byte content = 1, string waitKey = WaitKey, DateTimeOffset? expiresAt = null)
+        Guid workflowId, string dedupeKey, byte content = 1, string waitKey = WaitKey, DateTimeOffset? expiresAt = null, Guid? runId = null)
         => new()
         {
-            RunId = workflowId,
+            RunId = runId ?? workflowId,
             WorkflowId = workflowId,
             SignalId = Guid.NewGuid(),
             WaitKey = waitKey,
@@ -213,6 +213,56 @@ public abstract partial class ConformanceSuite
     }
 
     /// <summary>
+    /// Certifies that a signal stops counting toward the cap at its expiry: while the expiring signals fill
+    /// the inbox a post is InboxFull, and from their expiry on it is stored.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_17_SignalInbox_AnExpiredSignal_DoesNotCountTowardTheCap()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesSignalInbox(store, out var inbox))
+        {
+            return;
+        }
+        var (workflowId, _) = await LeaseWaitingSlotAsync(store);
+        var expiry = T0.AddMinutes(5);
+        for (var i = 0; i < store.Bounds.MaxPendingSignalsPerRun; i++)
+        {
+            Assert.Equal(SignalPostResult.Posted, await inbox.PostSignalAsync(Signal(workflowId, $"s{i}", expiresAt: expiry), T0));
+        }
+
+        Assert.Equal(SignalPostResult.InboxFull, await inbox.PostSignalAsync(Signal(workflowId, "too-early"), expiry.AddTicks(-1)));
+        Assert.Equal(SignalPostResult.Posted, await inbox.PostSignalAsync(Signal(workflowId, "after-expiry"), expiry));
+    }
+
+    /// <summary>
+    /// Certifies that dedupe and the cap hold per run, not per workflow: a run whose signals live in two
+    /// workflows dedupes a key across both, and the signals of both count toward one cap.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_17_SignalInbox_DedupeAndTheCap_SpanEveryWorkflowOfTheRun()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesSignalInbox(store, out var inbox))
+        {
+            return;
+        }
+        var runId = Guid.NewGuid();
+        var (first, _) = await LeaseWaitingSlotAsync(store);
+        var (second, _) = await LeaseWaitingSlotAsync(store);
+        Assert.Equal(SignalPostResult.Posted, await inbox.PostSignalAsync(Signal(first, "reply", runId: runId), T0));
+
+        Assert.Equal(SignalPostResult.AlreadyPresent, await inbox.PostSignalAsync(Signal(second, "reply", runId: runId), T0));
+        Assert.Equal(SignalPostResult.Conflict, await inbox.PostSignalAsync(Signal(second, "reply", content: 9, runId: runId), T0));
+        Assert.Empty(await inbox.ListSignalsAsync(second));
+        for (var i = 1; i < store.Bounds.MaxPendingSignalsPerRun; i++)
+        {
+            Assert.Equal(SignalPostResult.Posted, await inbox.PostSignalAsync(Signal(i % 2 == 0 ? first : second, $"s{i}", runId: runId), T0));
+        }
+        Assert.Equal(SignalPostResult.InboxFull, await inbox.PostSignalAsync(Signal(second, "one-too-many", runId: runId), T0));
+    }
+
+    /// <summary>
     /// Certifies that a run that ended takes no signal and no hold. A post is RunEnded for an unknown workflow,
     /// a workflow whose every member is terminal, and a workflow with the cancel mark. After the cancel mark,
     /// a wait decision is RunEnded too, and appends no successor and writes no hold.
@@ -246,11 +296,12 @@ public abstract partial class ConformanceSuite
 
     /// <summary>
     /// Certifies the wake: a post on the wait key moves the delayed successor of the wait hold to the post's
-    /// instant, so it runs as soon as its slot succeeds, and a post on another key moves nothing. A repeat of
-    /// a signal that was already consumed elsewhere is AlreadyPresent and wakes a later hold again.
+    /// instant, so it runs as soon as its slot succeeds, writes no operator audit record, and a post on
+    /// another key moves nothing. A repeat of a pending signal is AlreadyPresent and wakes again; a repeat of
+    /// a signal that was already consumed is AlreadyPresent and wakes nothing.
     /// </summary>
     [Fact]
-    public async Task Clause_5_17_SignalInbox_APost_WakesTheWaitingSuccessor_AndARepeatWakesAgain()
+    public async Task Clause_5_17_SignalInbox_APost_WakesTheWaitingSuccessor_AndARepeatWakesOnlyWhileItsSignalIsPending()
     {
         var store = await CreateStoreAsync();
         if (!ProvidesSignalInbox(store, out var inbox))
@@ -266,7 +317,11 @@ public abstract partial class ConformanceSuite
         Assert.Equal(T0.AddDays(2), (await store.GetJobAsync(request.Successor.JobId))!.DueTime);
         Assert.Equal(SignalPostResult.Posted, await inbox.PostSignalAsync(Signal(workflowId, "answer"), T0.AddMinutes(2)));
         Assert.Equal(T0.AddMinutes(2), (await store.GetJobAsync(request.Successor.JobId))!.DueTime);
-        Assert.Equal(request.Successor.JobId, Assert.Single(await ClaimAsync(store, T0.AddMinutes(2))).JobId);
+        Assert.Empty(await store.ListAuditRecordsAsync(request.Successor.JobId.ToString()));
+        Assert.Equal(RescheduleResult.Rescheduled, await store.RescheduleAsync(request.Successor.JobId, T0.AddDays(2), "operator", T0.AddMinutes(2)));
+        Assert.Equal(SignalPostResult.AlreadyPresent, await inbox.PostSignalAsync(Signal(workflowId, "answer"), T0.AddMinutes(3)));
+        Assert.Equal(T0.AddMinutes(3), (await store.GetJobAsync(request.Successor.JobId))!.DueTime);
+        Assert.Equal(request.Successor.JobId, Assert.Single(await ClaimAsync(store, T0.AddMinutes(3))).JobId);
 
         var (repeated, consumer) = await LeaseWaitingSlotAsync(store, T0.AddHours(1));
         var reply = Signal(repeated, "reply");
@@ -281,13 +336,13 @@ public abstract partial class ConformanceSuite
         await SucceedAsync(store, waiting, T0.AddHours(1));
 
         Assert.Equal(SignalPostResult.AlreadyPresent, await inbox.PostSignalAsync(reply, T0.AddHours(2)));
-        Assert.Equal(T0.AddHours(2), (await store.GetJobAsync(later.Successor.JobId))!.DueTime);
+        Assert.Equal(T0.AddDays(2), (await store.GetJobAsync(later.Successor.JobId))!.DueTime);
     }
 
     /// <summary>
     /// Certifies the deadline: before it, a slot with no signal holds; at it, the next slot with no signal
-    /// times out and writes nothing; a signal received after the deadline never counts, and one received
-    /// exactly at it does.
+    /// times out, with no successor and no hold; a signal received after the deadline never counts, and one
+    /// received exactly at it does.
     /// </summary>
     [Fact]
     public async Task Clause_5_17_SignalInbox_TheDeadline_TimesOutAtItNotBefore_AndCountsOnlySignalsReceivedByIt()
@@ -317,6 +372,30 @@ public abstract partial class ConformanceSuite
         Assert.IsType<WaitDecision.Claimed>(await inbox.DecideAsync(WaitFor(onTime, onTimeSlot.JobId, deadline), deadline.AddSeconds(1)));
     }
 
+    /// <summary>
+    /// Certifies that a timeout is keyed by the slot like a claim: after a slot timed out, a signal that lands
+    /// with a receipt time before the deadline, as a post committed late or stamped by a slower clock would,
+    /// does not turn the slot's next call into a claim. The signal stays pending.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_17_SignalInbox_ATimeout_IsReadBackOnEveryCall_EvenAfterAQualifyingSignalLands()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesSignalInbox(store, out var inbox))
+        {
+            return;
+        }
+        var deadline = T0.AddSeconds(30);
+        var (workflowId, slot) = await LeaseWaitingSlotAsync(store);
+        Assert.IsType<WaitDecision.TimedOut>(await inbox.DecideAsync(WaitFor(workflowId, slot.JobId, deadline), deadline.AddSeconds(1)));
+
+        Assert.Equal(SignalPostResult.Posted, await inbox.PostSignalAsync(Signal(workflowId, "slow-clock"), deadline.AddSeconds(-1)));
+
+        Assert.IsType<WaitDecision.TimedOut>(await inbox.DecideAsync(WaitFor(workflowId, slot.JobId, deadline), deadline.AddSeconds(2)));
+        Assert.Null(Assert.Single(await inbox.ListSignalsAsync(workflowId)).ConsumedBy);
+        Assert.Empty(await inbox.ListHoldsAsync(workflowId));
+    }
+
     /// <summary>Certifies that a signal is never claimed at or after its expiry, and is claimed before it.</summary>
     [Fact]
     public async Task Clause_5_17_SignalInbox_AnExpiredSignal_IsNeverClaimed()
@@ -338,11 +417,12 @@ public abstract partial class ConformanceSuite
     }
 
     /// <summary>
-    /// Certifies that only a live slot claims: a slot that is not leased decides nothing and writes nothing,
-    /// and a leased slot with a pending cancel holds and leaves the signal pending.
+    /// Certifies that only a live slot decides: a slot that is not leased decides nothing and writes nothing,
+    /// and a leased slot with a pending cancel ends the run, before and after its deadline. It claims no
+    /// signal, writes no hold, and appends no successor.
     /// </summary>
     [Fact]
-    public async Task Clause_5_17_SignalInbox_ASlotThatIsNotLeased_OrHasAPendingCancel_ClaimsNothing()
+    public async Task Clause_5_17_SignalInbox_ASlotThatIsNotLeased_DecidesNothing_AndOneWithAPendingCancel_EndsTheRun()
     {
         var store = await CreateStoreAsync();
         if (!ProvidesSignalInbox(store, out var inbox))
@@ -363,9 +443,16 @@ public abstract partial class ConformanceSuite
         var (cancelling, slot) = await LeaseWaitingSlotAsync(store);
         await inbox.PostSignalAsync(Signal(cancelling, "pending"), T0);
         Assert.Equal(CancelResult.CancellationRequested, await store.CancelJobAsync(slot.JobId, "operator", T0));
+        var cancelled = WaitFor(cancelling, slot.JobId);
 
-        Assert.IsType<WaitDecision.Held>(await inbox.DecideAsync(WaitFor(cancelling, slot.JobId), T0));
+        Assert.IsType<WaitDecision.RunEnded>(await inbox.DecideAsync(cancelled, T0));
         Assert.Null(Assert.Single(await inbox.ListSignalsAsync(cancelling)).ConsumedBy);
+        Assert.Empty(await inbox.ListHoldsAsync(cancelling));
+        Assert.Null(await store.GetJobAsync(cancelled.Successor.JobId));
+
+        var (late, lateSlot) = await LeaseWaitingSlotAsync(store);
+        Assert.Equal(CancelResult.CancellationRequested, await store.CancelJobAsync(lateSlot.JobId, "operator", T0));
+        Assert.IsType<WaitDecision.RunEnded>(await inbox.DecideAsync(WaitFor(late, lateSlot.JobId, T0.AddSeconds(30)), T0.AddMinutes(1)));
     }
 
     /// <summary>
@@ -438,9 +525,34 @@ public abstract partial class ConformanceSuite
     }
 
     /// <summary>
+    /// Certifies that a repeat in the same caller transaction is AlreadyPresent, as it is outside one, and
+    /// that the transaction then commits with one signal stored.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_17_SignalInbox_ARepeatInTheSameCallersTransaction_IsAlreadyPresent_AndCommits()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesSignalInbox(store, out var inbox) || !store.SupportsTransactionalEnqueue)
+        {
+            return;
+        }
+        var (workflowId, _) = await LeaseWaitingSlotAsync(store);
+        var signal = Signal(workflowId, "twice");
+
+        using (var transaction = BeginTransaction(store))
+        {
+            Assert.Equal(SignalPostResult.Posted, await inbox.PostSignalAsync(signal, T0, transaction));
+            Assert.Equal(SignalPostResult.AlreadyPresent, await inbox.PostSignalAsync(signal with { SignalId = Guid.NewGuid() }, T0, transaction));
+            Assert.Null(Record.Exception(transaction.Commit));
+        }
+
+        Assert.Equal(signal.SignalId, Assert.Single(await inbox.ListSignalsAsync(workflowId)).SignalId);
+    }
+
+    /// <summary>
     /// Certifies that a post still open in a caller transaction never loses the wake of a slot that decides
     /// meanwhile. Either the commit fails and stores no signal, or it succeeds and the slot claimed the
-    /// signal or its successor is due by the post's instant. A store that locks the workflow row makes the
+    /// signal or its successor is due by the post's instant. A store that locks the run's inbox row makes the
     /// decision wait for the commit; the In-Memory Store fails the commit instead.
     /// </summary>
     [Fact]

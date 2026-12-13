@@ -176,4 +176,114 @@ public sealed class AgentSignalTests
         Assert.Contains(nameof(Unlisted), refused.Message);
         Assert.Empty(await host.Harness.Store.ListSignalsAsync(runId));
     }
+
+    [Fact]
+    public async Task ARunCancelledWhileItsWaitingSlotDecides_ReadsCancelled_AndWaitReturns()
+    {
+        var host = new AgentTestHost();
+        var runId = await host.Agents.StartAsync<ApproverAgent, ApprovalState>(Deploy);
+        await RunWithOutcomeAsync(host, "w0");
+
+        var waiting = await RunWithOutcomeAsync(host, "w1", afterClaim: async _ =>
+            await new BackWaveOperator(host.Harness.Store, host.Harness.Client.Clock).CancelWorkflowAsync(runId, "operator"));
+
+        Assert.Equal(AgentRunStatus.Cancelled, (await host.Agents.GetRunAsync(runId))!.Status);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        Assert.Equal(AgentRunStatus.Cancelled, (await host.Agents.WaitAsync(runId, cancellationToken: timeout.Token)).Status);
+        Assert.Empty(await host.Harness.Store.ListHoldsAsync(runId));
+        Assert.Equal(JobState.Succeeded, (await host.Harness.Store.GetJobAsync(waiting.Job.JobId))!.State);
+    }
+
+    [Fact]
+    public async Task AWaitingSlotWithAPendingCancel_PastItsDeadline_EndsTheRun_AndTheNodeSeesNoTimeout()
+    {
+        var host = new AgentTestHost();
+        var runId = await host.Agents.StartAsync<ApproverAgent, ApprovalState>(Deploy);
+        await RunWithOutcomeAsync(host, "w0");
+        var late = new ManualClock { Now = host.Harness.Now + ApproverAgent.Patience + TimeSpan.FromSeconds(1) };
+
+        await RunWithOutcomeAsync(host, "w1", late, async slot =>
+            await host.Harness.Store.CancelJobAsync(slot.JobId, "operator", host.Harness.Now));
+
+        Assert.Equal(AgentRunStatus.Cancelled, (await host.Agents.GetRunAsync(runId))!.Status);
+        Assert.Empty(host.Log.Notes);
+    }
+
+    [Fact]
+    public async Task ASignal_IsWrittenWithTheSerializerOfTheRunsOwnAgent()
+    {
+        var host = new AgentTestHost();
+        var runId = await host.Agents.StartAsync<ApproverAgent, ApprovalState>(Deploy);
+
+        Assert.Equal(AgentSignalResult.Posted, await host.Agents.SignalAsync(runId, new Approve(true, "alice"), "a"));
+        await host.DrainAsync();
+
+        Assert.Equal("approved by alice", (await host.Agents.GetRunAsync(runId))!.State.Deserialize(AgentTestJson.Default.ApprovalState)!.Outcome);
+    }
+
+    [Fact]
+    public async Task ASignalToAnIdThatIsNotAnAgentRun_IsRefused_AndAnUnknownIdIsRunEnded()
+    {
+        var host = new AgentTestHost();
+        var plain = Guid.NewGuid();
+        Assert.Equal(WorkflowEnqueueResult.Ok, await host.Harness.Store.EnqueueWorkflowAsync(
+            new WorkflowDefinition { WorkflowId = plain, Members = [new NewJob(Guid.NewGuid(), "plain", new byte[] { 1 }, "default", host.Harness.Now)] },
+            host.Harness.Now));
+
+        var refused = await Assert.ThrowsAsync<InvalidOperationException>(async () => await host.Agents.SignalAsync(plain, new Approve(true, "alice"), "a"));
+
+        Assert.Contains("not an agent run", refused.Message);
+        Assert.Empty(await host.Harness.Store.ListSignalsAsync(plain));
+        Assert.Equal(AgentSignalResult.RunEnded, await host.Agents.SignalAsync(Guid.NewGuid(), new Approve(true, "alice"), "a"));
+    }
+
+    [Theory]
+    [InlineData(ControlVerb.Cancel, AgentSignalResult.Refused)]
+    [InlineData(ControlVerb.Disable, AgentSignalResult.Posted)]
+    [InlineData(ControlVerb.Drain, AgentSignalResult.Posted)]
+    [InlineData(ControlVerb.Revoke, AgentSignalResult.Posted)]
+    public async Task APost_ReadsTheControlsFresh_AndACancelOfTheRunRefusesIt(ControlVerb verb, AgentSignalResult expected)
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<ApproverAgent, ApprovalState>(
+            Deploy, new AgentStartOptions { Attributes = ScopeAttributes.Empty.With("tenant", "acme") });
+        await host.Harness.Store.ApplyControlAsync(
+            new NewControl
+            {
+                ControlId = Guid.NewGuid(),
+                ScopeKind = ControlScopeKind.Attribute,
+                ScopeKey = "tenant",
+                ScopeValue = "acme",
+                Verb = verb,
+                Actor = "another process",
+                Reason = "incident",
+            },
+            null, host.Harness.Now);
+
+        Assert.Equal(expected, await host.Agents.SignalAsync(runId, new Approve(true, "alice"), "a"));
+        Assert.Equal(expected == AgentSignalResult.Posted ? 1 : 0, (await host.Harness.Store.ListSignalsAsync(runId)).Count);
+    }
+
+    [Fact]
+    public async Task ASignal_StopsCountingAfterTheSignalRetention()
+    {
+        var host = new AgentTestHost();
+        var runId = await host.Agents.StartAsync<ApproverAgent, ApprovalState>(Deploy);
+        await host.Agents.SignalAsync(runId, new Approve(true, "alice"), "a");
+        Assert.Equal(host.Harness.Now + TimeSpan.FromDays(7), Assert.Single(await host.Harness.Store.ListSignalsAsync(runId)).ExpiresAt);
+
+        var brief = new AgentTestHost(signalRetention: TimeSpan.FromMinutes(5));
+        var briefRun = await brief.Agents.StartAsync<ApproverAgent, ApprovalState>(Deploy);
+        await brief.Agents.SignalAsync(briefRun, new Approve(true, "alice"), "a");
+        Assert.Equal(brief.Harness.Now + TimeSpan.FromMinutes(5), Assert.Single(await brief.Harness.Store.ListSignalsAsync(briefRun)).ExpiresAt);
+    }
+
+    private static async Task<OrphanAttempt> RunWithOutcomeAsync(
+        AgentTestHost host, string workerId, TimeProvider? clock = null, Func<JobRecord, Task>? afterClaim = null)
+    {
+        var attempt = await host.RunAttemptWithoutOutcomeAsync(workerId, clock, afterClaim);
+        Assert.Equal(OutcomeResult.Applied, await host.Harness.Store.ReportOutcomeAsync(
+            attempt.Job.JobId, workerId, attempt.Job.Attempt, new JobOutcome.Success(), host.Harness.Now, output: attempt.Output));
+        return attempt;
+    }
 }

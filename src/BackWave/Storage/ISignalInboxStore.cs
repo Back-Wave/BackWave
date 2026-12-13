@@ -8,10 +8,14 @@ namespace BackWave.Storage;
 /// BackWave Agents posts every signal through <see cref="PostSignalAsync"/>, and a waiting slot decides
 /// through <see cref="DecideAsync"/> whether it takes a signal, times out, or waits on.
 /// <para>
-/// A signal is an insert-only fact. A wait decision, a claimed signal or a hold, is keyed by the deciding
-/// slot's job id, not by its attempt, so every attempt of the slot reads the same decision back and a
-/// signal is consumed at most once. Every post and every decision of one workflow is serialized: a SQL
-/// store locks the workflow's row first. Signals and holds are deleted only with their workflow.
+/// A signal is an insert-only fact. A wait decision, a claimed signal, a hold, or a timeout, is keyed by the
+/// deciding slot's job id, not by its attempt, so every attempt of the slot reads the same decision back and
+/// a signal is consumed at most once. Signals, holds, and timeouts are deleted only with their workflow.
+/// </para>
+/// <para>
+/// Every post and every decision of one run is serialized on the run's inbox row: a row of its own, keyed by
+/// the run, that each of these calls locks first. A SQL store never takes this lock on the workflow row, so
+/// it never conflicts with the lock an append takes on the workflow row.
 /// </para>
 /// </summary>
 public interface ISignalInboxStore
@@ -25,17 +29,20 @@ public interface ISignalInboxStore
     /// <param name="now">When the signal was received. A wait with a deadline counts only a signal received by it.</param>
     /// <param name="transaction">
     /// Optional. When supplied, the signal and its wake commit or roll back with the caller's transaction,
-    /// and the result is provisional. A store whose <see cref="IJobStore.SupportsTransactionalEnqueue"/> is
-    /// <c>false</c> rejects a non-null transaction.
+    /// and the result is provisional. The run's inbox row stays locked until the commit. Call this before
+    /// any other write to the run's rows in the transaction, its jobs and its workflow included, so that the
+    /// locks are always taken in the same order and two posts cannot deadlock. A store whose
+    /// <see cref="IJobStore.SupportsTransactionalEnqueue"/> is <c>false</c> rejects a non-null transaction.
     /// </param>
     /// <param name="cancellationToken">Cancels the request.</param>
     /// <returns>
     /// <see cref="SignalPostResult.Posted"/> when this call stored the signal;
     /// <see cref="SignalPostResult.AlreadyPresent"/> when the run already has a signal with the same dedupe key,
-    /// wait key, and payload (the wake runs again);
+    /// wait key, and payload (the wake runs again while that signal is unconsumed and has not expired);
     /// <see cref="SignalPostResult.Conflict"/> when that signal has another wait key or payload;
     /// <see cref="SignalPostResult.InboxFull"/> when the run already has
-    /// <see cref="StoreBounds.MaxPendingSignalsPerRun"/> unconsumed signals; or
+    /// <see cref="StoreBounds.MaxPendingSignalsPerRun"/> unconsumed signals that have not expired at
+    /// <paramref name="now"/>; or
     /// <see cref="SignalPostResult.RunEnded"/> when the workflow is gone, was cancelled, or has no live member.
     /// Only <see cref="SignalPostResult.Posted"/> stores anything.
     /// </returns>
@@ -53,11 +60,11 @@ public interface ISignalInboxStore
 
     /// <summary>
     /// Decides what waiting slot <see cref="WaitRequest.SlotId"/> does, in one transaction of its own that
-    /// commits before the slot writes any output. In order: return the signal the slot claimed before, or the
-    /// hold it wrote before; else, when the slot is leased and has no pending cancel, claim the lowest-sequence
+    /// commits before the slot writes any output. In order: return the signal the slot claimed before, the
+    /// hold it wrote before, or the timeout it got before; else, when the slot is not leased, decide nothing;
+    /// else, when the slot has a pending cancel, report the run ended; else claim the lowest-sequence
     /// unconsumed signal on the wait key that was received by the deadline and has not expired; else, at or
-    /// after the deadline, report a timeout and write nothing; else append the successor and write a wait
-    /// hold.
+    /// after the deadline, record a timeout for the slot; else append the successor and write a wait hold.
     /// </summary>
     /// <param name="request">The waiting slot, its wait key and deadline, and the successor to append when it holds.</param>
     /// <param name="now">The instant of the decision.</param>
@@ -65,8 +72,8 @@ public interface ISignalInboxStore
     /// <returns>
     /// <see cref="WaitDecision.Claimed"/>, <see cref="WaitDecision.Held"/>, or <see cref="WaitDecision.TimedOut"/>;
     /// <see cref="WaitDecision.NotLive"/> when the slot has no earlier decision and is not leased (nothing is
-    /// written); or <see cref="WaitDecision.RunEnded"/> when the workflow is gone or was cancelled before the
-    /// hold (nothing is written).
+    /// written); or <see cref="WaitDecision.RunEnded"/> when the workflow is gone, the slot has a pending
+    /// cancel, or the workflow was cancelled before the hold (nothing is written).
     /// </returns>
     /// <exception cref="ArgumentNullException"><paramref name="request"/> is null.</exception>
     /// <exception cref="ArgumentException">The wait key is empty or longer than <see cref="InboxSignal.MaxKeyLength"/>.</exception>
@@ -226,13 +233,13 @@ public abstract record WaitDecision
     /// <param name="Hold">The hold.</param>
     public sealed record Held(RunHold Hold) : WaitDecision;
 
-    /// <summary>The deadline has passed and no signal counts. Nothing was written.</summary>
+    /// <summary>The deadline had passed and no signal counted, now or on an earlier attempt. A signal that comes later never changes it.</summary>
     public sealed record TimedOut : WaitDecision;
 
     /// <summary>The slot has no earlier decision and is not leased, so it decides nothing. Nothing was written.</summary>
     public sealed record NotLive : WaitDecision;
 
-    /// <summary>The workflow is gone or was cancelled. Nothing was written.</summary>
+    /// <summary>The workflow is gone or was cancelled, or the slot has a pending cancel. Nothing was written.</summary>
     public sealed record RunEnded : WaitDecision;
 }
 

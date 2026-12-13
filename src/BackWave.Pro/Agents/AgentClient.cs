@@ -45,10 +45,12 @@ public interface IAgentClient
     ValueTask<AgentRun> WaitAsync(Guid runId, TimeSpan? pollInterval = null, CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Posts <paramref name="signal"/> to a run. A node that suspended for a <typeparamref name="TSignal"/>
-    /// takes it and runs again; a signal that comes before the run suspends waits in the run's inbox. Each
-    /// signal is taken once. A repeat with the same <paramref name="dedupeKey"/> and the same content is
-    /// harmless, so a sender can retry until it gets an answer.
+    /// Posts <paramref name="signal"/> to a run, serialized with the run's own agent's
+    /// <c>JsonSerializerContext</c>. A node that suspended for a <typeparamref name="TSignal"/> takes it and
+    /// runs again; a signal that comes before the run suspends waits in the run's inbox for
+    /// <see cref="AgentsBuilder.SignalRetention"/>. Each signal is taken once. A repeat with the same
+    /// <paramref name="dedupeKey"/> and the same content is harmless, so a sender can retry until it gets an
+    /// answer. The controls are read fresh, not from this process's copy.
     /// </summary>
     /// <typeparam name="TSignal">An <see cref="AgentSignalAttribute"/> record.</typeparam>
     /// <param name="runId">The run to signal.</param>
@@ -61,7 +63,10 @@ public interface IAgentClient
     /// <paramref name="dedupeKey"/> is empty or too long, or the serialized signal is larger than the store's
     /// <c>MaxSignalPayloadBytes</c>. Nothing is stored.
     /// </exception>
-    /// <exception cref="InvalidOperationException">No registered agent lists <typeparamref name="TSignal"/> in its <c>JsonSerializerContext</c>.</exception>
+    /// <exception cref="InvalidOperationException">
+    /// The id is a workflow that is not an agent run, the run's agent is not registered in this host, or it
+    /// does not list <typeparamref name="TSignal"/> in its <c>JsonSerializerContext</c>. Nothing is stored.
+    /// </exception>
     ValueTask<AgentSignalResult> SignalAsync<TSignal>(
         Guid runId, TSignal signal, string dedupeKey, string? sender = null, CancellationToken cancellationToken = default)
         where TSignal : class, IAgentSignal;
@@ -87,6 +92,9 @@ public enum AgentSignalResult
 
     /// <summary>The app's <see cref="AgentsBuilder.CheckSignal"/> rejected the signal. Nothing changed.</summary>
     Rejected,
+
+    /// <summary>A cancel control matches the run, so it takes no more signals. Nothing changed.</summary>
+    Refused,
 }
 
 /// <summary>A signal that <see cref="IAgentClient.SignalAsync{TSignal}"/> is about to post, as <see cref="AgentsBuilder.CheckSignal"/> sees it.</summary>
@@ -227,16 +235,11 @@ internal sealed class AgentClient(IJobStore store, TimeProvider clock, AgentCata
 
     public async ValueTask<AgentRun?> GetRunAsync(Guid runId, CancellationToken cancellationToken = default)
     {
-        if (await store.GetWorkflowAsync(runId, cancellationToken).ConfigureAwait(false) is not { } graph)
+        if (await store.GetWorkflowAsync(runId, cancellationToken).ConfigureAwait(false) is not { } graph
+            || AgentRuns.Root(graph) is not (var root, var seed))
         {
             return null;
         }
-        var gated = graph.Edges.Select(e => e.Child).ToHashSet();
-        if (graph.Members.FirstOrDefault(m => m.WireName == AgentSlot.WireName && !gated.Contains(m.JobId)) is not { } root)
-        {
-            return null;
-        }
-        var seed = JsonSerializer.Deserialize(AgentSlot.RawSeed(root.Payload), AgentJson.Default.AgentSeed)!;
         var startNode = catalog.Find(seed.Definition).Definition.StartNode;
 
         var slots = new Dictionary<Guid, RunSlot>();
@@ -270,14 +273,31 @@ internal sealed class AgentClient(IJobStore store, TimeProvider clock, AgentCata
         where TSignal : class, IAgentSignal
     {
         ArgumentNullException.ThrowIfNull(signal);
-        var inbox = store as ISignalInboxStore ?? throw AgentCatalog.MissingCapability(store);
-        var payload = JsonSerializer.SerializeToUtf8Bytes(signal, catalog.SignalTypeInfo<TSignal>());
+        if (!AgentCatalog.HasCapabilities(store))
+        {
+            throw AgentCatalog.MissingCapability(store);
+        }
+        if (await store.GetWorkflowAsync(runId, cancellationToken).ConfigureAwait(false) is not { } graph)
+        {
+            return AgentSignalResult.RunEnded;
+        }
+        var (_, seed) = AgentRuns.Root(graph) ?? throw new InvalidOperationException($"Workflow {runId} is not an agent run, so it takes no signal.");
+        var info = catalog.Find(seed.Definition).FindSignalTypeInfo<TSignal>() ?? throw new InvalidOperationException(
+            $"Agent '{seed.Definition}' of run {runId} does not list signal {typeof(TSignal).Name} in its JsonSerializerContext. " +
+            $"Add [JsonSerializable(typeof({typeof(TSignal).Name}))] to the context of the agent that waits for it.");
+        var payload = JsonSerializer.SerializeToUtf8Bytes(signal, info);
+        var controls = await ((IAgentControlStore)store).ReadControlsAsync(cancellationToken).ConfigureAwait(false);
+        if (AgentControlRules.Decide(ControlPoint.SignalAccept, AgentRuns.Subject(seed, null, null), controls.Active).Mode == AgentControlMode.Cancel)
+        {
+            return AgentSignalResult.Refused;
+        }
         if (catalog.CheckSignal is { } check
             && !await check(new AgentSignalRequest(runId, TSignal.SignalName, dedupeKey, sender), cancellationToken).ConfigureAwait(false))
         {
             return AgentSignalResult.Rejected;
         }
-        var posted = await inbox.PostSignalAsync(
+        var now = clock.GetUtcNow();
+        var posted = await ((ISignalInboxStore)store).PostSignalAsync(
             new SignalPost
             {
                 RunId = runId,
@@ -287,8 +307,9 @@ internal sealed class AgentClient(IJobStore store, TimeProvider clock, AgentCata
                 DedupeKey = dedupeKey,
                 Payload = payload,
                 Sender = sender,
+                ExpiresAt = now + catalog.SignalRetention,
             },
-            clock.GetUtcNow(), cancellationToken: cancellationToken).ConfigureAwait(false);
+            now, cancellationToken: cancellationToken).ConfigureAwait(false);
         return posted switch
         {
             SignalPostResult.Posted => AgentSignalResult.Posted,

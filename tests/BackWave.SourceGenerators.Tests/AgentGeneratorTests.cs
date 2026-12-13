@@ -174,6 +174,21 @@ public sealed class AgentGeneratorTests
     }
 
     [Fact]
+    public void TwoSignalsWithOneName_ReportBW0024OnEach()
+    {
+        var diagnostics = Run(Usings + """
+            [AgentSignal("approve")] public sealed partial record Approve(bool Yes);
+            [AgentSignal("approve")] public sealed partial record AlsoApprove(string By);
+            [AgentSignal("reject")] public sealed partial record Reject(string Why);
+            """).Generator;
+
+        Assert.Equal(2, diagnostics.Count);
+        Assert.All(diagnostics, d => Assert.Equal("BW0024", d.Id));
+        Assert.Contains(diagnostics, d => d.GetMessage().Contains("'Approve'", StringComparison.Ordinal) && d.GetMessage().Contains("AlsoApprove", StringComparison.Ordinal));
+        Assert.Contains(diagnostics, d => d.GetMessage().Contains("'AlsoApprove'", StringComparison.Ordinal) && d.GetMessage().Contains("Approve", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public void ASignalNameLongerThanAWaitKey_ReportsBW0024()
     {
         var diagnostic = Assert.Single(Run(Usings + $"[AgentSignal(\"{new string('n', 129)}\")] public partial record Long;").Generator);

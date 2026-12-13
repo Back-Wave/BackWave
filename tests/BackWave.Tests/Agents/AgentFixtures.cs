@@ -30,6 +30,13 @@ public sealed partial record Unlisted(string Text);
 [JsonSerializable(typeof(TickState))]
 public partial class AgentTestJson : JsonSerializerContext;
 
+/// <summary>Names properties in camel case and lists signals of its own, so a signal it writes reads wrong elsewhere.</summary>
+[JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
+[JsonSerializable(typeof(RouteState))]
+[JsonSerializable(typeof(Approve))]
+[JsonSerializable(typeof(Unlisted))]
+public partial class CamelTestJson : JsonSerializerContext;
+
 /// <summary>Counts node executions per attempt so a test can see what ran.</summary>
 public sealed class NodeLog
 {
@@ -333,4 +340,12 @@ public partial class TickerAgent(NodeLog log)
         log.Note(context.Revoked.Count == 0 ? $"tick {state.Ticks}" : $"tick {state.Ticks} without {string.Join(",", context.Revoked)}");
         return state.Ticks < state.Limit ? Delay(Interval, Next.Tick(state with { Ticks = state.Ticks + 1 })) : Complete(state);
     }
+}
+
+/// <summary>Completes at once. Its serializer is <see cref="CamelTestJson"/>.</summary>
+[Agent("camel")]
+public partial class CamelAgent
+{
+    [AgentNode(Start = true)]
+    public NodeResult<RouteState> Start(RouteState state) => Complete(state);
 }

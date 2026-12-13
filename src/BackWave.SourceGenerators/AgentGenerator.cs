@@ -73,6 +73,22 @@ public sealed class AgentGenerator : IIncrementalGenerator
                 spc.AddSource(model.HintName, EmitSignal(model));
             }
         });
+
+        var signalModels = signals.Select(static (result, _) => result.Model).Where(static model => model is not null).Collect();
+        context.RegisterSourceOutput(signalModels, static (spc, models) =>
+        {
+            foreach (var shared in models.GroupBy(model => model!.Name, StringComparer.Ordinal).Where(group => group.Count() > 1))
+            {
+                foreach (var model in shared)
+                {
+                    var others = string.Join(", ", shared.Where(other => other != model).Select(other => $"'{other!.TypeName}'"));
+                    spc.ReportDiagnostic(DiagnosticInfo.Create(
+                        AgentDiagnostics.InvalidAgentSignal, model!.Location, model.TypeName,
+                        $"has the signal name '{model.Name}', and {others} has it too. Give each signal its own name: a waiting node takes a signal by its name")
+                        .ToDiagnostic());
+                }
+            }
+        });
     }
 
     private static SignalParseResult ParseSignal(GeneratorAttributeSyntaxContext context)
@@ -105,7 +121,7 @@ public sealed class AgentGenerator : IIncrementalGenerator
                 AgentDiagnostics.InvalidAgentSignal, LocationInfo.CreateFrom(declaration.GetLocation()), type.Name, problem));
         }
         var ns = type.ContainingNamespace.IsGlobalNamespace ? null : type.ContainingNamespace.ToDisplayString();
-        return new SignalParseResult(new SignalModel(ns, type.Name, name!), null);
+        return new SignalParseResult(new SignalModel(ns, type.Name, name!, LocationInfo.CreateFrom(declaration.GetLocation())), null);
     }
 
     private static string EmitSignal(SignalModel model)
@@ -355,7 +371,7 @@ internal sealed record AgentModel(
 
 internal sealed record AgentParseResult(AgentModel? Model, EquatableArray<DiagnosticInfo> Diagnostics);
 
-internal sealed record SignalModel(string? Namespace, string TypeName, string Name)
+internal sealed record SignalModel(string? Namespace, string TypeName, string Name, LocationInfo? Location)
 {
     public string HintName => $"{(Namespace is null ? "" : Namespace + ".")}{TypeName}.AgentSignal.g.cs";
 }

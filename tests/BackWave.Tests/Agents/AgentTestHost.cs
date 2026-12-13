@@ -14,7 +14,8 @@ internal sealed class AgentTestHost
 
     public AgentTestHost(
         IAgentEntropy? entropy = null, int maxAttempts = 3, StoreBounds? bounds = null,
-        Func<AgentSignalRequest, CancellationToken, ValueTask<bool>>? checkSignal = null, Action<AgentControlGates>? gates = null)
+        Func<AgentSignalRequest, CancellationToken, ValueTask<bool>>? checkSignal = null, Action<AgentControlGates>? gates = null,
+        TimeSpan? signalRetention = null)
     {
         var services = new ServiceCollection().AddSingleton<NodeLog>().AddSingleton<ManualClock>();
         if (entropy is not null)
@@ -24,8 +25,10 @@ internal sealed class AgentTestHost
         services.UseAgents(agents =>
         {
             agents.CheckSignal = checkSignal;
+            agents.SignalRetention = signalRetention ?? agents.SignalRetention;
             gates?.Invoke(agents.Controls);
             agents
+                .Add<CamelAgent>(o => o.Json(CamelTestJson.Default))
                 .Add<ResearchAgent>(o => o.Json(AgentTestJson.Default))
                 .Add<RouteAgent>(o => o.Json(AgentTestJson.Default))
                 .Add<BigAgent>(o => o.Json(AgentTestJson.Default))
@@ -135,4 +138,8 @@ public sealed class ManualClock : TimeProvider
     public void Advance(TimeSpan by) => Now += by;
 
     public override DateTimeOffset GetUtcNow() => Now;
+
+    public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+
+    public override long GetTimestamp() => Now.UtcTicks;
 }

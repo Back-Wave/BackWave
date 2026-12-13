@@ -170,6 +170,7 @@ internal enum ControlPoint
 {
     RunStart,
     ChildStart,
+    SignalAccept,
     NodeStart,
     Dispatch,
 }

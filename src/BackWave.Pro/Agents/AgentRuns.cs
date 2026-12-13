@@ -1,3 +1,4 @@
+using System.Text.Json;
 using BackWave.Storage;
 
 namespace BackWave.Pro.Agents;
@@ -145,6 +146,15 @@ internal static class AgentRuns
         (JobState.Cancelled, _) or (JobState.Succeeded, SlotOutput.Ended) => new BranchResult.Skipped(),
         _ => throw new InvalidOperationException($"Branch slot {branch.JobId} is {branch.State} with output {output?.GetType().Name}, which a join cannot read."),
     };
+
+    /// <summary>The root slot of <paramref name="graph"/> and the seed of its run, or null when the workflow is not an agent run.</summary>
+    public static (JobRecord Root, AgentSeed Seed)? Root(WorkflowGraph graph)
+    {
+        var gated = graph.Edges.Select(e => e.Child).ToHashSet();
+        return graph.Members.FirstOrDefault(m => m.WireName == AgentSlot.WireName && !gated.Contains(m.JobId)) is { } root
+            ? (root, JsonSerializer.Deserialize(AgentSlot.RawSeed(root.Payload), AgentJson.Default.AgentSeed)!)
+            : null;
+    }
 
     /// <summary>The run's index rows: its scope attributes and the reserved keys that find it by run, deployment, definition, and as one of every run.</summary>
     public static IReadOnlyList<RunAttribute> IndexRows(AgentSeed seed)

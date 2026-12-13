@@ -5,11 +5,13 @@ namespace BackWave.Storage.InMemory;
 
 public sealed partial class InMemoryJobStore : ISignalInboxStore
 {
-    // Signals and holds per workflow, removed with it. A workflow's inbox version moves on every signal,
-    // claim, and hold it gets, so a buffered post can tell at commit that the inbox changed under it: the
-    // In-Memory stand-in for the workflow row lock a SQL store holds until the commit.
+    // Signals, holds, and the slots that timed out, per workflow, removed with it. A workflow's inbox
+    // version moves on every signal, claim, hold, and timeout it gets, so a buffered post can tell at commit
+    // that the inbox changed under it: the In-Memory stand-in for the inbox row lock a SQL store holds until
+    // the commit.
     private readonly Dictionary<Guid, List<InboxSignal>> _signals = [];
     private readonly Dictionary<Guid, List<RunHold>> _holds = [];
+    private readonly Dictionary<Guid, HashSet<Guid>> _timeouts = [];
     private readonly Dictionary<Guid, long> _inboxVersions = [];
     private long _nextSignalSequence;
 
@@ -73,20 +75,22 @@ public sealed partial class InMemoryJobStore : ISignalInboxStore
             return (SignalPostResult.RunEnded, []);
         }
         var ofRun = _signals.Values.SelectMany(s => s).Where(s => s.RunId == signal.RunId)
-            .Select(s => (s.DedupeKey, s.WaitKey, Hash: s.PayloadHash.ToArray(), Pending: s.ConsumedBy is null))
+            .Select(s => (s.DedupeKey, s.WaitKey, Hash: s.PayloadHash.ToArray(), Pending: s.ConsumedBy is null && Counts(s.ExpiresAt, now)))
             .Concat(buffered.Where(p => p.Result == SignalPostResult.Posted && p.Signal.RunId == signal.RunId)
-                .Select(p => (p.Signal.DedupeKey, p.Signal.WaitKey, p.Hash, Pending: true)))
+                .Select(p => (p.Signal.DedupeKey, p.Signal.WaitKey, p.Hash, Pending: Counts(p.Signal.ExpiresAt, now))))
             .ToList();
         if (ofRun.FirstOrDefault(s => s.DedupeKey == signal.DedupeKey) is { DedupeKey: not null } same)
         {
             return same.WaitKey == signal.WaitKey && same.Hash.AsSpan().SequenceEqual(hash)
-                ? (SignalPostResult.AlreadyPresent, WakesLocked(signal.WorkflowId, signal.WaitKey, now))
+                ? (SignalPostResult.AlreadyPresent, same.Pending ? WakesLocked(signal.WorkflowId, signal.WaitKey, now) : [])
                 : (SignalPostResult.Conflict, []);
         }
         return ofRun.Count(s => s.Pending) >= _bounds.MaxPendingSignalsPerRun
             ? (SignalPostResult.InboxFull, [])
             : (SignalPostResult.Posted, WakesLocked(signal.WorkflowId, signal.WaitKey, now));
     }
+
+    private static bool Counts(DateTimeOffset? expiresAt, DateTimeOffset now) => expiresAt is not { } expiry || expiry > now;
 
     /// <summary>The successors of the workflow's wait holds on <paramref name="waitKey"/> that still wait past <paramref name="now"/>.</summary>
     private List<Guid> WakesLocked(Guid workflowId, string waitKey, DateTimeOffset now)
@@ -123,10 +127,10 @@ public sealed partial class InMemoryJobStore : ISignalInboxStore
 
     /// <summary>
     /// Fails the commit when a buffered post no longer holds: the workflow's inbox moved, a slot it wakes
-    /// changed, or the post would now decide otherwise. A SQL store holds the workflow row until the commit,
-    /// so none of these can happen there. The caller must hold the gate.
+    /// changed, or the post, after the posts buffered before it, would now decide otherwise. A SQL store holds
+    /// the run's inbox row until the commit, so none of these can happen there. The caller must hold the gate.
     /// </summary>
-    private void ValidatePendingSignalLocked(PendingSignal pending)
+    private void ValidatePendingSignalLocked(PendingSignal pending, IReadOnlyList<PendingSignal> before)
     {
         var workflowId = pending.Signal.WorkflowId;
         if (InboxVersionLocked(workflowId) != pending.InboxVersion)
@@ -143,7 +147,7 @@ public sealed partial class InMemoryJobStore : ISignalInboxStore
                     $"Transactional signal commit failed for workflow {workflowId}: the waiting slot {seen.JobId} changed since the post.");
             }
         }
-        var (result, wakes) = PlanPostLocked(pending.Signal, pending.Hash, pending.Now, []);
+        var (result, wakes) = PlanPostLocked(pending.Signal, pending.Hash, pending.Now, before);
         if (result != pending.Result || !wakes.SequenceEqual(pending.Wakes.Select(w => w.JobId)))
         {
             throw new InvalidOperationException(
@@ -175,16 +179,22 @@ public sealed partial class InMemoryJobStore : ISignalInboxStore
             {
                 return ValueTask.FromResult<WaitDecision>(new WaitDecision.Held(held));
             }
+            if (_timeouts.TryGetValue(request.WorkflowId, out var timedOut) && timedOut.Contains(request.SlotId))
+            {
+                return ValueTask.FromResult<WaitDecision>(new WaitDecision.TimedOut());
+            }
             if (!_jobs.TryGetValue(request.SlotId, out var slot) || slot.WorkflowId != request.WorkflowId || slot.State != JobState.Leased)
             {
                 return ValueTask.FromResult<WaitDecision>(new WaitDecision.NotLive());
             }
+            if (slot.CancelRequested)
+            {
+                return ValueTask.FromResult<WaitDecision>(new WaitDecision.RunEnded());
+            }
 
-            var next = slot.CancelRequested
-                ? -1
-                : signals.FindIndex(s => s.ConsumedBy is null && s.WaitKey == request.WaitKey
-                    && (request.Deadline is not { } deadline || s.ReceivedAt <= deadline)
-                    && (s.ExpiresAt is not { } expiry || expiry > now));
+            var next = signals.FindIndex(s => s.ConsumedBy is null && s.WaitKey == request.WaitKey
+                && (request.Deadline is not { } deadline || s.ReceivedAt <= deadline)
+                && Counts(s.ExpiresAt, now));
             if (next >= 0)
             {
                 var claim = signals[next] with { ConsumedBy = request.SlotId, Disposition = SignalDisposition.Consumed, ConsumedAt = now };
@@ -194,6 +204,13 @@ public sealed partial class InMemoryJobStore : ISignalInboxStore
             }
             if (request.Deadline is { } due && now >= due)
             {
+                if (timedOut is null)
+                {
+                    timedOut = [];
+                    _timeouts[request.WorkflowId] = timedOut;
+                }
+                timedOut.Add(request.SlotId);
+                BumpInboxVersionLocked(request.WorkflowId);
                 return ValueTask.FromResult<WaitDecision>(new WaitDecision.TimedOut());
             }
 
@@ -277,6 +294,7 @@ public sealed partial class InMemoryJobStore : ISignalInboxStore
     {
         _signals.Remove(workflowId);
         _holds.Remove(workflowId);
+        _timeouts.Remove(workflowId);
         _inboxVersions.Remove(workflowId);
     }
 

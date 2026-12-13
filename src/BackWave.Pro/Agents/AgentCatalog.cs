@@ -1,5 +1,4 @@
 using System.Security.Cryptography;
-using System.Text.Json.Serialization.Metadata;
 using BackWave.Storage;
 
 namespace BackWave.Pro.Agents;
@@ -11,10 +10,11 @@ internal sealed class AgentCatalog
     private readonly Dictionary<Type, RegisteredAgent> _byType;
 
     public AgentCatalog(
-        string deployment, string queue, IReadOnlyList<(Type AgentType, RegisteredAgent Agent)> agents,
+        string deployment, string queue, IReadOnlyList<(Type AgentType, RegisteredAgent Agent)> agents, TimeSpan signalRetention,
         Func<AgentSignalRequest, CancellationToken, ValueTask<bool>>? checkSignal = null, AgentControlGates? controls = null)
     {
         CheckSignal = checkSignal;
+        SignalRetention = signalRetention;
         Controls = controls ?? new AgentControlGates();
         RequireIndexValue(deployment, "The deployment id");
         Deployment = deployment;
@@ -41,11 +41,7 @@ internal sealed class AgentCatalog
 
     public AgentControlGates Controls { get; }
 
-    /// <summary>The serializer of <typeparamref name="TSignal"/> from the first registered agent whose context lists it.</summary>
-    public JsonTypeInfo<TSignal> SignalTypeInfo<TSignal>() where TSignal : IAgentSignal
-        => _byName.Values.Select(agent => agent.FindSignalTypeInfo<TSignal>()).FirstOrDefault(info => info is not null)
-           ?? throw new InvalidOperationException(
-               $"No registered agent lists signal {typeof(TSignal).Name} in its JsonSerializerContext. Add [JsonSerializable(typeof({typeof(TSignal).Name}))] to the context of the agent that waits for it.");
+    public TimeSpan SignalRetention { get; }
 
     public RegisteredAgent Find(string name) => _byName.TryGetValue(name, out var agent)
         ? agent

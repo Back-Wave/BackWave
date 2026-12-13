@@ -101,6 +101,12 @@ public sealed class AgentsBuilder
     public Func<AgentSignalRequest, CancellationToken, ValueTask<bool>>? CheckSignal { get; set; }
 
     /// <summary>
+    /// How long a posted signal counts. A signal that no node takes in this time is never taken, and it no
+    /// longer counts toward the run's inbox limit. It is deleted with the run. Defaults to 7 days.
+    /// </summary>
+    public TimeSpan SignalRetention { get; set; } = TimeSpan.FromDays(7);
+
+    /// <summary>
     /// The gates of the <see cref="AgentOperator"/> calls. Every gate denies until it is set, so an operator
     /// call does nothing until the app allows it.
     /// </summary>
@@ -129,7 +135,8 @@ public sealed class AgentsBuilder
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(DeploymentId);
         ArgumentException.ThrowIfNullOrWhiteSpace(Queue);
-        return new AgentCatalog(DeploymentId, Queue, _agents, CheckSignal, Controls);
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(SignalRetention, TimeSpan.Zero);
+        return new AgentCatalog(DeploymentId, Queue, _agents, SignalRetention, CheckSignal, Controls);
     }
 }
 

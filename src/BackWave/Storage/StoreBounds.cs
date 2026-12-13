@@ -108,8 +108,9 @@ public sealed record StoreBounds
     public int MaxSignalPayloadBytes { get; init; } = 65_536;
 
     /// <summary>
-    /// The most unconsumed signals one run may hold in a store with <see cref="ISignalInboxStore"/>. A post
-    /// past it returns <see cref="SignalPostResult.InboxFull"/>. Defaults to 256.
+    /// The most unconsumed signals that have not expired one run may hold in a store with
+    /// <see cref="ISignalInboxStore"/>. A post past it returns <see cref="SignalPostResult.InboxFull"/>.
+    /// Defaults to 256.
     /// </summary>
     public int MaxPendingSignalsPerRun { get; init; } = 256;
 
