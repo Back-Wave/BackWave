@@ -3487,19 +3487,21 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
         command.Parameters.Add(Int("dead", stateClass == TerminalStateClass.DeadLetteredOrQuarantined ? 1 : 0));
         command.Parameters.Add(Int("max", Math.Min(maxJobs, options.Bounds.MaxPurgeBatch)));
         var purged = await command.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
 
         // When a Workflow's last member is purged, drop its now-orphaned identity row (structural edges
-        // cascade via FK) so the tables never leak rows for Workflows with no surviving jobs.
+        // cascade via FK) so the tables never leak rows for Workflows with no surviving jobs. It runs after
+        // the job delete commits: an append holds its workflow row while it locks parent job rows, so one
+        // transaction that held deleted job rows while it waited on a workflow row could deadlock with it.
         await using (var prune = Cmd(
             """
             DELETE FROM backwave.workflows w
             WHERE NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id)
             """,
-            connection, transaction))
+            connection))
         {
             await prune.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
         }
-        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
 
         return purged;
     }
