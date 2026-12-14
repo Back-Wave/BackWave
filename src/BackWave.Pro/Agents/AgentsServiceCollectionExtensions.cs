@@ -122,10 +122,13 @@ public sealed class AgentsBuilder
     public string Queue { get; set; } = "default";
 
     /// <summary>
-    /// An optional check that <see cref="IAgentClient.SignalAsync{TSignal}"/> runs before it posts. Return
-    /// false to reject the signal, for example from a sender who may not answer this run; the post then
-    /// returns <see cref="AgentSignalResult.Rejected"/> and stores nothing. It is advice that rejects early:
-    /// the post asserts the sender, and the check is the app's own.
+    /// An optional sender check. Return false to refuse the signal, for example from a sender who may not
+    /// answer this run. It runs twice. <see cref="IAgentClient.SignalAsync{TSignal}"/> runs it before it posts,
+    /// as advice that rejects early: the post then returns <see cref="AgentSignalResult.Rejected"/> and stores
+    /// nothing. The waiting node's slot runs it again when it takes the signal, and that check decides: a
+    /// refused signal, or one whose check throws, is taken as denied, its node never sees it, and the run waits
+    /// for the next signal. Each signal a run takes gets one governance record of the decision, which a retry
+    /// reads back, so the signal is judged once.
     /// </summary>
     public Func<AgentSignalRequest, CancellationToken, ValueTask<bool>>? CheckSignal { get; set; }
 

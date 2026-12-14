@@ -118,6 +118,35 @@ internal static class AgentGovernance
         Detail = Detail(verdict, maxDetailBytes),
     };
 
+    /// <summary>
+    /// The <see cref="GovernanceRecordKind.SignalDecision"/> record of the sender check of <paramref name="signal"/>,
+    /// which attempt <paramref name="attempt"/> of the waiting slot <paramref name="execution"/> claimed under control
+    /// epoch <paramref name="epoch"/>. Its id comes from the signal alone, so the signal is judged once whichever
+    /// attempt records it. Its related id is the signal, and its actor the sender as posted, cut to the store's bound.
+    /// </summary>
+    public static GovernanceRecord SignalDecision(
+        AgentSeed seed, Guid segment, Guid execution, int attempt, InboxSignal signal, long epoch, PolicyVerdict verdict, StoreBounds bounds) => new()
+    {
+        RecordId = GovernanceRecordIds.Derive(signal.SignalId, GovernanceRecordKind.SignalDecision, 0),
+        Kind = GovernanceRecordKind.SignalDecision,
+        RunId = seed.RunId,
+        SegmentId = segment,
+        ExecutionId = execution,
+        Attempt = attempt,
+        RelatedId = signal.SignalId,
+        ActorKind = GovernanceActorKind.Application,
+        Actor = signal.Sender is { } sender && sender.Length > bounds.MaxGovernanceTextLength ? sender[..bounds.MaxGovernanceTextLength] : signal.Sender,
+        Subject = seed.Subject,
+        Agent = seed.Agent,
+        DefinitionVersion = seed.Version,
+        Deployment = seed.Deployment,
+        Resource = signal.WaitKey,
+        Decision = verdict.Decision,
+        ReasonCode = verdict.ReasonCode,
+        ControlEpoch = epoch,
+        Detail = Detail(verdict, bounds.MaxGovernanceDetailBytes),
+    };
+
     /// <summary>The <see cref="GovernanceRecordKind.Outcome"/> record of the allowed <paramref name="decision"/>, whose dispatch returned.</summary>
     public static GovernanceRecord Outcome(GovernanceRecord decision) => OutcomeOf(decision, GovernanceRecordKind.Outcome, GovernanceActorKind.Agent, "Succeeded");
 
