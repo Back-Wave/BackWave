@@ -475,6 +475,26 @@ public sealed class AgentRerunTests
     }
 
     [Fact]
+    public async Task AnExecutionRevokeOfTheNode_HoldsForItsRerun_AfterTheRerunWasHeldAndResumed()
+    {
+        var host = Host();
+        host.Gate.HonorTheToken();
+        var (runId, root) = await StartAsync(host, new RerunState(0, Propose: true));
+        var disable = await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Run(runId)));
+        await host.Operator.RerunAsync(root, Actor, "again, without refunds");
+        await host.DrainAsync();
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Revoke, AgentControlScope.Execution(root)) with { Capability = "payments.refund" });
+
+        await host.Operator.LiftControlAsync(disable.ControlId, Actor);
+        await host.DrainAsync();
+
+        Assert.Equal(2, RunsOf(host, "Work"));
+        Assert.Empty(host.Ledger.Calls);
+        var decision = Assert.Single(await RecordsAsync(host, runId, GovernanceRecordKind.EffectDecision));
+        Assert.Equal((GovernanceDecision.Deny, "revoked"), (decision.Decision!.Value, decision.ReasonCode!));
+    }
+
+    [Fact]
     public async Task AnExecutionCancelAppliedAfterTheRequest_EndsTheRunCancelled_AndTheNodeDoesNotRunAgain()
     {
         var host = Host();
