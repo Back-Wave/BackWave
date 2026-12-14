@@ -670,8 +670,37 @@ public sealed class AgentControlTests
 
     /// <summary>A store whose every read of the control epoch fails once a run has started, as a database that went down would.</summary>
     private sealed class PostCommitFailingStore(InMemoryJobStore inner)
-        : DelegatingJobStore(inner), IStateBlobStore, IRunIndexStore, ISignalInboxStore, IAgentControlStore
+        : DelegatingJobStore(inner), IStateBlobStore, IRunIndexStore, ISignalInboxStore, IAgentControlStore, IGovernanceAuditStore
     {
+        public ValueTask<GovernanceWriteResult> RecordDecisionAsync(
+            GovernanceRecord decision, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            => inner.RecordDecisionAsync(decision, now, transaction, cancellationToken);
+
+        public ValueTask<IReadOnlyList<GovernanceWriteResult>> AppendGovernanceRecordsAsync(
+            IReadOnlyList<GovernanceRecord> records, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            => inner.AppendGovernanceRecordsAsync(records, now, transaction, cancellationToken);
+
+        public ValueTask<IReadOnlyList<GovernanceRecordRow>> ListGovernanceRecordsAsync(GovernanceRecordQuery query, CancellationToken cancellationToken = default)
+            => inner.ListGovernanceRecordsAsync(query, cancellationToken);
+
+        public ValueTask<IReadOnlyList<GovernanceRecordRow>> ListOpenDispatchesAsync(
+            Guid? executionId, long after, int limit, CancellationToken cancellationToken = default)
+            => inner.ListOpenDispatchesAsync(executionId, after, limit, cancellationToken);
+
+        public ValueTask<GovernanceHoldPlaceResult> PlaceGovernanceHoldAsync(
+            GovernanceHold hold, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            => inner.PlaceGovernanceHoldAsync(hold, now, transaction, cancellationToken);
+
+        public ValueTask<GovernanceHoldReleaseResult> ReleaseGovernanceHoldAsync(
+            Guid holdId, string actor, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            => inner.ReleaseGovernanceHoldAsync(holdId, actor, now, transaction, cancellationToken);
+
+        public ValueTask<GovernanceHoldRow?> GetGovernanceHoldAsync(Guid holdId, CancellationToken cancellationToken = default)
+            => inner.GetGovernanceHoldAsync(holdId, cancellationToken);
+
+        public ValueTask<int> PurgeGovernanceRecordsAsync(DateTimeOffset cutoff, int maxRecords, CancellationToken cancellationToken = default)
+            => inner.PurgeGovernanceRecordsAsync(cutoff, maxRecords, cancellationToken);
+
         public bool Started { get; private set; }
 
         public async ValueTask<WorkflowEnqueueResult> StartRunAsync(

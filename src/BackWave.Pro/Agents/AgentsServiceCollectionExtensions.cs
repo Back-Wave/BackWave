@@ -73,7 +73,7 @@ public static class AgentsServiceCollectionExtensions
         services.AddSingleton<IAgentClient>(sp => sp.GetRequiredService<BackWaveClient>().Agents(sp));
         services.AddSingleton<IHostedService, AgentsStartupCheck>();
         services.AddSingleton<IHostedService>(sp => new AgentCleanup(
-            sp.GetRequiredService<IJobStore>(), catalog.GovernanceAuditRetention, sp.GetRequiredService<BackWaveClient>().Clock,
+            sp.GetRequiredService<IJobStore>(), catalog.GovernanceAuditRetention, sp.GetService<TimeProvider>() ?? TimeProvider.System,
             sp.GetService<ILogger<AgentCleanup>>() ?? NullLogger<AgentCleanup>.Instance));
         return services;
     }

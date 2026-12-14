@@ -69,6 +69,28 @@ public sealed class AgentsStartupTests
             a.Add<BigAgent>(o => o.Json(AgentTestJson.Default));
         });
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(36_526)]
+    public void AGovernanceAuditRetentionOfNothingOrOverACentury_IsRejected(int days)
+    {
+        var error = Assert.Throws<ArgumentOutOfRangeException>(() => new ServiceCollection().UseAgents(a =>
+        {
+            a.GovernanceAuditRetention = TimeSpan.FromDays(days);
+            a.Add<BigAgent>(o => o.Json(AgentTestJson.Default));
+        }));
+
+        Assert.Equal(nameof(AgentsBuilder.GovernanceAuditRetention), error.ParamName);
+    }
+
+    [Fact]
+    public void AGovernanceAuditRetentionOfNull_KeepsEveryRecordForever_AndIsAccepted()
+        => new ServiceCollection().UseAgents(a =>
+        {
+            a.GovernanceAuditRetention = null;
+            a.Add<BigAgent>(o => o.Json(AgentTestJson.Default));
+        });
+
     [Fact]
     public async Task HostStart_Fails_WhenTheStoreCannotGateAJoinOnEveryBranch()
     {
