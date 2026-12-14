@@ -453,7 +453,15 @@ public sealed partial class InMemoryJobStore : IGovernanceAuditStore
                 ? GovernanceWriteResult.AlreadyRecorded
                 : decision.ControlEpoch != _controlEpoch
                     ? GovernanceWriteResult.EpochMoved
-                    : GovernanceWriteResult.Recorded;
+                    : decision.ApprovalId is { } approval && IsApprovalUsedLocked(approval, decision.ActionId, buffered)
+                        ? GovernanceWriteResult.ApprovalUsed
+                        : GovernanceWriteResult.Recorded;
+
+    /// <summary>True when a decision of another action than <paramref name="action"/> names <paramref name="approval"/>, stored or buffered.</summary>
+    private bool IsApprovalUsedLocked(Guid approval, Guid? action, IReadOnlyList<PendingGovernance> buffered)
+        => _governance.Values.Select(row => row.Record)
+            .Concat(buffered.OfType<PendingGovernance.Decision>().Select(d => d.Record))
+            .Any(record => record.ApprovalId == approval && record.ActionId != action);
 
     private GovernanceHoldPlaceResult PlanPlaceHoldLocked(GovernanceHold hold, IReadOnlyList<PendingGovernance> buffered)
     {

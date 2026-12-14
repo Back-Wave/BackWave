@@ -308,7 +308,7 @@ public abstract partial class ConformanceSuite
 
         Assert.Equal(GovernanceWriteResult.Recorded, await audit.RecordDecisionAsync(Decision(other, epoch) with { ApprovalId = Guid.NewGuid() }, T0));
         var used = await ListAllAsync(audit, new GovernanceRecordQuery { ActionId = first.JobId });
-        Assert.Equal([approval, approval], used.Select(r => r.Record.ApprovalId!.Value));
+        Assert.Equal([approval, approval], used.Select(r => r.Record.ApprovalId));
 
         if (!store.SupportsTransactionalEnqueue)
         {
