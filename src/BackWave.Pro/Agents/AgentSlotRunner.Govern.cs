@@ -64,10 +64,8 @@ internal sealed partial class AgentSlotRunner
             }
             if (written == GovernanceWriteResult.AlreadyRecorded)
             {
-                decision = (await audit.ListGovernanceRecordsAsync(
-                        new GovernanceRecordQuery { ExecutionId = context.JobId, Kind = GovernanceRecordKind.EffectDecision, Limit = int.MaxValue },
-                        cancellationToken).ConfigureAwait(false))
-                    .Single(row => row.Record.RecordId == decision.RecordId).Record;
+                decision = (await audit.ListGovernanceRecordsAsync(new GovernanceRecordQuery { RecordId = decision.RecordId, Limit = 1 }, cancellationToken)
+                    .ConfigureAwait(false)).Single().Record;
                 verdict = AgentGovernance.VerdictOf(decision);
                 break;
             }
