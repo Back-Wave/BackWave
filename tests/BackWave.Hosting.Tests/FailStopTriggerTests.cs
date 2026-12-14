@@ -604,7 +604,7 @@ public class FailStopTriggerTests
         var store = new FaultableStore(new InMemoryJobStore())
         {
             ParkedOperation = operation,
-            ParkedCallFaultIsTransient = true,
+            ParkedCallFault = _ => new TransientStoreException(),
         };
         var logs = new CapturingLoggerProvider();
         using var halted = new HaltedPumpRecorder("workers");
@@ -658,7 +658,7 @@ public class FailStopTriggerTests
         var store = new FaultableStore(new InMemoryJobStore())
         {
             ParkedOperation = operation,
-            ParkedCallFaultIsCancellationOverTransient = true,
+            ParkedCallFault = CancellationOverTransient,
         };
         var logs = new CapturingLoggerProvider();
         using var halted = new HaltedPumpRecorder("workers");
@@ -684,7 +684,7 @@ public class FailStopTriggerTests
         var store = new FaultableStore(new InMemoryJobStore())
         {
             ParkedOperation = "claim",
-            ParkedCallFaultIsCancellationOverTransient = true,
+            ParkedCallFault = CancellationOverTransient,
         };
         var logs = new CapturingLoggerProvider();
         using var halted = new HaltedPumpRecorder("workers");
@@ -764,6 +764,10 @@ public class FailStopTriggerTests
         Assert.Equal(0, store.RelinquishCalls);
         gate.Released.TrySetResult();
     }
+
+    // What the SQLite adapter throws for a busy wait the stop cuts short.
+    private static Exception CancellationOverTransient(CancellationToken cancellationToken)
+        => new OperationCanceledException("cut short", new TransientStoreException(), cancellationToken);
 
     private static void AssertStoppedCleanly(
         WebApplication app, CapturingLoggerProvider logs, HaltedPumpRecorder halted, FaultableStore store)

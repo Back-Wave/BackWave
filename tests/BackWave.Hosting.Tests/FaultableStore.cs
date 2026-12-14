@@ -60,22 +60,16 @@ public sealed class FaultableStore(IJobStore inner) : IJobStore, IWakeUpHintSour
 
     /// <summary>
     /// Calls to the store operation of this name wait inside the store until their token is cancelled and
-    /// then throw <see cref="CancelledCommandException"/>, as SqlClient does for a command the stop cuts
-    /// short. One of "claim", "heartbeat", "expire leases", "purge terminal", "count jobs" or "observer claim".
+    /// then throw the exception <see cref="ParkedCallFault"/> makes. One of "claim", "heartbeat", "expire leases",
+    /// "purge terminal", "count jobs" or "observer claim".
     /// </summary>
     public string? ParkedOperation { get; set; }
 
     /// <summary>
-    /// A parked call throws <see cref="TransientStoreException"/> instead, as a provider does when it reports a
-    /// cancelled wait as a transient fault, such as SQLite's busy timeout.
+    /// What a parked call throws once its token is cancelled. By default a <see cref="CancelledCommandException"/>;
+    /// a test sets another shape, such as SQLite's busy wait: a cancellation over a transient fault.
     /// </summary>
-    public bool ParkedCallFaultIsTransient { get; set; }
-
-    /// <summary>
-    /// A parked call throws <see cref="OperationCanceledException"/> with a <see cref="TransientStoreException"/>
-    /// as its inner exception, as the SQLite adapter does for a busy wait the stop cuts short.
-    /// </summary>
-    public bool ParkedCallFaultIsCancellationOverTransient { get; set; }
+    public Func<CancellationToken, Exception> ParkedCallFault { get; set; } = _ => new CancelledCommandException();
 
     private readonly TaskCompletionSource _parkedCallEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -107,11 +101,7 @@ public sealed class FaultableStore(IJobStore inner) : IJobStore, IWakeUpHintSour
         _parkedCallEntered.TrySetResult();
         await Task.Delay(Timeout.Infinite, cancellationToken).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         _parkedCallFaulted.TrySetResult();
-        if (ParkedCallFaultIsCancellationOverTransient)
-        {
-            throw new OperationCanceledException("cut short", new TransientStoreException(), cancellationToken);
-        }
-        throw ParkedCallFaultIsTransient ? new TransientStoreException() : new CancelledCommandException();
+        throw ParkedCallFault(cancellationToken);
     }
 
     /// <summary>
