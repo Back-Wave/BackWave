@@ -240,14 +240,23 @@ ExportClaim(o) ==
 
 (* The claim's scan, the sink's export, and ReportGovernanceExportAsync, which
    moves the cursor to the last record of the batch. They are a scan in the
-   claim transaction, a call to the sink, and a later report transaction. The
-   scan reads only committed records at or below the horizon, and HorizonSafe
-   (checked in the same run) says each of those is final; the report writes
-   only this exporter's row. So no other actor's step can change what they
-   read or see what they write, and they fold into the claim's commit. A
-   failing sink reports nothing and holds the cursor, and the next claim
-   scans the same batch again; MaxRetries bounds the failures in one run.
-   Without the horizon the scan bound is MaxPos, the highest visible record. *)
+   claim transaction, a call to the sink, and a later report transaction, here
+   for one worker per exporter. The scan reads only committed records at or
+   below the horizon, and HorizonSafe (checked in the same run) says each of
+   those is final, so no writer's step can change what the scan read. The
+   report writes only this exporter's row. With one worker per exporter they
+   fold into the claim's commit.
+
+   Two workers can share an exporter, one of them a zombie whose lease lapsed,
+   and then another worker's report can fall between this scan and this
+   report. The model does not hold the lease, the takeover, or the fence on a
+   zombie's report; Conformance clause 5.19 covers them. CursorSafe still
+   holds with two workers: each report moves the cursor only forward, to the
+   end of a batch that is a contiguous run of final records after the cursor
+   its own scan read, and every record of that batch was exported. A failing
+   sink reports nothing and holds the cursor, and the next claim scans the
+   same batch again; MaxRetries bounds the failures in one run. Without the
+   horizon the scan bound is MaxPos, the highest visible record. *)
 ExportFinish(o) ==
     LET bound == IF UseHorizon THEN ob[o].hz ELSE MaxPos
         elig == {p \in Pos : p > cursor[o] /\ p <= bound /\ rows[p] = "committed"}

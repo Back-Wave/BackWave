@@ -13,7 +13,9 @@ description: Model-check the Observer Commit Horizon and the governance audit ex
 
 With `Export = TRUE`, each Observer is a governance audit exporter (storage contract 5.19) and a row is an `agent_audit` record under the second commit horizon, `agent_audit_horizon`. An exporter has a cursor and no per-record state. Its claim runs the horizon step, then reads only records at or below the horizon, and a report moves the cursor to the last record of the batch. A failing sink reports nothing, so the cursor holds. CursorSafe then says that every committed record at or below an exporter's cursor was exported.
 
-The Simulator and the in-memory store give a row its Position at commit, so they cannot show a row that takes its Position at insert and commits late. This model can. Tests cannot replace it.
+The Simulator and the in-memory store give a transition row its Position at commit, so they cannot show a row that takes its Position at insert and commits late. This model can. Tests cannot replace it. The in-memory store gives a governance record its sequence when its write is buffered, so the Conformance clauses of 5.19 do show a record that commits late. They do not run the SQL horizon step, so the model still covers that step.
+
+The export model has one worker per exporter. It does not model the lease, a takeover by another worker, or the fence that refuses a zombie's report. The Conformance clause `Clause_5_19_GovernanceAudit_TheExportClaim_IsLeased_AndOnlyItsHolderMovesTheCursor` covers them, not TLC.
 
 ## Does your change touch the model?
 
@@ -41,7 +43,7 @@ The three store files are large, so a file in this list may not have changes in 
 | Postgres `observer_log_epoch_free`, SQL Server `APPLOCK_TEST`, Oracle `observer_log_epoch_free` | `EpochFree` |
 | `AdvanceObserverCursorAsync` in each store: the block query, the target query, dead letters, the `observer_deliveries` delete, the cursor update, the commit | `Sweep` (and `Block`, `Target`, `Finish` for the no-horizon mutant) |
 | `IGovernanceAuditStore.ClaimGovernanceExportAsync` (`src/BackWave/Storage/IGovernanceAuditStore.cs`): the exporter row lock and the horizon step on `agent_audit_horizon`. No SQL adapter has it yet; each SQL slice must run the claim in this order | `ExportClaim`, then the horizon actions |
-| The claim's scan at or below the horizon, the sink's export, and `ReportGovernanceExportAsync` | `ExportFinish` |
+| The claim's scan at or below the horizon, the sink's export, and `ReportGovernanceExportAsync` of the one worker that holds the lease. The lease and the fence are not modeled | `ExportFinish` |
 | The registration of every `agent_audit` insert on `agent_audit_horizon`'s epoch | `Register`, as for `job_transitions` |
 
 Each action's comment in the spec cites the file and line it models, and says why a fold of several statements into one action loses no order.
@@ -54,7 +56,7 @@ tests/formal/commit-horizon/check.sh
 
 The first run needs network access, and Java 11 or later or mise. `tests/formal/tlc.sh` downloads the pinned tla2tools 1.7.4 and checks its hash before it caches it, and with no Java it installs a JDK with mise.
 
-Add `--quick` to skip the two liveness runs, `--deep` to add `Deep.cfg`, or `--config <name>.cfg` to run one config, for example `--config Liveness.cfg`. A horizon mutant given to `--config` runs both of its checks, described below. Any other argument prints the usage and exits 2.
+Add `--quick` to skip the three liveness runs and the two passing audit export runs, `--deep` to add `Deep.cfg`, or `--config <name>.cfg` to run one config, for example `--config Liveness.cfg`. A horizon mutant given to `--config` runs both of its checks, described below. Any other argument prints the usage and exits 2.
 
 `tlc.sh` runs one TLC process at a time on the machine, from any checkout. A second run prints `Waiting for the TLC run of PID <pid> to finish` and starts when the first ends. The seconds the script prints include that wait. Each run uses half the CPU cores and a 4 GiB heap. Set `TLC_WORKERS` (a number, or `auto` for every core) or `TLC_HEAP` (an `-Xmx` value such as `8g`) to change that.
 
@@ -91,8 +93,8 @@ What each config checks:
 | `MutantSequenceCache.cfg` | HorizonSafe, then CursorSafe | A sequence with a per-session cache of 2, so Positions are drawn out of order. |
 | `MutantDrawBeforeRegister.cfg` | HorizonSafe, then CursorSafe | A row can draw its Position before its statement registers, as a SQL Server insert without the `RegisterTransitionWriter` prefix does. |
 | `MutantNoHorizon.cfg` | CursorSafe | The rule before the Commit Horizon: the cursor ignores the horizon. |
-| `AuditExport.cfg` | pass | The audit export, Postgres form, with one failing batch. |
-| `AuditExportLockFirst.cfg` | pass | `AuditExport.cfg` in the SQL Server and Oracle form. |
+| `AuditExport.cfg` | pass | The audit export, Postgres form, with one failing batch. Skipped by `--quick`. |
+| `AuditExportLockFirst.cfg` | pass | `AuditExport.cfg` in the SQL Server and Oracle form. Skipped by `--quick`. |
 | `AuditExportLiveness.cfg` | pass | `Liveness.cfg` with exporters. Skipped by `--quick`. |
 | `MutantAuditExportNoHorizon.cfg` | CursorSafe | The export claim reads every visible record, not only those at or below the horizon. |
 

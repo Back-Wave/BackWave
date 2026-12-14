@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Usage: tests/formal/commit-horizon/check.sh [--quick | --deep | --config <name>.cfg]
-#   --quick   skips the liveness runs.
+#   --quick   skips the liveness runs and the two passing audit export runs (minutes each).
 #   --deep    also runs Deep.cfg, the real protocol at larger bounds (about 2.5 minutes more).
 #   --config  runs only the named config, for example Liveness.cfg or Deep.cfg.
 set -uo pipefail
@@ -72,8 +72,8 @@ run RetryFiltered.cfg pass
 [[ "$mode" == --quick ]] || run Liveness.cfg pass
 [[ "$mode" == --quick ]] || run LivenessLockFirst.cfg pass
 [[ "$mode" == --deep || "$only" == Deep.cfg ]] && run Deep.cfg pass
-run AuditExport.cfg pass
-run AuditExportLockFirst.cfg pass
+[[ "$mode" == --quick ]] || run AuditExport.cfg pass
+[[ "$mode" == --quick ]] || run AuditExportLockFirst.cfg pass
 [[ "$mode" == --quick ]] || run AuditExportLiveness.cfg pass
 for m in ProbePreviousOnly ProbeCurrentOnly PAfterProbes SequenceCache DrawBeforeRegister; do
   run "Mutant$m.cfg" HorizonSafe
