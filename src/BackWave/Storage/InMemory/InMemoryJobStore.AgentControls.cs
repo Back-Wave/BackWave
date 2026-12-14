@@ -13,7 +13,17 @@ public sealed partial class InMemoryJobStore : IAgentControlStore
         NewControl control, NewJob? job, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(control);
+        if (control.RunId is not null && control is not { ScopeKind: ControlScopeKind.Level, ScopeKey: "execution" })
+        {
+            throw new ArgumentException(
+                $"Control {control.ControlId} names a run, and only a control at the execution level may: its scope is {control.ScopeKey}.",
+                nameof(control));
+        }
         RequireWritable(ControlChangeRecords.Of(Applied(control, now, epoch: 0), 0));
+        if (AuditHoldOf(control) is { } hold)
+        {
+            RequireWritable(hold);
+        }
         if (transaction is not null)
         {
             var memoryTransaction = Enlist(transaction);
@@ -61,13 +71,7 @@ public sealed partial class InMemoryJobStore : IAgentControlStore
     public ValueTask<ControlLiftResult> LiftControlAsync(
         Guid controlId, string actor, NewJob? job, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
     {
-        ArgumentException.ThrowIfNullOrEmpty(actor);
-        if (actor.Length > _bounds.MaxGovernanceTextLength)
-        {
-            throw new ArgumentException(
-                $"The actor of the lift of control {controlId} is {actor.Length} characters, more than the MaxGovernanceTextLength bound of {_bounds.MaxGovernanceTextLength}.",
-                nameof(actor));
-        }
+        RequireActor(actor, $"the lift of control {controlId}");
         if (transaction is not null)
         {
             var memoryTransaction = Enlist(transaction);
@@ -224,11 +228,16 @@ public sealed partial class InMemoryJobStore : IAgentControlStore
         var row = Applied(control, now, ++_controlEpoch);
         _controls.Add(control.ControlId, row);
         AppendGovernanceRecordLocked(ControlChangeRecords.Of(row, row.Epoch), now);
-        if (control.AuditHold is { } scope)
+        if (AuditHoldOf(control) is { } hold)
         {
-            PlaceGovernanceHoldLocked(new GovernanceHold { HoldId = control.ControlId, Scope = scope, Actor = control.Actor, Reason = control.Reason }, now);
+            PlaceGovernanceHoldLocked(hold, now);
         }
     }
+
+    private static GovernanceHold? AuditHoldOf(NewControl control)
+        => control.AuditHold is { } scope
+            ? new GovernanceHold { HoldId = control.ControlId, Scope = scope, Actor = control.Actor, Reason = control.Reason }
+            : null;
 
     private void LiftControlLocked(Guid controlId, string actor, DateTimeOffset now)
     {

@@ -18,7 +18,8 @@ namespace BackWave.Operations;
 /// </param>
 /// <param name="registry">
 /// The job registry, or null. A requeue refuses a job whose registration sets
-/// <see cref="Jobs.JobRegistration.RequeueRefusal"/>; with no registry, no type is refused.
+/// <see cref="Jobs.JobRegistration.RequeueRefusal"/>. With or without a registry, a requeue refuses a job of a
+/// run that the store indexes, so a host that never registered the run's job types refuses it too.
 /// </param>
 public sealed class BackWaveOperator(IJobStore store, TimeProvider? clock = null, Jobs.JobRegistry? registry = null)
 {
@@ -48,7 +49,8 @@ public sealed class BackWaveOperator(IJobStore store, TimeProvider? clock = null
     /// Requeues a dead-lettered or quarantined job: it returns to scheduled with its attempt count
     /// reset to zero and runs again. A job in any other state is rejected unchanged. The action is
     /// recorded against the acting operator. A job whose registration sets
-    /// <see cref="Jobs.JobRegistration.RequeueRefusal"/> is refused unchanged.
+    /// <see cref="Jobs.JobRegistration.RequeueRefusal"/> is refused unchanged, and so is a job whose workflow is a
+    /// run the store indexes under <see cref="RunAttribute.RunKey"/>, which is rerun instead.
     /// </summary>
     /// <param name="jobId">The id of the job to requeue.</param>
     /// <param name="actor">The acting operator's identity, recorded in the audit log.</param>
@@ -58,14 +60,30 @@ public sealed class BackWaveOperator(IJobStore store, TimeProvider? clock = null
     public async ValueTask<RequeueResult> RequeueAsync(
         Guid jobId, string actor, DateTimeOffset? now = null, CancellationToken cancellationToken = default)
     {
-        if (registry is not null
-            && await store.GetJobAsync(jobId, cancellationToken).ConfigureAwait(false) is { } job
-            && registry.RequeueRefusalOf(job.WireName) is not null)
+        if (await store.GetJobAsync(jobId, cancellationToken).ConfigureAwait(false) is { } job
+            && await RequeueRefusalAsync(job.WireName, job.WorkflowId, cancellationToken).ConfigureAwait(false) is not null)
         {
             return RequeueResult.Refused;
         }
         return await store.RequeueAsync(jobId, actor, now ?? _clock.GetUtcNow(), cancellationToken).ConfigureAwait(false);
     }
+
+    internal const string RunRequeueRefusal =
+        "A job of a run is never requeued: a requeue restarts its attempt numbers, so an attempt from its earlier life " +
+        "could pass the live check of a governed effect. Rerun it instead, which runs it as a new execution with a fresh " +
+        "attempt history.";
+
+    /// <summary>
+    /// Why a requeue of a job of <paramref name="wireName"/> in <paramref name="workflowId"/> is refused, or null when
+    /// it is not. The registration's text comes first; a job whose workflow the store indexes as a run is refused with
+    /// <see cref="RunRequeueRefusal"/> when no registration says why.
+    /// </summary>
+    internal async ValueTask<string?> RequeueRefusalAsync(string wireName, Guid? workflowId, CancellationToken cancellationToken)
+        => registry?.RequeueRefusalOf(wireName)
+           ?? (workflowId is { } id && store is IRunIndexStore runs
+               && (await runs.FindRunsAsync(RunAttribute.RunKey, id.ToString("D"), null, 1, cancellationToken).ConfigureAwait(false)).Count > 0
+                   ? RunRequeueRefusal
+                   : null);
 
     /// <summary>
     /// Moves a waiting job's due time: a job that is scheduled, or waiting on its parents, gets

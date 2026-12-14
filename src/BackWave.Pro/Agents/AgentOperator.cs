@@ -95,7 +95,7 @@ public sealed class AgentOperator
             Actor = request.Actor,
             Reason = request.Reason,
             AuditHold = auditHold,
-            RunId = runId,
+            RunId = request.Scope is { Kind: ControlScopeKind.Level, Key: ControlLevels.Execution } ? runId : null,
         };
         var sweep = AgentControlSweep.First(request, _catalog.Queue, now);
         var applied = await _controls.ApplyControlAsync(control, sweep, now, cancellationToken: cancellationToken).ConfigureAwait(false);

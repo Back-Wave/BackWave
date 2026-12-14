@@ -40,7 +40,10 @@ public interface IAgentClient
     /// <exception cref="NotSupportedException">
     /// A <paramref name="transaction"/> was supplied, and the store does not support transactional enqueue.
     /// </exception>
-    /// <exception cref="ArgumentException"><paramref name="transaction"/> is not a transaction of the store.</exception>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="transaction"/> is not a transaction of the store, or the principal or the subject is longer
+    /// than the store's <see cref="StoreBounds.MaxGovernanceTextLength"/>. Nothing of the run is stored.
+    /// </exception>
     ValueTask<Guid> StartAsync<TAgent, TState>(
         TState state, AgentStartOptions? options = null, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
         where TAgent : IAgent<TState>;
@@ -258,6 +261,8 @@ internal sealed class AgentClient(
         {
             throw AgentCatalog.MissingCapability(store);
         }
+        RequireAuditable(options?.Principal, nameof(AgentStartOptions.Principal));
+        RequireAuditable(options?.Subject, nameof(AgentStartOptions.Subject));
         var index = (IRunIndexStore)store;
         var now = clock.GetUtcNow();
         var runId = entropy.NewRunId();
@@ -309,6 +314,16 @@ internal sealed class AgentClient(
             AgentLog.StartCancelCheckFailed(logger, exception, runId);
         }
         return runId;
+    }
+
+    private void RequireAuditable(string? text, string what)
+    {
+        if (text?.Length > store.Bounds.MaxGovernanceTextLength)
+        {
+            throw new ArgumentException(
+                $"The run's {what} is {text.Length} characters, more than the store's MaxGovernanceTextLength bound of {store.Bounds.MaxGovernanceTextLength}.",
+                "options");
+        }
     }
 
     /// <summary>

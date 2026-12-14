@@ -109,9 +109,10 @@ public interface IGovernanceAuditStore
         Guid? executionId, long after, int limit, CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Places a hold that keeps, from the purge, every record its <see cref="GovernanceHold.Scope"/> names, and
-    /// every record whose <see cref="GovernanceRecord.RelatedId"/> is the hold's id, until one full retention
-    /// window after its release.
+    /// Places a hold that keeps, from the purge, every record its <see cref="GovernanceHold.Scope"/> names, every
+    /// record whose <see cref="GovernanceRecord.RelatedId"/> is the hold's id, and every record whose
+    /// <see cref="GovernanceRecord.RelatedId"/> is the id of a record it keeps, to a fixed point, until one full
+    /// retention window after its release.
     /// </summary>
     /// <param name="hold">The hold. Its id is the caller's, so a retry places nothing new.</param>
     /// <param name="now">The instant the hold records as its placement.</param>
@@ -122,6 +123,12 @@ public interface IGovernanceAuditStore
     /// hold with this id and the same content exists; <see cref="GovernanceHoldPlaceResult.Conflict"/> when it has
     /// other content.
     /// </returns>
+    /// <exception cref="ArgumentException">
+    /// The actor is empty or longer than <see cref="StoreBounds.MaxGovernanceTextLength"/>, a capability scope's name
+    /// is longer than it, the reason is more UTF-8 bytes than <see cref="StoreBounds.MaxGovernanceDetailBytes"/>, the
+    /// scope is not a kind <see cref="GovernanceHoldScope"/> defines, or <paramref name="transaction"/> is not a
+    /// transaction of this store. Nothing is placed.
+    /// </exception>
     ValueTask<GovernanceHoldPlaceResult> PlaceGovernanceHoldAsync(
         GovernanceHold hold, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default);
 
@@ -135,6 +142,9 @@ public interface IGovernanceAuditStore
     /// <see cref="GovernanceHoldReleaseResult.Released"/>, or <see cref="GovernanceHoldReleaseResult.AlreadyReleased"/>
     /// or <see cref="GovernanceHoldReleaseResult.NotFound"/>, which change nothing.
     /// </returns>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="actor"/> is empty or longer than <see cref="StoreBounds.MaxGovernanceTextLength"/>. Nothing changes.
+    /// </exception>
     ValueTask<GovernanceHoldReleaseResult> ReleaseGovernanceHoldAsync(
         Guid holdId, string actor, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default);
 
@@ -146,7 +156,9 @@ public interface IGovernanceAuditStore
 
     /// <summary>
     /// Deletes up to <paramref name="maxRecords"/> records stamped before <paramref name="cutoff"/>, skipping
-    /// every record a hold keeps: a hold that is open, or released at or after <paramref name="cutoff"/>. With
+    /// every record a hold keeps, and every record related to a kept record (see
+    /// <see cref="PlaceGovernanceHoldAsync"/>): a hold keeps while it is open, or released at or after
+    /// <paramref name="cutoff"/>. With
     /// <paramref name="cutoff"/> = now minus the retention window, a released hold keeps its records one full
     /// window after its release. A run's audit attributes are deleted with its last record.
     /// </summary>
@@ -298,7 +310,8 @@ public sealed record GovernanceRecord
 
     /// <summary>
     /// The record or row this one is about: for an outcome, the decision record; for a control change, the
-    /// control.
+    /// control. An <see cref="GovernanceRecordKind.Outcome"/> or <see cref="GovernanceRecordKind.OutcomeUnknown"/>
+    /// copies <see cref="RunId"/> and <see cref="Capability"/> from its decision.
     /// </summary>
     public Guid? RelatedId { get; init; }
 
@@ -376,6 +389,9 @@ public sealed record GovernanceRecordQuery
     /// <summary>The largest page, at least 1, clamped to <see cref="StoreBounds.MaxMonitorPageSize"/>. Defaults to 100.</summary>
     public int Limit { get; init; } = 100;
 
+    /// <summary>Only the record with this id, or null. With it, a page holds the record or nothing.</summary>
+    public Guid? RecordId { get; init; }
+
     /// <summary>Only the records of this run, or null.</summary>
     public Guid? RunId { get; init; }
 
@@ -401,30 +417,53 @@ public sealed record GovernanceHold
     /// <summary>The records it keeps.</summary>
     public required GovernanceHoldScope Scope { get; init; }
 
-    /// <summary>Who places it.</summary>
+    /// <summary>Who places it. At most <see cref="StoreBounds.MaxGovernanceTextLength"/> characters.</summary>
     public required string Actor { get; init; }
 
-    /// <summary>Why.</summary>
+    /// <summary>Why. At most <see cref="StoreBounds.MaxGovernanceDetailBytes"/> bytes in UTF-8.</summary>
     public required string Reason { get; init; }
 }
 
-/// <summary>The records a hold keeps: those of the runs with one audit attribute, or those of one capability.</summary>
+/// <summary>
+/// The records a hold keeps: those of the runs with one audit attribute, or those of one capability. These are the
+/// only kinds; no other assembly can add one.
+/// </summary>
 public abstract record GovernanceHoldScope
 {
     private GovernanceHoldScope()
     {
     }
 
+    /// <summary>Whether the scope names <paramref name="record"/>, whose run has <paramref name="runAttributes"/>.</summary>
+    internal abstract bool Names(GovernanceRecord record, IReadOnlySet<RunAttribute> runAttributes);
+
     /// <summary>Every record of a run whose audit attributes hold <paramref name="Attribute"/>.</summary>
     /// <param name="Attribute">The audit attribute.</param>
-    public sealed record Runs(RunAttribute Attribute) : GovernanceHoldScope;
+    /// <exception cref="ArgumentNullException"><paramref name="Attribute"/> is null.</exception>
+    public sealed record Runs(RunAttribute Attribute) : GovernanceHoldScope
+    {
+        /// <summary>The audit attribute.</summary>
+        public RunAttribute Attribute { get; init => field = Require(value); } = Require(Attribute);
+
+        internal override bool Names(GovernanceRecord record, IReadOnlySet<RunAttribute> runAttributes) => runAttributes.Contains(Attribute);
+
+        private static RunAttribute Require(RunAttribute attribute)
+            => attribute ?? throw new ArgumentNullException(nameof(Attribute), "A runs hold names its audit attribute.");
+    }
 
     /// <summary>Every record whose <see cref="GovernanceRecord.Capability"/> is <paramref name="Name"/>, compared ordinally.</summary>
     /// <param name="Name">The capability.</param>
+    /// <exception cref="ArgumentException"><paramref name="Name"/> is null or empty.</exception>
     public sealed record Capability(string Name) : GovernanceHoldScope
     {
         /// <summary>The capability.</summary>
-        public string Name { get; init; } = string.IsNullOrEmpty(Name) ? throw new ArgumentException("A capability hold names its capability.", nameof(Name)) : Name;
+        public string Name { get; init => field = Require(value); } = Require(Name);
+
+        internal override bool Names(GovernanceRecord record, IReadOnlySet<RunAttribute> runAttributes)
+            => string.Equals(record.Capability, Name, StringComparison.Ordinal);
+
+        private static string Require(string name)
+            => string.IsNullOrEmpty(name) ? throw new ArgumentException("A capability hold names its capability.", nameof(Name)) : name;
     }
 }
 

@@ -42,7 +42,11 @@ public interface IAgentControlStore
     /// when a row with this id and the same content exists; <see cref="ControlApplyResult.Conflict"/> when a
     /// row with this id has other content. Only <see cref="ControlApplyResult.Applied"/> moves the epoch.
     /// </returns>
-    /// <exception cref="ArgumentException"><paramref name="transaction"/> is not a transaction of this store.</exception>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="control"/> names a <see cref="NewControl.RunId"/> at a scope other than the execution level,
+    /// its change record or its audit hold breaks a bound of <see cref="IGovernanceAuditStore"/>, or
+    /// <paramref name="transaction"/> is not a transaction of this store. Nothing is written.
+    /// </exception>
     /// <exception cref="NotSupportedException">
     /// A <paramref name="transaction"/> was supplied to a store that does not support transactional writes.
     /// </exception>
@@ -163,6 +167,7 @@ public sealed record NewControl
     /// <summary>
     /// For an execution-level control, the run the execution belongs to, or null. The control's
     /// <see cref="GovernanceRecordKind.ControlChange"/> records name it, so a reader of the run's records sees them.
+    /// A store rejects it on a control at any other scope.
     /// </summary>
     public Guid? RunId { get; init; }
 }

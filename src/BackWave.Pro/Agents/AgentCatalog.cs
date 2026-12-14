@@ -37,6 +37,8 @@ internal sealed class AgentCatalog
 
     public string Deployment { get; }
 
+    public IEnumerable<string> AgentNames => _byName.Keys;
+
     public string Queue { get; }
 
     public Func<AgentSignalRequest, CancellationToken, ValueTask<bool>>? CheckSignal { get; }

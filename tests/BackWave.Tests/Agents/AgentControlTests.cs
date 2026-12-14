@@ -203,6 +203,21 @@ public sealed class AgentControlTests
     }
 
     [Fact]
+    public async Task AnExecutionControlsId_ReusedAtAnotherScope_IsAConflict()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<SleeperAgent, RouteState>(new RouteState("start"));
+        await host.DrainAsync();
+        var waiting = (await host.SlotsAsync(runId)).Single(s => !s.State.IsTerminal());
+        var onExecution = await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Execution(waiting.JobId)));
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(async () => await host.Operator.ApplyControlAsync(
+            Control(ControlVerb.Disable, AgentControlScope.Attribute("tenant", "acme")) with { ControlId = onExecution.ControlId }));
+
+        Assert.Contains("already exists with other content", error.Message);
+    }
+
+    [Fact]
     public async Task CancellingOneExecution_ReadsCancelledForTheRun()
     {
         var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);

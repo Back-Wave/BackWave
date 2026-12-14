@@ -1,9 +1,12 @@
 using System.Data.Common;
+using System.Text;
 
 namespace BackWave.Storage.InMemory;
 
 public sealed partial class InMemoryJobStore : IGovernanceAuditStore
 {
+    private static readonly IReadOnlySet<RunAttribute> NoRunAttributes = new HashSet<RunAttribute>();
+
     // The governance audit trail by sequence, apart from the workflows: deleting a workflow never deletes a
     // record. Each run's audit attributes outlive its index rows and go with its last record.
     private readonly SortedDictionary<long, GovernanceRecordRow> _governance = [];
@@ -125,8 +128,7 @@ public sealed partial class InMemoryJobStore : IGovernanceAuditStore
     public ValueTask<GovernanceHoldPlaceResult> PlaceGovernanceHoldAsync(
         GovernanceHold hold, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(hold);
-        ArgumentNullException.ThrowIfNull(hold.Scope, nameof(hold));
+        RequireWritable(hold);
         var memoryTransaction = transaction is null ? null : Enlist(transaction);
         lock (_gate)
         {
@@ -150,7 +152,7 @@ public sealed partial class InMemoryJobStore : IGovernanceAuditStore
     public ValueTask<GovernanceHoldReleaseResult> ReleaseGovernanceHoldAsync(
         Guid holdId, string actor, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
     {
-        ArgumentException.ThrowIfNullOrEmpty(actor);
+        RequireActor(actor, $"the release of hold {holdId}");
         var memoryTransaction = transaction is null ? null : Enlist(transaction);
         lock (_gate)
         {
@@ -186,15 +188,9 @@ public sealed partial class InMemoryJobStore : IGovernanceAuditStore
         var batch = Math.Min(maxRecords, _bounds.MaxPurgeBatch);
         lock (_gate)
         {
-            var keeping = _governanceHolds.Values.Where(h => h.ReleasedAt is null || h.ReleasedAt >= cutoff).Select(h => h.Hold).ToList();
-            var keptIds = keeping.Select(h => h.HoldId).ToHashSet();
-            var keptAttributes = keeping.Select(h => h.Scope).OfType<GovernanceHoldScope.Runs>().Select(s => s.Attribute).ToHashSet();
-            var keptCapabilities = keeping.Select(h => h.Scope).OfType<GovernanceHoldScope.Capability>().Select(s => s.Name).ToHashSet(StringComparer.Ordinal);
+            var kept = HeldRecordsLocked(cutoff);
             var purged = _governance.Values
-                .Where(row => row.RecordedAt < cutoff
-                    && !(row.Record.RelatedId is { } related && keptIds.Contains(related))
-                    && !(row.Record.Capability is { } capability && keptCapabilities.Contains(capability))
-                    && !(row.Record.RunId is { } run && _governanceRunAttributes.TryGetValue(run, out var attributes) && attributes.Overlaps(keptAttributes)))
+                .Where(row => row.RecordedAt < cutoff && !kept.Contains(row.Record.RecordId))
                 .Take(batch)
                 .ToList();
             foreach (var row in purged)
@@ -210,6 +206,71 @@ public sealed partial class InMemoryJobStore : IGovernanceAuditStore
                 }
             }
             return ValueTask.FromResult(purged.Count);
+        }
+    }
+
+    /// <summary>
+    /// The ids of the records a hold keeps at <paramref name="cutoff"/>: those its scope names, those related to
+    /// it, and, to a fixed point, those related to a kept record. The caller must hold the gate.
+    /// </summary>
+    private HashSet<Guid> HeldRecordsLocked(DateTimeOffset cutoff)
+    {
+        var keeping = _governanceHolds.Values.Where(h => h.ReleasedAt is null || h.ReleasedAt >= cutoff).Select(h => h.Hold).ToList();
+        var holdIds = keeping.Select(h => h.HoldId).ToHashSet();
+        var kept = _governance.Values
+            .Where(row => (row.Record.RelatedId is { } related && holdIds.Contains(related))
+                || keeping.Any(h => h.Scope.Names(row.Record, RunAttributesLocked(row.Record.RunId))))
+            .Select(row => row.Record.RecordId)
+            .ToHashSet();
+        var grew = kept.Count > 0;
+        while (grew)
+        {
+            grew = false;
+            foreach (var row in _governance.Values)
+            {
+                if (row.Record.RelatedId is { } related && kept.Contains(related) && kept.Add(row.Record.RecordId))
+                {
+                    grew = true;
+                }
+            }
+        }
+        return kept;
+    }
+
+    private IReadOnlySet<RunAttribute> RunAttributesLocked(Guid? runId)
+        => runId is { } run && _governanceRunAttributes.TryGetValue(run, out var attributes) ? attributes : NoRunAttributes;
+
+    private void RequireWritable(GovernanceHold hold)
+    {
+        ArgumentNullException.ThrowIfNull(hold);
+        RequireActor(hold.Actor, $"hold {hold.HoldId}");
+        if (hold.Scope is not (GovernanceHoldScope.Runs or GovernanceHoldScope.Capability))
+        {
+            throw new ArgumentException($"Hold {hold.HoldId} has a scope the store does not know: {hold.Scope?.GetType().Name ?? "null"}.", nameof(hold));
+        }
+        if (hold.Scope is GovernanceHoldScope.Capability { Name.Length: var length } && length > _bounds.MaxGovernanceTextLength)
+        {
+            throw new ArgumentException(
+                $"The capability of hold {hold.HoldId} is {length} characters, more than the MaxGovernanceTextLength bound of {_bounds.MaxGovernanceTextLength}.",
+                nameof(hold));
+        }
+        ArgumentNullException.ThrowIfNull(hold.Reason, nameof(hold));
+        if (Encoding.UTF8.GetByteCount(hold.Reason) is var bytes && bytes > _bounds.MaxGovernanceDetailBytes)
+        {
+            throw new ArgumentException(
+                $"The reason of hold {hold.HoldId} is {bytes} bytes, more than the MaxGovernanceDetailBytes bound of {_bounds.MaxGovernanceDetailBytes}.",
+                nameof(hold));
+        }
+    }
+
+    private void RequireActor(string actor, string what)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(actor);
+        if (actor.Length > _bounds.MaxGovernanceTextLength)
+        {
+            throw new ArgumentException(
+                $"The actor of {what} is {actor.Length} characters, more than the MaxGovernanceTextLength bound of {_bounds.MaxGovernanceTextLength}.",
+                nameof(actor));
         }
     }
 
@@ -245,7 +306,8 @@ public sealed partial class InMemoryJobStore : IGovernanceAuditStore
     }
 
     private bool Matches(GovernanceRecord record, GovernanceRecordQuery query)
-        => (query.RunId is null || record.RunId == query.RunId)
+        => (query.RecordId is null || record.RecordId == query.RecordId)
+           && (query.RunId is null || record.RunId == query.RunId)
            && (query.ExecutionId is null || record.ExecutionId == query.ExecutionId)
            && (query.Kind is null || record.Kind == query.Kind)
            && (query.Attributes.Count == 0

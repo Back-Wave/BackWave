@@ -534,6 +534,34 @@ public abstract partial class ConformanceSuite
     }
 
     /// <summary>
+    /// Certifies that a record id filter reads that one record, so a writer told AlreadyRecorded can learn what
+    /// was recorded: the first content, not its own. An unknown id reads nothing, and the filter combines with the
+    /// others and with the page.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_19_GovernanceAudit_ARecordIdFilter_ReadsThatRecordAlone()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesGovernanceAudit(store, out var audit))
+        {
+            return;
+        }
+        var slot = await LeaseSlotAsync(store, T0);
+        var epoch = await ((IAgentControlStore)store).ReadControlEpochAsync();
+        var allow = Decision(slot, epoch);
+        Assert.Equal(GovernanceWriteResult.Recorded, await audit.RecordDecisionAsync(allow, T0));
+        await audit.AppendGovernanceRecordsAsync([AuditRecord(slot.WorkflowId), AuditRecord(slot.WorkflowId)], T0);
+        Assert.Equal(GovernanceWriteResult.AlreadyRecorded, await audit.RecordDecisionAsync(Decision(slot, epoch, GovernanceDecision.Deny), T0));
+
+        var read = Assert.Single(await audit.ListGovernanceRecordsAsync(new GovernanceRecordQuery { RecordId = allow.RecordId }));
+
+        Assert.Equal((allow.RecordId, GovernanceDecision.Allow), (read.Record.RecordId, read.Record.Decision));
+        Assert.Empty(await audit.ListGovernanceRecordsAsync(new GovernanceRecordQuery { RecordId = Guid.NewGuid() }));
+        Assert.Empty(await audit.ListGovernanceRecordsAsync(new GovernanceRecordQuery { RecordId = allow.RecordId, Kind = GovernanceRecordKind.Outcome }));
+        Assert.Empty(await audit.ListGovernanceRecordsAsync(new GovernanceRecordQuery { RecordId = allow.RecordId, After = read.Sequence }));
+    }
+
+    /// <summary>
     /// Certifies the open dispatches: an Allow decision with no outcome is open, until an Outcome or an
     /// OutcomeUnknown record names it. A Deny is never open. A late Outcome after an OutcomeUnknown is stored
     /// too, so the two coexist and a reader can prefer the known outcome. The execution filter is exact.

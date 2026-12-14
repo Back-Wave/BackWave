@@ -23,7 +23,8 @@ public static class AgentsServiceCollectionExtensions
     /// another app must put the agents on their own queue (<c>Queue = "agents"</c>) and serve only that queue: a
     /// worker group that claims another app's job types quarantines them as Unroutable. The host fails to start
     /// when the configured store does not keep state blobs, index runs, keep a signal inbox, keep controls, and
-    /// keep a governance audit trail.
+    /// keep a governance audit trail, or when an agent name or the deployment is longer than the store's
+    /// <see cref="StoreBounds.MaxGovernanceTextLength"/>.
     /// </summary>
     /// <param name="services">The service collection.</param>
     /// <param name="configure">Adds the agents.</param>
@@ -190,13 +191,20 @@ public sealed class AgentOptions
 /// Fails host start, before any worker starts, when the store lacks an Agents capability or cannot gate a
 /// join on every branch of the largest fan-out.
 /// </summary>
-internal sealed class AgentsStartupCheck(IJobStore store) : IHostedLifecycleService
+internal sealed class AgentsStartupCheck(IJobStore store, AgentCatalog catalog) : IHostedLifecycleService
 {
     public Task StartingAsync(CancellationToken cancellationToken)
     {
         if (!AgentCatalog.HasCapabilities(store))
         {
             throw AgentCatalog.MissingCapability(store);
+        }
+        var maxText = store.Bounds.MaxGovernanceTextLength;
+        if (catalog.AgentNames.Prepend(catalog.Deployment).FirstOrDefault(name => name.Length > maxText) is { } tooLong)
+        {
+            throw new InvalidOperationException(
+                $"Every run records its agent name and deployment in the governance audit, and '{tooLong}' is longer than the " +
+                $"{maxText} characters {store.GetType().Name} allows. Shorten it, or raise the store's MaxGovernanceTextLength.");
         }
         const int maxBranches = NodeResult<object>.FanOut.MaxBranches;
         return store.Bounds.MaxParentsPerJob >= maxBranches

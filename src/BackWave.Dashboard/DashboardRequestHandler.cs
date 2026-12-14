@@ -727,10 +727,10 @@ internal static class DashboardRequestHandler
         var output = canViewSensitiveData
             ? await monitor.GetJobOutputViewAsync(jobId).ConfigureAwait(false)
             : null;
-        // A refused requeue redirects here with a marker; the reason is the job type's own text, never
-        // anything the query carries.
+        // A refused requeue redirects here with a marker; the reason is the operator's own text for the
+        // job, never anything the query carries.
         var requeueRefusal = context.Request.Query.ContainsKey(RequeueRefusedKey)
-            ? context.RequestServices.GetService<JobRegistry>()?.RequeueRefusalOf(job.WireName)
+            ? await Operator(context).RequeueRefusalAsync(job.WireName, job.WorkflowId, context.RequestAborted).ConfigureAwait(false)
             : null;
         var html = await DashboardRenderer.RenderDocumentAsync<JobDetail>(context, new Dictionary<string, object?>
         {

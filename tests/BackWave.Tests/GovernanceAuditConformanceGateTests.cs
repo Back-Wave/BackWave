@@ -45,6 +45,7 @@ public sealed class GovernanceAuditConformanceGateTests
         DropsTheRelatedRecordChain,
         StopsTheChainAfterOneLink,
         AcceptsTheRunOfAnyScope,
+        IgnoresTheRecordIdFilter,
     }
 
     private static readonly Dictionary<string, Func<ConformanceSuite, Task>> Clauses = new()
@@ -64,6 +65,7 @@ public sealed class GovernanceAuditConformanceGateTests
         ["zombie"] = s => s.Clause_5_19_GovernanceAudit_AZombieRetryOfARecordedDecision_IsAttemptNotLive(),
         ["orphan cleanup"] = s => s.Clause_5_19_GovernanceAudit_TheOrphanCleanup_KeepsAControlWhoseHoldIsOpen(),
         ["capability hold"] = s => s.Clause_5_19_GovernanceAudit_ACapabilityHold_KeepsTheRecordsOfItsCapability(),
+        ["record id"] = s => s.Clause_5_19_GovernanceAudit_ARecordIdFilter_ReadsThatRecordAlone(),
         ["related chain"] = s => s.Clause_5_19_GovernanceAudit_ThePurge_KeepsTheRecordsRelatedToAKeptRecord_ToAFixedPoint(),
     };
 
@@ -98,6 +100,7 @@ public sealed class GovernanceAuditConformanceGateTests
         { Fault.DropsTheRelatedRecordChain, "related chain" },
         { Fault.StopsTheChainAfterOneLink, "related chain" },
         { Fault.AcceptsTheRunOfAnyScope, "control change" },
+        { Fault.IgnoresTheRecordIdFilter, "record id" },
     };
 
     public static TheoryData<string> EveryClause => [.. Clauses.Keys];
@@ -299,7 +302,14 @@ public sealed class GovernanceAuditConformanceGateTests
         public async ValueTask<IReadOnlyList<GovernanceRecordRow>> ListGovernanceRecordsAsync(
             GovernanceRecordQuery query, CancellationToken cancellationToken = default)
         {
-            var page = await memory.ListGovernanceRecordsAsync(fault == Fault.IgnoresTheAttributeFilter ? query with { Attributes = [] } : query, cancellationToken);
+            var page = await memory.ListGovernanceRecordsAsync(
+                fault switch
+                {
+                    Fault.IgnoresTheAttributeFilter => query with { Attributes = [] },
+                    Fault.IgnoresTheRecordIdFilter => query with { RecordId = null },
+                    _ => query,
+                },
+                cancellationToken);
             page = [.. page.Select(r => _hiddenRelations.TryGetValue(r.Record.RecordId, out var related) ? r with { Record = r.Record with { RelatedId = related } } : r)];
             return fault switch
             {

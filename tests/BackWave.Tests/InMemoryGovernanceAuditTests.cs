@@ -48,4 +48,25 @@ public sealed class InMemoryGovernanceAuditTests
         Assert.ThrowsAny<ArgumentException>(() => new GovernanceHoldScope.Runs(null!));
         Assert.ThrowsAny<ArgumentException>(() => runs with { Attribute = null! });
     }
+
+    [Fact]
+    public async Task AHoldOfAScopeTheStoreDoesNotKnow_IsRejected_AndPlacesNothing()
+    {
+        var store = new InMemoryJobStore();
+        var hold = new GovernanceHold { HoldId = Guid.NewGuid(), Scope = new Stranger(), Actor = "alice", Reason = "incident" };
+
+        await Assert.ThrowsAnyAsync<ArgumentException>(async () => await store.PlaceGovernanceHoldAsync(hold, T0));
+
+        Assert.Null(await store.GetGovernanceHoldAsync(hold.HoldId));
+    }
+
+    private sealed record Stranger : GovernanceHoldScope
+    {
+        public Stranger()
+            : base((GovernanceHoldScope)null!)
+        {
+        }
+
+        internal override bool Names(GovernanceRecord record, IReadOnlySet<RunAttribute> runAttributes) => true;
+    }
 }

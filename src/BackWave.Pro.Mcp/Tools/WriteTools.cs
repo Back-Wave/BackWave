@@ -51,9 +51,9 @@ internal sealed class WriteTools(
     [Description(
         "Requeues a dead-lettered or quarantined job: it returns to Scheduled with its attempt count " +
         "reset to zero and runs again. A job that is absent or in any other state reports " +
-        "NotRequeueable, and a job whose type is never requeued, such as a BackWave Agents slot that " +
-        "you rerun instead, reports Refused; either way nothing changes. The action is recorded in the " +
-        "operator audit trail.")]
+        "NotRequeueable, and a job that is never requeued, such as a job of a BackWave Agents run that " +
+        "you rerun instead, reports Refused; either way nothing changes and nothing is recorded. A " +
+        "requeue that happens is recorded in the operator audit trail.")]
     public async Task<RequeueJobResult> RequeueJobAsync(
         [Description("The id of the job to requeue, as a GUID string.")] string job_id,
         CancellationToken cancellationToken)
