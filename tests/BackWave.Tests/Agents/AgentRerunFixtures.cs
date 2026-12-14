@@ -135,7 +135,6 @@ public partial class RerunGuardianAgent(NodeLog log)
     }
 }
 
-/// <summary>Waits on the gate, then starts one <see cref="RerunAgent"/> child run from the same state, and completes once it ends.</summary>
 [Agent("rerun-spawner", Requires = ["payments.refund"])]
 public partial class RerunSpawnerAgent(NodeLog log, RerunGate gate)
 {

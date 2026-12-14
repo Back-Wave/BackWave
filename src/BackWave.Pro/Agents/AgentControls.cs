@@ -273,13 +273,12 @@ internal static class AgentControlRules
 
     /// <summary>
     /// The run <paramref name="above"/> as a subject at the slot that waits on the child below it: the slot after
-    /// the start slot, which stands for every execution the start slot stands for in its own run. It shares the
-    /// child's attributes, which hold every pair of its own with the same value, so an attribute row matches it only
-    /// when it matches the child too.
+    /// the start slot. It shares the child's attributes, which hold every pair of its own with the same value, so an
+    /// attribute row matches it only when it matches the child too.
     /// </summary>
     private static ControlSubject Above(ControlSubject child, Delegator above)
     {
-        var waiting = LineageIds.Derive(above.Execution, LineageIds.Next);
+        var waiting = ChildReports.WaitingSlot(above.Execution);
         return new(
             above.RunId, waiting, new HashSet<Guid>(above.Executions) { waiting }, new HashSet<Guid>(above.AfterAWait), above.Deployment, above.Definition,
             child.Attributes, above.Capabilities, above.StartEpoch);

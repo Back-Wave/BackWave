@@ -12,8 +12,7 @@ internal sealed partial class AgentSlotRunner
     /// unless an earlier attempt did, and enqueues its watch. The start reads the controls fresh and checks them
     /// at the child start, where a drain never refuses: a cancel refuses the child, and a disable or quarantine
     /// holds this run until it is lifted. The child inherits the run's principal and subject, takes the attributes
-    /// the node gave it, records the run's chain with the run, the start slot, and its <paramref name="lineage"/>
-    /// last, and gets its own agent's budgets. Nothing is stored unless the child starts.
+    /// the node gave it, extends the run's chain, and gets its own agent's budgets. Nothing is stored unless the child starts.
     /// </summary>
     private async ValueTask<ChildStart> StartChildAsync(
         IServiceProvider services, IJobStore store, IStateBlobStore blobs, AgentSeed seed, Guid workflowId, ChildRoute route, Guid startSlot,

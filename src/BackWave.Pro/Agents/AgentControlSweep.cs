@@ -59,14 +59,7 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
 
     public static byte[] Payload(AgentControlSweep sweep) => JsonSerializer.SerializeToUtf8Bytes(sweep, AgentJson.Default.AgentControlSweep);
 
-    /// <summary>
-    /// Sweeps the control's scope, unless the control was lifted. A cancel cancels every run in the scope and every
-    /// child run below one, or each live slot that stands for the execution (<see cref="SlotLineage.Executions"/>),
-    /// and the child run, with every run below it, that a slot standing for the execution started, or that the
-    /// start slot before the execution started when the execution waits on it. A drain moves to now every waiting slot of
-    /// those runs, or of the slots that stand for the execution or continue it past a delay or a signal wait. A
-    /// resume pass resumes the runs the lifted control holds.
-    /// </summary>
+    /// <summary>Sweeps the control's scope, unless the control was lifted.</summary>
     public async Task RunAsync(JobContext context, AgentCatalog catalog, ILogger logger, CancellationToken cancellationToken)
     {
         var queue = catalog.Queue;
@@ -105,7 +98,7 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
                     {
                         await @operator.CancelJobAsync(slot.JobId, control.Actor, cancellationToken: cancellationToken).ConfigureAwait(false);
                     }
-                    var waitedOn = slots.Where(s => LineageIds.Derive(s.Member.JobId, LineageIds.Next) == execution).Select(s => s.Member);
+                    var waitedOn = slots.Where(s => ChildReports.WaitingSlot(s.Member.JobId) == execution).Select(s => s.Member);
                     foreach (var child in await ExistingChildrenAsync(store, standing.Concat(waitedOn).Select(m => m.JobId), cancellationToken).ConfigureAwait(false))
                     {
                         await CancelWithDescendantsAsync(@operator, catalog, logger, child, control.Actor, cancellationToken).ConfigureAwait(false);

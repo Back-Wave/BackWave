@@ -21,9 +21,7 @@ internal enum ChildEndKind
 /// <summary>
 /// One run above a child run, as the child's seed records it at its start: the run, its agent, the deployment
 /// it started in, the capabilities its agent declared, its control epoch at start, the start slot
-/// (<paramref name="Execution"/>) that started the run below it, and, from that slot's <see cref="SlotLineage"/> in its
-/// own run, the executions it stands for (<paramref name="Executions"/>) and those it continues past a delay or a
-/// signal wait (<paramref name="AfterAWait"/>).
+/// (<paramref name="Execution"/>) that started the run below it, and that slot's <see cref="SlotLineage"/> in its own run.
 /// </summary>
 internal sealed record Delegator(
     Guid RunId, string Definition, string Deployment, IReadOnlyList<string> Capabilities, long StartEpoch, Guid Execution,
@@ -103,6 +101,9 @@ internal static class ChildReports
 
     /// <summary>The id of the child run that slot <paramref name="startSlot"/> starts.</summary>
     public static Guid ChildRunId(Guid startSlot) => LineageIds.Derive(startSlot, "child");
+
+    /// <summary>The slot that waits on the child run that slot <paramref name="startSlot"/> starts.</summary>
+    public static Guid WaitingSlot(Guid startSlot) => LineageIds.Derive(startSlot, LineageIds.Next);
 
     /// <summary>The report of a child run that is gone before any report of its end reached the run above it.</summary>
     public static readonly ChildReport Purged = new(ChildEndKind.Failed, "The child run was purged.", null, null, null);
