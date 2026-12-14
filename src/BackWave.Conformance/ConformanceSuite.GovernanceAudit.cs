@@ -529,6 +529,55 @@ public abstract partial class ConformanceSuite
     }
 
     /// <summary>
+    /// Certifies the purge floor of an open execution. Past the cutoff and with no hold, the effect decision of a
+    /// leased slot stays with its outcome, and so does the decision of a finished member of a workflow that still
+    /// runs, so a later attempt of the action and a waiting approval still find them. The decision of a finished
+    /// slot and of an unknown execution go. Once the slot and the workflow end, the next purge deletes the rest.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_19_GovernanceAudit_ThePurge_KeepsTheDecisionsOfAnOpenExecution_UntilItsJobAndItsWorkflowEnd()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesGovernanceAudit(store, out var audit))
+        {
+            return;
+        }
+        var slot = await LeaseSlotAsync(store, T0);
+        var finished = await LeaseSlotAsync(store, T0);
+        var workflowId = Guid.NewGuid();
+        var (asking, waiting) = (WorkflowMember(queue: $"audit-{workflowId:N}-a"), WorkflowMember(queue: $"audit-{workflowId:N}-b"));
+        Assert.Equal(WorkflowEnqueueResult.Ok, await store.EnqueueWorkflowAsync(Workflow(workflowId, [asking, waiting]), T0));
+        var member = Assert.Single(await ClaimAsync(store, T0, queue: asking.Queue));
+        var (allow, request, done) = (Decision(slot, 0), Decision(member, 0, GovernanceDecision.RequireApproval), Decision(finished, 0));
+        var unknownExecution = Decision(finished, 0) with { RecordId = Guid.NewGuid(), ExecutionId = Guid.NewGuid() };
+        await audit.AppendGovernanceRecordsAsync([allow, request, done, unknownExecution], T0);
+        var outcome = OutcomeOf(new GovernanceRecordRow(0, T0, allow), GovernanceRecordKind.OutcomeUnknown);
+        await audit.AppendGovernanceRecordsAsync([outcome], T0);
+        await store.ReportOutcomeAsync(finished.JobId, "w1", finished.Attempt, new JobOutcome.Success(), T0);
+        await store.ReportOutcomeAsync(member.JobId, "w1", member.Attempt, new JobOutcome.Success(), T0);
+
+        await PurgeAllAsync(audit, T0 + AuditWindow);
+
+        async Task<HashSet<Guid>> LeftAsync() => (await ListAllAsync(audit, new GovernanceRecordQuery())).Select(r => r.Record.RecordId).ToHashSet();
+        var left = await LeftAsync();
+        Assert.Contains(allow.RecordId, left);
+        Assert.Contains(outcome.RecordId, left);
+        Assert.Contains(request.RecordId, left);
+        Assert.DoesNotContain(done.RecordId, left);
+        Assert.DoesNotContain(unknownExecution.RecordId, left);
+
+        await store.ReportOutcomeAsync(slot.JobId, "w1", slot.Attempt, new JobOutcome.Success(), T0);
+        var last = Assert.Single(await ClaimAsync(store, T0, queue: waiting.Queue));
+        await store.ReportOutcomeAsync(last.JobId, "w1", last.Attempt, new JobOutcome.Success(), T0);
+        await PurgeAllAsync(audit, T0 + AuditWindow);
+
+        left = await LeftAsync();
+        Assert.DoesNotContain(allow.RecordId, left);
+        Assert.DoesNotContain(outcome.RecordId, left);
+        Assert.DoesNotContain(request.RecordId, left);
+    }
+
+    /// <summary>
     /// Certifies the list: pages in ascending sequence with no duplicate and no gap, a limit below 1 is rejected
     /// and one above the cap is clamped, and the filters are exact. An attribute filter matches only records of
     /// runs whose audit attributes hold every row, so a reader filtered to one tenant never sees another

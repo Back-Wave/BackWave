@@ -196,7 +196,7 @@ public sealed partial class InMemoryJobStore : IGovernanceAuditStore
         lock (_gate)
         {
             var floor = GovernanceExportLease.PurgeFloor(_governanceExporters.Values);
-            var kept = HeldRecordsLocked(cutoff);
+            var kept = KeptRecordsLocked(cutoff);
             var purged = _governance.Values
                 .Where(row => row.RecordedAt < cutoff && row.Sequence <= floor && !kept.Contains(row.Record.RecordId))
                 .Take(batch)
@@ -218,16 +218,21 @@ public sealed partial class InMemoryJobStore : IGovernanceAuditStore
     }
 
     /// <summary>
-    /// The ids of the records a hold keeps at <paramref name="cutoff"/>: those its scope names, those related to
-    /// it, and, to a fixed point, those related to a kept record. The caller must hold the gate.
+    /// The ids of the records the purge keeps at <paramref name="cutoff"/>: those a hold's scope names, those
+    /// related to a hold, the effect decisions of an open execution, and, to a fixed point, those related to a
+    /// kept record. The caller must hold the gate.
     /// </summary>
-    private HashSet<Guid> HeldRecordsLocked(DateTimeOffset cutoff)
+    private HashSet<Guid> KeptRecordsLocked(DateTimeOffset cutoff)
     {
         var keeping = _governanceHolds.Values.Where(h => h.ReleasedAt is null || h.ReleasedAt >= cutoff).Select(h => h.Hold).ToList();
         var holdIds = keeping.Select(h => h.HoldId).ToHashSet();
+        var runningWorkflows = _jobs.Values.Where(j => !j.State.IsTerminal()).Select(j => j.WorkflowId).OfType<Guid>().ToHashSet();
         var kept = _governance.Values
             .Where(row => (row.Record.RelatedId is { } related && holdIds.Contains(related))
-                || keeping.Any(h => h.Scope.Names(row.Record, RunAttributesLocked(row.Record.RunId))))
+                || keeping.Any(h => h.Scope.Names(row.Record, RunAttributesLocked(row.Record.RunId)))
+                || (row.Record is { Kind: GovernanceRecordKind.EffectDecision, ExecutionId: { } execution }
+                    && _jobs.TryGetValue(execution, out var job)
+                    && (!job.State.IsTerminal() || (job.WorkflowId is { } workflow && runningWorkflows.Contains(workflow)))))
             .Select(row => row.Record.RecordId)
             .ToHashSet();
         var grew = kept.Count > 0;

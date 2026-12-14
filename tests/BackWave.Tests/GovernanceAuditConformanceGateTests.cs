@@ -50,6 +50,8 @@ public sealed class GovernanceAuditConformanceGateTests
         IgnoresTheApprovalUse,
         IgnoresAnOpenApprovalUse,
         DropsTheApprovalId,
+        ForgetsTheExecutionOfADecision,
+        IgnoresTheWorkflowOfADecision,
     }
 
     private static readonly Dictionary<string, Func<ConformanceSuite, Task>> Clauses = new()
@@ -73,6 +75,7 @@ public sealed class GovernanceAuditConformanceGateTests
         ["action id"] = s => s.Clause_5_19_GovernanceAudit_AnActionIdFilter_ReadsEveryRecordOfThatAction(),
         ["related chain"] = s => s.Clause_5_19_GovernanceAudit_ThePurge_KeepsTheRecordsRelatedToAKeptRecord_ToAFixedPoint(),
         ["approval"] = s => s.Clause_5_19_GovernanceAudit_AnApproval_AllowsOneActionOnly(),
+        ["open execution"] = s => s.Clause_5_19_GovernanceAudit_ThePurge_KeepsTheDecisionsOfAnOpenExecution_UntilItsJobAndItsWorkflowEnd(),
     };
 
     public static TheoryData<Fault, string> PlantedFaults => new()
@@ -112,6 +115,8 @@ public sealed class GovernanceAuditConformanceGateTests
         { Fault.IgnoresAnOpenApprovalUse, "approval" },
         { Fault.DropsTheApprovalId, "round trip" },
         { Fault.DropsTheApprovalId, "approval" },
+        { Fault.ForgetsTheExecutionOfADecision, "open execution" },
+        { Fault.IgnoresTheWorkflowOfADecision, "open execution" },
     };
 
     public static TheoryData<string> EveryClause => [.. Clauses.Keys];
@@ -321,6 +326,16 @@ public sealed class GovernanceAuditConformanceGateTests
                         await memory.AppendGovernanceRecordsAsync(widening, now, transaction, cancellationToken);
                     }
                     return written;
+                case Fault.ForgetsTheExecutionOfADecision or Fault.IgnoresTheWorkflowOfADecision:
+                    var forgotten = new List<GovernanceRecord>();
+                    foreach (var record in records)
+                    {
+                        var forget = record.Kind == GovernanceRecordKind.EffectDecision
+                            && (fault == Fault.ForgetsTheExecutionOfADecision
+                                || (record.ExecutionId is { } execution && (await memory.GetJobAsync(execution, cancellationToken))?.WorkflowId is not null));
+                        forgotten.Add(forget ? record with { ExecutionId = null } : record);
+                    }
+                    return await memory.AppendGovernanceRecordsAsync(forgotten, now, transaction, cancellationToken);
                 default:
                     return await memory.AppendGovernanceRecordsAsync(records, now, transaction, cancellationToken);
             }
