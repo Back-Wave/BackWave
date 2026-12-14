@@ -5,11 +5,12 @@ using BackWave.Storage;
 
 namespace BackWave.Tests.Agents;
 
-public sealed record RerunState(int Worked, bool Propose = false, string? Outcome = null);
+public sealed record RerunState(int Worked, bool Propose = false, string? Outcome = null, bool Delay = false);
 
 /// <summary>
 /// What each call of <see cref="RerunAgent.Work"/> does before it returns, one step per call in order: wait for
-/// a release that ignores the token, wait until the token fires, or throw. A call past the last step returns at once.
+/// a release that ignores the token, wait until the token fires, wait for whichever of the two comes first, or
+/// throw. A call past the last step returns at once.
 /// </summary>
 public sealed class RerunGate
 {
@@ -35,6 +36,15 @@ public sealed class RerunGate
         return this;
     }
 
+    public RerunGate ReleaseOrHonorTheToken()
+    {
+        lock (_steps)
+        {
+            _steps.Enqueue(async token => await await Task.WhenAny(Release.Task, Task.Delay(Timeout.Infinite, token)));
+        }
+        return this;
+    }
+
     public RerunGate Fail()
     {
         lock (_steps)
@@ -55,7 +65,10 @@ public sealed class RerunGate
     }
 }
 
-/// <summary>Works once, or proposes a refund first, then finishes, noting how the refund ended.</summary>
+/// <summary>
+/// Works once, then proposes a refund or delays when the state says so, then finishes, noting how the refund
+/// ended. Each node notes the capabilities revoked for its execution.
+/// </summary>
 [Agent("rerunner", Requires = ["payments.refund"])]
 public partial class RerunAgent(NodeLog log, RerunGate gate)
 {
@@ -63,15 +76,22 @@ public partial class RerunAgent(NodeLog log, RerunGate gate)
     public async Task<NodeResult<RerunState>> Work(RerunState state, AgentContext context)
     {
         log.Ran(context);
+        NoteRevoked(context);
         await gate.EnterAsync(context.CancellationToken);
         var worked = state with { Worked = state.Worked + 1 };
-        return state.Propose ? Effect(worked, new IssueRefund("order-9", 40m), then: Next.Finish) : Next.Finish(worked);
+        return state switch
+        {
+            { Propose: true } => Effect(worked, new IssueRefund("order-9", 40m), then: Next.Finish),
+            { Delay: true } => Delay(TimeSpan.FromMinutes(1), Next.Finish(worked)),
+            _ => Next.Finish(worked),
+        };
     }
 
     [AgentNode]
     public NodeResult<RerunState> Finish(RerunState state, AgentContext context)
     {
         log.Ran(context);
+        NoteRevoked(context);
         var outcome = context.Outcome<RefundReceipt>() switch
         {
             EffectOutcome<RefundReceipt>.Succeeded succeeded => $"succeeded {succeeded.Result.RefundId}",
@@ -81,6 +101,11 @@ public partial class RerunAgent(NodeLog log, RerunGate gate)
         };
         return Complete(state with { Outcome = outcome });
     }
+
+    /// <summary>The note a node execution leaves of the capabilities revoked for it.</summary>
+    public static string RevokedNote(Guid execution, IEnumerable<string> revoked) => $"{execution:D} revoked [{string.Join(",", revoked)}]";
+
+    private void NoteRevoked(AgentContext context) => log.Note(RevokedNote(context.ExecutionId, context.Revoked));
 }
 
 /// <summary>Every store surface the agent operator uses, so that one proxy can stand in for the store.</summary>

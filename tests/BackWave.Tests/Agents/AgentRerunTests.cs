@@ -130,6 +130,50 @@ public sealed class AgentRerunTests
     }
 
     [Fact]
+    public async Task ARerunStoppedByMaxNodeExecutions_RecordsItsResolution_AndThatTheNodeDidNotRun()
+    {
+        var host = new AgentTestHost(
+            gates: AgentTestHost.AllowEverything,
+            agentOptions: (type, options) =>
+            {
+                if (type == typeof(RerunAgent))
+                {
+                    options.Limits(l => l.MaxNodeExecutions = 1);
+                }
+            });
+        host.Gate.HonorTheToken();
+        var (runId, root) = await StartAsync(host);
+
+        var result = await host.Operator.RerunAsync(root, Actor, "stuck");
+        await host.DrainAsync();
+
+        Assert.StartsWith("LimitExceeded", (await host.Agents.GetRunAsync(runId))!.FailureReason);
+        Assert.Equal(1, RunsOf(host, "Work"));
+        var resolved = await ResolvedAsync(host, runId, root, RerunResolution.TokenHonored, "no-op");
+        Assert.Equal(result.RerunId, resolved.ExecutionId);
+    }
+
+    [Fact]
+    public async Task TheCap_CountsTheRerunsOfALineage_AcrossAHold()
+    {
+        var host = Host(maxReruns: 1);
+        host.Gate.HonorTheToken().HonorTheToken();
+        var (runId, root) = await StartAsync(host);
+        var disable = await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Run(runId)));
+        var first = await host.Operator.RerunAsync(root, Actor, "stuck");
+        await host.DrainAsync();
+        await host.Operator.LiftControlAsync(disable.ControlId, Actor);
+        await host.DrainAsync();
+        var resumed = LineageIds.Derive(first.RerunId!.Value, LineageIds.Next);
+        Assert.Equal(JobState.Leased, (await JobAsync(host, resumed)).State);
+
+        var refused = await host.Operator.RerunAsync(resumed, Actor, "stuck again");
+
+        Assert.Equal(AgentRerunOutcome.LimitReached, refused.Outcome);
+        Assert.False((await JobAsync(host, resumed)).CancelRequested);
+    }
+
+    [Fact]
     public async Task ARepeatedRequest_ReturnsTheSameResult_AndAppendsNothing()
     {
         var host = Host();
