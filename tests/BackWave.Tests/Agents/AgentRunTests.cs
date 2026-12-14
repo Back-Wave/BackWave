@@ -257,7 +257,7 @@ public sealed class AgentRunTests
 
         var running = await host.Agents.GetRunAsync(runId);
         Assert.Equal(AgentRunStatus.Running, running!.Status);
-        Assert.Equal(["Plan"], running.History.Select(h => h.Node));
+        Assert.Empty(running.History);
         Assert.Equal(Objective.Objective, running.State.Deserialize(AgentTestJson.Default.ResearchState)!.Objective);
 
         await host.DrainAsync();

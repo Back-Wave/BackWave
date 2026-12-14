@@ -34,6 +34,19 @@ public sealed class AgentFanOutAndDelayTests
         Assert.Single(host.Log.Runs, r => r.Node == "Merge");
     }
 
+    [Fact]
+    public async Task WhileABranchWaitsToRetry_HistoryListsOnlyTheNodesThatRan()
+    {
+        var host = new AgentTestHost(maxAttempts: 2);
+        var runId = await host.Agents.StartAsync<SurveyAgent, SurveyState>(Survey);
+
+        await host.Harness.RunDueAsync();
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Running, run.Status);
+        Assert.Equal([("Plan", null), ("Search", "web"), ("Search", "docs")], run.History.Select(h => (h.Node, h.Branch)));
+    }
+
     [Theory]
     [InlineData("fan-out")]
     [InlineData("delay")]
@@ -219,7 +232,7 @@ public sealed class AgentFanOutAndDelayTests
         var waiting = (await host.Agents.GetRunAsync(runId))!;
         Assert.Equal(AgentRunStatus.Waiting, waiting.Status);
         Assert.Equal(new AgentWait(AgentWaitReason.Delay, started + SleeperAgent.Nap), waiting.Wait);
-        Assert.Equal(["Sleep", "Wake"], waiting.History.Select(h => h.Node));
+        Assert.Equal(["Sleep"], waiting.History.Select(h => h.Node));
         var slots = await host.SlotsAsync(runId);
         Assert.Equal(3, slots.Count);
         var drained = slots.Where(s => s.State == JobState.Succeeded).Max(s => s.TerminalAt!.Value);
