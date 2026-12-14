@@ -237,19 +237,26 @@ internal sealed class AgentCleanup(IJobStore store, TimeSpan? auditRetention, Ti
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         using var timer = new PeriodicTimer(Interval);
-        do
+        try
         {
-            if (store is IAgentControlStore controls)
+            do
             {
-                await RunAsync(() => controls.DeleteOrphanedControlsAsync(stoppingToken), AgentLog.ControlCleanupFailed, stoppingToken).ConfigureAwait(false);
+                if (store is IAgentControlStore controls)
+                {
+                    await RunAsync(() => controls.DeleteOrphanedControlsAsync(stoppingToken), AgentLog.ControlCleanupFailed, stoppingToken).ConfigureAwait(false);
+                }
+                if (store is IGovernanceAuditStore audit && auditRetention is { } retention)
+                {
+                    await RunAsync(() => AgentGovernance.PurgeAsync(audit, clock.GetUtcNow(), retention, stoppingToken), AgentLog.GovernancePurgeFailed, stoppingToken)
+                        .ConfigureAwait(false);
+                }
             }
-            if (store is IGovernanceAuditStore audit && auditRetention is { } retention)
-            {
-                await RunAsync(() => AgentGovernance.PurgeAsync(audit, clock.GetUtcNow(), retention, stoppingToken), AgentLog.GovernancePurgeFailed, stoppingToken)
-                    .ConfigureAwait(false);
-            }
+            while (await timer.WaitForNextTickAsync(stoppingToken).ConfigureAwait(false));
         }
-        while (await timer.WaitForNextTickAsync(stoppingToken).ConfigureAwait(false));
+        catch (Exception) when (stoppingToken.IsCancellationRequested)
+        {
+            // Runs to completion, so a host that disposes without a stop does not log it as a failure.
+        }
     }
 
     private async Task RunAsync(Func<ValueTask<int>> step, Action<ILogger, Exception> logFailure, CancellationToken stoppingToken)
