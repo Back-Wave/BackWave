@@ -320,12 +320,12 @@ public sealed partial class InMemoryJobStore(
                 ApplyPendingDenialLocked(denial);
             }
 
+            ApplyPendingBudgetsLocked(pendingBudgets);
+
             foreach (var governance in pendingGovernance)
             {
                 ApplyPendingGovernanceLocked(governance);
             }
-
-            ApplyPendingBudgetsLocked(pendingBudgets);
 
             // Reschedules go last, so one may move a job enqueued earlier in the same transaction.
             // The check above resolved every target the way the enqueues just applied it, so each

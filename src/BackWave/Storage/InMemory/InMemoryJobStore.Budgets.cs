@@ -17,18 +17,21 @@ public sealed partial class InMemoryJobStore : IBudgetStore
         {
             if (memoryTransaction is null)
             {
-                var reserved = ReserveLocked(_ledger, reservation, now);
+                var reserved = ReserveLocked(_ledger, reservation, now, []);
                 if (reserved is BudgetReserveResult.Reserved && reservation.Decision is { } recorded)
                 {
                     AppendGovernanceRecordLocked(recorded, now);
                 }
                 return ValueTask.FromResult(reserved);
             }
-            var result = ReserveLocked(PendingLedgerLocked(memoryTransaction), reservation, now);
-            memoryTransaction.AddPendingBudget(new PendingBudget.Reserve(reservation, now, result));
-            if (result is BudgetReserveResult.Reserved && reservation.Decision is { } decision)
+            var result = ReserveLocked(PendingLedgerLocked(memoryTransaction), reservation, now, memoryTransaction.PendingGovernance);
+            if (result is BudgetReserveResult.Reserved)
             {
-                memoryTransaction.AddPendingGovernance(() => new PendingGovernance.Decision(decision, now, OpenGovernanceSequenceLocked()));
+                memoryTransaction.AddPendingBudget(new PendingBudget.Reserve(reservation, now, result));
+                if (reservation.Decision is { } decision)
+                {
+                    memoryTransaction.AddPendingGovernance(() => new PendingGovernance.Decision(decision, now, OpenGovernanceSequenceLocked()));
+                }
             }
             return ValueTask.FromResult(result);
         }
@@ -132,10 +135,14 @@ public sealed partial class InMemoryJobStore : IBudgetStore
         }
     }
 
-    /// <summary>The reservation's checks and, when it fits, its writes to <paramref name="ledger"/>. The caller must hold the gate.</summary>
-    private BudgetReserveResult ReserveLocked(BudgetLedger ledger, BudgetReservation reservation, DateTimeOffset now)
+    /// <summary>
+    /// The reservation's checks and, when it fits, its writes to <paramref name="ledger"/>, with its decision
+    /// checked against the committed records and <paramref name="buffered"/>. The caller must hold the gate.
+    /// </summary>
+    private BudgetReserveResult ReserveLocked(
+        BudgetLedger ledger, BudgetReservation reservation, DateTimeOffset now, IReadOnlyList<PendingGovernance> buffered)
         => !IsLiveLocked(reservation.JobId, reservation.Attempt, now) ? new BudgetReserveResult.AttemptNotLive()
-            : ledger.Reserve(reservation, reservation.Decision is { } decision ? DecideLocked(decision, now, []) : null);
+            : ledger.Reserve(reservation, reservation.Decision is { } decision ? DecideLocked(decision, now, buffered) : null);
 
     private bool IsLiveLocked(Guid jobId, int attempt, DateTimeOffset now)
         => _jobs.TryGetValue(jobId, out var job) && job.State == JobState.Leased && job.Attempt == attempt && job.LeaseExpiry > now;
@@ -164,18 +171,26 @@ public sealed partial class InMemoryJobStore : IBudgetStore
         }
     }
 
+    /// <summary>Applies the buffered budget writes. The commit applies them before the buffered governance writes, so a reserve's own decision is not recorded yet.</summary>
     private void ApplyPendingBudgetsLocked(IReadOnlyList<PendingBudget> pending)
     {
         foreach (var write in pending)
         {
-            ReplayLocked(_ledger, write);
+            if (!ReplayLocked(_ledger, write)) // always-on assertion: validated above
+            {
+                throw new InvalidOperationException($"Transactional budget commit failed: {write} did not apply after the same commit checked it.");
+            }
         }
     }
 
-    /// <summary>Does <paramref name="write"/> to <paramref name="ledger"/>. True when it did what it said when it was buffered.</summary>
+    /// <summary>
+    /// Does <paramref name="write"/> to <paramref name="ledger"/>. True when it did what it said when it was
+    /// buffered. Only a Reserved reserve is buffered, and its decision is checked against the committed records
+    /// alone, as the buffered one is its own.
+    /// </summary>
     private bool ReplayLocked(BudgetLedger ledger, PendingBudget write) => write switch
     {
-        PendingBudget.Reserve r => ReserveLocked(ledger, r.Reservation, r.Now) == r.Result,
+        PendingBudget.Reserve r => ReserveLocked(ledger, r.Reservation, r.Now, []) == r.Result,
         PendingBudget.Set s => ledger.Set(s.Budget) == s.Result,
         _ => ledger.Close(write) == write switch
         {
