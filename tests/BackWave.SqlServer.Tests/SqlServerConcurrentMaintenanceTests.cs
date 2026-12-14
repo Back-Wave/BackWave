@@ -215,12 +215,22 @@ public sealed class SqlServerConcurrentMaintenanceTests
     // bystander row and returns at once. A read that scans the live Leases under UPDLOCK asks for a U
     // lock on that row and waits - the oversized footprint the deadlock is built from, caught here with
     // one writer and no timing window.
+    //
+    // The plan is the hand-back's whole footprint, and SQL Server reuses whichever plan it compiled first.
+    // A hand-back on a nearly empty store, as earlier tests in a suite run make, compiles a clustered
+    // scan. So the test evicts the cached plan and compiles it on a one-row store before it measures.
     [Fact]
     public async Task A_hand_back_never_locks_a_row_it_does_not_hand_back()
     {
         const int Bystanders = 200;
         var disposition = new RetryPolicy { MaxAttempts = 5, Backoff = _ => TimeSpan.FromMinutes(1) }.ToDisposition();
         var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
+        await EvictCachedPlans("%lease_owner = @owner%");
+        await store.EnqueueAsync(new NewJob(Guid.NewGuid(), "t", "{}"u8.ToArray(), "default", T0), T0);
+        Assert.Single(await store.ClaimAsync(new ClaimRequest("primer", ["default"], 1, Lease, T0)));
+        Assert.Equal(1, await store.RelinquishLeasesAsync("primer", T0, disposition));
+
+        store = await SqlServerTestDatabase.CreateFreshStoreAsync();
         for (var i = 0; i <= Bystanders; i++)
         {
             await store.EnqueueAsync(new NewJob(Guid.NewGuid(), "t", "{}"u8.ToArray(), "default", T0), T0);
@@ -766,6 +776,31 @@ public sealed class SqlServerConcurrentMaintenanceTests
 
         await writing.WaitAsync(TimeSpan.FromSeconds(60));
         return written;
+    }
+
+    // Drops every cached plan whose statement text matches the LIKE pattern, so the next run compiles anew.
+    private static async Task EvictCachedPlans(string pattern)
+    {
+        await using var connection = new SqlConnection(SqlServerTestDatabase.ConnectionString);
+        await connection.OpenAsync();
+        await using var command = new SqlCommand(
+            """
+            DECLARE @handle varbinary(64);
+            DECLARE plans CURSOR LOCAL FAST_FORWARD FOR
+                SELECT DISTINCT cp.plan_handle FROM sys.dm_exec_cached_plans cp
+                CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) st
+                WHERE st.text LIKE @pattern AND st.text NOT LIKE '%dm_exec_cached_plans%';
+            OPEN plans;
+            FETCH NEXT FROM plans INTO @handle;
+            WHILE @@FETCH_STATUS = 0
+            BEGIN
+                DBCC FREEPROCCACHE (@handle) WITH NO_INFOMSGS;
+                FETCH NEXT FROM plans INTO @handle;
+            END;
+            """,
+            connection);
+        command.Parameters.AddWithValue("pattern", pattern);
+        await command.ExecuteNonQueryAsync();
     }
 
     // One scalar query on a caller's session.
