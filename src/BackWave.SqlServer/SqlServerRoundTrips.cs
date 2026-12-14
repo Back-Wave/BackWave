@@ -110,6 +110,8 @@ internal static class SqlServerRoundTrips
         }
         catch (SqlException exception) when (cancellationToken.IsCancellationRequested)
         {
+            // The cancelled token wins over the error number, because SqlClient has no reliable error number for a
+            // cancel. A real fault that lands as the caller leaves reads as the cancel too.
             throw new OperationCanceledException(exception.Message, exception, cancellationToken);
         }
     }

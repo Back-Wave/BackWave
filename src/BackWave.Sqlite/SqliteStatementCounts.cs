@@ -124,6 +124,9 @@ internal static class SqliteStatementCounts
         }
         catch (SqliteException exception) when (cancellationToken.IsCancellationRequested)
         {
+            // The cancelled token wins over the error code, because a busy wait cut short has no code of its own:
+            // it is SQLITE_BUSY, the same as real contention. A real fault that lands as the caller leaves reads as
+            // the cancel too.
             throw new OperationCanceledException(exception.Message, exception, cancellationToken);
         }
     }
