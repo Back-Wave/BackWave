@@ -543,7 +543,7 @@ public sealed class AgentApprovalTests
     }
 
     [Fact]
-    public async Task AnApproverThePolicyStillAsksAbout_IsTurnedAway_AndTheRunWaitsForAnotherAnswer()
+    public async Task AnApproverThePolicyFindsInsufficient_IsTurnedAway_AndTheRunWaitsForAnotherAnswer()
     {
         var host = new AgentTestHost(governance: g => g
             .Effect<IssueRefund, RefundReceipt, RefundHandler>()
@@ -551,7 +551,7 @@ public sealed class AgentApprovalTests
             {
                 { Effect.Amount: <= 100m } or { Approver: "carol" } => PolicyDecision.Allow,
                 { Approver: null } => PolicyDecision.RequireApproval("a refund over 100 needs a manager"),
-                _ => PolicyDecision.RequireApproval($"{r.Approver} is not a manager"),
+                _ => PolicyDecision.ApproverInsufficient($"{r.Approver} is not a manager"),
             }));
         var (runId, approval) = await WaitingAsync(host, Refund500);
         var until = (await host.Agents.GetRunAsync(runId))!.Wait!.Until;

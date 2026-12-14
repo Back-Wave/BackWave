@@ -201,6 +201,8 @@ public sealed class ApprovalRulesTests
 
     private static readonly NamedCheck NeedsApproval = new("refund-limit", () => PolicyDecision.RequireApproval("over 100"));
 
+    private static readonly NamedCheck NeedsAManager = new("managers-approve", () => PolicyDecision.ApproverInsufficient("a manager must approve"));
+
     private static readonly string Hash = new('a', 64);
 
     private static readonly Guid ApprovalId = Guid.Parse("0193a1b2-0000-7000-8000-0000000000bb");
@@ -219,6 +221,9 @@ public sealed class ApprovalRulesTests
         { "an approval of a policy that requires one", GovernanceDecision.Allow, "allowed" },
         { "an approval of a constraint that requires one", GovernanceDecision.Allow, "allowed" },
         { "an approval of an engine that requires one", GovernanceDecision.Allow, "allowed" },
+        { "an approval a policy finds insufficient", GovernanceDecision.RequireApproval, "approval-insufficient" },
+        { "an approval an engine finds insufficient", GovernanceDecision.RequireApproval, "approval-insufficient" },
+        { "no approval yet, of a policy that would find an approver insufficient", GovernanceDecision.RequireApproval, "approval-required" },
         { "an approval of another hash", GovernanceDecision.Deny, "approval-mismatch" },
         { "a rejection", GovernanceDecision.Deny, "approval-rejected" },
         { "the deadline passed", GovernanceDecision.Deny, "approval-expired" },
@@ -248,6 +253,10 @@ public sealed class ApprovalRulesTests
             "an approval of a constraint that requires one" => Evaluation(approved, policies: [allow], constraints: [NeedsApproval]),
             "an approval of an engine that requires one" => Evaluation(
                 approved, policies: [], external: new ExternalResult.Decided(PolicyDecision.RequireApproval("the engine asks"))),
+            "an approval a policy finds insufficient" => Evaluation(approved, policies: [NeedsAManager]),
+            "an approval an engine finds insufficient" => Evaluation(
+                approved, policies: [], external: new ExternalResult.Decided(PolicyDecision.ApproverInsufficient("bob is not a manager"))),
+            "no approval yet, of a policy that would find an approver insufficient" => Evaluation(new ApprovalEvidence.None(), policies: [NeedsAManager]),
             "an approval of another hash" => Evaluation(approved with { ActionHash = new string('b', 64) }),
             "a rejection" => Evaluation(new ApprovalEvidence.Rejected(ApprovalId, Hash, "carol", "shipped")),
             "the deadline passed" => Evaluation(new ApprovalEvidence.Expired()),

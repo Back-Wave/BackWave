@@ -115,8 +115,9 @@ public interface IAgentClient
     /// With neither set, every approver is accepted, and the decision that uses the approval records that no
     /// check vetted the approver. The run takes the answers in the order they come, at once. The policies run
     /// again before the effect is dispatched, with <see cref="EffectRequest.Approver"/> set, so a later revoke or
-    /// deny still stops it, and a policy that still requires an approval turns this approver's answer away: the
-    /// decision records it, and the run waits for another answer until the same deadline. The approval allows
+    /// deny still stops it. The approval meets every policy that requires one, and a policy that returns
+    /// <see cref="PolicyDecision.ApproverInsufficient"/> turns this approver's answer away: the decision records
+    /// it, and the run waits for another answer until the same deadline. The approval allows
     /// the dispatch of that action only. Each approver answers once: a repeat of the same answer is harmless,
     /// and another answer by the same approver conflicts. The controls are read fresh, and only a cancel refuses
     /// the answer.
