@@ -56,7 +56,12 @@ Require(bucketBack.Buckets["north"].Single().Shade == Shade.Pale, "Bucket.Bucket
 Require(bucketBytes.AsSpan().SequenceEqual(BucketWire.Serialize(bucketBack)), "Bucket did not round-trip");
 
 var services = new ServiceCollection();
-services.UseAgents(agents => agents.Add<CountAgent>(o => o.Json(AgentJsonContext.Default)));
+services.UseAgents(agents => agents
+    .Add<CountAgent>(o => o.Json(AgentJsonContext.Default))
+    .Add<PayAgent>(o => o.Json(AgentJsonContext.Default))
+    .UseGovernance(g => g
+        .Effect<Pay, PayReceipt, PayHandler>()
+        .Policy<Pay>("small-payments", r => r.Effect.Cents <= 1000 ? PolicyDecision.Allow : PolicyDecision.Deny("over 1000 cents"))));
 var provider = services.BuildServiceProvider();
 var harness = new BackWaveHarness(new JobRegistry(provider.GetServices<JobRegistration>()), provider);
 var agentClient = harness.Client.Agents(provider);
@@ -71,7 +76,15 @@ Require(run?.Status == AgentRunStatus.Completed, $"The agent run ended {run?.Sta
 Require(run!.History.Count == 5, $"The agent run executed {run.History.Count} nodes, not 5");
 Require(run.State.Deserialize(AgentJsonContext.Default.Counter)!.Value == 13, "The agent run did not count to 3 and add the signal's 10");
 
-Console.WriteLine("Every job round-tripped through its generated codec, and an agent ran to completion through a signal.");
+var paymentId = await agentClient.StartAsync<PayAgent, Payment>(new Payment("order-1", 500, null));
+await harness.AdvanceAsync(TimeSpan.FromMinutes(1));
+var payment = await agentClient.GetRunAsync(paymentId);
+Require(payment?.Status == AgentRunStatus.Completed, $"The paying agent run ended {payment?.Status} ({payment?.FailureReason}), not Completed");
+Require(
+    payment!.State.Deserialize(AgentJsonContext.Default.Payment)!.Receipt == payment.History[0].ExecutionId.ToString("D"),
+    "The governed payment was not dispatched once, with the proposing node's id as its idempotency key");
+
+Console.WriteLine("Every job round-tripped through its generated codec, an agent ran to completion through a signal, and a governed effect was dispatched.");
 return 0;
 
 static void Require(bool condition, string failure)
