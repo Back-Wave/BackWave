@@ -3332,6 +3332,23 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         TerminalStateClass stateClass, DateTimeOffset terminalBefore, int maxJobs,
         CancellationToken cancellationToken = default)
     {
+        using var activity = SqlServerDiagnostics.StartStore("purge_terminal", JobsCollection);
+        try
+        {
+            return await PurgeTerminalUntracedAsync(stateClass, terminalBefore, maxJobs, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            SqlServerDiagnostics.RecordStoreFault(activity, exception, IsTransientStoreFault(exception));
+            throw;
+        }
+    }
+
+    private async ValueTask<int> PurgeTerminalUntracedAsync(
+        TerminalStateClass stateClass, DateTimeOffset terminalBefore, int maxJobs,
+        CancellationToken cancellationToken)
+    {
         await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
 
         // Workflow-aware retention (ADR 0023, §5.11), byte-equivalent to InMemoryJobStore: a NON-workflow
