@@ -298,6 +298,36 @@ public sealed class AgentHoldTests
     }
 
     [Fact]
+    public async Task AStaleAttemptThatHoldsWhileItsRetryRunsTheNode_LeavesTheClaimWithTheRetry()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<CollectorAgent, CollectState>(new CollectState([], 2));
+        await host.DrainAsync();
+        Assert.Equal(AgentSignalResult.Posted, await host.Agents.SignalAsync(runId, new Approve(true, "ann"), "ann"));
+        OrphanAttempt? retry = null;
+        AgentControl? disable = null;
+
+        var stale = await Record.ExceptionAsync(() => host.RunAttemptWithoutOutcomeAsync("w1", afterClaim: async slot =>
+        {
+            var lapsed = host.Harness.Now + AgentTestHost.LeaseDuration + TimeSpan.FromMinutes(1);
+            await host.Harness.Store.ExpireLeasesAsync(lapsed, 1, ["default"], Core.RetryPolicy.Default.ToDisposition());
+            var retryAt = (await host.Harness.Store.GetJobAsync(slot.JobId))!.DueTime;
+            retry = await host.RunAttemptWithoutOutcomeAsync("w2", new ManualClock { Now = retryAt }, claimAt: retryAt);
+            disable = await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Run(runId)));
+        }));
+        await ReportSuccessAsync(host, retry!);
+
+        Assert.Equal(["ann"], host.Log.Notes);
+        await host.Operator.LiftControlAsync(disable!.ControlId, "bob");
+        Assert.Equal(AgentSignalResult.Posted, await host.Agents.SignalAsync(runId, new Approve(true, "ben"), "ben"));
+        await host.DrainAsync();
+
+        Assert.Equal(AgentRunStatus.Completed, (await host.Agents.GetRunAsync(runId))!.Status);
+        Assert.Equal(["ann", "ben"], host.Log.Notes);
+        Assert.IsType<InvalidOperationException>(stale);
+    }
+
+    [Fact]
     public async Task AWakeThatFindsTheRunStillHeld_HoldsItAgainWithOneMoreSlot_AndNothingElse()
     {
         var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
