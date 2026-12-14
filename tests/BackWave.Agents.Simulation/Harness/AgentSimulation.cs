@@ -110,6 +110,19 @@ internal sealed class AgentSimulation : IDisposable
     public static Task<SimResult> GenerateAsync(AgentScenario scenario, Sabotage sabotage = Sabotage.None, bool keepTrace = false)
         => RunAsync(scenario, FaultSource.Generate(scenario), sabotage, keepTrace);
 
+    /// <summary>
+    /// The smallest part of <paramref name="plan"/>'s Fault Map that ddmin finds still trips
+    /// <paramref name="invariant"/> under <paramref name="sabotage"/>, as the realized plan of its replay.
+    /// </summary>
+    public static async Task<AgentFaultPlan> MinimizeAsync(AgentFaultPlan plan, Sabotage sabotage, InvariantId invariant, int budget)
+    {
+        var minimal = await Task.Run(() => Minimizer.Minimize(
+            plan.FaultMap,
+            candidate => ReplayAsync(plan with { FaultMap = candidate }, sabotage).GetAwaiter().GetResult().Violation?.Invariant == invariant,
+            budget));
+        return (await ReplayAsync(plan with { FaultMap = minimal }, sabotage)).Realized;
+    }
+
     // Off the caller's synchronization context, so every continuation of a handler runs inline when the
     // harness completes the call or gate it waits on. The invariant culture keeps the trace's text the same
     // on every machine.

@@ -1,0 +1,35 @@
+{
+  "Scenario": {
+    "Seed": 2,
+    "Nodes": 2,
+    "PoolSize": 1,
+    "Horizon": "00:04:00",
+    "Runs": [
+      {
+        "Agent": "Loop",
+        "Size": 4
+      },
+      {
+        "Agent": "FanOut",
+        "Size": 2
+      },
+      {
+        "Agent": "CollectWithDeadline",
+        "Size": 2
+      },
+      {
+        "Agent": "CollectWithoutDeadline",
+        "Size": 2
+      }
+    ]
+  },
+  "FaultMap": [
+    {
+      "fault": "signal",
+      "At": "00:03:30.4970000",
+      "Run": 2,
+      "DedupeKey": "r2-k0",
+      "Payload": "r2-k0"
+    }
+  ]
+}
