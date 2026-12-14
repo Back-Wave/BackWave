@@ -52,6 +52,13 @@ internal static partial class HostingLog
         ILogger logger, string worker_group, int group_claim, int max_claim_batch, int pool_size,
         int store_max_claim_batch);
 
+    // Debug, because the group is stopping cleanly: the stop cancelled a store call and the store reported a
+    // provider error, as the fault itself or inside its cancellation. Logged so a real fault that lands at the
+    // same moment still leaves a trace.
+    [LoggerMessage(EventId = 2007, Level = LogLevel.Debug,
+        Message = "BackWave Worker Group '{worker_group}' is stopping, and the stop cut a store call short.")]
+    internal static partial void StopCutStoreCallShort(ILogger logger, string worker_group, Exception exception);
+
     [LoggerMessage(EventId = 2002, Level = LogLevel.Error,
         Message = "BackWave Worker Group '{worker_group}' job {job_id} produced a Job Output of {actual_bytes} bytes, "
             + "which exceeds the store's {max_output_bytes}-byte bound; the attempt fails with no retry, so the job ends "
@@ -74,6 +81,12 @@ internal static partial class HostingLog
         Message = "BackWave Observer dispatch pump faulted on a non-cancellation error; the pump is stopping. "
             + "The cursor Lease will lapse and another node re-claims; the host keeps serving.")]
     internal static partial void ObserverPumpFaulted(ILogger logger, Exception exception);
+
+    // Debug, because the pump is stopping and the cursor Lease lapses either way. Logged so a real fault that
+    // lands at the same moment still leaves a trace.
+    [LoggerMessage(EventId = 2107, Level = LogLevel.Debug,
+        Message = "BackWave Observer dispatch pump is stopping, and a fault arrived during the stop.")]
+    internal static partial void ObserverPumpFaultedWhileStopping(ILogger logger, Exception exception);
 
     [LoggerMessage(EventId = 2102, Level = LogLevel.Warning,
         Message = "BackWave Observer '{observer_id}' claim faulted; releasing and re-claiming next poll.")]

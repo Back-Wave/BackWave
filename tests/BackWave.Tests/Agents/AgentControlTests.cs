@@ -604,6 +604,23 @@ public sealed class AgentControlTests
         await cleanup.StopAsync(CancellationToken.None);
     }
 
+    [Fact]
+    public async Task TheCleanup_EndsQuietly_WhenDisposedWithoutAStop()
+    {
+        // A host that disposes without a stop fails every BackgroundService whose task does not run to
+        // completion: it logs a critical error and stops the host.
+        var store = new FailingCleanupStore(new InMemoryJobStore());
+        var cleanup = new AgentCleanup(store, null, TimeProvider.System, NullLogger<AgentCleanup>.Instance);
+        await cleanup.StartAsync(CancellationToken.None);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        await store.Called.Task.WaitAsync(timeout.Token);
+
+        cleanup.Dispose();
+        await cleanup.ExecuteTask!.WaitAsync(timeout.Token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing | ConfigureAwaitOptions.ContinueOnCapturedContext);
+
+        Assert.True(cleanup.ExecuteTask.IsCompletedSuccessfully, $"the cleanup ended {cleanup.ExecuteTask.Status}");
+    }
+
     private static Task ReportSuccessAsync(AgentTestHost host, OrphanAttempt attempt)
         => host.Harness.Store.ReportOutcomeAsync(
             attempt.Job.JobId, attempt.WorkerId, attempt.Job.Attempt, new JobOutcome.Success(), host.Harness.Now, output: attempt.Output).AsTask();
