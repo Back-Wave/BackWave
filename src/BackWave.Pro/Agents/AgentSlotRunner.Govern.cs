@@ -28,7 +28,7 @@ internal sealed partial class AgentSlotRunner
     {
         var (store, seed, context, clock) = (slot.Store, slot.Seed, slot.Context, slot.Clock);
         var audit = (IGovernanceAuditStore)store;
-        var mayHaveHappened = await CloseEarlierDispatchesAsync(audit, govern.ActionId, context, clock, cancellationToken).ConfigureAwait(false);
+        var mayHaveHappened = await CloseEarlierDispatchesAsync(store, govern.ActionId, context, clock, cancellationToken).ConfigureAwait(false);
 
         var registration = catalog.Governance.Find(govern.Effect);
         var parse = registration?.Parse(govern.Parameters, slot.Agent)
@@ -130,12 +130,15 @@ internal sealed partial class AgentSlotRunner
 
     /// <summary>
     /// Reads every record of <paramref name="action"/> and records OutcomeUnknown for each earlier Allow of it
-    /// that has no outcome, in this execution or one this slot continues after a hold. True when the effect may
-    /// have happened: an earlier attempt was allowed to dispatch it.
+    /// that has no outcome, in this execution or one this slot continues after a hold. The records are written
+    /// only when this attempt is still live after the read: an attempt that is not live never is again, so an
+    /// attempt live after the read read no Allow of a later attempt, and a zombie that did writes nothing. True
+    /// when the effect may have happened: an earlier attempt was allowed to dispatch it.
     /// </summary>
     private static async ValueTask<bool> CloseEarlierDispatchesAsync(
-        IGovernanceAuditStore audit, Guid action, JobContext context, TimeProvider clock, CancellationToken cancellationToken)
+        IJobStore store, Guid action, JobContext context, TimeProvider clock, CancellationToken cancellationToken)
     {
+        var audit = (IGovernanceAuditStore)store;
         var records = new List<GovernanceRecord>();
         var after = 0L;
         while (await audit.ListGovernanceRecordsAsync(new GovernanceRecordQuery { ActionId = action, After = after }, cancellationToken)
@@ -145,7 +148,8 @@ internal sealed partial class AgentSlotRunner
             after = page[^1].Sequence;
         }
         var earlier = AgentGovernance.EarlierDispatches(records, context.JobId, context.Attempt);
-        if (earlier.Unknown.Count > 0)
+        if (earlier.Unknown.Count > 0
+            && EffectRules.IsLive(await store.GetJobAsync(context.JobId, cancellationToken).ConfigureAwait(false), context.Attempt, clock.GetUtcNow()))
         {
             await audit.AppendGovernanceRecordsAsync(earlier.Unknown, clock.GetUtcNow(), cancellationToken: cancellationToken).ConfigureAwait(false);
         }

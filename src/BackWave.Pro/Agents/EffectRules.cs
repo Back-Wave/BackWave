@@ -235,4 +235,11 @@ internal static class EffectRules
     /// is gone or ended, so no attempt runs again to record one.
     /// </summary>
     public static bool IsAbandoned(JobRecord? execution) => execution is null || execution.State.IsTerminal();
+
+    /// <summary>
+    /// True while <paramref name="attempt"/> of <paramref name="execution"/> is live at <paramref name="now"/>, as
+    /// the decision fence reads it: the job is leased, at that attempt, and its lease has not expired.
+    /// </summary>
+    public static bool IsLive(JobRecord? execution, int attempt, DateTimeOffset now)
+        => execution is { State: JobState.Leased } && execution.Attempt == attempt && execution.LeaseExpiry > now;
 }
