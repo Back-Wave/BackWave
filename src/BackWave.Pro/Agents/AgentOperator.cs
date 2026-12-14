@@ -278,7 +278,7 @@ public sealed class AgentOperator
         var rerunOf = slot.Reruns is [.., var of] ? (await _store.GetJobAsync(of, cancellationToken).ConfigureAwait(false))?.State : null;
         var work = AgentRuns.Resolve(executionId, slot, seed, startNode, parentOutput, rerunOf);
         var controls = await _controls.ReadControlsAsync(cancellationToken).ConfigureAwait(false);
-        var lineage = await AgentSlotRunner.LineageAsync(_store, executionId, slot, cancellationToken).ConfigureAwait(false);
+        var lineage = await AgentSlotRunner.LineageAsync(_store, executionId, slot, target.State, cancellationToken).ConfigureAwait(false);
         var atRequest = AgentControlRules.Decide(
             ControlPoint.NodeStart, AgentRuns.Subject(seed, rerunId, lineage with { Executions = new HashSet<Guid>(lineage.Executions) { rerunId } }), controls.Active);
         var now = _clock.GetUtcNow();
@@ -409,7 +409,7 @@ public sealed class AgentOperator
         var lineage = live is null
             ? null
             : await AgentSlotRunner.LineageAsync(
-                _store, live.JobId, JsonSerializer.Deserialize(live.Payload.Span, AgentJson.Default.AgentSlot)!, cancellationToken).ConfigureAwait(false);
+                _store, live.JobId, JsonSerializer.Deserialize(live.Payload.Span, AgentJson.Default.AgentSlot)!, live.State, cancellationToken).ConfigureAwait(false);
         var controls = await _controls.ReadControlsAsync(cancellationToken).ConfigureAwait(false);
         return AgentControlRules.Decide(ControlPoint.NodeStart, AgentRuns.Subject(seed, live?.JobId, lineage), controls.Active);
     }

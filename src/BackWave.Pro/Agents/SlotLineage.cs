@@ -1,3 +1,5 @@
+using BackWave.Storage;
+
 namespace BackWave.Pro.Agents;
 
 /// <summary>The node executions one slot stands for, and the slots whose work it does.</summary>
@@ -21,7 +23,8 @@ internal sealed record SlotLineage(IReadOnlySet<Guid> Executions, IReadOnlySet<G
     /// segment's root after the purge of the segment before, or any slot of an ended segment the purge has deleted
     /// in part, as it does across passes of a bounded batch.
     /// </summary>
-    public static LineageWalk Walk(Guid id, AgentSlot slot, IReadOnlyDictionary<Guid, RunSlot> slots, Func<Guid, bool>? purged = null)
+    public static LineageWalk Walk(
+        Guid id, AgentSlot slot, JobState state, IReadOnlyDictionary<Guid, RunSlot> slots, Func<Guid, bool>? purged = null)
     {
         var (executions, afterAWait) = (new HashSet<Guid>(), new HashSet<Guid>());
         var reached = executions;

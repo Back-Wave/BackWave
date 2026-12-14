@@ -452,7 +452,7 @@ internal static class AgentRuns
         if (wait is { Reason: AgentWaitReason.Signal or AgentWaitReason.Approval or AgentWaitReason.Child }
             && AgentControlRules.HoldOf(
                 ControlPoint.NodeStart,
-                Subject(seed, last.JobId, LineageOf(last.JobId, current.Payload, slots)),
+                Subject(seed, last.JobId, LineageOf(last.JobId, current.Payload, last.State, slots)),
                 active)
                 is { } hold)
         {
@@ -505,8 +505,8 @@ internal static class AgentRuns
         null);
 
     /// <summary>The lineage of slot <paramref name="id"/> from every committed slot of its kept segments: a slot they lack was purged.</summary>
-    private static SlotLineage LineageOf(Guid id, AgentSlot slot, IReadOnlyDictionary<Guid, RunSlot> slots)
-        => ((LineageWalk.Known)SlotLineage.Walk(id, slot, slots, purged: _ => true)).Lineage;
+    private static SlotLineage LineageOf(Guid id, AgentSlot slot, JobState state, IReadOnlyDictionary<Guid, RunSlot> slots)
+        => ((LineageWalk.Known)SlotLineage.Walk(id, slot, state, slots, purged: _ => true)).Lineage;
 }
 
 /// <summary>

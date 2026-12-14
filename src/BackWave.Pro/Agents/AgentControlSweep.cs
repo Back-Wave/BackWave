@@ -241,7 +241,7 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
             var reached = false;
             foreach (var member in graph.Members.Where(m => m.WireName == AgentSlot.WireName))
             {
-                var lineage = await AgentSlotRunner.LineageAsync(store, member.JobId, Slot(member), cancellationToken).ConfigureAwait(false);
+                var lineage = await AgentSlotRunner.LineageAsync(store, member.JobId, Slot(member), member.State, cancellationToken).ConfigureAwait(false);
                 reached |= lineage.Executions.Contains(execution) || lineage.AfterAWait.Contains(execution);
                 slots.Add((member, lineage));
             }

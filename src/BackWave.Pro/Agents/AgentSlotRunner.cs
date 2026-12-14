@@ -84,7 +84,7 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
                 .ConfigureAwait(false);
         }
 
-        var lineage = await LineageAsync(store, context.JobId, slot, cancellationToken).ConfigureAwait(false);
+        var lineage = await LineageAsync(store, context.JobId, slot, JobState.Leased, cancellationToken).ConfigureAwait(false);
         var rerun = lineage.Resumes.FirstOrDefault(h => h.Slot.Reruns is not null);
         JobRecord? rerunOf = null;
         if (rerun.Slot?.Reruns is [.., var of])
@@ -540,14 +540,15 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
         }
     }
 
-    /// <summary>The lineage of slot <paramref name="id"/>, whose payload is <paramref name="slot"/>, from the store.</summary>
-    internal static async ValueTask<SlotLineage> LineageAsync(IJobStore store, Guid id, AgentSlot slot, CancellationToken cancellationToken)
+    /// <summary>The lineage of slot <paramref name="id"/>, whose payload is <paramref name="slot"/> and whose job is in <paramref name="state"/>, from the store.</summary>
+    internal static async ValueTask<SlotLineage> LineageAsync(
+        IJobStore store, Guid id, AgentSlot slot, JobState state, CancellationToken cancellationToken)
     {
         var read = new Dictionary<Guid, RunSlot>();
         var purged = new HashSet<Guid>();
         while (true)
         {
-            switch (SlotLineage.Walk(id, slot, read, purged.Contains))
+            switch (SlotLineage.Walk(id, slot, state, read, purged.Contains))
             {
                 case LineageWalk.Known known:
                     return known.Lineage;
