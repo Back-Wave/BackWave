@@ -1,4 +1,7 @@
 using System.Text.Json;
+using BackWave.Jobs;
+using BackWave.Operations;
+using BackWave.Pro;
 using BackWave.Pro.Agents;
 using BackWave.Storage;
 
@@ -214,7 +217,7 @@ public sealed class AgentChildRunTests
     {
         var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
         var guardian = await host.Agents.StartAsync<GuardianAgent, GuardianState>(new GuardianState("complete"), Acme);
-        await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Definition("ward")));
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Cancel, AgentControlScope.Definition("ward")));
         await host.DrainAsync();
 
         var done = await RunAsync(host, guardian);
@@ -245,5 +248,263 @@ public sealed class AgentChildRunTests
         var held = await RunAsync(host, ward);
         Assert.Equal((AgentRunStatus.Waiting, AgentWaitReason.BudgetExhausted), (held.Status, held.Wait?.Reason));
         Assert.Equal(["ward-0-40"], host.Ledger.Refunds.Values.Select(r => r.OrderId));
+    }
+
+    private static async Task<IReadOnlyList<JobRecord>> LiveWatchesAsync(AgentTestHost host)
+        => [.. (await host.Harness.Store.ListJobsAsync(new JobQuery { WireName = "agent-child-watch" })).Where(j => !j.State.IsTerminal())];
+
+    private static BackWaveOperator Raw(AgentTestHost host) => new(host.Harness.Store, host.Harness.Client.Clock);
+
+    [Theory]
+    [InlineData(ControlVerb.Cancel)]
+    [InlineData(ControlVerb.Disable)]
+    public async Task AnExecutionControlOnTheParentsWaitingExecution_ReachesTheChild(ControlVerb verb)
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var (guardian, ward) = await StartAsync(host, "wait");
+        var waiting = Assert.Single((await RunAsync(host, guardian)).Pending);
+        Assert.Equal("Merge", waiting.Node);
+
+        await host.Operator.ApplyControlAsync(Control(verb, AgentControlScope.Execution(waiting.ExecutionId)));
+        await host.Agents.SignalAsync(ward, new Approve(true, "bob"), "go");
+        await host.DrainAsync();
+
+        var child = await RunAsync(host, ward);
+        if (verb == ControlVerb.Cancel)
+        {
+            Assert.Equal(AgentRunStatus.Cancelled, (await RunAsync(host, guardian)).Status);
+            Assert.Equal(AgentRunStatus.Cancelled, child.Status);
+        }
+        else
+        {
+            Assert.Equal((AgentRunStatus.Waiting, AgentWaitReason.Paused), (child.Status, child.Wait?.Reason));
+        }
+    }
+
+    [Fact]
+    public async Task AChildPurgedAfterItReported_StillReachesItsParent_WithItsFinalState()
+    {
+        var host = new AgentTestHost();
+        var guardian = await host.Agents.StartAsync<GuardianAgent, GuardianState>(new GuardianState("wait", FlakyMerge: true), Acme);
+        await host.DrainAsync();
+        var ward = Assert.Single(await DescendantsAsync(host, guardian));
+
+        await host.Agents.SignalAsync(ward, new Approve(true, "bob"), "go");
+        await host.Harness.RunDueAsync();
+        Assert.Equal(AgentRunStatus.Completed, (await RunAsync(host, ward)).Status);
+        Assert.Contains(("Merge", 1), host.Log.Runs);
+        await host.Harness.Store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, host.Harness.Now.AddDays(1), 500);
+        Assert.Null(await host.Harness.Store.GetWorkflowAsync(ward));
+        await host.DrainAsync();
+
+        var done = await RunAsync(host, guardian);
+        Assert.Equal(AgentRunStatus.Completed, done.Status);
+        Assert.Equal("completed approved", OutcomeOf(done));
+    }
+
+    [Fact]
+    public async Task AChildPurgedBeforeAnyReport_ReachesItsParentAsFailed_AndTheParentDecides()
+    {
+        var host = new AgentTestHost();
+        var (guardian, ward) = await StartAsync(host, "wait");
+
+        await Raw(host).CancelWorkflowAsync(ward, "ops");
+        await host.Harness.Store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, host.Harness.Now.AddDays(1), 500);
+        Assert.Null(await host.Harness.Store.GetWorkflowAsync(ward));
+        await host.DrainAsync();
+
+        var done = await RunAsync(host, guardian);
+        Assert.Equal(AgentRunStatus.Completed, done.Status);
+        Assert.Equal("failed: The child run was purged.", OutcomeOf(done));
+        Assert.Empty(await LiveWatchesAsync(host));
+    }
+
+    [Fact]
+    public async Task AChildWhoseAttemptsRunOut_ReachesItsParentWithinSeconds()
+    {
+        var host = new AgentTestHost();
+        var guardian = await host.Agents.StartAsync<GuardianAgent, GuardianState>(new GuardianState("throw"), Acme);
+        await host.Harness.AdvanceAsync(TimeSpan.FromSeconds(20));
+
+        var done = await RunAsync(host, guardian);
+        Assert.Equal(AgentRunStatus.Completed, done.Status);
+        Assert.StartsWith("failed: Node 'Act' ended DeadLettered", OutcomeOf(done), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ALongRunningChildThatAnOperatorCancels_ReachesItsParentWithinFiveMinutes()
+    {
+        var host = new AgentTestHost();
+        var (guardian, ward) = await StartAsync(host, "wait");
+        await host.Harness.AdvanceAsync(TimeSpan.FromMinutes(70));
+        Assert.Equal(AgentRunStatus.Waiting, (await RunAsync(host, guardian)).Status);
+
+        await Raw(host).CancelWorkflowAsync(ward, "ops");
+        await host.Harness.AdvanceAsync(TimeSpan.FromMinutes(5) + TimeSpan.FromSeconds(1));
+
+        var done = await RunAsync(host, guardian);
+        Assert.Equal(AgentRunStatus.Completed, done.Status);
+        Assert.StartsWith("cancelled:", OutcomeOf(done), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task AChildCancelledWhileItsNodeRuns_ReachesItsParentWithinSeconds()
+    {
+        AgentTestHost host = null!;
+        var cancelled = false;
+        host = new AgentTestHost(governance: g =>
+        {
+            AgentTestHost.DefaultGovernance(g);
+            g.Policy<IssueRefund>("cancel-while-running", r =>
+            {
+                if (!cancelled)
+                {
+                    cancelled = true;
+                    Raw(host).CancelWorkflowAsync(r.RunId, "ops").AsTask().GetAwaiter().GetResult();
+                }
+                return PolicyDecision.Allow;
+            });
+        });
+        var guardian = await host.Agents.StartAsync<GuardianAgent, GuardianState>(new GuardianState("refund"), Acme);
+        await host.Harness.AdvanceAsync(TimeSpan.FromSeconds(15));
+
+        Assert.True(cancelled);
+        var done = await RunAsync(host, guardian);
+        Assert.Equal(AgentRunStatus.Completed, done.Status);
+        Assert.StartsWith("cancelled:", OutcomeOf(done), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task TheWatch_StopsOnceTheParentHasEnded_EvenWhileTheChildRuns()
+    {
+        var host = new AgentTestHost();
+        var (guardian, ward) = await StartAsync(host, "wait");
+        Assert.NotEmpty(await LiveWatchesAsync(host));
+
+        await Raw(host).CancelWorkflowAsync(guardian, "ops");
+        await host.Harness.AdvanceAsync(TimeSpan.FromHours(3));
+
+        Assert.Equal(AgentRunStatus.Waiting, (await RunAsync(host, ward)).Status);
+        Assert.Empty(await LiveWatchesAsync(host));
+    }
+
+    [Fact]
+    public async Task TheWatch_StopsOnceTheParentHasTheReport()
+    {
+        var host = new AgentTestHost();
+        var (guardian, ward) = await StartAsync(host, "wait");
+
+        await host.Agents.SignalAsync(ward, new Approve(true, "bob"), "go");
+        await host.DrainAsync();
+
+        Assert.Equal("completed approved", OutcomeOf(await RunAsync(host, guardian)));
+        Assert.Empty(await LiveWatchesAsync(host));
+    }
+
+    [Fact]
+    public async Task TwoReportersAtOnce_TheParentTakesTheEndOnce()
+    {
+        var host = new AgentTestHost();
+        var (guardian, ward) = await StartAsync(host, "wait");
+        await Raw(host).CancelWorkflowAsync(ward, "ops");
+
+        var catalog = (AgentCatalog)host.Services.GetService(typeof(AgentCatalog))!;
+        var posts = await Task.WhenAll(
+            ChildReports.PostAsync(host.Harness.Store, catalog, ward, host.Harness.Client.Clock, default).AsTask(),
+            ChildReports.PostAsync(host.Harness.Store, catalog, ward, host.Harness.Client.Clock, default).AsTask());
+        Assert.All(posts, p => Assert.Equal(ChildReportResult.Delivered, p));
+        await host.DrainAsync();
+
+        var done = await RunAsync(host, guardian);
+        Assert.StartsWith("cancelled:", OutcomeOf(done), StringComparison.Ordinal);
+        Assert.Equal(["Start", "Merge"], done.History.Select(h => h.Node));
+        Assert.Single(host.Log.Runs, r => r.Node == "Merge");
+    }
+
+    [Fact]
+    public async Task AReportThatFindsTheParentsInboxFull_ReachesItOnceThereIsRoom()
+    {
+        var host = new AgentTestHost(bounds: new StoreBounds { MaxPendingSignalsPerRun = 1 }, signalRetention: TimeSpan.FromMinutes(10));
+        var (guardian, ward) = await StartAsync(host, "wait");
+        Assert.Equal(AgentSignalResult.Posted, await host.Agents.SignalAsync(guardian, new Approve(true, "eve"), "noise"));
+
+        await host.Agents.SignalAsync(ward, new Approve(true, "bob"), "go");
+        await host.Harness.AdvanceAsync(TimeSpan.FromMinutes(5));
+        Assert.Equal(AgentRunStatus.Completed, (await RunAsync(host, ward)).Status);
+        Assert.Equal(AgentWaitReason.Child, (await RunAsync(host, guardian)).Wait?.Reason);
+
+        await host.DrainAsync();
+        Assert.Equal("completed approved", OutcomeOf(await RunAsync(host, guardian)));
+    }
+
+    [Theory]
+    [InlineData(6, false)]
+    [InlineData(7, true)]
+    public async Task AChainHoldsAtMostEightRuns(int depth, bool refused)
+    {
+        var host = new AgentTestHost();
+        var guardian = await host.Agents.StartAsync<GuardianAgent, GuardianState>(new GuardianState("complete", depth), Acme);
+        await host.DrainAsync();
+
+        Assert.Equal("completed done", OutcomeOf(await RunAsync(host, guardian)));
+        Assert.Equal(7, (await DescendantsAsync(host, guardian)).Count);
+        var refusal = host.Log.Notes.Where(n => n.Contains("at most 8 runs", StringComparison.Ordinal)).ToList();
+        Assert.Equal(refused ? 1 : 0, refusal.Count);
+        if (refused)
+        {
+            Assert.StartsWith("ward 2 read: failed:", refusal[0], StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public async Task ADisableAtTheChildsStart_HoldsTheParent_AndTheLiftStartsTheChild()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var guardian = await host.Agents.StartAsync<GuardianAgent, GuardianState>(new GuardianState("complete"), Acme);
+        var disable = await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Definition("ward")));
+        await host.DrainAsync();
+
+        var held = await RunAsync(host, guardian);
+        Assert.Equal((AgentRunStatus.Waiting, AgentWaitReason.Paused), (held.Status, held.Wait?.Reason));
+        Assert.Empty(await DescendantsAsync(host, guardian));
+
+        await host.Operator.LiftControlAsync(disable.ControlId, "alice");
+        await host.DrainAsync();
+        Assert.Equal("completed done", OutcomeOf(await RunAsync(host, guardian)));
+    }
+
+    [Fact]
+    public async Task StartingAChild_CountsAsANodeExecution()
+    {
+        var host = new AgentTestHost(
+            gates: AgentTestHost.AllowEverything,
+            agentOptions: (type, options) =>
+            {
+                if (type == typeof(GuardianAgent))
+                {
+                    options.Limits(l => l.MaxNodeExecutions = 1);
+                }
+            });
+        var guardian = await host.Agents.StartAsync<GuardianAgent, GuardianState>(new GuardianState("complete"), Acme);
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Cancel, AgentControlScope.Definition("ward")));
+        await host.DrainAsync();
+
+        var failed = await RunAsync(host, guardian);
+        Assert.Equal(AgentRunStatus.Failed, failed.Status);
+        Assert.Contains("MaxNodeExecutions", failed.FailureReason, StringComparison.Ordinal);
+        Assert.DoesNotContain(host.Log.Runs, r => r.Node == "Merge");
+    }
+
+    [Fact]
+    public async Task ReadingAChildAsTheWrongStateType_FailsTheNode()
+    {
+        var host = new AgentTestHost(maxAttempts: 1);
+        var guardian = await host.Agents.StartAsync<GuardianAgent, GuardianState>(new GuardianState("complete", ReadAsGuardian: true), Acme);
+        await host.DrainAsync();
+
+        var failed = await RunAsync(host, guardian);
+        Assert.Equal(AgentRunStatus.Failed, failed.Status);
+        Assert.Contains("GuardianState", failed.FailureReason, StringComparison.Ordinal);
+        Assert.Contains("WardState", failed.FailureReason, StringComparison.Ordinal);
     }
 }

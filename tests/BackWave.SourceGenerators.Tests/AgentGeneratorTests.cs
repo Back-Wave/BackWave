@@ -229,6 +229,8 @@ public sealed class AgentGeneratorTests
     [InlineData("[AgentSignal(\"x\")] public partial record Generic<T>(T A);", "non-generic")]
     [InlineData("public partial class Outer { [AgentSignal(\"x\")] public partial record Inner; }", "non-nested")]
     [InlineData("[AgentSignal(\"\")] public partial record Empty;", "signal name of 1 to 128")]
+    [InlineData("[AgentSignal(\"child:mine\")] public partial record ChildNamed;", "'child:'")]
+    [InlineData("[AgentSignal(\"approval:mine\")] public partial record ApprovalNamed;", "'approval:'")]
     public void AnInvalidSignal_ReportsBW0024(string declaration, string reason)
     {
         var diagnostic = Assert.Single(Run(Usings + declaration).Generator);

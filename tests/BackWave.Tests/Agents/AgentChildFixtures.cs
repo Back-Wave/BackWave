@@ -3,8 +3,14 @@ using BackWave.Pro.Agents;
 
 namespace BackWave.Tests.Agents;
 
-/// <summary>A guardian run: the mode its ward runs in, how deep the wards go, what each refunds, and what it read back.</summary>
-public sealed record GuardianState(string Ward, int Depth = 0, decimal Amount = 40m, string? AddKey = null, string? AddValue = null, string? Outcome = null);
+/// <summary>
+/// A guardian run: the mode its ward runs in, how deep the wards go, what each refunds, and what it read back.
+/// <c>FlakyMerge</c> makes the first attempt of its Merge node throw, and <c>ReadAsGuardian</c>
+/// makes Merge read the ward's state as the wrong type.
+/// </summary>
+public sealed record GuardianState(
+    string Ward, int Depth = 0, decimal Amount = 40m, string? AddKey = null, string? AddValue = null, string? Outcome = null, bool FlakyMerge = false,
+    bool ReadAsGuardian = false);
 
 /// <summary>A ward run: its mode, how many wards it starts below it, and what it refunds.</summary>
 public sealed record WardState(string Mode, int Depth = 0, decimal Amount = 40m, string? Outcome = null);
@@ -37,7 +43,11 @@ public partial class GuardianAgent(NodeLog log)
     public NodeResult<GuardianState> Merge(GuardianState state, AgentContext context)
     {
         log.Ran(context);
-        var outcome = Describe(context.Child<WardState>());
+        if (state.FlakyMerge && context.Attempt == 1)
+        {
+            throw new InvalidOperationException("the guardian stumbled");
+        }
+        var outcome = state.ReadAsGuardian ? $"read {context.Child<GuardianState>()?.GetType().Name}" : Describe(context.Child<WardState>());
         log.Note($"guardian: {outcome}");
         return Complete(state with { Outcome = outcome });
     }
