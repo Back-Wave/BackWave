@@ -82,6 +82,32 @@ public sealed class ExecutionControlReachTests
         }
     }
 
+    [Fact]
+    public async Task AnExecutionDrain_EndsTheParentDrained_AndLeavesTheChildRunning()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        host.Gate.HonorTheToken().Proceed().ReleaseOrHonorTheToken();
+        var parentRun = await host.Agents.StartAsync<RerunSpawnerAgent, RerunState>(new RerunState(0));
+        var root = Assert.Single(await host.SlotsAsync(parentRun)).JobId;
+        await host.Harness.RunDueAsync();
+        var rerun = await RerunAsync(host, root);
+        await host.DrainAsync();
+        var childRun = ChildReports.ChildRunId(Next(rerun));
+        var childRoot = Assert.Single(await host.SlotsAsync(childRun)).JobId;
+
+        await host.Operator.ApplyControlAsync(new AgentControlRequest
+        {
+            Verb = ControlVerb.Drain, Scope = AgentControlScope.Execution(root), Actor = Actor, Reason = "incident",
+        });
+        await host.DrainAsync();
+
+        Assert.Equal(AgentRunStatus.Drained, (await host.Agents.GetRunAsync(parentRun))!.Status);
+        Assert.Equal(JobState.Leased, (await JobAsync(host, childRoot)).State);
+        await ReleaseAsync(host, childRoot);
+        await host.DrainAsync();
+        Assert.Equal(AgentRunStatus.Completed, (await host.Agents.GetRunAsync(childRun))!.Status);
+    }
+
     private static async Task<(Guid RunId, Guid Reached)> ArrangeAsync(AgentTestHost host, Relation relation, Func<Guid, Task> apply)
     {
         switch (relation)
