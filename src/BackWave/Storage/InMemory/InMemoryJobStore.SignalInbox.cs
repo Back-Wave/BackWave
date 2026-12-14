@@ -227,7 +227,7 @@ public sealed partial class InMemoryJobStore : ISignalInboxStore
             {
                 return ValueTask.FromResult<WaitDecision>(new WaitDecision.Held(ControlHold(buffered.Request, buffered.Now)));
             }
-            if (EarlierHoldOrEndedLocked(request.WorkflowId, request.SlotId) is { } decided)
+            if (EarlierHoldOrEndedLocked(request.WorkflowId, request.SlotId, (request.Attempt, now)) is { } decided)
             {
                 return ValueTask.FromResult(decided);
             }
@@ -283,10 +283,11 @@ public sealed partial class InMemoryJobStore : ISignalInboxStore
 
     /// <summary>
     /// The hold the slot wrote before, or, when it wrote none, why it cannot hold now: the workflow is gone, the
-    /// slot is not leased, or it has a pending cancel. Null when the slot is live and has not held, also when it
-    /// claimed a signal or timed out before. The caller must hold the gate.
+    /// slot is not leased, or it has a pending cancel. With a <paramref name="holder"/>, the slot must be leased
+    /// by that attempt with its lease unexpired at that instant. Null when the slot is live and has not held,
+    /// also when it claimed a signal or timed out before. The caller must hold the gate.
     /// </summary>
-    private WaitDecision? EarlierHoldOrEndedLocked(Guid workflowId, Guid slotId)
+    private WaitDecision? EarlierHoldOrEndedLocked(Guid workflowId, Guid slotId, (int Attempt, DateTimeOffset Now)? holder = null)
     {
         if (!_workflows.ContainsKey(workflowId))
         {
@@ -296,7 +297,8 @@ public sealed partial class InMemoryJobStore : ISignalInboxStore
         {
             return new WaitDecision.Held(held);
         }
-        if (!_jobs.TryGetValue(slotId, out var slot) || slot.WorkflowId != workflowId || slot.State != JobState.Leased)
+        if (!_jobs.TryGetValue(slotId, out var slot) || slot.WorkflowId != workflowId || slot.State != JobState.Leased
+            || holder is { } asking && (slot.Attempt != asking.Attempt || slot.LeaseExpiry <= asking.Now))
         {
             return new WaitDecision.NotLive();
         }

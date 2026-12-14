@@ -49,7 +49,10 @@ public sealed class SignalInboxConformanceGateTests
         AcceptsAWaitReasonForAControlHold,
         ReturnsAnEarlierClaimForAHold,
         KeepsAnEarlierTimeoutOnTheHoldingSlot,
+        KeepsAnEarlierClaimOnTheHoldingSlot,
         HoldsForASlotThatIsNotLeased,
+        HoldsForAnotherAttempt,
+        HoldsPastTheLease,
         WakesAControlHold,
         FindsHoldsOfEveryControl,
         FindsAHoldWhoseSuccessorIsDue,
@@ -127,7 +130,11 @@ public sealed class SignalInboxConformanceGateTests
         { Fault.ReturnsAnEarlierClaimForAHold, "decided control hold" },
         { Fault.ReturnsAnEarlierClaimForAHold, "live control hold" },
         { Fault.KeepsAnEarlierTimeoutOnTheHoldingSlot, "decided control hold" },
+        { Fault.KeepsAnEarlierClaimOnTheHoldingSlot, "decided control hold" },
+        { Fault.KeepsAnEarlierClaimOnTheHoldingSlot, "control hold transaction" },
         { Fault.HoldsForASlotThatIsNotLeased, "live control hold" },
+        { Fault.HoldsForAnotherAttempt, "live control hold" },
+        { Fault.HoldsPastTheLease, "live control hold" },
         { Fault.WakesAControlHold, "no wake of a control hold" },
         { Fault.FindsHoldsOfEveryControl, "control hold scan" },
         { Fault.FindsAHoldWhoseSuccessorIsDue, "control hold scan" },
@@ -265,6 +272,7 @@ public sealed class SignalInboxConformanceGateTests
     {
         private readonly List<InboxSignal> _shadowSignals = [];
         private readonly List<RunHold> _shadowHolds = [];
+        private readonly Dictionary<Guid, Guid> _claimsKeptBySuccessor = [];
         private readonly Dictionary<Guid, IReadOnlyList<InboxSignal>> _lastSeen = [];
         private readonly Dictionary<Guid, IReadOnlyList<RunHold>> _lastSeenHolds = [];
         private readonly HashSet<(DbTransaction, string)> _postedInTransaction = [];
@@ -424,6 +432,17 @@ public sealed class SignalInboxConformanceGateTests
                 case Fault.ReturnsAnEarlierClaimForAHold
                     when (await memory.ListSignalsAsync(request.WorkflowId, cancellationToken)).FirstOrDefault(s => s.ConsumedBy == request.SlotId) is { } claim:
                     return new WaitDecision.Claimed(claim);
+                case Fault.KeepsAnEarlierClaimOnTheHoldingSlot:
+                    lock (_shadowSignals)
+                    {
+                        _claimsKeptBySuccessor[request.Successor.JobId] = request.SlotId;
+                    }
+                    break;
+                case Fault.HoldsForAnotherAttempt when await memory.GetJobAsync(request.SlotId, cancellationToken) is { } leased:
+                    return await memory.HoldAsync(request with { Attempt = leased.Attempt }, now, inner, cancellationToken);
+                case Fault.HoldsPastTheLease
+                    when await memory.GetJobAsync(request.SlotId, cancellationToken) is { LeaseExpiry: { } expiry } && expiry <= now:
+                    return await memory.HoldAsync(request, expiry.AddTicks(-1), inner, cancellationToken);
                 case Fault.KeepsAnEarlierTimeoutOnTheHoldingSlot when _timedOut.Contains(request.SlotId):
                     await memory.EnqueueWorkflowAsync(
                         new WorkflowDefinition { WorkflowId = request.WorkflowId, Members = [request.Successor], IsAppend = true }, now,
@@ -514,6 +533,11 @@ public sealed class SignalInboxConformanceGateTests
                     {
                         return kept;
                     }
+                }
+                if (fault == Fault.KeepsAnEarlierClaimOnTheHoldingSlot)
+                {
+                    signals = [.. signals.Select(s =>
+                        s.ConsumedBy is { } by && _claimsKeptBySuccessor.TryGetValue(by, out var slot) ? s with { ConsumedBy = slot } : s)];
                 }
                 return [.. signals, .. _shadowSignals.Where(s => s.WorkflowId == workflowId)];
             }

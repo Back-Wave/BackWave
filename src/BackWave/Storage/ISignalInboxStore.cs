@@ -91,15 +91,16 @@ public interface ISignalInboxStore
     /// <summary>
     /// Holds the run at slot <see cref="ControlHoldRequest.SlotId"/> for a disable or a quarantine control,
     /// in one transaction of its own unless <paramref name="transaction"/> is supplied. In order: return the
-    /// hold the slot wrote before, whatever its reason; else, when the slot is not leased, hold nothing; else,
-    /// when the slot has a pending cancel, report the run ended; else append the successor and write a hold
-    /// with the request's reason and control. A signal the slot claimed before, or a timeout it got before,
-    /// passes to the successor in the same transaction, so the successor decides it when it runs the slot's
-    /// work after the hold, and no node runs on it while the run is held. When the successor exists already,
-    /// appended by an earlier attempt of the slot before it died or lost its lease, the hold moves it to the
-    /// request's due time instead, in the same transaction, so no worker takes it while the run is held. It is
-    /// gated on the holding slot, which is leased, so it has not started; one that an operator cancelled stays
-    /// cancelled. A post never moves the successor of such a hold. Only a lift or a release of its control does.
+    /// hold the slot wrote before, whatever its reason; else, when the slot is not leased by the request's
+    /// attempt with an unexpired lease, hold nothing; else, when the slot has a pending cancel, report the run
+    /// ended; else append the successor and write a hold with the request's reason and control. A signal the
+    /// slot claimed before, or a timeout it got before, passes to the successor in the same transaction, so the
+    /// successor decides it when it runs the slot's work after the hold, and no node runs on it while the run is
+    /// held. When the successor exists already, appended by an earlier attempt of the slot before it died or
+    /// lost its lease, the hold moves it to the request's due time instead, in the same transaction, so no
+    /// worker takes it while the run is held. It is gated on the holding slot, which is leased, so it has not
+    /// started; one that an operator cancelled stays cancelled. A post never moves the successor of such a
+    /// hold. Only a lift or a release of its control does.
     /// </summary>
     /// <param name="request">The holding slot, its successor, and the control that holds it.</param>
     /// <param name="now">The instant of the hold.</param>
@@ -111,9 +112,9 @@ public interface ISignalInboxStore
     /// <param name="cancellationToken">Cancels the request.</param>
     /// <returns>
     /// <see cref="WaitDecision.Held"/> with the new or earlier hold; <see cref="WaitDecision.NotLive"/> when the
-    /// slot has no earlier hold and is not leased; or <see cref="WaitDecision.RunEnded"/> when the workflow is
-    /// gone, the slot has a pending cancel, or the workflow was cancelled before the hold. Only a new hold
-    /// writes anything.
+    /// slot has no earlier hold and is not leased by the request's attempt with an unexpired lease; or
+    /// <see cref="WaitDecision.RunEnded"/> when the workflow is gone, the slot has a pending cancel, or the
+    /// workflow was cancelled before the hold. Only a new hold writes anything.
     /// </returns>
     /// <exception cref="ArgumentNullException"><paramref name="request"/> is null.</exception>
     /// <exception cref="ArgumentException">
@@ -291,6 +292,12 @@ public sealed record ControlHoldRequest
 
     /// <summary>The holding slot. Its decision is keyed by this id.</summary>
     public required Guid SlotId { get; init; }
+
+    /// <summary>
+    /// The attempt of the holding slot that asks. The hold holds nothing unless the slot is leased by this attempt
+    /// and its lease has not expired, so a stale attempt never moves a claim or a timeout away from a later one.
+    /// </summary>
+    public required int Attempt { get; init; }
 
     /// <summary>
     /// The slot that runs next when the hold is released: due far in the future, and gated on the holding
