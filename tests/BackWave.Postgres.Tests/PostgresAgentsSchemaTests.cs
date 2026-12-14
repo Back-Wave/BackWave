@@ -35,6 +35,15 @@ public sealed class PostgresAgentsSchemaTests
         Assert.Contains("table agent_timeouts", expected);
         Assert.Contains("table agent_controls", expected);
         Assert.Contains("table agent_control_epoch", expected);
+        Assert.Contains("table agent_audit", expected);
+        Assert.Contains("table agent_audit_run_attributes", expected);
+        Assert.Contains("table agent_audit_approvals", expected);
+        Assert.Contains("table agent_audit_holds", expected);
+        Assert.Contains("table agent_audit_exporters", expected);
+        Assert.Contains("table agent_audit_horizon", expected);
+        Assert.Contains("function agent_audit_register", expected);
+        Assert.Contains("function agent_audit_epoch_free", expected);
+        Assert.Contains("trigger agent_audit_register on agent_audit", expected);
         Assert.Equal(expected, await ObjectsAsync(dataSource, Schema));
     }
 
@@ -147,6 +156,61 @@ public sealed class PostgresAgentsSchemaTests
         Assert.Equal(1, await store.DeleteOrphanedControlsAsync());
         Assert.Null(await store.GetControlAsync(goneRun.ControlId));
         Assert.Equal(3, await store.ReadControlEpochAsync());
+    }
+
+    [Fact]
+    public async Task GovernanceAuditOperations_RunUnderTheConfiguredSchema_WithNoDefaultSchemaInTheDatabase()
+    {
+        await using var store = await StoreInAnEmptyDatabaseAsync();
+        var queue = "agents-schema";
+        Assert.Equal(EnqueueResult.Ok, await store.EnqueueAsync(new NewJob(Guid.NewGuid(), "agents-schema", "{}"u8.ToArray(), queue, T0), T0));
+        var slot = Assert.Single(await store.ClaimAsync(new ClaimRequest("w1", [queue], 1, TimeSpan.FromMinutes(5), T0)));
+        var runId = Guid.NewGuid();
+        var tenant = new RunAttribute("tenant", "acme");
+        var approval = Guid.NewGuid();
+        var allow = new GovernanceRecord
+        {
+            RecordId = GovernanceRecordIds.Derive(slot.JobId, GovernanceRecordKind.EffectDecision, slot.Attempt),
+            Kind = GovernanceRecordKind.EffectDecision,
+            RunId = runId,
+            ExecutionId = slot.JobId,
+            Attempt = slot.Attempt,
+            ActionId = slot.JobId,
+            Decision = GovernanceDecision.Allow,
+            ApprovalId = approval,
+            ControlEpoch = 0,
+            RunAttributes = [tenant],
+        };
+        var quarantine = new NewControl
+        {
+            ControlId = Guid.NewGuid(),
+            ScopeKind = ControlScopeKind.Level,
+            ScopeKey = "run",
+            ScopeValue = runId.ToString("D"),
+            Verb = ControlVerb.Quarantine,
+            Actor = "alice",
+            Reason = "incident",
+            AuditHold = new GovernanceHoldScope.Runs(tenant),
+        };
+
+        Assert.Equal(GovernanceWriteResult.Recorded, await store.RecordDecisionAsync(allow, T0));
+        Assert.Equal(allow.RecordId, Assert.Single(await store.ListOpenDispatchesAsync(slot.JobId, 0, 10)).Record.RecordId);
+        Assert.Equal(ControlApplyResult.Applied, await store.ApplyControlAsync(quarantine, null, T0));
+        Assert.Equal(ControlLiftResult.Lifted, await store.LiftControlAsync(quarantine.ControlId, "bob", null, T0));
+        Assert.Equal(T0, (await store.GetGovernanceHoldAsync(quarantine.ControlId))!.ReleasedAt);
+        var hold = new GovernanceHold { HoldId = Guid.NewGuid(), Scope = new GovernanceHoldScope.Capability("refund"), Actor = "alice", Reason = "audit" };
+        Assert.Equal(GovernanceHoldPlaceResult.Placed, await store.PlaceGovernanceHoldAsync(hold, T0));
+        Assert.Equal(GovernanceHoldReleaseResult.Released, await store.ReleaseGovernanceHoldAsync(hold.HoldId, "bob", T0));
+
+        var claim = await store.ClaimGovernanceExportAsync(new GovernanceExportClaimRequest("siem", "w1", 10, TimeSpan.FromSeconds(30), T0));
+        Assert.Equal(3, claim.Records.Count);
+        Assert.Equal(GovernanceExportReportResult.Applied, await store.ReportGovernanceExportAsync("siem", "w1", claim.Records[^1].Sequence, T0));
+        Assert.Equal(claim.Records[^1].Sequence, Assert.Single(await store.ListGovernanceExportersAsync()).Cursor);
+        Assert.Equal(3, (await store.ListGovernanceRecordsAsync(new GovernanceRecordQuery { Attributes = [tenant] })).Count);
+        Assert.Equal(OutcomeResult.Applied, await store.ReportOutcomeAsync(slot.JobId, "w1", slot.Attempt, new JobOutcome.Success(), T0));
+        Assert.Equal(3, await store.PurgeGovernanceRecordsAsync(T0.AddDays(1), 10));
+        Assert.True(await store.RemoveGovernanceExporterAsync("siem"));
+        Assert.Empty(await store.ListGovernanceRecordsAsync(new GovernanceRecordQuery()));
     }
 
     private static WaitRequest Wait(Guid workflowId, Guid slotId, string waitKey) => new()

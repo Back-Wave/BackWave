@@ -40,11 +40,11 @@ The three store files are large, so a file in this list may not have changes in 
 | `ClaimObserverDeliveriesAsync` (lock statement with `resolvedAboveCursor`, scan with `LIMIT` and the backoff break, the catch-up branch) and `TryReportObserverDeliveriesAsync` (outcome writes) in each store | `Claim` |
 | A second Observer's report or catch-up claim that calls `AdvanceCommitHorizonAsync` | `ReporterStart`, which starts a stand-in's horizon step at any moment |
 | `AdvanceCommitHorizonAsync` in each store: the row lock with SKIP LOCKED or READPAST, the read of P, the two probes, the skipped-lock fallback, the `UPDATE` | `Snap`, `Lock`, `ReadH`, `ProbePrev`, `ProbeCur`, `Decided` |
-| Postgres `observer_log_epoch_free`, SQL Server `APPLOCK_TEST`, Oracle `observer_log_epoch_free` | `EpochFree` |
+| Postgres `observer_log_epoch_free` and `agent_audit_epoch_free`, SQL Server `APPLOCK_TEST`, Oracle `observer_log_epoch_free` | `EpochFree` |
 | `AdvanceObserverCursorAsync` in each store: the block query, the target query, dead letters, the `observer_deliveries` delete, the cursor update, the commit | `Sweep` (and `Block`, `Target`, `Finish` for the no-horizon mutant) |
-| `IGovernanceAuditStore.ClaimGovernanceExportAsync` (`src/BackWave/Storage/IGovernanceAuditStore.cs`): the exporter row lock and the horizon step on `agent_audit_horizon`. No SQL adapter has it yet; each SQL slice must run the claim in this order | `ExportClaim`, then the horizon actions |
+| `IGovernanceAuditStore.ClaimGovernanceExportAsync` (`src/BackWave/Storage/IGovernanceAuditStore.cs`): the exporter row lock and the horizon step on `agent_audit_horizon`. Postgres runs it in this order in `PostgresJobStore.GovernanceAudit.cs` (the exporter upsert, then `AdvanceCommitHorizonAsync` with `AuditHorizon`); each other SQL slice must too | `ExportClaim`, then the horizon actions |
 | The claim's scan at or below the horizon, the sink's export, and `ReportGovernanceExportAsync` of the one worker that holds the lease. The lease and the fence are not modeled | `ExportFinish` |
-| The registration of every `agent_audit` insert on `agent_audit_horizon`'s epoch | `Register`, as for `job_transitions` |
+| The registration of every `agent_audit` insert on `agent_audit_horizon`'s epoch: Postgres `Schema/0007_agents.sql` `agent_audit_register` trigger | `Register`, as for `job_transitions` |
 
 Each action's comment in the spec cites the file and line it models, and says why a fold of several statements into one action loses no order.
 

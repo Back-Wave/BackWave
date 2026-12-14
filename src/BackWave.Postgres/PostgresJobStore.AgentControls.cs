@@ -1,5 +1,4 @@
 using System.Data.Common;
-using System.Text;
 using BackWave.Storage;
 using Npgsql;
 
@@ -49,12 +48,7 @@ public sealed partial class PostgresJobStore : IAgentControlStore
             """,
             connection, transaction))
         {
-            var (holdKind, holdKey, holdValue) = control.AuditHold switch
-            {
-                GovernanceHoldScope.Runs runs => ((int?)0, runs.Attribute.Key, runs.Attribute.Value),
-                GovernanceHoldScope.Capability capability => (1, capability.Name, null),
-                _ => ((int?)null, (string?)null, (string?)null),
-            };
+            (int? Kind, string? Key, string? Value) hold = control.AuditHold is { } scope ? HoldScopeColumns(scope) : (null, null, null);
             Guid? scopeId = control.ScopeKind == ControlScopeKind.Level && Guid.TryParse(control.ScopeValue, out var id) ? id : null;
             insert.Parameters.AddWithValue("controlId", control.ControlId);
             insert.Parameters.AddWithValue("scopeKind", (int)control.ScopeKind);
@@ -65,14 +59,21 @@ public sealed partial class PostgresJobStore : IAgentControlStore
             insert.Parameters.AddWithValue("capability", (object?)control.Capability ?? DBNull.Value);
             insert.Parameters.AddWithValue("actor", control.Actor);
             insert.Parameters.AddWithValue("reason", control.Reason);
-            insert.Parameters.AddWithValue("auditHoldKind", (object?)holdKind ?? DBNull.Value);
-            insert.Parameters.AddWithValue("auditHoldKey", (object?)holdKey ?? DBNull.Value);
-            insert.Parameters.AddWithValue("auditHoldValue", (object?)holdValue ?? DBNull.Value);
+            insert.Parameters.AddWithValue("auditHoldKind", (object?)hold.Kind ?? DBNull.Value);
+            insert.Parameters.AddWithValue("auditHoldKey", (object?)hold.Key ?? DBNull.Value);
+            insert.Parameters.AddWithValue("auditHoldValue", (object?)hold.Value ?? DBNull.Value);
             insert.Parameters.AddWithValue("runId", (object?)control.RunId ?? DBNull.Value);
             insert.Parameters.AddWithValue("createdAt", now.UtcTicks);
             insert.Parameters.AddWithValue("epoch", epoch);
             if (await insert.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false) == 1)
             {
+                await InsertGovernanceRecordsAsync(
+                    connection, transaction, [ControlChangeRecords.Of(Applied(control, now, epoch), epoch)], now, cancellationToken)
+                    .ConfigureAwait(false);
+                if (AuditHoldOf(control) is { } auditHold)
+                {
+                    await TryPlaceHoldAsync(connection, transaction, auditHold, now, cancellationToken).ConfigureAwait(false);
+                }
                 return (ControlApplyResult.Applied, true);
             }
         }
@@ -96,28 +97,43 @@ public sealed partial class PostgresJobStore : IAgentControlStore
         NpgsqlConnection connection, NpgsqlTransaction transaction, Guid controlId, string actor, DateTimeOffset now,
         CancellationToken cancellationToken)
     {
-        await MoveControlEpochAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
-        await using var lift = Cmd(
-            """
-            WITH lifted AS (
-                UPDATE backwave.agent_controls SET lifted_at = @now, lifted_by = @actor
-                WHERE control_id = @controlId AND lifted_at IS NULL
-                RETURNING 1
+        var epoch = await MoveControlEpochAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
+        ControlRow? lifted = null;
+        long rows;
+        await using (var lift = Cmd(
+            $"""
+            WITH c AS (
+                UPDATE backwave.agent_controls c SET lifted_at = @now, lifted_by = @actor
+                WHERE c.control_id = @controlId AND c.lifted_at IS NULL
+                RETURNING c.*
             )
-            SELECT (SELECT count(*) FROM lifted), (SELECT count(*) FROM backwave.agent_controls WHERE control_id = @controlId)
+            SELECT (SELECT count(*) FROM backwave.agent_controls WHERE control_id = @controlId), {ControlColumns}
+            FROM (SELECT 1) one LEFT JOIN c ON true
             """,
-            connection, transaction);
-        lift.Parameters.AddWithValue("controlId", controlId);
-        lift.Parameters.AddWithValue("actor", actor);
-        lift.Parameters.AddWithValue("now", now.UtcTicks);
-        await using var reader = await lift.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-        await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
-        return (reader.GetInt64(0), reader.GetInt64(1)) switch
+            connection, transaction))
         {
-            (1, _) => (ControlLiftResult.Lifted, true),
-            (_, 1) => (ControlLiftResult.AlreadyLifted, false),
-            _ => (ControlLiftResult.NotFound, false),
-        };
+            lift.Parameters.AddWithValue("controlId", controlId);
+            lift.Parameters.AddWithValue("actor", actor);
+            lift.Parameters.AddWithValue("now", now.UtcTicks);
+            await using var reader = await lift.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+            await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+            rows = reader.GetInt64(0);
+            if (!reader.IsDBNull(1))
+            {
+                lifted = ReadControl(reader, first: 1);
+            }
+        }
+        if (lifted is null)
+        {
+            return (rows == 1 ? ControlLiftResult.AlreadyLifted : ControlLiftResult.NotFound, false);
+        }
+        await InsertGovernanceRecordsAsync(
+            connection, transaction, [ControlChangeRecords.Of(lifted, epoch, actor)], now, cancellationToken).ConfigureAwait(false);
+        if (lifted.AuditHold is not null)
+        {
+            await ReleaseHoldAsync(connection, transaction, controlId, actor, now, cancellationToken).ConfigureAwait(false);
+        }
+        return (ControlLiftResult.Lifted, true);
     }
 
     /// <inheritdoc/>
@@ -178,7 +194,7 @@ public sealed partial class PostgresJobStore : IAgentControlStore
             """
             DELETE FROM backwave.agent_controls c
             WHERE c.scope_id IS NOT NULL
-              AND (c.audit_hold_kind IS NULL OR c.lifted_at IS NOT NULL)
+              AND NOT EXISTS (SELECT 1 FROM backwave.agent_audit_holds h WHERE h.hold_id = c.control_id AND h.released_at IS NULL)
               AND CASE c.scope_key
                   WHEN 'run' THEN NOT EXISTS (
                       SELECT 1 FROM backwave.agent_run_attributes a WHERE a.key = @runKey AND a.value = c.scope_value)
@@ -293,10 +309,7 @@ public sealed partial class PostgresJobStore : IAgentControlStore
         Capability = reader.IsDBNull(first + 5) ? null : reader.GetString(first + 5),
         Actor = reader.GetString(first + 6),
         Reason = reader.GetString(first + 7),
-        AuditHold = reader.IsDBNull(first + 8) ? null
-            : reader.GetInt32(first + 8) == 0
-                ? new GovernanceHoldScope.Runs(new RunAttribute(reader.GetString(first + 9), reader.GetString(first + 10)))
-                : new GovernanceHoldScope.Capability(reader.GetString(first + 9)),
+        AuditHold = reader.IsDBNull(first + 8) ? null : ReadHoldScope(reader, first + 8),
         RunId = reader.IsDBNull(first + 11) ? null : reader.GetGuid(first + 11),
         CreatedAt = Instant(reader.GetInt64(first + 12)),
         Epoch = reader.GetInt64(first + 13),
@@ -338,51 +351,4 @@ public sealed partial class PostgresJobStore : IAgentControlStore
         AuditHold = row.AuditHold,
         RunId = row.RunId,
     };
-
-    private void RequireWritable(GovernanceRecord record)
-    {
-        var bounds = _options.Bounds;
-        if (record.Detail is { Length: var length } && length > bounds.MaxGovernanceDetailBytes)
-        {
-            throw new ArgumentException(
-                $"The detail of governance record {record.RecordId} is {length} bytes, more than the MaxGovernanceDetailBytes bound of {bounds.MaxGovernanceDetailBytes}.",
-                nameof(record));
-        }
-        if (new[] { record.Actor, record.Subject, record.Agent, record.Deployment, record.Capability, record.Effect, record.Resource,
-                record.PolicyVersion, record.Outcome, record.ReasonCode, record.ActionHash }.FirstOrDefault(t => t?.Length > bounds.MaxGovernanceTextLength) is { } text)
-        {
-            throw new ArgumentException(
-                $"Governance record {record.RecordId} has a text field of {text.Length} characters, more than the MaxGovernanceTextLength bound of {bounds.MaxGovernanceTextLength}.",
-                nameof(record));
-        }
-    }
-
-    private void RequireWritable(GovernanceHold hold)
-    {
-        var bounds = _options.Bounds;
-        RequireActor(hold.Actor, $"hold {hold.HoldId}");
-        if (hold.Scope is GovernanceHoldScope.Capability { Name.Length: var length } && length > bounds.MaxGovernanceTextLength)
-        {
-            throw new ArgumentException(
-                $"The capability of hold {hold.HoldId} is {length} characters, more than the MaxGovernanceTextLength bound of {bounds.MaxGovernanceTextLength}.",
-                nameof(hold));
-        }
-        if (Encoding.UTF8.GetByteCount(hold.Reason) is var bytes && bytes > bounds.MaxGovernanceDetailBytes)
-        {
-            throw new ArgumentException(
-                $"The reason of hold {hold.HoldId} is {bytes} bytes, more than the MaxGovernanceDetailBytes bound of {bounds.MaxGovernanceDetailBytes}.",
-                nameof(hold));
-        }
-    }
-
-    private void RequireActor(string actor, string what)
-    {
-        ArgumentException.ThrowIfNullOrEmpty(actor);
-        if (actor.Length > _options.Bounds.MaxGovernanceTextLength)
-        {
-            throw new ArgumentException(
-                $"The actor of {what} is {actor.Length} characters, more than the MaxGovernanceTextLength bound of {_options.Bounds.MaxGovernanceTextLength}.",
-                nameof(actor));
-        }
-    }
 }

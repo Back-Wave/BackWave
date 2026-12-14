@@ -3669,7 +3669,7 @@ public sealed partial class PostgresJobStore : IJobStore, IWakeUpHintSource, IAs
         NpgsqlConnection connection, NpgsqlTransaction transaction, string observerId, long cursor,
         int[] states, string? wireName, string? queue, DateTimeOffset now, CancellationToken cancellationToken)
     {
-        if (await AdvanceCommitHorizonAsync(connection, transaction, cancellationToken).ConfigureAwait(false)
+        if (await AdvanceCommitHorizonAsync(connection, transaction, ObserverLogHorizon, cancellationToken).ConfigureAwait(false)
             is not { } horizon)
         {
             return;
@@ -3778,37 +3778,49 @@ public sealed partial class PostgresJobStore : IJobStore, IWakeUpHintSource, IAs
         }
     }
 
-    private async Task<long?> AdvanceCommitHorizonAsync(
-        NpgsqlConnection connection, NpgsqlTransaction transaction, CancellationToken cancellationToken)
+    private static readonly CommitHorizonLog ObserverLogHorizon = new(
+        "observer_log_horizon", "SELECT COALESCE(MAX(position), 0) FROM backwave.job_transitions", "observer_log_epoch_free");
+
+    // A commit horizon: its one row, the statement that reads the highest visible position of the log it
+    // covers, and the function that probes an epoch's registration locks.
+    private sealed record CommitHorizonLog(string Row, string MaxPosition, string EpochFree)
     {
         // Every part of one statement reads the snapshot taken when it starts, so P is fixed before a probe
         // runs. The probes sit above the locked row, so they run on its epoch, after the lock.
+        public string Step { get; } =
+            $"""
+            WITH locked AS (
+                SELECT epoch, candidate_pos, horizon_pos FROM backwave.{Row}
+                WHERE id = 1
+                FOR UPDATE SKIP LOCKED)
+            SELECT h.horizon_pos, l.epoch, l.candidate_pos, l.horizon_pos,
+                   ({MaxPosition}),
+                   CASE WHEN l.epoch IS NOT NULL THEN backwave.{EpochFree}(1 - l.epoch) END,
+                   CASE WHEN l.epoch IS NOT NULL THEN backwave.{EpochFree}(l.epoch) END
+            FROM backwave.{Row} h
+            LEFT JOIN locked l ON true
+            WHERE h.id = 1
+            """;
+
+        public string Write { get; } =
+            $"UPDATE backwave.{Row} SET epoch = @epoch, candidate_pos = @candidate, horizon_pos = @horizon WHERE id = 1";
+    }
+
+    private async Task<long?> AdvanceCommitHorizonAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, CommitHorizonLog log, CancellationToken cancellationToken)
+    {
         CommitHorizon state;
         long maxPosition;
         bool previousFree;
         bool currentFree;
-        await using (var step = Cmd(
-            """
-            WITH locked AS (
-                SELECT epoch, candidate_pos, horizon_pos FROM backwave.observer_log_horizon
-                WHERE id = 1
-                FOR UPDATE SKIP LOCKED)
-            SELECT h.horizon_pos, l.epoch, l.candidate_pos, l.horizon_pos,
-                   (SELECT COALESCE(MAX(position), 0) FROM backwave.job_transitions),
-                   CASE WHEN l.epoch IS NOT NULL THEN backwave.observer_log_epoch_free(1 - l.epoch) END,
-                   CASE WHEN l.epoch IS NOT NULL THEN backwave.observer_log_epoch_free(l.epoch) END
-            FROM backwave.observer_log_horizon h
-            LEFT JOIN locked l ON true
-            WHERE h.id = 1
-            """,
-            connection, transaction))
+        await using (var step = Cmd(log.Step, connection, transaction))
         {
             await using var reader = await step.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
             if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
                 Invariant.Degrade(
                     _logger, InvariantTrigger.GuaranteedRowAbsent,
-                    "The Commit Horizon row is missing; the schema migration seeds it and nothing deletes it.");
+                    $"The commit horizon row of {log.Row} is missing; the schema migration seeds it and nothing deletes it.");
                 return null;
             }
             if (reader.IsDBNull(1))
@@ -3825,10 +3837,7 @@ public sealed partial class PostgresJobStore : IJobStore, IWakeUpHintSource, IAs
         var next = state.Advance(maxPosition, previousFree, currentFree);
         if (next != state)
         {
-            await using var write = Cmd(
-                "UPDATE backwave.observer_log_horizon " +
-                "SET epoch = @epoch, candidate_pos = @candidate, horizon_pos = @horizon WHERE id = 1",
-                connection, transaction);
+            await using var write = Cmd(log.Write, connection, transaction);
             write.Parameters.AddWithValue("epoch", (short)next.Epoch);
             write.Parameters.AddWithValue("candidate", (object?)next.Candidate ?? DBNull.Value);
             write.Parameters.AddWithValue("horizon", next.Horizon);

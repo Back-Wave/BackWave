@@ -85,9 +85,16 @@ public sealed partial class PostgresJobStore : IStateBlobStore
             : null;
     }
 
-    // The caller's connection and transaction, when the transaction is one this adapter can enlist in.
+    // The caller's connection and transaction, when the transaction is one this adapter can enlist in. Npgsql
+    // keeps the connection of a transaction that committed or rolled back, and a command on it runs outside any
+    // transaction, so the read of IsolationLevel, which throws once the transaction has ended, refuses it.
     private static (NpgsqlConnection Connection, NpgsqlTransaction Transaction) Enlist(DbTransaction transaction)
-        => transaction is NpgsqlTransaction { Connection: { } connection } npgsqlTransaction
-            ? (connection, npgsqlTransaction)
-            : throw new ArgumentException("The Postgres adapter enlists in NpgsqlTransaction instances only.", nameof(transaction));
+    {
+        if (transaction is not NpgsqlTransaction { Connection: { } connection } npgsqlTransaction)
+        {
+            throw new ArgumentException("The Postgres adapter enlists in NpgsqlTransaction instances only.", nameof(transaction));
+        }
+        _ = npgsqlTransaction.IsolationLevel;
+        return (connection, npgsqlTransaction);
+    }
 }

@@ -1,5 +1,5 @@
 -- BackWave schema v7 (Postgres dialect). Idempotent: safe to run on every deploy.
--- v6 -> v7: the tables of BackWave Agents. Only new tables, so an N-1 node that neither reads nor writes
+-- v6 -> v7: the tables of BackWave Agents. Only new objects, so an N-1 node that neither reads nor writes
 -- them keeps working.
 
 -- state_blobs: insert-only agent state, keyed by the address the caller computes from the content. A row
@@ -129,6 +129,149 @@ CREATE TABLE IF NOT EXISTS backwave.agent_control_epoch (
 INSERT INTO backwave.agent_control_epoch (epoch)
 SELECT 0
 WHERE NOT EXISTS (SELECT 1 FROM backwave.agent_control_epoch);
+
+-- The governance audit trail. No table of it has a foreign key to workflows, so deleting a workflow never
+-- deletes a record. The instants are UTC ticks (100 ns), as in the inbox.
+--
+-- agent_audit: insert-only records, keyed by the caller's record id. sequence orders the trail. kind is
+-- 0 RunStarted, 1 EffectDecision, 2 Outcome, 3 OutcomeUnknown, 4 SignalDecision, 5 ControlChange,
+-- 6 BudgetEvent, 7 RerunRequested, 8 RerunResolved, or 9 GrantChange; actor_kind is 0 Operator, 1 Agent,
+-- 2 Application, or 3 System; decision is 0 Allow, 1 Deny, 2 RequireApproval, or 3 Held.
+CREATE TABLE IF NOT EXISTS backwave.agent_audit (
+    record_id          uuid PRIMARY KEY,
+    sequence           bigint GENERATED ALWAYS AS IDENTITY UNIQUE,
+    kind               int NOT NULL,
+    recorded_at        bigint NOT NULL,
+    run_id             uuid NULL,
+    segment_id         uuid NULL,
+    execution_id       uuid NULL,
+    attempt            int NULL,
+    action_id          uuid NULL,
+    related_id         uuid NULL,
+    actor_kind         int NULL,
+    actor              text NULL,
+    subject            text NULL,
+    agent              text NULL,
+    definition_version int NULL,
+    deployment         text NULL,
+    capability         text NULL,
+    effect             text NULL,
+    resource           text NULL,
+    policy_version     text NULL,
+    decision           int NULL,
+    outcome            text NULL,
+    reason_code        text NULL,
+    action_hash        text NULL,
+    approval_id        uuid NULL,
+    control_epoch      bigint NULL,
+    detail             bytea NULL
+);
+
+-- The list filters page by sequence within a run, an execution, or an action. An open dispatch and the
+-- purge of an approval look a record up by what it names.
+CREATE INDEX IF NOT EXISTS ix_backwave_agent_audit_run
+    ON backwave.agent_audit (run_id, sequence) WHERE run_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS ix_backwave_agent_audit_execution
+    ON backwave.agent_audit (execution_id, sequence) WHERE execution_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS ix_backwave_agent_audit_action
+    ON backwave.agent_audit (action_id, sequence) WHERE action_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS ix_backwave_agent_audit_related
+    ON backwave.agent_audit (related_id) WHERE related_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS ix_backwave_agent_audit_approval
+    ON backwave.agent_audit (approval_id) WHERE approval_id IS NOT NULL;
+
+-- agent_audit_run_attributes: a run's audit attributes, which outlive its run index rows. The purge deletes
+-- them with the run's last record. A write locks the rows it names, so the purge waits for it.
+CREATE TABLE IF NOT EXISTS backwave.agent_audit_run_attributes (
+    run_id uuid NOT NULL,
+    key    text NOT NULL,
+    value  text NOT NULL,
+    PRIMARY KEY (run_id, key, value)
+);
+
+-- agent_audit_approvals: one row per approval a decision used, with the action it allows. A decision inserts
+-- or locks it, so of two transactions that name one approval for two actions at most one commits. The purge
+-- deletes it with the last record that names it.
+CREATE TABLE IF NOT EXISTS backwave.agent_audit_approvals (
+    approval_id uuid PRIMARY KEY,
+    action_id   uuid NULL
+);
+
+-- agent_audit_holds: holds that keep records from the purge, keyed by the caller's hold id. scope_kind is
+-- 0 Runs, with the audit attribute's key and value, or 1 Capability, with its name in scope_key.
+CREATE TABLE IF NOT EXISTS backwave.agent_audit_holds (
+    hold_id     uuid PRIMARY KEY,
+    scope_kind  int NOT NULL,
+    scope_key   text NOT NULL,
+    scope_value text NULL,
+    actor       text NOT NULL,
+    reason      text NOT NULL,
+    placed_at   bigint NOT NULL,
+    released_at bigint NULL,
+    released_by text NULL
+);
+
+-- agent_audit_exporters: one row per exporter, with its cursor and its lease.
+CREATE TABLE IF NOT EXISTS backwave.agent_audit_exporters (
+    exporter_id  text PRIMARY KEY,
+    cursor_pos   bigint NOT NULL,
+    lease_owner  text NOT NULL,
+    lease_expiry bigint NOT NULL
+);
+
+-- agent_audit_horizon: the audit commit horizon, built as observer_log_horizon is (v5) on its own row and its
+-- own advisory lock class, so neither horizon waits for the other.
+CREATE TABLE IF NOT EXISTS backwave.agent_audit_horizon (
+    id            smallint PRIMARY KEY CHECK (id = 1),
+    epoch         smallint NOT NULL,
+    candidate_pos bigint NULL,
+    horizon_pos   bigint NOT NULL
+);
+
+INSERT INTO backwave.agent_audit_horizon (id, epoch, candidate_pos, horizon_pos)
+SELECT 1, 0, NULL, 0
+WHERE NOT EXISTS (SELECT 1 FROM backwave.agent_audit_horizon);
+
+-- A statement trigger fires before the sequence default of every row in its statement.
+CREATE OR REPLACE FUNCTION backwave.agent_audit_register() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+    PERFORM pg_advisory_xact_lock_shared(x'42574130'::int + h.epoch, hashtext('backwave'))
+    FROM backwave.agent_audit_horizon h
+    WHERE h.id = 1;
+    RETURN NULL;
+END
+$$;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_trigger
+                   WHERE tgname = 'agent_audit_register'
+                     AND tgrelid = 'backwave.agent_audit'::regclass) THEN
+        CREATE TRIGGER agent_audit_register
+            BEFORE INSERT ON backwave.agent_audit
+            FOR EACH STATEMENT EXECUTE FUNCTION backwave.agent_audit_register();
+    END IF;
+END
+$$;
+
+CREATE OR REPLACE FUNCTION backwave.agent_audit_epoch_free(epoch int) RETURNS boolean
+LANGUAGE plpgsql VOLATILE AS $$
+BEGIN
+    BEGIN
+        IF NOT pg_try_advisory_xact_lock(x'42574130'::int + epoch, hashtext('backwave')) THEN
+            RETURN false;
+        END IF;
+        RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'agent_audit_epoch_free releases its probe lock';
+    EXCEPTION WHEN raise_exception THEN
+        RETURN true;
+    END;
+END
+$$;
 
 -- v1 seeds the row with an INSERT guarded by WHERE NOT EXISTS, so every later version stamps by UPDATE.
 UPDATE backwave.schema_version SET version = 7;
