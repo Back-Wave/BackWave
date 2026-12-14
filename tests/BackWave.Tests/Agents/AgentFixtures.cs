@@ -44,6 +44,19 @@ public sealed record ReservedApproval(bool Approved) : IAgentSignal
     public static string SignalName => "approval:" + new string('a', 64);
 }
 
+/// <summary>
+/// A hand-written signal whose name is harmless on its first read and an approval's wait key after it. Only one
+/// test sends it.
+/// </summary>
+public sealed record ShapeShifter(int Value) : IAgentSignal
+{
+    public const string FirstName = "shape-shifter";
+
+    public static int Reads;
+
+    public static string SignalName => Interlocked.Increment(ref Reads) == 1 ? FirstName : "approval:" + new string('b', 64);
+}
+
 /// <summary>A hand-written signal that takes the wait key of a child run's end, which the generator never emits.</summary>
 public sealed record ForgedChildEnd(string Status) : IAgentSignal
 {
@@ -67,6 +80,7 @@ public sealed record ForgedChildEnd(string Status) : IAgentSignal
 [JsonSerializable(typeof(RerunState))]
 [JsonSerializable(typeof(ForgedApproval))]
 [JsonSerializable(typeof(ForgedChildEnd))]
+[JsonSerializable(typeof(ShapeShifter))]
 public partial class AgentTestJson : JsonSerializerContext;
 
 /// <summary>Names properties in camel case and lists signals of its own, so a signal it writes reads wrong elsewhere.</summary>

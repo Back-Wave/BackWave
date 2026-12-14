@@ -241,6 +241,25 @@ public sealed class AgentBudgetTests
     }
 
     [Fact]
+    public async Task AStoreErrorAtTheExpiryOfUnusedAnswers_AfterAnApprovedSpend_LeavesNoReservationAndNoOpenDispatch()
+    {
+        var (host, runId, approval) = await AwaitingApprovalAsync(100_000);
+        Assert.Equal(AgentApprovalResult.Posted, await host.Agents.ApproveAsync(runId, approval.ActionHash, "bob"));
+        var failing = new AgentHoldTests.HookedHoldStore(host.Harness.Store)
+        {
+            AroundExpire = _ => throw new InvalidOperationException("the signal inbox is unreachable"),
+        };
+
+        var error = await Record.ExceptionAsync(() => host.RunAttemptWithoutOutcomeAsync("w1", store: failing));
+
+        Assert.Single(host.Ledger.Calls);
+        var budget = (await BudgetAsync(host, BudgetRules.RunKey(runId, Cents)))!;
+        Assert.Equal((50_000L, 0L), (budget.Consumed, budget.Reserved));
+        Assert.Empty(await host.Harness.Store.ListOpenDispatchesAsync(null, 0, 10));
+        Assert.Null(error);
+    }
+
+    [Fact]
     public async Task ARetryAfterACrash_ReservesAgain_SoItNeverSpendsPastAHardBudget()
     {
         var host = new AgentTestHost(governance: Spending(), agentOptions: ForRefunder(o => o.Budget(Cents, BudgetMode.Hard, 4_000)));

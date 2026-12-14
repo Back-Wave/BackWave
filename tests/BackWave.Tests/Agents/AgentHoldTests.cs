@@ -803,6 +803,7 @@ public sealed class AgentHoldTests
     /// <summary>
     /// The In-Memory store, with a hook around every control hold, so a test can commit a lift on either side of it,
     /// a hook around every signal post, so a test can end a wait between an answer's checks and its post,
+    /// a hook around every signal expiry, so a test can fail it or open a later round of an approval just before it,
     /// a hook around every append, so a test can run a retry before a stale attempt appends, a hook around every run
     /// continuation, so a test can kill a roll-over on either side of its commit, a hook around every budget set,
     /// so a test can commit a roll-over between the operator's read of the run and its set, a hook around every wait
@@ -899,6 +900,8 @@ public sealed class AgentHoldTests
 
         public Func<Func<Task<SignalPostResult>>, Task<SignalPostResult>> AroundPost { get; init; } = post => post();
 
+        public Func<Func<Task<int>>, Task<int>> AroundExpire { get; init; } = expire => expire();
+
         public new async ValueTask<WorkflowEnqueueResult> EnqueueWorkflowAsync(
             WorkflowDefinition workflow, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
             => await AroundAppend(() => inner.EnqueueWorkflowAsync(workflow, now, transaction, cancellationToken).AsTask());
@@ -953,10 +956,10 @@ public sealed class AgentHoldTests
             CancellationToken cancellationToken = default)
             => inner.DenySignalAsync(workflowId, slotId, signalId, now, transaction, cancellationToken);
 
-        public ValueTask<int> ExpireSignalsAsync(
+        public async ValueTask<int> ExpireSignalsAsync(
             Guid runId, string waitKey, long throughSequence, DateTimeOffset now, DbTransaction? transaction = null,
             CancellationToken cancellationToken = default)
-            => inner.ExpireSignalsAsync(runId, waitKey, throughSequence, now, transaction, cancellationToken);
+            => await AroundExpire(() => inner.ExpireSignalsAsync(runId, waitKey, throughSequence, now, transaction, cancellationToken).AsTask());
 
         public ValueTask<IReadOnlyList<InboxSignal>> ListSignalsAsync(Guid workflowId, CancellationToken cancellationToken = default)
             => inner.ListSignalsAsync(workflowId, cancellationToken);
