@@ -404,10 +404,11 @@ public abstract partial class ConformanceSuite
     }
 
     /// <summary>
-    /// Certifies what goes with a run. The purge that deletes a run's workflow deletes its run-scoped budgets,
-    /// the ones whose terms name that workflow, and its reservations, so their bounds no longer count and the
-    /// reservations are NotFound and never reclaimed. Definition, attribute, and global budgets, and the run
-    /// budgets of other runs, stay with what they consumed.
+    /// Certifies what goes with a run. The purge that deletes a run's workflow first charges each of its
+    /// reservations that is still reserved at its bound, as the reclaim would, so a shared budget never loses
+    /// what a dead attempt may have spent. It then deletes the run-scoped budgets, the ones whose terms name that
+    /// workflow, and the reservations, which are NotFound and never reclaimed. Definition, attribute, and global
+    /// budgets, and the run budgets of other runs, stay with what they consumed.
     /// </summary>
     [Fact]
     public async Task Clause_5_20_Budgets_ThePurgeOfARun_DeletesItsRunBudgetsAndReservations_AndKeepsTheRest()
@@ -443,12 +444,12 @@ public abstract partial class ConformanceSuite
         Assert.NotNull(await store.GetWorkflowAsync(otherRun));
         var kept = await budgets.GetBudgetsAsync([.. lines.Append(otherRunBudget).Select(b => b.BudgetKey)]);
         Assert.Equal(
-            [(attribute.BudgetKey, 4L, 0L), (definition.BudgetKey, 4L, 0L), (global.BudgetKey, 4L, 0L), (otherRunBudget.BudgetKey, 0L, 0L)],
+            [(attribute.BudgetKey, 9L, 0L), (definition.BudgetKey, 9L, 0L), (global.BudgetKey, 9L, 0L), (otherRunBudget.BudgetKey, 0L, 0L)],
             kept.Select(r => (r.BudgetKey, r.Consumed, r.Reserved)));
         Assert.Equal(BudgetCloseResult.NotFound, await budgets.SettleAsync(open.ReservationId, 1));
         Assert.Equal(BudgetCloseResult.NotFound, await budgets.ReleaseAsync(open.ReservationId));
         Assert.Equal(0, await budgets.ReclaimAsync(T0.AddDays(2), 32));
-        Assert.Equal((4L, 0L), await SpendAsync(budgets, definition));
+        Assert.Equal((9L, 0L), await SpendAsync(budgets, definition));
     }
 
     /// <summary>

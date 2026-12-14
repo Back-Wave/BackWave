@@ -40,6 +40,7 @@ public sealed class BudgetsConformanceGateTests
         PurgesEveryBudget,
         KeepsRunBudgetsAfterThePurge,
         KeepsTheReservationsOfAPurgedRun,
+        PurgeDropsTheReservedBounds,
         DropsTheDecision,
         RecordsTheDecisionOfADenial,
         IgnoresTheEpoch,
@@ -97,6 +98,7 @@ public sealed class BudgetsConformanceGateTests
         { Fault.PurgesEveryBudget, "purge" },
         { Fault.KeepsRunBudgetsAfterThePurge, "purge" },
         { Fault.KeepsTheReservationsOfAPurgedRun, "purge" },
+        { Fault.PurgeDropsTheReservedBounds, "purge" },
         { Fault.DropsTheDecision, "decision" },
         { Fault.RecordsTheDecisionOfADenial, "decision" },
         { Fault.IgnoresTheEpoch, "decision" },
@@ -447,6 +449,9 @@ public sealed class BudgetsConformanceGateTests
                             break;
                         case Fault.KeepsTheReservationsOfAPurgedRun when left is not null && row.Reserved > left.Reserved:
                             _extraReserved[row.BudgetKey] = _extraReserved.GetValueOrDefault(row.BudgetKey) + row.Reserved - left.Reserved;
+                            break;
+                        case Fault.PurgeDropsTheReservedBounds when left is not null:
+                            _extraConsumed[row.BudgetKey] = _extraConsumed.GetValueOrDefault(row.BudgetKey) - (left.Consumed - row.Consumed);
                             break;
                     }
                 }
