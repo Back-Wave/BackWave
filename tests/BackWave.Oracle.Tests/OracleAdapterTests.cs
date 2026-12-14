@@ -179,6 +179,33 @@ public sealed class OracleAdapterTests
         Assert.Equal(Jobs, counts.Single(c => c.Queue == "default" && c.State == expected).Count);
     }
 
+    // One expiry sweep takes up to the Worker Group's MaxClaimBatch, which nothing caps, so the ended set
+    // can pass the 1,000-expression limit of one IN list (ORA-01795). The sweep's writes ride JSON_TABLE;
+    // the list that trips is the parent lookup, which bound one id per ended job. 1,200 jobs trips it.
+    [Fact]
+    public async Task ExpireLeases_EndsMoreJobsThanOneInListHoldsExpressionsFor()
+    {
+        const int Jobs = 1_200;
+        var store = await OracleTestDatabase.CreateFreshStoreAsync();
+        for (var i = 0; i < Jobs; i++)
+        {
+            await store.EnqueueAsync(Job(), T0);
+        }
+        var held = 0;
+        while (held < Jobs)
+        {
+            var claimed = await store.ClaimAsync(new ClaimRequest("w", ["default"], Jobs, TimeSpan.FromSeconds(1), T0));
+            Assert.NotEmpty(claimed);
+            held += claimed.Count;
+        }
+        var disposition = new RetryPolicy { MaxAttempts = 1 }.ToDisposition();
+
+        Assert.Equal(Jobs, await store.ExpireLeasesAsync(T0.AddSeconds(2), Jobs, ["default"], disposition));
+
+        var counts = await store.CountJobsAsync();
+        Assert.Equal(Jobs, counts.Single(c => c.Queue == "default" && c.State == JobState.DeadLettered).Count);
+    }
+
     // A workflow's member set has no ceiling, so a graph read can pass the 1,000-expression limit of one
     // IN list on Oracle before 23ai (ORA-01795). The AddIdList guard makes that limit hold on every Oracle
     // version, so this fails before the fix on the 23ai CI image too. The enqueue inserts members one at
