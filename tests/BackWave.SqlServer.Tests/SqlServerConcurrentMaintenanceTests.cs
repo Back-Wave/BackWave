@@ -145,11 +145,11 @@ public sealed class SqlServerConcurrentMaintenanceTests
     }
 
     // The hand-back a node runs on a clean stop, raced against the claims its peers still make. The
-    // relinquish selects by lease_owner, which no index covers, so its UPDLOCK scan can hold locks on
-    // rows outside its own batch. A claim that reaches for a Scheduled row inside that footprint then
-    // closes a cycle. Expiry never reaches this window - it takes only Leases that already lapsed, which
-    // no live claimer races - so the hand-back is the one maintenance path the two pins above leave
-    // uncovered.
+    // relinquish selects by lease_owner under UPDLOCK. A plan that scans the live Leases instead of
+    // seeking ix_backwave_jobs_lease_owner holds locks on rows outside its own batch, and a claim that
+    // reaches for a Scheduled row inside that footprint then closes a cycle. Expiry never reaches this
+    // window - it takes only Leases that already lapsed, which no live claimer races - so the hand-back
+    // is the one maintenance path the two pins above leave uncovered.
     //
     // Each worker revokes its NEIGHBOR's Leases, never its own, so every hand-back lands on a worker that
     // is mid-claim. MaxAttempts equals Passes, so the early passes reach the ready UPDATE and the last
@@ -222,6 +222,9 @@ public sealed class SqlServerConcurrentMaintenanceTests
     [Fact]
     public async Task A_hand_back_never_locks_a_row_it_does_not_hand_back()
     {
+        // The setup changes about two rows per bystander. SQL Server recompiles a cached plan once a small
+        // table passes 500 row changes, and a plan recompiled on the full store can seek on its own and
+        // hide the bug. So keep Bystanders well under 250.
         const int Bystanders = 200;
         var disposition = new RetryPolicy { MaxAttempts = 5, Backoff = _ => TimeSpan.FromMinutes(1) }.ToDisposition();
         var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
