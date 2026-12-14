@@ -6,7 +6,9 @@ namespace BackWave.Storage;
 /// An optional store capability (detected at runtime as <c>store is ISignalInboxStore</c>, like
 /// <see cref="IStateBlobStore"/>) that keeps the signals posted to a run and the run's wait decisions.
 /// BackWave Agents posts every signal through <see cref="PostSignalAsync"/>, and a waiting slot decides
-/// through <see cref="DecideAsync"/> whether it takes a signal, times out, or waits on. A slot that a disable
+/// through <see cref="DecideAsync"/> whether it takes a signal, times out, or waits on. When a wait ends for
+/// good, its run expires the signals on the wait key that no slot will take through
+/// <see cref="ExpireSignalsAsync"/>. A slot that a disable
 /// or a quarantine control holds writes its hold through <see cref="HoldAsync"/>, and a lift or a release
 /// finds the holds of its control through <see cref="FindControlHoldsAsync"/>.
 /// <para>

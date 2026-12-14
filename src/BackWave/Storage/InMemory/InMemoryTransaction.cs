@@ -19,6 +19,7 @@ public sealed class InMemoryTransaction : DbTransaction
     private readonly List<PendingControl> _pendingControls = [];
     private readonly List<PendingHold> _pendingHolds = [];
     private readonly List<PendingDenial> _pendingDenials = [];
+    private readonly List<PendingExpiry> _pendingExpiries = [];
     private readonly List<PendingGovernance> _pendingGovernance = [];
     private readonly List<PendingBudget> _pendingBudgets = [];
     private readonly List<PendingContinuation> _pendingContinuations = [];
@@ -110,6 +111,12 @@ public sealed class InMemoryTransaction : DbTransaction
         _pendingDenials.Add(denial);
     }
 
+    internal void AddPendingExpiry(PendingExpiry expiry)
+    {
+        ThrowIfCompleted();
+        _pendingExpiries.Add(expiry);
+    }
+
     internal IReadOnlyList<PendingGovernance> PendingGovernance => _pendingGovernance;
 
     /// <summary>
@@ -142,7 +149,7 @@ public sealed class InMemoryTransaction : DbTransaction
     public override void Commit()
     {
         ThrowIfCompleted();
-        Store.CommitTransaction(_pending, _pendingWorkflows, _pendingReschedules, PendingJobs, _pendingStateBlobs, _pendingRunIndexes, _pendingSignals, _pendingControls, _pendingHolds, _pendingDenials, _pendingGovernance, _pendingBudgets, _pendingContinuations);
+        Store.CommitTransaction(_pending, _pendingWorkflows, _pendingReschedules, PendingJobs, _pendingStateBlobs, _pendingRunIndexes, _pendingSignals, _pendingControls, _pendingHolds, _pendingDenials, _pendingExpiries, _pendingGovernance, _pendingBudgets, _pendingContinuations);
         _completed = true;
         _pending.Clear();
         _pendingWorkflows.Clear();
@@ -153,6 +160,7 @@ public sealed class InMemoryTransaction : DbTransaction
         _pendingControls.Clear();
         _pendingHolds.Clear();
         _pendingDenials.Clear();
+        _pendingExpiries.Clear();
         _pendingGovernance.Clear();
         _pendingBudgets.Clear();
         _pendingContinuations.Clear();
@@ -173,6 +181,7 @@ public sealed class InMemoryTransaction : DbTransaction
         _pendingControls.Clear();
         _pendingHolds.Clear();
         _pendingDenials.Clear();
+        _pendingExpiries.Clear();
         _pendingGovernance.Clear();
         _pendingBudgets.Clear();
         _pendingContinuations.Clear();
@@ -229,6 +238,12 @@ internal sealed record PendingHold(ControlHoldRequest Request, DateTimeOffset No
 /// it saw and the denying slot as the call saw it.
 /// </summary>
 internal sealed record PendingDenial(Guid WorkflowId, Guid SlotId, Guid SignalId, long InboxVersion, JobRecord Slot);
+
+/// <summary>
+/// One signal expiry buffered in an <see cref="InMemoryTransaction"/> until it commits, with the signals it
+/// expires as the call saw them.
+/// </summary>
+internal sealed record PendingExpiry(Guid RunId, string WaitKey, DateTimeOffset Now, IReadOnlySet<Guid> SignalIds);
 
 /// <summary>A control write buffered in a transaction: an apply or a lift.</summary>
 internal abstract record PendingControl

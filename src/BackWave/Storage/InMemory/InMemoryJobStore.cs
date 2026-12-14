@@ -158,6 +158,7 @@ public sealed partial class InMemoryJobStore(
         IReadOnlyList<PendingControl> pendingControls,
         IReadOnlyList<PendingHold> pendingHolds,
         IReadOnlyList<PendingDenial> pendingDenials,
+        IReadOnlyList<PendingExpiry> pendingExpiries,
         IReadOnlyList<PendingGovernance> pendingGovernance,
         IReadOnlyList<PendingBudget> pendingBudgets,
         IReadOnlyList<PendingContinuation> pendingContinuations)
@@ -270,6 +271,11 @@ public sealed partial class InMemoryJobStore(
                 ValidatePendingDenialLocked(denial);
             }
 
+            foreach (var expiry in pendingExpiries)
+            {
+                ValidatePendingExpiryLocked(expiry);
+            }
+
             ValidatePendingGovernanceLocked(pendingGovernance);
 
             ValidatePendingBudgetsLocked(
@@ -325,6 +331,11 @@ public sealed partial class InMemoryJobStore(
             foreach (var denial in pendingDenials)
             {
                 ApplyPendingDenialLocked(denial);
+            }
+
+            foreach (var expiry in pendingExpiries)
+            {
+                ApplyPendingExpiryLocked(expiry);
             }
 
             ApplyPendingBudgetsLocked(pendingBudgets);
