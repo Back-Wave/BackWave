@@ -654,6 +654,61 @@ public sealed class AgentSegmentTests
     }
 
     [Fact]
+    public async Task AfterTheFirstOfTwoPurgePasses_AnExecutionQuarantine_HoldsTheRunsRecords()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything, agentOptions: Segments<CollectorAgent>(1));
+        var (runId, rollOver, _) = await StartAndHalfPurgeTheFirstSegmentAsync(host);
+        var store = host.Harness.Store;
+
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Quarantine, AgentControlScope.Execution(rollOver)));
+        Assert.Single(await store.ListGovernanceRecordsAsync(new GovernanceRecordQuery { RunId = runId, Kind = GovernanceRecordKind.ControlChange }));
+
+        var retention = TimeSpan.FromDays(400);
+        await AgentGovernance.PurgeAsync(store, host.Harness.Now + retention + TimeSpan.FromDays(30), retention, CancellationToken.None);
+
+        Assert.Single(await store.ListGovernanceRecordsAsync(new GovernanceRecordQuery { RunId = runId, Kind = GovernanceRecordKind.RunStarted }));
+    }
+
+    [Fact]
+    public async Task AfterTheFirstOfTwoPurgePasses_OverAnEndedRun_ASignalReportsTheRunEnded()
+    {
+        var host = new AgentTestHost();
+        var runId = await host.Agents.StartAsync<CollectorAgent, CollectState>(new CollectState([], 1));
+        await host.DrainAsync();
+        Assert.Equal(AgentSignalResult.Posted, await host.Agents.SignalAsync(runId, new Approve(true, "alice"), "first"));
+        await host.DrainAsync();
+        Assert.Equal(AgentRunStatus.Completed, (await host.Agents.GetRunAsync(runId))!.Status);
+
+        Assert.Equal(1, await host.Harness.Store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, host.Harness.Now.AddDays(1), 1));
+        Assert.NotEmpty(await host.SlotsAsync(runId));
+
+        Assert.Equal(AgentSignalResult.RunEnded, await host.Agents.SignalAsync(runId, new Approve(true, "bob"), "second"));
+    }
+
+    [Fact]
+    public async Task ALiveSlotWhoseParentIsMissing_FailsItsLineageWalk()
+    {
+        var host = new AgentTestHost();
+        var runId = await host.Agents.StartAsync<CollectorAgent, CollectState>(new CollectState([], 1));
+        await host.DrainAsync();
+        var waiting = (await host.SlotsAsync(runId)).Single(m => !m.State.IsTerminal());
+        var slot = JsonSerializer.Deserialize(waiting.Payload.Span, AgentJson.Default.AgentSlot)!;
+        var store = new MissingJobStore(host.Harness.Store, slot.Parent!.Value);
+
+        var walk = await Assert.ThrowsAsync<InvalidOperationException>(
+            async () => await AgentSlotRunner.LineageAsync(store, waiting.JobId, slot, waiting.State, CancellationToken.None));
+
+        Assert.Contains(slot.Parent!.Value.ToString(), walk.Message);
+    }
+
+    /// <summary>A store that has lost job <paramref name="missing"/>, as a store bug or a damaged database would.</summary>
+    private sealed class MissingJobStore(IJobStore inner, Guid missing) : DelegatingJobStore(inner), IJobStore
+    {
+        public new ValueTask<JobRecord?> GetJobAsync(Guid jobId, CancellationToken cancellationToken = default)
+            => jobId == missing ? ValueTask.FromResult<JobRecord?>(null) : Inner.GetJobAsync(jobId, cancellationToken);
+    }
+
+    [Fact]
     public async Task AfterTheFirstSegmentIsPurged_GetRunReadsARunWhoseNewRootWaitsForASignal()
     {
         var host = new AgentTestHost(agentOptions: Segments<CollectorAgent>(1));
