@@ -374,12 +374,44 @@ public sealed class AgentRerunTests
         Assert.Equal(AgentRunStatus.Waiting, held.Status);
         Assert.Equal(AgentWaitReason.Paused, held.Wait!.Reason);
         Assert.Equal(1, RunsOf(host, "Work"));
+        Assert.Empty(await RecordsAsync(host, runId, GovernanceRecordKind.RerunResolved));
 
         await host.Operator.LiftControlAsync(disable.ControlId, Actor);
         await host.DrainAsync();
 
         Assert.Equal(AgentRunStatus.Completed, (await host.Agents.GetRunAsync(runId))!.Status);
         Assert.Equal(2, RunsOf(host, "Work"));
+        await ResolvedAsync(host, runId, root, RerunResolution.TokenHonored, "ran");
+    }
+
+    [Fact]
+    public async Task ADrainOfTheNodeAppliedAfterTheRequest_EndsTheRunDrained_AndTheResolutionSaysTheNodeDidNotRun()
+    {
+        var host = Host();
+        host.Gate.HonorTheToken();
+        var (runId, root) = await StartAsync(host);
+
+        await host.Operator.RerunAsync(root, Actor, "stuck");
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Drain, AgentControlScope.Execution(root)));
+        await host.DrainAsync();
+
+        Assert.Equal(AgentRunStatus.Drained, (await host.Agents.GetRunAsync(runId))!.Status);
+        Assert.Equal(1, RunsOf(host, "Work"));
+        await ResolvedAsync(host, runId, root, RerunResolution.TokenHonored, "no-op");
+    }
+
+    [Fact]
+    public async Task AnActorNamedLikeTheCancelCause_LeavesACancelBetweenAttemptsACancelThatWon()
+    {
+        var host = Host();
+        host.Gate.Fail();
+        var (runId, root) = await StartAsync(host);
+
+        await host.Operator.RerunAsync(root, "operator-cancel", "do not wait");
+        await host.DrainAsync();
+
+        var resolved = Assert.Single(await RecordsAsync(host, runId, GovernanceRecordKind.RerunResolved));
+        Assert.Equal((nameof(RerunResolution.CancelOrShutdownWon), "ran"), (resolved.Outcome!, resolved.ReasonCode!));
     }
 
     [Theory]
