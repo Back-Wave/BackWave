@@ -9,7 +9,7 @@ namespace BackWave.Pro.Agents;
 /// </summary>
 internal sealed record GovernedSlot(
     IServiceProvider Services, RegisteredAgent Agent, IJobStore Store, IStateBlobStore Blobs, AgentSeed Seed, byte[] RawSeed, JobTags Tags,
-    Guid WorkflowId, AgentSlot Slot, SlotOutput? ParentOutput, JobContext Context, TimeProvider Clock, bool DrainsAfter);
+    Guid WorkflowId, AgentSlot Slot, SlotOutput? ParentOutput, JobContext Context, TimeProvider Clock, bool DrainsAfter, int Nodes);
 
 internal sealed partial class AgentSlotRunner
 {
@@ -33,12 +33,21 @@ internal sealed partial class AgentSlotRunner
     /// that requires an approval hands the wait to its successor, with the deadline counted from the first
     /// decision that asked; when it turned an answer away, the decision names it and the wait goes on to the
     /// same deadline. Every case but the hold appends the due-now successor.
+    /// <para>
+    /// An allowed effect that spends reserves its bound on every budget the run draws on, in the transaction that
+    /// records the Allow, so a retry reserves again for its own attempt and a dead attempt's reservation is
+    /// charged at its bound by the sweep. A Hard budget denies an effect with no bound. A budget with too little
+    /// left records Held and holds the run until the budget changes. After the dispatch, the reservation settles
+    /// at what the dispatch reported, before the Outcome record; a settle that frees budget resumes the runs
+    /// that budget holds.
+    /// </para>
     /// </summary>
     private async ValueTask GovernAsync(
         GovernedSlot slot, SlotWork.Govern govern, ControlSet controls, ControlSubject subject, CancellationToken cancellationToken)
     {
         var (store, seed, context, clock) = (slot.Store, slot.Seed, slot.Context, slot.Clock);
         var audit = (IGovernanceAuditStore)store;
+        var budgets = (IBudgetStore)store;
         var records = await ActionRecordsAsync(audit, govern.ActionId, cancellationToken).ConfigureAwait(false);
         var mayHaveHappened = await CloseEarlierDispatchesAsync(store, records, context, clock, cancellationToken).ConfigureAwait(false);
 
@@ -58,6 +67,9 @@ internal sealed partial class AgentSlotRunner
             approval = answer;
         }
 
+        var spend = parsed is null ? null : registration!.Spend;
+        var bound = spend?.Bound(parsed!.Effect);
+        var lines = spend is null ? [] : BudgetRules.Lines(seed, slot.WorkflowId, spend.Unit, slot.Agent.RunBudgets, catalog.Governance.Budgets, []);
         PolicyVerdict verdict;
         GovernanceRecord decision;
         DateTimeOffset decidedAt;
@@ -88,7 +100,36 @@ internal sealed partial class AgentSlotRunner
                 seed, slot.WorkflowId, context.JobId, context.Attempt, govern.ActionId, govern.Effect, actionHash, controls.Epoch, verdict,
                 store.Bounds.MaxGovernanceDetailBytes);
             decidedAt = clock.GetUtcNow();
-            var written = await audit.RecordDecisionAsync(decision, decidedAt, cancellationToken: cancellationToken).ConfigureAwait(false);
+            var reserved = verdict.Decision == GovernanceDecision.Allow && spend is not null
+                ? await budgets.ReserveAsync(
+                    new BudgetReservation
+                    {
+                        ReservationId = decision.RecordId,
+                        WorkflowId = slot.WorkflowId,
+                        JobId = context.JobId,
+                        Attempt = context.Attempt,
+                        Bound = bound,
+                        Lines = lines,
+                        Decision = decision,
+                    },
+                    decidedAt, cancellationToken: cancellationToken).ConfigureAwait(false)
+                : null;
+            if (reserved is BudgetReserveResult.Denied denied)
+            {
+                verdict = BudgetRules.Refused(verdict, govern.Effect, denied);
+                decision = AgentGovernance.EffectDecision(
+                    seed, slot.WorkflowId, context.JobId, context.Attempt, govern.ActionId, govern.Effect, actionHash, controls.Epoch, verdict,
+                    store.Bounds.MaxGovernanceDetailBytes);
+                reserved = null;
+            }
+            var written = reserved switch
+            {
+                BudgetReserveResult.Reserved => GovernanceWriteResult.Recorded,
+                BudgetReserveResult.AlreadyReserved => GovernanceWriteResult.AlreadyRecorded,
+                BudgetReserveResult.AttemptNotLive => GovernanceWriteResult.AttemptNotLive,
+                BudgetReserveResult.EpochMoved => GovernanceWriteResult.EpochMoved,
+                _ => await audit.RecordDecisionAsync(decision, decidedAt, cancellationToken: cancellationToken).ConfigureAwait(false),
+            };
             if (written == GovernanceWriteResult.Recorded)
             {
                 break;
@@ -130,21 +171,34 @@ internal sealed partial class AgentSlotRunner
                         SlotId = context.JobId,
                         Attempt = context.Attempt,
                         Successor = AgentRuns.Successor(context.JobId, slot.RawSeed, catalog.Queue, slot.Tags, DateTimeOffset.MaxValue),
-                        Reason = HoldReason.Paused,
+                        Reason = verdict.ReasonCode == BudgetRules.ExhaustedCode ? HoldReason.BudgetExhausted : HoldReason.Paused,
                         ControlId = verdict.HoldControl!.Value,
                     },
                     clock.GetUtcNow(), cancellationToken: cancellationToken).ConfigureAwait(false);
-                if (!await HeldAsync(store, seed, slot.Slot, slot.ParentOutput, context, held, clock, cancellationToken).ConfigureAwait(false))
+                if (!await HeldAsync(store, seed, slot.Slot, slot.ParentOutput, context, held, clock, slot.Nodes, BudgetFits(budgets, lines, bound), cancellationToken)
+                        .ConfigureAwait(false))
                 {
                     throw new InvalidOperationException($"Agent run {seed.RunId}: holding governed slot {context.JobId} returned {held.GetType().Name}.");
                 }
                 return;
             case GovernanceDecision.Allow:
-                var (result, _) = await registration!.DispatchAsync(
+                var (result, actual) = await registration!.DispatchAsync(
                     slot.Services, parsed!.Effect, new EffectContext(seed.RunId, context.JobId, govern.ActionId, context.Attempt), slot.Agent,
                     cancellationToken).ConfigureAwait(false);
-                await audit.AppendGovernanceRecordsAsync([AgentGovernance.Outcome(decision)], clock.GetUtcNow(), cancellationToken: CancellationToken.None)
-                    .ConfigureAwait(false);
+                List<GovernanceRecord> outcome = [AgentGovernance.Outcome(decision)];
+                if (spend is not null)
+                {
+                    await budgets.SettleAsync(decision.RecordId, actual, cancellationToken: CancellationToken.None).ConfigureAwait(false);
+                    if (actual > bound)
+                    {
+                        outcome.Add(AgentGovernance.BoundExceeded(decision, spend.Unit, bound, actual.Value));
+                    }
+                }
+                await audit.AppendGovernanceRecordsAsync(outcome, clock.GetUtcNow(), cancellationToken: CancellationToken.None).ConfigureAwait(false);
+                if ((actual ?? bound) < bound)
+                {
+                    await ResumeHeldAsync(store, lines, clock, CancellationToken.None).ConfigureAwait(false);
+                }
                 var address = await PutStateAsync(slot.Blobs, seed, slot.WorkflowId, result, cancellationToken).ConfigureAwait(false);
                 output = new SlotOutput.Governed(govern.Effect, govern.ActionId, EffectVerdict.Succeeded, null, address, govern.Then);
                 break;
@@ -162,7 +216,7 @@ internal sealed partial class AgentSlotRunner
                     : new SlotOutput.Governed(govern.Effect, govern.ActionId, EffectVerdict.Denied, verdict.Reason, null, govern.Then);
                 break;
         }
-        context.SetOutput(output, AgentJson.Default.SlotOutput);
+        context.SetOutput<SlotOutput>(output with { Nodes = slot.Nodes }, AgentJson.Default.SlotOutput);
         var appendedAt = clock.GetUtcNow();
         await AppendAsync(
             store, seed, slot.WorkflowId, context, [AgentRuns.Successor(context.JobId, slot.RawSeed, catalog.Queue, slot.Tags, appendedAt)], appendedAt,
@@ -197,7 +251,7 @@ internal sealed partial class AgentSlotRunner
                 Deadline = wait.Deadline,
             },
             decidedAt, cancellationToken).ConfigureAwait(false);
-        if (await HeldAsync(store, slot.Seed, slot.Slot, slot.ParentOutput, context, decided, clock, cancellationToken).ConfigureAwait(false))
+        if (await HeldAsync(store, slot.Seed, slot.Slot, slot.ParentOutput, context, decided, clock, slot.Nodes, null, cancellationToken).ConfigureAwait(false))
         {
             return null;
         }
@@ -210,7 +264,7 @@ internal sealed partial class AgentSlotRunner
             default:
                 context.SetOutput<SlotOutput>(
                     new SlotOutput.AwaitingApproval(
-                        govern.Effect, govern.ActionId, govern.Parameters, wait.Required, wait.ActionHash, wait.Deadline, govern.Then),
+                        govern.Effect, govern.ActionId, govern.Parameters, wait.Required, wait.ActionHash, wait.Deadline, govern.Then) { Nodes = slot.Nodes },
                     AgentJson.Default.SlotOutput);
                 return null;
         }
@@ -249,6 +303,38 @@ internal sealed partial class AgentSlotRunner
             await audit.AppendGovernanceRecordsAsync(earlier.Unknown, clock.GetUtcNow(), cancellationToken: cancellationToken).ConfigureAwait(false);
         }
         return earlier.MayHaveHappened;
+    }
+
+    /// <summary>
+    /// For a governed slot whose effect spends, whether the budgets of its effect take its reservation now; null
+    /// for any other slot.
+    /// </summary>
+    private Func<CancellationToken, ValueTask<bool>>? BudgetFitsOf(IJobStore store, RegisteredAgent agent, AgentSeed seed, Guid workflowId, SlotWork work)
+        => work is SlotWork.Govern govern
+           && catalog.Governance.Find(govern.Effect) is { Spend: { } spend } registration
+           && registration.Parse(govern.Parameters, agent) is EffectParse.Parsed parsed
+            ? BudgetFits(
+                (IBudgetStore)store, BudgetRules.Lines(seed, workflowId, spend.Unit, agent.RunBudgets, catalog.Governance.Budgets, []),
+                spend.Bound(parsed.Effect))
+            : null;
+
+    /// <summary>True when every budget of <paramref name="lines"/> takes one more reservation of <paramref name="bound"/> now.</summary>
+    private static Func<CancellationToken, ValueTask<bool>> BudgetFits(IBudgetStore budgets, IReadOnlyList<NewBudget> lines, long? bound)
+        => async cancellationToken => BudgetRules.Fits(
+            lines, await budgets.GetBudgetsAsync([.. lines.Select(l => l.BudgetKey)], cancellationToken).ConfigureAwait(false), bound);
+
+    /// <summary>Enqueues the resume pass of each budget of <paramref name="lines"/> that holds a run.</summary>
+    private async ValueTask ResumeHeldAsync(IJobStore store, IReadOnlyList<NewBudget> lines, TimeProvider clock, CancellationToken cancellationToken)
+    {
+        foreach (var line in lines)
+        {
+            var hold = BudgetRules.HoldId(line.BudgetKey);
+            var now = clock.GetUtcNow();
+            if (await ((ISignalInboxStore)store).FindControlHoldsAsync(hold, now, null, 1, cancellationToken).ConfigureAwait(false) is { Count: > 0 })
+            {
+                await store.EnqueueAsync(AgentControlSweep.BudgetResume(hold, catalog.Queue, now), now, cancellationToken: cancellationToken).ConfigureAwait(false);
+            }
+        }
     }
 
     private static EffectRequest Request(
