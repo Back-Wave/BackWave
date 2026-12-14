@@ -49,6 +49,32 @@ public sealed class FaultableStore(IJobStore inner) : IJobStore, IWakeUpHintSour
     /// </summary>
     public bool PumpStatusWritesFaultOnCancellation { get; set; }
 
+    /// <summary>
+    /// Queue-depth counts wait until their token is cancelled and then throw a fault that is not an
+    /// <see cref="OperationCanceledException"/>, as SqlClient does for a command the stop cuts short.
+    /// </summary>
+    public bool CountsFaultOnCancellation { get; set; }
+
+    private readonly TaskCompletionSource _countEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    /// <summary>Completes when the first queue-depth count is inside the store.</summary>
+    public Task CountEntered => _countEntered.Task;
+
+    /// <summary>The next N queue-depth counts throw an unclassified fault, then recover.</summary>
+    public int CountFaults
+    {
+        get => Volatile.Read(ref _countFaults);
+        set => Volatile.Write(ref _countFaults, value);
+    }
+
+    private int _countFaults;
+
+    private static async Task<T> FaultOnCancellationAsync<T>(CancellationToken cancellationToken)
+    {
+        await Task.Delay(Timeout.Infinite, cancellationToken).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        throw new InvalidOperationException("Operation cancelled by user.");
+    }
+
     public enum HungWriteEnding { TimesOut, LandsLate }
 
     public HungWriteEnding? HangNextPumpStatusWrite { get; set; }
@@ -634,7 +660,15 @@ public sealed class FaultableStore(IJobStore inner) : IJobStore, IWakeUpHintSour
         => inner.ListJobsAsync(query, cancellationToken);
 
     public ValueTask<IReadOnlyList<QueueStateCount>> CountJobsAsync(CancellationToken cancellationToken = default)
-        => inner.CountJobsAsync(cancellationToken);
+    {
+        _countEntered.TrySetResult();
+        if (CountsFaultOnCancellation)
+        {
+            return new(FaultOnCancellationAsync<IReadOnlyList<QueueStateCount>>(cancellationToken));
+        }
+        ThrowUnclassifiedWhileArmed(ref _countFaults, "count jobs");
+        return inner.CountJobsAsync(cancellationToken);
+    }
 
     public ValueTask<long> CountMatchingJobsAsync(JobQuery query, CancellationToken cancellationToken = default)
         => inner.CountMatchingJobsAsync(query, cancellationToken);
