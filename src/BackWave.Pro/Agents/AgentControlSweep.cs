@@ -108,21 +108,26 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
         else
         {
             Guid? after = null;
+            var cancelled = new HashSet<Guid>();
             while (await ((IRunIndexStore)store).FindRunsAsync(index.Key, index.Value, after, PageSize, cancellationToken).ConfigureAwait(false)
                    is { Count: > 0 } page)
             {
-                foreach (var run in page)
+                foreach (var segment in page)
                 {
                     if (control.Verb == ControlVerb.Drain)
                     {
-                        if (await store.GetWorkflowAsync(run, cancellationToken).ConfigureAwait(false) is { } graph)
+                        if (await store.GetWorkflowAsync(segment, cancellationToken).ConfigureAwait(false) is { } graph)
                         {
                             await WakeAsync(@operator, graph.Members, control.Actor, cancellationToken).ConfigureAwait(false);
                         }
                     }
                     else
                     {
-                        await CancelWithDescendantsAsync(@operator, catalog, logger, run, control.Actor, cancellationToken).ConfigureAwait(false);
+                        var run = await RunSegments.RunOfAsync(store, segment, cancellationToken).ConfigureAwait(false) ?? segment;
+                        if (cancelled.Add(run))
+                        {
+                            await CancelWithDescendantsAsync(@operator, catalog, logger, run, control.Actor, cancellationToken).ConfigureAwait(false);
+                        }
                     }
                 }
                 after = page[^1];
@@ -140,15 +145,17 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
     }
 
     /// <summary>
-    /// Cancels segment <paramref name="segment"/> of a run and every child run below the run, which the run index
-    /// finds by the run's id under <c>$ancestor</c>, then reports the run's end to the run above it, when it is a
-    /// child run. A report that fails is logged and left to the child's watch, so the sweep goes on to the next run.
+    /// Cancels every segment of <paramref name="run"/> and every child run below it, which the run index finds by
+    /// the run's id under <c>$ancestor</c>, then reports the run's end to the run above it, when it is a child run. A
+    /// report that fails is logged and left to the child's watch, so the sweep goes on to the next run.
     /// </summary>
     private static async ValueTask CancelWithDescendantsAsync(
-        BackWaveOperator @operator, AgentCatalog catalog, ILogger logger, Guid segment, string actor, CancellationToken cancellationToken)
+        BackWaveOperator @operator, AgentCatalog catalog, ILogger logger, Guid run, string actor, CancellationToken cancellationToken)
     {
-        await @operator.CancelWorkflowAsync(segment, actor, cancellationToken: cancellationToken).ConfigureAwait(false);
-        var run = await RunSegments.RunOfAsync(@operator.Store, segment, cancellationToken).ConfigureAwait(false) ?? segment;
+        foreach (var segment in await RunSegments.OfAsync(@operator.Store, run, cancellationToken).ConfigureAwait(false))
+        {
+            await @operator.CancelWorkflowAsync(segment, actor, cancellationToken: cancellationToken).ConfigureAwait(false);
+        }
         Guid? after = null;
         while (await ((IRunIndexStore)@operator.Store).FindRunsAsync(ReservedKeys.Ancestor, run.ToString("D"), after, PageSize, cancellationToken)
                    .ConfigureAwait(false) is { Count: > 0 } page)
@@ -169,13 +176,13 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
         }
     }
 
-    /// <summary>The child runs that exist and that one of <paramref name="startSlots"/> started.</summary>
+    /// <summary>The child runs that one of <paramref name="startSlots"/> started and that have a segment the run index finds.</summary>
     private static async ValueTask<IReadOnlyList<Guid>> ExistingChildrenAsync(IJobStore store, IEnumerable<Guid> startSlots, CancellationToken cancellationToken)
     {
         var children = new List<Guid>();
         foreach (var child in startSlots.Select(ChildReports.ChildRunId).Distinct())
         {
-            if (await store.GetWorkflowAsync(child, cancellationToken).ConfigureAwait(false) is not null)
+            if (await ((IRunIndexStore)store).FindRunsAsync(ReservedKeys.Run, child.ToString("D"), null, 1, cancellationToken).ConfigureAwait(false) is { Count: > 0 })
             {
                 children.Add(child);
             }
