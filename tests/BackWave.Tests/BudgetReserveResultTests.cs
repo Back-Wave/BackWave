@@ -10,6 +10,7 @@ public sealed class BudgetReserveResultTests
     [InlineData(GovernanceWriteResult.AlreadyRecorded, typeof(BudgetReserveResult.AlreadyReserved))]
     [InlineData(GovernanceWriteResult.AttemptNotLive, typeof(BudgetReserveResult.AttemptNotLive))]
     [InlineData(GovernanceWriteResult.EpochMoved, typeof(BudgetReserveResult.EpochMoved))]
+    [InlineData(GovernanceWriteResult.ApprovalUsed, typeof(BudgetReserveResult.ApprovalUsed))]
     public void AReservation_GoesOnOnlyWhenItsDecisionWouldBeRecorded(GovernanceWriteResult? decided, Type? refusal)
         => Assert.Equal(refusal, BudgetReserveResult.RefusalOf(decided)?.GetType());
 

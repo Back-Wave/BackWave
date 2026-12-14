@@ -10,6 +10,8 @@ public sealed class AgentBudgetTests
 
     private static readonly RefundState Refund40 = new("order-7", 40m);
 
+    private static readonly RefundState Refund500 = new("order-7", 500m);
+
     private static long CentsOf(decimal amount) => (long)(amount * 100);
 
     /// <summary>The default governance, with every refund spending cents: its bound is its amount plus <paramref name="padding"/>, and its actual what the receipt says.</summary>
@@ -21,6 +23,32 @@ public sealed class AgentBudgetTests
             g.Spend(Cents, bound ?? (e => CentsOf(e.Amount) + padding), actual ?? (r => CentsOf(r.Amount)));
             budgets?.Invoke(g);
         };
+
+    /// <summary>A refund over 100 needs an approval, and every refund spends its amount in cents, as its bound and its actual.</summary>
+    private static void ApprovedSpending(GovernanceBuilder governance) => governance
+        .Effect<IssueRefund, RefundReceipt, RefundHandler>()
+        .Policy<IssueRefund>(
+            "refund-limit",
+            r => r.Effect.Amount <= 100m || r.Approver is not null
+                ? PolicyDecision.Allow
+                : PolicyDecision.RequireApproval($"a refund of {r.Effect.Amount} is over 100"))
+        .Spend<IssueRefund, RefundReceipt>(Cents, e => CentsOf(e.Amount), r => CentsOf(r.Amount));
+
+    /// <summary>Starts a refund of 500 with a Hard run budget of <paramref name="limit"/> cents and runs it until it waits for its approval.</summary>
+    private static async Task<(AgentTestHost Host, Guid RunId, AgentPendingApproval Approval)> AwaitingApprovalAsync(long limit, bool allowControls = false)
+    {
+        var host = new AgentTestHost(
+            gates: allowControls ? AllowBudgets : g => g.AuthorizeBudget = (_, _) => ValueTask.FromResult(true),
+            governance: ApprovedSpending, agentOptions: ForRefunder(o => o.Budget(Cents, BudgetMode.Hard, limit)));
+        var runId = await host.Agents.StartAsync<RefundAgent, RefundState>(Refund500);
+        await host.DrainAsync();
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal((AgentRunStatus.Waiting, AgentWaitReason.Approval), (run.Status, run.Wait?.Reason));
+        return (host, runId, run.Wait!.Approval!);
+    }
+
+    private static async Task<InboxSignal> ApprovalSignalAsync(AgentTestHost host, Guid runId)
+        => Assert.Single(await ((ISignalInboxStore)host.Harness.Store).ListSignalsAsync(runId));
 
     private static AgentBudgetRequest Request(AgentBudgetScope scope, long limit = 5_000)
         => new() { Scope = scope, Unit = Cents, Mode = BudgetMode.Hard, Limit = limit, Actor = "alice" };
@@ -399,6 +427,119 @@ public sealed class AgentBudgetTests
 
         var budget = (await BudgetAsync(host, BudgetRules.RunKey(runId, Cents)))!;
         Assert.Equal((BudgetMode.Hard, (long?)10_000, 0L, (Guid?)runId), (budget.Mode, budget.Limit, budget.Consumed, budget.WorkflowId));
+    }
+
+    [Fact]
+    public async Task AnApprovedSpendingEffect_WhoseApprovalAnotherActionUsed_IsDeniedAtItsReservation_AndReservesNothing()
+    {
+        var (host, runId, approval) = await AwaitingApprovalAsync(limit: 100_000);
+        Assert.Equal(AgentApprovalResult.Posted, await host.Agents.ApproveAsync(runId, approval.ActionHash, "bob"));
+        var signal = await ApprovalSignalAsync(host, runId);
+        var store = host.Harness.Store;
+        await store.EnqueueAsync(new NewJob(Guid.NewGuid(), "other-effect", ReadOnlyMemory<byte>.Empty, "elsewhere", host.Harness.Now), host.Harness.Now);
+        var other = Assert.Single(await store.ClaimAsync(new ClaimRequest("other-worker", ["elsewhere"], 1, AgentTestHost.LeaseDuration, host.Harness.Now)));
+        Assert.Equal(GovernanceWriteResult.Recorded, await store.RecordDecisionAsync(
+            new GovernanceRecord
+            {
+                RecordId = GovernanceRecordIds.Derive(other.JobId, GovernanceRecordKind.EffectDecision, other.Attempt),
+                Kind = GovernanceRecordKind.EffectDecision,
+                ExecutionId = other.JobId,
+                Attempt = other.Attempt,
+                ActionId = Guid.NewGuid(),
+                Decision = GovernanceDecision.Allow,
+                ApprovalId = signal.SignalId,
+                ControlEpoch = await store.ReadControlEpochAsync(),
+            },
+            host.Harness.Now));
+
+        await host.DrainAsync();
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.StartsWith("denied: ", OutcomeOf(run));
+        var decision = (await RecordsAsync(host, runId, GovernanceRecordKind.EffectDecision))[^1];
+        Assert.Equal((GovernanceDecision.Deny, "approval-used"), (decision.Decision!.Value, decision.ReasonCode!));
+        Assert.Empty(host.Ledger.Calls);
+        var budget = (await BudgetAsync(host, BudgetRules.RunKey(runId, Cents)))!;
+        Assert.Equal((0L, 0L), (budget.Consumed, budget.Reserved));
+    }
+
+    [Fact]
+    public async Task AnApprovedSpendingEffect_ReservesOnlyAfterItsApproval_AndARetryReservesAgainUnderTheSameApproval()
+    {
+        var (host, runId, approval) = await AwaitingApprovalAsync(limit: 100_000);
+        var key = BudgetRules.RunKey(runId, Cents);
+        var waiting = (await BudgetAsync(host, key))!;
+        Assert.Equal((0L, 0L), (waiting.Consumed, waiting.Reserved));
+        Assert.Equal(AgentApprovalResult.Posted, await host.Agents.ApproveAsync(runId, approval.ActionHash, "bob"));
+        host.Ledger.CrashesLeft = 1;
+
+        await host.DrainAsync();
+        await AgentGovernance.ReclaimBudgetsAsync(host.Harness.Store, host.Harness.Now, CancellationToken.None);
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal("succeeded refund-1", OutcomeOf(run));
+        var signal = await ApprovalSignalAsync(host, runId);
+        var allows = (await RecordsAsync(host, runId, GovernanceRecordKind.EffectDecision)).Where(d => d.Decision == GovernanceDecision.Allow).ToList();
+        Assert.Equal([(1, signal.SignalId), (2, signal.SignalId)], allows.Select(a => (a.Attempt!.Value, a.ApprovalId!.Value)));
+        Assert.Single(host.Ledger.Refunds);
+        var budget = (await BudgetAsync(host, key))!;
+        Assert.Equal((100_000L, 0L), (budget.Consumed, budget.Reserved));
+    }
+
+    [Fact]
+    public async Task ANewExecutionOfAnApprovedSpendingEffect_ReservesAgainUnderTheSameApproval_AfterAKillAndAHold()
+    {
+        var (host, runId, approval) = await AwaitingApprovalAsync(limit: 100_000, allowControls: true);
+        Assert.Equal(AgentApprovalResult.Posted, await host.Agents.ApproveAsync(runId, approval.ActionHash, "bob"));
+        host.Ledger.CrashesLeft = 1;
+        await Assert.ThrowsAsync<SimulatedCrash>(() => host.RunAttemptWithoutOutcomeAsync("killed-worker"));
+        var disable = await host.Operator.ApplyControlAsync(new AgentControlRequest
+        {
+            Verb = ControlVerb.Disable, Scope = AgentControlScope.Run(runId), Actor = "alice", Reason = "incident",
+        });
+        await host.DrainAsync();
+        Assert.Equal(AgentWaitReason.Paused, (await host.Agents.GetRunAsync(runId))!.Wait!.Reason);
+
+        await host.Operator.LiftControlAsync(disable.ControlId, "bob");
+        await host.DrainAsync();
+        await AgentGovernance.ReclaimBudgetsAsync(host.Harness.Store, host.Harness.Now + AgentTestHost.LeaseDuration, CancellationToken.None);
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal("succeeded refund-1", OutcomeOf(run));
+        var signal = await ApprovalSignalAsync(host, runId);
+        var allows = (await RecordsAsync(host, runId, GovernanceRecordKind.EffectDecision)).Where(d => d.Decision == GovernanceDecision.Allow).ToList();
+        Assert.Equal(2, allows.Count);
+        Assert.NotEqual(allows[0].ExecutionId, allows[1].ExecutionId);
+        Assert.All(allows, a => Assert.Equal((signal.SignalId, approval.ActionId), (a.ApprovalId!.Value, a.ActionId!.Value)));
+        Assert.Single(host.Ledger.Refunds);
+        var budget = (await BudgetAsync(host, BudgetRules.RunKey(runId, Cents)))!;
+        Assert.Equal((100_000L, 0L), (budget.Consumed, budget.Reserved));
+    }
+
+    [Fact]
+    public async Task AnApprovedRunHeldForBudget_KeepsItsApproval_WhenARaiseResumesItAfterTheApprovalDeadline()
+    {
+        var (host, runId, approval) = await AwaitingApprovalAsync(limit: 30_000);
+        Assert.Equal(AgentApprovalResult.Posted, await host.Agents.ApproveAsync(runId, approval.ActionHash, "bob"));
+        await host.DrainAsync();
+        var held = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal((AgentRunStatus.Waiting, AgentWaitReason.BudgetExhausted), (held.Status, held.Wait!.Reason));
+        Assert.Empty(host.Ledger.Calls);
+        await host.Harness.AdvanceAsync(TimeSpan.FromDays(8));
+
+        Assert.Equal(AgentBudgetSetResult.Changed, await host.Operator.SetBudgetAsync(Request(AgentBudgetScope.Run(runId), limit: 60_000)));
+        await host.DrainAsync();
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal("succeeded refund-1", OutcomeOf(run));
+        var signal = await ApprovalSignalAsync(host, runId);
+        var decisions = await RecordsAsync(host, runId, GovernanceRecordKind.EffectDecision);
+        Assert.Equal(
+            [GovernanceDecision.RequireApproval, GovernanceDecision.Held, GovernanceDecision.Allow],
+            decisions.Select(d => d.Decision!.Value));
+        Assert.Equal(("bob", signal.SignalId), (signal.Sender, decisions[^1].ApprovalId!.Value));
+        Assert.Single(host.Ledger.Refunds);
+        Assert.Equal(50_000, run.Totals.Spend[Cents]);
     }
 
     [Fact]

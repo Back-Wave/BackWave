@@ -250,6 +250,9 @@ public abstract record BudgetReserveResult
     /// <summary>The control epoch moved since the decision. Nothing changed; decide again.</summary>
     public sealed record EpochMoved : BudgetReserveResult;
 
+    /// <summary>A decision of another action already names the decision's approval. Nothing changed; an approval allows one action.</summary>
+    public sealed record ApprovalUsed : BudgetReserveResult;
+
     /// <summary>
     /// What a reservation returns for the result its decision's write would have, or null when the decision lets
     /// it go on: it has none, or the write would record it. A result it does not know throws, so a new refusal

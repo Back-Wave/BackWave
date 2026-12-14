@@ -537,6 +537,67 @@ public abstract partial class ConformanceSuite
     }
 
     /// <summary>
+    /// Certifies that the decision a reservation funds uses its approval once, as a recorded decision does. Two
+    /// reservations of one action, in two executions, fund decisions that name one approval and both reserve. A
+    /// reservation whose decision names an approval that a decision of another action names, recorded or funded,
+    /// is ApprovalUsed and writes neither its lines, nor an absent budget, nor the decision, and a decision write
+    /// that names an approval a funded decision of another action names is ApprovalUsed too. In a caller
+    /// transaction, a use that is still open counts, and once it rolls back the approval is free.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_20_Budgets_AFundedDecision_UsesItsApprovalForOneActionOnly()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesBudgets(store, out var budgets))
+        {
+            return;
+        }
+        var audit = Assert.IsAssignableFrom<IGovernanceAuditStore>(store);
+        async Task<IReadOnlyList<GovernanceRecordRow>> RecordsAsync(JobRecord slot)
+            => await audit.ListGovernanceRecordsAsync(new GovernanceRecordQuery { ExecutionId = slot.JobId });
+        var (budget, absent) = (Budget("approval", limit: 100), Budget("approval-absent"));
+        var epoch = await Assert.IsAssignableFrom<IAgentControlStore>(store).ReadControlEpochAsync();
+        BudgetReservation Funding(JobRecord slot, Guid approval, Guid? action = null)
+            => Reservation(slot, 1, absent, budget) with { Decision = Decision(slot, epoch) with { ActionId = action ?? slot.JobId, ApprovalId = approval } };
+
+        var (approval, recorded) = (Guid.NewGuid(), Guid.NewGuid());
+        var (first, again, other, decided) =
+            (await LeaseSlotAsync(store, T0), await LeaseSlotAsync(store, T0), await LeaseSlotAsync(store, T0), await LeaseSlotAsync(store, T0));
+        Assert.Equal(GovernanceWriteResult.Recorded, await audit.RecordDecisionAsync(Decision(decided, epoch) with { ApprovalId = recorded }, T0));
+        Assert.IsType<BudgetReserveResult.ApprovalUsed>(await budgets.ReserveAsync(Funding(other, recorded), T0));
+        Assert.Empty(await budgets.GetBudgetsAsync([absent.BudgetKey, budget.BudgetKey]));
+
+        Assert.IsType<BudgetReserveResult.Reserved>(await budgets.ReserveAsync(Funding(first, approval), T0));
+        Assert.IsType<BudgetReserveResult.Reserved>(await budgets.ReserveAsync(Funding(again, approval, first.JobId), T0));
+        Assert.Equal(approval, Assert.Single(await RecordsAsync(again)).Record.ApprovalId);
+        Assert.IsType<BudgetReserveResult.ApprovalUsed>(await budgets.ReserveAsync(Funding(other, approval), T0));
+        Assert.Equal(GovernanceWriteResult.ApprovalUsed, await audit.RecordDecisionAsync(Decision(other, epoch) with { ApprovalId = approval }, T0));
+        Assert.Empty(await RecordsAsync(other));
+        Assert.Equal((0L, 2L), await SpendAsync(budgets, budget));
+        Assert.IsType<BudgetReserveResult.Reserved>(await budgets.ReserveAsync(Funding(other, Guid.NewGuid()), T0));
+
+        if (!store.SupportsTransactionalEnqueue)
+        {
+            return;
+        }
+        var (open, openFunded) = (Guid.NewGuid(), Guid.NewGuid());
+        var (holder, waiter, funder, writer) =
+            (await LeaseSlotAsync(store, T0), await LeaseSlotAsync(store, T0), await LeaseSlotAsync(store, T0), await LeaseSlotAsync(store, T0));
+        using (var transaction = BeginTransaction(store))
+        {
+            Assert.Equal(GovernanceWriteResult.Recorded, await audit.RecordDecisionAsync(Decision(holder, epoch) with { ApprovalId = open }, T0, transaction));
+            Assert.IsType<BudgetReserveResult.ApprovalUsed>(await budgets.ReserveAsync(Funding(waiter, open), T0, transaction));
+            Assert.IsType<BudgetReserveResult.Reserved>(await budgets.ReserveAsync(Funding(funder, openFunded), T0, transaction));
+            Assert.Equal(
+                GovernanceWriteResult.ApprovalUsed,
+                await audit.RecordDecisionAsync(Decision(writer, epoch) with { ApprovalId = openFunded }, T0, transaction));
+            transaction.Rollback();
+        }
+        Assert.IsType<BudgetReserveResult.Reserved>(await budgets.ReserveAsync(Funding(waiter, open), T0));
+        Assert.Equal(GovernanceWriteResult.Recorded, await audit.RecordDecisionAsync(Decision(writer, epoch) with { ApprovalId = openFunded }, T0));
+    }
+
+    /// <summary>
     /// Certifies that a reserve, a settle, a release, and a budget change in a caller transaction commit or roll
     /// back with it. After a rollback nothing changed, not even an absent budget, and the reservation id is free;
     /// after a commit the change and the change's job are there. A reserve that funds a decision commits both

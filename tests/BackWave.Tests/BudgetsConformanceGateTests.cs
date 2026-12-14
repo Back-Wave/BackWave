@@ -60,6 +60,8 @@ public sealed class BudgetsConformanceGateTests
         CreatesAnAbsentBudgetOfAnotherRun,
         StartsARunWithoutItsBudgets,
         WritesTheBudgetsOfARejectedStart,
+        IgnoresTheApprovalUse,
+        IgnoresAnOpenApprovalUse,
     }
 
     private static readonly Dictionary<string, Func<ConformanceSuite, Task>> Clauses = new()
@@ -73,6 +75,7 @@ public sealed class BudgetsConformanceGateTests
         ["child run"] = s => s.Clause_5_20_Budgets_AChildRunsReservation_ChargesItsAncestorRunsBudget(),
         ["purge"] = s => s.Clause_5_20_Budgets_ThePurgeOfARun_DeletesItsRunBudgetsAndReservations_AndKeepsTheRest(),
         ["decision"] = s => s.Clause_5_20_Budgets_AFundedDecision_IsRecordedWithTheReservation_OrNotAtAll(),
+        ["approval"] = s => s.Clause_5_20_Budgets_AFundedDecision_UsesItsApprovalForOneActionOnly(),
         ["transaction"] = s => s.Clause_5_20_Budgets_WritesCommitAndRollBackWithTheCallersTransaction(),
         ["set"] = s => s.Clause_5_20_Budgets_ASetCreatesOrChangesABudget_KeepsItsSpend_AndEnqueuesItsJobOnlyThen(),
         ["terms"] = s => s.Clause_5_20_Budgets_ALineCreatesAnAbsentBudgetFromItsTerms_AndInvalidTermsWriteNothing(),
@@ -125,6 +128,8 @@ public sealed class BudgetsConformanceGateTests
         { Fault.CreatesAnAbsentBudgetOfAnotherRun, "child run" },
         { Fault.StartsARunWithoutItsBudgets, "start" },
         { Fault.WritesTheBudgetsOfARejectedStart, "start" },
+        { Fault.IgnoresTheApprovalUse, "approval" },
+        { Fault.IgnoresAnOpenApprovalUse, "approval" },
     };
 
     public static TheoryData<string> EveryClause => [.. Clauses.Keys];
@@ -325,6 +330,15 @@ public sealed class BudgetsConformanceGateTests
                         await memory.SetBudgetAsync(line, null, now, cancellationToken: cancellationToken);
                     }
                     break;
+                case (Fault.IgnoresTheApprovalUse or Fault.IgnoresAnOpenApprovalUse, BudgetReserveResult.ApprovalUsed)
+                    when fault == Fault.IgnoresTheApprovalUse || transaction is not null:
+                    var unapproved = reservation with { Decision = reservation.Decision! with { ApprovalId = null } };
+                    var taken = await memory.ReserveAsync(unapproved, now, transaction, cancellationToken);
+                    if (taken is BudgetReserveResult.Reserved)
+                    {
+                        Track(unapproved);
+                    }
+                    return taken;
                 case (Fault.DeniesInTheGivenLineOrder, BudgetReserveResult.Denied denied):
                     return await FirstUnfitInGivenOrderAsync(reservation, cancellationToken) ?? denied;
                 case (Fault.ChecksTheIdBeforeTheAttempt, BudgetReserveResult.AttemptNotLive) when Tracked(reservation.ReservationId) is not null:
