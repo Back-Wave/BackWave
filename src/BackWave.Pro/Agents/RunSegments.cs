@@ -17,22 +17,6 @@ internal static class RunSegments
     /// <summary>The segment a run rolls over into from <paramref name="segment"/>.</summary>
     public static Guid Next(Guid segment) => LineageIds.Derive(segment, "continue");
 
-    /// <summary>The number of <paramref name="segment"/> in run <paramref name="runId"/>, counting the first as 0.</summary>
-    public static int Ordinal(Guid runId, Guid segment, int nodes)
-    {
-        var (current, ordinal) = (runId, 0);
-        while (current != segment)
-        {
-            // A run has at most one segment per node execution, so a longer walk means the segment is not the run's.
-            if (ordinal > nodes)
-            {
-                throw new InvalidOperationException($"Workflow {segment} is not a segment of agent run {runId}.");
-            }
-            (current, ordinal) = (Next(current), ordinal + 1);
-        }
-        return ordinal;
-    }
-
     /// <summary>
     /// <paramref name="kept"/>, the segments of run <paramref name="runId"/> that a purge left, in the order the run
     /// rolled over through them.

@@ -221,12 +221,11 @@ internal static class AgentRuns
             or SlotOutput.Spawning;
 
     /// <summary>
-    /// True when a node's slot in segment number <paramref name="ordinal"/> of a run, counting the first as 0, rolls
-    /// the run over after it committed <paramref name="output"/>: the run started at least
-    /// <paramref name="nodesPerSegment"/> node executions for each segment it has.
+    /// True when a node's slot rolls the run over after it committed <paramref name="output"/>: the run started at least
+    /// <paramref name="nodesPerSegment"/> node executions since its segment started.
     /// </summary>
-    public static bool RollOverDue(SlotOutput output, int ordinal, int nodesPerSegment)
-        => RollsOver(output) && output.Nodes >= (long)(ordinal + 1) * nodesPerSegment;
+    public static bool RollOverDue(SlotOutput output, int nodesPerSegment)
+        => RollsOver(output) && output.Nodes - output.SegmentStart >= nodesPerSegment;
 
     /// <summary>The addresses of the states the work after <paramref name="output"/> reads: the ones a roll-over copies into the new segment.</summary>
     public static IReadOnlyList<StateAddress> StatesOf(SlotOutput output) => output switch

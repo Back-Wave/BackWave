@@ -31,6 +31,15 @@ internal abstract record SlotOutput
     /// <summary>The node executions the run started up to and with this slot.</summary>
     public int Nodes { get; init; }
 
+    /// <summary>The node executions the run started before the segment this slot is in.</summary>
+    public int SegmentStart { get; init; }
+
+    /// <summary>
+    /// The <see cref="SegmentStart"/> of a slot whose parent committed <paramref name="parent"/>: a segment's root reads the
+    /// roll-over it continues from, and every other slot keeps its parent's.
+    /// </summary>
+    public static int SegmentStartAfter(SlotOutput? parent) => parent is RolledOver rolled ? rolled.Nodes : parent?.SegmentStart ?? 0;
+
     /// <summary><paramref name="Node"/> continued the run at <paramref name="Next"/> with the state at <paramref name="State"/>.</summary>
     public sealed record Continued(string Node, string Next, StateAddress State) : SlotOutput;
 
