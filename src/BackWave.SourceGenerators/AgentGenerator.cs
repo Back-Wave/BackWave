@@ -146,6 +146,8 @@ public sealed class AgentGenerator : IIncrementalGenerator
         var attribute = context.Attributes[0];
         var name = attribute.ConstructorArguments.Length == 1 ? attribute.ConstructorArguments[0].Value as string : null;
         var version = attribute.NamedArguments.FirstOrDefault(a => a.Key == "Version").Value.Value as int? ?? 1;
+        var takesPartial = context.TargetNode is ClassDeclarationSyntax declaration && declaration.Modifiers.Any(SyntaxKind.PartialKeyword)
+            && !type.IsGenericType && type.ContainingType is null && !type.IsStatic;
 
         string? classProblem = null;
         if (context.TargetNode is RecordDeclarationSyntax)
@@ -168,14 +170,18 @@ public sealed class AgentGenerator : IIncrementalGenerator
         {
             classProblem = "needs a Version of 1 or more";
         }
-        if (classProblem is not null)
+        if (classProblem is not null && !takesPartial)
         {
             return new AgentParseResult(null, Single(DiagnosticInfo.Create(AgentDiagnostics.InvalidAgentClass, classLocation, type.Name, classProblem)));
         }
 
         var diagnostics = new List<DiagnosticInfo>();
         var nodes = new List<AgentNodeModel>();
+        var routes = new List<string>();
+        var taken = new List<string>();
+        var takenByMethods = new List<string>();
         string? stateFqn = null;
+        string? returnedState = null;
         var starts = new List<string>();
         foreach (var member in type.GetMembers())
         {
@@ -186,12 +192,18 @@ public sealed class AgentGenerator : IIncrementalGenerator
             {
                 diagnostics.Add(DiagnosticInfo.Create(AgentDiagnostics.InvalidAgentMember, location, kind, member.Name,
                     $"has a name the generator uses for its own members. Rename it from '{member.Name}'"));
+                (member is IMethodSymbol ? takenByMethods : taken).Add(member.Name);
                 continue;
             }
             if (nodeAttribute is null || member is not IMethodSymbol method)
             {
                 continue;
             }
+            if (!routes.Contains(method.Name))
+            {
+                routes.Add(method.Name);
+            }
+            returnedState ??= ReturnShape(method.ReturnType).State?.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
             var (node, problem) = ParseNode(method);
             if (node is not null && stateFqn is not null && node.StateFqn != stateFqn)
             {
@@ -214,20 +226,26 @@ public sealed class AgentGenerator : IIncrementalGenerator
             }
         }
 
-        if (diagnostics.Count > 0)
+        if (classProblem is not null)
         {
-            return new AgentParseResult(null, new EquatableArray<DiagnosticInfo>(diagnostics.ToImmutableArray()));
+            diagnostics = [DiagnosticInfo.Create(AgentDiagnostics.InvalidAgentClass, classLocation, type.Name, classProblem)];
         }
-        if (starts.Count != 1)
+        else if (diagnostics.Count == 0 && starts.Count != 1)
         {
-            return new AgentParseResult(null, Single(DiagnosticInfo.Create(
-                AgentDiagnostics.StartNode, classLocation, name!, starts.Count.ToString(System.Globalization.CultureInfo.InvariantCulture))));
+            diagnostics.Add(DiagnosticInfo.Create(
+                AgentDiagnostics.StartNode, classLocation, name!, starts.Count.ToString(System.Globalization.CultureInfo.InvariantCulture)));
         }
 
         var ns = type.ContainingNamespace.IsGlobalNamespace ? null : type.ContainingNamespace.ToDisplayString();
-        var model = new AgentModel(
-            ns, type.Name, name!, version, stateFqn!, starts[0], new EquatableArray<AgentNodeModel>(nodes.ToImmutableArray()));
-        return new AgentParseResult(model, default);
+        var definition = diagnostics.Count == 0
+            ? new AgentDefinitionModel(name!, version, starts[0], new EquatableArray<AgentNodeModel>(nodes.ToImmutableArray()))
+            : null;
+        var state = stateFqn ?? returnedState;
+        var model = state is null
+            ? null
+            : new AgentModel(ns, type.Name, state, new EquatableArray<string>(routes.ToImmutableArray()),
+                new EquatableArray<string>(taken.ToImmutableArray()), new EquatableArray<string>(takenByMethods.ToImmutableArray()), definition);
+        return new AgentParseResult(model, new EquatableArray<DiagnosticInfo>(diagnostics.ToImmutableArray()));
     }
 
     private static (AgentNodeModel? Node, string? Problem) ParseNode(IMethodSymbol method)
@@ -285,6 +303,10 @@ public sealed class AgentGenerator : IIncrementalGenerator
     private static EquatableArray<DiagnosticInfo> Single(DiagnosticInfo diagnostic)
         => new(ImmutableArray.Create(diagnostic));
 
+    /// <summary>
+    /// Emits the agent's definition and its routing helpers. An agent with an error gets only the helpers
+    /// whose names are free, so each of its calls to them compiles and the generator's error stands alone.
+    /// </summary>
     private static string Emit(AgentModel model)
     {
         var state = model.StateFqn;
@@ -298,55 +320,85 @@ public sealed class AgentGenerator : IIncrementalGenerator
             sb.AppendLine($"namespace {model.Namespace};");
         }
         sb.AppendLine();
-        sb.AppendLine($"partial class {model.ClassName} : global::BackWave.Pro.Agents.IAgent<{state}>");
-        sb.AppendLine("{");
-        sb.AppendLine($"    public static global::BackWave.Pro.Agents.AgentDefinition Definition {{ get; }} =");
-        sb.AppendLine($"        new global::BackWave.Pro.Agents.AgentDefinition<{state}>(");
-        sb.AppendLine($"            {Literal(model.Name)}, {model.Version}, {Literal(model.StartNode)},");
-        sb.AppendLine($"            new global::System.Collections.Generic.Dictionary<string, global::BackWave.Pro.Agents.AgentNode<{state}>>");
-        sb.AppendLine("            {");
-        foreach (var node in model.Nodes)
+        if (model.Definition is { } definition)
         {
-            var call = $"Resolve(services).{node.Name}(state{(node.TakesContext ? ", context" : "")})";
-            var body = node.Return == NodeReturn.ValueTask ? call : $"new global::System.Threading.Tasks.ValueTask<{result}>({call})";
-            sb.AppendLine($"                [{Literal(node.Name)}] = static (services, state, context) => {body},");
+            sb.AppendLine($"partial class {model.ClassName} : global::BackWave.Pro.Agents.IAgent<{state}>");
+            sb.AppendLine("{");
+            sb.AppendLine($"    public static global::BackWave.Pro.Agents.AgentDefinition Definition {{ get; }} =");
+            sb.AppendLine($"        new global::BackWave.Pro.Agents.AgentDefinition<{state}>(");
+            sb.AppendLine($"            {Literal(definition.Name)}, {definition.Version}, {Literal(definition.StartNode)},");
+            sb.AppendLine($"            new global::System.Collections.Generic.Dictionary<string, global::BackWave.Pro.Agents.AgentNode<{state}>>");
+            sb.AppendLine("            {");
+            foreach (var node in definition.Nodes)
+            {
+                var call = $"Resolve(services).{node.Name}(state{(node.TakesContext ? ", context" : "")})";
+                var body = node.Return == NodeReturn.ValueTask ? call : $"new global::System.Threading.Tasks.ValueTask<{result}>({call})";
+                sb.AppendLine($"                [{Literal(node.Name)}] = static (services, state, context) => {body},");
+            }
+            sb.AppendLine("            });");
+            sb.AppendLine();
+            sb.AppendLine($"    private static {self} Resolve(global::System.IServiceProvider services)");
+            sb.AppendLine($"        => ({self}?)services.GetService(typeof({self}))");
+            sb.AppendLine($"           ?? throw new global::System.InvalidOperationException({Literal($"Agent {model.ClassName} is not registered. Add it with UseAgents.")});");
+            sb.AppendLine();
         }
-        sb.AppendLine("            });");
-        sb.AppendLine();
-        sb.AppendLine($"    private static {self} Resolve(global::System.IServiceProvider services)");
-        sb.AppendLine($"        => ({self}?)services.GetService(typeof({self}))");
-        sb.AppendLine($"           ?? throw new global::System.InvalidOperationException({Literal($"Agent {model.ClassName} is not registered. Add it with UseAgents.")});");
-        sb.AppendLine();
-        sb.AppendLine($"    private static {result} Complete({state} state) => new {result}.Complete(state);");
-        sb.AppendLine();
-        sb.AppendLine($"    private static {result} Fail(string reason) => new {result}.Fail(reason);");
-        sb.AppendLine();
+        else
+        {
+            sb.AppendLine($"partial class {model.ClassName}");
+            sb.AppendLine("{");
+        }
+        if (FreeForAMethod("Complete"))
+        {
+            sb.AppendLine($"    private static {result} Complete({state} state) => new {result}.Complete(state);");
+            sb.AppendLine();
+        }
+        if (FreeForAMethod("Fail"))
+        {
+            sb.AppendLine($"    private static {result} Fail(string reason) => new {result}.Fail(reason);");
+            sb.AppendLine();
+        }
         var asNext = $"as {result}.Continue ?? throw new global::System.ArgumentException({Literal("A fan-out or a delay runs a node; pass Next.<Node>(state).")})";
-        sb.AppendLine($"    private static {result} FanOut({result} then, params (string Name, {result} Start)[] branches)");
-        sb.AppendLine($"        => new {result}.FanOut(");
-        sb.AppendLine($"            global::System.Linq.Enumerable.Select(branches, static b => (b.Name, b.Start {asNext})),");
-        sb.AppendLine($"            then {asNext});");
-        sb.AppendLine();
-        sb.AppendLine($"    private static {result} Delay(global::System.TimeSpan delay, {result} then) => new {result}.Delay(delay, then {asNext});");
-        sb.AppendLine();
-        sb.AppendLine($"    private static {result} Delay(global::System.DateTimeOffset until, {result} then) => new {result}.Delay(until, then {asNext});");
-        sb.AppendLine();
-        sb.AppendLine("    private static class Suspend");
-        sb.AppendLine("    {");
-        sb.AppendLine($"        public static {result} For<TSignal>({state} state, global::System.TimeSpan? timeout = null)");
-        sb.AppendLine("            where TSignal : class, global::BackWave.Pro.Agents.IAgentSignal");
-        sb.AppendLine($"            => {result}.Suspend.For<TSignal>(state, timeout);");
-        sb.AppendLine("    }");
-        sb.AppendLine();
-        sb.AppendLine("    private static class Next");
-        sb.AppendLine("    {");
-        foreach (var node in model.Nodes)
+        if (FreeForAMethod("FanOut"))
         {
-            sb.AppendLine($"        public static {result} {node.Name}({state} state) => new {result}.Continue({Literal(node.Name)}, state);");
+            sb.AppendLine($"    private static {result} FanOut({result} then, params (string Name, {result} Start)[] branches)");
+            sb.AppendLine($"        => new {result}.FanOut(");
+            sb.AppendLine($"            global::System.Linq.Enumerable.Select(branches, static b => (b.Name, b.Start {asNext})),");
+            sb.AppendLine($"            then {asNext});");
+            sb.AppendLine();
         }
-        sb.AppendLine("    }");
+        if (FreeForAMethod("Delay"))
+        {
+            sb.AppendLine($"    private static {result} Delay(global::System.TimeSpan delay, {result} then) => new {result}.Delay(delay, then {asNext});");
+            sb.AppendLine();
+            sb.AppendLine($"    private static {result} Delay(global::System.DateTimeOffset until, {result} then) => new {result}.Delay(until, then {asNext});");
+            sb.AppendLine();
+        }
+        if (FreeForAClass("Suspend"))
+        {
+            sb.AppendLine("    private static class Suspend");
+            sb.AppendLine("    {");
+            sb.AppendLine($"        public static {result} For<TSignal>({state} state, global::System.TimeSpan? timeout = null)");
+            sb.AppendLine("            where TSignal : class, global::BackWave.Pro.Agents.IAgentSignal");
+            sb.AppendLine($"            => {result}.Suspend.For<TSignal>(state, timeout);");
+            sb.AppendLine("    }");
+            sb.AppendLine();
+        }
+        if (FreeForAClass("Next"))
+        {
+            sb.AppendLine("    private static class Next");
+            sb.AppendLine("    {");
+            foreach (var route in model.Routes)
+            {
+                sb.AppendLine($"        public static {result} {route}({state} state) => new {result}.Continue({Literal(route)}, state);");
+            }
+            sb.AppendLine("    }");
+        }
         sb.AppendLine("}");
         return sb.ToString();
+
+        bool FreeForAMethod(string helper) => !model.Taken.Contains(helper);
+
+        bool FreeForAClass(string helper) => FreeForAMethod(helper) && !model.TakenByMethods.Contains(helper);
     }
 
     private static string Literal(string value) => SymbolDisplay.FormatLiteral(value, quote: true);
@@ -361,8 +413,16 @@ internal enum NodeReturn
 
 internal sealed record AgentNodeModel(string Name, string StateFqn, bool TakesContext, NodeReturn Return);
 
+internal sealed record AgentDefinitionModel(string Name, int Version, string StartNode, EquatableArray<AgentNodeModel> Nodes);
+
+/// <summary>
+/// An agent class's routing helpers: its state type, the nodes <c>Next</c> routes to, and the helper
+/// names its own members take, apart from its methods, which a helper method can overload.
+/// <see cref="Definition"/> is null when the class has an error.
+/// </summary>
 internal sealed record AgentModel(
-    string? Namespace, string ClassName, string Name, int Version, string StateFqn, string StartNode, EquatableArray<AgentNodeModel> Nodes)
+    string? Namespace, string ClassName, string StateFqn, EquatableArray<string> Routes, EquatableArray<string> Taken,
+    EquatableArray<string> TakenByMethods, AgentDefinitionModel? Definition)
 {
     public string HintName => $"{(Namespace is null ? "" : Namespace + ".")}{ClassName}.Agent.g.cs";
 }

@@ -158,17 +158,19 @@ public sealed class AgentGeneratorTests
     [InlineData("public void Fail() { }")]
     [InlineData("private sealed class Definition;")]
     [InlineData("public static int Suspend() => 0;")]
-    public void AnyMemberWithAReservedName_ReportsBW0022(string member)
+    public void AnyMemberWithAReservedName_ReportsBW0022_AndNoHelperClashesWithIt(string member)
     {
-        var diagnostic = Assert.Single(Run(Usings + """
+        var (generator, compilation) = Run(Usings + """
             [Agent("x")]
             public partial class X
             {
                 [AgentNode(Start = true)]
                 public NodeResult<S> Begin(S s) => null!;
 
-            """ + member + "\n}").Generator);
+            """ + member + "\n}");
 
+        var diagnostic = Assert.Single(generator);
+        Assert.DoesNotContain(compilation, d => d.Severity == DiagnosticSeverity.Error);
         Assert.Equal("BW0022", diagnostic.Id);
         Assert.StartsWith("Member '", diagnostic.GetMessage(), StringComparison.Ordinal);
         Assert.Contains("Rename it", diagnostic.GetMessage(), StringComparison.Ordinal);
