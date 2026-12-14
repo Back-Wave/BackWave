@@ -379,8 +379,9 @@ public sealed partial class InMemoryJobStore : ISignalInboxStore
     }
 
     /// <summary>
-    /// Writes the control hold of <paramref name="request"/>, and passes the slot's earlier claim or timeout on to
-    /// the successor, which does the slot's work after the hold. The caller must hold the gate.
+    /// Writes the control hold of <paramref name="request"/>, and passes the slot's earlier consumed claim or timeout
+    /// on to the successor, which does the slot's work after the hold. A denied claim stays with the slot. The caller
+    /// must hold the gate.
     /// </summary>
     private WaitDecision ControlHoldLocked(ControlHoldRequest request, DateTimeOffset now)
     {
@@ -388,7 +389,7 @@ public sealed partial class InMemoryJobStore : ISignalInboxStore
         if (decided is WaitDecision.Held)
         {
             var signals = SignalsOfLocked(request.WorkflowId);
-            var claimed = signals.FindIndex(s => s.ConsumedBy == request.SlotId);
+            var claimed = signals.FindIndex(s => s.ConsumedBy == request.SlotId && s.Disposition == SignalDisposition.Consumed);
             if (claimed >= 0)
             {
                 signals[claimed] = signals[claimed] with { ConsumedBy = request.Successor.JobId };

@@ -12,8 +12,8 @@ namespace BackWave.Storage;
 /// <para>
 /// A signal is an insert-only fact. A wait decision, a claimed signal, a hold, or a timeout, is keyed by the
 /// deciding slot's job id, not by its attempt, so every attempt of the slot reads the same decision back and
-/// a signal is consumed at most once. A control hold passes the slot's claim or timeout to the successor that
-/// does the slot's work after the hold. Signals, holds, and timeouts are deleted only with their workflow.
+/// a signal is consumed at most once. A control hold passes the slot's consumed claim or timeout to the successor
+/// that does the slot's work after the hold, and a denied claim stays with the slot that denied it. Signals, holds, and timeouts are deleted only with their workflow.
 /// </para>
 /// <para>
 /// Every post, decision, and hold of one run is serialized on the run's inbox row: a row of its own, keyed by
@@ -94,11 +94,11 @@ public interface ISignalInboxStore
     /// hold the slot wrote before, whatever its reason; else, when the slot is not leased by the request's
     /// attempt with an unexpired lease, hold nothing; else, when the slot has a pending cancel, report the run
     /// ended; else append the successor and write a hold with the request's reason and control. A signal the
-    /// slot claimed before, or a timeout it got before, passes to the successor in the same transaction, so the
-    /// successor decides it when it runs the slot's work after the hold, and no node runs on it while the run is
-    /// held. When the successor exists already, appended by an earlier attempt of the slot before it died or
-    /// lost its lease, the hold moves it to the request's due time instead, in the same transaction, so no
-    /// worker takes it while the run is held. It is gated on the holding slot, which is leased, so it has not
+    /// slot claimed before and did not deny, or a timeout it got before, passes to the successor in the same
+    /// transaction, so the successor decides it when it runs the slot's work after the hold, and no node runs on
+    /// it while the run is held. When the successor exists already, appended by an earlier attempt of the slot
+    /// before it died or lost its lease, the hold moves it to the request's due time instead, in the same
+    /// transaction, so no worker takes it while the run is held. It is gated on the holding slot, which is leased, so it has not
     /// started; one that an operator cancelled stays cancelled. A post never moves the successor of such a
     /// hold. Only a lift or a release of its control does.
     /// </summary>
@@ -134,9 +134,9 @@ public interface ISignalInboxStore
     /// <paramref name="transaction"/> is supplied. In order: when the slot denied the signal before, return
     /// <see cref="SignalDenyResult.Denied"/>; else, when the slot is not leased, deny nothing; else, when the
     /// signal is not the slot's <see cref="SignalDisposition.Consumed"/> claim, deny nothing; else set the
-    /// disposition. A denied signal stays claimed by the slot, so no slot takes it again, and
-    /// <see cref="DecideAsync"/> and <see cref="HoldAsync"/> no longer return it: the slot's next decision
-    /// claims the next signal, times out, or holds.
+    /// disposition. A denied signal stays claimed by the slot, so no slot takes it again, a hold does not pass it
+    /// to the successor, and <see cref="DecideAsync"/> no longer returns it: the slot's next decision claims the
+    /// next signal, times out, or holds.
     /// </summary>
     /// <param name="workflowId">The workflow (segment) of the slot.</param>
     /// <param name="slotId">The slot that claimed the signal.</param>
