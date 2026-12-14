@@ -163,8 +163,15 @@ public sealed class AgentEffectTests
         var clock = System.Diagnostics.Stopwatch.StartNew();
 
         var (runId, run) = await RunAsync(host, Refund40);
+        while (run.Status == AgentRunStatus.Running && clock.Elapsed < TimeSpan.FromSeconds(30))
+        {
+            // The harness returns while the governed step still waits in real time for the engine.
+            await Task.Delay(50);
+            await host.DrainAsync();
+            run = (await host.Agents.GetRunAsync(runId))!;
+        }
 
-        Assert.True(clock.Elapsed < TimeSpan.FromSeconds(30), $"The governed step waited {clock.Elapsed} for the engine.");
+        Assert.Equal(AgentRunStatus.Completed, run.Status);
         var decision = Assert.Single(await RecordsAsync(host, runId, GovernanceRecordKind.EffectDecision));
         Assert.Equal((GovernanceDecision.Deny, "external-unavailable"), (decision.Decision!.Value, decision.ReasonCode!));
         Assert.Contains("timed out", OutcomeOf(run));
@@ -370,8 +377,7 @@ public sealed class AgentEffectTests
         await Assert.ThrowsAsync<SimulatedCrash>(() => hostA.RunAttemptWithoutOutcomeAsync("host-a"));
         var governed = (await hostA.SlotsAsync(runId)).Single(s => s.State == JobState.Leased);
         var now = hostA.Harness.Now;
-        await store.ReportOutcomeAsync(governed.JobId, "host-a", 1, new JobOutcome.Failure(null, "host A died"), now);
-        await store.RescheduleAsync(governed.JobId, now, "test", now);
+        Assert.Equal(OutcomeResult.Applied, await store.ReportOutcomeAsync(governed.JobId, "host-a", 1, new JobOutcome.Failure(now, "host A died"), now));
 
         var onB = await hostA.RunAttemptWithoutOutcomeAsync("host-b", services: hostB.Services);
         Assert.Equal(OutcomeResult.Applied, await store.ReportOutcomeAsync(

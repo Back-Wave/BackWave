@@ -1,3 +1,5 @@
+using System.Buffers;
+using System.Text.Json;
 using BackWave.Storage;
 
 namespace BackWave.Pro.Agents;
@@ -60,6 +62,9 @@ internal static class AgentGovernance
     /// <summary>The records <see cref="AgentCleanup"/> deletes in one store call.</summary>
     public const int PurgeBatch = 500;
 
+    /// <summary>The open dispatches the governance sweep reads in one store call.</summary>
+    private const int SweepPage = 100;
+
     /// <summary>
     /// The <see cref="GovernanceRecordKind.RunStarted"/> record of <paramref name="seed"/>'s run, with the run's
     /// index rows as its audit attributes. Its id comes from the run alone, so every write of it is one record.
@@ -81,12 +86,143 @@ internal static class AgentGovernance
     };
 
     /// <summary>
+    /// The <see cref="GovernanceRecordKind.EffectDecision"/> record of attempt <paramref name="attempt"/> of the
+    /// governed slot <paramref name="execution"/>, decided under control epoch <paramref name="epoch"/>. Its
+    /// detail holds the reason and the trace, cut to <paramref name="maxDetailBytes"/>. A held decision names
+    /// the control that holds the run as its related id.
+    /// </summary>
+    public static GovernanceRecord EffectDecision(
+        AgentSeed seed, Guid segment, Guid execution, int attempt, Guid action, string effect, string? actionHash, long epoch,
+        PolicyVerdict verdict, int maxDetailBytes) => new()
+    {
+        RecordId = GovernanceRecordIds.Derive(execution, GovernanceRecordKind.EffectDecision, attempt),
+        Kind = GovernanceRecordKind.EffectDecision,
+        RunId = seed.RunId,
+        SegmentId = segment,
+        ExecutionId = execution,
+        Attempt = attempt,
+        ActionId = action,
+        RelatedId = verdict.HoldControl,
+        ActorKind = GovernanceActorKind.Agent,
+        Actor = seed.Principal,
+        Subject = seed.Subject,
+        Agent = seed.Agent,
+        DefinitionVersion = seed.Version,
+        Deployment = seed.Deployment,
+        Capability = verdict.Capability,
+        Effect = effect,
+        Decision = verdict.Decision,
+        ReasonCode = verdict.ReasonCode,
+        ActionHash = actionHash,
+        ControlEpoch = epoch,
+        Detail = Detail(verdict, maxDetailBytes),
+    };
+
+    /// <summary>The <see cref="GovernanceRecordKind.Outcome"/> record of the allowed <paramref name="decision"/>, whose dispatch returned.</summary>
+    public static GovernanceRecord Outcome(GovernanceRecord decision) => OutcomeOf(decision, GovernanceRecordKind.Outcome, GovernanceActorKind.Agent, "Succeeded");
+
+    /// <summary>
+    /// The <see cref="GovernanceRecordKind.OutcomeUnknown"/> record of the allowed <paramref name="decision"/>,
+    /// whose attempt ended before it recorded the outcome. Its id comes from the decision's execution and
+    /// attempt, so the next attempt and the sweep write one record.
+    /// </summary>
+    public static GovernanceRecord OutcomeUnknown(GovernanceRecord decision)
+        => OutcomeOf(decision, GovernanceRecordKind.OutcomeUnknown, GovernanceActorKind.System, "Unknown");
+
+    private static GovernanceRecord OutcomeOf(GovernanceRecord decision, GovernanceRecordKind kind, GovernanceActorKind actor, string outcome) => decision with
+    {
+        RecordId = GovernanceRecordIds.Derive(decision.ExecutionId!.Value, kind, decision.Attempt!.Value),
+        Kind = kind,
+        RelatedId = decision.RecordId,
+        ActorKind = actor,
+        Decision = null,
+        ReasonCode = null,
+        ControlEpoch = null,
+        Outcome = outcome,
+        Detail = null,
+        RunAttributes = [],
+    };
+
+    /// <summary>The verdict a recorded decision holds, as <see cref="EffectDecision"/> wrote it.</summary>
+    public static PolicyVerdict VerdictOf(GovernanceRecord decision)
+    {
+        var reason = decision.ReasonCode ?? "";
+        if (decision.Detail is { Length: > 0 } detail)
+        {
+            using var document = JsonDocument.Parse(detail);
+            reason = document.RootElement.TryGetProperty("reason", out var text) ? text.GetString() ?? reason : reason;
+        }
+        return new PolicyVerdict(decision.Decision!.Value, decision.ReasonCode ?? "", reason, decision.Capability, decision.RelatedId, []);
+    }
+
+    /// <summary>
+    /// The reason and the trace as JSON, at most <paramref name="maxBytes"/>: the last trace lines go first, and
+    /// then the reason is cut.
+    /// </summary>
+    private static byte[] Detail(PolicyVerdict verdict, int maxBytes)
+    {
+        var trace = verdict.Trace.Count;
+        var reason = verdict.Reason;
+        while (true)
+        {
+            var buffer = new ArrayBufferWriter<byte>();
+            using (var writer = new Utf8JsonWriter(buffer))
+            {
+                writer.WriteStartObject();
+                writer.WriteString("reason", reason);
+                writer.WriteStartArray("trace");
+                foreach (var line in verdict.Trace.Take(trace))
+                {
+                    writer.WriteStringValue(line);
+                }
+                writer.WriteEndArray();
+                writer.WriteEndObject();
+            }
+            if (buffer.WrittenCount <= maxBytes)
+            {
+                return buffer.WrittenSpan.ToArray();
+            }
+            if (trace > 0)
+            {
+                trace--;
+            }
+            else
+            {
+                reason = reason[..(reason.Length / 2)];
+            }
+        }
+    }
+
+    /// <summary>
     /// Records <see cref="GovernanceRecordKind.OutcomeUnknown"/> for every open dispatch whose execution no
-    /// attempt runs again: its job is gone or ended.
+    /// attempt runs again: its job is gone or ended. A dispatch whose execution still runs gets its record from
+    /// that execution's next attempt.
     /// </summary>
     /// <returns>How many it recorded.</returns>
-    public static ValueTask<int> SweepOpenDispatchesAsync(IJobStore store, DateTimeOffset now, CancellationToken cancellationToken)
-        => throw new NotSupportedException("The governance sweep is not supported yet.");
+    public static async ValueTask<int> SweepOpenDispatchesAsync(IJobStore store, DateTimeOffset now, CancellationToken cancellationToken)
+    {
+        var audit = (IGovernanceAuditStore)store;
+        var recorded = 0;
+        var after = 0L;
+        while (await audit.ListOpenDispatchesAsync(null, after, SweepPage, cancellationToken).ConfigureAwait(false) is { Count: > 0 } page)
+        {
+            var abandoned = new List<GovernanceRecord>();
+            foreach (var open in page)
+            {
+                if (EffectRules.IsAbandoned(await store.GetJobAsync(open.Record.ExecutionId!.Value, cancellationToken).ConfigureAwait(false)))
+                {
+                    abandoned.Add(OutcomeUnknown(open.Record));
+                }
+            }
+            if (abandoned.Count > 0)
+            {
+                var results = await audit.AppendGovernanceRecordsAsync(abandoned, now, cancellationToken: cancellationToken).ConfigureAwait(false);
+                recorded += results.Count(r => r == GovernanceWriteResult.Recorded);
+            }
+            after = page[^1].Sequence;
+        }
+        return recorded;
+    }
 
     /// <summary>Deletes every record past <paramref name="retention"/> at <paramref name="now"/> that no hold keeps, a batch at a time.</summary>
     public static async ValueTask<int> PurgeAsync(IGovernanceAuditStore audit, DateTimeOffset now, TimeSpan retention, CancellationToken cancellationToken)

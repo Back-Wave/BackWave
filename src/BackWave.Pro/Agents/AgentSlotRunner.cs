@@ -16,7 +16,7 @@ namespace BackWave.Pro.Agents;
 /// does not carry it on to this slot, does nothing. The fenced outcome write that follows decides which
 /// attempt's output counts.
 /// </summary>
-internal sealed class AgentSlotRunner(AgentCatalog catalog)
+internal sealed partial class AgentSlotRunner(AgentCatalog catalog)
 {
     private static readonly SlotOutput RunCancelled = new SlotOutput.Ended(RunEnd.Cancelled, ["The run was cancelled."]);
 
@@ -50,6 +50,8 @@ internal sealed class AgentSlotRunner(AgentCatalog catalog)
         var work = AgentRuns.Resolve(context.JobId, slot, seed, agent.Definition.StartNode, parentOutput);
         IReadOnlyList<string> revoked = [];
         var drainsAfter = false;
+        ControlSet? controls = null;
+        ControlSubject? subject = null;
         WaitDecision? decided = null;
         if (work is not SlotWork.NoOp)
         {
@@ -60,12 +62,12 @@ internal sealed class AgentSlotRunner(AgentCatalog catalog)
                 SlotOutput.Paused => DateTimeOffset.MaxValue,
                 _ => (DateTimeOffset?)null,
             };
-            var controls = await AgentControlSnapshot.For((IAgentControlStore)store).ReadAsync(clock, fresh: dueAt > clock.GetUtcNow(), cancellationToken)
+            controls = await AgentControlSnapshot.For((IAgentControlStore)store).ReadAsync(clock, fresh: dueAt > clock.GetUtcNow(), cancellationToken)
                 .ConfigureAwait(false);
             var passedThrough = slot.Parent is { } from
                 ? await PassedThroughAsync(store, from, parentOutput, cancellationToken).ConfigureAwait(false)
                 : [];
-            var subject = AgentRuns.Subject(seed, context.JobId, slot.Parent, passedThrough);
+            subject = AgentRuns.Subject(seed, context.JobId, slot.Parent, passedThrough);
             var decision = AgentControlRules.Decide(ControlPoint.NodeStart, subject, controls.Active);
             if (AgentRuns.EndOf(decision) is { } end)
             {
@@ -151,8 +153,11 @@ internal sealed class AgentSlotRunner(AgentCatalog catalog)
                 await CommitAndContinueAsync(store, blobs, seed, rawSeed, tags, workflowId, context, wait.Then.Node, wait.Then.State, woken, clock, cancellationToken)
                     .ConfigureAwait(false);
                 return;
-            case SlotWork.Govern:
-                throw new NotSupportedException("Governed effects are not supported yet.");
+            case SlotWork.Govern govern:
+                await GovernAsync(
+                    new GovernedSlot(services, agent, store, blobs, seed, rawSeed, tags, workflowId, slot, parentOutput, context, clock), govern, controls!,
+                    subject!, cancellationToken).ConfigureAwait(false);
+                return;
             case SlotWork.RunBranch branch:
                 var branchStep = await RunNodeAsync(services, agent, blobs, seed, workflowId, context, branch.Node, branch.State, null, revoked, clock, cancellationToken)
                     .ConfigureAwait(false);
@@ -163,7 +168,8 @@ internal sealed class AgentSlotRunner(AgentCatalog catalog)
                 var joined = run.JoinOf is { } forkId
                     ? await ReadBranchesAsync(store, blobs, seed, workflowId, forkId, run.Branches!, cancellationToken).ConfigureAwait(false)
                     : null;
-                var step = await RunNodeAsync(services, agent, blobs, seed, workflowId, context, run.Node, run.State, joined, revoked, clock, cancellationToken)
+                var step = await RunNodeAsync(
+                    services, agent, blobs, seed, workflowId, context, run.Node, run.State, joined, revoked, clock, cancellationToken, after: run.After)
                     .ConfigureAwait(false);
                 await CommitAndContinueAsync(store, blobs, seed, rawSeed, tags, workflowId, context, run.Node, run.State, step, clock, cancellationToken)
                     .ConfigureAwait(false);
@@ -223,10 +229,17 @@ internal sealed class AgentSlotRunner(AgentCatalog catalog)
     private static async ValueTask<NodeStep> RunNodeAsync(
         IServiceProvider services, RegisteredAgent agent, IStateBlobStore blobs, AgentSeed seed, Guid workflowId, JobContext context,
         string node, StateAddress input, IReadOnlyDictionary<string, (BranchResult, ReadOnlyMemory<byte>)>? joined, IReadOnlyList<string> revoked,
-        TimeProvider clock, CancellationToken cancellationToken, AgentWake? wake = null)
+        TimeProvider clock, CancellationToken cancellationToken, AgentWake? wake = null, SlotOutput.Governed? after = null)
     {
         var state = await ReadStateAsync(blobs, seed, workflowId, input, cancellationToken).ConfigureAwait(false);
         var agentContext = new AgentContext(seed.RunId, context.JobId, context.Attempt, node, cancellationToken) { Revoked = revoked };
+        if (after is not null)
+        {
+            var result = after.Result is { } address
+                ? await ReadStateAsync(blobs, seed, workflowId, address, cancellationToken).ConfigureAwait(false)
+                : ReadOnlyMemory<byte>.Empty;
+            agentContext.Effected = new EffectResult(after.Verdict, after.Reason, result);
+        }
         return await agent.RunNodeAsync(services, node, state, agentContext, clock, joined, wake).ConfigureAwait(false);
     }
 
