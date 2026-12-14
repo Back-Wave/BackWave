@@ -8,7 +8,7 @@ public sealed class PlanTests
     [Fact]
     public void APlan_ReadsBackFromItsJson_WithEveryKindOfEntry()
     {
-        var plan = new AgentPlan(
+        var plan = new AgentFaultPlan(
             AgentScenario.Generate(7),
             [
                 new CrashFault("r0/next", 1, FaultPoint.AfterCall, CrashKind.Zombie, TimeSpan.FromSeconds(40)),
@@ -20,7 +20,7 @@ public sealed class PlanTests
             ]);
 
         var json = plan.ToJson();
-        var read = AgentPlan.FromJson(json);
+        var read = AgentFaultPlan.FromJson(json);
 
         Assert.Equal(plan.Scenario.Runs, read.Scenario.Runs);
         Assert.Equal(plan.FaultMap, read.FaultMap);

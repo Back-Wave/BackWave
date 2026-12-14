@@ -1,0 +1,650 @@
+using System.Globalization;
+using BackWave.Agents.Simulation.Agents;
+using BackWave.Agents.Simulation.Plan;
+using BackWave.Core;
+using BackWave.Driver;
+using BackWave.Jobs;
+using BackWave.Operations;
+using BackWave.Pro.Agents;
+using BackWave.Storage;
+using BackWave.Storage.InMemory;
+using BackWave.Testing;
+using Microsoft.Extensions.DependencyInjection;
+
+namespace BackWave.Agents.Simulation.Harness;
+
+/// <summary>
+/// One simulated deployment: K nodes, each a <see cref="NodeDriver"/> and a <see cref="DeterministicPump"/>,
+/// a client, and an operator, all on one in-memory store, driven by one event queue on a virtual clock.
+/// Every step runs the due events, heartbeats the nodes on the lease tick, pumps the nodes until no claim or
+/// write is left at that instant, and checks that every handler still running is parked on the harness.
+/// At the horizon the settle phase takes no more faults, brings every node back, ends the open disables and
+/// quarantines, and runs to quiescence.
+/// </summary>
+internal sealed class AgentSimulation : IDisposable
+{
+    public static readonly TimeSpan LeaseDuration = TimeSpan.FromSeconds(30);
+
+    public static readonly TimeSpan CollectPatience = TimeSpan.FromSeconds(90);
+
+    private static readonly DateTimeOffset Start = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+    private static readonly TimeSpan HeartbeatInterval = LeaseDuration / 3;
+
+    /// <summary>Store activity this far out is a wait with no deadline, not work the loop runs to.</summary>
+    private static readonly TimeSpan Never = TimeSpan.FromDays(30);
+
+    private const int StepCap = 20_000;
+    private const int RoundCap = 64;
+
+    private readonly AgentScenario _scenario;
+    private readonly FaultSource _faults;
+    private readonly SabotageStore _store;
+    private readonly SimEntropy _entropy;
+    private readonly ServiceProvider _services;
+    private readonly JobRegistry _registry;
+    private readonly SimClock _clock;
+    private readonly SimNode[] _nodes;
+    private readonly IAgentClient _client;
+    private readonly AgentOperator _operator;
+    private readonly PriorityQueue<SimEvent, (DateTimeOffset At, long Sequence)> _events = new();
+    private readonly List<HandlerRecord> _handlers = [];
+    private readonly Dictionary<Guid, string> _paths = [];
+    private readonly Dictionary<ControlFault, Guid> _openControls = [];
+    private long _sequence;
+    private bool _settling;
+    private Violation? _violation;
+
+    private AgentSimulation(AgentScenario scenario, FaultSource faults, Sabotage sabotage, bool keepTrace)
+    {
+        _scenario = scenario;
+        _faults = faults;
+        Trace = new SimTrace(Start, keepTrace);
+        _clock = new SimClock(this);
+        _store = new SabotageStore(new InMemoryJobStore(), sabotage);
+        _entropy = new SimEntropy(scenario.Seed);
+
+        var services = new ServiceCollection()
+            .AddSingleton(this)
+            .AddSingleton(_entropy)
+            .AddSingleton<IAgentEntropy>(_entropy)
+            .AddSingleton<ScriptedCalls>()
+            .AddSingleton<RunLedger>();
+        services.UseAgents(agents =>
+        {
+            var gates = agents.Controls;
+            gates.AuthorizeCancel = gates.AuthorizeQuarantine = gates.AuthorizeDisable = gates.AuthorizeDrain =
+                gates.AuthorizeRevoke = gates.AuthorizeRelease = gates.AuthorizeView = (_, _) => ValueTask.FromResult(true);
+            agents
+                .Add<LoopAgent>(o => o.Json(SimJson.Default))
+                .Add<FanAgent>(o => o.Json(SimJson.Default))
+                .Add<CollectAgent>(o => o.Json(SimJson.Default))
+                .Add<ForeignAwaitAgent>(o => o.Json(SimJson.Default))
+                .Add<RandomStateAgent>(o => o.Json(SimJson.Default));
+        });
+        _services = services.BuildServiceProvider();
+        _registry = new JobRegistry(_services.GetServices<JobRegistration>());
+
+        _nodes = [.. Enumerable.Range(0, scenario.Nodes).Select(index => new SimNode(index))];
+        var client = new SimProcess("client", null);
+        _client = new BackWaveClient(new FaultingAgentStore(_store, client, this), _registry, _clock).Agents(_services);
+        var @operator = new SimProcess("operator", null);
+        _operator = new BackWaveOperator(new FaultingAgentStore(_store, @operator, this), _clock).Agents(_services);
+    }
+
+    public DateTimeOffset Now { get; private set; } = Start;
+
+    public SimTrace Trace { get; }
+
+    public SimRecord Record { get; } = new();
+
+    /// <summary>Replays <paramref name="plan"/>: every consult reads only its Fault Map.</summary>
+    public static Task<SimResult> ReplayAsync(AgentFaultPlan plan, Sabotage sabotage = Sabotage.None, bool keepTrace = false)
+        => RunAsync(plan.Scenario, FaultSource.Replay(plan), sabotage, keepTrace);
+
+    /// <summary>Runs <paramref name="scenario"/>, drawing every fault from its seed. The result's plan replays the run.</summary>
+    public static Task<SimResult> GenerateAsync(AgentScenario scenario, Sabotage sabotage = Sabotage.None, bool keepTrace = false)
+        => RunAsync(scenario, FaultSource.Generate(scenario), sabotage, keepTrace);
+
+    // Off the caller's synchronization context, so every continuation of a handler runs inline when the
+    // harness completes the call or gate it waits on. The invariant culture keeps the trace's text the same
+    // on every machine.
+    private static Task<SimResult> RunAsync(AgentScenario scenario, FaultSource faults, Sabotage sabotage, bool keepTrace)
+        => Task.Run(async () =>
+        {
+            CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
+            using var simulation = new AgentSimulation(scenario, faults, sabotage, keepTrace);
+            return await simulation.RunAsync();
+        });
+
+    public void Dispose()
+    {
+        Trace.Dispose();
+        _services.Dispose();
+    }
+
+    private async Task<SimResult> RunAsync()
+    {
+        foreach (var node in _nodes)
+        {
+            StartNode(node);
+        }
+        Schedule(Start, new SimEvent.StartRuns());
+        foreach (var entry in _faults.Timeline)
+        {
+            switch (entry)
+            {
+                case SignalFault signal:
+                    Schedule(Start + signal.At, new SimEvent.Inject(signal));
+                    break;
+                case ControlFault control:
+                    Schedule(Start + control.At, new SimEvent.Inject(control));
+                    break;
+                case RestartFault restart:
+                    Schedule(Start + restart.At, new SimEvent.Restart(restart.Node, restart));
+                    break;
+            }
+        }
+        Schedule(Start + _scenario.Horizon, new SimEvent.Settle());
+
+        var steps = 0;
+        while (_violation is null && NextInstant() is { } next)
+        {
+            if (++steps > StepCap)
+            {
+                Violate(InvariantId.RunawayEventLoop, $"no quiescence after {StepCap} steps");
+                break;
+            }
+            Now = next;
+            await ProcessEventsAsync();
+            await HeartbeatAsync(steps);
+            await PumpAsync(steps);
+            GuardParked();
+        }
+        foreach (var unused in _faults.Unused)
+        {
+            _faults.Vetoes.Add($"{unused.Key}: the run never reached it");
+        }
+
+        var observer = new BackWaveClient(_store, _registry, _clock).Agents(_services);
+        var runs = new List<AgentRun?>();
+        foreach (var runId in _entropy.Runs)
+        {
+            runs.Add(await observer.GetRunAsync(runId));
+        }
+        return new SimResult(
+            new AgentFaultPlan(_scenario, [.. _faults.Realized]), Trace.Hash(), steps, _violation, _faults.Vetoes, runs, [.. Trace.Tail], Trace.All);
+    }
+
+    private async Task StartRunsAsync()
+    {
+        foreach (var (start, index) in _scenario.Runs.Select((start, index) => (start, index)))
+        {
+            var runId = start.Agent switch
+            {
+                SimAgentKind.Loop => await _client.StartAsync<LoopAgent, LoopState>(new LoopState(0, start.Size, [])),
+                SimAgentKind.FanOut => await _client.StartAsync<FanAgent, FanState>(new FanState(start.Size, null, 0, [])),
+                SimAgentKind.CollectWithDeadline => await _client.StartAsync<CollectAgent, CollectState>(
+                    new CollectState([], start.Size, (int)CollectPatience.TotalSeconds, false)),
+                SimAgentKind.CollectWithoutDeadline => await _client.StartAsync<CollectAgent, CollectState>(new CollectState([], start.Size, null, false)),
+                SimAgentKind.ForeignAwait => await _client.StartAsync<ForeignAwaitAgent, RogueState>(new RogueState("start")),
+                SimAgentKind.RandomState => await _client.StartAsync<RandomStateAgent, RogueState>(new RogueState("start")),
+                _ => throw new ArgumentOutOfRangeException(nameof(start), start.Agent, null),
+            };
+            _paths[_entropy.Roots[index]] = $"r{index}";
+            Trace.Line(Now, $"client started r{index} {start.Agent} as {runId:N}");
+        }
+    }
+
+    // The next instant anything happens: a queued event, store activity short of Never, or, while a live node
+    // has a handler in flight, its next lease tick. Null is quiescence; before the horizon the settle event
+    // is always queued.
+    private DateTimeOffset? NextInstant()
+    {
+        DateTimeOffset? next = _events.TryPeek(out _, out var queued) ? queued.At : null;
+        if (_store.Truth.NextActivityAfter(Now) is { } activity && activity < Start + Never && (next is null || activity < next))
+        {
+            next = activity;
+        }
+        if (_nodes.Any(node => node.Process.Status == ProcessStatus.Alive && node.Pump.HasWorkInFlight))
+        {
+            var tick = Start + TimeSpan.FromTicks(((Now - Start).Ticks / HeartbeatInterval.Ticks + 1) * HeartbeatInterval.Ticks);
+            if (next is null || tick < next)
+            {
+                next = tick;
+            }
+        }
+        return next;
+    }
+
+    private async Task ProcessEventsAsync()
+    {
+        while (_violation is null && _events.TryPeek(out var next, out var at) && at.At <= Now)
+        {
+            _events.Dequeue();
+            try
+            {
+                await HandleAsync(next);
+            }
+            catch (Exception exception)
+            {
+                Violate(InvariantId.UnexpectedException, $"{next} threw {exception}");
+            }
+        }
+    }
+
+    private async Task HandleAsync(SimEvent next)
+    {
+        switch (next)
+        {
+            case SimEvent.CallDone done when !done.Waiter.Completion.Task.IsCompleted:
+                var process = done.Waiter.Handler.Process;
+                if (process.Status == ProcessStatus.Zombie)
+                {
+                    process.Deferred.Add(() => Complete(done.Waiter, done.Value));
+                }
+                else if (process.Status == ProcessStatus.Alive)
+                {
+                    Complete(done.Waiter, done.Value);
+                }
+                break;
+            case SimEvent.Resume resume:
+                Resume(resume.Process);
+                break;
+            case SimEvent.Restart restart when _nodes[restart.Node].Process.Status == ProcessStatus.Dead:
+                StartNode(_nodes[restart.Node]);
+                break;
+            case SimEvent.Restart { Entry: { } entry }:
+                _faults.Veto(entry, "the node is not dead");
+                break;
+            case SimEvent.Inject { Entry: SignalFault signal }:
+                var result = await _client.SignalAsync(_entropy.Runs[signal.Run], new Answer(signal.Payload), signal.DedupeKey);
+                Record.Signals.Add(new SignalFact(signal.Run, signal.DedupeKey, result, Now, Trace.Count));
+                Trace.Line(Now, $"client signal r{signal.Run} {signal.DedupeKey} = {result}");
+                break;
+            case SimEvent.Inject { Entry: ControlFault control }:
+                await ApplyAsync(control);
+                break;
+            case SimEvent.EndControl end:
+                await EndAsync(end.Control);
+                break;
+            case SimEvent.StartRuns:
+                await StartRunsAsync();
+                break;
+            case SimEvent.Settle:
+                await SettleAsync();
+                break;
+        }
+    }
+
+    private void Complete(Waiter waiter, int value)
+    {
+        Trace.Line(Now, $"{waiter.Handler} {waiter.What} done");
+        waiter.Completion.TrySetResult(value);
+    }
+
+    private async Task ApplyAsync(ControlFault control)
+    {
+        var controlId = LineageIds.Derive(_entropy.Runs[control.Run], control.Key);
+        var applied = await _operator.ApplyControlAsync(new AgentControlRequest
+        {
+            ControlId = controlId,
+            Verb = control.Verb,
+            Scope = AgentControlScope.Run(_entropy.Runs[control.Run]),
+            Actor = "sim",
+            Reason = control.Key,
+        });
+        Record.Controls.Add(new ControlFact(control.Run, control.Verb, controlId, "applied", Now, Trace.Count));
+        Trace.Line(Now, $"operator {control.Verb} r{control.Run} epoch {applied.Epoch}");
+        if (control.Verb is ControlVerb.Disable or ControlVerb.Quarantine)
+        {
+            _openControls[control] = controlId;
+            if (control.EndAfter is { } after)
+            {
+                Schedule(Now + after, new SimEvent.EndControl(control));
+            }
+        }
+    }
+
+    private async Task EndAsync(ControlFault control)
+    {
+        if (!_openControls.Remove(control, out var controlId))
+        {
+            return;
+        }
+        var result = control.Verb == ControlVerb.Quarantine
+            ? await _operator.ReleaseQuarantineAsync(controlId, "sim")
+            : await _operator.LiftControlAsync(controlId, "sim");
+        Record.Controls.Add(new ControlFact(control.Run, control.Verb, controlId, "ended", Now, Trace.Count));
+        Trace.Line(Now, $"operator ended {control.Verb} r{control.Run} = {result}");
+    }
+
+    private async Task SettleAsync()
+    {
+        _settling = true;
+        Trace.Line(Now, "settle");
+        foreach (var node in _nodes)
+        {
+            Resume(node.Process);
+            if (node.Process.Status == ProcessStatus.Dead)
+            {
+                StartNode(node);
+            }
+        }
+        foreach (var control in _openControls.Keys.ToList())
+        {
+            await EndAsync(control);
+        }
+    }
+
+    private async Task HeartbeatAsync(int step)
+    {
+        if ((Now - Start).Ticks % HeartbeatInterval.Ticks != 0)
+        {
+            return;
+        }
+        foreach (var node in Rotation(step).Where(node => node.Process.Status == ProcessStatus.Alive && node.Pump.HasWorkInFlight))
+        {
+            await DriveAsync(node, () => node.Pump.HeartbeatAsync(Now));
+        }
+    }
+
+    private async Task PumpAsync(int step)
+    {
+        for (var round = 0; round < RoundCap && _violation is null; round++)
+        {
+            var progress = Record.Progress;
+            foreach (var node in Rotation(step))
+            {
+                if (node.Process.Status == ProcessStatus.Alive)
+                {
+                    await DriveAsync(node, () => node.Pump.PumpAsync(Now));
+                }
+            }
+            if (Record.Progress == progress)
+            {
+                return;
+            }
+        }
+    }
+
+    private IEnumerable<SimNode> Rotation(int step) => _nodes.Skip(step % _nodes.Length).Concat(_nodes.Take(step % _nodes.Length));
+
+    private async Task DriveAsync(SimNode node, Func<Task> drive)
+    {
+        try
+        {
+            await drive();
+        }
+        catch (ProcessHaltedException)
+        {
+        }
+        catch (Exception exception)
+        {
+            Violate(InvariantId.UnexpectedException, $"{node.Process.Name} pump threw {exception}");
+        }
+    }
+
+    private void GuardParked()
+    {
+        if (_violation is null && _handlers.FirstOrDefault(h => !h.Done && h.ParkedOn is null) is { } loose)
+        {
+            Violate(InvariantId.HandlerNotParked, $"{loose} is neither done nor parked on a call or gate of the harness");
+        }
+        _handlers.RemoveAll(h => h.Done);
+    }
+
+    private void StartNode(SimNode node)
+    {
+        node.Generation++;
+        node.Process = new SimProcess($"n{node.Index}g{node.Generation}", node.Index);
+        var registry = new JobRegistry(_registry.Registrations.Select(registration => Wrap(registration, node.Process)));
+        var driver = new NodeDriver(new NodeOptions
+        {
+            WorkerId = node.Process.Name,
+            Policy = new DispatchPolicy.Strict([.. registry.Registrations.Select(r => r.Queue).Append("default").Distinct().Order()]),
+            PoolSize = _scenario.PoolSize,
+            LeaseDuration = LeaseDuration,
+            RetryPolicy = new RetryPolicy { MaxAttempts = 8 },
+            RetryOverrides = registry.RetryOverrides,
+        });
+        node.Pump = new DeterministicPump(driver, new FaultingAgentStore(_store, node.Process, this), registry, _services, _clock);
+        Trace.Line(Now, $"{node.Process.Name} started");
+    }
+
+    // Each attempt runs in its own DI scope, as a hosted worker runs it, under the handler record that
+    // attributes its store calls, scripted calls, and node runs.
+    private JobRegistration Wrap(JobRegistration registration, SimProcess process) => new()
+    {
+        WireName = registration.WireName,
+        JobType = registration.JobType,
+        Queue = registration.Queue,
+        DefaultTags = registration.DefaultTags,
+        Deserialize = registration.Deserialize,
+        Serialize = registration.Serialize,
+        OutputTypeInfo = registration.OutputTypeInfo,
+        Retry = registration.Retry,
+        Execute = async (services, payload, context, cancellationToken) =>
+        {
+            var path = payload is AgentSlot slot ? PathOf(context.JobId, slot) : null;
+            var handler = new HandlerRecord(process, context.Attempt, path ?? $"{registration.WireName}:{context.JobId:N}", path, cancellationToken);
+            _handlers.Add(handler);
+            HandlerRecord.Current = handler;
+            Trace.Line(Now, $"{handler} starts");
+            try
+            {
+                await using var scope = services.CreateAsyncScope();
+                await ConsultAsync(handler, FaultPoint.SlotStart);
+                await registration.Execute(scope.ServiceProvider, payload, context, cancellationToken);
+            }
+            finally
+            {
+                handler.Done = true;
+            }
+        },
+    };
+
+    // A slot's lineage path: its parent's path and the label its id derives from. Its parent ran before it,
+    // so the parent's path is known.
+    private string PathOf(Guid jobId, AgentSlot slot)
+    {
+        if (_paths.TryGetValue(jobId, out var known))
+        {
+            return known;
+        }
+        var parent = slot.Parent!.Value;
+        var label = slot.Branch is { } branch ? "branch:" + branch
+            : LineageIds.Derive(parent, LineageIds.Join) == jobId ? LineageIds.Join
+            : LineageIds.Next;
+        return _paths[jobId] = $"{_paths[parent]}/{label}";
+    }
+
+    /// <summary>Consults the Fault Map at a handler-side point, and parks the handler if the crash halts its process.</summary>
+    public async ValueTask ConsultAsync(HandlerRecord handler, FaultPoint point)
+    {
+        if (TakeCrash(handler, point) is { } crash)
+        {
+            Crash(handler.Process, crash);
+            await GateAsync(handler.Process, handler);
+        }
+    }
+
+    /// <summary>The crash at a pump-side point of an outcome write for a slot attempt, or null. The caller applies it.</summary>
+    public CrashFault? PumpCrash(SimProcess process, Guid jobId, int attempt, FaultPoint point)
+        => _paths.GetValueOrDefault(jobId) is { } path && _faults.Crash(path, attempt, point, _settling) is { } crash && Allowed(process, crash)
+            ? crash
+            : null;
+
+    private CrashFault? TakeCrash(HandlerRecord handler, FaultPoint point)
+        => handler.Path is { } path && !handler.Cancelled && _faults.Crash(path, handler.Attempt, point, _settling) is { } crash
+           && Allowed(handler.Process, crash)
+            ? crash
+            : null;
+
+    // A crash the harness cannot apply is vetoed: a pause where the harness cannot pause a process, or a kill
+    // that leaves no node alive and none coming back.
+    private bool Allowed(SimProcess process, CrashFault crash)
+    {
+        if (!FaultLegality.IsLegal(crash.Point, crash.Crash))
+        {
+            _faults.Veto(crash, $"a {crash.Crash} is illegal at {crash.Point}");
+            return false;
+        }
+        if (crash.Crash == CrashKind.Kill && crash.ResumeAfter is null
+            && !_nodes.Any(node => node.Process != process && node.Process.Status != ProcessStatus.Dead)
+            && !_events.UnorderedItems.Any(item => item.Element is SimEvent.Restart))
+        {
+            _faults.Veto(crash, "the kill leaves no node alive and none coming back");
+            return false;
+        }
+        return true;
+    }
+
+    public void Crash(SimProcess process, CrashFault crash)
+    {
+        Trace.Line(Now, $"{process.Name} {crash.Crash} at {crash.Key}");
+        if (crash.Crash == CrashKind.Kill)
+        {
+            process.Status = ProcessStatus.Dead;
+            process.Deferred.Clear();
+            if (crash.ResumeAfter is { } after)
+            {
+                Schedule(Now + after, new SimEvent.Restart(process.Node!.Value, null));
+            }
+        }
+        else
+        {
+            process.Status = ProcessStatus.Zombie;
+            Schedule(Now + crash.ResumeAfter!.Value, new SimEvent.Resume(process));
+        }
+    }
+
+    private void Resume(SimProcess process)
+    {
+        if (process.Status != ProcessStatus.Zombie)
+        {
+            return;
+        }
+        process.Status = ProcessStatus.Alive;
+        Trace.Line(Now, $"{process.Name} resumes");
+        var deferred = process.Deferred.ToList();
+        process.Deferred.Clear();
+        foreach (var release in deferred)
+        {
+            release();
+        }
+    }
+
+    public ProcessHaltedException Halted(SimProcess process)
+    {
+        Trace.Line(Now, $"{process.Name} is halted");
+        return new ProcessHaltedException(process.Name);
+    }
+
+    /// <summary>
+    /// Holds a call of a halted process. The pump's call, or a cancelled handler's, throws, so the pump never
+    /// waits on a parked handler. A handler parks until its process resumes, or forever if it died.
+    /// </summary>
+    public async ValueTask GateAsync(SimProcess process, HandlerRecord? handler)
+    {
+        while (process.Status != ProcessStatus.Alive)
+        {
+            if (handler is null || handler.Cancelled)
+            {
+                throw Halted(process);
+            }
+            var gate = new Waiter(handler, $"halted on {process.Name}");
+            if (process.Status == ProcessStatus.Zombie)
+            {
+                process.Deferred.Add(() => gate.Completion.TrySetResult(0));
+            }
+            await ParkAsync(gate);
+        }
+    }
+
+    /// <summary>A scripted call: the value the Fault Map gives it, after its latency, unless the handler is cancelled first.</summary>
+    public async Task<int> CallAsync(AgentContext context, string kind)
+    {
+        var handler = HandlerRecord.Current ?? throw new InvalidOperationException("A scripted call runs only inside a slot handler.");
+        var call = _faults.Call(handler.Path!, handler.Attempt, handler.Calls++, _settling);
+        Trace.Line(Now, $"{handler} {kind} call #{call.Index} answers {call.Value} after {call.Latency.TotalMilliseconds} ms");
+        var waiter = new Waiter(handler, $"{kind} call #{call.Index}");
+        var token = context.CancellationToken;
+        waiter.Cancellation = token.Register(() => waiter.Completion.TrySetCanceled(token));
+        Schedule(Now + call.Latency, new SimEvent.CallDone(waiter, call.Value));
+        if (TakeCrash(handler, FaultPoint.InCall) is { } crash)
+        {
+            Crash(handler.Process, crash);
+        }
+        var value = await ParkAsync(waiter);
+        await ConsultAsync(handler, FaultPoint.AfterCall);
+        return value;
+    }
+
+    public void Ran(AgentContext context, string inputState, string? signal)
+    {
+        var handler = HandlerRecord.Current ?? throw new InvalidOperationException("A node runs only inside a slot handler.");
+        Record.Ledger.Add(new LedgerRow(
+            context.RunId, context.ExecutionId, handler.Path!, context.Attempt, context.Node, inputState, signal, handler.Process.Name, Now, Trace.Count));
+        Trace.Line(Now, $"{handler} runs {context.Node} on {inputState[..12]}{(signal is null ? "" : $" with {signal}")}");
+    }
+
+    private static async Task<int> ParkAsync(Waiter waiter)
+    {
+        waiter.Handler.ParkedOn = waiter;
+        try
+        {
+            return await waiter.Completion.Task;
+        }
+        finally
+        {
+            waiter.Handler.ParkedOn = null;
+            waiter.Cancellation.Dispose();
+        }
+    }
+
+    private void Schedule(DateTimeOffset at, SimEvent next) => _events.Enqueue(next, (at, _sequence++));
+
+    private void Violate(InvariantId invariant, string detail)
+    {
+        _violation ??= new Violation(invariant, detail, Now);
+        Trace.Line(Now, $"violation {_violation}");
+    }
+
+    private sealed class SimNode(int index)
+    {
+        public int Index { get; } = index;
+
+        public int Generation { get; set; }
+
+        public SimProcess Process { get; set; } = null!;
+
+        public DeterministicPump Pump { get; set; } = null!;
+    }
+
+    private abstract record SimEvent
+    {
+        public sealed record CallDone(Waiter Waiter, int Value) : SimEvent;
+
+        public sealed record Resume(SimProcess Process) : SimEvent;
+
+        public sealed record Restart(int Node, RestartFault? Entry) : SimEvent;
+
+        public sealed record Inject(FaultEntry Entry) : SimEvent;
+
+        public sealed record EndControl(ControlFault Control) : SimEvent;
+
+        public sealed record StartRuns : SimEvent;
+
+        public sealed record Settle : SimEvent;
+    }
+
+    // The client's, the operator's, and every pump's clock is the loop's virtual time; elapsed time reads it too.
+    private sealed class SimClock(AgentSimulation simulation) : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => simulation.Now;
+
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+
+        public override long GetTimestamp() => simulation.Now.UtcTicks;
+    }
+}

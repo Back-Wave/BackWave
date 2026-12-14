@@ -1,0 +1,84 @@
+using BackWave.Agents.Simulation.Harness;
+using BackWave.Agents.Simulation.Plan;
+using BackWave.Pro.Agents;
+
+namespace BackWave.Agents.Simulation;
+
+public sealed class SimulationTests
+{
+    [Fact]
+    public async Task APlanWithNoFaults_RunsEveryRunToItsEnd()
+    {
+        var scenario = AgentScenario.Generate(1);
+        var signals = new FaultEntry[]
+        {
+            new SignalFault(TimeSpan.FromSeconds(5), 2, "a", "a"),
+            new SignalFault(TimeSpan.FromSeconds(6), 2, "b", "b"),
+            new SignalFault(TimeSpan.FromSeconds(7), 3, "a", "a"),
+            new SignalFault(TimeSpan.FromSeconds(8), 3, "b", "b"),
+        };
+
+        var result = await AgentSimulation.ReplayAsync(new AgentFaultPlan(scenario, signals));
+
+        Assert.Null(result.Violation);
+        Assert.All(result.Runs, run => Assert.Equal(AgentRunStatus.Completed, run!.Status));
+        Assert.Empty(result.Vetoes);
+    }
+
+    [Fact]
+    public async Task ACollectorWithNoDeadline_WaitsForTheSignalsItStillNeeds()
+    {
+        var plan = new AgentFaultPlan(AgentScenario.Generate(1), [new SignalFault(TimeSpan.FromSeconds(5), 3, "a", "a")]);
+
+        var result = await AgentSimulation.ReplayAsync(plan);
+
+        Assert.Null(result.Violation);
+        Assert.Equal(new AgentWait(AgentWaitReason.Signal, null, "answer"), result.Runs[3]!.Wait);
+    }
+
+    [Fact]
+    public async Task AKilledNode_ComesBackAsANewProcess_AndItsSlotRunsAgainOnAnother()
+    {
+        var plan = new AgentFaultPlan(
+            AgentScenario.Generate(1),
+            [new CrashFault("r0", 1, FaultPoint.AfterCall, CrashKind.Kill, TimeSpan.FromSeconds(20))]);
+
+        var result = await AgentSimulation.ReplayAsync(plan, keepTrace: true);
+
+        Assert.Null(result.Violation);
+        Assert.Equal(AgentRunStatus.Completed, result.Runs[0]!.Status);
+        Assert.Contains(result.Trace!, line => line.Contains("Kill at crash r0 a1 AfterCall", StringComparison.Ordinal));
+        Assert.Contains(result.Trace!, line => line.Contains("r0 attempt 2 on", StringComparison.Ordinal));
+        Assert.Contains(result.Trace!, line => line.EndsWith("g2 started", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task AZombie_ResumesWhereItStopped_AndItsLateOutcomeIsFencedOut()
+    {
+        var plan = new AgentFaultPlan(
+            AgentScenario.Generate(1),
+            [new CrashFault("r0", 1, FaultPoint.AfterStatePut, CrashKind.Zombie, TimeSpan.FromSeconds(90))]);
+
+        var result = await AgentSimulation.ReplayAsync(plan, keepTrace: true);
+
+        Assert.Null(result.Violation);
+        var afterResume = result.Trace!.SkipWhile(line => !line.EndsWith(" resumes", StringComparison.Ordinal)).ToList();
+        Assert.NotEmpty(afterResume);
+        Assert.Contains(afterResume, line => line.Contains("Result = StaleLease", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task AnIllegalFault_IsVetoedAndLeftOutOfTheRealizedPlan()
+    {
+        var zombieAtWrite = new CrashFault("r0", 1, FaultPoint.BeforeOutcomeWrite, CrashKind.Zombie, TimeSpan.FromSeconds(5));
+        var unreached = new CrashFault("r9", 1, FaultPoint.SlotStart, CrashKind.Kill, null);
+
+        var result = await AgentSimulation.ReplayAsync(new AgentFaultPlan(AgentScenario.Generate(1), [zombieAtWrite, unreached]));
+
+        Assert.Null(result.Violation);
+        Assert.Equal(
+            [$"{zombieAtWrite.Key}: a Zombie is illegal at BeforeOutcomeWrite", $"{unreached.Key}: the run never reached it"],
+            result.Vetoes);
+        Assert.DoesNotContain(zombieAtWrite, result.Realized.FaultMap);
+    }
+}

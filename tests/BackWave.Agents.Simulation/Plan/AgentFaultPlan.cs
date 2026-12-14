@@ -9,7 +9,7 @@ namespace BackWave.Agents.Simulation.Plan;
 /// One simulation: the frozen <see cref="AgentScenario"/> and the Fault Map, the ordered faults and values the
 /// run consults. A replay of the same plan runs the same steps.
 /// </summary>
-internal sealed record AgentPlan(AgentScenario Scenario, IReadOnlyList<FaultEntry> FaultMap)
+internal sealed record AgentFaultPlan(AgentScenario Scenario, IReadOnlyList<FaultEntry> FaultMap)
 {
     private static readonly JsonSerializerOptions Json = new()
     {
@@ -19,8 +19,8 @@ internal sealed record AgentPlan(AgentScenario Scenario, IReadOnlyList<FaultEntr
 
     public string ToJson() => JsonSerializer.Serialize(this, Json);
 
-    public static AgentPlan FromJson(string json)
-        => JsonSerializer.Deserialize<AgentPlan>(json, Json) ?? throw new InvalidDataException("The plan JSON is empty.");
+    public static AgentFaultPlan FromJson(string json)
+        => JsonSerializer.Deserialize<AgentFaultPlan>(json, Json) ?? throw new InvalidDataException("The plan JSON is empty.");
 }
 
 /// <summary>What a seed simulates: how many nodes, how many slots each runs at once, how long, and which runs.</summary>
@@ -53,6 +53,12 @@ internal enum SimAgentKind
     FanOut,
     CollectWithDeadline,
     CollectWithoutDeadline,
+
+    /// <summary>Breaks the first determinism guard: its node awaits a task the harness does not own.</summary>
+    ForeignAwait,
+
+    /// <summary>Breaks the second determinism guard: its node writes a random id into its state.</summary>
+    RandomState,
 }
 
 /// <summary>
