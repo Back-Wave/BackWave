@@ -168,14 +168,16 @@ public sealed partial class InMemoryJobStore : IBudgetStore
 
     /// <summary>
     /// Fails the commit when a buffered budget write would now do something else than it said, or a budget it
-    /// sets names a workflow that <paramref name="workflowExists"/> no longer finds. The caller must hold the gate.
+    /// sets names a workflow that <paramref name="workflowExists"/> no longer finds or that a run continuation
+    /// committed since moved the run's budgets away from. The caller must hold the gate.
     /// </summary>
     private void ValidatePendingBudgetsLocked(IReadOnlyList<PendingBudget> pending, Func<Guid, bool> workflowExists)
     {
         var ledger = _ledger.Clone();
         foreach (var write in pending)
         {
-            if (!ReplayLocked(ledger, write) || write is PendingBudget.Set { Budget.WorkflowId: { } workflowId } && !workflowExists(workflowId))
+            if (!ReplayLocked(ledger, write)
+                || write is PendingBudget.Set { Budget.WorkflowId: { } workflowId } && (!workflowExists(workflowId) || _continuedIn.ContainsKey(workflowId)))
             {
                 throw new InvalidOperationException($"Transactional budget commit failed: {write} no longer applies.");
             }
