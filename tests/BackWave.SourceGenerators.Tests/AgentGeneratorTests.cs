@@ -281,6 +281,25 @@ public sealed class AgentGeneratorTests
         Assert.Contains("=> global::System.Array.Empty<string>();", Assert.Single(sources, s => s.Contains("partial record Ping", StringComparison.Ordinal)), StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void ARequiresOfNull_ReadsAsNoCapability_OnAnEffectAndAnAgent()
+    {
+        var (generator, compilation, sources) = RunWithSources(Usings + """
+            public sealed record Receipt(string Id);
+
+            [Effect("audit.ping", Requires = null)]
+            public sealed partial record Ping : IEffect<Receipt>;
+
+            [Agent("pinger", Requires = null)]
+            public partial class Pinger { [AgentNode(Start = true)] public NodeResult<S> A(S s) => null!; }
+            """);
+
+        Assert.Empty(generator);
+        Assert.DoesNotContain(compilation, d => d.Severity == DiagnosticSeverity.Error);
+        Assert.Contains("=> global::System.Array.Empty<string>();", Assert.Single(sources, s => s.Contains("partial record Ping", StringComparison.Ordinal)), StringComparison.Ordinal);
+        Assert.Contains(sources, s => s.Contains("partial class Pinger", StringComparison.Ordinal));
+    }
+
     [Theory]
     [InlineData("[Effect(\"x\")] public sealed record NotPartial(int A) : IEffect<int>;", "must be partial")]
     [InlineData("[Effect(\"x\")] public partial class NotARecord : IEffect<int>;", "must be a record class")]

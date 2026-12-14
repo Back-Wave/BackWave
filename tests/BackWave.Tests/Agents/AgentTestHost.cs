@@ -108,7 +108,7 @@ internal sealed class AgentTestHost
     /// </summary>
     public async Task<OrphanAttempt> RunAttemptWithoutOutcomeAsync(
         string workerId, TimeProvider? clock = null, Func<JobRecord, Task>? afterClaim = null, IJobStore? store = null,
-        DateTimeOffset? claimAt = null, IServiceProvider? services = null)
+        DateTimeOffset? claimAt = null, IServiceProvider? services = null, CancellationToken cancellationToken = default)
     {
         var claimed = await Harness.Store.ClaimAsync(
             new ClaimRequest(workerId, ["default"], 1, LeaseDuration, claimAt ?? Harness.Now));
@@ -132,7 +132,7 @@ internal sealed class AgentTestHost
         };
         using (var scope = (services ?? Services).CreateScope())
         {
-            await registration.Execute(scope.ServiceProvider, registration.Deserialize(job.Payload), context, CancellationToken.None);
+            await registration.Execute(scope.ServiceProvider, registration.Deserialize(job.Payload), context, cancellationToken);
         }
         return new OrphanAttempt(job, workerId, context.BufferedOutput!.Value);
     }

@@ -18,6 +18,16 @@ public sealed partial record IssueRefund(string OrderId, decimal Amount) : IEffe
     public string? Memo { get; init; }
 }
 
+public sealed record RefundLine(string OrderId, decimal Amount, bool DryRun);
+
+/// <summary>Refunds in a batch: a list of lines, lines by order, and a note the contract leaves out while it is null.</summary>
+[Effect("payments.batch-refund", Requires = ["payments.refund"])]
+public sealed partial record IssueRefunds(IReadOnlyList<RefundLine> Lines, IReadOnlyDictionary<string, RefundLine> ByOrder) : IEffect<RefundReceipt>
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Note { get; init; }
+}
+
 public sealed record MailReceipt(string MessageId);
 
 [Effect("mail.send", Requires = ["mail.send"])]
@@ -74,6 +84,9 @@ public sealed class EffectLedger
 
     /// <summary>How many more dispatches do the refund and then die.</summary>
     public int CrashesLeft { get; set; }
+
+    /// <summary>Runs after each refund is done, before the dispatch returns.</summary>
+    public Action? AfterRefund { get; set; }
 
     public IReadOnlyList<(string Key, Guid Execution, int Attempt)> Calls
     {
@@ -141,6 +154,7 @@ public sealed class EffectLedger
                 CrashesLeft--;
                 throw new SimulatedCrash();
             }
+            AfterRefund?.Invoke();
             return receipt;
         }
     }
@@ -152,6 +166,15 @@ public sealed class RefundHandler(EffectLedger ledger) : IEffectHandler<IssueRef
     {
         await ledger.RequireDecisionAsync(context);
         return ledger.Refund(effect, context);
+    }
+}
+
+public sealed class BatchRefundHandler(EffectLedger ledger) : IEffectHandler<IssueRefunds, RefundReceipt>
+{
+    public async ValueTask<RefundReceipt> DispatchAsync(IssueRefunds effect, EffectContext context, CancellationToken cancellationToken)
+    {
+        await ledger.RequireDecisionAsync(context);
+        return new RefundReceipt(context.IdempotencyKey, string.Join(",", effect.Lines.Select(l => l.OrderId)), effect.Lines.Sum(l => l.Amount));
     }
 }
 

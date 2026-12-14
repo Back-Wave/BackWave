@@ -88,7 +88,7 @@ public sealed class AgentSignalSenderTests
     }
 
     [Fact]
-    public async Task WithNoSenderCheck_EveryTakenSignalStillHasAnAllowRecord()
+    public async Task WithNoSenderCheck_ATakenSignalHasNoSignalDecisionRecord()
     {
         var host = new AgentTestHost();
         var runId = await host.Agents.StartAsync<ApproverAgent, ApprovalState>(Deploy);
@@ -97,9 +97,8 @@ public sealed class AgentSignalSenderTests
         await host.DrainAsync();
 
         Assert.Equal(AgentRunStatus.Completed, (await host.Agents.GetRunAsync(runId))!.Status);
-        var decision = Assert.Single(await SignalDecisionsAsync(host, runId)).Record;
-        Assert.Equal(GovernanceDecision.Allow, decision.Decision);
-        Assert.Equal("no-sender-check", decision.ReasonCode);
+        Assert.Equal(SignalDisposition.Consumed, Assert.Single(await host.Harness.Store.ListSignalsAsync(runId)).Disposition);
+        Assert.Empty(await SignalDecisionsAsync(host, runId));
     }
 
     private static async Task<IReadOnlyList<GovernanceRecordRow>> SignalDecisionsAsync(AgentTestHost host, Guid runId)

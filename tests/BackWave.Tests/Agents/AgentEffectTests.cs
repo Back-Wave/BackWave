@@ -436,6 +436,153 @@ public sealed class AgentEffectTests
     }
 
     [Fact]
+    public async Task AKillAfterDispatch_ThenAHoldARevokeAndALift_TellsTheNodeAfterItUnknown_AndClosesTheEarlierDispatchFirst()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        host.Ledger.CrashesLeft = 1;
+        var runId = await host.Agents.StartAsync<RefundAgent, RefundState>(Refund40);
+        await RunWithOutcomeAsync(host, "propose-worker");
+        await Assert.ThrowsAsync<SimulatedCrash>(() => host.RunAttemptWithoutOutcomeAsync("killed-worker"));
+        var disable = await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Run(runId)));
+        await host.DrainAsync();
+        Assert.Equal(AgentWaitReason.Paused, (await host.Agents.GetRunAsync(runId))!.Wait!.Reason);
+
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Revoke, AgentControlScope.Capability("payments.refund")));
+        await host.Operator.LiftControlAsync(disable.ControlId, "bob");
+        await host.DrainAsync();
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.StartsWith("unknown: ", OutcomeOf(run));
+        Assert.Contains("revoked", OutcomeOf(run));
+        var records = (await RecordsAsync(host, runId)).Where(r => r.Kind is GovernanceRecordKind.EffectDecision or GovernanceRecordKind.OutcomeUnknown).ToList();
+        Assert.Equal(
+            [
+                (GovernanceRecordKind.EffectDecision, (GovernanceDecision?)GovernanceDecision.Allow),
+                (GovernanceRecordKind.OutcomeUnknown, null),
+                (GovernanceRecordKind.EffectDecision, GovernanceDecision.Deny),
+            ],
+            records.Select(r => (r.Kind, r.Decision)));
+        Assert.Equal(records[0].RecordId, records[1].RelatedId);
+        Assert.NotEqual(records[0].ExecutionId, records[2].ExecutionId);
+        Assert.Equal(records[0].ActionId, records[2].ActionId);
+        Assert.Single(host.Ledger.Calls);
+        Assert.Empty(await host.Harness.Store.ListOpenDispatchesAsync(null, 0, 10));
+    }
+
+    [Fact]
+    public async Task ACrashAfterTheOutcomeRecord_ThenARevoke_TellsTheNodeAfterItUnknown()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<RefundAgent, RefundState>(Refund40);
+        await RunWithOutcomeAsync(host, "propose-worker");
+        await host.RunAttemptWithoutOutcomeAsync("killed-worker");
+        Assert.Single(await RecordsAsync(host, runId, GovernanceRecordKind.Outcome));
+
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Revoke, AgentControlScope.Capability("payments.refund")));
+        await host.DrainAsync();
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.StartsWith("unknown: ", OutcomeOf(run));
+        Assert.Contains("revoked", OutcomeOf(run));
+        var decisions = await RecordsAsync(host, runId, GovernanceRecordKind.EffectDecision);
+        Assert.Equal([(GovernanceDecision.Allow, 1), (GovernanceDecision.Deny, 2)], decisions.Select(d => (d.Decision!.Value, d.Attempt!.Value)));
+        Assert.Empty(await RecordsAsync(host, runId, GovernanceRecordKind.OutcomeUnknown));
+        Assert.Single(host.Ledger.Calls);
+    }
+
+    private static void WithBatches(GovernanceBuilder governance) => AgentTestHost.DefaultGovernance(governance
+        .Effect<IssueRefunds, RefundReceipt, BatchRefundHandler>()
+        .Policy<IssueRefunds>("any-batch", _ => PolicyDecision.Allow));
+
+    [Theory]
+    [InlineData("""{"lines":[{"orderId":"a","amount":1}],"byOrder":{}}""", "lines[0].dryRun")]
+    [InlineData("""{"lines":[],"byOrder":{"a":{"orderId":"a","dryRun":false}}}""", "byOrder.a.amount")]
+    public async Task AMemberMissingInsideAListOrADictionary_FailsTheStrictParse(string parameters, string member)
+    {
+        var host = new AgentTestHost(governance: WithBatches);
+
+        var (runId, run) = await RunAsync(host, Raw(parameters, "payments.batch-refund"));
+
+        var decision = Assert.Single(await RecordsAsync(host, runId, GovernanceRecordKind.EffectDecision));
+        Assert.Equal((GovernanceDecision.Deny, "invalid-parameters"), (decision.Decision!.Value, decision.ReasonCode!));
+        Assert.Contains($"member '{member}' is missing", OutcomeOf(run));
+    }
+
+    [Fact]
+    public async Task ARawProposalWithoutAMemberTheContractLeavesOutWhileNull_Parses()
+    {
+        var host = new AgentTestHost(governance: WithBatches);
+
+        var (_, run) = await RunAsync(host, Raw("""{"lines":[{"orderId":"a","amount":1,"dryRun":false}],"byOrder":{}}""", "payments.batch-refund"));
+
+        Assert.StartsWith("succeeded ", OutcomeOf(run));
+    }
+
+    [Fact]
+    public async Task ADetailBoundBelowAnEmptyDetail_StillRecordsTheDecision_WithNoDetail()
+    {
+        var host = new AgentTestHost(bounds: StoreBounds.Default with { MaxGovernanceDetailBytes = 16 });
+
+        var (runId, run) = await Task.Run(() => RunAsync(host, Refund40 with { Amount = 400m })).WaitAsync(TimeSpan.FromSeconds(30));
+
+        var decision = Assert.Single(await RecordsAsync(host, runId, GovernanceRecordKind.EffectDecision));
+        Assert.Equal((GovernanceDecision.Deny, "policy-denied"), (decision.Decision!.Value, decision.ReasonCode!));
+        Assert.Null(decision.Detail);
+        Assert.StartsWith("denied: ", OutcomeOf(run));
+    }
+
+    [Fact]
+    public async Task ALongReasonIsCutToTheDetailBound_OnAWholeCharacter()
+    {
+        var reason = string.Concat(Enumerable.Repeat("\U0001F600", 100));
+        var host = new AgentTestHost(
+            bounds: StoreBounds.Default with { MaxGovernanceDetailBytes = 600 },
+            governance: g => g.Effect<IssueRefund, RefundReceipt, RefundHandler>().Policy<IssueRefund>("emoji", _ => PolicyDecision.Deny(reason)));
+
+        var (runId, run) = await RunAsync(host, Refund40);
+
+        Assert.Equal($"denied: The policy 'emoji' denied it: {reason}", OutcomeOf(run));
+        var decision = Assert.Single(await RecordsAsync(host, runId, GovernanceRecordKind.EffectDecision));
+        Assert.InRange(decision.Detail!.Length, 1, 600);
+        using var detail = JsonDocument.Parse(decision.Detail);
+        var cut = detail.RootElement.GetProperty("reason").GetString()!;
+        Assert.StartsWith("The policy 'emoji' denied it: \U0001F600", cut);
+        Assert.StartsWith(cut, $"The policy 'emoji' denied it: {reason}", StringComparison.Ordinal);
+        Assert.False(char.IsHighSurrogate(cut[^1]));
+    }
+
+    [Fact]
+    public async Task AControlThatDeniesAtDispatch_DeniesWithoutAskingTheEngine()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything, governance: WithEngine);
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Revoke, AgentControlScope.Capability("payments.refund")));
+
+        var (runId, run) = await RunAsync(host, Refund40);
+
+        var decision = Assert.Single(await RecordsAsync(host, runId, GovernanceRecordKind.EffectDecision));
+        Assert.Equal((GovernanceDecision.Deny, "revoked"), (decision.Decision!.Value, decision.ReasonCode!));
+        Assert.Equal(0, host.Engine.Calls);
+        Assert.StartsWith("denied: ", OutcomeOf(run));
+    }
+
+    [Fact]
+    public async Task AShutdownJustAfterTheDispatch_StillRecordsTheOutcome()
+    {
+        var host = new AgentTestHost();
+        using var shutdown = new CancellationTokenSource();
+        host.Ledger.AfterRefund = shutdown.Cancel;
+        var runId = await host.Agents.StartAsync<RefundAgent, RefundState>(Refund40);
+        await RunWithOutcomeAsync(host, "propose-worker");
+        var store = new AgentHoldTests.HookedHoldStore(host.Harness.Store) { HonorsCancellation = true };
+
+        await Record.ExceptionAsync(() => host.RunAttemptWithoutOutcomeAsync("stopping-worker", store: store, cancellationToken: shutdown.Token));
+
+        var decision = Assert.Single(await RecordsAsync(host, runId, GovernanceRecordKind.EffectDecision));
+        Assert.Equal(decision.RecordId, Assert.Single(await RecordsAsync(host, runId, GovernanceRecordKind.Outcome)).RelatedId);
+        Assert.Empty(await host.Harness.Store.ListOpenDispatchesAsync(null, 0, 10));
+    }
+
+    [Fact]
     public void UseAgents_RefusesTwoEffectsOfOneName_AndAPolicyOfAnEffectItDoesNotRegister()
     {
         var twice = Assert.Throws<InvalidOperationException>(() => new ServiceCollection().UseAgents(a => a.UseGovernance(g => g
