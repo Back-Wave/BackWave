@@ -857,7 +857,7 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
         var (sql, configure) = outcome switch
         {
             JobOutcome.Success =>
-                ("state = 3, lease_owner = NULL, lease_expiry = NULL, terminal_at = @now"
+                ("state = 3, lease_owner = NULL, lease_expiry = NULL, cancel_requested = false, terminal_at = @now"
                  + (writeOutput ? ", output = @output" : string.Empty),
                     (Action<NpgsqlCommand>)(command =>
                     {
@@ -893,7 +893,8 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
                  "terminal_at = @now, terminal_cause = @cause",
                     command => command.Parameters.AddWithValue("cause", cancelled.Cause)),
             JobOutcome.Unroutable unroutable =>
-                ("state = 6, lease_owner = NULL, lease_expiry = NULL, terminal_at = @now, terminal_cause = @cause",
+                ("state = 6, lease_owner = NULL, lease_expiry = NULL, cancel_requested = false, terminal_at = @now, " +
+                 "terminal_cause = @cause",
                     command => command.Parameters.AddWithValue("cause", unroutable.Reason)),
             _ => throw new ArgumentOutOfRangeException(nameof(outcome)),
         };
@@ -1191,7 +1192,7 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
                 terminal_at = d.terminal_at,
                 terminal_cause = d.cause,
                 due_time = COALESCE(d.due, j.due_time),
-                cancel_requested = CASE WHEN d.state = 4 THEN false ELSE j.cancel_requested END,
+                cancel_requested = false,
                 retry_cause = CASE WHEN d.state = 0 THEN 1 ELSE j.retry_cause END
             FROM d, gate
             WHERE NOT gate.gated AND {OutcomeFence}

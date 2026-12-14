@@ -891,7 +891,7 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
         var (sql, configure, newStateValue) = outcome switch
         {
             JobOutcome.Success =>
-                ("state = 3, lease_owner = NULL, lease_expiry = NULL, terminal_at = :now"
+                ("state = 3, lease_owner = NULL, lease_expiry = NULL, cancel_requested = 0, terminal_at = :now"
                  + (writeOutput ? ", output = :output" : string.Empty),
                     (Action<OracleCommand>)(command =>
                     {
@@ -928,7 +928,8 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
                  "terminal_at = :now, terminal_cause = :cause",
                     command => command.Parameters.Add(Clob("cause", cancelled.Cause)), 4),
             JobOutcome.Unroutable unroutable =>
-                ("state = 6, lease_owner = NULL, lease_expiry = NULL, terminal_at = :now, terminal_cause = :cause",
+                ("state = 6, lease_owner = NULL, lease_expiry = NULL, cancel_requested = 0, terminal_at = :now, " +
+                 "terminal_cause = :cause",
                     command => command.Parameters.Add(Clob("cause", unroutable.Reason)), 6),
             _ => throw new ArgumentOutOfRangeException(nameof(outcome)),
         };
@@ -1130,8 +1131,8 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
         // cannot key-preserve a join to JSON_TABLE; the USING set carries each row's target state and
         // per-state columns. The fence is repeated in the WHEN MATCHED filter, so the database still
         // authorizes every write - the verdict above only decides what the caller is told. due_time
-        // moves only for a retry row (COALESCE keeps it otherwise); cancel_requested clears only for a
-        // Cancelled row (CASE); terminal_at and terminal_cause carry per row and are null for a retry.
+        // moves only for a retry row (COALESCE keeps it otherwise); cancel_requested clears on every row,
+        // since the lease ends; terminal_at and terminal_cause carry per row and are null for a retry.
         // retry_cause records a handler-failure retry and is left alone on every terminal row.
         // Both instants travel as ISO text under an explicit format. A JSON_TABLE column declared
         // TIMESTAMP WITH TIME ZONE takes second precision 6 and rounds away the seventh digit, which is
@@ -1160,7 +1161,7 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
                     j.terminal_at = d.terminal_at,
                     j.terminal_cause = d.cause,
                     j.due_time = COALESCE(d.due, j.due_time),
-                    j.cancel_requested = CASE WHEN d.state = 4 THEN 0 ELSE j.cancel_requested END,
+                    j.cancel_requested = 0,
                     j.retry_cause = CASE WHEN d.state = 0 THEN 1 ELSE j.retry_cause END
                 WHERE j.state = 2 AND j.lease_owner = d.worker AND j.attempt = d.attempt
                   AND j.lease_expiry > :now

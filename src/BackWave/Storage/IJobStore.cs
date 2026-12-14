@@ -121,6 +121,12 @@ public interface IJobStore
     /// reports the cancel and not the retry or Dead-Letter it asked for.
     /// </para>
     /// <para>
+    /// Every applied outcome clears a pending cancel request in the same write, because the lease ends:
+    /// a <see cref="JobOutcome.Success"/> or an <see cref="JobOutcome.Unroutable"/> keeps its own
+    /// outcome and leaves no request pending. A report fenced out as <see cref="OutcomeResult.StaleLease"/>
+    /// changes nothing, so the request stays pending on the live lease.
+    /// </para>
+    /// <para>
     /// <paramref name="failureDetail"/> is optional, write-only diagnostics (the captured exception
     /// type, message, and stack) recorded only on a <see cref="JobOutcome.Failure"/> outcome and
     /// left null for every other outcome. It is bounded for storage: detail longer than the store's

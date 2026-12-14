@@ -78,7 +78,8 @@ ASSUME Mutants \subseteq {"OwnerOnlyFence", "ClaimNoDueRecheck", "ClaimNoOuterDu
                           "ExpireNoOuterWhere", "ExpireNoOuterOrder", "OrdinalFromSnapshot",
                           "NoWindowCheck", "LegacyWriterNoBridge", "ExpireIgnoresCancel",
                           "RelinquishIgnoresCancel", "OutcomeIgnoresCancel",
-                          "BatchCancelBeforeLock", "CancelNoLock"}
+                          "BatchCancelBeforeLock", "CancelNoLock",
+                          "SuccessKeepsCancel"}
 ASSUME ReportPaths \subseteq {"Single", "Batch"} /\ ReportPaths # {}
 ASSUME LeaseTicks >= 1
 ASSUME TransitionCap >= 1
@@ -144,9 +145,9 @@ LockRow(s, j, mode, recheckPasses) ==
                      /\ UNCHANGED lockOf
 
 \* The claim selects every column but output (JobColumns,
-\* OracleJobStore.cs:4284-4287). output is written only with a Success state.
+\* OracleJobStore.cs:4306-4309). output is written only with a Success state.
 \* The sweep selects attempt and cancel_requested, filters on state and
-\* lease_expiry in its outer WHERE, and orders by lease_expiry (1529, 1530, 1537).
+\* lease_expiry in its outer WHERE, and orders by lease_expiry (1530, 1531, 1538).
 ExpireLockCols ==
     {"attempt", "cancel"}
     \cup (IF Has("ExpireNoOuterWhere") THEN {} ELSE {"state", "expiry"})
@@ -326,16 +327,16 @@ ClaimCommit(s) ==
 
 -----------------------------------------------------------------------------
 (* Single path, all adapters: one fenced UPDATE of one row.
-     Postgres  PostgresJobStore.cs:905-908 (ReportOutcomeUntracedAsync, from 831)
-     SQL Server  SqlServerJobStore.cs:862-865 (ReportOutcomeUntracedAsync, from 785)
-     Oracle  OracleJobStore.cs:945-947 (ReportOutcomeUntracedAsync, from 867)
+     Postgres  PostgresJobStore.cs:906-909 (ReportOutcomeUntracedAsync, from 831)
+     SQL Server  SqlServerJobStore.cs:863-866 (ReportOutcomeUntracedAsync, from 785)
+     Oracle  OracleJobStore.cs:946-948 (ReportOutcomeUntracedAsync, from 867)
      WHERE job_id = @id AND state = 2 AND lease_owner = @worker
        AND attempt = @attempt AND lease_expiry > @now
    Batch path (ReportOutcomesAsync):
-     Postgres  PostgresJobStore.cs:1120-1128, 1140-1144, 1156-1166,
-       1172-1180, 1184-1200 (OutcomeCommandSql; ReportOutcomesUntracedAsync
-       from 970 runs it as one implicit transaction, 1081, or inside a
-       transaction, 1202):
+     Postgres  PostgresJobStore.cs:1121-1129, 1141-1145, 1157-1167,
+       1173-1181, 1185-1201 (OutcomeCommandSql; ReportOutcomesUntracedAsync
+       from 971 runs it as one implicit transaction, 1082, or inside a
+       transaction, 1203):
        SELECT ... FROM jobs j, unnest(...) d WHERE <fence without
          lease_expiry > @now> ORDER BY j.job_id FOR NO KEY UPDATE OF j;
        WITH d AS (SELECT ... j.cancel_requested ... FROM unnest(...)
@@ -352,38 +353,39 @@ ClaimCommit(s) ==
        after the output, tag, and latch statements, which the model does
        not have. A write the gate holds back is a Rollback; the caller
        then reports the batch again in the transaction form.
-     SQL Server  SqlServerJobStore.cs:1018-1047 (from 928):
+     SQL Server  SqlServerJobStore.cs:1019-1048 (from 929):
        INSERT INTO @batch ... INNER LOOP JOIN jobs j WITH (UPDLOCK, ROWLOCK)
          WHERE <fence>;   UPDATE j ... FROM @batch d INNER LOOP JOIN jobs j
        Lock = the U-locked fence read; Commit = the unfenced UPDATE.
-     Oracle  OracleJobStore.cs:1084-1086, 1117-1119, 1143-1166
-       (ReportOutcomesUntracedAsync, from 1012):
+     Oracle  OracleJobStore.cs:1085-1087, 1118-1120, 1144-1167
+       (ReportOutcomesUntracedAsync, from 1013):
        SELECT ... cancel_requested ... WHERE job_id IN (...) AND state = 2
          AND lease_expiry > :now FOR UPDATE;  the C# verdict on owner and
        attempt;  MERGE ... WHEN MATCHED ... WHERE <fence>.  Lock = the FOR
        UPDATE read; Commit = the MERGE with its fence, on the locked row.
    A Failure goes back to Scheduled with due = @now (zero backoff), or to
    DeadLettered at the ceiling (NodeDriver.cs:174-176 decides from the run's
-   attempt). A Failure reads cancel_requested of the row it writes and,
-   with the flag set, writes Cancelled and clears the flag, whatever the
-   Core asked for (LeaseEnd.Fail and LeaseEnd.FailedWithACancel). The
-   single UPDATE reads it in its SET, on the row it writes (Postgres
-   870-890, SQL Server 822-842, Oracle 905-925). The Postgres batch reads
-   it in the d CTE of the write statement, whose snapshot follows the row
-   locks. The SQL Server batch reads it in the U-locked fence read
-   (1016-1029). The Oracle batch reads it in its FOR UPDATE read, and the
-   C# verdict sends a Failure row read with the flag set to the MERGE as
-   Cancelled (1084-1086, 1117-1119). Every row the batch writes is locked
-   from that read to the write. On Postgres this holds because the lock
-   statement leaves out the expiry check: a row that lapsed at the lock and
-   is renewed before the write by the same worker's heartbeat on another
-   connection is locked too. The model has one session per worker, so it
+   attempt). Every applied outcome clears cancel_requested, because the
+   lease ends. A Failure reads the flag of the row it writes and, with it
+   set, writes Cancelled, whatever the Core asked for (LeaseEnd.Fail and
+   LeaseEnd.FailedWithACancel). The single UPDATE reads it in its SET, on
+   the row it writes (Postgres 870-890, SQL Server 825-845, Oracle
+   905-925). The Postgres batch reads it in the d CTE of the write
+   statement, whose snapshot follows the row locks. The SQL Server batch
+   reads it in the U-locked fence read (1019-1033). The Oracle batch reads
+   it in its FOR UPDATE read, and the C# verdict sends a Failure row read
+   with the flag set to the MERGE as Cancelled (1085-1087, 1118-1120).
+   Every row the batch writes is locked from that read to the write. On
+   Postgres this holds because the lock statement leaves out the expiry
+   check: a row that lapsed at the lock and is renewed before the write by
+   the same worker's heartbeat on another connection is locked too. The model has one session per worker, so it
    cannot reach that renewal; PostgresOutcomeHeartbeatCancelRaceTests runs
    it on a real database. So the value is that of the latest committed row
    when the write runs, which ReportCommit passes to ApplyOutcome. The mutant
    BatchCancelBeforeLock reads the flag in ReportRead, a read without a row
    lock before ReportLock, so a cancel can commit between the read and the
-   lock. *)
+   lock. The mutant SuccessKeepsCancel clears the flag only on a Cancelled
+   write, as the code was at 60036d9, so a Succeeded row keeps it. *)
 
 Kinds == {"Succeeded", "Failure"}
 
@@ -408,7 +410,8 @@ ApplyOutcome(s, j, w, a, kind, at, cancelRead) ==
     IN /\ row' = [row EXCEPT ![j] = Record(s, [@ EXCEPT !.state = st,
                                                         !.owner = IF keep THEN @ ELSE NoOwner,
                                                         !.expiry = NoExpiry,
-                                                        !.cancel = IF st = Cancelled THEN FALSE ELSE @,
+                                                        !.cancel = IF Has("SuccessKeepsCancel") /\ st # Cancelled
+                                                                   THEN @ ELSE FALSE,
                                                         !.due = IF st = Scheduled THEN at ELSE @])]
        /\ liveLeases' = [liveLeases EXCEPT ![j] = EndLease(j)]
        /\ firstTerminal' = [firstTerminal EXCEPT ![j] = NoteTerminal(j, st)]
@@ -491,11 +494,11 @@ ReportCommit(s) ==
     /\ UNCHANGED now
 
 -----------------------------------------------------------------------------
-(* Postgres  PostgresJobStore.cs:1406-1408 (HeartbeatAsync, from 1397)
-   SQL Server  SqlServerJobStore.cs:1298-1304 (HeartbeatAsync, from 1282)
+(* Postgres  PostgresJobStore.cs:1407-1409 (HeartbeatAsync, from 1398)
+   SQL Server  SqlServerJobStore.cs:1299-1305 (HeartbeatAsync, from 1283)
      One UPDATE: SET lease_expiry = @expiry
        WHERE state = 2 AND lease_owner = @worker AND lease_expiry > @now
-   Oracle  OracleJobStore.cs:1454-1457, 1473 (HeartbeatAsync, from 1429)
+   Oracle  OracleJobStore.cs:1455-1458, 1474 (HeartbeatAsync, from 1430)
      SELECT ... WHERE job_id IN (...) AND state = 2 AND lease_owner = :worker
        AND lease_expiry > :now FOR UPDATE;  UPDATE ... SET lease_expiry *)
 
@@ -536,14 +539,14 @@ HeartbeatCommit(s) ==
    the cancel_requested that the locking read returns decide (LeaseEnd.Expire
    and LeaseEnd.Relinquish, RetryPolicy.cs:166-167).
 
-   Postgres  PostgresJobStore.cs:1469-1474, 1536-1538, 1551-1554 (from 1451)
+   Postgres  PostgresJobStore.cs:1470-1475, 1537-1539, 1552-1555 (from 1452)
      SELECT job_id, attempt, cancel_requested ... WHERE state = 2
        AND lease_expiry <= @now ... FOR UPDATE SKIP LOCKED;
        UPDATE ... by id (retry, then Cancelled or dead-letter)
-   SQL Server  SqlServerJobStore.cs:1367-1370, 1435, 1449-1450 (from 1347)
+   SQL Server  SqlServerJobStore.cs:1368-1371, 1436, 1450-1451 (from 1348)
      SELECT TOP (@max) ... WITH (UPDLOCK, READPAST, ROWLOCK)
        WHERE state = 2 AND lease_expiry <= @now;  UPDATE j ... by id
-   Oracle  OracleJobStore.cs:1527-1538, 1597-1606, 1618-1628 (from 1506)
+   Oracle  OracleJobStore.cs:1528-1539, 1598-1607, 1619-1629 (from 1507)
      SELECT job_id, attempt, cancel_requested FROM jobs
        WHERE state = 2 AND lease_expiry <= :now AND job_id IN (
        SELECT ... WHERE state = 2 AND lease_expiry <= :now ... ROWNUM <= :max)
@@ -578,9 +581,10 @@ ExpireLock(s) ==
          LockReadingCancel(s, j, Free(j, s) /\ ExpireRecheck(s, j, sess[s].at), ~Has("ExpireIgnoresCancel"))
     /\ UNCHANGED <<now, row, unreported, liveLeases, firstTerminal, brokenRules>>
 
-\* A row read with the flag set ends Cancelled, so a retry or a dead-letter
-\* keeps the flag as it was: unset in the code, and set under the
-\* IgnoresCancel mutants, as the old code left it.
+\* A row read with the flag set ends Cancelled and clears it. A retry or a
+\* dead-letter keeps the flag as it was: unset in the code, as after every
+\* applied outcome, and set under the IgnoresCancel mutants, as the old
+\* code left it.
 LeaseEnded(s, j, at) ==
     LET st == IF j \in sess[s].cancelSeen THEN Cancelled
               ELSE IF row[j].attempt >= MaxAttempts THEN DeadLettered ELSE Scheduled
@@ -606,13 +610,13 @@ ExpireCommit(s) ==
     /\ UNCHANGED <<now, unreported>>
 
 -----------------------------------------------------------------------------
-(* Postgres  PostgresJobStore.cs:1629-1632, 1697-1700, 1720-1724 (from 1615)
+(* Postgres  PostgresJobStore.cs:1630-1633, 1698-1701, 1721-1725 (from 1616)
      SELECT job_id, attempt, queue, cancel_requested ... WHERE state = 2
        AND lease_owner = @owner ... FOR UPDATE
-   SQL Server  SqlServerJobStore.cs:1534-1537, 1594-1598, 1610-1615 (from 1517)
+   SQL Server  SqlServerJobStore.cs:1535-1538, 1595-1599, 1611-1616 (from 1518)
      SELECT job_id, attempt, cancel_requested ... WITH (UPDLOCK, ROWLOCK, FORCESEEK)
        WHERE state = 2 AND lease_owner = @owner
-   Oracle  OracleJobStore.cs:1710-1713, 1775-1782, 1795-1804 (from 1696)
+   Oracle  OracleJobStore.cs:1711-1714, 1776-1783, 1796-1805 (from 1697)
      SELECT job_id, attempt, cancel_requested ... WHERE state = 2
        AND lease_owner = :owner ORDER BY job_id FOR UPDATE
    Each then writes the locked rows by id: Cancelled with the flag cleared
@@ -662,12 +666,12 @@ RelinquishCommit(s) ==
 (* The lock and the guard are one step; the commit can come later, because
    a caller transaction holds the row lock until it commits.
 
-   Postgres  PostgresJobStore.cs:1911-1918 (RescheduleCoreAsync, from 1896)
+   Postgres  PostgresJobStore.cs:1912-1919 (RescheduleCoreAsync, from 1897)
      WITH old AS (SELECT ... WHERE job_id = @id AND state IN (0, 1) FOR UPDATE)
      UPDATE ... SET due_time = @due FROM old
-   SQL Server  SqlServerJobStore.cs:1803-1805 (RescheduleCoreAsync, from 1793)
+   SQL Server  SqlServerJobStore.cs:1804-1806 (RescheduleCoreAsync, from 1794)
      UPDATE ... SET due_time = @due WHERE job_id = @id AND state IN (0, 1)
-   Oracle  OracleJobStore.cs:1998-2003 (RescheduleCoreAsync, from 1982)
+   Oracle  OracleJobStore.cs:1999-2004 (RescheduleCoreAsync, from 1983)
      SELECT due_time ... WHERE job_id = :id AND state IN (0, 1) FOR UPDATE;
      UPDATE ... SET due_time = :due WHERE job_id = :id *)
 
@@ -692,13 +696,13 @@ RescheduleCommit(s) ==
    waits and reads the latest row. A job that is not Leased takes the
    other branches, which the model leaves out.
 
-   Postgres  PostgresJobStore.cs:1779, 1814 (CancelJobAsync, from 1769)
+   Postgres  PostgresJobStore.cs:1780, 1815 (CancelJobAsync, from 1770)
      SELECT state, attempt ... WHERE job_id = @id FOR UPDATE;
      UPDATE ... SET cancel_requested = true WHERE job_id = @id
-   SQL Server  SqlServerJobStore.cs:1674, 1709 (CancelJobAsync, from 1663)
+   SQL Server  SqlServerJobStore.cs:1675, 1710 (CancelJobAsync, from 1664)
      SELECT state, attempt ... WITH (UPDLOCK, ROWLOCK) WHERE job_id = @id;
      UPDATE ... SET cancel_requested = 1 WHERE job_id = @id
-   Oracle  OracleJobStore.cs:1867, 1902 (CancelJobAsync, from 1857)
+   Oracle  OracleJobStore.cs:1868, 1903 (CancelJobAsync, from 1858)
      SELECT state, attempt ... WHERE job_id = :id FOR UPDATE;
      UPDATE ... SET cancel_requested = 1 WHERE job_id = :id
 
@@ -806,6 +810,8 @@ LogOrdered == \A j \in Jobs : \A i \in 1..(Len(row[j].log) - 1) : row[j].log[i] 
 LogCapped == \A j \in Jobs : Len(row[j].log) <= TransitionCap
 
 NoOrdinalCollision == "OrdinalCollision" \notin brokenRules
+
+CancelOnlyWhileLeased == \A j \in Jobs : row[j].cancel => row[j].state = Leased
 
 OwnerOnlyWhileLeased ==
     \A j \in Jobs : (row[j].owner # NoOwner \/ row[j].expiry # NoExpiry) <=> row[j].state = Leased

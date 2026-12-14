@@ -1170,6 +1170,7 @@ public sealed partial class InMemoryJobStore(
                     State = JobState.Succeeded,
                     LeaseOwner = null,
                     LeaseExpiry = null,
+                    CancelRequested = false,
                     TerminalAt = now,
                 },
                 JobOutcome.Failure failure => LeaseEnd.Fail(attempt, job.CancelRequested, failure) switch
@@ -1207,6 +1208,7 @@ public sealed partial class InMemoryJobStore(
                     State = JobState.Quarantined,
                     LeaseOwner = null,
                     LeaseExpiry = null,
+                    CancelRequested = false,
                     TerminalAt = now,
                     TerminalCause = unroutable.Reason,
                 },
