@@ -360,8 +360,13 @@ public sealed partial class InMemoryJobStore : IBudgetStore
 
         public BudgetRow? Read(string key) => _budgets.TryGetValue(key, out var budget) ? Row(key, budget) : null;
 
+        /// <summary>Charges each reserved reservation of <paramref name="workflowId"/> at its bound, then deletes its reservations and run budgets.</summary>
         public void RemoveWorkflow(Guid workflowId)
         {
+            foreach (var id in _reservations.Where(r => r.Value.State == ReservationState.Reserved && r.Value.Reservation.WorkflowId == workflowId).Select(r => r.Key).ToList())
+            {
+                Reclaim(id);
+            }
             foreach (var key in _budgets.Where(b => b.Value.Terms.WorkflowId == workflowId).Select(b => b.Key).ToList())
             {
                 _budgets.Remove(key);
