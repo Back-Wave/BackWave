@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Serialization.Metadata;
 
 namespace BackWave.Pro.Agents;
 
@@ -82,7 +83,18 @@ public sealed class AgentContext(Guid runId, Guid executionId, int attempt, stri
     /// <typeparam name="TChildState">The child agent's state type.</typeparam>
     /// <returns>The outcome, or null when this node does not run after a child run.</returns>
     /// <exception cref="InvalidOperationException"><typeparamref name="TChildState"/> is not the child agent's state type.</exception>
-    public ChildOutcome<TChildState>? Child<TChildState>() => throw new NotSupportedException("Child runs are not supported yet.");
+    public ChildOutcome<TChildState>? Child<TChildState>() => ChildEnded switch
+    {
+        null => null,
+        { Kind: ChildEndKind.Completed } completed => new ChildOutcome<TChildState>.Completed(
+            completed.RunId,
+            JsonSerializer.Deserialize(
+                completed.State.Span,
+                completed.Json?.TypeInfoResolver?.GetTypeInfo(typeof(TChildState), completed.Json) as JsonTypeInfo<TChildState> ?? throw new InvalidOperationException(
+                    $"Agent node '{Node}' read its child run as {typeof(TChildState).Name}, which is not the child agent's state type."))!),
+        { Kind: ChildEndKind.Failed } failed => new ChildOutcome<TChildState>.Failed(failed.RunId, failed.Reason),
+        { } cancelled => new ChildOutcome<TChildState>.Cancelled(cancelled.RunId, cancelled.Reason),
+    };
 
     /// <summary>The outcome of every branch of the fan-out this node joins, by branch name.</summary>
     /// <typeparam name="TState">The agent's state type.</typeparam>

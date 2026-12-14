@@ -70,7 +70,7 @@ internal sealed partial class AgentSlotRunner
 
         var spend = parsed is null ? null : registration!.Spend;
         var bound = spend?.Bound(parsed!.Effect);
-        var lines = spend is null ? [] : BudgetRules.Lines(seed, slot.WorkflowId, spend.Unit, slot.Agent.RunBudgets, catalog.Governance.Budgets, []);
+        var lines = spend is null ? [] : BudgetRules.Lines(seed, slot.WorkflowId, spend.Unit, slot.Agent.RunBudgets, catalog.Governance.Budgets, Ancestors(seed));
         PolicyVerdict verdict;
         GovernanceRecord decision;
         DateTimeOffset decidedAt;
@@ -91,7 +91,7 @@ internal sealed partial class AgentSlotRunner
                 AgentControlRules.HoldOf(ControlPoint.Dispatch, subject, controls.Active),
                 parse is EffectParse.Invalid invalid ? new EffectProblem(invalid.Code, invalid.Reason) : null,
                 registration?.Requires ?? [],
-                seed.Capabilities,
+                Delegation.Ceiling(subject),
                 request is null ? [] : registration!.Policies(request, parsed!.Effect),
                 request is null ? [] : [.. catalog.Governance.Constraints.Select(c => new NamedCheck(c.Name, () => c.Check(request)))],
                 external,
@@ -332,9 +332,12 @@ internal sealed partial class AgentSlotRunner
            && catalog.Governance.Find(govern.Effect) is { Spend: { } spend } registration
            && registration.Parse(govern.Parameters, agent) is EffectParse.Parsed parsed
             ? BudgetFits(
-                (IBudgetStore)store, BudgetRules.Lines(seed, workflowId, spend.Unit, agent.RunBudgets, catalog.Governance.Budgets, []),
+                (IBudgetStore)store, BudgetRules.Lines(seed, workflowId, spend.Unit, agent.RunBudgets, catalog.Governance.Budgets, Ancestors(seed)),
                 spend.Bound(parsed.Effect))
             : null;
+
+    /// <summary>The runs above <paramref name="seed"/>'s run, whose budgets its spend draws on too.</summary>
+    private static IReadOnlyList<Guid> Ancestors(AgentSeed seed) => [.. seed.Chain.Select(above => above.RunId)];
 
     /// <summary>True when every budget of <paramref name="lines"/> takes one more reservation of <paramref name="bound"/> now.</summary>
     private static Func<CancellationToken, ValueTask<bool>> BudgetFits(IBudgetStore budgets, IReadOnlyList<NewBudget> lines, long? bound)

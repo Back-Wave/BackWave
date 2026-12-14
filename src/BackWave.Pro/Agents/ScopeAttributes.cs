@@ -80,7 +80,24 @@ public sealed class ScopeAttributes : IReadOnlyDictionary<string, string>
     /// An addition gives a key these attributes hold another value, or the result would hold more than
     /// <see cref="MaxPairs"/> pairs.
     /// </exception>
-    public ScopeAttributes Extend(ScopeAttributes additions) => throw new NotSupportedException("Child runs are not supported yet.");
+    public ScopeAttributes Extend(ScopeAttributes additions)
+    {
+        ArgumentNullException.ThrowIfNull(additions);
+        var extended = this;
+        foreach (var (key, value) in additions)
+        {
+            if (!_pairs.TryGetValue(key, out var inherited))
+            {
+                extended = extended.With(key, value);
+            }
+            else if (inherited != value)
+            {
+                throw new ArgumentException(
+                    $"The scope attribute '{key}' is inherited as '{inherited}', and a child run cannot change it to '{value}'.", nameof(additions));
+            }
+        }
+        return extended;
+    }
 
     /// <summary>The attributes a run's seed recorded at start, taken as they are: they were checked then.</summary>
     internal static ScopeAttributes FromSeed(IReadOnlyDictionary<string, string> pairs)

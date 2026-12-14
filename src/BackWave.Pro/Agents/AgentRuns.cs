@@ -43,6 +43,15 @@ internal abstract record SlotWork
     public sealed record Wait(string WaitKey, DateTimeOffset? Deadline, Route Then) : SlotWork;
 
     /// <summary>
+    /// A slot that starts the child run its parent's node asked for, unless an earlier attempt did, and then waits
+    /// for the child's end like <see cref="Wait"/>, and runs <paramref name="Then"/>.
+    /// </summary>
+    public sealed record StartChild(ChildRoute Child, Route Then) : SlotWork;
+
+    /// <summary>The slot after the one that ended a child run: it reports how the child ended to the run above it.</summary>
+    public sealed record Report : SlotWork;
+
+    /// <summary>
     /// A slot whose parent's committed output ended the run, or does not carry it on to this slot: a stale
     /// attempt of the parent appended it, then a retry completed, failed, or held; or a join whose fork ended
     /// without committing. It succeeds with no output and appends nothing.
@@ -87,6 +96,8 @@ internal static class AgentRuns
             (_, null, SlotOutput.AwaitingApproval a) => new SlotWork.Govern(
                 a.ActionId, a.Effect, a.Parameters, a.Then, new ApprovalWait(a.ActionHash, a.Deadline, a.Required)),
             (_, null, SlotOutput.Paused p) => Resolve(slot with { Parent = p.From }, seed, startNode, p.Resume),
+            (_, null, SlotOutput.Spawning s) => new SlotWork.StartChild(s.Child, s.Then),
+            (_, null, SlotOutput.Completed or SlotOutput.Failed or SlotOutput.Ended) when seed.Chain.Count > 0 => new SlotWork.Report(),
             (_, null, SlotOutput.Completed or SlotOutput.Failed or SlotOutput.Ended or null) => new SlotWork.NoOp(),
             (var fork, null, SlotOutput.Forked f) => new SlotWork.RunNode(f.Then.Node, f.Then.State, fork, [.. f.Branches.Select(b => b.Name)]),
             (_, { } name, SlotOutput.Forked f) when f.Branches.FirstOrDefault(b => b.Name == name) is { } branch
@@ -115,6 +126,8 @@ internal static class AgentRuns
         NodeStep.Delay d => new SlotOutput.Delayed(node, d.Until, new Route(d.Next, StateAddress.Of(runKey, d.State))),
         NodeStep.Suspend w => new SlotOutput.Suspended(node, w.WaitKey, w.Deadline, new Route(node, StateAddress.Of(runKey, w.State))),
         NodeStep.Effect e => new SlotOutput.Proposed(node, e.Name, e.Parameters, new Route(e.Then, StateAddress.Of(runKey, e.State))),
+        NodeStep.StartChild c => new SlotOutput.Spawning(
+            node, new ChildRoute(c.Definition, StateAddress.Of(runKey, c.ChildState), c.Attributes), new Route(c.Then, StateAddress.Of(runKey, c.State))),
         NodeStep.Complete c => new SlotOutput.Completed(node, StateAddress.Of(runKey, c.State)),
         NodeStep.Fail f => new SlotOutput.Failed(node, input, f.Reason),
         _ => throw new InvalidOperationException($"Unknown node step {step.GetType().Name}."),
@@ -128,10 +141,41 @@ internal static class AgentRuns
         _ => null,
     };
 
-    /// <summary>True when a node's output needs the one due-now successor that carries the run on.</summary>
-    public static bool AppendsSuccessor(SlotOutput output)
+    /// <summary>
+    /// True when a node's output needs the one due-now successor that carries the run on, or, when it ends a
+    /// child run (<paramref name="isChild"/>), reports the child's end.
+    /// </summary>
+    public static bool AppendsSuccessor(SlotOutput output, bool isChild = false)
         => output is SlotOutput.Continued or SlotOutput.FannedOut or SlotOutput.Delayed or SlotOutput.Suspended or SlotOutput.Proposed
-            or SlotOutput.Governed;
+            or SlotOutput.Governed or SlotOutput.Spawning
+           || (isChild && output is SlotOutput.Completed or SlotOutput.Failed or SlotOutput.Ended);
+
+    /// <summary>
+    /// The step a node's child start becomes before it commits: a failure when the chain would hold more than
+    /// <see cref="NodeResult{TState}.StartChild.MaxDepth"/> runs, or the child's added attributes change an
+    /// inherited one or make too many; otherwise the start with the child's attributes in full. Any other step
+    /// is unchanged.
+    /// </summary>
+    public static NodeStep Admit(AgentSeed seed, string node, NodeStep step)
+    {
+        const int MaxDepth = NodeResult<object>.StartChild.MaxDepth;
+        if (step is not NodeStep.StartChild start)
+        {
+            return step;
+        }
+        if (seed.Chain.Count + 2 > MaxDepth)
+        {
+            return new NodeStep.Fail($"Node '{node}' started a child run {seed.Chain.Count + 1} levels below the first run, and a chain holds at most {MaxDepth} runs.");
+        }
+        try
+        {
+            return start with { Attributes = ScopeAttributes.FromSeed(seed.Attributes).Extend(start.Attributes) };
+        }
+        catch (ArgumentException invalid)
+        {
+            return new NodeStep.Fail($"Node '{node}' returned an invalid result. {invalid.Message}");
+        }
+    }
 
     /// <summary>
     /// True when a slot that committed <paramref name="output"/> only passed the run through: it held a wait,
@@ -157,7 +201,7 @@ internal static class AgentRuns
     public static bool CarriesTheRunOn(SlotOutput? output)
         => output is SlotOutput.Continued or SlotOutput.FannedOut or SlotOutput.Delayed or SlotOutput.Forked or SlotOutput.Released
             or SlotOutput.Suspended or SlotOutput.Held or SlotOutput.Paused or SlotOutput.Proposed or SlotOutput.Governed
-            or SlotOutput.AwaitingApproval;
+            or SlotOutput.AwaitingApproval or SlotOutput.Spawning;
 
     /// <summary>The one successor of <paramref name="slotId"/>, due at <paramref name="due"/>, gated on its success, with a lineage id.</summary>
     public static NewJob Successor(Guid slotId, ReadOnlySpan<byte> rawSeed, string queue, JobTags tags, DateTimeOffset due)
@@ -215,7 +259,7 @@ internal static class AgentRuns
 
     /// <summary>
     /// The run's index rows: its scope attributes and the reserved keys that find it by run, deployment,
-    /// definition, each capability its agent declared, and as one of every run.
+    /// definition, each capability its agent declared, each run above it, and as one of every run.
     /// </summary>
     public static IReadOnlyList<RunAttribute> IndexRows(AgentSeed seed)
         =>
@@ -225,6 +269,7 @@ internal static class AgentRuns
             new(ReservedKeys.Deployment, seed.Deployment),
             new(ReservedKeys.Definition, seed.Definition),
             .. seed.Capabilities.Select(capability => new RunAttribute(ReservedKeys.Capability, capability)),
+            .. seed.Chain.Select(above => new RunAttribute(ReservedKeys.Ancestor, above.RunId.ToString("D"))),
             new(ReservedKeys.All, "*"),
         ];
 
@@ -238,6 +283,7 @@ internal static class AgentRuns
         => new(seed.RunId, execution, parent, passedThrough ?? [], seed.Deployment, seed.Definition, seed.Attributes, seed.Capabilities, seed.StartEpoch)
         {
             Action = action,
+            Chain = seed.Chain,
         };
 
     /// <summary>The Keyed Tags every slot of the run carries: its scope attributes, for display only.</summary>
@@ -267,9 +313,9 @@ internal static class AgentRuns
             {
                 Record(current, new AgentNodeExecution(current.Job.JobId, run.Node));
             }
-            else if (work is SlotWork.Wait woke && (current.Output is not (null or SlotOutput.Held) || !current.Job.State.IsTerminal()))
+            else if (work is SlotWork.Wait or SlotWork.StartChild && (current.Output is not (null or SlotOutput.Held) || !current.Job.State.IsTerminal()))
             {
-                Record(current, new AgentNodeExecution(current.Job.JobId, woke.Then.Node));
+                Record(current, new AgentNodeExecution(current.Job.JobId, (work as SlotWork.Wait)?.Then.Node ?? ((SlotWork.StartChild)work).Then.Node));
             }
             else if (work is SlotWork.Fork fork && !current.Job.State.IsTerminal())
             {
@@ -305,6 +351,9 @@ internal static class AgentRuns
                     break;
                 case SlotOutput.AwaitingApproval a:
                     state = a.Then.State;
+                    break;
+                case SlotOutput.Spawning c:
+                    state = c.Then.State;
                     break;
                 case SlotOutput.Forked f:
                     foreach (var branch in f.Branches)
@@ -342,7 +391,9 @@ internal static class AgentRuns
             (JobState.Scheduled, null) when parentOutput is SlotOutput.Paused paused && last.Attempt == 0 && last.DueTime > now
                 => (AgentRunStatus.Waiting, null, HeldBy(paused.Reason)),
             (JobState.Scheduled, null) when work is SlotWork.Wait waiting && parentOutput is SlotOutput.Held && last.Attempt == 0 && last.DueTime > now
-                => (AgentRunStatus.Waiting, null, new AgentWait(AgentWaitReason.Signal, waiting.Deadline, waiting.WaitKey)),
+                => (AgentRunStatus.Waiting, null, ChildReports.ChildOf(waiting.WaitKey) is { } child
+                    ? new AgentWait(AgentWaitReason.Child, null) { ChildRunId = child }
+                    : new AgentWait(AgentWaitReason.Signal, waiting.Deadline, waiting.WaitKey)),
             (JobState.Scheduled, null) when parentOutput is SlotOutput.AwaitingApproval asked && last.Attempt == 0 && last.DueTime > now
                 => (AgentRunStatus.Waiting, null, new AgentWait(AgentWaitReason.Approval, asked.Deadline, Approvals.WaitKey(asked.ActionHash))
                 {
@@ -350,7 +401,7 @@ internal static class AgentRuns
                 }),
             _ => (AgentRunStatus.Running, null, null),
         };
-        if (wait is { Reason: AgentWaitReason.Signal or AgentWaitReason.Approval }
+        if (wait is { Reason: AgentWaitReason.Signal or AgentWaitReason.Approval or AgentWaitReason.Child }
             && AgentControlRules.HoldOf(
                 ControlPoint.NodeStart,
                 Subject(seed, last.JobId, current.Payload.Parent, PassedThrough(slots, current.Payload.Parent), (work as SlotWork.Govern)?.ActionId),
@@ -413,6 +464,8 @@ internal static class ReservedKeys
     public const string Definition = "$definition";
 
     public const string Capability = "$cap";
+
+    public const string Ancestor = "$ancestor";
 
     public const string All = "$all";
 }

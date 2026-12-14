@@ -16,7 +16,8 @@ public static class AgentsServiceCollectionExtensions
 {
     /// <summary>
     /// Registers the agents of this host, the <c>agent-slot</c> job that runs their nodes, the
-    /// <c>agent-control-sweep</c> job that cancels the runs of a cancel control, an hourly cleanup of the
+    /// <c>agent-control-sweep</c> job that cancels the runs of a cancel control, the <c>agent-child-watch</c> job
+    /// that tells a run how a child run it waits on ended, an hourly cleanup of the
     /// controls of runs that are gone, of the governance records past their retention, and of the budget
     /// reservations of attempts that ended without settling, which it charges at their bound, the pump that sends
     /// governance records to each audit exporter, and <see cref="IAgentClient"/>. Call it once, next to
@@ -72,7 +73,16 @@ public static class AgentsServiceCollectionExtensions
             Queue = catalog.Queue,
             Deserialize = payload => JsonSerializer.Deserialize(payload.Span, AgentJson.Default.AgentControlSweep)!,
             Serialize = job => AgentControlSweep.Payload((AgentControlSweep)job),
-            Execute = (_, job, context, ct) => ((AgentControlSweep)job).RunAsync(context, catalog.Queue, ct),
+            Execute = (_, job, context, ct) => ((AgentControlSweep)job).RunAsync(context, catalog, ct),
+        });
+        services.AddSingleton(new JobRegistration
+        {
+            WireName = AgentChildWatch.WireName,
+            JobType = typeof(AgentChildWatch),
+            Queue = catalog.Queue,
+            Deserialize = payload => JsonSerializer.Deserialize(payload.Span, AgentJson.Default.AgentChildWatch)!,
+            Serialize = job => AgentChildWatch.Payload((AgentChildWatch)job),
+            Execute = (_, job, context, ct) => ((AgentChildWatch)job).RunAsync(context, catalog, ct),
         });
         services.AddSingleton(new ContributedJobsSuffice());
         services.AddSingleton<IAgentClient>(sp => sp.GetRequiredService<BackWaveClient>().Agents(sp));
