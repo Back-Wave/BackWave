@@ -21,6 +21,9 @@ internal sealed class SimRecord
 
     public HashSet<Guid> CancelledWorkflows { get; } = [];
 
+    /// <summary>The applied success report of a slot: the one output it committed, or null while it has none.</summary>
+    public ReportFact? Committed(Guid jobId) => Reports.FirstOrDefault(r => r.JobId == jobId && r is { Applied: true, Outcome: JobOutcome.Success });
+
     /// <summary>Counts the claims, outcome writes, and lease expiries, so the loop pumps again while they change.</summary>
     public long Progress { get; set; }
 
@@ -82,4 +85,12 @@ internal sealed record LedgerRow(
 
 internal sealed record SignalFact(int Run, string DedupeKey, AgentSignalResult Result, DateTimeOffset At, long Line);
 
-internal sealed record ControlFact(int Run, ControlVerb Verb, Guid ControlId, string Action, DateTimeOffset At, long Line);
+internal sealed record ControlFact(int Run, ControlVerb Verb, Guid ControlId, ControlAction Action, DateTimeOffset At, long Line);
+
+internal enum ControlAction
+{
+    Applied,
+
+    /// <summary>The operator lifted a disable or released a quarantine.</summary>
+    Ended,
+}

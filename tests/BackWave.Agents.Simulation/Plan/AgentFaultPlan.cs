@@ -74,7 +74,6 @@ internal enum SimAgentKind
 [JsonDerivedType(typeof(RestartFault), "restart")]
 internal abstract record FaultEntry
 {
-    [JsonIgnore]
     public abstract string Key { get; }
 }
 
@@ -85,6 +84,7 @@ internal abstract record FaultEntry
 /// </summary>
 internal sealed record CrashFault(string Path, int Attempt, FaultPoint Point, CrashKind Crash, TimeSpan? ResumeAfter) : FaultEntry
 {
+    [JsonIgnore]
     public override string Key => KeyOf(Path, Attempt, Point);
 
     public static string KeyOf(string path, int attempt, FaultPoint point) => $"crash {path} a{attempt} {point}";
@@ -93,6 +93,7 @@ internal sealed record CrashFault(string Path, int Attempt, FaultPoint Point, Cr
 /// <summary>Scripted call <paramref name="Index"/> of an attempt answers <paramref name="Value"/> after <paramref name="Latency"/>.</summary>
 internal sealed record CallFault(string Path, int Attempt, int Index, int Value, TimeSpan Latency) : FaultEntry
 {
+    [JsonIgnore]
     public override string Key => KeyOf(Path, Attempt, Index);
 
     public static string KeyOf(string path, int attempt, int index) => $"call {path} a{attempt} #{index}";
@@ -101,6 +102,7 @@ internal sealed record CallFault(string Path, int Attempt, int Index, int Value,
 /// <summary>A client posts a signal to run <paramref name="Run"/> at <paramref name="At"/> after the start.</summary>
 internal sealed record SignalFault(TimeSpan At, int Run, string DedupeKey, string Payload) : FaultEntry
 {
+    [JsonIgnore]
     public override string Key => $"signal r{Run} {DedupeKey} @{At.Ticks}";
 }
 
@@ -111,11 +113,13 @@ internal sealed record SignalFault(TimeSpan At, int Run, string DedupeKey, strin
 /// </summary>
 internal sealed record ControlFault(TimeSpan At, int Run, ControlVerb Verb, TimeSpan? EndAfter) : FaultEntry
 {
+    [JsonIgnore]
     public override string Key => $"control r{Run} {Verb} @{At.Ticks}";
 }
 
 /// <summary>Node <paramref name="Node"/> starts again as a new process at <paramref name="At"/> after the start, if it is dead.</summary>
 internal sealed record RestartFault(TimeSpan At, int Node) : FaultEntry
 {
+    [JsonIgnore]
     public override string Key => $"restart n{Node} @{At.Ticks}";
 }

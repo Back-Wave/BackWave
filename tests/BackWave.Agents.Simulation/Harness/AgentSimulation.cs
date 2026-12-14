@@ -1,5 +1,7 @@
 using System.Globalization;
+using System.Text.Json;
 using BackWave.Agents.Simulation.Agents;
+using BackWave.Agents.Simulation.Invariants;
 using BackWave.Agents.Simulation.Plan;
 using BackWave.Core;
 using BackWave.Driver;
@@ -17,7 +19,8 @@ namespace BackWave.Agents.Simulation.Harness;
 /// One simulated deployment: K nodes, each a <see cref="NodeDriver"/> and a <see cref="DeterministicPump"/>,
 /// a client, and an operator, all on one in-memory store, driven by one event queue on a virtual clock.
 /// Every step runs the due events, heartbeats the nodes on the lease tick, pumps the nodes until no claim or
-/// write is left at that instant, and checks that every handler still running is parked on the harness.
+/// write is left at that instant, checks that every handler still running is parked on the harness, and
+/// checks the run invariants against what an observer reads from the store.
 /// At the horizon the settle phase takes no more faults, brings every node back, ends the open disables and
 /// quarantines, and runs to quiescence.
 /// </summary>
@@ -50,6 +53,7 @@ internal sealed class AgentSimulation : IDisposable
     private readonly List<HandlerRecord> _handlers = [];
     private readonly Dictionary<Guid, string> _paths = [];
     private readonly Dictionary<ControlFault, Guid> _openControls = [];
+    private readonly RunInvariants _invariants;
     private long _sequence;
     private bool _settling;
     private Violation? _violation;
@@ -62,6 +66,7 @@ internal sealed class AgentSimulation : IDisposable
         _clock = new SimClock(this);
         _store = new SabotageStore(new InMemoryJobStore(), sabotage);
         _entropy = new SimEntropy(scenario.Seed);
+        _invariants = new RunInvariants(Start + Never, slotId => _paths.GetValueOrDefault(slotId) ?? slotId.ToString("N"));
 
         var services = new ServiceCollection()
             .AddSingleton(this)
@@ -159,6 +164,10 @@ internal sealed class AgentSimulation : IDisposable
             await HeartbeatAsync(steps);
             await PumpAsync(steps);
             GuardParked();
+            if (_violation is null && _invariants.After(await ObserveAsync(), Record) is { } finding)
+            {
+                Violate(finding.Invariant, finding.Detail);
+            }
         }
         foreach (var unused in _faults.Unused)
         {
@@ -171,8 +180,45 @@ internal sealed class AgentSimulation : IDisposable
         {
             runs.Add(await observer.GetRunAsync(runId));
         }
+        if (_violation is null && RunInvariants.Quiescent(await ObserveAsync(), runs) is { } stuck)
+        {
+            Violate(stuck.Invariant, stuck.Detail);
+        }
         return new SimResult(
             new AgentFaultPlan(_scenario, [.. _faults.Realized]), Trace.Hash(), steps, _violation, _faults.Vetoes, runs, [.. Trace.Tail], Trace.All);
+    }
+
+    // What an observer reads from the shared store, past every process's wrapper.
+    private async Task<Snapshot> ObserveAsync()
+    {
+        var catalog = _services.GetRequiredService<AgentCatalog>();
+        var runs = new List<RunView>();
+        foreach (var (runId, index) in _entropy.Runs.Select((runId, index) => (runId, index)))
+        {
+            var graph = (await _store.GetWorkflowAsync(runId))!;
+            var (_, seed) = AgentRuns.Root(graph)!.Value;
+            var slots = new Dictionary<Guid, RunSlot>();
+            var outputs = new Dictionary<Guid, ReadOnlyMemory<byte>>();
+            var states = new Dictionary<string, ReadOnlyMemory<byte>?>();
+            foreach (var member in graph.Members.Where(m => m.WireName == AgentSlot.WireName))
+            {
+                var raw = member.State == JobState.Succeeded ? await _store.GetJobOutputAsync(member.JobId) : null;
+                var output = RunInvariants.Decode(raw);
+                slots[member.JobId] = new RunSlot(member, JsonSerializer.Deserialize(member.Payload.Span, AgentJson.Default.AgentSlot)!, output);
+                if (raw is { } bytes)
+                {
+                    outputs[member.JobId] = bytes;
+                }
+                foreach (var address in RunView.StatesOf(output))
+                {
+                    states[RunInvariants.Hex(address)] = await _store.GetStateBlobAsync(runId, address.Bytes);
+                }
+            }
+            runs.Add(new RunView(
+                index, runId, seed, catalog.Find(seed.Definition).Definition.StartNode, slots, outputs, states,
+                await _store.ListHoldsAsync(runId), await _store.ListSignalsAsync(runId)));
+        }
+        return new Snapshot(Now, runs);
     }
 
     private async Task StartRunsAsync()
@@ -293,7 +339,7 @@ internal sealed class AgentSimulation : IDisposable
             Actor = "sim",
             Reason = control.Key,
         });
-        Record.Controls.Add(new ControlFact(control.Run, control.Verb, controlId, "applied", Now, Trace.Count));
+        Record.Controls.Add(new ControlFact(control.Run, control.Verb, controlId, ControlAction.Applied, Now, Trace.Count));
         Trace.Line(Now, $"operator {control.Verb} r{control.Run} epoch {applied.Epoch}");
         if (control.Verb is ControlVerb.Disable or ControlVerb.Quarantine)
         {
@@ -314,7 +360,7 @@ internal sealed class AgentSimulation : IDisposable
         var result = control.Verb == ControlVerb.Quarantine
             ? await _operator.ReleaseQuarantineAsync(controlId, "sim")
             : await _operator.LiftControlAsync(controlId, "sim");
-        Record.Controls.Add(new ControlFact(control.Run, control.Verb, controlId, "ended", Now, Trace.Count));
+        Record.Controls.Add(new ControlFact(control.Run, control.Verb, controlId, ControlAction.Ended, Now, Trace.Count));
         Trace.Line(Now, $"operator ended {control.Verb} r{control.Run} = {result}");
     }
 
