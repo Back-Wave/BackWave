@@ -225,10 +225,11 @@ internal sealed class WorkerGroupService(
     // <summary>
     // The classification boundary (ADR-0007 amendment): a transient store fault retries, an
     // invariant violation (and anything unclassifiable) fail-stops, unless UnclassifiedStoreFaults
-    // lets a store-raised fault degrade instead. Both adapters surface
-    // provider-transient conditions — connection reset, failover, deadlock victim, command
-    // timeout — through <see cref="DbException.IsTransient"/>, so that one flag plus
-    // <see cref="TimeoutException"/> is the whole transient set.
+    // lets a store-raised fault degrade instead. A provider surfaces most transient conditions -
+    // connection reset, failover, command timeout - through <see cref="DbException.IsTransient"/>, so
+    // that flag plus <see cref="TimeoutException"/> is the common set. The store's own
+    // <see cref="IStoreFaultClassifier"/> adds what its provider leaves out, such as a SQL Server
+    // deadlock victim.
     // </summary>
     private bool IsTransientStoreFault(Exception exception) => exception switch
     {
@@ -257,6 +258,11 @@ internal sealed class WorkerGroupService(
         _storeFault = fault;
         return false;
     }
+
+    // The retention sweeps whose last pass faulted. The group stays Degraded while any is here, so a
+    // sweep that faults every pass shows on the health check even though the claims behind it succeed.
+    // Written and read on the pump loop alone.
+    private readonly HashSet<TerminalStateClass> _faultingSweeps = [];
 
     private readonly StoreLane _claim = new();
 
@@ -452,9 +458,24 @@ internal sealed class WorkerGroupService(
                         };
                         foreach (var command in commands)
                         {
-                            await ExecuteAsync(command, events.Writer, stoppingToken).ConfigureAwait(false);
+                            try
+                            {
+                                await ExecuteAsync(command, events.Writer, stoppingToken).ConfigureAwait(false);
+                                reached |= command is not (Command.ClaimBatch or Command.ReportOutcomeBatch);
+                                if (command is Command.PurgeTerminal swept)
+                                {
+                                    _faultingSweeps.Remove(swept.StateClass);
+                                }
+                            }
+                            catch (Exception exception) when (command is Command.PurgeTerminal faulted && IsTransientStoreFault(exception))
+                            {
+                                // The next maintenance pass sweeps again, so a lost sweep costs neither the
+                                // other sweep nor the claim behind it.
+                                BackWaveLog.StoreFaultTransientRetry(logger, options.Name, exception);
+                                health.ReportDegraded(options.Name, _workerId, exception, _clock.GetUtcNow());
+                                _faultingSweeps.Add(faulted.StateClass);
+                            }
                             issued++;
-                            reached |= command is not (Command.ClaimBatch or Command.ReportOutcomeBatch);
                         }
                     }
                     catch
@@ -462,7 +483,7 @@ internal sealed class WorkerGroupService(
                         ReleaseUnissuedBatches(commands, issued, events.Writer, _clock.GetUtcNow());
                         throw;
                     }
-                    if (reached)
+                    if (reached && _faultingSweeps.Count == 0)
                     {
                         health.ReportRecovered(options.Name, _workerId);
                     }

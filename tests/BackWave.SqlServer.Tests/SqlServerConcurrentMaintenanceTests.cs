@@ -543,7 +543,131 @@ public sealed class SqlServerConcurrentMaintenanceTests
         Assert.All(listed, status => Assert.Equal(T0 + TimeSpan.FromMinutes(Rounds - 1), status.ReportedAt));
     }
 
+    // The sweep's job DELETE cascades into job_transitions, and SQL Server runs a cascade with key-range
+    // locks: past each purged job's rows it locks the next key, and so the gap below that key. Transition
+    // keys lead with a random job id, so a concurrent append inserts into those gaps. Ids are fixed here to
+    // build the cycle the system_health graphs show. The append writes a transition above the second
+    // purged job and parks. The sweep locks the gap after the first purged job, then blocks on the parked
+    // row. The append then inserts a transition into the locked gap. The append must win, because a
+    // caller's transaction cannot replay it.
+    [Fact]
+    public async Task An_append_never_loses_a_deadlock_to_the_retention_sweep()
+    {
+        var firstPurged = new Guid("00000000-0000-0000-0000-000000000200");
+        var intoTheGap = new Guid("00000000-0000-0000-0000-000000000250");
+        var live = new Guid("00000000-0000-0000-0000-000000000300");
+        var secondPurged = new Guid("00000000-0000-0000-0000-000000000500");
+        var parkedAbove = new Guid("00000000-0000-0000-0000-000000000600");
+        var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
+
+        foreach (var purged in new[] { firstPurged, secondPurged })
+        {
+            await store.EnqueueWorkflowAsync(new WorkflowDefinition
+            {
+                WorkflowId = Guid.NewGuid(),
+                Members = [new NewJob(purged, "t", "{}"u8.ToArray(), "drained", T0)],
+            }, T0);
+            var claimed = Assert.Single(await store.ClaimAsync(new ClaimRequest("w", ["drained"], 1, Lease, T0)));
+            await store.ReportOutcomeAsync(claimed.JobId, "w", claimed.Attempt, new JobOutcome.Success(), T0);
+        }
+        var target = Guid.NewGuid();
+        await store.EnqueueWorkflowAsync(new WorkflowDefinition
+        {
+            WorkflowId = target,
+            Members = [new NewJob(live, "t", "{}"u8.ToArray(), "live", T0)],
+        }, T0);
+
+        var memberInserts = 0;
+        var parked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var appending = new SqlServerJobStore(new SqlServerStoreOptions
+        {
+            ConnectionString = SqlServerTestDatabase.ConnectionString,
+            FaultHook = (name, _) =>
+            {
+                if (name != "enqueue" || ++memberInserts != 2)
+                {
+                    return Task.CompletedTask;
+                }
+                parked.SetResult();
+                return release.Task;
+            },
+        });
+
+        using var faults = new StoreFaultCounter();
+        var append = Task.Run(() => appending.EnqueueWorkflowAsync(new WorkflowDefinition
+        {
+            WorkflowId = target,
+            IsAppend = true,
+            Members =
+            [
+                new NewJob(parkedAbove, "t", "{}"u8.ToArray(), "live", T0),
+                new NewJob(intoTheGap, "t", "{}"u8.ToArray(), "live", T0),
+            ],
+        }, T0).AsTask());
+        await parked.Task.WaitAsync(TimeSpan.FromSeconds(30));
+
+        var sweep = Task.Run(() => store
+            .PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0 + TimeSpan.FromSeconds(1), 32).AsTask());
+        try
+        {
+            await WaitUntilADeleteIsBlocked();
+        }
+        finally
+        {
+            release.SetResult();
+        }
+
+        // The store counts a deadlock the append loses as transient too, so Absorbed alone cannot tell
+        // which side lost. The append's own Ok is what proves the sweep was the victim.
+        Assert.Equal(WorkflowEnqueueResult.Ok, await append.WaitAsync(TimeSpan.FromSeconds(60)));
+        Assert.Equal(2, await sweep.WaitAsync(TimeSpan.FromSeconds(60)));
+        Assert.True(faults.Absorbed > 0, "The sweep never lost a deadlock, so the cycle was never closed.");
+        Assert.Equal(0, faults.Terminal);
+        Assert.NotNull(await store.GetJobAsync(intoTheGap));
+    }
+
+    // The sweep runs at LOW deadlock priority. A pooled session must come back at normal priority, or the
+    // next caller on it would lose every deadlock the way the sweep does.
+    [Fact]
+    public async Task The_sweep_hands_its_pooled_connection_back_at_normal_deadlock_priority()
+    {
+        await SqlServerTestDatabase.CreateFreshStoreAsync();
+        var oneSession = new SqlConnectionStringBuilder(SqlServerTestDatabase.ConnectionString)
+        {
+            ApplicationName = $"sweep-priority-{Guid.NewGuid():N}",
+            MaxPoolSize = 1,
+        }.ConnectionString;
+        var store = new SqlServerJobStore(new SqlServerStoreOptions { ConnectionString = oneSession });
+
+        await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0, 32);
+
+        await using var next = new SqlConnection(oneSession);
+        await next.OpenAsync();
+        Assert.Equal(0, (int)(await Scalar(next, null,
+            "SELECT deadlock_priority FROM sys.dm_exec_sessions WHERE session_id = @@SPID"))!);
+    }
+
     // ── harness ─────────────────────────────────────────────────────────────────
+
+    private static async Task WaitUntilADeleteIsBlocked()
+    {
+        await using var watcher = new SqlConnection(SqlServerTestDatabase.ConnectionString);
+        await watcher.OpenAsync();
+        var deadline = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(30);
+        while (DateTimeOffset.UtcNow < deadline)
+        {
+            var blocked = (int)(await Scalar(watcher, null,
+                "SELECT count(*) FROM sys.dm_exec_requests " +
+                "WHERE blocking_session_id <> 0 AND command = 'DELETE' AND database_id = DB_ID()"))!;
+            if (blocked > 0)
+            {
+                return;
+            }
+            await Task.Delay(25);
+        }
+        Assert.Fail("The sweep's DELETE never blocked on the parked append, so the deadlock cycle was never set up.");
+    }
 
     // One statement on the rival session. The Task comes back so a caller can issue a statement WITHOUT
     // awaiting it, which is how the blocked half of the cycle above is set up.
@@ -674,7 +798,7 @@ public sealed class SqlServerConcurrentMaintenanceTests
     /// the OTel database convention's own attribute for a native error code - added where the counter
     /// is recorded in SqlServerDiagnostics.
     /// </summary>
-    private sealed class StoreFaultCounter : IDisposable
+    internal sealed class StoreFaultCounter : IDisposable
     {
         private readonly Activity _marker;
         private readonly MeterListener _listener;
@@ -720,10 +844,13 @@ public sealed class SqlServerConcurrentMaintenanceTests
             _listener.Start();
         }
 
-        /// <summary>Deadlocks the store's bounded retry swallowed, which the caller never sees.</summary>
+        /// <summary>
+        /// Faults the store counted as transient: each deadlock its bounded retry swallowed, which the caller
+        /// never sees, and a deadlock it rethrew.
+        /// </summary>
         public int Absorbed => Volatile.Read(ref _transient);
 
-        /// <summary>Faults the store gave up on and rethrew.</summary>
+        /// <summary>Faults the store counted as terminal and rethrew.</summary>
         public int Terminal => Volatile.Read(ref _terminal);
 
         public void Dispose()
