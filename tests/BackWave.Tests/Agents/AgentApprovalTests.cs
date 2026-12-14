@@ -341,6 +341,25 @@ public sealed class AgentApprovalTests
     }
 
     [Fact]
+    public async Task ARunWaitingForAnApproval_HasNothingToRerun_AndItsApprovalStillDispatchesOnce()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything, governance: g => Approvals(g));
+        var (runId, approval) = await WaitingAsync(host, Refund500);
+        var waiting = (await host.SlotsAsync(runId)).Single(s => s.State == JobState.Scheduled);
+
+        Assert.Equal(AgentRerunOutcome.NotStarted, (await host.Operator.RerunAsync(waiting.JobId, "alice", "stuck")).Outcome);
+        Assert.Empty(await host.Operator.RerunRunAsync(runId, "alice", "stuck"));
+        AssertSamePending(approval, await PendingAsync(host, runId));
+
+        Assert.Equal(AgentApprovalResult.Posted, await host.Agents.ApproveAsync(runId, approval.ActionHash, "bob"));
+        var run = await FinishAsync(host, runId);
+
+        Assert.Equal("succeeded refund-1", OutcomeOf(run));
+        Assert.Single(host.Ledger.Refunds);
+        Assert.Empty(await host.Harness.Store.ListGovernanceRecordsAsync(new GovernanceRecordQuery { RunId = runId, Kind = GovernanceRecordKind.RerunRequested }));
+    }
+
+    [Fact]
     public async Task ARunWithALongApprovalDeadline_ContinuesAtOnceAfterTheApproval()
     {
         var host = new AgentTestHost(governance: g => Approvals(g).ApprovalTimeout(TimeSpan.FromDays(30)));

@@ -18,7 +18,10 @@ public enum AgentRerunOutcome
     /// <summary>No slot of an agent run has this id.</summary>
     NotFound,
 
-    /// <summary>The execution has not run yet, so it has nothing to rerun.</summary>
+    /// <summary>
+    /// The execution has not run yet, so it has nothing to rerun. A slot that waits for a signal or an approval is
+    /// one; the wait and its pending approval stay as they are.
+    /// </summary>
     NotStarted,
 
     /// <summary>
