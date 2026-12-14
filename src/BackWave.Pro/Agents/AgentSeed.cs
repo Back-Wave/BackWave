@@ -21,6 +21,7 @@ namespace BackWave.Pro.Agents;
 /// <param name="RunKey">The 32-byte key of the run's state addresses.</param>
 /// <param name="Input">The address of the run's initial state.</param>
 /// <param name="Capabilities">The capabilities the agent declared at the run's start. A seed written before they were recorded has none.</param>
+/// <param name="Chain">For a child run, the runs above it, the first run first and its parent last; empty for a run an app started.</param>
 internal sealed record AgentSeed(
     Guid RunId,
     string Definition,
@@ -34,9 +35,12 @@ internal sealed record AgentSeed(
     DateTimeOffset StartedAt,
     byte[] RunKey,
     StateAddress Input,
-    IReadOnlyList<string>? Capabilities = null)
+    IReadOnlyList<string>? Capabilities = null,
+    IReadOnlyList<Delegator>? Chain = null)
 {
     public IReadOnlyList<string> Capabilities { get; init; } = Capabilities ?? [];
+
+    public IReadOnlyList<Delegator> Chain { get; init; } = Chain ?? [];
 }
 
 /// <summary>

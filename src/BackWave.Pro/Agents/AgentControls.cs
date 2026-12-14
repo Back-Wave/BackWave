@@ -197,6 +197,9 @@ internal sealed record ControlSubject(
     /// Every execution control on it applies to every slot that decides its effect.
     /// </summary>
     public Guid? Action { get; init; }
+
+    /// <summary>For a child run, the runs above it, the first run first and its parent last; empty otherwise.</summary>
+    public IReadOnlyList<Delegator> Chain { get; init; } = [];
 }
 
 /// <summary>The level names a <see cref="ControlScopeKind.Level"/> control row stores.</summary>
