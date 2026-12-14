@@ -798,7 +798,8 @@ public static class BackWaveDiagnostics
     // saves and restores the caller's ambient Activity to avoid disturbing an unrelated event-loop span.
 
     // Settles a reported outcome: on a Failure, adds retry-scheduled (a retry is due) or dead-lettered
-    // (the attempt ceiling is spent, signalled by a null next-due time), then stops the span.
+    // (the attempt ceiling is spent, signalled by a null next-due time), on a Cancelled outcome adds
+    // cancelled, then stops the span.
     internal static void CompleteProcess(Activity? activity, JobOutcome outcome, string wireName, string queue)
     {
         if (outcome is JobOutcome.Failure failure)
@@ -817,6 +818,10 @@ public static class BackWaveDiagnostics
                 activity?.AddEvent(new ActivityEvent("retry-scheduled"));
             }
         }
+        else if (outcome is JobOutcome.Cancelled)
+        {
+            activity?.AddEvent(new ActivityEvent("cancelled"));
+        }
         CloseProcess(activity);
     }
 
@@ -829,6 +834,18 @@ public static class BackWaveDiagnostics
             return;
         }
         activity.AddEvent(new ActivityEvent("lease-lost"));
+        CloseProcess(activity);
+    }
+
+    // Settles an outcome the store's identity fence refused: the store did not take this report, so the
+    // span records why it ended and carries no retry, Dead-Letter, or cancel of its own.
+    internal static void RecordFencedOut(Activity? activity)
+    {
+        if (activity is null)
+        {
+            return;
+        }
+        activity.AddEvent(new ActivityEvent("fenced-out"));
         CloseProcess(activity);
     }
 

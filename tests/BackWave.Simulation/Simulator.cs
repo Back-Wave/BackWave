@@ -369,6 +369,14 @@ internal sealed record SimulationOptions
     public bool SabotageDoubleClaim { get; init; }
 
     /// <summary>
+    /// Oracle self-test for the outcome answer: models an adapter that applies a pending cancel to a
+    /// reported failure but still answers <see cref="OutcomeResult.Applied"/>, as every store did before
+    /// <see cref="OutcomeResult.Cancelled"/> existed. A live <see cref="InvariantId.OutcomeAnswer"/> oracle
+    /// MUST catch the answer that hides the cancel. Never set in real regimes.
+    /// </summary>
+    public bool SabotageCancelledAnswer { get; init; }
+
+    /// <summary>
     /// Weighted-under-load regime (issue 0075, ADR 0016): force EVERY node's Worker Group to the Weighted
     /// Dispatch Policy instead of leaving the Strict/Weighted choice to the topology coin in
     /// <see cref="MakePolicy"/>. Paired with a finite <see cref="PoolSize"/> (claims go partial) and Driver
@@ -553,6 +561,9 @@ internal sealed record SimulationResult(
 
     /// <summary>Cooperative cancels that completed: ExecutionCancelled → ReportOutcome(Cancelled) applied.</summary>
     public int CooperativeCancels { get; init; }
+
+    /// <summary>Failures the store applied while a cancel was pending, which end the job Cancelled.</summary>
+    public int FailuresEndedByCancel { get; init; }
 
     public int OperatorRequeues { get; init; }
     public int QueuePauses { get; init; }
@@ -785,6 +796,7 @@ internal sealed class Simulator(SimulationOptions options, FaultPlan? faultPlan 
     private int _operatorCancels;
     private int _operatorCancelRequests;
     private int _cooperativeCancels;
+    private int _failuresEndedByCancel;
     private int _operatorRequeues;
     private int _queuePauses;
     private int _scheduleTriggers;
@@ -1308,6 +1320,7 @@ internal sealed class Simulator(SimulationOptions options, FaultPlan? faultPlan 
             OperatorCancels = _operatorCancels,
             OperatorCancelRequests = _operatorCancelRequests,
             CooperativeCancels = _cooperativeCancels,
+            FailuresEndedByCancel = _failuresEndedByCancel,
             OperatorRequeues = _operatorRequeues,
             QueuePauses = _queuePauses,
             ScheduleTriggers = _scheduleTriggers,
@@ -2315,6 +2328,11 @@ internal sealed class Simulator(SimulationOptions options, FaultPlan? faultPlan 
         var results = dropBatchFence
             ? Get(BatchFenceDroppingStore.ReportOutcomesAsync(reports, reportNow))
             : Get(_nodeFaulty[nodeIndex].ReportOutcomesAsync(reports, reportNow));
+        if (options.SabotageCancelledAnswer)
+        {
+            results = [.. results.Select(row =>
+                row.Result is OutcomeResult.Cancelled ? row with { Result = OutcomeResult.Applied } : row)];
+        }
         for (var i = 0; i < batch.Outcomes.Count; i++)
         {
             var row = batch.Outcomes[i];
@@ -2368,11 +2386,12 @@ internal sealed class Simulator(SimulationOptions options, FaultPlan? faultPlan 
         // the same job concurrently never reaches here as a violation — only a store WRITE does
         // (at-least-once execution working as designed). The verdict is captured and asserted in
         // CheckInvariants so the oracle fires there.
-        if ((result == OutcomeResult.Applied) != fenceShouldApply)
+        var applied = result is not OutcomeResult.StaleLease;
+        if (applied != fenceShouldApply)
         {
             _provenanceViolation ??=
                 $"Outcome-Provenance: job {jobId} outcome by {workerId} attempt {attempt} "
-                + $"applied={result == OutcomeResult.Applied} but the live-Lease fence said {fenceShouldApply} "
+                + $"applied={applied} but the live-Lease fence said {fenceShouldApply} "
                 + $"(store holder {pre?.LeaseOwner}, attempt {pre?.Attempt})";
         }
         if (result == OutcomeResult.StaleLease)
@@ -2387,7 +2406,7 @@ internal sealed class Simulator(SimulationOptions options, FaultPlan? faultPlan 
         // charged. An operator Requeue resets the Attempt budget to 0 (§3), recycling Attempt
         // numbers across a NEW lease lifetime; OperatorRequeue forgets the prior tally so the two
         // legitimate releases of recycled Attempt 1 are not conflated into a false double (0130).
-        if (result == OutcomeResult.Applied && pre is { State: JobState.Leased } && _limits.ContainsKey(pre.Queue))
+        if (applied && pre is { State: JobState.Leased } && _limits.ContainsKey(pre.Queue))
         {
             RecordSlotRelease(jobId, pre.Attempt);
         }
@@ -2398,10 +2417,19 @@ internal sealed class Simulator(SimulationOptions options, FaultPlan? faultPlan 
         {
             _cooperativeCancels++;
         }
-        if (result == OutcomeResult.Applied && outcome is JobOutcome.Failure && pre is { CancelRequested: true })
+        var endedByCancel = applied && outcome is JobOutcome.Failure && pre is { CancelRequested: true };
+        if (endedByCancel)
         {
+            _failuresEndedByCancel++;
             CheckLeaseEndHonorsCancel([jobId], "a failed attempt");
         }
+        // Outcome-Answer: the store answers Cancelled exactly when a pending cancel ended the failure it
+        // applied, so the pump's logs and telemetry report the cancel and not the retry or Dead-Letter.
+        Invariant(
+            InvariantId.OutcomeAnswer,
+            (result == OutcomeResult.Cancelled) == endedByCancel,
+            $"job {jobId} outcome {outcome.GetType().Name} by {workerId} attempt {attempt} answered {result}, "
+                + $"but a pending cancel {(endedByCancel ? "ended" : "did not end")} it");
     }
 
     /// <summary>Drives one node event, absorbing a transient store fault as a retry-next-tick no-op.</summary>

@@ -7,6 +7,7 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 
 namespace BackWave.Hosting.Tests;
 
@@ -41,6 +42,8 @@ public class JobTagTooLongTests
     /// <summary>Small enough that one character over is a clear rejection and exactly-at fits.</summary>
     public const int TagCap = 16;
 
+    private const int JobTagRejectedEventId = 2004;
+
     [Fact]
     public async Task OverLongTag_AgainstTheStoresOwnBound_DeadLettersTheJobAndLeavesTheGroupHealthy()
     {
@@ -48,7 +51,8 @@ public class JobTagTooLongTests
         // pre-scans the batch against its own MaxTagValueLength and rejects every row before writing any.
         var store = new InMemoryJobStore(bounds: new StoreBounds { MaxTagValueLength = TagCap });
         var barrier = new Barrier(2);
-        await using var app = await StartGroupAsync(store, barrier, poolSize: 2);
+        var logs = new CapturingLoggerProvider();
+        await using var app = await StartGroupAsync(store, barrier, poolSize: 2, logs);
 
         var client = app.Services.GetRequiredService<BackWaveClient>();
         var monitor = app.Services.GetRequiredService<BackWaveMonitor>();
@@ -65,6 +69,9 @@ public class JobTagTooLongTests
         Assert.Equal(JobState.DeadLettered, dead!.State);
         Assert.Contains("Job Tag", dead.TerminalCause);
         Assert.DoesNotContain(dead.Tags, tag => tag.Key == "note");
+        // The rejection log holds whatever the store makes of the rewritten failure.
+        var rejected = Assert.Single(logs.Entries, entry => entry.EventId == JobTagRejectedEventId);
+        Assert.Contains("ends Dead-Lettered, or Cancelled if a cancel is pending", rejected.Message);
 
         var succeeded = await monitor.GetJobAsync(healthy);
         Assert.Equal(JobState.Succeeded, succeeded?.State);
@@ -83,7 +90,8 @@ public class JobTagTooLongTests
         await app.StopAsync();
     }
 
-    private static async Task<WebApplication> StartGroupAsync(IJobStore store, Barrier barrier, int poolSize)
+    private static async Task<WebApplication> StartGroupAsync(
+        IJobStore store, Barrier barrier, int poolSize, CapturingLoggerProvider logs)
     {
         var registry = new JobRegistry(
         [
@@ -93,6 +101,7 @@ public class JobTagTooLongTests
 
         var builder = WebApplication.CreateBuilder();
         builder.WebHost.UseTestServer();
+        builder.Logging.AddProvider(logs);
         builder.Services.AddSingleton(barrier);
         builder.Services.AddTransient<IJobHandler<OutputJob>, OverLongTagHandler>();
         builder.Services.AddBackWave(backwave => backwave

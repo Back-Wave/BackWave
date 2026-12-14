@@ -238,7 +238,7 @@ internal sealed class NodeDriver(NodeOptions options)
                 // drain everything due at this instant identically.
                 foreach (var row in reported.Results)
                 {
-                    if (row.Result == OutcomeResult.Applied)
+                    if (row.Result is not OutcomeResult.StaleLease)
                     {
                         answered.Add(new Command.RequestPoll(reported.Now));
                     }

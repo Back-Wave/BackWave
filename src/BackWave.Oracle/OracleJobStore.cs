@@ -988,7 +988,7 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
                 .ConfigureAwait(false);
         }
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-        return OutcomeResult.Applied;
+        return LeaseEnd.Answer(outcome, newState);
     }
 
     // ── §5.6b ReportOutcomes (batch) ─────────────────────────────────────────────
@@ -1100,8 +1100,9 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
 
         // The verdict, per batch row, against the locked values. A job named twice in one batch resolves
         // as the per-row loop resolved it: the FIRST matching row wins the write, and every row naming
-        // that job reports Applied. A Failure row whose job has cancel_requested set, read under the same
-        // lock, is written Cancelled, so the transition and the latch cascade below see Cancelled too.
+        // that job is answered from the state that row wrote. A Failure row whose job has cancel_requested
+        // set, read under the same lock, is written Cancelled, so the transition and the latch cascade below
+        // see Cancelled too.
         var matched = new Dictionary<Guid, int>(ids.Count);
         var writes = new List<OutcomeRow>(ids.Count);
         for (var i = 0; i < count; i++)
@@ -1272,13 +1273,16 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
 
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
 
-        // One result per input row, in input order, keyed by job id: matched => Applied, else StaleLease.
+        // One result per input row, in input order, keyed by job id: matched => the answer for the state it
+        // wrote, else StaleLease.
         var results = new OutcomeReportResult[count];
         for (var i = 0; i < count; i++)
         {
             results[i] = new OutcomeReportResult(
                 batch[i].JobId,
-                matched.ContainsKey(batch[i].JobId) ? OutcomeResult.Applied : OutcomeResult.StaleLease);
+                matched.TryGetValue(batch[i].JobId, out var state)
+                    ? LeaseEnd.Answer(batch[i].Outcome, (JobState)state)
+                    : OutcomeResult.StaleLease);
         }
         return results;
     }

@@ -1165,12 +1165,22 @@ internal sealed class WorkerGroupService(
                 Output = rowHasOutput ? rowOutput : (ReadOnlyMemory<byte>?)null,
             });
         }
-        IReadOnlyList<OutcomeReportResult> batchResults;
-        bool[] fencedByDesign;
+        IReadOnlyList<OutcomeReportResult>? batchResults = null;
+        bool[] fencedByDesign = [];
         try
         {
-            (batchResults, fencedByDesign) =
+            (var results, fencedByDesign) =
                 await ApplyOutcomesAsync(reports, now, cancellationToken).ConfigureAwait(false);
+            // The Storage Contract is one result per input row, in input order, and the Driver pairs
+            // the two by position. A short or long answer means some row's outcome is silently
+            // unreported or misattributed, so stop before the Driver acts on a mispaired result.
+            if (results.Count != reports.Count)
+            {
+                throw Invariant.Halt(
+                    InvariantTrigger.OutcomeBatchCountMismatch,
+                    $"Outcome batch of {reports.Count} row(s) came back with {results.Count} result(s).");
+            }
+            batchResults = results;
         }
         finally
         {
@@ -1181,27 +1191,31 @@ internal sealed class WorkerGroupService(
             // backwave.jobs.dead_lettered increment, and no Dead-Lettered log, so an operator
             // alerting on any of the three is blind to the whole class. A Failure lands
             // retry-scheduled or dead-lettered (the disposition the Driver computed into this row's
-            // next-due time), then it stops.
+            // next-due time), unless the store answered that a pending cancel ended it Cancelled,
+            // then it stops. A row the store's fence refused settles fenced-out: the store did not
+            // take it, so the job's real end is decided elsewhere.
             // In a finally, because a store fault on the apply would otherwise leave every span in
             // the batch open forever - the pump already took them out of _pendingProcessOutcomes.
             for (var i = 0; i < reports.Count; i++)
             {
                 if (pendingSpans[i] is { } settling)
                 {
+                    if (batchResults?[i].Result is OutcomeResult.StaleLease)
+                    {
+                        BackWaveDiagnostics.RecordFencedOut(settling.Span);
+                        continue;
+                    }
+                    var settled = batchResults is null
+                        ? reports[i]
+                        : reports[i] with
+                        {
+                            Outcome = LeaseEnd.Applied(reports[i].Outcome, reports[i].Attempt, batchResults[i].Result),
+                        };
                     BackWaveDiagnostics.CompleteProcess(
-                        settling.Span, reports[i].Outcome, settling.WireName, settling.Queue);
-                    LogSettlement(reports[i], settling.WireName, settling.Queue);
+                        settling.Span, settled.Outcome, settling.WireName, settling.Queue);
+                    LogSettlement(settled, settling.WireName, settling.Queue);
                 }
             }
-        }
-        // The Storage Contract is one result per input row, in input order, and the Driver pairs the
-        // two by position. A short or long answer means some row's outcome is silently unreported or
-        // misattributed, so stop before the Driver acts on a mispaired result.
-        if (batchResults.Count != reports.Count)
-        {
-            throw Invariant.Halt(
-                InvariantTrigger.OutcomeBatchCountMismatch,
-                $"Outcome batch of {reports.Count} row(s) came back with {batchResults.Count} result(s).");
         }
         for (var i = 0; i < batchResults.Count; i++)
         {
