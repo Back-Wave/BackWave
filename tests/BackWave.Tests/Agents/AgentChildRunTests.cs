@@ -45,8 +45,10 @@ public sealed class AgentChildRunTests
         Assert.Equal(ScopeAttributes.Empty.With("tenant", "acme").With("team", "blue"), child.Attributes);
         Assert.Equal([ward], await host.Harness.Store.FindRunsAsync("team", "blue", null, 10));
 
+        await Assert.ThrowsAsync<ArgumentException>(
+            async () => await host.Agents.SignalAsync(guardian, new Approve(true, "mallory"), ChildReports.WaitKey(ward)));
         Assert.Equal(AgentSignalResult.Posted, await host.Agents.SignalAsync(ward, new Approve(true, "bob"), "go"));
-        await host.DrainAsync();
+        await host.Harness.RunDueAsync();
 
         var done = await RunAsync(host, guardian);
         Assert.Equal(AgentRunStatus.Completed, done.Status);
@@ -122,7 +124,7 @@ public sealed class AgentChildRunTests
         var (guardian, ward) = await StartAsync(host, "wait");
 
         await host.Operator.ApplyControlAsync(Control(ControlVerb.Cancel, AgentControlScope.Run(ward)));
-        await host.DrainAsync();
+        await host.Harness.RunDueAsync();
 
         Assert.Equal(AgentRunStatus.Cancelled, (await RunAsync(host, ward)).Status);
         var done = await RunAsync(host, guardian);
