@@ -150,6 +150,13 @@ public sealed class EffectLedger
 
     public RefundReceipt Refund(IssueRefund refund, EffectContext context)
     {
+        var receipt = Record(refund, context);
+        AfterRefund?.Invoke();
+        return receipt;
+    }
+
+    private RefundReceipt Record(IssueRefund refund, EffectContext context)
+    {
         lock (_gate)
         {
             _calls.Add((context.IdempotencyKey, context.ExecutionId, context.Attempt));
@@ -163,7 +170,6 @@ public sealed class EffectLedger
                 CrashesLeft--;
                 throw new SimulatedCrash();
             }
-            AfterRefund?.Invoke();
             return receipt;
         }
     }
