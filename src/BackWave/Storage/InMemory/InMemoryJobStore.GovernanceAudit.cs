@@ -219,20 +219,23 @@ public sealed partial class InMemoryJobStore : IGovernanceAuditStore
 
     /// <summary>
     /// The ids of the records the purge keeps at <paramref name="cutoff"/>: those a hold's scope names, those
-    /// related to a hold, the effect decisions of an open execution, and, to a fixed point, those related to a
-    /// kept record. The caller must hold the gate.
+    /// related to a hold, the effect and signal decisions of an open run, and, to a fixed point, those related to
+    /// a kept record. The caller must hold the gate.
     /// </summary>
     private HashSet<Guid> KeptRecordsLocked(DateTimeOffset cutoff)
     {
         var keeping = _governanceHolds.Values.Where(h => h.ReleasedAt is null || h.ReleasedAt >= cutoff).Select(h => h.Hold).ToList();
         var holdIds = keeping.Select(h => h.HoldId).ToHashSet();
-        var runningWorkflows = _jobs.Values.Where(j => !j.State.IsTerminal()).Select(j => j.WorkflowId).OfType<Guid>().ToHashSet();
+        var openWorkflows = _jobs.Values.Where(j => !IsSettled(j.State)).Select(j => j.WorkflowId).OfType<Guid>().ToHashSet();
+        var openRuns = _runIndex
+            .Where(row => row.Key.Key == RunAttribute.RunKey && row.Value.Overlaps(openWorkflows))
+            .Select(row => row.Key.Value)
+            .ToHashSet(StringComparer.Ordinal);
         var kept = _governance.Values
             .Where(row => (row.Record.RelatedId is { } related && holdIds.Contains(related))
                 || keeping.Any(h => h.Scope.Names(row.Record, RunAttributesLocked(row.Record.RunId)))
-                || (row.Record is { Kind: GovernanceRecordKind.EffectDecision, ExecutionId: { } execution }
-                    && _jobs.TryGetValue(execution, out var job)
-                    && (!job.State.IsTerminal() || (job.WorkflowId is { } workflow && runningWorkflows.Contains(workflow)))))
+                || (row.Record.Kind is GovernanceRecordKind.EffectDecision or GovernanceRecordKind.SignalDecision
+                    && RunIsOpenLocked(row.Record, openWorkflows, openRuns)))
             .Select(row => row.Record.RecordId)
             .ToHashSet();
         var grew = kept.Count > 0;
@@ -249,6 +252,21 @@ public sealed partial class InMemoryJobStore : IGovernanceAuditStore
         }
         return kept;
     }
+
+    /// <summary>
+    /// Whether <paramref name="decision"/>'s run is open: one of its members is not <see cref="JobState.Succeeded"/>
+    /// or <see cref="JobState.Cancelled"/>, so a dead-lettered or quarantined member keeps it open. The run is the
+    /// workflows its <see cref="RunAttribute.RunKey"/> index rows name, or, when it has none, the workflow of the
+    /// decision's execution. <paramref name="openWorkflows"/> and <paramref name="openRuns"/> are computed once per
+    /// purge. The caller must hold the gate.
+    /// </summary>
+    private bool RunIsOpenLocked(GovernanceRecord decision, HashSet<Guid> openWorkflows, HashSet<string> openRuns)
+        => decision.RunId?.ToString("D") is { } run && _runIndex.ContainsKey((RunAttribute.RunKey, run))
+            ? openRuns.Contains(run)
+            : decision.ExecutionId is { } execution && _jobs.TryGetValue(execution, out var job)
+                && (!IsSettled(job.State) || (job.WorkflowId is { } workflow && openWorkflows.Contains(workflow)));
+
+    private static bool IsSettled(JobState state) => state is JobState.Succeeded or JobState.Cancelled;
 
     private IReadOnlySet<RunAttribute> RunAttributesLocked(Guid? runId)
         => runId is { } run && _governanceRunAttributes.TryGetValue(run, out var attributes) ? attributes : NoRunAttributes;
