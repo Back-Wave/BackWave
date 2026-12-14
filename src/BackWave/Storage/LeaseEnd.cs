@@ -58,6 +58,22 @@ internal abstract record LeaseEnd
     /// </summary>
     public static End FailedWithACancel(int attempt) => Cancelled("Handler failed", attempt);
 
+    /// <summary>
+    /// What a store answers for an outcome it applied, from the state it wrote: a failure that ended
+    /// Cancelled met a pending cancel, and every other applied outcome is Applied.
+    /// </summary>
+    public static OutcomeResult Answer(JobOutcome reported, JobState written)
+        => reported is JobOutcome.Failure && written == JobState.Cancelled
+            ? OutcomeResult.Cancelled
+            : OutcomeResult.Applied;
+
+    /// <summary>
+    /// The outcome as the store applied it, so the caller's logs and telemetry report the cancel a
+    /// pending request made of a failure, not the retry or Dead-Letter the failure asked for.
+    /// </summary>
+    public static JobOutcome Applied(JobOutcome reported, int attempt, OutcomeResult result)
+        => result is OutcomeResult.Cancelled ? new JobOutcome.Cancelled(FailedWithACancel(attempt).Cause) : reported;
+
     private static End Cancelled(string how, int attempt)
         => new(JobState.Cancelled, $"{how} on attempt {attempt} (cancel requested).");
 }

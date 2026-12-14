@@ -1217,7 +1217,7 @@ public sealed partial class InMemoryJobStore(
             {
                 ResolveChildLatches(jobId, next.State, now);
             }
-            return ValueTask.FromResult(OutcomeResult.Applied);
+            return ValueTask.FromResult(LeaseEnd.Answer(outcome, next.State));
         }
     }
 

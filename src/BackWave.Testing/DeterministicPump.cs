@@ -290,14 +290,6 @@ internal sealed class DeterministicPump(
                     _failureDetail.Remove((outcome.JobId, outcome.Attempt), out var rowDetail);
                     _bufferedTags.Remove((outcome.JobId, outcome.Attempt), out var rowTags);
                     var rowHasOutput = _bufferedOutput.Remove((outcome.JobId, outcome.Attempt), out var rowOutput);
-                    // Settle the held-open process span: a Failure lands retry-scheduled or dead-lettered,
-                    // then the span stops. This is the authoritative disposition - the Driver computed the
-                    // next-due time this row carries.
-                    if (_pendingProcessOutcomes.Remove((outcome.JobId, outcome.Attempt), out var span))
-                    {
-                        BackWaveDiagnostics.CompleteProcess(span.Span, outcome.Outcome, span.WireName, span.Queue);
-                        LogSettlement(outcome, span.WireName, span.Queue);
-                    }
                     reports.Add(new OutcomeReport(outcome.JobId, outcome.WorkerId, outcome.Attempt, outcome.Outcome)
                     {
                         FailureDetail = outcome.Outcome is JobOutcome.Failure ? rowDetail : null,
@@ -308,7 +300,24 @@ internal sealed class DeterministicPump(
                         Output = rowHasOutput ? rowOutput : (ReadOnlyMemory<byte>?)null,
                     });
                 }
-                events.Enqueue(new NodeEvent.OutcomeBatchReported(await store.ReportOutcomesAsync(reports, now), now));
+                var answers = await store.ReportOutcomesAsync(reports, now);
+                // Settle each held-open process span from the store's answer: a Failure lands
+                // retry-scheduled or dead-lettered as the Driver computed its next-due time, unless a
+                // pending cancel ended it Cancelled, then the span stops.
+                for (var i = 0; i < batch.Outcomes.Count; i++)
+                {
+                    var outcome = batch.Outcomes[i];
+                    if (_pendingProcessOutcomes.Remove((outcome.JobId, outcome.Attempt), out var span))
+                    {
+                        var settled = outcome with
+                        {
+                            Outcome = LeaseEnd.Applied(outcome.Outcome, outcome.Attempt, answers[i].Result),
+                        };
+                        BackWaveDiagnostics.CompleteProcess(span.Span, settled.Outcome, span.WireName, span.Queue);
+                        LogSettlement(settled, span.WireName, span.Queue);
+                    }
+                }
+                events.Enqueue(new NodeEvent.OutcomeBatchReported(answers, now));
                 break;
 
             case Command.Heartbeat heartbeat:

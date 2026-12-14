@@ -28,6 +28,12 @@ public class NodeDriverRePollTests
         Assert.Equal(T0, repoll.Now);
     }
 
+    // A failure a pending cancel ended Cancelled is terminal too, so it may have released a Dependency.
+    [Fact]
+    public void AFailureAppliedAsACancel_EmitsARePoll()
+        => Assert.IsType<Command.RequestPoll>(Assert.Single(Driver().Step(new NodeEvent.OutcomeBatchReported(
+            [new OutcomeReportResult(Guid.NewGuid(), OutcomeResult.Cancelled)], T0))));
+
     [Fact]
     public void AStaleOutcome_EmitsNoRePoll()
         => Assert.Empty(Driver().Step(new NodeEvent.OutcomeBatchReported(

@@ -464,7 +464,7 @@ internal sealed class Auditor(IJobStore store, KeySpace keys, TortureOptions opt
         foreach (var entry in journal)
         {
             var counts = entry.Op == Ops.Enqueue && entry.Result == nameof(EnqueueResult.Ok)
-                || entry.Op == Ops.Outcome && entry.Result == nameof(OutcomeResult.Applied);
+                || entry.Op == Ops.Outcome && entry.Result is nameof(OutcomeResult.Applied) or nameof(OutcomeResult.Cancelled);
             if (!counts || entry.Tags is null || entry.JobId is null)
             {
                 continue;

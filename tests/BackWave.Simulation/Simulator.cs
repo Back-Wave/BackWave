@@ -2368,11 +2368,12 @@ internal sealed class Simulator(SimulationOptions options, FaultPlan? faultPlan 
         // the same job concurrently never reaches here as a violation — only a store WRITE does
         // (at-least-once execution working as designed). The verdict is captured and asserted in
         // CheckInvariants so the oracle fires there.
-        if ((result == OutcomeResult.Applied) != fenceShouldApply)
+        var applied = result is not OutcomeResult.StaleLease;
+        if (applied != fenceShouldApply)
         {
             _provenanceViolation ??=
                 $"Outcome-Provenance: job {jobId} outcome by {workerId} attempt {attempt} "
-                + $"applied={result == OutcomeResult.Applied} but the live-Lease fence said {fenceShouldApply} "
+                + $"applied={applied} but the live-Lease fence said {fenceShouldApply} "
                 + $"(store holder {pre?.LeaseOwner}, attempt {pre?.Attempt})";
         }
         if (result == OutcomeResult.StaleLease)
@@ -2387,7 +2388,7 @@ internal sealed class Simulator(SimulationOptions options, FaultPlan? faultPlan 
         // charged. An operator Requeue resets the Attempt budget to 0 (§3), recycling Attempt
         // numbers across a NEW lease lifetime; OperatorRequeue forgets the prior tally so the two
         // legitimate releases of recycled Attempt 1 are not conflated into a false double (0130).
-        if (result == OutcomeResult.Applied && pre is { State: JobState.Leased } && _limits.ContainsKey(pre.Queue))
+        if (applied && pre is { State: JobState.Leased } && _limits.ContainsKey(pre.Queue))
         {
             RecordSlotRelease(jobId, pre.Attempt);
         }
@@ -2398,7 +2399,7 @@ internal sealed class Simulator(SimulationOptions options, FaultPlan? faultPlan 
         {
             _cooperativeCancels++;
         }
-        if (result == OutcomeResult.Applied && outcome is JobOutcome.Failure && pre is { CancelRequested: true })
+        if (applied && outcome is JobOutcome.Failure && pre is { CancelRequested: true })
         {
             CheckLeaseEndHonorsCancel([jobId], "a failed attempt");
         }
