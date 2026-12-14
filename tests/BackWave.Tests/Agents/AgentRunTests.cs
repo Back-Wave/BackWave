@@ -293,12 +293,14 @@ public sealed class AgentRunTests
     }
 
     [Fact]
-    public void AResultThatIsNotSupportedYet_Throws()
+    public void AResultThatIsNotSupportedYet_Throws_AndNamesTheWayForward()
     {
         var agent = (RegisteredAgent<RouteState>)RouteAgent.Definition.Bind(AgentTestJson.Default);
 
-        Assert.Throws<NotSupportedException>(() => agent.Lower(new NodeResult<RouteState>.StartChild(), DateTimeOffset.UnixEpoch));
-        Assert.Throws<NotSupportedException>(() => agent.Lower(new NodeResult<RouteState>.Effect(), DateTimeOffset.UnixEpoch));
+        var child = Assert.Throws<NotSupportedException>(() => agent.Lower(new NodeResult<RouteState>.StartChild(), DateTimeOffset.UnixEpoch));
+        Assert.Contains("Until then, start a separate run with IAgentClient.StartAsync", child.Message, StringComparison.Ordinal);
+        var effect = Assert.Throws<NotSupportedException>(() => agent.Lower(new NodeResult<RouteState>.Effect(), DateTimeOffset.UnixEpoch));
+        Assert.Contains("Until then, call the service from the node", effect.Message, StringComparison.Ordinal);
         Assert.Throws<InvalidOperationException>(() => agent.Lower(new NodeResult<RouteState>.Continue("Nowhere", new RouteState("x")), DateTimeOffset.UnixEpoch));
     }
 
