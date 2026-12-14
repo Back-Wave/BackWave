@@ -250,6 +250,31 @@ public sealed class AgentRunTests
     }
 
     [Fact]
+    public async Task AStartInTheCallersTransaction_StoresTheRunOnlyWhenTheTransactionCommits()
+    {
+        var host = new AgentTestHost();
+
+        Guid rolledBackRun;
+        using (var rolledBack = host.Harness.BeginTransaction())
+        {
+            rolledBackRun = await host.Agents.StartAsync<ResearchAgent, ResearchState>(Objective, transaction: rolledBack);
+            await rolledBack.RollbackAsync();
+        }
+        Guid committedRun;
+        using (var committed = host.Harness.BeginTransaction())
+        {
+            committedRun = await host.Agents.StartAsync<ResearchAgent, ResearchState>(Objective, transaction: committed);
+            Assert.Null(await host.Agents.GetRunAsync(committedRun));
+            await committed.CommitAsync();
+        }
+        await host.DrainAsync();
+
+        Assert.Null(await host.Agents.GetRunAsync(rolledBackRun));
+        Assert.Empty(await host.Harness.Store.FindRunsAsync(RunAttribute.RunKey, rolledBackRun.ToString("D"), null, 10));
+        Assert.Equal(AgentRunStatus.Completed, (await host.Agents.GetRunAsync(committedRun))!.Status);
+    }
+
+    [Fact]
     public async Task GetRun_IsRunningWhileASlotIsDue_AndWaitReturnsTheFinalRun()
     {
         var host = new AgentTestHost();

@@ -1,3 +1,4 @@
+using System.Data.Common;
 using System.Text.Json;
 using BackWave.Operations;
 using BackWave.Storage;
@@ -13,11 +14,18 @@ public interface IAgentClient
     /// <typeparam name="TState">The agent's state type.</typeparam>
     /// <param name="state">The state the start node receives.</param>
     /// <param name="options">Who starts the run and what it is about, or null.</param>
+    /// <param name="transaction">
+    /// Optional. When supplied, the run, its initial state, and its start node commit or roll back with your
+    /// own writes in this transaction, and nothing of the run runs until it commits. The store must support
+    /// transactional enqueue.
+    /// </param>
     /// <param name="cancellationToken">Cancels the start until the run is stored.</param>
     /// <returns>
     /// The new run's id, once the run is stored, even when a later step of the start fails. When a cancel of
     /// the run's scope commits while the run starts, the run is cancelled at once and reads Cancelled; if that
-    /// check fails, it is logged, and the cancel's second sweep or a node start ends the run.
+    /// check fails, it is logged, and the cancel's second sweep or a node start ends the run. In a
+    /// <paramref name="transaction"/>, the run is stored only when the transaction commits, and that
+    /// cancel always ends the run at its second sweep or at a node start.
     /// </returns>
     /// <exception cref="AgentStartRefusedException">
     /// A cancel, quarantine, disable, or drain control matches the run. The controls are read fresh, not from
@@ -27,7 +35,12 @@ public interface IAgentClient
     /// The agent is not registered, the store lacks an Agents capability, or the store rejected the run.
     /// Nothing of the run is stored.
     /// </exception>
-    ValueTask<Guid> StartAsync<TAgent, TState>(TState state, AgentStartOptions? options = null, CancellationToken cancellationToken = default)
+    /// <exception cref="NotSupportedException">
+    /// A <paramref name="transaction"/> was supplied, and the store does not support transactional enqueue.
+    /// </exception>
+    /// <exception cref="ArgumentException"><paramref name="transaction"/> is not a transaction of the store.</exception>
+    ValueTask<Guid> StartAsync<TAgent, TState>(
+        TState state, AgentStartOptions? options = null, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
         where TAgent : IAgent<TState>;
 
     /// <summary>
@@ -229,7 +242,7 @@ internal sealed class AgentClient(
     IJobStore store, TimeProvider clock, AgentCatalog catalog, IAgentEntropy entropy, ILogger<AgentClient> logger) : IAgentClient
 {
     public async ValueTask<Guid> StartAsync<TAgent, TState>(
-        TState state, AgentStartOptions? options = null, CancellationToken cancellationToken = default)
+        TState state, AgentStartOptions? options = null, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
         where TAgent : IAgent<TState>
     {
         var agent = catalog.Find<TAgent, TState>();
@@ -261,10 +274,14 @@ internal sealed class AgentClient(
         };
         var started = await index.StartRunAsync(
             new WorkflowDefinition { WorkflowId = runId, Name = definition.Name, Members = [root] },
-            now, seed.Input.Bytes, stateBytes, AgentRuns.IndexRows(seed), cancellationToken: cancellationToken).ConfigureAwait(false);
+            now, seed.Input.Bytes, stateBytes, AgentRuns.IndexRows(seed), transaction, cancellationToken).ConfigureAwait(false);
         if (started is not WorkflowEnqueueResult.Ok)
         {
             throw new InvalidOperationException($"Starting agent run {runId} returned {started}.");
+        }
+        if (transaction is not null)
+        {
+            return runId;
         }
         try
         {
