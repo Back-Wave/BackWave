@@ -65,7 +65,7 @@ public sealed class SignalInboxConformanceGateTests
         KeepsAnEarlierSuccessorDueOnAWait,
         DeniesNothing,
         ReadsBackADeniedClaim,
-        HoldsOverADeniedClaim,
+        MovesADeniedClaim,
         DeniesAnotherSlotsClaim,
         DeniesForASlotThatIsNotLeased,
         IgnoresTheCallersTransactionForADenial,
@@ -107,6 +107,7 @@ public sealed class SignalInboxConformanceGateTests
         ["denial transaction"] = s => s.Clause_5_17_SignalInbox_ADenialCommitsAndRollsBackWithTheCallersTransaction(),
         ["denial cap"] = s => s.Clause_5_17_SignalInbox_ADeniedSignal_DoesNotCountTowardTheCap(),
         ["denial stays"] = s => s.Clause_5_17_SignalInbox_ADeniedSignal_IsNeverClaimedByAnotherSlot(),
+        ["denial hold"] = s => s.Clause_5_17_SignalInbox_AHoldAfterADenial_PassesTheConsumedClaim_NotTheDeniedOne(),
     };
 
     public static TheoryData<Fault, string> PlantedFaults => new()
@@ -161,7 +162,7 @@ public sealed class SignalInboxConformanceGateTests
         { Fault.KeepsAnEarlierSuccessorDueOnAWait, "earlier successor" },
         { Fault.DeniesNothing, "denial" },
         { Fault.ReadsBackADeniedClaim, "denial" },
-        { Fault.HoldsOverADeniedClaim, "denial" },
+        { Fault.MovesADeniedClaim, "denial hold" },
         { Fault.DeniesAnotherSlotsClaim, "live denial" },
         { Fault.DeniesForASlotThatIsNotLeased, "live denial" },
         { Fault.IgnoresTheCallersTransactionForADenial, "denial transaction" },
@@ -294,6 +295,7 @@ public sealed class SignalInboxConformanceGateTests
         private readonly List<InboxSignal> _shadowSignals = [];
         private readonly List<RunHold> _shadowHolds = [];
         private readonly Dictionary<Guid, Guid> _claimsKeptBySuccessor = [];
+        private readonly Dictionary<Guid, Guid> _deniedClaimsMovedTo = [];
         private readonly Dictionary<Guid, IReadOnlyList<InboxSignal>> _lastSeen = [];
         private readonly Dictionary<Guid, IReadOnlyList<RunHold>> _lastSeenHolds = [];
         private readonly HashSet<(DbTransaction, string)> _postedInTransaction = [];
@@ -461,12 +463,19 @@ public sealed class SignalInboxConformanceGateTests
             }
             switch (fault)
             {
-                case Fault.HoldsOverADeniedClaim when await DeniedClaimAsync(request.WorkflowId, request.SlotId, cancellationToken) is { } denied:
-                    return new WaitDecision.Claimed(denied);
+                case Fault.MovesADeniedClaim when await DeniedClaimAsync(request.WorkflowId, request.SlotId, cancellationToken) is { } denied:
+                    var moved = await memory.HoldAsync(request, now, inner, cancellationToken);
+                    lock (_shadowSignals)
+                    {
+                        _deniedClaimsMovedTo[denied.SignalId] = request.Successor.JobId;
+                        _claimsKeptBySuccessor[request.Successor.JobId] = request.SlotId;
+                    }
+                    return moved;
                 case Fault.AcceptsAWaitReasonForAControlHold when request.Reason == HoldReason.Wait:
                     return await memory.HoldAsync(request with { Reason = HoldReason.Paused }, now, inner, cancellationToken);
                 case Fault.ReturnsAnEarlierClaimForAHold
-                    when (await memory.ListSignalsAsync(request.WorkflowId, cancellationToken)).FirstOrDefault(s => s.ConsumedBy == request.SlotId) is { } claim:
+                    when (await memory.ListSignalsAsync(request.WorkflowId, cancellationToken))
+                        .FirstOrDefault(s => s.ConsumedBy == request.SlotId && s.Disposition == SignalDisposition.Consumed) is { } claim:
                     return new WaitDecision.Claimed(claim);
                 case Fault.KeepsAnEarlierClaimOnTheHoldingSlot:
                     lock (_shadowSignals)
@@ -598,10 +607,12 @@ public sealed class SignalInboxConformanceGateTests
                         return kept;
                     }
                 }
-                if (fault == Fault.KeepsAnEarlierClaimOnTheHoldingSlot)
+                if (fault is Fault.KeepsAnEarlierClaimOnTheHoldingSlot or Fault.MovesADeniedClaim)
                 {
                     signals = [.. signals.Select(s =>
-                        s.ConsumedBy is { } by && _claimsKeptBySuccessor.TryGetValue(by, out var slot) ? s with { ConsumedBy = slot } : s)];
+                        _deniedClaimsMovedTo.TryGetValue(s.SignalId, out var successor) ? s with { ConsumedBy = successor }
+                        : s.ConsumedBy is { } by && _claimsKeptBySuccessor.TryGetValue(by, out var slot) ? s with { ConsumedBy = slot }
+                        : s)];
                 }
                 return [.. signals, .. _shadowSignals.Where(s => s.WorkflowId == workflowId)];
             }
