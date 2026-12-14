@@ -31,7 +31,12 @@ public sealed class GovernanceAuditExportConformanceGateTests
         AcceptsALeaseThatIsNotPositive,
         TruncatesAnOverlongExporterId,
         ListsExportersIgnoringCase,
+        StaysHeldBackUntilTheNextWrite,
+        AcceptsAnEmptyExporterId,
+        AcceptsAnEmptyWorkerId,
     }
+
+    private static readonly TimeSpan SlowAppend = TimeSpan.FromSeconds(2.5);
 
     private static readonly Dictionary<string, Func<ConformanceSuite, Task>> Clauses = new()
     {
@@ -58,6 +63,15 @@ public sealed class GovernanceAuditExportConformanceGateTests
         { Fault.AcceptsALeaseThatIsNotPositive, "lease" },
         { Fault.TruncatesAnOverlongExporterId, "held batch" },
         { Fault.ListsExportersIgnoringCase, "held batch" },
+        { Fault.StaysHeldBackUntilTheNextWrite, "rollback" },
+        { Fault.AcceptsAnEmptyExporterId, "held batch" },
+        { Fault.AcceptsAnEmptyWorkerId, "held batch" },
+    };
+
+    public static TheoryData<Fault, string> HorizonFaults => new()
+    {
+        { Fault.ClaimsPastTheCommitHorizon, "late commit" },
+        { Fault.StaysHeldBackUntilTheNextWrite, "rollback" },
     };
 
     public static TheoryData<string> EveryClause => [.. Clauses.Keys];
@@ -67,6 +81,14 @@ public sealed class GovernanceAuditExportConformanceGateTests
     public async Task APlantedFault_TurnsItsClauseRed(Fault fault, string clause)
     {
         await Assert.ThrowsAnyAsync<XunitException>(() => Clauses[clause](new PlantedSuite(fault)));
+    }
+
+    /// <summary>A later append slower than any short wait still meets the open transaction, so the horizon is tested.</summary>
+    [Theory]
+    [MemberData(nameof(HorizonFaults))]
+    public async Task AHorizonFault_TurnsItsClauseRed_EvenBehindASlowLaterAppend(Fault fault, string clause)
+    {
+        await Assert.ThrowsAnyAsync<XunitException>(() => Clauses[clause](new PlantedSuite(fault, slowLaterAppend: true)));
     }
 
     [Theory]
@@ -92,12 +114,13 @@ public sealed class GovernanceAuditExportConformanceGateTests
         Assert.StartsWith("skipped: GovernanceAudit not declared", line);
     }
 
-    private sealed class PlantedSuite(Fault fault, ITestOutputHelper? output = null) : ConformanceSuite(output ?? new RecordingOutput())
+    private sealed class PlantedSuite(Fault fault, ITestOutputHelper? output = null, bool slowLaterAppend = false)
+        : ConformanceSuite(output ?? new RecordingOutput())
     {
         protected override ConformanceCapabilities Capabilities => ConformanceCapabilities.GovernanceAudit;
 
         protected override ValueTask<IJobStore> CreateStoreAsync(JobHistoryPolicy historyPolicy)
-            => ValueTask.FromResult<IJobStore>(new PlantedExportStore(new InMemoryJobStore(historyPolicy: historyPolicy), fault));
+            => ValueTask.FromResult<IJobStore>(new PlantedExportStore(new InMemoryJobStore(historyPolicy: historyPolicy), fault, slowLaterAppend));
 
         protected override DbTransaction BeginTransaction(IJobStore store) => ((PlantedExportStore)store).Memory.BeginTransaction();
     }
@@ -110,10 +133,17 @@ public sealed class GovernanceAuditExportConformanceGateTests
             => ValueTask.FromResult<IJobStore>(new DelegatingJobStore(new InMemoryJobStore(historyPolicy: historyPolicy)));
     }
 
-    /// <summary>The In-Memory store's export cursor with one planted fault. With <see cref="Fault.None"/> every call forwards unchanged.</summary>
-    private sealed class PlantedExportStore(InMemoryJobStore memory, Fault fault) : DelegatingJobStore(memory), IJobStore, IGovernanceAuditStore
+    /// <summary>
+    /// The In-Memory store's export cursor with one planted fault, and an append outside a transaction that takes
+    /// <see cref="SlowAppend"/> when <paramref name="slowLaterAppend"/> is set. With <see cref="Fault.None"/> every
+    /// call forwards unchanged.
+    /// </summary>
+    private sealed class PlantedExportStore(InMemoryJobStore memory, Fault fault, bool slowLaterAppend = false)
+        : DelegatingJobStore(memory), IJobStore, IGovernanceAuditStore
     {
         private const string SharedWorker = "$shared";
+        private const string Substitute = "$substitute";
+        private bool _heldBack;
 
         public InMemoryJobStore Memory => memory;
 
@@ -131,6 +161,8 @@ public sealed class GovernanceAuditExportConformanceGateTests
                         => request with { Now = held.LeaseExpiry - request.Lease },
                     Fault.AcceptsALeaseThatIsNotPositive when request.Lease <= TimeSpan.Zero => request with { Lease = TimeSpan.FromTicks(1) },
                     Fault.TruncatesAnOverlongExporterId when request.ExporterId.Length > maxId => request with { ExporterId = request.ExporterId[..maxId] },
+                    Fault.AcceptsAnEmptyExporterId when request.ExporterId.Length == 0 => request with { ExporterId = Substitute },
+                    Fault.AcceptsAnEmptyWorkerId when request.WorkerId.Length == 0 => request with { WorkerId = Substitute },
                     _ => request,
                 },
                 cancellationToken);
@@ -146,6 +178,15 @@ public sealed class GovernanceAuditExportConformanceGateTests
                     return claim with { Records = visible };
                 case Fault.WaitsForASkippedSequence:
                     return claim with { Records = [.. claim.Records.TakeWhile((row, i) => row.Sequence == claim.Cursor + 1 + i)] };
+                case Fault.StaysHeldBackUntilTheNextWrite:
+                    if (_heldBack)
+                    {
+                        return claim with { Records = [] };
+                    }
+                    var committed = await memory.ListGovernanceRecordsAsync(
+                        new GovernanceRecordQuery { After = claim.Cursor, Limit = request.MaxRecords }, cancellationToken);
+                    _heldBack = committed.Count > claim.Records.Count;
+                    return claim;
                 case Fault.AdvancesTheCursorOnClaim when claim.Records.Count > 0:
                     await memory.ReportGovernanceExportAsync(request.ExporterId, request.WorkerId, claim.Records[^1].Sequence, request.Now, cancellationToken);
                     return claim;
@@ -160,6 +201,10 @@ public sealed class GovernanceAuditExportConformanceGateTests
             if (fault == Fault.SharesTheLeaseAcrossWorkers)
             {
                 workerId = SharedWorker;
+            }
+            if (fault == Fault.AcceptsAnEmptyWorkerId && workerId.Length == 0)
+            {
+                workerId = Substitute;
             }
             var exporter = (await memory.ListGovernanceExportersAsync(cancellationToken)).FirstOrDefault(e => e.ExporterId == exporterId);
             if (fault == Fault.MovesTheCursorBack && exporter is not null && exportedThrough < exporter.Cursor)
@@ -206,9 +251,16 @@ public sealed class GovernanceAuditExportConformanceGateTests
             GovernanceRecord decision, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
             => memory.RecordDecisionAsync(decision, now, transaction, cancellationToken);
 
-        public ValueTask<IReadOnlyList<GovernanceWriteResult>> AppendGovernanceRecordsAsync(
+        public async ValueTask<IReadOnlyList<GovernanceWriteResult>> AppendGovernanceRecordsAsync(
             IReadOnlyList<GovernanceRecord> records, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
-            => memory.AppendGovernanceRecordsAsync(records, now, transaction, cancellationToken);
+        {
+            if (slowLaterAppend && transaction is null)
+            {
+                await Task.Delay(SlowAppend, cancellationToken);
+            }
+            _heldBack = false;
+            return await memory.AppendGovernanceRecordsAsync(records, now, transaction, cancellationToken);
+        }
 
         public ValueTask<IReadOnlyList<GovernanceRecordRow>> ListGovernanceRecordsAsync(GovernanceRecordQuery query, CancellationToken cancellationToken = default)
             => memory.ListGovernanceRecordsAsync(query, cancellationToken);

@@ -174,6 +174,52 @@ public sealed class AgentAuditExportTests
     }
 
     [Fact]
+    public async Task ASinkThatStopsAtItsToken_IsLoggedAsATimeout_AndNotAsStillRunning()
+    {
+        await using var host = new ExportHost(agents =>
+        {
+            agents.AuditExport.Timeout = TimeSpan.FromMilliseconds(50);
+            agents.AuditExport.LeaseDuration = TimeSpan.FromMilliseconds(200);
+            agents.AuditExport.PollInterval = TimeSpan.FromMilliseconds(200);
+            agents.AddAuditExporter<SiemExporter>("siem");
+        });
+        host.Siem.Hangs = call => call == 1;
+        host.Siem.HonorsItsToken = true;
+        await AppendAsync(host.Store, 2);
+
+        await host.StartAsync();
+        await WaitUntilAsync(() => host.Siem.Exported.Count == 2, "the sink takes the same batch again");
+
+        Assert.Equal(LogLevel.Warning, Assert.Single(host.Logs.Records, log => log.EventId == 3121).Level);
+        Assert.DoesNotContain(host.Logs.Records, log => log.EventId == 3122);
+        Assert.DoesNotContain(host.Logs.Records, log => log.Message.Contains("still runs", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task ASinkThatIgnoresItsToken_IsLoggedAsStillRunning_OnceForItsSend()
+    {
+        await using var host = new ExportHost(agents =>
+        {
+            agents.AuditExport.Timeout = TimeSpan.FromMilliseconds(50);
+            agents.AuditExport.LeaseDuration = TimeSpan.FromMilliseconds(200);
+            agents.AddAuditExporter<SiemExporter>("siem");
+        });
+        host.Siem.Hangs = call => call == 1;
+        await AppendAsync(host.Store, 2);
+
+        await host.StartAsync();
+        await WaitUntilAsync(() => host.Logs.Records.Any(log => log.EventId == 3122), "the pump finds the send still running");
+        await host.WaitForPollTurnsAsync(3);
+        host.Siem.Release();
+        await WaitUntilAsync(() => host.Siem.Exported.Count == 4, "the sink takes the same batch again");
+
+        Assert.Equal(LogLevel.Warning, Assert.Single(host.Logs.Records, log => log.EventId == 3121).Level);
+        var stillRunning = Assert.Single(host.Logs.Records, log => log.EventId == 3122);
+        Assert.Equal(LogLevel.Error, stillRunning.Level);
+        Assert.Contains("still runs", stillRunning.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task ASinkWhoseConstructorRunsPastTheTimeout_IsStillHandedItsCancelledToken()
     {
         await using var host = new ExportHost(agents =>
