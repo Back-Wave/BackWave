@@ -36,7 +36,8 @@ internal sealed partial class AgentSlotRunner
     /// <para>
     /// An allowed effect that spends reserves its bound on every budget the run draws on, in the transaction that
     /// records the Allow, so a retry reserves again for its own attempt and a dead attempt's reservation is
-    /// charged at its bound by the sweep. A Hard budget denies an effect with no bound. A budget with too little
+    /// charged at its bound by the sweep; an attempt cancelled, or failing to create the effect's handler, before
+    /// the dispatch releases it. A Hard budget denies an effect with no bound. A budget with too little
     /// left records Held and holds the run until the budget changes. After the dispatch, the reservation settles
     /// at what the dispatch reported, before the Outcome record; a settle that frees budget resumes the runs
     /// that budget holds.
@@ -182,8 +183,19 @@ internal sealed partial class AgentSlotRunner
                 }
                 return;
             case GovernanceDecision.Allow:
-                var (result, actual, unreadable) = await registration!.DispatchAsync(
-                    slot.Services, parsed!.Effect, new EffectContext(seed.RunId, context.JobId, govern.ActionId, context.Attempt), slot.Agent,
+                object handler;
+                try
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    handler = registration!.CreateHandler(slot.Services);
+                }
+                catch when (spend is not null)
+                {
+                    await budgets.ReleaseAsync(decision.RecordId, cancellationToken: CancellationToken.None).ConfigureAwait(false);
+                    throw;
+                }
+                var (result, actual, unreadable) = await registration.DispatchAsync(
+                    handler, parsed!.Effect, new EffectContext(seed.RunId, context.JobId, govern.ActionId, context.Attempt), slot.Agent,
                     cancellationToken).ConfigureAwait(false);
                 List<GovernanceRecord> outcome = [AgentGovernance.Outcome(decision)];
                 if (spend is not null)

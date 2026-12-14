@@ -73,13 +73,16 @@ internal abstract class EffectRegistration
     /// <summary>The effect's own policies, bound to <paramref name="request"/>.</summary>
     public abstract IReadOnlyList<NamedCheck> Policies(EffectRequest request, object effect);
 
+    /// <summary>Creates the effect's handler from <paramref name="services"/>. Nothing is dispatched yet.</summary>
+    public abstract object CreateHandler(IServiceProvider services);
+
     /// <summary>
-    /// Dispatches the parsed <paramref name="effect"/> through its handler, and serializes the result with the
-    /// agent's serializer, with what the dispatch spent when the effect spends and reports it, or why that
+    /// Dispatches the parsed <paramref name="effect"/> through <paramref name="handler"/>, and serializes the result
+    /// with the agent's serializer, with what the dispatch spent when the effect spends and reports it, or why that
     /// cannot be read.
     /// </summary>
     public abstract ValueTask<(byte[] Result, long? Actual, string? Unreadable)> DispatchAsync(
-        IServiceProvider services, object effect, EffectContext context, RegisteredAgent agent, CancellationToken cancellationToken);
+        object handler, object effect, EffectContext context, RegisteredAgent agent, CancellationToken cancellationToken);
 }
 
 internal sealed class EffectRegistration<TEffect, TResult>(Func<IServiceProvider, IEffectHandler<TEffect, TResult>> handler) : EffectRegistration
@@ -128,10 +131,12 @@ internal sealed class EffectRegistration<TEffect, TResult>(Func<IServiceProvider
     public override IReadOnlyList<NamedCheck> Policies(EffectRequest request, object effect)
         => [.. _policies.Select(policy => new NamedCheck(policy.Name, () => policy.Check(request, effect)))];
 
+    public override object CreateHandler(IServiceProvider services) => handler(services);
+
     public override async ValueTask<(byte[] Result, long? Actual, string? Unreadable)> DispatchAsync(
-        IServiceProvider services, object effect, EffectContext context, RegisteredAgent agent, CancellationToken cancellationToken)
+        object handler, object effect, EffectContext context, RegisteredAgent agent, CancellationToken cancellationToken)
     {
-        var result = await handler(services).DispatchAsync((TEffect)effect, context, cancellationToken).ConfigureAwait(false);
+        var result = await ((IEffectHandler<TEffect, TResult>)handler).DispatchAsync((TEffect)effect, context, cancellationToken).ConfigureAwait(false);
         var (actual, unreadable) = Spend?.Read(result!) ?? (null, null);
         return (JsonSerializer.SerializeToUtf8Bytes(result, StrictJson.TypeInfo<TResult>(agent.Json)!), actual, unreadable);
     }
