@@ -825,8 +825,8 @@ public sealed class AgentControlTests
         public ValueTask<IReadOnlyList<InboxSignal>> ListSignalsAsync(Guid workflowId, CancellationToken cancellationToken = default)
             => inner.ListSignalsAsync(workflowId, cancellationToken);
 
-        public ValueTask<IReadOnlyList<InboxSignal>> ListRunSignalsAsync(Guid runId, CancellationToken cancellationToken = default)
-            => inner.ListRunSignalsAsync(runId, cancellationToken);
+        public ValueTask<IReadOnlyList<InboxSignal>> ListRunSignalsAsync(Guid runId, string waitKey, CancellationToken cancellationToken = default)
+            => inner.ListRunSignalsAsync(runId, waitKey, cancellationToken);
 
         public ValueTask<IReadOnlyList<RunHold>> ListHoldsAsync(Guid workflowId, CancellationToken cancellationToken = default)
             => inner.ListHoldsAsync(workflowId, cancellationToken);

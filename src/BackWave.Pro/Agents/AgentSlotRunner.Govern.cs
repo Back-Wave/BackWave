@@ -270,7 +270,7 @@ internal sealed partial class AgentSlotRunner
         var key = Approvals.WaitKey(actionHash);
         try
         {
-            if ((await inbox.ListRunSignalsAsync(runId, CancellationToken.None).ConfigureAwait(false)).LastOrDefault(s => s.WaitKey == key) is { } last
+            if ((await inbox.ListRunSignalsAsync(runId, key, CancellationToken.None).ConfigureAwait(false)).LastOrDefault() is { } last
                 && EffectRules.IsLive(await store.GetJobAsync(context.JobId, CancellationToken.None).ConfigureAwait(false), context.Attempt, clock.GetUtcNow()))
             {
                 await inbox.ExpireSignalsAsync(runId, key, last.Sequence, clock.GetUtcNow(), cancellationToken: CancellationToken.None).ConfigureAwait(false);

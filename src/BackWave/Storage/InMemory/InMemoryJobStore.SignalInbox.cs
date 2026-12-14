@@ -551,8 +551,9 @@ public sealed partial class InMemoryJobStore : ISignalInboxStore
     }
 
     /// <inheritdoc/>
-    public ValueTask<IReadOnlyList<InboxSignal>> ListRunSignalsAsync(Guid runId, CancellationToken cancellationToken = default)
+    public ValueTask<IReadOnlyList<InboxSignal>> ListRunSignalsAsync(Guid runId, string waitKey, CancellationToken cancellationToken = default)
     {
+        RequireKey(waitKey, nameof(waitKey));
         lock (_gate)
         {
             return ValueTask.FromResult<IReadOnlyList<InboxSignal>>(

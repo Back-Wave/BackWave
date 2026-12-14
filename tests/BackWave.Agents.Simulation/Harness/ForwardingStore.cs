@@ -198,8 +198,8 @@ internal abstract class ForwardingStore<TInner>(TInner inner)
     public virtual ValueTask<IReadOnlyList<InboxSignal>> ListSignalsAsync(Guid workflowId, CancellationToken cancellationToken = default)
         => Call(nameof(ListSignalsAsync), [workflowId], () => Inner.ListSignalsAsync(workflowId, cancellationToken));
 
-    public virtual ValueTask<IReadOnlyList<InboxSignal>> ListRunSignalsAsync(Guid runId, CancellationToken cancellationToken = default)
-        => Call(nameof(ListRunSignalsAsync), [runId], () => Inner.ListRunSignalsAsync(runId, cancellationToken));
+    public virtual ValueTask<IReadOnlyList<InboxSignal>> ListRunSignalsAsync(Guid runId, string waitKey, CancellationToken cancellationToken = default)
+        => Call(nameof(ListRunSignalsAsync), [runId, waitKey], () => Inner.ListRunSignalsAsync(runId, waitKey, cancellationToken));
 
     public virtual ValueTask<IReadOnlyList<RunHold>> ListHoldsAsync(Guid workflowId, CancellationToken cancellationToken = default)
         => Call(nameof(ListHoldsAsync), [workflowId], () => Inner.ListHoldsAsync(workflowId, cancellationToken));

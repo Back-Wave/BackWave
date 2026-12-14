@@ -225,11 +225,13 @@ public interface ISignalInboxStore
     /// <returns>The workflow's signals, consumed or not; empty when it has none or is gone.</returns>
     ValueTask<IReadOnlyList<InboxSignal>> ListSignalsAsync(Guid workflowId, CancellationToken cancellationToken = default);
 
-    /// <summary>Reads every signal posted to a run, in every workflow of the run, in sequence order.</summary>
+    /// <summary>Reads the signals posted to a run on one wait key, in every workflow of the run, in sequence order.</summary>
     /// <param name="runId">The run.</param>
+    /// <param name="waitKey">The wait key whose signals are read.</param>
     /// <param name="cancellationToken">Cancels the request.</param>
-    /// <returns>The run's signals, consumed or not; empty when it has none.</returns>
-    ValueTask<IReadOnlyList<InboxSignal>> ListRunSignalsAsync(Guid runId, CancellationToken cancellationToken = default);
+    /// <returns>The run's signals on the wait key, consumed or not; empty when it has none.</returns>
+    /// <exception cref="ArgumentException">The wait key is empty or longer than <see cref="InboxSignal.MaxKeyLength"/>.</exception>
+    ValueTask<IReadOnlyList<InboxSignal>> ListRunSignalsAsync(Guid runId, string waitKey, CancellationToken cancellationToken = default);
 
     /// <summary>Reads every hold a workflow's slots wrote, in the order they were written.</summary>
     /// <param name="workflowId">The workflow.</param>

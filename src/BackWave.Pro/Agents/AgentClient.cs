@@ -721,7 +721,7 @@ internal sealed class AgentClient(
         };
 
         async ValueTask<InboxSignal?> EarlierAnswerAsync()
-            => (await inbox.ListRunSignalsAsync(runId, cancellationToken).ConfigureAwait(false)).LastOrDefault(s => s.DedupeKey == dedupeKey);
+            => (await inbox.ListRunSignalsAsync(runId, key, cancellationToken).ConfigureAwait(false)).LastOrDefault(s => s.DedupeKey == dedupeKey);
     }
 
     /// <summary>

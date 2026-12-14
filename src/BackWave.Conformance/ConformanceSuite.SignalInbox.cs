@@ -1320,11 +1320,11 @@ public abstract partial class ConformanceSuite
     }
 
     /// <summary>
-    /// Certifies that a run's signals are listed from every workflow of the run, in sequence order, and that no
-    /// other run's signal is listed, also from a workflow the run shares.
+    /// Certifies that a run's signals on a wait key are listed from every workflow of the run, in sequence order,
+    /// and that no signal on another key, or of another run, is listed, also from a workflow the run shares.
     /// </summary>
     [Fact]
-    public async Task Clause_5_17_SignalInbox_ARunsSignals_AreListedFromEveryWorkflowOfTheRun_InSequenceOrder()
+    public async Task Clause_5_17_SignalInbox_ARunsSignalsOnAKey_AreListedFromEveryWorkflowOfTheRun_InSequenceOrder()
     {
         var store = await CreateStoreAsync();
         if (!ProvidesSignalInbox(store, out var inbox))
@@ -1339,6 +1339,7 @@ public abstract partial class ConformanceSuite
             Signal(second, "one", runId: runId),
             Signal(first, "two", runId: runId),
             Signal(second, "other-run"),
+            Signal(first, "other-key", waitKey: "other", runId: runId),
             Signal(second, "three", runId: runId),
         };
         foreach (var signal in posts)
@@ -1346,10 +1347,14 @@ public abstract partial class ConformanceSuite
             Assert.Equal(SignalPostResult.Posted, await inbox.PostSignalAsync(signal, T0));
         }
 
-        var listed = await inbox.ListRunSignalsAsync(runId);
+        var listed = await inbox.ListRunSignalsAsync(runId, WaitKey);
 
-        Assert.Equal(new[] { posts[0], posts[1], posts[3] }.Select(s => s.SignalId), listed.Select(s => s.SignalId));
+        Assert.Equal(new[] { posts[0], posts[1], posts[4] }.Select(s => s.SignalId), listed.Select(s => s.SignalId));
         Assert.Equal(listed.Select(s => s.Sequence).Order(), listed.Select(s => s.Sequence));
-        Assert.Empty(await inbox.ListRunSignalsAsync(Guid.NewGuid()));
+        Assert.Equal([posts[3].SignalId], (await inbox.ListRunSignalsAsync(runId, "other")).Select(s => s.SignalId));
+        Assert.Empty(await inbox.ListRunSignalsAsync(Guid.NewGuid(), WaitKey));
+        await Assert.ThrowsAnyAsync<ArgumentException>(async () => await inbox.ListRunSignalsAsync(runId, ""));
+        await Assert.ThrowsAnyAsync<ArgumentException>(
+            async () => await inbox.ListRunSignalsAsync(runId, new string('k', InboxSignal.MaxKeyLength + 1)));
     }
 }

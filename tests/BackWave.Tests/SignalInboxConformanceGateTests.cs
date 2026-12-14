@@ -82,6 +82,7 @@ public sealed class SignalInboxConformanceGateTests
         WakesAHeldWaitOnExpiry,
         ListsOneWorkflowOfTheRun,
         ListsAnotherRunsSignal,
+        ListsEveryKeyOfTheRun,
     }
 
     private static readonly Dictionary<string, Func<ConformanceSuite, Task>> Clauses = new()
@@ -122,7 +123,7 @@ public sealed class SignalInboxConformanceGateTests
         ["denial hold"] = s => s.Clause_5_17_SignalInbox_AHoldAfterADenial_PassesTheConsumedClaim_NotTheDeniedOne(),
         ["expiry of a key"] = s => s.Clause_5_17_SignalInbox_AnExpiry_EndsOnlyTheUnclaimedSignalsOfItsRunOnItsKey(),
         ["expiry transaction"] = s => s.Clause_5_17_SignalInbox_AnExpiryCommitsAndRollsBackWithTheCallersTransaction(),
-        ["run signals"] = s => s.Clause_5_17_SignalInbox_ARunsSignals_AreListedFromEveryWorkflowOfTheRun_InSequenceOrder(),
+        ["run signals"] = s => s.Clause_5_17_SignalInbox_ARunsSignalsOnAKey_AreListedFromEveryWorkflowOfTheRun_InSequenceOrder(),
     };
 
     public static TheoryData<Fault, string> PlantedFaults => new()
@@ -194,6 +195,7 @@ public sealed class SignalInboxConformanceGateTests
         { Fault.WakesAHeldWaitOnExpiry, "expiry of a key" },
         { Fault.ListsOneWorkflowOfTheRun, "run signals" },
         { Fault.ListsAnotherRunsSignal, "run signals" },
+        { Fault.ListsEveryKeyOfTheRun, "run signals" },
     };
 
     public static TheoryData<string> EveryClause => [.. Clauses.Keys];
@@ -652,11 +654,12 @@ public sealed class SignalInboxConformanceGateTests
             return [.. stored.OrderBy(s => s.Sequence)];
         }
 
-        public async ValueTask<IReadOnlyList<InboxSignal>> ListRunSignalsAsync(Guid runId, CancellationToken cancellationToken = default)
+        public async ValueTask<IReadOnlyList<InboxSignal>> ListRunSignalsAsync(Guid runId, string waitKey, CancellationToken cancellationToken = default)
         {
-            var listed = await memory.ListRunSignalsAsync(runId, cancellationToken);
+            var listed = await memory.ListRunSignalsAsync(runId, waitKey, cancellationToken);
             return fault switch
             {
+                Fault.ListsEveryKeyOfTheRun => [.. (await StoredSignalsAsync(cancellationToken)).Where(s => s.RunId == runId)],
                 Fault.ListsOneWorkflowOfTheRun when listed.Count > 0 => [.. listed.Where(s => s.WorkflowId == listed[0].WorkflowId)],
                 Fault.ListsAnotherRunsSignal => [.. (await StoredSignalsAsync(cancellationToken))
                     .Where(s => listed.Any(mine => mine.WorkflowId == s.WorkflowId))],

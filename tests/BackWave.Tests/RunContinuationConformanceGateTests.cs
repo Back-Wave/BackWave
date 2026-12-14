@@ -392,6 +392,14 @@ public sealed class RunContinuationConformanceGateTests
             Guid workflowId, Guid slotId, Guid signalId, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
             => memory.DenySignalAsync(workflowId, slotId, signalId, now, transaction, cancellationToken);
 
+        public ValueTask<int> ExpireSignalsAsync(
+            Guid runId, string waitKey, long throughSequence, DateTimeOffset now, DbTransaction? transaction = null,
+            CancellationToken cancellationToken = default)
+            => memory.ExpireSignalsAsync(runId, waitKey, throughSequence, now, transaction, cancellationToken);
+
+        public ValueTask<IReadOnlyList<InboxSignal>> ListRunSignalsAsync(Guid runId, string waitKey, CancellationToken cancellationToken = default)
+            => memory.ListRunSignalsAsync(runId, waitKey, cancellationToken);
+
         public ValueTask<IReadOnlyList<RunHold>> FindControlHoldsAsync(
             Guid controlId, DateTimeOffset now, Guid? after, int limit, CancellationToken cancellationToken = default)
             => memory.FindControlHoldsAsync(controlId, now, after, limit, cancellationToken);
