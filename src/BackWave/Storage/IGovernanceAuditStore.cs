@@ -161,8 +161,14 @@ public interface IGovernanceAuditStore
     /// <see cref="PlaceGovernanceHoldAsync"/>): a hold keeps while it is open, or released at or after
     /// <paramref name="cutoff"/>. With
     /// <paramref name="cutoff"/> = now minus the retention window, a released hold keeps its records one full
-    /// window after its release. It never deletes a record above the lowest cursor of a registered exporter, so
-    /// every exporter gets every record. A run's audit attributes are deleted with its last record.
+    /// window after its release. It also keeps every <see cref="GovernanceRecordKind.EffectDecision"/> and
+    /// <see cref="GovernanceRecordKind.SignalDecision"/> record of an open run, and every record related to it, so a
+    /// later attempt still finds each earlier decision. A run is open while one of its members is not
+    /// <see cref="JobState.Succeeded"/> or <see cref="JobState.Cancelled"/>, so a dead-lettered or quarantined member
+    /// keeps it open. Its members are those of the workflows its <see cref="RunAttribute.RunKey"/> index rows name, or,
+    /// when it has none, the decision's execution and that job's workflow. It never deletes a record above the
+    /// lowest cursor of a registered exporter, so every exporter gets every record. A run's audit attributes are
+    /// deleted with its last record.
     /// </summary>
     /// <param name="cutoff">Records stamped before this instant may be deleted.</param>
     /// <param name="maxRecords">The most records to delete, at least 1, clamped to <see cref="StoreBounds.MaxPurgeBatch"/>.</param>
