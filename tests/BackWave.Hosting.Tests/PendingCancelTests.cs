@@ -153,6 +153,7 @@ public class PendingCancelTests
         var process = Assert.Single(spans, span =>
             span.OperationName == "process" && Equals(span.GetTagItem("messaging.message.id"), jobId.ToString()));
         Assert.DoesNotContain(process.Events, e => e.Name is "retry-scheduled" or "dead-lettered");
+        Assert.Contains(process.Events, e => e.Name == "cancelled");
     }
 
     // A job enqueued now runs only after every job due before it was claimed, so once it succeeds a

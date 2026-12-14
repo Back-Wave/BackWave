@@ -1,7 +1,10 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
 using BackWave.Core;
 using BackWave.Diagnostics;
 using BackWave.Jobs;
 using BackWave.Monitor;
+using BackWave.Operations;
 using BackWave.Storage;
 using BackWave.Storage.InMemory;
 using Microsoft.AspNetCore.Builder;
@@ -39,12 +42,21 @@ public sealed class SequenceGate
     public TaskCompletionSource SmallFinished { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 }
 
-/// <summary>The oversized/tiny split of <see cref="OversizedOutputHandler"/>, but sequenced rather than barriered.</summary>
-public sealed class SequencedOutputHandler(SequenceGate gate) : IJobHandler<OutputJob>
+/// <summary>
+/// The oversized/tiny split of <see cref="OversizedOutputHandler"/>, but sequenced rather than barriered.
+/// A "cancelled" job has an operator cancel land while it runs, then fails before any heartbeat delivers it.
+/// </summary>
+public sealed class SequencedOutputHandler(SequenceGate gate, BackWaveOperator @operator) : IJobHandler<OutputJob>
 {
     /// <inheritdoc/>
     public async Task HandleAsync(OutputJob job, JobContext context, CancellationToken cancellationToken)
     {
+        if (job.Key.StartsWith("cancelled", StringComparison.Ordinal))
+        {
+            await @operator.CancelJobAsync(context.JobId, "operator", cancellationToken: cancellationToken);
+            gate.SmallFinished.TrySetResult();
+            throw new InvalidOperationException("the handler failed after the cancel request");
+        }
         var oversized = job.Key.StartsWith("big", StringComparison.Ordinal);
         context.SetOutput(
             new OutputPayload(job.Key, oversized ? new string('x', 4096) : "ok"),
@@ -92,6 +104,10 @@ public class JobOutputTooLargeTests
     // the backwave.jobs.dead_lettered counter that settle alongside it - only fire if the settlement
     // reads the row the store actually took rather than the one the handler produced.
     private const int DeadLetteredEventId = 1203;
+
+    private const int RetryScheduledEventId = 1201;
+
+    private const int JobOutputRejectedEventId = 2002;
 
     [Fact]
     public async Task OversizedOutput_AgainstTheStoresOwnCap_DeadLettersTheJobAndLeavesTheGroupHealthy()
@@ -223,6 +239,54 @@ public class JobOutputTooLargeTests
         Assert.Empty(health.HaltedGroups);
 
         await app.StopAsync();
+    }
+
+    [Fact]
+    public async Task OversizedOutput_OnARowByRowStore_BehindACancelledFailure_ReportsNoRetryForTheCancelledJob()
+    {
+        // The row-by-row store settles the cancelled job's failure, answering Cancelled, before the
+        // oversized row rejects the batch. The re-apply then meets that row fenced out, so the answer that
+        // carried the cancel is gone: the pump must not fall back to the retry the Core asked for.
+        var store = new FaultableStore(new InMemoryJobStore()) { RowOutputCap = OutputCap };
+        var logs = new CapturingLoggerProvider();
+        using var metrics = new MeterCapture("oversized-output");
+        var spans = new ConcurrentBag<Activity>();
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = source => source.Name == BackWaveDiagnostics.SourceName,
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllData,
+            ActivityStopped = spans.Add,
+        };
+        ActivitySource.AddActivityListener(listener);
+        var gate = new SequenceGate();
+        await using var app = StartSequencedGroup(store, gate, logs);
+        await app.StartAsync();
+
+        var client = app.Services.GetRequiredService<BackWaveClient>();
+        var monitor = app.Services.GetRequiredService<BackWaveMonitor>();
+
+        var cancelled = await client.EnqueueAsync(new OutputJob("cancelled-1"), dueTime: DateTimeOffset.UtcNow);
+        var oversized = await client.EnqueueAsync(new OutputJob("big-1"), dueTime: DateTimeOffset.UtcNow);
+        await store.WakeAsync("default");
+
+        await AwaitTerminalAsync(monitor, oversized, cancelled);
+        await WaitForAsync(
+            () => logs.Entries.Any(entry => entry.EventId == DeadLetteredEventId),
+            "the oversized job's dead-letter to be logged");
+        await app.StopAsync();
+
+        Assert.Equal(1, store.RowsSettledBeforeRejection);
+        Assert.Equal(JobState.Cancelled, (await monitor.GetJobAsync(cancelled))!.State);
+        Assert.Equal(JobState.DeadLettered, (await monitor.GetJobAsync(oversized))!.State);
+        Assert.DoesNotContain(logs.Entries, entry => entry.EventId == RetryScheduledEventId);
+        Assert.Single(logs.Entries, entry => entry.EventId == DeadLetteredEventId);
+        Assert.Equal(1, metrics.Sum("backwave.jobs.dead_lettered"));
+        var process = Assert.Single(spans, span =>
+            span.OperationName == "process" && Equals(span.GetTagItem("messaging.message.id"), cancelled.ToString()));
+        Assert.DoesNotContain(process.Events, e => e.Name is "retry-scheduled" or "dead-lettered");
+        // The rejection log holds whatever the store makes of the rewritten failure.
+        var rejected = Assert.Single(logs.Entries, entry => entry.EventId == JobOutputRejectedEventId);
+        Assert.Contains("ends Dead-Lettered, or Cancelled if a cancel is pending", rejected.Message);
     }
 
     private static WebApplication StartSequencedGroup(

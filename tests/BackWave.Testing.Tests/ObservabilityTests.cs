@@ -274,6 +274,7 @@ public class ObservabilityTests
         var processSpan = Assert.Single(log.Captured);
         Assert.NotNull(processSpan);
         Assert.DoesNotContain(processSpan.Events, e => e.Name is "retry-scheduled" or "dead-lettered");
+        Assert.Contains(processSpan.Events, e => e.Name == "cancelled");
         Assert.Equal(0, capture.SumProbe("backwave.jobs.dead_lettered"));
     }
 
