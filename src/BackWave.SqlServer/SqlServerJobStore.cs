@@ -1525,12 +1525,14 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
             .BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
 
         // Fenced on the lease itself: only rows this worker still holds, still Leased, so a job that
-        // already reported an outcome is never revived.
+        // already reported an outcome is never revived. FORCESEEK keeps the read on
+        // ix_backwave_jobs_lease_owner: a plan compiled on a small table scans the clustered index and
+        // waits for a U lock on every live Lease it passes, which is how a hand-back and a claim deadlock.
         var held = new List<(Guid JobId, int Attempt, bool CancelRequested)>();
         await using (var select = Cmd(
             """
             SELECT job_id, attempt, cancel_requested
-            FROM backwave.jobs WITH (UPDLOCK, ROWLOCK)
+            FROM backwave.jobs WITH (UPDLOCK, ROWLOCK, FORCESEEK)
             WHERE state = 2 AND lease_owner = @owner
             ORDER BY job_id
             """,
