@@ -70,6 +70,8 @@ public interface ISignalInboxStore
     /// else, when the slot has a pending cancel, report the run ended; else claim the lowest-sequence
     /// unconsumed signal on the wait key that was received by the deadline and has not expired; else, at or
     /// after the deadline, record a timeout for the slot; else append the successor and write a wait hold.
+    /// When the successor exists already, appended by an earlier attempt of the slot, the decision moves it to
+    /// the request's due time instead, in the same transaction, unless it has ended.
     /// </summary>
     /// <param name="request">The waiting slot, its wait key and deadline, and the successor to append when it holds.</param>
     /// <param name="now">The instant of the decision.</param>
@@ -91,7 +93,11 @@ public interface ISignalInboxStore
     /// signal the slot claimed before, the hold it wrote before, whatever its reason, or the timeout it got
     /// before; else, when the slot is not leased, hold nothing; else, when the slot has a pending cancel,
     /// report the run ended; else append the successor and write a hold with the request's reason and
-    /// control. A post never moves the successor of such a hold. Only a lift or a release of its control does.
+    /// control. When the successor exists already, appended by an earlier attempt of the slot before it died
+    /// or lost its lease, the hold moves it to the request's due time instead, in the same transaction, so no
+    /// worker takes it while the run is held. It is gated on the holding slot, which is leased, so it has not
+    /// started; one that an operator cancelled stays cancelled. A post never moves the successor of such a
+    /// hold. Only a lift or a release of its control does.
     /// </summary>
     /// <param name="request">The holding slot, its successor, and the control that holds it.</param>
     /// <param name="now">The instant of the hold.</param>

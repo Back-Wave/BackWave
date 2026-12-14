@@ -38,7 +38,7 @@ internal sealed class AgentSlotRunner(AgentCatalog catalog)
             parentOutput = read.HasOutput ? read.Output : null;
         }
 
-        var work = AgentRuns.Resolve(slot, seed, agent.Definition.StartNode, parentOutput);
+        var work = AgentRuns.Resolve(context.JobId, slot, seed, agent.Definition.StartNode, parentOutput);
         IReadOnlyList<string> revoked = [];
         var drainsAfter = false;
         WaitDecision? decided = null;

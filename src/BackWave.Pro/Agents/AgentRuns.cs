@@ -33,9 +33,9 @@ internal abstract record SlotWork
     public sealed record Wait(string WaitKey, DateTimeOffset? Deadline, Route Then) : SlotWork;
 
     /// <summary>
-    /// A slot whose parent's committed output ended the run: a stale attempt of the parent appended it, then
-    /// a retry completed or failed, or a join whose fork ended without committing. It succeeds with no output
-    /// and appends nothing.
+    /// A slot whose parent's committed output ended the run, or does not carry it on to this slot: a stale
+    /// attempt of the parent appended it, then a retry completed, failed, or held; or a join whose fork ended
+    /// without committing. It succeeds with no output and appends nothing.
     /// </summary>
     public sealed record NoOp : SlotWork;
 }
@@ -43,8 +43,20 @@ internal abstract record SlotWork
 /// <summary>The decisions of an agent run, as pure functions of committed data.</summary>
 internal static class AgentRuns
 {
-    /// <summary>What <paramref name="slot"/> does, from the seed and its parent's committed output.</summary>
-    public static SlotWork Resolve(AgentSlot slot, AgentSeed seed, string startNode, SlotOutput? parentOutput)
+    /// <summary>
+    /// What slot <paramref name="slotId"/> does, from its payload, the seed, and its parent's committed output.
+    /// A slot that output does not carry the run on to does nothing.
+    /// </summary>
+    public static SlotWork Resolve(Guid slotId, AgentSlot slot, AgentSeed seed, string startNode, SlotOutput? parentOutput)
+        => slot is { Parent: { } parent, Branch: null } && slotId != NextOf(parent, parentOutput)
+            ? new SlotWork.NoOp()
+            : Resolve(slot, seed, startNode, parentOutput);
+
+    /// <summary>The slot that <paramref name="output"/> of slot <paramref name="slotId"/> carries the run on to: its join after a fork, else its successor.</summary>
+    public static Guid NextOf(Guid slotId, SlotOutput? output)
+        => LineageIds.Derive(slotId, output is SlotOutput.Forked ? LineageIds.Join : LineageIds.Next);
+
+    private static SlotWork Resolve(AgentSlot slot, AgentSeed seed, string startNode, SlotOutput? parentOutput)
         => (slot.Parent, slot.Branch, parentOutput) switch
         {
             (null, _, _) => new SlotWork.RunNode(startNode, seed.Input),
@@ -59,6 +71,7 @@ internal static class AgentRuns
             (var fork, null, SlotOutput.Forked f) => new SlotWork.RunNode(f.Then.Node, f.Then.State, fork, [.. f.Branches.Select(b => b.Name)]),
             (_, { } name, SlotOutput.Forked f) when f.Branches.FirstOrDefault(b => b.Name == name) is { } branch
                 => new SlotWork.RunBranch(name, branch.Node, branch.State),
+            (_, not null, not SlotOutput.Forked) => new SlotWork.NoOp(),
             (var parent, _, _) => throw new InvalidOperationException(
                 $"Agent run {seed.RunId}: slot parent {parent} committed nothing this slot can run from."),
         };
@@ -197,7 +210,7 @@ internal static class AgentRuns
         SlotWork work;
         while (true)
         {
-            work = Resolve(current.Payload, seed, startNode, current.Payload.Parent is { } parent ? slots[parent].Output : null);
+            work = Resolve(current.Job.JobId, current.Payload, seed, startNode, current.Payload.Parent is { } parent ? slots[parent].Output : null);
             if (work is SlotWork.RunNode run)
             {
                 Record(current, new AgentNodeExecution(current.Job.JobId, run.Node));
@@ -243,7 +256,7 @@ internal static class AgentRuns
                     }
                     break;
             }
-            var next = LineageIds.Derive(current.Job.JobId, current.Output is SlotOutput.Forked ? LineageIds.Join : LineageIds.Next);
+            var next = NextOf(current.Job.JobId, current.Output);
             if (!CarriesTheRunOn(current.Output) || !slots.TryGetValue(next, out var successor))
             {
                 break;

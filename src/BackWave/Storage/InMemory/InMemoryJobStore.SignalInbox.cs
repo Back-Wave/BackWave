@@ -293,7 +293,10 @@ public sealed partial class InMemoryJobStore : ISignalInboxStore
         return slot.CancelRequested ? new WaitDecision.RunEnded() : null;
     }
 
-    /// <summary>Appends <paramref name="successor"/> and writes <paramref name="hold"/>. The caller must hold the gate.</summary>
+    /// <summary>
+    /// Appends <paramref name="successor"/>, or moves the one an earlier attempt of the slot appended to its due
+    /// time, and writes <paramref name="hold"/>. The caller must hold the gate.
+    /// </summary>
     private WaitDecision HoldLocked(NewJob successor, RunHold hold, DateTimeOffset now)
     {
         var append = new WorkflowDefinition { WorkflowId = hold.WorkflowId, Members = [successor], IsAppend = true }
@@ -306,6 +309,11 @@ public sealed partial class InMemoryJobStore : ISignalInboxStore
                 ApplyWorkflowLocked(append, now);
                 break;
             case WorkflowEnqueueResult.DuplicateMember:
+                var earlier = _jobs[successor.JobId];
+                if (IsReschedulable(earlier.State))
+                {
+                    _jobs[successor.JobId] = earlier with { DueTime = successor.DueTime };
+                }
                 break;
             case WorkflowEnqueueResult.WorkflowCancelled or WorkflowEnqueueResult.WorkflowNotFound:
                 return new WaitDecision.RunEnded();

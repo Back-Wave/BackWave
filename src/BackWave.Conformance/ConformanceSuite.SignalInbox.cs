@@ -727,6 +727,41 @@ public abstract partial class ConformanceSuite
     }
 
     /// <summary>
+    /// Certifies that a hold whose successor an earlier attempt of the slot appended already moves that
+    /// successor to the hold's due time, so no worker takes it once the slot ends: a control hold to far in the
+    /// future, where the scan of its control finds it, and a wait hold to its deadline.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_17_SignalInbox_AHold_MovesTheSuccessorAnEarlierAttemptAppended_ToTheHoldsDueTime()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesSignalInbox(store, out var inbox))
+        {
+            return;
+        }
+        var (held, holder) = await LeaseWaitingSlotAsync(store);
+        var hold = HoldFor(held, holder.JobId, Guid.NewGuid());
+        var (waiting, waiter) = await LeaseWaitingSlotAsync(store);
+        var wait = WaitFor(waiting, waiter.JobId, deadline: T0.AddHours(1));
+        foreach (var (workflowId, successor) in new[] { (held, hold.Successor), (waiting, wait.Successor) })
+        {
+            Assert.Equal(WorkflowEnqueueResult.Ok, await store.EnqueueWorkflowAsync(
+                new WorkflowDefinition { WorkflowId = workflowId, Members = [successor with { DueTime = T0 }], IsAppend = true }, T0));
+        }
+
+        Assert.IsType<WaitDecision.Held>(await inbox.HoldAsync(hold, T0.AddSeconds(1)));
+        Assert.IsType<WaitDecision.Held>(await inbox.DecideAsync(wait, T0.AddSeconds(1)));
+        await SucceedAsync(store, holder, T0.AddSeconds(2));
+        await SucceedAsync(store, waiter, T0.AddSeconds(2));
+
+        Assert.Empty(await ClaimAsync(store, T0.AddMinutes(1)));
+        var paused = (await store.GetJobAsync(hold.Successor.JobId))!;
+        Assert.Equal((JobState.Scheduled, FarFuture), (paused.State, paused.DueTime));
+        Assert.Equal(T0.AddHours(1), (await store.GetJobAsync(wait.Successor.JobId))!.DueTime);
+        Assert.Equal(holder.JobId, Assert.Single(await inbox.FindControlHoldsAsync(hold.ControlId, T0.AddMinutes(1), null, 10)).DecidingSlotId);
+    }
+
+    /// <summary>
     /// Certifies that a control hold reads back the slot's earlier claim and writes nothing, and that only a
     /// live slot holds: a slot that is not leased holds nothing, and a leased slot with a pending cancel ends
     /// the run. None of them writes a hold or appends a successor.
