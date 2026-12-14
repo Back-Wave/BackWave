@@ -308,6 +308,39 @@ public sealed class AgentApprovalTests
     }
 
     [Fact]
+    public async Task ARerunOfTheSlotThatDecidedAnApprovedRefund_ReusesTheApprovalAndTheKey_AndReportsTheEarlierResult()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything, governance: g => Approvals(g));
+        var (runId, approval) = await WaitingAsync(host, Refund500);
+        Assert.Equal(AgentApprovalResult.Posted, await host.Agents.ApproveAsync(runId, approval.ActionHash, "bob"));
+        Guid decided = default;
+        AgentRerunResult? rerun = null;
+        host.Ledger.AfterRefund = () =>
+        {
+            if (rerun is null)
+            {
+                decided = host.Ledger.Calls[^1].Execution;
+                rerun = host.Operator.RerunAsync(decided, "alice", "dispatch hangs").AsTask().GetAwaiter().GetResult();
+                throw new SimulatedCrash();
+            }
+        };
+
+        var run = await FinishAsync(host, runId);
+
+        Assert.Equal(AgentRerunOutcome.Requested, rerun!.Outcome);
+        Assert.Equal(JobState.Cancelled, (await host.Harness.Store.GetJobAsync(decided))!.State);
+        Assert.Equal("succeeded refund-1", OutcomeOf(run));
+        var signal = Assert.Single(await SignalsAsync(host, runId));
+        var allows = (await DecisionsAsync(host, runId)).Where(d => d.Decision == GovernanceDecision.Allow).ToList();
+        Assert.Equal(
+            [(decided, signal.SignalId, approval.ActionId), (rerun.RerunId!.Value, signal.SignalId, approval.ActionId)],
+            allows.Select(a => (a.ExecutionId!.Value, a.ApprovalId!.Value, a.ActionId!.Value)));
+        Assert.Equal([approval.ActionId.ToString("D"), approval.ActionId.ToString("D")], host.Ledger.Calls.Select(c => c.Key));
+        Assert.Single(host.Ledger.Refunds);
+        Assert.Empty(await host.Harness.Store.ListOpenDispatchesAsync(null, 0, 10));
+    }
+
+    [Fact]
     public async Task ARunWithALongApprovalDeadline_ContinuesAtOnceAfterTheApproval()
     {
         var host = new AgentTestHost(governance: g => Approvals(g).ApprovalTimeout(TimeSpan.FromDays(30)));
