@@ -208,9 +208,10 @@ internal static class AgentGovernance
 
     /// <summary>
     /// The reason and the trace as JSON, at most <paramref name="maxBytes"/>: the last trace lines go first, and
-    /// then the reason is cut.
+    /// then the reason is cut to half its characters at a time, never inside a surrogate pair. Null when even an
+    /// empty reason does not fit.
     /// </summary>
-    private static byte[] Detail(PolicyVerdict verdict, int maxBytes)
+    private static byte[]? Detail(PolicyVerdict verdict, int maxBytes)
     {
         var trace = verdict.Trace.Count;
         var reason = verdict.Reason;
@@ -237,11 +238,21 @@ internal static class AgentGovernance
             {
                 trace--;
             }
+            else if (reason.Length > 0)
+            {
+                reason = HalfOf(reason);
+            }
             else
             {
-                reason = reason[..(reason.Length / 2)];
+                return null;
             }
         }
+    }
+
+    private static string HalfOf(string text)
+    {
+        var keep = text.EnumerateRunes().Count() / 2;
+        return text[..text.EnumerateRunes().Take(keep).Sum(rune => rune.Utf16SequenceLength)];
     }
 
     /// <summary>
