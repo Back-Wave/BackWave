@@ -9,6 +9,7 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 
 namespace BackWave.Hosting.Tests;
 
@@ -128,7 +129,23 @@ public class ContributedJobRegistrationTests
         using var provider = services.BuildServiceProvider();
         var exception = Assert.Throws<InvalidOperationException>(() => provider.GetRequiredService<JobRegistry>());
 
-        Assert.Contains("AddBackWave requires UseRegistry(...)", exception.Message, StringComparison.Ordinal);
+        Assert.StartsWith("AddBackWave requires UseJobs(BackWaveJobs.Module)", exception.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task AHostWithNoWorkerGroup_NoRegistry_AndNoAgents_FailsToStart()
+    {
+        using var host = new HostBuilder()
+            .ConfigureServices(services => services.AddBackWave(backwave => backwave.UseStore(new InMemoryJobStore())))
+            .Build();
+
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => host.StartAsync());
+
+        Assert.StartsWith("AddBackWave requires UseJobs(BackWaveJobs.Module)", exception.Message, StringComparison.Ordinal);
+        var useJobs = exception.Message.IndexOf("UseJobs(BackWaveJobs.Module)", StringComparison.Ordinal);
+        var useRegistry = exception.Message.IndexOf("UseRegistry(", StringComparison.Ordinal);
+        var useAgents = exception.Message.IndexOf("UseAgents", StringComparison.Ordinal);
+        Assert.True(useJobs < useRegistry && useRegistry < useAgents, exception.Message);
     }
 
     [Fact]

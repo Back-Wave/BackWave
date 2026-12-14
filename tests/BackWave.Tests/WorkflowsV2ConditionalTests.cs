@@ -918,7 +918,7 @@ public class WorkflowsV2ConditionalTests
 
         var error = await Assert.ThrowsAsync<InvalidOperationException>(() => host.StartAsync());
 
-        Assert.Contains("AddBackWave requires UseRegistry(...)", error.Message, StringComparison.Ordinal);
+        Assert.StartsWith("AddBackWave requires UseJobs(BackWaveJobs.Module)", error.Message, StringComparison.Ordinal);
     }
 
     [Fact]

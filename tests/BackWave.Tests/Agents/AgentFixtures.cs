@@ -225,6 +225,7 @@ public partial class InvalidResultAgent(NodeLog log)
             "delay-to-complete" => Delay(TimeSpan.FromMinutes(1), Complete(state)),
             "delay-until-to-fail" => Delay(DateTimeOffset.UnixEpoch, Fail("no")),
             "join-at-complete" => FanOut(Complete(state), ("a", Next.Leaf(state))),
+            "fan-out-of-null" => FanOut(Next.Leaf(state), null!),
             "negative-delay" => Delay(TimeSpan.FromSeconds(-1), Next.Leaf(state)),
             "negative-timeout" => Suspend.For<Approve>(state, TimeSpan.FromSeconds(-1)),
             "null" => null!,
