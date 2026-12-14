@@ -37,11 +37,11 @@ internal sealed partial class AgentSlotRunner
     /// An allowed effect that spends reserves its bound on every budget the run draws on, in the transaction that
     /// records the Allow, so a retry reserves again for its own attempt and a dead attempt's reservation is
     /// charged at its bound by the sweep; an attempt cancelled, or failing to create the effect's handler, before
-    /// the dispatch releases it. A Hard budget denies an effect with no bound, and every budget denies one whose
-    /// bound selector throws or reads a negative value. A budget with too little
-    /// left records Held and holds the run until the budget changes. After the dispatch, the reservation settles
-    /// at what the dispatch reported, before the Outcome record; a settle or a release that frees budget resumes
-    /// the runs that budget holds.
+    /// the dispatch releases it. A Hard budget denies an effect with no bound. A spending effect whose bound
+    /// selector throws or reads a negative value is denied before any policy or approval is asked. A budget with
+    /// too little left records Held and holds the run until the budget changes. After the dispatch, the
+    /// reservation settles at what the dispatch reported, before the Outcome record; a settle that frees budget,
+    /// or a release that frees a Hard budget, resumes the runs that budget holds.
     /// </para>
     /// </summary>
     private async ValueTask GovernAsync(
