@@ -301,6 +301,9 @@ public enum AgentWaitReason
     /// <see cref="AgentOperator.SetBudgetAsync"/> resumes the run, which tries the effect again; a cancel ends it.
     /// </summary>
     BudgetExhausted,
+
+    /// <summary>A node started a child run, and the run waits for it to end, as <see cref="AgentWait.ChildRunId"/> names it.</summary>
+    Child,
 }
 
 /// <summary>What a waiting run waits for.</summary>
@@ -311,6 +314,9 @@ public sealed record AgentWait(AgentWaitReason Reason, DateTimeOffset? Until, st
 {
     /// <summary>For an approval, the effect that waits for it and the action hash to approve; null otherwise.</summary>
     public AgentPendingApproval? Approval { get; init; }
+
+    /// <summary>For a child run, the child's id; null otherwise.</summary>
+    public Guid? ChildRunId { get; init; }
 }
 
 /// <summary>One node execution of a run: the slot that ran it, the node, and the fan-out branch it ran in.</summary>

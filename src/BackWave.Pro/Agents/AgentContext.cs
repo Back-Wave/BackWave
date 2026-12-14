@@ -39,6 +39,8 @@ public sealed class AgentContext(Guid runId, Guid executionId, int attempt, stri
 
     internal EffectResult? Effected { get; set; }
 
+    internal ChildEnd? ChildEnded { get; set; }
+
     /// <summary>
     /// True when the node runs again after a <see cref="NodeResult{TState}.Suspend"/> whose timeout passed
     /// before its signal came.
@@ -72,6 +74,15 @@ public sealed class AgentContext(Guid runId, Guid executionId, int attempt, stri
         { Verdict: EffectVerdict.Denied } denied => new EffectOutcome<TResult>.Denied(denied.Reason!),
         { } unknown => new EffectOutcome<TResult>.Unknown(unknown.Reason!),
     };
+
+    /// <summary>
+    /// How the child run started before this node ended, when the node runs as the <c>then</c> of a
+    /// <see cref="NodeResult{TState}.StartChild"/>: completed with its final state, failed, or cancelled.
+    /// </summary>
+    /// <typeparam name="TChildState">The child agent's state type.</typeparam>
+    /// <returns>The outcome, or null when this node does not run after a child run.</returns>
+    /// <exception cref="InvalidOperationException"><typeparamref name="TChildState"/> is not the child agent's state type.</exception>
+    public ChildOutcome<TChildState>? Child<TChildState>() => throw new NotSupportedException("Child runs are not supported yet.");
 
     /// <summary>The outcome of every branch of the fan-out this node joins, by branch name.</summary>
     /// <typeparam name="TState">The agent's state type.</typeparam>

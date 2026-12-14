@@ -11,8 +11,8 @@ namespace BackWave.SourceGenerators;
 /// <summary>
 /// Emits, for every [Agent] partial class, its IAgent implementation: the static definition with one
 /// delegate per [AgentNode] method, a typed Next.&lt;Node&gt;(state) per node, FanOut, Delay,
-/// Suspend.For&lt;TSignal&gt;, Effect(state, effect, then), Complete(state), and Fail(reason). Nodes resolve
-/// the agent from the attempt's service provider. For every [AgentSignal] partial record, emits its
+/// Suspend.For&lt;TSignal&gt;, Effect(state, effect, then), StartChild(state, child, then), Complete(state), and
+/// Fail(reason). Nodes resolve the agent from the attempt's service provider. For every [AgentSignal] partial record, emits its
 /// IAgentSignal name, and for every [Effect] partial record, its IEffectContract name and required
 /// capabilities. No reflection.
 /// </summary>
@@ -28,7 +28,7 @@ public sealed class AgentGenerator : IIncrementalGenerator
     private const string AgentsNamespace = "BackWave.Pro.Agents";
 
     private static readonly ImmutableHashSet<string> ReservedNames =
-        ImmutableHashSet.Create("Next", "Complete", "Fail", "FanOut", "Delay", "Suspend", "Effect", "Definition", "Resolve");
+        ImmutableHashSet.Create("Next", "Complete", "Fail", "FanOut", "Delay", "Suspend", "Effect", "StartChild", "Definition", "Resolve");
 
     public void Initialize(IncrementalGeneratorInitializationContext context)
     {
@@ -495,6 +495,13 @@ public sealed class AgentGenerator : IIncrementalGenerator
             sb.AppendLine();
             sb.AppendLine($"    private static {result} Effect({state} state, global::BackWave.Pro.Agents.Proposal proposal, global::System.Func<{state}, {result}> then)");
             sb.AppendLine($"        => {result}.Effect.Propose(proposal, (then?.Invoke(state) as {result}.Continue)!);");
+            sb.AppendLine();
+        }
+        if (Free("StartChild"))
+        {
+            sb.AppendLine($"    private static {result} StartChild<TChild, TChildState>({state} state, TChildState child, global::System.Func<{state}, {result}> then, global::BackWave.Pro.Agents.ScopeAttributes? attributes = null)");
+            sb.AppendLine("        where TChild : global::BackWave.Pro.Agents.IAgent<TChildState>");
+            sb.AppendLine($"        => {result}.StartChild.Of<TChild, TChildState>(child, (then?.Invoke(state) as {result}.Continue)!, attributes);");
             sb.AppendLine();
         }
         if (Free("Next"))

@@ -70,6 +70,18 @@ public sealed class ScopeAttributes : IReadOnlyDictionary<string, string>
         return pairs.Aggregate(Empty, (attributes, pair) => attributes.With(pair.Key, pair.Value));
     }
 
+    /// <summary>
+    /// These attributes, inherited, plus every pair of <paramref name="additions"/>, as a child run gets them. A
+    /// pair these attributes already hold with the same value changes nothing.
+    /// </summary>
+    /// <param name="additions">The pairs to add.</param>
+    /// <returns>New attributes; this instance is unchanged.</returns>
+    /// <exception cref="ArgumentException">
+    /// An addition gives a key these attributes hold another value, or the result would hold more than
+    /// <see cref="MaxPairs"/> pairs.
+    /// </exception>
+    public ScopeAttributes Extend(ScopeAttributes additions) => throw new NotSupportedException("Child runs are not supported yet.");
+
     /// <summary>The attributes a run's seed recorded at start, taken as they are: they were checked then.</summary>
     internal static ScopeAttributes FromSeed(IReadOnlyDictionary<string, string> pairs)
     {
