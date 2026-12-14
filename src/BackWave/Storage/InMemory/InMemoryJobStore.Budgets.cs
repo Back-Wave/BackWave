@@ -413,6 +413,15 @@ public sealed partial class InMemoryJobStore : IBudgetStore
             }
         }
 
+        /// <summary>Moves every run-scoped budget of <paramref name="from"/> to <paramref name="to"/>, with its spend.</summary>
+        public void MoveWorkflow(Guid from, Guid to)
+        {
+            foreach (var (key, budget) in _budgets.Where(b => b.Value.Terms.WorkflowId == from).ToList())
+            {
+                _budgets[key] = budget with { Terms = budget.Terms with { WorkflowId = to } };
+            }
+        }
+
         private BudgetRow Row(string key, BudgetEntry budget) => new()
         {
             BudgetKey = key,

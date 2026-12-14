@@ -41,6 +41,7 @@ public sealed partial class InMemoryJobStore : ISignalInboxStore
 
             lock (_gate)
             {
+                signal = signal with { WorkflowId = CurrentSegmentLocked(signal.WorkflowId) };
                 var (result, wakes) = PlanPostLocked(signal, hash, now, memoryTransaction.PendingSignals);
                 if (result is SignalPostResult.Posted or SignalPostResult.AlreadyPresent)
                 {
@@ -53,6 +54,7 @@ public sealed partial class InMemoryJobStore : ISignalInboxStore
 
         lock (_gate)
         {
+            signal = signal with { WorkflowId = CurrentSegmentLocked(signal.WorkflowId) };
             var (result, wakes) = PlanPostLocked(signal, hash, now, []);
             if (result is SignalPostResult.Posted or SignalPostResult.AlreadyPresent)
             {

@@ -159,7 +159,8 @@ public sealed partial class InMemoryJobStore(
         IReadOnlyList<PendingHold> pendingHolds,
         IReadOnlyList<PendingDenial> pendingDenials,
         IReadOnlyList<PendingGovernance> pendingGovernance,
-        IReadOnlyList<PendingBudget> pendingBudgets)
+        IReadOnlyList<PendingBudget> pendingBudgets,
+        IReadOnlyList<PendingContinuation> pendingContinuations)
     {
         lock (_gate)
         {
@@ -274,6 +275,11 @@ public sealed partial class InMemoryJobStore(
             ValidatePendingBudgetsLocked(
                 pendingBudgets, id => _workflows.ContainsKey(id) || pendingWorkflows.Any(w => !w.Def.IsAppend && w.Def.WorkflowId == id));
 
+            foreach (var continuation in pendingContinuations)
+            {
+                ValidatePendingContinuationLocked(continuation);
+            }
+
             // Apply Workflows first so a plain pending job may legitimately depend on a member.
             foreach (var (def, now) in pendingWorkflows)
             {
@@ -322,6 +328,11 @@ public sealed partial class InMemoryJobStore(
             }
 
             ApplyPendingBudgetsLocked(pendingBudgets);
+
+            foreach (var continuation in pendingContinuations)
+            {
+                ApplyContinueLocked(continuation.Continuation, continuation.Now);
+            }
 
             foreach (var governance in pendingGovernance)
             {
@@ -2057,6 +2068,7 @@ public sealed partial class InMemoryJobStore(
                     RemoveRunIndexLocked(wf);
                     RemoveInboxLocked(wf);
                     RemoveBudgetsLocked(wf);
+                    RemoveContinuationLocked(wf);
                 }
             }
             return ValueTask.FromResult(purgeable.Count);
