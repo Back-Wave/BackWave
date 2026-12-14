@@ -235,8 +235,9 @@ public sealed class AgentOperator
 
     /// <summary>
     /// Reruns one execution after the gate allowed it. A rerun that exists already is requested again, which
-    /// changes nothing that is done. The rerun slot is appended before the execution is cancelled, so a stop
-    /// between the two never leaves the execution cancelled without its rerun.
+    /// changes nothing that is done. The request is recorded before the rerun slot is appended, and the slot
+    /// before the execution is cancelled, so a stop between two steps never leaves a rerun without its request
+    /// record, or the execution cancelled without its rerun.
     /// </summary>
     private async ValueTask<AgentRerunResult> RerunOneAsync(Guid executionId, string actor, string reason, CancellationToken cancellationToken)
     {
@@ -249,7 +250,8 @@ public sealed class AgentOperator
         var rerunId = LineageIds.Rerun(executionId);
         if (await _store.GetJobAsync(rerunId, cancellationToken).ConfigureAwait(false) is not null)
         {
-            return await RequestAsync(seed, workflowId, executionId, rerunId, actor, reason, cancellationToken).ConfigureAwait(false);
+            var again = await RecordRequestAsync(seed, workflowId, executionId, rerunId, actor, reason, cancellationToken).ConfigureAwait(false);
+            return await CancelAsync(again, executionId, rerunId, cancellationToken).ConfigureAwait(false);
         }
 
         var slot = JsonSerializer.Deserialize(target.Payload.Span, AgentJson.Default.AgentSlot)!;
@@ -281,6 +283,7 @@ public sealed class AgentOperator
                 return new AgentRerunResult(
                     executionId, AgentRerunOutcome.EndedFirst, Reason: $"Execution {executionId} succeeded before the request, and the run went on from its output.");
             case AgentRerunOutcome.Requested:
+                var request = await RecordRequestAsync(seed, workflowId, executionId, rerunId, actor, reason, cancellationToken).ConfigureAwait(false);
                 var appended = await _store.EnqueueWorkflowAsync(
                     new WorkflowDefinition
                     {
@@ -292,11 +295,13 @@ public sealed class AgentOperator
                 return appended switch
                 {
                     WorkflowEnqueueResult.Ok or WorkflowEnqueueResult.DuplicateMember
-                        => await RequestAsync(seed, workflowId, executionId, rerunId, actor, reason, cancellationToken).ConfigureAwait(false),
-                    WorkflowEnqueueResult.WorkflowCancelled
-                        => new AgentRerunResult(executionId, AgentRerunOutcome.Cancelled, Reason: $"Run {seed.RunId} was cancelled."),
-                    WorkflowEnqueueResult.WorkflowNotFound
-                        => new AgentRerunResult(executionId, AgentRerunOutcome.NotFound, Reason: $"The segment {workflowId} of run {seed.RunId} is gone."),
+                        => await CancelAsync(request, executionId, rerunId, cancellationToken).ConfigureAwait(false),
+                    WorkflowEnqueueResult.WorkflowCancelled => await RefusedAsync(
+                        request, new AgentRerunResult(executionId, AgentRerunOutcome.Cancelled, Reason: $"Run {seed.RunId} was cancelled."),
+                        cancellationToken).ConfigureAwait(false),
+                    WorkflowEnqueueResult.WorkflowNotFound => await RefusedAsync(
+                        request, new AgentRerunResult(executionId, AgentRerunOutcome.NotFound, Reason: $"The segment {workflowId} of run {seed.RunId} is gone."),
+                        cancellationToken).ConfigureAwait(false),
                     _ => throw new InvalidOperationException($"Agent run {seed.RunId}: appending the rerun of {executionId} returned {appended}."),
                 };
             case var refused:
@@ -304,16 +309,34 @@ public sealed class AgentOperator
         }
     }
 
-    /// <summary>Cancels the execution, then records the request with what the cancel did. Both are idempotent.</summary>
-    private async ValueTask<AgentRerunResult> RequestAsync(
+    /// <summary>
+    /// Records the actor's request as pending, before its rerun slot is appended, so the rerun slot and the fence
+    /// it sets never stand without a record of who asked. Idempotent.
+    /// </summary>
+    private async ValueTask<GovernanceRecord> RecordRequestAsync(
         AgentSeed seed, Guid workflowId, Guid executionId, Guid rerunId, string actor, string reason, CancellationToken cancellationToken)
     {
+        var request = AgentGovernance.RerunRequested(seed, workflowId, rerunId, executionId, actor, reason, AgentGovernance.RerunPending);
+        await _audit.AppendGovernanceRecordsAsync([request], _clock.GetUtcNow(), cancellationToken: cancellationToken).ConfigureAwait(false);
+        return request;
+    }
+
+    /// <summary>Cancels the execution, then completes the pending request with what the cancel did. Both are idempotent.</summary>
+    private async ValueTask<AgentRerunResult> CancelAsync(GovernanceRecord request, Guid executionId, Guid rerunId, CancellationToken cancellationToken)
+    {
         var now = _clock.GetUtcNow();
-        var cancel = await _store.CancelJobAsync(executionId, actor, now, cancellationToken).ConfigureAwait(false);
-        await _audit.AppendGovernanceRecordsAsync(
-            [AgentGovernance.RerunRequested(seed, workflowId, rerunId, executionId, actor, reason, cancel.ToString())], now,
-            cancellationToken: cancellationToken).ConfigureAwait(false);
+        var cancel = await _store.CancelJobAsync(executionId, request.Actor!, now, cancellationToken).ConfigureAwait(false);
+        await _audit.AppendGovernanceRecordsAsync([AgentGovernance.RerunRequestOutcome(request, cancel.ToString())], now, cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
         return new AgentRerunResult(executionId, AgentRerunOutcome.Requested, rerunId);
+    }
+
+    /// <summary>Completes the pending request with the refusal of its append.</summary>
+    private async ValueTask<AgentRerunResult> RefusedAsync(GovernanceRecord request, AgentRerunResult refused, CancellationToken cancellationToken)
+    {
+        await _audit.AppendGovernanceRecordsAsync(
+            [AgentGovernance.RerunRequestOutcome(request, refused.Outcome.ToString())], _clock.GetUtcNow(), cancellationToken: cancellationToken).ConfigureAwait(false);
+        return refused;
     }
 
     private static string RefusalOf(AgentRerunOutcome refused, AgentControlDecision atRequest) => refused switch

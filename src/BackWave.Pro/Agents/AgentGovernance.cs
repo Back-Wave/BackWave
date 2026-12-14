@@ -164,19 +164,40 @@ internal static class AgentGovernance
         Detail = Detail(verdict, bounds.MaxGovernanceDetailBytes),
     };
 
+    /// <summary>The outcome of a <see cref="GovernanceRecordKind.RerunRequested"/> record written before its rerun slot is appended.</summary>
+    public const string RerunPending = "Pending";
+
     /// <summary>
-    /// The <see cref="GovernanceRecordKind.RerunRequested"/> record of rerun slot <paramref name="rerun"/>, which
-    /// runs <paramref name="of"/> again, as <paramref name="actor"/> asked for <paramref name="reason"/>. Its related
-    /// id is <paramref name="of"/>, the target of the Core cancel record, and its outcome what the cancel did.
+    /// The <see cref="GovernanceRecordKind.RerunRequested"/> record of <paramref name="actor"/>'s request for rerun
+    /// slot <paramref name="rerun"/>, which runs <paramref name="of"/> again, for <paramref name="reason"/>. Each actor's
+    /// request has its own record. Its related id is <paramref name="of"/>, the target of the Core cancel record,
+    /// and its outcome <see cref="RerunPending"/>, or what the request did when that is known at once.
     /// </summary>
-    public static GovernanceRecord RerunRequested(AgentSeed seed, Guid segment, Guid rerun, Guid of, string actor, string reason, string cancel)
+    public static GovernanceRecord RerunRequested(AgentSeed seed, Guid segment, Guid rerun, Guid of, string actor, string reason, string outcome)
         => Rerun(seed, segment, rerun, of, GovernanceRecordKind.RerunRequested) with
         {
+            RecordId = RerunRequestId(rerun, actor, 0),
             ActorKind = GovernanceActorKind.Operator,
             Actor = actor,
-            Outcome = cancel,
+            Outcome = outcome,
             Detail = Encoding.UTF8.GetBytes(reason),
         };
+
+    /// <summary>
+    /// The record that completes the pending <paramref name="request"/> with <paramref name="outcome"/>: what the
+    /// cancel did, or why the append was refused. The trail is insert-only, so it is a second
+    /// <see cref="GovernanceRecordKind.RerunRequested"/> record, whose related id is the request's record.
+    /// </summary>
+    public static GovernanceRecord RerunRequestOutcome(GovernanceRecord request, string outcome) => request with
+    {
+        RecordId = RerunRequestId(request.ExecutionId!.Value, request.Actor!, 1),
+        RelatedId = request.RecordId,
+        Outcome = outcome,
+        Detail = null,
+    };
+
+    private static Guid RerunRequestId(Guid rerun, string actor, int step)
+        => GovernanceRecordIds.Derive(LineageIds.Derive(rerun, "request:" + actor), GovernanceRecordKind.RerunRequested, step);
 
     /// <summary>
     /// The <see cref="GovernanceRecordKind.RerunResolved"/> record of rerun slot <paramref name="rerun"/>: how
