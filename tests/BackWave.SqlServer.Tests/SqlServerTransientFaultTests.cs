@@ -77,6 +77,26 @@ public sealed class SqlServerTransientFaultTests
     }
 
     [Fact]
+    public async Task A_retention_sweep_the_retry_gives_up_on_counts_its_last_deadlock_too()
+    {
+        await SqlServerTestDatabase.CreateFreshStoreAsync();
+        var deadlock = await DeadlockVictimAsync();
+        var store = new SqlServerJobStore(new SqlServerStoreOptions
+        {
+            ConnectionString = SqlServerTestDatabase.ConnectionString,
+            FaultHook = (name, _) => name == "workflow-prune" ? Task.FromException(deadlock) : Task.CompletedTask,
+        });
+
+        using var faults = new SqlServerConcurrentMaintenanceTests.StoreFaultCounter();
+        var thrown = await Assert.ThrowsAsync<SqlException>(async () =>
+            await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0, 10));
+
+        Assert.Equal(1205, thrown.Number);
+        Assert.Equal(4, faults.Absorbed);
+        Assert.Equal(0, faults.Terminal);
+    }
+
+    [Fact]
     public async Task A_deadlock_that_outlasts_the_retry_degrades_the_worker_group_and_never_halts_it()
     {
         await SqlServerTestDatabase.CreateFreshStoreAsync();
