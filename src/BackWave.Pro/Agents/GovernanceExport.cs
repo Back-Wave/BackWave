@@ -1,0 +1,159 @@
+using BackWave.Storage;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+
+namespace BackWave.Pro.Agents;
+
+/// <summary>
+/// A sink for the governance audit trail, such as a SIEM or a write-once archive. Add it with
+/// <see cref="AgentsBuilder.AddAuditExporter{TExporter}"/>. BackWave sends it every record at least once, in
+/// ascending sequence, a batch at a time. A batch can arrive again after a crash, a timeout, or a lost lease, so
+/// store each record under its <see cref="GovernanceRecord.RecordId"/> and drop a record you already hold.
+/// It resolves from DI in a new scope for each batch.
+/// </summary>
+public interface IGovernanceAuditExporter
+{
+    /// <summary>
+    /// Sends one batch to the sink. Return only when the sink holds every record of it. Throw to keep the batch:
+    /// the export cursor stays where it is, and the next poll sends the same batch again. A record is never
+    /// skipped or dead-lettered.
+    /// </summary>
+    /// <param name="records">The records, in ascending sequence. Each one carries its protected detail.</param>
+    /// <param name="cancellationToken">Cancelled at <see cref="GovernanceExportOptions.Timeout"/> and when the host stops.</param>
+    /// <returns>A task that completes when the sink holds the batch.</returns>
+    ValueTask ExportAsync(IReadOnlyList<GovernanceRecordRow> records, CancellationToken cancellationToken);
+}
+
+/// <summary>How the export pump sends governance records to the exporters, set on <see cref="AgentsBuilder.AuditExport"/>.</summary>
+public sealed class GovernanceExportOptions
+{
+    /// <summary>The most records in one batch. Defaults to 100; the store may send fewer.</summary>
+    public int BatchSize { get; set; } = 100;
+
+    /// <summary>How long the pump waits to claim again after an exporter has nothing new or fails. Defaults to 5 seconds.</summary>
+    public TimeSpan PollInterval { get; set; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// How long one batch may take. A batch that takes longer counts as failed, and the pump goes on without
+    /// waiting for it. Defaults to 30 seconds.
+    /// </summary>
+    public TimeSpan Timeout { get; set; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// How long a claim holds an exporter, so only one process sends its batches at a time. It must be longer
+    /// than <see cref="Timeout"/>. Defaults to 2 minutes.
+    /// </summary>
+    public TimeSpan LeaseDuration { get; set; } = TimeSpan.FromMinutes(2);
+
+    internal void Validate()
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(BatchSize, 1, nameof(BatchSize));
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(PollInterval, TimeSpan.Zero, nameof(PollInterval));
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(Timeout, TimeSpan.Zero, nameof(Timeout));
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(LeaseDuration, Timeout, nameof(LeaseDuration));
+    }
+}
+
+/// <summary>An exporter added in <c>UseAgents</c>: its id, which names its cursor in the store, and its type.</summary>
+internal sealed record RegisteredExporter(string ExporterId, Type ExporterType);
+
+/// <summary>
+/// The export pump, one per process. Each exporter has its own loop, so a slow sink never holds another: claim
+/// a batch under the exporter's lease, send it in a new DI scope within the timeout, and report it. A batch
+/// that fails is not reported, so the cursor holds and the next claim sends it again.
+/// </summary>
+internal sealed class GovernanceExportService(
+    IGovernanceAuditStore audit, IServiceScopeFactory scopes, IReadOnlyList<RegisteredExporter> exporters, GovernanceExportOptions options,
+    TimeProvider clock, ILogger<GovernanceExportService> logger) : BackgroundService
+{
+    private readonly string _workerId = $"{Environment.MachineName}:audit-export:{Guid.NewGuid():N}";
+
+    protected override Task ExecuteAsync(CancellationToken stoppingToken) => exporters.Count < 0 ? PumpAsync(exporters[0], stoppingToken) : Task.CompletedTask;
+
+    private async Task PumpAsync(RegisteredExporter exporter, CancellationToken stoppingToken)
+    {
+        while (!stoppingToken.IsCancellationRequested)
+        {
+            bool again;
+            try
+            {
+                again = await ExportBatchAsync(exporter, stoppingToken).ConfigureAwait(false);
+            }
+            catch (Exception) when (stoppingToken.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (Exception exception)
+            {
+                AgentLog.AuditExportFailed(logger, exception, exporter.ExporterId);
+                again = false;
+            }
+            if (!again)
+            {
+                try
+                {
+                    await Task.Delay(options.PollInterval, clock, stoppingToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// <summary>Claims, sends, and reports one batch. Returns whether a full turn went through, so the next batch may follow at once.</summary>
+    private async Task<bool> ExportBatchAsync(RegisteredExporter exporter, CancellationToken stoppingToken)
+    {
+        var claim = await audit.ClaimGovernanceExportAsync(
+            new GovernanceExportClaimRequest(exporter.ExporterId, _workerId, options.BatchSize, options.LeaseDuration, clock.GetUtcNow()),
+            stoppingToken).ConfigureAwait(false);
+        if (claim.Records.Count == 0 || !await SendAsync(exporter, claim.Records, stoppingToken).ConfigureAwait(false))
+        {
+            return false;
+        }
+        return await audit.ReportGovernanceExportAsync(exporter.ExporterId, _workerId, claim.Records[^1].Sequence, clock.GetUtcNow(), stoppingToken)
+            .ConfigureAwait(false) == GovernanceExportReportResult.Applied;
+    }
+
+    /// <summary>
+    /// Sends a batch within the timeout. A sink that ignores its token past the timeout is left running, and the
+    /// pump goes on: waiting for it would stop this exporter here, and on every process that claims it next.
+    /// </summary>
+    private async Task<bool> SendAsync(RegisteredExporter exporter, IReadOnlyList<GovernanceRecordRow> records, CancellationToken stoppingToken)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+        var send = Task.Run(
+            async () =>
+            {
+                await using var scope = scopes.CreateAsyncScope();
+                var sink = (IGovernanceAuditExporter)scope.ServiceProvider.GetRequiredService(exporter.ExporterType);
+                await sink.ExportAsync(records, deadline.Token).ConfigureAwait(false);
+            },
+            CancellationToken.None);
+        var timeout = Task.Delay(options.Timeout, clock, deadline.Token);
+        var first = await Task.WhenAny(send, timeout).ConfigureAwait(false);
+        await deadline.CancelAsync().ConfigureAwait(false);
+        _ = timeout.ContinueWith(static t => _ = t.Exception, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        stoppingToken.ThrowIfCancellationRequested();
+        if (first != send)
+        {
+            AgentLog.AuditExportTimedOut(logger, exporter.ExporterId, options.Timeout);
+            _ = send.ContinueWith(
+                t => AgentLog.AuditExportFailed(logger, t.Exception!, exporter.ExporterId),
+                CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            return false;
+        }
+        try
+        {
+            await send.ConfigureAwait(false);
+            return true;
+        }
+        catch (Exception exception) when (!stoppingToken.IsCancellationRequested)
+        {
+            AgentLog.AuditExportFailed(logger, exception, exporter.ExporterId);
+            return false;
+        }
+    }
+}

@@ -1,0 +1,316 @@
+using System.Collections.Concurrent;
+using BackWave.Operations;
+using BackWave.Pro.Agents;
+using BackWave.Storage;
+using BackWave.Storage.InMemory;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+
+namespace BackWave.Tests.Agents;
+
+public sealed class AgentAuditExportTests
+{
+    private static readonly DateTimeOffset T0 = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+    private static readonly TimeSpan Retention = TimeSpan.FromDays(400);
+
+    private static GovernanceRecord Record() => new()
+    {
+        RecordId = Guid.NewGuid(),
+        Kind = GovernanceRecordKind.GrantChange,
+        ActorKind = GovernanceActorKind.Application,
+        Actor = "alice",
+    };
+
+    private static async Task<GovernanceRecord[]> AppendAsync(IGovernanceAuditStore store, int count)
+    {
+        var records = Enumerable.Range(0, count).Select(_ => Record()).ToArray();
+        await store.AppendGovernanceRecordsAsync(records, T0);
+        return records;
+    }
+
+    private static async Task WaitUntilAsync(Func<bool> done, string what)
+    {
+        for (var waited = TimeSpan.Zero; waited < TimeSpan.FromSeconds(20); waited += TimeSpan.FromMilliseconds(10))
+        {
+            if (done())
+            {
+                return;
+            }
+            await Task.Delay(10);
+        }
+        Assert.Fail($"Timed out waiting until {what}.");
+    }
+
+    [Fact]
+    public async Task AnExporter_GetsEveryRecordOnce_InSequenceOrder_InBatches()
+    {
+        await using var host = new ExportHost(agents =>
+        {
+            agents.AuditExport.BatchSize = 7;
+            agents.AddAuditExporter<SiemExporter>("siem");
+        });
+        var records = await AppendAsync(host.Store, 30);
+
+        await host.StartAsync();
+        await WaitUntilAsync(() => host.Siem.Exported.Count == 30, "the sink holds 30 records");
+
+        Assert.Equal(records.Select(r => r.RecordId), host.Siem.Exported.Select(r => r.Record.RecordId));
+        Assert.All(host.Siem.Batches, batch => Assert.InRange(batch.Count, 1, 7));
+        var exporter = Assert.Single(await host.Operator.ListGovernanceExportersAsync());
+        Assert.Equal(("siem", host.Siem.Exported.Last().Sequence), (exporter.ExporterId, exporter.Cursor));
+    }
+
+    [Fact]
+    public async Task ARecordHeldOpen_WhileALaterOneCommits_IsStillExported_AfterItCommits()
+    {
+        await using var host = new ExportHost(agents => agents.AddAuditExporter<SiemExporter>("siem"));
+        await host.StartAsync();
+        await WaitUntilAsync(() => host.Store.ListGovernanceExportersAsync().AsTask().Result.Count == 1, "the exporter registers");
+        var held = Record();
+        var later = Record();
+
+        using (var transaction = host.Store.BeginTransaction())
+        {
+            await host.Store.AppendGovernanceRecordsAsync([held], T0, transaction);
+            await host.Store.AppendGovernanceRecordsAsync([later], T0);
+            await Task.Delay(TimeSpan.FromMilliseconds(300));
+
+            Assert.Empty(host.Siem.Exported);
+            Assert.Equal(0, Assert.Single(await host.Store.ListGovernanceExportersAsync()).Cursor);
+            transaction.Commit();
+        }
+
+        await WaitUntilAsync(() => host.Siem.Exported.Count == 2, "the sink holds both records");
+        Assert.Equal([held.RecordId, later.RecordId], host.Siem.Exported.Select(r => r.Record.RecordId));
+    }
+
+    [Fact]
+    public async Task AFailingSink_HoldsTheCursor_AndTheNextGoodBatchResumesFromIt()
+    {
+        await using var host = new ExportHost(agents =>
+        {
+            agents.AuditExport.BatchSize = 2;
+            agents.AddAuditExporter<SiemExporter>("siem");
+        });
+        host.Siem.Fails = call => call <= 3;
+        var records = await AppendAsync(host.Store, 3);
+
+        await host.StartAsync();
+        await WaitUntilAsync(() => host.Siem.Exported.Count == 3, "the sink holds 3 records");
+
+        var firstBatch = new[] { records[0].RecordId, records[1].RecordId };
+        Assert.All(host.Siem.Batches.Take(4), batch => Assert.Equal(firstBatch, batch.Select(r => r.Record.RecordId)));
+        Assert.Equal(records.Select(r => r.RecordId), host.Siem.Exported.Select(r => r.Record.RecordId));
+    }
+
+    [Fact]
+    public async Task ASinkThatHangsPastTheTimeout_IsSentTheSameBatchAgain_AndDoesNotHoldAnotherExporter()
+    {
+        await using var host = new ExportHost(agents =>
+        {
+            agents.AuditExport.Timeout = TimeSpan.FromMilliseconds(100);
+            agents.AuditExport.LeaseDuration = TimeSpan.FromMilliseconds(500);
+            agents.AddAuditExporter<SiemExporter>("siem").AddAuditExporter<ArchiveExporter>("archive");
+        });
+        host.Siem.Hangs = call => call == 1;
+        host.Archive.Hangs = _ => true;
+        var records = await AppendAsync(host.Store, 2);
+
+        await host.StartAsync();
+        await WaitUntilAsync(() => host.Siem.Exported.Count == 2, "the sink holds 2 records");
+
+        Assert.Equal(records.Select(r => r.RecordId), host.Siem.Exported.Select(r => r.Record.RecordId));
+        Assert.Equal(records.Select(r => r.RecordId), host.Siem.Batches[0].Select(r => r.Record.RecordId));
+        Assert.Empty(host.Archive.Exported);
+    }
+
+    [Fact]
+    public async Task EachBatch_ResolvesTheExporterInANewScope()
+    {
+        await using var host = new ExportHost(agents =>
+        {
+            agents.AuditExport.BatchSize = 1;
+            agents.AddAuditExporter<SiemExporter>("siem");
+        });
+        await AppendAsync(host.Store, 3);
+
+        await host.StartAsync();
+        await WaitUntilAsync(() => host.Siem.Exported.Count == 3, "the sink holds 3 records");
+
+        Assert.Equal(3, host.Siem.Instances.Distinct().Count());
+    }
+
+    [Fact]
+    public async Task ThePurge_StopsAtTheLowestExporterCursor_UntilTheOperatorRemovesTheExporter()
+    {
+        var records = Array.Empty<GovernanceRecord>();
+        await using var host = new ExportHost(agents =>
+        {
+            agents.AuditExport.BatchSize = 2;
+            agents.AddAuditExporter<SiemExporter>("siem").AddAuditExporter<ArchiveExporter>("archive");
+        });
+        host.Siem.Fails = call => call > 1;
+        records = await AppendAsync(host.Store, 5);
+        await host.StartAsync();
+        await WaitUntilAsync(() => host.Archive.Exported.Count == 5 && host.Siem.Batches.Count > 1, "archive exports all and siem fails its second batch");
+        await host.StopAsync();
+        async Task<IEnumerable<Guid>> RemainingAsync()
+            => (await host.Store.ListGovernanceRecordsAsync(new GovernanceRecordQuery())).Select(r => r.Record.RecordId);
+
+        await AgentGovernance.PurgeAsync(host.Store, T0 + Retention + TimeSpan.FromDays(1), Retention, CancellationToken.None);
+        Assert.Equal(records.Skip(2).Select(r => r.RecordId), await RemainingAsync());
+
+        Assert.True(await host.Operator.RemoveGovernanceExporterAsync("siem", "dave"));
+        await AgentGovernance.PurgeAsync(host.Store, T0 + Retention + TimeSpan.FromDays(1), Retention, CancellationToken.None);
+        Assert.Empty(await RemainingAsync());
+        Assert.Equal("archive", Assert.Single(await host.Operator.ListGovernanceExportersAsync()).ExporterId);
+    }
+
+    [Fact]
+    public async Task RemovingAnExporter_AsksItsOwnGate_AndAnUnsetGateDenies()
+    {
+        var asked = new List<AgentOperatorRequest>();
+        await using var denied = new ExportHost(agents => agents.AddAuditExporter<SiemExporter>("siem"), gates: _ => { });
+        await using var allowed = new ExportHost(
+            agents => agents.AddAuditExporter<SiemExporter>("siem"),
+            gates: gates => gates.AuthorizeRemoveExporter = (request, _) =>
+            {
+                asked.Add(request);
+                return ValueTask.FromResult(true);
+            });
+        await denied.Store.ClaimGovernanceExportAsync(new GovernanceExportClaimRequest("siem", "w1", 1, TimeSpan.FromMinutes(1), T0));
+
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(async () => await denied.Operator.RemoveGovernanceExporterAsync("siem", "dave"));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(async () => await denied.Operator.ListGovernanceExportersAsync());
+        Assert.Single(await denied.Store.ListGovernanceExportersAsync());
+
+        Assert.False(await allowed.Operator.RemoveGovernanceExporterAsync("siem", "dave"));
+        Assert.Equal(new AgentOperatorRequest.RemoveExporter("siem", "dave"), Assert.Single(asked));
+    }
+
+    [Fact]
+    public void AddAuditExporter_RefusesADuplicateId_AndALeaseNoLongerThanTheTimeout()
+    {
+        Assert.Throws<ArgumentException>(() => new ServiceCollection().UseAgents(agents =>
+            agents.AddAuditExporter<SiemExporter>("siem").AddAuditExporter<ArchiveExporter>("siem")));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new ServiceCollection().UseAgents(agents =>
+        {
+            agents.AuditExport.LeaseDuration = agents.AuditExport.Timeout;
+            agents.AddAuditExporter<SiemExporter>("siem");
+        }));
+    }
+
+    private static void AllowEverything(AgentControlGates gates)
+    {
+        AgentTestHost.AllowEverything(gates);
+        gates.AuthorizeRemoveExporter = (_, _) => ValueTask.FromResult(true);
+    }
+
+    /// <summary>A host with UseAgents on an In-Memory store, its export pump polling every 20 ms.</summary>
+    private sealed class ExportHost : IAsyncDisposable
+    {
+        private readonly ServiceProvider _services;
+        private List<IHostedService> _started = [];
+
+        public ExportHost(Action<AgentsBuilder> configure, Action<AgentControlGates>? gates = null)
+        {
+            var services = new ServiceCollection()
+                .AddSingleton<IJobStore>(Store)
+                .AddKeyedSingleton<Sink>("siem")
+                .AddKeyedSingleton<Sink>("archive");
+            services.UseAgents(agents =>
+            {
+                agents.AuditExport.PollInterval = TimeSpan.FromMilliseconds(20);
+                (gates ?? AllowEverything)(agents.Controls);
+                configure(agents);
+            });
+            _services = services.BuildServiceProvider();
+        }
+
+        public InMemoryJobStore Store { get; } = new();
+
+        public Sink Siem => _services.GetRequiredKeyedService<Sink>("siem");
+
+        public Sink Archive => _services.GetRequiredKeyedService<Sink>("archive");
+
+        public AgentOperator Operator => new BackWaveOperator(Store).Agents(_services);
+
+        public async Task StartAsync()
+        {
+            _started = [.. _services.GetServices<IHostedService>().OfType<BackgroundService>()];
+            foreach (var service in _started)
+            {
+                await service.StartAsync(CancellationToken.None);
+            }
+        }
+
+        public async Task StopAsync()
+        {
+            foreach (var service in _started)
+            {
+                await service.StopAsync(CancellationToken.None);
+            }
+            _started = [];
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await StopAsync();
+            Siem.Release();
+            Archive.Release();
+            await _services.DisposeAsync();
+        }
+    }
+
+    /// <summary>What one exporter's sink received: every batch sent, and the records of the batches it took.</summary>
+    internal sealed class Sink
+    {
+        private readonly TaskCompletionSource _released = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _calls;
+
+        public Func<int, bool> Fails { get; set; } = _ => false;
+
+        public Func<int, bool> Hangs { get; set; } = _ => false;
+
+        public List<IReadOnlyList<GovernanceRecordRow>> Batches { get; } = [];
+
+        public ConcurrentQueue<GovernanceRecordRow> Exported { get; } = [];
+
+        public ConcurrentQueue<object> Instances { get; } = [];
+
+        public async ValueTask TakeAsync(object instance, IReadOnlyList<GovernanceRecordRow> records)
+        {
+            var call = Interlocked.Increment(ref _calls);
+            lock (Batches)
+            {
+                Batches.Add(records);
+            }
+            Instances.Enqueue(instance);
+            if (Hangs(call))
+            {
+                await _released.Task;
+            }
+            if (Fails(call))
+            {
+                throw new InvalidOperationException("The sink is down.");
+            }
+            foreach (var record in records)
+            {
+                Exported.Enqueue(record);
+            }
+        }
+
+        /// <summary>Ends every hung batch, which ignored its cancellation token.</summary>
+        public void Release() => _released.TrySetResult();
+    }
+
+    internal sealed class SiemExporter([FromKeyedServices("siem")] Sink sink) : IGovernanceAuditExporter
+    {
+        public ValueTask ExportAsync(IReadOnlyList<GovernanceRecordRow> records, CancellationToken cancellationToken) => sink.TakeAsync(this, records);
+    }
+
+    internal sealed class ArchiveExporter([FromKeyedServices("archive")] Sink sink) : IGovernanceAuditExporter
+    {
+        public ValueTask ExportAsync(IReadOnlyList<GovernanceRecordRow> records, CancellationToken cancellationToken) => sink.TakeAsync(this, records);
+    }
+}
