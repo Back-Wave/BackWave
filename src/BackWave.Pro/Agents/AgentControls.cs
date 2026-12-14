@@ -27,9 +27,10 @@ public sealed record AgentControlScope
 
     /// <summary>
     /// One node execution: the slot that runs it, and every slot that stands for it, such as its rerun and the
-    /// slots that go on from its output, in a later segment too when the run rolled over after it. Every verb but a drain also reaches each child run one of those slots
-    /// started. Once the execution ended, a drain, a disable, or a quarantine also reaches the slots that go on past
-    /// a delay or a signal wait after it; a cancel or a revoke does not, so the run goes on past that wait.
+    /// slots that go on from its output, in a later segment too when the run rolled over after it. Every verb but a
+    /// drain also reaches each child run one of those slots started. Once the execution ended, a drain, a disable,
+    /// or a quarantine also reaches the slots that go on past a delay or a signal wait after it; a cancel or a
+    /// revoke does not, so the run goes on past that wait.
     /// </summary>
     /// <param name="executionId">The execution's id, as <see cref="AgentNodeExecution.ExecutionId"/> reports it.</param>
     /// <returns>The scope.</returns>
