@@ -18,8 +18,9 @@ public static class AgentsServiceCollectionExtensions
     /// Registers the agents of this host, the <c>agent-slot</c> job that runs their nodes, the
     /// <c>agent-control-sweep</c> job that cancels the runs of a cancel control, an hourly cleanup of the
     /// controls of runs that are gone, and <see cref="IAgentClient"/>. Call it once, next to
-    /// <c>AddBackWave</c>. The host fails to start when the configured store does not keep state blobs,
-    /// index runs, keep a signal inbox, and keep controls.
+    /// <c>AddBackWave</c>, which needs no <c>UseJobs</c> or <c>UseRegistry</c> when the host runs only
+    /// agents. The host fails to start when the configured store does not keep state blobs, index runs,
+    /// keep a signal inbox, and keep controls.
     /// </summary>
     /// <param name="services">The service collection.</param>
     /// <param name="configure">Adds the agents.</param>
