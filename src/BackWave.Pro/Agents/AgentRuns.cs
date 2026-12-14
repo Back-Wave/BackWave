@@ -28,9 +28,10 @@ internal abstract record SlotWork
     /// <summary>
     /// A governed slot: it decides effect <paramref name="Effect"/> with <paramref name="Parameters"/>, which
     /// the slot <paramref name="ActionId"/> proposed, dispatches it when it is allowed, and appends the
-    /// successor that runs <paramref name="Then"/>.
+    /// successor that runs <paramref name="Then"/>. With <paramref name="Approval"/>, it first takes the answer
+    /// to the approval it asked for, times out, or waits on.
     /// </summary>
-    public sealed record Govern(Guid ActionId, string Effect, JsonElement Parameters, Route Then) : SlotWork;
+    public sealed record Govern(Guid ActionId, string Effect, JsonElement Parameters, Route Then, ApprovalWait? Approval = null) : SlotWork;
 
     /// <summary>A pass-through slot that appends the successor due at <paramref name="Until"/>.</summary>
     public sealed record Release(DateTimeOffset Until, Route Then) : SlotWork;
@@ -48,6 +49,9 @@ internal abstract record SlotWork
     /// </summary>
     public sealed record NoOp : SlotWork;
 }
+
+/// <summary>The approval a governed slot waits for: the answer to <paramref name="ActionHash"/>, until <paramref name="Deadline"/>.</summary>
+internal sealed record ApprovalWait(string ActionHash, DateTimeOffset Deadline);
 
 /// <summary>The decisions of an agent run, as pure functions of committed data.</summary>
 internal static class AgentRuns
@@ -77,6 +81,8 @@ internal static class AgentRuns
             (_, null, SlotOutput.Held h) => new SlotWork.Wait(h.WaitKey, h.Deadline, h.Then),
             (var proposer, null, SlotOutput.Proposed p) => new SlotWork.Govern(proposer.Value, p.Effect, p.Parameters, p.Then),
             (_, null, SlotOutput.Governed g) => new SlotWork.RunNode(g.Then.Node, g.Then.State, After: g),
+            (_, null, SlotOutput.AwaitingApproval a) => new SlotWork.Govern(
+                a.ActionId, a.Effect, a.Parameters, a.Then, new ApprovalWait(a.ActionHash, a.Deadline)),
             (_, null, SlotOutput.Paused p) => Resolve(slot with { Parent = p.From }, seed, startNode, p.Resume),
             (_, null, SlotOutput.Completed or SlotOutput.Failed or SlotOutput.Ended or null) => new SlotWork.NoOp(),
             (var fork, null, SlotOutput.Forked f) => new SlotWork.RunNode(f.Then.Node, f.Then.State, fork, [.. f.Branches.Select(b => b.Name)]),
@@ -127,7 +133,8 @@ internal static class AgentRuns
     /// <summary>True when a slot's committed output carries the run on to the slot it appended.</summary>
     public static bool CarriesTheRunOn(SlotOutput? output)
         => output is SlotOutput.Continued or SlotOutput.FannedOut or SlotOutput.Delayed or SlotOutput.Forked or SlotOutput.Released
-            or SlotOutput.Suspended or SlotOutput.Held or SlotOutput.Paused or SlotOutput.Proposed or SlotOutput.Governed;
+            or SlotOutput.Suspended or SlotOutput.Held or SlotOutput.Paused or SlotOutput.Proposed or SlotOutput.Governed
+            or SlotOutput.AwaitingApproval;
 
     /// <summary>The one successor of <paramref name="slotId"/>, due at <paramref name="due"/>, gated on its success, with a lineage id.</summary>
     public static NewJob Successor(Guid slotId, ReadOnlySpan<byte> rawSeed, string queue, JobTags tags, DateTimeOffset due)
@@ -268,6 +275,9 @@ internal static class AgentRuns
                 case SlotOutput.Governed g:
                     state = g.Then.State;
                     break;
+                case SlotOutput.AwaitingApproval a:
+                    state = a.Then.State;
+                    break;
                 case SlotOutput.Forked f:
                     foreach (var branch in f.Branches)
                     {
@@ -304,9 +314,14 @@ internal static class AgentRuns
                 => (AgentRunStatus.Waiting, null, HeldBy(paused.Reason)),
             (JobState.Scheduled, null) when work is SlotWork.Wait waiting && parentOutput is SlotOutput.Held && last.Attempt == 0 && last.DueTime > now
                 => (AgentRunStatus.Waiting, null, new AgentWait(AgentWaitReason.Signal, waiting.Deadline, waiting.WaitKey)),
+            (JobState.Scheduled, null) when parentOutput is SlotOutput.AwaitingApproval asked && last.Attempt == 0 && last.DueTime > now
+                => (AgentRunStatus.Waiting, null, new AgentWait(AgentWaitReason.Approval, asked.Deadline, Approvals.WaitKey(asked.ActionHash))
+                {
+                    Approval = new AgentPendingApproval(asked.ActionId, asked.Effect, asked.ActionHash, asked.Parameters),
+                }),
             _ => (AgentRunStatus.Running, null, null),
         };
-        if (wait is { Reason: AgentWaitReason.Signal }
+        if (wait is { Reason: AgentWaitReason.Signal or AgentWaitReason.Approval }
             && AgentControlRules.HoldOf(ControlPoint.NodeStart, Subject(seed, last.JobId, current.Payload.Parent, PassedThrough(slots, current.Payload.Parent)), active)
                 is { } hold)
         {

@@ -40,6 +40,11 @@ public sealed class AgentApprovalTests
         return run.Wait!.Approval!;
     }
 
+    private static void AssertSamePending(AgentPendingApproval expected, AgentPendingApproval actual)
+        => Assert.Equal(
+            (expected.ActionId, expected.Effect, expected.ActionHash, expected.Parameters.GetRawText()),
+            (actual.ActionId, actual.Effect, actual.ActionHash, actual.Parameters.GetRawText()));
+
     private static async Task<AgentRun> FinishAsync(AgentTestHost host, Guid runId)
     {
         await host.DrainAsync();
@@ -99,7 +104,7 @@ public sealed class AgentApprovalTests
         Assert.Equal(AgentApprovalResult.NotPending, await host.Agents.ApproveAsync(runId, changed, "bob"));
         await host.DrainAsync();
 
-        Assert.Equal(approval, await PendingAsync(host, runId));
+        AssertSamePending(approval, await PendingAsync(host, runId));
         Assert.Empty(await SignalsAsync(host, runId));
         Assert.Single(await DecisionsAsync(host, runId));
         Assert.Empty(host.Ledger.Calls);
@@ -134,7 +139,7 @@ public sealed class AgentApprovalTests
         Assert.NotEqual(first.ActionHash, second.ActionHash);
         Assert.Equal(AgentApprovalResult.NotPending, await host.Agents.ApproveAsync(runId, first.ActionHash, "bob"));
         await host.DrainAsync();
-        Assert.Equal(second, await PendingAsync(host, runId));
+        AssertSamePending(second, await PendingAsync(host, runId));
         Assert.Single(host.Ledger.Calls);
 
         Assert.Equal(AgentApprovalResult.Posted, await host.Agents.ApproveAsync(runId, second.ActionHash, "bob"));
@@ -219,12 +224,14 @@ public sealed class AgentApprovalTests
         Assert.Equal(AgentApprovalResult.Ineligible, await host.Agents.ApproveAsync(runId, approval.ActionHash, "ann"));
         await host.DrainAsync();
 
-        Assert.Equal(approval, await PendingAsync(host, runId));
+        AssertSamePending(approval, await PendingAsync(host, runId));
         Assert.Empty(await SignalsAsync(host, runId));
         Assert.Single(await DecisionsAsync(host, runId));
+        var request = Assert.Single(asked);
         Assert.Equal(
-            new AgentApproverRequest(runId, approval.ActionId, "payments.refund", approval.ActionHash, "ann", "ann", "ticket-9", ScopeAttributes.Empty),
-            Assert.Single(asked));
+            new AgentApproverRequest(runId, approval.ActionId, "payments.refund", approval.ActionHash, "ann", "ann", "ticket-9", request.Attributes),
+            request);
+        Assert.Empty(request.Attributes);
 
         Assert.Equal(AgentApprovalResult.Posted, await host.Agents.ApproveAsync(runId, approval.ActionHash, "bob"));
         var run = await FinishAsync(host, runId);

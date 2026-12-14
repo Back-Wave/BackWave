@@ -62,6 +62,7 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog)
             var dueAt = parentOutput switch
             {
                 SlotOutput.Held held => held.Deadline ?? DateTimeOffset.MaxValue,
+                SlotOutput.AwaitingApproval asked => asked.Deadline,
                 SlotOutput.Released released => released.Until,
                 SlotOutput.Paused => DateTimeOffset.MaxValue,
                 _ => (DateTimeOffset?)null,

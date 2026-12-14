@@ -396,8 +396,10 @@ public sealed class AgentEffectTests
         Assert.Equal("succeeded refund-2", OutcomeOf(raw));
         var typedDecision = Assert.Single(await RecordsAsync(host, typedRun, GovernanceRecordKind.EffectDecision));
         var rawDecision = Assert.Single(await RecordsAsync(host, rawRun, GovernanceRecordKind.EffectDecision));
-        Assert.Equal(typedDecision.ActionHash, rawDecision.ActionHash);
         Assert.NotEqual(typedDecision.ActionId, rawDecision.ActionId);
+        var canonical = JsonDocument.Parse("""{"amount":40,"orderId":"order-7"}""").RootElement;
+        Assert.Equal(EffectRules.ActionHash(typedDecision.ActionId!.Value, "payments.refund", canonical), typedDecision.ActionHash);
+        Assert.Equal(EffectRules.ActionHash(rawDecision.ActionId!.Value, "payments.refund", canonical), rawDecision.ActionHash);
     }
 
     [Fact]

@@ -38,8 +38,8 @@ internal abstract record EffectParse
     {
     }
 
-    /// <summary>The parsed effect, its members as the contract serializes them, and its action hash.</summary>
-    public sealed record Parsed(object Effect, JsonElement Parameters, string ActionHash) : EffectParse;
+    /// <summary>The parsed effect and its members as the contract serializes them.</summary>
+    public sealed record Parsed(object Effect, JsonElement Parameters) : EffectParse;
 
     /// <summary>The proposal does not parse into the effect, for <paramref name="Reason"/>.</summary>
     public sealed record Invalid(string Code, string Reason) : EffectParse;
@@ -106,7 +106,7 @@ internal sealed class EffectRegistration<TEffect, TResult>(Func<IServiceProvider
         {
             return new EffectParse.Invalid("invalid-parameters", $"The parameters of effect '{Name}' do not parse: member '{missing}' is missing.");
         }
-        return new EffectParse.Parsed(effect, canonical, EffectRules.ActionHash(Name, canonical));
+        return new EffectParse.Parsed(effect, canonical);
     }
 
     public override EffectRequest Typed(EffectRequest request, object effect) => new EffectRequest<TEffect>(request, (TEffect)effect);

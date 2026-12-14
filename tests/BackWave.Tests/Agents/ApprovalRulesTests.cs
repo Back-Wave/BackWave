@@ -37,8 +37,8 @@ public sealed class ApprovalRulesTests
         const string input = """{"\u20ac":"Euro Sign","\r":"Carriage Return","\ufb33":"Hebrew Letter Dalet With Dagesh","1":"One","\ud83d\ude00":"Emoji: Grinning Face","\u0080":"Control","\u00f6":"Latin Small Letter O With Diaeresis","z":{"b":1,"a":[{"d":1,"c":2}]}}""";
 
         Assert.Equal(
-            "{\"\\r\":\"Carriage Return\",\"1\":\"One\",\"\u0080\":\"Control\",\"ö\":\"Latin Small Letter O With Diaeresis\",\"€\":\"Euro Sign\"," +
-            "\"\U0001F600\":\"Emoji: Grinning Face\",\"\ufb33\":\"Hebrew Letter Dalet With Dagesh\",\"z\":{\"a\":[{\"c\":2,\"d\":1}],\"b\":1}}",
+            "{\"\\r\":\"Carriage Return\",\"1\":\"One\",\"z\":{\"a\":[{\"c\":2,\"d\":1}],\"b\":1},\"\u0080\":\"Control\",\"ö\":\"Latin Small Letter O With Diaeresis\",\"€\":\"Euro Sign\"," +
+            "\"\U0001F600\":\"Emoji: Grinning Face\",\"\ufb33\":\"Hebrew Letter Dalet With Dagesh\"}",
             Canonical(input));
     }
 
@@ -162,6 +162,7 @@ public sealed class ApprovalRulesTests
         { "only a constraint asks for it", GovernanceDecision.Deny, "no-policy" },
         { "a constraint asks for it on top of an allow", GovernanceDecision.RequireApproval, "approval-required" },
         { "an approval no check asked for", GovernanceDecision.Allow, "allowed" },
+        { "a rejection no check asked for", GovernanceDecision.Deny, "approval-rejected" },
     };
 
     [Theory]
@@ -187,6 +188,7 @@ public sealed class ApprovalRulesTests
             "only a constraint asks for it" => Evaluation(new ApprovalEvidence.None(), policies: [], constraints: [NeedsApproval]),
             "a constraint asks for it on top of an allow" => Evaluation(new ApprovalEvidence.None(), policies: [allow], constraints: [NeedsApproval]),
             "an approval no check asked for" => Evaluation(approved, policies: [allow]),
+            "a rejection no check asked for" => Evaluation(new ApprovalEvidence.Rejected(ApprovalId, Hash, "carol", "shipped"), policies: [allow]),
             _ => throw new ArgumentOutOfRangeException(nameof(row)),
         };
 

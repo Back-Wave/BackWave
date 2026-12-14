@@ -23,6 +23,7 @@ namespace BackWave.Pro.Agents;
 [JsonDerivedType(typeof(Paused), "paused")]
 [JsonDerivedType(typeof(Proposed), "proposed")]
 [JsonDerivedType(typeof(Governed), "governed")]
+[JsonDerivedType(typeof(AwaitingApproval), "awaitingApproval")]
 internal abstract record SlotOutput
 {
     /// <summary><paramref name="Node"/> continued the run at <paramref name="Next"/> with the state at <paramref name="State"/>.</summary>
@@ -68,6 +69,15 @@ internal abstract record SlotOutput
     /// <paramref name="Then"/>.
     /// </summary>
     public sealed record Governed(string Effect, Guid ActionId, EffectVerdict Verdict, string? Reason, StateAddress? Result, Route Then) : SlotOutput;
+
+    /// <summary>
+    /// A governed slot asked for, or still waits for, the approval of effect <paramref name="Effect"/> of action
+    /// <paramref name="ActionId"/>, with <paramref name="Parameters"/> as it parsed them and action hash
+    /// <paramref name="ActionHash"/>. The slot after it waits for the answer until <paramref name="Deadline"/>,
+    /// decides again, and then <paramref name="Then"/> runs.
+    /// </summary>
+    public sealed record AwaitingApproval(
+        string Effect, Guid ActionId, JsonElement Parameters, string ActionHash, DateTimeOffset Deadline, Route Then) : SlotOutput;
 
     /// <summary>A control ended the run here, before the slot ran its node, for <paramref name="Reasons"/>.</summary>
     public sealed record Ended(RunEnd End, IReadOnlyList<string> Reasons) : SlotOutput;

@@ -15,13 +15,17 @@ internal sealed partial class AgentSlotRunner
 
     /// <summary>
     /// Decides and dispatches the governed effect a node proposed, in this order. An earlier Allow of the same
-    /// action that recorded no outcome gets an OutcomeUnknown record. The proposal is parsed and evaluated,
-    /// and the decision is recorded only while this attempt is live and the controls it read are current;
-    /// when they moved, it reads them again and decides again. An allowed effect is dispatched with the
+    /// action that recorded no outcome gets an OutcomeUnknown record. A slot that waits for an approval takes
+    /// the answer that a slot of the action took before, or asks the signal inbox: it takes the answer, times
+    /// out, or holds until the answer or the deadline. The proposal is parsed and evaluated, with the answer,
+    /// and the decision is recorded only while this attempt is live, the controls it read are current, and no
+    /// other action used its approval; when the controls moved, it reads them again and decides again, and
+    /// when the approval was used, it decides again without it. An allowed effect is dispatched with the
     /// action's idempotency key, its Outcome record is written even when the attempt is cancelled by then, its
     /// result is stored, and the output names the result. A denied effect is Unknown when an earlier attempt
-    /// was allowed to dispatch it. A held effect pauses the run, so the lift runs this step again. Every case
-    /// but the hold appends the successor that runs the node after the effect.
+    /// was allowed to dispatch it. A held effect pauses the run, so the lift runs this step again. An effect
+    /// that requires an approval hands the wait to its successor, with the deadline counted from the decision.
+    /// Every case but the hold appends the due-now successor.
     /// </summary>
     private async ValueTask GovernAsync(
         GovernedSlot slot, SlotWork.Govern govern, ControlSet controls, ControlSubject subject, CancellationToken cancellationToken)
@@ -34,13 +38,28 @@ internal sealed partial class AgentSlotRunner
         var parse = registration?.Parse(govern.Parameters, slot.Agent)
             ?? new EffectParse.Invalid("unknown-effect", $"No effect named '{govern.Effect}' is registered with UseGovernance.");
         var parsed = parse as EffectParse.Parsed;
+        var actionHash = parsed is null ? null : EffectRules.ActionHash(govern.ActionId, govern.Effect, parsed.Parameters);
+
+        ApprovalEvidence approval = new ApprovalEvidence.None();
+        if (govern.Approval is { } wait)
+        {
+            if (await AnswerOfAsync(slot, govern, wait, cancellationToken).ConfigureAwait(false) is not { } answer)
+            {
+                return;
+            }
+            approval = answer;
+        }
 
         PolicyVerdict verdict;
         GovernanceRecord decision;
+        DateTimeOffset decidedAt;
         for (var round = 1; ; round++)
         {
             var now = clock.GetUtcNow();
-            var request = parsed is null ? null : registration!.Typed(Request(seed, context, govern, registration, parsed, now), parsed.Effect);
+            var approver = (approval as ApprovalEvidence.Approved)?.Approver;
+            var request = parsed is null
+                ? null
+                : registration!.Typed(Request(seed, context, govern, registration, parsed, now) with { Approver = approver }, parsed.Effect);
             var atDispatch = AgentControlRules.Decide(ControlPoint.Dispatch, subject, controls.Active);
             var external = request is null ? ExternalResult.NotConfigured
                 : EffectRules.ControlDenials(atDispatch, registration!.Requires).Count > 0 ? new ExternalResult.NotAsked()
@@ -55,20 +74,22 @@ internal sealed partial class AgentSlotRunner
                 request is null ? [] : registration!.Policies(request, parsed!.Effect),
                 request is null ? [] : [.. catalog.Governance.Constraints.Select(c => new NamedCheck(c.Name, () => c.Check(request)))],
                 external,
-                parsed?.ActionHash,
-                new ApprovalEvidence.None()));
+                actionHash,
+                approval));
             decision = AgentGovernance.EffectDecision(
-                seed, slot.WorkflowId, context.JobId, context.Attempt, govern.ActionId, govern.Effect, parsed?.ActionHash, controls.Epoch, verdict,
+                seed, slot.WorkflowId, context.JobId, context.Attempt, govern.ActionId, govern.Effect, actionHash, controls.Epoch, verdict,
                 store.Bounds.MaxGovernanceDetailBytes);
-            var written = await audit.RecordDecisionAsync(decision, clock.GetUtcNow(), cancellationToken: cancellationToken).ConfigureAwait(false);
+            decidedAt = clock.GetUtcNow();
+            var written = await audit.RecordDecisionAsync(decision, decidedAt, cancellationToken: cancellationToken).ConfigureAwait(false);
             if (written == GovernanceWriteResult.Recorded)
             {
                 break;
             }
             if (written == GovernanceWriteResult.AlreadyRecorded)
             {
-                decision = (await audit.ListGovernanceRecordsAsync(new GovernanceRecordQuery { RecordId = decision.RecordId, Limit = 1 }, cancellationToken)
-                    .ConfigureAwait(false)).Single().Record;
+                var recorded = (await audit.ListGovernanceRecordsAsync(new GovernanceRecordQuery { RecordId = decision.RecordId, Limit = 1 }, cancellationToken)
+                    .ConfigureAwait(false)).Single();
+                (decision, decidedAt) = (recorded.Record, recorded.RecordedAt);
                 verdict = AgentGovernance.VerdictOf(decision);
                 break;
             }
@@ -76,6 +97,11 @@ internal sealed partial class AgentSlotRunner
             {
                 throw new InvalidOperationException(
                     $"Agent run {seed.RunId}: governed slot {context.JobId} attempt {context.Attempt} is not live, so it dispatches nothing.");
+            }
+            if (written == GovernanceWriteResult.ApprovalUsed)
+            {
+                approval = new ApprovalEvidence.Used(verdict.ApprovalId!.Value);
+                continue;
             }
             if (round == MaxDecisions)
             {
@@ -85,7 +111,7 @@ internal sealed partial class AgentSlotRunner
             controls = await AgentControlSnapshot.For((IAgentControlStore)store).ReadAsync(clock, fresh: true, cancellationToken).ConfigureAwait(false);
         }
 
-        SlotOutput.Governed output;
+        SlotOutput output;
         switch (verdict.Decision)
         {
             case GovernanceDecision.Held:
@@ -114,6 +140,10 @@ internal sealed partial class AgentSlotRunner
                 var address = await PutStateAsync(slot.Blobs, seed, slot.WorkflowId, result, cancellationToken).ConfigureAwait(false);
                 output = new SlotOutput.Governed(govern.Effect, govern.ActionId, EffectVerdict.Succeeded, null, address, govern.Then);
                 break;
+            case GovernanceDecision.RequireApproval:
+                output = new SlotOutput.AwaitingApproval(
+                    govern.Effect, govern.ActionId, parsed!.Parameters, actionHash!, decidedAt + catalog.Governance.ApprovalTimeout, govern.Then);
+                break;
             default:
                 output = mayHaveHappened
                     ? new SlotOutput.Governed(
@@ -123,11 +153,54 @@ internal sealed partial class AgentSlotRunner
                     : new SlotOutput.Governed(govern.Effect, govern.ActionId, EffectVerdict.Denied, verdict.Reason, null, govern.Then);
                 break;
         }
-        context.SetOutput<SlotOutput>(output, AgentJson.Default.SlotOutput);
+        context.SetOutput(output, AgentJson.Default.SlotOutput);
         var appendedAt = clock.GetUtcNow();
         await AppendAsync(
             store, seed, slot.WorkflowId, context, [AgentRuns.Successor(context.JobId, slot.RawSeed, catalog.Queue, slot.Tags, appendedAt)], appendedAt,
             cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// The answer to the approval <paramref name="wait"/> names: the one a slot of the action took before, else
+    /// the one this slot takes from the inbox, or Expired at the deadline. Null when the slot is done instead:
+    /// it holds, for a control or until the answer or the deadline, or the run ended.
+    /// </summary>
+    private async ValueTask<ApprovalEvidence?> AnswerOfAsync(
+        GovernedSlot slot, SlotWork.Govern govern, ApprovalWait wait, CancellationToken cancellationToken)
+    {
+        var (store, context, clock) = (slot.Store, slot.Context, slot.Clock);
+        var inbox = (ISignalInboxStore)store;
+        var taken = Approvals.Taken(await inbox.ListSignalsAsync(slot.WorkflowId, cancellationToken).ConfigureAwait(false), wait.ActionHash);
+        if (taken is not ApprovalEvidence.None)
+        {
+            return taken;
+        }
+        var decided = await inbox.DecideAsync(
+            new WaitRequest
+            {
+                WorkflowId = slot.WorkflowId,
+                SlotId = context.JobId,
+                WaitKey = Approvals.WaitKey(wait.ActionHash),
+                Successor = AgentRuns.Successor(context.JobId, slot.RawSeed, catalog.Queue, slot.Tags, wait.Deadline),
+                Deadline = wait.Deadline,
+            },
+            clock.GetUtcNow(), cancellationToken).ConfigureAwait(false);
+        if (await HeldAsync(store, slot.Seed, slot.Slot, slot.ParentOutput, context, decided, clock, cancellationToken).ConfigureAwait(false))
+        {
+            return null;
+        }
+        switch (decided)
+        {
+            case WaitDecision.Claimed claimed:
+                return Approvals.Of(claimed.Signal, wait.ActionHash);
+            case WaitDecision.TimedOut:
+                return new ApprovalEvidence.Expired();
+            default:
+                context.SetOutput<SlotOutput>(
+                    new SlotOutput.AwaitingApproval(govern.Effect, govern.ActionId, govern.Parameters, wait.ActionHash, wait.Deadline, govern.Then),
+                    AgentJson.Default.SlotOutput);
+                return null;
+        }
     }
 
     /// <summary>

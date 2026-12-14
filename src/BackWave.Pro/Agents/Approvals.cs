@@ -1,3 +1,4 @@
+using System.Text.Json;
 using BackWave.Storage;
 
 namespace BackWave.Pro.Agents;
@@ -25,16 +26,66 @@ internal abstract record ApprovalEvidence
     public sealed record Used(Guid ApprovalId) : ApprovalEvidence;
 }
 
+/// <summary>An approver's answer, as the approval signal carries it.</summary>
+internal sealed record ApprovalAnswer(bool Approved, string Approver, string? Reason);
+
 /// <summary>The rules of approvals, as pure functions of committed data.</summary>
 internal static class Approvals
 {
-    public static string WaitKey(string actionHash) => throw new NotSupportedException();
+    private const string WaitKeyPrefix = "approval:";
 
-    public static GovernanceRecord? Pending(IReadOnlyList<GovernanceRecord> runDecisions, string actionHash) => throw new NotSupportedException();
+    /// <summary>The wait key, and the dedupe key, of the approval of <paramref name="actionHash"/>.</summary>
+    public static string WaitKey(string actionHash) => WaitKeyPrefix + actionHash;
 
-    public static ApprovalEvidence Taken(IReadOnlyList<InboxSignal> signals, string actionHash) => throw new NotSupportedException();
+    /// <summary>True when <paramref name="text"/> has the form of an action hash: 64 lower-case hex characters.</summary>
+    public static bool IsActionHash(string? text) => text is { Length: 64 } && text.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f');
 
-    public static ApprovalEvidence Of(InboxSignal signal, string actionHash) => throw new NotSupportedException();
+    /// <summary>
+    /// The decision that asked for the approval of <paramref name="actionHash"/>, from a run's decisions in
+    /// sequence order, while it waits: no Allow or Deny of its action came after it. Null when none waits.
+    /// </summary>
+    public static GovernanceRecord? Pending(IReadOnlyList<GovernanceRecord> runDecisions, string actionHash)
+    {
+        var at = runDecisions
+            .Select((record, index) => (record, index))
+            .LastOrDefault(r => r.record is { Decision: GovernanceDecision.RequireApproval } && r.record.ActionHash == actionHash);
+        return at.record is { } request
+            && !runDecisions.Skip(at.index + 1).Any(r => r.ActionId == request.ActionId && r.Decision is GovernanceDecision.Allow or GovernanceDecision.Deny)
+                ? request
+                : null;
+    }
 
-    public static byte[] Answer(bool approved, string approver, string? reason) => throw new NotSupportedException();
+    /// <summary>
+    /// The answer to the approval of <paramref name="actionHash"/> that a slot took, whichever slot of the action
+    /// took it, or None. The hash names the action, so an answer taken by an earlier execution of the action
+    /// counts for every later one.
+    /// </summary>
+    public static ApprovalEvidence Taken(IReadOnlyList<InboxSignal> signals, string actionHash)
+        => signals.FirstOrDefault(s => s.WaitKey == WaitKey(actionHash) && s.Disposition == SignalDisposition.Consumed) is { } signal
+            ? Of(signal, actionHash)
+            : new ApprovalEvidence.None();
+
+    /// <summary>The answer <paramref name="signal"/> carries for <paramref name="actionHash"/>. An answer that does not parse rejects.</summary>
+    public static ApprovalEvidence Of(InboxSignal signal, string actionHash)
+    {
+        ApprovalAnswer? answer;
+        try
+        {
+            answer = JsonSerializer.Deserialize(signal.Payload.Span, AgentJson.Default.ApprovalAnswer);
+        }
+        catch (JsonException)
+        {
+            answer = null;
+        }
+        return answer switch
+        {
+            { Approved: true } => new ApprovalEvidence.Approved(signal.SignalId, actionHash, answer.Approver),
+            { } rejected => new ApprovalEvidence.Rejected(signal.SignalId, actionHash, rejected.Approver, rejected.Reason ?? "no reason given"),
+            null => new ApprovalEvidence.Rejected(signal.SignalId, actionHash, signal.Sender ?? "", "the answer does not parse"),
+        };
+    }
+
+    /// <summary>The payload of an approver's answer.</summary>
+    public static byte[] Answer(bool approved, string approver, string? reason)
+        => JsonSerializer.SerializeToUtf8Bytes(new ApprovalAnswer(approved, approver, reason), AgentJson.Default.ApprovalAnswer);
 }

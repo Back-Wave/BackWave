@@ -535,11 +535,104 @@ internal sealed class AgentClient(
     }
 
     public ValueTask<AgentApprovalResult> ApproveAsync(Guid runId, string actionHash, string approver, CancellationToken cancellationToken = default)
-        => throw new NotSupportedException("Approvals are not built yet.");
+        => AnswerAsync(runId, actionHash, approver, reason: null, cancellationToken);
 
     public ValueTask<AgentApprovalResult> RejectAsync(
         Guid runId, string actionHash, string approver, string reason, CancellationToken cancellationToken = default)
-        => throw new NotSupportedException("Approvals are not built yet.");
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(reason);
+        return AnswerAsync(runId, actionHash, approver, reason, cancellationToken);
+    }
+
+    /// <summary>
+    /// Posts an approver's answer to the run's pending approval of <paramref name="actionHash"/>, as the signal
+    /// its governed slot waits for: an approval when <paramref name="reason"/> is null, else a rejection. The
+    /// answer's wait key is its dedupe key, so the first answer counts.
+    /// </summary>
+    private async ValueTask<AgentApprovalResult> AnswerAsync(
+        Guid runId, string actionHash, string approver, string? reason, CancellationToken cancellationToken)
+    {
+        if (!Approvals.IsActionHash(actionHash))
+        {
+            throw new ArgumentException("An action hash is 64 lower-case hex characters.", nameof(actionHash));
+        }
+        ArgumentException.ThrowIfNullOrEmpty(approver);
+        if (approver.Length > store.Bounds.MaxGovernanceTextLength)
+        {
+            throw new ArgumentException(
+                $"The approver is {approver.Length} characters, more than the store's MaxGovernanceTextLength bound of {store.Bounds.MaxGovernanceTextLength}.",
+                nameof(approver));
+        }
+        if (!AgentCatalog.HasCapabilities(store))
+        {
+            throw AgentCatalog.MissingCapability(store);
+        }
+        if (await store.GetWorkflowAsync(runId, cancellationToken).ConfigureAwait(false) is not { } graph)
+        {
+            return AgentApprovalResult.RunEnded;
+        }
+        var (_, seed) = AgentRuns.Root(graph) ?? throw new InvalidOperationException($"Workflow {runId} is not an agent run, so it takes no approval.");
+        if (Approvals.Pending(await RunDecisionsAsync(runId, cancellationToken).ConfigureAwait(false), actionHash) is not { } pending)
+        {
+            return AgentApprovalResult.NotPending;
+        }
+        var controls = await ((IAgentControlStore)store).ReadControlsAsync(cancellationToken).ConfigureAwait(false);
+        if (AgentControlRules.Decide(ControlPoint.SignalAccept, AgentRuns.Subject(seed, null, null), controls.Active).Mode == AgentControlMode.Cancel)
+        {
+            return AgentApprovalResult.Refused;
+        }
+        if (catalog.Governance.CheckApprover is { } check
+            && !await check(
+                new AgentApproverRequest(
+                    runId, pending.ActionId!.Value, pending.Effect!, actionHash, approver, seed.Principal, seed.Subject,
+                    ScopeAttributes.FromSeed(seed.Attributes)),
+                cancellationToken).ConfigureAwait(false))
+        {
+            return AgentApprovalResult.Ineligible;
+        }
+        var now = clock.GetUtcNow();
+        var key = Approvals.WaitKey(actionHash);
+        var posted = await ((ISignalInboxStore)store).PostSignalAsync(
+            new SignalPost
+            {
+                RunId = runId,
+                WorkflowId = runId,
+                SignalId = Guid.NewGuid(),
+                WaitKey = key,
+                DedupeKey = key,
+                Payload = Approvals.Answer(reason is null, approver, reason),
+                Sender = approver,
+                ExpiresAt = now + catalog.SignalRetention,
+            },
+            now, cancellationToken: cancellationToken).ConfigureAwait(false);
+        return posted switch
+        {
+            SignalPostResult.Posted => AgentApprovalResult.Posted,
+            SignalPostResult.AlreadyPresent => AgentApprovalResult.AlreadyPresent,
+            SignalPostResult.Conflict => AgentApprovalResult.Conflict,
+            SignalPostResult.InboxFull => AgentApprovalResult.InboxFull,
+            SignalPostResult.RunEnded => AgentApprovalResult.RunEnded,
+            _ => throw new InvalidOperationException($"Posting an approval to agent run {runId} returned {posted}."),
+        };
+    }
+
+    /// <summary>Every effect decision of run <paramref name="runId"/>, in sequence order.</summary>
+    private async ValueTask<IReadOnlyList<GovernanceRecord>> RunDecisionsAsync(Guid runId, CancellationToken cancellationToken)
+    {
+        var audit = (IGovernanceAuditStore)store;
+        var decisions = new List<GovernanceRecord>();
+        var query = new GovernanceRecordQuery { RunId = runId, Kind = GovernanceRecordKind.EffectDecision, Limit = store.Bounds.MaxMonitorPageSize };
+        while (true)
+        {
+            var page = await audit.ListGovernanceRecordsAsync(query, cancellationToken).ConfigureAwait(false);
+            decisions.AddRange(page.Select(row => row.Record));
+            if (page.Count < query.Limit)
+            {
+                return decisions;
+            }
+            query = query with { After = page[^1].Sequence };
+        }
+    }
 
     public async ValueTask<AgentRun> WaitAsync(Guid runId, TimeSpan? pollInterval = null, CancellationToken cancellationToken = default)
     {

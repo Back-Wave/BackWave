@@ -119,6 +119,7 @@ internal static class AgentGovernance
         Decision = verdict.Decision,
         ReasonCode = verdict.ReasonCode,
         ActionHash = actionHash,
+        ApprovalId = verdict.ApprovalId,
         ControlEpoch = epoch,
         Detail = Detail(verdict, maxDetailBytes),
     };
@@ -203,7 +204,7 @@ internal static class AgentGovernance
             using var document = JsonDocument.Parse(detail);
             reason = document.RootElement.TryGetProperty("reason", out var text) ? text.GetString() ?? reason : reason;
         }
-        return new PolicyVerdict(decision.Decision!.Value, decision.ReasonCode ?? "", reason, decision.Capability, decision.RelatedId, []);
+        return new PolicyVerdict(decision.Decision!.Value, decision.ReasonCode ?? "", reason, decision.Capability, decision.RelatedId, [], decision.ApprovalId);
     }
 
     /// <summary>
