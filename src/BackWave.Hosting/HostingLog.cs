@@ -52,8 +52,9 @@ internal static partial class HostingLog
         ILogger logger, string worker_group, int group_claim, int max_claim_batch, int pool_size,
         int store_max_claim_batch);
 
-    // Debug, because the group is stopping cleanly: the stop cancelled a store call and the store reported it
-    // as a provider error. Logged so a real fault that lands at the same moment still leaves a trace.
+    // Debug, because the group is stopping cleanly: the stop cancelled a store call and the store reported a
+    // provider error, as the fault itself or inside its cancellation. Logged so a real fault that lands at the
+    // same moment still leaves a trace.
     [LoggerMessage(EventId = 2007, Level = LogLevel.Debug,
         Message = "BackWave Worker Group '{worker_group}' is stopping, and the stop cut a store call short.")]
     internal static partial void StopCutStoreCallShort(ILogger logger, string worker_group, Exception exception);

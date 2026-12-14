@@ -508,10 +508,19 @@ internal sealed class WorkerGroupService(
                     // halt call site in ExecuteAsync, which stops this group exactly as it does today.
                     throw;
                 }
-                catch (Exception exception) when (
-                    exception is not OperationCanceledException && ReferenceEquals(exception, _cutStoreFault))
+                catch (Exception exception) when (ReferenceEquals(exception, _cutStoreFault))
                 {
-                    HostingLog.StopCutStoreCallShort(logger, options.Name, exception);
+                    // Ahead of the transient catch, because a store can report the cut call as a cancellation
+                    // that wraps a transient provider fault, such as SQLite's busy wait.
+                    if (exception is not OperationCanceledException
+                        || exception.InnerException is { } and not OperationCanceledException)
+                    {
+                        HostingLog.StopCutStoreCallShort(logger, options.Name, exception);
+                    }
+                    if (exception is OperationCanceledException)
+                    {
+                        throw;
+                    }
                     throw new OperationCanceledException("The stop cut a store call short.", exception, stoppingToken);
                 }
                 catch (Exception exception) when (IsTransientStoreFault(exception))
