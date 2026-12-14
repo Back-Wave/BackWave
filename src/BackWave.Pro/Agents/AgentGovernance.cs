@@ -59,6 +59,9 @@ public sealed record GovernanceAccess
 /// <summary>The detail of a bound-exceeded <see cref="GovernanceRecordKind.BudgetEvent"/> record.</summary>
 internal sealed record BoundExceededDetail(string Unit, long? Bound, long Actual, string Reason);
 
+/// <summary>The detail of an actual-unreadable <see cref="GovernanceRecordKind.BudgetEvent"/> record.</summary>
+internal sealed record ActualUnreadableDetail(string Unit, long? Bound, string Reason);
+
 /// <summary>The detail of a budget-set <see cref="GovernanceRecordKind.BudgetEvent"/> record.</summary>
 internal sealed record BudgetSetDetail(string Budget, string Mode, long Limit, string Reason);
 
@@ -176,17 +179,29 @@ internal static class AgentGovernance
     /// dispatch spent <paramref name="actual"/>, more than its <paramref name="bound"/> of <paramref name="unit"/>.
     /// Its id comes from the decision's execution and attempt, so a retry writes one record.
     /// </summary>
-    public static GovernanceRecord BoundExceeded(GovernanceRecord decision, string unit, long? bound, long actual) => decision with
+    public static GovernanceRecord BoundExceeded(GovernanceRecord decision, string unit, long? bound, long actual) => BudgetEventOf(
+        decision, "bound-exceeded", JsonSerializer.SerializeToUtf8Bytes(
+            new BoundExceededDetail(unit, bound, actual, $"The dispatch spent {actual} {unit}, more than its bound of {bound}."),
+            AgentJson.Default.BoundExceededDetail));
+
+    /// <summary>
+    /// The <see cref="GovernanceRecordKind.BudgetEvent"/> record of the allowed <paramref name="decision"/>, whose
+    /// dispatch succeeded but whose actual could not be read, so it was charged its <paramref name="bound"/>.
+    /// It takes the id <see cref="BoundExceeded"/> would, as one dispatch writes only one of them.
+    /// </summary>
+    public static GovernanceRecord ActualUnreadable(GovernanceRecord decision, string unit, long? bound, string reason) => BudgetEventOf(
+        decision, BudgetRules.ActualUnreadableCode, JsonSerializer.SerializeToUtf8Bytes(
+            new ActualUnreadableDetail(unit, bound, $"{reason} The dispatch was charged its bound of {bound}."), AgentJson.Default.ActualUnreadableDetail));
+
+    private static GovernanceRecord BudgetEventOf(GovernanceRecord decision, string reasonCode, byte[] detail) => decision with
     {
         RecordId = GovernanceRecordIds.Derive(decision.ExecutionId!.Value, GovernanceRecordKind.BudgetEvent, decision.Attempt!.Value),
         Kind = GovernanceRecordKind.BudgetEvent,
         RelatedId = decision.RecordId,
         Decision = null,
-        ReasonCode = "bound-exceeded",
+        ReasonCode = reasonCode,
         ControlEpoch = null,
-        Detail = JsonSerializer.SerializeToUtf8Bytes(
-            new BoundExceededDetail(unit, bound, actual, $"The dispatch spent {actual} {unit}, more than its bound of {bound}."),
-            AgentJson.Default.BoundExceededDetail),
+        Detail = detail,
         RunAttributes = [],
     };
 

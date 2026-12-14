@@ -75,9 +75,10 @@ internal abstract class EffectRegistration
 
     /// <summary>
     /// Dispatches the parsed <paramref name="effect"/> through its handler, and serializes the result with the
-    /// agent's serializer, with what the dispatch spent when the effect spends and reports it.
+    /// agent's serializer, with what the dispatch spent when the effect spends and reports it, or why that
+    /// cannot be read.
     /// </summary>
-    public abstract ValueTask<(byte[] Result, long? Actual)> DispatchAsync(
+    public abstract ValueTask<(byte[] Result, long? Actual, string? Unreadable)> DispatchAsync(
         IServiceProvider services, object effect, EffectContext context, RegisteredAgent agent, CancellationToken cancellationToken);
 }
 
@@ -127,11 +128,12 @@ internal sealed class EffectRegistration<TEffect, TResult>(Func<IServiceProvider
     public override IReadOnlyList<NamedCheck> Policies(EffectRequest request, object effect)
         => [.. _policies.Select(policy => new NamedCheck(policy.Name, () => policy.Check(request, effect)))];
 
-    public override async ValueTask<(byte[] Result, long? Actual)> DispatchAsync(
+    public override async ValueTask<(byte[] Result, long? Actual, string? Unreadable)> DispatchAsync(
         IServiceProvider services, object effect, EffectContext context, RegisteredAgent agent, CancellationToken cancellationToken)
     {
         var result = await handler(services).DispatchAsync((TEffect)effect, context, cancellationToken).ConfigureAwait(false);
-        return (JsonSerializer.SerializeToUtf8Bytes(result, StrictJson.TypeInfo<TResult>(agent.Json)!), Spend?.Actual(result!));
+        var (actual, unreadable) = Spend?.Read(result!) ?? (null, null);
+        return (JsonSerializer.SerializeToUtf8Bytes(result, StrictJson.TypeInfo<TResult>(agent.Json)!), actual, unreadable);
     }
 }
 

@@ -182,14 +182,19 @@ internal sealed partial class AgentSlotRunner
                 }
                 return;
             case GovernanceDecision.Allow:
-                var (result, actual) = await registration!.DispatchAsync(
+                var (result, actual, unreadable) = await registration!.DispatchAsync(
                     slot.Services, parsed!.Effect, new EffectContext(seed.RunId, context.JobId, govern.ActionId, context.Attempt), slot.Agent,
                     cancellationToken).ConfigureAwait(false);
                 List<GovernanceRecord> outcome = [AgentGovernance.Outcome(decision)];
                 if (spend is not null)
                 {
                     await budgets.SettleAsync(decision.RecordId, actual, cancellationToken: CancellationToken.None).ConfigureAwait(false);
-                    if (actual > bound)
+                    if (unreadable is not null)
+                    {
+                        AgentLog.ActualUnreadable(logger, seed.RunId, govern.Effect, unreadable);
+                        outcome.Add(AgentGovernance.ActualUnreadable(decision, spend.Unit, bound, unreadable));
+                    }
+                    else if (actual > bound)
                     {
                         outcome.Add(AgentGovernance.BoundExceeded(decision, spend.Unit, bound, actual.Value));
                     }

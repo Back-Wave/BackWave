@@ -39,4 +39,8 @@ internal static partial class AgentLog
     [LoggerMessage(EventId = 3110, Level = LogLevel.Warning,
         Message = "BackWave Agents could not charge the budget reservations of attempts that ended without settling; it tries again in an hour.")]
     internal static partial void BudgetReclaimFailed(ILogger logger, Exception exception);
+
+    [LoggerMessage(EventId = 3111, Level = LogLevel.Warning,
+        Message = "BackWave Agents run {RunId} dispatched effect '{Effect}', and what it spent could not be read, so it was charged its bound. {Reason}")]
+    internal static partial void ActualUnreadable(ILogger logger, Guid runId, string effect, string reason);
 }

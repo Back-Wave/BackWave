@@ -147,7 +147,26 @@ internal sealed record RunBudget(string Unit, BudgetMode Mode, long Limit);
 internal sealed record ScopedBudget(AgentBudgetScope Scope, string Unit, BudgetMode Mode, long Limit);
 
 /// <summary>What one dispatch of an effect may spend, and what it did, in one unit.</summary>
-internal sealed record EffectSpend(string Unit, Func<object, long?> Bound, Func<object, long?> Actual);
+internal sealed record EffectSpend(string Unit, Func<object, long?> Bound, Func<object, long?> Actual)
+{
+    /// <summary>
+    /// What a dispatch that returned <paramref name="result"/> spent, or, when the selector throws or reads a
+    /// negative value, no actual and why, so the dispatch is charged its bound.
+    /// </summary>
+    public (long? Actual, string? Unreadable) Read(object result)
+    {
+        long? actual;
+        try
+        {
+            actual = Actual(result);
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            return (null, $"Its actual selector threw {exception.GetType().Name}: {exception.Message}");
+        }
+        return actual < 0 ? (null, $"Its actual selector read {actual} {Unit}, and an actual is 0 or more.") : (actual, null);
+    }
+}
 
 /// <summary>What a run has done so far, as <see cref="IAgentClient.GetRunAsync"/> reads it.</summary>
 /// <param name="NodeExecutions">The node executions the run started, a retry not counted again.</param>
@@ -160,6 +179,8 @@ internal static class BudgetRules
     public const string ExhaustedCode = "budget-exhausted";
 
     public const string NoBoundCode = "budget-no-bound";
+
+    public const string ActualUnreadableCode = "actual-unreadable";
 
     private const int MaxUnitLength = 64;
 

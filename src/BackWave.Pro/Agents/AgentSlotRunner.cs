@@ -1,6 +1,7 @@
 using System.Text.Json;
 using BackWave.Jobs;
 using BackWave.Storage;
+using Microsoft.Extensions.Logging;
 
 namespace BackWave.Pro.Agents;
 
@@ -20,7 +21,7 @@ namespace BackWave.Pro.Agents;
 /// run was stored. A slot whose parent's committed output ended the run, or does not carry it on to this slot,
 /// does nothing. The fenced outcome write that follows decides which attempt's output counts.
 /// </summary>
-internal sealed partial class AgentSlotRunner(AgentCatalog catalog)
+internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<AgentSlotRunner> logger)
 {
     private static readonly SlotOutput RunCancelled = new SlotOutput.Ended(RunEnd.Cancelled, ["The run was cancelled."]);
 

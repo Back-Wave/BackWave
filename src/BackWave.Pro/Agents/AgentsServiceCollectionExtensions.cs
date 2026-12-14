@@ -52,7 +52,8 @@ public static class AgentsServiceCollectionExtensions
         var catalog = builder.Build();
 
         services.AddSingleton(catalog);
-        services.AddSingleton<AgentSlotRunner>();
+        services.AddSingleton(sp => new AgentSlotRunner(
+            sp.GetRequiredService<AgentCatalog>(), sp.GetService<ILogger<AgentSlotRunner>>() ?? NullLogger<AgentSlotRunner>.Instance));
         services.TryAddSingleton<IAgentEntropy, RandomAgentEntropy>();
         services.AddSingleton(new JobRegistration
         {

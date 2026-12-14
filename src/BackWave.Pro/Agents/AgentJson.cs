@@ -11,6 +11,7 @@ namespace BackWave.Pro.Agents;
 [JsonSerializable(typeof(AgentControlSweep))]
 [JsonSerializable(typeof(ApprovalAnswer))]
 [JsonSerializable(typeof(BoundExceededDetail))]
+[JsonSerializable(typeof(ActualUnreadableDetail))]
 [JsonSerializable(typeof(BudgetSetDetail))]
 internal sealed partial class AgentJson : JsonSerializerContext
 {
