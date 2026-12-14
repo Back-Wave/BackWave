@@ -174,7 +174,8 @@ public sealed class GovernanceBuilder
     /// <see cref="AgentsBuilder.CheckSignal"/> checks the approver instead, as the sender of the approval's
     /// signal. With neither set, every approver is accepted, and the decision that uses the approval records
     /// that no check vetted the approver. The policies still run again after an approval, with
-    /// <see cref="EffectRequest.Approver"/> set.
+    /// <see cref="EffectRequest.Approver"/> set, and one that returns <see cref="PolicyDecision.ApproverInsufficient"/>
+    /// turns the approver away there.
     /// </summary>
     /// <param name="check">True when the approver may answer the request.</param>
     /// <returns>This builder.</returns>
@@ -314,9 +315,10 @@ public record EffectRequest
     public DateTimeOffset Now { get; init; }
 
     /// <summary>
-    /// Who approved the effect, when the step decides after an approval of it came; null otherwise. A policy that
-    /// required the approval returns <see cref="PolicyDecision.Allow"/> when this approver meets it, or
-    /// <see cref="PolicyDecision.RequireApproval"/> again to turn the approver's answer away, so the run waits for
+    /// Who approved the effect, when the step decides after an approval of it came; null otherwise. The approval
+    /// meets every check that returns <see cref="PolicyDecision.RequireApproval"/>, so a check that does not care
+    /// who approves need not read this. A check that does returns
+    /// <see cref="PolicyDecision.ApproverInsufficient"/> to turn this approver's answer away, so the run waits for
     /// another answer until the same deadline; for example a refund over 10,000 that needs a manager.
     /// </summary>
     public string? Approver { get; init; }
@@ -344,21 +346,28 @@ public sealed record EffectRequest<TEffect> : EffectRequest
 /// </summary>
 public sealed record PolicyDecision
 {
-    private PolicyDecision(bool isAllowed, bool requiresApproval, string? reason)
+    private PolicyDecision(bool isAllowed, bool requiresApproval, bool isApproverInsufficient, string? reason)
     {
         IsAllowed = isAllowed;
         RequiresApproval = requiresApproval;
+        IsApproverInsufficient = isApproverInsufficient;
         Reason = reason;
     }
 
     /// <summary>Allow the effect, unless another check denies it.</summary>
-    public static PolicyDecision Allow { get; } = new(true, false, null);
+    public static PolicyDecision Allow { get; } = new(true, false, false, null);
 
     /// <summary>True when the decision allows the effect.</summary>
     public bool IsAllowed { get; }
 
     /// <summary>True when the decision allows the effect only once a person approves it.</summary>
     public bool RequiresApproval { get; }
+
+    /// <summary>
+    /// True when the decision turns the approver of the approval that came away, so the effect waits for
+    /// another approver. <see cref="RequiresApproval"/> is true too.
+    /// </summary>
+    public bool IsApproverInsufficient { get; }
 
     /// <summary>Why the effect is denied or needs an approval; null when it is allowed.</summary>
     public string? Reason { get; }
@@ -369,22 +378,37 @@ public sealed record PolicyDecision
     public static PolicyDecision Deny(string reason)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(reason);
-        return new(false, false, reason);
+        return new(false, false, false, reason);
     }
 
     /// <summary>
     /// Allow the effect only once a person approves this exact action, unless another check denies it. The run
-    /// waits for the approval up to <see cref="GovernanceBuilder.ApprovalTimeout"/>, and the policies run again
-    /// when it comes, with <see cref="EffectRequest.Approver"/> set. A check that returns this again for that
-    /// approver turns the answer away, and the run waits for another one; a check that returns
-    /// <see cref="Allow"/> accepts it.
+    /// waits for the approval up to <see cref="GovernanceBuilder.ApprovalTimeout"/>, and the checks run again
+    /// when it comes, with <see cref="EffectRequest.Approver"/> set. Any approver's approval meets this decision,
+    /// so <c>r.Effect.Amount &gt; 100 ? RequireApproval("over 100") : Allow</c> is allowed by the first approval.
+    /// To require a certain approver, return <see cref="ApproverInsufficient"/> for the others.
     /// </summary>
     /// <param name="reason">Why the effect needs an approval, as the decision record shows it.</param>
     /// <returns>The decision.</returns>
     public static PolicyDecision RequireApproval(string reason)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(reason);
-        return new(false, true, reason);
+        return new(false, true, false, reason);
+    }
+
+    /// <summary>
+    /// Allow the effect only once a person approves it whom this check accepts. Before any approval came it asks
+    /// for one, as <see cref="RequireApproval"/> does. After an approval came, it turns that approver's answer
+    /// away: the decision records it, and the run waits for another answer until the same deadline. Return it
+    /// when <see cref="EffectRequest.Approver"/> does not meet the check, for example a refund over 10,000 that
+    /// a clerk approved and a manager must.
+    /// </summary>
+    /// <param name="reason">Why the approver does not meet the check, as the decision record shows it.</param>
+    /// <returns>The decision.</returns>
+    public static PolicyDecision ApproverInsufficient(string reason)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(reason);
+        return new(false, true, true, reason);
     }
 }
 

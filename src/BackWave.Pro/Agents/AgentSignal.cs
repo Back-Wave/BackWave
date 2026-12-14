@@ -26,12 +26,32 @@ public sealed class AgentSignalAttribute(string name) : Attribute
 
 /// <summary>
 /// A signal record whose name the source generator emitted. The generator adds this interface to every
-/// <see cref="AgentSignalAttribute"/> record; you never implement it by hand.
+/// <see cref="AgentSignalAttribute"/> record; you never implement it by hand. A name that starts with
+/// <c>approval:</c> or <c>child:</c> is reserved: sending or waiting for such a signal throws.
 /// </summary>
 public interface IAgentSignal
 {
     /// <summary>The signal's stable name in storage: the key a waiting run waits on.</summary>
     static abstract string SignalName { get; }
+}
+
+/// <summary>The names BackWave Agents keeps for its own signals: the answers to approvals and the ends of child runs.</summary>
+internal static class ReservedSignalNames
+{
+    private static readonly string[] Prefixes = [Approvals.KeyPrefix, ChildReports.KeyPrefix];
+
+    /// <summary>The reserved prefix that <paramref name="name"/> starts with, or null when it starts with none.</summary>
+    public static string? PrefixOf(string name) => Prefixes.FirstOrDefault(prefix => name.StartsWith(prefix, StringComparison.Ordinal));
+
+    /// <summary>
+    /// Why <paramref name="signal"/>, named <paramref name="name"/>, cannot be sent or waited for, or null when the
+    /// name is not reserved. A waiting slot reads a signal under a reserved name as an approval or a child's end,
+    /// without the sender check.
+    /// </summary>
+    public static string? Refusal(Type signal, string name)
+        => PrefixOf(name) is { } prefix
+            ? $"Signal {signal.Name} is named '{name}', and a name that starts with '{prefix}' is reserved for BackWave Agents' own signals."
+            : null;
 }
 
 /// <summary>What a woken node gets: the signal it waited for, or the timeout.</summary>

@@ -802,6 +802,8 @@ public sealed class AgentHoldTests
 
     /// <summary>
     /// The In-Memory store, with a hook around every control hold, so a test can commit a lift on either side of it,
+    /// a hook around every signal post, so a test can end a wait between an answer's checks and its post,
+    /// a hook around every signal expiry, so a test can fail it or open a later round of an approval just before it,
     /// a hook around every append, so a test can run a retry before a stale attempt appends, a hook around every run
     /// continuation, so a test can kill a roll-over on either side of its commit, a hook around every budget set,
     /// so a test can commit a roll-over between the operator's read of the run and its set, a hook around every wait
@@ -896,6 +898,10 @@ public sealed class AgentHoldTests
 
         public Func<Func<Task<WaitDecision>>, Task<WaitDecision>> AroundDecide { get; init; } = decide => decide();
 
+        public Func<Func<Task<SignalPostResult>>, Task<SignalPostResult>> AroundPost { get; init; } = post => post();
+
+        public Func<Func<Task<int>>, Task<int>> AroundExpire { get; init; } = expire => expire();
+
         public new async ValueTask<WorkflowEnqueueResult> EnqueueWorkflowAsync(
             WorkflowDefinition workflow, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
             => await AroundAppend(() => inner.EnqueueWorkflowAsync(workflow, now, transaction, cancellationToken).AsTask());
@@ -938,9 +944,9 @@ public sealed class AgentHoldTests
         public ValueTask<ReadOnlyMemory<byte>?> GetStateBlobAsync(Guid workflowId, ReadOnlyMemory<byte> address, CancellationToken cancellationToken = default)
             => inner.GetStateBlobAsync(workflowId, address, cancellationToken);
 
-        public ValueTask<SignalPostResult> PostSignalAsync(
+        public async ValueTask<SignalPostResult> PostSignalAsync(
             SignalPost signal, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
-            => inner.PostSignalAsync(signal, now, transaction, cancellationToken);
+            => await AroundPost(() => inner.PostSignalAsync(signal, now, transaction, cancellationToken).AsTask());
 
         public async ValueTask<WaitDecision> DecideAsync(WaitRequest request, DateTimeOffset now, CancellationToken cancellationToken = default)
             => await AroundDecide(() => inner.DecideAsync(request, now, cancellationToken).AsTask());
@@ -950,8 +956,16 @@ public sealed class AgentHoldTests
             CancellationToken cancellationToken = default)
             => inner.DenySignalAsync(workflowId, slotId, signalId, now, transaction, cancellationToken);
 
+        public async ValueTask<int> ExpireSignalsAsync(
+            Guid runId, string waitKey, long throughSequence, DateTimeOffset now, DbTransaction? transaction = null,
+            CancellationToken cancellationToken = default)
+            => await AroundExpire(() => inner.ExpireSignalsAsync(runId, waitKey, throughSequence, now, transaction, cancellationToken).AsTask());
+
         public ValueTask<IReadOnlyList<InboxSignal>> ListSignalsAsync(Guid workflowId, CancellationToken cancellationToken = default)
             => inner.ListSignalsAsync(workflowId, cancellationToken);
+
+        public ValueTask<IReadOnlyList<InboxSignal>> ListRunSignalsAsync(Guid runId, string waitKey, CancellationToken cancellationToken = default)
+            => inner.ListRunSignalsAsync(runId, waitKey, cancellationToken);
 
         public ValueTask<IReadOnlyList<RunHold>> ListHoldsAsync(Guid workflowId, CancellationToken cancellationToken = default)
             => inner.ListHoldsAsync(workflowId, cancellationToken);

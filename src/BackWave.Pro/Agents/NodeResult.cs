@@ -188,7 +188,9 @@ public abstract class NodeResult<TState>
         /// <param name="timeout">How long to wait, zero or more, or null to wait until the signal comes.</param>
         /// <returns>The result.</returns>
         /// <exception cref="ArgumentException">
-        /// <paramref name="timeout"/> is negative. When a node builds such a wait, the run fails at once, with no retry.
+        /// <paramref name="timeout"/> is negative, or the name of <typeparamref name="TSignal"/> starts with
+        /// <c>approval:</c> or <c>child:</c>, which BackWave Agents reserves for its own signals. When a node builds
+        /// such a wait, the run fails at once, with no retry.
         /// </exception>
         public static Suspend For<TSignal>(TState state, TimeSpan? timeout = null)
             where TSignal : class, IAgentSignal
@@ -197,7 +199,12 @@ public abstract class NodeResult<TState>
             {
                 throw new InvalidNodeResultException($"A signal timeout is zero or more, not {timeout}.", nameof(timeout));
             }
-            return new Suspend(TSignal.SignalName, state, timeout);
+            var name = TSignal.SignalName;
+            if (ReservedSignalNames.Refusal(typeof(TSignal), name) is { } refusal)
+            {
+                throw new InvalidNodeResultException(refusal);
+            }
+            return new Suspend(name, state, timeout);
         }
 
         internal DateTimeOffset? DeadlineAt(DateTimeOffset now)

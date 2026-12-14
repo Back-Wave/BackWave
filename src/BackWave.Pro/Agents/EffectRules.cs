@@ -80,10 +80,11 @@ internal static class EffectRules
     /// Decides one proposal. The checks run in order: the controls, a rerun of the proposer, the proposal itself, the agent's declared
     /// capabilities, the effect's policies, the constraints, the external engine's result, and then the answer
     /// to the approval, if any. The first deny decides. The checks run with the approver of an approval of this
-    /// action hash, so a check that still asks for an approval turns that approver's answer away; a rejection,
-    /// an approval of another hash, and, when a check asks, an expiry, an approval that another action used,
-    /// and an action with no hash deny. With no deny, a disable at dispatch holds the run, and then an ask
-    /// requires an approval, for the first time or after an answer it turned away. Otherwise the effect is
+    /// action hash. The approval meets a check that requires one, and a check that finds the approver
+    /// insufficient turns that approver's answer away; a rejection, an approval of another hash, and, when a
+    /// check asks, an expiry, an approval that another action used, and an action with no hash deny. With no
+    /// deny, a disable at dispatch holds the run, and then an ask requires an approval, for the first time or
+    /// after an answer it turned away. Otherwise the effect is
     /// allowed, with the approval when one came, only when a policy of the effect or the engine covers it; a
     /// constraint never does. A check that throws denies.
     /// </summary>
@@ -133,8 +134,8 @@ internal static class EffectRules
                 case ExternalResult.Decided { Decision.IsAllowed: true }:
                     trace.Add("external: allow");
                     break;
-                case ExternalResult.Decided { Decision.RequiresApproval: true, Decision.Reason: var reason }:
-                    Ask($"The external engine requires an approval: {reason}");
+                case ExternalResult.Decided { Decision.RequiresApproval: true } asked:
+                    AskOrMeet("external engine", asked.Decision);
                     break;
                 case ExternalResult.Decided { Decision.Reason: var reason }:
                     Deny("external-denied", $"The external engine denied it: {reason}");
@@ -183,6 +184,22 @@ internal static class EffectRules
             asks.Add(reason);
         }
 
+        void AskOrMeet(string check, PolicyDecision decision)
+        {
+            if (approved is not null && !decision.IsApproverInsufficient)
+            {
+                trace.Add($"{check}: the approval of {approved.Approver} meets it");
+            }
+            else if (approved is not null)
+            {
+                Ask($"The {check} finds the approver insufficient: {decision.Reason}");
+            }
+            else
+            {
+                Ask($"The {check} requires an approval: {decision.Reason}");
+            }
+        }
+
         void Approve()
         {
             switch (input.Approval)
@@ -225,7 +242,7 @@ internal static class EffectRules
                 }
                 if (decision is { RequiresApproval: true })
                 {
-                    Ask($"The {kind} '{check.Name}' requires an approval: {decision.Reason}");
+                    AskOrMeet($"{kind} '{check.Name}'", decision);
                     continue;
                 }
                 if (decision is not { IsAllowed: true })

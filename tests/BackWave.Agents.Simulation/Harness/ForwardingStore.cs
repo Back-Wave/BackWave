@@ -186,11 +186,20 @@ internal abstract class ForwardingStore<TInner>(TInner inner)
     public virtual ValueTask<SignalDenyResult> DenySignalAsync(Guid workflowId, Guid slotId, Guid signalId, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
         => Call(nameof(DenySignalAsync), [workflowId, slotId, signalId, now, transaction], () => Inner.DenySignalAsync(workflowId, slotId, signalId, now, transaction, cancellationToken));
 
+    public virtual ValueTask<int> ExpireSignalsAsync(
+        Guid runId, string waitKey, long throughSequence, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+        => Call(
+            nameof(ExpireSignalsAsync), [runId, waitKey, throughSequence, now, transaction],
+            () => Inner.ExpireSignalsAsync(runId, waitKey, throughSequence, now, transaction, cancellationToken));
+
     public virtual ValueTask<IReadOnlyList<RunHold>> FindControlHoldsAsync(Guid controlId, DateTimeOffset now, Guid? after, int limit, CancellationToken cancellationToken = default)
         => Call(nameof(FindControlHoldsAsync), [controlId, now, after, limit], () => Inner.FindControlHoldsAsync(controlId, now, after, limit, cancellationToken));
 
     public virtual ValueTask<IReadOnlyList<InboxSignal>> ListSignalsAsync(Guid workflowId, CancellationToken cancellationToken = default)
         => Call(nameof(ListSignalsAsync), [workflowId], () => Inner.ListSignalsAsync(workflowId, cancellationToken));
+
+    public virtual ValueTask<IReadOnlyList<InboxSignal>> ListRunSignalsAsync(Guid runId, string waitKey, CancellationToken cancellationToken = default)
+        => Call(nameof(ListRunSignalsAsync), [runId, waitKey], () => Inner.ListRunSignalsAsync(runId, waitKey, cancellationToken));
 
     public virtual ValueTask<IReadOnlyList<RunHold>> ListHoldsAsync(Guid workflowId, CancellationToken cancellationToken = default)
         => Call(nameof(ListHoldsAsync), [workflowId], () => Inner.ListHoldsAsync(workflowId, cancellationToken));

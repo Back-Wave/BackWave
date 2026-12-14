@@ -325,6 +325,68 @@ public sealed partial class InMemoryJobStore : ISignalInboxStore
     private void ApplyPendingDenialLocked(PendingDenial pending) => DenyLocked(pending.WorkflowId, pending.SignalId);
 
     /// <inheritdoc/>
+    public ValueTask<int> ExpireSignalsAsync(
+        Guid runId, string waitKey, long throughSequence, DateTimeOffset now, DbTransaction? transaction = null,
+        CancellationToken cancellationToken = default)
+    {
+        RequireKey(waitKey, nameof(waitKey));
+        var memoryTransaction = transaction is null ? null : Enlist(transaction);
+        lock (_gate)
+        {
+            var expiring = ExpiringLocked(runId, waitKey, throughSequence, now);
+            if (memoryTransaction is null)
+            {
+                ExpireLocked(expiring, now);
+            }
+            else
+            {
+                memoryTransaction.AddPendingExpiry(new PendingExpiry(runId, waitKey, throughSequence, now, expiring));
+            }
+            return ValueTask.FromResult(expiring.Count);
+        }
+    }
+
+    /// <summary>
+    /// The signals of the run on the wait key up to <paramref name="throughSequence"/> that no slot claimed and
+    /// that have not expired at <paramref name="now"/>, in every workflow. The caller must hold the gate.
+    /// </summary>
+    private HashSet<Guid> ExpiringLocked(Guid runId, string waitKey, long throughSequence, DateTimeOffset now)
+        => [.. _signals.Values.SelectMany(s => s)
+            .Where(s => s.RunId == runId && s.WaitKey == waitKey && s.Sequence <= throughSequence && s.ConsumedBy is null && Counts(s.ExpiresAt, now))
+            .Select(s => s.SignalId)];
+
+    private void ExpireLocked(IReadOnlySet<Guid> signalIds, DateTimeOffset now)
+    {
+        foreach (var (workflowId, signals) in _signals)
+        {
+            for (var i = 0; i < signals.Count; i++)
+            {
+                if (signalIds.Contains(signals[i].SignalId))
+                {
+                    signals[i] = signals[i] with { ExpiresAt = now };
+                    BumpInboxVersionLocked(workflowId);
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Fails the commit when a buffered expiry no longer holds: the signals it would expire now differ from the
+    /// ones it saw. A SQL store holds the run's inbox row until the commit, so they cannot differ there. The
+    /// caller must hold the gate.
+    /// </summary>
+    private void ValidatePendingExpiryLocked(PendingExpiry pending)
+    {
+        if (!ExpiringLocked(pending.RunId, pending.WaitKey, pending.ThroughSequence, pending.Now).SetEquals(pending.SignalIds))
+        {
+            throw new InvalidOperationException(
+                $"Transactional signal expiry commit failed for run {pending.RunId}: its signals on '{pending.WaitKey}' changed since the expiry.");
+        }
+    }
+
+    private void ApplyPendingExpiryLocked(PendingExpiry pending) => ExpireLocked(pending.SignalIds, pending.Now);
+
+    /// <inheritdoc/>
     public ValueTask<IReadOnlyList<RunHold>> FindControlHoldsAsync(
         Guid controlId, DateTimeOffset now, Guid? after, int limit, CancellationToken cancellationToken = default)
     {
@@ -485,6 +547,17 @@ public sealed partial class InMemoryJobStore : ISignalInboxStore
         {
             return ValueTask.FromResult<IReadOnlyList<InboxSignal>>(
                 _signals.TryGetValue(workflowId, out var signals) ? [.. signals] : []);
+        }
+    }
+
+    /// <inheritdoc/>
+    public ValueTask<IReadOnlyList<InboxSignal>> ListRunSignalsAsync(Guid runId, string waitKey, CancellationToken cancellationToken = default)
+    {
+        RequireKey(waitKey, nameof(waitKey));
+        lock (_gate)
+        {
+            return ValueTask.FromResult<IReadOnlyList<InboxSignal>>(
+                [.. _signals.Values.SelectMany(s => s).Where(s => s.RunId == runId && s.WaitKey == waitKey).OrderBy(s => s.Sequence)]);
         }
     }
 

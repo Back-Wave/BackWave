@@ -2,6 +2,7 @@ using System.Text;
 using System.Text.Json;
 using BackWave.Pro.Agents;
 using BackWave.Storage;
+using Microsoft.Extensions.Logging;
 
 namespace BackWave.Tests.Agents;
 
@@ -28,6 +29,34 @@ public sealed class AgentApprovalTests
     private static string? OutcomeOf(AgentRun run) => run.State.Deserialize(AgentTestJson.Default.RefundState)!.Outcome;
 
     /// <summary>Starts a run of <paramref name="state"/>, runs it until it waits for an approval, and returns the approval it waits on.</summary>
+    /// <summary>
+    /// A refund over 100 needs an approval, and any approver's approval meets it until <paramref name="strict"/>
+    /// says bob's no longer does.
+    /// </summary>
+    private static GovernanceBuilder StrictAboutBobLater(GovernanceBuilder governance, Func<bool> strict) => governance
+        .Effect<IssueRefund, RefundReceipt, RefundHandler>()
+        .Policy<IssueRefund>(
+            "refund-limit",
+            r => r.Effect.Amount <= 100m ? PolicyDecision.Allow
+                : r.Approver is null ? PolicyDecision.RequireApproval($"a refund of {r.Effect.Amount} is over 100")
+                : r.Approver == "bob" && strict() ? PolicyDecision.ApproverInsufficient("bob may no longer approve refunds")
+                : PolicyDecision.Allow);
+
+    /// <summary>
+    /// Lapses the lease of the attempt that runs slot <paramref name="slotId"/>, and runs its retry to success: once
+    /// bob's approval no longer meets the policy, the retry turns it away, so the run waits on the same hash again.
+    /// </summary>
+    private static async Task RetryTurningBobAwayAsync(AgentTestHost host, Guid slotId)
+    {
+        var lapsed = host.Harness.Now + AgentTestHost.LeaseDuration + TimeSpan.FromMinutes(1);
+        await host.Harness.Store.ExpireLeasesAsync(lapsed, 1, ["default"], Core.RetryPolicy.Default.ToDisposition());
+        var retryAt = (await host.Harness.Store.GetJobAsync(slotId))!.DueTime;
+        var retry = await host.RunAttemptWithoutOutcomeAsync("retry-worker", new ManualClock { Now = retryAt }, claimAt: retryAt);
+        Assert.Equal(slotId, retry.Job.JobId);
+        Assert.Equal(OutcomeResult.Applied, await host.Harness.Store.ReportOutcomeAsync(
+            retry.Job.JobId, retry.WorkerId, retry.Job.Attempt, new JobOutcome.Success(), retryAt, output: retry.Output));
+    }
+
     private static async Task<(Guid RunId, AgentPendingApproval Approval)> WaitingAsync(
         AgentTestHost host, RefundState state, AgentStartOptions? options = null)
     {
@@ -92,7 +121,10 @@ public sealed class AgentApprovalTests
         Assert.Equal((signal.SignalId, approval.ActionHash, approval.ActionId), (decisions[1].ApprovalId!.Value, decisions[1].ActionHash!, decisions[1].ActionId!.Value));
         Assert.Equal(approval.ActionId.ToString("D"), Assert.Single(host.Ledger.Calls).Key);
         Assert.Empty(host.Ledger.Undecided);
-        Assert.Equal(AgentApprovalResult.NotPending, await host.Agents.ApproveAsync(runId, approval.ActionHash, "bob"));
+        Assert.Equal(AgentApprovalResult.AlreadyPresent, await host.Agents.ApproveAsync(runId, approval.ActionHash, "bob"));
+        Assert.Equal(AgentApprovalResult.Conflict, await host.Agents.RejectAsync(runId, approval.ActionHash, "bob", "no"));
+        Assert.Equal(AgentApprovalResult.TooLate, await host.Agents.ApproveAsync(runId, approval.ActionHash, "carol"));
+        Assert.Single(await SignalsAsync(host, runId));
     }
 
     [Fact]
@@ -157,7 +189,8 @@ public sealed class AgentApprovalTests
         var second = await PendingAsync(host, runId);
         Assert.NotEqual(first.ActionId, second.ActionId);
         Assert.NotEqual(first.ActionHash, second.ActionHash);
-        Assert.Equal(AgentApprovalResult.NotPending, await host.Agents.ApproveAsync(runId, first.ActionHash, "bob"));
+        Assert.Equal(AgentApprovalResult.AlreadyPresent, await host.Agents.ApproveAsync(runId, first.ActionHash, "bob"));
+        Assert.Equal(AgentApprovalResult.TooLate, await host.Agents.ApproveAsync(runId, first.ActionHash, "carol"));
         await host.DrainAsync();
         AssertSamePending(second, await PendingAsync(host, runId));
         Assert.Single(host.Ledger.Calls);
@@ -396,7 +429,9 @@ public sealed class AgentApprovalTests
             decisions.Select(d => (d.Decision!.Value, d.ReasonCode!)));
         Assert.Equal(approval.ActionHash, decisions[1].ActionHash);
         Assert.Empty(host.Ledger.Calls);
-        Assert.Equal(AgentApprovalResult.NotPending, await host.Agents.ApproveAsync(runId, approval.ActionHash, "bob"));
+        Assert.Equal(AgentApprovalResult.TooLate, await host.Agents.ApproveAsync(runId, approval.ActionHash, "bob"));
+        Assert.Equal(AgentApprovalResult.NotPending, await host.Agents.ApproveAsync(runId, new string('c', 64), "bob"));
+        Assert.Empty(await SignalsAsync(host, runId));
     }
 
     [Fact]
@@ -431,6 +466,180 @@ public sealed class AgentApprovalTests
         var signals = await SignalsAsync(host, runId);
         Assert.Equal([("bob", SignalDisposition.Consumed), ("carol", (SignalDisposition?)null)], signals.Select(s => (s.Sender, s.Disposition)));
         Assert.Equal(signals[0].SignalId, (await DecisionsAsync(host, runId))[^1].ApprovalId);
+    }
+
+    [Fact]
+    public async Task TheAnswersTheRunDidNotTake_ExpireWhenTheEffectIsDecided_SoTheyLeaveRoomInTheInbox()
+    {
+        var host = new AgentTestHost(bounds: StoreBounds.Default with { MaxPendingSignalsPerRun = 2 }, governance: g => Approvals(g));
+        var (runId, first) = await WaitingAsync(host, Refund500 with { Rounds = 2 });
+        Assert.Equal(AgentApprovalResult.Posted, await host.Agents.ApproveAsync(runId, first.ActionHash, "bob"));
+        Assert.Equal(AgentApprovalResult.Posted, await host.Agents.RejectAsync(runId, first.ActionHash, "carol", "no"));
+        await host.DrainAsync();
+
+        var second = await PendingAsync(host, runId);
+        Assert.NotEqual(first.ActionHash, second.ActionHash);
+        Assert.Equal(AgentApprovalResult.Posted, await host.Agents.RejectAsync(runId, second.ActionHash, "dave", "no"));
+        Assert.Equal(AgentApprovalResult.Posted, await host.Agents.ApproveAsync(runId, second.ActionHash, "erin"));
+        var carol = (await SignalsAsync(host, runId)).Single(s => s.Sender == "carol");
+        Assert.Null(carol.ConsumedBy);
+        Assert.True(carol.ExpiresAt <= host.Harness.Now, $"carol's unused answer expires at {carol.ExpiresAt:O}, after {host.Harness.Now:O}");
+    }
+
+    [Fact]
+    public async Task AnAnswerAfterTheDeadline_IsTooLate_AndStoresNothing_WhileADisableHoldsTheWait()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything, governance: g => Approvals(g).ApprovalTimeout(TimeSpan.FromDays(2)));
+        var (runId, approval) = await WaitingAsync(host, Refund500);
+        var disable = await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Run(runId)));
+        await host.Harness.AdvanceAsync(TimeSpan.FromDays(3));
+        Assert.Single(await DecisionsAsync(host, runId));
+
+        Assert.Equal(AgentApprovalResult.TooLate, await host.Agents.ApproveAsync(runId, approval.ActionHash, "bob"));
+
+        Assert.Empty(await SignalsAsync(host, runId));
+        await host.Operator.LiftControlAsync(disable.ControlId, "alice");
+        var run = await FinishAsync(host, runId);
+        Assert.Equal((GovernanceDecision.Deny, "approval-expired"), ((await DecisionsAsync(host, runId))[^1].Decision!.Value, (await DecisionsAsync(host, runId))[^1].ReasonCode!));
+        Assert.StartsWith("denied: ", OutcomeOf(run));
+    }
+
+    [Fact]
+    public async Task AnAnswerPostedJustAfterTheRunDecidedTheEffect_IsTooLate_AndExpires()
+    {
+        var host = new AgentTestHost(governance: g => Approvals(g));
+        var (runId, first) = await WaitingAsync(host, Refund500 with { Rounds = 2 });
+        var store = new AgentHoldTests.HookedHoldStore(host.Harness.Store)
+        {
+            AroundPost = async post =>
+            {
+                Assert.Equal(AgentApprovalResult.Posted, await host.Agents.ApproveAsync(runId, first.ActionHash, "bob"));
+                await host.DrainAsync();
+                return await post();
+            },
+        };
+        var racing = new BackWaveClient(store, host.Registry, host.Harness.Client.Clock).Agents(host.Services);
+
+        Assert.Equal(AgentApprovalResult.TooLate, await racing.ApproveAsync(runId, first.ActionHash, "carol"));
+
+        Assert.NotEqual(first.ActionHash, (await PendingAsync(host, runId)).ActionHash);
+        var carol = (await SignalsAsync(host, runId)).Single(s => s.Sender == "carol");
+        Assert.Null(carol.ConsumedBy);
+        Assert.True(carol.ExpiresAt <= host.Harness.Now, $"carol's late answer expires at {carol.ExpiresAt:O}, after {host.Harness.Now:O}");
+    }
+
+    [Fact]
+    public async Task ALateAnswerWhoseExpiryFails_IsStillTooLate_AndTheFailureIsLogged()
+    {
+        var host = new AgentTestHost(governance: g => Approvals(g));
+        var (runId, first) = await WaitingAsync(host, Refund500 with { Rounds = 2 });
+        var store = new AgentHoldTests.HookedHoldStore(host.Harness.Store)
+        {
+            AroundPost = async post =>
+            {
+                Assert.Equal(AgentApprovalResult.Posted, await host.Agents.ApproveAsync(runId, first.ActionHash, "bob"));
+                await host.DrainAsync();
+                return await post();
+            },
+            AroundExpire = _ => throw new InvalidOperationException("the signal inbox is unreachable"),
+        };
+        var logs = new LogCapture();
+        var racing = new BackWaveClient(store, host.Registry, host.Harness.Client.Clock)
+            .Agents(new WithLogger(host.Services, new Logger<AgentClient>(new CapturingLoggerFactory(logs))));
+
+        Assert.Equal(AgentApprovalResult.TooLate, await racing.ApproveAsync(runId, first.ActionHash, "carol"));
+
+        var logged = Assert.Single(logs.Records);
+        Assert.Equal((LogLevel.Warning, 3114), (logged.Level, logged.EventId));
+        Assert.Contains(runId.ToString(), logged.Message, StringComparison.Ordinal);
+        Assert.Null((await SignalsAsync(host, runId)).Single(s => s.Sender == "carol").ConsumedBy);
+    }
+
+    /// <summary>The host's services, with <paramref name="logger"/> as the agent client's logger.</summary>
+    private sealed class WithLogger(IServiceProvider services, ILogger<AgentClient> logger) : IServiceProvider
+    {
+        public object? GetService(Type serviceType) => serviceType == typeof(ILogger<AgentClient>) ? logger : services.GetService(serviceType);
+    }
+
+    [Fact]
+    public async Task AnAttemptThatLostItsLease_ExpiresNoAnswerOfTheRoundItsRetryOpened()
+    {
+        var strict = false;
+        var host = new AgentTestHost(governance: g => StrictAboutBobLater(g, () => strict));
+        var (runId, approval) = await WaitingAsync(host, Refund500);
+        Assert.Equal(AgentApprovalResult.Posted, await host.Agents.ApproveAsync(runId, approval.ActionHash, "bob"));
+        Guid slotId = default;
+        var zombie = new AgentHoldTests.HookedHoldStore(host.Harness.Store)
+        {
+            AroundExpire = async expire =>
+            {
+                strict = true;
+                await RetryTurningBobAwayAsync(host, slotId);
+                Assert.Equal(AgentApprovalResult.Posted, await host.Agents.ApproveAsync(runId, approval.ActionHash, "carol"));
+                return await expire();
+            },
+        };
+
+        await host.RunAttemptWithoutOutcomeAsync("zombie", store: zombie, afterClaim: slot =>
+        {
+            slotId = slot.JobId;
+            return Task.CompletedTask;
+        });
+
+        var carol = (await SignalsAsync(host, runId)).Single(s => s.Sender == "carol");
+        Assert.True(carol.ExpiresAt > host.Harness.Now, $"carol's answer to the later round expires at {carol.ExpiresAt:O}, by {host.Harness.Now:O}");
+        await FinishAsync(host, runId);
+        var last = (await DecisionsAsync(host, runId))[^1];
+        Assert.Equal((GovernanceDecision.Allow, (Guid?)carol.SignalId), (last.Decision!.Value, last.ApprovalId));
+    }
+
+    [Fact]
+    public async Task ALateAnswerThatSawTheDecision_ExpiresNoAnswerOfARoundOpenedSince()
+    {
+        var strict = false;
+        var host = new AgentTestHost(governance: g => StrictAboutBobLater(g, () => strict));
+        var (runId, approval) = await WaitingAsync(host, Refund500);
+        Assert.Equal(AgentApprovalResult.Posted, await host.Agents.ApproveAsync(runId, approval.ActionHash, "bob"));
+        OrphanAttempt? decided = null;
+        var store = new AgentHoldTests.HookedHoldStore(host.Harness.Store)
+        {
+            AroundPost = async post =>
+            {
+                decided = await host.RunAttemptWithoutOutcomeAsync("w1");
+                return await post();
+            },
+            AroundExpire = async expire =>
+            {
+                strict = true;
+                await RetryTurningBobAwayAsync(host, decided!.Job.JobId);
+                Assert.Equal(AgentApprovalResult.Posted, await host.Agents.ApproveAsync(runId, approval.ActionHash, "dave"));
+                return await expire();
+            },
+        };
+        var racing = new BackWaveClient(store, host.Registry, host.Harness.Client.Clock).Agents(host.Services);
+
+        Assert.Equal(AgentApprovalResult.TooLate, await racing.ApproveAsync(runId, approval.ActionHash, "carol"));
+
+        var signals = await SignalsAsync(host, runId);
+        var (carol, dave) = (signals.Single(s => s.Sender == "carol"), signals.Single(s => s.Sender == "dave"));
+        Assert.True(carol.ExpiresAt <= host.Harness.Now, $"carol's late answer expires at {carol.ExpiresAt:O}, after {host.Harness.Now:O}");
+        Assert.True(dave.ExpiresAt > host.Harness.Now, $"dave's answer to the later round expires at {dave.ExpiresAt:O}, by {host.Harness.Now:O}");
+        await FinishAsync(host, runId);
+        var last = (await DecisionsAsync(host, runId))[^1];
+        Assert.Equal((GovernanceDecision.Allow, (Guid?)dave.SignalId), (last.Decision!.Value, last.ApprovalId));
+    }
+
+    [Fact]
+    public async Task ASignalWhoseNameChangesBetweenReads_IsPostedUnderTheNameThatWasChecked()
+    {
+        var host = new AgentTestHost();
+        var runId = await host.Agents.StartAsync<ApproverAgent, ApprovalState>(new ApprovalState("forever", null));
+        await host.DrainAsync();
+        ShapeShifter.Reads = 0;
+
+        Assert.Equal(AgentSignalResult.Posted, await host.Agents.SignalAsync(runId, new ShapeShifter(1), "shift"));
+
+        Assert.Equal(ShapeShifter.FirstName, Assert.Single(await SignalsAsync(host, runId)).WaitKey);
     }
 
     [Fact]
@@ -543,7 +752,7 @@ public sealed class AgentApprovalTests
     }
 
     [Fact]
-    public async Task AnApproverThePolicyStillAsksAbout_IsTurnedAway_AndTheRunWaitsForAnotherAnswer()
+    public async Task AnApproverThePolicyFindsInsufficient_IsTurnedAway_AndTheRunWaitsForAnotherAnswer()
     {
         var host = new AgentTestHost(governance: g => g
             .Effect<IssueRefund, RefundReceipt, RefundHandler>()
@@ -551,7 +760,7 @@ public sealed class AgentApprovalTests
             {
                 { Effect.Amount: <= 100m } or { Approver: "carol" } => PolicyDecision.Allow,
                 { Approver: null } => PolicyDecision.RequireApproval("a refund over 100 needs a manager"),
-                _ => PolicyDecision.RequireApproval($"{r.Approver} is not a manager"),
+                _ => PolicyDecision.ApproverInsufficient($"{r.Approver} is not a manager"),
             }));
         var (runId, approval) = await WaitingAsync(host, Refund500);
         var until = (await host.Agents.GetRunAsync(runId))!.Wait!.Until;
@@ -576,6 +785,27 @@ public sealed class AgentApprovalTests
         var carol = (await SignalsAsync(host, runId)).Single(s => s.Sender == "carol");
         var allowed = (await DecisionsAsync(host, runId))[^1];
         Assert.Equal((GovernanceDecision.Allow, carol.SignalId), (allowed.Decision!.Value, allowed.ApprovalId!.Value));
+        Assert.Single(host.Ledger.Calls);
+    }
+
+    [Fact]
+    public async Task APolicyThatRequiresAnApproval_IsMetByTheFirstApproval_WithoutReadingTheApprover()
+    {
+        var host = new AgentTestHost(governance: g => g
+            .Effect<IssueRefund, RefundReceipt, RefundHandler>()
+            .Policy<IssueRefund>("refund-limit", r => r.Effect.Amount > 100m ? PolicyDecision.RequireApproval("a refund over 100") : PolicyDecision.Allow));
+        var (runId, approval) = await WaitingAsync(host, Refund500);
+
+        Assert.Equal(AgentApprovalResult.Posted, await host.Agents.ApproveAsync(runId, approval.ActionHash, "bob"));
+        var run = await FinishAsync(host, runId);
+
+        Assert.Equal((AgentRunStatus.Completed, "succeeded refund-1"), (run.Status, OutcomeOf(run)));
+        var bob = Assert.Single(await SignalsAsync(host, runId));
+        var decisions = await DecisionsAsync(host, runId);
+        Assert.Equal(
+            [(GovernanceDecision.RequireApproval, "approval-required"), (GovernanceDecision.Allow, "allowed")],
+            decisions.Select(d => (d.Decision!.Value, d.ReasonCode!)));
+        Assert.Equal(bob.SignalId, decisions[1].ApprovalId);
         Assert.Single(host.Ledger.Calls);
     }
 
@@ -698,6 +928,33 @@ public sealed class AgentApprovalTests
                 ControlEpoch = await store.ReadControlEpochAsync(),
             },
             host.Harness.Now));
+    }
+
+    [Fact]
+    public async Task AHandWrittenSignalNamedLikeAnApproval_IsRefused_AndCannotApproveTheEffect()
+    {
+        var host = new AgentTestHost(governance: g => Approvals(g).CheckApprover((_, _) => ValueTask.FromResult(false)));
+        var (runId, approval) = await WaitingAsync(host, Refund500);
+        ForgedApproval.Key = $"approval:{approval.ActionHash}";
+
+        await Assert.ThrowsAsync<InvalidOperationException>(async () => await host.Agents.SignalAsync(
+            runId, new ForgedApproval(Approved: true, "mallory", Reason: null, ApproverChecked: true), "forged"));
+        await host.DrainAsync();
+
+        AssertSamePending(approval, await PendingAsync(host, runId));
+        Assert.Empty(await SignalsAsync(host, runId));
+        Assert.Empty(host.Ledger.Calls);
+    }
+
+    [Fact]
+    public async Task AHandWrittenSignalNamedLikeAChildsEnd_IsRefused()
+    {
+        var host = new AgentTestHost();
+        var runId = await host.Agents.StartAsync<ApproverAgent, ApprovalState>(new ApprovalState("forever", null));
+        await host.DrainAsync();
+
+        await Assert.ThrowsAsync<InvalidOperationException>(async () => await host.Agents.SignalAsync(runId, new ForgedChildEnd("Completed"), "forged"));
+        Assert.Empty(await SignalsAsync(host, runId));
     }
 
     [Fact]

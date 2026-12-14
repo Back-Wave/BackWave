@@ -6,7 +6,9 @@ namespace BackWave.Storage;
 /// An optional store capability (detected at runtime as <c>store is ISignalInboxStore</c>, like
 /// <see cref="IStateBlobStore"/>) that keeps the signals posted to a run and the run's wait decisions.
 /// BackWave Agents posts every signal through <see cref="PostSignalAsync"/>, and a waiting slot decides
-/// through <see cref="DecideAsync"/> whether it takes a signal, times out, or waits on. A slot that a disable
+/// through <see cref="DecideAsync"/> whether it takes a signal, times out, or waits on. When a wait ends for
+/// good, its run expires the signals on the wait key that no slot will take through
+/// <see cref="ExpireSignalsAsync"/>. A slot that a disable
 /// or a quarantine control holds writes its hold through <see cref="HoldAsync"/>, and a lift or a release
 /// finds the holds of its control through <see cref="FindControlHoldsAsync"/>.
 /// <para>
@@ -18,7 +20,8 @@ namespace BackWave.Storage;
 /// <para>
 /// Every post, decision, and hold of one run is serialized on the run's inbox row: a row of its own, keyed by
 /// the run, that each of these calls locks first. A SQL store never takes this lock on the workflow row, so
-/// it never conflicts with the lock an append takes on the workflow row.
+/// it never conflicts with the lock an append takes on the workflow row. A SQL store takes a signal's
+/// sequence after it locks that row, so a run's sequence order is its commit order.
 /// </para>
 /// </summary>
 public interface ISignalInboxStore
@@ -165,6 +168,41 @@ public interface ISignalInboxStore
         CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// Ends the signals on a wait key that no slot will take: expires, at <paramref name="now"/>, every signal
+    /// of run <paramref name="runId"/> on <paramref name="waitKey"/>, in every workflow of the run, whose sequence
+    /// is at most <paramref name="throughSequence"/>, that no slot claimed, and that has not expired at
+    /// <paramref name="now"/>. It runs in one transaction of its own unless <paramref name="transaction"/> is
+    /// supplied, under the run's inbox row. An expired signal is never claimed, does not count toward
+    /// <see cref="StoreBounds.MaxPendingSignalsPerRun"/>, and a post with its dedupe key stores a new signal in its
+    /// place. A claimed or denied signal, a signal past <paramref name="throughSequence"/>, a signal on another key
+    /// or of another run, and a signal that expired before stay as they are, and nothing is woken.
+    /// </summary>
+    /// <param name="runId">The run.</param>
+    /// <param name="waitKey">The wait key whose unclaimed signals expire.</param>
+    /// <param name="throughSequence">
+    /// The highest <see cref="InboxSignal.Sequence"/> that expires, so a signal posted after the caller read the
+    /// inbox stays.
+    /// </param>
+    /// <param name="now">The instant of the expiry.</param>
+    /// <param name="transaction">
+    /// Optional. When supplied, the expiry commits or rolls back with the caller's transaction, and the result
+    /// is provisional. A store whose <see cref="IJobStore.SupportsTransactionalEnqueue"/> is <c>false</c>
+    /// rejects a non-null transaction.
+    /// </param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>How many signals this call expired: 0 when none was pending.</returns>
+    /// <exception cref="ArgumentException">
+    /// The wait key is empty or longer than <see cref="InboxSignal.MaxKeyLength"/>, or
+    /// <paramref name="transaction"/> is not a transaction of this store.
+    /// </exception>
+    /// <exception cref="NotSupportedException">
+    /// A <paramref name="transaction"/> was supplied to a store that does not support transactional writes.
+    /// </exception>
+    ValueTask<int> ExpireSignalsAsync(
+        Guid runId, string waitKey, long throughSequence, DateTimeOffset now, DbTransaction? transaction = null,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// Reads one page of the holds that <paramref name="controlId"/> wrote, in every workflow, whose successor
     /// still waits: it is Scheduled or AwaitingParent and due after <paramref name="now"/>. The page is in a
     /// total order on the deciding slot's id that the store defines and keeps the same across pages.
@@ -187,6 +225,14 @@ public interface ISignalInboxStore
     /// <param name="cancellationToken">Cancels the request.</param>
     /// <returns>The workflow's signals, consumed or not; empty when it has none or is gone.</returns>
     ValueTask<IReadOnlyList<InboxSignal>> ListSignalsAsync(Guid workflowId, CancellationToken cancellationToken = default);
+
+    /// <summary>Reads the signals posted to a run on one wait key, in every workflow of the run, in sequence order.</summary>
+    /// <param name="runId">The run.</param>
+    /// <param name="waitKey">The wait key whose signals are read.</param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>The run's signals on the wait key, consumed or not; empty when it has none.</returns>
+    /// <exception cref="ArgumentException">The wait key is empty or longer than <see cref="InboxSignal.MaxKeyLength"/>.</exception>
+    ValueTask<IReadOnlyList<InboxSignal>> ListRunSignalsAsync(Guid runId, string waitKey, CancellationToken cancellationToken = default);
 
     /// <summary>Reads every hold a workflow's slots wrote, in the order they were written.</summary>
     /// <param name="workflowId">The workflow.</param>

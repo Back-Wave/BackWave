@@ -1223,4 +1223,138 @@ public abstract partial class ConformanceSuite
         Assert.NotNull(await store.GetJobAsync(committed.Successor.JobId));
         Assert.Equal(committed.Successor.JobId, Assert.Single(await inbox.ListSignalsAsync(workflowId)).ConsumedBy);
     }
+
+    /// <summary>
+    /// Certifies that an expiry of a run's wait key ends only that key's unclaimed signals of that run up to the
+    /// call's sequence, in every workflow of the run, at the call's instant: a claimed or denied signal, a signal
+    /// posted past the sequence, another key, another run, and a signal that expired before stay as they are, and
+    /// the successor of a held wait on the key does not move. A slot that decides on the key afterwards takes the
+    /// signal past the sequence, a post with an expired signal's dedupe key is stored, a second expiry expires
+    /// nothing, and a bad key throws.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_17_SignalInbox_AnExpiry_EndsOnlyTheUnclaimedSignalsOfItsRunOnItsKey()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesSignalInbox(store, out var inbox))
+        {
+            return;
+        }
+        var runId = Guid.NewGuid();
+        var (first, slot) = await LeaseWaitingSlotAsync(store);
+        var (second, waiting) = await LeaseWaitingSlotAsync(store);
+        var held = Assert.IsType<WaitDecision.Held>(await inbox.DecideAsync(WaitFor(second, waiting.JobId), T0)).Hold;
+        var denied = Signal(first, "denied", runId: runId);
+        var taken = Signal(first, "taken", runId: runId);
+        var pending = Signal(first, "pending", runId: runId, expiresAt: FarFuture);
+        var elsewhere = Signal(second, "elsewhere", runId: runId);
+        var otherKey = Signal(first, "other-key", waitKey: "other", runId: runId);
+        var otherRun = Signal(second, "other-run");
+        var lapsed = Signal(first, "lapsed", runId: runId, expiresAt: T0.AddSeconds(1));
+        foreach (var signal in new[] { denied, taken, pending, elsewhere, otherKey, otherRun, lapsed })
+        {
+            Assert.Equal(SignalPostResult.Posted, await inbox.PostSignalAsync(signal, T0));
+        }
+        Assert.Equal(denied.SignalId, Assert.IsType<WaitDecision.Claimed>(await inbox.DecideAsync(WaitFor(first, slot.JobId), T0)).Signal.SignalId);
+        Assert.Equal(SignalDenyResult.Denied, await inbox.DenySignalAsync(first, slot.JobId, denied.SignalId, T0));
+        Assert.Equal(taken.SignalId, Assert.IsType<WaitDecision.Claimed>(await inbox.DecideAsync(WaitFor(first, slot.JobId), T0)).Signal.SignalId);
+        var through = (await inbox.ListSignalsAsync(first)).Concat(await inbox.ListSignalsAsync(second)).Max(s => s.Sequence);
+        var later = Signal(first, "later", runId: runId);
+        Assert.Equal(SignalPostResult.Posted, await inbox.PostSignalAsync(later, T0));
+        var heldDue = (await store.GetJobAsync(held.SuccessorJobId))!.DueTime;
+        var at = T0.AddSeconds(5);
+
+        Assert.Equal(2, await inbox.ExpireSignalsAsync(runId, WaitKey, through, at));
+
+        var signals = (await inbox.ListSignalsAsync(first)).Concat(await inbox.ListSignalsAsync(second)).ToDictionary(s => s.SignalId);
+        Assert.Equal(
+            ((Guid?)slot.JobId, (SignalDisposition?)SignalDisposition.Consumed, (DateTimeOffset?)null),
+            (signals[taken.SignalId].ConsumedBy, signals[taken.SignalId].Disposition, signals[taken.SignalId].ExpiresAt));
+        Assert.Equal(
+            ((Guid?)slot.JobId, (SignalDisposition?)SignalDisposition.Denied, (DateTimeOffset?)null),
+            (signals[denied.SignalId].ConsumedBy, signals[denied.SignalId].Disposition, signals[denied.SignalId].ExpiresAt));
+        Assert.Equal(
+            new DateTimeOffset?[] { at, at, null, null, T0.AddSeconds(1), null },
+            new[] { pending, elsewhere, otherKey, otherRun, lapsed, later }.Select(s => signals[s.SignalId].ExpiresAt));
+        Assert.Equal(heldDue, (await store.GetJobAsync(held.SuccessorJobId))!.DueTime);
+        Assert.Equal(0, await inbox.ExpireSignalsAsync(runId, WaitKey, through, at.AddSeconds(1)));
+        var next = WorkflowMember();
+        Assert.Equal(WorkflowEnqueueResult.Ok, await store.EnqueueWorkflowAsync(Workflow(first, [next], isAppend: true), at));
+        Assert.Equal(next.JobId, Assert.Single(await ClaimAsync(store, at)).JobId);
+        Assert.Equal(later.SignalId, Assert.IsType<WaitDecision.Claimed>(await inbox.DecideAsync(WaitFor(first, next.JobId), at)).Signal.SignalId);
+        Assert.Equal(SignalPostResult.Posted, await inbox.PostSignalAsync(Signal(first, "pending", content: 7, runId: runId), at));
+        await Assert.ThrowsAnyAsync<ArgumentException>(async () => await inbox.ExpireSignalsAsync(runId, "", through, at));
+        await Assert.ThrowsAnyAsync<ArgumentException>(
+            async () => await inbox.ExpireSignalsAsync(runId, new string('k', InboxSignal.MaxKeyLength + 1), through, at));
+    }
+
+    /// <summary>
+    /// Certifies that an expiry in a caller transaction commits or rolls back with it: after a rollback the
+    /// signal has no expiry and is counted again by the next expiry; after a commit it expired at the call's instant.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_17_SignalInbox_AnExpiryCommitsAndRollsBackWithTheCallersTransaction()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesSignalInbox(store, out var inbox) || !store.SupportsTransactionalEnqueue)
+        {
+            return;
+        }
+        var (workflowId, _) = await LeaseWaitingSlotAsync(store);
+        await inbox.PostSignalAsync(Signal(workflowId, "answer"), T0);
+        var at = T0.AddSeconds(5);
+
+        using (var transaction = BeginTransaction(store))
+        {
+            Assert.Equal(1, await inbox.ExpireSignalsAsync(workflowId, WaitKey, long.MaxValue, at, transaction));
+            transaction.Rollback();
+        }
+        Assert.Null(Assert.Single(await inbox.ListSignalsAsync(workflowId)).ExpiresAt);
+
+        using (var transaction = BeginTransaction(store))
+        {
+            Assert.Equal(1, await inbox.ExpireSignalsAsync(workflowId, WaitKey, long.MaxValue, at, transaction));
+            transaction.Commit();
+        }
+        Assert.Equal(at, Assert.Single(await inbox.ListSignalsAsync(workflowId)).ExpiresAt);
+    }
+
+    /// <summary>
+    /// Certifies that a run's signals on a wait key are listed from every workflow of the run, in sequence order,
+    /// and that no signal on another key, or of another run, is listed, also from a workflow the run shares.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_17_SignalInbox_ARunsSignalsOnAKey_AreListedFromEveryWorkflowOfTheRun_InSequenceOrder()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesSignalInbox(store, out var inbox))
+        {
+            return;
+        }
+        var runId = Guid.NewGuid();
+        var (first, _) = await LeaseWaitingSlotAsync(store);
+        var (second, _) = await LeaseWaitingSlotAsync(store);
+        var posts = new[]
+        {
+            Signal(second, "one", runId: runId),
+            Signal(first, "two", runId: runId),
+            Signal(second, "other-run"),
+            Signal(first, "other-key", waitKey: "other", runId: runId),
+            Signal(second, "three", runId: runId),
+        };
+        foreach (var signal in posts)
+        {
+            Assert.Equal(SignalPostResult.Posted, await inbox.PostSignalAsync(signal, T0));
+        }
+
+        var listed = await inbox.ListRunSignalsAsync(runId, WaitKey);
+
+        Assert.Equal(new[] { posts[0], posts[1], posts[4] }.Select(s => s.SignalId), listed.Select(s => s.SignalId));
+        Assert.Equal(listed.Select(s => s.Sequence).Order(), listed.Select(s => s.Sequence));
+        Assert.Equal([posts[3].SignalId], (await inbox.ListRunSignalsAsync(runId, "other")).Select(s => s.SignalId));
+        Assert.Empty(await inbox.ListRunSignalsAsync(Guid.NewGuid(), WaitKey));
+        await Assert.ThrowsAnyAsync<ArgumentException>(async () => await inbox.ListRunSignalsAsync(runId, ""));
+        await Assert.ThrowsAnyAsync<ArgumentException>(
+            async () => await inbox.ListRunSignalsAsync(runId, new string('k', InboxSignal.MaxKeyLength + 1)));
+    }
 }

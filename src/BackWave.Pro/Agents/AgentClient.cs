@@ -100,8 +100,10 @@ public interface IAgentClient
     /// is larger than the store's <c>MaxSignalPayloadBytes</c>. Nothing is stored.
     /// </exception>
     /// <exception cref="InvalidOperationException">
-    /// The id is a workflow that is not an agent run, the run's agent is not registered in this host, or it
-    /// does not list <typeparamref name="TSignal"/> in its <c>JsonSerializerContext</c>. Nothing is stored.
+    /// The name of <typeparamref name="TSignal"/> starts with <c>approval:</c> or <c>child:</c>, which BackWave
+    /// Agents reserves for its own signals; the id is a workflow that is not an agent run; the run's agent is not
+    /// registered in this host; or it does not list <typeparamref name="TSignal"/> in its
+    /// <c>JsonSerializerContext</c>. Nothing is stored.
     /// </exception>
     ValueTask<AgentSignalResult> SignalAsync<TSignal>(
         Guid runId, TSignal signal, string dedupeKey, string? sender = null, CancellationToken cancellationToken = default)
@@ -115,11 +117,14 @@ public interface IAgentClient
     /// With neither set, every approver is accepted, and the decision that uses the approval records that no
     /// check vetted the approver. The run takes the answers in the order they come, at once. The policies run
     /// again before the effect is dispatched, with <see cref="EffectRequest.Approver"/> set, so a later revoke or
-    /// deny still stops it, and a policy that still requires an approval turns this approver's answer away: the
-    /// decision records it, and the run waits for another answer until the same deadline. The approval allows
-    /// the dispatch of that action only. Each approver answers once: a repeat of the same answer is harmless,
-    /// and another answer by the same approver conflicts. The controls are read fresh, and only a cancel refuses
-    /// the answer.
+    /// deny still stops it. The approval meets every policy that requires one, and a policy that returns
+    /// <see cref="PolicyDecision.ApproverInsufficient"/> turns this approver's answer away: the decision records
+    /// it, and the run waits for another answer until the same deadline. The approval allows the dispatch of
+    /// that action only. Each approver answers once: a repeat of the same answer is harmless, also after the run
+    /// took it, and another answer by the same approver conflicts. An answer after the run decided the action,
+    /// or after the deadline, is <see cref="AgentApprovalResult.TooLate"/>: it is never taken, and expires when
+    /// the run decides the action. Once the run decides the action, the answers it did not take expire. The
+    /// controls are read fresh, and only a cancel refuses the answer.
     /// </summary>
     /// <param name="runId">The run that waits.</param>
     /// <param name="actionHash">The action hash of the approval the run waits on, 64 lower-case hex characters.</param>
@@ -157,18 +162,27 @@ public interface IAgentClient
 /// <summary>What <see cref="IAgentClient.ApproveAsync"/> or <see cref="IAgentClient.RejectAsync"/> did with an answer.</summary>
 public enum AgentApprovalResult
 {
-    /// <summary>The run took the answer, and its governed step decides again, once no disable or quarantine holds the run.</summary>
+    /// <summary>
+    /// The run's inbox stored the answer while the run waited for it. The governed step can take it when it
+    /// decides next, once no disable or quarantine holds the run, before any later answer. It never takes it
+    /// when the wait times out before the answer is stored, or when the step is already deciding with another
+    /// approver's answer: the answer then expires when the step decides the action.
+    /// </summary>
     Posted,
 
-    /// <summary>The run already has this answer from this approver. Nothing changed.</summary>
+    /// <summary>
+    /// The run already has this answer from this approver. Nothing changed. After the run rolls over and the
+    /// segment that took the answer is purged, a repeat is <see cref="TooLate"/> instead, and the run still
+    /// refuses a second signal under the answer's dedupe key.
+    /// </summary>
     AlreadyPresent,
 
     /// <summary>The run already has another answer to this approval from this approver. Nothing changed.</summary>
     Conflict,
 
     /// <summary>
-    /// The run does not wait on an approval with this action hash: the parameters or the proposal differ, the
-    /// approval was used, or it expired. Nothing changed.
+    /// The run never asked for an approval with this action hash: the parameters or the proposal differ.
+    /// Nothing changed.
     /// </summary>
     NotPending,
 
@@ -186,6 +200,12 @@ public enum AgentApprovalResult
 
     /// <summary>A cancel control matches the run, so it takes no more answers. Nothing changed.</summary>
     Refused,
+
+    /// <summary>
+    /// The run's wait for this approval ended before the answer could count: the run decided the effect, or
+    /// the deadline passed. The answer is never taken, and expires when the run decides the action.
+    /// </summary>
+    TooLate,
 }
 
 /// <summary>An approver that <see cref="GovernanceBuilder.CheckApprover"/> checks, and the approval they answer.</summary>
@@ -528,6 +548,11 @@ internal sealed class AgentClient(
     {
         ArgumentNullException.ThrowIfNull(signal);
         ArgumentNullException.ThrowIfNull(dedupeKey);
+        var name = TSignal.SignalName;
+        if (ReservedSignalNames.Refusal(typeof(TSignal), name) is { } refusal)
+        {
+            throw new InvalidOperationException(refusal);
+        }
         if (dedupeKey.StartsWith(Approvals.KeyPrefix, StringComparison.Ordinal))
         {
             throw new ArgumentException($"A dedupe key that starts with '{Approvals.KeyPrefix}' is reserved for approvals.", nameof(dedupeKey));
@@ -554,7 +579,7 @@ internal sealed class AgentClient(
             return AgentSignalResult.Refused;
         }
         if (catalog.CheckSignal is { } check
-            && !await check(new AgentSignalRequest(runId, TSignal.SignalName, dedupeKey, sender), cancellationToken).ConfigureAwait(false))
+            && !await check(new AgentSignalRequest(runId, name, dedupeKey, sender), cancellationToken).ConfigureAwait(false))
         {
             return AgentSignalResult.Rejected;
         }
@@ -565,7 +590,7 @@ internal sealed class AgentClient(
                 RunId = runId,
                 WorkflowId = segment,
                 SignalId = entropy.NewSignalId(),
-                WaitKey = TSignal.SignalName,
+                WaitKey = name,
                 DedupeKey = dedupeKey,
                 Payload = payload,
                 Sender = sender,
@@ -608,7 +633,10 @@ internal sealed class AgentClient(
     /// Posts an approver's answer to the run's pending approval of <paramref name="actionHash"/>, as the signal
     /// its governed slot waits for: an approval when <paramref name="reason"/> is null, else a rejection. The
     /// approver's check reads the pending effect from the output of the slot that asked. The dedupe key names
-    /// the approver, so each approver answers once.
+    /// the approver, so each approver answers once. The run's decisions and the approver's earlier answer are
+    /// read before the post, and again after it, so an answer whose post raced the run's decision of the
+    /// action is reported TooLate, and the answers up to it expire. An answer to a round that a retry of the
+    /// decision opened since comes after it and stays.
     /// </summary>
     private async ValueTask<AgentApprovalResult> AnswerAsync(
         Guid runId, string actionHash, string approver, string? reason, CancellationToken cancellationToken)
@@ -627,20 +655,27 @@ internal sealed class AgentClient(
         {
             return AgentApprovalResult.RunEnded;
         }
-        if (Approvals.Pending(await RunDecisionsAsync(runId, cancellationToken).ConfigureAwait(false), actionHash) is not { } pending
-            || await store.GetJobAsync(pending.ExecutionId!.Value, cancellationToken).ConfigureAwait(false) is not { } asking
-            || await AgentSlotRunner.ReadOutputAsync(store, asking, cancellationToken).ConfigureAwait(false) is not SlotOutput.AwaitingApproval awaiting
-            || awaiting.ActionHash != actionHash)
+        var inbox = (ISignalInboxStore)store;
+        var key = Approvals.WaitKey(actionHash);
+        var dedupeKey = Approvals.DedupeKey(actionHash, approver);
+        var stage = Approvals.StageOf(await RunDecisionsAsync(runId, cancellationToken).ConfigureAwait(false), actionHash);
+        var awaiting = stage is ApprovalStage.Waiting { Request.ExecutionId: { } asker }
+            && await store.GetJobAsync(asker, cancellationToken).ConfigureAwait(false) is { } asking
+            && await AgentSlotRunner.ReadOutputAsync(store, asking, cancellationToken).ConfigureAwait(false) is SlotOutput.AwaitingApproval output
+            && output.ActionHash == actionHash
+                ? output
+                : null;
+        var settled = Approvals.Settled(
+            stage, awaiting?.Deadline, clock.GetUtcNow(), await EarlierAnswerAsync().ConfigureAwait(false), approved: reason is null, reason);
+        if (settled is not null || awaiting is null)
         {
-            return AgentApprovalResult.NotPending;
+            return settled ?? AgentApprovalResult.NotPending;
         }
         var controls = await ((IAgentControlStore)store).ReadControlsAsync(cancellationToken).ConfigureAwait(false);
         if (AgentControlRules.Decide(ControlPoint.SignalAccept, AgentRuns.Subject(seed, null, null), controls.Active).Mode == AgentControlMode.Cancel)
         {
             return AgentApprovalResult.Refused;
         }
-        var key = Approvals.WaitKey(actionHash);
-        var dedupeKey = Approvals.DedupeKey(actionHash, approver);
         bool? vetted = catalog.Governance.CheckApprover is { } checkApprover
             ? await checkApprover(
                 new AgentApproverRequest(
@@ -655,7 +690,7 @@ internal sealed class AgentClient(
             return AgentApprovalResult.Ineligible;
         }
         var now = clock.GetUtcNow();
-        var posted = await ((ISignalInboxStore)store).PostSignalAsync(
+        var posted = await inbox.PostSignalAsync(
             new SignalPost
             {
                 RunId = runId,
@@ -668,6 +703,19 @@ internal sealed class AgentClient(
                 ExpiresAt = now + catalog.SignalRetention,
             },
             now, cancellationToken: cancellationToken).ConfigureAwait(false);
+        if (posted is SignalPostResult.Posted or SignalPostResult.AlreadyPresent)
+        {
+            var after = Approvals.StageOf(await RunDecisionsAsync(runId, cancellationToken).ConfigureAwait(false), actionHash);
+            var mine = await EarlierAnswerAsync().ConfigureAwait(false);
+            if (Approvals.Settled(after, awaiting.Deadline, clock.GetUtcNow(), mine, reason is null, reason) is AgentApprovalResult.TooLate)
+            {
+                if (after is ApprovalStage.Decided && mine is not null)
+                {
+                    await ExpireLateAnswerAsync(runId, key, mine.Sequence).ConfigureAwait(false);
+                }
+                return AgentApprovalResult.TooLate;
+            }
+        }
         return posted switch
         {
             SignalPostResult.Posted => AgentApprovalResult.Posted,
@@ -677,6 +725,27 @@ internal sealed class AgentClient(
             SignalPostResult.RunEnded => AgentApprovalResult.RunEnded,
             _ => throw new InvalidOperationException($"Posting an approval to agent run {runId} returned {posted}."),
         };
+
+        async ValueTask<InboxSignal?> EarlierAnswerAsync()
+            => (await inbox.ListRunSignalsAsync(runId, key, cancellationToken).ConfigureAwait(false)).LastOrDefault(s => s.DedupeKey == dedupeKey);
+    }
+
+    /// <summary>
+    /// Expires the run's unclaimed answers on <paramref name="key"/> through <paramref name="throughSequence"/>, the
+    /// sequence of the late answer this call stored. The answer is already stored, so a failure is logged, not
+    /// thrown: the expiry of the step that decided the action, or the answer's retention, removes it.
+    /// </summary>
+    private async ValueTask ExpireLateAnswerAsync(Guid runId, string key, long throughSequence)
+    {
+        try
+        {
+            await ((ISignalInboxStore)store).ExpireSignalsAsync(runId, key, throughSequence, clock.GetUtcNow(), cancellationToken: CancellationToken.None)
+                .ConfigureAwait(false);
+        }
+        catch (Exception exception)
+        {
+            AgentLog.LateAnswerNotExpired(logger, exception, runId);
+        }
     }
 
     /// <summary>
