@@ -170,7 +170,10 @@ internal sealed record EffectSpend(string Unit, Func<object, long?> Bound, Func<
 
 /// <summary>What a run has done so far, as <see cref="IAgentClient.GetRunAsync"/> reads it.</summary>
 /// <param name="NodeExecutions">The node executions the run started, a retry not counted again.</param>
-/// <param name="Spend">What the run's governed effects charged, by unit. A child run's spend counts here too.</param>
+/// <param name="Spend">
+/// What the run's governed effects charged, by unit. The spend of a child run below it counts here too, in each
+/// unit the run has a budget of, its own or one its own spend created.
+/// </param>
 public sealed record AgentRunTotals(int NodeExecutions, IReadOnlyDictionary<string, long> Spend);
 
 /// <summary>The decisions about budgets and limits, as pure functions of committed data.</summary>

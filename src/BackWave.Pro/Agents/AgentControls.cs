@@ -227,8 +227,8 @@ internal static class AgentControlRules
     /// <summary>
     /// What <paramref name="active"/> decide for <paramref name="subject"/> at <paramref name="point"/>. The
     /// mode is the most restrictive of every row that applies there: Cancel, then Quarantine, Disable, Drain,
-    /// and Proceed. A row other than a drain that applies to a run above a child run applies to the child too. A drain refuses a start but never a child start, and ends a running run only at the run or
-    /// execution level; an execution drain lets that execution run and ends the run at the slot after it, past
+    /// and Proceed. A row other than a drain that applies to a run above a child run applies to the child too.
+    /// A drain refuses a start but never a child start, and ends a running run only at the run or execution level; an execution drain lets that execution run and ends the run at the slot after it, past
     /// the slots that only passed the run through. An execution disable or quarantine holds the run at that
     /// execution and past those slots too, and every execution control on an action applies to each slot that
     /// decides its effect. A capability is revoked by a revoke, by a disable or quarantine of the capability,
