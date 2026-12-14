@@ -208,8 +208,18 @@ public sealed record AgentRun
     /// <summary>What the run waits for, when <see cref="Status"/> is <see cref="AgentRunStatus.Waiting"/>.</summary>
     public AgentWait? Wait { get; init; }
 
-    /// <summary>Every node execution so far, first to last. A fan-out's branches come before its join node.</summary>
+    /// <summary>
+    /// Every node execution that ran and ended, first to last. A fan-out's branches come before its join
+    /// node. A node that is due, runs, or waits is in <see cref="Pending"/> until it ends.
+    /// </summary>
     public required IReadOnlyList<AgentNodeExecution> History { get; init; }
+
+    /// <summary>
+    /// The node executions that have not ended: the run's next node, due, running, or waiting on a delay,
+    /// a signal, or a hold. While a fan-out runs, its unfinished branches and then its join node. Empty
+    /// when the run has ended.
+    /// </summary>
+    public required IReadOnlyList<AgentNodeExecution> Pending { get; init; }
 
     /// <summary>The latest committed state, as JSON. Deserialize it with the agent's state type.</summary>
     public required JsonElement State { get; init; }
@@ -323,6 +333,7 @@ internal sealed class AgentClient(
             FailureReason = projection.FailureReason,
             Wait = projection.Wait,
             History = projection.History,
+            Pending = projection.Pending,
             State = document.RootElement.Clone(),
         };
     }

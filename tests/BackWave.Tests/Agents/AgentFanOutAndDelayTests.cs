@@ -35,7 +35,7 @@ public sealed class AgentFanOutAndDelayTests
     }
 
     [Fact]
-    public async Task WhileABranchWaitsToRetry_HistoryListsOnlyTheNodesThatRan()
+    public async Task WhileABranchWaitsToRetry_HistoryListsOnlyTheNodesThatRan_AndPendingTheRest()
     {
         var host = new AgentTestHost(maxAttempts: 2);
         var runId = await host.Agents.StartAsync<SurveyAgent, SurveyState>(Survey);
@@ -45,6 +45,13 @@ public sealed class AgentFanOutAndDelayTests
         var run = (await host.Agents.GetRunAsync(runId))!;
         Assert.Equal(AgentRunStatus.Running, run.Status);
         Assert.Equal([("Plan", null), ("Search", "web"), ("Search", "docs")], run.History.Select(h => (h.Node, h.Branch)));
+        Assert.Equal([("Explode", "broken"), ("Merge", null)], run.Pending.Select(h => (h.Node, h.Branch)));
+
+        await host.DrainAsync();
+
+        var ended = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Completed, ended.Status);
+        Assert.Empty(ended.Pending);
     }
 
     [Theory]
@@ -233,6 +240,7 @@ public sealed class AgentFanOutAndDelayTests
         Assert.Equal(AgentRunStatus.Waiting, waiting.Status);
         Assert.Equal(new AgentWait(AgentWaitReason.Delay, started + SleeperAgent.Nap), waiting.Wait);
         Assert.Equal(["Sleep"], waiting.History.Select(h => h.Node));
+        Assert.Equal(["Wake"], waiting.Pending.Select(h => h.Node));
         var slots = await host.SlotsAsync(runId);
         Assert.Equal(3, slots.Count);
         var drained = slots.Where(s => s.State == JobState.Succeeded).Max(s => s.TerminalAt!.Value);
