@@ -361,6 +361,62 @@ public sealed class AgentRerunTests
     }
 
     [Fact]
+    public async Task AnExecutionRevokeOfTheNode_HoldsForItsRerun_AndDeniesTheEffectTheRerunProposes()
+    {
+        var host = Host();
+        host.Gate.HonorTheToken();
+        var (runId, root) = await StartAsync(host, new RerunState(0, Propose: true));
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Revoke, AgentControlScope.Execution(root)) with { Capability = "payments.refund" });
+
+        var result = await host.Operator.RerunAsync(root, Actor, "again, without refunds");
+        await host.DrainAsync();
+
+        Assert.Equal(AgentRerunOutcome.Requested, result.Outcome);
+        Assert.Empty(host.Ledger.Calls);
+        var decision = Assert.Single(await RecordsAsync(host, runId, GovernanceRecordKind.EffectDecision));
+        Assert.Equal((GovernanceDecision.Deny, "revoked"), (decision.Decision!.Value, decision.ReasonCode!));
+        Assert.Equal(result.RerunId, decision.ActionId);
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Completed, run.Status);
+        Assert.StartsWith("denied", run.State.GetProperty("Outcome").GetString());
+    }
+
+    [Fact]
+    public async Task AnExecutionCancelAppliedAfterTheRequest_EndsTheRunCancelled_AndTheNodeDoesNotRunAgain()
+    {
+        var host = Host();
+        host.Gate.HonorTheToken();
+        var (runId, root) = await StartAsync(host);
+
+        var result = await host.Operator.RerunAsync(root, Actor, "stuck");
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Cancel, AgentControlScope.Execution(root)));
+        await host.DrainAsync();
+
+        Assert.Equal(AgentRerunOutcome.Requested, result.Outcome);
+        Assert.Equal(AgentRunStatus.Cancelled, (await host.Agents.GetRunAsync(runId))!.Status);
+        Assert.Equal(1, RunsOf(host, "Work"));
+        Assert.Equal(0, RunsOf(host, "Finish"));
+    }
+
+    [Fact]
+    public async Task AnExecutionCancelAppliedWhileTheRerunRuns_CancelsTheRerun()
+    {
+        var host = Host();
+        host.Gate.HonorTheToken().HonorTheToken();
+        var (runId, root) = await StartAsync(host);
+        var result = await host.Operator.RerunAsync(root, Actor, "stuck");
+        await host.DrainAsync();
+        Assert.Equal(JobState.Leased, (await JobAsync(host, result.RerunId!.Value)).State);
+
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Cancel, AgentControlScope.Execution(root)));
+        await host.DrainAsync();
+
+        Assert.Equal(JobState.Cancelled, (await JobAsync(host, result.RerunId.Value)).State);
+        Assert.Equal(AgentRunStatus.Cancelled, (await host.Agents.GetRunAsync(runId))!.Status);
+        Assert.Equal(0, RunsOf(host, "Finish"));
+    }
+
+    [Fact]
     public async Task TheRerunGate_DeniesByDefault_AndChangesNothing()
     {
         var host = new AgentTestHost();
