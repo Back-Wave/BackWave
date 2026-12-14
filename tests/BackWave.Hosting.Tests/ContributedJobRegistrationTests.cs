@@ -119,6 +119,19 @@ public class ContributedJobRegistrationTests
     }
 
     [Fact]
+    public void NoRegistry_AndNoContributedRegistration_ThrowsWithTheWaysToAddJobs()
+    {
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddBackWave(backwave => backwave.UseStore(new InMemoryJobStore()));
+
+        using var provider = services.BuildServiceProvider();
+        var exception = Assert.Throws<InvalidOperationException>(() => provider.GetRequiredService<JobRegistry>());
+
+        Assert.Contains("UseJobs(BackWaveJobs.Module)", exception.Message);
+    }
+
+    [Fact]
     public void ContributedRegistration_ThatRepeatsAWireName_Throws()
     {
         var services = new ServiceCollection();
@@ -135,26 +148,34 @@ public class ContributedJobRegistrationTests
         Assert.Contains("Duplicate Wire Name 'audit'", exception.Message);
     }
 
-    [Fact]
-    public async Task ContributedRegistration_RunsEndToEndThroughTheHostedPump()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ContributedRegistration_RunsEndToEndThroughTheHostedPump(bool withRegistry)
     {
         // The seam is only useful if a contributed registration dispatches like a generated one. This
-        // enqueues and drains a job type the registry never knew about until DI folded it in.
+        // enqueues and drains a job type the registry never knew about until DI folded it in. A host whose
+        // only jobs are contributed, such as one that runs only agents, needs no registry of its own.
         var builder = WebApplication.CreateBuilder();
         builder.WebHost.UseTestServer();
         builder.Services.AddSingleton<AuditRecorder>();
         builder.Services.AddTransient<IJobHandler<AuditEntry>, AuditHandler>();
         builder.Services.AddSingleton(AuditRegistration());
-        builder.Services.AddBackWave(backwave => backwave
-            .UseStore(new InMemoryJobStore())
-            .UseRegistry(new JobRegistry([]))
-            .AddWorkerGroup(new WorkerGroupOptions
+        builder.Services.AddBackWave(backwave =>
+        {
+            backwave.UseStore(new InMemoryJobStore());
+            if (withRegistry)
+            {
+                backwave.UseRegistry(new JobRegistry([]));
+            }
+            backwave.AddWorkerGroup(new WorkerGroupOptions
             {
                 Name = "workers",
                 Policy = new DispatchPolicy.Strict(["default"]),
                 PollInterval = TimeSpan.FromMilliseconds(25),
                 LeaseDuration = TimeSpan.FromSeconds(5),
-            }));
+            });
+        });
 
         await using var app = builder.Build();
         await app.StartAsync();
