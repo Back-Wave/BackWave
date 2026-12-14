@@ -1,4 +1,7 @@
+using System.Reflection;
+using System.Runtime.ExceptionServices;
 using BackWave.Pro.Agents;
+using BackWave.Storage;
 
 namespace BackWave.Tests.Agents;
 
@@ -77,5 +80,37 @@ public partial class RerunAgent(NodeLog log, RerunGate gate)
             _ => "no effect",
         };
         return Complete(state with { Outcome = outcome });
+    }
+}
+
+/// <summary>Every store surface the agent operator uses, so that one proxy can stand in for the store.</summary>
+public interface IAgentStoreSurface : IJobStore, IStateBlobStore, IRunIndexStore, ISignalInboxStore, IAgentControlStore, IGovernanceAuditStore, IBudgetStore;
+
+/// <summary>A store that calls a hook with the name of each method before it passes the call on, so a test can watch a call or fail it.</summary>
+public class StoreSpy : DispatchProxy
+{
+    private object _inner = null!;
+    private Action<string> _before = null!;
+
+    public static IAgentStoreSurface Wrap(IJobStore inner, Action<string> before)
+    {
+        var proxy = Create<IAgentStoreSurface, StoreSpy>();
+        var spy = (StoreSpy)(object)proxy;
+        (spy._inner, spy._before) = (inner, before);
+        return proxy;
+    }
+
+    protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+    {
+        _before(targetMethod!.Name);
+        try
+        {
+            return targetMethod.Invoke(_inner, args);
+        }
+        catch (TargetInvocationException e)
+        {
+            ExceptionDispatchInfo.Throw(e.InnerException!);
+            throw;
+        }
     }
 }

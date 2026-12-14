@@ -1,3 +1,4 @@
+using BackWave.Operations;
 using BackWave.Pro.Agents;
 using BackWave.Storage;
 
@@ -40,7 +41,7 @@ public sealed class AgentRerunTests
 
     private static async Task<GovernanceRecord> ResolvedAsync(AgentTestHost host, Guid runId, Guid of, RerunResolution resolution, string reasonCode)
     {
-        var requested = Assert.Single(await RecordsAsync(host, runId, GovernanceRecordKind.RerunRequested));
+        var requested = Assert.Single(await RecordsAsync(host, runId, GovernanceRecordKind.RerunRequested), r => r.RelatedId == of);
         var resolved = Assert.Single(await RecordsAsync(host, runId, GovernanceRecordKind.RerunResolved));
         Assert.Equal(of, requested.RelatedId);
         Assert.Equal(GovernanceActorKind.Operator, requested.ActorKind);
@@ -115,13 +116,65 @@ public sealed class AgentRerunTests
 
         Assert.Equal(first, again);
         Assert.Equal(members, (await host.SlotsAsync(runId)).Count);
-        Assert.Single(await RecordsAsync(host, runId, GovernanceRecordKind.RerunRequested));
+        Assert.Single(await RecordsAsync(host, runId, GovernanceRecordKind.RerunRequested), r => r.RelatedId == root);
 
         await host.DrainAsync();
         var afterTheRun = await host.Operator.RerunAsync(root, Actor, "stuck");
         Assert.Equal(first, afterTheRun);
         Assert.Equal(members + 1, (await host.SlotsAsync(runId)).Count);
         Assert.Equal(2, RunsOf(host, "Work"));
+    }
+
+    [Fact]
+    public async Task TheRequest_IsRecordedBeforeTheRerunSlotIsAppended_AndStaysWhenTheCancelFails()
+    {
+        var host = Host();
+        host.Gate.HonorTheToken();
+        var (runId, root) = await StartAsync(host);
+        var recordedAtAppend = -1;
+        var store = StoreSpy.Wrap(host.Harness.Store, method =>
+        {
+            switch (method)
+            {
+                case nameof(IJobStore.EnqueueWorkflowAsync):
+                    recordedAtAppend = RecordsAsync(host, runId, GovernanceRecordKind.RerunRequested).GetAwaiter().GetResult().Count;
+                    break;
+                case nameof(IJobStore.CancelJobAsync):
+                    throw new SimulatedCrash();
+            }
+        });
+        var stopping = new BackWaveOperator(store, host.Harness.Client.Clock).Agents(host.Services);
+
+        await Assert.ThrowsAsync<SimulatedCrash>(() => stopping.RerunAsync(root, Actor, "stuck").AsTask());
+
+        Assert.Equal(1, recordedAtAppend);
+        var pending = Assert.Single(await RecordsAsync(host, runId, GovernanceRecordKind.RerunRequested));
+        Assert.Equal((root, "Pending", Actor), (pending.RelatedId!.Value, pending.Outcome!, pending.Actor!));
+        Assert.False((await JobAsync(host, root)).CancelRequested);
+
+        var retried = await host.Operator.RerunAsync(root, Actor, "stuck");
+        await host.DrainAsync();
+
+        Assert.Equal(AgentRerunOutcome.Requested, retried.Outcome);
+        Assert.Equal(
+            [(root, "Pending"), (pending.RecordId, nameof(CancelResult.CancellationRequested))],
+            (await RecordsAsync(host, runId, GovernanceRecordKind.RerunRequested)).Select(r => (r.RelatedId!.Value, r.Outcome!)));
+        await ResolvedAsync(host, runId, root, RerunResolution.TokenHonored, "ran");
+    }
+
+    [Fact]
+    public async Task ARepeatByAnotherOperator_LeavesItsOwnRecord()
+    {
+        var host = Host();
+        host.Gate.HonorTheToken();
+        var (runId, root) = await StartAsync(host);
+
+        var first = await host.Operator.RerunAsync(root, Actor, "stuck");
+        var again = await host.Operator.RerunAsync(root, "bob", "still stuck");
+
+        Assert.Equal(first, again);
+        var requests = (await RecordsAsync(host, runId, GovernanceRecordKind.RerunRequested)).Where(r => r.RelatedId == root);
+        Assert.Equal([Actor, "bob"], requests.Select(r => r.Actor));
     }
 
     [Fact]
