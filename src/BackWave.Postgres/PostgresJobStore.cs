@@ -3357,16 +3357,27 @@ public sealed partial class PostgresJobStore : IJobStore, IWakeUpHintSource, IAs
                 candidates.Add(reader.GetGuid(0));
             }
         }
+        var empty = new List<Guid>();
         if (candidates.Count > 0)
         {
-            await using var prune = Cmd(
+            await using var check = Cmd(
                 """
-                DELETE FROM backwave.workflows w
-                WHERE w.workflow_id = ANY(@ids)
-                  AND NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id)
+                SELECT c.workflow_id FROM unnest(@ids::uuid[]) AS c(workflow_id)
+                WHERE NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = c.workflow_id)
                 """,
                 connection, transaction);
-            prune.Parameters.AddWithValue("ids", candidates.ToArray());
+            check.Parameters.AddWithValue("ids", candidates.ToArray());
+            await using var reader = await check.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                empty.Add(reader.GetGuid(0));
+            }
+        }
+        if (empty.Count > 0)
+        {
+            await PurgeSegmentBudgetsAsync(connection, transaction, [.. empty], cancellationToken).ConfigureAwait(false);
+            await using var prune = Cmd("DELETE FROM backwave.workflows WHERE workflow_id = ANY(@ids)", connection, transaction);
+            prune.Parameters.AddWithValue("ids", empty.ToArray());
             await prune.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
         }
         if (inboxes.Count > 0)

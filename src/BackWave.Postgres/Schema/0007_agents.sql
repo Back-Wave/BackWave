@@ -273,5 +273,58 @@ BEGIN
 END
 $$;
 
+-- The budgets. No table of them has a foreign key to workflows: a reservation names its job's workflow, which
+-- may be no workflows row, and the retention sweep deletes a segment's run-scoped budgets and reservations
+-- itself, in the lock order of a settle, since a cascade would take them in the opposite order. Every write
+-- locks the budget rows it touches in ascending budget_key order, and then the reservation row.
+--
+-- agent_budgets: one row per budget. budget_key compares and sorts byte for byte, so the lock order is the
+-- ordinal key order. mode is 0 Hard or 1 Soft. consumed stops at the largest bigint. What is reserved is not
+-- stored: it is the sum of the bounds of the budget's Reserved lines, read under the row's lock. workflow_id
+-- names the segment of a run-scoped budget.
+CREATE TABLE IF NOT EXISTS backwave.agent_budgets (
+    budget_key  text COLLATE "C" PRIMARY KEY,
+    mode        int NOT NULL,
+    unit        text NOT NULL,
+    limit_value bigint NULL,
+    consumed    bigint NOT NULL,
+    workflow_id uuid NULL
+);
+
+CREATE INDEX IF NOT EXISTS ix_backwave_agent_budgets_workflow
+    ON backwave.agent_budgets (workflow_id) WHERE workflow_id IS NOT NULL;
+
+-- agent_budget_reservations: one row per reservation, keyed by the caller's id. reservation_state is 0 Reserved,
+-- 1 Settled, 2 Released, or 3 Reclaimed. sequence is the insert order, which the reclaim takes oldest first.
+CREATE TABLE IF NOT EXISTS backwave.agent_budget_reservations (
+    reservation_id uuid PRIMARY KEY,
+    sequence       bigint GENERATED ALWAYS AS IDENTITY,
+    workflow_id    uuid NOT NULL,
+    job_id         uuid NOT NULL,
+    attempt        int NOT NULL,
+    bound          bigint NULL,
+    reservation_state int NOT NULL
+);
+
+-- The reclaim walks the Reserved reservations oldest first for a dead attempt, and the sweep finds a segment's.
+CREATE INDEX IF NOT EXISTS ix_backwave_agent_budget_reservations_reclaim
+    ON backwave.agent_budget_reservations (sequence) WHERE reservation_state = 0;
+
+CREATE INDEX IF NOT EXISTS ix_backwave_agent_budget_reservations_workflow
+    ON backwave.agent_budget_reservations (workflow_id);
+
+-- agent_budget_reservation_lines: one row per budget a reservation draws on, with the reservation's state,
+-- which every close moves with it.
+CREATE TABLE IF NOT EXISTS backwave.agent_budget_reservation_lines (
+    reservation_id uuid NOT NULL REFERENCES backwave.agent_budget_reservations (reservation_id),
+    budget_key     text COLLATE "C" NOT NULL,
+    reservation_state int NOT NULL,
+    PRIMARY KEY (reservation_id, budget_key)
+);
+
+-- A reserve sums the bounds of a budget's Reserved lines under the budget's lock.
+CREATE INDEX IF NOT EXISTS ix_backwave_agent_budget_reservation_lines_live
+    ON backwave.agent_budget_reservation_lines (budget_key, reservation_state);
+
 -- v1 seeds the row with an INSERT guarded by WHERE NOT EXISTS, so every later version stamps by UPDATE.
 UPDATE backwave.schema_version SET version = 7;

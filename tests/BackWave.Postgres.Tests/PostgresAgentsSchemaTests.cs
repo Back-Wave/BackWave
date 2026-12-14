@@ -41,6 +41,9 @@ public sealed class PostgresAgentsSchemaTests
         Assert.Contains("table agent_audit_holds", expected);
         Assert.Contains("table agent_audit_exporters", expected);
         Assert.Contains("table agent_audit_horizon", expected);
+        Assert.Contains("table agent_budgets", expected);
+        Assert.Contains("table agent_budget_reservations", expected);
+        Assert.Contains("table agent_budget_reservation_lines", expected);
         Assert.Contains("function agent_audit_register", expected);
         Assert.Contains("function agent_audit_epoch_free", expected);
         Assert.Contains("trigger agent_audit_register on agent_audit", expected);
@@ -211,6 +214,67 @@ public sealed class PostgresAgentsSchemaTests
         Assert.Equal(3, await store.PurgeGovernanceRecordsAsync(T0.AddDays(1), 10));
         Assert.True(await store.RemoveGovernanceExporterAsync("siem"));
         Assert.Empty(await store.ListGovernanceRecordsAsync(new GovernanceRecordQuery()));
+    }
+
+    [Fact]
+    public async Task BudgetOperations_RunUnderTheConfiguredSchema_WithNoDefaultSchemaInTheDatabase()
+    {
+        await using var store = await StoreInAnEmptyDatabaseAsync();
+        var run = Guid.NewGuid();
+        var slot = new NewJob(Guid.NewGuid(), "agents-schema", "{}"u8.ToArray(), "default", T0);
+        var runBudget = new NewBudget { BudgetKey = $"run:{run:N}", Mode = BudgetMode.Hard, Unit = "tokens", Limit = 100, WorkflowId = run };
+        var global = new NewBudget { BudgetKey = "global", Mode = BudgetMode.Soft, Unit = "tokens" };
+        var job = new NewJob(Guid.NewGuid(), "agents-schema", "{}"u8.ToArray(), "other", T0);
+        Assert.Equal(WorkflowEnqueueResult.Ok, await store.StartRunAsync(
+            new WorkflowDefinition { WorkflowId = run, Members = [slot] },
+            T0, new byte[StateBlobAddress.Length], "state"u8.ToArray(), [], [runBudget]));
+        Assert.Equal(BudgetSetResult.Created, await store.SetBudgetAsync(global, job, T0));
+        Assert.Equal(BudgetSetResult.Changed, await store.SetBudgetAsync(runBudget with { Limit = 50 }, null, T0));
+        Assert.NotNull(await store.GetJobAsync(job.JobId));
+        var leased = Assert.Single(await store.ClaimAsync(new ClaimRequest("w1", ["default"], 1, TimeSpan.FromMinutes(5), T0)));
+        BudgetReservation Reservation(long bound) => new()
+        {
+            ReservationId = Guid.NewGuid(),
+            WorkflowId = run,
+            JobId = slot.JobId,
+            Attempt = leased.Attempt,
+            Bound = bound,
+            Lines = [runBudget, global],
+        };
+        var (funded, released, reclaimed, open) = (Reservation(10), Reservation(5), Reservation(7), Reservation(2));
+        funded = funded with
+        {
+            Decision = new GovernanceRecord
+            {
+                RecordId = GovernanceRecordIds.Derive(slot.JobId, GovernanceRecordKind.EffectDecision, leased.Attempt),
+                Kind = GovernanceRecordKind.EffectDecision,
+                RunId = run,
+                ExecutionId = slot.JobId,
+                Attempt = leased.Attempt,
+                ActionId = slot.JobId,
+                Decision = GovernanceDecision.Allow,
+                ControlEpoch = 0,
+            },
+        };
+
+        foreach (var reservation in new[] { funded, released, reclaimed, open })
+        {
+            Assert.IsType<BudgetReserveResult.Reserved>(await store.ReserveAsync(reservation, T0));
+        }
+        Assert.Single(await store.ListGovernanceRecordsAsync(new GovernanceRecordQuery { ExecutionId = slot.JobId }));
+        Assert.Equal(BudgetCloseResult.Closed, await store.ReleaseAsync(released.ReservationId));
+        Assert.Equal(BudgetCloseResult.Closed, await store.SettleAsync(funded.ReservationId, 3));
+        Assert.Equal(OutcomeResult.Applied, await store.ReportOutcomeAsync(slot.JobId, "w1", leased.Attempt, new JobOutcome.Success(), T0));
+        Assert.Equal(1, await store.ReclaimAsync(T0, 1));
+        Assert.Equal(
+            [(global.BudgetKey, 10L, 2L), (runBudget.BudgetKey, 10L, 2L)],
+            (await store.GetBudgetsAsync([runBudget.BudgetKey, global.BudgetKey])).Select(b => (b.BudgetKey, b.Consumed, b.Reserved)));
+
+        Assert.Equal(1, await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0.AddDays(1), 10));
+        Assert.Null(await store.GetWorkflowAsync(run));
+        var kept = Assert.Single(await store.GetBudgetsAsync([runBudget.BudgetKey, global.BudgetKey]));
+        Assert.Equal((global.BudgetKey, 12L, 0L), (kept.BudgetKey, kept.Consumed, kept.Reserved));
+        Assert.Equal(BudgetCloseResult.NotFound, await store.SettleAsync(open.ReservationId, 1));
     }
 
     private static WaitRequest Wait(Guid workflowId, Guid slotId, string waitKey) => new()

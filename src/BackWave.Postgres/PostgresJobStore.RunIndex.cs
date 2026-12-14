@@ -28,10 +28,7 @@ public sealed partial class PostgresJobStore : IRunIndexStore
         {
             throw new ArgumentException("A run's attributes hold a null.", nameof(attributes));
         }
-        if (budgets is { Count: > 0 })
-        {
-            throw new ArgumentException("This store keeps no budgets, so a run cannot start with one.", nameof(budgets));
-        }
+        var owned = NewBudget.RunBudgets(workflow.WorkflowId, budgets);
         workflow = workflow.WithDistinctParents();
         await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
 
@@ -43,7 +40,7 @@ public sealed partial class PostgresJobStore : IRunIndexStore
             // transaction back to where the start began.
             await callerTransaction.SaveAsync("run_start", cancellationToken).ConfigureAwait(false);
             var enlisted = await StartRunCoreAsync(
-                callerConnection, callerTransaction, workflow, now, stateAddress, state, rows, hintQueues, cancellationToken)
+                callerConnection, callerTransaction, workflow, now, stateAddress, state, rows, owned, hintQueues, cancellationToken)
                 .ConfigureAwait(false);
             if (enlisted != WorkflowEnqueueResult.Ok)
             {
@@ -61,7 +58,7 @@ public sealed partial class PostgresJobStore : IRunIndexStore
         await using var connection = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using var ownTransaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
         var result = await StartRunCoreAsync(
-            connection, ownTransaction, workflow, now, stateAddress, state, rows, hintQueues, cancellationToken).ConfigureAwait(false);
+            connection, ownTransaction, workflow, now, stateAddress, state, rows, owned, hintQueues, cancellationToken).ConfigureAwait(false);
         if (result != WorkflowEnqueueResult.Ok)
         {
             await ownTransaction.RollbackAsync(cancellationToken).ConfigureAwait(false);
@@ -78,7 +75,7 @@ public sealed partial class PostgresJobStore : IRunIndexStore
 
     private async ValueTask<WorkflowEnqueueResult> StartRunCoreAsync(
         NpgsqlConnection connection, NpgsqlTransaction transaction, WorkflowDefinition workflow, DateTimeOffset now,
-        ReadOnlyMemory<byte> stateAddress, ReadOnlyMemory<byte> state, RunAttribute[] rows, HashSet<string> hintQueues,
+        ReadOnlyMemory<byte> stateAddress, ReadOnlyMemory<byte> state, RunAttribute[] rows, NewBudget[] owned, HashSet<string> hintQueues,
         CancellationToken cancellationToken)
     {
         var result = await EnqueueWorkflowCoreAsync(connection, transaction, workflow, now, hintQueues, cancellationToken)
@@ -102,6 +99,24 @@ public sealed partial class PostgresJobStore : IRunIndexStore
             index.Parameters.AddWithValue("keys", rows.Select(r => r.Key).ToArray());
             index.Parameters.AddWithValue("values", rows.Select(r => r.Value).ToArray());
             await index.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
+        }
+        if (owned.Length > 0)
+        {
+            await using var create = Cmd(
+                """
+                INSERT INTO backwave.agent_budgets (budget_key, mode, unit, limit_value, consumed, workflow_id)
+                SELECT b.key, b.mode, b.unit, b.limit_value, 0, @workflowId
+                FROM unnest(@keys::text[], @modes::int[], @units::text[], @limits::bigint[]) AS b(key, mode, unit, limit_value)
+                ORDER BY b.key COLLATE "C"
+                ON CONFLICT (budget_key) DO NOTHING
+                """,
+                connection, transaction);
+            create.Parameters.AddWithValue("workflowId", workflow.WorkflowId);
+            create.Parameters.AddWithValue("keys", owned.Select(b => b.BudgetKey).ToArray());
+            create.Parameters.AddWithValue("modes", owned.Select(b => (int)b.Mode).ToArray());
+            create.Parameters.AddWithValue("units", owned.Select(b => b.Unit).ToArray());
+            create.Parameters.AddWithValue("limits", owned.Select(b => b.Limit).ToArray());
+            await create.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
         }
         return result;
     }
