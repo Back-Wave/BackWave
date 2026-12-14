@@ -107,6 +107,9 @@ public sealed class SqliteHostStopTests
             Assert.Empty(health.HaltedGroups);
             Assert.Empty(health.DegradedGroups);
             Assert.DoesNotContain(logs.Entries, e => e.Level >= LogLevel.Warning);
+            var cut = Assert.Single(logs.Entries, e => e.EventId == 2007);
+            Assert.Equal(LogLevel.Debug, cut.Level);
+            Assert.IsType<SqliteException>(cut.Exception?.InnerException);
         }
         finally
         {

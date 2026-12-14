@@ -673,6 +673,9 @@ public class FailStopTriggerTests
 
         AssertStoppedCleanly(app, logs, halted, store);
         Assert.Empty(app.Services.GetRequiredService<BackWaveHealth>().DegradedGroups);
+        var cut = Assert.Single(logs.Entries, e => e.EventId == 2007);
+        Assert.Equal(LogLevel.Debug, cut.Level);
+        Assert.IsType<TransientStoreException>(cut.Exception?.InnerException);
     }
 
     [Fact]
