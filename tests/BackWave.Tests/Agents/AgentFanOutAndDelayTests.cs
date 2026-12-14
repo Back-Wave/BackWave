@@ -9,6 +9,8 @@ public sealed class AgentFanOutAndDelayTests
 {
     private static readonly SurveyState Survey = new("", []);
 
+    private static readonly (string, string?)[] SurveyPending = [("Search", "web"), ("Search", "docs"), ("Explode", "broken"), ("Merge", null)];
+
     [Fact]
     public async Task AThreeBranchFanOutWithOneFailedBranch_JoinsOneFailedAndTwoCompleted_AndTheRunContinues()
     {
@@ -67,6 +69,65 @@ public sealed class AgentFanOutAndDelayTests
         var ended = (await host.Agents.GetRunAsync(runId))!;
         Assert.Equal(AgentRunStatus.Completed, ended.Status);
         Assert.Empty(ended.Pending);
+    }
+
+    [Fact]
+    public async Task WhileAFanOutIsDue_PendingListsItsBranchesAndThenItsJoin_UnderTheIdsHistoryLaterShows()
+    {
+        var host = new AgentTestHost(maxAttempts: 2);
+        var runId = await host.Agents.StartAsync<SurveyAgent, SurveyState>(Survey);
+        await RunWithOutcomeAsync(host, "plan-worker");
+
+        var due = (await host.Agents.GetRunAsync(runId))!;
+
+        Assert.Equal(AgentRunStatus.Running, due.Status);
+        Assert.Equal(["Plan"], due.History.Select(h => h.Node));
+        Assert.Equal(SurveyPending, due.Pending.Select(h => (h.Node, h.Branch)));
+        await host.DrainAsync();
+        var ended = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(due.Pending.Select(h => h.ExecutionId), ended.History.Skip(1).Take(SurveyPending.Length).Select(h => h.ExecutionId));
+    }
+
+    [Fact]
+    public async Task WhileAFanOutIsHeld_PendingListsItsBranchesAndThenItsJoin()
+    {
+        var host = new AgentTestHost(maxAttempts: 2, gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<SurveyAgent, SurveyState>(Survey);
+        await RunWithOutcomeAsync(host, "plan-worker");
+        var disable = await host.Operator.ApplyControlAsync(Disable(runId));
+        await host.DrainAsync();
+
+        var held = (await host.Agents.GetRunAsync(runId))!;
+
+        Assert.Equal(new AgentWait(AgentWaitReason.Paused, null), held.Wait);
+        Assert.Equal(["Plan"], held.History.Select(h => h.Node));
+        Assert.Equal(SurveyPending, held.Pending.Select(h => (h.Node, h.Branch)));
+        await host.Operator.LiftControlAsync(disable.ControlId, "bob");
+        await host.DrainAsync();
+        var ended = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Completed, ended.Status);
+        Assert.Equal(held.Pending.Select(h => h.ExecutionId), ended.History.Skip(1).Take(SurveyPending.Length).Select(h => h.ExecutionId));
+    }
+
+    [Fact]
+    public async Task WhileADelayIsHeld_PendingListsTheNodeAfterIt()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<SleeperAgent, RouteState>(new RouteState("start"));
+        await RunWithOutcomeAsync(host, "sleep-worker");
+        var disable = await host.Operator.ApplyControlAsync(Disable(runId));
+        await host.DrainAsync();
+
+        var held = (await host.Agents.GetRunAsync(runId))!;
+
+        Assert.Equal(new AgentWait(AgentWaitReason.Paused, null), held.Wait);
+        Assert.Equal(["Sleep"], held.History.Select(h => h.Node));
+        Assert.Equal(["Wake"], held.Pending.Select(h => h.Node));
+        await host.Operator.LiftControlAsync(disable.ControlId, "bob");
+        await host.DrainAsync();
+        var delayed = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentWaitReason.Delay, delayed.Wait?.Reason);
+        Assert.Equal(held.Pending, delayed.Pending);
     }
 
     [Theory]
@@ -276,6 +337,9 @@ public sealed class AgentFanOutAndDelayTests
         Assert.Equal("slept and woke", woke.State.Deserialize(AgentTestJson.Default.RouteState)!.Path);
         Assert.Single(host.Log.Runs, r => r.Node == "Wake");
     }
+
+    private static AgentControlRequest Disable(Guid runId)
+        => new() { Verb = ControlVerb.Disable, Scope = AgentControlScope.Run(runId), Actor = "alice", Reason = "incident" };
 
     private static async Task<OrphanAttempt> RunWithOutcomeAsync(AgentTestHost host, string workerId)
     {
