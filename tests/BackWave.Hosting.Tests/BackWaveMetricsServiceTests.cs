@@ -38,7 +38,7 @@ public class BackWaveMetricsServiceTests
     [Fact]
     public async Task AStopThatCutsACountShort_LogsNoFailure_EvenWhenTheStoreThrowsNoCancellationException()
     {
-        var store = new FaultableStore(new InMemoryJobStore()) { CountsFaultOnCancellation = true };
+        var store = new FaultableStore(new InMemoryJobStore()) { ParkedOperation = "count jobs" };
         var logs = new CapturingLoggerProvider();
         using var host = BuildHost(store, logs);
         await host.StartAsync();

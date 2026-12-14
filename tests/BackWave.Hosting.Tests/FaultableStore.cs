@@ -13,6 +13,15 @@ public sealed class TransientStoreException() : DbException("forced transient st
 }
 
 /// <summary>Wraps the In-Memory Store to force invariant violations on demand.</summary>
+/// <summary>
+/// What SqlClient throws for a command cancelled mid-execute: a provider fault that is not transient, and not an
+/// <see cref="OperationCanceledException"/>.
+/// </summary>
+public sealed class CancelledCommandException() : DbException("Operation cancelled by user.");
+
+/// <summary>A store fault that is not transient, raised with no stop under way.</summary>
+public sealed class TerminalStoreException(string operation) : DbException($"forced terminal store fault ({operation})");
+
 public sealed class FaultableStore(IJobStore inner) : IJobStore, IWakeUpHintSource
 {
     private readonly TaskCompletionSource _subscribed = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -50,17 +59,45 @@ public sealed class FaultableStore(IJobStore inner) : IJobStore, IWakeUpHintSour
     public bool PumpStatusWritesFaultOnCancellation { get; set; }
 
     /// <summary>
-    /// Purges wait until their token is cancelled and then throw a fault that is not an
-    /// <see cref="OperationCanceledException"/>, as SqlClient does for a command the stop cuts short.
+    /// Calls to the store operation of this name wait inside the store until their token is cancelled and
+    /// then throw <see cref="CancelledCommandException"/>, as SqlClient does for a command the stop cuts
+    /// short. One of "claim", "heartbeat", "expire leases", "purge terminal", "count jobs" or "observer claim".
     /// </summary>
-    public bool PurgesFaultOnCancellation { get; set; }
+    public string? ParkedOperation { get; set; }
 
-    private readonly TaskCompletionSource _parkedPurgeEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource _parkedCallEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-    public Task ParkedPurgeEntered => _parkedPurgeEntered.Task;
+    private readonly TaskCompletionSource _parkedCallFaulted = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-    /// <summary>Queue-depth counts behave as <see cref="PurgesFaultOnCancellation"/> describes.</summary>
-    public bool CountsFaultOnCancellation { get; set; }
+    /// <summary>Completes when the first call to <see cref="ParkedOperation"/> is inside the store.</summary>
+    public Task ParkedCallEntered => _parkedCallEntered.Task;
+
+    /// <summary>Completes as a parked call throws, which is after its token was cancelled.</summary>
+    public Task ParkedCallFaulted => _parkedCallFaulted.Task;
+
+    private bool Parks(string operation) => ParkedOperation == operation;
+
+    private async Task<T> FaultOnCancellationAsync<T>(CancellationToken cancellationToken)
+    {
+        _parkedCallEntered.TrySetResult();
+        await Task.Delay(Timeout.Infinite, cancellationToken).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        _parkedCallFaulted.TrySetResult();
+        throw new CancelledCommandException();
+    }
+
+    /// <summary>
+    /// Schedule lists wait inside the store until <see cref="ReleaseScheduleLists"/>, ignoring their token, so
+    /// a test can keep the pump busy inside one step while the stop and a lane's answer arrive.
+    /// </summary>
+    public bool HoldScheduleLists { get; set; }
+
+    private readonly TaskCompletionSource _heldScheduleListEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    private readonly TaskCompletionSource _scheduleListsReleased = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    public Task HeldScheduleListEntered => _heldScheduleListEntered.Task;
+
+    public void ReleaseScheduleLists() => _scheduleListsReleased.TrySetResult();
 
     private readonly TaskCompletionSource _countEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -75,12 +112,6 @@ public sealed class FaultableStore(IJobStore inner) : IJobStore, IWakeUpHintSour
     }
 
     private int _countFaults;
-
-    private static async Task<T> FaultOnCancellationAsync<T>(CancellationToken cancellationToken)
-    {
-        await Task.Delay(Timeout.Infinite, cancellationToken).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-        throw new InvalidOperationException("Operation cancelled by user.");
-    }
 
     public enum HungWriteEnding { TimesOut, LandsLate }
 
@@ -274,11 +305,19 @@ public sealed class FaultableStore(IJobStore inner) : IJobStore, IWakeUpHintSour
         }
     }
 
-    private static void ThrowUnclassifiedWhileArmed(ref int remaining, string operation)
+    /// <summary>
+    /// Armed unclassified faults throw <see cref="TerminalStoreException"/>, the shape a real adapter raises,
+    /// in place of an <see cref="InvalidOperationException"/>.
+    /// </summary>
+    public bool UnclassifiedFaultsAreProviderFaults { get; set; }
+
+    private void ThrowUnclassifiedWhileArmed(ref int remaining, string operation)
     {
         if (Volatile.Read(ref remaining) > 0 && Interlocked.Decrement(ref remaining) >= 0)
         {
-            throw new InvalidOperationException($"forced unclassified store fault ({operation})");
+            throw UnclassifiedFaultsAreProviderFaults
+                ? new TerminalStoreException(operation)
+                : new InvalidOperationException($"forced unclassified store fault ({operation})");
         }
     }
 
@@ -350,6 +389,10 @@ public sealed class FaultableStore(IJobStore inner) : IJobStore, IWakeUpHintSour
         if (ClaimsHangUntilCancelled)
         {
             return HangUntilCancelledAsync(cancellationToken);
+        }
+        if (Parks("claim"))
+        {
+            return new(FaultOnCancellationAsync<IReadOnlyList<JobRecord>>(cancellationToken));
         }
         if (HoldClaims && !_claimsReleased.Task.IsCompleted)
         {
@@ -529,6 +572,10 @@ public sealed class FaultableStore(IJobStore inner) : IJobStore, IWakeUpHintSour
         if (jobIds.Count > 0)
         {
             ThrowUnclassifiedWhileArmed(ref _unclassifiedHeartbeatFaults, "heartbeat");
+            if (Parks("heartbeat"))
+            {
+                return new(FaultOnCancellationAsync<IReadOnlyList<HeartbeatResult>>(cancellationToken));
+            }
         }
         if (DropHeartbeatResults is null)
         {
@@ -567,6 +614,10 @@ public sealed class FaultableStore(IJobStore inner) : IJobStore, IWakeUpHintSour
         Interlocked.Increment(ref _expireLeasesCalls);
         ThrowIfFailing();
         ThrowIfMaintenanceArmed("expire leases");
+        if (Parks("expire leases"))
+        {
+            return new(FaultOnCancellationAsync<int>(cancellationToken));
+        }
         return inner.ExpireLeasesAsync(now, maxJobs, queues, disposition, cancellationToken);
     }
 
@@ -645,7 +696,18 @@ public sealed class FaultableStore(IJobStore inner) : IJobStore, IWakeUpHintSour
     {
         ThrowIfFailing();
         ThrowIfMaintenanceArmed("list schedules");
+        if (HoldScheduleLists)
+        {
+            return HoldThenListSchedulesAsync();
+        }
         return inner.ListSchedulesAsync(cancellationToken);
+    }
+
+    private async ValueTask<IReadOnlyList<ScheduleSnapshot>> HoldThenListSchedulesAsync()
+    {
+        _heldScheduleListEntered.TrySetResult();
+        await _scheduleListsReleased.Task.ConfigureAwait(false);
+        return await inner.ListSchedulesAsync(CancellationToken.None).ConfigureAwait(false);
     }
 
     public ValueTask<int> MintDueAsync(IReadOnlyList<MintDecision> decisions, CancellationToken cancellationToken = default)
@@ -669,7 +731,7 @@ public sealed class FaultableStore(IJobStore inner) : IJobStore, IWakeUpHintSour
     public ValueTask<IReadOnlyList<QueueStateCount>> CountJobsAsync(CancellationToken cancellationToken = default)
     {
         _countEntered.TrySetResult();
-        if (CountsFaultOnCancellation)
+        if (Parks("count jobs"))
         {
             return new(FaultOnCancellationAsync<IReadOnlyList<QueueStateCount>>(cancellationToken));
         }
@@ -719,9 +781,8 @@ public sealed class FaultableStore(IJobStore inner) : IJobStore, IWakeUpHintSour
         {
             throw new TransientStoreException();
         }
-        if (PurgesFaultOnCancellation)
+        if (Parks("purge terminal"))
         {
-            _parkedPurgeEntered.TrySetResult();
             return new(FaultOnCancellationAsync<int>(cancellationToken));
         }
         return inner.PurgeTerminalAsync(stateClass, terminalBefore, maxJobs, cancellationToken);
@@ -729,7 +790,9 @@ public sealed class FaultableStore(IJobStore inner) : IJobStore, IWakeUpHintSour
 
     public ValueTask<ObserverClaim> ClaimObserverDeliveriesAsync(
         ObserverClaimRequest request, CancellationToken cancellationToken = default)
-        => inner.ClaimObserverDeliveriesAsync(request, cancellationToken);
+        => Parks("observer claim")
+            ? new(FaultOnCancellationAsync<ObserverClaim>(cancellationToken))
+            : inner.ClaimObserverDeliveriesAsync(request, cancellationToken);
 
     public ValueTask ReportObserverDeliveriesAsync(
         ObserverDeliveryReport report, CancellationToken cancellationToken = default)
@@ -784,7 +847,7 @@ public sealed class FaultableStore(IJobStore inner) : IJobStore, IWakeUpHintSour
         if (PumpStatusWritesFaultOnCancellation)
         {
             await Task.Delay(Timeout.Infinite, cancellationToken).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-            throw new InvalidOperationException("Operation cancelled by user.");
+            throw new CancelledCommandException();
         }
         await inner.WritePumpStatusesAsync(statuses, reapBefore, maxReap, cancellationToken).ConfigureAwait(false);
         Interlocked.Increment(ref _landedPumpStatusWrites);
