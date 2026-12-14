@@ -270,7 +270,13 @@ internal sealed class DeterministicPump(
                         var ambient = Activity.Current;
                         var activity = BackWaveDiagnostics.StartProcess(execute.Job, _consumerGroup);
                         Activity.Current = ambient;
+                        // Start the handler with no SynchronizationContext, as a Worker Group's Task.Run does:
+                        // a handler released from outside then finishes inline in the code that releases it,
+                        // instead of posting its continuation to a test framework's context.
+                        var callerContext = SynchronizationContext.Current;
+                        SynchronizationContext.SetSynchronizationContext(null);
                         var execution = RunHandlerAsync(routed.Registration, execute.Job, routed.Payload, context, activity, cancellation.Token);
+                        SynchronizationContext.SetSynchronizationContext(callerContext);
                         // One execution per job, as the Worker Group keys them: a claim of a job this node
                         // still runs means the running Attempt's Lease lapsed and was reclaimed, so the new
                         // Attempt replaces it and the earlier one runs on untracked and reports nothing. Its

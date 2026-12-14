@@ -66,3 +66,9 @@ using (var transaction = harness.BeginTransaction())
 Virtual Time starts at a fixed instant (configurable via `BackWaveHarnessOptions.StartTime`)
 and only moves when you advance it. No wall clock, no sleeps, no polling — the same test
 input always produces the same execution order.
+
+Handlers run with no `SynchronizationContext`, as they do in a Worker Group, whatever test
+framework calls the harness. A handler that waits on a gate your test controls finishes inline
+when the test releases the gate, so the next `RunDueAsync` or `AdvanceAsync` collects its
+outcome. A gate created with `TaskCreationOptions.RunContinuationsAsynchronously` gives up
+that guarantee, because the handler then resumes on the thread pool.
