@@ -20,7 +20,8 @@ namespace BackWave.Storage;
 /// <para>
 /// Every post, decision, and hold of one run is serialized on the run's inbox row: a row of its own, keyed by
 /// the run, that each of these calls locks first. A SQL store never takes this lock on the workflow row, so
-/// it never conflicts with the lock an append takes on the workflow row.
+/// it never conflicts with the lock an append takes on the workflow row. A SQL store takes a signal's
+/// sequence after it locks that row, so a run's sequence order is its commit order.
 /// </para>
 /// </summary>
 public interface ISignalInboxStore
