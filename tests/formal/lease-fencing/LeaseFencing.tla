@@ -609,8 +609,8 @@ ExpireCommit(s) ==
 (* Postgres  PostgresJobStore.cs:1629-1632, 1697-1700, 1720-1724 (from 1615)
      SELECT job_id, attempt, queue, cancel_requested ... WHERE state = 2
        AND lease_owner = @owner ... FOR UPDATE
-   SQL Server  SqlServerJobStore.cs:1532-1535, 1592-1596, 1608-1613 (from 1517)
-     SELECT job_id, attempt, cancel_requested ... WITH (UPDLOCK, ROWLOCK)
+   SQL Server  SqlServerJobStore.cs:1534-1537, 1594-1598, 1610-1615 (from 1517)
+     SELECT job_id, attempt, cancel_requested ... WITH (UPDLOCK, ROWLOCK, FORCESEEK)
        WHERE state = 2 AND lease_owner = @owner
    Oracle  OracleJobStore.cs:1710-1713, 1775-1782, 1795-1804 (from 1696)
      SELECT job_id, attempt, cancel_requested ... WHERE state = 2
@@ -665,7 +665,7 @@ RelinquishCommit(s) ==
    Postgres  PostgresJobStore.cs:1911-1918 (RescheduleCoreAsync, from 1896)
      WITH old AS (SELECT ... WHERE job_id = @id AND state IN (0, 1) FOR UPDATE)
      UPDATE ... SET due_time = @due FROM old
-   SQL Server  SqlServerJobStore.cs:1801-1803 (RescheduleCoreAsync, from 1791)
+   SQL Server  SqlServerJobStore.cs:1803-1805 (RescheduleCoreAsync, from 1793)
      UPDATE ... SET due_time = @due WHERE job_id = @id AND state IN (0, 1)
    Oracle  OracleJobStore.cs:1998-2003 (RescheduleCoreAsync, from 1982)
      SELECT due_time ... WHERE job_id = :id AND state IN (0, 1) FOR UPDATE;
@@ -695,7 +695,7 @@ RescheduleCommit(s) ==
    Postgres  PostgresJobStore.cs:1779, 1814 (CancelJobAsync, from 1769)
      SELECT state, attempt ... WHERE job_id = @id FOR UPDATE;
      UPDATE ... SET cancel_requested = true WHERE job_id = @id
-   SQL Server  SqlServerJobStore.cs:1672, 1707 (CancelJobAsync, from 1661)
+   SQL Server  SqlServerJobStore.cs:1674, 1709 (CancelJobAsync, from 1663)
      SELECT state, attempt ... WITH (UPDLOCK, ROWLOCK) WHERE job_id = @id;
      UPDATE ... SET cancel_requested = 1 WHERE job_id = @id
    Oracle  OracleJobStore.cs:1867, 1902 (CancelJobAsync, from 1857)
