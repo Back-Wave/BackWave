@@ -2,6 +2,7 @@ using System.Text;
 using System.Text.Json;
 using BackWave.Pro.Agents;
 using BackWave.Storage;
+using Microsoft.Extensions.Logging;
 
 namespace BackWave.Tests.Agents;
 
@@ -525,6 +526,39 @@ public sealed class AgentApprovalTests
         var carol = (await SignalsAsync(host, runId)).Single(s => s.Sender == "carol");
         Assert.Null(carol.ConsumedBy);
         Assert.True(carol.ExpiresAt <= host.Harness.Now, $"carol's late answer expires at {carol.ExpiresAt:O}, after {host.Harness.Now:O}");
+    }
+
+    [Fact]
+    public async Task ALateAnswerWhoseExpiryFails_IsStillTooLate_AndTheFailureIsLogged()
+    {
+        var host = new AgentTestHost(governance: g => Approvals(g));
+        var (runId, first) = await WaitingAsync(host, Refund500 with { Rounds = 2 });
+        var store = new AgentHoldTests.HookedHoldStore(host.Harness.Store)
+        {
+            AroundPost = async post =>
+            {
+                Assert.Equal(AgentApprovalResult.Posted, await host.Agents.ApproveAsync(runId, first.ActionHash, "bob"));
+                await host.DrainAsync();
+                return await post();
+            },
+            AroundExpire = _ => throw new InvalidOperationException("the signal inbox is unreachable"),
+        };
+        var logs = new LogCapture();
+        var racing = new BackWaveClient(store, host.Registry, host.Harness.Client.Clock)
+            .Agents(new WithLogger(host.Services, new Logger<AgentClient>(new CapturingLoggerFactory(logs))));
+
+        Assert.Equal(AgentApprovalResult.TooLate, await racing.ApproveAsync(runId, first.ActionHash, "carol"));
+
+        var logged = Assert.Single(logs.Records);
+        Assert.Equal((LogLevel.Warning, 3114), (logged.Level, logged.EventId));
+        Assert.Contains(runId.ToString(), logged.Message, StringComparison.Ordinal);
+        Assert.Null((await SignalsAsync(host, runId)).Single(s => s.Sender == "carol").ConsumedBy);
+    }
+
+    /// <summary>The host's services, with <paramref name="logger"/> as the agent client's logger.</summary>
+    private sealed class WithLogger(IServiceProvider services, ILogger<AgentClient> logger) : IServiceProvider
+    {
+        public object? GetService(Type serviceType) => serviceType == typeof(ILogger<AgentClient>) ? logger : services.GetService(serviceType);
     }
 
     [Fact]
