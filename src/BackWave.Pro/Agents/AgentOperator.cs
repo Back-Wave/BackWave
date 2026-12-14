@@ -316,7 +316,7 @@ public sealed class AgentOperator
     /// The scope is <see cref="AgentBudgetScope.EachValueOf"/>, which names no one budget, or the unit is not valid.
     /// </exception>
     /// <exception cref="InvalidOperationException">The budget counts another unit.</exception>
-    public async ValueTask<BudgetSetResult> SetBudgetAsync(AgentBudgetRequest request, CancellationToken cancellationToken = default)
+    public async ValueTask<AgentBudgetSetResult> SetBudgetAsync(AgentBudgetRequest request, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(request);
         if (request.Scope.Value is not { } value)
@@ -339,7 +339,14 @@ public sealed class AgentOperator
             throw new InvalidOperationException($"Budget {key} exists and counts another unit or belongs to another run.");
         }
         await _audit.AppendGovernanceRecordsAsync([AgentGovernance.BudgetSet(request, key, run)], now, cancellationToken: cancellationToken).ConfigureAwait(false);
-        return set;
+        return set switch
+        {
+            BudgetSetResult.Created => AgentBudgetSetResult.Created,
+            BudgetSetResult.Changed => AgentBudgetSetResult.Changed,
+            BudgetSetResult.Unchanged => AgentBudgetSetResult.Unchanged,
+            BudgetSetResult.NotFound => AgentBudgetSetResult.NotFound,
+            _ => throw new InvalidOperationException($"Setting budget {key} returned {set}."),
+        };
     }
 
     /// <summary>

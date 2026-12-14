@@ -118,6 +118,28 @@ public sealed record AgentBudgetRequest
     public string? Reason { get; init; }
 }
 
+/// <summary>What <see cref="AgentOperator.SetBudgetAsync"/> did.</summary>
+public enum AgentBudgetSetResult
+{
+    /// <summary>The budget was created.</summary>
+    Created,
+
+    /// <summary>The budget's mode or limit changed, and the runs it held resume.</summary>
+    Changed,
+
+    /// <summary>The budget has these terms already. Nothing changed.</summary>
+    Unchanged,
+
+    /// <summary>The scope is a run that does not exist. Nothing changed.</summary>
+    NotFound,
+
+    /// <summary>
+    /// No budget the host sets with <see cref="GovernanceBuilder.Budget"/> has this scope and unit, so no run
+    /// would draw on it. Nothing changed.
+    /// </summary>
+    Undeclared,
+}
+
 /// <summary>A budget one agent's every run gets for itself.</summary>
 internal sealed record RunBudget(string Unit, BudgetMode Mode, long Limit);
 
