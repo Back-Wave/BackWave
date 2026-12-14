@@ -562,6 +562,9 @@ internal sealed record SimulationResult(
     /// <summary>Cooperative cancels that completed: ExecutionCancelled → ReportOutcome(Cancelled) applied.</summary>
     public int CooperativeCancels { get; init; }
 
+    /// <summary>Failures the store applied while a cancel was pending, which end the job Cancelled.</summary>
+    public int FailuresEndedByCancel { get; init; }
+
     public int OperatorRequeues { get; init; }
     public int QueuePauses { get; init; }
     public int ScheduleTriggers { get; init; }
@@ -793,6 +796,7 @@ internal sealed class Simulator(SimulationOptions options, FaultPlan? faultPlan 
     private int _operatorCancels;
     private int _operatorCancelRequests;
     private int _cooperativeCancels;
+    private int _failuresEndedByCancel;
     private int _operatorRequeues;
     private int _queuePauses;
     private int _scheduleTriggers;
@@ -1316,6 +1320,7 @@ internal sealed class Simulator(SimulationOptions options, FaultPlan? faultPlan 
             OperatorCancels = _operatorCancels,
             OperatorCancelRequests = _operatorCancelRequests,
             CooperativeCancels = _cooperativeCancels,
+            FailuresEndedByCancel = _failuresEndedByCancel,
             OperatorRequeues = _operatorRequeues,
             QueuePauses = _queuePauses,
             ScheduleTriggers = _scheduleTriggers,
@@ -2415,6 +2420,7 @@ internal sealed class Simulator(SimulationOptions options, FaultPlan? faultPlan 
         var endedByCancel = applied && outcome is JobOutcome.Failure && pre is { CancelRequested: true };
         if (endedByCancel)
         {
+            _failuresEndedByCancel++;
             CheckLeaseEndHonorsCancel([jobId], "a failed attempt");
         }
         // Outcome-Answer: the store answers Cancelled exactly when a pending cancel ended the failure it

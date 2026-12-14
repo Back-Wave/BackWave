@@ -85,6 +85,33 @@ public class DeterministicPumpTelemetryTests
         Assert.Single(spans, span => IsProcessSpanOf(span, jobId));
     }
 
+    [Fact]
+    public async Task AFailureTheStoreFencedOut_SettlesFencedOut_WithNoRetryOrDeadLetter()
+    {
+        var spans = new ConcurrentBag<Activity>();
+        using var listener = ListenForStoppedSpans(spans);
+        var store = new OutcomeAnsweringStore(
+            new InMemoryJobStore(),
+            batch => [.. batch.Select(row => new OutcomeReportResult(row.JobId, OutcomeResult.StaleLease))]);
+        var services = new ServiceCollection()
+            .AddSingleton<AttemptRecorder>()
+            .AddTransient<IJobHandler<ChargeCard>, ChargeCardHandler>()
+            .BuildServiceProvider();
+        var registry = new JobRegistry(
+        [
+            JobRegistration.Create<ChargeCard, ChargeCardHandler>("charge-card", FailureJsonContext.Default.ChargeCard),
+        ]);
+        var driver = new NodeDriver(new NodeOptions { WorkerId = "node-1", Policy = new Core.DispatchPolicy.Strict(["default"]) });
+        var pump = new DeterministicPump(driver, store, registry, services);
+        var jobId = await new BackWaveClient(store, registry).EnqueueAsync(new ChargeCard("order-1"), dueTime: T0);
+
+        await pump.PumpAsync(T0);
+
+        var process = Assert.Single(spans, span => IsProcessSpanOf(span, jobId));
+        Assert.DoesNotContain(process.Events, e => e.Name is "retry-scheduled" or "dead-lettered" or "cancelled");
+        Assert.Contains(process.Events, e => e.Name == "fenced-out");
+    }
+
     private static async Task<(DeterministicPump Pump, Guid JobId)> EnqueueOneJobAsync(IJobStore store)
     {
         var services = new ServiceCollection()

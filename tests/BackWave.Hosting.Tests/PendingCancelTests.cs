@@ -32,7 +32,12 @@ public class PendingCancelTests
     ]);
 
     private static WebApplication BuildHost(
-        IJobStore store, CancelProbe probe, string workerName, int maxAttempts = 3, ILoggerProvider? logs = null)
+        IJobStore store,
+        CancelProbe probe,
+        string workerName,
+        int maxAttempts = 3,
+        ILoggerProvider? logs = null,
+        TimeSpan? heartbeatInterval = null)
     {
         var builder = WebApplication.CreateBuilder();
         builder.WebHost.UseTestServer();
@@ -50,9 +55,9 @@ public class PendingCancelTests
                 Name = workerName,
                 Policy = new DispatchPolicy.Strict(["default"]),
                 PollInterval = TimeSpan.FromMilliseconds(25),
-                // No heartbeat lands inside the test, so the request is still pending when the lease ends.
+                // By default no heartbeat lands inside the test, so the request is still pending when the lease ends.
                 LeaseDuration = TimeSpan.FromMinutes(5),
-                HeartbeatInterval = TimeSpan.FromMinutes(4),
+                HeartbeatInterval = heartbeatInterval ?? TimeSpan.FromMinutes(4),
                 RetryPolicy = new RetryPolicy { MaxAttempts = maxAttempts, Backoff = _ => TimeSpan.Zero },
             }));
         return builder.Build();
@@ -154,6 +159,47 @@ public class PendingCancelTests
             span.OperationName == "process" && Equals(span.GetTagItem("messaging.message.id"), jobId.ToString()));
         Assert.DoesNotContain(process.Events, e => e.Name is "retry-scheduled" or "dead-lettered");
         Assert.Contains(process.Events, e => e.Name == "cancelled");
+    }
+
+    [Theory]
+    [InlineData("fail", 3)] // the Core asks for a retry
+    [InlineData("fail", 1)] // the Core asks for a dead-letter
+    [InlineData("block", 3)] // a heartbeat delivers the cancel and the handler honors it
+    public async Task AnOutcomeTheStoreFencedOut_SettlesFencedOut_WithNoDisposition(string job, int maxAttempts)
+    {
+        using var metrics = new MeterCapture("ping");
+        var spans = new ConcurrentBag<Activity>();
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = source => source.Name == BackWaveDiagnostics.SourceName,
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllData,
+            ActivityStopped = spans.Add,
+        };
+        ActivitySource.AddActivityListener(listener);
+        var logs = new CapturingLoggerProvider();
+        // The inner store applies each outcome, but the answer says the fence refused it.
+        var store = new FaultableStore(new InMemoryJobStore()) { FenceOutOutcomes = true };
+        var probe = new CancelProbe();
+        var heartbeat = job == "block" ? TimeSpan.FromMilliseconds(50) : (TimeSpan?)null;
+        await using var node = BuildHost(store, probe, "node-a", maxAttempts, logs, heartbeat);
+        await node.StartAsync();
+        var client = node.Services.GetRequiredService<BackWaveClient>();
+        var monitor = node.Services.GetRequiredService<BackWaveMonitor>();
+
+        var jobId = await client.EnqueueAsync(new PingJob(job), dueTime: DateTimeOffset.UtcNow);
+        await probe.Started.Task.WaitAsync(TestTimeout);
+        await node.Services.GetRequiredService<BackWaveOperator>().CancelJobAsync(jobId, "operator");
+        probe.Fail.SetResult();
+        await WaitUntilAsync(async () => (await monitor.GetJobAsync(jobId))!.State != JobState.Leased);
+        await RunSentinelThroughAsync(client, monitor);
+        await node.StopAsync();
+
+        Assert.DoesNotContain(logs.Entries, entry => entry.EventId is RetryScheduledEventId or DeadLetteredEventId);
+        Assert.Equal(0, metrics.Sum("backwave.jobs.dead_lettered"));
+        var process = Assert.Single(spans, span =>
+            span.OperationName == "process" && Equals(span.GetTagItem("messaging.message.id"), jobId.ToString()));
+        Assert.DoesNotContain(process.Events, e => e.Name is "retry-scheduled" or "dead-lettered" or "cancelled");
+        Assert.Contains(process.Events, e => e.Name == "fenced-out");
     }
 
     // A job enqueued now runs only after every job due before it was claimed, so once it succeeds a

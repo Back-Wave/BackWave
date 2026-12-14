@@ -283,7 +283,8 @@ public class JobOutputTooLargeTests
         Assert.Equal(1, metrics.Sum("backwave.jobs.dead_lettered"));
         var process = Assert.Single(spans, span =>
             span.OperationName == "process" && Equals(span.GetTagItem("messaging.message.id"), cancelled.ToString()));
-        Assert.DoesNotContain(process.Events, e => e.Name is "retry-scheduled" or "dead-lettered");
+        Assert.DoesNotContain(process.Events, e => e.Name is "retry-scheduled" or "dead-lettered" or "cancelled");
+        Assert.Contains(process.Events, e => e.Name == "fenced-out");
         // The rejection log holds whatever the store makes of the rewritten failure.
         var rejected = Assert.Single(logs.Entries, entry => entry.EventId == JobOutputRejectedEventId);
         Assert.Contains("ends Dead-Lettered, or Cancelled if a cancel is pending", rejected.Message);

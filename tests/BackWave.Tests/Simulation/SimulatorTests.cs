@@ -789,20 +789,25 @@ public class SimulatorTests
     /// pending cancel to a reported failure but answers Applied, so the pump would log and count the retry
     /// or Dead-Letter the Core asked for. A live Outcome-Answer oracle MUST catch it.
     /// </summary>
-    [Theory]
-    [InlineData(1UL)]
-    [InlineData(3UL)]
-    public void OutcomeAnswerSelfTest_ACancelAnsweredAsApplied_FailsTheRun_AndPrintsTheSeed(ulong seed)
+    [Fact]
+    public void OutcomeAnswerSelfTest_ACancelAnsweredAsApplied_FailsTheRun_AndPrintsTheSeed()
     {
+        // Many cancels and failures, so some failure lands while its cancel is still pending.
+        static SimulationOptions Regime(ulong seed, bool sabotage) => new()
+        {
+            Seed = seed,
+            OperatorActionCount = 200,
+            HandlerFailureProbability = 0.5,
+            SabotageCancelledAnswer = sabotage,
+        };
+        // The sabotage changes only the answer to such a failure, so a seed whose clean run applies one
+        // runs the same path up to it.
+        var seed = Enumerable.Range(1, 20).Select(s => (ulong)s)
+            .FirstOrDefault(s => new Simulator(Regime(s, sabotage: false)).Run().FailuresEndedByCancel > 0);
+        Assert.True(seed != 0, "no seed in 1..20 applied a failure while its cancel was pending");
+
         var exception = Assert.Throws<SimulationInvariantException>(() =>
-            new Simulator(new SimulationOptions
-            {
-                Seed = seed,
-                // Many cancels and failures, so some failure lands while its cancel is still pending.
-                OperatorActionCount = 200,
-                HandlerFailureProbability = 0.5,
-                SabotageCancelledAnswer = true,
-            }).Run());
+            new Simulator(Regime(seed, sabotage: true)).Run());
 
         Assert.Contains($"seed {seed}", exception.Message);
         Assert.Equal(InvariantId.OutcomeAnswer, exception.InvariantId);
