@@ -166,7 +166,7 @@ public sealed class ApprovalRulesTests
                 Plain(unscaled, scale, 0),
                 Plain(unscaled, scale, zeros),
                 FormattableString.Invariant($"{unscaled}e{-scale}"),
-                FormattableString.Invariant($"{unscaled}{new string('0', zeros)}E{-scale - zeros}"),
+                FormattableString.Invariant($"{unscaled * BigInteger.Pow(10, zeros)}E{-scale - zeros}"),
                 FormattableString.Invariant($"{Plain(unscaled, scale + Math.Max(shift, 0), 0)}e+{Math.Max(shift, 0)}"),
             };
             return forms.Select(form => Canonical($"[{form}]")).Distinct().Count() == 1;
