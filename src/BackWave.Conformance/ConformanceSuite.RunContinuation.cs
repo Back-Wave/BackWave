@@ -231,6 +231,44 @@ public abstract partial class ConformanceSuite
     }
 
     /// <summary>
+    /// Certifies that a run's signals on a key list once after a continuation, the one a slot took in the old
+    /// segment and the moved one in the new segment, and that an expiry of the key through the last listed
+    /// sequence expires the moved signal in the new segment and nothing else.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_21_RunContinuation_ARunsSignalsOnAKey_ListOnceAfterAContinue_AndExpireInTheNewSegment()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesRunContinuation(store, out var runs))
+        {
+            return;
+        }
+        var inbox = (ISignalInboxStore)store;
+        var (runId, slot) = await StartRunToContinueAsync(store);
+        var taken = Signal(runId, "taken", content: 1);
+        Assert.Equal(SignalPostResult.Posted, await inbox.PostSignalAsync(taken, T0));
+        Assert.IsType<WaitDecision.Claimed>(await inbox.DecideAsync(WaitFor(runId, slot.JobId), T0));
+        var pending = Signal(runId, "pending", content: 3);
+        var otherKey = Signal(runId, "other-key", content: 5, waitKey: "other");
+        Assert.Equal(SignalPostResult.Posted, await inbox.PostSignalAsync(pending, T0));
+        Assert.Equal(SignalPostResult.Posted, await inbox.PostSignalAsync(otherKey, T0));
+        var continuation = Continuation(runId, runId);
+        var segment = continuation.Segment.WorkflowId;
+        Assert.Equal(WorkflowEnqueueResult.Ok, await runs.ContinueRunAsync(continuation, T0));
+
+        var listed = await inbox.ListRunSignalsAsync(runId, WaitKey);
+
+        Assert.Equal([(taken.SignalId, runId), (pending.SignalId, segment)], listed.Select(s => (s.SignalId, s.WorkflowId)));
+        var at = T0.AddSeconds(5);
+        Assert.Equal(1, await inbox.ExpireSignalsAsync(runId, WaitKey, listed[^1].Sequence, at));
+        Assert.Equal(
+            [(pending.SignalId, (DateTimeOffset?)at), (otherKey.SignalId, null)],
+            (await inbox.ListSignalsAsync(segment)).Select(s => (s.SignalId, s.ExpiresAt)));
+        var kept = Assert.Single(await inbox.ListSignalsAsync(runId));
+        Assert.Equal((taken.SignalId, (Guid?)slot.JobId, (DateTimeOffset?)null), (kept.SignalId, kept.ConsumedBy, kept.ExpiresAt));
+    }
+
+    /// <summary>
     /// Certifies the budgets: the run-scoped budget of the old segment moves to the new one with its spend, so the
     /// purge of the old segment keeps it.
     /// </summary>

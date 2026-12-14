@@ -35,6 +35,8 @@ public sealed class RunContinuationConformanceGateTests
         TearsARejectedContinue,
         TearsAFaultedContinue,
         IgnoresTheCallersTransaction,
+        ListsAMovedSignalInBothSegments,
+        ExpiresOnlyInTheFirstSegment,
     }
 
     private static readonly Dictionary<string, Func<ConformanceSuite, Task>> Clauses = new()
@@ -43,6 +45,7 @@ public sealed class RunContinuationConformanceGateTests
         ["signals"] = s => s.Clause_5_21_RunContinuation_MovesEveryUnconsumedSignalInOrder_AndAPostToTheOldSegmentReachesTheNewOne(),
         ["consumed"] = s => s.Clause_5_21_RunContinuation_MovesNoConsumedSignal_AndTheSlotThatTookOneReadsItBack(),
         ["expired"] = s => s.Clause_5_21_RunContinuation_LeavesAnExpiredSignalInTheOldSegment(),
+        ["run signals"] = s => s.Clause_5_21_RunContinuation_ARunsSignalsOnAKey_ListOnceAfterAContinue_AndExpireInTheNewSegment(),
         ["budgets"] = s => s.Clause_5_21_RunContinuation_MovesTheRunsBudgets_SoAPurgeOfTheOldSegmentKeepsThem(),
         ["dedupe"] = s => s.Clause_5_21_RunContinuation_ADedupeKeyTakenInAPurgedSegment_IsStillAlreadyPresent(),
         ["taken-keys"] = s => s.Clause_5_21_RunContinuation_ARunsTakenDedupeKeys_AreDeletedWithItsLastSegment(),
@@ -76,6 +79,8 @@ public sealed class RunContinuationConformanceGateTests
         { Fault.TearsARejectedContinue, "rejected" },
         { Fault.TearsAFaultedContinue, "faulted" },
         { Fault.IgnoresTheCallersTransaction, "transaction" },
+        { Fault.ListsAMovedSignalInBothSegments, "run signals" },
+        { Fault.ExpiresOnlyInTheFirstSegment, "run signals" },
     };
 
     public static TheoryData<string> EveryClause => [.. Clauses.Keys];
@@ -392,13 +397,27 @@ public sealed class RunContinuationConformanceGateTests
             Guid workflowId, Guid slotId, Guid signalId, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
             => memory.DenySignalAsync(workflowId, slotId, signalId, now, transaction, cancellationToken);
 
-        public ValueTask<int> ExpireSignalsAsync(
+        public async ValueTask<int> ExpireSignalsAsync(
             Guid runId, string waitKey, long throughSequence, DateTimeOffset now, DbTransaction? transaction = null,
             CancellationToken cancellationToken = default)
-            => memory.ExpireSignalsAsync(runId, waitKey, throughSequence, now, transaction, cancellationToken);
+        {
+            if (fault == Fault.ExpiresOnlyInTheFirstSegment
+                && !(await memory.ListSignalsAsync(runId, cancellationToken)).Any(s => s.WaitKey == waitKey && s.ConsumedBy is null && s.Sequence <= throughSequence))
+            {
+                return 0;
+            }
+            return await memory.ExpireSignalsAsync(runId, waitKey, throughSequence, now, transaction, cancellationToken);
+        }
 
-        public ValueTask<IReadOnlyList<InboxSignal>> ListRunSignalsAsync(Guid runId, string waitKey, CancellationToken cancellationToken = default)
-            => memory.ListRunSignalsAsync(runId, waitKey, cancellationToken);
+        public async ValueTask<IReadOnlyList<InboxSignal>> ListRunSignalsAsync(Guid runId, string waitKey, CancellationToken cancellationToken = default)
+        {
+            var listed = await memory.ListRunSignalsAsync(runId, waitKey, cancellationToken);
+            if (fault == Fault.ListsAMovedSignalInBothSegments && _continued.TryGetValue(runId, out var continued))
+            {
+                return [.. listed, .. listed.Where(s => continued.Signals.Contains(s.SignalId)).Select(s => s with { WorkflowId = runId })];
+            }
+            return listed;
+        }
 
         public ValueTask<IReadOnlyList<RunHold>> FindControlHoldsAsync(
             Guid controlId, DateTimeOffset now, Guid? after, int limit, CancellationToken cancellationToken = default)
