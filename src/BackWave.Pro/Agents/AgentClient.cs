@@ -163,12 +163,18 @@ public interface IAgentClient
 public enum AgentApprovalResult
 {
     /// <summary>
-    /// The run's inbox stored the answer while the run waited for it. The governed step takes it when it decides
-    /// next, once no disable or quarantine holds the run, before any later answer.
+    /// The run's inbox stored the answer while the run waited for it. The governed step can take it when it
+    /// decides next, once no disable or quarantine holds the run, before any later answer. It never takes it
+    /// when the wait times out before the answer is stored, or when the step is already deciding with another
+    /// approver's answer: the answer then expires when the step decides the action.
     /// </summary>
     Posted,
 
-    /// <summary>The run already has this answer from this approver. Nothing changed.</summary>
+    /// <summary>
+    /// The run already has this answer from this approver. Nothing changed. After the run rolls over and the
+    /// segment that took the answer is purged, a repeat is <see cref="TooLate"/> instead, and the run still
+    /// refuses a second signal under the answer's dedupe key.
+    /// </summary>
     AlreadyPresent,
 
     /// <summary>The run already has another answer to this approval from this approver. Nothing changed.</summary>
