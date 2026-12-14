@@ -6,13 +6,20 @@ namespace BackWave.Pro.Agents;
 
 /// <summary>The governed effects of this host by name, the constraints of every effect, and the external engine.</summary>
 internal sealed class AgentGovernanceSettings(
-    IReadOnlyDictionary<string, EffectRegistration> effects, IReadOnlyList<NamedConstraint> constraints, ExternalEngine? engine)
+    IReadOnlyDictionary<string, EffectRegistration> effects, IReadOnlyList<NamedConstraint> constraints, ExternalEngine? engine,
+    TimeSpan approvalTimeout, Func<AgentApproverRequest, CancellationToken, ValueTask<bool>>? checkApprover)
 {
-    public static readonly AgentGovernanceSettings None = new(new Dictionary<string, EffectRegistration>(), [], null);
+    public static readonly AgentGovernanceSettings None = new(new Dictionary<string, EffectRegistration>(), [], null, TimeSpan.FromDays(7), null);
 
     public IReadOnlyList<NamedConstraint> Constraints { get; } = constraints;
 
     public ExternalEngine? Engine { get; } = engine;
+
+    /// <summary>How long a run waits for an approval, from the decision that asked for it.</summary>
+    public TimeSpan ApprovalTimeout { get; } = approvalTimeout;
+
+    /// <summary>The app's check of an approver at intake, or null to accept every approver.</summary>
+    public Func<AgentApproverRequest, CancellationToken, ValueTask<bool>>? CheckApprover { get; } = checkApprover;
 
     public EffectRegistration? Find(string effect) => effects.GetValueOrDefault(effect);
 }

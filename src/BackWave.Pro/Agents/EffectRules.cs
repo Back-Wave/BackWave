@@ -41,6 +41,8 @@ internal sealed record EffectProblem(string Code, string Reason);
 /// <param name="Policies">The effect's own policies, bound to the request.</param>
 /// <param name="Constraints">The constraints of every effect, bound to the request.</param>
 /// <param name="External">What the external engine said.</param>
+/// <param name="ActionHash">The action's hash, or null when the proposal did not parse or has no canonical form.</param>
+/// <param name="Approval">The answer to the action's approval that came, if any.</param>
 internal sealed record EffectEvaluation(
     string Effect,
     AgentControlDecision Controls,
@@ -50,7 +52,9 @@ internal sealed record EffectEvaluation(
     IReadOnlyCollection<string> Declared,
     IReadOnlyList<NamedCheck> Policies,
     IReadOnlyList<NamedCheck> Constraints,
-    ExternalResult External);
+    ExternalResult External,
+    string? ActionHash,
+    ApprovalEvidence Approval);
 
 /// <summary>A governed effect's decision.</summary>
 /// <param name="Decision">Allow, Deny, or Held.</param>
@@ -59,8 +63,10 @@ internal sealed record EffectEvaluation(
 /// <param name="Capability">The capability concerned, or null.</param>
 /// <param name="HoldControl">For Held, the control that holds the run.</param>
 /// <param name="Trace">One line per check, in the order they ran.</param>
+/// <param name="ApprovalId">For an Allow that an approval met, the approval.</param>
 internal sealed record PolicyVerdict(
-    GovernanceDecision Decision, string ReasonCode, string Reason, string? Capability, Guid? HoldControl, IReadOnlyList<string> Trace);
+    GovernanceDecision Decision, string ReasonCode, string Reason, string? Capability, Guid? HoldControl, IReadOnlyList<string> Trace,
+    Guid? ApprovalId = null);
 
 /// <summary>The decisions of a governed effect, as pure functions.</summary>
 internal static class EffectRules
@@ -191,6 +197,8 @@ internal static class EffectRules
     /// The SHA-256, as lower-case hex, of the effect's name and its members in canonical JSON: object keys sorted
     /// by ordinal, no white space. The same effect with the same members always has the same hash.
     /// </summary>
+    public static string? ActionHash(Guid action, string effect, JsonElement parameters) => throw new NotSupportedException();
+
     public static string ActionHash(string effect, JsonElement parameters)
     {
         var buffer = new ArrayBufferWriter<byte>();

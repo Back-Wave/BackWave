@@ -102,7 +102,94 @@ public interface IAgentClient
     ValueTask<AgentSignalResult> SignalAsync<TSignal>(
         Guid runId, TSignal signal, string dedupeKey, string? sender = null, CancellationToken cancellationToken = default)
         where TSignal : class, IAgentSignal;
+
+    /// <summary>
+    /// Approves the governed effect that a run waits on, by the action hash that <see cref="AgentRun.Wait"/> shows
+    /// in <see cref="AgentWait.Approval"/>. The hash binds the approval to that one action: its effect, its exact
+    /// parameters, and the node execution that proposed it. The run takes the approval at once, and the policies
+    /// run again before the effect is dispatched, so a later revoke or deny still stops it. The approval allows
+    /// the dispatch of that action only. The first answer to an approval counts: a repeat by the same approver is
+    /// harmless, and another answer conflicts. The controls are read fresh, and only a cancel refuses the answer.
+    /// </summary>
+    /// <param name="runId">The run that waits.</param>
+    /// <param name="actionHash">The action hash of the approval the run waits on, 64 lower-case hex characters.</param>
+    /// <param name="approver">Who approves, 1 to the store's <see cref="StoreBounds.MaxGovernanceTextLength"/> characters.</param>
+    /// <param name="cancellationToken">Cancels the answer.</param>
+    /// <returns>What happened to the approval.</returns>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="actionHash"/> is not 64 lower-case hex characters, or <paramref name="approver"/> is empty or too long.
+    /// </exception>
+    /// <exception cref="InvalidOperationException">The id is a workflow that is not an agent run, or its agent is not registered in this host.</exception>
+    ValueTask<AgentApprovalResult> ApproveAsync(Guid runId, string actionHash, string approver, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Rejects the governed effect that a run waits on, as <see cref="ApproveAsync"/> approves it. The effect is
+    /// denied for <paramref name="reason"/>, and the node after it reads the denial.
+    /// </summary>
+    /// <param name="runId">The run that waits.</param>
+    /// <param name="actionHash">The action hash of the approval the run waits on, 64 lower-case hex characters.</param>
+    /// <param name="approver">Who rejects, 1 to the store's <see cref="StoreBounds.MaxGovernanceTextLength"/> characters.</param>
+    /// <param name="reason">Why, as the decision record and the node after the effect show it.</param>
+    /// <param name="cancellationToken">Cancels the answer.</param>
+    /// <returns>What happened to the rejection.</returns>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="actionHash"/> is not 64 lower-case hex characters, <paramref name="approver"/> is empty or too
+    /// long, or <paramref name="reason"/> is empty.
+    /// </exception>
+    /// <exception cref="InvalidOperationException">The id is a workflow that is not an agent run, or its agent is not registered in this host.</exception>
+    ValueTask<AgentApprovalResult> RejectAsync(
+        Guid runId, string actionHash, string approver, string reason, CancellationToken cancellationToken = default);
 }
+
+/// <summary>What <see cref="IAgentClient.ApproveAsync"/> or <see cref="IAgentClient.RejectAsync"/> did with an answer.</summary>
+public enum AgentApprovalResult
+{
+    /// <summary>The run took the answer, and its governed step decides again, once no disable or quarantine holds the run.</summary>
+    Posted,
+
+    /// <summary>The run already has this answer from this approver. Nothing changed.</summary>
+    AlreadyPresent,
+
+    /// <summary>The run already has another answer to this approval. Nothing changed.</summary>
+    Conflict,
+
+    /// <summary>
+    /// The run does not wait on an approval with this action hash: the parameters or the proposal differ, the
+    /// approval was used, or it expired. Nothing changed.
+    /// </summary>
+    NotPending,
+
+    /// <summary>The app's <see cref="GovernanceBuilder.CheckApprover"/> turned the approver away. Nothing changed, and the run goes on waiting.</summary>
+    Ineligible,
+
+    /// <summary>The run already holds the most signals it may hold that no node has taken. Nothing changed.</summary>
+    InboxFull,
+
+    /// <summary>No run has this id, or the run has ended or was cancelled. Nothing changed.</summary>
+    RunEnded,
+
+    /// <summary>A cancel control matches the run, so it takes no more answers. Nothing changed.</summary>
+    Refused,
+}
+
+/// <summary>An approver that <see cref="GovernanceBuilder.CheckApprover"/> checks, and the approval they answer.</summary>
+/// <param name="RunId">The run that waits.</param>
+/// <param name="ActionId">The action: the node execution that proposed the effect.</param>
+/// <param name="Effect">The effect's name.</param>
+/// <param name="ActionHash">The action hash the approver answers.</param>
+/// <param name="Approver">Who answers.</param>
+/// <param name="Principal">Who started the run, or null.</param>
+/// <param name="Subject">What the run is about, or null.</param>
+/// <param name="Attributes">The run's scope attributes.</param>
+public sealed record AgentApproverRequest(
+    Guid RunId, Guid ActionId, string Effect, string ActionHash, string Approver, string? Principal, string? Subject, ScopeAttributes Attributes);
+
+/// <summary>An approval that a run waits on, as <see cref="AgentWait.Approval"/> shows it to the approver.</summary>
+/// <param name="ActionId">The action: the node execution that proposed the effect.</param>
+/// <param name="Effect">The effect's name.</param>
+/// <param name="ActionHash">The hash to pass to <see cref="IAgentClient.ApproveAsync"/>.</param>
+/// <param name="Parameters">The effect's members, as the governed step parsed them, in camel case.</param>
+public sealed record AgentPendingApproval(Guid ActionId, string Effect, string ActionHash, JsonElement Parameters);
 
 /// <summary>What <see cref="IAgentClient.SignalAsync{TSignal}"/> did with a signal.</summary>
 public enum AgentSignalResult
@@ -180,6 +267,9 @@ public enum AgentWaitReason
     /// <summary>A node suspended the run until a signal comes.</summary>
     Signal,
 
+    /// <summary>A governed effect waits for a person to approve it, as <see cref="AgentWait.Approval"/> shows.</summary>
+    Approval,
+
     /// <summary>A disable control paused the run before its next node. Lifting the disable resumes it.</summary>
     Paused,
 
@@ -194,7 +284,11 @@ public enum AgentWaitReason
 /// <param name="Reason">Why it waits.</param>
 /// <param name="Until">When the wait ends without a signal, or null when it waits until the signal, the lift, or the release comes.</param>
 /// <param name="WaitKey">For a signal, the name of the signal the run waits for.</param>
-public sealed record AgentWait(AgentWaitReason Reason, DateTimeOffset? Until, string? WaitKey = null);
+public sealed record AgentWait(AgentWaitReason Reason, DateTimeOffset? Until, string? WaitKey = null)
+{
+    /// <summary>For an approval, the effect that waits for it and the action hash to approve; null otherwise.</summary>
+    public AgentPendingApproval? Approval { get; init; }
+}
 
 /// <summary>One node execution of a run: the slot that ran it, the node, and the fan-out branch it ran in.</summary>
 /// <param name="ExecutionId">The node execution, the same across its attempts.</param>
@@ -439,6 +533,13 @@ internal sealed class AgentClient(
             _ => throw new InvalidOperationException($"Posting a signal to agent run {runId} returned {posted}."),
         };
     }
+
+    public ValueTask<AgentApprovalResult> ApproveAsync(Guid runId, string actionHash, string approver, CancellationToken cancellationToken = default)
+        => throw new NotSupportedException("Approvals are not built yet.");
+
+    public ValueTask<AgentApprovalResult> RejectAsync(
+        Guid runId, string actionHash, string approver, string reason, CancellationToken cancellationToken = default)
+        => throw new NotSupportedException("Approvals are not built yet.");
 
     public async ValueTask<AgentRun> WaitAsync(Guid runId, TimeSpan? pollInterval = null, CancellationToken cancellationToken = default)
     {

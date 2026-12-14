@@ -25,12 +25,16 @@ namespace BackWave.Pro.Agents;
 public sealed class GovernanceBuilder
 {
     private static readonly TimeSpan MaxEngineTimeout = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan DefaultApprovalTimeout = TimeSpan.FromDays(7);
+    private static readonly TimeSpan MaxApprovalTimeout = TimeSpan.FromDays(365);
 
     private readonly IServiceCollection _services;
     private readonly Dictionary<string, EffectRegistration> _effects = new(StringComparer.Ordinal);
     private readonly List<(string Effect, string Name, Func<EffectRequest, object, PolicyDecision> Check)> _policies = [];
     private readonly List<NamedConstraint> _constraints = [];
     private ExternalEngine? _engine;
+    private TimeSpan _approvalTimeout = DefaultApprovalTimeout;
+    private Func<AgentApproverRequest, CancellationToken, ValueTask<bool>>? _checkApprover;
 
     internal GovernanceBuilder(IServiceCollection services) => _services = services;
 
@@ -111,6 +115,37 @@ public sealed class GovernanceBuilder
         return this;
     }
 
+    /// <summary>
+    /// How long a run waits for an approval that <see cref="PolicyDecision.RequireApproval"/> asked for, from when
+    /// the governed step asked. When no approval comes by then, the effect is denied, and the decision is
+    /// recorded. Defaults to 7 days; at most 365 days. An approval sent while a disable or a quarantine holds the
+    /// run waits in its inbox for <see cref="AgentsBuilder.SignalRetention"/>.
+    /// </summary>
+    /// <param name="timeout">More than zero and at most 365 days.</param>
+    /// <returns>This builder.</returns>
+    public GovernanceBuilder ApprovalTimeout(TimeSpan timeout)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(timeout, TimeSpan.Zero);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(timeout, MaxApprovalTimeout);
+        _approvalTimeout = timeout;
+        return this;
+    }
+
+    /// <summary>
+    /// Checks each approver when <see cref="IAgentClient.ApproveAsync"/> or <see cref="IAgentClient.RejectAsync"/>
+    /// is called, before the answer reaches the run, for example that the approver did not start the run. False
+    /// turns the approver away, and the run goes on waiting. With no check, every approver is accepted. The
+    /// policies still run again after an approval, with <see cref="EffectRequest.Approver"/> set.
+    /// </summary>
+    /// <param name="check">True when the approver may answer the request.</param>
+    /// <returns>This builder.</returns>
+    public GovernanceBuilder CheckApprover(Func<AgentApproverRequest, CancellationToken, ValueTask<bool>> check)
+    {
+        ArgumentNullException.ThrowIfNull(check);
+        _checkApprover = check;
+        return this;
+    }
+
     internal AgentGovernanceSettings Build()
     {
         foreach (var (effect, name, check) in _policies)
@@ -134,7 +169,7 @@ public sealed class GovernanceBuilder
                 }
             }
         }
-        return new AgentGovernanceSettings(_effects, _constraints, _engine);
+        return new AgentGovernanceSettings(_effects, _constraints, _engine, _approvalTimeout, _checkApprover);
     }
 }
 
@@ -188,6 +223,12 @@ public record EffectRequest
 
     /// <summary>When the governed step decides.</summary>
     public DateTimeOffset Now { get; init; }
+
+    /// <summary>
+    /// Who approved the effect, when the step decides after an approval of it came; null otherwise. A policy can
+    /// check it again, for example that the approver did not start the run.
+    /// </summary>
+    public string? Approver { get; init; }
 }
 
 /// <summary>One proposed <typeparamref name="TEffect"/>, parsed.</summary>
@@ -206,22 +247,29 @@ public sealed record EffectRequest<TEffect> : EffectRequest
     public required TEffect Effect { get; init; }
 }
 
-/// <summary>What a policy, a constraint, or the external engine decides about one effect: allow it, or deny it for a reason.</summary>
+/// <summary>
+/// What a policy, a constraint, or the external engine decides about one effect: allow it, deny it for a reason,
+/// or allow it only once a person approves it.
+/// </summary>
 public sealed record PolicyDecision
 {
-    private PolicyDecision(bool isAllowed, string? reason)
+    private PolicyDecision(bool isAllowed, bool requiresApproval, string? reason)
     {
         IsAllowed = isAllowed;
+        RequiresApproval = requiresApproval;
         Reason = reason;
     }
 
     /// <summary>Allow the effect, unless another check denies it.</summary>
-    public static PolicyDecision Allow { get; } = new(true, null);
+    public static PolicyDecision Allow { get; } = new(true, false, null);
 
     /// <summary>True when the decision allows the effect.</summary>
     public bool IsAllowed { get; }
 
-    /// <summary>Why the effect is denied; null when it is allowed.</summary>
+    /// <summary>True when the decision allows the effect only once a person approves it.</summary>
+    public bool RequiresApproval { get; }
+
+    /// <summary>Why the effect is denied or needs an approval; null when it is allowed.</summary>
     public string? Reason { get; }
 
     /// <summary>Deny the effect.</summary>
@@ -230,7 +278,20 @@ public sealed record PolicyDecision
     public static PolicyDecision Deny(string reason)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(reason);
-        return new(false, reason);
+        return new(false, false, reason);
+    }
+
+    /// <summary>
+    /// Allow the effect only once a person approves this exact action, unless another check denies it. The run
+    /// waits for the approval up to <see cref="GovernanceBuilder.ApprovalTimeout"/>, and the policies run again
+    /// when it comes. An approval counts for this policy and for every other check that requires one.
+    /// </summary>
+    /// <param name="reason">Why the effect needs an approval, as the decision record shows it.</param>
+    /// <returns>The decision.</returns>
+    public static PolicyDecision RequireApproval(string reason)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(reason);
+        return new(false, true, reason);
     }
 }
 

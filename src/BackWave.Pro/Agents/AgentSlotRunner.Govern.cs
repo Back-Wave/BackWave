@@ -54,7 +54,9 @@ internal sealed partial class AgentSlotRunner
                 seed.Capabilities,
                 request is null ? [] : registration!.Policies(request, parsed!.Effect),
                 request is null ? [] : [.. catalog.Governance.Constraints.Select(c => new NamedCheck(c.Name, () => c.Check(request)))],
-                external));
+                external,
+                parsed?.ActionHash,
+                new ApprovalEvidence.None()));
             decision = AgentGovernance.EffectDecision(
                 seed, slot.WorkflowId, context.JobId, context.Attempt, govern.ActionId, govern.Effect, parsed?.ActionHash, controls.Epoch, verdict,
                 store.Bounds.MaxGovernanceDetailBytes);

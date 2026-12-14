@@ -40,10 +40,11 @@ public interface IGovernanceAuditStore
     /// <returns>
     /// The first that applies, checked in this order: <see cref="GovernanceWriteResult.AttemptNotLive"/> when the
     /// attempt is not live; <see cref="GovernanceWriteResult.AlreadyRecorded"/> when a record with this id exists,
-    /// whatever its content; <see cref="GovernanceWriteResult.EpochMoved"/> when the epoch moved; else
-    /// <see cref="GovernanceWriteResult.Recorded"/>. The attempt comes first, so an attempt that lost its lease
-    /// never reads its own earlier record as leave to go on. Only <see cref="GovernanceWriteResult.Recorded"/>
-    /// writes anything.
+    /// whatever its content; <see cref="GovernanceWriteResult.EpochMoved"/> when the epoch moved;
+    /// <see cref="GovernanceWriteResult.ApprovalUsed"/> when the decision names an approval that a decision of
+    /// another action already names; else <see cref="GovernanceWriteResult.Recorded"/>. The attempt comes first,
+    /// so an attempt that lost its lease never reads its own earlier record as leave to go on. Only
+    /// <see cref="GovernanceWriteResult.Recorded"/> writes anything.
     /// </returns>
     /// <exception cref="ArgumentException">
     /// A required field is missing, the record breaks a bound (see <see cref="AppendGovernanceRecordsAsync"/>), or
@@ -340,6 +341,9 @@ public enum GovernanceWriteResult
 
     /// <summary>The deciding attempt is not leased, is not the job's current attempt, or its lease expired. Nothing changed.</summary>
     AttemptNotLive,
+
+    /// <summary>A decision of another action already names the decision's approval. Nothing changed; an approval allows one action.</summary>
+    ApprovalUsed,
 }
 
 /// <summary>What <see cref="IGovernanceAuditStore.PlaceGovernanceHoldAsync"/> did.</summary>
@@ -446,6 +450,12 @@ public sealed record GovernanceRecord
 
     /// <summary>The hash of the effect's canonical parameters.</summary>
     public string? ActionHash { get; init; }
+
+    /// <summary>
+    /// For a decision that an approval allowed, the approval it used. Every decision that names one approval is a
+    /// decision of one action.
+    /// </summary>
+    public Guid? ApprovalId { get; init; }
 
     /// <summary>
     /// The control epoch: for a decision, the epoch it was decided under; for a control change, the epoch the
