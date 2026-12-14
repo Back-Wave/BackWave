@@ -54,16 +54,18 @@ internal static partial class HostingLog
 
     [LoggerMessage(EventId = 2002, Level = LogLevel.Error,
         Message = "BackWave Worker Group '{worker_group}' job {job_id} produced a Job Output of {actual_bytes} bytes, "
-            + "which exceeds the store's {max_output_bytes}-byte bound; the job is dead-lettered and the group keeps "
-            + "running. Store a reference (id, blob key) instead of the data itself.")]
+            + "which exceeds the store's {max_output_bytes}-byte bound; the attempt fails with no retry, so the job ends "
+            + "Dead-Lettered, or Cancelled if a cancel is pending. The group keeps running. Store a reference (id, "
+            + "blob key) instead of the data itself.")]
     internal static partial void JobOutputRejected(
         ILogger logger, string worker_group, Guid job_id, int actual_bytes, int max_output_bytes);
 
     [LoggerMessage(EventId = 2004, Level = LogLevel.Error,
         Message = "BackWave Worker Group '{worker_group}' job {job_id} added a Job Tag with a {key_length}-character key "
             + "and a {value_length}-character value, which exceeds the store's MaxTagKeyLength {max_tag_key_length} / "
-            + "MaxTagValueLength {max_tag_value_length} bound; the job is dead-lettered and the group keeps running. "
-            + "Tags are rejected, never truncated.")]
+            + "MaxTagValueLength {max_tag_value_length} bound; the attempt fails with no retry, so the job ends "
+            + "Dead-Lettered, or Cancelled if a cancel is pending. The group keeps running. Tags are rejected, never "
+            + "truncated.")]
     internal static partial void JobTagRejected(
         ILogger logger, string worker_group, Guid job_id, int key_length, int value_length,
         int max_tag_key_length, int max_tag_value_length);

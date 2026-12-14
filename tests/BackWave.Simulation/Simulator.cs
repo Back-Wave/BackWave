@@ -369,6 +369,14 @@ internal sealed record SimulationOptions
     public bool SabotageDoubleClaim { get; init; }
 
     /// <summary>
+    /// Oracle self-test for the outcome answer: models an adapter that applies a pending cancel to a
+    /// reported failure but still answers <see cref="OutcomeResult.Applied"/>, as every store did before
+    /// <see cref="OutcomeResult.Cancelled"/> existed. A live <see cref="InvariantId.OutcomeAnswer"/> oracle
+    /// MUST catch the answer that hides the cancel. Never set in real regimes.
+    /// </summary>
+    public bool SabotageCancelledAnswer { get; init; }
+
+    /// <summary>
     /// Weighted-under-load regime (issue 0075, ADR 0016): force EVERY node's Worker Group to the Weighted
     /// Dispatch Policy instead of leaving the Strict/Weighted choice to the topology coin in
     /// <see cref="MakePolicy"/>. Paired with a finite <see cref="PoolSize"/> (claims go partial) and Driver
@@ -2315,6 +2323,11 @@ internal sealed class Simulator(SimulationOptions options, FaultPlan? faultPlan 
         var results = dropBatchFence
             ? Get(BatchFenceDroppingStore.ReportOutcomesAsync(reports, reportNow))
             : Get(_nodeFaulty[nodeIndex].ReportOutcomesAsync(reports, reportNow));
+        if (options.SabotageCancelledAnswer)
+        {
+            results = [.. results.Select(row =>
+                row.Result is OutcomeResult.Cancelled ? row with { Result = OutcomeResult.Applied } : row)];
+        }
         for (var i = 0; i < batch.Outcomes.Count; i++)
         {
             var row = batch.Outcomes[i];
@@ -2399,10 +2412,18 @@ internal sealed class Simulator(SimulationOptions options, FaultPlan? faultPlan 
         {
             _cooperativeCancels++;
         }
-        if (applied && outcome is JobOutcome.Failure && pre is { CancelRequested: true })
+        var endedByCancel = applied && outcome is JobOutcome.Failure && pre is { CancelRequested: true };
+        if (endedByCancel)
         {
             CheckLeaseEndHonorsCancel([jobId], "a failed attempt");
         }
+        // Outcome-Answer: the store answers Cancelled exactly when a pending cancel ended the failure it
+        // applied, so the pump's logs and telemetry report the cancel and not the retry or Dead-Letter.
+        Invariant(
+            InvariantId.OutcomeAnswer,
+            (result == OutcomeResult.Cancelled) == endedByCancel,
+            $"job {jobId} outcome {outcome.GetType().Name} by {workerId} attempt {attempt} answered {result}, "
+                + $"but a pending cancel {(endedByCancel ? "ended" : "did not end")} it");
     }
 
     /// <summary>Drives one node event, absorbing a transient store fault as a retry-next-tick no-op.</summary>

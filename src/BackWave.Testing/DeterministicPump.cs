@@ -300,21 +300,40 @@ internal sealed class DeterministicPump(
                         Output = rowHasOutput ? rowOutput : (ReadOnlyMemory<byte>?)null,
                     });
                 }
-                var answers = await store.ReportOutcomesAsync(reports, now);
-                // Settle each held-open process span from the store's answer: a Failure lands
-                // retry-scheduled or dead-lettered as the Driver computed its next-due time, unless a
-                // pending cancel ended it Cancelled, then the span stops.
-                for (var i = 0; i < batch.Outcomes.Count; i++)
+                IReadOnlyList<OutcomeReportResult>? answers = null;
+                try
                 {
-                    var outcome = batch.Outcomes[i];
-                    if (_pendingProcessOutcomes.Remove((outcome.JobId, outcome.Attempt), out var span))
+                    var reported = await store.ReportOutcomesAsync(reports, now);
+                    // The Storage Contract is one result per input row, in input order, and the Driver
+                    // pairs the two by position, so a short or long answer halts as the Worker Group does.
+                    if (reported.Count != reports.Count)
                     {
-                        var settled = outcome with
+                        throw Invariant.Halt(
+                            InvariantTrigger.OutcomeBatchCountMismatch,
+                            $"Outcome batch of {reports.Count} row(s) came back with {reported.Count} result(s).");
+                    }
+                    answers = reported;
+                }
+                finally
+                {
+                    // Settle each held-open process span from the store's answer: a Failure lands
+                    // retry-scheduled or dead-lettered as the Driver computed its next-due time, unless a
+                    // pending cancel ended it Cancelled, then the span stops. In a finally, so a store
+                    // fault settles each span from the outcome the Core asked for instead of leaving it open.
+                    for (var i = 0; i < batch.Outcomes.Count; i++)
+                    {
+                        var outcome = batch.Outcomes[i];
+                        if (_pendingProcessOutcomes.Remove((outcome.JobId, outcome.Attempt), out var span))
                         {
-                            Outcome = LeaseEnd.Applied(outcome.Outcome, outcome.Attempt, answers[i].Result),
-                        };
-                        BackWaveDiagnostics.CompleteProcess(span.Span, settled.Outcome, span.WireName, span.Queue);
-                        LogSettlement(settled, span.WireName, span.Queue);
+                            var settled = answers is null
+                                ? outcome
+                                : outcome with
+                                {
+                                    Outcome = LeaseEnd.Applied(outcome.Outcome, outcome.Attempt, answers[i].Result),
+                                };
+                            BackWaveDiagnostics.CompleteProcess(span.Span, settled.Outcome, span.WireName, span.Queue);
+                            LogSettlement(settled, span.WireName, span.Queue);
+                        }
                     }
                 }
                 events.Enqueue(new NodeEvent.OutcomeBatchReported(answers, now));

@@ -112,6 +112,11 @@ internal enum InvariantId
     /// </summary>
     LeaseEndHonorsCancel,
 
+    /// <summary>
+    /// An outcome report answers Cancelled exactly when it applied a failure that a pending cancel ended.
+    /// </summary>
+    OutcomeAnswer,
+
     // ── The production fail-stop surface ────────────────────────────────────────────────────────
 
     /// <summary>

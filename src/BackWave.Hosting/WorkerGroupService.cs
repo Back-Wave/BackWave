@@ -1166,7 +1166,7 @@ internal sealed class WorkerGroupService(
             });
         }
         IReadOnlyList<OutcomeReportResult>? batchResults = null;
-        bool[] fencedByDesign;
+        bool[] fencedByDesign = [];
         try
         {
             (var results, fencedByDesign) =
@@ -1199,6 +1199,13 @@ internal sealed class WorkerGroupService(
             {
                 if (pendingSpans[i] is { } settling)
                 {
+                    if (batchResults?[i].Result is OutcomeResult.StaleLease && fencedByDesign[i])
+                    {
+                        // The rejected pass may already have settled this row, and its answer died with
+                        // that pass, so a retry, a Dead-Letter, and a cancel are all possible here.
+                        BackWaveDiagnostics.CloseProcess(settling.Span);
+                        continue;
+                    }
                     var settled = batchResults is null
                         ? reports[i]
                         : reports[i] with
