@@ -28,7 +28,8 @@ public enum AgentRerunOutcome
 
     /// <summary>
     /// The execution does not run a node from a checkpoint that a rerun can repeat: a fan-out branch, whose join
-    /// would not wait for the rerun; a waiting slot, whose claimed signal belongs to it; or a pass-through slot.
+    /// would not wait for the rerun; a waiting slot, whose claimed signal belongs to it; a start slot, whose child
+    /// run belongs to it; or a pass-through slot.
     /// </summary>
     NotRerunnable,
 
@@ -64,7 +65,10 @@ public enum RerunResolution
     /// <summary>The node ignored its token and succeeded. The run goes on from its output and the rerun does nothing.</summary>
     ReturnedAfterRequest,
 
-    /// <summary>The execution had already ended in failure before the cancel reached it. The rerun runs it again.</summary>
+    /// <summary>
+    /// The execution had already ended before the request reached it. After a failure, the rerun runs it again.
+    /// After a success (<see cref="AgentRerunOutcome.EndedFirst"/>), the run went on from its output and nothing reruns.
+    /// </summary>
     EndedBeforeRequest,
 
     /// <summary>

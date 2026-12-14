@@ -61,10 +61,11 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
 
     /// <summary>
     /// Sweeps the control's scope, unless the control was lifted. A cancel cancels every run in the scope and every
-    /// child run below one, or each live slot that stands for the execution, and the child run that the
-    /// execution's slot, the slot after it, or the slot before it started, with every run below it. A drain moves to
-    /// now every waiting slot of those runs, or of those slots. A resume pass resumes the runs the lifted control
-    /// holds.
+    /// child run below one, or each live slot that stands for the execution (<see cref="SlotLineage.Executions"/>),
+    /// and the child run, with every run below it, that a slot standing for the execution started, or that the
+    /// start slot before the execution started when the execution waits on it. A drain moves to now every waiting slot of
+    /// those runs, or of the slots that stand for the execution or continue it past a delay or a signal wait. A
+    /// resume pass resumes the runs the lifted control holds.
     /// </summary>
     public async Task RunAsync(JobContext context, AgentCatalog catalog, ILogger logger, CancellationToken cancellationToken)
     {
@@ -90,21 +91,25 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
             if (await store.GetJobAsync(execution, cancellationToken).ConfigureAwait(false) is { WorkflowId: { } workflowId }
                 && await store.GetWorkflowAsync(workflowId, cancellationToken).ConfigureAwait(false) is { } graph)
             {
-                var standing = await StandingForAsync(store, graph, execution, control.Verb == ControlVerb.Drain, cancellationToken).ConfigureAwait(false);
+                var slots = await LineagesAsync(store, graph, cancellationToken).ConfigureAwait(false);
                 if (control.Verb == ControlVerb.Drain)
                 {
-                    await WakeAsync(@operator, standing, control.Actor, cancellationToken).ConfigureAwait(false);
+                    await WakeAsync(
+                        @operator, slots.Where(s => s.Lineage.Executions.Contains(execution) || s.Lineage.AfterAWait.Contains(execution)).Select(s => s.Member),
+                        control.Actor, cancellationToken).ConfigureAwait(false);
                 }
                 else
                 {
-                    foreach (var slot in standing)
+                    var standing = slots.Where(s => s.Lineage.Executions.Contains(execution)).Select(s => s.Member).ToList();
+                    foreach (var slot in standing.Where(m => !m.State.IsTerminal()))
                     {
                         await @operator.CancelJobAsync(slot.JobId, control.Actor, cancellationToken: cancellationToken).ConfigureAwait(false);
                     }
-                }
-                foreach (var child in await ChildrenOfAsync(store, execution, cancellationToken).ConfigureAwait(false))
-                {
-                    await CancelWithDescendantsAsync(@operator, catalog, logger, child, control.Actor, cancellationToken).ConfigureAwait(false);
+                    var waitedOn = slots.Where(s => LineageIds.Derive(s.Member.JobId, LineageIds.Next) == execution).Select(s => s.Member);
+                    foreach (var child in await ExistingChildrenAsync(store, standing.Concat(waitedOn).Select(m => m.JobId), cancellationToken).ConfigureAwait(false))
+                    {
+                        await CancelWithDescendantsAsync(@operator, catalog, logger, child, control.Actor, cancellationToken).ConfigureAwait(false);
+                    }
                 }
             }
         }
@@ -171,21 +176,12 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
         }
     }
 
-    /// <summary>
-    /// The child runs that exist and that agent slot <paramref name="execution"/>, the slot after it, or the slot
-    /// before it started: the waiting execution of a parent is its start slot or the slot after that.
-    /// </summary>
-    private static async ValueTask<IReadOnlyList<Guid>> ChildrenOfAsync(IJobStore store, Guid execution, CancellationToken cancellationToken)
+    /// <summary>The child runs that exist and that one of <paramref name="startSlots"/> started.</summary>
+    private static async ValueTask<IReadOnlyList<Guid>> ExistingChildrenAsync(IJobStore store, IEnumerable<Guid> startSlots, CancellationToken cancellationToken)
     {
-        if (await store.GetJobAsync(execution, cancellationToken).ConfigureAwait(false) is not { WireName: AgentSlot.WireName } job)
-        {
-            return [];
-        }
-        var before = JsonSerializer.Deserialize(job.Payload.Span, AgentJson.Default.AgentSlot)!.Parent;
         var children = new List<Guid>();
-        foreach (var slot in new[] { execution, LineageIds.Derive(execution, LineageIds.Next), before }.OfType<Guid>())
+        foreach (var child in startSlots.Select(ChildReports.ChildRunId).Distinct())
         {
-            var child = ChildReports.ChildRunId(slot);
             if (await store.GetWorkflowAsync(child, cancellationToken).ConfigureAwait(false) is not null)
             {
                 children.Add(child);
@@ -225,23 +221,17 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
         }
     }
 
-    /// <summary>
-    /// The slots of <paramref name="graph"/> that have not ended and stand for <paramref name="execution"/>
-    /// (<see cref="SlotLineage.Executions"/>), or, <paramref name="pastAWait"/>, continue it past a delay or a signal wait.
-    /// </summary>
-    private static async ValueTask<IReadOnlyList<JobRecord>> StandingForAsync(
-        IJobStore store, WorkflowGraph graph, Guid execution, bool pastAWait, CancellationToken cancellationToken)
+    /// <summary>Every agent slot of <paramref name="graph"/>, ended ones too, with its <see cref="SlotLineage"/>.</summary>
+    private static async ValueTask<IReadOnlyList<(JobRecord Member, SlotLineage Lineage)>> LineagesAsync(
+        IJobStore store, WorkflowGraph graph, CancellationToken cancellationToken)
     {
-        var standing = new List<JobRecord>();
-        foreach (var member in graph.Members.Where(m => m.WireName == AgentSlot.WireName && !m.State.IsTerminal()))
+        var slots = new List<(JobRecord, SlotLineage)>();
+        foreach (var member in graph.Members.Where(m => m.WireName == AgentSlot.WireName))
         {
-            var slot = JsonSerializer.Deserialize(member.Payload.Span, AgentJson.Default.AgentSlot)!;
-            var lineage = await AgentSlotRunner.LineageAsync(store, member.JobId, slot, cancellationToken).ConfigureAwait(false);
-            if (lineage.Executions.Contains(execution) || (pastAWait && lineage.AfterAWait.Contains(execution)))
-            {
-                standing.Add(member);
-            }
+            slots.Add((member, await AgentSlotRunner.LineageAsync(store, member.JobId, Slot(member), cancellationToken).ConfigureAwait(false)));
         }
-        return standing;
+        return slots;
     }
+
+    private static AgentSlot Slot(JobRecord member) => JsonSerializer.Deserialize(member.Payload.Span, AgentJson.Default.AgentSlot)!;
 }

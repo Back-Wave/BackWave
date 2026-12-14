@@ -36,6 +36,7 @@ public sealed class RerunRulesTests
         ["wait"] = new SlotWork.Wait("approve", null, Then),
         ["fork"] = new SlotWork.Fork([], Then),
         ["release"] = new SlotWork.Release(T0, Then),
+        ["start"] = new SlotWork.StartChild(new ChildRoute("child", State, new Dictionary<string, string>()), Then),
         ["no-op"] = new SlotWork.NoOp(),
     };
 
@@ -59,6 +60,7 @@ public sealed class RerunRulesTests
         { "a waiting slot", Job(JobState.Leased), "wait", AgentControlMode.Proceed, 0, AgentRerunOutcome.NotRerunnable },
         { "a fork", Job(JobState.Leased), "fork", AgentControlMode.Proceed, 0, AgentRerunOutcome.NotRerunnable },
         { "a release", Job(JobState.Leased), "release", AgentControlMode.Proceed, 0, AgentRerunOutcome.NotRerunnable },
+        { "a start slot", Job(JobState.Leased), "start", AgentControlMode.Proceed, 0, AgentRerunOutcome.NotRerunnable },
         { "a slot that carries nothing", Job(JobState.Leased), "no-op", AgentControlMode.Proceed, 0, AgentRerunOutcome.NotRerunnable },
         { "a gated slot", Job(JobState.AwaitingParent, attempt: 0), Node, AgentControlMode.Proceed, 0, AgentRerunOutcome.NotStarted },
         { "a slot due later", Job(JobState.Scheduled, attempt: 0), Node, AgentControlMode.Proceed, 0, AgentRerunOutcome.NotStarted },

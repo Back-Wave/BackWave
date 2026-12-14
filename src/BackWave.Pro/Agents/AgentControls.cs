@@ -27,9 +27,9 @@ public sealed record AgentControlScope
 
     /// <summary>
     /// One node execution: the slot that runs it, and every slot that stands for it, such as its rerun and the
-    /// slots that go on from its output. Once the execution ended, a drain, a disable, or a quarantine also reaches
-    /// the slots that go on past a delay or a signal wait after it; a cancel or a revoke does not, so the run goes
-    /// on past that wait.
+    /// slots that go on from its output. Every verb but a drain also reaches each child run one of those slots
+    /// started. Once the execution ended, a drain, a disable, or a quarantine also reaches the slots that go on past
+    /// a delay or a signal wait after it; a cancel or a revoke does not, so the run goes on past that wait.
     /// </summary>
     /// <param name="executionId">The execution's id, as <see cref="AgentNodeExecution.ExecutionId"/> reports it.</param>
     /// <returns>The scope.</returns>
@@ -273,12 +273,17 @@ internal static class AgentControlRules
 
     /// <summary>
     /// The run <paramref name="above"/> as a subject at the slot that waits on the child below it: the slot after
-    /// the start slot, which continues from the start slot. It shares the child's attributes, which hold every pair
-    /// of its own with the same value, so an attribute row matches it only when it matches the child too.
+    /// the start slot, which stands for every execution the start slot stands for in its own run. It shares the
+    /// child's attributes, which hold every pair of its own with the same value, so an attribute row matches it only
+    /// when it matches the child too.
     /// </summary>
-    private static ControlSubject Above(ControlSubject child, Delegator above) => new(
-        above.RunId, LineageIds.Derive(above.Execution, LineageIds.Next), new HashSet<Guid> { LineageIds.Derive(above.Execution, LineageIds.Next), above.Execution },
-        new HashSet<Guid>(), above.Deployment, above.Definition, child.Attributes, above.Capabilities, above.StartEpoch);
+    private static ControlSubject Above(ControlSubject child, Delegator above)
+    {
+        var waiting = LineageIds.Derive(above.Execution, LineageIds.Next);
+        return new(
+            above.RunId, waiting, new HashSet<Guid>(above.Executions) { waiting }, new HashSet<Guid>(above.AfterAWait), above.Deployment, above.Definition,
+            child.Attributes, above.Capabilities, above.StartEpoch);
+    }
 
     /// <summary>The mode one row sets for the subject at the point, and the capability it revokes, if any.</summary>
     private static (AgentControlMode Mode, string? Revokes) Effect(ControlPoint point, ControlSubject subject, ControlRow row)

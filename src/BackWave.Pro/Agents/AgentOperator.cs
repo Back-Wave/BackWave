@@ -352,7 +352,7 @@ public sealed class AgentOperator
         AgentRerunOutcome.Draining => $"A drain covers the node, so its rerun would only end the run drained: {string.Join(" ", atRequest.Reasons)}",
         AgentRerunOutcome.Cancelled => "The execution was cancelled, so its run is cancelled.",
         AgentRerunOutcome.NotStarted => "The execution has not run yet.",
-        AgentRerunOutcome.NotRerunnable => "The execution is a fan-out branch, a waiting slot, or a pass-through slot, which a rerun cannot repeat.",
+        AgentRerunOutcome.NotRerunnable => "The execution is a fan-out branch, a waiting slot, a start slot, or a pass-through slot, which a rerun cannot repeat.",
         _ => "Its lineage reached the rerun limit, AgentsBuilder.MaxReruns.",
     };
 

@@ -154,7 +154,7 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
 
         if (work is SlotWork.StartChild start)
         {
-            switch (await StartChildAsync(services, store, blobs, seed, workflowId, start.Child, context.JobId, clock, cancellationToken).ConfigureAwait(false))
+            switch (await StartChildAsync(services, store, blobs, seed, workflowId, start.Child, context.JobId, lineage, clock, cancellationToken).ConfigureAwait(false))
             {
                 case ChildStart.Held held:
                     var hold = await ((ISignalInboxStore)store).HoldAsync(HoldFor(held.Reason, held.ControlId), clock.GetUtcNow(), cancellationToken: cancellationToken)
