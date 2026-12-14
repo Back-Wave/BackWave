@@ -59,6 +59,7 @@ public static class AgentsServiceCollectionExtensions
             Deserialize = payload => JsonSerializer.Deserialize(payload.Span, AgentJson.Default.AgentSlot)!,
             Serialize = job => JsonSerializer.SerializeToUtf8Bytes((AgentSlot)job, AgentJson.Default.AgentSlot),
             Execute = (sp, job, context, ct) => sp.GetRequiredService<AgentSlotRunner>().RunAsync(sp, (AgentSlot)job, context, ct),
+            RequeueRefusal = AgentSlot.RequeueRefusal,
         });
         services.AddSingleton(new JobRegistration
         {

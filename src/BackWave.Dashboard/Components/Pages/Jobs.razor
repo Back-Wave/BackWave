@@ -214,7 +214,7 @@
     // column itself appears only when at least one of the two Permissions is granted.
     private RenderFragment<JobSnapshot>? RowAction => Actions.CanRequeue || Actions.CanCancel
         ? job =>
-            Actions.CanRequeue && job.State is JobState.DeadLettered or JobState.Quarantined
+            Actions.OffersRequeue(job)
                 ? @<ActionForm Action="@($"{BasePath}/jobs/{job.JobId}/requeue")" Label="Requeue" Actions="Actions" />
                 : Actions.CanCancel && !DashboardGlossary.IsTerminal(job.State)
                     ? @<ActionForm Action="@($"{BasePath}/jobs/{job.JobId}/cancel")" Label="Cancel" Actions="Actions" />

@@ -1,7 +1,6 @@
 using System.Buffers;
 using System.Text;
 using System.Text.Json;
-using BackWave.Operations;
 
 namespace BackWave.Pro.Agents;
 
@@ -43,7 +42,13 @@ internal sealed record AgentSeed(
 /// <param name="Branch">The branch this slot runs, under its parent's committed fan-out, or null.</param>
 internal sealed record AgentSlot(Guid? Parent, string? Branch = null)
 {
-    public const string WireName = BackWaveOperator.AgentSlotWireName;
+    public const string WireName = "agent-slot";
+
+    /// <summary>Why an operator never requeues a slot, as the requeue refusal shows it.</summary>
+    public const string RequeueRefusal =
+        "An agent slot is never requeued: a requeue restarts its attempt numbers, so an attempt from its earlier life " +
+        "could pass the live check of a governed effect. Rerun the node instead, which runs it as a new execution " +
+        "with a fresh attempt history.";
 
     private static readonly byte[] SeedKeyUtf8 = Encoding.UTF8.GetBytes(WorkflowInputEnvelope.InputKey);
 

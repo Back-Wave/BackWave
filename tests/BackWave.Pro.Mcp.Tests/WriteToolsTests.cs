@@ -86,6 +86,32 @@ public sealed class WriteToolsTests
     }
 
     [Fact]
+    public async Task RequeueJob_OfAJobWhoseTypeRefusesIt_IsANormalRefusedResult_AndChangesNothing()
+    {
+        var registry = new JobRegistry(
+        [
+            new JobRegistration
+            {
+                WireName = "test-job",
+                JobType = typeof(object),
+                Queue = "critical",
+                Deserialize = _ => new object(),
+                Serialize = _ => [],
+                Execute = (_, _, _, _) => Task.CompletedTask,
+                RequeueRefusal = "Rerun the node instead.",
+            },
+        ]);
+        await using var server = await McpTestServer.StartAsync(GrantAllWrites, registry: registry);
+        var jobId = await DeadLetterAJobAsync(server, "critical");
+
+        var result = await server.Client.CallToolAsync("requeue_job", new { job_id = jobId.ToString() });
+
+        Assert.False(result.IsError);
+        Assert.Equal("Refused", result.StructuredContent!.Value.GetProperty("status").GetString());
+        Assert.Equal(JobState.DeadLettered, (await server.Store.GetJobAsync(jobId))!.State);
+    }
+
+    [Fact]
     public async Task PauseQueue_And_ResumeQueue_ToggleTheStoredPauseState()
     {
         await using var server = await McpTestServer.StartAsync(GrantAllWrites);

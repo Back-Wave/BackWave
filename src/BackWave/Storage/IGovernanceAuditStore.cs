@@ -20,10 +20,11 @@ namespace BackWave.Storage;
 public interface IGovernanceAuditStore
 {
     /// <summary>
-    /// Writes a decision record only while the control epoch is still the one it was decided under and the
-    /// attempt that decided it is still live: the execution's job is leased, at the record's attempt, and its
-    /// lease has not expired at <paramref name="now"/>. The check and the insert are one step, so a control
-    /// committed or a lease lost before the insert keeps it out.
+    /// Writes a decision record only while the attempt that decided it is still live and the control epoch is
+    /// still the one it was decided under. The attempt is live while the execution's job is leased, at the
+    /// record's attempt, and its lease has not expired at <paramref name="now"/>. The checks and the insert are
+    /// one step, so a control committed or a lease lost before the insert keeps it out. With a
+    /// <paramref name="transaction"/>, the checks run again at its commit, which fails when one no longer holds.
     /// </summary>
     /// <param name="decision">
     /// The record. <see cref="GovernanceRecord.ExecutionId"/>, <see cref="GovernanceRecord.Attempt"/>, and
@@ -37,15 +38,16 @@ public interface IGovernanceAuditStore
     /// </param>
     /// <param name="cancellationToken">Cancels the request.</param>
     /// <returns>
-    /// <see cref="GovernanceWriteResult.Recorded"/>; <see cref="GovernanceWriteResult.AlreadyRecorded"/> when a
-    /// record with this id exists, whatever its content; else <see cref="GovernanceWriteResult.AttemptNotLive"/>
-    /// when the attempt is not live, checked first, or <see cref="GovernanceWriteResult.EpochMoved"/>. Only
-    /// <see cref="GovernanceWriteResult.Recorded"/> writes anything.
+    /// The first that applies, checked in this order: <see cref="GovernanceWriteResult.AttemptNotLive"/> when the
+    /// attempt is not live; <see cref="GovernanceWriteResult.AlreadyRecorded"/> when a record with this id exists,
+    /// whatever its content; <see cref="GovernanceWriteResult.EpochMoved"/> when the epoch moved; else
+    /// <see cref="GovernanceWriteResult.Recorded"/>. The attempt comes first, so an attempt that lost its lease
+    /// never reads its own earlier record as leave to go on. Only <see cref="GovernanceWriteResult.Recorded"/>
+    /// writes anything.
     /// </returns>
     /// <exception cref="ArgumentException">
-    /// A required field is missing, <see cref="GovernanceRecord.Detail"/> is larger than
-    /// <see cref="StoreBounds.MaxGovernanceDetailBytes"/>, or <paramref name="transaction"/> is not a transaction
-    /// of this store. Nothing is written.
+    /// A required field is missing, the record breaks a bound (see <see cref="AppendGovernanceRecordsAsync"/>), or
+    /// <paramref name="transaction"/> is not a transaction of this store. Nothing is written.
     /// </exception>
     /// <exception cref="NotSupportedException">
     /// A <paramref name="transaction"/> was supplied to a store that does not support transactional writes.
@@ -55,8 +57,8 @@ public interface IGovernanceAuditStore
 
     /// <summary>
     /// Writes <paramref name="records"/> in order, all in one transaction. A record whose id exists, or appears
-    /// earlier in the list, is not written again. A record's <see cref="GovernanceRecord.RunAttributes"/> are
-    /// added to its run's audit attributes.
+    /// earlier in the list, is not written again. A record that is written adds its
+    /// <see cref="GovernanceRecord.RunAttributes"/> to its run's audit attributes; a repeat adds none.
     /// </summary>
     /// <param name="records">The records.</param>
     /// <param name="now">The instant every new record is stamped with.</param>
@@ -68,8 +70,9 @@ public interface IGovernanceAuditStore
     /// </returns>
     /// <exception cref="ArgumentException">
     /// A record's <see cref="GovernanceRecord.Detail"/> is larger than <see cref="StoreBounds.MaxGovernanceDetailBytes"/>,
-    /// a record has run attributes but no run, or <paramref name="transaction"/> is not a transaction of this
-    /// store. Nothing of the list is written.
+    /// one of its text fields is longer than <see cref="StoreBounds.MaxGovernanceTextLength"/>, it has run
+    /// attributes but no run, or <paramref name="transaction"/> is not a transaction of this store. Nothing of the
+    /// list is written.
     /// </exception>
     /// <exception cref="NotSupportedException">
     /// A <paramref name="transaction"/> was supplied to a store that does not support transactional writes.
@@ -106,9 +109,9 @@ public interface IGovernanceAuditStore
         Guid? executionId, long after, int limit, CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Places a hold that keeps, from the purge, every record of a run whose audit attributes hold
-    /// <see cref="GovernanceHold.Scope"/>, and every record whose <see cref="GovernanceRecord.RelatedId"/> is the
-    /// hold's id, until one full retention window after its release.
+    /// Places a hold that keeps, from the purge, every record its <see cref="GovernanceHold.Scope"/> names, and
+    /// every record whose <see cref="GovernanceRecord.RelatedId"/> is the hold's id, until one full retention
+    /// window after its release.
     /// </summary>
     /// <param name="hold">The hold. Its id is the caller's, so a retry places nothing new.</param>
     /// <param name="now">The instant the hold records as its placement.</param>
@@ -395,14 +398,34 @@ public sealed record GovernanceHold
     /// <summary>The hold's id, chosen by the caller.</summary>
     public required Guid HoldId { get; init; }
 
-    /// <summary>The audit attribute whose runs' records it keeps.</summary>
-    public required RunAttribute Scope { get; init; }
+    /// <summary>The records it keeps.</summary>
+    public required GovernanceHoldScope Scope { get; init; }
 
     /// <summary>Who places it.</summary>
     public required string Actor { get; init; }
 
     /// <summary>Why.</summary>
     public required string Reason { get; init; }
+}
+
+/// <summary>The records a hold keeps: those of the runs with one audit attribute, or those of one capability.</summary>
+public abstract record GovernanceHoldScope
+{
+    private GovernanceHoldScope()
+    {
+    }
+
+    /// <summary>Every record of a run whose audit attributes hold <paramref name="Attribute"/>.</summary>
+    /// <param name="Attribute">The audit attribute.</param>
+    public sealed record Runs(RunAttribute Attribute) : GovernanceHoldScope;
+
+    /// <summary>Every record whose <see cref="GovernanceRecord.Capability"/> is <paramref name="Name"/>, compared ordinally.</summary>
+    /// <param name="Name">The capability.</param>
+    public sealed record Capability(string Name) : GovernanceHoldScope
+    {
+        /// <summary>The capability.</summary>
+        public string Name { get; init; } = string.IsNullOrEmpty(Name) ? throw new ArgumentException("A capability hold names its capability.", nameof(Name)) : Name;
+    }
 }
 
 /// <summary>A hold as stored.</summary>

@@ -1,3 +1,6 @@
+using BackWave.Monitor;
+using BackWave.Storage;
+
 namespace BackWave.Dashboard;
 
 // Each write affordance maps to its own default-deny permission on BackWaveDashboardOptions (ADR 0010).
@@ -34,6 +37,14 @@ public sealed record DashboardActions
 
     /// <summary>The antiforgery request token every action form must carry.</summary>
     public required string AntiforgeryToken { get; init; }
+
+    // The Wire Names whose registration refuses every requeue: their rows offer no Requeue control.
+    internal IReadOnlySet<string> NotRequeueable { get; init; } = new HashSet<string>();
+
+    // Whether a job's row offers Requeue: the caller may requeue, the job is dead-lettered or
+    // quarantined, and its type takes a requeue.
+    internal bool OffersRequeue(JobSnapshot job)
+        => CanRequeue && job.State is JobState.DeadLettered or JobState.Quarantined && !NotRequeueable.Contains(job.WireName);
 
     /// <summary>The default read-only posture: no actions, no antiforgery dependency touched.</summary>
     public static readonly DashboardActions None = new()

@@ -293,7 +293,7 @@ public abstract partial class ConformanceSuite
         }
         var controls = Assert.IsAssignableFrom<IAgentControlStore>(store);
         var (goneRun, goneExecution) = (Guid.NewGuid(), Guid.NewGuid());
-        var runHold = new RunAttribute(RunAttribute.RunKey, goneRun.ToString("D"));
+        var runHold = new GovernanceHoldScope.Runs(new RunAttribute(RunAttribute.RunKey, goneRun.ToString("D")));
         var quarantines = new[]
         {
             Control(ControlVerb.Quarantine, "run", goneRun.ToString("D"), ControlScopeKind.Level) with { AuditHold = runHold },
@@ -374,7 +374,7 @@ public abstract partial class ConformanceSuite
             T0);
         var late = AuditRecord(freeRun);
         await audit.AppendGovernanceRecordsAsync([late], T0 + AuditWindow);
-        var hold = new GovernanceHold { HoldId = holdId, Scope = acme, Actor = "alice", Reason = "investigation" };
+        var hold = new GovernanceHold { HoldId = holdId, Scope = new GovernanceHoldScope.Runs(acme), Actor = "alice", Reason = "investigation" };
         Assert.Equal(GovernanceHoldPlaceResult.Placed, await audit.PlaceGovernanceHoldAsync(hold, T0));
         Assert.Equal(GovernanceHoldPlaceResult.AlreadyPresent, await audit.PlaceGovernanceHoldAsync(hold, T0.AddSeconds(1)));
         Assert.Equal(GovernanceHoldPlaceResult.Conflict, await audit.PlaceGovernanceHoldAsync(hold with { Reason = "other" }, T0));
@@ -401,6 +401,42 @@ public abstract partial class ConformanceSuite
 
         await audit.AppendGovernanceRecordsAsync([AuditRecord(heldRun)], releasedAt);
         Assert.Empty(Assert.Single(await ListAllAsync(audit, new GovernanceRecordQuery { RunId = heldRun })).Record.RunAttributes);
+    }
+
+    /// <summary>
+    /// Certifies that a capability hold keeps, past the cutoff, every record whose capability is the hold's,
+    /// compared ordinally, and no other record, until one full window after its release.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_19_GovernanceAudit_ACapabilityHold_KeepsTheRecordsOfItsCapability()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesGovernanceAudit(store, out var audit))
+        {
+            return;
+        }
+        var capability = $"refund-{Guid.NewGuid():N}";
+        var (held, otherCase, other) = (
+            AuditRecord(Guid.NewGuid()) with { Capability = capability },
+            AuditRecord(Guid.NewGuid()) with { Capability = capability.ToUpperInvariant() },
+            AuditRecord(Guid.NewGuid()) with { Capability = $"mail-{capability}" });
+        await audit.AppendGovernanceRecordsAsync([held, otherCase, other], T0);
+        var hold = new GovernanceHold { HoldId = Guid.NewGuid(), Scope = new GovernanceHoldScope.Capability(capability), Actor = "alice", Reason = "incident" };
+        Assert.Equal(GovernanceHoldPlaceResult.Placed, await audit.PlaceGovernanceHoldAsync(hold, T0));
+        Assert.Equal(hold, (await audit.GetGovernanceHoldAsync(hold.HoldId))!.Hold);
+
+        await PurgeAllAsync(audit, T0 + AuditWindow);
+
+        var kept = await ListAllAsync(audit, new GovernanceRecordQuery { Kind = held.Kind });
+        Assert.Contains(kept, r => r.Record.RecordId == held.RecordId);
+        Assert.DoesNotContain(kept, r => r.Record.RecordId == otherCase.RecordId || r.Record.RecordId == other.RecordId);
+
+        var releasedAt = T0 + 2 * AuditWindow;
+        await audit.ReleaseGovernanceHoldAsync(hold.HoldId, "bob", releasedAt);
+        await PurgeAllAsync(audit, releasedAt);
+        Assert.Contains(await ListAllAsync(audit, new GovernanceRecordQuery { Kind = held.Kind }), r => r.Record.RecordId == held.RecordId);
+        await PurgeAllAsync(audit, releasedAt + TimeSpan.FromMilliseconds(1));
+        Assert.DoesNotContain(await ListAllAsync(audit, new GovernanceRecordQuery { Kind = held.Kind }), r => r.Record.RecordId == held.RecordId);
     }
 
     /// <summary>
@@ -512,8 +548,10 @@ public abstract partial class ConformanceSuite
 
     /// <summary>
     /// Certifies that a faulted write leaves nothing: an append with one record whose detail is over
-    /// <see cref="StoreBounds.MaxGovernanceDetailBytes"/>, or one with run attributes and no run, is rejected
-    /// whole, and so is an oversized decision. A detail of exactly the bound is stored whole.
+    /// <see cref="StoreBounds.MaxGovernanceDetailBytes"/>, one with a text field longer than
+    /// <see cref="StoreBounds.MaxGovernanceTextLength"/>, or one with run attributes and no run, is rejected whole,
+    /// and so is an oversized decision and a control whose change record would break a bound. A detail and a text
+    /// field of exactly their bounds are stored whole.
     /// </summary>
     [Fact]
     public async Task Clause_5_19_GovernanceAudit_AFaultedWrite_LeavesNothing()
@@ -536,11 +574,23 @@ public abstract partial class ConformanceSuite
             Decision(slot, epoch) with { Detail = BlobContent(max + 1) }, T0));
         await Assert.ThrowsAnyAsync<ArgumentException>(async () => await audit.RecordDecisionAsync(
             Decision(slot, epoch) with { Attempt = null }, T0));
+        var text = store.Bounds.MaxGovernanceTextLength;
+        await Assert.ThrowsAnyAsync<ArgumentException>(async () => await audit.AppendGovernanceRecordsAsync(
+            [AuditRecord(runId), AuditRecord(runId) with { Resource = new string('r', text + 1) }], T0));
+        await Assert.ThrowsAnyAsync<ArgumentException>(async () => await audit.RecordDecisionAsync(
+            Decision(slot, epoch) with { Effect = new string('e', text + 1) }, T0));
+        var controls = Assert.IsAssignableFrom<IAgentControlStore>(store);
+        var longActor = Control(ControlVerb.Disable, "tenant", $"t-{runId:N}") with { Actor = new string('a', text + 1) };
+        await Assert.ThrowsAnyAsync<ArgumentException>(async () => await controls.ApplyControlAsync(longActor, null, T0));
+        Assert.Null(await controls.GetControlAsync(longActor.ControlId));
         Assert.Empty(await audit.ListGovernanceRecordsAsync(new GovernanceRecordQuery { RunId = runId }));
         Assert.Empty(await audit.ListGovernanceRecordsAsync(new GovernanceRecordQuery { ExecutionId = slot.JobId }));
 
-        Assert.Equal([GovernanceWriteResult.Recorded], await audit.AppendGovernanceRecordsAsync([AuditRecord(runId) with { Detail = BlobContent(max, seed: 3) }], T0));
-        Assert.Equal(BlobContent(max, seed: 3), Assert.Single(await audit.ListGovernanceRecordsAsync(new GovernanceRecordQuery { RunId = runId })).Record.Detail);
+        Assert.Equal([GovernanceWriteResult.Recorded], await audit.AppendGovernanceRecordsAsync(
+            [AuditRecord(runId) with { Detail = BlobContent(max, seed: 3), Resource = new string('r', text) }], T0));
+        var stored = Assert.Single(await audit.ListGovernanceRecordsAsync(new GovernanceRecordQuery { RunId = runId }));
+        Assert.Equal(BlobContent(max, seed: 3), stored.Record.Detail);
+        Assert.Equal(text, stored.Record.Resource!.Length);
     }
 
     /// <summary>
@@ -559,7 +609,7 @@ public abstract partial class ConformanceSuite
         var epoch = await ((IAgentControlStore)store).ReadControlEpochAsync();
         var runId = Guid.NewGuid();
         var record = AuditRecord(runId);
-        var hold = new GovernanceHold { HoldId = Guid.NewGuid(), Scope = new("tenant", "acme"), Actor = "alice", Reason = "investigation" };
+        var hold = new GovernanceHold { HoldId = Guid.NewGuid(), Scope = new GovernanceHoldScope.Runs(new("tenant", "acme")), Actor = "alice", Reason = "investigation" };
 
         using (var transaction = BeginTransaction(store))
         {
@@ -587,7 +637,8 @@ public abstract partial class ConformanceSuite
     /// <summary>
     /// Certifies that every control apply and lift writes its ControlChange record in its transaction, with the
     /// epoch it moved to, and that a repeat writes none. An apply with an audit hold places a hold with the
-    /// control's id, and its lift releases it. A rolled-back apply writes neither the record nor the hold.
+    /// control's id, and its lift releases it. A control on an execution stores the run the caller names for it,
+    /// and its records name that run and the execution. A rolled-back apply writes neither the record nor the hold.
     /// </summary>
     [Fact]
     public async Task Clause_5_19_GovernanceAudit_AControlChange_IsRecordedWithItsEpoch_AndAQuarantineHoldsUntilItsLift()
@@ -599,7 +650,7 @@ public abstract partial class ConformanceSuite
         }
         var controls = Assert.IsAssignableFrom<IAgentControlStore>(store);
         var runId = Guid.NewGuid();
-        var scope = new RunAttribute(RunAttribute.RunKey, runId.ToString("D"));
+        var scope = new GovernanceHoldScope.Runs(new RunAttribute(RunAttribute.RunKey, runId.ToString("D")));
         var quarantine = Control(ControlVerb.Quarantine, "run", runId.ToString("D"), ControlScopeKind.Level) with { AuditHold = scope };
 
         Assert.Equal(ControlApplyResult.Applied, await controls.ApplyControlAsync(quarantine, null, T0));
@@ -620,6 +671,13 @@ public abstract partial class ConformanceSuite
         Assert.Equal(
             [GovernanceRecordIds.Derive(quarantine.ControlId, GovernanceRecordKind.ControlChange, 0), GovernanceRecordIds.Derive(quarantine.ControlId, GovernanceRecordKind.ControlChange, 1)],
             changes.Select(c => c.Record.RecordId));
+
+        var (executionRun, execution) = (Guid.NewGuid(), Guid.NewGuid());
+        var onExecution = Control(ControlVerb.Disable, "execution", execution.ToString("D"), ControlScopeKind.Level) with { RunId = executionRun };
+        await controls.ApplyControlAsync(onExecution, null, T0);
+        var change = Assert.Single(await ListAllAsync(audit, new GovernanceRecordQuery { RunId = executionRun }));
+        Assert.Equal((execution, onExecution.ControlId), (change.Record.ExecutionId, change.Record.RelatedId));
+        Assert.Equal(executionRun, (await controls.GetControlAsync(onExecution.ControlId))!.RunId);
 
         if (!store.SupportsTransactionalEnqueue)
         {

@@ -226,11 +226,12 @@ public sealed class AgentGovernanceTests
     [Fact]
     public async Task AnOperatorRequeueOfAnAgentSlot_IsRefusedNamingRerun_AndTheSlotNeverRunsItsAttemptAgain()
     {
-        var t0 = new DateTimeOffset(2026, 12, 13, 0, 0, 0, TimeSpan.Zero);
-        var store = new InMemoryJobStore();
-        var slot = new NewJob(Guid.NewGuid(), AgentSlot.WireName, "{}"u8.ToArray(), "default", t0);
+        var host = new AgentTestHost();
+        var t0 = host.Harness.Now;
+        var store = host.Harness.Store;
+        var slot = new NewJob(Guid.NewGuid(), AgentSlot.WireName, "{}"u8.ToArray(), "agents-requeue", t0);
         await store.EnqueueAsync(slot, t0);
-        var leased = Assert.Single(await store.ClaimAsync(new ClaimRequest("w1", ["default"], 1, TimeSpan.FromMinutes(1), t0)));
+        var leased = Assert.Single(await store.ClaimAsync(new ClaimRequest("w1", [slot.Queue], 1, TimeSpan.FromMinutes(1), t0)));
         var decision = new GovernanceRecord
         {
             RecordId = GovernanceRecordIds.Derive(slot.JobId, GovernanceRecordKind.EffectDecision, leased.Attempt),
@@ -243,15 +244,15 @@ public sealed class AgentGovernanceTests
         Assert.Equal(GovernanceWriteResult.Recorded, await store.RecordDecisionAsync(decision, t0));
         await store.ReportOutcomeAsync(slot.JobId, "w1", leased.Attempt, new JobOutcome.Failure(null, "boom"), t0);
         var deadLettered = (await store.GetJobAsync(slot.JobId))!;
+        var @operator = new BackWaveOperator(store, host.Harness.Client.Clock, host.Registry);
 
-        var refused = await Assert.ThrowsAsync<InvalidOperationException>(
-            async () => await new BackWaveOperator(store).RequeueAsync(slot.JobId, "alice", t0.AddMinutes(1)));
+        Assert.Equal(RequeueResult.Refused, await @operator.RequeueAsync(slot.JobId, "alice", t0.AddMinutes(1)));
 
-        Assert.Contains("Rerun", refused.Message);
+        Assert.Contains("Rerun", host.Registry.Registrations.Single(r => r.WireName == AgentSlot.WireName).RequeueRefusal);
         var after = (await store.GetJobAsync(slot.JobId))!;
         Assert.Equal((JobState.DeadLettered, deadLettered.Attempt, deadLettered.DueTime), (after.State, after.Attempt, after.DueTime));
-        Assert.Empty(await store.ClaimAsync(new ClaimRequest("w2", ["default"], 1, TimeSpan.FromMinutes(1), t0.AddDays(1))));
+        Assert.Empty(await store.ClaimAsync(new ClaimRequest("w2", [slot.Queue], 1, TimeSpan.FromMinutes(1), t0.AddDays(1))));
         Assert.Equal(GovernanceWriteResult.AttemptNotLive, await store.RecordDecisionAsync(decision with { RecordId = Guid.NewGuid() }, t0.AddMinutes(2)));
-        Assert.Equal(RequeueResult.NotRequeueable, await new BackWaveOperator(store).RequeueAsync(Guid.NewGuid(), "alice"));
+        Assert.Equal(RequeueResult.NotRequeueable, await @operator.RequeueAsync(Guid.NewGuid(), "alice"));
     }
 }

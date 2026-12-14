@@ -51,7 +51,9 @@ internal sealed class WriteTools(
     [Description(
         "Requeues a dead-lettered or quarantined job: it returns to Scheduled with its attempt count " +
         "reset to zero and runs again. A job that is absent or in any other state reports " +
-        "NotRequeueable and nothing changes. The action is recorded in the operator audit trail.")]
+        "NotRequeueable, and a job whose type is never requeued, such as a BackWave Agents slot that " +
+        "you rerun instead, reports Refused; either way nothing changes. The action is recorded in the " +
+        "operator audit trail.")]
     public async Task<RequeueJobResult> RequeueJobAsync(
         [Description("The id of the job to requeue, as a GUID string.")] string job_id,
         CancellationToken cancellationToken)
@@ -209,8 +211,9 @@ internal sealed record CancelJobResult(
 internal sealed record RequeueJobResult(
     [property: Description(
         "How the requeue landed: Requeued (a dead-lettered or quarantined job returned to Scheduled " +
-        "with its attempt count reset), or NotRequeueable (the job was absent or in a state that " +
-        "cannot be requeued; nothing changed).")]
+        "with its attempt count reset), NotRequeueable (the job was absent or in a state that " +
+        "cannot be requeued; nothing changed), or Refused (the job's type is never requeued, such as " +
+        "a BackWave Agents slot, which you rerun instead; nothing changed).")]
     string Status);
 
 /// <summary>The structured result of <c>pause_queue</c> and <c>resume_queue</c>.</summary>

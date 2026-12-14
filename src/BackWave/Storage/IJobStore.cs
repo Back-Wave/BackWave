@@ -1206,6 +1206,12 @@ public enum RequeueResult
 
     /// <summary>The job was absent or in a state that cannot be requeued; nothing changed.</summary>
     NotRequeueable,
+
+    /// <summary>
+    /// The job's type is never requeued, and <see cref="Jobs.JobRegistration.RequeueRefusal"/> says why and what to
+    /// do instead; nothing changed.
+    /// </summary>
+    Refused,
 }
 
 /// <summary>The outcome of an operator reschedule.</summary>

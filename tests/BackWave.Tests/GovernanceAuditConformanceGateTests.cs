@@ -39,6 +39,9 @@ public sealed class GovernanceAuditConformanceGateTests
         TakesAZombieRetryAsAlreadyRecorded,
         DeletesAControlWithAnOpenHold,
         WidensTheRunOfARepeat,
+        IgnoresTheCapabilityScope,
+        TruncatesALongText,
+        DropsTheControlsRun,
     }
 
     private static readonly Dictionary<string, Func<ConformanceSuite, Task>> Clauses = new()
@@ -57,6 +60,7 @@ public sealed class GovernanceAuditConformanceGateTests
         ["concurrent"] = s => s.Clause_5_19_GovernanceAudit_ConcurrentWritesOfOneRecordId_StoreItOnce(),
         ["zombie"] = s => s.Clause_5_19_GovernanceAudit_AZombieRetryOfARecordedDecision_IsAttemptNotLive(),
         ["orphan cleanup"] = s => s.Clause_5_19_GovernanceAudit_TheOrphanCleanup_KeepsAControlWhoseHoldIsOpen(),
+        ["capability hold"] = s => s.Clause_5_19_GovernanceAudit_ACapabilityHold_KeepsTheRecordsOfItsCapability(),
     };
 
     public static TheoryData<Fault, string> PlantedFaults => new()
@@ -84,6 +88,9 @@ public sealed class GovernanceAuditConformanceGateTests
         { Fault.TakesAZombieRetryAsAlreadyRecorded, "zombie" },
         { Fault.DeletesAControlWithAnOpenHold, "orphan cleanup" },
         { Fault.WidensTheRunOfARepeat, "repeat" },
+        { Fault.IgnoresTheCapabilityScope, "capability hold" },
+        { Fault.TruncatesALongText, "faulted" },
+        { Fault.DropsTheControlsRun, "control change" },
     };
 
     public static TheoryData<string> EveryClause => [.. Clauses.Keys];
@@ -164,8 +171,8 @@ public sealed class GovernanceAuditConformanceGateTests
     private sealed class PlantedAuditStore(InMemoryJobStore memory, Fault fault)
         : DelegatingJobStore(memory), IJobStore, IGovernanceAuditStore, IAgentControlStore, IRunIndexStore
     {
-        private static readonly RunAttribute Nowhere = new("$nowhere", "-");
-        private readonly Dictionary<Guid, (RunAttribute Scope, DateTimeOffset? ReleasedAt)> _rewritten = [];
+        private static readonly GovernanceHoldScope Nowhere = new GovernanceHoldScope.Runs(new("$nowhere", "-"));
+        private readonly Dictionary<Guid, (GovernanceHoldScope Scope, DateTimeOffset? ReleasedAt)> _rewritten = [];
         private readonly Dictionary<Guid, Guid> _aliases = [];
         private readonly HashSet<Guid> _hidden = [];
 
@@ -186,7 +193,15 @@ public sealed class GovernanceAuditConformanceGateTests
             CreatedAt = now,
             Epoch = epoch,
             AuditHold = control.AuditHold,
+            RunId = control.RunId,
         };
+
+        private GovernanceRecord Truncated(GovernanceRecord record)
+        {
+            var max = memory.Bounds.MaxGovernanceTextLength;
+            string? Cut(string? text) => text?[..Math.Min(text.Length, max)];
+            return record with { Actor = Cut(record.Actor), Effect = Cut(record.Effect), Resource = Cut(record.Resource) };
+        }
 
         public async ValueTask<GovernanceWriteResult> RecordDecisionAsync(
             GovernanceRecord decision, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
@@ -206,6 +221,7 @@ public sealed class GovernanceAuditConformanceGateTests
                     (await memory.AppendGovernanceRecordsAsync([decision], now, transaction, cancellationToken))[0],
                 Fault.ChecksTheEpochBeforeTheAttempt when decision.ControlEpoch != epoch => GovernanceWriteResult.EpochMoved,
                 Fault.TakesAZombieRetryAsAlreadyRecorded when recorded => GovernanceWriteResult.AlreadyRecorded,
+                Fault.TruncatesALongText => await memory.RecordDecisionAsync(Truncated(decision), now, transaction, cancellationToken),
                 _ => await memory.RecordDecisionAsync(decision, now, transaction, cancellationToken),
             };
         }
@@ -227,6 +243,8 @@ public sealed class GovernanceAuditConformanceGateTests
                     return results;
                 case Fault.IgnoresTheCallersTransaction:
                     return await memory.AppendGovernanceRecordsAsync(records, now, null, cancellationToken);
+                case Fault.TruncatesALongText:
+                    return await memory.AppendGovernanceRecordsAsync([.. records.Select(Truncated)], now, transaction, cancellationToken);
                 case Fault.WidensTheRunOfARepeat:
                     var written = await memory.AppendGovernanceRecordsAsync(records, now, transaction, cancellationToken);
                     var widening = records
@@ -275,7 +293,7 @@ public sealed class GovernanceAuditConformanceGateTests
         public ValueTask<GovernanceHoldPlaceResult> PlaceGovernanceHoldAsync(
             GovernanceHold hold, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
         {
-            if (fault == Fault.IgnoresTheHoldScope)
+            if (fault == Fault.IgnoresTheHoldScope || (fault == Fault.IgnoresTheCapabilityScope && hold.Scope is GovernanceHoldScope.Capability))
             {
                 _rewritten[hold.HoldId] = (hold.Scope, null);
                 return memory.PlaceGovernanceHoldAsync(hold with { Scope = Nowhere }, now, transaction, cancellationToken);
@@ -338,6 +356,12 @@ public sealed class GovernanceAuditConformanceGateTests
             {
                 case Fault.DropsTheAuditHold:
                     return await memory.ApplyControlAsync(control with { AuditHold = null }, job, now, transaction, cancellationToken);
+                case Fault.DropsTheControlsRun:
+                    return await memory.ApplyControlAsync(control with { RunId = null }, job, now, transaction, cancellationToken);
+                case Fault.TruncatesALongText:
+                    return await memory.ApplyControlAsync(
+                        control with { Actor = control.Actor[..Math.Min(control.Actor.Length, memory.Bounds.MaxGovernanceTextLength)] },
+                        job, now, transaction, cancellationToken);
                 case Fault.KeepsTheHoldAfterTheLift when control.AuditHold is { } scope:
                     var unheld = await memory.ApplyControlAsync(control with { AuditHold = null }, job, now, transaction, cancellationToken);
                     if (unheld == ControlApplyResult.Applied)

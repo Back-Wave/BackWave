@@ -13,6 +13,7 @@ public sealed partial class InMemoryJobStore : IAgentControlStore
         NewControl control, NewJob? job, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(control);
+        RequireWritable(ControlChangeRecords.Of(Applied(control, now, epoch: 0), 0));
         if (transaction is not null)
         {
             var memoryTransaction = Enlist(transaction);
@@ -61,6 +62,12 @@ public sealed partial class InMemoryJobStore : IAgentControlStore
         Guid controlId, string actor, NewJob? job, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrEmpty(actor);
+        if (actor.Length > _bounds.MaxGovernanceTextLength)
+        {
+            throw new ArgumentException(
+                $"The actor of the lift of control {controlId} is {actor.Length} characters, more than the MaxGovernanceTextLength bound of {_bounds.MaxGovernanceTextLength}.",
+                nameof(actor));
+        }
         if (transaction is not null)
         {
             var memoryTransaction = Enlist(transaction);
@@ -142,7 +149,7 @@ public sealed partial class InMemoryJobStore : IAgentControlStore
                     ("run", true) => !_runIndex.ContainsKey((RunAttribute.RunKey, c.ScopeValue)),
                     ("execution", true) => !_jobs.ContainsKey(id),
                     _ => false,
-                })
+                } && !(_governanceHolds.TryGetValue(c.ControlId, out var hold) && hold.ReleasedAt is null))
                 .Select(c => c.ControlId)
                 .ToList();
             foreach (var id in orphaned)
@@ -214,20 +221,7 @@ public sealed partial class InMemoryJobStore : IAgentControlStore
 
     private void ApplyControlLocked(NewControl control, DateTimeOffset now)
     {
-        var row = new ControlRow
-        {
-            ControlId = control.ControlId,
-            ScopeKind = control.ScopeKind,
-            ScopeKey = control.ScopeKey,
-            ScopeValue = control.ScopeValue,
-            Verb = control.Verb,
-            Capability = control.Capability,
-            Actor = control.Actor,
-            Reason = control.Reason,
-            CreatedAt = now,
-            Epoch = ++_controlEpoch,
-            AuditHold = control.AuditHold,
-        };
+        var row = Applied(control, now, ++_controlEpoch);
         _controls.Add(control.ControlId, row);
         AppendGovernanceRecordLocked(ControlChangeRecords.Of(row, row.Epoch), now);
         if (control.AuditHold is { } scope)
@@ -246,6 +240,22 @@ public sealed partial class InMemoryJobStore : IAgentControlStore
         }
     }
 
+    private static ControlRow Applied(NewControl control, DateTimeOffset now, long epoch) => new()
+    {
+        ControlId = control.ControlId,
+        ScopeKind = control.ScopeKind,
+        ScopeKey = control.ScopeKey,
+        ScopeValue = control.ScopeValue,
+        Verb = control.Verb,
+        Capability = control.Capability,
+        Actor = control.Actor,
+        Reason = control.Reason,
+        CreatedAt = now,
+        Epoch = epoch,
+        AuditHold = control.AuditHold,
+        RunId = control.RunId,
+    };
+
     private static NewControl Unapplied(ControlRow row) => new()
     {
         ControlId = row.ControlId,
@@ -257,5 +267,6 @@ public sealed partial class InMemoryJobStore : IAgentControlStore
         Actor = row.Actor,
         Reason = row.Reason,
         AuditHold = row.AuditHold,
+        RunId = row.RunId,
     };
 }

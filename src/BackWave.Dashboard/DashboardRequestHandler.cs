@@ -3,6 +3,7 @@ using System.Diagnostics.CodeAnalysis;
 using System.Text;
 using System.Text.Json;
 using BackWave.Dashboard.Components.Pages;
+using BackWave.Jobs;
 using BackWave.Monitor;
 using BackWave.Observers;
 using BackWave.Operations;
@@ -151,8 +152,8 @@ internal static class DashboardRequestHandler
         {
             case ["jobs", var raw, "requeue"] when Guid.TryParse(raw, out var jobId):
                 if (!await GuardAsync(context, options.AuthorizeRequeue).ConfigureAwait(false)) return;
-                await Operator(context).RequeueAsync(jobId, options.ResolveActor(context)).ConfigureAwait(false);
-                SeeOther(context, $"{basePath}/jobs/{jobId}");
+                var requeued = await Operator(context).RequeueAsync(jobId, options.ResolveActor(context)).ConfigureAwait(false);
+                SeeOther(context, requeued == RequeueResult.Refused ? $"{basePath}/jobs/{jobId}?{RequeueRefusedQuery}" : $"{basePath}/jobs/{jobId}");
                 return;
 
             case ["jobs", var raw, "cancel"] when Guid.TryParse(raw, out var jobId):
@@ -334,6 +335,9 @@ internal static class DashboardRequestHandler
             : default;
         return new DashboardActions
         {
+            NotRequeueable = context.RequestServices.GetService<JobRegistry>() is { } registry
+                ? registry.Registrations.Where(r => r.RequeueRefusal is not null).Select(r => r.WireName).ToHashSet(StringComparer.Ordinal)
+                : new HashSet<string>(),
             CanRequeue = canRequeue,
             CanCancel = canCancel,
             CanPauseQueue = canPauseQueue,
@@ -343,6 +347,9 @@ internal static class DashboardRequestHandler
             AntiforgeryToken = tokens?.RequestToken ?? "",
         };
     }
+
+    private const string RequeueRefusedKey = "requeue-refused";
+    private const string RequeueRefusedQuery = RequeueRefusedKey + "=1";
 
     private static BackWaveOperator Operator(HttpContext context)
         => context.RequestServices.GetRequiredService<BackWaveOperator>();
@@ -720,11 +727,17 @@ internal static class DashboardRequestHandler
         var output = canViewSensitiveData
             ? await monitor.GetJobOutputViewAsync(jobId).ConfigureAwait(false)
             : null;
+        // A refused requeue redirects here with a marker; the reason is the job type's own text, never
+        // anything the query carries.
+        var requeueRefusal = context.Request.Query.ContainsKey(RequeueRefusedKey)
+            ? context.RequestServices.GetService<JobRegistry>()?.RequeueRefusalOf(job.WireName)
+            : null;
         var html = await DashboardRenderer.RenderDocumentAsync<JobDetail>(context, new Dictionary<string, object?>
         {
             ["BasePath"] = basePath,
             ["Job"] = job,
             ["Actions"] = actions,
+            ["RequeueRefusal"] = requeueRefusal,
             ["GatingParents"] = gatingParents,
             ["History"] = history,
             ["HistoryDisabled"] = historyDisabled,

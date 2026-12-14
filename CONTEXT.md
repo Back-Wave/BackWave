@@ -358,7 +358,7 @@ An insert-only audit record of a governance fact, such as a run start, an effect
 _Avoid_: Operator audit record (the fixed-shape log of Operator Actions), Transition
 
 **Audit Hold**:
-A hold that keeps the Governance Records of the runs in a scope from the retention purge, until one full retention window after its release. An Agent Quarantine places one.
+A hold that keeps Governance Records from the retention purge, until one full retention window after its release: those of the runs in a scope, or those of one capability. An Agent Quarantine places one.
 _Avoid_: Hold (the decision that an Agent Run waits)
 
 **Scope Attributes**:

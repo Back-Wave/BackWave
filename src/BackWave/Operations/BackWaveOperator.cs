@@ -16,7 +16,11 @@ namespace BackWave.Operations;
 /// harness can supply a virtual clock. Every method also accepts an explicit instant for callers
 /// that need to override it.
 /// </param>
-public sealed class BackWaveOperator(IJobStore store, TimeProvider? clock = null)
+/// <param name="registry">
+/// The job registry, or null. A requeue refuses a job whose registration sets
+/// <see cref="Jobs.JobRegistration.RequeueRefusal"/>; with no registry, no type is refused.
+/// </param>
+public sealed class BackWaveOperator(IJobStore store, TimeProvider? clock = null, Jobs.JobRegistry? registry = null)
 {
     private readonly TimeProvider _clock = clock ?? TimeProvider.System;
 
@@ -43,33 +47,25 @@ public sealed class BackWaveOperator(IJobStore store, TimeProvider? clock = null
     /// <summary>
     /// Requeues a dead-lettered or quarantined job: it returns to scheduled with its attempt count
     /// reset to zero and runs again. A job in any other state is rejected unchanged. The action is
-    /// recorded against the acting operator. A BackWave Agents slot is never requeued.
+    /// recorded against the acting operator. A job whose registration sets
+    /// <see cref="Jobs.JobRegistration.RequeueRefusal"/> is refused unchanged.
     /// </summary>
     /// <param name="jobId">The id of the job to requeue.</param>
     /// <param name="actor">The acting operator's identity, recorded in the audit log.</param>
     /// <param name="now">The instant to stamp the action with. Defaults to the current instant.</param>
     /// <param name="cancellationToken">Cancels the request.</param>
-    /// <returns>Whether the job was requeued, or was not in a requeueable state.</returns>
-    /// <exception cref="InvalidOperationException">
-    /// The job is an <c>agent-slot</c> job. A requeue would restart its attempt numbers, so a stale attempt
-    /// from its earlier life could pass the live check of a governed effect. Rerun the node instead. The job
-    /// is unchanged.
-    /// </exception>
+    /// <returns>Whether the job was requeued, was not in a requeueable state, or is of a type that is never requeued.</returns>
     public async ValueTask<RequeueResult> RequeueAsync(
         Guid jobId, string actor, DateTimeOffset? now = null, CancellationToken cancellationToken = default)
     {
-        if (await store.GetJobAsync(jobId, cancellationToken).ConfigureAwait(false) is { WireName: AgentSlotWireName })
+        if (registry is not null
+            && await store.GetJobAsync(jobId, cancellationToken).ConfigureAwait(false) is { } job
+            && registry.RequeueRefusalOf(job.WireName) is not null)
         {
-            throw new InvalidOperationException(
-                $"Job {jobId} is an agent slot, and an agent slot is never requeued: a requeue restarts its attempt numbers, " +
-                "so an attempt from its earlier life could pass the live check of a governed effect. Rerun the node instead, " +
-                "which runs it as a new execution with a fresh attempt history.");
+            return RequeueResult.Refused;
         }
         return await store.RequeueAsync(jobId, actor, now ?? _clock.GetUtcNow(), cancellationToken).ConfigureAwait(false);
     }
-
-    /// <summary>The wire name of the job that runs every node of a BackWave Agents run.</summary>
-    internal const string AgentSlotWireName = "agent-slot";
 
     /// <summary>
     /// Moves a waiting job's due time: a job that is scheduled, or waiting on its parents, gets

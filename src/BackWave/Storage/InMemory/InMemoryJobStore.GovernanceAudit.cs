@@ -25,8 +25,7 @@ public sealed partial class InMemoryJobStore : IGovernanceAuditStore
         var memoryTransaction = transaction is null ? null : Enlist(transaction);
         lock (_gate)
         {
-            var buffered = memoryTransaction?.PendingGovernance ?? [];
-            var result = IsRecordedLocked(decision.RecordId, buffered) ? GovernanceWriteResult.AlreadyRecorded : FenceLocked(decision, now);
+            var result = DecideLocked(decision, now, memoryTransaction?.PendingGovernance ?? []);
             if (result == GovernanceWriteResult.Recorded)
             {
                 if (memoryTransaction is null)
@@ -189,11 +188,13 @@ public sealed partial class InMemoryJobStore : IGovernanceAuditStore
         {
             var keeping = _governanceHolds.Values.Where(h => h.ReleasedAt is null || h.ReleasedAt >= cutoff).Select(h => h.Hold).ToList();
             var keptIds = keeping.Select(h => h.HoldId).ToHashSet();
-            var keptScopes = keeping.Select(h => h.Scope).ToHashSet();
+            var keptAttributes = keeping.Select(h => h.Scope).OfType<GovernanceHoldScope.Runs>().Select(s => s.Attribute).ToHashSet();
+            var keptCapabilities = keeping.Select(h => h.Scope).OfType<GovernanceHoldScope.Capability>().Select(s => s.Name).ToHashSet(StringComparer.Ordinal);
             var purged = _governance.Values
                 .Where(row => row.RecordedAt < cutoff
                     && !(row.Record.RelatedId is { } related && keptIds.Contains(related))
-                    && !(row.Record.RunId is { } run && _governanceRunAttributes.TryGetValue(run, out var attributes) && attributes.Overlaps(keptScopes)))
+                    && !(row.Record.Capability is { } capability && keptCapabilities.Contains(capability))
+                    && !(row.Record.RunId is { } run && _governanceRunAttributes.TryGetValue(run, out var attributes) && attributes.Overlaps(keptAttributes)))
                 .Take(batch)
                 .ToList();
             foreach (var row in purged)
@@ -218,6 +219,13 @@ public sealed partial class InMemoryJobStore : IGovernanceAuditStore
         {
             throw new ArgumentException(
                 $"The detail of governance record {record.RecordId} is {length} bytes, more than the MaxGovernanceDetailBytes bound of {_bounds.MaxGovernanceDetailBytes}.",
+                nameof(record));
+        }
+        if (new[] { record.Actor, record.Subject, record.Agent, record.Deployment, record.Capability, record.Effect, record.Resource,
+                record.PolicyVersion, record.Outcome, record.ReasonCode, record.ActionHash }.FirstOrDefault(t => t?.Length > _bounds.MaxGovernanceTextLength) is { } text)
+        {
+            throw new ArgumentException(
+                $"Governance record {record.RecordId} has a text field of {text.Length} characters, more than the MaxGovernanceTextLength bound of {_bounds.MaxGovernanceTextLength}.",
                 nameof(record));
         }
         if (record.RunAttributes.Count > 0 && record.RunId is null)
@@ -262,14 +270,19 @@ public sealed partial class InMemoryJobStore : IGovernanceAuditStore
                _ => false,
            });
 
-    /// <summary>Whether the deciding attempt is live and the epoch unmoved. The caller must hold the gate.</summary>
-    private GovernanceWriteResult FenceLocked(GovernanceRecord decision, DateTimeOffset now)
+    /// <summary>
+    /// What a decision write does, checking the attempt, then the record id, then the epoch. The caller must hold
+    /// the gate.
+    /// </summary>
+    private GovernanceWriteResult DecideLocked(GovernanceRecord decision, DateTimeOffset now, IReadOnlyList<PendingGovernance> buffered)
         => !_jobs.TryGetValue(decision.ExecutionId!.Value, out var job)
            || job.State != JobState.Leased || job.Attempt != decision.Attempt || !(job.LeaseExpiry > now)
             ? GovernanceWriteResult.AttemptNotLive
-            : decision.ControlEpoch != _controlEpoch
-                ? GovernanceWriteResult.EpochMoved
-                : GovernanceWriteResult.Recorded;
+            : IsRecordedLocked(decision.RecordId, buffered)
+                ? GovernanceWriteResult.AlreadyRecorded
+                : decision.ControlEpoch != _controlEpoch
+                    ? GovernanceWriteResult.EpochMoved
+                    : GovernanceWriteResult.Recorded;
 
     private GovernanceHoldPlaceResult PlanPlaceHoldLocked(GovernanceHold hold, IReadOnlyList<PendingGovernance> buffered)
     {
@@ -302,8 +315,7 @@ public sealed partial class InMemoryJobStore : IGovernanceAuditStore
             var preceding = pending.Take(i).ToList();
             var holds = pending[i] switch
             {
-                PendingGovernance.Decision d => IsRecordedLocked(d.Record.RecordId, preceding)
-                    || FenceLocked(d.Record, d.Now) == GovernanceWriteResult.Recorded,
+                PendingGovernance.Decision d => DecideLocked(d.Record, d.Now, preceding) is GovernanceWriteResult.Recorded or GovernanceWriteResult.AlreadyRecorded,
                 PendingGovernance.PlaceHold p => PlanPlaceHoldLocked(p.Hold, preceding) != GovernanceHoldPlaceResult.Conflict,
                 PendingGovernance.ReleaseHold r => PlanReleaseHoldLocked(r.HoldId, preceding) == GovernanceHoldReleaseResult.Released,
                 _ => true,
@@ -337,9 +349,13 @@ public sealed partial class InMemoryJobStore : IGovernanceAuditStore
         }
     }
 
-    /// <summary>Writes the record unless its id exists, and adds its run attributes. The caller must hold the gate.</summary>
+    /// <summary>Writes the record and adds its run attributes, unless its id exists. The caller must hold the gate.</summary>
     private void AppendGovernanceRecordLocked(GovernanceRecord record, DateTimeOffset now)
     {
+        if (_governanceSequences.ContainsKey(record.RecordId))
+        {
+            return;
+        }
         if (record.RunId is { } run && record.RunAttributes.Count > 0)
         {
             if (!_governanceRunAttributes.TryGetValue(run, out var attributes))
@@ -347,10 +363,6 @@ public sealed partial class InMemoryJobStore : IGovernanceAuditStore
                 _governanceRunAttributes[run] = attributes = [];
             }
             attributes.UnionWith(record.RunAttributes);
-        }
-        if (_governanceSequences.ContainsKey(record.RecordId))
-        {
-            return;
         }
         var sequence = ++_governanceSequence;
         _governance.Add(sequence, new GovernanceRecordRow(sequence, now, record with { Detail = record.Detail?.ToArray(), RunAttributes = [] }));

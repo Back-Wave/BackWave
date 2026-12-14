@@ -2,6 +2,7 @@ using System.Net;
 using System.Text.RegularExpressions;
 using BackWave.Core;
 using BackWave.Dashboard;
+using BackWave.Jobs;
 using BackWave.Monitor;
 using BackWave.Operations;
 using BackWave.Storage;
@@ -41,13 +42,17 @@ public sealed class OperatorWritePathContractTests
 
     /// <summary>A host app with the dashboard mounted at /backwave over the In-Memory Store.</summary>
     private static async Task<(WebApplication App, InMemoryJobStore Store, HttpClient Http)> StartAsync(
-        BackWaveDashboardOptions? options = null)
+        BackWaveDashboardOptions? options = null, JobRegistry? registry = null)
     {
         var store = new InMemoryJobStore();
         var builder = WebApplication.CreateBuilder();
         builder.WebHost.UseTestServer();
         builder.Services.AddSingleton(new BackWaveMonitor(store, registry: null));
-        builder.Services.AddSingleton(new BackWaveOperator(store));
+        builder.Services.AddSingleton(new BackWaveOperator(store, registry: registry));
+        if (registry is not null)
+        {
+            builder.Services.AddSingleton(registry);
+        }
         builder.Services.AddAntiforgery(); // Operator Actions are antiforgery-protected POSTs
         var app = builder.Build();
         app.UseBackWaveDashboard("/backwave", options);
@@ -267,6 +272,51 @@ public sealed class OperatorWritePathContractTests
     }
 
     // ── 2b. Edge matrix (per route): documented result, never a 500 ─────────────
+
+    [Fact]
+    public async Task Requeue_OfAJobWhoseTypeRefusesIt_OffersNoControl_AndAPostShowsWhy_LeavingItUnchanged()
+    {
+        const string Refusal = "Rerun the node instead.";
+        var registry = new JobRegistry(
+        [
+            new JobRegistration
+            {
+                WireName = "agent-slot",
+                JobType = typeof(object),
+                Queue = "default",
+                Deserialize = _ => new object(),
+                Serialize = _ => [],
+                Execute = (_, _, _, _) => Task.CompletedTask,
+                RequeueRefusal = Refusal,
+            },
+        ]);
+        var (app, store, http) = await StartAsync(new BackWaveDashboardOptions { AuthorizeRequeue = _ => ValueTask.FromResult(true) }, registry);
+        await using (app)
+        {
+            var requeueable = Job("kept-failing");
+            await RunToTerminalAsync(store, requeueable, new JobOutcome.Failure(null, "exhausted"));
+            var slot = Job("agent-slot");
+            await RunToTerminalAsync(store, slot, new JobOutcome.Failure(null, "exhausted"));
+
+            foreach (var page in new[] { "/backwave/jobs", "/backwave/failures" })
+            {
+                var html = await http.GetStringAsync(page);
+                Assert.Contains($"/backwave/jobs/{requeueable.JobId}/requeue", html);
+                Assert.DoesNotContain($"/backwave/jobs/{slot.JobId}/requeue", html);
+            }
+
+            var (cookie, token) = await AntiforgeryAsync(http, "/backwave/jobs");
+            var resp = await PostActionAsync(http, $"/backwave/jobs/{slot.JobId}/requeue", cookie, token);
+
+            Assert.Equal(HttpStatusCode.SeeOther, resp.StatusCode);
+            var detail = await http.GetStringAsync(resp.Headers.Location!.ToString());
+            Assert.Contains("Requeue refused.", detail);
+            Assert.Contains(Refusal, detail);
+            Assert.DoesNotContain(Refusal, await http.GetStringAsync($"/backwave/jobs/{requeueable.JobId}?requeue-refused=1"));
+            Assert.Equal(JobState.DeadLettered, (await new BackWaveMonitor(store).GetJobAsync(slot.JobId))!.State);
+            Assert.DoesNotContain(await store.ListAuditRecordsAsync(slot.JobId.ToString()), r => r.Actor == DashboardActor);
+        }
+    }
 
     [Fact]
     public async Task Requeue_OnMissingOrIneligibleJob_Is303NoOp_NeverA500()

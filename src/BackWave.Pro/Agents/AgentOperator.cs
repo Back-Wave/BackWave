@@ -44,9 +44,11 @@ public sealed class AgentOperator
     /// 5 seconds; a run start reads it at once. A cancel also enqueues the sweep that cancels every run in
     /// its scope, twice, the second pass at least 5 seconds after the first. A drain of a run or an execution
     /// enqueues the sweep that wakes the run's waiting slots, from 5 seconds on, so the next one ends the run
-    /// as drained. A quarantine also holds the governance records of every run in its scope, and of the run of
-    /// an execution, from the purge until one full retention window after its release. Applying the same
-    /// request again changes nothing.
+    /// as drained. A quarantine also holds governance records from the purge until one full retention window
+    /// after its release: those of every run in its scope, of the run of an execution, or, at capability scope,
+    /// every record of the capability. A control on an execution names the execution's run in its
+    /// <see cref="GovernanceRecordKind.ControlChange"/> records. Applying the same request again changes nothing,
+    /// also after the execution's job is purged.
     /// </summary>
     /// <param name="request">The control.</param>
     /// <param name="cancellationToken">Cancels the request.</param>
@@ -79,6 +81,9 @@ public sealed class AgentOperator
         await AuthorizeAsync(request.Verb, new AgentOperatorRequest.Apply(request), cancellationToken).ConfigureAwait(false);
 
         var now = _clock.GetUtcNow();
+        var (runId, auditHold) = await _controls.GetControlAsync(request.ControlId, cancellationToken).ConfigureAwait(false) is { } stored
+            ? (stored.RunId, stored.AuditHold)
+            : await AuditScopeOfAsync(request, cancellationToken).ConfigureAwait(false);
         var control = new NewControl
         {
             ControlId = request.ControlId,
@@ -89,7 +94,8 @@ public sealed class AgentOperator
             Capability = request.Capability,
             Actor = request.Actor,
             Reason = request.Reason,
-            AuditHold = request.Verb == ControlVerb.Quarantine ? await AuditHoldOfAsync(request.Scope, cancellationToken).ConfigureAwait(false) : null,
+            AuditHold = auditHold,
+            RunId = runId,
         };
         var sweep = AgentControlSweep.First(request, _catalog.Queue, now);
         var applied = await _controls.ApplyControlAsync(control, sweep, now, cancellationToken: cancellationToken).ConfigureAwait(false);
@@ -288,20 +294,29 @@ public sealed class AgentOperator
     }
 
     /// <summary>
-    /// The audit attribute of a quarantine's scope: the scope's own index row, or for an execution, the run the
-    /// execution belongs to. Null for an execution that is not a slot of an agent run.
+    /// For an execution, the run it belongs to; and for a quarantine, the records it holds: those of a capability
+    /// at capability scope, else those of the runs with the scope's index row, or with an execution's run. The
+    /// run and the hold are null for an execution that is not a slot of an agent run.
     /// </summary>
-    private async ValueTask<RunAttribute?> AuditHoldOfAsync(AgentControlScope scope, CancellationToken cancellationToken)
+    private async ValueTask<(Guid? RunId, GovernanceHoldScope? AuditHold)> AuditScopeOfAsync(AgentControlRequest request, CancellationToken cancellationToken)
     {
-        if (scope.IndexRow is { } index)
-        {
-            return index;
-        }
-        return await _store.GetJobAsync(Guid.Parse(scope.Value), cancellationToken).ConfigureAwait(false) is { WorkflowId: { } workflowId }
-               && await _store.GetWorkflowAsync(workflowId, cancellationToken).ConfigureAwait(false) is { } graph
-               && AgentRuns.Root(graph) is (_, var seed)
-            ? new RunAttribute(ReservedKeys.Run, seed.RunId.ToString("D"))
+        var scope = request.Scope;
+        Guid? runId = scope is { Kind: ControlScopeKind.Level, Key: ControlLevels.Execution }
+                      && await _store.GetJobAsync(Guid.Parse(scope.Value), cancellationToken).ConfigureAwait(false) is { WorkflowId: { } workflowId }
+                      && await _store.GetWorkflowAsync(workflowId, cancellationToken).ConfigureAwait(false) is { } graph
+                      && AgentRuns.Root(graph) is (_, var seed)
+            ? seed.RunId
             : null;
+        if (request.Verb != ControlVerb.Quarantine)
+        {
+            return (runId, null);
+        }
+        if (scope is { Kind: ControlScopeKind.Level, Key: ControlLevels.Capability })
+        {
+            return (runId, new GovernanceHoldScope.Capability(scope.Value));
+        }
+        var attribute = scope.IndexRow ?? (runId is { } run ? new RunAttribute(ReservedKeys.Run, run.ToString("D")) : null);
+        return (runId, attribute is null ? null : new GovernanceHoldScope.Runs(attribute));
     }
 
     private async ValueTask<bool> IsLiveAsync(Guid runId, CancellationToken cancellationToken)
