@@ -71,7 +71,8 @@ public interface IBudgetStore
     /// Settles a reservation at <paramref name="actual"/>, once. A reserved reservation adds the actual to the
     /// consumed of each of its budgets. A reclaimed one, which was charged its bound, adds the actual less the
     /// bound, so a late settle corrects the reclaim. The state moves to settled, so a second settle changes nothing.
-    /// An actual above the bound is charged in full.
+    /// An actual above the bound is charged in full. A charge never wraps: a consumed that would pass
+    /// <see cref="long.MaxValue"/> stays at it, and no later charge or correction moves it, so the budget stays spent.
     /// </summary>
     /// <param name="reservationId">The reservation.</param>
     /// <param name="actual">What the call spent, or null when it reported nothing, which settles at the bound, or at 0 with no bound.</param>
@@ -328,10 +329,13 @@ public sealed record BudgetRow
     /// <summary>The most it may spend, or null for a Soft budget that only counts.</summary>
     public long? Limit { get; init; }
 
-    /// <summary>What settled and reclaimed reservations charged it.</summary>
+    /// <summary>What settled and reclaimed reservations charged it, at most <see cref="long.MaxValue"/>, where it stays once reached.</summary>
     public required long Consumed { get; init; }
 
-    /// <summary>The sum of the bounds of its reserved lines, which are neither settled, released, nor reclaimed.</summary>
+    /// <summary>
+    /// The sum of the bounds of its reserved lines, which are neither settled, released, nor reclaimed, or
+    /// <see cref="long.MaxValue"/> when the sum passes it.
+    /// </summary>
     public required long Reserved { get; init; }
 
     /// <summary>The workflow of a run-scoped budget, or null.</summary>
