@@ -12,7 +12,6 @@ public sealed class TransientStoreException() : DbException("forced transient st
     public override bool IsTransient => true;
 }
 
-/// <summary>Wraps the In-Memory Store to force invariant violations on demand.</summary>
 /// <summary>
 /// What SqlClient throws for a command cancelled mid-execute: a provider fault that is not transient, and not an
 /// <see cref="OperationCanceledException"/>.
@@ -22,6 +21,7 @@ public sealed class CancelledCommandException() : DbException("Operation cancell
 /// <summary>A store fault that is not transient, raised with no stop under way.</summary>
 public sealed class TerminalStoreException(string operation) : DbException($"forced terminal store fault ({operation})");
 
+/// <summary>Wraps the In-Memory Store to force invariant violations on demand.</summary>
 public sealed class FaultableStore(IJobStore inner) : IJobStore, IWakeUpHintSource
 {
     private readonly TaskCompletionSource _subscribed = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -65,6 +65,12 @@ public sealed class FaultableStore(IJobStore inner) : IJobStore, IWakeUpHintSour
     /// </summary>
     public string? ParkedOperation { get; set; }
 
+    /// <summary>
+    /// A parked call throws <see cref="TransientStoreException"/> instead, as a provider does when it reports a
+    /// cancelled wait as a transient fault, such as SQLite's busy timeout.
+    /// </summary>
+    public bool ParkedCallFaultIsTransient { get; set; }
+
     private readonly TaskCompletionSource _parkedCallEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     private readonly TaskCompletionSource _parkedCallFaulted = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -82,7 +88,7 @@ public sealed class FaultableStore(IJobStore inner) : IJobStore, IWakeUpHintSour
         _parkedCallEntered.TrySetResult();
         await Task.Delay(Timeout.Infinite, cancellationToken).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         _parkedCallFaulted.TrySetResult();
-        throw new CancelledCommandException();
+        throw ParkedCallFaultIsTransient ? new TransientStoreException() : new CancelledCommandException();
     }
 
     /// <summary>

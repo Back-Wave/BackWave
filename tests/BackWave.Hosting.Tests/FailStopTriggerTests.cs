@@ -596,6 +596,32 @@ public class FailStopTriggerTests
     }
 
     [Theory]
+    [InlineData("purge terminal")]
+    [InlineData("expire leases")]
+    [InlineData("heartbeat")]
+    public async Task AStopThatCutsAStoreCallShort_IsACleanStop_EvenWhenTheStoreReportsATransientFault(string operation)
+    {
+        var store = new FaultableStore(new InMemoryJobStore())
+        {
+            ParkedOperation = operation,
+            ParkedCallFaultIsTransient = true,
+        };
+        var logs = new CapturingLoggerProvider();
+        using var halted = new HaltedPumpRecorder("workers");
+        var group = Group("workers") with { HeartbeatInterval = TimeSpan.FromMilliseconds(50) };
+
+        await using var app = BuildHost(store, logs, group);
+        await app.StartAsync();
+        await app.Services.GetRequiredService<BackWaveClient>()
+            .EnqueueAsync(new ParkedJob("parked"), dueTime: DateTimeOffset.UtcNow);
+        await store.ParkedCallEntered.WaitAsync(TestTimeout);
+        await app.StopAsync();
+
+        AssertStoppedCleanly(app, logs, halted, store);
+        Assert.Empty(app.Services.GetRequiredService<BackWaveHealth>().DegradedGroups);
+    }
+
+    [Theory]
     [InlineData(UnclassifiedStoreFaultAction.Halt)]
     [InlineData(UnclassifiedStoreFaultAction.Degrade)]
     public async Task AStopThatCutsAClaimShort_WhileThePumpIsBusy_IsACleanStop(UnclassifiedStoreFaultAction unclassified)
