@@ -21,6 +21,7 @@ public sealed class BudgetsConformanceGateTests
         ReservesWithNoBoundOnAHardBudget,
         CountsTheLiveBoundsOnASoftBudget,
         DeniesAtTheLimit,
+        WrapsTheSum,
         InsertsTheLinesThatFit,
         CreatesTheAbsentBudgetsOnADenial,
         DeniesInTheGivenLineOrder,
@@ -79,6 +80,7 @@ public sealed class BudgetsConformanceGateTests
         { Fault.ReservesWithNoBoundOnAHardBudget, "modes" },
         { Fault.CountsTheLiveBoundsOnASoftBudget, "modes" },
         { Fault.DeniesAtTheLimit, "modes" },
+        { Fault.WrapsTheSum, "modes" },
         { Fault.InsertsTheLinesThatFit, "all or nothing" },
         { Fault.CreatesTheAbsentBudgetsOnADenial, "all or nothing" },
         { Fault.DeniesInTheGivenLineOrder, "all or nothing" },
@@ -290,6 +292,13 @@ public sealed class BudgetsConformanceGateTests
                             await memory.ReleaseAsync(reservation.ReservationId, cancellationToken: cancellationToken);
                             return new BudgetReserveResult.Denied(row.BudgetKey, BudgetDenial.Exhausted);
                         }
+                    }
+                    break;
+                case (Fault.WrapsTheSum, BudgetReserveResult.Denied { Reason: BudgetDenial.Exhausted }) when reservation.Bound is { } wrapping:
+                    var wrapped = await memory.GetBudgetsAsync([.. reservation.Lines.Select(l => l.BudgetKey)], cancellationToken);
+                    if (wrapped.All(row => unchecked(row.Consumed + row.Reserved + wrapping) <= row.Limit))
+                    {
+                        return new BudgetReserveResult.Reserved();
                     }
                     break;
                 case (Fault.InsertsTheLinesThatFit, BudgetReserveResult.Denied denied):

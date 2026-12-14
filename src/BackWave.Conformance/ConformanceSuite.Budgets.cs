@@ -137,7 +137,8 @@ public abstract partial class ConformanceSuite
 
     /// <summary>
     /// Certifies how each mode decides. A Hard budget denies a reservation with no bound as NoBound, lets in a
-    /// bound that brings consumed plus reserved to exactly its limit, and denies one past it as Exhausted. A Soft
+    /// bound that brings consumed plus reserved to exactly its limit, and denies one past it as Exhausted, even
+    /// a bound so large that the sum would pass the largest 64-bit value. A Soft
     /// budget ignores what is reserved: it lets in a reservation with no bound and one far past its limit while
     /// consumed is below the limit, and denies as Exhausted once consumed reaches it. A Soft budget with no limit
     /// lets in every reservation and only counts what was spent.
@@ -160,6 +161,10 @@ public abstract partial class ConformanceSuite
         Assert.Equal(Exhausted(hard), await ReserveAsync(1, hard));
         Assert.Equal(new BudgetReserveResult.Denied(hard.BudgetKey, BudgetDenial.NoBound), await ReserveAsync(null, hard));
         Assert.Equal((0L, 10L), await SpendAsync(budgets, hard));
+        var wide = Budget("hard-wide", limit: 100);
+        Assert.IsType<BudgetReserveResult.Reserved>(await ReserveAsync(10, wide));
+        Assert.Equal(Exhausted(wide), await ReserveAsync(long.MaxValue, wide));
+        Assert.Equal((0L, 10L), await SpendAsync(budgets, wide));
 
         var soft = Budget("soft", BudgetMode.Soft, limit: 5);
         var first = Reservation(await LeaseSlotAsync(store, T0), 3, soft);
