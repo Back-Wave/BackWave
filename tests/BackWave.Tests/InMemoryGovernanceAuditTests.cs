@@ -1,0 +1,38 @@
+using BackWave.Core;
+using BackWave.Storage;
+using BackWave.Storage.InMemory;
+
+namespace BackWave.Tests;
+
+public sealed class InMemoryGovernanceAuditTests
+{
+    private static readonly DateTimeOffset T0 = new(2026, 12, 13, 0, 0, 0, TimeSpan.Zero);
+
+    [Fact]
+    public async Task ABufferedDecisionWhoseAttemptIsNoLongerLive_FailsTheCommit_EvenWhenItsIdWasRecordedMeanwhile()
+    {
+        var store = new InMemoryJobStore();
+        var job = new NewJob(Guid.NewGuid(), "slot", "{}"u8.ToArray(), "default", T0);
+        await store.EnqueueAsync(job, T0);
+        var leased = Assert.Single(await store.ClaimAsync(new ClaimRequest("w1", ["default"], 1, TimeSpan.FromMinutes(1), T0)));
+        var decision = new GovernanceRecord
+        {
+            RecordId = GovernanceRecordIds.Derive(job.JobId, GovernanceRecordKind.EffectDecision, leased.Attempt),
+            Kind = GovernanceRecordKind.EffectDecision,
+            ExecutionId = job.JobId,
+            Attempt = leased.Attempt,
+            Decision = GovernanceDecision.Allow,
+            ControlEpoch = 0,
+        };
+        using var transaction = store.BeginTransaction();
+        Assert.Equal(GovernanceWriteResult.Recorded, await store.RecordDecisionAsync(decision, T0, transaction));
+        Assert.Equal(GovernanceWriteResult.Recorded, await store.RecordDecisionAsync(decision, T0));
+
+        var afterExpiry = leased.LeaseExpiry!.Value + TimeSpan.FromSeconds(1);
+        var retry = new RetryPolicy { MaxAttempts = 3, Backoff = _ => TimeSpan.Zero }.ToDisposition();
+        Assert.Equal(1, await store.ExpireLeasesAsync(afterExpiry, 32, ["default"], retry));
+        Assert.Single(await store.ClaimAsync(new ClaimRequest("w2", ["default"], 1, TimeSpan.FromMinutes(1), afterExpiry)));
+
+        Assert.Throws<InvalidOperationException>(transaction.Commit);
+    }
+}

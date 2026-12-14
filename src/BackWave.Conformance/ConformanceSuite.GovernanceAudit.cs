@@ -155,7 +155,8 @@ public abstract partial class ConformanceSuite
 
     /// <summary>
     /// Certifies that a record id is written once: a repeat in a later append, in the same append, and as a
-    /// decision is AlreadyRecorded and leaves one row with the first content.
+    /// decision is AlreadyRecorded and leaves one row with the first content. A repeat adds none of its run
+    /// attributes to the run.
     /// </summary>
     [Fact]
     public async Task Clause_5_19_GovernanceAudit_ARepeatedRecordId_IsAlreadyRecorded_AndStoresOneRow()
@@ -176,11 +177,16 @@ public abstract partial class ConformanceSuite
             [GovernanceWriteResult.AlreadyRecorded, GovernanceWriteResult.Recorded, GovernanceWriteResult.AlreadyRecorded],
             await audit.AppendGovernanceRecordsAsync([decision, record, record with { Actor = "bob" }], T0));
         Assert.Equal([GovernanceWriteResult.AlreadyRecorded], await audit.AppendGovernanceRecordsAsync([record], T0.AddSeconds(1)));
+        Assert.Equal(
+            [GovernanceWriteResult.AlreadyRecorded],
+            await audit.AppendGovernanceRecordsAsync([record with { RunAttributes = [new("tenant", "globex")] }], T0.AddSeconds(2)));
 
         var stored = await ListAllAsync(audit, new GovernanceRecordQuery { ExecutionId = slot.JobId });
         Assert.Equal(GovernanceDecision.Allow, Assert.Single(stored).Record.Decision);
-        var others = await ListAllAsync(audit, new GovernanceRecordQuery { RunId = record.RunId, Kind = record.Kind });
-        Assert.Equal("alice", Assert.Single(others, r => r.Record.RecordId == record.RecordId).Record.Actor);
+        var others = await ListAllAsync(audit, new GovernanceRecordQuery { RunId = record.RunId });
+        var first = Assert.Single(others);
+        Assert.Equal((record.RecordId, "alice"), (first.Record.RecordId, first.Record.Actor));
+        Assert.Empty(first.Record.RunAttributes);
     }
 
     /// <summary>
@@ -239,6 +245,76 @@ public abstract partial class ConformanceSuite
 
         var live = await LeaseSlotAsync(store, T0);
         Assert.Equal(GovernanceWriteResult.Recorded, await audit.RecordDecisionAsync(Decision(live, epoch), expiry - TimeSpan.FromTicks(1)));
+    }
+
+    /// <summary>
+    /// Certifies the order of the checks: the attempt fence, then the record id, then the epoch. A live attempt that
+    /// repeats a recorded decision under a moved epoch is AlreadyRecorded. Once its lease expires and its job is
+    /// claimed again as the next attempt, the same repeat from the old attempt is AttemptNotLive, so a zombie never
+    /// reads its own earlier record as leave to go on.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_19_GovernanceAudit_AZombieRetryOfARecordedDecision_IsAttemptNotLive()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesGovernanceAudit(store, out var audit))
+        {
+            return;
+        }
+        var controls = Assert.IsAssignableFrom<IAgentControlStore>(store);
+        var slot = await LeaseSlotAsync(store, T0);
+        var decision = Decision(slot, await controls.ReadControlEpochAsync());
+        Assert.Equal(GovernanceWriteResult.Recorded, await audit.RecordDecisionAsync(decision, T0));
+        await controls.ApplyControlAsync(Control(), null, T0);
+
+        Assert.Equal(GovernanceWriteResult.AlreadyRecorded, await audit.RecordDecisionAsync(decision, T0.AddSeconds(1)));
+
+        var afterExpiry = slot.LeaseExpiry!.Value + TimeSpan.FromSeconds(1);
+        Assert.Equal(1, await store.ExpireLeasesAsync(afterExpiry, maxJobs: 32, [slot.Queue], TwoAttempts));
+        var reclaimed = Assert.Single(await ClaimAsync(store, afterExpiry.AddMinutes(2), queue: slot.Queue));
+        Assert.Equal(slot.Attempt + 1, reclaimed.Attempt);
+
+        Assert.Equal(GovernanceWriteResult.AttemptNotLive, await audit.RecordDecisionAsync(decision, afterExpiry.AddMinutes(2)));
+        Assert.Single(await audit.ListGovernanceRecordsAsync(new GovernanceRecordQuery { ExecutionId = slot.JobId }));
+    }
+
+    /// <summary>
+    /// Certifies that the orphan cleanup keeps a control whose audit hold is open. A quarantine of a run that is
+    /// gone, or of an execution that is gone, stays while a drain of the same run goes, so the release still
+    /// finds the quarantine and ends its hold. The next cleanup after the release deletes it.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_19_GovernanceAudit_TheOrphanCleanup_KeepsAControlWhoseHoldIsOpen()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesGovernanceAudit(store, out var audit))
+        {
+            return;
+        }
+        var controls = Assert.IsAssignableFrom<IAgentControlStore>(store);
+        var (goneRun, goneExecution) = (Guid.NewGuid(), Guid.NewGuid());
+        var runHold = new RunAttribute(RunAttribute.RunKey, goneRun.ToString("D"));
+        var quarantines = new[]
+        {
+            Control(ControlVerb.Quarantine, "run", goneRun.ToString("D"), ControlScopeKind.Level) with { AuditHold = runHold },
+            Control(ControlVerb.Quarantine, "execution", goneExecution.ToString("D"), ControlScopeKind.Level) with { AuditHold = runHold },
+        };
+        var drain = Control(ControlVerb.Drain, "run", goneRun.ToString("D"), ControlScopeKind.Level);
+        foreach (var control in quarantines.Append(drain))
+        {
+            Assert.Equal(ControlApplyResult.Applied, await controls.ApplyControlAsync(control, null, T0));
+        }
+
+        Assert.Equal(1, await controls.DeleteOrphanedControlsAsync());
+        Assert.Null(await controls.GetControlAsync(drain.ControlId));
+        foreach (var quarantine in quarantines)
+        {
+            Assert.NotNull(await controls.GetControlAsync(quarantine.ControlId));
+            Assert.Equal(ControlLiftResult.Lifted, await controls.LiftControlAsync(quarantine.ControlId, "bob", null, T0.AddMinutes(1)));
+            Assert.Equal(T0.AddMinutes(1), (await audit.GetGovernanceHoldAsync(quarantine.ControlId))!.ReleasedAt);
+        }
+        Assert.Equal(2, await controls.DeleteOrphanedControlsAsync());
+        Assert.Empty((await controls.ReadControlsAsync()).Active);
     }
 
     /// <summary>

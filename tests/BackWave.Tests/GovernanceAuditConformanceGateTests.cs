@@ -30,6 +30,15 @@ public sealed class GovernanceAuditConformanceGateTests
         KeepsTheValidPrefixOfABatch,
         IgnoresTheCallersTransaction,
         DropsTheAuditHold,
+        IgnoresTheAttemptNumber,
+        IgnoresTheLeasedState,
+        ChecksTheEpochBeforeTheAttempt,
+        DropsTheRelatedRecordsRule,
+        KeepsTheHoldAfterTheLift,
+        WritesTheControlChangeOutsideTheTransaction,
+        TakesAZombieRetryAsAlreadyRecorded,
+        DeletesAControlWithAnOpenHold,
+        WidensTheRunOfARepeat,
     }
 
     private static readonly Dictionary<string, Func<ConformanceSuite, Task>> Clauses = new()
@@ -46,6 +55,8 @@ public sealed class GovernanceAuditConformanceGateTests
         ["transaction"] = s => s.Clause_5_19_GovernanceAudit_WritesCommitAndRollBackWithTheCallersTransaction(),
         ["control change"] = s => s.Clause_5_19_GovernanceAudit_AControlChange_IsRecordedWithItsEpoch_AndAQuarantineHoldsUntilItsLift(),
         ["concurrent"] = s => s.Clause_5_19_GovernanceAudit_ConcurrentWritesOfOneRecordId_StoreItOnce(),
+        ["zombie"] = s => s.Clause_5_19_GovernanceAudit_AZombieRetryOfARecordedDecision_IsAttemptNotLive(),
+        ["orphan cleanup"] = s => s.Clause_5_19_GovernanceAudit_TheOrphanCleanup_KeepsAControlWhoseHoldIsOpen(),
     };
 
     public static TheoryData<Fault, string> PlantedFaults => new()
@@ -64,6 +75,15 @@ public sealed class GovernanceAuditConformanceGateTests
         { Fault.KeepsTheValidPrefixOfABatch, "faulted" },
         { Fault.IgnoresTheCallersTransaction, "transaction" },
         { Fault.DropsTheAuditHold, "control change" },
+        { Fault.IgnoresTheAttemptNumber, "attempt" },
+        { Fault.IgnoresTheLeasedState, "attempt" },
+        { Fault.ChecksTheEpochBeforeTheAttempt, "attempt" },
+        { Fault.DropsTheRelatedRecordsRule, "holds" },
+        { Fault.KeepsTheHoldAfterTheLift, "control change" },
+        { Fault.WritesTheControlChangeOutsideTheTransaction, "control change" },
+        { Fault.TakesAZombieRetryAsAlreadyRecorded, "zombie" },
+        { Fault.DeletesAControlWithAnOpenHold, "orphan cleanup" },
+        { Fault.WidensTheRunOfARepeat, "repeat" },
     };
 
     public static TheoryData<string> EveryClause => [.. Clauses.Keys];
@@ -146,19 +166,49 @@ public sealed class GovernanceAuditConformanceGateTests
     {
         private static readonly RunAttribute Nowhere = new("$nowhere", "-");
         private readonly Dictionary<Guid, (RunAttribute Scope, DateTimeOffset? ReleasedAt)> _rewritten = [];
+        private readonly Dictionary<Guid, Guid> _aliases = [];
+        private readonly HashSet<Guid> _hidden = [];
 
         public InMemoryJobStore Memory => memory;
 
+        private Guid Alias(Guid holdId) => _aliases.GetValueOrDefault(holdId, holdId);
+
+        private static ControlRow Row(NewControl control, DateTimeOffset now, long epoch) => new()
+        {
+            ControlId = control.ControlId,
+            ScopeKind = control.ScopeKind,
+            ScopeKey = control.ScopeKey,
+            ScopeValue = control.ScopeValue,
+            Verb = control.Verb,
+            Capability = control.Capability,
+            Actor = control.Actor,
+            Reason = control.Reason,
+            CreatedAt = now,
+            Epoch = epoch,
+            AuditHold = control.AuditHold,
+        };
+
         public async ValueTask<GovernanceWriteResult> RecordDecisionAsync(
             GovernanceRecord decision, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
-            => fault switch
+        {
+            var job = decision.ExecutionId is { } executionId ? await memory.GetJobAsync(executionId, cancellationToken) : null;
+            var epoch = await memory.ReadControlEpochAsync(cancellationToken);
+            var recorded = (await memory.ListGovernanceRecordsAsync(new GovernanceRecordQuery { ExecutionId = decision.ExecutionId, Limit = 200 }, cancellationToken))
+                .Any(r => r.Record.RecordId == decision.RecordId);
+            return fault switch
             {
-                Fault.IgnoresTheEpoch => await memory.RecordDecisionAsync(
-                    decision with { ControlEpoch = await memory.ReadControlEpochAsync(cancellationToken) }, now, transaction, cancellationToken),
+                Fault.IgnoresTheEpoch => await memory.RecordDecisionAsync(decision with { ControlEpoch = epoch }, now, transaction, cancellationToken),
                 Fault.IgnoresTheLeaseExpiry => await memory.RecordDecisionAsync(decision, now - TimeSpan.FromDays(1), transaction, cancellationToken),
                 Fault.IgnoresTheCallersTransaction => await memory.RecordDecisionAsync(decision, now, null, cancellationToken),
+                Fault.IgnoresTheAttemptNumber when job is { State: JobState.Leased } =>
+                    await memory.RecordDecisionAsync(decision with { Attempt = job.Attempt }, now, transaction, cancellationToken),
+                Fault.IgnoresTheLeasedState when job is { State: not JobState.Leased } && job.Attempt == decision.Attempt && decision.ControlEpoch == epoch =>
+                    (await memory.AppendGovernanceRecordsAsync([decision], now, transaction, cancellationToken))[0],
+                Fault.ChecksTheEpochBeforeTheAttempt when decision.ControlEpoch != epoch => GovernanceWriteResult.EpochMoved,
+                Fault.TakesAZombieRetryAsAlreadyRecorded when recorded => GovernanceWriteResult.AlreadyRecorded,
                 _ => await memory.RecordDecisionAsync(decision, now, transaction, cancellationToken),
             };
+        }
 
         public async ValueTask<IReadOnlyList<GovernanceWriteResult>> AppendGovernanceRecordsAsync(
             IReadOnlyList<GovernanceRecord> records, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
@@ -177,6 +227,17 @@ public sealed class GovernanceAuditConformanceGateTests
                     return results;
                 case Fault.IgnoresTheCallersTransaction:
                     return await memory.AppendGovernanceRecordsAsync(records, now, null, cancellationToken);
+                case Fault.WidensTheRunOfARepeat:
+                    var written = await memory.AppendGovernanceRecordsAsync(records, now, transaction, cancellationToken);
+                    var widening = records
+                        .Where((record, i) => written[i] == GovernanceWriteResult.AlreadyRecorded && record.RunAttributes.Count > 0)
+                        .Select(record => record with { RecordId = Guid.NewGuid() })
+                        .ToList();
+                    if (widening.Count > 0)
+                    {
+                        await memory.AppendGovernanceRecordsAsync(widening, now, transaction, cancellationToken);
+                    }
+                    return written;
                 default:
                     return await memory.AppendGovernanceRecordsAsync(records, now, transaction, cancellationToken);
             }
@@ -219,7 +280,12 @@ public sealed class GovernanceAuditConformanceGateTests
                 _rewritten[hold.HoldId] = (hold.Scope, null);
                 return memory.PlaceGovernanceHoldAsync(hold with { Scope = Nowhere }, now, transaction, cancellationToken);
             }
-            return memory.PlaceGovernanceHoldAsync(hold, now, fault == Fault.IgnoresTheCallersTransaction ? null : transaction, cancellationToken);
+            if (fault == Fault.DropsTheRelatedRecordsRule && !_aliases.ContainsKey(hold.HoldId))
+            {
+                _aliases[hold.HoldId] = Guid.NewGuid();
+            }
+            return memory.PlaceGovernanceHoldAsync(
+                hold with { HoldId = Alias(hold.HoldId) }, now, fault == Fault.IgnoresTheCallersTransaction ? null : transaction, cancellationToken);
         }
 
         public async ValueTask<GovernanceHoldReleaseResult> ReleaseGovernanceHoldAsync(
@@ -227,7 +293,7 @@ public sealed class GovernanceAuditConformanceGateTests
         {
             if (fault != Fault.EndsTheReleaseWindowATickEarly)
             {
-                return await memory.ReleaseGovernanceHoldAsync(holdId, actor, now, transaction, cancellationToken);
+                return await memory.ReleaseGovernanceHoldAsync(Alias(holdId), actor, now, transaction, cancellationToken);
             }
             var released = await memory.ReleaseGovernanceHoldAsync(holdId, actor, now - TimeSpan.FromTicks(1), transaction, cancellationToken);
             if (released == GovernanceHoldReleaseResult.Released)
@@ -239,7 +305,11 @@ public sealed class GovernanceAuditConformanceGateTests
 
         public async ValueTask<GovernanceHoldRow?> GetGovernanceHoldAsync(Guid holdId, CancellationToken cancellationToken = default)
         {
-            var row = await memory.GetGovernanceHoldAsync(holdId, cancellationToken);
+            var row = await memory.GetGovernanceHoldAsync(Alias(holdId), cancellationToken);
+            if (row is not null && _aliases.ContainsKey(holdId))
+            {
+                row = row with { Hold = row.Hold with { HoldId = holdId } };
+            }
             return row is not null && _rewritten.TryGetValue(holdId, out var real)
                 ? row with { Hold = row.Hold with { Scope = real.Scope }, ReleasedAt = real.ReleasedAt ?? row.ReleasedAt }
                 : row;
@@ -261,23 +331,74 @@ public sealed class GovernanceAuditConformanceGateTests
             return purged;
         }
 
-        public ValueTask<ControlApplyResult> ApplyControlAsync(
+        public async ValueTask<ControlApplyResult> ApplyControlAsync(
             NewControl control, NewJob? job, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
-            => memory.ApplyControlAsync(fault == Fault.DropsTheAuditHold ? control with { AuditHold = null } : control, job, now, transaction, cancellationToken);
+        {
+            switch (fault)
+            {
+                case Fault.DropsTheAuditHold:
+                    return await memory.ApplyControlAsync(control with { AuditHold = null }, job, now, transaction, cancellationToken);
+                case Fault.KeepsTheHoldAfterTheLift when control.AuditHold is { } scope:
+                    var unheld = await memory.ApplyControlAsync(control with { AuditHold = null }, job, now, transaction, cancellationToken);
+                    if (unheld == ControlApplyResult.Applied)
+                    {
+                        await memory.PlaceGovernanceHoldAsync(
+                            new GovernanceHold { HoldId = control.ControlId, Scope = scope, Actor = control.Actor, Reason = control.Reason },
+                            now, transaction, cancellationToken);
+                    }
+                    return unheld;
+                case Fault.WritesTheControlChangeOutsideTheTransaction when transaction is not null:
+                    var epoch = await memory.ReadControlEpochAsync(cancellationToken) + 1;
+                    var applied = await memory.ApplyControlAsync(control, job, now, transaction, cancellationToken);
+                    if (applied == ControlApplyResult.Applied)
+                    {
+                        await memory.AppendGovernanceRecordsAsync([ControlChangeRecords.Of(Row(control, now, epoch), epoch)], now, null, cancellationToken);
+                    }
+                    return applied;
+                default:
+                    return await memory.ApplyControlAsync(control, job, now, transaction, cancellationToken);
+            }
+        }
 
         public ValueTask<ControlLiftResult> LiftControlAsync(
             Guid controlId, string actor, NewJob? job, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
-            => memory.LiftControlAsync(controlId, actor, job, now, transaction, cancellationToken);
+            => _hidden.Contains(controlId)
+                ? ValueTask.FromResult(ControlLiftResult.NotFound)
+                : memory.LiftControlAsync(controlId, actor, job, now, transaction, cancellationToken);
 
-        public ValueTask<ControlSet> ReadControlsAsync(CancellationToken cancellationToken = default) => memory.ReadControlsAsync(cancellationToken);
+        public async ValueTask<ControlSet> ReadControlsAsync(CancellationToken cancellationToken = default)
+        {
+            var read = await memory.ReadControlsAsync(cancellationToken);
+            return read with { Active = [.. read.Active.Where(c => !_hidden.Contains(c.ControlId))] };
+        }
 
         public ValueTask<long> ReadControlEpochAsync(CancellationToken cancellationToken = default) => memory.ReadControlEpochAsync(cancellationToken);
 
-        public ValueTask<ControlRow?> GetControlAsync(Guid controlId, CancellationToken cancellationToken = default)
-            => memory.GetControlAsync(controlId, cancellationToken);
+        public async ValueTask<ControlRow?> GetControlAsync(Guid controlId, CancellationToken cancellationToken = default)
+            => _hidden.Contains(controlId) ? null : await memory.GetControlAsync(controlId, cancellationToken);
 
-        public ValueTask<int> DeleteOrphanedControlsAsync(CancellationToken cancellationToken = default)
-            => memory.DeleteOrphanedControlsAsync(cancellationToken);
+        public async ValueTask<int> DeleteOrphanedControlsAsync(CancellationToken cancellationToken = default)
+        {
+            var deleted = await memory.DeleteOrphanedControlsAsync(cancellationToken);
+            if (fault != Fault.DeletesAControlWithAnOpenHold)
+            {
+                return deleted;
+            }
+            foreach (var control in (await ReadControlsAsync(cancellationToken)).Active)
+            {
+                var gone = control.ScopeKind == ControlScopeKind.Level && Guid.TryParse(control.ScopeValue, out var id) && control.ScopeKey switch
+                {
+                    "run" => (await memory.FindRunsAsync(RunAttribute.RunKey, control.ScopeValue, null, 1, cancellationToken)).Count == 0,
+                    "execution" => await memory.GetJobAsync(id, cancellationToken) is null,
+                    _ => false,
+                };
+                if (gone && _hidden.Add(control.ControlId))
+                {
+                    deleted++;
+                }
+            }
+            return deleted;
+        }
 
         public ValueTask<WorkflowEnqueueResult> StartRunAsync(
             WorkflowDefinition workflow, DateTimeOffset now, ReadOnlyMemory<byte> stateAddress, ReadOnlyMemory<byte> state,

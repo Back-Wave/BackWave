@@ -124,6 +124,74 @@ public sealed class AgentGovernanceTests
     }
 
     [Fact]
+    public async Task ACapabilityQuarantine_HoldsTheRecordsOfItsCapabilityPastRetention_UntilOneWindowAfterRelease()
+    {
+        var host = new AgentTestHost(gates: Gates(GovernanceAccess.Everything));
+        var store = host.Harness.Store;
+        GovernanceRecord Effect(string capability) => new()
+        {
+            RecordId = Guid.NewGuid(),
+            Kind = GovernanceRecordKind.EffectDecision,
+            RunId = Guid.NewGuid(),
+            Capability = capability,
+            Decision = GovernanceDecision.Allow,
+        };
+        var (refund, mail) = (Effect("payments.refund"), Effect("mail.send"));
+        await store.AppendGovernanceRecordsAsync([refund, mail], host.Harness.Now);
+        var quarantine = await host.Operator.ApplyControlAsync(Control(ControlVerb.Quarantine, AgentControlScope.Capability("payments.refund")));
+
+        await AgentGovernance.PurgeAsync(store, host.Harness.Now + Retention + TimeSpan.FromDays(30), Retention, CancellationToken.None);
+
+        Assert.Equal([refund.RecordId], (await ReadAllAsync(host.Operator, new() { Kind = GovernanceRecordKind.EffectDecision })).Select(r => r.Record.RecordId));
+
+        await host.Harness.AdvanceAsync(TimeSpan.FromDays(500));
+        var releasedAt = host.Harness.Now;
+        await host.Operator.ReleaseQuarantineAsync(quarantine.ControlId, "dave");
+        await AgentGovernance.PurgeAsync(store, releasedAt + Retention + TimeSpan.FromSeconds(1), Retention, CancellationToken.None);
+        Assert.Empty(await ReadAllAsync(host.Operator));
+    }
+
+    [Fact]
+    public async Task AControlOnAnExecution_NamesItsRun_SoTheRunsTenantReaderSeesIt()
+    {
+        var host = new AgentTestHost(gates: Gates(GovernanceAccess.Only(ScopeAttributes.Empty.With("tenant", "acme"))));
+        var runId = await host.Agents.StartAsync<TickerAgent, TickState>(new TickState(0, 0), Tenant("acme"));
+        await host.DrainAsync();
+        var execution = (await host.Agents.GetRunAsync(runId))!.History[0].ExecutionId;
+
+        var disable = await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Execution(execution)));
+        await host.Operator.LiftControlAsync(disable.ControlId, "bob");
+
+        var changes = await ReadAllAsync(host.Operator, new() { Kind = GovernanceRecordKind.ControlChange });
+        Assert.Equal(
+            [((Guid?)runId, (Guid?)execution, "Applied"), (runId, execution, "Lifted")],
+            changes.Select(c => (c.Record.RunId, c.Record.ExecutionId, c.Record.Outcome)));
+    }
+
+    [Fact]
+    public async Task ARetriedQuarantineOfAnExecution_WhoseJobWasPurgedMeanwhile_IsTheSameControl()
+    {
+        var host = new AgentTestHost(gates: Gates(GovernanceAccess.Everything));
+        var runId = await host.Agents.StartAsync<TickerAgent, TickState>(new TickState(0, 0), Tenant("acme"));
+        await host.DrainAsync();
+        var execution = (await host.Agents.GetRunAsync(runId))!.History[0].ExecutionId;
+        var request = Control(ControlVerb.Quarantine, AgentControlScope.Execution(execution));
+        var applied = await host.Operator.ApplyControlAsync(request);
+        var store = host.Harness.Store;
+        while (await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, host.Harness.Now.AddDays(1), maxJobs: 500) > 0)
+        {
+        }
+        Assert.Null(await store.GetJobAsync(execution));
+
+        var retried = await host.Operator.ApplyControlAsync(request);
+
+        Assert.Equal(applied, retried);
+        Assert.Single(await ReadAllAsync(host.Operator, new() { Kind = GovernanceRecordKind.ControlChange }));
+        await AgentGovernance.PurgeAsync(store, host.Harness.Now + Retention + TimeSpan.FromDays(30), Retention, CancellationToken.None);
+        Assert.Single(await ReadAllAsync(host.Operator, new() { RunId = runId, Kind = GovernanceRecordKind.RunStarted }));
+    }
+
+    [Fact]
     public async Task AReaderFilteredToATenant_NeverSeesAnotherTenantsRecord()
     {
         var host = new AgentTestHost(gates: Gates(GovernanceAccess.Only(ScopeAttributes.Empty.With("tenant", "acme"))));
