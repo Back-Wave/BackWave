@@ -249,6 +249,13 @@ internal static class BudgetRules
         return [.. lines.Values.OrderBy(l => l.BudgetKey, StringComparer.Ordinal)];
     }
 
+    /// <summary>
+    /// True when a budget the host sets in <paramref name="scoped"/> has <paramref name="scope"/> and
+    /// <paramref name="unit"/>, or is the per-value template of the scope's key, so a run draws on that budget.
+    /// </summary>
+    public static bool IsDeclared(IReadOnlyList<ScopedBudget> scoped, AgentBudgetScope scope, string unit)
+        => scoped.Any(b => b.Unit == unit && b.Scope.Key == scope.Key && (b.Scope.Value is null || b.Scope.Value == scope.Value));
+
     /// <summary>The verdict a governed step records instead of an Allow that budget <paramref name="denied"/> refused.</summary>
     public static PolicyVerdict Refused(PolicyVerdict allowed, string effect, BudgetReserveResult.Denied denied)
         => denied.Reason == BudgetDenial.NoBound
