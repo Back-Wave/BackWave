@@ -318,7 +318,7 @@ public sealed record BudgetRow
     public BudgetDenial? Denial(long? bound) => (Mode, Limit) switch
     {
         (BudgetMode.Hard, _) when bound is null => BudgetDenial.NoBound,
-        (BudgetMode.Hard, { } limit) when Consumed + Reserved + bound > limit => BudgetDenial.Exhausted,
+        (BudgetMode.Hard, { } limit) when (Int128)Consumed + Reserved + bound > limit => BudgetDenial.Exhausted,
         (BudgetMode.Soft, { } limit) when Consumed >= limit => BudgetDenial.Exhausted,
         _ => null,
     };
