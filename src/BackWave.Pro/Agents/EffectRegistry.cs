@@ -81,10 +81,6 @@ internal sealed class EffectRegistration<TEffect, TResult>(Func<IServiceProvider
                 $"Agent '{agent.Definition.Name}' cannot serialize effect '{Name}': its JsonSerializerContext must list " +
                 $"{typeof(TEffect).Name} and {typeof(TResult).Name}.");
         }
-        if (StrictJson.Problem(parameters, effectInfo, agent.StrictJson) is { } problem)
-        {
-            return new EffectParse.Invalid("invalid-parameters", $"The parameters of effect '{Name}' do not parse: {problem}.");
-        }
         TEffect? effect;
         try
         {
@@ -99,6 +95,10 @@ internal sealed class EffectRegistration<TEffect, TResult>(Func<IServiceProvider
             return new EffectParse.Invalid("invalid-parameters", $"The parameters of effect '{Name}' are null.");
         }
         var canonical = JsonSerializer.SerializeToElement(effect, effectInfo);
+        if (StrictJson.Missing(parameters, canonical) is { } missing)
+        {
+            return new EffectParse.Invalid("invalid-parameters", $"The parameters of effect '{Name}' do not parse: member '{missing}' is missing.");
+        }
         return new EffectParse.Parsed(effect, canonical, EffectRules.ActionHash(Name, canonical));
     }
 
@@ -135,38 +135,42 @@ internal static class StrictJson
         => options.TryGetTypeInfo(typeof(T), out var info) ? info as JsonTypeInfo<T> : null;
 
     /// <summary>
-    /// The first member of an object that <paramref name="info"/> serializes and <paramref name="json"/> lacks,
-    /// at any depth of nested objects, or that is not an object where one is expected; null when every member
-    /// is present. A deserializer that ignores a missing member would fill it with its default instead.
+    /// The path of the first member that <paramref name="canonical"/>, the parsed effect as its contract
+    /// serializes it, has and <paramref name="given"/> lacks, at any depth of objects, lists, and dictionaries;
+    /// null when none is missing. A deserializer fills a missing member with its default, which the contract
+    /// then writes, while a member the contract leaves out, such as a null under a conditional
+    /// <see cref="JsonIgnoreAttribute"/>, may be missing.
     /// </summary>
-    public static string? Problem(JsonElement json, JsonTypeInfo info, JsonSerializerOptions options, string path = "")
+    public static string? Missing(JsonElement given, JsonElement canonical, string path = "")
     {
-        if (info.Kind != JsonTypeInfoKind.Object)
+        switch (canonical.ValueKind)
         {
-            return null;
+            case JsonValueKind.Object when given.ValueKind == JsonValueKind.Object:
+                foreach (var member in canonical.EnumerateObject())
+                {
+                    var at = path.Length == 0 ? member.Name : $"{path}.{member.Name}";
+                    if (!given.TryGetProperty(member.Name, out var value))
+                    {
+                        return at;
+                    }
+                    if (Missing(value, member.Value, at) is { } missing)
+                    {
+                        return missing;
+                    }
+                }
+                return null;
+            case JsonValueKind.Array when given.ValueKind == JsonValueKind.Array:
+                var index = 0;
+                foreach (var (element, written) in given.EnumerateArray().Zip(canonical.EnumerateArray()))
+                {
+                    if (Missing(element, written, $"{path}[{index++}]") is { } missing)
+                    {
+                        return missing;
+                    }
+                }
+                return null;
+            default:
+                return null;
         }
-        if (json.ValueKind != JsonValueKind.Object)
-        {
-            return $"{(path.Length == 0 ? "the parameters are" : $"member '{path}' is")} {json.ValueKind}, not an object";
-        }
-        foreach (var property in info.Properties)
-        {
-            if (property.Get is null)
-            {
-                continue;
-            }
-            var at = path.Length == 0 ? property.Name : $"{path}.{property.Name}";
-            if (!json.TryGetProperty(property.Name, out var value))
-            {
-                return $"member '{at}' is missing";
-            }
-            if (value.ValueKind == JsonValueKind.Object
-                && options.TryGetTypeInfo(property.PropertyType, out var nested)
-                && Problem(value, nested, options, at) is { } problem)
-            {
-                return problem;
-            }
-        }
-        return null;
     }
 }
