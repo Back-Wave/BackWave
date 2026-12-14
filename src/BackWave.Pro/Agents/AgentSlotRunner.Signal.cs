@@ -18,6 +18,9 @@ internal abstract record SenderCheck
 
     /// <summary>A control committed during the check ends the run.</summary>
     public sealed record Ended(RunEnd End, IReadOnlyList<string> Reasons) : SenderCheck;
+
+    /// <summary>A disable or a quarantine committed after the claim holds the run before the check.</summary>
+    public sealed record Held(HoldReason Reason, Guid ControlId) : SenderCheck;
 }
 
 /// <summary>The sender decision of a claimed signal, as a pure function of the app's check.</summary>
@@ -41,7 +44,8 @@ internal sealed partial class AgentSlotRunner
     /// <summary>
     /// Checks the sender of the signal a waiting slot claimed with the app's <paramref name="check"/>, before
     /// the node runs, and records the decision.
-    /// It reads the controls fresh first, and a cancel or a drain ends the run there. The record is written
+    /// It reads the controls fresh first: a cancel or a drain ends the run there, and a disable or a quarantine
+    /// holds it there, so the held successor takes the claim and checks it after the lift. The record is written
     /// only while this attempt is live and the controls it read are current; when they moved, it reads them
     /// again and decides again. A later attempt reads the recorded decision back, so a signal is judged once.
     /// </summary>
@@ -57,6 +61,10 @@ internal sealed partial class AgentSlotRunner
             if (AgentRuns.EndOf(control) is { } end)
             {
                 return new SenderCheck.Ended(end, control.Reasons);
+            }
+            if (AgentControlRules.HoldOf(ControlPoint.NodeStart, subject, controls.Active) is { } holding)
+            {
+                return new SenderCheck.Held(holding.Reason, holding.ControlId);
             }
             var verdict = await AskSenderCheckAsync(check, seed, signal, cancellationToken).ConfigureAwait(false);
             var decision = AgentGovernance.SignalDecision(

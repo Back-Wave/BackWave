@@ -10,12 +10,15 @@ namespace BackWave.Pro.Agents;
 /// slot appends the branches and the join of a committed fan-out, or the successor of a committed delay. A
 /// waiting slot asks the signal inbox for its decision, checks and records the sender of a signal it claimed
 /// when the app set a sender check, denies the signal and decides again when the check refuses it, and runs
-/// the suspended node again with the signal or the timeout, or holds. Before a slot does any of this, it reads the controls, from the store when it runs
-/// before the due time its parent set: a cancel or a drain ends the run there, and a revoke reaches the node
-/// through its context. The root slot first writes the run's RunStarted governance record, which the start
-/// wrote unless it failed after the run was stored. A slot whose parent's committed output ended the run, or
-/// does not carry it on to this slot, does nothing. The fenced outcome write that follows decides which
-/// attempt's output counts.
+/// the suspended node again with the signal or the timeout, or holds. Before a slot does any of this, it reads
+/// the controls, from the store when it runs before the due time its parent set: a cancel or a drain ends the
+/// run there, and a revoke reaches the node through its context. A sender check reads the controls fresh
+/// again after the claim, so a control committed since the slot started ends or holds the run before the
+/// check. With no sender check, nothing is read after the claim, and the node runs on the controls the slot
+/// read at its start, at most <see cref="AgentControlSnapshot.MaxAge"/> old, as at any node start. The root
+/// slot first writes the run's RunStarted governance record, which the start wrote unless it failed after the
+/// run was stored. A slot whose parent's committed output ended the run, or does not carry it on to this slot,
+/// does nothing. The fenced outcome write that follows decides which attempt's output counts.
 /// </summary>
 internal sealed partial class AgentSlotRunner(AgentCatalog catalog)
 {
@@ -54,7 +57,6 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog)
         ControlSet? controls = null;
         ControlSubject? subject = null;
         WaitDecision? decided = null;
-        ControlHoldRequest? controlHold = null;
         if (work is not SlotWork.NoOp)
         {
             var dueAt = parentOutput switch
@@ -78,16 +80,8 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog)
             }
             if (work is not SlotWork.RunBranch && AgentControlRules.HoldOf(ControlPoint.NodeStart, subject, controls.Active) is { } holding)
             {
-                controlHold = new ControlHoldRequest
-                {
-                    WorkflowId = workflowId,
-                    SlotId = context.JobId,
-                    Attempt = context.Attempt,
-                    Successor = AgentRuns.Successor(context.JobId, rawSeed, catalog.Queue, tags, DateTimeOffset.MaxValue),
-                    Reason = holding.Reason,
-                    ControlId = holding.ControlId,
-                };
-                decided = await ((ISignalInboxStore)store).HoldAsync(controlHold, clock.GetUtcNow(), cancellationToken: cancellationToken).ConfigureAwait(false);
+                decided = await ((ISignalInboxStore)store).HoldAsync(HoldFor(holding.Reason, holding.ControlId), clock.GetUtcNow(), cancellationToken: cancellationToken)
+                    .ConfigureAwait(false);
             }
             else if (work is not (SlotWork.Wait or SlotWork.RunBranch) && context.Attempt > 1)
             {
@@ -131,6 +125,16 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog)
                         context.SetOutput(new SlotOutput.Ended(ended.End, ended.Reasons), AgentJson.Default.SlotOutput);
                         return;
                     }
+                    if (sender is SenderCheck.Held heldBy)
+                    {
+                        var hold = await inbox.HoldAsync(HoldFor(heldBy.Reason, heldBy.ControlId), clock.GetUtcNow(), cancellationToken: cancellationToken)
+                            .ConfigureAwait(false);
+                        if (!await HeldAsync(store, seed, slot, parentOutput, context, hold, clock, cancellationToken).ConfigureAwait(false))
+                        {
+                            throw new InvalidOperationException($"Agent run {seed.RunId}: holding waiting slot {context.JobId} returned {hold.GetType().Name}.");
+                        }
+                        return;
+                    }
                     if (sender is SenderCheck.Allowed)
                     {
                         break;
@@ -142,9 +146,7 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog)
                         throw new InvalidOperationException(
                             $"Agent run {seed.RunId}: denying signal {taken.Signal.SignalId} of waiting slot {context.JobId} returned {denied}.");
                     }
-                    decision = controlHold is null
-                        ? await DecideAsync().ConfigureAwait(false)
-                        : await inbox.HoldAsync(controlHold, clock.GetUtcNow(), cancellationToken: cancellationToken).ConfigureAwait(false);
+                    decision = await DecideAsync().ConfigureAwait(false);
                 }
                 if (await HeldAsync(store, seed, slot, parentOutput, context, decision, clock, cancellationToken).ConfigureAwait(false))
                 {
@@ -206,6 +208,16 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog)
                     .ConfigureAwait(false);
                 return;
         }
+
+        ControlHoldRequest HoldFor(HoldReason reason, Guid controlId) => new()
+        {
+            WorkflowId = workflowId,
+            SlotId = context.JobId,
+            Attempt = context.Attempt,
+            Successor = AgentRuns.Successor(context.JobId, rawSeed, catalog.Queue, tags, DateTimeOffset.MaxValue),
+            Reason = reason,
+            ControlId = controlId,
+        };
     }
 
     /// <summary>
