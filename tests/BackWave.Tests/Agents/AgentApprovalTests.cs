@@ -497,9 +497,8 @@ public sealed class AgentApprovalTests
         Assert.Equal(
             [(GovernanceDecision.RequireApproval, "approval-required"), (GovernanceDecision.RequireApproval, "approval-insufficient")],
             decisions.Select(d => (d.Decision!.Value, d.ReasonCode!)));
-        Assert.Null(decisions[1].ApprovalId);
         var bob = Assert.Single(await SignalsAsync(host, runId));
-        Assert.Equal(("bob", SignalDisposition.Denied), (bob.Sender, bob.Disposition));
+        Assert.Equal((null, bob.SignalId), (decisions[1].ApprovalId, decisions[1].RelatedId));
 
         Assert.Equal(AgentApprovalResult.Posted, await host.Agents.ApproveAsync(runId, approval.ActionHash, "carol"));
         var run = await FinishAsync(host, runId);

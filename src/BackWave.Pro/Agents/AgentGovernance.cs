@@ -94,7 +94,8 @@ internal static class AgentGovernance
     /// The <see cref="GovernanceRecordKind.EffectDecision"/> record of attempt <paramref name="attempt"/> of the
     /// governed slot <paramref name="execution"/>, decided under control epoch <paramref name="epoch"/>. Its
     /// detail holds the reason and the trace, cut to <paramref name="maxDetailBytes"/>. A held decision names
-    /// the control that holds the run as its related id.
+    /// the control that holds the run as its related id, and a RequireApproval that turned an answer away
+    /// names that answer.
     /// </summary>
     public static GovernanceRecord EffectDecision(
         AgentSeed seed, Guid segment, Guid execution, int attempt, Guid action, string effect, string? actionHash, long epoch,
@@ -107,7 +108,7 @@ internal static class AgentGovernance
         ExecutionId = execution,
         Attempt = attempt,
         ActionId = action,
-        RelatedId = verdict.HoldControl,
+        RelatedId = verdict.HoldControl ?? verdict.TurnedAway,
         ActorKind = GovernanceActorKind.Agent,
         Actor = seed.Principal,
         Subject = seed.Subject,
@@ -204,7 +205,10 @@ internal static class AgentGovernance
             using var document = JsonDocument.Parse(detail);
             reason = document.RootElement.TryGetProperty("reason", out var text) ? text.GetString() ?? reason : reason;
         }
-        return new PolicyVerdict(decision.Decision!.Value, decision.ReasonCode ?? "", reason, decision.Capability, decision.RelatedId, [], decision.ApprovalId);
+        return new PolicyVerdict(
+            decision.Decision!.Value, decision.ReasonCode ?? "", reason, decision.Capability,
+            decision.Decision == GovernanceDecision.Held ? decision.RelatedId : null, [], decision.ApprovalId,
+            decision.Decision == GovernanceDecision.RequireApproval ? decision.RelatedId : null);
     }
 
     /// <summary>

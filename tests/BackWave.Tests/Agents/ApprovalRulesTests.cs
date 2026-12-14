@@ -234,7 +234,7 @@ public sealed class ApprovalRulesTests
     [MemberData(nameof(ApprovalRows))]
     public void AnApproval_IsMetOnlyByAnAnswerToThisHash_AndADenyOrAHoldComesFirst(string row, GovernanceDecision decision, string code)
     {
-        var approved = new ApprovalEvidence.Approved(ApprovalId, Hash, "bob");
+        var approved = new ApprovalEvidence.Approved(ApprovalId, Hash, "bob", ApproverChecked: true);
         var allow = new NamedCheck("any", () => PolicyDecision.Allow);
         var revoked = new AgentControlDecision(AgentControlMode.Proceed, ["payments.refund"], ["revoke"]);
         var disabled = new AgentControlDecision(AgentControlMode.Disable, [], ["disable"]);
@@ -307,17 +307,39 @@ public sealed class ApprovalRulesTests
     };
 
     [Fact]
-    public void AnAnswerThatAnySlotOfTheActionTook_IsTheActionsApproval()
+    public void AnAnswerThatAnySlotOfTheActionTook_AndNoDecisionTurnedAway_IsTheActionsApproval()
     {
-        var approve = Approvals.Answer(approved: true, "bob", reason: null);
-        var reject = Approvals.Answer(approved: false, "carol", "shipped");
+        var approve = Approvals.Answer(approved: true, "bob", reason: null, approverChecked: true);
+        var reject = Approvals.Answer(approved: false, "carol", "shipped", approverChecked: false);
         var key = Approvals.WaitKey(Hash);
+        var none = new HashSet<Guid>();
 
-        Assert.Equal(new ApprovalEvidence.Approved(ApprovalId, Hash, "bob"), Approvals.Taken([Signal(key, approve, Guid.NewGuid())], Hash));
-        Assert.Equal(new ApprovalEvidence.Rejected(ApprovalId, Hash, "carol", "shipped"), Approvals.Taken([Signal(key, reject, Guid.NewGuid())], Hash));
-        Assert.IsType<ApprovalEvidence.None>(Approvals.Taken([Signal(key, approve, consumedBy: null)], Hash));
-        Assert.IsType<ApprovalEvidence.None>(Approvals.Taken([Signal(Approvals.WaitKey(new string('b', 64)), approve, Guid.NewGuid())], Hash));
-        Assert.IsType<ApprovalEvidence.None>(Approvals.Taken([Signal(key, approve, Guid.NewGuid(), SignalDisposition.Denied)], Hash));
+        Assert.Equal(new ApprovalEvidence.Approved(ApprovalId, Hash, "bob", true), Approvals.Taken([Signal(key, approve, Guid.NewGuid())], Hash, none));
+        Assert.Equal(new ApprovalEvidence.Rejected(ApprovalId, Hash, "carol", "shipped"), Approvals.Taken([Signal(key, reject, Guid.NewGuid())], Hash, none));
+        Assert.IsType<ApprovalEvidence.None>(Approvals.Taken([Signal(key, approve, consumedBy: null)], Hash, none));
+        Assert.IsType<ApprovalEvidence.None>(Approvals.Taken([Signal(Approvals.WaitKey(new string('b', 64)), approve, Guid.NewGuid())], Hash, none));
+        Assert.IsType<ApprovalEvidence.None>(Approvals.Taken([Signal(key, approve, Guid.NewGuid(), SignalDisposition.Denied)], Hash, none));
+        Assert.IsType<ApprovalEvidence.None>(Approvals.Taken([Signal(key, approve, Guid.NewGuid())], Hash, new HashSet<Guid> { ApprovalId }));
         Assert.IsType<ApprovalEvidence.Rejected>(Approvals.Of(Signal(key, "not json"u8.ToArray(), Guid.NewGuid()), Hash));
+    }
+
+    [Fact]
+    public void TheAnswersADecisionTurnedAway_AreTheRelatedIdsOfItsRequireApprovals()
+    {
+        var turnedAway = Decision(Action, GovernanceDecision.RequireApproval, Hash) with { RelatedId = ApprovalId };
+        var held = Decision(Action, GovernanceDecision.Held, Hash) with { RelatedId = Guid.NewGuid() };
+
+        Assert.Equal([ApprovalId], Approvals.TurnedAway([Decision(Action, GovernanceDecision.RequireApproval, Hash), turnedAway, held]));
+    }
+
+    [Fact]
+    public void EachApprover_HasItsOwnDedupeKey_UnderTheReservedPrefix()
+    {
+        var bob = Approvals.DedupeKey(Hash, "bob");
+
+        Assert.StartsWith(Approvals.WaitKey(Hash) + ":", bob, StringComparison.Ordinal);
+        Assert.Equal(bob, Approvals.DedupeKey(Hash, "bob"));
+        Assert.NotEqual(bob, Approvals.DedupeKey(Hash, "carol"));
+        Assert.InRange(Approvals.DedupeKey(Hash, new string('x', 256)).Length, 1, InboxSignal.MaxKeyLength);
     }
 }

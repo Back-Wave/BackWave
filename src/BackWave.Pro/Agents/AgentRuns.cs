@@ -50,8 +50,11 @@ internal abstract record SlotWork
     public sealed record NoOp : SlotWork;
 }
 
-/// <summary>The approval a governed slot waits for: the answer to <paramref name="ActionHash"/>, until <paramref name="Deadline"/>.</summary>
-internal sealed record ApprovalWait(string ActionHash, DateTimeOffset Deadline);
+/// <summary>
+/// The approval a governed slot waits for: the answer to <paramref name="ActionHash"/>, until
+/// <paramref name="Deadline"/>, of an effect that requires <paramref name="Required"/>.
+/// </summary>
+internal sealed record ApprovalWait(string ActionHash, DateTimeOffset Deadline, IReadOnlyList<string> Required);
 
 /// <summary>The decisions of an agent run, as pure functions of committed data.</summary>
 internal static class AgentRuns
@@ -82,7 +85,7 @@ internal static class AgentRuns
             (var proposer, null, SlotOutput.Proposed p) => new SlotWork.Govern(proposer.Value, p.Effect, p.Parameters, p.Then),
             (_, null, SlotOutput.Governed g) => new SlotWork.RunNode(g.Then.Node, g.Then.State, After: g),
             (_, null, SlotOutput.AwaitingApproval a) => new SlotWork.Govern(
-                a.ActionId, a.Effect, a.Parameters, a.Then, new ApprovalWait(a.ActionHash, a.Deadline)),
+                a.ActionId, a.Effect, a.Parameters, a.Then, new ApprovalWait(a.ActionHash, a.Deadline, a.Required)),
             (_, null, SlotOutput.Paused p) => Resolve(slot with { Parent = p.From }, seed, startNode, p.Resume),
             (_, null, SlotOutput.Completed or SlotOutput.Failed or SlotOutput.Ended or null) => new SlotWork.NoOp(),
             (var fork, null, SlotOutput.Forked f) => new SlotWork.RunNode(f.Then.Node, f.Then.State, fork, [.. f.Branches.Select(b => b.Name)]),

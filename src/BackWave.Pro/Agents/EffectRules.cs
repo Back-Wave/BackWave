@@ -62,29 +62,32 @@ internal sealed record EffectEvaluation(
 /// <param name="Capability">The capability concerned, or null.</param>
 /// <param name="HoldControl">For Held, the control that holds the run.</param>
 /// <param name="Trace">One line per check, in the order they ran.</param>
-/// <param name="ApprovalId">For an Allow that an approval met, the approval.</param>
+/// <param name="ApprovalId">For an Allow given with an approval, the approval.</param>
+/// <param name="TurnedAway">For a RequireApproval that an approval did not meet, that approval.</param>
 internal sealed record PolicyVerdict(
     GovernanceDecision Decision, string ReasonCode, string Reason, string? Capability, Guid? HoldControl, IReadOnlyList<string> Trace,
-    Guid? ApprovalId = null);
+    Guid? ApprovalId = null, Guid? TurnedAway = null);
 
 /// <summary>The decisions of a governed effect, as pure functions.</summary>
 internal static class EffectRules
 {
     /// <summary>
     /// Decides one proposal. The checks run in order: the controls, the proposal itself, the agent's declared
-    /// capabilities, the effect's policies, the constraints, the external engine's result, and, when a check
-    /// asked for one or an approver rejected the action, the approval. The first deny decides. An approval meets the ask only when it approves this
-    /// action hash; a rejection, an expiry, an approval of another hash or that another action used, and an
-    /// action with no hash deny. With no deny, a disable at dispatch holds the run, and then an ask with no
-    /// answer yet requires an approval. Otherwise the effect is allowed only when a policy of the effect or the
-    /// engine covers it; a constraint never does. A check that throws denies.
+    /// capabilities, the effect's policies, the constraints, the external engine's result, and then the answer
+    /// to the approval, if any. The first deny decides. The checks run with the approver of an approval of this
+    /// action hash, so a check that still asks for an approval turns that approver's answer away; a rejection,
+    /// an approval of another hash, and, when a check asks, an expiry, an approval that another action used,
+    /// and an action with no hash deny. With no deny, a disable at dispatch holds the run, and then an ask
+    /// requires an approval, for the first time or after an answer it turned away. Otherwise the effect is
+    /// allowed, with the approval when one came, only when a policy of the effect or the engine covers it; a
+    /// constraint never does. A check that throws denies.
     /// </summary>
     public static PolicyVerdict Evaluate(EffectEvaluation input)
     {
         var trace = new List<string>();
         (string Code, string Reason, string? Capability)? denied = null;
         var asks = new List<string>();
-        Guid? approvalId = null;
+        var approved = input.Approval as ApprovalEvidence.Approved;
         void Deny(string code, string reason, string? capability = null)
         {
             trace.Add($"deny {code}: {reason}");
@@ -133,7 +136,7 @@ internal static class EffectRules
             }
         }
 
-        if (asks.Count > 0 || input.Approval is ApprovalEvidence.Rejected)
+        if (asks.Count > 0 || input.Approval is not ApprovalEvidence.None)
         {
             Approve();
         }
@@ -150,11 +153,20 @@ internal static class EffectRules
                 GovernanceDecision.Held, "disabled", $"A disable holds the run until it is lifted. {string.Join(" ", input.Controls.Reasons)}",
                 capabilityConcerned, control, trace);
         }
-        if (asks.Count > 0 && approvalId is null)
+        if (asks.Count > 0)
         {
-            return new PolicyVerdict(GovernanceDecision.RequireApproval, "approval-required", string.Join(" ", asks), capabilityConcerned, null, trace);
+            return approved is null
+                ? new PolicyVerdict(GovernanceDecision.RequireApproval, "approval-required", string.Join(" ", asks), capabilityConcerned, null, trace)
+                : new PolicyVerdict(
+                    GovernanceDecision.RequireApproval, "approval-insufficient",
+                    $"The approval of '{approved.Approver}' does not meet it, so the run waits for another answer. {string.Join(" ", asks)}",
+                    capabilityConcerned, null, trace, TurnedAway: approved.ApprovalId);
         }
-        return new PolicyVerdict(GovernanceDecision.Allow, "allowed", $"Effect '{input.Effect}' is allowed.", capabilityConcerned, null, trace, approvalId);
+        var allowed = approved is null
+            ? $"Effect '{input.Effect}' is allowed."
+            : $"Effect '{input.Effect}' is allowed with the approval of '{approved.Approver}'"
+                + (approved.ApproverChecked ? "." : ", whom no CheckApprover or CheckSignal checked.");
+        return new PolicyVerdict(GovernanceDecision.Allow, "allowed", allowed, capabilityConcerned, null, trace, approved?.ApprovalId);
 
         void Ask(string reason)
         {
@@ -169,20 +181,20 @@ internal static class EffectRules
                 case ApprovalEvidence.None when input.ActionHash is null:
                     Deny("approval-unbindable", $"Effect '{input.Effect}' needs an approval, and a string of its parameters is not valid Unicode, so they have no canonical form to bind one to.");
                     break;
-                case ApprovalEvidence.Approved approved when approved.ActionHash == input.ActionHash:
-                    trace.Add($"approval {approved.ApprovalId:D} by {approved.Approver}");
-                    approvalId = approved.ApprovalId;
-                    break;
-                case ApprovalEvidence.Rejected rejected when rejected.ActionHash == input.ActionHash:
-                    Deny("approval-rejected", $"{rejected.Approver} rejected it: {rejected.Reason}");
-                    break;
-                case ApprovalEvidence.Approved or ApprovalEvidence.Rejected:
+                case ApprovalEvidence.Approved { ActionHash: var hash } when hash != input.ActionHash:
+                case ApprovalEvidence.Rejected { ActionHash: var other } when other != input.ActionHash:
                     Deny("approval-mismatch", "The answer is for another action hash, so it does not approve this action.");
                     break;
-                case ApprovalEvidence.Expired:
+                case ApprovalEvidence.Approved { ApprovalId: var id, Approver: var approver, ApproverChecked: var vetted }:
+                    trace.Add($"approval {id:D} by {approver}{(vetted ? "" : ", unchecked")}{(asks.Count > 0 ? ": turned away" : "")}");
+                    break;
+                case ApprovalEvidence.Rejected rejected:
+                    Deny("approval-rejected", $"{rejected.Approver} rejected it: {rejected.Reason}");
+                    break;
+                case ApprovalEvidence.Expired when asks.Count > 0:
                     Deny("approval-expired", "The approval expired: no answer came before the deadline.");
                     break;
-                case ApprovalEvidence.Used used:
+                case ApprovalEvidence.Used used when asks.Count > 0:
                     Deny("approval-used", $"Approval {used.ApprovalId:D} allowed another action, and an approval allows one action only.");
                     break;
             }

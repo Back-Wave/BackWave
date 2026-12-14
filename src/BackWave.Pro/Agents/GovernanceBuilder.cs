@@ -133,9 +133,12 @@ public sealed class GovernanceBuilder
 
     /// <summary>
     /// Checks each approver when <see cref="IAgentClient.ApproveAsync"/> or <see cref="IAgentClient.RejectAsync"/>
-    /// is called, before the answer reaches the run, for example that the approver did not start the run. False
-    /// turns the approver away, and the run goes on waiting. With no check, every approver is accepted. The
-    /// policies still run again after an approval, with <see cref="EffectRequest.Approver"/> set.
+    /// is called, before the answer reaches the run, for example that the approver did not start the run or may
+    /// approve these parameters. False turns the approver away, and the run goes on waiting. With no check set,
+    /// <see cref="AgentsBuilder.CheckSignal"/> checks the approver instead, as the sender of the approval's
+    /// signal. With neither set, every approver is accepted, and the decision that uses the approval records
+    /// that no check vetted the approver. The policies still run again after an approval, with
+    /// <see cref="EffectRequest.Approver"/> set.
     /// </summary>
     /// <param name="check">True when the approver may answer the request.</param>
     /// <returns>This builder.</returns>
@@ -225,8 +228,10 @@ public record EffectRequest
     public DateTimeOffset Now { get; init; }
 
     /// <summary>
-    /// Who approved the effect, when the step decides after an approval of it came; null otherwise. A policy can
-    /// check it again, for example that the approver did not start the run.
+    /// Who approved the effect, when the step decides after an approval of it came; null otherwise. A policy that
+    /// required the approval returns <see cref="PolicyDecision.Allow"/> when this approver meets it, or
+    /// <see cref="PolicyDecision.RequireApproval"/> again to turn the approver's answer away, so the run waits for
+    /// another answer until the same deadline; for example a refund over 10,000 that needs a manager.
     /// </summary>
     public string? Approver { get; init; }
 }
@@ -284,7 +289,9 @@ public sealed record PolicyDecision
     /// <summary>
     /// Allow the effect only once a person approves this exact action, unless another check denies it. The run
     /// waits for the approval up to <see cref="GovernanceBuilder.ApprovalTimeout"/>, and the policies run again
-    /// when it comes. An approval counts for this policy and for every other check that requires one.
+    /// when it comes, with <see cref="EffectRequest.Approver"/> set. A check that returns this again for that
+    /// approver turns the answer away, and the run waits for another one; a check that returns
+    /// <see cref="Allow"/> accepts it.
     /// </summary>
     /// <param name="reason">Why the effect needs an approval, as the decision record shows it.</param>
     /// <returns>The decision.</returns>

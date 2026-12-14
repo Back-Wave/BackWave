@@ -72,12 +72,13 @@ internal abstract record SlotOutput
 
     /// <summary>
     /// A governed slot asked for, or still waits for, the approval of effect <paramref name="Effect"/> of action
-    /// <paramref name="ActionId"/>, with <paramref name="Parameters"/> as it parsed them and action hash
-    /// <paramref name="ActionHash"/>. The slot after it waits for the answer until <paramref name="Deadline"/>,
-    /// decides again, and then <paramref name="Then"/> runs.
+    /// <paramref name="ActionId"/>, with <paramref name="Parameters"/> as it parsed them, the capabilities
+    /// <paramref name="Required"/> it requires, and action hash <paramref name="ActionHash"/>. The slot after it
+    /// waits for the answer until <paramref name="Deadline"/>, decides again, and then <paramref name="Then"/> runs.
     /// </summary>
     public sealed record AwaitingApproval(
-        string Effect, Guid ActionId, JsonElement Parameters, string ActionHash, DateTimeOffset Deadline, Route Then) : SlotOutput;
+        string Effect, Guid ActionId, JsonElement Parameters, IReadOnlyList<string> Required, string ActionHash, DateTimeOffset Deadline, Route Then)
+        : SlotOutput;
 
     /// <summary>A control ended the run here, before the slot ran its node, for <paramref name="Reasons"/>.</summary>
     public sealed record Ended(RunEnd End, IReadOnlyList<string> Reasons) : SlotOutput;

@@ -87,13 +87,16 @@ public interface IAgentClient
     /// <typeparam name="TSignal">An <see cref="AgentSignalAttribute"/> record.</typeparam>
     /// <param name="runId">The run to signal.</param>
     /// <param name="signal">The signal.</param>
-    /// <param name="dedupeKey">The sender's key for this signal, 1 to 128 characters, unique per run.</param>
+    /// <param name="dedupeKey">
+    /// The sender's key for this signal, 1 to 128 characters, unique per run. A key that starts with
+    /// <c>approval:</c> is reserved for the answers of <see cref="ApproveAsync"/> and <see cref="RejectAsync"/>.
+    /// </param>
     /// <param name="sender">Who sends the signal, or null. Stored with the signal as the poster states it.</param>
     /// <param name="cancellationToken">Cancels the post.</param>
     /// <returns>What happened to the signal.</returns>
     /// <exception cref="ArgumentException">
-    /// <paramref name="dedupeKey"/> is empty or too long, or the serialized signal is larger than the store's
-    /// <c>MaxSignalPayloadBytes</c>. Nothing is stored.
+    /// <paramref name="dedupeKey"/> is empty, too long, or starts with <c>approval:</c>, or the serialized signal
+    /// is larger than the store's <c>MaxSignalPayloadBytes</c>. Nothing is stored.
     /// </exception>
     /// <exception cref="InvalidOperationException">
     /// The id is a workflow that is not an agent run, the run's agent is not registered in this host, or it
@@ -106,10 +109,16 @@ public interface IAgentClient
     /// <summary>
     /// Approves the governed effect that a run waits on, by the action hash that <see cref="AgentRun.Wait"/> shows
     /// in <see cref="AgentWait.Approval"/>. The hash binds the approval to that one action: its effect, its exact
-    /// parameters, and the node execution that proposed it. The run takes the approval at once, and the policies
-    /// run again before the effect is dispatched, so a later revoke or deny still stops it. The approval allows
-    /// the dispatch of that action only. The first answer to an approval counts: a repeat by the same approver is
-    /// harmless, and another answer conflicts. The controls are read fresh, and only a cancel refuses the answer.
+    /// parameters, and the node execution that proposed it. The approver is checked first by
+    /// <see cref="GovernanceBuilder.CheckApprover"/>, or, when none is set, by <see cref="AgentsBuilder.CheckSignal"/>.
+    /// With neither set, every approver is accepted, and the decision that uses the approval records that no
+    /// check vetted the approver. The run takes the answers in the order they come, at once. The policies run
+    /// again before the effect is dispatched, with <see cref="EffectRequest.Approver"/> set, so a later revoke or
+    /// deny still stops it, and a policy that still requires an approval turns this approver's answer away: the
+    /// decision records it, and the run waits for another answer until the same deadline. The approval allows
+    /// the dispatch of that action only. Each approver answers once: a repeat of the same answer is harmless,
+    /// and another answer by the same approver conflicts. The controls are read fresh, and only a cancel refuses
+    /// the answer.
     /// </summary>
     /// <param name="runId">The run that waits.</param>
     /// <param name="actionHash">The action hash of the approval the run waits on, 64 lower-case hex characters.</param>
@@ -117,7 +126,7 @@ public interface IAgentClient
     /// <param name="cancellationToken">Cancels the answer.</param>
     /// <returns>What happened to the approval.</returns>
     /// <exception cref="ArgumentException">
-    /// <paramref name="actionHash"/> is not 64 lower-case hex characters, or <paramref name="approver"/> is empty or too long.
+    /// <paramref name="actionHash"/> is not 64 lower-case hex characters, or <paramref name="approver"/> is blank or too long.
     /// </exception>
     /// <exception cref="InvalidOperationException">The id is a workflow that is not an agent run, or its agent is not registered in this host.</exception>
     ValueTask<AgentApprovalResult> ApproveAsync(Guid runId, string actionHash, string approver, CancellationToken cancellationToken = default);
@@ -129,12 +138,15 @@ public interface IAgentClient
     /// <param name="runId">The run that waits.</param>
     /// <param name="actionHash">The action hash of the approval the run waits on, 64 lower-case hex characters.</param>
     /// <param name="approver">Who rejects, 1 to the store's <see cref="StoreBounds.MaxGovernanceTextLength"/> characters.</param>
-    /// <param name="reason">Why, as the decision record and the node after the effect show it.</param>
+    /// <param name="reason">
+    /// Why, as the decision record and the node after the effect show it, 1 to the store's
+    /// <see cref="StoreBounds.MaxGovernanceTextLength"/> characters.
+    /// </param>
     /// <param name="cancellationToken">Cancels the answer.</param>
     /// <returns>What happened to the rejection.</returns>
     /// <exception cref="ArgumentException">
-    /// <paramref name="actionHash"/> is not 64 lower-case hex characters, <paramref name="approver"/> is empty or too
-    /// long, or <paramref name="reason"/> is empty.
+    /// <paramref name="actionHash"/> is not 64 lower-case hex characters, or <paramref name="approver"/> or
+    /// <paramref name="reason"/> is blank or too long.
     /// </exception>
     /// <exception cref="InvalidOperationException">The id is a workflow that is not an agent run, or its agent is not registered in this host.</exception>
     ValueTask<AgentApprovalResult> RejectAsync(
@@ -150,7 +162,7 @@ public enum AgentApprovalResult
     /// <summary>The run already has this answer from this approver. Nothing changed.</summary>
     AlreadyPresent,
 
-    /// <summary>The run already has another answer to this approval. Nothing changed.</summary>
+    /// <summary>The run already has another answer to this approval from this approver. Nothing changed.</summary>
     Conflict,
 
     /// <summary>
@@ -159,7 +171,10 @@ public enum AgentApprovalResult
     /// </summary>
     NotPending,
 
-    /// <summary>The app's <see cref="GovernanceBuilder.CheckApprover"/> turned the approver away. Nothing changed, and the run goes on waiting.</summary>
+    /// <summary>
+    /// The app's <see cref="GovernanceBuilder.CheckApprover"/>, or with none set its <see cref="AgentsBuilder.CheckSignal"/>,
+    /// turned the approver away. Nothing changed, and the run goes on waiting.
+    /// </summary>
     Ineligible,
 
     /// <summary>The run already holds the most signals it may hold that no node has taken. Nothing changed.</summary>
@@ -181,8 +196,11 @@ public enum AgentApprovalResult
 /// <param name="Principal">Who started the run, or null.</param>
 /// <param name="Subject">What the run is about, or null.</param>
 /// <param name="Attributes">The run's scope attributes.</param>
+/// <param name="Parameters">The effect's members, as the governed step parsed them, in camel case.</param>
+/// <param name="RequiredCapabilities">The capabilities the effect requires.</param>
 public sealed record AgentApproverRequest(
-    Guid RunId, Guid ActionId, string Effect, string ActionHash, string Approver, string? Principal, string? Subject, ScopeAttributes Attributes);
+    Guid RunId, Guid ActionId, string Effect, string ActionHash, string Approver, string? Principal, string? Subject, ScopeAttributes Attributes,
+    JsonElement Parameters, IReadOnlyList<string> RequiredCapabilities);
 
 /// <summary>An approval that a run waits on, as <see cref="AgentWait.Approval"/> shows it to the approver.</summary>
 /// <param name="ActionId">The action: the node execution that proposed the effect.</param>
@@ -486,6 +504,11 @@ internal sealed class AgentClient(
         where TSignal : class, IAgentSignal
     {
         ArgumentNullException.ThrowIfNull(signal);
+        ArgumentNullException.ThrowIfNull(dedupeKey);
+        if (dedupeKey.StartsWith(Approvals.KeyPrefix, StringComparison.Ordinal))
+        {
+            throw new ArgumentException($"A dedupe key that starts with '{Approvals.KeyPrefix}' is reserved for approvals.", nameof(dedupeKey));
+        }
         if (!AgentCatalog.HasCapabilities(store))
         {
             throw AgentCatalog.MissingCapability(store);
@@ -541,13 +564,25 @@ internal sealed class AgentClient(
         Guid runId, string actionHash, string approver, string reason, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(reason);
+        ThrowIfTooLong(reason, nameof(reason));
         return AnswerAsync(runId, actionHash, approver, reason, cancellationToken);
+    }
+
+    private void ThrowIfTooLong(string text, string name)
+    {
+        if (text.Length > store.Bounds.MaxGovernanceTextLength)
+        {
+            throw new ArgumentException(
+                $"The {name} is {text.Length} characters, more than the store's MaxGovernanceTextLength bound of {store.Bounds.MaxGovernanceTextLength}.",
+                name);
+        }
     }
 
     /// <summary>
     /// Posts an approver's answer to the run's pending approval of <paramref name="actionHash"/>, as the signal
     /// its governed slot waits for: an approval when <paramref name="reason"/> is null, else a rejection. The
-    /// answer's wait key is its dedupe key, so the first answer counts.
+    /// approver's check reads the pending effect from the output of the slot that asked. The dedupe key names
+    /// the approver, so each approver answers once.
     /// </summary>
     private async ValueTask<AgentApprovalResult> AnswerAsync(
         Guid runId, string actionHash, string approver, string? reason, CancellationToken cancellationToken)
@@ -556,13 +591,8 @@ internal sealed class AgentClient(
         {
             throw new ArgumentException("An action hash is 64 lower-case hex characters.", nameof(actionHash));
         }
-        ArgumentException.ThrowIfNullOrEmpty(approver);
-        if (approver.Length > store.Bounds.MaxGovernanceTextLength)
-        {
-            throw new ArgumentException(
-                $"The approver is {approver.Length} characters, more than the store's MaxGovernanceTextLength bound of {store.Bounds.MaxGovernanceTextLength}.",
-                nameof(approver));
-        }
+        ArgumentException.ThrowIfNullOrWhiteSpace(approver);
+        ThrowIfTooLong(approver, nameof(approver));
         if (!AgentCatalog.HasCapabilities(store))
         {
             throw AgentCatalog.MissingCapability(store);
@@ -572,7 +602,10 @@ internal sealed class AgentClient(
             return AgentApprovalResult.RunEnded;
         }
         var (_, seed) = AgentRuns.Root(graph) ?? throw new InvalidOperationException($"Workflow {runId} is not an agent run, so it takes no approval.");
-        if (Approvals.Pending(await RunDecisionsAsync(runId, cancellationToken).ConfigureAwait(false), actionHash) is not { } pending)
+        if (Approvals.Pending(await RunDecisionsAsync(runId, cancellationToken).ConfigureAwait(false), actionHash) is not { } pending
+            || await store.GetJobAsync(pending.ExecutionId!.Value, cancellationToken).ConfigureAwait(false) is not { } asking
+            || await AgentSlotRunner.ReadOutputAsync(store, asking, cancellationToken).ConfigureAwait(false) is not SlotOutput.AwaitingApproval awaiting
+            || awaiting.ActionHash != actionHash)
         {
             return AgentApprovalResult.NotPending;
         }
@@ -581,17 +614,22 @@ internal sealed class AgentClient(
         {
             return AgentApprovalResult.Refused;
         }
-        if (catalog.Governance.CheckApprover is { } check
-            && !await check(
+        var key = Approvals.WaitKey(actionHash);
+        var dedupeKey = Approvals.DedupeKey(actionHash, approver);
+        bool? vetted = catalog.Governance.CheckApprover is { } checkApprover
+            ? await checkApprover(
                 new AgentApproverRequest(
-                    runId, pending.ActionId!.Value, pending.Effect!, actionHash, approver, seed.Principal, seed.Subject,
-                    ScopeAttributes.FromSeed(seed.Attributes)),
-                cancellationToken).ConfigureAwait(false))
+                    runId, awaiting.ActionId, awaiting.Effect, actionHash, approver, seed.Principal, seed.Subject,
+                    ScopeAttributes.FromSeed(seed.Attributes), awaiting.Parameters, awaiting.Required),
+                cancellationToken).ConfigureAwait(false)
+            : catalog.CheckSignal is { } checkSignal
+                ? await checkSignal(new AgentSignalRequest(runId, key, dedupeKey, approver), cancellationToken).ConfigureAwait(false)
+                : null;
+        if (vetted == false)
         {
             return AgentApprovalResult.Ineligible;
         }
         var now = clock.GetUtcNow();
-        var key = Approvals.WaitKey(actionHash);
         var posted = await ((ISignalInboxStore)store).PostSignalAsync(
             new SignalPost
             {
@@ -599,8 +637,8 @@ internal sealed class AgentClient(
                 WorkflowId = runId,
                 SignalId = Guid.NewGuid(),
                 WaitKey = key,
-                DedupeKey = key,
-                Payload = Approvals.Answer(reason is null, approver, reason),
+                DedupeKey = dedupeKey,
+                Payload = Approvals.Answer(reason is null, approver, reason, approverChecked: vetted is not null),
                 Sender = approver,
                 ExpiresAt = now + catalog.SignalRetention,
             },
