@@ -52,6 +52,9 @@ public sealed class GovernanceAuditConformanceGateTests
         DropsTheApprovalId,
         ForgetsTheExecutionOfADecision,
         IgnoresTheWorkflowOfADecision,
+        ForgetsTheRunOfADecision,
+        TakesADeadLetterAsSettled,
+        KeepsOnlyEffectDecisions,
     }
 
     private static readonly Dictionary<string, Func<ConformanceSuite, Task>> Clauses = new()
@@ -76,6 +79,7 @@ public sealed class GovernanceAuditConformanceGateTests
         ["related chain"] = s => s.Clause_5_19_GovernanceAudit_ThePurge_KeepsTheRecordsRelatedToAKeptRecord_ToAFixedPoint(),
         ["approval"] = s => s.Clause_5_19_GovernanceAudit_AnApproval_AllowsOneActionOnly(),
         ["open execution"] = s => s.Clause_5_19_GovernanceAudit_ThePurge_KeepsTheDecisionsOfAnOpenExecution_UntilItsJobAndItsWorkflowEnd(),
+        ["run floor"] = s => s.Clause_5_19_GovernanceAudit_ThePurge_KeepsTheDecisionsOfARun_UntilEveryMemberSucceedsOrIsCancelled(),
     };
 
     public static TheoryData<Fault, string> PlantedFaults => new()
@@ -117,6 +121,9 @@ public sealed class GovernanceAuditConformanceGateTests
         { Fault.DropsTheApprovalId, "approval" },
         { Fault.ForgetsTheExecutionOfADecision, "open execution" },
         { Fault.IgnoresTheWorkflowOfADecision, "open execution" },
+        { Fault.ForgetsTheRunOfADecision, "run floor" },
+        { Fault.TakesADeadLetterAsSettled, "run floor" },
+        { Fault.KeepsOnlyEffectDecisions, "run floor" },
     };
 
     public static TheoryData<string> EveryClause => [.. Clauses.Keys];
@@ -336,6 +343,14 @@ public sealed class GovernanceAuditConformanceGateTests
                         forgotten.Add(forget ? record with { ExecutionId = null } : record);
                     }
                     return await memory.AppendGovernanceRecordsAsync(forgotten, now, transaction, cancellationToken);
+                case Fault.ForgetsTheRunOfADecision:
+                    return await memory.AppendGovernanceRecordsAsync(
+                        [.. records.Select(r => r.Kind is GovernanceRecordKind.EffectDecision or GovernanceRecordKind.SignalDecision ? r with { RunId = null } : r)],
+                        now, transaction, cancellationToken);
+                case Fault.KeepsOnlyEffectDecisions:
+                    return await memory.AppendGovernanceRecordsAsync(
+                        [.. records.Select(r => r.Kind == GovernanceRecordKind.SignalDecision ? r with { RunId = null, ExecutionId = null } : r)],
+                        now, transaction, cancellationToken);
                 default:
                     return await memory.AppendGovernanceRecordsAsync(records, now, transaction, cancellationToken);
             }
@@ -431,6 +446,14 @@ public sealed class GovernanceAuditConformanceGateTests
                 ? row with { Hold = row.Hold with { Scope = real.Scope }, ReleasedAt = real.ReleasedAt ?? row.ReleasedAt }
                 : row;
         }
+
+        ValueTask<OutcomeResult> IJobStore.ReportOutcomeAsync(
+            Guid jobId, string workerId, int attempt, JobOutcome outcome, DateTimeOffset now,
+            string? failureDetail, JobTags? addedTags, ReadOnlyMemory<byte>? output, CancellationToken cancellationToken)
+            => memory.ReportOutcomeAsync(
+                jobId, workerId, attempt,
+                fault == Fault.TakesADeadLetterAsSettled && outcome is JobOutcome.Failure { NextDueTime: null } failure ? new JobOutcome.Cancelled(failure.Error) : outcome,
+                now, failureDetail, addedTags, output, cancellationToken);
 
         public ValueTask<int> PurgeGovernanceRecordsAsync(DateTimeOffset cutoff, int maxRecords, CancellationToken cancellationToken = default)
             => memory.PurgeGovernanceRecordsAsync(cutoff, maxRecords, cancellationToken);

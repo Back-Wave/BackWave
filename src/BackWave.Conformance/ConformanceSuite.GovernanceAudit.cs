@@ -586,6 +586,75 @@ public abstract partial class ConformanceSuite
     }
 
     /// <summary>
+    /// Certifies that the purge floor is kept by run. Past the cutoff and with no hold, the effect and signal
+    /// decisions of a member whose own workflow ended stay while another workflow of the run still has a due
+    /// member, and the decision of a dead-lettered member stays with its outcome, since the member can run again.
+    /// The decision of a run whose members succeeded or were cancelled goes. Once the last member succeeds, the
+    /// next purge deletes the decisions of that run.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_19_GovernanceAudit_ThePurge_KeepsTheDecisionsOfARun_UntilEveryMemberSucceedsOrIsCancelled()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesGovernanceAudit(store, out var audit))
+        {
+            return;
+        }
+        var index = Assert.IsAssignableFrom<IRunIndexStore>(store);
+        async Task<JobRecord> LeaseRunMemberAsync(Guid runId, NewJob member, byte address)
+        {
+            Assert.Equal(WorkflowEnqueueResult.Ok, await index.StartRunAsync(
+                Workflow(Guid.NewGuid(), [member]), T0, BlobAddress(address), BlobContent(4), [new(RunAttribute.RunKey, runId.ToString("D"))]));
+            return Assert.Single(await ClaimAsync(store, T0, queue: member.Queue));
+        }
+        var (spanning, deadRun, settledRun) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+        var ended = await LeaseRunMemberAsync(spanning, WorkflowMember(queue: $"audit-{spanning:N}-a"), 41);
+        var later = WorkflowMember(queue: $"audit-{spanning:N}-b");
+        Assert.Equal(WorkflowEnqueueResult.Ok, await index.StartRunAsync(
+            Workflow(Guid.NewGuid(), [later]), T0, BlobAddress(42), BlobContent(4), [new(RunAttribute.RunKey, spanning.ToString("D"))]));
+        var dead = await LeaseRunMemberAsync(deadRun, WorkflowMember(queue: $"audit-{deadRun:N}"), 43);
+        var cancelled = await LeaseRunMemberAsync(settledRun, WorkflowMember(queue: $"audit-{settledRun:N}"), 44);
+        var records = new Dictionary<string, GovernanceRecord>
+        {
+            ["spanning allow"] = Decision(ended, 0) with { RunId = spanning },
+            ["spanning signal"] = new()
+            {
+                RecordId = Guid.NewGuid(),
+                Kind = GovernanceRecordKind.SignalDecision,
+                RunId = spanning,
+                ExecutionId = ended.JobId,
+                Attempt = ended.Attempt,
+                RelatedId = Guid.NewGuid(),
+                ActorKind = GovernanceActorKind.Application,
+                Decision = GovernanceDecision.Allow,
+                ControlEpoch = 0,
+            },
+            ["dead-lettered allow"] = Decision(dead, 0) with { RunId = deadRun },
+            ["cancelled allow"] = Decision(cancelled, 0) with { RunId = settledRun },
+        };
+        await audit.AppendGovernanceRecordsAsync([.. records.Values], T0);
+        records["dead-lettered outcome"] = OutcomeOf(new GovernanceRecordRow(0, T0, records["dead-lettered allow"]), GovernanceRecordKind.OutcomeUnknown);
+        await audit.AppendGovernanceRecordsAsync([records["dead-lettered outcome"]], T0);
+        await SucceedAsync(store, ended, T0);
+        Assert.Equal(OutcomeResult.Applied, await store.ReportOutcomeAsync(dead.JobId, "w1", dead.Attempt, new JobOutcome.Failure(null, "fatal"), T0));
+        Assert.Equal(OutcomeResult.Applied, await store.ReportOutcomeAsync(cancelled.JobId, "w1", cancelled.Attempt, new JobOutcome.Cancelled("stop"), T0));
+
+        async Task<string[]> LeftAsync()
+        {
+            var left = (await ListAllAsync(audit, new GovernanceRecordQuery())).Select(r => r.Record.RecordId).ToHashSet();
+            return [.. records.Where(r => left.Contains(r.Value.RecordId)).Select(r => r.Key).Order(StringComparer.Ordinal)];
+        }
+        await PurgeAllAsync(audit, T0 + AuditWindow);
+
+        Assert.Equal(["dead-lettered allow", "dead-lettered outcome", "spanning allow", "spanning signal"], await LeftAsync());
+
+        await SucceedAsync(store, Assert.Single(await ClaimAsync(store, T0, queue: later.Queue)), T0);
+        await PurgeAllAsync(audit, T0 + AuditWindow);
+
+        Assert.Equal(["dead-lettered allow", "dead-lettered outcome"], await LeftAsync());
+    }
+
+    /// <summary>
     /// Certifies the list: pages in ascending sequence with no duplicate and no gap, a limit below 1 is rejected
     /// and one above the cap is clamped, and the filters are exact. An attribute filter matches only records of
     /// runs whose audit attributes hold every row, so a reader filtered to one tenant never sees another
