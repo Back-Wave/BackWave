@@ -141,14 +141,15 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
     }
 
     /// <summary>
-    /// Cancels <paramref name="run"/> and every child run below it, which the run index finds by the run's id
-    /// under <c>$ancestor</c>, then reports the run's end to the run above it, when it is a child run. A report
-    /// that fails is logged and left to the child's watch, so the sweep goes on to the next run.
+    /// Cancels segment <paramref name="segment"/> of a run and every child run below the run, which the run index
+    /// finds by the run's id under <c>$ancestor</c>, then reports the run's end to the run above it, when it is a
+    /// child run. A report that fails is logged and left to the child's watch, so the sweep goes on to the next run.
     /// </summary>
     private static async ValueTask CancelWithDescendantsAsync(
-        BackWaveOperator @operator, AgentCatalog catalog, ILogger logger, Guid run, string actor, CancellationToken cancellationToken)
+        BackWaveOperator @operator, AgentCatalog catalog, ILogger logger, Guid segment, string actor, CancellationToken cancellationToken)
     {
-        await @operator.CancelWorkflowAsync(run, actor, cancellationToken: cancellationToken).ConfigureAwait(false);
+        await @operator.CancelWorkflowAsync(segment, actor, cancellationToken: cancellationToken).ConfigureAwait(false);
+        var run = await RunSegments.RunOfAsync(@operator.Store, segment, cancellationToken).ConfigureAwait(false) ?? segment;
         Guid? after = null;
         while (await ((IRunIndexStore)@operator.Store).FindRunsAsync(ReservedKeys.Ancestor, run.ToString("D"), after, PageSize, cancellationToken)
                    .ConfigureAwait(false) is { Count: > 0 } page)

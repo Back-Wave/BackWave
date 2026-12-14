@@ -44,6 +44,10 @@ public sealed class AgentLimits
         {
             throw new InvalidOperationException($"Agent '{agent}': MaxDuration is {MaxDuration}, and it is more than zero.");
         }
+        if (NodesPerSegment is < 1 or > MaxNodesPerSegment)
+        {
+            throw new InvalidOperationException($"Agent '{agent}': NodesPerSegment is {NodesPerSegment}, and it is 1 to {MaxNodesPerSegment}.");
+        }
     }
 }
 

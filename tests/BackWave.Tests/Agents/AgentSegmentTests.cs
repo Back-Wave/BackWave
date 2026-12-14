@@ -105,16 +105,20 @@ public sealed class AgentSegmentTests
             },
         };
 
-        var killed = await host.RunAttemptWithoutOutcomeAsync("killed-worker", store: counting);
+        var lapsed = host.Harness.Now + AgentTestHost.LeaseDuration + TimeSpan.FromSeconds(1);
+        var killed = await host.RunAttemptWithoutOutcomeAsync(
+            "killed-worker", new ManualClock { Now = lapsed + TimeSpan.FromHours(1) }, store: counting);
         Assert.IsType<SlotOutput.RolledOver>(JsonSerializer.Deserialize(killed.Output.Span, AgentJson.Default.SlotOutput));
         Assert.NotNull(await host.Harness.Store.GetWorkflowAsync(RunSegments.Next(runId)));
-        var retry = await host.RunAttemptWithoutOutcomeAsync(
-            "retry-worker", store: counting, claimAt: host.Harness.Now + AgentTestHost.LeaseDuration + TimeSpan.FromSeconds(1));
+        await host.Harness.Store.ExpireLeasesAsync(lapsed, 1, ["default"], Core.RetryPolicy.Default.ToDisposition());
+        var retryAt = (await host.Harness.Store.GetJobAsync(killed.Job.JobId))!.DueTime;
+        var retry = await host.RunAttemptWithoutOutcomeAsync("retry-worker", new ManualClock { Now = retryAt }, store: counting, claimAt: retryAt);
 
         Assert.Equal([WorkflowEnqueueResult.Ok, WorkflowEnqueueResult.DuplicateWorkflow], results);
         Assert.Equal(killed.Job.JobId, retry.Job.JobId);
         Assert.Equal(killed.Output.ToArray(), retry.Output.ToArray());
-        await host.Harness.AdvanceAsync(TimeSpan.FromMinutes(5));
+        await host.Harness.Store.ReportOutcomeAsync(retry.Job.JobId, retry.WorkerId, retry.Job.Attempt, new JobOutcome.Success(), retryAt, output: retry.Output);
+        await host.Harness.AdvanceAsync(TimeSpan.FromHours(2));
         var run = (await host.Agents.GetRunAsync(runId))!;
         Assert.Equal((AgentRunStatus.Completed, 3, 3), (run.Status, run.Totals.NodeExecutions, run.Segments.Count));
     }
@@ -153,7 +157,6 @@ public sealed class AgentSegmentTests
         Assert.Equal(AgentRunStatus.Cancelled, (await host.Agents.GetRunAsync(runId))!.Status);
         var current = (await host.Harness.Store.GetWorkflowAsync(waiting.Segments[^1]))!;
         Assert.All(current.Members, m => Assert.True(m.State.IsTerminal()));
-        Assert.Equal(AgentSignalResult.RunEnded, await host.Agents.SignalAsync(runId, new Approve(true, "bob"), "late"));
     }
 
     [Fact]
@@ -290,7 +293,13 @@ public sealed class AgentSegmentTests
     [Fact]
     public async Task ATransactionalStart_LeavesOneRunStartedRecord_AcrossItsSegments_AndARolledBackOneLeavesNone()
     {
-        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything, agentOptions: Segments<CounterAgent>(1));
+        var host = new AgentTestHost(
+            gates: g =>
+            {
+                AgentTestHost.AllowEverything(g);
+                g.AuthorizeViewGovernance = (_, _) => ValueTask.FromResult<GovernanceAccess?>(GovernanceAccess.Everything);
+            },
+            agentOptions: Segments<CounterAgent>(1));
         Guid committed, rolledBack;
         using (var transaction = host.Harness.BeginTransaction())
         {

@@ -52,6 +52,13 @@ internal abstract record SlotWork
     public sealed record Report : SlotWork;
 
     /// <summary>
+    /// The slot that rolls the run over into a new segment: it continues the run in the segment with the
+    /// committed output <paramref name="Resume"/> of its parent, and the new segment's root does the work that
+    /// output says comes next.
+    /// </summary>
+    public sealed record RollOver(SlotOutput Resume) : SlotWork;
+
+    /// <summary>
     /// A slot whose parent's committed output ended the run, or does not carry it on to this slot: a stale
     /// attempt of the parent appended it, then a retry completed, failed, or held; or a join whose fork ended
     /// without committing. It succeeds with no output and appends nothing.
@@ -92,6 +99,8 @@ internal static class AgentRuns
         => (slot.Parent, slot.Branch, parentOutput) switch
         {
             (null, _, _) => new SlotWork.RunNode(startNode, seed.Input),
+            (_, null, var resume) when slot.RollOver && RollsOver(resume) => new SlotWork.RollOver(resume!),
+            (_, null, SlotOutput.RolledOver r) => Resolve(new AgentSlot(r.From), seed, startNode, r.Resume),
             (_, null, SlotOutput.Continued c) => new SlotWork.RunNode(c.Next, c.State),
             (_, null, SlotOutput.Released r) => new SlotWork.RunNode(r.Then.Node, r.Then.State),
             (_, null, SlotOutput.FannedOut f) => new SlotWork.Fork(f.Branches, f.Then),
@@ -194,13 +203,56 @@ internal static class AgentRuns
     /// at the slot after it too.
     /// </summary>
     public static bool PassesThrough(SlotOutput? output)
-        => output is SlotOutput.Held or SlotOutput.Released or SlotOutput.Paused or SlotOutput.AwaitingApproval;
+        => output is SlotOutput.Held or SlotOutput.Released or SlotOutput.Paused or SlotOutput.AwaitingApproval or SlotOutput.RolledOver;
 
     /// <summary>True when a slot's committed output carries the run on to the slot it appended.</summary>
     public static bool CarriesTheRunOn(SlotOutput? output)
         => output is SlotOutput.Continued or SlotOutput.FannedOut or SlotOutput.Delayed or SlotOutput.Forked or SlotOutput.Released
             or SlotOutput.Suspended or SlotOutput.Held or SlotOutput.Paused or SlotOutput.Proposed or SlotOutput.Governed
-            or SlotOutput.AwaitingApproval or SlotOutput.Spawning;
+            or SlotOutput.AwaitingApproval or SlotOutput.Spawning or SlotOutput.RolledOver;
+
+    /// <summary>
+    /// True when the run may roll over into a new segment after a node committed <paramref name="output"/>: the
+    /// node carried the run on along its main line, and the work that comes next reads only the states the
+    /// output names (<see cref="StatesOf"/>).
+    /// </summary>
+    public static bool RollsOver(SlotOutput? output)
+        => output is SlotOutput.Continued or SlotOutput.FannedOut or SlotOutput.Delayed or SlotOutput.Suspended or SlotOutput.Proposed
+            or SlotOutput.Spawning;
+
+    /// <summary>
+    /// True when a node's slot in segment number <paramref name="ordinal"/> of a run, counting the first as 0, rolls
+    /// the run over after it committed <paramref name="output"/>: the run started at least
+    /// <paramref name="nodesPerSegment"/> node executions for each segment it has.
+    /// </summary>
+    public static bool RollOverDue(SlotOutput output, int ordinal, int nodesPerSegment)
+        => RollsOver(output) && output.Nodes >= (long)(ordinal + 1) * nodesPerSegment;
+
+    /// <summary>The addresses of the states the work after <paramref name="output"/> reads: the ones a roll-over copies into the new segment.</summary>
+    public static IReadOnlyList<StateAddress> StatesOf(SlotOutput output) => output switch
+    {
+        SlotOutput.Continued c => [c.State],
+        SlotOutput.FannedOut f => [.. f.Branches.Select(b => b.State), f.Then.State],
+        SlotOutput.Delayed d => [d.Then.State],
+        SlotOutput.Suspended w => [w.Then.State],
+        SlotOutput.Proposed p => [p.Then.State],
+        SlotOutput.Spawning s => [s.Child.State, s.Then.State],
+        _ => throw new InvalidOperationException($"A run does not roll over after a {output.GetType().Name} output."),
+    };
+
+    /// <summary>
+    /// The slot that rolls the run over after node slot <paramref name="slotId"/>, in place of its successor: it has
+    /// the successor's id, so a stale attempt of the node that appends the successor instead finds it there.
+    /// </summary>
+    public static NewJob RollOverSlot(Guid slotId, ReadOnlySpan<byte> rawSeed, string queue, JobTags tags, DateTimeOffset due)
+        => Successor(slotId, rawSeed, queue, tags, due) with { Payload = AgentSlot.Payload(slotId, rawSeed, rollOver: true) };
+
+    /// <summary>The root slot of the segment that roll-over slot <paramref name="rollOverId"/> continues the run in, which continues from the output at <paramref name="continues"/>.</summary>
+    public static NewJob SegmentRoot(Guid rollOverId, StateAddress continues, ReadOnlySpan<byte> rawSeed, string queue, JobTags tags, DateTimeOffset due)
+        => new(LineageIds.Derive(rollOverId, LineageIds.Next), AgentSlot.WireName, AgentSlot.Payload(rollOverId, rawSeed, continues: continues), queue, due)
+        {
+            Tags = tags,
+        };
 
     /// <summary>The one successor of <paramref name="slotId"/>, due at <paramref name="due"/>, gated on its success, with a lineage id.</summary>
     public static NewJob Successor(Guid slotId, ReadOnlySpan<byte> rawSeed, string queue, JobTags tags, DateTimeOffset due)
@@ -314,14 +366,14 @@ internal static class AgentRuns
     {
         var history = new List<AgentNodeExecution>();
         var pending = new List<AgentNodeExecution>();
-        var state = seed.Input;
         var current = slots[rootId];
+        var state = current.Continued is SlotOutput.RolledOver rolled ? StateAfter(rolled.Resume, seed.Input) : seed.Input;
         SlotWork work;
         while (true)
         {
             var rerunOf = current.Payload.Reruns is [.., var of] ? of : (Guid?)null;
             work = Resolve(
-                current.Job.JobId, current.Payload, seed, startNode, current.Payload.Parent is { } parent ? slots[parent].Output : null,
+                current.Job.JobId, current.Payload, seed, startNode, ParentOutputOf(slots, current),
                 rerunOf is { } gate ? slots[gate].Job.State : null);
             if (work is SlotWork.StartChild start)
             {
@@ -344,45 +396,17 @@ internal static class AgentRuns
             {
                 pending.Add(new AgentNodeExecution(LineageIds.Derive(current.Job.JobId, LineageIds.Next), release.Then.Node));
             }
-            switch (current.Output)
+            state = StateAfter(current.Output, state);
+            if (current.Output is SlotOutput.Forked f)
             {
-                case SlotOutput.Continued c:
-                    state = c.State;
-                    break;
-                case SlotOutput.Completed c:
-                    state = c.State;
-                    break;
-                case SlotOutput.FannedOut f:
-                    state = f.Then.State;
-                    break;
-                case SlotOutput.Delayed d:
-                    state = d.Then.State;
-                    break;
-                case SlotOutput.Suspended w:
-                    state = w.Then.State;
-                    break;
-                case SlotOutput.Proposed p:
-                    state = p.Then.State;
-                    break;
-                case SlotOutput.Governed g:
-                    state = g.Then.State;
-                    break;
-                case SlotOutput.AwaitingApproval a:
-                    state = a.Then.State;
-                    break;
-                case SlotOutput.Spawning c:
-                    state = c.Then.State;
-                    break;
-                case SlotOutput.Forked f:
-                    foreach (var branch in f.Branches)
+                foreach (var branch in f.Branches)
+                {
+                    var id = LineageIds.Branch(current.Job.JobId, branch.Name);
+                    if (slots.TryGetValue(id, out var branchSlot))
                     {
-                        var id = LineageIds.Branch(current.Job.JobId, branch.Name);
-                        if (slots.TryGetValue(id, out var branchSlot))
-                        {
-                            Record(branchSlot, new AgentNodeExecution(id, branch.Node, branch.Name));
-                        }
+                        Record(branchSlot, new AgentNodeExecution(id, branch.Node, branch.Name));
                     }
-                    break;
+                }
             }
             if (current.Job.State is JobState.Cancelled or JobState.DeadLettered or JobState.Quarantined
                 && slots.TryGetValue(LineageIds.Rerun(current.Job.JobId), out var rerun))
@@ -399,7 +423,7 @@ internal static class AgentRuns
         }
 
         var last = current.Job;
-        var parentOutput = current.Payload.Parent is { } from ? slots[from].Output : null;
+        var parentOutput = ParentOutputOf(slots, current);
         var delayed = work is SlotWork.RunNode && parentOutput is SlotOutput.Released;
         var (status, reason, wait) = (last.State, current.Output) switch
         {
@@ -449,6 +473,28 @@ internal static class AgentRuns
         }
     }
 
+    /// <summary>The state the run holds after a slot committed <paramref name="output"/>, which was <paramref name="state"/> before it.</summary>
+    private static StateAddress StateAfter(SlotOutput? output, StateAddress state) => output switch
+    {
+        SlotOutput.Continued c => c.State,
+        SlotOutput.Completed c => c.State,
+        SlotOutput.FannedOut f => f.Then.State,
+        SlotOutput.Delayed d => d.Then.State,
+        SlotOutput.Suspended w => w.Then.State,
+        SlotOutput.Proposed p => p.Then.State,
+        SlotOutput.Governed g => g.Then.State,
+        SlotOutput.AwaitingApproval a => a.Then.State,
+        SlotOutput.Spawning c => c.Then.State,
+        _ => state,
+    };
+
+    /// <summary>
+    /// The committed output <paramref name="slot"/> continues from: the one a segment's root carries, else its
+    /// parent's, or null for the run's root or a parent in a purged segment.
+    /// </summary>
+    private static SlotOutput? ParentOutputOf(IReadOnlyDictionary<Guid, RunSlot> slots, RunSlot slot)
+        => slot.Continued ?? (slot.Payload.Parent is { } parent && slots.TryGetValue(parent, out var from) ? from.Output : null);
+
     private static AgentWait HeldBy(HoldReason reason) => new(
         reason switch
         {
@@ -465,8 +511,11 @@ internal static class AgentRuns
             : throw new InvalidOperationException($"Slot {id} continues from a slot that its run does not hold.");
 }
 
-/// <summary>One slot of a run as committed: its job, its payload, and its output when it succeeded with one.</summary>
-internal sealed record RunSlot(JobRecord Job, AgentSlot Payload, SlotOutput? Output);
+/// <summary>
+/// One slot of a run as committed: its job, its payload, its output when it succeeded with one, and, for the root
+/// of a later segment, the output it continues from.
+/// </summary>
+internal sealed record RunSlot(JobRecord Job, AgentSlot Payload, SlotOutput? Output, SlotOutput? Continued = null);
 
 /// <summary>The run index keys BackWave writes at run start. They start with <c>$</c>, so no scope attribute can collide.</summary>
 internal static class ReservedKeys

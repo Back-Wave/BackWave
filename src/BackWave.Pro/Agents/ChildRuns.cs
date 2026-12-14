@@ -132,15 +132,13 @@ internal static class ChildReports
     public static async ValueTask<ChildReportResult> PostAsync(
         IJobStore store, AgentCatalog catalog, Guid child, TimeProvider clock, CancellationToken cancellationToken)
     {
-        if (await store.GetWorkflowAsync(child, cancellationToken).ConfigureAwait(false) is not { } graph
-            || AgentRuns.Root(graph) is not (var root, var seed)
-            || seed.Chain.Count == 0)
+        if (await RunSegments.ReadAsync(store, child, cancellationToken).ConfigureAwait(false) is not { Seed.Chain.Count: > 0 } run)
         {
             return ChildReportResult.Gone;
         }
+        var seed = run.Seed;
         var agent = catalog.Find(seed.Definition);
-        var slots = await AgentClient.SlotsAsync(store, graph, cancellationToken).ConfigureAwait(false);
-        var status = AgentRuns.Project(seed, agent.Definition.StartNode, root.JobId, slots, clock.GetUtcNow(), []);
+        var status = AgentRuns.Project(seed, agent.Definition.StartNode, run.RootId, run.Slots, clock.GetUtcNow(), []);
         if (Of(status, agent) is not { } report)
         {
             return ChildReportResult.NotEnded;
@@ -149,14 +147,15 @@ internal static class ChildReports
         if (report.Outcome == ChildEndKind.Completed)
         {
             var blobs = (IStateBlobStore)store;
-            var state = await AgentSlotRunner.ReadStateAsync(blobs, seed, child, status.State, cancellationToken).ConfigureAwait(false);
-            if (await store.GetWorkflowAsync(parent, cancellationToken).ConfigureAwait(false) is not { } above
+            var state = await AgentSlotRunner.ReadStateAsync(blobs, seed, run.Current, status.State, cancellationToken).ConfigureAwait(false);
+            var segment = await RunSegments.CurrentAsync(store, parent, cancellationToken).ConfigureAwait(false);
+            if (await store.GetWorkflowAsync(segment, cancellationToken).ConfigureAwait(false) is not { } above
                 || AgentRuns.Root(above) is not (_, var parentSeed))
             {
                 return ChildReportResult.Delivered;
             }
             var copy = StateAddress.Of(parentSeed.RunKey, state.Span);
-            if (await blobs.PutStateBlobAsync(parent, copy.Bytes, state, cancellationToken: cancellationToken).ConfigureAwait(false)
+            if (await blobs.PutStateBlobAsync(segment, copy.Bytes, state, cancellationToken: cancellationToken).ConfigureAwait(false)
                 is StateBlobPutResult.WorkflowNotFound)
             {
                 return ChildReportResult.Delivered;
@@ -166,16 +165,17 @@ internal static class ChildReports
         return await DeliverAsync(store, parent, child, report, clock, cancellationToken).ConfigureAwait(false);
     }
 
-    /// <summary>Posts <paramref name="report"/> of child run <paramref name="child"/> to run <paramref name="parent"/>.</summary>
+    /// <summary>Posts <paramref name="report"/> of child run <paramref name="child"/> to the segment run <paramref name="parent"/> goes on in.</summary>
     public static async ValueTask<ChildReportResult> DeliverAsync(
         IJobStore store, Guid parent, Guid child, ChildReport report, TimeProvider clock, CancellationToken cancellationToken)
     {
+        var segment = await RunSegments.CurrentAsync(store, parent, cancellationToken).ConfigureAwait(false);
         var now = clock.GetUtcNow();
         var posted = await ((ISignalInboxStore)store).PostSignalAsync(
             new SignalPost
             {
                 RunId = parent,
-                WorkflowId = parent,
+                WorkflowId = segment,
                 SignalId = LineageIds.Derive(child, "end"),
                 WaitKey = WaitKey(child),
                 DedupeKey = WaitKey(child),
@@ -257,7 +257,8 @@ internal sealed record AgentChildWatch(Guid Child, Guid Parent, int Check, bool 
             result = await ChildReports.DeliverAsync(store, Parent, Child, ChildReports.Purged, clock, cancellationToken).ConfigureAwait(false);
         }
         if (result == ChildReportResult.Delivered || Probe
-            || await store.GetWorkflowAsync(Parent, cancellationToken).ConfigureAwait(false) is not { Status: WorkflowStatus.Running })
+            || await store.GetWorkflowAsync(await RunSegments.CurrentAsync(store, Parent, cancellationToken).ConfigureAwait(false), cancellationToken)
+                .ConfigureAwait(false) is not { Status: WorkflowStatus.Running })
         {
             return;
         }

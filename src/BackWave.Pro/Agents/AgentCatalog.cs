@@ -74,7 +74,8 @@ internal sealed class AgentCatalog
     public RegisteredAgent? Find(Type type) => _byType.GetValueOrDefault(type);
 
     public static bool HasCapabilities(IJobStore store)
-        => store is IStateBlobStore and IRunIndexStore and ISignalInboxStore and IAgentControlStore and IGovernanceAuditStore and IBudgetStore;
+        => store is IStateBlobStore and IRunIndexStore and ISignalInboxStore and IAgentControlStore and IGovernanceAuditStore and IBudgetStore
+            and IRunContinuationStore;
 
     public static InvalidOperationException MissingCapability(IJobStore store)
     {
@@ -86,10 +87,11 @@ internal sealed class AgentCatalog
             store is IAgentControlStore ? null : nameof(IAgentControlStore),
             store is IGovernanceAuditStore ? null : nameof(IGovernanceAuditStore),
             store is IBudgetStore ? null : nameof(IBudgetStore),
+            store is IRunContinuationStore ? null : nameof(IRunContinuationStore),
         ];
         return new(
             $"BackWave Agents needs a store that keeps state blobs, indexes runs, keeps a signal inbox, keeps controls, keeps a governance audit trail, " +
-            $"and keeps budgets, and {store.GetType().Name} does not implement {string.Join(" or ", missing.OfType<string>())}. Use a store that implements all six.");
+            $"keeps budgets, and continues runs, and {store.GetType().Name} does not implement {string.Join(" or ", missing.OfType<string>())}. Use a store that implements all seven.");
     }
 
     private static void RequireIndexValue(string value, string what)

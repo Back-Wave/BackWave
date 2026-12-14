@@ -392,7 +392,8 @@ public sealed class AgentOperator
     public async ValueTask<AgentControlDecision?> ExplainAsync(Guid runId, CancellationToken cancellationToken = default)
     {
         await AuthorizeAsync(null, new AgentOperatorRequest.Explain(runId), cancellationToken).ConfigureAwait(false);
-        if (await _store.GetWorkflowAsync(runId, cancellationToken).ConfigureAwait(false) is not { } graph
+        if (await _store.GetWorkflowAsync(await RunSegments.CurrentAsync(_store, runId, cancellationToken).ConfigureAwait(false), cancellationToken)
+                .ConfigureAwait(false) is not { } graph
             || AgentRuns.Root(graph) is not (_, var seed))
         {
             return null;
@@ -530,9 +531,10 @@ public sealed class AgentOperator
         {
             return AgentBudgetSetResult.Undeclared;
         }
+        var segment = run is { } runId ? await RunSegments.CurrentAsync(_store, runId, cancellationToken).ConfigureAwait(false) : (Guid?)null;
         var now = _clock.GetUtcNow();
         var set = await ((IBudgetStore)_store).SetBudgetAsync(
-            new NewBudget { BudgetKey = key, Mode = request.Mode, Unit = request.Unit, Limit = request.Limit, WorkflowId = run },
+            new NewBudget { BudgetKey = key, Mode = request.Mode, Unit = request.Unit, Limit = request.Limit, WorkflowId = segment },
             AgentControlSweep.BudgetResume(BudgetRules.HoldId(key), Guid.NewGuid(), _catalog.Queue, now), now, cancellationToken: cancellationToken).ConfigureAwait(false);
         switch (set)
         {

@@ -66,7 +66,11 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
         var tags = AgentRuns.Tags(seed);
 
         SlotOutput? parentOutput = null;
-        if (slot.Parent is { } parent)
+        if (slot.Continues is { } continues)
+        {
+            parentOutput = await ReadOutputAtAsync(blobs, seed, workflowId, continues, cancellationToken).ConfigureAwait(false);
+        }
+        else if (slot.Parent is { } parent)
         {
             var read = await context.GetDependencyOutputAsync(parent.ToString("D"), AgentJson.Default.SlotOutput, cancellationToken)
                 .ConfigureAwait(false);
@@ -93,6 +97,11 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
         if (work is SlotWork.Report)
         {
             await ChildReports.PostAsync(store, catalog, seed.RunId, clock, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+        if (work is SlotWork.RollOver rollOver)
+        {
+            await RollOverAsync(store, seed, rawSeed, tags, workflowId, context, slot.Parent!.Value, rollOver.Resume, clock, cancellationToken).ConfigureAwait(false);
             return;
         }
         var nodesBefore = (parentOutput?.Nodes ?? 0)
@@ -360,7 +369,10 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
         }
     }
 
-    /// <summary>Commits a node's step, then appends the one due-now successor when the run goes on.</summary>
+    /// <summary>
+    /// Commits a node's step, then appends the one due-now successor when the run goes on: the slot that rolls the
+    /// run over into a new segment when the segment ran its share of node executions, else the next slot.
+    /// </summary>
     private async ValueTask CommitAndContinueAsync(
         IJobStore store, IStateBlobStore blobs, AgentSeed seed, byte[] rawSeed, JobTags tags, Guid workflowId, JobContext context,
         string node, StateAddress input, NodeStep step, int nodes, TimeProvider clock, CancellationToken cancellationToken)
@@ -369,9 +381,59 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
         if (AgentRuns.AppendsSuccessor(output, isChild: seed.Chain.Count > 0))
         {
             var appendedAt = clock.GetUtcNow();
-            await AppendAsync(
-                store, seed, workflowId, context, [AgentRuns.Successor(context.JobId, rawSeed, catalog.Queue, tags, appendedAt)], appendedAt,
-                cancellationToken).ConfigureAwait(false);
+            var rollsOver = AgentRuns.RollOverDue(
+                output, RunSegments.Ordinal(seed.RunId, workflowId, output.Nodes), catalog.Find(seed.Definition).Limits.NodesPerSegment);
+            var successor = rollsOver
+                ? AgentRuns.RollOverSlot(context.JobId, rawSeed, catalog.Queue, tags, appendedAt)
+                : AgentRuns.Successor(context.JobId, rawSeed, catalog.Queue, tags, appendedAt);
+            await AppendAsync(store, seed, workflowId, context, [successor], appendedAt, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Continues the run in its next segment, with the root slot that does the work <paramref name="resume"/>, the
+    /// committed output of this slot's parent, says comes next. The new segment holds the states that work reads,
+    /// the output it continues from, and the run's index rows; the store moves the run's waiting signals and its
+    /// budgets there. <paramref name="from"/> is the parent slot. A retry after the continue committed finds the segment there and sets the same output. When
+    /// the run was cancelled first, the slot's output becomes the cancel instead.
+    /// </summary>
+    private async ValueTask RollOverAsync(
+        IJobStore store, AgentSeed seed, byte[] rawSeed, JobTags tags, Guid workflowId, JobContext context, Guid from, SlotOutput resume, TimeProvider clock,
+        CancellationToken cancellationToken)
+    {
+        var continuations = store as IRunContinuationStore ?? throw AgentCatalog.MissingCapability(store);
+        var segment = RunSegments.Next(workflowId);
+        var rolled = new SlotOutput.RolledOver(segment, from, resume) { Nodes = resume.Nodes };
+        var bytes = JsonSerializer.SerializeToUtf8Bytes<SlotOutput>(rolled, AgentJson.Default.SlotOutput);
+        var address = StateAddress.Of(seed.RunKey, bytes);
+        var now = clock.GetUtcNow();
+        var continued = await continuations.ContinueRunAsync(
+            new RunContinuation
+            {
+                RunId = seed.RunId,
+                From = workflowId,
+                Segment = new WorkflowDefinition
+                {
+                    WorkflowId = segment,
+                    Name = seed.Definition,
+                    Members = [AgentRuns.SegmentRoot(context.JobId, address, rawSeed, catalog.Queue, tags, now)],
+                },
+                Attributes = AgentRuns.IndexRows(seed),
+                States = [.. AgentRuns.StatesOf(resume).Select(state => state.Bytes)],
+                OutputAddress = address.Bytes,
+                Output = bytes,
+            },
+            now, cancellationToken: cancellationToken).ConfigureAwait(false);
+        switch (continued)
+        {
+            case WorkflowEnqueueResult.Ok or WorkflowEnqueueResult.DuplicateWorkflow:
+                context.SetOutput<SlotOutput>(rolled, AgentJson.Default.SlotOutput);
+                return;
+            case WorkflowEnqueueResult.WorkflowCancelled:
+                await EndCancelledAsync(store, seed, context, now).ConfigureAwait(false);
+                return;
+            default:
+                throw new InvalidOperationException($"Agent run {seed.RunId}: continuing segment {workflowId} in {segment} returned {continued}.");
         }
     }
 
@@ -499,6 +561,11 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
             }
         }
     }
+
+    /// <summary>The committed output stored as a state at <paramref name="address"/>: the one a segment's root continues from.</summary>
+    internal static async ValueTask<SlotOutput> ReadOutputAtAsync(
+        IStateBlobStore blobs, AgentSeed seed, Guid workflowId, StateAddress address, CancellationToken cancellationToken)
+        => JsonSerializer.Deserialize((await ReadStateAsync(blobs, seed, workflowId, address, cancellationToken).ConfigureAwait(false)).Span, AgentJson.Default.SlotOutput)!;
 
     internal static async ValueTask<ReadOnlyMemory<byte>> ReadStateAsync(
         IStateBlobStore blobs, AgentSeed seed, Guid workflowId, StateAddress address, CancellationToken cancellationToken)
