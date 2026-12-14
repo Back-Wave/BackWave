@@ -266,8 +266,9 @@ public sealed class AgentOperator
         var work = AgentRuns.Resolve(executionId, slot, seed, _catalog.Find(seed.Definition).Definition.StartNode, parentOutput, rerunOf);
         var controls = await _controls.ReadControlsAsync(cancellationToken).ConfigureAwait(false);
         var action = (work as SlotWork.Govern)?.ActionId;
-        var lineage = await AgentSlotRunner.LineageAsync(_store, slot with { Reruns = [.. slot.Reruns ?? [], executionId] }, action, cancellationToken)
+        var held = await AgentSlotRunner.HeldChainAsync(_store, rerunId, slot with { Reruns = [.. slot.Reruns ?? [], executionId] }, parentOutput, cancellationToken)
             .ConfigureAwait(false);
+        var lineage = await AgentSlotRunner.LineageAsync(_store, held, action, cancellationToken).ConfigureAwait(false);
         var atRequest = AgentControlRules.Decide(
             ControlPoint.NodeStart, AgentRuns.Subject(seed, rerunId, slot.Parent, passedThrough, action, lineage), controls.Active);
         var now = _clock.GetUtcNow();
@@ -325,7 +326,7 @@ public sealed class AgentOperator
     private async ValueTask<AgentRerunResult> CancelAsync(GovernanceRecord request, Guid executionId, Guid rerunId, CancellationToken cancellationToken)
     {
         var now = _clock.GetUtcNow();
-        var cancel = await _store.CancelJobAsync(executionId, request.Actor!, now, cancellationToken).ConfigureAwait(false);
+        var cancel = await _store.CancelJobAsync(executionId, RerunRules.CancelActor, now, cancellationToken).ConfigureAwait(false);
         await _audit.AppendGovernanceRecordsAsync([AgentGovernance.RerunRequestOutcome(request, cancel.ToString())], now, cancellationToken: cancellationToken)
             .ConfigureAwait(false);
         return new AgentRerunResult(executionId, AgentRerunOutcome.Requested, rerunId);
@@ -395,13 +396,18 @@ public sealed class AgentOperator
         var slot = live is null ? null : JsonSerializer.Deserialize(live.Payload.Span, AgentJson.Default.AgentSlot)!;
         IReadOnlyList<Guid> passedThrough = [];
         Guid? action = null;
+        SlotOutput? parentOutput = null;
         if (slot?.Parent is { } from && await _store.GetJobAsync(from, cancellationToken).ConfigureAwait(false) is { } parentJob)
         {
-            var parentOutput = await AgentSlotRunner.ReadOutputAsync(_store, parentJob, cancellationToken).ConfigureAwait(false);
+            parentOutput = await AgentSlotRunner.ReadOutputAsync(_store, parentJob, cancellationToken).ConfigureAwait(false);
             passedThrough = await AgentSlotRunner.PassedThroughAsync(_store, from, parentOutput, cancellationToken).ConfigureAwait(false);
             action = AgentRuns.ActionOf(from, parentOutput);
         }
-        var lineage = slot is null ? [] : await AgentSlotRunner.LineageAsync(_store, slot, action, cancellationToken).ConfigureAwait(false);
+        var lineage = live is null || slot is null
+            ? []
+            : await AgentSlotRunner.LineageAsync(
+                _store, await AgentSlotRunner.HeldChainAsync(_store, live.JobId, slot, parentOutput, cancellationToken).ConfigureAwait(false), action,
+                cancellationToken).ConfigureAwait(false);
         var controls = await _controls.ReadControlsAsync(cancellationToken).ConfigureAwait(false);
         return AgentControlRules.Decide(
             ControlPoint.NodeStart, AgentRuns.Subject(seed, live?.JobId, slot?.Parent, passedThrough, action, lineage), controls.Active);

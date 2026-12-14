@@ -312,10 +312,26 @@ internal static class AgentRuns
         };
 
     /// <summary>
-    /// The executions that <paramref name="slot"/> runs again as a rerun, and those that <paramref name="action"/>,
-    /// the slot whose effect it decides, runs again.
+    /// The executions that the deciding slot runs again as a rerun: those of each slot of <paramref name="held"/>,
+    /// the deciding slot and the held slots whose work it resumes, and of each slot of <paramref name="proposer"/>,
+    /// the same for the slot that proposed the effect it decides.
     /// </summary>
-    public static IReadOnlyList<Guid> Lineage(AgentSlot slot, AgentSlot? action) => [.. slot.Reruns ?? [], .. action?.Reruns ?? []];
+    public static IReadOnlyList<Guid> Lineage(IEnumerable<AgentSlot> held, IEnumerable<AgentSlot> proposer)
+        => [.. held.Concat(proposer).SelectMany(slot => slot.Reruns ?? [])];
+
+    /// <summary>
+    /// The slots of <paramref name="slot"/>'s run whose work it does: itself and, while its parent held the run
+    /// before doing its work, that parent, nearest first, as <see cref="AgentSlotRunner.HeldChainAsync"/> reads them.
+    /// </summary>
+    private static IEnumerable<AgentSlot> HeldChain(IReadOnlyDictionary<Guid, RunSlot> slots, RunSlot slot)
+    {
+        yield return slot.Payload;
+        while (slot.Payload.Parent is { } parent && slots.TryGetValue(parent, out var held) && held.Output is SlotOutput.Paused)
+        {
+            slot = held;
+            yield return slot.Payload;
+        }
+    }
 
     /// <summary>The Keyed Tags every slot of the run carries: its scope attributes, for display only.</summary>
     public static JobTags Tags(AgentSeed seed) => JobTags.From(seed.Attributes.Select(pair => JobTag.Keyed(pair.Key, pair.Value)));
@@ -451,7 +467,9 @@ internal static class AgentRuns
                 ControlPoint.NodeStart,
                 Subject(
                     seed, last.JobId, current.Payload.Parent, PassedThrough(slots, current.Payload.Parent), (work as SlotWork.Govern)?.ActionId,
-                    Lineage(current.Payload, work is SlotWork.Govern { ActionId: var action } && slots.TryGetValue(action, out var proposer) ? proposer.Payload : null)),
+                    Lineage(
+                        HeldChain(slots, current),
+                        work is SlotWork.Govern { ActionId: var action } && slots.TryGetValue(action, out var proposer) ? HeldChain(slots, proposer) : [])),
                 active)
                 is { } hold)
         {

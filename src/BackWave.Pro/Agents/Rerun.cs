@@ -76,6 +76,13 @@ public enum RerunResolution
 internal static class RerunRules
 {
     /// <summary>
+    /// The actor of the Core cancel a rerun request sends. It is fixed, so the terminal cause of an execution
+    /// cancelled between attempts never reads as <see cref="Driver.NodeEvent.ExecutionCancelled.OperatorCancel"/>,
+    /// whatever the operator is named; the operator is on the request's governance record.
+    /// </summary>
+    public const string CancelActor = "agent-rerun";
+
+    /// <summary>
     /// What a rerun request for <paramref name="target"/>, which does <paramref name="work"/>, does under the
     /// controls as they decide at the node start of its rerun slot, when its lineage was rerun <paramref name="lineage"/> times.
     /// The first that applies wins: a succeeded execution ended first; a cancelled one, or a cancel of the run,
