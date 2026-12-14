@@ -890,7 +890,7 @@ public abstract partial class ConformanceSuite
 
         var failedAt = T0.AddSeconds(5);
         var retryAt = failedAt.AddMinutes(1);
-        Assert.Equal(OutcomeResult.Applied, await store.ReportOutcomeAsync(
+        Assert.Equal(OutcomeResult.Cancelled, await store.ReportOutcomeAsync(
             cancelled.JobId, "w1", 1, new JobOutcome.Failure(retryAt, "boom"), failedAt, failureDetail: "the stack"));
         Assert.Equal(OutcomeResult.Applied, await store.ReportOutcomeAsync(
             retried.JobId, "w1", 1, new JobOutcome.Failure(retryAt, "boom"), failedAt));
@@ -915,7 +915,7 @@ public abstract partial class ConformanceSuite
 
         // A failure the Core would dead-letter ends Cancelled as well.
         Assert.Equal(CancelResult.CancellationRequested, await store.CancelJobAsync(retried.JobId, "operator", retryAt));
-        Assert.Equal(OutcomeResult.Applied, await store.ReportOutcomeAsync(
+        Assert.Equal(OutcomeResult.Cancelled, await store.ReportOutcomeAsync(
             retried.JobId, "w1", 2, new JobOutcome.Failure(null, "fatal"), retryAt));
         var atCeiling = await store.GetJobAsync(retried.JobId);
         Assert.Equal(JobState.Cancelled, atCeiling!.State);
@@ -1235,6 +1235,66 @@ public abstract partial class ConformanceSuite
     }
 
     /// <summary>
+    /// Certifies that the outcome report tells the caller when a pending cancel replaced the failure it
+    /// reported: such a row answers Cancelled, singly and in a batch, so the caller never reports a retry
+    /// or Dead-Letter that did not happen. A failure with no cancel pending, and a cooperative cancel or a
+    /// success on a job with a cancel pending, answer Applied; a stale row answers StaleLease.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_6_Failure_EndedByAPendingCancel_AnswersCancelled()
+    {
+        var store = await CreateStoreAsync();
+        var single = Job();
+        var retry = Job();
+        var deadLetter = Job();
+        var plain = Job();
+        var cooperative = Job();
+        var succeeded = Job();
+        var stale = Job();
+        var all = new[] { single, retry, deadLetter, plain, cooperative, succeeded, stale };
+        foreach (var job in all)
+        {
+            await store.EnqueueAsync(job, now: T0);
+        }
+        Assert.Equal(all.Length, (await ClaimAsync(store, T0)).Count);
+        foreach (var job in new[] { single, retry, deadLetter, cooperative, succeeded })
+        {
+            Assert.Equal(CancelResult.CancellationRequested, await store.CancelJobAsync(job.JobId, "operator", T0));
+        }
+
+        var at = T0.AddSeconds(5);
+        var retryAt = at.AddMinutes(1);
+        Assert.Equal(OutcomeResult.Cancelled, await store.ReportOutcomeAsync(
+            single.JobId, "w1", 1, new JobOutcome.Failure(retryAt, "boom"), at));
+        var results = await store.ReportOutcomesAsync(
+        [
+            new OutcomeReport(retry.JobId, "w1", 1, new JobOutcome.Failure(retryAt, "boom")),
+            new OutcomeReport(deadLetter.JobId, "w1", 1, new JobOutcome.Failure(null, "fatal")),
+            new OutcomeReport(plain.JobId, "w1", 1, new JobOutcome.Failure(retryAt, "boom")),
+            new OutcomeReport(cooperative.JobId, "w1", 1, new JobOutcome.Cancelled("cancelled")),
+            new OutcomeReport(succeeded.JobId, "w1", 1, new JobOutcome.Success()),
+            new OutcomeReport(stale.JobId, "impostor", 1, new JobOutcome.Failure(retryAt, "boom")),
+        ], at);
+
+        Assert.Equal(
+            [
+                (retry.JobId, OutcomeResult.Cancelled),
+                (deadLetter.JobId, OutcomeResult.Cancelled),
+                (plain.JobId, OutcomeResult.Applied),
+                (cooperative.JobId, OutcomeResult.Applied),
+                (succeeded.JobId, OutcomeResult.Applied),
+                (stale.JobId, OutcomeResult.StaleLease),
+            ],
+            results.Select(row => (row.JobId, row.Result)));
+        foreach (var job in new[] { single, retry, deadLetter, cooperative })
+        {
+            Assert.Equal(JobState.Cancelled, (await store.GetJobAsync(job.JobId))!.State);
+        }
+        Assert.Equal(JobState.Scheduled, (await store.GetJobAsync(plain.JobId))!.State);
+        Assert.Equal(JobState.Succeeded, (await store.GetJobAsync(succeeded.JobId))!.State);
+    }
+
+    /// <summary>
     /// Certifies that the batched report applies the pending-cancel rule per row: a failed row whose job
     /// has a cancel requested ends Cancelled, whether the Core asked for a retry or a dead-letter, with its
     /// failure detail on the Cancelled transition and its on-success children cancelled, in a batch with
@@ -1269,10 +1329,12 @@ public abstract partial class ConformanceSuite
             new OutcomeReport(fatal.JobId, "w1", 1, new JobOutcome.Failure(null, "fatal")) { FailureDetail = "fatal stack" },
             new OutcomeReport(retried.JobId, "w1", 1, failure),
         ], failedAt);
-        Assert.All(noChildren, row => Assert.Equal(OutcomeResult.Applied, row.Result));
+        Assert.Equal(
+            [OutcomeResult.Cancelled, OutcomeResult.Cancelled, OutcomeResult.Applied],
+            noChildren.Select(row => row.Result));
         var withChild = await store.ReportOutcomesAsync(
             [new OutcomeReport(parent.JobId, "w1", 1, failure) { FailureDetail = "parent stack" }], failedAt);
-        Assert.Equal(OutcomeResult.Applied, Assert.Single(withChild).Result);
+        Assert.Equal(OutcomeResult.Cancelled, Assert.Single(withChild).Result);
 
         foreach (var (jobId, detail) in new[] { (parent.JobId, "parent stack"), (lone.JobId, "lone stack"), (fatal.JobId, "fatal stack") })
         {

@@ -116,7 +116,9 @@ public interface IJobStore
     /// A <see cref="JobOutcome.Failure"/> on a job with a pending cancel request ends it Cancelled
     /// instead of retrying or dead-lettering it, so the job never runs again: the store MUST read the
     /// request in the same atomic write, clear it, append the Cancelled transition (with the failure
-    /// detail), and resolve the job's dependent latches as a cancel does.
+    /// detail), and resolve the job's dependent latches as a cancel does. It MUST answer
+    /// <see cref="OutcomeResult.Cancelled"/>, not <see cref="OutcomeResult.Applied"/>, so the caller
+    /// reports the cancel and not the retry or Dead-Letter it asked for.
     /// </para>
     /// <para>
     /// <paramref name="failureDetail"/> is optional, write-only diagnostics (the captured exception
@@ -153,7 +155,7 @@ public interface IJobStore
     /// <param name="addedTags">Optional tag delta to union onto the job's tags when the outcome is applied; discarded if the report is fenced out.</param>
     /// <param name="output">Optional result blob persisted only on a success outcome; rejected (never truncated) if it exceeds the store's output cap.</param>
     /// <param name="cancellationToken">Cancels the operation.</param>
-    /// <returns><see cref="OutcomeResult.Applied"/> when the outcome was applied; <see cref="OutcomeResult.StaleLease"/> when the caller no longer held the live lease for this Attempt and nothing changed.</returns>
+    /// <returns><see cref="OutcomeResult.Applied"/> when the outcome was applied; <see cref="OutcomeResult.Cancelled"/> when a failure was applied as a cancel because one was pending; <see cref="OutcomeResult.StaleLease"/> when the caller no longer held the live lease for this Attempt and nothing changed.</returns>
     /// <exception cref="JobOutputTooLargeException">A success outcome carried <paramref name="output"/> larger than the store's output cap; the write is rejected, never truncated.</exception>
     /// <exception cref="JobTagTooLongException"><paramref name="addedTags"/> carried a tag whose key or value exceeds the store's tag length bounds; the write is rejected, never truncated.</exception>
     ValueTask<OutcomeResult> ReportOutcomeAsync(
@@ -167,7 +169,8 @@ public interface IJobStore
     /// Applies a batch of execution outcomes in one operation, returning one result per row in the same
     /// order. Each row carries the full payload of a single <see cref="ReportOutcomeAsync"/> call and is
     /// fenced INDEPENDENTLY by its own <c>(WorkerId, Attempt)</c> pair: a row whose caller still holds the
-    /// live lease for exactly that Attempt is applied and reported <see cref="OutcomeResult.Applied"/>;
+    /// live lease for exactly that Attempt is applied and reported <see cref="OutcomeResult.Applied"/>, or
+    /// <see cref="OutcomeResult.Cancelled"/> when it is a failure a pending cancel ended Cancelled;
     /// any other row changes nothing and is reported <see cref="OutcomeResult.StaleLease"/>. A batch may
     /// freely mix applied and stale rows. The semantics of each row — the failure-detail truncation, the
     /// tag union, the success-only output persistence, and the loud rejection of over-cap output — are
@@ -196,7 +199,7 @@ public interface IJobStore
     /// <param name="batch">The outcome rows to apply, each carrying its own job id, worker id, attempt, outcome, and optional failure detail, tag delta, and output.</param>
     /// <param name="now">The current instant, used for every transition timestamp and any time-dependent decision (the store must not read its own clock).</param>
     /// <param name="cancellationToken">Cancels the operation.</param>
-    /// <returns>One result per input row, in the same order, each pairing the row's job id with whether its outcome was <see cref="OutcomeResult.Applied"/> or fenced out as <see cref="OutcomeResult.StaleLease"/>.</returns>
+    /// <returns>One result per input row, in the same order, each pairing the row's job id with whether its outcome was <see cref="OutcomeResult.Applied"/>, applied as a pending cancel (<see cref="OutcomeResult.Cancelled"/>), or fenced out as <see cref="OutcomeResult.StaleLease"/>.</returns>
     /// <exception cref="JobOutputTooLargeException">A success row carried output larger than the store's output cap; that write is rejected, never truncated. Whether the rows ahead of it in the batch were already applied depends on the store - see the batch-shape rule above.</exception>
     /// <exception cref="JobTagTooLongException">A row's tag delta carried a tag whose key or value exceeds the store's tag length bounds; that write is rejected, never truncated, under the same batch-shape rule as over-cap output.</exception>
     async ValueTask<IReadOnlyList<OutcomeReportResult>> ReportOutcomesAsync(
@@ -1386,7 +1389,7 @@ public sealed record ClaimRequest(
 /// </param>
 public sealed record ClaimResult(IReadOnlyList<JobRecord> Jobs, DateTimeOffset? NextDue);
 
-/// <summary>Whether an outcome report was applied or fenced out by a stale lease.</summary>
+/// <summary>Whether an outcome report was applied, applied as a cancel, or fenced out by a stale lease.</summary>
 public enum OutcomeResult
 {
     /// <summary>The caller held the live lease for this Attempt; the outcome was applied.</summary>
@@ -1394,6 +1397,13 @@ public enum OutcomeResult
 
     /// <summary>The caller no longer held the live lease for this Attempt; nothing changed.</summary>
     StaleLease,
+
+    /// <summary>
+    /// The caller held the live lease for this Attempt and reported a <see cref="JobOutcome.Failure"/>, but
+    /// the job had a cancel pending, so the store ended it Cancelled in place of the retry or Dead-Letter
+    /// the failure asked for. Every other outcome answers <see cref="Applied"/> when it applies.
+    /// </summary>
+    Cancelled,
 }
 
 /// <summary>
@@ -1419,9 +1429,9 @@ public sealed record OutcomeReport(Guid JobId, string WorkerId, int Attempt, Job
     public ReadOnlyMemory<byte>? Output { get; init; }
 }
 
-/// <summary>The per-row result of a batched outcome report: which job the result is for and whether its outcome applied or was fenced out as stale.</summary>
+/// <summary>The per-row result of a batched outcome report: which job the result is for and whether its outcome applied, applied as a pending cancel, or was fenced out as stale.</summary>
 /// <param name="JobId">The id of the job this result is for.</param>
-/// <param name="Result">Whether this row's outcome was <see cref="OutcomeResult.Applied"/> or fenced out as <see cref="OutcomeResult.StaleLease"/>.</param>
+/// <param name="Result">Whether this row's outcome was <see cref="OutcomeResult.Applied"/>, applied as a pending cancel (<see cref="OutcomeResult.Cancelled"/>), or fenced out as <see cref="OutcomeResult.StaleLease"/>.</param>
 public sealed record OutcomeReportResult(Guid JobId, OutcomeResult Result);
 
 /// <summary>
