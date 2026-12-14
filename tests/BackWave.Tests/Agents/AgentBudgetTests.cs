@@ -467,6 +467,25 @@ public sealed class AgentBudgetTests
         Assert.Equal((0L, 0L), (budget.Consumed, budget.Reserved));
     }
 
+    [Theory]
+    [MemberData(nameof(UnreadableBounds))]
+    public async Task AnEffectThatNeedsAnApproval_AndWhoseBoundCannotBeRead_IsDeniedBeforeAnyoneIsAsked(string _, Func<IssueRefund, long?> bound)
+    {
+        var host = new AgentTestHost(governance: g => g
+            .Effect<IssueRefund, RefundReceipt, RefundHandler>()
+            .Policy<IssueRefund>("refund-limit", r => r.Approver is not null ? PolicyDecision.Allow : PolicyDecision.RequireApproval("every refund needs one"))
+            .Spend<IssueRefund, RefundReceipt>(Cents, bound, r => CentsOf(r.Amount)));
+
+        var runId = await host.Agents.StartAsync<RefundAgent, RefundState>(Refund500);
+        await host.DrainAsync();
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Completed, run.Status);
+        Assert.StartsWith("denied: ", OutcomeOf(run));
+        var decision = Assert.Single(await RecordsAsync(host, runId, GovernanceRecordKind.EffectDecision));
+        Assert.Equal((GovernanceDecision.Deny, "budget-bound-unreadable"), (decision.Decision!.Value, decision.ReasonCode!));
+    }
+
     [Fact]
     public async Task AnAttemptThatEndsBetweenItsReservationAndTheDispatch_ReleasesTheReservation_SoItsRetryFits()
     {
