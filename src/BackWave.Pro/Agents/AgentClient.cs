@@ -122,9 +122,9 @@ public interface IAgentClient
     /// it, and the run waits for another answer until the same deadline. The approval allows the dispatch of
     /// that action only. Each approver answers once: a repeat of the same answer is harmless, also after the run
     /// took it, and another answer by the same approver conflicts. An answer after the run decided the action,
-    /// or after the deadline, is <see cref="AgentApprovalResult.TooLate"/> and is not kept, and once the run
-    /// decides the action, the answers it did not take expire. The controls are read fresh, and only a cancel
-    /// refuses the answer.
+    /// or after the deadline, is <see cref="AgentApprovalResult.TooLate"/>: it is never taken, and expires when
+    /// the run decides the action. Once the run decides the action, the answers it did not take expire. The
+    /// controls are read fresh, and only a cancel refuses the answer.
     /// </summary>
     /// <param name="runId">The run that waits.</param>
     /// <param name="actionHash">The action hash of the approval the run waits on, 64 lower-case hex characters.</param>
@@ -197,7 +197,7 @@ public enum AgentApprovalResult
 
     /// <summary>
     /// The run's wait for this approval ended before the answer could count: the run decided the effect, or
-    /// the deadline passed. The run never takes the answer, and it is not kept.
+    /// the deadline passed. The answer is never taken, and expires when the run decides the action.
     /// </summary>
     TooLate,
 }
@@ -542,7 +542,8 @@ internal sealed class AgentClient(
     {
         ArgumentNullException.ThrowIfNull(signal);
         ArgumentNullException.ThrowIfNull(dedupeKey);
-        if (ReservedSignalNames.Refusal<TSignal>() is { } refusal)
+        var name = TSignal.SignalName;
+        if (ReservedSignalNames.Refusal(typeof(TSignal), name) is { } refusal)
         {
             throw new InvalidOperationException(refusal);
         }
@@ -572,7 +573,7 @@ internal sealed class AgentClient(
             return AgentSignalResult.Refused;
         }
         if (catalog.CheckSignal is { } check
-            && !await check(new AgentSignalRequest(runId, TSignal.SignalName, dedupeKey, sender), cancellationToken).ConfigureAwait(false))
+            && !await check(new AgentSignalRequest(runId, name, dedupeKey, sender), cancellationToken).ConfigureAwait(false))
         {
             return AgentSignalResult.Rejected;
         }
@@ -583,7 +584,7 @@ internal sealed class AgentClient(
                 RunId = runId,
                 WorkflowId = segment,
                 SignalId = entropy.NewSignalId(),
-                WaitKey = TSignal.SignalName,
+                WaitKey = name,
                 DedupeKey = dedupeKey,
                 Payload = payload,
                 Sender = sender,
@@ -628,7 +629,8 @@ internal sealed class AgentClient(
     /// approver's check reads the pending effect from the output of the slot that asked. The dedupe key names
     /// the approver, so each approver answers once. The run's decisions and the approver's earlier answer are
     /// read before the post, and again after it, so an answer whose post raced the run's decision of the
-    /// action is reported TooLate and expired.
+    /// action is reported TooLate, and the answers up to it expire. An answer to a round that a retry of the
+    /// decision opened since comes after it and stays.
     /// </summary>
     private async ValueTask<AgentApprovalResult> AnswerAsync(
         Guid runId, string actionHash, string approver, string? reason, CancellationToken cancellationToken)
@@ -661,7 +663,7 @@ internal sealed class AgentClient(
             stage, awaiting?.Deadline, clock.GetUtcNow(), await EarlierAnswerAsync().ConfigureAwait(false), approved: reason is null, reason);
         if (settled is not null || awaiting is null)
         {
-            return await SettleAsync(settled ?? AgentApprovalResult.NotPending, stage).ConfigureAwait(false);
+            return settled ?? AgentApprovalResult.NotPending;
         }
         var controls = await ((IAgentControlStore)store).ReadControlsAsync(cancellationToken).ConfigureAwait(false);
         if (AgentControlRules.Decide(ControlPoint.SignalAccept, AgentRuns.Subject(seed, null, null), controls.Active).Mode == AgentControlMode.Cancel)
@@ -698,10 +700,14 @@ internal sealed class AgentClient(
         if (posted is SignalPostResult.Posted or SignalPostResult.AlreadyPresent)
         {
             var after = Approvals.StageOf(await RunDecisionsAsync(runId, cancellationToken).ConfigureAwait(false), actionHash);
-            if (Approvals.Settled(after, awaiting.Deadline, clock.GetUtcNow(), await EarlierAnswerAsync().ConfigureAwait(false), reason is null, reason)
-                is AgentApprovalResult.TooLate)
+            var mine = await EarlierAnswerAsync().ConfigureAwait(false);
+            if (Approvals.Settled(after, awaiting.Deadline, clock.GetUtcNow(), mine, reason is null, reason) is AgentApprovalResult.TooLate)
             {
-                return await SettleAsync(AgentApprovalResult.TooLate, after).ConfigureAwait(false);
+                if (after is ApprovalStage.Decided && mine is not null)
+                {
+                    await inbox.ExpireSignalsAsync(runId, key, mine.Sequence, clock.GetUtcNow(), cancellationToken: cancellationToken).ConfigureAwait(false);
+                }
+                return AgentApprovalResult.TooLate;
             }
         }
         return posted switch
@@ -715,16 +721,7 @@ internal sealed class AgentClient(
         };
 
         async ValueTask<InboxSignal?> EarlierAnswerAsync()
-            => (await inbox.ListSignalsAsync(runId, cancellationToken).ConfigureAwait(false)).LastOrDefault(s => s.DedupeKey == dedupeKey);
-
-        async ValueTask<AgentApprovalResult> SettleAsync(AgentApprovalResult result, ApprovalStage at)
-        {
-            if (result == AgentApprovalResult.TooLate && at is ApprovalStage.Decided)
-            {
-                await inbox.ExpireSignalsAsync(runId, key, long.MaxValue, clock.GetUtcNow(), cancellationToken: cancellationToken).ConfigureAwait(false);
-            }
-            return result;
-        }
+            => (await inbox.ListRunSignalsAsync(runId, cancellationToken).ConfigureAwait(false)).LastOrDefault(s => s.DedupeKey == dedupeKey);
     }
 
     /// <summary>

@@ -199,11 +199,12 @@ public abstract class NodeResult<TState>
             {
                 throw new InvalidNodeResultException($"A signal timeout is zero or more, not {timeout}.", nameof(timeout));
             }
-            if (ReservedSignalNames.Refusal<TSignal>() is { } refusal)
+            var name = TSignal.SignalName;
+            if (ReservedSignalNames.Refusal(typeof(TSignal), name) is { } refusal)
             {
                 throw new InvalidNodeResultException(refusal);
             }
-            return new Suspend(TSignal.SignalName, state, timeout);
+            return new Suspend(name, state, timeout);
         }
 
         internal DateTimeOffset? DeadlineAt(DateTimeOffset now)

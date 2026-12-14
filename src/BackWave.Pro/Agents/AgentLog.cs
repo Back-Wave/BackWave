@@ -55,4 +55,8 @@ internal static partial class AgentLog
     [LoggerMessage(EventId = 3112, Level = LogLevel.Warning,
         Message = "BackWave Agents run {RunId} freed budget but could not resume the runs that budget holds; they resume at its next settle or change.")]
     internal static partial void BudgetResumeFailed(ILogger logger, Exception exception, Guid runId);
+
+    [LoggerMessage(EventId = 3113, Level = LogLevel.Warning,
+        Message = "BackWave Agents run {RunId} decided an effect it waited to have approved but could not expire the answers it did not take; they expire at their retention.")]
+    internal static partial void UnusedAnswersNotExpired(ILogger logger, Exception exception, Guid runId);
 }

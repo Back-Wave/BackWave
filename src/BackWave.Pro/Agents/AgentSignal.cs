@@ -44,13 +44,13 @@ internal static class ReservedSignalNames
     public static string? PrefixOf(string name) => Prefixes.FirstOrDefault(prefix => name.StartsWith(prefix, StringComparison.Ordinal));
 
     /// <summary>
-    /// Why <typeparamref name="TSignal"/> cannot be sent or waited for, or null when its name is not reserved. A
-    /// waiting slot reads a signal under a reserved name as an approval or a child's end, without the sender check.
+    /// Why <paramref name="signal"/>, named <paramref name="name"/>, cannot be sent or waited for, or null when the
+    /// name is not reserved. A waiting slot reads a signal under a reserved name as an approval or a child's end,
+    /// without the sender check.
     /// </summary>
-    public static string? Refusal<TSignal>()
-        where TSignal : IAgentSignal
-        => PrefixOf(TSignal.SignalName) is { } prefix
-            ? $"Signal {typeof(TSignal).Name} is named '{TSignal.SignalName}', and a name that starts with '{prefix}' is reserved for BackWave Agents' own signals."
+    public static string? Refusal(Type signal, string name)
+        => PrefixOf(name) is { } prefix
+            ? $"Signal {signal.Name} is named '{name}', and a name that starts with '{prefix}' is reserved for BackWave Agents' own signals."
             : null;
 }
 
