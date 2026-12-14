@@ -12,6 +12,7 @@ public sealed class AgentAuditExportTests
 {
     private static readonly DateTimeOffset T0 = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
     private static readonly TimeSpan Retention = TimeSpan.FromDays(400);
+    private static readonly byte[] Detail = [0x7B, 0x7D];
 
     private static GovernanceRecord Record() => new()
     {
@@ -19,6 +20,7 @@ public sealed class AgentAuditExportTests
         Kind = GovernanceRecordKind.GrantChange,
         ActorKind = GovernanceActorKind.Application,
         Actor = "alice",
+        Detail = Detail,
     };
 
     private static async Task<GovernanceRecord[]> AppendAsync(IGovernanceAuditStore store, int count)
@@ -58,6 +60,26 @@ public sealed class AgentAuditExportTests
         Assert.All(host.Siem.Batches, batch => Assert.InRange(batch.Count, 1, 7));
         var exporter = Assert.Single(await host.Operator.ListGovernanceExportersAsync());
         Assert.Equal(("siem", host.Siem.Exported.Last().Sequence), (exporter.ExporterId, exporter.Cursor));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AnExporter_GetsTheProtectedDetail_OnlyWhenItsRegistrationOptsIn(bool includeDetail)
+    {
+        await using var host = new ExportHost(agents =>
+        {
+            agents.AddAuditExporter<SiemExporter>("siem", includeDetail);
+            agents.AddAuditExporter<ArchiveExporter>("archive");
+        });
+        await AppendAsync(host.Store, 3);
+
+        await host.StartAsync();
+        await WaitUntilAsync(() => host.Siem.Exported.Count == 3 && host.Archive.Exported.Count == 3, "both sinks hold 3 records");
+
+        Assert.All(host.Siem.Exported, row => Assert.Equal(includeDetail ? Detail : null, row.Record.Detail));
+        Assert.All(host.Archive.Exported, row => Assert.Null(row.Record.Detail));
+        Assert.All(await host.Store.ListGovernanceRecordsAsync(new GovernanceRecordQuery()), row => Assert.Equal(Detail, row.Record.Detail));
     }
 
     [Fact]

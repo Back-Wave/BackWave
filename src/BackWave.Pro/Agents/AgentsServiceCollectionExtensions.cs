@@ -183,9 +183,16 @@ public sealed class AgentsBuilder
     /// The exporter's lasting name, at most 256 characters. Its cursor is stored under it, so a new name starts
     /// from the first record that is still kept.
     /// </param>
+    /// <param name="includeDetail">
+    /// Whether the sink gets each record's protected <see cref="GovernanceRecord.Detail"/>, which holds
+    /// parameters, policy traces, and free-text reasons. Defaults to false: the sink gets every record with
+    /// <see cref="GovernanceRecord.Detail"/> null. Set it to true only for a sink that may hold what
+    /// <see cref="GovernanceAccess.ViewSensitiveData"/> guards.
+    /// </param>
     /// <returns>This builder.</returns>
     /// <exception cref="ArgumentException"><paramref name="exporterId"/> is empty, or another exporter of this host has it.</exception>
-    public AgentsBuilder AddAuditExporter<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TExporter>(string exporterId)
+    public AgentsBuilder AddAuditExporter<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TExporter>(
+        string exporterId, bool includeDetail = false)
         where TExporter : class, IGovernanceAuditExporter
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(exporterId);
