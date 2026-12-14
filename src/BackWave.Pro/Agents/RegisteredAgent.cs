@@ -124,8 +124,9 @@ internal sealed class RegisteredAgent<TState>(AgentDefinition<TState> definition
         NodeResult<TState>.Complete c => new NodeStep.Complete(Serialize(c.State)),
         NodeResult<TState>.Fail f => new NodeStep.Fail(f.Reason),
         NodeResult<TState>.Suspend s => new NodeStep.Suspend(s.WaitKey, s.DeadlineAt(now), Serialize(s.State)),
-        NodeResult<TState>.StartChild => throw NotYet("StartChild"),
-        NodeResult<TState>.Effect => throw NotYet("Effect"),
+        NodeResult<TState>.StartChild => throw NotYet(
+            "StartChild", "Child runs", "start a separate run with IAgentClient.StartAsync, which a node can take through its agent's constructor"),
+        NodeResult<TState>.Effect => throw NotYet("Effect", "Governed effects", "call the service from the node"),
         null => throw new InvalidOperationException($"A node of agent '{definition.Name}' returned null."),
         _ => throw new InvalidOperationException($"Unknown node result {result.GetType().Name}."),
     };
@@ -142,6 +143,6 @@ internal sealed class RegisteredAgent<TState>(AgentDefinition<TState> definition
         _ => throw new InvalidOperationException($"Unknown branch result {result.GetType().Name}."),
     };
 
-    private static NotSupportedException NotYet(string result)
-        => new($"NodeResult.{result} is not supported yet.");
+    private static NotSupportedException NotYet(string result, string feature, string meanwhile)
+        => new($"NodeResult.{result} is not supported yet. {feature} come in a later release of BackWave Agents. Until then, {meanwhile}.");
 }
