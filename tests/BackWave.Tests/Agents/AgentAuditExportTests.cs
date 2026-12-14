@@ -287,6 +287,44 @@ public sealed class AgentAuditExportTests
         }));
     }
 
+    [Theory]
+    [InlineData(nameof(GovernanceExportOptions.PollInterval))]
+    [InlineData(nameof(GovernanceExportOptions.Timeout))]
+    [InlineData(nameof(GovernanceExportOptions.LeaseDuration))]
+    public void AnExportOptionOverItsCeiling_IsRejected(string option)
+    {
+        var error = Assert.Throws<ArgumentOutOfRangeException>(() => new ServiceCollection().UseAgents(agents =>
+        {
+            var export = agents.AuditExport;
+            switch (option)
+            {
+                case nameof(GovernanceExportOptions.PollInterval):
+                    export.PollInterval = TimeSpan.FromDays(50);
+                    break;
+                case nameof(GovernanceExportOptions.Timeout):
+                    export.Timeout = TimeSpan.FromHours(1) + TimeSpan.FromTicks(1);
+                    export.LeaseDuration = TimeSpan.FromHours(2);
+                    break;
+                default:
+                    export.LeaseDuration = TimeSpan.MaxValue;
+                    break;
+            }
+            agents.AddAuditExporter<SiemExporter>("siem");
+        }));
+
+        Assert.Equal(option, error.ParamName);
+    }
+
+    [Fact]
+    public void ExportOptionsAtTheirCeilings_AreAccepted()
+        => new ServiceCollection().UseAgents(agents =>
+        {
+            agents.AuditExport.PollInterval = GovernanceExportOptions.MaxPollInterval;
+            agents.AuditExport.Timeout = GovernanceExportOptions.MaxTimeout;
+            agents.AuditExport.LeaseDuration = GovernanceExportOptions.MaxLeaseDuration;
+            agents.AddAuditExporter<SiemExporter>("siem");
+        });
+
     private static void AllowEverything(AgentControlGates gates)
     {
         AgentTestHost.AllowEverything(gates);

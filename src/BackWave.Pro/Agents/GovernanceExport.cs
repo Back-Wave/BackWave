@@ -46,6 +46,12 @@ public sealed class GovernanceExportOptions
     /// </summary>
     public TimeSpan LeaseDuration { get; set; } = TimeSpan.FromMinutes(2);
 
+    internal static readonly TimeSpan MaxPollInterval = TimeSpan.FromHours(1);
+
+    internal static readonly TimeSpan MaxTimeout = TimeSpan.FromHours(1);
+
+    internal static readonly TimeSpan MaxLeaseDuration = TimeSpan.FromDays(1);
+
     internal void Validate()
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(BatchSize, 1, nameof(BatchSize));
