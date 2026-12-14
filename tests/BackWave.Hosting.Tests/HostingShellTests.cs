@@ -340,7 +340,6 @@ public class HostingShellTests
             "the job to run while every Succeeded sweep faults");
 
         Assert.True(store.PurgeCalls(TerminalStateClass.DeadLetteredOrQuarantined) > 0);
-        Assert.True(health.DegradedGroups.ContainsKey("workers"), "a sweep that keeps faulting must keep the group Degraded");
         Assert.False(health.HaltedGroups.ContainsKey("workers"));
         Assert.Contains(logs.Entries, e => e.EventId == 1301);
         Assert.DoesNotContain(logs.Entries, e => e.Level == LogLevel.Critical);

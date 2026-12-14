@@ -225,10 +225,11 @@ internal sealed class WorkerGroupService(
     // <summary>
     // The classification boundary (ADR-0007 amendment): a transient store fault retries, an
     // invariant violation (and anything unclassifiable) fail-stops, unless UnclassifiedStoreFaults
-    // lets a store-raised fault degrade instead. Both adapters surface
-    // provider-transient conditions — connection reset, failover, deadlock victim, command
-    // timeout — through <see cref="DbException.IsTransient"/>, so that one flag plus
-    // <see cref="TimeoutException"/> is the whole transient set.
+    // lets a store-raised fault degrade instead. A provider surfaces most transient conditions -
+    // connection reset, failover, command timeout - through <see cref="DbException.IsTransient"/>, so
+    // that flag plus <see cref="TimeoutException"/> is the common set. The store's own
+    // <see cref="IStoreFaultClassifier"/> adds what its provider leaves out, such as a SQL Server
+    // deadlock victim.
     // </summary>
     private bool IsTransientStoreFault(Exception exception) => exception switch
     {
@@ -452,9 +453,19 @@ internal sealed class WorkerGroupService(
                         };
                         foreach (var command in commands)
                         {
-                            await ExecuteAsync(command, events.Writer, stoppingToken).ConfigureAwait(false);
+                            try
+                            {
+                                await ExecuteAsync(command, events.Writer, stoppingToken).ConfigureAwait(false);
+                                reached |= command is not (Command.ClaimBatch or Command.ReportOutcomeBatch);
+                            }
+                            catch (Exception exception) when (command is Command.PurgeTerminal && IsTransientStoreFault(exception))
+                            {
+                                // The next maintenance pass sweeps again, so a lost sweep costs neither the
+                                // other sweep nor the claim behind it.
+                                BackWaveLog.StoreFaultTransientRetry(logger, options.Name, exception);
+                                health.ReportDegraded(options.Name, _workerId, exception, _clock.GetUtcNow());
+                            }
                             issued++;
-                            reached |= command is not (Command.ClaimBatch or Command.ReportOutcomeBatch);
                         }
                     }
                     catch
