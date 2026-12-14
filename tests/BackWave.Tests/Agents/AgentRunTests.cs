@@ -275,6 +275,67 @@ public sealed class AgentRunTests
     }
 
     [Fact]
+    public async Task ARolledBackStart_LeavesNoStateBlob_NoIndexRow_AndNoSlot()
+    {
+        var entropy = new FixedEntropy();
+        var host = new AgentTestHost(entropy);
+        var address = StateAddress.Of(entropy.RunKey, JsonSerializer.SerializeToUtf8Bytes(Objective, AgentTestJson.Default.ResearchState));
+        var blobs = (IStateBlobStore)host.Harness.Store;
+
+        using (var rolledBack = host.Harness.BeginTransaction())
+        {
+            await host.Agents.StartAsync<ResearchAgent, ResearchState>(Objective, transaction: rolledBack);
+            await rolledBack.RollbackAsync();
+        }
+
+        Assert.Null(await blobs.GetStateBlobAsync(entropy.RunId, address.Bytes));
+        Assert.Empty(await host.Harness.Store.FindRunsAsync(ReservedKeys.All, "*", null, 10));
+        Assert.Null(await host.Harness.Store.GetWorkflowAsync(entropy.RunId));
+        Assert.Null(await host.Harness.Store.GetJobAsync(entropy.RootSlotId));
+        var runId = await host.Agents.StartAsync<ResearchAgent, ResearchState>(Objective);
+        Assert.Equal(entropy.RunId, runId);
+        Assert.NotNull(await blobs.GetStateBlobAsync(runId, address.Bytes));
+    }
+
+    [Fact]
+    public async Task ACancelThatCommitsWhileTheStartsTransactionIsOpen_StillEndsTheRun_BeforeANodeRuns()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var acme = new AgentStartOptions { Attributes = ScopeAttributes.Empty.With("tenant", "acme") };
+
+        Guid runId;
+        using (var transaction = host.Harness.BeginTransaction())
+        {
+            runId = await host.Agents.StartAsync<ResearchAgent, ResearchState>(Objective, acme, transaction);
+            await host.Operator.ApplyControlAsync(new AgentControlRequest
+            {
+                Verb = ControlVerb.Cancel, Scope = AgentControlScope.Attribute("tenant", "acme"), Actor = "alice", Reason = "incident",
+            });
+            await host.Harness.RunDueAsync();
+            await transaction.CommitAsync();
+        }
+        await host.DrainAsync();
+
+        Assert.Equal(AgentRunStatus.Cancelled, (await host.Agents.GetRunAsync(runId))!.Status);
+        Assert.Empty(host.Log.Runs);
+    }
+
+    [Fact]
+    public async Task AStartInATransaction_OnAStoreThatCannotEnlist_ThrowsNotSupported_AndStoresNothing()
+    {
+        var host = new AgentTestHost();
+        var store = new AgentHoldTests.HookedHoldStore(host.Harness.Store) { Transactional = false };
+        var agents = new BackWaveClient(store, host.Registry, host.Harness.Client.Clock).Agents(host.Services);
+
+        using var transaction = host.Harness.BeginTransaction();
+        await Assert.ThrowsAsync<NotSupportedException>(
+            () => agents.StartAsync<ResearchAgent, ResearchState>(Objective, transaction: transaction).AsTask());
+        await transaction.CommitAsync();
+
+        Assert.Empty(await host.Harness.Store.FindRunsAsync(ReservedKeys.All, "*", null, 10));
+    }
+
+    [Fact]
     public async Task GetRun_IsRunningWhileASlotIsDue_AndWaitReturnsTheFinalRun()
     {
         var host = new AgentTestHost();
