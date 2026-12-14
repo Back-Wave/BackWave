@@ -100,6 +100,9 @@ public sealed class EffectLedger
     /// <summary>Runs after each refund is done, before the dispatch returns.</summary>
     public Action? AfterRefund { get; set; }
 
+    /// <summary>Runs as each refund handler is created, before a failure that <see cref="CreateFailuresLeft"/> plants.</summary>
+    public Action? BeforeCreate { get; set; }
+
     public IReadOnlyList<(string Key, Guid Execution, int Attempt)> Calls
     {
         get
@@ -153,6 +156,7 @@ public sealed class EffectLedger
 
     public void Created()
     {
+        BeforeCreate?.Invoke();
         lock (_gate)
         {
             if (CreateFailuresLeft > 0)

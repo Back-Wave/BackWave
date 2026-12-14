@@ -327,6 +327,32 @@ public sealed class AgentBudgetTests
     }
 
     [Fact]
+    public async Task AReleaseThatFreesBudget_ResumesTheRunItHeld()
+    {
+        var host = new AgentTestHost(governance: Spending(budgets: g => g.Budget(AgentBudgetScope.Global, Cents, BudgetMode.Hard, 6_000)));
+        var released = await host.Agents.StartAsync<RefundAgent, RefundState>(Refund40);
+        var held = await host.Agents.StartAsync<RefundAgent, RefundState>(new RefundState("order-8", 30m));
+        await RunSlotAsync(host, "propose-worker", released);
+        await RunSlotAsync(host, "propose-worker", held);
+        AgentRun? whileReserved = null;
+        host.Ledger.CreateFailuresLeft = 1;
+        host.Ledger.BeforeCreate = () =>
+        {
+            host.Ledger.BeforeCreate = null;
+            RunSlotAsync(host, "held-worker", held).GetAwaiter().GetResult();
+            whileReserved = host.Agents.GetRunAsync(held).AsTask().GetAwaiter().GetResult();
+        };
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => host.RunAttemptWithoutOutcomeAsync("releasing-worker"));
+        await host.Harness.RunDueAsync();
+
+        Assert.Equal(AgentWaitReason.BudgetExhausted, whileReserved!.Wait!.Reason);
+        Assert.Equal("succeeded refund-1", OutcomeOf((await host.Agents.GetRunAsync(held))!));
+        var budget = (await BudgetAsync(host, BudgetRules.Key("$all", "*", Cents)))!;
+        Assert.Equal((3_000L, 0L), (budget.Consumed, budget.Reserved));
+    }
+
+    [Fact]
     public async Task AJoinHeldAtItsStart_CountsItsBranchesOnce_WhenTheLiftResumesIt()
     {
         var entropy = new FixedEntropy();
