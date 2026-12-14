@@ -47,8 +47,10 @@ public interface IBudgetStore
     /// <see cref="BudgetReserveResult.AlreadyReserved"/> when a reservation with this id exists, in any state;
     /// then, for a decision, the result for each outcome of
     /// <see cref="IGovernanceAuditStore.RecordDecisionAsync"/> other than <see cref="GovernanceWriteResult.Recorded"/>,
-    /// which writes nothing: <see cref="BudgetReserveResult.AlreadyReserved"/> when its record exists and
-    /// <see cref="BudgetReserveResult.EpochMoved"/> when its control epoch moved;
+    /// which writes nothing: <see cref="BudgetReserveResult.AlreadyReserved"/> when its record exists,
+    /// <see cref="BudgetReserveResult.EpochMoved"/> when its control epoch moved, and
+    /// <see cref="BudgetReserveResult.ApprovalUsed"/> when it names an approval that a decision of another
+    /// action names, recorded or funded;
     /// <see cref="BudgetReserveResult.Denied"/> for the first line, in key order, that does not fit; else
     /// <see cref="BudgetReserveResult.Reserved"/>. A store whose decision write gains an outcome also gains its
     /// result here, and never reserves for it.
@@ -264,6 +266,7 @@ public abstract record BudgetReserveResult
         GovernanceWriteResult.AlreadyRecorded => new AlreadyReserved(),
         GovernanceWriteResult.AttemptNotLive => new AttemptNotLive(),
         GovernanceWriteResult.EpochMoved => new EpochMoved(),
+        GovernanceWriteResult.ApprovalUsed => new ApprovalUsed(),
         _ => throw new InvalidOperationException($"A reservation's decision write would return {decided}, and a reservation has no result for it."),
     };
 }

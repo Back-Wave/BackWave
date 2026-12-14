@@ -129,6 +129,7 @@ internal sealed partial class AgentSlotRunner
                 BudgetReserveResult.AlreadyReserved => GovernanceWriteResult.AlreadyRecorded,
                 BudgetReserveResult.AttemptNotLive => GovernanceWriteResult.AttemptNotLive,
                 BudgetReserveResult.EpochMoved => GovernanceWriteResult.EpochMoved,
+                BudgetReserveResult.ApprovalUsed => GovernanceWriteResult.ApprovalUsed,
                 _ => await audit.RecordDecisionAsync(decision, decidedAt, cancellationToken: cancellationToken).ConfigureAwait(false),
             };
             if (written == GovernanceWriteResult.Recorded)
