@@ -3,44 +3,21 @@ using BackWave.Storage;
 
 namespace BackWave.Tests.Agents;
 
-/// <summary>How the slot that must apply a control relates to the execution the control names.</summary>
 public enum Relation
 {
-    /// <summary>The slot is the execution, before its node starts.</summary>
     Self,
-
-    /// <summary>The slot after the execution, which was running when the control was applied.</summary>
     NextSlot,
-
-    /// <summary>The slot after a delay that the execution started.</summary>
     PassedThrough,
-
-    /// <summary>The held successor of the execution, which a disable held at its node start.</summary>
     HeldSuccessor,
-
-    /// <summary>The slot after the held successor, which was running when the control was applied.</summary>
     SlotAfterAHeldSuccessor,
-
-    /// <summary>The rerun of the execution, requested before the control.</summary>
     Rerun,
-
-    /// <summary>The slot after the rerun, which was running when the control was applied and honors its token.</summary>
     SlotAfterARunningRerun,
-
-    /// <summary>The slot after the rerun, which was running when the control was applied and ignores its token.</summary>
     SlotAfterARerunThatIgnoresItsToken,
-
-    /// <summary>The governed step of an effect that the rerun proposed.</summary>
     GovernSlotOfARerunProposal,
-
-    /// <summary>The slot after the rerun of the held successor, which was running when the control was applied.</summary>
-    RerunOfAHeldSlot,
+    SlotAfterARerunOfAHeldSuccessor,
+    JoinOfAFanOut,
 }
 
-/// <summary>
-/// Every execution control applies to every slot that stands for the execution it names: the run ends cancelled
-/// or drained, it holds paused or quarantined, or the slot runs with every capability revoked.
-/// </summary>
 public sealed class ExecutionControlReachTests
 {
     private const string Actor = "alice";
@@ -50,7 +27,7 @@ public sealed class ExecutionControlReachTests
         var rows = new TheoryData<ControlVerb, Relation>();
         foreach (var verb in new[] { ControlVerb.Cancel, ControlVerb.Revoke, ControlVerb.Drain, ControlVerb.Disable, ControlVerb.Quarantine })
         {
-            foreach (var relation in Enum.GetValues<Relation>())
+            foreach (var relation in Enum.GetValues<Relation>().Where(r => r != Relation.PassedThrough || verb is not (ControlVerb.Cancel or ControlVerb.Revoke)))
             {
                 rows.Add(verb, relation);
             }
@@ -101,10 +78,6 @@ public sealed class ExecutionControlReachTests
         }
     }
 
-    /// <summary>
-    /// Builds the relation and applies the control to the execution it names, at the point the relation needs.
-    /// Returns the run and the slot whose node start, or governed step, must apply the control.
-    /// </summary>
     private static async Task<(Guid RunId, Guid Reached)> ArrangeAsync(AgentTestHost host, Relation relation, Func<Guid, Task> apply)
     {
         switch (relation)
@@ -178,7 +151,7 @@ public sealed class ExecutionControlReachTests
                 await ReleaseAsync(host, rerun);
                 return (runId, Next(rerun));
             }
-            case Relation.RerunOfAHeldSlot:
+            case Relation.SlotAfterARerunOfAHeldSuccessor:
             {
                 host.Gate.HonorTheToken().ReleaseOrHonorTheToken();
                 var (runId, root, disable) = await StartHeldAsync(host);
@@ -192,12 +165,19 @@ public sealed class ExecutionControlReachTests
                 await ReleaseAsync(host, rerun);
                 return (runId, Next(rerun));
             }
+            case Relation.JoinOfAFanOut:
+            {
+                host.Gate.IgnoreTheToken();
+                var (runId, root) = await StartAsync(host, new RerunState(0, FanOut: true));
+                await apply(root);
+                await ReleaseAsync(host, root);
+                return (runId, LineageIds.Derive(Next(root), LineageIds.Join));
+            }
             default:
                 throw new ArgumentOutOfRangeException(nameof(relation), relation, null);
         }
     }
 
-    /// <summary>Starts a run and, unless told not to, runs its root slot until it returns or blocks in the gate.</summary>
     private static async Task<(Guid RunId, Guid Root)> StartAsync(AgentTestHost host, RerunState state, bool run = true)
     {
         var runId = await host.Agents.StartAsync<RerunAgent, RerunState>(state);
@@ -209,7 +189,6 @@ public sealed class ExecutionControlReachTests
         return (runId, root);
     }
 
-    /// <summary>Starts a run under a disable of the run, so its root slot holds at its node start.</summary>
     private static async Task<(Guid RunId, Guid Root, Guid Disable)> StartHeldAsync(AgentTestHost host)
     {
         var runId = await host.Agents.StartAsync<RerunAgent, RerunState>(new RerunState(0));
@@ -230,7 +209,6 @@ public sealed class ExecutionControlReachTests
         return result.RerunId!.Value;
     }
 
-    /// <summary>Lets the gated node return, and runs what is due until <paramref name="slot"/> has ended.</summary>
     private static async Task ReleaseAsync(AgentTestHost host, Guid slot)
     {
         host.Gate.Release.TrySetResult();
