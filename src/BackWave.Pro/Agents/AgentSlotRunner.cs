@@ -52,7 +52,7 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog)
         }
 
         var work = AgentRuns.Resolve(context.JobId, slot, seed, agent.Definition.StartNode, parentOutput);
-        var nodesBefore = (parentOutput?.Nodes ?? 0) + (work is SlotWork.RunNode { Branches: { } joining } ? joining.Count : 0);
+        var nodesBefore = (parentOutput?.Nodes ?? 0) + (parentOutput is SlotOutput.Forked && work is SlotWork.RunNode { Branches: { } joining } ? joining.Count : 0);
         var budgetFits = BudgetFitsOf(store, agent, seed, workflowId, work);
         IReadOnlyList<string> revoked = [];
         var drainsAfter = false;
