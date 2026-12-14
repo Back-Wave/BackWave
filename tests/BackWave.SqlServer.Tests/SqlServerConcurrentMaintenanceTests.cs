@@ -618,11 +618,34 @@ public sealed class SqlServerConcurrentMaintenanceTests
             release.SetResult();
         }
 
+        // The store counts a deadlock the append loses as transient too, so Absorbed alone cannot tell
+        // which side lost. The append's own Ok is what proves the sweep was the victim.
         Assert.Equal(WorkflowEnqueueResult.Ok, await append.WaitAsync(TimeSpan.FromSeconds(60)));
         Assert.Equal(2, await sweep.WaitAsync(TimeSpan.FromSeconds(60)));
         Assert.True(faults.Absorbed > 0, "The sweep never lost a deadlock, so the cycle was never closed.");
         Assert.Equal(0, faults.Terminal);
         Assert.NotNull(await store.GetJobAsync(intoTheGap));
+    }
+
+    // The sweep runs at LOW deadlock priority. A pooled session must come back at normal priority, or the
+    // next caller on it would lose every deadlock the way the sweep does.
+    [Fact]
+    public async Task The_sweep_hands_its_pooled_connection_back_at_normal_deadlock_priority()
+    {
+        await SqlServerTestDatabase.CreateFreshStoreAsync();
+        var oneSession = new SqlConnectionStringBuilder(SqlServerTestDatabase.ConnectionString)
+        {
+            ApplicationName = $"sweep-priority-{Guid.NewGuid():N}",
+            MaxPoolSize = 1,
+        }.ConnectionString;
+        var store = new SqlServerJobStore(new SqlServerStoreOptions { ConnectionString = oneSession });
+
+        await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0, 32);
+
+        await using var next = new SqlConnection(oneSession);
+        await next.OpenAsync();
+        Assert.Equal(0, (int)(await Scalar(next, null,
+            "SELECT deadlock_priority FROM sys.dm_exec_sessions WHERE session_id = @@SPID"))!);
     }
 
     // ── harness ─────────────────────────────────────────────────────────────────
@@ -635,7 +658,8 @@ public sealed class SqlServerConcurrentMaintenanceTests
         while (DateTimeOffset.UtcNow < deadline)
         {
             var blocked = (int)(await Scalar(watcher, null,
-                "SELECT count(*) FROM sys.dm_exec_requests WHERE blocking_session_id <> 0 AND command = 'DELETE'"))!;
+                "SELECT count(*) FROM sys.dm_exec_requests " +
+                "WHERE blocking_session_id <> 0 AND command = 'DELETE' AND database_id = DB_ID()"))!;
             if (blocked > 0)
             {
                 return;
@@ -774,7 +798,7 @@ public sealed class SqlServerConcurrentMaintenanceTests
     /// the OTel database convention's own attribute for a native error code - added where the counter
     /// is recorded in SqlServerDiagnostics.
     /// </summary>
-    private sealed class StoreFaultCounter : IDisposable
+    internal sealed class StoreFaultCounter : IDisposable
     {
         private readonly Activity _marker;
         private readonly MeterListener _listener;
@@ -820,10 +844,13 @@ public sealed class SqlServerConcurrentMaintenanceTests
             _listener.Start();
         }
 
-        /// <summary>Deadlocks the store's bounded retry swallowed, which the caller never sees.</summary>
+        /// <summary>
+        /// Faults the store counted as transient: each deadlock its bounded retry swallowed, which the caller
+        /// never sees, and a deadlock it rethrew.
+        /// </summary>
         public int Absorbed => Volatile.Read(ref _transient);
 
-        /// <summary>Faults the store gave up on and rethrew.</summary>
+        /// <summary>Faults the store counted as terminal and rethrew.</summary>
         public int Terminal => Volatile.Read(ref _terminal);
 
         public void Dispose()
