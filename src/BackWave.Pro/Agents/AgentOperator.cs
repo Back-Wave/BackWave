@@ -204,13 +204,15 @@ public sealed class AgentOperator
         var live = graph.Members.FirstOrDefault(m => m.WireName == AgentSlot.WireName && !m.State.IsTerminal());
         var parent = live is null ? null : JsonSerializer.Deserialize(live.Payload.Span, AgentJson.Default.AgentSlot)!.Parent;
         IReadOnlyList<Guid> passedThrough = [];
+        Guid? action = null;
         if (parent is { } from && await _store.GetJobAsync(from, cancellationToken).ConfigureAwait(false) is { } parentJob)
         {
             var parentOutput = await AgentSlotRunner.ReadOutputAsync(_store, parentJob, cancellationToken).ConfigureAwait(false);
             passedThrough = await AgentSlotRunner.PassedThroughAsync(_store, from, parentOutput, cancellationToken).ConfigureAwait(false);
+            action = AgentRuns.ActionOf(from, parentOutput);
         }
         var controls = await _controls.ReadControlsAsync(cancellationToken).ConfigureAwait(false);
-        return AgentControlRules.Decide(ControlPoint.NodeStart, AgentRuns.Subject(seed, live?.JobId, parent, passedThrough), controls.Active);
+        return AgentControlRules.Decide(ControlPoint.NodeStart, AgentRuns.Subject(seed, live?.JobId, parent, passedThrough, action), controls.Active);
     }
 
     /// <summary>Counts the runs in <paramref name="scope"/> that have not ended, so a drain can tell when its scope is empty.</summary>

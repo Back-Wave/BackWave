@@ -130,6 +130,26 @@ internal static class AgentRuns
         => output is SlotOutput.Continued or SlotOutput.FannedOut or SlotOutput.Delayed or SlotOutput.Suspended or SlotOutput.Proposed
             or SlotOutput.Governed;
 
+    /// <summary>
+    /// True when a slot that committed <paramref name="output"/> only passed the run through: it held a wait,
+    /// released a delay, held for a control, or waits for an approval. The controls that name such a slot apply
+    /// at the slot after it too.
+    /// </summary>
+    public static bool PassesThrough(SlotOutput? output)
+        => output is SlotOutput.Held or SlotOutput.Released or SlotOutput.Paused or SlotOutput.AwaitingApproval;
+
+    /// <summary>
+    /// The action whose governed effect the slot after <paramref name="parent"/> decides, from the parent's
+    /// committed <paramref name="parentOutput"/>, or null when that slot decides no effect.
+    /// </summary>
+    public static Guid? ActionOf(Guid? parent, SlotOutput? parentOutput) => parentOutput switch
+    {
+        SlotOutput.Proposed => parent,
+        SlotOutput.AwaitingApproval asked => asked.ActionId,
+        SlotOutput.Paused paused => ActionOf(paused.From, paused.Resume),
+        _ => null,
+    };
+
     /// <summary>True when a slot's committed output carries the run on to the slot it appended.</summary>
     public static bool CarriesTheRunOn(SlotOutput? output)
         => output is SlotOutput.Continued or SlotOutput.FannedOut or SlotOutput.Delayed or SlotOutput.Forked or SlotOutput.Released
@@ -207,10 +227,15 @@ internal static class AgentRuns
 
     /// <summary>
     /// The facts the controls match <paramref name="seed"/>'s run on, at <paramref name="execution"/>, which
-    /// continues from <paramref name="parent"/> and, before it, <paramref name="passedThrough"/>.
+    /// continues from <paramref name="parent"/> and, before it, <paramref name="passedThrough"/>, and decides the
+    /// effect of <paramref name="action"/>, if any.
     /// </summary>
-    public static ControlSubject Subject(AgentSeed seed, Guid? execution, Guid? parent, IReadOnlyCollection<Guid>? passedThrough = null)
-        => new(seed.RunId, execution, parent, passedThrough ?? [], seed.Deployment, seed.Definition, seed.Attributes, seed.Capabilities, seed.StartEpoch);
+    public static ControlSubject Subject(
+        AgentSeed seed, Guid? execution, Guid? parent, IReadOnlyCollection<Guid>? passedThrough = null, Guid? action = null)
+        => new(seed.RunId, execution, parent, passedThrough ?? [], seed.Deployment, seed.Definition, seed.Attributes, seed.Capabilities, seed.StartEpoch)
+        {
+            Action = action,
+        };
 
     /// <summary>The Keyed Tags every slot of the run carries: its scope attributes, for display only.</summary>
     public static JobTags Tags(AgentSeed seed) => JobTags.From(seed.Attributes.Select(pair => JobTag.Keyed(pair.Key, pair.Value)));
@@ -322,7 +347,10 @@ internal static class AgentRuns
             _ => (AgentRunStatus.Running, null, null),
         };
         if (wait is { Reason: AgentWaitReason.Signal or AgentWaitReason.Approval }
-            && AgentControlRules.HoldOf(ControlPoint.NodeStart, Subject(seed, last.JobId, current.Payload.Parent, PassedThrough(slots, current.Payload.Parent)), active)
+            && AgentControlRules.HoldOf(
+                ControlPoint.NodeStart,
+                Subject(seed, last.JobId, current.Payload.Parent, PassedThrough(slots, current.Payload.Parent), (work as SlotWork.Govern)?.ActionId),
+                active)
                 is { } hold)
         {
             wait = HeldBy(hold.Reason);
@@ -353,8 +381,7 @@ internal static class AgentRuns
     {
         var passedThrough = new List<Guid>();
         var slot = parent is { } from ? slots[from] : null;
-        while (slot is { Output: SlotOutput.Held or SlotOutput.Released or SlotOutput.Paused, Payload.Parent: { } before }
-               && slots.TryGetValue(before, out var beforeSlot))
+        while (slot is { Payload.Parent: { } before } && PassesThrough(slot.Output) && slots.TryGetValue(before, out var beforeSlot))
         {
             passedThrough.Add(before);
             slot = beforeSlot;

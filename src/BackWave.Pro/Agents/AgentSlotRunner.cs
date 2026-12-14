@@ -72,7 +72,7 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog)
             var passedThrough = slot.Parent is { } from
                 ? await PassedThroughAsync(store, from, parentOutput, cancellationToken).ConfigureAwait(false)
                 : [];
-            subject = AgentRuns.Subject(seed, context.JobId, slot.Parent, passedThrough);
+            subject = AgentRuns.Subject(seed, context.JobId, slot.Parent, passedThrough, (work as SlotWork.Govern)?.ActionId);
             var decision = AgentControlRules.Decide(ControlPoint.NodeStart, subject, controls.Active);
             if (AgentRuns.EndOf(decision) is { } end)
             {
@@ -351,15 +351,15 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog)
 
     /// <summary>
     /// The slots before <paramref name="parent"/> that the run passed through to reach it: while a slot only
-    /// held a wait, released a delay, or held for a control, the slot it continues from, back to the node whose
-    /// output the run goes on from.
+    /// passed the run through (<see cref="AgentRuns.PassesThrough"/>), the slot it continues from, back to the
+    /// node whose output the run goes on from.
     /// </summary>
     internal static async ValueTask<IReadOnlyList<Guid>> PassedThroughAsync(
         IJobStore store, Guid parent, SlotOutput? parentOutput, CancellationToken cancellationToken)
     {
         var passedThrough = new List<Guid>();
         var (slot, output) = (parent, parentOutput);
-        while (output is SlotOutput.Held or SlotOutput.Released or SlotOutput.Paused
+        while (AgentRuns.PassesThrough(output)
                && await store.GetJobAsync(slot, cancellationToken).ConfigureAwait(false) is { } job
                && JsonSerializer.Deserialize(job.Payload.Span, AgentJson.Default.AgentSlot)!.Parent is { } before
                && await store.GetJobAsync(before, cancellationToken).ConfigureAwait(false) is { } beforeJob)
