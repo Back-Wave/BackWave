@@ -100,8 +100,10 @@ public interface IAgentClient
     /// is larger than the store's <c>MaxSignalPayloadBytes</c>. Nothing is stored.
     /// </exception>
     /// <exception cref="InvalidOperationException">
-    /// The id is a workflow that is not an agent run, the run's agent is not registered in this host, or it
-    /// does not list <typeparamref name="TSignal"/> in its <c>JsonSerializerContext</c>. Nothing is stored.
+    /// The name of <typeparamref name="TSignal"/> starts with <c>approval:</c> or <c>child:</c>, which BackWave
+    /// Agents reserves for its own signals; the id is a workflow that is not an agent run; the run's agent is not
+    /// registered in this host; or it does not list <typeparamref name="TSignal"/> in its
+    /// <c>JsonSerializerContext</c>. Nothing is stored.
     /// </exception>
     ValueTask<AgentSignalResult> SignalAsync<TSignal>(
         Guid runId, TSignal signal, string dedupeKey, string? sender = null, CancellationToken cancellationToken = default)
@@ -529,6 +531,10 @@ internal sealed class AgentClient(
     {
         ArgumentNullException.ThrowIfNull(signal);
         ArgumentNullException.ThrowIfNull(dedupeKey);
+        if (ReservedSignalNames.Refusal<TSignal>() is { } refusal)
+        {
+            throw new InvalidOperationException(refusal);
+        }
         if (dedupeKey.StartsWith(Approvals.KeyPrefix, StringComparison.Ordinal))
         {
             throw new ArgumentException($"A dedupe key that starts with '{Approvals.KeyPrefix}' is reserved for approvals.", nameof(dedupeKey));
