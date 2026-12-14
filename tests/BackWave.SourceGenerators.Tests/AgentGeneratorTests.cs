@@ -118,6 +118,41 @@ public sealed class AgentGeneratorTests
     }
 
     [Theory]
+    [InlineData("[Agent(\"x\")]", "[AgentNode] public static NodeResult<S> Broken(S s) => Complete(s);", "BW0022")]
+    [InlineData("[Agent(\"x\")]", "[AgentNode] public NodeResult<S> Broken(string s) => Next.Begin(new S(0));", "BW0022")]
+    [InlineData("[Agent(\"x\")]", "[AgentNode(Start = true)] public NodeResult<S> Again(S s) => Next.Begin(s);", "BW0021")]
+    [InlineData("[Agent(\"x\")]", "public void Fail() { }", "BW0022")]
+    [InlineData("[Agent(\"\")]", "", "BW0020")]
+    [InlineData("[Agent(\"x\", Version = 0)]", "", "BW0020")]
+    public void AnAgentWithAnError_StillGetsItsRoutingHelpers_SoTheGeneratorsErrorIsTheOnlyOne(string attribute, string member, string id)
+    {
+        var (generator, compilation) = Run(Usings + attribute + """
+
+            public partial class X
+            {
+                [AgentNode(Start = true)]
+                public NodeResult<S> Begin(S s) => s.N > 0 ? Next.Work(s) : Complete(s);
+
+                [AgentNode]
+                public NodeResult<S> Work(S s) => s.N < 0 ? Fail("negative")
+                    : s.N > 9 ? FanOut(Next.Begin(s), ("a", Next.Work(s)))
+                    : s.N > 5 ? Delay(System.TimeSpan.FromMinutes(1), Next.Begin(s))
+                    : s.N > 3 ? Suspend.For<Go>(s)
+                    : Next.Begin(s with { N = s.N + 1 });
+
+            """ + member + """
+
+            }
+
+            [AgentSignal("go")]
+            public sealed partial record Go(int Steps);
+            """);
+
+        Assert.Equal(id, Assert.Single(generator).Id);
+        Assert.DoesNotContain(compilation, d => d.Severity == DiagnosticSeverity.Error);
+    }
+
+    [Theory]
     [InlineData("public int Next { get; set; }")]
     [InlineData("private readonly string Resolve = \"\";")]
     [InlineData("public void Fail() { }")]
