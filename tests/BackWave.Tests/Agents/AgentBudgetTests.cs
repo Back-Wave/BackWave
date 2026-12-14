@@ -442,6 +442,31 @@ public sealed class AgentBudgetTests
         Assert.Equal("actual-unreadable", unreadable.ReasonCode);
     }
 
+    public static TheoryData<string, Func<IssueRefund, long?>> UnreadableBounds => new()
+    {
+        { "throws", _ => throw new InvalidCastException("not a refund") },
+        { "negative", _ => -1 },
+    };
+
+    [Theory]
+    [MemberData(nameof(UnreadableBounds))]
+    public async Task ABoundThatCannotBeRead_DeniesTheEffectOnce_AndDispatchesNothing(string _, Func<IssueRefund, long?> bound)
+    {
+        var host = new AgentTestHost(governance: Spending(bound: bound), agentOptions: ForRefunder(o => o.Budget(Cents, BudgetMode.Soft, 10_000)));
+
+        var runId = await host.Agents.StartAsync<RefundAgent, RefundState>(Refund40);
+        await host.DrainAsync();
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Completed, run.Status);
+        Assert.StartsWith("denied: ", OutcomeOf(run));
+        Assert.Empty(host.Ledger.Calls);
+        var decision = Assert.Single(await RecordsAsync(host, runId, GovernanceRecordKind.EffectDecision));
+        Assert.Equal((GovernanceDecision.Deny, "budget-bound-unreadable"), (decision.Decision!.Value, decision.ReasonCode!));
+        var budget = (await BudgetAsync(host, BudgetRules.RunKey(runId, Cents)))!;
+        Assert.Equal((0L, 0L), (budget.Consumed, budget.Reserved));
+    }
+
     [Fact]
     public async Task AnAttemptThatEndsBetweenItsReservationAndTheDispatch_ReleasesTheReservation_SoItsRetryFits()
     {
