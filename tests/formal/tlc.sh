@@ -69,7 +69,10 @@ fi
 runs() { [[ -x "$1" ]] && "$1" -version >/dev/null 2>&1; }
 find_java() {
   local c
-  if [[ -n "${JAVA_HOME:-}" ]] && runs "$JAVA_HOME/bin/java"; then echo "$JAVA_HOME/bin/java"; return; fi
+  if [[ -n "${JAVA_HOME:-}" ]]; then
+    runs "$JAVA_HOME/bin/java" && { echo "$JAVA_HOME/bin/java"; return; }
+    echo "warning: JAVA_HOME=$JAVA_HOME has no working bin/java; looking for another Java." >&2
+  fi
   c="$(command -v java 2>/dev/null)" && runs "$c" && { echo "$c"; return; }
   if command -v mise >/dev/null 2>&1; then
     c="$(mise where "java@$JAVA_PIN" 2>/dev/null)/bin/java" && runs "$c" && { echo "$c"; return; }
