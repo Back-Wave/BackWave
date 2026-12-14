@@ -273,10 +273,16 @@ internal sealed class DeterministicPump(
                         var execution = RunHandlerAsync(routed.Registration, execute.Job, routed.Payload, context, activity, cancellation.Token);
                         // One execution per job, as the Worker Group keys them: a claim of a job this node
                         // still runs means the running Attempt's Lease lapsed and was reclaimed, so the new
-                        // Attempt replaces it and the earlier one runs on untracked and reports nothing.
-                        if (_inFlight.FirstOrDefault(f => f.Job.JobId == execute.Job.JobId) is { } superseded)
+                        // Attempt replaces it and the earlier one runs on untracked and reports nothing. Its
+                        // span stays open until it ends, so what it records still lands on an open span.
+                        if (_inFlight.SingleOrDefault(f => f.Job.JobId == execute.Job.JobId) is { } superseded)
                         {
                             Untrack(superseded);
+                            _ = superseded.Execution.ContinueWith(
+                                _ => BackWaveDiagnostics.RecordLeaseLost(superseded.Process),
+                                CancellationToken.None,
+                                TaskContinuationOptions.ExecuteSynchronously,
+                                TaskScheduler.Default);
                         }
                         _inFlight.Add(new InFlight(execute.Job, execution, cancellation, context, activity));
                         // The execution entered the pool: occupy a worker slot (backwave.worker.slots.active),
@@ -367,6 +373,7 @@ internal sealed class DeterministicPump(
                 if (lost is not null)
                 {
                     Untrack(lost);
+                    BackWaveDiagnostics.RecordLeaseLost(lost.Process);
                     await lost.Cancellation.CancelAsync();
                 }
                 break;
@@ -374,12 +381,11 @@ internal sealed class DeterministicPump(
     }
 
     // Stops tracking an execution whose Lease lapsed and was reclaimed. The Attempt reports no outcome, so
-    // its worker slot is released and its process span closed with a lease-lost event here.
+    // its worker slot is released here. The caller closes its process span with a lease-lost event.
     private void Untrack(InFlight lost)
     {
         _inFlight.Remove(lost);
         BackWaveDiagnostics.RecordWorkerSlotReleased(lost.Job);
-        BackWaveDiagnostics.RecordLeaseLost(lost.Process);
         using (BackWaveLog.BeginJobScope(_log, lost.Job.JobId, lost.Job.WireName, lost.Job.Attempt, lost.Job.Queue))
         {
             BackWaveLog.LeaseLost(_log);
