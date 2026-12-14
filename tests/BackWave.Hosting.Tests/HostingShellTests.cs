@@ -348,6 +348,38 @@ public class HostingShellTests
     }
 
     [Fact]
+    public async Task RetentionSweepThatFaultsEveryPass_KeepsTheGroupDegraded_UntilACleanMaintenancePass()
+    {
+        var store = new FaultableStore(new InMemoryJobStore())
+        {
+            TransientPurgeFaults = TerminalStateClass.SucceededOrCancelled,
+        };
+        await using var app = BuildHost(
+            store, Registry(), Group("workers", "default") with { MaintenanceInterval = TimeSpan.Zero });
+        await app.StartAsync();
+        var health = app.Services.GetRequiredService<BackWaveHealth>();
+
+        await WaitForAsync(
+            () => ValueTask.FromResult(health.DegradedGroups.ContainsKey("workers")),
+            "the faulting sweep to degrade the group");
+        var sweepsBefore = store.PurgeCalls(TerminalStateClass.SucceededOrCancelled);
+        for (var sample = 0; sample < 40; sample++)
+        {
+            Assert.True(health.DegradedGroups.ContainsKey("workers"), $"the group recovered at sample {sample}");
+            await Task.Delay(10);
+        }
+        Assert.True(store.PurgeCalls(TerminalStateClass.SucceededOrCancelled) > sweepsBefore + 1);
+
+        store.TransientPurgeFaults = null;
+        await WaitForAsync(
+            () => ValueTask.FromResult(!health.DegradedGroups.ContainsKey("workers")),
+            "a clean maintenance pass to clear the mark");
+        Assert.False(health.HaltedGroups.ContainsKey("workers"));
+
+        await app.StopAsync();
+    }
+
+    [Fact]
     public async Task InvariantViolation_FailStops_EmitsOneCriticalLog_AndNamesTheExceptionType()
     {
         var store = new FaultableStore(new InMemoryJobStore()) { PoisonedQueue = "poison" };
