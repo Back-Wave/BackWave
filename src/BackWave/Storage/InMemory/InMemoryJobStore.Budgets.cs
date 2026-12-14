@@ -271,17 +271,13 @@ public sealed partial class InMemoryJobStore : IBudgetStore
         /// </summary>
         public BudgetReserveResult Reserve(BudgetReservation reservation, GovernanceWriteResult? decided)
         {
-            if (_reservations.ContainsKey(reservation.ReservationId) || decided == GovernanceWriteResult.AlreadyRecorded)
+            if (_reservations.ContainsKey(reservation.ReservationId))
             {
                 return new BudgetReserveResult.AlreadyReserved();
             }
-            if (decided == GovernanceWriteResult.AttemptNotLive)
+            if (BudgetReserveResult.RefusalOf(decided) is { } refused)
             {
-                return new BudgetReserveResult.AttemptNotLive();
-            }
-            if (decided == GovernanceWriteResult.EpochMoved)
-            {
-                return new BudgetReserveResult.EpochMoved();
+                return refused;
             }
             var lines = reservation.Lines.OrderBy(l => l.BudgetKey, StringComparer.Ordinal).ToList();
             foreach (var line in lines)

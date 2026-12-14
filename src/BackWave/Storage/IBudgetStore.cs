@@ -244,6 +244,27 @@ public abstract record BudgetReserveResult
 
     /// <summary>The control epoch moved since the decision. Nothing changed; decide again.</summary>
     public sealed record EpochMoved : BudgetReserveResult;
+
+    /// <summary>
+    /// What a reservation returns for the result its decision's write would have, or null when the decision lets
+    /// it go on: it has none, or the write would record it.
+    /// </summary>
+    internal static BudgetReserveResult? RefusalOf(GovernanceWriteResult? decided)
+    {
+        if (decided == GovernanceWriteResult.AlreadyRecorded)
+        {
+            return new AlreadyReserved();
+        }
+        if (decided == GovernanceWriteResult.AttemptNotLive)
+        {
+            return new AttemptNotLive();
+        }
+        if (decided == GovernanceWriteResult.EpochMoved)
+        {
+            return new EpochMoved();
+        }
+        return null;
+    }
 }
 
 /// <summary>Why a budget denied a reservation.</summary>
