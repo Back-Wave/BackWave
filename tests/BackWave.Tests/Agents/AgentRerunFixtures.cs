@@ -31,6 +31,15 @@ public sealed class RerunGate
         return this;
     }
 
+    public RerunGate Proceed()
+    {
+        lock (_steps)
+        {
+            _steps.Enqueue(_ => Task.CompletedTask);
+        }
+        return this;
+    }
+
     public RerunGate ReleaseOrHonorTheToken()
     {
         lock (_steps)
@@ -74,9 +83,17 @@ public partial class RerunAgent(NodeLog log, RerunGate gate)
         {
             { Propose: true } => Effect(worked, new IssueRefund("order-9", 40m), then: Next.Finish),
             { Delay: true } => Delay(TimeSpan.FromMinutes(1), Next.Finish(worked)),
-            { FanOut: true } => FanOut(Next.Finish(worked), ("a", Next.Finish(worked))),
+            { FanOut: true } => FanOut(Next.Finish(worked), ("a", Next.Branch(worked))),
             _ => Next.Finish(worked),
         };
+    }
+
+    [AgentNode]
+    public async Task<NodeResult<RerunState>> Branch(RerunState state, AgentContext context)
+    {
+        log.Ran(context);
+        await gate.EnterAsync(context.CancellationToken);
+        return Complete(state);
     }
 
     [AgentNode]

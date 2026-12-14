@@ -167,10 +167,13 @@ public sealed class ExecutionControlReachTests
             }
             case Relation.JoinOfAFanOut:
             {
-                host.Gate.IgnoreTheToken();
+                host.Gate.Proceed().ReleaseOrHonorTheToken();
                 var (runId, root) = await StartAsync(host, new RerunState(0, FanOut: true));
+                var branch = LineageIds.Branch(Next(root), "a");
+                Assert.Equal(JobState.Leased, (await JobAsync(host, branch)).State);
                 await apply(root);
-                await ReleaseAsync(host, root);
+                await host.Harness.RunDueAsync();
+                await ReleaseAsync(host, branch);
                 return (runId, LineageIds.Derive(Next(root), LineageIds.Join));
             }
             default:
