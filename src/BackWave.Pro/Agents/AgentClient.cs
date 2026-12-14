@@ -479,7 +479,8 @@ internal sealed class AgentClient(
 
     public async ValueTask<AgentRun?> GetRunAsync(Guid runId, CancellationToken cancellationToken = default)
     {
-        if (await LoadAsync(store, runId, cancellationToken).ConfigureAwait(false) is not var (seed, rootId, slots))
+        if (await store.GetWorkflowAsync(runId, cancellationToken).ConfigureAwait(false) is not { } graph
+            || AgentRuns.Root(graph) is not (var root, var seed))
         {
             return null;
         }
@@ -488,7 +489,8 @@ internal sealed class AgentClient(
 
         var controlStore = store as IAgentControlStore ?? throw AgentCatalog.MissingCapability(store);
         var controls = await AgentControlSnapshot.For(controlStore).ReadAsync(clock, fresh: false, cancellationToken).ConfigureAwait(false);
-        var projection = AgentRuns.Project(seed, startNode, rootId, slots, clock.GetUtcNow(), controls.Active);
+        var slots = await SlotsAsync(store, graph, cancellationToken).ConfigureAwait(false);
+        var projection = AgentRuns.Project(seed, startNode, root.JobId, slots, clock.GetUtcNow(), controls.Active);
         var blobs = store as IStateBlobStore ?? throw AgentCatalog.MissingCapability(store);
         var state = await AgentSlotRunner.ReadStateAsync(blobs, seed, runId, projection.State, cancellationToken).ConfigureAwait(false);
         var units = catalog.Governance.Units.Union(agent.RunBudgets.Select(b => b.Unit), StringComparer.Ordinal).ToList();
@@ -511,15 +513,9 @@ internal sealed class AgentClient(
         };
     }
 
-    /// <summary>The seed, the root slot, and every slot as committed of run <paramref name="runId"/>, or null when no agent run has this id.</summary>
-    internal static async ValueTask<(AgentSeed Seed, Guid RootId, IReadOnlyDictionary<Guid, RunSlot> Slots)?> LoadAsync(
-        IJobStore store, Guid runId, CancellationToken cancellationToken)
+    /// <summary>Every slot of the run <paramref name="graph"/> holds, by id, as committed.</summary>
+    internal static async ValueTask<IReadOnlyDictionary<Guid, RunSlot>> SlotsAsync(IJobStore store, WorkflowGraph graph, CancellationToken cancellationToken)
     {
-        if (await store.GetWorkflowAsync(runId, cancellationToken).ConfigureAwait(false) is not { } graph
-            || AgentRuns.Root(graph) is not (var root, var seed))
-        {
-            return null;
-        }
         var slots = new Dictionary<Guid, RunSlot>();
         foreach (var member in graph.Members.Where(m => m.WireName == AgentSlot.WireName))
         {
@@ -527,7 +523,7 @@ internal sealed class AgentClient(
             var output = await AgentSlotRunner.ReadOutputAsync(store, member, cancellationToken).ConfigureAwait(false);
             slots.Add(member.JobId, new RunSlot(member, payload, output));
         }
-        return (seed, root.JobId, slots);
+        return slots;
     }
 
     public async ValueTask<AgentSignalResult> SignalAsync<TSignal>(

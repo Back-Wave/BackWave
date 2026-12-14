@@ -103,13 +103,15 @@ internal static class ChildReports
     public static async ValueTask<ChildReportResult> PostAsync(
         IJobStore store, AgentCatalog catalog, Guid child, TimeProvider clock, CancellationToken cancellationToken)
     {
-        if (await AgentClient.LoadAsync(store, child, cancellationToken).ConfigureAwait(false) is not var (seed, rootId, slots)
+        if (await store.GetWorkflowAsync(child, cancellationToken).ConfigureAwait(false) is not { } graph
+            || AgentRuns.Root(graph) is not (var root, var seed)
             || seed.Chain.Count == 0)
         {
             return ChildReportResult.NoParent;
         }
+        var slots = await AgentClient.SlotsAsync(store, graph, cancellationToken).ConfigureAwait(false);
         var startNode = catalog.Find(seed.Definition).Definition.StartNode;
-        if (Of(AgentRuns.Project(seed, startNode, rootId, slots, clock.GetUtcNow(), [])) is not { } report)
+        if (Of(AgentRuns.Project(seed, startNode, root.JobId, slots, clock.GetUtcNow(), [])) is not { } report)
         {
             return ChildReportResult.NotEnded;
         }
