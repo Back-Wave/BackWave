@@ -62,6 +62,9 @@ public sealed class BudgetsConformanceGateTests
         WritesTheBudgetsOfARejectedStart,
         IgnoresTheApprovalUse,
         IgnoresAnOpenApprovalUse,
+        WrapsTheConsumed,
+        LowersAStoppedConsumed,
+        WrapsTheReserved,
     }
 
     private static readonly Dictionary<string, Func<ConformanceSuite, Task>> Clauses = new()
@@ -80,6 +83,7 @@ public sealed class BudgetsConformanceGateTests
         ["set"] = s => s.Clause_5_20_Budgets_ASetCreatesOrChangesABudget_KeepsItsSpend_AndEnqueuesItsJobOnlyThen(),
         ["terms"] = s => s.Clause_5_20_Budgets_ALineCreatesAnAbsentBudgetFromItsTerms_AndInvalidTermsWriteNothing(),
         ["start"] = s => s.Clause_5_20_Budgets_ARunsOwnBudgets_AreCreatedWithItsStart(),
+        ["overflow"] = s => s.Clause_5_20_Budgets_ConsumedAndReservedStopAtTheLargestValue_SoNoSumWrapsOpen(),
     };
 
     public static TheoryData<Fault, string> PlantedFaults => new()
@@ -130,6 +134,9 @@ public sealed class BudgetsConformanceGateTests
         { Fault.WritesTheBudgetsOfARejectedStart, "start" },
         { Fault.IgnoresTheApprovalUse, "approval" },
         { Fault.IgnoresAnOpenApprovalUse, "approval" },
+        { Fault.WrapsTheConsumed, "overflow" },
+        { Fault.LowersAStoppedConsumed, "overflow" },
+        { Fault.WrapsTheReserved, "overflow" },
     };
 
     public static TheoryData<string> EveryClause => [.. Clauses.Keys];
@@ -383,7 +390,13 @@ public sealed class BudgetsConformanceGateTests
                 Fault.SettlesNoActualAtZero when actual is null => 0,
                 _ => actual,
             };
-            var reservedBefore = fault == Fault.IgnoresTheReclaimCorrection && reservation is not null ? await ReservedAsync(reservation, cancellationToken) : 0;
+            var reservedBefore = fault is Fault.IgnoresTheReclaimCorrection or Fault.LowersAStoppedConsumed && reservation is not null
+                ? await ReservedAsync(reservation, cancellationToken)
+                : 0;
+            var consumedBefore = fault is Fault.WrapsTheConsumed or Fault.LowersAStoppedConsumed && reservation is not null
+                ? (await memory.GetBudgetsAsync([reservation.Lines[0].BudgetKey], cancellationToken)).Single().Consumed
+                : 0;
+            var charged = actual ?? reservation?.Bound ?? 0;
 
             var settled = await memory.SettleAsync(reservationId, actual, transaction, cancellationToken);
 
@@ -395,6 +408,13 @@ public sealed class BudgetsConformanceGateTests
                 case (Fault.IgnoresTheReclaimCorrection, BudgetCloseResult.Closed)
                     when reservation is not null && await ReservedAsync(reservation, cancellationToken) == reservedBefore:
                     Charge(reservation, (reservation.Bound ?? 0) - (actual ?? reservation.Bound ?? 0));
+                    break;
+                case (Fault.WrapsTheConsumed, BudgetCloseResult.Closed) when reservation is not null && (Int128)consumedBefore + charged > long.MaxValue:
+                    Charge(reservation, unchecked(consumedBefore + charged - long.MaxValue));
+                    break;
+                case (Fault.LowersAStoppedConsumed, BudgetCloseResult.Closed)
+                    when reservation is not null && consumedBefore == long.MaxValue && await ReservedAsync(reservation, cancellationToken) == reservedBefore:
+                    Charge(reservation, charged - (reservation.Bound ?? 0));
                     break;
             }
             return settled;
@@ -456,7 +476,9 @@ public sealed class BudgetsConformanceGateTests
                     .Select(r => r with
                     {
                         Consumed = r.Consumed + _extraConsumed.GetValueOrDefault(r.BudgetKey),
-                        Reserved = r.Reserved + _extraReserved.GetValueOrDefault(r.BudgetKey),
+                        Reserved = fault == Fault.WrapsTheReserved && r.Reserved == long.MaxValue
+                            ? _reserved.Values.Where(v => v.Lines.Any(l => l.BudgetKey == r.BudgetKey)).Aggregate(0L, (sum, v) => unchecked(sum + (v.Bound ?? 0)))
+                            : r.Reserved + _extraReserved.GetValueOrDefault(r.BudgetKey),
                     })
                     .OrderBy(r => r.BudgetKey, StringComparer.Ordinal)
                     .ToList();

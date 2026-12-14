@@ -339,6 +339,48 @@ public abstract partial class ConformanceSuite
     }
 
     /// <summary>
+    /// Certifies that no sum wraps. A charge that would carry consumed past the largest 64-bit value leaves it
+    /// at that value, and it stays there: a later charge and a late settle that corrects a reclaim leave it, so
+    /// a Hard budget never opens again. A Soft budget whose live bounds add up past the largest value reads that
+    /// value as reserved, and still takes reservations.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_20_Budgets_ConsumedAndReservedStopAtTheLargestValue_SoNoSumWrapsOpen()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesBudgets(store, out var budgets))
+        {
+            return;
+        }
+        var hard = Budget("hard-overflow");
+        var (huge, small, reclaimed) = (
+            Reservation(await LeaseSlotAsync(store, T0), 10, hard),
+            Reservation(await LeaseSlotAsync(store, T0), 10, hard),
+            Reservation(await LeaseSlotAsync(store, T0), 10, hard));
+        foreach (var reservation in new[] { huge, small, reclaimed })
+        {
+            Assert.IsType<BudgetReserveResult.Reserved>(await budgets.ReserveAsync(reservation, T0));
+        }
+        Assert.Equal(BudgetCloseResult.Closed, await budgets.SettleAsync(huge.ReservationId, long.MaxValue));
+        Assert.Equal(BudgetCloseResult.Closed, await budgets.SettleAsync(small.ReservationId, 5));
+        Assert.Equal((long.MaxValue, 10L), await SpendAsync(budgets, hard));
+
+        var now = T0.AddMinutes(3);
+        Assert.Equal(1, await budgets.ReclaimAsync(now, 32));
+        Assert.Equal((long.MaxValue, 0L), await SpendAsync(budgets, hard));
+        Assert.Equal(BudgetCloseResult.Closed, await budgets.SettleAsync(reclaimed.ReservationId, 0));
+        Assert.Equal((long.MaxValue, 0L), await SpendAsync(budgets, hard));
+        Assert.Equal(Exhausted(hard), await budgets.ReserveAsync(Reservation(await LeaseSlotAsync(store, now), 0, hard), now));
+
+        var soft = Budget("soft-overflow", BudgetMode.Soft, limit: null);
+        foreach (var bound in new[] { long.MaxValue, long.MaxValue, 1L })
+        {
+            Assert.IsType<BudgetReserveResult.Reserved>(await budgets.ReserveAsync(Reservation(await LeaseSlotAsync(store, now), bound, soft), now));
+            Assert.Equal((0L, long.MaxValue), await SpendAsync(budgets, soft));
+        }
+    }
+
+    /// <summary>
     /// Certifies the attempt fence of a reserve, which comes before every other check. A reservation is
     /// AttemptNotLive and writes nothing when it names another attempt than the job's current one, when the
     /// lease expired at the instant given, when the job is not leased or does not exist, also when its line would
