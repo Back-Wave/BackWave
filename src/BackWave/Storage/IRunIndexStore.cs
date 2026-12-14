@@ -86,6 +86,15 @@ public interface IRunIndexStore
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="limit"/> is less than 1.</exception>
     ValueTask<IReadOnlyList<Guid>> FindRunsAsync(
         string key, string value, Guid? after, int limit, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Reads the index rows of <paramref name="workflowId"/>, in ascending ordinal order of key and then value,
+    /// each once. A workflow with no rows, one that does not exist, and one that was purged read as empty.
+    /// </summary>
+    /// <param name="workflowId">The workflow.</param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>The workflow's rows; empty when it has none.</returns>
+    ValueTask<IReadOnlyList<RunAttribute>> GetRunAttributesAsync(Guid workflowId, CancellationToken cancellationToken = default);
 }
 
 /// <summary>One index row of a run: a key and a value, both compared ordinally and case-sensitively.</summary>

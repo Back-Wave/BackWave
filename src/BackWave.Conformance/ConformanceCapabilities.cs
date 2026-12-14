@@ -161,4 +161,16 @@ public enum ConformanceCapabilities
     /// undeclared, and the clauses are skipped.
     /// </summary>
     Budgets = 1 << 17,
+
+    /// <summary>
+    /// The store implements <see cref="IRunContinuationStore"/>. Declaring it proves a run continues in a new
+    /// segment with its states, its output, its index rows, its unconsumed signals in order, and its run-scoped
+    /// budgets, all or nothing; that a cancelled segment does not continue and a segment continues once; that a
+    /// signal posted to the old segment reaches the new one; and that a purge of the old segment keeps the run's
+    /// budget, its signal dedupe while the consumed signal is kept, and the decisions the run can still read. A
+    /// store that declares it also implements <see cref="IRunIndexStore"/>, <see cref="ISignalInboxStore"/>, and
+    /// <see cref="IBudgetStore"/>. A store that does not implement the interface leaves it undeclared, and the
+    /// clauses are skipped.
+    /// </summary>
+    RunContinuation = 1 << 18,
 }

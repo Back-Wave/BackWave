@@ -807,7 +807,7 @@ public sealed class AgentHoldTests
     /// of a control.
     /// </summary>
     internal sealed class HookedHoldStore(InMemoryJobStore inner)
-        : DelegatingJobStore(inner), IJobStore, IStateBlobStore, IRunIndexStore, ISignalInboxStore, IAgentControlStore, IGovernanceAuditStore, IBudgetStore
+        : DelegatingJobStore(inner), IJobStore, IStateBlobStore, IRunIndexStore, ISignalInboxStore, IAgentControlStore, IGovernanceAuditStore, IBudgetStore, IRunContinuationStore
     {
         public ValueTask<BudgetReserveResult> ReserveAsync(
             BudgetReservation reservation, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
@@ -916,6 +916,13 @@ public sealed class AgentHoldTests
 
         public ValueTask<IReadOnlyList<Guid>> FindRunsAsync(string key, string value, Guid? after, int limit, CancellationToken cancellationToken = default)
             => inner.FindRunsAsync(key, value, after, limit, cancellationToken);
+
+        public ValueTask<IReadOnlyList<RunAttribute>> GetRunAttributesAsync(Guid workflowId, CancellationToken cancellationToken = default)
+            => inner.GetRunAttributesAsync(workflowId, cancellationToken);
+
+        public ValueTask<WorkflowEnqueueResult> ContinueRunAsync(
+            RunContinuation continuation, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            => inner.ContinueRunAsync(continuation, now, transaction, cancellationToken);
 
         public ValueTask<StateBlobPutResult> PutStateBlobAsync(
             Guid workflowId, ReadOnlyMemory<byte> address, ReadOnlyMemory<byte> content, DbTransaction? transaction = null,

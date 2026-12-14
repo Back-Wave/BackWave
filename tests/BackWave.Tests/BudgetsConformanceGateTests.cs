@@ -505,6 +505,9 @@ public sealed class BudgetsConformanceGateTests
         public ValueTask<IReadOnlyList<Guid>> FindRunsAsync(string key, string value, Guid? after, int limit, CancellationToken cancellationToken = default)
             => memory.FindRunsAsync(key, value, after, limit, cancellationToken);
 
+        public ValueTask<IReadOnlyList<RunAttribute>> GetRunAttributesAsync(Guid workflowId, CancellationToken cancellationToken = default)
+            => memory.GetRunAttributesAsync(workflowId, cancellationToken);
+
         async ValueTask<int> IJobStore.PurgeTerminalAsync(
             TerminalStateClass stateClass, DateTimeOffset terminalBefore, int maxJobs, CancellationToken cancellationToken)
         {

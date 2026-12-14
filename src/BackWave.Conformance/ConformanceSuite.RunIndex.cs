@@ -344,4 +344,39 @@ public abstract partial class ConformanceSuite
             Assert.Equal(expected, await index.FindRunsAsync("tenant", $"t{i}", null, 10));
         }
     }
+
+    /// <summary>
+    /// Certifies that a workflow's rows read back by its id, each once, in ascending ordinal order of key and then
+    /// value, and only its own: an unknown workflow and a purged one read as empty, and another run's rows under the
+    /// same key and value stay with that run.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_16_RunIndex_AWorkflowsRows_ReadBackByItsId()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesRunIndex(store, out var index, out _))
+        {
+            return;
+        }
+        var (runId, other) = (Guid.NewGuid(), Guid.NewGuid());
+        var member = WorkflowMember(queue: $"rows-{runId:N}");
+        Assert.Equal(WorkflowEnqueueResult.Ok, await index.StartRunAsync(
+            Workflow(runId, [member]), T0, BlobAddress(32), BlobContent(10),
+            [new("tenant", "acme"), new("$cap", "mail.send"), new("Tenant", "acme"), new("$cap", "files.read"), new("tenant", "acme")]));
+        Assert.Equal(WorkflowEnqueueResult.Ok, await index.StartRunAsync(
+            Workflow(other, [WorkflowMember(dueTime: T0.AddDays(1))]), T0, BlobAddress(32), BlobContent(10), [new("tenant", "acme")]));
+
+        Assert.Equal(
+            [("$cap", "files.read"), ("$cap", "mail.send"), ("Tenant", "acme"), ("tenant", "acme")],
+            (await index.GetRunAttributesAsync(runId)).Select(row => (row.Key, row.Value)));
+        Assert.Equal([("tenant", "acme")], (await index.GetRunAttributesAsync(other)).Select(row => (row.Key, row.Value)));
+        Assert.Empty(await index.GetRunAttributesAsync(Guid.NewGuid()));
+
+        await store.ReportOutcomeAsync(
+            Assert.Single(await ClaimAsync(store, T0, queue: member.Queue)).JobId, "w1", 1, new JobOutcome.Success(), T0);
+        Assert.Equal(1, await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0.AddHours(1), maxJobs: 10));
+
+        Assert.Empty(await index.GetRunAttributesAsync(runId));
+        Assert.Equal([("tenant", "acme")], (await index.GetRunAttributesAsync(other)).Select(row => (row.Key, row.Value)));
+    }
 }
