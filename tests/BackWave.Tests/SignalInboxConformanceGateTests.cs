@@ -58,6 +58,7 @@ public sealed class SignalInboxConformanceGateTests
         HoldsForACancelRequestedSlot,
         PurgesTheEndedMembersOfAHeldRun,
         KeepsAnEarlierSuccessorDue,
+        KeepsAnEarlierSuccessorDueOnAWait,
     }
 
     private static readonly Dictionary<string, Func<ConformanceSuite, Task>> Clauses = new()
@@ -133,6 +134,7 @@ public sealed class SignalInboxConformanceGateTests
         { Fault.PurgesTheEndedMembersOfAHeldRun, "held purge" },
         { Fault.DeletesRowsWhileTheRunWaits, "held purge" },
         { Fault.KeepsAnEarlierSuccessorDue, "earlier successor" },
+        { Fault.KeepsAnEarlierSuccessorDueOnAWait, "earlier successor" },
     };
 
     public static TheoryData<string> EveryClause => [.. Clauses.Keys];
@@ -370,6 +372,10 @@ public sealed class SignalInboxConformanceGateTests
                     }
                     await _twoRacersRead.Task.WaitAsync(cancellationToken);
                     break;
+                case Fault.KeepsAnEarlierSuccessorDueOnAWait when await memory.GetJobAsync(request.Successor.JobId, cancellationToken) is { } earlier:
+                    var kept = await memory.DecideAsync(request, now, cancellationToken);
+                    await memory.RescheduleAsync(earlier.JobId, earlier.DueTime, "planted-fault", now, cancellationToken: cancellationToken);
+                    return kept;
             }
 
             var decided = await memory.DecideAsync(request, now, cancellationToken);

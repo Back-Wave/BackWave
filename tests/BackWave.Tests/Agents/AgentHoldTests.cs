@@ -156,6 +156,64 @@ public sealed class AgentHoldTests
     }
 
     [Fact]
+    public async Task AForkAttemptThatAppendsItsBranchesAfterTheRetryHeld_RunsNoBranch_AndTheLiftForksTheRunOnce()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<SurveyAgent, SurveyState>(new SurveyState("", []));
+        await ReportSuccessAsync(host, await host.RunAttemptWithoutOutcomeAsync("w1"));
+        AgentControl? disable = null;
+        var zombie = new HookedHoldStore(host.Harness.Store)
+        {
+            AroundAppend = async append =>
+            {
+                disable = await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Run(runId)));
+                await host.DrainAsync();
+                return await append();
+            },
+        };
+        await host.RunAttemptWithoutOutcomeAsync("w2", store: zombie);
+
+        await host.DrainAsync();
+
+        Assert.DoesNotContain(await host.SlotsAsync(runId), s => s.State == JobState.DeadLettered);
+        Assert.Empty(host.Log.Runs);
+        Assert.Single(await host.Harness.Store.ListHoldsAsync(runId));
+        Assert.Equal(new AgentWait(AgentWaitReason.Paused, null), (await host.Agents.GetRunAsync(runId))!.Wait);
+
+        await host.Operator.LiftControlAsync(disable!.ControlId, "bob");
+        await host.DrainAsync();
+
+        Assert.Equal(AgentRunStatus.Completed, (await host.Agents.GetRunAsync(runId))!.Status);
+        Assert.Equal(2, host.Log.Runs.Count(r => r.Node == "Search"));
+        Assert.Single(host.Log.Runs, r => r.Node == "Merge");
+    }
+
+    [Fact]
+    public async Task AHoldOnARetryOfADelay_ThatKeptTheSuccessorDueAtItsEnd_WaitsOnTheSameDelayAfterTheLift()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<SleeperAgent, RouteState>(new RouteState("start"));
+        var delay = new AgentWait(AgentWaitReason.Delay, host.Harness.Now + SleeperAgent.Nap);
+        await ReportSuccessAsync(host, await host.RunAttemptWithoutOutcomeAsync("w1"));
+        await host.RunAttemptWithoutOutcomeAsync("w2");
+        var disable = await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Run(runId)));
+
+        await host.DrainAsync();
+        Assert.Equal(new AgentWait(AgentWaitReason.Paused, null), (await host.Agents.GetRunAsync(runId))!.Wait);
+
+        await host.Operator.LiftControlAsync(disable.ControlId, "bob");
+        await host.DrainAsync();
+
+        Assert.Equal(delay, (await host.Agents.GetRunAsync(runId))!.Wait);
+        Assert.Equal(["Sleep"], host.Log.Runs.Select(r => r.Node));
+
+        await host.Harness.AdvanceAsync(SleeperAgent.Nap);
+
+        Assert.Equal(AgentRunStatus.Completed, (await host.Agents.GetRunAsync(runId))!.Status);
+        Assert.Equal(["Sleep", "Wake"], host.Log.Runs.Select(r => r.Node));
+    }
+
+    [Fact]
     public async Task AWakeThatFindsTheRunStillHeld_HoldsItAgainWithOneMoreSlot_AndNothingElse()
     {
         var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
@@ -630,10 +688,11 @@ public sealed class AgentHoldTests
 
     /// <summary>
     /// The In-Memory store, with a hook around every control hold, so a test can commit a lift on either side of it,
-    /// and a switch that fails every scan for the holds of a control.
+    /// a hook around every append, so a test can run a retry before a stale attempt appends, and a switch that fails
+    /// every scan for the holds of a control.
     /// </summary>
     internal sealed class HookedHoldStore(InMemoryJobStore inner)
-        : DelegatingJobStore(inner), IStateBlobStore, IRunIndexStore, ISignalInboxStore, IAgentControlStore
+        : DelegatingJobStore(inner), IJobStore, IStateBlobStore, IRunIndexStore, ISignalInboxStore, IAgentControlStore
     {
         /// <summary>Whether the store says it enlists in a caller's transaction.</summary>
         public bool Transactional { get; init; } = true;
@@ -641,6 +700,12 @@ public sealed class AgentHoldTests
         public override bool SupportsTransactionalEnqueue => Transactional;
 
         public Func<Func<Task<WaitDecision>>, Task<WaitDecision>> AroundHold { get; init; } = hold => hold();
+
+        public Func<Func<Task<WorkflowEnqueueResult>>, Task<WorkflowEnqueueResult>> AroundAppend { get; init; } = append => append();
+
+        public new async ValueTask<WorkflowEnqueueResult> EnqueueWorkflowAsync(
+            WorkflowDefinition workflow, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            => await AroundAppend(() => inner.EnqueueWorkflowAsync(workflow, now, transaction, cancellationToken).AsTask());
 
         /// <summary>Fails every scan for the holds of a control, as a database that went down after the lift would.</summary>
         public bool FailHoldScans { get; init; }
