@@ -303,8 +303,9 @@ internal sealed class AgentsStartupCheck(IJobStore store, AgentCatalog catalog) 
 }
 
 /// <summary>
-/// Deletes, once an hour, the run and execution controls whose run is gone and the governance records past
-/// <see cref="AgentsBuilder.GovernanceAuditRetention"/> that no hold keeps. Control rows and audit records
+/// Once an hour, deletes the run and execution controls whose run is gone and the governance records past
+/// <see cref="AgentsBuilder.GovernanceAuditRetention"/> that no hold keeps, and records OutcomeUnknown for every
+/// dispatched effect whose execution ended before it recorded the outcome. Control rows and audit records
 /// outlive their runs. A store error is logged, and the next hour tries again.
 /// </summary>
 internal sealed class AgentCleanup(IJobStore store, TimeSpan? auditRetention, TimeProvider clock, ILogger<AgentCleanup> logger) : BackgroundService
@@ -321,6 +322,11 @@ internal sealed class AgentCleanup(IJobStore store, TimeSpan? auditRetention, Ti
                 if (store is IAgentControlStore controls)
                 {
                     await RunAsync(() => controls.DeleteOrphanedControlsAsync(stoppingToken), AgentLog.ControlCleanupFailed, stoppingToken).ConfigureAwait(false);
+                }
+                if (store is IGovernanceAuditStore)
+                {
+                    await RunAsync(() => AgentGovernance.SweepOpenDispatchesAsync(store, clock.GetUtcNow(), stoppingToken), AgentLog.DispatchSweepFailed, stoppingToken)
+                        .ConfigureAwait(false);
                 }
                 if (store is IGovernanceAuditStore audit && auditRetention is { } retention)
                 {

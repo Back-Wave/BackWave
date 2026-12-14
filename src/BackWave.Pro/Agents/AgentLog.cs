@@ -27,4 +27,8 @@ internal static partial class AgentLog
     [LoggerMessage(EventId = 3121, Level = LogLevel.Error,
         Message = "Governance audit exporter {ExporterId} did not finish a batch within {Timeout}; its cursor holds, and it sends the same batch again. The exporter ignores its cancellation token and still runs, and the pump claims no batch for it until that send returns.")]
     internal static partial void AuditExportTimedOut(ILogger logger, string exporterId, TimeSpan timeout);
+
+    [LoggerMessage(EventId = 3105, Level = LogLevel.Warning,
+        Message = "BackWave Agents could not record the unknown outcomes of dispatched effects whose attempts ended; it tries again in an hour.")]
+    internal static partial void DispatchSweepFailed(ILogger logger, Exception exception);
 }
