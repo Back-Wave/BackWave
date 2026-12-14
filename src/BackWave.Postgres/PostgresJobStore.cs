@@ -946,7 +946,7 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
                 .ConfigureAwait(false);
         }
         await transaction.CommitCountedAsync(cancellationToken).ConfigureAwait(false);
-        return OutcomeResult.Applied;
+        return LeaseEnd.Answer(outcome, (JobState)newState);
     }
 
     // ── §5.6b ReportOutcomes (batch) ─────────────────────────────────────────────
@@ -1004,7 +1004,9 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
         {
             results[i] = new OutcomeReportResult(
                 batch[i].JobId,
-                applied.ContainsKey(batch[i].JobId) ? OutcomeResult.Applied : OutcomeResult.StaleLease);
+                applied.TryGetValue(batch[i].JobId, out var state)
+                    ? LeaseEnd.Answer(batch[i].Outcome, state)
+                    : OutcomeResult.StaleLease);
         }
         return results;
     }

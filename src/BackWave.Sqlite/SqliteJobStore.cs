@@ -659,7 +659,7 @@ public sealed class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultCl
                 .ConfigureAwait(false);
         }
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-        return OutcomeResult.Applied;
+        return LeaseEnd.Answer(outcome, (JobState)newState);
     }
 
     // The per-row fenced SET clause and its parameter binding, shared by the singular path above and
@@ -855,13 +855,16 @@ public sealed class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultCl
 
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
 
-        // One result per input row, in input order, keyed by job id: matched ⇒ Applied, else StaleLease.
+        // One result per input row, in input order, keyed by job id: matched ⇒ the answer for the state it
+        // wrote, else StaleLease.
         var results = new OutcomeReportResult[batch.Count];
         for (var i = 0; i < batch.Count; i++)
         {
             results[i] = new OutcomeReportResult(
                 batch[i].JobId,
-                matched.ContainsKey(batch[i].JobId) ? OutcomeResult.Applied : OutcomeResult.StaleLease);
+                matched.TryGetValue(batch[i].JobId, out var state)
+                    ? LeaseEnd.Answer(batch[i].Outcome, (JobState)state)
+                    : OutcomeResult.StaleLease);
         }
         return results;
     }
