@@ -176,13 +176,15 @@ public sealed class AgentOperator
     }
 
     /// <summary>
-    /// Reruns one node execution: cancels it cooperatively and appends its rerun slot, which waits for it to end.
-    /// When it ends cancelled or failed, the rerun runs its node again from the same checkpoint, with a fresh
-    /// attempt budget, as a new execution linked to it. When it ignores the cancel and succeeds, the run goes on
-    /// from its output and the rerun does nothing. While a rerun of an execution is requested, every effect that
-    /// execution proposed is denied. A cancel or a quarantine of the run refuses the request; under a disable the
-    /// rerun holds, and under a drain or a revoke it runs as any node start does. The request and its resolution
-    /// each write a governance record. Asking again returns the same result and appends nothing.
+    /// Reruns one node execution: records the request, appends the execution's rerun slot, which waits for it to
+    /// end, and cancels it cooperatively. When it ends cancelled or failed, the rerun runs its node again from the
+    /// same checkpoint, with a fresh attempt budget, as a new execution linked to it. When it ignores the cancel
+    /// and succeeds, the run goes on from its output and the rerun does nothing, and every effect the execution
+    /// proposed is denied with reason code <c>rerun-requested</c>. That denial is permanent: a later approval or a
+    /// lifted hold never sends the effect. Every execution control on the execution applies to its rerun too. A
+    /// cancel, a quarantine, or a drain that covers the node refuses the request and changes nothing; under a
+    /// disable the rerun holds, and under a revoke it runs as any node start does. Each operator's request and the
+    /// resolution each write a governance record. Asking again returns the same result and appends nothing.
     /// </summary>
     /// <param name="executionId">The execution, as <see cref="AgentNodeExecution.ExecutionId"/> reports it.</param>
     /// <param name="actor">Who asks.</param>

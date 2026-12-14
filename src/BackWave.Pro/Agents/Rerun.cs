@@ -7,8 +7,10 @@ public enum AgentRerunOutcome
 {
     /// <summary>
     /// The execution is cancelled cooperatively and its rerun slot waits for it to end. If it ends cancelled or
-    /// failed, the rerun runs its node again from the same checkpoint with a fresh attempt budget; if it
-    /// succeeds anyway, the rerun does nothing. A repeat of the request returns this again, with the same rerun.
+    /// failed, the rerun runs its node again from the same checkpoint with a fresh attempt budget. If it succeeds
+    /// anyway, the rerun does nothing and the run goes on from its output, but every effect the execution proposed
+    /// is denied with reason code <c>rerun-requested</c>, for good: a later approval or a lifted hold never sends
+    /// it. A repeat of the request returns this again, with the same rerun.
     /// </summary>
     Requested,
 
