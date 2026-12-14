@@ -73,7 +73,7 @@ The 0311 cancel commits the marker in its own transaction, a plain `UPDATE` of t
 | Job rows | `FOR UPDATE` | `UPDLOCK` or `UPDATE` | `FOR UPDATE` |
 | SQLite, In-Memory | one writer (`BEGIN IMMEDIATE`, `_gate`): no lock order | | |
 
-The marker rows cite main `2612754`: Postgres `PostgresJobStore.cs:2869` and `2886`, SQL Server `SqlServerJobStore.cs:2956` and `2974`, Oracle `OracleJobStore.cs:3143` and `3160`. Expiry cites main `0b3c06d`, which has the issue 0313 fix: `ExpireLeasesUntracedAsync` (`PostgresJobStore.cs:1412-1556`) and `ExpiredLease.Decide` (`ExpiredLease.cs:22`).
+The marker rows cite main `2612754`: Postgres `PostgresJobStore.cs:2869` and `2886`, SQL Server `SqlServerJobStore.cs:2956` and `2974`, Oracle `OracleJobStore.cs:3143` and `3160`. Expiry cites main `0b3c06d`, which has the issue 0313 fix: `ExpireLeasesUntracedAsync` (`PostgresJobStore.cs:1412-1556`). The retry, cancel, and dead-letter rule it applies is `LeaseEnd.Expire` in `src/BackWave/Storage/LeaseEnd.cs`.
 
 On Oracle, T1's first lock is `FOR UPDATE`, because Oracle has no shared row lock. So every dispatch transaction of a segment waits for, and blocks, the appends, the continues, the hold-path decides, and the other dispatch transactions of that segment. Dispatch is serialized per segment on Oracle. The model holds no rule about throughput, so this cost shows only in the lock table, not as a failure.
 

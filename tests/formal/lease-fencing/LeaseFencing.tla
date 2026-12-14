@@ -77,7 +77,8 @@ ASSUME Mutants \subseteq {"OwnerOnlyFence", "ClaimNoDueRecheck", "ClaimNoOuterDu
                           "RelinquishNoLeasedCheck", "OutcomeKeepsOwner", "ClaimNoLock",
                           "ExpireNoOuterWhere", "ExpireNoOuterOrder", "OrdinalFromSnapshot",
                           "NoWindowCheck", "LegacyWriterNoBridge", "ExpireIgnoresCancel",
-                          "RelinquishIgnoresCancel", "OutcomeIgnoresCancel"}
+                          "RelinquishIgnoresCancel", "OutcomeIgnoresCancel",
+                          "BatchCancelBeforeLock"}
 ASSUME ReportPaths \subseteq {"Single", "Batch"} /\ ReportPaths # {}
 ASSUME LeaseTicks >= 1
 ASSUME TransitionCap >= 1
@@ -373,7 +374,10 @@ ClaimCommit(s) ==
    Cancelled (1084-1086, 1116-1118). In the model every row the batch writes is
    locked from that read to the write, because one worker has one session.
    So the value is that of the latest committed row when the write runs,
-   which ApplyOutcome reads. *)
+   which ReportCommit passes to ApplyOutcome. The mutant
+   BatchCancelBeforeLock reads the flag in ReportRead, a read without a row
+   lock before ReportLock, so a cancel can commit between the read and the
+   lock. *)
 
 Kinds == {"Succeeded", "Failure"}
 
@@ -392,8 +396,8 @@ Fence(r, w, a, at) ==
 ContractFence(r, w, a, at) ==
     r.state = Leased /\ r.owner = w /\ r.attempt = a /\ Unlapsed(r, at)
 
-ApplyOutcome(s, j, w, a, kind, at) ==
-    LET st == OutcomeState(kind, a, row[j].cancel /\ ~Has("OutcomeIgnoresCancel"))
+ApplyOutcome(s, j, w, a, kind, at, cancelRead) ==
+    LET st == OutcomeState(kind, a, cancelRead /\ ~Has("OutcomeIgnoresCancel"))
         keep == Has("OutcomeKeepsOwner") /\ st = Succeeded
     IN /\ row' = [row EXCEPT ![j] = Record(s, [@ EXCEPT !.state = st,
                                                         !.owner = IF keep THEN @ ELSE NoOwner,
@@ -418,29 +422,46 @@ ReportUpdate(s) ==
          IN /\ lockOf[j] = NoSession
             /\ DropRun(w, j, a)
             /\ IF Fence(row[j], w, a, at)
-                 THEN ApplyOutcome(s, j, w, a, kind, at)
+                 THEN ApplyOutcome(s, j, w, a, kind, at, row[j].cancel)
                  ELSE UNCHANGED <<row, liveLeases, firstTerminal, brokenRules>>
     /\ UNCHANGED <<now, lockOf, sess>>
 
-ReportLock(s) ==
+\* BatchCancelBeforeLock only: the batch reads cancel_requested of row j
+\* without a row lock, before ReportLock locks it.
+ReportRead(s) ==
+    /\ Has("BatchCancelBeforeLock")
     /\ sess[s].op = "Idle"
     /\ "Batch" \in ReportPaths
-    /\ LET w == WorkerOf(s) IN
-       \E r \in unreported[w], kind \in Kinds, at \in CallTimes :
-         LET j == r[1]
-             a == r[2]
-             locks == IF Adapter = "Oracle"
-                      THEN row[j].state = Leased /\ Unlapsed(row[j], at)
-                      ELSE Fence(row[j], w, a, at)
-         IN /\ lockOf[j] = NoSession
-            /\ IF locks \/ Adapter = "Postgres"
-                 THEN /\ lockOf' = IF locks THEN [lockOf EXCEPT ![j] = s] ELSE lockOf
-                      /\ sess' = [sess EXCEPT ![s] = [Idle EXCEPT !.op = "Report", !.at = at,
-                                     !.held = IF locks THEN {j} ELSE {}, !.job = j, !.att = a,
-                                     !.kind = kind]]
-                      /\ UNCHANGED unreported
-                 ELSE /\ DropRun(w, j, a)
-                      /\ UNCHANGED <<lockOf, sess>>
+    /\ \E r \in unreported[WorkerOf(s)], kind \in Kinds, at \in CallTimes :
+         sess' = [sess EXCEPT ![s] = [Idle EXCEPT !.op = "ReportRead", !.at = at, !.job = r[1],
+                                         !.att = r[2], !.kind = kind,
+                                         !.cancelSeen = IF row[r[1]].cancel THEN {r[1]} ELSE {}]]
+    /\ UNCHANGED <<now, row, lockOf, unreported, liveLeases, firstTerminal, brokenRules>>
+
+ReportLockRow(s, j, a, kind, at, cancelSeen) ==
+    LET w == WorkerOf(s)
+        locks == IF Adapter = "Oracle"
+                 THEN row[j].state = Leased /\ Unlapsed(row[j], at)
+                 ELSE Fence(row[j], w, a, at)
+    IN /\ lockOf[j] = NoSession
+       /\ IF locks \/ Adapter = "Postgres"
+            THEN /\ lockOf' = IF locks THEN [lockOf EXCEPT ![j] = s] ELSE lockOf
+                 /\ sess' = [sess EXCEPT ![s] = [Idle EXCEPT !.op = "Report", !.at = at,
+                                !.held = IF locks THEN {j} ELSE {}, !.job = j, !.att = a,
+                                !.kind = kind, !.cancelSeen = cancelSeen]]
+                 /\ UNCHANGED unreported
+            ELSE /\ DropRun(w, j, a)
+                 /\ sess' = [sess EXCEPT ![s] = Idle]
+                 /\ UNCHANGED lockOf
+
+ReportLock(s) ==
+    /\ "Batch" \in ReportPaths
+    /\ \/ /\ sess[s].op = "Idle"
+          /\ ~Has("BatchCancelBeforeLock")
+          /\ \E r \in unreported[WorkerOf(s)], kind \in Kinds, at \in CallTimes :
+               ReportLockRow(s, r[1], r[2], kind, at, {})
+       \/ /\ sess[s].op = "ReportRead"
+          /\ ReportLockRow(s, sess[s].job, sess[s].att, sess[s].kind, sess[s].at, sess[s].cancelSeen)
     /\ UNCHANGED <<now, row, liveLeases, firstTerminal, brokenRules>>
 
 ReportCommit(s) ==
@@ -452,9 +473,10 @@ ReportCommit(s) ==
            writes == IF Adapter = "SqlServer"
                      THEN TRUE
                      ELSE Fence(row[j], w, me.att, me.at)
+           cancelRead == IF Has("BatchCancelBeforeLock") THEN j \in me.cancelSeen ELSE row[j].cancel
        IN /\ DropRun(w, j, me.att)
           /\ IF writes
-               THEN ApplyOutcome(s, j, w, me.att, me.kind, me.at)
+               THEN ApplyOutcome(s, j, w, me.att, me.kind, me.at, cancelRead)
                ELSE UNCHANGED <<row, liveLeases, firstTerminal, brokenRules>>
     /\ Finish(s)
     /\ UNCHANGED now
@@ -724,7 +746,7 @@ Next ==
     \/ Done
     \/ \E s \in Sessions :
          \/ ClaimBegin(s) \/ ClaimLock(s) \/ ClaimCommit(s)
-         \/ ReportUpdate(s) \/ ReportLock(s) \/ ReportCommit(s)
+         \/ ReportUpdate(s) \/ ReportRead(s) \/ ReportLock(s) \/ ReportCommit(s)
          \/ HeartbeatUpdate(s) \/ HeartbeatLock(s) \/ HeartbeatCommit(s)
          \/ ExpireBegin(s) \/ ExpireLock(s) \/ ExpireCommit(s)
          \/ RelinquishBegin(s) \/ RelinquishLock(s) \/ RelinquishCommit(s)
@@ -746,8 +768,8 @@ TypeOK ==
          /\ row[j].cancel \in BOOLEAN
          /\ lockOf[j] \in Sessions \cup {NoSession}
     /\ \A s \in Sessions :
-         sess[s].op \in {"Idle", "Claim", "Report", "Heartbeat", "Expire", "Relinquish", "Reschedule",
-                         "Cancel"}
+         sess[s].op \in {"Idle", "Claim", "ReportRead", "Report", "Heartbeat", "Expire", "Relinquish",
+                         "Reschedule", "Cancel"}
 
 SingleLease == \A j \in Jobs : Cardinality(liveLeases[j]) <= 1
 

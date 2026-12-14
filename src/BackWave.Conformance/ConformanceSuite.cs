@@ -869,7 +869,6 @@ public abstract partial class ConformanceSuite
 
     // ── §5.6b ReportOutcomes (batch) ─────────────────────────────────────────────
 
-
     /// <summary>
     /// Certifies that a failed attempt whose job has a pending cancel request ends Cancelled, whether the
     /// Core asked for a retry or a dead-letter: the request is cleared, the Cancelled transition keeps the
@@ -907,7 +906,8 @@ public abstract partial class ConformanceSuite
         Assert.Null(job.RetryCause);
         var last = (await store.GetJobHistoryAsync(cancelled.JobId))[^1];
         Assert.Equal((JobState.Cancelled, 1, "the stack"), (last.State, last.Attempt, last.FailureDetail));
-        Assert.Equal(JobState.Cancelled, (await store.GetJobAsync(child.JobId))!.State);
+        var childRow = await store.GetJobAsync(child.JobId);
+        Assert.Equal((JobState.Cancelled, "parent-failure:Cancelled"), (childRow!.State, childRow.TerminalCause));
         Assert.Equal(JobState.Scheduled, (await store.GetJobAsync(retried.JobId))!.State);
 
         var reclaimed = Assert.Single(await ClaimAsync(store, retryAt));
@@ -921,6 +921,7 @@ public abstract partial class ConformanceSuite
         Assert.Equal(JobState.Cancelled, atCeiling!.State);
         Assert.Equal("Handler failed on attempt 2 (cancel requested).", atCeiling.TerminalCause);
     }
+
     /// <summary>
     /// Certifies that a batched outcome report applies every row whose lease is live, fences every
     /// stale row, and returns one result per row, in order, keyed by job id.
@@ -1233,10 +1234,10 @@ public abstract partial class ConformanceSuite
         Assert.Equal(JobState.Cancelled, (await store.GetJobAsync(child2.JobId))!.State); // cascade-cancelled
     }
 
-
     /// <summary>
     /// Certifies that the batched report applies the pending-cancel rule per row: a failed row whose job
-    /// has a cancel requested ends Cancelled with its on-success children cancelled, in a batch with
+    /// has a cancel requested ends Cancelled, whether the Core asked for a retry or a dead-letter, with its
+    /// failure detail on the Cancelled transition and its on-success children cancelled, in a batch with
     /// children and in one without, while a failed row with no cancel requested still retries.
     /// </summary>
     [Fact]
@@ -1245,30 +1246,35 @@ public abstract partial class ConformanceSuite
         var store = await CreateStoreAsync();
         var parent = Job();
         var lone = Job();
+        var fatal = Job();
         var retried = Job();
-        foreach (var job in new[] { parent, lone, retried })
+        foreach (var job in new[] { parent, lone, fatal, retried })
         {
             await store.EnqueueAsync(job, now: T0);
         }
         var child = Job() with { Parents = [parent.JobId] };
         await store.EnqueueAsync(child, now: T0);
-        Assert.Equal(3, (await ClaimAsync(store, T0)).Count);
-        Assert.Equal(CancelResult.CancellationRequested, await store.CancelJobAsync(parent.JobId, "operator", T0));
-        Assert.Equal(CancelResult.CancellationRequested, await store.CancelJobAsync(lone.JobId, "operator", T0));
+        Assert.Equal(4, (await ClaimAsync(store, T0)).Count);
+        foreach (var jobId in new[] { parent.JobId, lone.JobId, fatal.JobId })
+        {
+            Assert.Equal(CancelResult.CancellationRequested, await store.CancelJobAsync(jobId, "operator", T0));
+        }
 
         var failedAt = T0.AddSeconds(5);
         var retryAt = failedAt.AddMinutes(1);
         var failure = new JobOutcome.Failure(retryAt, "boom");
         var noChildren = await store.ReportOutcomesAsync(
         [
-            new OutcomeReport(lone.JobId, "w1", 1, failure),
+            new OutcomeReport(lone.JobId, "w1", 1, failure) { FailureDetail = "lone stack" },
+            new OutcomeReport(fatal.JobId, "w1", 1, new JobOutcome.Failure(null, "fatal")) { FailureDetail = "fatal stack" },
             new OutcomeReport(retried.JobId, "w1", 1, failure),
         ], failedAt);
         Assert.All(noChildren, row => Assert.Equal(OutcomeResult.Applied, row.Result));
-        var withChild = await store.ReportOutcomesAsync([new OutcomeReport(parent.JobId, "w1", 1, failure)], failedAt);
+        var withChild = await store.ReportOutcomesAsync(
+            [new OutcomeReport(parent.JobId, "w1", 1, failure) { FailureDetail = "parent stack" }], failedAt);
         Assert.Equal(OutcomeResult.Applied, Assert.Single(withChild).Result);
 
-        foreach (var jobId in new[] { parent.JobId, lone.JobId })
+        foreach (var (jobId, detail) in new[] { (parent.JobId, "parent stack"), (lone.JobId, "lone stack"), (fatal.JobId, "fatal stack") })
         {
             var job = await store.GetJobAsync(jobId);
             Assert.Equal(JobState.Cancelled, job!.State);
@@ -1276,14 +1282,16 @@ public abstract partial class ConformanceSuite
             Assert.Equal(failedAt, job.TerminalAt);
             Assert.Equal("Handler failed on attempt 1 (cancel requested).", job.TerminalCause);
             var last = (await store.GetJobHistoryAsync(jobId))[^1];
-            Assert.Equal((JobState.Cancelled, 1), (last.State, last.Attempt));
+            Assert.Equal((JobState.Cancelled, 1, detail), (last.State, last.Attempt, last.FailureDetail));
         }
-        Assert.Equal(JobState.Cancelled, (await store.GetJobAsync(child.JobId))!.State);
+        var childRow = await store.GetJobAsync(child.JobId);
+        Assert.Equal((JobState.Cancelled, "parent-failure:Cancelled"), (childRow!.State, childRow.TerminalCause));
         Assert.Equal(JobState.Scheduled, (await store.GetJobAsync(retried.JobId))!.State);
 
         var reclaimed = Assert.Single(await ClaimAsync(store, retryAt));
         Assert.Equal(retried.JobId, reclaimed.JobId);
     }
+
     /// <summary>
     /// Certifies that a batched outcome report interrupted before the child-latch cascade rolls back
     /// whole: the parent stays Leased and the child stays latched, then a clean batch resolves it.
@@ -1775,7 +1783,6 @@ public abstract partial class ConformanceSuite
         }
     }
 
-
     /// <summary>
     /// Certifies that the hand-back honors a pending cancel: a relinquished lease whose job has a cancel
     /// requested ends Cancelled, logged at its claimed Attempt with its on-success children cancelled,
@@ -1813,7 +1820,8 @@ public abstract partial class ConformanceSuite
         Assert.Equal("Lease relinquished on attempt 1 (cancel requested).", job.TerminalCause);
         var last = (await store.GetJobHistoryAsync(cancelled.JobId))[^1];
         Assert.Equal((JobState.Cancelled, 1), (last.State, last.Attempt));
-        Assert.Equal(JobState.Cancelled, (await store.GetJobAsync(child.JobId))!.State);
+        var childRow = await store.GetJobAsync(child.JobId);
+        Assert.Equal((JobState.Cancelled, "parent-failure:Cancelled"), (childRow!.State, childRow.TerminalCause));
         Assert.Equal(JobState.Scheduled, (await store.GetJobAsync(retried.JobId))!.State);
 
         var reclaimed = Assert.Single(await ClaimAsync(store, handBack, worker: "w2"));
@@ -1827,6 +1835,7 @@ public abstract partial class ConformanceSuite
         Assert.Equal(JobState.Cancelled, atCeiling!.State);
         Assert.Equal("Lease relinquished on attempt 2 (cancel requested).", atCeiling.TerminalCause);
     }
+
     /// <summary>
     /// Certifies that a hand-back from a worker that holds nothing is a no-op: it reports zero and
     /// leaves every other worker's lease exactly where it was. A worker id is the only key the fence

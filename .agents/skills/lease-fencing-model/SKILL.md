@@ -26,7 +26,7 @@ Each rule is a TLA+ invariant. The harm is what a user sees when the rule breaks
 | `LogCapped` | A job keeps at most `MaxTransitionsPerJob` log rows. | The log grows past its storage bound. |
 | `NoOrdinalCollision` | The Postgres one-statement claim never inserts an ordinal that the log already holds. | The claim fails with a primary-key error, because it no longer catches one. |
 
-Bounds: 2 jobs (symmetric), 2 sessions for workers `w1` and `w2`, `MaxAttempts` 2, a lease of 2 ticks, a clock from 0 to 2, a call `@now` that can lag the clock by 1 tick, both outcome paths, and a `MaxTransitionsPerJob` (`TransitionCap`) of 1. The `-cancel` configs (`postgres-cancel.cfg`, `sqlserver-cancel.cfg`, `oracle-cancel.cfg`) set `CancelRequests = TRUE`, so either session can also request a cancel on a leased job, and check the single outcome path only, with both a Success and a Failure outcome, which keeps the state space small enough to run. The three adapter configs set `CancelRequests = FALSE` and keep both outcome paths. A pass covers these bounds and the abstractions in the spec header, not the whole system.
+Bounds: 2 jobs (symmetric), 2 sessions for workers `w1` and `w2`, `MaxAttempts` 2, a lease of 2 ticks, a clock from 0 to 2, a call `@now` that can lag the clock by 1 tick, both outcome paths, and a `MaxTransitionsPerJob` (`TransitionCap`) of 1. The `-cancel` configs (`postgres-cancel.cfg`, `sqlserver-cancel.cfg`, `oracle-cancel.cfg`) set `CancelRequests = TRUE`, so either session can also request a cancel on a leased job, and check the single outcome path only, with both a Success and a Failure outcome, which keeps the state space small enough to run. The `-batch-cancel` configs (`postgres-batch-cancel.cfg`, `sqlserver-batch-cancel.cfg`, `oracle-batch-cancel.cfg`) do the same for the batch path only, so the cancel read of each batch (the Postgres `OutcomeTargets` CTE after the row locks, the SQL Server `UPDLOCK` fence read, and the Oracle `FOR UPDATE` read) is checked under a racing cancel. The three adapter configs set `CancelRequests = FALSE` and keep both outcome paths. A pass covers these bounds and the abstractions in the spec header, not the whole system.
 
 ## Does the change touch the model
 
@@ -67,13 +67,13 @@ tests/formal/lease-fencing/check.sh
 
 The first run needs network access, and Java 11 or later or mise. `tests/formal/tlc.sh` downloads the pinned tla2tools.jar and checks its hash, and with no Java it installs a JDK with mise.
 
-It runs TLC on every config in `tests/formal/lease-fencing/` and prints one row per config: the expected result, the result, the distinct states, and the seconds. Each config's first line, `\* expect: pass` or `\* expect: <Rule>`, says what it must end with. The script exits 0 only when every row matches. Add `--mutants` for the planted breaks in `mutants/` or `--all` for both. Run `--all` after you change the model. Each config that passes takes about 1 to 7 minutes on Oracle and SQL Server and about 5 to 13 minutes on Postgres, and every other config takes a few seconds. With the default 5 workers on a 10-core Mac, `--all` took 31 minutes 28 seconds at a load average of about 7 to 12 (2026-11-26), and `postgres.cfg` alone took 12 minutes 43 seconds of that. Run `uptime` first, because load slows every config. Add `--config <name>` to run one config, for example `--config oracle.cfg` or `--config mutants/claim-no-lock-oracle.cfg`.
+It runs TLC on every config in `tests/formal/lease-fencing/` and prints one row per config: the expected result, the result, the distinct states, and the seconds. Each config's first line, `\* expect: pass` or `\* expect: <Rule>`, says what it must end with. The script exits 0 only when every row matches. Add `--mutants` for the planted breaks in `mutants/` or `--all` for both. Run `--all` after you change the model. Each config that passes takes about 1 to 7 minutes on Oracle and SQL Server and about 5 to 13 minutes on Postgres, the `-batch-cancel` configs take up to about 17 minutes under load (see the baseline below), and every other config takes a few seconds. With the default 5 workers on a 10-core Mac, `--all` took 31 minutes 28 seconds at a load average of about 7 to 12 (2026-11-26), and `postgres.cfg` alone took 12 minutes 43 seconds of that. Run `uptime` first, because load slows every config. Add `--config <name>` to run one config, for example `--config oracle.cfg` or `--config mutants/claim-no-lock-oracle.cfg`.
 
 `tlc.sh` runs one TLC process at a time on the machine, from any checkout. A second run prints `Waiting for the TLC run of PID <pid> to finish` and starts when the first ends. The seconds the script prints include that wait. Each run uses half the CPU cores and a 4 GiB heap. Set `TLC_WORKERS` (a number, or `auto` for every core) or `TLC_HEAP` (an `-Xmx` value such as `8g`) to change that.
 
 When TLC exits with a code other than 0 or 12, the row reads `error:<code>` and the script prints the last 20 lines of TLC's output under it, which name the reason, such as a Java error.
 
-The baseline at the sync commit: every row matches, and the adapter configs pass with these distinct-state counts. A count that changes without a model change means the bounds or the TLC version changed. On 2026-12-13, at a load average of about 15 to 30 from other work on the machine, TLC itself took 74 seconds on `sqlserver.cfg`, 222 on `oracle.cfg`, 283 on `postgres.cfg`, 73 on `sqlserver-cancel.cfg`, 412 on `oracle-cancel.cfg`, and 535 on `postgres-cancel.cfg`. The seconds that `check.sh` prints also include any wait for another TLC run, which on a shared machine can be tens of minutes. TLC keeps its state queue on disk, so check `df -h /` first: the `-cancel` configs need a few GiB free.
+The baseline at the sync commit: every row matches, and the adapter configs pass with these distinct-state counts. A count that changes without a model change means the bounds or the TLC version changed. On 2026-12-13, at a load average of about 15 to 30 from other work on the machine, TLC itself took 74 seconds on `sqlserver.cfg`, 222 on `oracle.cfg`, 283 on `postgres.cfg`, 73 on `sqlserver-cancel.cfg`, 412 on `oracle-cancel.cfg`, and 535 on `postgres-cancel.cfg`. At a load average of about 25 to 70, `check.sh` took 210 seconds on `sqlserver-batch-cancel.cfg`, 834 on `oracle-batch-cancel.cfg`, and 998 on `postgres-batch-cancel.cfg`, with no wait for another run. The seconds that `check.sh` prints also include any wait for another TLC run, which on a shared machine can be tens of minutes. TLC keeps its state queue on disk, so check `df -h /` first: the `-cancel` configs need a few GiB free.
 
 | Config | Distinct states |
 |---|---|
@@ -83,6 +83,9 @@ The baseline at the sync commit: every row matches, and the adapter configs pass
 | `oracle-cancel.cfg` | 36,600,508 |
 | `postgres-cancel.cfg` | 33,908,862 |
 | `sqlserver-cancel.cfg` | 7,394,420 |
+| `oracle-batch-cancel.cfg` | 54,968,116 |
+| `postgres-batch-cancel.cfg` | 67,667,986 |
+| `sqlserver-batch-cancel.cfg` | 10,308,456 |
 
 Read every result with the pstack `/statechart` skill. A violation comes back as its shortest path in plain steps, and a pass comes back as a chart of the states. The raw TLC output of each config is in the folder that `check.sh` prints last.
 
@@ -127,6 +130,7 @@ Each config in `mutants/` plants one break and must end on the rule named in its
 | `expire-ignores-cancel-{postgres,sqlserver,oracle}` | ExpireLeases decides from the attempt alone and ignores `cancel_requested`, as the code was at `4af8ba8` | `LeaseEndHonorsCancel` |
 | `relinquish-ignores-cancel-{postgres,sqlserver,oracle}` | RelinquishLeases decides from the attempt alone and ignores `cancel_requested`, as the code was at `b06a1f4` | `LeaseEndHonorsCancel` |
 | `outcome-ignores-cancel-{postgres,sqlserver,oracle}` | A Failure outcome writes the Core's retry or dead-letter and ignores `cancel_requested`, as the code was at `b06a1f4` | `LeaseEndHonorsCancel` |
+| `batch-cancel-before-lock-{postgres,sqlserver,oracle}` | The batch reads `cancel_requested` in a read without a row lock (`ReportRead`), before its lock statement, so a cancel can commit between the read and the write | `LeaseEndHonorsCancel` |
 
 Some mutant configs leave out a rule that would break first:
 
