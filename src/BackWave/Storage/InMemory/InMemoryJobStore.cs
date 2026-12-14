@@ -158,7 +158,8 @@ public sealed partial class InMemoryJobStore(
         IReadOnlyList<PendingControl> pendingControls,
         IReadOnlyList<PendingHold> pendingHolds,
         IReadOnlyList<PendingDenial> pendingDenials,
-        IReadOnlyList<PendingGovernance> pendingGovernance)
+        IReadOnlyList<PendingGovernance> pendingGovernance,
+        IReadOnlyList<PendingBudget> pendingBudgets)
     {
         lock (_gate)
         {
@@ -270,6 +271,8 @@ public sealed partial class InMemoryJobStore(
 
             ValidatePendingGovernanceLocked(pendingGovernance);
 
+            ValidatePendingBudgetsLocked(pendingBudgets);
+
             // Apply Workflows first so a plain pending job may legitimately depend on a member.
             foreach (var (def, now) in pendingWorkflows)
             {
@@ -321,6 +324,8 @@ public sealed partial class InMemoryJobStore(
             {
                 ApplyPendingGovernanceLocked(governance);
             }
+
+            ApplyPendingBudgetsLocked(pendingBudgets);
 
             // Reschedules go last, so one may move a job enqueued earlier in the same transaction.
             // The check above resolved every target the way the enqueues just applied it, so each
@@ -2044,6 +2049,7 @@ public sealed partial class InMemoryJobStore(
                     _stateBlobs.Remove(wf);
                     RemoveRunIndexLocked(wf);
                     RemoveInboxLocked(wf);
+                    RemoveBudgetsLocked(wf);
                 }
             }
             return ValueTask.FromResult(purgeable.Count);

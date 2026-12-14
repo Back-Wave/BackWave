@@ -308,4 +308,18 @@ public sealed record BudgetRow
 
     /// <summary>The workflow of a run-scoped budget, or null.</summary>
     public Guid? WorkflowId { get; init; }
+
+    /// <summary>
+    /// Why this budget denies one more reservation of <paramref name="bound"/>, or null when it fits, as
+    /// <see cref="IBudgetStore.ReserveAsync"/> decides it under the budget's lock.
+    /// </summary>
+    /// <param name="bound">The reservation's bound, or null when it has none.</param>
+    /// <returns>The denial, or null.</returns>
+    public BudgetDenial? Denial(long? bound) => (Mode, Limit) switch
+    {
+        (BudgetMode.Hard, _) when bound is null => BudgetDenial.NoBound,
+        (BudgetMode.Hard, { } limit) when Consumed + Reserved + bound > limit => BudgetDenial.Exhausted,
+        (BudgetMode.Soft, { } limit) when Consumed >= limit => BudgetDenial.Exhausted,
+        _ => null,
+    };
 }
