@@ -20,7 +20,7 @@ namespace BackWave.Postgres;
 // lock (pg_advisory_xact_lock) taken by the claim's config-read path and the operator config setters:
 // a row lock on a not-yet-existent queue_limits row locks nothing, so it cannot serialize a claim
 // against the FIRST pause/limit — the advisory key exists before the row does (issue 0193).
-public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDisposable
+public sealed partial class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDisposable
 {
     private readonly NpgsqlDataSource _dataSource;
     private readonly PostgresStoreOptions _options;
