@@ -18,9 +18,9 @@ public interface IRunIndexStore
 {
     /// <summary>
     /// Creates <paramref name="workflow"/>, stores <paramref name="state"/> under
-    /// <paramref name="stateAddress"/> in it, and writes its <paramref name="attributes"/> as index rows,
-    /// all in one transaction. When the workflow is rejected, nothing is written: no workflow, no blob, and
-    /// no index row.
+    /// <paramref name="stateAddress"/> in it, writes its <paramref name="attributes"/> as index rows, and
+    /// creates its <paramref name="budgets"/>, all in one transaction. When the workflow is rejected, nothing is
+    /// written: no workflow, no blob, no index row, and no budget.
     /// </summary>
     /// <param name="workflow">The new workflow with its root members. Must not be an append.</param>
     /// <param name="now">The enqueue instant of the workflow's members.</param>
@@ -28,6 +28,11 @@ public interface IRunIndexStore
     /// <param name="state">The initial state blob. At most <see cref="StoreBounds.MaxStateBlobBytes"/> bytes.</param>
     /// <param name="attributes">
     /// The index rows of the run. A key may repeat with different values; an exact duplicate row is written once.
+    /// </param>
+    /// <param name="budgets">
+    /// Optional. The run's own budgets, each naming <paramref name="workflow"/> and created with consumed 0, so a
+    /// run with a budget has its row from its start (see <see cref="IBudgetStore"/>). A store that does not
+    /// implement <see cref="IBudgetStore"/> rejects a collection that is not empty.
     /// </param>
     /// <param name="transaction">
     /// Optional. When supplied, everything commits or rolls back with the caller's transaction, and the
@@ -43,18 +48,20 @@ public interface IRunIndexStore
     /// <exception cref="ArgumentNullException"><paramref name="workflow"/> or <paramref name="attributes"/> is null.</exception>
     /// <exception cref="ArgumentException">
     /// <paramref name="workflow"/> is an append, <paramref name="stateAddress"/> is not 32 bytes,
-    /// <paramref name="attributes"/> holds a null, or <paramref name="transaction"/> is not a transaction of
-    /// this store. Nothing is written.
+    /// <paramref name="attributes"/> holds a null, a budget's terms are not valid (see <see cref="NewBudget"/>),
+    /// a budget names another workflow, two budgets have one key, or <paramref name="transaction"/> is not a
+    /// transaction of this store. Nothing is written.
     /// </exception>
     /// <exception cref="NotSupportedException">
-    /// A <paramref name="transaction"/> was supplied to a store that does not support transactional writes.
+    /// A <paramref name="transaction"/> was supplied to a store that does not support transactional writes, or
+    /// <paramref name="budgets"/> is not empty and the store does not keep budgets.
     /// </exception>
     /// <exception cref="StateBlobTooLargeException">
     /// <paramref name="state"/> is larger than <see cref="StoreBounds.MaxStateBlobBytes"/>. Nothing is written.
     /// </exception>
     ValueTask<WorkflowEnqueueResult> StartRunAsync(
         WorkflowDefinition workflow, DateTimeOffset now, ReadOnlyMemory<byte> stateAddress, ReadOnlyMemory<byte> state,
-        IReadOnlyCollection<RunAttribute> attributes, DbTransaction? transaction = null,
+        IReadOnlyCollection<RunAttribute> attributes, IReadOnlyCollection<NewBudget>? budgets = null, DbTransaction? transaction = null,
         CancellationToken cancellationToken = default);
 
     /// <summary>

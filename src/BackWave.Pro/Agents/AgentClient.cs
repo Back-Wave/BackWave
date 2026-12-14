@@ -407,7 +407,7 @@ internal sealed class AgentClient(
         };
         var started = await index.StartRunAsync(
             new WorkflowDefinition { WorkflowId = runId, Name = definition.Name, Members = [root] },
-            now, seed.Input.Bytes, stateBytes, AgentRuns.IndexRows(seed), transaction, cancellationToken).ConfigureAwait(false);
+            now, seed.Input.Bytes, stateBytes, AgentRuns.IndexRows(seed), null, transaction, cancellationToken).ConfigureAwait(false);
         if (started is not WorkflowEnqueueResult.Ok)
         {
             throw new InvalidOperationException($"Starting agent run {runId} returned {started}.");

@@ -302,6 +302,9 @@ public enum BudgetSetResult
 
     /// <summary>The budget counts another unit or names another workflow. Nothing changed.</summary>
     Conflict,
+
+    /// <summary>The terms name a workflow that does not exist. Nothing changed.</summary>
+    NotFound,
 }
 
 /// <summary>A budget as stored, with what its live reservations hold.</summary>

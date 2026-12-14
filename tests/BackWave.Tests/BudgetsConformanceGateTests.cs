@@ -56,6 +56,10 @@ public sealed class BudgetsConformanceGateTests
         ChangesOnAConflict,
         SwallowsInvalidTerms,
         TakesTheLinesTermsForAnExistingBudget,
+        SetsABudgetOfAMissingWorkflow,
+        CreatesAnAbsentBudgetOfAnotherRun,
+        StartsARunWithoutItsBudgets,
+        WritesTheBudgetsOfARejectedStart,
     }
 
     private static readonly Dictionary<string, Func<ConformanceSuite, Task>> Clauses = new()
@@ -72,6 +76,7 @@ public sealed class BudgetsConformanceGateTests
         ["transaction"] = s => s.Clause_5_20_Budgets_WritesCommitAndRollBackWithTheCallersTransaction(),
         ["set"] = s => s.Clause_5_20_Budgets_ASetCreatesOrChangesABudget_KeepsItsSpend_AndEnqueuesItsJobOnlyThen(),
         ["terms"] = s => s.Clause_5_20_Budgets_ALineCreatesAnAbsentBudgetFromItsTerms_AndInvalidTermsWriteNothing(),
+        ["start"] = s => s.Clause_5_20_Budgets_ARunsOwnBudgets_AreCreatedWithItsStart(),
     };
 
     public static TheoryData<Fault, string> PlantedFaults => new()
@@ -116,6 +121,10 @@ public sealed class BudgetsConformanceGateTests
         { Fault.ChangesOnAConflict, "set" },
         { Fault.SwallowsInvalidTerms, "terms" },
         { Fault.TakesTheLinesTermsForAnExistingBudget, "terms" },
+        { Fault.SetsABudgetOfAMissingWorkflow, "set" },
+        { Fault.CreatesAnAbsentBudgetOfAnotherRun, "child run" },
+        { Fault.StartsARunWithoutItsBudgets, "start" },
+        { Fault.WritesTheBudgetsOfARejectedStart, "start" },
     };
 
     public static TheoryData<string> EveryClause => [.. Clauses.Keys];
@@ -198,7 +207,7 @@ public sealed class BudgetsConformanceGateTests
     /// bound it adds, a budget it hides, or one it keeps after its delete.
     /// </summary>
     private sealed class PlantedBudgetStore(InMemoryJobStore memory, Fault fault)
-        : DelegatingJobStore(memory), IJobStore, IBudgetStore, IAgentControlStore, IGovernanceAuditStore
+        : DelegatingJobStore(memory), IJobStore, IBudgetStore, IAgentControlStore, IGovernanceAuditStore, IRunIndexStore
     {
         private const int Racers = 12;
         private static readonly TimeSpan RaceWait = TimeSpan.FromMilliseconds(50);
@@ -330,6 +339,12 @@ public sealed class BudgetsConformanceGateTests
                 case (Fault.RecordsTheDecisionOfADenial, BudgetReserveResult.Denied) when reservation.Decision is { } decision:
                     await memory.RecordDecisionAsync(decision, now, cancellationToken: cancellationToken);
                     break;
+                case (Fault.CreatesAnAbsentBudgetOfAnotherRun, BudgetReserveResult.Reserved):
+                    foreach (var line in reservation.Lines.Where(l => l.WorkflowId is { } other && other != reservation.WorkflowId))
+                    {
+                        await memory.SetBudgetAsync(line with { WorkflowId = null }, null, now, cancellationToken: cancellationToken);
+                    }
+                    break;
                 case (Fault.TakesTheLinesTermsForAnExistingBudget, BudgetReserveResult.Reserved):
                     foreach (var line in reservation.Lines.Where(l => existed.Contains(l.BudgetKey)))
                     {
@@ -410,6 +425,8 @@ public sealed class BudgetsConformanceGateTests
                     break;
                 case (Fault.ChangesOnAConflict, BudgetSetResult.Conflict):
                     return BudgetSetResult.Changed;
+                case (Fault.SetsABudgetOfAMissingWorkflow, BudgetSetResult.NotFound):
+                    return BudgetSetResult.Created;
             }
             return set;
         }
@@ -431,6 +448,26 @@ public sealed class BudgetsConformanceGateTests
                     .ToList();
             }
         }
+
+        public async ValueTask<WorkflowEnqueueResult> StartRunAsync(
+            WorkflowDefinition workflow, DateTimeOffset now, ReadOnlyMemory<byte> stateAddress, ReadOnlyMemory<byte> state,
+            IReadOnlyCollection<RunAttribute> attributes, IReadOnlyCollection<NewBudget>? budgets = null, DbTransaction? transaction = null,
+            CancellationToken cancellationToken = default)
+        {
+            var started = await memory.StartRunAsync(
+                workflow, now, stateAddress, state, attributes, fault == Fault.StartsARunWithoutItsBudgets ? null : budgets, transaction, cancellationToken);
+            if (fault == Fault.WritesTheBudgetsOfARejectedStart && started != WorkflowEnqueueResult.Ok)
+            {
+                foreach (var budget in budgets ?? [])
+                {
+                    await memory.SetBudgetAsync(budget with { WorkflowId = null }, null, now, cancellationToken: cancellationToken);
+                }
+            }
+            return started;
+        }
+
+        public ValueTask<IReadOnlyList<Guid>> FindRunsAsync(string key, string value, Guid? after, int limit, CancellationToken cancellationToken = default)
+            => memory.FindRunsAsync(key, value, after, limit, cancellationToken);
 
         async ValueTask<int> IJobStore.PurgeTerminalAsync(
             TerminalStateClass stateClass, DateTimeOffset terminalBefore, int maxJobs, CancellationToken cancellationToken)

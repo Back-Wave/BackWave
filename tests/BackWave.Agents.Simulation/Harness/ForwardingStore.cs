@@ -162,8 +162,8 @@ internal abstract class ForwardingStore<TInner>(TInner inner)
     public virtual ValueTask<ReadOnlyMemory<byte>?> GetStateBlobAsync(Guid workflowId, ReadOnlyMemory<byte> address, CancellationToken cancellationToken = default)
         => Call(nameof(GetStateBlobAsync), [workflowId, address], () => Inner.GetStateBlobAsync(workflowId, address, cancellationToken));
 
-    public virtual ValueTask<WorkflowEnqueueResult> StartRunAsync(WorkflowDefinition workflow, DateTimeOffset now, ReadOnlyMemory<byte> stateAddress, ReadOnlyMemory<byte> state, IReadOnlyCollection<RunAttribute> attributes, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
-        => Call(nameof(StartRunAsync), [workflow, now, stateAddress, state, attributes, transaction], () => Inner.StartRunAsync(workflow, now, stateAddress, state, attributes, transaction, cancellationToken));
+    public virtual ValueTask<WorkflowEnqueueResult> StartRunAsync(WorkflowDefinition workflow, DateTimeOffset now, ReadOnlyMemory<byte> stateAddress, ReadOnlyMemory<byte> state, IReadOnlyCollection<RunAttribute> attributes, IReadOnlyCollection<NewBudget>? budgets = null, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+        => Call(nameof(StartRunAsync), [workflow, now, stateAddress, state, attributes, budgets, transaction], () => Inner.StartRunAsync(workflow, now, stateAddress, state, attributes, budgets, transaction, cancellationToken));
 
     public virtual ValueTask<IReadOnlyList<Guid>> FindRunsAsync(string key, string value, Guid? after, int limit, CancellationToken cancellationToken = default)
         => Call(nameof(FindRunsAsync), [key, value, after, limit], () => Inner.FindRunsAsync(key, value, after, limit, cancellationToken));

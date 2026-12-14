@@ -769,9 +769,9 @@ public sealed class AgentControlTests
 
         public async ValueTask<WorkflowEnqueueResult> StartRunAsync(
             WorkflowDefinition workflow, DateTimeOffset now, ReadOnlyMemory<byte> stateAddress, ReadOnlyMemory<byte> state,
-            IReadOnlyCollection<RunAttribute> attributes, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            IReadOnlyCollection<RunAttribute> attributes, IReadOnlyCollection<NewBudget>? budgets = null, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
         {
-            var started = await inner.StartRunAsync(workflow, now, stateAddress, state, attributes, transaction, cancellationToken);
+            var started = await inner.StartRunAsync(workflow, now, stateAddress, state, attributes, budgets, transaction, cancellationToken);
             Started = true;
             return started;
         }
@@ -878,7 +878,7 @@ public sealed class AgentControlTests
         };
         Assert.Equal(WorkflowEnqueueResult.Ok, await host.Harness.Store.StartRunAsync(
             new WorkflowDefinition { WorkflowId = runId, Name = "approver", Members = [root] }, host.Harness.Now, seed.Input.Bytes, state,
-            AgentRuns.IndexRows(seed), transaction));
+            AgentRuns.IndexRows(seed), transaction: transaction));
         return runId;
     }
 }

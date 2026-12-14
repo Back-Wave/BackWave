@@ -294,7 +294,7 @@ public abstract partial class ConformanceSuite
         using (var transaction = BeginTransaction(store))
         {
             Assert.Equal(WorkflowEnqueueResult.Ok, await index.StartRunAsync(
-                Workflow(rolledBack, [WorkflowMember()]), T0, BlobAddress(31), BlobContent(10), [new("tenant", "rolled-back")], transaction));
+                Workflow(rolledBack, [WorkflowMember()]), T0, BlobAddress(31), BlobContent(10), [new("tenant", "rolled-back")], transaction: transaction));
             transaction.Rollback();
         }
         await AssertNoRunAsync(store, index, blobs, rolledBack, BlobAddress(31), "rolled-back");
@@ -303,7 +303,7 @@ public abstract partial class ConformanceSuite
         using (var transaction = BeginTransaction(store))
         {
             Assert.Equal(WorkflowEnqueueResult.Ok, await index.StartRunAsync(
-                Workflow(disposed, [WorkflowMember()]), T0, BlobAddress(32), BlobContent(10), [new("tenant", "disposed")], transaction));
+                Workflow(disposed, [WorkflowMember()]), T0, BlobAddress(32), BlobContent(10), [new("tenant", "disposed")], transaction: transaction));
         }
         await AssertNoRunAsync(store, index, blobs, disposed, BlobAddress(32), "disposed");
 
@@ -311,7 +311,7 @@ public abstract partial class ConformanceSuite
         using (var transaction = BeginTransaction(store))
         {
             Assert.Equal(WorkflowEnqueueResult.Ok, await index.StartRunAsync(
-                Workflow(committed, [WorkflowMember()]), T0, BlobAddress(31), BlobContent(10), [new("tenant", "committed")], transaction));
+                Workflow(committed, [WorkflowMember()]), T0, BlobAddress(31), BlobContent(10), [new("tenant", "committed")], transaction: transaction));
             transaction.Commit();
         }
         Assert.Single((await store.GetWorkflowAsync(committed))!.Members);

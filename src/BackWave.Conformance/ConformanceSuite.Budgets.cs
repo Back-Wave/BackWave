@@ -1,3 +1,4 @@
+using System.Data.Common;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using BackWave.Storage;
@@ -56,6 +57,11 @@ public abstract partial class ConformanceSuite
         Assert.Equal(WorkflowEnqueueResult.Ok, await store.EnqueueWorkflowAsync(Workflow(workflowId, [member]), now));
         return Assert.Single(await ClaimAsync(store, now, queue: member.Queue));
     }
+
+    /// <summary>Enqueues a one-member workflow whose member waits ten days, so the workflow exists.</summary>
+    private static async Task WorkflowAsync(IJobStore store, Guid workflowId) => Assert.Equal(
+        WorkflowEnqueueResult.Ok,
+        await store.EnqueueWorkflowAsync(Workflow(workflowId, [WorkflowMember(queue: $"budget-{workflowId:N}", dueTime: T0.AddDays(10))]), T0));
 
     private static async Task<(long Consumed, long Reserved)> SpendAsync(IBudgetStore budgets, NewBudget budget)
     {
@@ -377,7 +383,8 @@ public abstract partial class ConformanceSuite
     /// run whose lines name the child's run budget and its parent's reserves its bound on both, and its settle
     /// charges both. A later reservation in the parent run that would fit the parent's limit without the child's
     /// spend is denied, and a child reservation that fits its own budget but not the parent's is denied on the
-    /// parent's and reserves on neither.
+    /// parent's and reserves on neither. A line of another run's budget that is absent is skipped: that run has
+    /// no budget, and the reservation never creates it.
     /// </summary>
     [Fact]
     public async Task Clause_5_20_Budgets_AChildRunsReservation_ChargesItsAncestorRunsBudget()
@@ -392,6 +399,7 @@ public abstract partial class ConformanceSuite
         var childSlot = await LeaseRunSlotAsync(store, childRun, T0);
         var parent = Budget($"run:{parentRun:N}", limit: 10, workflowId: parentRun);
         var child = Budget($"run:{childRun:N}", limit: 6, workflowId: childRun);
+        Assert.Equal(BudgetSetResult.Created, await budgets.SetBudgetAsync(parent, null, T0));
 
         var spend = Reservation(childSlot, 4, child, parent);
         Assert.IsType<BudgetReserveResult.Reserved>(await budgets.ReserveAsync(spend, T0));
@@ -406,6 +414,13 @@ public abstract partial class ConformanceSuite
         Assert.Equal(Exhausted(parent), await budgets.ReserveAsync(Reservation(childSlot, 3, child, parent), T0));
         Assert.Equal((3L, 0L), await SpendAsync(budgets, child));
         Assert.Equal((3L, 7L), await SpendAsync(budgets, parent));
+
+        var unbudgetedRun = Guid.NewGuid();
+        await WorkflowAsync(store, unbudgetedRun);
+        var unbudgeted = Budget($"run:{unbudgetedRun:N}", limit: 0, workflowId: unbudgetedRun);
+        Assert.IsType<BudgetReserveResult.Reserved>(await budgets.ReserveAsync(Reservation(childSlot, 2, child, unbudgeted), T0));
+        Assert.Empty(await budgets.GetBudgetsAsync([unbudgeted.BudgetKey]));
+        Assert.Equal((3L, 2L), await SpendAsync(budgets, child));
     }
 
     /// <summary>
@@ -628,8 +643,9 @@ public abstract partial class ConformanceSuite
     /// <summary>
     /// Certifies a budget change. A set creates a budget with its terms and consumed 0, changes the mode or the
     /// limit of an existing one and keeps what it consumed and reserved, is Unchanged for the same terms, and is a
-    /// Conflict that changes nothing when the budget counts another unit or names another workflow. Its job is
-    /// enqueued only when it Created or Changed. A raised limit lets in the reservation it denied before.
+    /// Conflict that changes nothing when the budget counts another unit or names another workflow. A set whose
+    /// terms name a workflow that does not exist is NotFound and writes nothing. Its job is enqueued only when it
+    /// Created or Changed. A raised limit lets in the reservation it denied before.
     /// </summary>
     [Fact]
     public async Task Clause_5_20_Budgets_ASetCreatesOrChangesABudget_KeepsItsSpend_AndEnqueuesItsJobOnlyThen()
@@ -639,10 +655,18 @@ public abstract partial class ConformanceSuite
         {
             return;
         }
-        var run = Guid.NewGuid();
+        var (run, otherRun) = (Guid.NewGuid(), Guid.NewGuid());
+        await WorkflowAsync(store, run);
+        await WorkflowAsync(store, otherRun);
         var budget = Budget("set", limit: 5, workflowId: run);
         async Task<BudgetRow> RowAsync() => Assert.Single(await budgets.GetBudgetsAsync([budget.BudgetKey]));
         var (createdJob, unchangedJob, otherUnitJob, otherRunJob, changedJob, modeJob) = (Job(), Job(), Job(), Job(), Job(), Job());
+
+        var missingJob = Job();
+        var missing = Budget("set-missing", workflowId: Guid.NewGuid());
+        Assert.Equal(BudgetSetResult.NotFound, await budgets.SetBudgetAsync(missing, missingJob, T0));
+        Assert.Empty(await budgets.GetBudgetsAsync([missing.BudgetKey]));
+        Assert.Null(await store.GetJobAsync(missingJob.JobId));
 
         Assert.Equal(BudgetSetResult.Created, await budgets.SetBudgetAsync(budget, createdJob, T0));
         var created = await RowAsync();
@@ -659,7 +683,7 @@ public abstract partial class ConformanceSuite
 
         Assert.Equal(BudgetSetResult.Unchanged, await budgets.SetBudgetAsync(budget, unchangedJob, T0));
         Assert.Equal(BudgetSetResult.Conflict, await budgets.SetBudgetAsync(budget with { Unit = "usd-micros", Limit = 50 }, otherUnitJob, T0));
-        Assert.Equal(BudgetSetResult.Conflict, await budgets.SetBudgetAsync(budget with { WorkflowId = Guid.NewGuid(), Limit = 50 }, otherRunJob, T0));
+        Assert.Equal(BudgetSetResult.Conflict, await budgets.SetBudgetAsync(budget with { WorkflowId = otherRun, Limit = 50 }, otherRunJob, T0));
         var kept = await RowAsync();
         Assert.Equal((created.Mode, created.Unit, created.Limit, created.WorkflowId, 3L), (kept.Mode, kept.Unit, kept.Limit, kept.WorkflowId, kept.Consumed));
         foreach (var job in new[] { unchangedJob, otherUnitJob, otherRunJob })
@@ -695,11 +719,11 @@ public abstract partial class ConformanceSuite
         {
             return;
         }
-        var run = Guid.NewGuid();
+        var slot = await LeaseSlotAsync(store, T0);
+        var run = slot.WorkflowId ?? slot.JobId;
         var created = Budget("terms-created", BudgetMode.Soft, limit: 50, workflowId: run);
         var existing = Budget("terms-existing");
         Assert.Equal(BudgetSetResult.Created, await budgets.SetBudgetAsync(existing, null, T0));
-        var slot = await LeaseSlotAsync(store, T0);
 
         var reservation = Reservation(slot, 10, created, existing with { Mode = BudgetMode.Soft, Limit = 1 });
         Assert.IsType<BudgetReserveResult.Reserved>(await budgets.ReserveAsync(reservation, T0));
@@ -740,5 +764,61 @@ public abstract partial class ConformanceSuite
         Assert.Empty(await budgets.GetBudgetsAsync([valid.BudgetKey, "terms-hard", "terms-negative", "terms-unit", "terms-usd"]));
         Assert.Equal((0L, 10L), await SpendAsync(budgets, existing));
         Assert.IsType<BudgetReserveResult.Reserved>(await budgets.ReserveAsync(invalid[^1] with { Bound = 1 }, T0));
+    }
+
+    /// <summary>
+    /// Certifies that a run's own budgets are written with its start. A start with budgets creates each with its
+    /// terms and consumed 0, in the start's transaction: a rolled-back start and a rejected start create none. A
+    /// budget that names another workflow, or two budgets with one key, are rejected with an ArgumentException and
+    /// write nothing, not even the run.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_20_Budgets_ARunsOwnBudgets_AreCreatedWithItsStart()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesBudgets(store, out var budgets))
+        {
+            return;
+        }
+        var index = Assert.IsAssignableFrom<IRunIndexStore>(store);
+        async Task<WorkflowEnqueueResult> StartAsync(Guid run, IReadOnlyCollection<NewBudget> owned, DbTransaction? transaction = null)
+            => await index.StartRunAsync(Workflow(run, [WorkflowMember(queue: $"budget-{run:N}")]), T0, BlobAddress(30), BlobContent(4), [], owned, transaction);
+
+        var run = Guid.NewGuid();
+        var (tokens, cents) = (Budget($"run:{run:N}/tokens", limit: 50, workflowId: run), Budget($"run:{run:N}/cents", BudgetMode.Soft, limit: 9, unit: "cents", workflowId: run));
+        Assert.Equal(WorkflowEnqueueResult.Ok, await StartAsync(run, [tokens, cents]));
+        Assert.Equal(
+            [(cents.BudgetKey, BudgetMode.Soft, (long?)9, (Guid?)run, 0L), (tokens.BudgetKey, BudgetMode.Hard, (long?)50, (Guid?)run, 0L)],
+            (await budgets.GetBudgetsAsync([tokens.BudgetKey, cents.BudgetKey])).Select(r => (r.BudgetKey, r.Mode, r.Limit, r.WorkflowId, r.Consumed)));
+
+        var rejected = Budget($"run:{run:N}/rejected", workflowId: run);
+        Assert.Equal(WorkflowEnqueueResult.DuplicateWorkflow, await StartAsync(run, [rejected]));
+        Assert.Empty(await budgets.GetBudgetsAsync([rejected.BudgetKey]));
+
+        var other = Guid.NewGuid();
+        var foreign = Budget($"run:{other:N}/foreign", workflowId: run);
+        await Assert.ThrowsAnyAsync<ArgumentException>(async () => await StartAsync(other, [foreign]));
+        var twice = Budget($"run:{other:N}/twice", workflowId: other);
+        await Assert.ThrowsAnyAsync<ArgumentException>(async () => await StartAsync(other, [twice, twice with { Limit = 1 }]));
+        Assert.Null(await store.GetWorkflowAsync(other));
+        Assert.Empty(await budgets.GetBudgetsAsync([foreign.BudgetKey, twice.BudgetKey]));
+
+        if (!store.SupportsTransactionalEnqueue)
+        {
+            return;
+        }
+        var owned = Budget($"run:{other:N}/owned", workflowId: other);
+        using (var transaction = BeginTransaction(store))
+        {
+            Assert.Equal(WorkflowEnqueueResult.Ok, await StartAsync(other, [owned], transaction));
+            transaction.Rollback();
+        }
+        Assert.Empty(await budgets.GetBudgetsAsync([owned.BudgetKey]));
+        using (var transaction = BeginTransaction(store))
+        {
+            Assert.Equal(WorkflowEnqueueResult.Ok, await StartAsync(other, [owned], transaction));
+            transaction.Commit();
+        }
+        Assert.Equal((0L, 0L), await SpendAsync(budgets, owned));
     }
 }
