@@ -96,6 +96,23 @@ public sealed class AgentApprovalTests
     }
 
     [Fact]
+    public async Task APurgeUnderAShortRetention_WhileTheRunWaits_KeepsTheRequest_SoTheApprovalStillLands()
+    {
+        var retention = TimeSpan.FromDays(1);
+        var host = new AgentTestHost(governance: g => Approvals(g));
+        var (runId, approval) = await WaitingAsync(host, Refund500);
+
+        await AgentGovernance.PurgeAsync(host.Harness.Store, host.Harness.Now + retention + TimeSpan.FromSeconds(1), retention, CancellationToken.None);
+
+        Assert.Equal(AgentApprovalResult.Posted, await host.Agents.ApproveAsync(runId, approval.ActionHash, "bob"));
+        var run = await FinishAsync(host, runId);
+        Assert.Equal((AgentRunStatus.Completed, "succeeded refund-1"), (run.Status, OutcomeOf(run)));
+        Assert.Equal(
+            [GovernanceDecision.RequireApproval, GovernanceDecision.Allow],
+            (await DecisionsAsync(host, runId)).Select(d => d.Decision!.Value));
+    }
+
+    [Fact]
     public async Task AChangedParameter_ChangesTheHash_AndTheOldApprovalNoLongerMatches()
     {
         var host = new AgentTestHost(governance: g => Approvals(g));

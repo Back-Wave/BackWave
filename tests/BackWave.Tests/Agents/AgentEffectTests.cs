@@ -364,6 +364,27 @@ public sealed class AgentEffectTests
         Assert.Single(host.Ledger.Calls);
     }
 
+    [Fact]
+    public async Task APurgeUnderAShortRetention_WhileTheRetryIsDue_KeepsTheEarlierAllow_SoADenyIsStillUnknown()
+    {
+        var retention = TimeSpan.FromMinutes(1);
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        host.Ledger.CrashesLeft = 1;
+        var runId = await host.Agents.StartAsync<RefundAgent, RefundState>(Refund40);
+        await RunWithOutcomeAsync(host, "propose-worker");
+        await Assert.ThrowsAsync<SimulatedCrash>(() => host.RunAttemptWithoutOutcomeAsync("killed-worker"));
+
+        await AgentGovernance.PurgeAsync(host.Harness.Store, host.Harness.Now + retention + TimeSpan.FromSeconds(1), retention, CancellationToken.None);
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Revoke, AgentControlScope.Capability("payments.refund")));
+        await host.DrainAsync();
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.StartsWith("unknown: ", OutcomeOf(run));
+        var decisions = await RecordsAsync(host, runId, GovernanceRecordKind.EffectDecision);
+        Assert.Equal([GovernanceDecision.Allow, GovernanceDecision.Deny], decisions.Select(d => d.Decision!.Value));
+        Assert.Single(host.Ledger.Calls);
+    }
+
     [Theory]
     [InlineData("""{"OrderId":"order-7","amount":40}""")]
     [InlineData("""{"orderId":"order-7","Amount":40}""")]
