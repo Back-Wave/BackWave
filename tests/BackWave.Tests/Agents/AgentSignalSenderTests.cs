@@ -109,9 +109,12 @@ public sealed class AgentSignalSenderTests
             attempt.Job.JobId, attempt.WorkerId, attempt.Job.Attempt, new JobOutcome.Success(), host.Harness.Now, output: attempt.Output);
 
     [Theory]
-    [InlineData(ControlVerb.Cancel, AgentRunStatus.Cancelled)]
-    [InlineData(ControlVerb.Drain, AgentRunStatus.Drained)]
-    public async Task AControlCommittedJustAfterTheClaim_EndsTheRunBeforeTheSenderCheck(ControlVerb verb, AgentRunStatus ended)
+    [InlineData(ControlVerb.Cancel, AgentRunStatus.Cancelled, null)]
+    [InlineData(ControlVerb.Drain, AgentRunStatus.Drained, null)]
+    [InlineData(ControlVerb.Disable, AgentRunStatus.Waiting, AgentWaitReason.Paused)]
+    [InlineData(ControlVerb.Quarantine, AgentRunStatus.Waiting, AgentWaitReason.Quarantined)]
+    public async Task AControlCommittedJustAfterTheClaim_EndsOrHoldsTheRunBeforeTheSenderCheck(
+        ControlVerb verb, AgentRunStatus status, AgentWaitReason? held)
     {
         var checks = 0;
         var host = new AgentTestHost(
@@ -134,7 +137,8 @@ public sealed class AgentSignalSenderTests
         await ReportSuccessAsync(host, await host.RunAttemptWithoutOutcomeAsync("w1", store: store));
         await host.DrainAsync();
 
-        Assert.Equal(ended, (await host.Agents.GetRunAsync(runId))!.Status);
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal((status, held), (run.Status, run.Wait?.Reason));
         Assert.Equal(["Ask"], host.Log.Runs.Select(r => r.Node));
         Assert.Equal(0, checks);
         Assert.Empty(await SignalDecisionsAsync(host, runId));
@@ -196,7 +200,7 @@ public sealed class AgentSignalSenderTests
     }
 
     [Fact]
-    public async Task ASignalDeniedUnderAControlHold_StaysWithItsDenier_AndTheSuccessorAfterTheLiftTakesTheNextSignal()
+    public async Task ASignalClaimedBeforeAControlHold_PassesToTheHeldSuccessor_WhichDeniesItAfterTheLift_AndTakesTheNextSignal()
     {
         var trusted = new ConcurrentDictionary<string, bool>(StringComparer.Ordinal) { ["alice"] = true, ["mallory"] = true };
         var host = new AgentTestHost(
@@ -215,16 +219,17 @@ public sealed class AgentSignalSenderTests
             },
         };
         await Assert.ThrowsAsync<SimulatedCrash>(() => host.RunAttemptWithoutOutcomeAsync("killed-worker", store: dies));
-        var denier = Assert.Single(await host.Harness.Store.ListSignalsAsync(runId)).ConsumedBy!.Value;
+        var claimer = Assert.Single(await host.Harness.Store.ListSignalsAsync(runId)).ConsumedBy!.Value;
         var disable = await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Run(runId)));
 
         await host.DrainAsync();
 
         Assert.Equal(AgentWaitReason.Paused, (await host.Agents.GetRunAsync(runId))!.Wait!.Reason);
-        var refused = Assert.Single(await host.Harness.Store.ListSignalsAsync(runId));
-        Assert.Equal((denier, SignalDisposition.Denied), (refused.ConsumedBy!.Value, refused.Disposition));
-        var denial = Assert.Single(await SignalDecisionsAsync(host, runId)).Record;
-        Assert.Equal((GovernanceDecision.Deny, denier, 2), (denial.Decision!.Value, denial.ExecutionId!.Value, denial.Attempt!.Value));
+        var passed = Assert.Single(await host.Harness.Store.ListSignalsAsync(runId));
+        Assert.Equal(SignalDisposition.Consumed, passed.Disposition);
+        var successor = passed.ConsumedBy!.Value;
+        Assert.NotEqual(claimer, successor);
+        Assert.Empty(await SignalDecisionsAsync(host, runId));
 
         await host.Agents.SignalAsync(runId, new Approve(true, "alice"), "a", sender: "alice");
         await host.Operator.LiftControlAsync(disable.ControlId, "bob");
@@ -234,10 +239,12 @@ public sealed class AgentSignalSenderTests
         Assert.Equal(AgentRunStatus.Completed, run.Status);
         Assert.Equal("approved by alice", run.State.Deserialize(AgentTestJson.Default.ApprovalState)!.Outcome);
         var signals = await host.Harness.Store.ListSignalsAsync(runId);
-        Assert.Equal(refused, signals.Single(s => s.Sender == "mallory"));
+        var refused = signals.Single(s => s.Sender == "mallory");
+        Assert.Equal((successor, SignalDisposition.Denied), (refused.ConsumedBy!.Value, refused.Disposition));
+        var denial = (await SignalDecisionsAsync(host, runId)).Select(r => r.Record).Single(r => r.RelatedId == refused.SignalId);
+        Assert.Equal((GovernanceDecision.Deny, successor, 1), (denial.Decision!.Value, denial.ExecutionId!.Value, denial.Attempt!.Value));
         var taken = signals.Single(s => s.Sender == "alice");
-        Assert.Equal(SignalDisposition.Consumed, taken.Disposition);
-        Assert.NotEqual(denier, taken.ConsumedBy);
+        Assert.Equal((successor, SignalDisposition.Consumed), (taken.ConsumedBy!.Value, taken.Disposition));
     }
 
     [Fact]
