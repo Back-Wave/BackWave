@@ -150,6 +150,10 @@ internal static class AgentRuns
             or SlotOutput.Governed or SlotOutput.Spawning
            || (isChild && output is SlotOutput.Completed or SlotOutput.Failed or SlotOutput.Ended);
 
+    /// <summary>What start slot <paramref name="slotId"/> does once its child runs: it waits for the child's end, then runs the node after it.</summary>
+    public static SlotWork.Wait WaitFor(Guid slotId, SlotWork.StartChild start)
+        => new(ChildReports.WaitKey(ChildReports.ChildRunId(slotId)), null, start.Then);
+
     /// <summary>
     /// The step a node's child start becomes before it commits: a failure when the chain would hold more than
     /// <see cref="NodeResult{TState}.StartChild.MaxDepth"/> runs, or the child's added attributes change an
@@ -309,13 +313,17 @@ internal static class AgentRuns
         while (true)
         {
             work = Resolve(current.Job.JobId, current.Payload, seed, startNode, current.Payload.Parent is { } parent ? slots[parent].Output : null);
+            if (work is SlotWork.StartChild start)
+            {
+                work = WaitFor(current.Job.JobId, start);
+            }
             if (work is SlotWork.RunNode run)
             {
                 Record(current, new AgentNodeExecution(current.Job.JobId, run.Node));
             }
-            else if (work is SlotWork.Wait or SlotWork.StartChild && (current.Output is not (null or SlotOutput.Held) || !current.Job.State.IsTerminal()))
+            else if (work is SlotWork.Wait woke && (current.Output is not (null or SlotOutput.Held) || !current.Job.State.IsTerminal()))
             {
-                Record(current, new AgentNodeExecution(current.Job.JobId, (work as SlotWork.Wait)?.Then.Node ?? ((SlotWork.StartChild)work).Then.Node));
+                Record(current, new AgentNodeExecution(current.Job.JobId, woke.Then.Node));
             }
             else if (work is SlotWork.Fork fork && !current.Job.State.IsTerminal())
             {

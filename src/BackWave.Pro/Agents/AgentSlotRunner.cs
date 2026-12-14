@@ -19,7 +19,10 @@ namespace BackWave.Pro.Agents;
 /// read at its start, at most <see cref="AgentControlSnapshot.MaxAge"/> old, as at any node start. The root
 /// slot first writes the run's RunStarted governance record, which the start wrote unless it failed after the
 /// run was stored. A slot whose parent's committed output ended the run, or does not carry it on to this slot,
-/// does nothing. The fenced outcome write that follows decides which attempt's output counts.
+/// does nothing. A start slot starts the child run its parent's node asked for, unless an earlier attempt did or
+/// the controls refuse it, and then waits for the child's end as a waiting slot does, with no sender check. The
+/// slot after the one that ended a child run reports the child's end to the run above it. The fenced outcome
+/// write that follows decides which attempt's output counts.
 /// </summary>
 internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<AgentSlotRunner> logger)
 {
@@ -126,7 +129,7 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
                     cancellationToken).ConfigureAwait(false);
                 return;
             }
-            work = new SlotWork.Wait(ChildReports.WaitKey(child), null, start.Then);
+            work = AgentRuns.WaitFor(context.JobId, start);
         }
 
         switch (work)
