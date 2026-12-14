@@ -63,7 +63,7 @@ sql >/dev/null <<'SQL' || { echo "setup failed" >&2; exit 2; }
 WHENEVER SQLERROR EXIT 1
 BEGIN EXECUTE IMMEDIATE 'DROP TABLE probe_jobs'; EXCEPTION WHEN OTHERS THEN NULL; END;
 /
-CREATE TABLE probe_jobs (job_id NUMBER PRIMARY KEY, state NUMBER, attempt NUMBER, lease_expiry TIMESTAMP WITH TIME ZONE, note VARCHAR2(20));
+CREATE TABLE probe_jobs (job_id NUMBER PRIMARY KEY, state NUMBER, attempt NUMBER, cancel_requested NUMBER(1), lease_expiry TIMESTAMP WITH TIME ZONE, note VARCHAR2(20));
 CREATE OR REPLACE FUNCTION probe_slow RETURN NUMBER IS BEGIN DBMS_SESSION.SLEEP(4); RETURN 1; END;
 /
 CREATE OR REPLACE FUNCTION probe_epoch RETURN NUMBER IS
@@ -77,7 +77,7 @@ SQL
 echo "oracle: $(printf '%s\n' "SET HEADING OFF FEEDBACK OFF" \
   "SELECT product || ' ' || version_full FROM product_component_version WHERE ROWNUM = 1;" | sql | grep -m1 .)"
 
-# The ExpireLeases statement (OracleJobStore.cs:1523-1534), with the outer WHERE
+# The ExpireLeases statement (OracleJobStore.cs:1527-1538), with the outer WHERE
 # and ORDER BY that each case passes. Only outerwhere passes an outer WHERE.
 sweep_sql() {
   local outer_where="$1" outer_order="$2"
@@ -89,7 +89,7 @@ DECLARE
   n PLS_INTEGER := 0;
 BEGIN
   FOR r IN (
-    SELECT job_id, attempt FROM probe_jobs
+    SELECT job_id, attempt, cancel_requested FROM probe_jobs
     WHERE $outer_where job_id IN (
       SELECT job_id FROM (
         SELECT job_id FROM probe_jobs
@@ -148,7 +148,7 @@ run_case() {
     sql >/dev/null <<'SQL' || { echo "$case: reset failed" >&2; exit 2; }
 WHENEVER SQLERROR EXIT 1
 DELETE FROM probe_jobs;
-INSERT INTO probe_jobs VALUES (1, 2, 1, SYSTIMESTAMP - INTERVAL '1' MINUTE, NULL);
+INSERT INTO probe_jobs VALUES (1, 2, 1, 0, SYSTIMESTAMP - INTERVAL '1' MINUTE, NULL);
 COMMIT;
 EXIT
 SQL
@@ -198,6 +198,7 @@ run_case none       "" "$order" "NULL;" lock
 run_case outcome    "" "$order" "$outcome" skip
 run_case heartbeat  "" "$order" "UPDATE probe_jobs SET lease_expiry = lease_expiry - INTERVAL '1' SECOND WHERE job_id = 1;" skip
 run_case selected   "" "$order" "UPDATE probe_jobs SET attempt = 2 WHERE job_id = 1;" skip
+run_case cancel     "" "$order" "UPDATE probe_jobs SET cancel_requested = 1 WHERE job_id = 1;" skip
 run_case outerwhere "state = 2 AND" "$order" "UPDATE probe_jobs SET state = 4 WHERE job_id = 1;" skip
 run_case inner      "" "$order" "UPDATE probe_jobs SET state = 4 WHERE job_id = 1;" lock
 run_case unread     "" "$order" "UPDATE probe_jobs SET note = 'touched' WHERE job_id = 1;" lock

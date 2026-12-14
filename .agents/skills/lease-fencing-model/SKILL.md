@@ -34,15 +34,15 @@ The model describes the code at the sync commit, the last commit that changed `L
 
 | Operation | Postgres `PostgresJobStore.cs` | SQL Server `SqlServerJobStore.cs` | Oracle `OracleJobStore.cs` | Model actions |
 |---|---|---|---|---|
-| Claim | `ClaimUntracedAsync` 487, path choice 503-510; one-statement claim `ClaimInOneStatementAsync` 535, SQL 107-113; transaction claim `ClaimInTransactionAsync` 559, SQL 618, transition insert 625-628; `ClaimCandidates` 633-642, `ClaimUpdate` 649-661 | `ClaimQueueAsync` 492, SQL 564-583 | `ClaimUntracedAsync` 514, SQL 597-608, due check 629-640, write 648-653 | `ClaimBegin`, `ClaimLock`, `ClaimCommit` |
-| ReportOutcome | `ReportOutcomeUntracedAsync` 831, Failure SET 870-890, SQL 905-908 | `ReportOutcomeUntracedAsync` 782, Failure SET 822-842, SQL 859-862 | `ReportOutcomeUntracedAsync` 867, Failure SET 905-925, SQL 945-947 | `ReportUpdate`, `ApplyOutcome` |
-| ReportOutcomes | `ReportOutcomesUntracedAsync` 970, path choice 997-1000; `TryReportOutcomesInOneRoundTripAsync` 1079; `ReportOutcomesInTransactionAsync` 1196; SQL `OutcomeCommandSql` 1118-1126, `OutcomeFence` 1138-1142, `OutcomeTargets` 1154-1164, `LockOutcomeRows` 1166-1174, `OutcomeWrite` 1178-1194 | `ReportOutcomesUntracedAsync` 925, SQL 1015-1044 | `ReportOutcomesUntracedAsync` 1012, SQL 1084-1086, cancel verdict 1116-1118, MERGE 1142-1165 | `ReportLock`, `ReportCommit`, `ApplyOutcome` |
-| Heartbeat | `HeartbeatAsync` 1391, SQL 1400-1402 | `HeartbeatAsync` 1276, SQL 1292-1298 | `HeartbeatAsync` 1425, SQL 1450-1453, 1469 | `HeartbeatUpdate`, `HeartbeatLock`, `HeartbeatCommit` |
-| ExpireLeases | `ExpireLeasesUntracedAsync` 1445, SQL 1463-1468, 1530-1532, 1545-1548 | `ExpireLeasesUntracedAsync` 1341, SQL 1361-1364, 1428, 1446-1447 | `ExpireLeasesUntracedAsync` 1502, SQL 1523-1534, 1593-1602, 1614-1624 | `ExpireBegin`, `ExpireLock`, `ExpireCommit` |
-| RelinquishLeases | `RelinquishLeasesUntracedAsync` 1609, SQL 1623-1626, 1691-1694, 1714-1718 | `RelinquishLeasesUntracedAsync` 1516, SQL 1531-1534, 1592-1596, 1608-1613 | `RelinquishLeasesUntracedAsync` 1685, SQL 1699-1702, 1764-1771, 1784-1793 | `RelinquishBegin`, `RelinquishLock`, `RelinquishCommit` |
-| Reschedule | `RescheduleCoreAsync` 1890, SQL 1905-1912 | `RescheduleCoreAsync` 1791, SQL 1801-1803 | `RescheduleCoreAsync` 1971, SQL 1987-1992 | `RescheduleLock`, `RescheduleCommit` |
-| CancelJob (Leased branch) | `CancelJobAsync` 1763, SQL 1773, 1808 | `CancelJobAsync` 1661, SQL 1672, 1707 | `CancelJobAsync` 1846, SQL 1856, 1891 | `CancelLock`, `CancelCommit` |
-| Transition Log | `TransitionLogCtes` 672-692, `RecordTransitionsBatchAsync` 2099 | `RecordTransitionsBatchAsync` 2049 | `RecordTransitionsBatchAsync` 2228 | `LogAppend`, `Record`, in `ClaimCommit`, `ApplyOutcome`, `ExpireCommit`, `RelinquishCommit` |
+| Claim | `ClaimUntracedAsync` 487, path choice 503-510; one-statement claim `ClaimInOneStatementAsync` 535, SQL 107-113; transaction claim `ClaimInTransactionAsync` 559, SQL 618, transition insert 625-628; `ClaimCandidates` 633-642, `ClaimUpdate` 649-661 | `ClaimQueueAsync` 495, SQL 567-586 | `ClaimUntracedAsync` 514, SQL 597-608, due check 629-640, write 648-653 | `ClaimBegin`, `ClaimLock`, `ClaimCommit` |
+| ReportOutcome | `ReportOutcomeUntracedAsync` 831, Failure SET 870-890, SQL 905-908 | `ReportOutcomeUntracedAsync` 785, Failure SET 825-845, SQL 862-865 | `ReportOutcomeUntracedAsync` 867, Failure SET 905-925, SQL 945-947 | `ReportUpdate`, `ApplyOutcome` |
+| ReportOutcomes | `ReportOutcomesUntracedAsync` 970, path choice 997-1000; `TryReportOutcomesInOneRoundTripAsync` 1081; `ReportOutcomesInTransactionAsync` 1202; SQL `OutcomeCommandSql` 1120-1128, `OutcomeFence` 1140-1144, `OutcomeTargets` 1156-1166, `LockOutcomeRows` 1172-1180, `OutcomeWrite` 1184-1200 | `ReportOutcomesUntracedAsync` 928, SQL 1018-1047 | `ReportOutcomesUntracedAsync` 1012, SQL 1084-1086, cancel verdict 1117-1119, MERGE 1143-1166 | `ReportLock`, `ReportCommit`, `ApplyOutcome` |
+| Heartbeat | `HeartbeatAsync` 1397, SQL 1406-1408 | `HeartbeatAsync` 1282, SQL 1298-1304 | `HeartbeatAsync` 1429, SQL 1454-1457, 1473 | `HeartbeatUpdate`, `HeartbeatLock`, `HeartbeatCommit` |
+| ExpireLeases | `ExpireLeasesUntracedAsync` 1451, SQL 1469-1474, 1536-1538, 1551-1554 | `ExpireLeasesUntracedAsync` 1347, SQL 1367-1370, 1435, 1449-1450 | `ExpireLeasesUntracedAsync` 1506, SQL 1527-1538, 1597-1606, 1618-1628 | `ExpireBegin`, `ExpireLock`, `ExpireCommit` |
+| RelinquishLeases | `RelinquishLeasesUntracedAsync` 1615, SQL 1629-1632, 1697-1700, 1720-1724 | `RelinquishLeasesUntracedAsync` 1517, SQL 1532-1535, 1592-1596, 1608-1613 | `RelinquishLeasesUntracedAsync` 1696, SQL 1710-1713, 1775-1782, 1795-1804 | `RelinquishBegin`, `RelinquishLock`, `RelinquishCommit` |
+| Reschedule | `RescheduleCoreAsync` 1896, SQL 1911-1918 | `RescheduleCoreAsync` 1791, SQL 1801-1803 | `RescheduleCoreAsync` 1982, SQL 1998-2003 | `RescheduleLock`, `RescheduleCommit` |
+| CancelJob (Leased branch) | `CancelJobAsync` 1769, SQL 1779, 1814 | `CancelJobAsync` 1661, SQL 1672, 1707 | `CancelJobAsync` 1857, SQL 1867, 1902 | `CancelLock`, `CancelCommit` |
+| Transition Log | `TransitionLogCtes` 672-692, `RecordTransitionsBatchAsync` 2105 | `RecordTransitionsBatchAsync` 2049 | `RecordTransitionsBatchAsync` 2239 | `LogAppend`, `Record`, in `ClaimCommit`, `ApplyOutcome`, `ExpireCommit`, `RelinquishCommit` |
 
 The model also depends on these facts. A change to any of them touches the model too:
 
@@ -73,18 +73,18 @@ It runs TLC on every config in `tests/formal/lease-fencing/` and prints one row 
 
 When TLC exits with a code other than 0 or 12, the row reads `error:<code>` and the script prints the last 20 lines of TLC's output under it, which name the reason, such as a Java error.
 
-The baseline at the sync commit: every row matches, and the adapter configs pass with these distinct-state counts. A count that changes without a model change means the bounds or the TLC version changed. On 2026-12-13, at a load average of about 15 to 30 from other work on the machine, TLC itself took 74 seconds on `sqlserver.cfg`, 222 on `oracle.cfg`, 283 on `postgres.cfg`, 73 on `sqlserver-cancel.cfg`, 412 on `oracle-cancel.cfg`, and 535 on `postgres-cancel.cfg`. At a load average of about 25 to 70, `check.sh` took 210 seconds on `sqlserver-batch-cancel.cfg`, 834 on `oracle-batch-cancel.cfg`, and 998 on `postgres-batch-cancel.cfg`, with no wait for another run. The seconds that `check.sh` prints also include any wait for another TLC run, which on a shared machine can be tens of minutes. TLC keeps its state queue on disk, so check `df -h /` first: the `-cancel` configs need a few GiB free.
+The baseline at the sync commit: every row matches, and the adapter configs pass with these distinct-state counts. A count that changes without a model change means the bounds or the TLC version changed. On 2026-12-13, at a load average of about 15 to 30 from other work on the machine, TLC itself took 74 seconds on `sqlserver.cfg`, 222 on `oracle.cfg`, 283 on `postgres.cfg`, 73 on `sqlserver-cancel.cfg`, 412 on `oracle-cancel.cfg`, and 535 on `postgres-cancel.cfg`. At a load average of about 25 to 70, `check.sh` took 210 seconds on `sqlserver-batch-cancel.cfg`, 834 on `oracle-batch-cancel.cfg`, and 998 on `postgres-batch-cancel.cfg`, with no wait for another run. After the Postgres batch lock stopped checking `lease_expiry` (2026-12-13), `check.sh` took 1,308 seconds on `postgres.cfg` and 3,147 on `postgres-batch-cancel.cfg` at a load average of about 150 to 800. The seconds that `check.sh` prints also include any wait for another TLC run, which on a shared machine can be tens of minutes. TLC keeps its state queue on disk, so check `df -h /` first: the `-cancel` configs need a few GiB free.
 
 | Config | Distinct states |
 |---|---|
 | `oracle.cfg` | 14,110,656 |
-| `postgres.cfg` | 19,599,230 |
+| `postgres.cfg` | 19,590,206 |
 | `sqlserver.cfg` | 2,698,212 |
 | `oracle-cancel.cfg` | 36,600,508 |
 | `postgres-cancel.cfg` | 33,908,862 |
 | `sqlserver-cancel.cfg` | 7,394,420 |
 | `oracle-batch-cancel.cfg` | 54,968,116 |
-| `postgres-batch-cancel.cfg` | 67,667,986 |
+| `postgres-batch-cancel.cfg` | 67,623,314 |
 | `sqlserver-batch-cancel.cfg` | 10,308,456 |
 
 Read every result with the pstack `/statechart` skill. A violation comes back as its shortest path in plain steps, and a pass comes back as a chart of the states. The raw TLC output of each config is in the folder that `check.sh` prints last.
@@ -131,6 +131,7 @@ Each config in `mutants/` plants one break and must end on the rule named in its
 | `relinquish-ignores-cancel-{postgres,sqlserver,oracle}` | RelinquishLeases decides from the attempt alone and ignores `cancel_requested`, as the code was at `b06a1f4` | `LeaseEndHonorsCancel` |
 | `outcome-ignores-cancel-{postgres,sqlserver,oracle}` | A Failure outcome writes the Core's retry or dead-letter and ignores `cancel_requested`, as the code was at `b06a1f4` | `LeaseEndHonorsCancel` |
 | `batch-cancel-before-lock-{postgres,sqlserver,oracle}` | The batch reads `cancel_requested` in a read without a row lock (`ReportRead`), before its lock statement, so a cancel can commit between the read and the write | `LeaseEndHonorsCancel` |
+| `cancel-no-lock-{postgres,sqlserver,oracle}` | CancelJob sets `cancel_requested` without the row lock, so the flag can commit while a sweep, a relinquish, or an outcome holds the row and has already read it unset | `LeaseEndHonorsCancel` |
 
 Some mutant configs leave out a rule that would break first:
 
@@ -141,16 +142,16 @@ A mutant that passes removes a second guard. `relinquish-no-leased-check-postgre
 
 ## Oracle SKIP LOCKED rule
 
-The Oracle claim (`OracleJobStore.cs:597-608`) and the Oracle expiry sweep (1523-1534) pick their rows in a `ROWNUM` subquery and lock them in an outer `SELECT ... FOR UPDATE SKIP LOCKED`. The model uses this rule for that lock (`LockLevelCols` and `SnapshotCurrent` in the spec):
+The Oracle claim (`OracleJobStore.cs:597-608`) and the Oracle expiry sweep (1527-1538) pick their rows in a `ROWNUM` subquery and lock them in an outer `SELECT ... FOR UPDATE SKIP LOCKED`. The model uses this rule for that lock (`LockLevelCols` and `SnapshotCurrent` in the spec):
 
 - A row that another session holds is skipped.
 - A row is skipped when a column that the locking query level reads changed after the statement snapshot. The locking level is the outer select: its select list, its `WHERE`, and its `ORDER BY`.
 - A row where only other columns changed is locked, and it returns its latest values. This includes a column that only the `ROWNUM` subquery reads.
 - The statement does not restart.
 
-The claim selects every column but `output`, and `output` is written only together with a Success state, so any change makes it skip the row. The sweep selects `job_id, attempt, cancel_requested`, so a cancel request that commits after the snapshot makes it skip the row, and the next sweep takes it. It repeats `state = 2 AND lease_expiry <= :now` in its outer `WHERE`, and orders by `lease_expiry`. Every write that ends or renews a lease changes `lease_expiry`, so the outer predicates keep the sweep off a row that an outcome, a heartbeat, or another sweep committed after the snapshot. The outer `ORDER BY lease_expiry` does the same on its own. Without both, the sweep locks a row that an outcome wrote after the snapshot and writes it back to `Scheduled`, so a `Succeeded` job can run again. The mutant `expire-no-outer-where-and-order-oracle` shows this, and the probe case `noorder` measures the lock. The probe case `outerwhere` measures that a column read only in the outer `WHERE` also makes SKIP LOCKED skip the row.
+The claim selects every column but `output`, and `output` is written only together with a Success state, so any change makes it skip the row. The sweep selects `job_id, attempt, cancel_requested`, so a cancel request that commits after the snapshot makes it skip the row, and the next sweep takes it. The probe case `cancel` measures that. It repeats `state = 2 AND lease_expiry <= :now` in its outer `WHERE`, and orders by `lease_expiry`. Every write that ends or renews a lease changes `lease_expiry`, so the outer predicates keep the sweep off a row that an outcome, a heartbeat, or another sweep committed after the snapshot. The outer `ORDER BY lease_expiry` does the same on its own. Without both, the sweep locks a row that an outcome wrote after the snapshot and writes it back to `Scheduled`, so a `Succeeded` job can run again. The mutant `expire-no-outer-where-and-order-oracle` shows this, and the probe case `noorder` measures the lock. The probe case `outerwhere` measures that a column read only in the outer `WHERE` also makes SKIP LOCKED skip the row.
 
-Evidence: measured on Oracle XE 21.3 (`gvenzl/oracle-xe:21-slim`) and Oracle Free 23.26 (`gvenzl/oracle-free:23-slim`) on 2026-11-25. Inferred for 19c, the oldest version the adapter supports. Each probe container needs about 20 GiB of free disk, so check `df -h /` first. Measure it again with:
+Evidence: measured on Oracle XE 21.3 (`gvenzl/oracle-xe:21-slim`) and Oracle Free 23.26 (`gvenzl/oracle-free:23-slim`) on 2026-11-25, and the `cancel` case on Free 23.26 only on 2026-12-14. Inferred for 19c, the oldest version the adapter supports. Each probe container needs about 20 GiB of free disk, so check `df -h /` first. Measure it again with:
 
 ```sh
 tests/formal/lease-fencing/oracle-skip-locked-probe.sh gvenzl/oracle-xe:21-slim
@@ -163,7 +164,7 @@ The probe starts a private container, or reuses one that an earlier `--keep` run
 - 1: Oracle locked a changed row that the model skips. Do not trust an Oracle pass until `LockLevelCols` is fixed and `check.sh --all` matches again.
 - 2: no valid measurement. The setup failed, the control row was not locked, the change missed the window, or the subquery did not sleep.
 
-Output of cold runs on both images at the last run:
+Output of the last cold run on each image. XE 21 ran on 2026-11-25, before the probe had the `cancel` case; Free 23 ran on 2026-12-14:
 
 ```text
 oracle: Oracle Database 21c Express Edition  21.3.0.0.0
@@ -178,14 +179,15 @@ noorder    locked=1 model=lock elapsed= 4.37s change_at=+1.20s  ok
 Every case matches the model's Oracle SKIP LOCKED rule on gvenzl/oracle-xe:21-slim.
 
 oracle: Oracle AI Database 26ai Free 23.26.4.0.0
-none       locked=1 model=lock elapsed= 4.02s change_at=+1.51s  ok
-outcome    locked=0 model=skip elapsed= 4.01s change_at=+1.50s  ok
-heartbeat  locked=0 model=skip elapsed= 4.00s change_at=+1.52s  ok
-selected   locked=0 model=skip elapsed= 4.00s change_at=+1.50s  ok
-outerwhere locked=0 model=skip elapsed= 4.01s change_at=+1.51s  ok
-inner      locked=1 model=lock elapsed= 4.00s change_at=+1.50s  ok
-unread     locked=1 model=lock elapsed= 4.01s change_at=+1.50s  ok
-noorder    locked=1 model=lock elapsed= 4.01s change_at=+1.50s  ok
+none       locked=1 model=lock elapsed= 4.03s change_at=+1.47s  ok
+outcome    locked=0 model=skip elapsed= 4.00s change_at=+1.52s  ok
+heartbeat  locked=0 model=skip elapsed= 4.00s change_at=+1.49s  ok
+selected   locked=0 model=skip elapsed= 4.01s change_at=+1.51s  ok
+cancel     locked=0 model=skip elapsed= 4.00s change_at=+1.51s  ok
+outerwhere locked=0 model=skip elapsed= 4.01s change_at=+1.52s  ok
+inner      locked=1 model=lock elapsed= 4.01s change_at=+1.50s  ok
+unread     locked=1 model=lock elapsed= 4.01s change_at=+1.51s  ok
+noorder    locked=1 model=lock elapsed= 4.00s change_at=+1.50s  ok
 Every case matches the model's Oracle SKIP LOCKED rule on gvenzl/oracle-free:23-slim.
 ```
 
