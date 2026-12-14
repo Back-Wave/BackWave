@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 using BackWave.Pro.Agents;
 using BackWave.Storage;
@@ -10,12 +11,14 @@ public sealed class AgentApprovalTests
 
     private static readonly TimeSpan DefaultTimeout = TimeSpan.FromDays(7);
 
-    /// <summary>A refund of up to 100 is allowed; a larger one needs an approval.</summary>
+    /// <summary>A refund of up to 100 is allowed; a larger one needs an approval, and any approver's approval meets it.</summary>
     private static GovernanceBuilder Approvals(GovernanceBuilder governance) => governance
         .Effect<IssueRefund, RefundReceipt, RefundHandler>()
         .Policy<IssueRefund>(
             "refund-limit",
-            r => r.Effect.Amount <= 100m ? PolicyDecision.Allow : PolicyDecision.RequireApproval($"a refund of {r.Effect.Amount} is over 100"));
+            r => r.Effect.Amount <= 100m || r.Approver is not null
+                ? PolicyDecision.Allow
+                : PolicyDecision.RequireApproval($"a refund of {r.Effect.Amount} is over 100"));
 
     private static AgentControlRequest Control(ControlVerb verb, AgentControlScope scope)
         => new() { Verb = verb, Scope = scope, Actor = "alice", Reason = "incident" };
@@ -343,18 +346,20 @@ public sealed class AgentApprovalTests
     }
 
     [Fact]
-    public async Task TheFirstAnswerCounts_ARepeatIsAlreadyPresent_AndAnotherAnswerConflicts()
+    public async Task TheRunTakesTheFirstAnswer_ARepeatIsAlreadyPresent_AndAnApproversOtherAnswerConflicts()
     {
         var host = new AgentTestHost(governance: g => Approvals(g));
         var (runId, approval) = await WaitingAsync(host, Refund500);
 
         Assert.Equal(AgentApprovalResult.Posted, await host.Agents.ApproveAsync(runId, approval.ActionHash, "bob"));
         Assert.Equal(AgentApprovalResult.AlreadyPresent, await host.Agents.ApproveAsync(runId, approval.ActionHash, "bob"));
-        Assert.Equal(AgentApprovalResult.Conflict, await host.Agents.ApproveAsync(runId, approval.ActionHash, "dave"));
-        Assert.Equal(AgentApprovalResult.Conflict, await host.Agents.RejectAsync(runId, approval.ActionHash, "carol", "no"));
+        Assert.Equal(AgentApprovalResult.Conflict, await host.Agents.RejectAsync(runId, approval.ActionHash, "bob", "no"));
+        Assert.Equal(AgentApprovalResult.Posted, await host.Agents.RejectAsync(runId, approval.ActionHash, "carol", "no"));
 
         Assert.Equal("succeeded refund-1", OutcomeOf(await FinishAsync(host, runId)));
-        Assert.Equal("bob", Assert.Single(await SignalsAsync(host, runId)).Sender);
+        var signals = await SignalsAsync(host, runId);
+        Assert.Equal([("bob", SignalDisposition.Consumed), ("carol", (SignalDisposition?)null)], signals.Select(s => (s.Sender, s.Disposition)));
+        Assert.Equal(signals[0].SignalId, (await DecisionsAsync(host, runId))[^1].ApprovalId);
     }
 
     [Fact]
@@ -366,6 +371,9 @@ public sealed class AgentApprovalTests
         await Assert.ThrowsAsync<ArgumentException>(async () => await host.Agents.ApproveAsync(runId, approval.ActionHash.ToUpperInvariant(), "bob"));
         await Assert.ThrowsAsync<ArgumentException>(async () => await host.Agents.ApproveAsync(runId, approval.ActionHash[1..], "bob"));
         await Assert.ThrowsAsync<ArgumentException>(async () => await host.Agents.ApproveAsync(runId, approval.ActionHash, ""));
+        await Assert.ThrowsAsync<ArgumentException>(async () => await host.Agents.ApproveAsync(runId, approval.ActionHash, "  "));
+        await Assert.ThrowsAsync<ArgumentException>(async () => await host.Agents.RejectAsync(
+            runId, approval.ActionHash, "carol", new string('r', host.Harness.Store.Bounds.MaxGovernanceTextLength + 1)));
         await Assert.ThrowsAsync<ArgumentException>(async () => await host.Agents.ApproveAsync(
             runId, approval.ActionHash, new string('b', host.Harness.Store.Bounds.MaxGovernanceTextLength + 1)));
         await Assert.ThrowsAsync<ArgumentException>(async () => await host.Agents.RejectAsync(runId, approval.ActionHash, "carol", " "));
@@ -388,5 +396,248 @@ public sealed class AgentApprovalTests
         Assert.Equal("succeeded refund-1", OutcomeOf(run));
         var decision = Assert.Single(await DecisionsAsync(host, runId));
         Assert.Equal((GovernanceDecision.Allow, (Guid?)null), (decision.Decision!.Value, decision.ApprovalId));
+    }
+
+    [Theory]
+    [InlineData(ControlVerb.Revoke)]
+    [InlineData(ControlVerb.Cancel)]
+    [InlineData(ControlVerb.Quarantine)]
+    [InlineData(ControlVerb.Disable)]
+    public async Task AnExecutionControlOnTheProposingAction_AppliedAfterTheAsk_StopsTheApprovedDispatch(ControlVerb verb)
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything, governance: g => Approvals(g));
+        var (runId, approval) = await WaitingAsync(host, Refund500);
+
+        await host.Operator.ApplyControlAsync(Control(verb, AgentControlScope.Execution(approval.ActionId)));
+        Assert.Equal(AgentApprovalResult.Posted, await host.Agents.ApproveAsync(runId, approval.ActionHash, "bob"));
+        var run = await FinishAsync(host, runId);
+
+        Assert.Empty(host.Ledger.Calls);
+        Assert.DoesNotContain(await DecisionsAsync(host, runId), d => d.Decision == GovernanceDecision.Allow);
+        switch (verb)
+        {
+            case ControlVerb.Revoke:
+                Assert.Equal(AgentRunStatus.Completed, run.Status);
+                Assert.StartsWith("denied: ", OutcomeOf(run));
+                var denied = (await DecisionsAsync(host, runId))[^1];
+                Assert.Equal((GovernanceDecision.Deny, "revoked"), (denied.Decision!.Value, denied.ReasonCode!));
+                break;
+            case ControlVerb.Cancel:
+                Assert.Equal(AgentRunStatus.Cancelled, run.Status);
+                break;
+            default:
+                Assert.Equal(
+                    (AgentRunStatus.Waiting, verb == ControlVerb.Quarantine ? AgentWaitReason.Quarantined : AgentWaitReason.Paused),
+                    (run.Status, run.Wait?.Reason));
+                break;
+        }
+    }
+
+    [Fact]
+    public async Task ADrainOfTheProposingAction_WhileTheRunWaitsForTheApproval_EndsTheRunDrained()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything, governance: g => Approvals(g));
+        var (runId, approval) = await WaitingAsync(host, Refund500);
+
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Drain, AgentControlScope.Execution(approval.ActionId)));
+        var run = await FinishAsync(host, runId);
+
+        Assert.Equal(AgentRunStatus.Drained, run.Status);
+        Assert.Empty(host.Ledger.Calls);
+    }
+
+    [Fact]
+    public async Task ADrainOfTheWaitingExecution_AppliedBeforeItWaits_EndsTheRunDrainedAtOnce()
+    {
+        AgentTestHost host = null!;
+        var drained = false;
+        host = new AgentTestHost(gates: AgentTestHost.AllowEverything, governance: g => g
+            .Effect<IssueRefund, RefundReceipt, RefundHandler>()
+            .Policy<IssueRefund>("refund-limit", r =>
+            {
+                if (!drained)
+                {
+                    drained = true;
+                    var waiting = LineageIds.Derive(r.ExecutionId, LineageIds.Next);
+                    host.Operator.ApplyControlAsync(Control(ControlVerb.Drain, AgentControlScope.Execution(waiting))).AsTask().GetAwaiter().GetResult();
+                }
+                return r.Approver is null ? PolicyDecision.RequireApproval("over 100") : PolicyDecision.Allow;
+            }));
+
+        var runId = await host.Agents.StartAsync<RefundAgent, RefundState>(Refund500);
+        await host.Harness.AdvanceAsync(TimeSpan.Zero);
+
+        Assert.Equal(AgentRunStatus.Drained, (await host.Agents.GetRunAsync(runId))!.Status);
+        Assert.Empty(host.Ledger.Calls);
+    }
+
+    [Fact]
+    public async Task AnApproverThePolicyStillAsksAbout_IsTurnedAway_AndTheRunWaitsForAnotherAnswer()
+    {
+        var host = new AgentTestHost(governance: g => g
+            .Effect<IssueRefund, RefundReceipt, RefundHandler>()
+            .Policy<IssueRefund>("managers-approve", r => r switch
+            {
+                { Effect.Amount: <= 100m } or { Approver: "carol" } => PolicyDecision.Allow,
+                { Approver: null } => PolicyDecision.RequireApproval("a refund over 100 needs a manager"),
+                _ => PolicyDecision.RequireApproval($"{r.Approver} is not a manager"),
+            }));
+        var (runId, approval) = await WaitingAsync(host, Refund500);
+        var until = (await host.Agents.GetRunAsync(runId))!.Wait!.Until;
+
+        Assert.Equal(AgentApprovalResult.Posted, await host.Agents.ApproveAsync(runId, approval.ActionHash, "bob"));
+        await host.DrainAsync();
+
+        AssertSamePending(approval, await PendingAsync(host, runId));
+        Assert.Equal(until, (await host.Agents.GetRunAsync(runId))!.Wait!.Until);
+        Assert.Empty(host.Ledger.Calls);
+        var decisions = await DecisionsAsync(host, runId);
+        Assert.Equal(
+            [(GovernanceDecision.RequireApproval, "approval-required"), (GovernanceDecision.RequireApproval, "approval-insufficient")],
+            decisions.Select(d => (d.Decision!.Value, d.ReasonCode!)));
+        Assert.Null(decisions[1].ApprovalId);
+        var bob = Assert.Single(await SignalsAsync(host, runId));
+        Assert.Equal(("bob", SignalDisposition.Denied), (bob.Sender, bob.Disposition));
+
+        Assert.Equal(AgentApprovalResult.Posted, await host.Agents.ApproveAsync(runId, approval.ActionHash, "carol"));
+        var run = await FinishAsync(host, runId);
+
+        Assert.Equal("succeeded refund-1", OutcomeOf(run));
+        var carol = (await SignalsAsync(host, runId)).Single(s => s.Sender == "carol");
+        var allowed = (await DecisionsAsync(host, runId))[^1];
+        Assert.Equal((GovernanceDecision.Allow, carol.SignalId), (allowed.Decision!.Value, allowed.ApprovalId!.Value));
+        Assert.Single(host.Ledger.Calls);
+    }
+
+    [Fact]
+    public async Task WithNoApproverCheck_TheSignalCheckVetsTheApprover()
+    {
+        var asked = new List<AgentSignalRequest>();
+        var host = new AgentTestHost(
+            checkSignal: (request, _) =>
+            {
+                asked.Add(request);
+                return ValueTask.FromResult(request.Sender != "mallory");
+            },
+            governance: g => Approvals(g));
+        var (runId, approval) = await WaitingAsync(host, Refund500);
+
+        Assert.Equal(AgentApprovalResult.Ineligible, await host.Agents.ApproveAsync(runId, approval.ActionHash, "mallory"));
+        await host.DrainAsync();
+
+        AssertSamePending(approval, await PendingAsync(host, runId));
+        Assert.Empty(await SignalsAsync(host, runId));
+        var request = Assert.Single(asked);
+        Assert.Equal((runId, $"approval:{approval.ActionHash}", "mallory"), (request.RunId, request.Signal, request.Sender));
+
+        Assert.Equal(AgentApprovalResult.Posted, await host.Agents.ApproveAsync(runId, approval.ActionHash, "bob"));
+        Assert.Equal("succeeded refund-1", OutcomeOf(await FinishAsync(host, runId)));
+    }
+
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public async Task AnApprovalThatNoCheckVetted_SaysSoInItsDecisionRecord(bool withApproverCheck, bool saysUnchecked)
+    {
+        var host = new AgentTestHost(governance: g =>
+        {
+            Approvals(g);
+            if (withApproverCheck)
+            {
+                g.CheckApprover((_, _) => ValueTask.FromResult(true));
+            }
+        });
+        var (runId, approval) = await WaitingAsync(host, Refund500);
+
+        Assert.Equal(AgentApprovalResult.Posted, await host.Agents.ApproveAsync(runId, approval.ActionHash, "bob"));
+        await FinishAsync(host, runId);
+
+        var allow = (await DecisionsAsync(host, runId))[^1];
+        Assert.Equal(GovernanceDecision.Allow, allow.Decision);
+        Assert.Equal(saysUnchecked, Encoding.UTF8.GetString(allow.Detail!).Contains("no CheckApprover or CheckSignal checked", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task AnAmountWithMoreDigitsThanADoubleHolds_IsBoundToItsExactValue_AndCanBeApproved()
+    {
+        var host = new AgentTestHost(governance: g => Approvals(g));
+        const string parameters = """{"orderId":"order-7","amount":12345678901234567.89}""";
+
+        var (runId, approval) = await WaitingAsync(host, Refund500 with { Kind = "raw", Raw = parameters });
+
+        Assert.Equal(EffectRules.ActionHash(approval.ActionId, "payments.refund", Json(parameters)), approval.ActionHash);
+        Assert.NotEqual(
+            approval.ActionHash,
+            EffectRules.ActionHash(approval.ActionId, "payments.refund", Json("""{"orderId":"order-7","amount":12345678901234567.88}""")));
+        Assert.Equal(AgentApprovalResult.Posted, await host.Agents.ApproveAsync(runId, approval.ActionHash, "bob"));
+        Assert.Equal("succeeded refund-1", OutcomeOf(await FinishAsync(host, runId)));
+    }
+
+    [Fact]
+    public async Task AnApprovalUsedElsewhere_UnderControlsThatKeepMoving_RetriesTheAttemptWithinTheDecisionBound()
+    {
+        AgentTestHost host = null!;
+        Guid? approvalId = null;
+        var attempts = new List<int>();
+        host = new AgentTestHost(gates: AgentTestHost.AllowEverything, governance: g => g
+            .Effect<IssueRefund, RefundReceipt, RefundHandler>()
+            .Policy<IssueRefund>("refund-limit", r =>
+            {
+                if (approvalId is { } used)
+                {
+                    attempts.Add(r.Attempt);
+                    if (attempts.Count == 3)
+                    {
+                        UseElsewhereAsync(host, used).GetAwaiter().GetResult();
+                    }
+                    else if (attempts.Count <= 6)
+                    {
+                        host.Operator.ApplyControlAsync(Control(ControlVerb.Revoke, AgentControlScope.Capability("unrelated"))).AsTask().GetAwaiter().GetResult();
+                    }
+                }
+                return r.Approver is null ? PolicyDecision.RequireApproval("over 100") : PolicyDecision.Allow;
+            }));
+        var (runId, approval) = await WaitingAsync(host, Refund500);
+        Assert.Equal(AgentApprovalResult.Posted, await host.Agents.ApproveAsync(runId, approval.ActionHash, "bob"));
+        approvalId = Assert.Single(await SignalsAsync(host, runId)).SignalId;
+
+        var run = await FinishAsync(host, runId);
+
+        Assert.StartsWith("denied: ", OutcomeOf(run));
+        Assert.Equal("approval-used", (await DecisionsAsync(host, runId))[^1].ReasonCode);
+        Assert.Empty(host.Ledger.Calls);
+        Assert.All(attempts.GroupBy(a => a), decisions => Assert.InRange(decisions.Count(), 1, 4));
+    }
+
+    /// <summary>Records an Allow of another action, in another job, that names <paramref name="approvalId"/>.</summary>
+    private static async Task UseElsewhereAsync(AgentTestHost host, Guid approvalId)
+    {
+        var store = host.Harness.Store;
+        await store.EnqueueAsync(new NewJob(Guid.NewGuid(), "other-effect", ReadOnlyMemory<byte>.Empty, "elsewhere", host.Harness.Now), host.Harness.Now);
+        var other = Assert.Single(await store.ClaimAsync(new ClaimRequest("other-worker", ["elsewhere"], 1, AgentTestHost.LeaseDuration, host.Harness.Now)));
+        Assert.Equal(GovernanceWriteResult.Recorded, await store.RecordDecisionAsync(
+            new GovernanceRecord
+            {
+                RecordId = GovernanceRecordIds.Derive(other.JobId, GovernanceRecordKind.EffectDecision, other.Attempt),
+                Kind = GovernanceRecordKind.EffectDecision,
+                ExecutionId = other.JobId,
+                Attempt = other.Attempt,
+                ActionId = Guid.NewGuid(),
+                Decision = GovernanceDecision.Allow,
+                ApprovalId = approvalId,
+                ControlEpoch = await store.ReadControlEpochAsync(),
+            },
+            host.Harness.Now));
+    }
+
+    [Fact]
+    public async Task ASignalCannotTakeADedupeKeyReservedForApprovals()
+    {
+        var host = new AgentTestHost();
+        var runId = await host.Agents.StartAsync<ApproverAgent, ApprovalState>(new ApprovalState("forever", null));
+        await host.DrainAsync();
+
+        await Assert.ThrowsAsync<ArgumentException>(async () => await host.Agents.SignalAsync(runId, new Approve(true, "eve"), $"approval:{new string('a', 64)}"));
+        Assert.Empty(await SignalsAsync(host, runId));
     }
 }

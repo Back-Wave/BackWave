@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Numerics;
 using System.Text;
 using System.Text.Json;
 using BackWave.Pro.Agents;
@@ -16,7 +17,7 @@ public sealed class ApprovalRulesTests
     private static string Canonical(string json) => Encoding.UTF8.GetString(CanonicalJson.Serialize(Json(json)));
 
     [Fact]
-    public void TheRfc8785Example_SerializesToItsCanonicalForm()
+    public void TheRfc8785Example_SerializesToItsCanonicalForm_WithEachNumberAsItsExactDecimal()
     {
         const string input = """
             {
@@ -27,7 +28,7 @@ public sealed class ApprovalRulesTests
             """;
 
         Assert.Equal(
-            """{"literals":[null,true,false],"numbers":[333333333.3333333,1e+30,4.5,0.002,1e-27],"string":"€$\u000f\nA'B\"\\\\\"/"}""",
+            """{"literals":[null,true,false],"numbers":[333333333.33333329,1e+30,4.5,0.002,1e-27],"string":"€$\u000f\nA'B\"\\\\\"/"}""",
             Canonical(input));
     }
 
@@ -62,11 +63,24 @@ public sealed class ApprovalRulesTests
         { "1.7976931348623157e308", "1.7976931348623157e+308" },
         { "5e-324", "5e-324" },
         { "12.5e2", "1250" },
+        { "-0.0e5", "0" },
+        { "100e-2", "1" },
+        { "0.00001200", "0.000012" },
+        { "9007199254740993", "9007199254740993" },
+        { "-9223372036854775808", "-9223372036854775808" },
+        { "18446744073709551615", "18446744073709551615" },
+        { "12345678901234567.89", "12345678901234567.89" },
+        { "0.30000000000000004441", "0.30000000000000004441" },
+        { "79228162514264337593543950335.5", "7.92281625142643375935439503355e+28" },
+        { "123456789012345678901", "123456789012345678901" },
+        { "1234567890123456789012", "1.234567890123456789012e+21" },
+        { "1E400", "1e+400" },
+        { "-2.5e-400", "-2.5e-400" },
     };
 
     [Theory]
     [MemberData(nameof(Numbers))]
-    public void ANumber_SerializesAsTheShortestFormOfItsDouble(string number, string canonical)
+    public void ANumber_SerializesAsItsNormalizedDecimal(string number, string canonical)
         => Assert.Equal($"[{canonical}]", Canonical($"[{number}]"));
 
     [Fact]
@@ -78,15 +92,6 @@ public sealed class ApprovalRulesTests
     [Fact]
     public void AStringThatIsNotUnicode_HasNoCanonicalForm()
         => Assert.ThrowsAny<ArgumentException>(() => CanonicalJson.Serialize(Json("[\"\\ud800\"]")));
-
-    [Theory]
-    [InlineData("""{"amount":500}""", true)]
-    [InlineData("""{"amount":500.00,"rate":0.1,"ids":[1,2,9007199254740992]}""", true)]
-    [InlineData("""{"amount":12345678901234567.89}""", false)]
-    [InlineData("""{"id":9007199254740993}""", false)]
-    [InlineData("""{"nested":{"list":[0.30000000000000004441]}}""", false)]
-    public void ANumberThatItsDoubleCannotHold_IsNotLossless(string json, bool lossless)
-        => Assert.Equal(lossless, CanonicalJson.IsLossless(Json(json)));
 
     [Fact]
     public void TheActionHash_IsTheSha256OfTheCanonicalActionEffectAndParameters()
@@ -117,9 +122,69 @@ public sealed class ApprovalRulesTests
         Assert.Equal(changed.Length, changed.Distinct().Count());
     }
 
+    [Theory]
+    [InlineData("""{"id":9007199254740993}""", """{"id":9007199254740992}""")]
+    [InlineData("""{"id":1234567890123456789}""", """{"id":1234567890123456788}""")]
+    [InlineData("""{"amount":12345678901234567.89}""", """{"amount":12345678901234567.88}""")]
+    [InlineData("""{"rate":0.30000000000000004441}""", """{"rate":0.30000000000000004}""")]
+    public void NumbersADoubleCannotTellApart_HaveAHashEach(string json, string neighbor)
+    {
+        var hash = EffectRules.ActionHash(Action, "payments.refund", Json(json));
+
+        Assert.NotNull(hash);
+        Assert.NotEqual(hash, EffectRules.ActionHash(Action, "payments.refund", Json(neighbor)));
+    }
+
     [Fact]
-    public void AnActionWhoseNumbersTheCanonicalFormLoses_HasNoHash()
-        => Assert.Null(EffectRules.ActionHash(Action, "payments.refund", Json("""{"orderId":"order-7","amount":12345678901234567.89}""")));
+    public void ParametersAtTheDeepestDepthTheyParseAt_HaveAHash()
+    {
+        const int defaultMaxDepth = 64;
+        var deep = Json(new string('[', defaultMaxDepth) + "1" + new string(']', defaultMaxDepth));
+
+        Assert.Matches("^[0-9a-f]{64}$", EffectRules.ActionHash(Action, "payments.refund", deep));
+    }
+
+    /// <summary>A decimal as its unscaled digits and its scale, with the forms JSON can write it in.</summary>
+    private static readonly Gen<(BigInteger Unscaled, int Scale)> Decimals =
+        Gen.Select(Gen.Char['0', '9'].Array[1, 40], Gen.Int[0, 30], Gen.Bool)
+            .Select((digits, scale, negative) => ((negative ? -1 : 1) * BigInteger.Parse(new string(digits), CultureInfo.InvariantCulture), scale));
+
+    private static string Plain(BigInteger unscaled, int scale, int zeros)
+    {
+        var digits = BigInteger.Abs(unscaled).ToString(CultureInfo.InvariantCulture).PadLeft(scale + 1, '0') + new string('0', zeros);
+        var point = digits.Length - scale - zeros;
+        return (unscaled.Sign < 0 ? "-" : "") + digits[..point] + (scale + zeros > 0 ? "." + digits[point..] : "");
+    }
+
+    [Fact]
+    public void EveryFormOfOneDecimal_HasOneCanonicalForm()
+        => Gen.Select(Decimals, Gen.Int[0, 5], Gen.Int[-30, 30]).Sample(((BigInteger Unscaled, int Scale) value, int zeros, int shift) =>
+        {
+            var (unscaled, scale) = value;
+            var forms = new[]
+            {
+                Plain(unscaled, scale, 0),
+                Plain(unscaled, scale, zeros),
+                FormattableString.Invariant($"{unscaled}e{-scale}"),
+                FormattableString.Invariant($"{unscaled}{new string('0', zeros)}E{-scale - zeros}"),
+                FormattableString.Invariant($"{Plain(unscaled, scale + Math.Max(shift, 0), 0)}e+{Math.Max(shift, 0)}"),
+            };
+            return forms.Select(form => Canonical($"[{form}]")).Distinct().Count() == 1;
+        });
+
+    [Fact]
+    public void TwoDecimals_ShareACanonicalForm_OnlyWhenTheyAreEqual()
+        => Gen.Select(Decimals, Decimals, Gen.Int[0, 2]).Sample(((BigInteger Unscaled, int Scale) a, (BigInteger Unscaled, int Scale) b, int pair) =>
+        {
+            b = pair switch
+            {
+                0 => (a.Unscaled * 1000, a.Scale + 3),
+                1 => (a.Unscaled * BigInteger.Pow(10, 20) + 1, a.Scale + 20),
+                _ => b,
+            };
+            var equal = a.Unscaled * BigInteger.Pow(10, b.Scale) == b.Unscaled * BigInteger.Pow(10, a.Scale);
+            return equal == (Canonical($"[{Plain(a.Unscaled, a.Scale, 0)}]") == Canonical($"[{Plain(b.Unscaled, b.Scale, 0)}]"));
+        });
 
     [Fact]
     public void TrailingZerosAndKeyOrder_NeverChangeTheHash()
@@ -150,7 +215,8 @@ public sealed class ApprovalRulesTests
     public static TheoryData<string, GovernanceDecision, string> ApprovalRows => new()
     {
         { "no approval yet", GovernanceDecision.RequireApproval, "approval-required" },
-        { "an approval of this hash", GovernanceDecision.Allow, "allowed" },
+        { "an approval the checks accept", GovernanceDecision.Allow, "allowed" },
+        { "an approval a check still asks about", GovernanceDecision.RequireApproval, "approval-insufficient" },
         { "an approval of another hash", GovernanceDecision.Deny, "approval-mismatch" },
         { "a rejection", GovernanceDecision.Deny, "approval-rejected" },
         { "the deadline passed", GovernanceDecision.Deny, "approval-expired" },
@@ -161,7 +227,6 @@ public sealed class ApprovalRulesTests
         { "a disable", GovernanceDecision.Held, "disabled" },
         { "only a constraint asks for it", GovernanceDecision.Deny, "no-policy" },
         { "a constraint asks for it on top of an allow", GovernanceDecision.RequireApproval, "approval-required" },
-        { "an approval no check asked for", GovernanceDecision.Allow, "allowed" },
         { "a rejection no check asked for", GovernanceDecision.Deny, "approval-rejected" },
     };
 
@@ -176,7 +241,8 @@ public sealed class ApprovalRulesTests
         var input = row switch
         {
             "no approval yet" => Evaluation(new ApprovalEvidence.None()),
-            "an approval of this hash" => Evaluation(approved),
+            "an approval the checks accept" => Evaluation(approved, policies: [allow]),
+            "an approval a check still asks about" => Evaluation(approved),
             "an approval of another hash" => Evaluation(approved with { ActionHash = new string('b', 64) }),
             "a rejection" => Evaluation(new ApprovalEvidence.Rejected(ApprovalId, Hash, "carol", "shipped")),
             "the deadline passed" => Evaluation(new ApprovalEvidence.Expired()),
@@ -187,7 +253,6 @@ public sealed class ApprovalRulesTests
             "a disable" => Evaluation(new ApprovalEvidence.None(), controls: disabled, hold: (HoldReason.Paused, ApprovalId)),
             "only a constraint asks for it" => Evaluation(new ApprovalEvidence.None(), policies: [], constraints: [NeedsApproval]),
             "a constraint asks for it on top of an allow" => Evaluation(new ApprovalEvidence.None(), policies: [allow], constraints: [NeedsApproval]),
-            "an approval no check asked for" => Evaluation(approved, policies: [allow]),
             "a rejection no check asked for" => Evaluation(new ApprovalEvidence.Rejected(ApprovalId, Hash, "carol", "shipped"), policies: [allow]),
             _ => throw new ArgumentOutOfRangeException(nameof(row)),
         };
@@ -195,7 +260,7 @@ public sealed class ApprovalRulesTests
         var verdict = EffectRules.Evaluate(input);
 
         Assert.Equal((decision, code), (verdict.Decision, verdict.ReasonCode));
-        Assert.Equal(row == "an approval of this hash" ? ApprovalId : null, verdict.ApprovalId);
+        Assert.Equal(row == "an approval the checks accept" ? ApprovalId : null, verdict.ApprovalId);
     }
 
     private static GovernanceRecord Decision(Guid action, GovernanceDecision decision, string? hash) => new()
