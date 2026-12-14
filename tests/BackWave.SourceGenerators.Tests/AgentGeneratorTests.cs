@@ -158,6 +158,8 @@ public sealed class AgentGeneratorTests
     [InlineData("public void Fail() { }")]
     [InlineData("private sealed class Definition;")]
     [InlineData("public static int Suspend() => 0;")]
+    [InlineData("private static NodeResult<S> Complete(S s) => null!;")]
+    [InlineData("public void Fail(string why) { }")]
     public void AnyMemberWithAReservedName_ReportsBW0022_AndNoHelperClashesWithIt(string member)
     {
         var (generator, compilation) = Run(Usings + """
