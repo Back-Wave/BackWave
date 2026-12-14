@@ -102,7 +102,15 @@ internal sealed class RegisteredAgent<TState>(AgentDefinition<TState> definition
         context.Wake = wake;
         context.Json = state.Options;
         var input = JsonSerializer.Deserialize(bytes.Span, state)!;
-        var result = await run(services, input, context).ConfigureAwait(false);
+        NodeResult<TState> result;
+        try
+        {
+            result = await run(services, input, context).ConfigureAwait(false);
+        }
+        catch (InvalidFanOutException invalid)
+        {
+            return new NodeStep.Fail($"Node '{node}' returned an invalid fan-out. {invalid.Reason}");
+        }
         return Lower(result, clock.GetUtcNow());
     }
 

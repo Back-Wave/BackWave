@@ -227,11 +227,11 @@ public sealed class AgentFanOutAndDelayTests
         static IEnumerable<(string, NodeResult<SurveyState>.Continue)> Named(NodeResult<SurveyState>.Continue start, params string[] names)
             => names.Select(n => (n, start));
 
-        Assert.Throws<ArgumentException>(() => new NodeResult<SurveyState>.FanOut([], join));
-        Assert.Throws<ArgumentException>(() => new NodeResult<SurveyState>.FanOut(Named(start, [.. Enumerable.Range(0, 17).Select(i => $"b{i}")]), join));
-        Assert.Throws<ArgumentException>(() => new NodeResult<SurveyState>.FanOut(Named(start, "a", "a"), join));
-        Assert.Throws<ArgumentException>(() => new NodeResult<SurveyState>.FanOut(Named(start, ""), join));
-        Assert.Throws<ArgumentException>(() => new NodeResult<SurveyState>.FanOut(Named(start, new string('b', 65)), join));
+        Assert.ThrowsAny<ArgumentException>(() => new NodeResult<SurveyState>.FanOut([], join));
+        Assert.ThrowsAny<ArgumentException>(() => new NodeResult<SurveyState>.FanOut(Named(start, [.. Enumerable.Range(0, 17).Select(i => $"b{i}")]), join));
+        Assert.ThrowsAny<ArgumentException>(() => new NodeResult<SurveyState>.FanOut(Named(start, "a", "a"), join));
+        Assert.ThrowsAny<ArgumentException>(() => new NodeResult<SurveyState>.FanOut(Named(start, ""), join));
+        Assert.ThrowsAny<ArgumentException>(() => new NodeResult<SurveyState>.FanOut(Named(start, new string('b', 65)), join));
         Assert.Equal(16, new NodeResult<SurveyState>.FanOut(Named(start, [.. Enumerable.Range(0, 16).Select(i => $"b{i}")]), join).Branches.Count);
 
         var agent = (RegisteredAgent<SurveyState>)SurveyAgent.Definition.Bind(AgentTestJson.Default);
