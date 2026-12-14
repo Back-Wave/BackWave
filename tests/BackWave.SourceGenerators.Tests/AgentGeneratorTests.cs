@@ -121,7 +121,7 @@ public sealed class AgentGeneratorTests
     [InlineData("[Agent(\"x\")]", "[AgentNode] public static NodeResult<S> Broken(S s) => Complete(s);", "BW0022")]
     [InlineData("[Agent(\"x\")]", "[AgentNode] public NodeResult<S> Broken(string s) => Next.Begin(new S(0));", "BW0022")]
     [InlineData("[Agent(\"x\")]", "[AgentNode(Start = true)] public NodeResult<S> Again(S s) => Next.Begin(s);", "BW0021")]
-    [InlineData("[Agent(\"x\")]", "public void Fail() { }", "BW0022")]
+    [InlineData("[Agent(\"x\")]", "private readonly string Resolve = \"\";", "BW0022")]
     [InlineData("[Agent(\"\")]", "", "BW0020")]
     [InlineData("[Agent(\"x\", Version = 0)]", "", "BW0020")]
     public void AnAgentWithAnError_StillGetsItsRoutingHelpers_SoTheGeneratorsErrorIsTheOnlyOne(string attribute, string member, string id)

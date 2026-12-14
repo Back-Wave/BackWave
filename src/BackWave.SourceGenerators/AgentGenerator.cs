@@ -179,7 +179,6 @@ public sealed class AgentGenerator : IIncrementalGenerator
         var nodes = new List<AgentNodeModel>();
         var routes = new List<string>();
         var taken = new List<string>();
-        var takenByMethods = new List<string>();
         string? stateFqn = null;
         string? returnedState = null;
         var starts = new List<string>();
@@ -192,7 +191,7 @@ public sealed class AgentGenerator : IIncrementalGenerator
             {
                 diagnostics.Add(DiagnosticInfo.Create(AgentDiagnostics.InvalidAgentMember, location, kind, member.Name,
                     $"has a name the generator uses for its own members. Rename it from '{member.Name}'"));
-                (member is IMethodSymbol ? takenByMethods : taken).Add(member.Name);
+                taken.Add(member.Name);
                 continue;
             }
             if (nodeAttribute is null || member is not IMethodSymbol method)
@@ -244,7 +243,7 @@ public sealed class AgentGenerator : IIncrementalGenerator
         var model = state is null
             ? null
             : new AgentModel(ns, type.Name, state, new EquatableArray<string>(routes.ToImmutableArray()),
-                new EquatableArray<string>(taken.ToImmutableArray()), new EquatableArray<string>(takenByMethods.ToImmutableArray()), definition);
+                new EquatableArray<string>(taken.ToImmutableArray()), definition);
         return new AgentParseResult(model, new EquatableArray<DiagnosticInfo>(diagnostics.ToImmutableArray()));
     }
 
@@ -347,18 +346,18 @@ public sealed class AgentGenerator : IIncrementalGenerator
             sb.AppendLine($"partial class {model.ClassName}");
             sb.AppendLine("{");
         }
-        if (FreeForAMethod("Complete"))
+        if (Free("Complete"))
         {
             sb.AppendLine($"    private static {result} Complete({state} state) => new {result}.Complete(state);");
             sb.AppendLine();
         }
-        if (FreeForAMethod("Fail"))
+        if (Free("Fail"))
         {
             sb.AppendLine($"    private static {result} Fail(string reason) => new {result}.Fail(reason);");
             sb.AppendLine();
         }
         var asNext = $"as {result}.Continue ?? throw new global::System.ArgumentException({Literal("A fan-out or a delay runs a node; pass Next.<Node>(state).")})";
-        if (FreeForAMethod("FanOut"))
+        if (Free("FanOut"))
         {
             sb.AppendLine($"    private static {result} FanOut({result} then, params (string Name, {result} Start)[] branches)");
             sb.AppendLine($"        => new {result}.FanOut(");
@@ -366,14 +365,14 @@ public sealed class AgentGenerator : IIncrementalGenerator
             sb.AppendLine($"            then {asNext});");
             sb.AppendLine();
         }
-        if (FreeForAMethod("Delay"))
+        if (Free("Delay"))
         {
             sb.AppendLine($"    private static {result} Delay(global::System.TimeSpan delay, {result} then) => new {result}.Delay(delay, then {asNext});");
             sb.AppendLine();
             sb.AppendLine($"    private static {result} Delay(global::System.DateTimeOffset until, {result} then) => new {result}.Delay(until, then {asNext});");
             sb.AppendLine();
         }
-        if (FreeForAClass("Suspend"))
+        if (Free("Suspend"))
         {
             sb.AppendLine("    private static class Suspend");
             sb.AppendLine("    {");
@@ -383,7 +382,7 @@ public sealed class AgentGenerator : IIncrementalGenerator
             sb.AppendLine("    }");
             sb.AppendLine();
         }
-        if (FreeForAClass("Next"))
+        if (Free("Next"))
         {
             sb.AppendLine("    private static class Next");
             sb.AppendLine("    {");
@@ -396,9 +395,7 @@ public sealed class AgentGenerator : IIncrementalGenerator
         sb.AppendLine("}");
         return sb.ToString();
 
-        bool FreeForAMethod(string helper) => !model.Taken.Contains(helper);
-
-        bool FreeForAClass(string helper) => FreeForAMethod(helper) && !model.TakenByMethods.Contains(helper);
+        bool Free(string helper) => !model.Taken.Contains(helper);
     }
 
     private static string Literal(string value) => SymbolDisplay.FormatLiteral(value, quote: true);
@@ -417,12 +414,12 @@ internal sealed record AgentDefinitionModel(string Name, int Version, string Sta
 
 /// <summary>
 /// An agent class's routing helpers: its state type, the nodes <c>Next</c> routes to, and the helper
-/// names its own members take, apart from its methods, which a helper method can overload.
+/// names its own members take, which the generator leaves out.
 /// <see cref="Definition"/> is null when the class has an error.
 /// </summary>
 internal sealed record AgentModel(
     string? Namespace, string ClassName, string StateFqn, EquatableArray<string> Routes, EquatableArray<string> Taken,
-    EquatableArray<string> TakenByMethods, AgentDefinitionModel? Definition)
+    AgentDefinitionModel? Definition)
 {
     public string HintName => $"{(Namespace is null ? "" : Namespace + ".")}{ClassName}.Agent.g.cs";
 }
