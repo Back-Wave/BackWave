@@ -43,7 +43,7 @@ public sealed partial class InMemoryJobStore : IGovernanceAuditStore
                 }
                 else
                 {
-                    memoryTransaction.AddPendingGovernance(new PendingGovernance.Decision(decision, now, OpenGovernanceSequenceLocked()));
+                    memoryTransaction.AddPendingGovernance(() => new PendingGovernance.Decision(decision, now, OpenGovernanceSequenceLocked()));
                 }
             }
             return ValueTask.FromResult(result);
@@ -82,8 +82,8 @@ public sealed partial class InMemoryJobStore : IGovernanceAuditStore
             }
             else
             {
-                long?[] sequences = [.. results.Select(r => r == GovernanceWriteResult.Recorded ? OpenGovernanceSequenceLocked() : (long?)null)];
-                memoryTransaction.AddPendingGovernance(new PendingGovernance.Append(records, now, sequences));
+                memoryTransaction.AddPendingGovernance(() => new PendingGovernance.Append(
+                    records, now, [.. results.Select(r => r == GovernanceWriteResult.Recorded ? OpenGovernanceSequenceLocked() : (long?)null)]));
             }
             return ValueTask.FromResult<IReadOnlyList<GovernanceWriteResult>>(results);
         }
@@ -148,7 +148,7 @@ public sealed partial class InMemoryJobStore : IGovernanceAuditStore
                 }
                 else
                 {
-                    memoryTransaction.AddPendingGovernance(new PendingGovernance.PlaceHold(hold, now));
+                    memoryTransaction.AddPendingGovernance(() => new PendingGovernance.PlaceHold(hold, now));
                 }
             }
             return ValueTask.FromResult(result);
@@ -172,7 +172,7 @@ public sealed partial class InMemoryJobStore : IGovernanceAuditStore
                 }
                 else
                 {
-                    memoryTransaction.AddPendingGovernance(new PendingGovernance.ReleaseHold(holdId, actor, now));
+                    memoryTransaction.AddPendingGovernance(() => new PendingGovernance.ReleaseHold(holdId, actor, now));
                 }
             }
             return ValueTask.FromResult(result);

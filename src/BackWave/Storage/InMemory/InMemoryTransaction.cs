@@ -101,10 +101,14 @@ public sealed class InMemoryTransaction : DbTransaction
 
     internal IReadOnlyList<PendingGovernance> PendingGovernance => _pendingGovernance;
 
-    internal void AddPendingGovernance(PendingGovernance governance)
+    /// <summary>
+    /// Buffers a governance write. <paramref name="create"/> runs only when the transaction is still open, so a
+    /// write into a finished transaction takes no sequence it would never give back.
+    /// </summary>
+    internal void AddPendingGovernance(Func<PendingGovernance> create)
     {
         ThrowIfCompleted();
-        _pendingGovernance.Add(governance);
+        _pendingGovernance.Add(create());
     }
 
     /// <inheritdoc/>
