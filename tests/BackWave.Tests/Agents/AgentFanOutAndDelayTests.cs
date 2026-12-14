@@ -46,7 +46,7 @@ public sealed class AgentFanOutAndDelayTests
 
         var run = (await host.Agents.GetRunAsync(runId))!;
         Assert.Equal(AgentRunStatus.Failed, run.Status);
-        Assert.Equal($"Node 'Spread' returned an invalid fan-out. A fan-out runs 1 to {NodeResult<RouteState>.FanOut.MaxBranches} branches, not 17.", run.FailureReason);
+        Assert.Equal($"Node 'Spread' returned an invalid result. A fan-out runs 1 to {NodeResult<RouteState>.FanOut.MaxBranches} branches, not 17.", run.FailureReason);
         Assert.Single(host.Log.Runs);
         Assert.Equal(["Spread"], run.History.Select(h => h.Node));
     }
@@ -64,7 +64,7 @@ public sealed class AgentFanOutAndDelayTests
         var run = (await host.Agents.GetRunAsync(runId))!;
         Assert.Equal(AgentRunStatus.Failed, run.Status);
         Assert.Equal(
-            "Node 'Spread' returned an invalid fan-out. Branch 'a' starts with no node. Start each branch with Next.<Node>(state).",
+            "Node 'Spread' returned an invalid result. Branch 'a' starts with no node. Start each branch with Next.<Node>(state).",
             run.FailureReason);
         Assert.Single(host.Log.Runs);
     }
@@ -315,10 +315,10 @@ public sealed class AgentFanOutAndDelayTests
 
         var agent = (RegisteredAgent<SurveyState>)SurveyAgent.Definition.Bind(AgentTestJson.Default);
         var nowhere = new NodeResult<SurveyState>.Continue("Nowhere", Survey);
-        Assert.Throws<InvalidOperationException>(() => agent.Lower(new NodeResult<SurveyState>.FanOut(Named(nowhere, "a"), join), DateTimeOffset.UnixEpoch));
-        Assert.Throws<InvalidOperationException>(() => agent.Lower(new NodeResult<SurveyState>.FanOut(Named(start, "a"), nowhere), DateTimeOffset.UnixEpoch));
-        Assert.Throws<InvalidOperationException>(() => agent.Lower(new NodeResult<SurveyState>.Delay(TimeSpan.Zero, nowhere), DateTimeOffset.UnixEpoch));
-        Assert.Throws<ArgumentOutOfRangeException>(() => new NodeResult<SurveyState>.Delay(TimeSpan.FromSeconds(-1), join));
+        Assert.Throws<InvalidNodeResultException>(() => agent.Lower(new NodeResult<SurveyState>.FanOut(Named(nowhere, "a"), join), DateTimeOffset.UnixEpoch));
+        Assert.Throws<InvalidNodeResultException>(() => agent.Lower(new NodeResult<SurveyState>.FanOut(Named(start, "a"), nowhere), DateTimeOffset.UnixEpoch));
+        Assert.Throws<InvalidNodeResultException>(() => agent.Lower(new NodeResult<SurveyState>.Delay(TimeSpan.Zero, nowhere), DateTimeOffset.UnixEpoch));
+        Assert.ThrowsAny<ArgumentException>(() => new NodeResult<SurveyState>.Delay(TimeSpan.FromSeconds(-1), join));
     }
 
     [Fact]

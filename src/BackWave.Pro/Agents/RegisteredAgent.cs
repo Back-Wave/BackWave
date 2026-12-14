@@ -102,16 +102,14 @@ internal sealed class RegisteredAgent<TState>(AgentDefinition<TState> definition
         context.Wake = wake;
         context.Json = state.Options;
         var input = JsonSerializer.Deserialize(bytes.Span, state)!;
-        NodeResult<TState> result;
         try
         {
-            result = await run(services, input, context).ConfigureAwait(false);
+            return Lower(await run(services, input, context).ConfigureAwait(false), clock.GetUtcNow());
         }
-        catch (InvalidFanOutException invalid)
+        catch (InvalidNodeResultException invalid)
         {
-            return new NodeStep.Fail($"Node '{node}' returned an invalid fan-out. {invalid.Reason}");
+            return new NodeStep.Fail($"Node '{node}' returned an invalid result. {invalid.Reason}");
         }
-        return Lower(result, clock.GetUtcNow());
     }
 
     /// <summary>Lowers a node's result to a step, refusing a route to a node the agent does not have.</summary>
@@ -127,13 +125,13 @@ internal sealed class RegisteredAgent<TState>(AgentDefinition<TState> definition
         NodeResult<TState>.StartChild => throw NotYet(
             "StartChild", "Child runs", "start a separate run with IAgentClient.StartAsync, which a node can take through its agent's constructor"),
         NodeResult<TState>.Effect => throw NotYet("Effect", "Governed effects", "call the service from the node"),
-        null => throw new InvalidOperationException($"A node of agent '{definition.Name}' returned null."),
+        null => throw new InvalidNodeResultException("A node returns a result, not null."),
         _ => throw new InvalidOperationException($"Unknown node result {result.GetType().Name}."),
     };
 
     private string Known(string node) => definition.Nodes.ContainsKey(node)
         ? node
-        : throw new InvalidOperationException($"A node of agent '{definition.Name}' routed to '{node}', which is not one of its nodes.");
+        : throw new InvalidNodeResultException($"It routes to '{node}', which is not a node of agent '{definition.Name}'.");
 
     private BranchOutcome<TState> Outcome(BranchResult result, ReadOnlyMemory<byte> bytes) => result switch
     {

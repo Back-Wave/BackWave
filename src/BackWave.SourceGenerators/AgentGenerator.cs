@@ -356,20 +356,19 @@ public sealed class AgentGenerator : IIncrementalGenerator
             sb.AppendLine($"    private static {result} Fail(string reason) => new {result}.Fail(reason);");
             sb.AppendLine();
         }
-        var asNext = $"as {result}.Continue ?? throw new global::System.ArgumentException({Literal("A fan-out or a delay runs a node; pass Next.<Node>(state).")})";
         if (Free("FanOut"))
         {
             sb.AppendLine($"    private static {result} FanOut({result} then, params (string Name, {result} Start)[] branches)");
             sb.AppendLine($"        => new {result}.FanOut(");
             sb.AppendLine($"            global::System.Linq.Enumerable.Select(branches, static b => (b.Name, (b.Start as {result}.Continue)!)),");
-            sb.AppendLine($"            then {asNext});");
+            sb.AppendLine($"            (then as {result}.Continue)!);");
             sb.AppendLine();
         }
         if (Free("Delay"))
         {
-            sb.AppendLine($"    private static {result} Delay(global::System.TimeSpan delay, {result} then) => new {result}.Delay(delay, then {asNext});");
+            sb.AppendLine($"    private static {result} Delay(global::System.TimeSpan delay, {result} then) => new {result}.Delay(delay, (then as {result}.Continue)!);");
             sb.AppendLine();
-            sb.AppendLine($"    private static {result} Delay(global::System.DateTimeOffset until, {result} then) => new {result}.Delay(until, then {asNext});");
+            sb.AppendLine($"    private static {result} Delay(global::System.DateTimeOffset until, {result} then) => new {result}.Delay(until, (then as {result}.Continue)!);");
             sb.AppendLine();
         }
         if (Free("Suspend"))
