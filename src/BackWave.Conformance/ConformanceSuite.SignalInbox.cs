@@ -77,6 +77,14 @@ public abstract partial class ConformanceSuite
     private static async Task SucceedAsync(IJobStore store, JobRecord slot, DateTimeOffset at)
         => Assert.Equal(OutcomeResult.Applied, await store.ReportOutcomeAsync(slot.JobId, "w1", slot.Attempt, new JobOutcome.Success(), at));
 
+    /// <summary>Ends the held slot, then makes its successor due and leases it, as a lift and a worker would.</summary>
+    private static async Task<JobRecord> ResumeAsync(IJobStore store, JobRecord slot, Guid successorId, DateTimeOffset at)
+    {
+        await SucceedAsync(store, slot, at);
+        Assert.Equal(RescheduleResult.Rescheduled, await store.RescheduleAsync(successorId, at, "operator", at));
+        return Assert.Single(await ClaimAsync(store, at), j => j.JobId == successorId);
+    }
+
     /// <summary>
     /// Certifies that a signal posted before its slot waits is claimed when the slot decides: no lost wakeup.
     /// The claim records the slot, the disposition, and the instant, appends no successor, and writes no hold.
@@ -684,11 +692,13 @@ public abstract partial class ConformanceSuite
         Assert.Equal(BlobContent(max, seed: 9), Assert.Single(await inbox.ListSignalsAsync(workflowId)).Payload.ToArray());
     }
 
-    private static ControlHoldRequest HoldFor(Guid workflowId, Guid slotId, Guid controlId, HoldReason reason = HoldReason.Paused)
+    /// <summary>A control hold of <paramref name="slotId"/> asked by its <paramref name="attempt"/>, by default its first lease.</summary>
+    private static ControlHoldRequest HoldFor(Guid workflowId, Guid slotId, Guid controlId, HoldReason reason = HoldReason.Paused, int attempt = 1)
         => new()
         {
             WorkflowId = workflowId,
             SlotId = slotId,
+            Attempt = attempt,
             Successor = WorkflowMember(dueTime: FarFuture) with { Parents = [slotId] },
             Reason = reason,
             ControlId = controlId,
@@ -762,12 +772,12 @@ public abstract partial class ConformanceSuite
     }
 
     /// <summary>
-    /// Certifies that a control hold reads back the slot's earlier claim and writes nothing, and that only a
-    /// live slot holds: a slot that is not leased holds nothing, and a leased slot with a pending cancel ends
-    /// the run. None of them writes a hold or appends a successor.
+    /// Certifies that a control hold of a slot that claimed a signal or timed out before still holds, and passes
+    /// the claim or the timeout on to its successor: the slot reads the hold back, and the successor, once it
+    /// runs, decides the same claim or timeout, not a later signal or one received by the deadline.
     /// </summary>
     [Fact]
-    public async Task Clause_5_17_SignalInbox_AControlHold_ReadsBackTheSlotsEarlierClaim_AndOnlyALiveSlotHolds()
+    public async Task Clause_5_17_SignalInbox_AControlHold_PassesTheSlotsEarlierClaimOrTimeoutToItsSuccessor()
     {
         var store = await CreateStoreAsync();
         if (!ProvidesSignalInbox(store, out var inbox))
@@ -780,9 +790,70 @@ public abstract partial class ConformanceSuite
         Assert.IsType<WaitDecision.Claimed>(await inbox.DecideAsync(WaitFor(claimed, claimer.JobId), T0));
         var afterClaim = HoldFor(claimed, claimer.JobId, Guid.NewGuid());
 
-        Assert.Equal(answer.SignalId, Assert.IsType<WaitDecision.Claimed>(await inbox.HoldAsync(afterClaim, T0.AddSeconds(1))).Signal.SignalId);
+        var held = Assert.IsType<WaitDecision.Held>(await inbox.HoldAsync(afterClaim, T0.AddSeconds(1))).Hold;
+        Assert.Equal((claimer.JobId, afterClaim.Successor.JobId, (Guid?)afterClaim.ControlId), (held.DecidingSlotId, held.SuccessorJobId, held.ControlId));
+        Assert.Equal(held, Assert.IsType<WaitDecision.Held>(await inbox.DecideAsync(WaitFor(claimed, claimer.JobId), T0.AddSeconds(2))).Hold);
+        var passed = Assert.Single(await inbox.ListSignalsAsync(claimed));
+        Assert.Equal(
+            (answer.SignalId, (Guid?)afterClaim.Successor.JobId, (SignalDisposition?)SignalDisposition.Consumed, (DateTimeOffset?)T0),
+            (passed.SignalId, passed.ConsumedBy, passed.Disposition, passed.ConsumedAt));
+        await inbox.PostSignalAsync(Signal(claimed, "later"), T0.AddSeconds(3));
+        var successor = await ResumeAsync(store, claimer, afterClaim.Successor.JobId, T0.AddSeconds(4));
+        Assert.Equal(answer.SignalId, Assert.IsType<WaitDecision.Claimed>(await inbox.DecideAsync(WaitFor(claimed, successor.JobId), T0.AddSeconds(5))).Signal.SignalId);
+        Assert.Null((await inbox.ListSignalsAsync(claimed)).Single(s => s.DedupeKey == "later").ConsumedBy);
+
+        var (timing, timer) = await LeaseWaitingSlotAsync(store);
+        Assert.IsType<WaitDecision.TimedOut>(await inbox.DecideAsync(WaitFor(timing, timer.JobId, deadline: T0), T0));
+        await inbox.PostSignalAsync(Signal(timing, "on time"), T0);
+        var afterTimeout = HoldFor(timing, timer.JobId, Guid.NewGuid());
+
+        var timeoutHeld = Assert.IsType<WaitDecision.Held>(await inbox.HoldAsync(afterTimeout, T0.AddSeconds(1))).Hold;
+        Assert.Equal(timeoutHeld, Assert.IsType<WaitDecision.Held>(await inbox.DecideAsync(WaitFor(timing, timer.JobId, deadline: T0), T0.AddSeconds(2))).Hold);
+        var resumed = await ResumeAsync(store, timer, afterTimeout.Successor.JobId, T0.AddSeconds(3));
+        Assert.IsType<WaitDecision.TimedOut>(await inbox.DecideAsync(WaitFor(timing, resumed.JobId, deadline: T0), T0.AddSeconds(4)));
+        Assert.Null(Assert.Single(await inbox.ListSignalsAsync(timing)).ConsumedBy);
+    }
+
+    /// <summary>
+    /// Certifies that only a live slot holds: a slot that is not leased holds nothing, also when it claimed a
+    /// signal before, which stays its claim, and a leased slot with a pending cancel ends the run. A slot leased
+    /// by another attempt, or by the asking attempt past its lease, holds nothing either, and its retry keeps the
+    /// signal it claimed. None of them writes a hold or appends a successor.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_17_SignalInbox_AControlHold_HoldsOnlyALiveSlot()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesSignalInbox(store, out var inbox))
+        {
+            return;
+        }
+        var (raced, stale) = await LeaseWaitingSlotAsync(store);
+        var lapsed = T0 + Lease + TimeSpan.FromSeconds(1);
+        Assert.Equal(1, await store.ExpireLeasesAsync(lapsed, maxJobs: 32, DefaultQueues, TwoAttempts));
+        var retryAt = lapsed.AddMinutes(1);
+        var retry = Assert.Single(await ClaimAsync(store, retryAt));
+        await inbox.PostSignalAsync(Signal(raced, "answer"), retryAt);
+        Assert.IsType<WaitDecision.Claimed>(await inbox.DecideAsync(WaitFor(raced, retry.JobId), retryAt));
+        var fromTheStaleAttempt = HoldFor(raced, stale.JobId, Guid.NewGuid(), attempt: stale.Attempt);
+        var pastTheLease = HoldFor(raced, retry.JobId, Guid.NewGuid(), attempt: retry.Attempt);
+
+        Assert.IsType<WaitDecision.NotLive>(await inbox.HoldAsync(fromTheStaleAttempt, retryAt.AddSeconds(1)));
+        Assert.IsType<WaitDecision.NotLive>(await inbox.HoldAsync(pastTheLease, retry.LeaseExpiry!.Value));
+        Assert.Empty(await inbox.ListHoldsAsync(raced));
+        Assert.Null(await store.GetJobAsync(fromTheStaleAttempt.Successor.JobId));
+        Assert.Null(await store.GetJobAsync(pastTheLease.Successor.JobId));
+        Assert.Equal(retry.JobId, Assert.Single(await inbox.ListSignalsAsync(raced)).ConsumedBy);
+        var (claimed, claimer) = await LeaseWaitingSlotAsync(store);
+        await inbox.PostSignalAsync(Signal(claimed, "answer"), T0);
+        Assert.IsType<WaitDecision.Claimed>(await inbox.DecideAsync(WaitFor(claimed, claimer.JobId), T0));
+        await SucceedAsync(store, claimer, T0);
+        var afterEnd = HoldFor(claimed, claimer.JobId, Guid.NewGuid());
+
+        Assert.IsType<WaitDecision.NotLive>(await inbox.HoldAsync(afterEnd, T0.AddSeconds(1)));
         Assert.Empty(await inbox.ListHoldsAsync(claimed));
-        Assert.Null(await store.GetJobAsync(afterClaim.Successor.JobId));
+        Assert.Null(await store.GetJobAsync(afterEnd.Successor.JobId));
+        Assert.Equal(claimer.JobId, Assert.Single(await inbox.ListSignalsAsync(claimed)).ConsumedBy);
 
         var idleWorkflow = Guid.NewGuid();
         var idle = WorkflowMember(dueTime: T0.AddDays(1));
@@ -903,8 +974,8 @@ public abstract partial class ConformanceSuite
 
     /// <summary>
     /// Certifies that a control hold in a caller transaction commits or rolls back with it: after a rollback
-    /// there is no hold and no successor, and the slot holds again; after a commit the hold and its successor
-    /// are stored.
+    /// there is no hold and no successor, the slot keeps the signal it claimed, and the slot holds again; after
+    /// a commit the hold and its successor are stored, and the claim is the successor's.
     /// </summary>
     [Fact]
     public async Task Clause_5_17_SignalInbox_AControlHoldCommitsAndRollsBackWithTheCallersTransaction()
@@ -915,6 +986,8 @@ public abstract partial class ConformanceSuite
             return;
         }
         var (workflowId, slot) = await LeaseWaitingSlotAsync(store);
+        await inbox.PostSignalAsync(Signal(workflowId, "answer"), T0);
+        Assert.IsType<WaitDecision.Claimed>(await inbox.DecideAsync(WaitFor(workflowId, slot.JobId), T0));
         var rolledBack = HoldFor(workflowId, slot.JobId, Guid.NewGuid());
         using (var transaction = BeginTransaction(store))
         {
@@ -923,6 +996,7 @@ public abstract partial class ConformanceSuite
         }
         Assert.Empty(await inbox.ListHoldsAsync(workflowId));
         Assert.Null(await store.GetJobAsync(rolledBack.Successor.JobId));
+        Assert.Equal(slot.JobId, Assert.Single(await inbox.ListSignalsAsync(workflowId)).ConsumedBy);
 
         var committed = HoldFor(workflowId, slot.JobId, Guid.NewGuid());
         using (var transaction = BeginTransaction(store))
@@ -932,5 +1006,6 @@ public abstract partial class ConformanceSuite
         }
         Assert.Equal(committed.ControlId, Assert.Single(await inbox.ListHoldsAsync(workflowId)).ControlId);
         Assert.NotNull(await store.GetJobAsync(committed.Successor.JobId));
+        Assert.Equal(committed.Successor.JobId, Assert.Single(await inbox.ListSignalsAsync(workflowId)).ConsumedBy);
     }
 }

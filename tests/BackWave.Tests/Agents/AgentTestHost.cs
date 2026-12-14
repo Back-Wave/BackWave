@@ -84,10 +84,11 @@ internal sealed class AgentTestHost
     /// without reporting the outcome: the worker that would report it was killed, or it lost its lease.
     /// </summary>
     public async Task<OrphanAttempt> RunAttemptWithoutOutcomeAsync(
-        string workerId, TimeProvider? clock = null, Func<JobRecord, Task>? afterClaim = null, IJobStore? store = null)
+        string workerId, TimeProvider? clock = null, Func<JobRecord, Task>? afterClaim = null, IJobStore? store = null,
+        DateTimeOffset? claimAt = null)
     {
         var claimed = await Harness.Store.ClaimAsync(
-            new ClaimRequest(workerId, ["default"], 1, LeaseDuration, Harness.Now));
+            new ClaimRequest(workerId, ["default"], 1, LeaseDuration, claimAt ?? Harness.Now));
         var job = Assert.Single(claimed);
         if (afterClaim is not null)
         {
