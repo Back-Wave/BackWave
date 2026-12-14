@@ -792,8 +792,8 @@ CancelOne(s) ==
 (* ExpireLeases with the 0313 fix: SKIP LOCKED on the job row; a lapsed lease
    with a pending cancel ends Cancelled and cancels its gated children; else
    retry, or dead-letter at MaxAttempts (ExpireLeasesUntracedAsync,
-   PostgresJobStore.cs:1412-1556, and ExpiredLease.Decide, ExpiredLease.cs:22,
-   at main 0b3c06d). *)
+   PostgresJobStore.cs:1412-1556, at main 0b3c06d; the retry, cancel, and
+   dead-letter rule is LeaseEnd.Expire in src/BackWave/Storage/LeaseEnd.cs). *)
 StartExpire(s, j) ==
     /\ s \in Operators /\ S(s).op = "idle"
     /\ job[j].ex /\ job[j].st = "Leased" /\ job[j].lapsed

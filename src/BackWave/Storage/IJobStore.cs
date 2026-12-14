@@ -113,6 +113,12 @@ public interface IJobStore
     /// <see cref="OutcomeResult.StaleLease"/>. This is what makes a late report from an
     /// isolated-then-recovered worker harmless.
     /// <para>
+    /// A <see cref="JobOutcome.Failure"/> on a job with a pending cancel request ends it Cancelled
+    /// instead of retrying or dead-lettering it, so the job never runs again: the store MUST read the
+    /// request in the same atomic write, clear it, append the Cancelled transition (with the failure
+    /// detail), and resolve the job's dependent latches as a cancel does.
+    /// </para>
+    /// <para>
     /// <paramref name="failureDetail"/> is optional, write-only diagnostics (the captured exception
     /// type, message, and stack) recorded only on a <see cref="JobOutcome.Failure"/> outcome and
     /// left null for every other outcome. It is bounded for storage: detail longer than the store's
@@ -268,10 +274,12 @@ public interface IJobStore
     /// costs today. Each relinquished job returns to Scheduled at <paramref name="now"/>, skipping the
     /// retry backoff because a clean stop is not a failure, except that a job whose attempt ceiling is
     /// already reached (<paramref name="disposition"/> yields no next attempt) is Dead-Lettered instead,
-    /// exactly as an expired lease would be. Implementations MUST append one transition per affected
+    /// exactly as an expired lease would be. A job with a pending cancel request is Cancelled instead,
+    /// whatever its Attempt, with the request cleared, so it never runs again on another node.
+    /// Implementations MUST append one transition per affected
     /// job, at the unchanged Attempt, atomically with the state write, MUST resolve the dependent latches
-    /// of every job the ceiling branch Dead-Letters - each AwaitingParent child of a dead-lettered job
-    /// settles exactly as it does when an expired lease dead-letters its parent, so a child is never left
+    /// of every job the hand-back ends - each AwaitingParent child of a dead-lettered or cancelled job
+    /// settles exactly as it does when an expired lease ends its parent, so a child is never left
     /// waiting on a parent that can no longer run - and MUST treat <paramref name="disposition"/> as pure
     /// data, never as executable code.
     /// <para>
@@ -293,8 +301,9 @@ public interface IJobStore
     /// <summary>
     /// Requests cancellation of one job. A job not yet running (Scheduled or AwaitingParent)
     /// transitions to Cancelled immediately; a job currently leased instead has its
-    /// cancellation-requested flag set and cancels cooperatively when its worker next heartbeats, or
-    /// at the expiry sweep when its lease lapses first. A job already terminal cannot be cancelled.
+    /// cancellation-requested flag set and cancels cooperatively when its worker next heartbeats. If
+    /// its lease ends first, by the expiry sweep, a clean-stop hand-back, or a failed attempt, the job
+    /// ends Cancelled there instead of running again. A job already terminal cannot be cancelled.
     /// Implementations MUST append the operator audit record naming <paramref name="actor"/>
     /// atomically with the effect, so the audit trail and the state change can never disagree.
     /// </summary>

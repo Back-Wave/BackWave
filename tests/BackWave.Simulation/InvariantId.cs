@@ -106,8 +106,11 @@ internal enum InvariantId
     /// <summary>Restart-Reclaim-Bound: a cleanly stopped owner's Leases come back within bound, not at Lease expiry.</summary>
     RestartReclaimBound,
 
-    /// <summary>A lapsed lease with a pending cancel request that the expiry sweep reaches ends Cancelled, never retried.</summary>
-    ExpiryHonorsCancel,
+    /// <summary>
+    /// A lease with a pending cancel request that ends by the expiry sweep, a clean-stop hand-back, or a
+    /// failed attempt ends Cancelled, never retried.
+    /// </summary>
+    LeaseEndHonorsCancel,
 
     // ── The production fail-stop surface ────────────────────────────────────────────────────────
 

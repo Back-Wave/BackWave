@@ -153,9 +153,10 @@ public sealed class OracleBatchOutcomeTests
         Assert.Equal(5, claimed.Count);
         var byId = claimed.ToDictionary(job => job.JobId);
 
-        // Every one of them carries a pending cancel request, so "cleared only on a cancelled row" is
-        // a claim four of the five rows can falsify.
-        foreach (var id in ids)
+        // The success, cancel, and unroutable rows carry a pending cancel request, so "cleared only on a
+        // cancelled row" is a claim two of them can falsify. A failure with a cancel pending ends
+        // Cancelled, so the two failure rows carry none and keep their retry and dead-letter columns.
+        foreach (var id in new[] { ids[0], ids[3], ids[4] })
         {
             Assert.Equal(CancelResult.CancellationRequested, await store.CancelJobAsync(id, "op", T0));
         }
@@ -184,14 +185,14 @@ public sealed class OracleBatchOutcomeTests
         Assert.Equal(retryAt, retrying.DueTime);
         Assert.Null(retrying.TerminalAt);
         Assert.Null(retrying.TerminalCause);
-        Assert.True(retrying.CancelRequested);
+        Assert.False(retrying.CancelRequested);
 
         var deadLettered = (await store.GetJobAsync(ids[2]))!;
         Assert.Equal(JobState.DeadLettered, deadLettered.State);
         Assert.Equal(T0, deadLettered.TerminalAt);
         Assert.Equal("ceiling", deadLettered.TerminalCause);
         Assert.Equal(T0, deadLettered.DueTime);
-        Assert.True(deadLettered.CancelRequested);
+        Assert.False(deadLettered.CancelRequested);
 
         var cancelled = (await store.GetJobAsync(ids[3]))!;
         Assert.Equal(JobState.Cancelled, cancelled.State);
