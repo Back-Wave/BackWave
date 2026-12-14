@@ -200,7 +200,7 @@ public sealed class AgentsBuilder
         {
             throw new ArgumentException($"Audit exporter {exporterId} was already added. Give each exporter its own id.", nameof(exporterId));
         }
-        _exporters.Add(new RegisteredExporter(exporterId, typeof(TExporter)));
+        _exporters.Add(new RegisteredExporter(exporterId, typeof(TExporter), includeDetail));
         _services.TryAddScoped<TExporter>();
         return this;
     }

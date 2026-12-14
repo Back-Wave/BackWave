@@ -19,7 +19,10 @@ public interface IGovernanceAuditExporter
     /// the export cursor stays where it is, and the next poll sends the same batch again. A record is never
     /// skipped or dead-lettered.
     /// </summary>
-    /// <param name="records">The records, in ascending sequence. Each one carries its protected detail.</param>
+    /// <param name="records">
+    /// The records, in ascending sequence. Each carries its protected <see cref="GovernanceRecord.Detail"/> only
+    /// when the registration opted in with <c>includeDetail</c>; otherwise the detail is null.
+    /// </param>
     /// <param name="cancellationToken">Cancelled at <see cref="GovernanceExportOptions.Timeout"/> and when the host stops.</param>
     /// <returns>A task that completes when the sink holds the batch.</returns>
     ValueTask ExportAsync(IReadOnlyList<GovernanceRecordRow> records, CancellationToken cancellationToken);
@@ -61,8 +64,16 @@ public sealed class GovernanceExportOptions
     }
 }
 
-/// <summary>An exporter added in <c>UseAgents</c>: its id, which names its cursor in the store, and its type.</summary>
-internal sealed record RegisteredExporter(string ExporterId, Type ExporterType);
+/// <summary>
+/// An exporter added in <c>UseAgents</c>: its id, which names its cursor in the store, its type, and whether it
+/// gets the protected detail.
+/// </summary>
+internal sealed record RegisteredExporter(string ExporterId, Type ExporterType, bool IncludeDetail)
+{
+    /// <summary>The records as this exporter may see them: without their detail unless it opted in.</summary>
+    public IReadOnlyList<GovernanceRecordRow> Visible(IReadOnlyList<GovernanceRecordRow> records)
+        => IncludeDetail ? records : [.. records.Select(row => row with { Record = row.Record with { Detail = null } })];
+}
 
 /// <summary>
 /// The export pump, one per process. Each exporter has its own loop, so a slow sink never holds another: claim
@@ -116,7 +127,7 @@ internal sealed class GovernanceExportService(
         var claim = await audit.ClaimGovernanceExportAsync(
             new GovernanceExportClaimRequest(exporter.ExporterId, _workerId, options.BatchSize, options.LeaseDuration, clock.GetUtcNow()),
             stoppingToken).ConfigureAwait(false);
-        if (claim.Records.Count == 0 || !await SendAsync(exporter, claim.Records, stoppingToken).ConfigureAwait(false))
+        if (claim.Records.Count == 0 || !await SendAsync(exporter, exporter.Visible(claim.Records), stoppingToken).ConfigureAwait(false))
         {
             return false;
         }
