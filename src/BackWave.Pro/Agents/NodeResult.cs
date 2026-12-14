@@ -64,8 +64,9 @@ public abstract class NodeResult<TState>
         /// </param>
         /// <param name="then">The join node, and the state it receives with the branch outcomes.</param>
         /// <exception cref="ArgumentException">
-        /// There are no branches or more than <see cref="MaxBranches"/>, a name is empty or too long, or two branches share a name.
-        /// When a node builds such a fan-out, the run fails at once, with no retry.
+        /// There are no branches or more than <see cref="MaxBranches"/>, a name is empty or too long, a branch has no
+        /// start, or two branches share a name. When a node builds such a fan-out, the run fails at once, with no retry,
+        /// so a node that makes one branch per item of its input caps the items at <see cref="MaxBranches"/> itself.
         /// </exception>
         public FanOut(IEnumerable<(string Name, Continue Start)> branches, Continue then)
         {
@@ -78,7 +79,10 @@ public abstract class NodeResult<TState>
                 {
                     throw new InvalidFanOutException($"A branch name is 1 to {MaxBranchNameLength} characters; got '{name}'.");
                 }
-                ArgumentNullException.ThrowIfNull(start, nameof(branches));
+                if (start is null)
+                {
+                    throw new InvalidFanOutException($"Branch '{name}' starts with no node. Start each branch with Next.<Node>(state).");
+                }
                 if (!byName.TryAdd(name, start))
                 {
                     throw new InvalidFanOutException($"Two branches of a fan-out are named '{name}'. A branch name must be unique.");
