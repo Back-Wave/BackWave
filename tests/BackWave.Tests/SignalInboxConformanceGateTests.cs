@@ -63,6 +63,12 @@ public sealed class SignalInboxConformanceGateTests
         PurgesTheEndedMembersOfAHeldRun,
         KeepsAnEarlierSuccessorDue,
         KeepsAnEarlierSuccessorDueOnAWait,
+        DeniesNothing,
+        ReadsBackADeniedClaim,
+        HoldsOverADeniedClaim,
+        DeniesAnotherSlotsClaim,
+        DeniesForASlotThatIsNotLeased,
+        IgnoresTheCallersTransactionForADenial,
     }
 
     private static readonly Dictionary<string, Func<ConformanceSuite, Task>> Clauses = new()
@@ -94,6 +100,9 @@ public sealed class SignalInboxConformanceGateTests
         ["held purge"] = s => s.Clause_5_17_SignalInbox_AHeldRun_KeepsEveryRowThroughAPurge(),
         ["control hold transaction"] = s => s.Clause_5_17_SignalInbox_AControlHoldCommitsAndRollsBackWithTheCallersTransaction(),
         ["earlier successor"] = s => s.Clause_5_17_SignalInbox_AHold_MovesTheSuccessorAnEarlierAttemptAppended_ToTheHoldsDueTime(),
+        ["denial"] = s => s.Clause_5_17_SignalInbox_ADeniedSignal_StaysClaimed_AndTheSlotDecidesAgain(),
+        ["live denial"] = s => s.Clause_5_17_SignalInbox_ADenial_NeedsALiveSlotAndItsOwnClaim(),
+        ["denial transaction"] = s => s.Clause_5_17_SignalInbox_ADenialCommitsAndRollsBackWithTheCallersTransaction(),
     };
 
     public static TheoryData<Fault, string> PlantedFaults => new()
@@ -146,6 +155,12 @@ public sealed class SignalInboxConformanceGateTests
         { Fault.DeletesRowsWhileTheRunWaits, "held purge" },
         { Fault.KeepsAnEarlierSuccessorDue, "earlier successor" },
         { Fault.KeepsAnEarlierSuccessorDueOnAWait, "earlier successor" },
+        { Fault.DeniesNothing, "denial" },
+        { Fault.ReadsBackADeniedClaim, "denial" },
+        { Fault.HoldsOverADeniedClaim, "denial" },
+        { Fault.DeniesAnotherSlotsClaim, "live denial" },
+        { Fault.DeniesForASlotThatIsNotLeased, "live denial" },
+        { Fault.IgnoresTheCallersTransactionForADenial, "denial transaction" },
     };
 
     public static TheoryData<string> EveryClause => [.. Clauses.Keys];
@@ -399,6 +414,10 @@ public sealed class SignalInboxConformanceGateTests
                     _timedOut.Add(request.SlotId);
                 }
             }
+            if (fault == Fault.ReadsBackADeniedClaim && await DeniedClaimAsync(request.WorkflowId, request.SlotId, cancellationToken) is { } denied)
+            {
+                return new WaitDecision.Claimed(denied);
+            }
             var slot = await memory.GetJobAsync(request.SlotId, cancellationToken);
             return (fault, decided) switch
             {
@@ -427,6 +446,8 @@ public sealed class SignalInboxConformanceGateTests
             }
             switch (fault)
             {
+                case Fault.HoldsOverADeniedClaim when await DeniedClaimAsync(request.WorkflowId, request.SlotId, cancellationToken) is { } denied:
+                    return new WaitDecision.Claimed(denied);
                 case Fault.AcceptsAWaitReasonForAControlHold when request.Reason == HoldReason.Wait:
                     return await memory.HoldAsync(request with { Reason = HoldReason.Paused }, now, inner, cancellationToken);
                 case Fault.ReturnsAnEarlierClaimForAHold
@@ -480,6 +501,34 @@ public sealed class SignalInboxConformanceGateTests
             }
             return await memory.HoldAsync(request, now, inner, cancellationToken);
         }
+
+        public async ValueTask<SignalDenyResult> DenySignalAsync(
+            Guid workflowId, Guid slotId, Guid signalId, DateTimeOffset now, DbTransaction? transaction = null,
+            CancellationToken cancellationToken = default)
+        {
+            var inner = (transaction as PlantedTransaction)?.Inner ?? transaction;
+            if (fault == Fault.DeniesNothing)
+            {
+                var claimed = (await memory.ListSignalsAsync(workflowId, cancellationToken))
+                    .Any(s => s.SignalId == signalId && s.ConsumedBy == slotId);
+                return claimed ? SignalDenyResult.Denied : await memory.DenySignalAsync(workflowId, slotId, signalId, now, inner, cancellationToken);
+            }
+            if (fault == Fault.IgnoresTheCallersTransactionForADenial)
+            {
+                return await memory.DenySignalAsync(workflowId, slotId, signalId, now, cancellationToken: cancellationToken);
+            }
+            var result = await memory.DenySignalAsync(workflowId, slotId, signalId, now, inner, cancellationToken);
+            return (fault, result) switch
+            {
+                (Fault.DeniesAnotherSlotsClaim, SignalDenyResult.NotClaimed) or (Fault.DeniesForASlotThatIsNotLeased, SignalDenyResult.NotLive)
+                    => SignalDenyResult.Denied,
+                _ => result,
+            };
+        }
+
+        private async ValueTask<InboxSignal?> DeniedClaimAsync(Guid workflowId, Guid slotId, CancellationToken cancellationToken)
+            => (await memory.ListSignalsAsync(workflowId, cancellationToken))
+                .FirstOrDefault(s => s.ConsumedBy == slotId && s.Disposition == SignalDisposition.Denied);
 
         public async ValueTask<IReadOnlyList<RunHold>> FindControlHoldsAsync(
             Guid controlId, DateTimeOffset now, Guid? after, int limit, CancellationToken cancellationToken = default)

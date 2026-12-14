@@ -899,6 +899,11 @@ public sealed class AgentHoldTests
         public ValueTask<WaitDecision> DecideAsync(WaitRequest request, DateTimeOffset now, CancellationToken cancellationToken = default)
             => inner.DecideAsync(request, now, cancellationToken);
 
+        public ValueTask<SignalDenyResult> DenySignalAsync(
+            Guid workflowId, Guid slotId, Guid signalId, DateTimeOffset now, DbTransaction? transaction = null,
+            CancellationToken cancellationToken = default)
+            => inner.DenySignalAsync(workflowId, slotId, signalId, now, transaction, cancellationToken);
+
         public ValueTask<IReadOnlyList<InboxSignal>> ListSignalsAsync(Guid workflowId, CancellationToken cancellationToken = default)
             => inner.ListSignalsAsync(workflowId, cancellationToken);
 

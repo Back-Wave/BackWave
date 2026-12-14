@@ -245,6 +245,78 @@ public sealed partial class InMemoryJobStore : ISignalInboxStore
     }
 
     /// <inheritdoc/>
+    public ValueTask<SignalDenyResult> DenySignalAsync(
+        Guid workflowId, Guid slotId, Guid signalId, DateTimeOffset now, DbTransaction? transaction = null,
+        CancellationToken cancellationToken = default)
+    {
+        var memoryTransaction = transaction is null ? null : Enlist(transaction);
+        lock (_gate)
+        {
+            if (memoryTransaction?.PendingDenials.Any(d => d.SlotId == slotId && d.SignalId == signalId) is true)
+            {
+                return ValueTask.FromResult(SignalDenyResult.Denied);
+            }
+            var decided = DenialLocked(workflowId, slotId, signalId);
+            if (decided is not null)
+            {
+                return ValueTask.FromResult(decided.Value);
+            }
+            if (memoryTransaction is null)
+            {
+                DenyLocked(workflowId, signalId);
+            }
+            else
+            {
+                memoryTransaction.AddPendingDenial(new PendingDenial(workflowId, slotId, signalId, InboxVersionLocked(workflowId), _jobs[slotId]));
+            }
+            return ValueTask.FromResult(SignalDenyResult.Denied);
+        }
+    }
+
+    /// <summary>
+    /// What a denial of <paramref name="signalId"/> by <paramref name="slotId"/> returns without writing, or
+    /// null when it denies the slot's consumed claim. The caller must hold the gate.
+    /// </summary>
+    private SignalDenyResult? DenialLocked(Guid workflowId, Guid slotId, Guid signalId)
+    {
+        var signal = _signals.GetValueOrDefault(workflowId)?.FirstOrDefault(s => s.SignalId == signalId);
+        if (signal is { Disposition: SignalDisposition.Denied } && signal.ConsumedBy == slotId)
+        {
+            return SignalDenyResult.Denied;
+        }
+        if (!_jobs.TryGetValue(slotId, out var slot) || slot.WorkflowId != workflowId || slot.State != JobState.Leased)
+        {
+            return SignalDenyResult.NotLive;
+        }
+        return signal is { Disposition: SignalDisposition.Consumed } && signal.ConsumedBy == slotId ? null : SignalDenyResult.NotClaimed;
+    }
+
+    private void DenyLocked(Guid workflowId, Guid signalId)
+    {
+        var signals = SignalsOfLocked(workflowId);
+        var index = signals.FindIndex(s => s.SignalId == signalId);
+        signals[index] = signals[index] with { Disposition = SignalDisposition.Denied };
+        BumpInboxVersionLocked(workflowId);
+    }
+
+    /// <summary>
+    /// Fails the commit when a buffered denial no longer holds: the workflow's inbox moved, or the slot changed,
+    /// since the call. A SQL store holds the run's inbox row until the commit, so neither can happen there.
+    /// The caller must hold the gate.
+    /// </summary>
+    private void ValidatePendingDenialLocked(PendingDenial pending)
+    {
+        if (InboxVersionLocked(pending.WorkflowId) != pending.InboxVersion
+            || !_jobs.TryGetValue(pending.SlotId, out var slot) || slot.State != pending.Slot.State || slot.Attempt != pending.Slot.Attempt)
+        {
+            throw new InvalidOperationException(
+                $"Transactional signal denial commit failed for slot {pending.SlotId}: its inbox or the slot changed since the denial.");
+        }
+    }
+
+    private void ApplyPendingDenialLocked(PendingDenial pending) => DenyLocked(pending.WorkflowId, pending.SignalId);
+
+    /// <inheritdoc/>
     public ValueTask<IReadOnlyList<RunHold>> FindControlHoldsAsync(
         Guid controlId, DateTimeOffset now, Guid? after, int limit, CancellationToken cancellationToken = default)
     {
@@ -270,7 +342,8 @@ public sealed partial class InMemoryJobStore : ISignalInboxStore
     /// </summary>
     private WaitDecision? EarlierOrEndedLocked(Guid workflowId, Guid slotId)
     {
-        if (_signals.TryGetValue(workflowId, out var signals) && signals.FirstOrDefault(s => s.ConsumedBy == slotId) is { } claimed)
+        if (_signals.TryGetValue(workflowId, out var signals)
+            && signals.FirstOrDefault(s => s.ConsumedBy == slotId && s.Disposition == SignalDisposition.Consumed) is { } claimed)
         {
             return new WaitDecision.Claimed(claimed);
         }

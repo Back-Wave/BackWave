@@ -973,6 +973,127 @@ public abstract partial class ConformanceSuite
     }
 
     /// <summary>
+    /// Certifies a denial: the denied signal stays claimed by the slot, as Denied with the claim instant, and
+    /// the slot's next decision claims the next signal and reads it back. A second denial is Denied and writes
+    /// nothing. A slot that denied its only signal holds on its next decision or control hold, and a repeat of
+    /// the denied signal is AlreadyPresent and wakes nothing.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_17_SignalInbox_ADeniedSignal_StaysClaimed_AndTheSlotDecidesAgain()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesSignalInbox(store, out var inbox))
+        {
+            return;
+        }
+        var (workflowId, slot) = await LeaseWaitingSlotAsync(store);
+        var refused = Signal(workflowId, "refused");
+        var accepted = Signal(workflowId, "accepted", content: 5);
+        await inbox.PostSignalAsync(refused, T0);
+        await inbox.PostSignalAsync(accepted, T0);
+        Assert.Equal(refused.SignalId, Assert.IsType<WaitDecision.Claimed>(await inbox.DecideAsync(WaitFor(workflowId, slot.JobId), T0.AddSeconds(1))).Signal.SignalId);
+
+        Assert.Equal(SignalDenyResult.Denied, await inbox.DenySignalAsync(workflowId, slot.JobId, refused.SignalId, T0.AddSeconds(2)));
+
+        var denied = (await inbox.ListSignalsAsync(workflowId)).Single(s => s.SignalId == refused.SignalId);
+        Assert.Equal(slot.JobId, denied.ConsumedBy);
+        Assert.Equal(SignalDisposition.Denied, denied.Disposition);
+        Assert.Equal(T0.AddSeconds(1), denied.ConsumedAt);
+        var next = Assert.IsType<WaitDecision.Claimed>(await inbox.DecideAsync(WaitFor(workflowId, slot.JobId), T0.AddSeconds(3)));
+        Assert.Equal(accepted.SignalId, next.Signal.SignalId);
+        Assert.Equal(SignalDisposition.Consumed, next.Signal.Disposition);
+        Assert.Equal(accepted.SignalId, Assert.IsType<WaitDecision.Claimed>(await inbox.DecideAsync(WaitFor(workflowId, slot.JobId), T0.AddSeconds(4))).Signal.SignalId);
+        Assert.Equal(SignalDenyResult.Denied, await inbox.DenySignalAsync(workflowId, slot.JobId, refused.SignalId, T0.AddSeconds(5)));
+        Assert.Equal(denied, (await inbox.ListSignalsAsync(workflowId)).Single(s => s.SignalId == refused.SignalId));
+
+        var (waiting, waiter) = await LeaseWaitingSlotAsync(store);
+        var lone = Signal(waiting, "lone");
+        await inbox.PostSignalAsync(lone, T0);
+        Assert.IsType<WaitDecision.Claimed>(await inbox.DecideAsync(WaitFor(waiting, waiter.JobId), T0));
+        Assert.Equal(SignalDenyResult.Denied, await inbox.DenySignalAsync(waiting, waiter.JobId, lone.SignalId, T0));
+        var request = WaitFor(waiting, waiter.JobId, T0.AddDays(2));
+        Assert.IsType<WaitDecision.Held>(await inbox.DecideAsync(request, T0));
+        await SucceedAsync(store, waiter, T0);
+        Assert.Equal(SignalPostResult.AlreadyPresent, await inbox.PostSignalAsync(lone, T0.AddMinutes(1)));
+        Assert.Equal(T0.AddDays(2), (await store.GetJobAsync(request.Successor.JobId))!.DueTime);
+
+        var (paused, pausing) = await LeaseWaitingSlotAsync(store);
+        var only = Signal(paused, "only");
+        await inbox.PostSignalAsync(only, T0);
+        Assert.IsType<WaitDecision.Claimed>(await inbox.DecideAsync(WaitFor(paused, pausing.JobId), T0));
+        Assert.Equal(SignalDenyResult.Denied, await inbox.DenySignalAsync(paused, pausing.JobId, only.SignalId, T0));
+        var hold = HoldFor(paused, pausing.JobId, Guid.NewGuid());
+        Assert.Equal(hold.ControlId, Assert.IsType<WaitDecision.Held>(await inbox.HoldAsync(hold, T0)).Hold.ControlId);
+        Assert.NotNull(await store.GetJobAsync(hold.Successor.JobId));
+    }
+
+    /// <summary>
+    /// Certifies that only a live slot denies, and only its own consumed claim: a pending signal, another
+    /// slot's claim, and an unknown signal are NotClaimed, and a slot that is not leased gets NotLive. None
+    /// changes a signal.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_17_SignalInbox_ADenial_NeedsALiveSlotAndItsOwnClaim()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesSignalInbox(store, out var inbox))
+        {
+            return;
+        }
+        var (workflowId, first) = await LeaseWaitingSlotAsync(store);
+        var second = WorkflowMember();
+        Assert.Equal(WorkflowEnqueueResult.Ok, await store.EnqueueWorkflowAsync(Workflow(workflowId, [second], isAppend: true), T0));
+        Assert.Equal(second.JobId, Assert.Single(await ClaimAsync(store, T0)).JobId);
+        var one = Signal(workflowId, "one");
+        var two = Signal(workflowId, "two");
+        await inbox.PostSignalAsync(one, T0);
+        await inbox.PostSignalAsync(two, T0);
+        Assert.IsType<WaitDecision.Claimed>(await inbox.DecideAsync(WaitFor(workflowId, first.JobId), T0));
+        var before = await inbox.ListSignalsAsync(workflowId);
+
+        Assert.Equal(SignalDenyResult.NotClaimed, await inbox.DenySignalAsync(workflowId, second.JobId, one.SignalId, T0));
+        Assert.Equal(SignalDenyResult.NotClaimed, await inbox.DenySignalAsync(workflowId, first.JobId, two.SignalId, T0));
+        Assert.Equal(SignalDenyResult.NotClaimed, await inbox.DenySignalAsync(workflowId, first.JobId, Guid.NewGuid(), T0));
+        await SucceedAsync(store, first, T0);
+        Assert.Equal(SignalDenyResult.NotLive, await inbox.DenySignalAsync(workflowId, first.JobId, one.SignalId, T0));
+
+        Assert.Equal(before, await inbox.ListSignalsAsync(workflowId));
+    }
+
+    /// <summary>
+    /// Certifies that a denial in a caller transaction commits or rolls back with it: after a rollback the
+    /// claim is Consumed and the slot's next decision reads it back; after a commit it is Denied.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_17_SignalInbox_ADenialCommitsAndRollsBackWithTheCallersTransaction()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesSignalInbox(store, out var inbox) || !store.SupportsTransactionalEnqueue)
+        {
+            return;
+        }
+        var (workflowId, slot) = await LeaseWaitingSlotAsync(store);
+        var signal = Signal(workflowId, "checked");
+        await inbox.PostSignalAsync(signal, T0);
+        Assert.IsType<WaitDecision.Claimed>(await inbox.DecideAsync(WaitFor(workflowId, slot.JobId), T0));
+
+        using (var transaction = BeginTransaction(store))
+        {
+            Assert.Equal(SignalDenyResult.Denied, await inbox.DenySignalAsync(workflowId, slot.JobId, signal.SignalId, T0, transaction));
+            transaction.Rollback();
+        }
+        Assert.Equal(SignalDisposition.Consumed, Assert.Single(await inbox.ListSignalsAsync(workflowId)).Disposition);
+        Assert.Equal(signal.SignalId, Assert.IsType<WaitDecision.Claimed>(await inbox.DecideAsync(WaitFor(workflowId, slot.JobId), T0)).Signal.SignalId);
+
+        using (var transaction = BeginTransaction(store))
+        {
+            Assert.Equal(SignalDenyResult.Denied, await inbox.DenySignalAsync(workflowId, slot.JobId, signal.SignalId, T0, transaction));
+            transaction.Commit();
+        }
+        Assert.Equal(SignalDisposition.Denied, Assert.Single(await inbox.ListSignalsAsync(workflowId)).Disposition);
+    }
+
+    /// <summary>
     /// Certifies that a control hold in a caller transaction commits or rolls back with it: after a rollback
     /// there is no hold and no successor, the slot keeps the signal it claimed, and the slot holds again; after
     /// a commit the hold and its successor are stored, and the claim is the successor's.

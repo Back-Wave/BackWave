@@ -778,6 +778,11 @@ public sealed class AgentControlTests
             ControlHoldRequest request, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
             => inner.HoldAsync(request, now, transaction, cancellationToken);
 
+        public ValueTask<SignalDenyResult> DenySignalAsync(
+            Guid workflowId, Guid slotId, Guid signalId, DateTimeOffset now, DbTransaction? transaction = null,
+            CancellationToken cancellationToken = default)
+            => inner.DenySignalAsync(workflowId, slotId, signalId, now, transaction, cancellationToken);
+
         public ValueTask<IReadOnlyList<RunHold>> FindControlHoldsAsync(
             Guid controlId, DateTimeOffset now, Guid? after, int limit, CancellationToken cancellationToken = default)
             => inner.FindControlHoldsAsync(controlId, now, after, limit, cancellationToken);
