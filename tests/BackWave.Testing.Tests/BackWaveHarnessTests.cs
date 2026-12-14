@@ -48,6 +48,17 @@ public sealed class ExportReportHandler(ExportGate gate) : IJobHandler<ExportRep
     }
 }
 
+public sealed record RenderReport(string Name);
+
+public sealed class RenderReportHandler(ExportGate gate) : IJobHandler<RenderReport>
+{
+    public async Task HandleAsync(RenderReport job, JobContext context, CancellationToken cancellationToken)
+    {
+        await gate.Finish.Task.WaitAsync(cancellationToken);
+        Thread.Sleep(TimeSpan.FromMilliseconds(20)); // renders synchronously once the data arrives
+    }
+}
+
 public sealed class ExportGate
 {
     public List<int> Started { get; } = [];
@@ -57,6 +68,7 @@ public sealed class ExportGate
 [JsonSerializable(typeof(SendInvoice))]
 [JsonSerializable(typeof(WriteReceipt))]
 [JsonSerializable(typeof(ExportReport))]
+[JsonSerializable(typeof(RenderReport))]
 internal sealed partial class HarnessJsonContext : JsonSerializerContext;
 
 public class BackWaveHarnessTests
@@ -274,6 +286,36 @@ public class BackWaveHarnessTests
         Assert.Equal(JobState.Succeeded, job!.State);
         Assert.Equal(1, job.Attempt);
         Assert.Equal([1], gate.Started);
+    }
+
+    public static TheoryData<int> Runs => [.. Enumerable.Range(1, 25)];
+
+    // Each case starts on xUnit's SynchronizationContext, so the handler starts on it too; the gate is
+    // released from another thread, as a fake gateway calling back would.
+    [Theory]
+    [MemberData(nameof(Runs))]
+    public async Task AHandlerReleasedFromAnotherThread_IsCollectedByTheNextAdvance(int run)
+    {
+        _ = run;
+        var services = new ServiceCollection()
+            .AddSingleton<ExportGate>()
+            .AddTransient<IJobHandler<RenderReport>, RenderReportHandler>()
+            .BuildServiceProvider();
+        var registry = new JobRegistry(
+        [
+            JobRegistration.Create<RenderReport, RenderReportHandler>(
+                "render-report", HarnessJsonContext.Default.RenderReport),
+        ]);
+        var harness = new BackWaveHarness(registry, services);
+        var gate = services.GetRequiredService<ExportGate>();
+
+        var jobId = await harness.EnqueueAsync(new RenderReport("yearly"));
+        await harness.RunDueAsync();
+        await Task.Run(gate.Finish.SetResult);
+        await harness.AdvanceAsync(TimeSpan.FromSeconds(1));
+
+        var job = await harness.Monitor.GetJobAsync(jobId);
+        Assert.Equal(JobState.Succeeded, job!.State);
     }
 
     [Fact]
