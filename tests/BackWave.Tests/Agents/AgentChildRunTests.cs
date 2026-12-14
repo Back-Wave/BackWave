@@ -389,16 +389,20 @@ public sealed class AgentChildRunTests
     }
 
     [Fact]
-    public async Task TheWatch_StopsOnceTheParentHasTheReport()
+    public async Task TheWatch_StopsOnceTheParentHasTheReport_WhileTheParentGoesOn()
     {
         var host = new AgentTestHost();
-        var (guardian, ward) = await StartAsync(host, "wait");
+        var (guardian, _) = await StartAsync(host, "wait", depth: 1);
+        var parent = (await RunAsync(host, guardian)).Wait!.ChildRunId!.Value;
+        var child = (await RunAsync(host, parent)).Wait!.ChildRunId!.Value;
 
-        await host.Agents.SignalAsync(ward, new Approve(true, "bob"), "go");
-        await host.DrainAsync();
+        await host.Agents.SignalAsync(child, new Approve(true, "bob"), "go");
+        await host.Harness.AdvanceAsync(TimeSpan.FromHours(2));
 
-        Assert.Equal("completed approved", OutcomeOf(await RunAsync(host, guardian)));
-        Assert.Empty(await LiveWatchesAsync(host));
+        Assert.Equal(AgentRunStatus.Completed, (await RunAsync(host, child)).Status);
+        Assert.Equal((AgentRunStatus.Waiting, AgentWaitReason.Signal), ((await RunAsync(host, parent)).Status, (await RunAsync(host, parent)).Wait?.Reason));
+        var watch = Assert.Single(await LiveWatchesAsync(host));
+        Assert.Equal(parent, JsonDocument.Parse(watch.Payload).RootElement.GetProperty("child").GetGuid());
     }
 
     [Fact]
@@ -413,6 +417,7 @@ public sealed class AgentChildRunTests
             ChildReports.PostAsync(host.Harness.Store, catalog, ward, host.Harness.Client.Clock, default).AsTask(),
             ChildReports.PostAsync(host.Harness.Store, catalog, ward, host.Harness.Client.Clock, default).AsTask());
         Assert.All(posts, p => Assert.Equal(ChildReportResult.Delivered, p));
+        Assert.Equal(ChildReports.WaitKey(ward), Assert.Single(await host.Harness.Store.ListSignalsAsync(guardian)).WaitKey);
         await host.DrainAsync();
 
         var done = await RunAsync(host, guardian);
