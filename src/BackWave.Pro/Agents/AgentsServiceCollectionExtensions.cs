@@ -79,11 +79,9 @@ public static class AgentsServiceCollectionExtensions
             sp.GetService<ILogger<AgentCleanup>>() ?? NullLogger<AgentCleanup>.Instance));
         if (builder.Exporters.Count > 0)
         {
-            var exporters = builder.Exporters.ToList();
-            var export = builder.AuditExport;
             services.AddSingleton<IHostedService>(sp => new GovernanceExportService(
                 sp.GetRequiredService<IJobStore>() is var store && store is IGovernanceAuditStore audit ? audit : throw AgentCatalog.MissingCapability(store),
-                sp.GetRequiredService<IServiceScopeFactory>(), exporters, export, sp.GetService<TimeProvider>() ?? TimeProvider.System,
+                sp.GetRequiredService<IServiceScopeFactory>(), builder.Exporters, builder.AuditExport, sp.GetService<TimeProvider>() ?? TimeProvider.System,
                 sp.GetService<ILogger<GovernanceExportService>>() ?? NullLogger<GovernanceExportService>.Instance));
         }
         return services;
@@ -137,8 +135,9 @@ public sealed class AgentsBuilder
     /// <summary>
     /// How long a governance audit record is kept, from when it was written. The hourly cleanup deletes older
     /// records, except those a quarantine holds and those an audit exporter has not exported yet: a quarantine
-    /// keeps every record of the runs in its scope until one full retention window after its release. Records do not go with their run's jobs. Set it to null to
-    /// keep every record forever. Defaults to 400 days; at most 100 years.
+    /// keeps every record of the runs in its scope until one full retention window after its release. Records do
+    /// not go with their run's jobs. Set it to null to keep every record forever. Defaults to 400 days; at most
+    /// 100 years.
     /// </summary>
     public TimeSpan? GovernanceAuditRetention { get; set; } = TimeSpan.FromDays(400);
 

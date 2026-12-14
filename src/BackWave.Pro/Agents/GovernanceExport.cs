@@ -136,7 +136,6 @@ internal sealed class GovernanceExportService(
         var timeout = Task.Delay(options.Timeout, clock, deadline.Token);
         var first = await Task.WhenAny(send, timeout).ConfigureAwait(false);
         await deadline.CancelAsync().ConfigureAwait(false);
-        _ = timeout.ContinueWith(static t => _ = t.Exception, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
         stoppingToken.ThrowIfCancellationRequested();
         if (first != send)
         {
