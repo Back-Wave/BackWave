@@ -213,7 +213,8 @@ public sealed partial class InMemoryJobStore : IAgentControlStore
     }
 
     private void ApplyControlLocked(NewControl control, DateTimeOffset now)
-        => _controls.Add(control.ControlId, new ControlRow
+    {
+        var row = new ControlRow
         {
             ControlId = control.ControlId,
             ScopeKind = control.ScopeKind,
@@ -225,12 +226,24 @@ public sealed partial class InMemoryJobStore : IAgentControlStore
             Reason = control.Reason,
             CreatedAt = now,
             Epoch = ++_controlEpoch,
-        });
+            AuditHold = control.AuditHold,
+        };
+        _controls.Add(control.ControlId, row);
+        AppendGovernanceRecordLocked(ControlChangeRecords.Of(row, row.Epoch), now);
+        if (control.AuditHold is { } scope)
+        {
+            PlaceGovernanceHoldLocked(new GovernanceHold { HoldId = control.ControlId, Scope = scope, Actor = control.Actor, Reason = control.Reason }, now);
+        }
+    }
 
     private void LiftControlLocked(Guid controlId, string actor, DateTimeOffset now)
     {
-        _controls[controlId] = _controls[controlId] with { LiftedAt = now, LiftedBy = actor };
-        _controlEpoch++;
+        var row = _controls[controlId] = _controls[controlId] with { LiftedAt = now, LiftedBy = actor };
+        AppendGovernanceRecordLocked(ControlChangeRecords.Of(row, ++_controlEpoch, actor), now);
+        if (row.AuditHold is not null)
+        {
+            ReleaseGovernanceHoldLocked(controlId, actor, now);
+        }
     }
 
     private static NewControl Unapplied(ControlRow row) => new()
@@ -243,5 +256,6 @@ public sealed partial class InMemoryJobStore : IAgentControlStore
         Capability = row.Capability,
         Actor = row.Actor,
         Reason = row.Reason,
+        AuditHold = row.AuditHold,
     };
 }

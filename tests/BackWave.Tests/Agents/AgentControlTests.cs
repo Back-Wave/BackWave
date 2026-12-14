@@ -351,7 +351,7 @@ public sealed class AgentControlTests
         await host.Operator.ApplyControlAsync(Control(ControlVerb.Drain, AgentControlScope.Run(runId)));
         var scope = await host.Operator.ApplyControlAsync(Control(ControlVerb.Drain, AgentControlScope.Attribute("tenant", "acme")));
         await host.Harness.Store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, host.Harness.Now.AddDays(1), 100);
-        var cleanup = new AgentControlCleanup(host.Harness.Store, NullLogger<AgentControlCleanup>.Instance);
+        var cleanup = new AgentCleanup(host.Harness.Store, null, host.Harness.Client.Clock, NullLogger<AgentCleanup>.Instance);
 
         await cleanup.StartAsync(CancellationToken.None);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
@@ -578,7 +578,7 @@ public sealed class AgentControlTests
     public async Task TheCleanup_LogsAStoreError_AndKeepsRunning()
     {
         var store = new FailingCleanupStore(new InMemoryJobStore());
-        var cleanup = new AgentControlCleanup(store, NullLogger<AgentControlCleanup>.Instance);
+        var cleanup = new AgentCleanup(store, null, TimeProvider.System, NullLogger<AgentCleanup>.Instance);
 
         await cleanup.StartAsync(CancellationToken.None);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));

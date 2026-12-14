@@ -11,8 +11,10 @@ internal sealed class AgentCatalog
 
     public AgentCatalog(
         string deployment, string queue, IReadOnlyList<(Type AgentType, RegisteredAgent Agent)> agents, TimeSpan signalRetention,
-        Func<AgentSignalRequest, CancellationToken, ValueTask<bool>>? checkSignal = null, AgentControlGates? controls = null)
+        Func<AgentSignalRequest, CancellationToken, ValueTask<bool>>? checkSignal = null, AgentControlGates? controls = null,
+        TimeSpan? governanceAuditRetention = null)
     {
+        GovernanceAuditRetention = governanceAuditRetention;
         CheckSignal = checkSignal;
         SignalRetention = signalRetention;
         Controls = controls ?? new AgentControlGates();
@@ -43,6 +45,8 @@ internal sealed class AgentCatalog
 
     public TimeSpan SignalRetention { get; }
 
+    public TimeSpan? GovernanceAuditRetention { get; }
+
     public RegisteredAgent Find(string name) => _byName.TryGetValue(name, out var agent)
         ? agent
         : throw new InvalidOperationException($"No agent named '{name}' is registered in this host. Register it with UseAgents.");
@@ -51,7 +55,8 @@ internal sealed class AgentCatalog
         => _byType.GetValueOrDefault(typeof(TAgent)) as RegisteredAgent<TState>
            ?? throw new InvalidOperationException($"Agent {typeof(TAgent).Name} is not registered. Add it with UseAgents(a => a.Add<{typeof(TAgent).Name}>(...)).");
 
-    public static bool HasCapabilities(IJobStore store) => store is IStateBlobStore and IRunIndexStore and ISignalInboxStore and IAgentControlStore;
+    public static bool HasCapabilities(IJobStore store)
+        => store is IStateBlobStore and IRunIndexStore and ISignalInboxStore and IAgentControlStore and IGovernanceAuditStore;
 
     public static InvalidOperationException MissingCapability(IJobStore store)
     {
@@ -61,10 +66,11 @@ internal sealed class AgentCatalog
             store is IRunIndexStore ? null : nameof(IRunIndexStore),
             store is ISignalInboxStore ? null : nameof(ISignalInboxStore),
             store is IAgentControlStore ? null : nameof(IAgentControlStore),
+            store is IGovernanceAuditStore ? null : nameof(IGovernanceAuditStore),
         ];
         return new(
-            $"BackWave Agents needs a store that keeps state blobs, indexes runs, keeps a signal inbox, and keeps controls, and {store.GetType().Name} does not " +
-            $"implement {string.Join(" or ", missing.OfType<string>())}. Use a store that implements all four.");
+            $"BackWave Agents needs a store that keeps state blobs, indexes runs, keeps a signal inbox, keeps controls, and keeps a governance audit trail, " +
+            $"and {store.GetType().Name} does not implement {string.Join(" or ", missing.OfType<string>())}. Use a store that implements all five.");
     }
 
     private static void RequireIndexValue(string value, string what)

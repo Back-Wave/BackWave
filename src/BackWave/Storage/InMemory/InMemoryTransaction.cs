@@ -18,6 +18,7 @@ public sealed class InMemoryTransaction : DbTransaction
     private readonly List<PendingSignal> _pendingSignals = [];
     private readonly List<PendingControl> _pendingControls = [];
     private readonly List<PendingHold> _pendingHolds = [];
+    private readonly List<PendingGovernance> _pendingGovernance = [];
     private bool _completed;
 
     internal InMemoryTransaction(InMemoryJobStore store) => Store = store;
@@ -98,11 +99,19 @@ public sealed class InMemoryTransaction : DbTransaction
         _pendingHolds.Add(hold);
     }
 
+    internal IReadOnlyList<PendingGovernance> PendingGovernance => _pendingGovernance;
+
+    internal void AddPendingGovernance(PendingGovernance governance)
+    {
+        ThrowIfCompleted();
+        _pendingGovernance.Add(governance);
+    }
+
     /// <inheritdoc/>
     public override void Commit()
     {
         ThrowIfCompleted();
-        Store.CommitTransaction(_pending, _pendingWorkflows, _pendingReschedules, PendingJobs, _pendingStateBlobs, _pendingRunIndexes, _pendingSignals, _pendingControls, _pendingHolds);
+        Store.CommitTransaction(_pending, _pendingWorkflows, _pendingReschedules, PendingJobs, _pendingStateBlobs, _pendingRunIndexes, _pendingSignals, _pendingControls, _pendingHolds, _pendingGovernance);
         _completed = true;
         _pending.Clear();
         _pendingWorkflows.Clear();
@@ -112,6 +121,7 @@ public sealed class InMemoryTransaction : DbTransaction
         _pendingSignals.Clear();
         _pendingControls.Clear();
         _pendingHolds.Clear();
+        _pendingGovernance.Clear();
     }
 
     /// <inheritdoc/>
@@ -127,6 +137,7 @@ public sealed class InMemoryTransaction : DbTransaction
         _pendingSignals.Clear();
         _pendingControls.Clear();
         _pendingHolds.Clear();
+        _pendingGovernance.Clear();
     }
 
     /// <inheritdoc/>
@@ -185,4 +196,20 @@ internal abstract record PendingControl
     public sealed record Apply(NewControl Control, DateTimeOffset Now) : PendingControl;
 
     public sealed record Lift(Guid ControlId, string Actor, DateTimeOffset Now) : PendingControl;
+}
+
+/// <summary>A governance write buffered in a transaction: a decision, an append, or a hold placed or released.</summary>
+internal abstract record PendingGovernance
+{
+    private PendingGovernance()
+    {
+    }
+
+    public sealed record Decision(GovernanceRecord Record, DateTimeOffset Now) : PendingGovernance;
+
+    public sealed record Append(IReadOnlyList<GovernanceRecord> Records, DateTimeOffset Now) : PendingGovernance;
+
+    public sealed record PlaceHold(GovernanceHold Hold, DateTimeOffset Now) : PendingGovernance;
+
+    public sealed record ReleaseHold(Guid HoldId, string Actor, DateTimeOffset Now) : PendingGovernance;
 }

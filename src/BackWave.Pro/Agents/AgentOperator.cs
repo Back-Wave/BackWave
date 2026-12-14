@@ -7,7 +7,8 @@ namespace BackWave.Pro.Agents;
 
 /// <summary>
 /// The operator controls of BackWave Agents: apply and lift a control, release a quarantine, list the active
-/// controls, explain what holds a run, and ask whether a drained scope is empty. Get it with
+/// controls, explain what holds a run, ask whether a drained scope is empty, and read the governance audit
+/// trail. Every apply and lift writes a <see cref="GovernanceRecordKind.ControlChange"/> record. Get it with
 /// <c>operator.Agents(services)</c>. Every call first asks the gate that <see cref="AgentsBuilder.Controls"/>
 /// sets for it, and a call whose gate is not set is denied.
 /// <para>
@@ -25,6 +26,7 @@ public sealed class AgentOperator
 
     private readonly IJobStore _store;
     private readonly IAgentControlStore _controls;
+    private readonly IGovernanceAuditStore _audit;
     private readonly TimeProvider _clock;
     private readonly AgentCatalog _catalog;
 
@@ -32,6 +34,7 @@ public sealed class AgentOperator
     {
         _store = store;
         _controls = AgentCatalog.HasCapabilities(store) ? (IAgentControlStore)store : throw AgentCatalog.MissingCapability(store);
+        _audit = (IGovernanceAuditStore)store;
         _clock = clock;
         _catalog = catalog;
     }
@@ -41,7 +44,9 @@ public sealed class AgentOperator
     /// 5 seconds; a run start reads it at once. A cancel also enqueues the sweep that cancels every run in
     /// its scope, twice, the second pass at least 5 seconds after the first. A drain of a run or an execution
     /// enqueues the sweep that wakes the run's waiting slots, from 5 seconds on, so the next one ends the run
-    /// as drained. Applying the same request again changes nothing.
+    /// as drained. A quarantine also holds the governance records of every run in its scope, and of the run of
+    /// an execution, from the purge until one full retention window after its release. Applying the same
+    /// request again changes nothing.
     /// </summary>
     /// <param name="request">The control.</param>
     /// <param name="cancellationToken">Cancels the request.</param>
@@ -84,6 +89,7 @@ public sealed class AgentOperator
             Capability = request.Capability,
             Actor = request.Actor,
             Reason = request.Reason,
+            AuditHold = request.Verb == ControlVerb.Quarantine ? await AuditHoldOfAsync(request.Scope, cancellationToken).ConfigureAwait(false) : null,
         };
         var sweep = AgentControlSweep.First(request, _catalog.Queue, now);
         var applied = await _controls.ApplyControlAsync(control, sweep, now, cancellationToken: cancellationToken).ConfigureAwait(false);
@@ -245,6 +251,59 @@ public sealed class AgentOperator
         return new AgentDrainStatus(live);
     }
 
+    /// <summary>
+    /// Reads one page of the governance audit trail, oldest first. The <see cref="AgentControlGates.AuthorizeViewGovernance"/>
+    /// gate decides what the read may see: every record, or only those of runs with some scope attributes, and
+    /// the protected detail or not. Page on with <see cref="AgentGovernanceQuery.After"/> set to the last
+    /// record's sequence.
+    /// </summary>
+    /// <param name="query">The filter and the page.</param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>
+    /// Up to <see cref="AgentGovernanceQuery.Limit"/> records that match both the query and the gate's access;
+    /// empty past the last. Each <see cref="GovernanceRecord.Detail"/> is null unless the access views sensitive data.
+    /// </returns>
+    /// <exception cref="UnauthorizedAccessException">The gate denied the request, or is not set.</exception>
+    public async ValueTask<IReadOnlyList<GovernanceRecordRow>> ListGovernanceRecordsAsync(
+        AgentGovernanceQuery query, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(query);
+        var gate = _catalog.Controls.AuthorizeViewGovernance;
+        var access = gate is null ? null : await gate(query, cancellationToken).ConfigureAwait(false);
+        if (access is null)
+        {
+            throw Denied(nameof(AgentControlGates.AuthorizeViewGovernance), gate is null);
+        }
+        var rows = await _audit.ListGovernanceRecordsAsync(
+            new GovernanceRecordQuery
+            {
+                After = query.After,
+                Limit = query.Limit,
+                RunId = query.RunId,
+                Kind = query.Kind,
+                Attributes = [.. query.Attributes.Concat(access.Filter).Select(pair => new RunAttribute(pair.Key, pair.Value))],
+            },
+            cancellationToken).ConfigureAwait(false);
+        return access.ViewSensitiveData ? rows : [.. rows.Select(row => row with { Record = row.Record with { Detail = null } })];
+    }
+
+    /// <summary>
+    /// The audit attribute of a quarantine's scope: the scope's own index row, or for an execution, the run the
+    /// execution belongs to. Null for an execution that is not a slot of an agent run.
+    /// </summary>
+    private async ValueTask<RunAttribute?> AuditHoldOfAsync(AgentControlScope scope, CancellationToken cancellationToken)
+    {
+        if (scope.IndexRow is { } index)
+        {
+            return index;
+        }
+        return await _store.GetJobAsync(Guid.Parse(scope.Value), cancellationToken).ConfigureAwait(false) is { WorkflowId: { } workflowId }
+               && await _store.GetWorkflowAsync(workflowId, cancellationToken).ConfigureAwait(false) is { } graph
+               && AgentRuns.Root(graph) is (_, var seed)
+            ? new RunAttribute(ReservedKeys.Run, seed.RunId.ToString("D"))
+            : null;
+    }
+
     private async ValueTask<bool> IsLiveAsync(Guid runId, CancellationToken cancellationToken)
         => await _store.GetWorkflowAsync(runId, cancellationToken).ConfigureAwait(false) is { } graph
            && graph.Members.Any(m => !m.State.IsTerminal());
@@ -269,11 +328,13 @@ public sealed class AgentOperator
     {
         if (gate is null || !await gate(request, cancellationToken).ConfigureAwait(false))
         {
-            throw new UnauthorizedAccessException(
-                $"The {name} gate {(gate is null ? "is not set, so it denies every request" : "denied this request")}. " +
-                $"Set AgentsBuilder.Controls.{name} in UseAgents to allow it.");
+            throw Denied(name, gate is null);
         }
     }
+
+    private static UnauthorizedAccessException Denied(string name, bool unset)
+        => new($"The {name} gate {(unset ? "is not set, so it denies every request" : "denied this request")}. " +
+               $"Set AgentsBuilder.Controls.{name} in UseAgents to allow it.");
 }
 
 /// <summary>
@@ -307,6 +368,14 @@ public sealed class AgentControlGates
     /// only to an operator who may see them all.
     /// </summary>
     public Func<AgentOperatorRequest, CancellationToken, ValueTask<bool>>? AuthorizeView { get; set; }
+
+    /// <summary>
+    /// Decides what a read of the governance audit trail may see. Return <see cref="GovernanceAccess.Everything"/>,
+    /// or <see cref="GovernanceAccess.Only"/> with a tenant's attributes so a tenant admin sees only the records of
+    /// its tenant's runs, and set <see cref="GovernanceAccess.ViewSensitiveData"/> to show the protected detail.
+    /// Return null to deny. Not set, it denies every read.
+    /// </summary>
+    public Func<AgentGovernanceQuery, CancellationToken, ValueTask<GovernanceAccess?>>? AuthorizeViewGovernance { get; set; }
 }
 
 /// <summary>An <see cref="AgentOperator"/> call, as its gate sees it.</summary>

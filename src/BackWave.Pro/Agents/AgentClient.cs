@@ -21,11 +21,13 @@ public interface IAgentClient
     /// </param>
     /// <param name="cancellationToken">Cancels the start until the run is stored.</param>
     /// <returns>
-    /// The new run's id, once the run is stored, even when a later step of the start fails. When a cancel of
-    /// the run's scope commits while the run starts, the run is cancelled at once and reads Cancelled; if that
-    /// check fails, it is logged, and the cancel's second sweep or a node start ends the run. In a
-    /// <paramref name="transaction"/>, the run is stored only when the transaction commits, and that
-    /// cancel always ends the run at its second sweep or at a node start.
+    /// The new run's id, once the run is stored, even when a later step of the start fails. The start writes the
+    /// run's <see cref="GovernanceRecordKind.RunStarted"/> record; if that write fails, it is logged, and the run's
+    /// first node writes it before it runs. When a cancel of the run's scope commits while the run starts, the
+    /// run is cancelled at once and reads Cancelled; if that check fails, it is logged, and the cancel's second
+    /// sweep or a node start ends the run. In a <paramref name="transaction"/>, the run is stored only when the
+    /// transaction commits, the run's first node writes its RunStarted record, and that cancel always ends the
+    /// run at its second sweep or at a node start.
     /// </returns>
     /// <exception cref="AgentStartRefusedException">
     /// A cancel, quarantine, disable, or drain control matches the run. The controls are read fresh, not from
@@ -288,6 +290,15 @@ internal sealed class AgentClient(
         if (transaction is not null)
         {
             return runId;
+        }
+        try
+        {
+            await ((IGovernanceAuditStore)store).AppendGovernanceRecordsAsync([AgentGovernance.RunStarted(seed)], now, cancellationToken: CancellationToken.None)
+                .ConfigureAwait(false);
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            AgentLog.RunStartedRecordFailed(logger, exception, runId);
         }
         try
         {

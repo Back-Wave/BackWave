@@ -1,0 +1,580 @@
+using System.Diagnostics.CodeAnalysis;
+using System.Runtime.CompilerServices;
+using BackWave.Storage;
+
+namespace BackWave.Conformance;
+
+public abstract partial class ConformanceSuite
+{
+    // ── §5.19 Governance audit ──────────────────────────────────────────────────
+
+    private static readonly TimeSpan AuditWindow = TimeSpan.FromDays(10);
+
+    /// <summary>
+    /// Gates a governance audit clause on <see cref="ConformanceCapabilities.GovernanceAudit"/>. Fails the clause
+    /// when the declaration and the store disagree, in either direction; otherwise writes the "skipped" line
+    /// when the capability is not declared.
+    /// </summary>
+    private bool ProvidesGovernanceAudit(
+        IJobStore store, [NotNullWhen(true)] out IGovernanceAuditStore? audit, [CallerMemberName] string clause = "")
+    {
+        audit = store as IGovernanceAuditStore;
+        var declared = Capabilities.HasFlag(ConformanceCapabilities.GovernanceAudit);
+        if (declared && audit is null)
+        {
+            Assert.Fail(
+                $"{clause}: {nameof(Capabilities)} declares {ConformanceCapabilities.GovernanceAudit}, but the store does "
+                + $"not implement {nameof(IGovernanceAuditStore)}. Implement it, or drop "
+                + $"{ConformanceCapabilities.GovernanceAudit} from {nameof(Capabilities)}.");
+        }
+        if (audit is not null && !declared)
+        {
+            Assert.Fail(
+                $"{clause}: the store implements {nameof(IGovernanceAuditStore)}, but {nameof(Capabilities)} does not "
+                + $"declare {ConformanceCapabilities.GovernanceAudit}. Add {ConformanceCapabilities.GovernanceAudit} to "
+                + $"{nameof(Capabilities)}.");
+        }
+        return Declares(ConformanceCapabilities.GovernanceAudit, clause);
+    }
+
+    private static GovernanceRecord AuditRecord(
+        Guid? runId = null, GovernanceRecordKind kind = GovernanceRecordKind.GrantChange, params RunAttribute[] attributes)
+        => new()
+        {
+            RecordId = Guid.NewGuid(),
+            Kind = kind,
+            RunId = runId,
+            ActorKind = GovernanceActorKind.Application,
+            Actor = "alice",
+            RunAttributes = attributes,
+        };
+
+    private static GovernanceRecord Decision(
+        JobRecord slot, long epoch, GovernanceDecision decision = GovernanceDecision.Allow, int? attempt = null)
+        => new()
+        {
+            RecordId = GovernanceRecordIds.Derive(slot.JobId, GovernanceRecordKind.EffectDecision, attempt ?? slot.Attempt),
+            Kind = GovernanceRecordKind.EffectDecision,
+            RunId = slot.WorkflowId,
+            ExecutionId = slot.JobId,
+            Attempt = attempt ?? slot.Attempt,
+            ActionId = slot.JobId,
+            ActorKind = GovernanceActorKind.Agent,
+            Effect = "refund",
+            Decision = decision,
+            ControlEpoch = epoch,
+        };
+
+    private static GovernanceRecord OutcomeOf(GovernanceRecordRow decision, GovernanceRecordKind kind = GovernanceRecordKind.Outcome) => new()
+    {
+        RecordId = GovernanceRecordIds.Derive(decision.Record.ExecutionId!.Value, kind, decision.Record.Attempt!.Value),
+        Kind = kind,
+        RunId = decision.Record.RunId,
+        ExecutionId = decision.Record.ExecutionId,
+        Attempt = decision.Record.Attempt,
+        RelatedId = decision.Record.RecordId,
+        Outcome = kind == GovernanceRecordKind.Outcome ? "Succeeded" : null,
+    };
+
+    /// <summary>Enqueues one job and leases it, the slot whose attempt a decision fences on.</summary>
+    private static async Task<JobRecord> LeaseSlotAsync(IJobStore store, DateTimeOffset now)
+    {
+        var job = Job(queue: $"audit-{Guid.NewGuid():N}");
+        await store.EnqueueAsync(job, now);
+        return Assert.Single(await ClaimAsync(store, now, queue: job.Queue));
+    }
+
+    private static async Task<IReadOnlyList<GovernanceRecordRow>> ListAllAsync(IGovernanceAuditStore audit, GovernanceRecordQuery query)
+    {
+        var rows = new List<GovernanceRecordRow>();
+        while (await audit.ListGovernanceRecordsAsync(query with { After = rows.Count == 0 ? 0 : rows[^1].Sequence }) is { Count: > 0 } page)
+        {
+            rows.AddRange(page);
+        }
+        return rows;
+    }
+
+    private static async Task PurgeAllAsync(IGovernanceAuditStore audit, DateTimeOffset cutoff)
+    {
+        while (await audit.PurgeGovernanceRecordsAsync(cutoff, 500) > 0)
+        {
+        }
+    }
+
+    /// <summary>
+    /// Certifies that a record reads back field for field, the detail byte for byte, with a sequence and the
+    /// instant it was written, and its run's audit attributes.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_19_GovernanceAudit_ARecordReadsBackFieldForField()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesGovernanceAudit(store, out var audit))
+        {
+            return;
+        }
+        var runId = Guid.NewGuid();
+        var record = new GovernanceRecord
+        {
+            RecordId = Guid.NewGuid(),
+            Kind = GovernanceRecordKind.Outcome,
+            RunId = runId,
+            SegmentId = Guid.NewGuid(),
+            ExecutionId = Guid.NewGuid(),
+            Attempt = 3,
+            ActionId = Guid.NewGuid(),
+            RelatedId = Guid.NewGuid(),
+            ActorKind = GovernanceActorKind.Agent,
+            Actor = "research",
+            Subject = "ticket-7",
+            Agent = "research-agent",
+            DefinitionVersion = 2,
+            Deployment = "eu-1",
+            Capability = "payments.refund",
+            Effect = "issue-refund",
+            Resource = "order-42",
+            PolicyVersion = "p-9",
+            Decision = GovernanceDecision.RequireApproval,
+            Outcome = "Succeeded",
+            ReasonCode = "BoundExceeded",
+            ActionHash = "ab12",
+            ControlEpoch = 41,
+            Detail = BlobContent(300, seed: 5),
+            RunAttributes = [new("tenant", "acme"), new(RunAttribute.RunKey, runId.ToString("D"))],
+        };
+
+        Assert.Equal([GovernanceWriteResult.Recorded], await audit.AppendGovernanceRecordsAsync([record], T0.AddMinutes(5)));
+
+        var row = Assert.Single(await audit.ListGovernanceRecordsAsync(new GovernanceRecordQuery { RunId = runId }));
+        Assert.True(row.Sequence > 0);
+        Assert.Equal(T0.AddMinutes(5), row.RecordedAt);
+        Assert.Equal(record.Detail, row.Record.Detail);
+        Assert.Equal(record.RunAttributes.OrderBy(a => a.Key, StringComparer.Ordinal), row.Record.RunAttributes.OrderBy(a => a.Key, StringComparer.Ordinal));
+        Assert.Equal(record with { Detail = null, RunAttributes = [] }, row.Record with { Detail = null, RunAttributes = [] });
+    }
+
+    /// <summary>
+    /// Certifies that a record id is written once: a repeat in a later append, in the same append, and as a
+    /// decision is AlreadyRecorded and leaves one row with the first content.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_19_GovernanceAudit_ARepeatedRecordId_IsAlreadyRecorded_AndStoresOneRow()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesGovernanceAudit(store, out var audit))
+        {
+            return;
+        }
+        var slot = await LeaseSlotAsync(store, T0);
+        var epoch = await ((IAgentControlStore)store).ReadControlEpochAsync();
+        var decision = Decision(slot, epoch);
+        var record = AuditRecord(Guid.NewGuid());
+
+        Assert.Equal(GovernanceWriteResult.Recorded, await audit.RecordDecisionAsync(decision, T0));
+        Assert.Equal(GovernanceWriteResult.AlreadyRecorded, await audit.RecordDecisionAsync(decision with { Decision = GovernanceDecision.Deny }, T0));
+        Assert.Equal(
+            [GovernanceWriteResult.AlreadyRecorded, GovernanceWriteResult.Recorded, GovernanceWriteResult.AlreadyRecorded],
+            await audit.AppendGovernanceRecordsAsync([decision, record, record with { Actor = "bob" }], T0));
+        Assert.Equal([GovernanceWriteResult.AlreadyRecorded], await audit.AppendGovernanceRecordsAsync([record], T0.AddSeconds(1)));
+
+        var stored = await ListAllAsync(audit, new GovernanceRecordQuery { ExecutionId = slot.JobId });
+        Assert.Equal(GovernanceDecision.Allow, Assert.Single(stored).Record.Decision);
+        var others = await ListAllAsync(audit, new GovernanceRecordQuery { RunId = record.RunId, Kind = record.Kind });
+        Assert.Equal("alice", Assert.Single(others, r => r.Record.RecordId == record.RecordId).Record.Actor);
+    }
+
+    /// <summary>
+    /// Certifies the epoch fence: a decision made under an epoch that an apply has since moved is EpochMoved and
+    /// stores nothing, and the same decision under the current epoch is Recorded.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_19_GovernanceAudit_ADecisionUnderAMovedEpoch_IsEpochMoved_AndStoresNothing()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesGovernanceAudit(store, out var audit))
+        {
+            return;
+        }
+        var controls = Assert.IsAssignableFrom<IAgentControlStore>(store);
+        var slot = await LeaseSlotAsync(store, T0);
+        var decidedUnder = await controls.ReadControlEpochAsync();
+        await controls.ApplyControlAsync(Control(), null, T0);
+
+        Assert.Equal(GovernanceWriteResult.EpochMoved, await audit.RecordDecisionAsync(Decision(slot, decidedUnder), T0));
+        Assert.Empty(await audit.ListGovernanceRecordsAsync(new GovernanceRecordQuery { ExecutionId = slot.JobId }));
+
+        Assert.Equal(GovernanceWriteResult.Recorded, await audit.RecordDecisionAsync(Decision(slot, await controls.ReadControlEpochAsync()), T0));
+        Assert.Single(await audit.ListGovernanceRecordsAsync(new GovernanceRecordQuery { ExecutionId = slot.JobId }));
+    }
+
+    /// <summary>
+    /// Certifies the attempt fence: a decision is AttemptNotLive and stores nothing when its attempt's lease has
+    /// expired at the decision's instant, when it names another attempt than the job's current one, when the
+    /// job is no longer leased, and when no job has the execution's id. The fence is checked before the epoch.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_19_GovernanceAudit_ADecisionOfAnAttemptThatIsNotLive_IsAttemptNotLive_AndStoresNothing()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesGovernanceAudit(store, out var audit))
+        {
+            return;
+        }
+        var controls = Assert.IsAssignableFrom<IAgentControlStore>(store);
+        var slot = await LeaseSlotAsync(store, T0);
+        var epoch = await controls.ReadControlEpochAsync();
+        var expiry = slot.LeaseExpiry!.Value;
+
+        Assert.Equal(GovernanceWriteResult.AttemptNotLive, await audit.RecordDecisionAsync(Decision(slot, epoch), expiry));
+        Assert.Equal(GovernanceWriteResult.AttemptNotLive, await audit.RecordDecisionAsync(Decision(slot, epoch, attempt: slot.Attempt + 1), T0));
+        Assert.Equal(GovernanceWriteResult.AttemptNotLive, await audit.RecordDecisionAsync(Decision(slot, epoch - 1, attempt: slot.Attempt - 1), T0));
+        Assert.Equal(
+            GovernanceWriteResult.AttemptNotLive,
+            await audit.RecordDecisionAsync(Decision(slot, epoch) with { ExecutionId = Guid.NewGuid() }, T0));
+        Assert.Empty(await audit.ListGovernanceRecordsAsync(new GovernanceRecordQuery { ExecutionId = slot.JobId }));
+
+        await store.ReportOutcomeAsync(slot.JobId, "w1", slot.Attempt, new JobOutcome.Success(), T0);
+        Assert.Equal(GovernanceWriteResult.AttemptNotLive, await audit.RecordDecisionAsync(Decision(slot, epoch), T0));
+        Assert.Empty(await audit.ListGovernanceRecordsAsync(new GovernanceRecordQuery { ExecutionId = slot.JobId }));
+
+        var live = await LeaseSlotAsync(store, T0);
+        Assert.Equal(GovernanceWriteResult.Recorded, await audit.RecordDecisionAsync(Decision(live, epoch), expiry - TimeSpan.FromTicks(1)));
+    }
+
+    /// <summary>
+    /// Certifies that records never go with their run's jobs: the retention sweep deletes the run's workflow and
+    /// index rows, and every record of the run, with its audit attributes, stays.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_19_GovernanceAudit_RecordsSurviveThePurgeOfTheirRunsWorkflow()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesGovernanceAudit(store, out var audit))
+        {
+            return;
+        }
+        var index = Assert.IsAssignableFrom<IRunIndexStore>(store);
+        var runId = Guid.NewGuid();
+        var tenant = new RunAttribute("tenant", $"t-{runId:N}");
+        var root = WorkflowMember(queue: $"audit-{runId:N}");
+        Assert.Equal(WorkflowEnqueueResult.Ok, await index.StartRunAsync(
+            Workflow(runId, [root]), T0, BlobAddress(40), BlobContent(4), [tenant, new(RunAttribute.RunKey, runId.ToString("D"))]));
+        await audit.AppendGovernanceRecordsAsync([AuditRecord(runId, GovernanceRecordKind.RunStarted, tenant), AuditRecord(runId)], T0);
+        var leased = Assert.Single(await ClaimAsync(store, T0, queue: root.Queue));
+        await store.ReportOutcomeAsync(leased.JobId, "w1", leased.Attempt, new JobOutcome.Success(), T0);
+
+        while (await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0.AddDays(1), maxJobs: 500) > 0)
+        {
+        }
+
+        Assert.Null(await store.GetWorkflowAsync(runId));
+        Assert.Empty(await index.FindRunsAsync(tenant.Key, tenant.Value, null, 10));
+        var kept = await ListAllAsync(audit, new GovernanceRecordQuery { Attributes = [tenant] });
+        Assert.Equal(2, kept.Count);
+        Assert.All(kept, row => Assert.Contains(tenant, row.Record.RunAttributes));
+    }
+
+    /// <summary>
+    /// Certifies the hold-aware purge. Past the cutoff, the records of a run whose audit attributes an open hold
+    /// names, and the records related to the hold, stay, and every other record goes. A released hold keeps them
+    /// while its release is at or after the cutoff, one full window, and they go after that, with the run's audit
+    /// attributes. The purge deletes no more than its cap and no record stamped at or after the cutoff. Places
+    /// and releases are keyed by the hold id.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_19_GovernanceAudit_ThePurge_SkipsRecordsUnderAHold_UntilOneWindowAfterItsRelease()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesGovernanceAudit(store, out var audit))
+        {
+            return;
+        }
+        var (heldRun, freeRun, holdId) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+        var acme = new RunAttribute("tenant", $"acme-{heldRun:N}");
+        var globex = new RunAttribute("tenant", $"globex-{heldRun:N}");
+        var related = AuditRecord() with { RelatedId = holdId };
+        await audit.AppendGovernanceRecordsAsync(
+            [AuditRecord(heldRun, GovernanceRecordKind.RunStarted, acme), AuditRecord(heldRun), AuditRecord(freeRun, GovernanceRecordKind.RunStarted, globex), related],
+            T0);
+        var late = AuditRecord(freeRun);
+        await audit.AppendGovernanceRecordsAsync([late], T0 + AuditWindow);
+        var hold = new GovernanceHold { HoldId = holdId, Scope = acme, Actor = "alice", Reason = "investigation" };
+        Assert.Equal(GovernanceHoldPlaceResult.Placed, await audit.PlaceGovernanceHoldAsync(hold, T0));
+        Assert.Equal(GovernanceHoldPlaceResult.AlreadyPresent, await audit.PlaceGovernanceHoldAsync(hold, T0.AddSeconds(1)));
+        Assert.Equal(GovernanceHoldPlaceResult.Conflict, await audit.PlaceGovernanceHoldAsync(hold with { Reason = "other" }, T0));
+
+        Assert.InRange(await audit.PurgeGovernanceRecordsAsync(T0 + AuditWindow, 1), 0, 1);
+        await PurgeAllAsync(audit, T0 + AuditWindow);
+
+        Assert.Equal(2, (await ListAllAsync(audit, new GovernanceRecordQuery { RunId = heldRun })).Count);
+        Assert.Equal([late.RecordId], (await ListAllAsync(audit, new GovernanceRecordQuery { RunId = freeRun })).Select(r => r.Record.RecordId));
+        Assert.Single(await ListAllAsync(audit, new GovernanceRecordQuery { Kind = related.Kind }), r => r.Record.RecordId == related.RecordId);
+
+        var releasedAt = T0 + 2 * AuditWindow;
+        Assert.Equal(GovernanceHoldReleaseResult.Released, await audit.ReleaseGovernanceHoldAsync(holdId, "bob", releasedAt));
+        Assert.Equal(GovernanceHoldReleaseResult.AlreadyReleased, await audit.ReleaseGovernanceHoldAsync(holdId, "carol", releasedAt.AddDays(1)));
+        Assert.Equal(GovernanceHoldReleaseResult.NotFound, await audit.ReleaseGovernanceHoldAsync(Guid.NewGuid(), "carol", releasedAt));
+        Assert.Equal(new GovernanceHoldRow(hold, T0, releasedAt, "bob"), await audit.GetGovernanceHoldAsync(holdId));
+
+        await PurgeAllAsync(audit, releasedAt);
+        Assert.Equal(2, (await ListAllAsync(audit, new GovernanceRecordQuery { RunId = heldRun })).Count);
+
+        await PurgeAllAsync(audit, releasedAt + TimeSpan.FromMilliseconds(1));
+        Assert.Empty(await ListAllAsync(audit, new GovernanceRecordQuery { RunId = heldRun }));
+        Assert.DoesNotContain(await ListAllAsync(audit, new GovernanceRecordQuery { Kind = related.Kind }), r => r.Record.RecordId == related.RecordId);
+
+        await audit.AppendGovernanceRecordsAsync([AuditRecord(heldRun)], releasedAt);
+        Assert.Empty(Assert.Single(await ListAllAsync(audit, new GovernanceRecordQuery { RunId = heldRun })).Record.RunAttributes);
+    }
+
+    /// <summary>
+    /// Certifies the list: pages in ascending sequence with no duplicate and no gap, a limit below 1 is rejected
+    /// and one above the cap is clamped, and the filters are exact. An attribute filter matches only records of
+    /// runs whose audit attributes hold every row, so a reader filtered to one tenant never sees another
+    /// tenant's record or a record that names no run.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_19_GovernanceAudit_TheListPagesInSequenceOrder_AndFiltersExactly()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesGovernanceAudit(store, out var audit))
+        {
+            return;
+        }
+        var marker = Guid.NewGuid().ToString("N");
+        var acme = new RunAttribute("tenant", $"acme-{marker}");
+        var globex = new RunAttribute("tenant", $"globex-{marker}");
+        var region = new RunAttribute("region", $"eu-{marker}");
+        var (acmeRun, globexRun) = (Guid.NewGuid(), Guid.NewGuid());
+        await audit.AppendGovernanceRecordsAsync(
+            [AuditRecord(acmeRun, GovernanceRecordKind.RunStarted, acme, region), AuditRecord(globexRun, GovernanceRecordKind.RunStarted, globex, region)], T0);
+        var written = new List<Guid>();
+        for (var i = 0; i < 250; i++)
+        {
+            var record = AuditRecord(i % 2 == 0 ? acmeRun : globexRun);
+            written.Add(record.RecordId);
+            await audit.AppendGovernanceRecordsAsync([record], T0);
+        }
+        await audit.AppendGovernanceRecordsAsync([AuditRecord() with { Actor = marker }], T0);
+
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(async () => await audit.ListGovernanceRecordsAsync(new GovernanceRecordQuery { Limit = 0 }));
+        Assert.InRange((await audit.ListGovernanceRecordsAsync(new GovernanceRecordQuery { Limit = int.MaxValue })).Count, 1, store.Bounds.MaxMonitorPageSize);
+
+        var both = new List<GovernanceRecordRow>();
+        var after = 0L;
+        while (await audit.ListGovernanceRecordsAsync(new GovernanceRecordQuery { Attributes = [region], Kind = GovernanceRecordKind.GrantChange, After = after, Limit = 7 }) is { Count: > 0 } page)
+        {
+            Assert.True(page.Count <= 7);
+            Assert.All(page, row => Assert.True(row.Sequence > after));
+            both.AddRange(page);
+            after = page[^1].Sequence;
+        }
+        Assert.Equal(both.Select(r => r.Sequence).Order(), both.Select(r => r.Sequence));
+        Assert.Equal(written, both.Select(r => r.Record.RecordId));
+
+        var acmeOnly = await ListAllAsync(audit, new GovernanceRecordQuery { Attributes = [acme] });
+        Assert.Equal(126, acmeOnly.Count);
+        Assert.All(acmeOnly, row => Assert.Equal(acmeRun, row.Record.RunId));
+        Assert.Empty(await ListAllAsync(audit, new GovernanceRecordQuery { Attributes = [acme, globex] }));
+        Assert.Empty(await ListAllAsync(audit, new GovernanceRecordQuery { Attributes = [new("tenant", $"ACME-{marker}")] }));
+        Assert.Equal(126, (await ListAllAsync(audit, new GovernanceRecordQuery { Attributes = [acme, region] })).Count);
+        Assert.Equal(125, (await ListAllAsync(audit, new GovernanceRecordQuery { RunId = globexRun, Kind = GovernanceRecordKind.GrantChange })).Count);
+    }
+
+    /// <summary>
+    /// Certifies the open dispatches: an Allow decision with no outcome is open, until an Outcome or an
+    /// OutcomeUnknown record names it. A Deny is never open. A late Outcome after an OutcomeUnknown is stored
+    /// too, so the two coexist and a reader can prefer the known outcome. The execution filter is exact.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_19_GovernanceAudit_OpenDispatches_AreTheAllowsWithNoOutcome_AndAnUnknownAndAKnownOutcomeCoexist()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesGovernanceAudit(store, out var audit))
+        {
+            return;
+        }
+        var epoch = await ((IAgentControlStore)store).ReadControlEpochAsync();
+        var (known, unknown, denied) = (await LeaseSlotAsync(store, T0), await LeaseSlotAsync(store, T0), await LeaseSlotAsync(store, T0));
+        await audit.RecordDecisionAsync(Decision(known, epoch), T0);
+        await audit.RecordDecisionAsync(Decision(unknown, epoch), T0);
+        await audit.RecordDecisionAsync(Decision(denied, epoch, GovernanceDecision.Deny), T0);
+
+        async Task<IReadOnlyList<Guid?>> OpenAsync(JobRecord slot)
+            => [.. (await audit.ListOpenDispatchesAsync(slot.JobId, 0, 10)).Select(r => r.Record.ExecutionId)];
+
+        Assert.Equal([known.JobId], await OpenAsync(known));
+        Assert.Equal([unknown.JobId], await OpenAsync(unknown));
+        Assert.Empty(await OpenAsync(denied));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(async () => await audit.ListOpenDispatchesAsync(null, 0, 0));
+
+        var knownDecision = Assert.Single(await audit.ListOpenDispatchesAsync(known.JobId, 0, 10));
+        var unknownDecision = Assert.Single(await audit.ListOpenDispatchesAsync(unknown.JobId, 0, 10));
+        Assert.Contains(await ListAllOpenAsync(audit), r => r.Record.ExecutionId == known.JobId);
+        await audit.AppendGovernanceRecordsAsync([OutcomeOf(knownDecision)], T0);
+        await audit.AppendGovernanceRecordsAsync([OutcomeOf(unknownDecision, GovernanceRecordKind.OutcomeUnknown)], T0);
+
+        Assert.Empty(await OpenAsync(known));
+        Assert.Empty(await OpenAsync(unknown));
+        Assert.DoesNotContain(await ListAllOpenAsync(audit), r => r.Record.ExecutionId == known.JobId || r.Record.ExecutionId == unknown.JobId);
+
+        Assert.Equal([GovernanceWriteResult.Recorded], await audit.AppendGovernanceRecordsAsync([OutcomeOf(unknownDecision)], T0.AddMinutes(1)));
+        Assert.Equal(
+            [GovernanceRecordKind.EffectDecision, GovernanceRecordKind.OutcomeUnknown, GovernanceRecordKind.Outcome],
+            (await ListAllAsync(audit, new GovernanceRecordQuery { ExecutionId = unknown.JobId })).Select(r => r.Record.Kind));
+    }
+
+    private static async Task<IReadOnlyList<GovernanceRecordRow>> ListAllOpenAsync(IGovernanceAuditStore audit)
+    {
+        var rows = new List<GovernanceRecordRow>();
+        while (await audit.ListOpenDispatchesAsync(null, rows.Count == 0 ? 0 : rows[^1].Sequence, 50) is { Count: > 0 } page)
+        {
+            rows.AddRange(page);
+        }
+        return rows;
+    }
+
+    /// <summary>
+    /// Certifies that a faulted write leaves nothing: an append with one record whose detail is over
+    /// <see cref="StoreBounds.MaxGovernanceDetailBytes"/>, or one with run attributes and no run, is rejected
+    /// whole, and so is an oversized decision. A detail of exactly the bound is stored whole.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_19_GovernanceAudit_AFaultedWrite_LeavesNothing()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesGovernanceAudit(store, out var audit))
+        {
+            return;
+        }
+        var runId = Guid.NewGuid();
+        var max = store.Bounds.MaxGovernanceDetailBytes;
+        var slot = await LeaseSlotAsync(store, T0);
+        var epoch = await ((IAgentControlStore)store).ReadControlEpochAsync();
+
+        await Assert.ThrowsAnyAsync<ArgumentException>(async () => await audit.AppendGovernanceRecordsAsync(
+            [AuditRecord(runId), AuditRecord(runId) with { Detail = BlobContent(max + 1) }, AuditRecord(runId)], T0));
+        await Assert.ThrowsAnyAsync<ArgumentException>(async () => await audit.AppendGovernanceRecordsAsync(
+            [AuditRecord(runId), AuditRecord() with { RunAttributes = [new("tenant", "acme")] }], T0));
+        await Assert.ThrowsAnyAsync<ArgumentException>(async () => await audit.RecordDecisionAsync(
+            Decision(slot, epoch) with { Detail = BlobContent(max + 1) }, T0));
+        await Assert.ThrowsAnyAsync<ArgumentException>(async () => await audit.RecordDecisionAsync(
+            Decision(slot, epoch) with { Attempt = null }, T0));
+        Assert.Empty(await audit.ListGovernanceRecordsAsync(new GovernanceRecordQuery { RunId = runId }));
+        Assert.Empty(await audit.ListGovernanceRecordsAsync(new GovernanceRecordQuery { ExecutionId = slot.JobId }));
+
+        Assert.Equal([GovernanceWriteResult.Recorded], await audit.AppendGovernanceRecordsAsync([AuditRecord(runId) with { Detail = BlobContent(max, seed: 3) }], T0));
+        Assert.Equal(BlobContent(max, seed: 3), Assert.Single(await audit.ListGovernanceRecordsAsync(new GovernanceRecordQuery { RunId = runId })).Record.Detail);
+    }
+
+    /// <summary>
+    /// Certifies that a decision, an append, and a hold in a caller transaction commit or roll back with it: after
+    /// a rollback nothing is stored and the ids are free, and after a commit everything is.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_19_GovernanceAudit_WritesCommitAndRollBackWithTheCallersTransaction()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesGovernanceAudit(store, out var audit) || !store.SupportsTransactionalEnqueue)
+        {
+            return;
+        }
+        var slot = await LeaseSlotAsync(store, T0);
+        var epoch = await ((IAgentControlStore)store).ReadControlEpochAsync();
+        var runId = Guid.NewGuid();
+        var record = AuditRecord(runId);
+        var hold = new GovernanceHold { HoldId = Guid.NewGuid(), Scope = new("tenant", "acme"), Actor = "alice", Reason = "investigation" };
+
+        using (var transaction = BeginTransaction(store))
+        {
+            Assert.Equal(GovernanceWriteResult.Recorded, await audit.RecordDecisionAsync(Decision(slot, epoch), T0, transaction));
+            Assert.Equal([GovernanceWriteResult.Recorded], await audit.AppendGovernanceRecordsAsync([record], T0, transaction));
+            Assert.Equal(GovernanceHoldPlaceResult.Placed, await audit.PlaceGovernanceHoldAsync(hold, T0, transaction));
+            transaction.Rollback();
+        }
+        Assert.Empty(await audit.ListGovernanceRecordsAsync(new GovernanceRecordQuery { ExecutionId = slot.JobId }));
+        Assert.Empty(await audit.ListGovernanceRecordsAsync(new GovernanceRecordQuery { RunId = runId }));
+        Assert.Null(await audit.GetGovernanceHoldAsync(hold.HoldId));
+
+        using (var transaction = BeginTransaction(store))
+        {
+            Assert.Equal(GovernanceWriteResult.Recorded, await audit.RecordDecisionAsync(Decision(slot, epoch), T0, transaction));
+            Assert.Equal([GovernanceWriteResult.Recorded], await audit.AppendGovernanceRecordsAsync([record], T0, transaction));
+            Assert.Equal(GovernanceHoldPlaceResult.Placed, await audit.PlaceGovernanceHoldAsync(hold, T0, transaction));
+            transaction.Commit();
+        }
+        Assert.Single(await audit.ListGovernanceRecordsAsync(new GovernanceRecordQuery { ExecutionId = slot.JobId }));
+        Assert.Single(await audit.ListGovernanceRecordsAsync(new GovernanceRecordQuery { RunId = runId }));
+        Assert.NotNull(await audit.GetGovernanceHoldAsync(hold.HoldId));
+    }
+
+    /// <summary>
+    /// Certifies that every control apply and lift writes its ControlChange record in its transaction, with the
+    /// epoch it moved to, and that a repeat writes none. An apply with an audit hold places a hold with the
+    /// control's id, and its lift releases it. A rolled-back apply writes neither the record nor the hold.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_19_GovernanceAudit_AControlChange_IsRecordedWithItsEpoch_AndAQuarantineHoldsUntilItsLift()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesGovernanceAudit(store, out var audit))
+        {
+            return;
+        }
+        var controls = Assert.IsAssignableFrom<IAgentControlStore>(store);
+        var runId = Guid.NewGuid();
+        var scope = new RunAttribute(RunAttribute.RunKey, runId.ToString("D"));
+        var quarantine = Control(ControlVerb.Quarantine, "run", runId.ToString("D"), ControlScopeKind.Level) with { AuditHold = scope };
+
+        Assert.Equal(ControlApplyResult.Applied, await controls.ApplyControlAsync(quarantine, null, T0));
+        Assert.Equal(ControlApplyResult.AlreadyPresent, await controls.ApplyControlAsync(quarantine, null, T0.AddSeconds(1)));
+        var appliedAt = (await controls.GetControlAsync(quarantine.ControlId))!.Epoch;
+        Assert.Equal(new GovernanceHoldRow(new GovernanceHold { HoldId = quarantine.ControlId, Scope = scope, Actor = "alice", Reason = "incident" }, T0, null, null),
+            await audit.GetGovernanceHoldAsync(quarantine.ControlId));
+
+        Assert.Equal(ControlLiftResult.Lifted, await controls.LiftControlAsync(quarantine.ControlId, "bob", null, T0.AddMinutes(1)));
+        Assert.Equal(ControlLiftResult.AlreadyLifted, await controls.LiftControlAsync(quarantine.ControlId, "bob", null, T0.AddMinutes(2)));
+        Assert.Equal(T0.AddMinutes(1), (await audit.GetGovernanceHoldAsync(quarantine.ControlId))!.ReleasedAt);
+
+        var changes = await ListAllAsync(audit, new GovernanceRecordQuery { RunId = runId, Kind = GovernanceRecordKind.ControlChange });
+        Assert.Equal(
+            [("alice", appliedAt, "Applied"), ("bob", appliedAt + 1, "Lifted")],
+            changes.Select(c => (c.Record.Actor!, c.Record.ControlEpoch!.Value, c.Record.Outcome!)));
+        Assert.All(changes, c => Assert.Equal((quarantine.ControlId, "Quarantine"), (c.Record.RelatedId!.Value, c.Record.ReasonCode!)));
+        Assert.Equal(
+            [GovernanceRecordIds.Derive(quarantine.ControlId, GovernanceRecordKind.ControlChange, 0), GovernanceRecordIds.Derive(quarantine.ControlId, GovernanceRecordKind.ControlChange, 1)],
+            changes.Select(c => c.Record.RecordId));
+
+        if (!store.SupportsTransactionalEnqueue)
+        {
+            return;
+        }
+        var rolledBack = Control(ControlVerb.Quarantine, "run", runId.ToString("D"), ControlScopeKind.Level) with { AuditHold = scope };
+        using (var transaction = BeginTransaction(store))
+        {
+            await controls.ApplyControlAsync(rolledBack, null, T0, transaction);
+            transaction.Rollback();
+        }
+        Assert.Null(await audit.GetGovernanceHoldAsync(rolledBack.ControlId));
+        Assert.Equal(2, (await ListAllAsync(audit, new GovernanceRecordQuery { RunId = runId })).Count);
+    }
+
+    /// <summary>Certifies that concurrent writes of one record id store it once: one Recorded, the rest AlreadyRecorded.</summary>
+    [Fact]
+    public async Task Clause_5_19_GovernanceAudit_ConcurrentWritesOfOneRecordId_StoreItOnce()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesGovernanceAudit(store, out var audit))
+        {
+            return;
+        }
+        var record = AuditRecord(Guid.NewGuid());
+
+        var results = await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => Task.Run(async () =>
+            Assert.Single(await audit.AppendGovernanceRecordsAsync([record], T0)))));
+
+        Assert.Equal(1, results.Count(r => r == GovernanceWriteResult.Recorded));
+        Assert.Equal(7, results.Count(r => r == GovernanceWriteResult.AlreadyRecorded));
+        Assert.Single(await audit.ListGovernanceRecordsAsync(new GovernanceRecordQuery { RunId = record.RunId }));
+    }
+}

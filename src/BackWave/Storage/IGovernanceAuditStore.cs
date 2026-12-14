@@ -1,0 +1,438 @@
+using System.Data.Common;
+using System.Security.Cryptography;
+using System.Text;
+
+namespace BackWave.Storage;
+
+/// <summary>
+/// An optional store capability (detected at runtime as <c>store is IGovernanceAuditStore</c>, like
+/// <see cref="IAgentControlStore"/>) that keeps the insert-only governance audit trail of BackWave Agents.
+/// <para>
+/// A record is written once and never changed: there is no update op. Each record has a caller-chosen
+/// <see cref="GovernanceRecord.RecordId"/>, derived from what it records, so every write is idempotent, and a
+/// store-assigned <see cref="GovernanceRecordRow.Sequence"/> that orders the trail. Records do not belong to a
+/// workflow: deleting a workflow never deletes one. Only <see cref="PurgeGovernanceRecordsAsync"/> deletes
+/// them, and it skips every record a hold keeps. A store that implements <see cref="IAgentControlStore"/> also
+/// implements this interface, and writes a <see cref="GovernanceRecordKind.ControlChange"/> record with every
+/// apply and lift.
+/// </para>
+/// </summary>
+public interface IGovernanceAuditStore
+{
+    /// <summary>
+    /// Writes a decision record only while the control epoch is still the one it was decided under and the
+    /// attempt that decided it is still live: the execution's job is leased, at the record's attempt, and its
+    /// lease has not expired at <paramref name="now"/>. The check and the insert are one step, so a control
+    /// committed or a lease lost before the insert keeps it out.
+    /// </summary>
+    /// <param name="decision">
+    /// The record. <see cref="GovernanceRecord.ExecutionId"/>, <see cref="GovernanceRecord.Attempt"/>, and
+    /// <see cref="GovernanceRecord.ControlEpoch"/> must be set.
+    /// </param>
+    /// <param name="now">The instant the record is stamped with and the lease is checked at.</param>
+    /// <param name="transaction">
+    /// Optional. When supplied, the record commits or rolls back with the caller's transaction, and the result
+    /// is provisional. A store whose <see cref="IJobStore.SupportsTransactionalEnqueue"/> is <c>false</c>
+    /// rejects a non-null transaction.
+    /// </param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>
+    /// <see cref="GovernanceWriteResult.Recorded"/>; <see cref="GovernanceWriteResult.AlreadyRecorded"/> when a
+    /// record with this id exists, whatever its content; else <see cref="GovernanceWriteResult.AttemptNotLive"/>
+    /// when the attempt is not live, checked first, or <see cref="GovernanceWriteResult.EpochMoved"/>. Only
+    /// <see cref="GovernanceWriteResult.Recorded"/> writes anything.
+    /// </returns>
+    /// <exception cref="ArgumentException">
+    /// A required field is missing, <see cref="GovernanceRecord.Detail"/> is larger than
+    /// <see cref="StoreBounds.MaxGovernanceDetailBytes"/>, or <paramref name="transaction"/> is not a transaction
+    /// of this store. Nothing is written.
+    /// </exception>
+    /// <exception cref="NotSupportedException">
+    /// A <paramref name="transaction"/> was supplied to a store that does not support transactional writes.
+    /// </exception>
+    ValueTask<GovernanceWriteResult> RecordDecisionAsync(
+        GovernanceRecord decision, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Writes <paramref name="records"/> in order, all in one transaction. A record whose id exists, or appears
+    /// earlier in the list, is not written again. A record's <see cref="GovernanceRecord.RunAttributes"/> are
+    /// added to its run's audit attributes.
+    /// </summary>
+    /// <param name="records">The records.</param>
+    /// <param name="now">The instant every new record is stamped with.</param>
+    /// <param name="transaction">Optional, as in <see cref="RecordDecisionAsync"/>.</param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>
+    /// One result per record, in order: <see cref="GovernanceWriteResult.Recorded"/> or
+    /// <see cref="GovernanceWriteResult.AlreadyRecorded"/>.
+    /// </returns>
+    /// <exception cref="ArgumentException">
+    /// A record's <see cref="GovernanceRecord.Detail"/> is larger than <see cref="StoreBounds.MaxGovernanceDetailBytes"/>,
+    /// a record has run attributes but no run, or <paramref name="transaction"/> is not a transaction of this
+    /// store. Nothing of the list is written.
+    /// </exception>
+    /// <exception cref="NotSupportedException">
+    /// A <paramref name="transaction"/> was supplied to a store that does not support transactional writes.
+    /// </exception>
+    ValueTask<IReadOnlyList<GovernanceWriteResult>> AppendGovernanceRecordsAsync(
+        IReadOnlyList<GovernanceRecord> records, DateTimeOffset now, DbTransaction? transaction = null,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Reads one page of the records that match <paramref name="query"/>, in ascending
+    /// <see cref="GovernanceRecordRow.Sequence"/> after <see cref="GovernanceRecordQuery.After"/>. Paging from 0
+    /// with the last sequence of each page returns every matching record once.
+    /// </summary>
+    /// <param name="query">The filter and the page.</param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>Up to <see cref="GovernanceRecordQuery.Limit"/> records; empty past the last.</returns>
+    /// <exception cref="ArgumentOutOfRangeException">The limit is less than 1.</exception>
+    ValueTask<IReadOnlyList<GovernanceRecordRow>> ListGovernanceRecordsAsync(
+        GovernanceRecordQuery query, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Reads one page of the open dispatches: the <see cref="GovernanceRecordKind.EffectDecision"/> records with
+    /// <see cref="GovernanceDecision.Allow"/> that no <see cref="GovernanceRecordKind.Outcome"/> or
+    /// <see cref="GovernanceRecordKind.OutcomeUnknown"/> record names in its <see cref="GovernanceRecord.RelatedId"/>,
+    /// in ascending sequence.
+    /// </summary>
+    /// <param name="executionId">Only the decisions of this execution, or null for every execution.</param>
+    /// <param name="after">The last sequence of the previous page, or 0.</param>
+    /// <param name="limit">The largest page, at least 1, clamped to <see cref="StoreBounds.MaxMonitorPageSize"/>.</param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>Up to <paramref name="limit"/> decisions; empty past the last.</returns>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="limit"/> is less than 1.</exception>
+    ValueTask<IReadOnlyList<GovernanceRecordRow>> ListOpenDispatchesAsync(
+        Guid? executionId, long after, int limit, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Places a hold that keeps, from the purge, every record of a run whose audit attributes hold
+    /// <see cref="GovernanceHold.Scope"/>, and every record whose <see cref="GovernanceRecord.RelatedId"/> is the
+    /// hold's id, until one full retention window after its release.
+    /// </summary>
+    /// <param name="hold">The hold. Its id is the caller's, so a retry places nothing new.</param>
+    /// <param name="now">The instant the hold records as its placement.</param>
+    /// <param name="transaction">Optional, as in <see cref="RecordDecisionAsync"/>.</param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>
+    /// <see cref="GovernanceHoldPlaceResult.Placed"/>; <see cref="GovernanceHoldPlaceResult.AlreadyPresent"/> when a
+    /// hold with this id and the same content exists; <see cref="GovernanceHoldPlaceResult.Conflict"/> when it has
+    /// other content.
+    /// </returns>
+    ValueTask<GovernanceHoldPlaceResult> PlaceGovernanceHoldAsync(
+        GovernanceHold hold, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default);
+
+    /// <summary>Releases an open hold. Its records stay kept until one full retention window after <paramref name="now"/>.</summary>
+    /// <param name="holdId">The hold.</param>
+    /// <param name="actor">Who releases it.</param>
+    /// <param name="now">The instant the hold records as its release.</param>
+    /// <param name="transaction">Optional, as in <see cref="RecordDecisionAsync"/>.</param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>
+    /// <see cref="GovernanceHoldReleaseResult.Released"/>, or <see cref="GovernanceHoldReleaseResult.AlreadyReleased"/>
+    /// or <see cref="GovernanceHoldReleaseResult.NotFound"/>, which change nothing.
+    /// </returns>
+    ValueTask<GovernanceHoldReleaseResult> ReleaseGovernanceHoldAsync(
+        Guid holdId, string actor, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default);
+
+    /// <summary>Reads one hold, open or released.</summary>
+    /// <param name="holdId">The hold.</param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>The hold, or null when no hold has this id.</returns>
+    ValueTask<GovernanceHoldRow?> GetGovernanceHoldAsync(Guid holdId, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Deletes up to <paramref name="maxRecords"/> records stamped before <paramref name="cutoff"/>, skipping
+    /// every record a hold keeps: a hold that is open, or released at or after <paramref name="cutoff"/>. With
+    /// <paramref name="cutoff"/> = now minus the retention window, a released hold keeps its records one full
+    /// window after its release. A run's audit attributes are deleted with its last record.
+    /// </summary>
+    /// <param name="cutoff">Records stamped before this instant may be deleted.</param>
+    /// <param name="maxRecords">The most records to delete, at least 1, clamped to <see cref="StoreBounds.MaxPurgeBatch"/>.</param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>How many records were deleted. Fewer than the clamped <paramref name="maxRecords"/> means none is left to delete.</returns>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="maxRecords"/> is less than 1.</exception>
+    ValueTask<int> PurgeGovernanceRecordsAsync(DateTimeOffset cutoff, int maxRecords, CancellationToken cancellationToken = default);
+}
+
+/// <summary>What a governance record records.</summary>
+public enum GovernanceRecordKind
+{
+    /// <summary>A run started.</summary>
+    RunStarted,
+
+    /// <summary>A governed effect was decided: allowed, denied, sent for approval, or held.</summary>
+    EffectDecision,
+
+    /// <summary>A dispatched effect returned.</summary>
+    Outcome,
+
+    /// <summary>A dispatched effect's attempt ended before it recorded the outcome.</summary>
+    OutcomeUnknown,
+
+    /// <summary>A signal's sender was checked when a run took it.</summary>
+    SignalDecision,
+
+    /// <summary>A control was applied or lifted.</summary>
+    ControlChange,
+
+    /// <summary>A budget was reserved, settled, or exceeded.</summary>
+    BudgetEvent,
+
+    /// <summary>A rerun of a node was asked for.</summary>
+    RerunRequested,
+
+    /// <summary>A rerun of a node ran or no-opped.</summary>
+    RerunResolved,
+
+    /// <summary>The app reported a grant change.</summary>
+    GrantChange,
+}
+
+/// <summary>Who did what a governance record records.</summary>
+public enum GovernanceActorKind
+{
+    /// <summary>An operator, through the operator API.</summary>
+    Operator,
+
+    /// <summary>An agent run.</summary>
+    Agent,
+
+    /// <summary>The app, through the client API.</summary>
+    Application,
+
+    /// <summary>BackWave itself, for example a sweep.</summary>
+    System,
+}
+
+/// <summary>What a governed effect's policy decided.</summary>
+public enum GovernanceDecision
+{
+    /// <summary>The effect may be dispatched.</summary>
+    Allow,
+
+    /// <summary>The effect is refused.</summary>
+    Deny,
+
+    /// <summary>The effect waits for an approval.</summary>
+    RequireApproval,
+
+    /// <summary>The effect waits for a control to be lifted.</summary>
+    Held,
+}
+
+/// <summary>What a governance record write did.</summary>
+public enum GovernanceWriteResult
+{
+    /// <summary>The record was written.</summary>
+    Recorded,
+
+    /// <summary>A record with this id exists. Nothing changed.</summary>
+    AlreadyRecorded,
+
+    /// <summary>The control epoch moved since the decision. Nothing changed; decide again.</summary>
+    EpochMoved,
+
+    /// <summary>The deciding attempt is not leased, is not the job's current attempt, or its lease expired. Nothing changed.</summary>
+    AttemptNotLive,
+}
+
+/// <summary>What <see cref="IGovernanceAuditStore.PlaceGovernanceHoldAsync"/> did.</summary>
+public enum GovernanceHoldPlaceResult
+{
+    /// <summary>The hold was placed.</summary>
+    Placed,
+
+    /// <summary>A hold with this id and the same content exists. Nothing changed.</summary>
+    AlreadyPresent,
+
+    /// <summary>A hold with this id and other content exists. Nothing changed.</summary>
+    Conflict,
+}
+
+/// <summary>What <see cref="IGovernanceAuditStore.ReleaseGovernanceHoldAsync"/> did.</summary>
+public enum GovernanceHoldReleaseResult
+{
+    /// <summary>The hold was open and is now released.</summary>
+    Released,
+
+    /// <summary>The hold was already released. Nothing changed.</summary>
+    AlreadyReleased,
+
+    /// <summary>No hold has this id. Nothing changed.</summary>
+    NotFound,
+}
+
+/// <summary>
+/// One governance audit record, as written. Ids, codes, the actor, the subject, and the resource are stored as
+/// plain text; parameters, policy traces, and free-text reasons go in <see cref="Detail"/>.
+/// </summary>
+public sealed record GovernanceRecord
+{
+    /// <summary>
+    /// The record's id, derived from what it records with <see cref="GovernanceRecordIds.Derive"/>, so every
+    /// write of the same fact has the same id.
+    /// </summary>
+    public required Guid RecordId { get; init; }
+
+    /// <summary>What it records.</summary>
+    public required GovernanceRecordKind Kind { get; init; }
+
+    /// <summary>The run, or null for a record that names no run.</summary>
+    public Guid? RunId { get; init; }
+
+    /// <summary>The run's segment: the workflow the record was made in.</summary>
+    public Guid? SegmentId { get; init; }
+
+    /// <summary>The node execution: the slot job, the same across its attempts.</summary>
+    public Guid? ExecutionId { get; init; }
+
+    /// <summary>The execution's attempt.</summary>
+    public int? Attempt { get; init; }
+
+    /// <summary>The action: the slot that proposed the effect, and the effect's idempotency key.</summary>
+    public Guid? ActionId { get; init; }
+
+    /// <summary>
+    /// The record or row this one is about: for an outcome, the decision record; for a control change, the
+    /// control.
+    /// </summary>
+    public Guid? RelatedId { get; init; }
+
+    /// <summary>What kind of actor did it.</summary>
+    public GovernanceActorKind? ActorKind { get; init; }
+
+    /// <summary>Who did it.</summary>
+    public string? Actor { get; init; }
+
+    /// <summary>What the run is about.</summary>
+    public string? Subject { get; init; }
+
+    /// <summary>The agent identity the run acts as.</summary>
+    public string? Agent { get; init; }
+
+    /// <summary>The agent definition version.</summary>
+    public int? DefinitionVersion { get; init; }
+
+    /// <summary>The deployment.</summary>
+    public string? Deployment { get; init; }
+
+    /// <summary>The capability concerned.</summary>
+    public string? Capability { get; init; }
+
+    /// <summary>The effect's name.</summary>
+    public string? Effect { get; init; }
+
+    /// <summary>What the effect or control acts on.</summary>
+    public string? Resource { get; init; }
+
+    /// <summary>The version of the policy set that decided.</summary>
+    public string? PolicyVersion { get; init; }
+
+    /// <summary>What the policy decided.</summary>
+    public GovernanceDecision? Decision { get; init; }
+
+    /// <summary>How it ended.</summary>
+    public string? Outcome { get; init; }
+
+    /// <summary>A short machine-readable reason.</summary>
+    public string? ReasonCode { get; init; }
+
+    /// <summary>The hash of the effect's canonical parameters.</summary>
+    public string? ActionHash { get; init; }
+
+    /// <summary>
+    /// The control epoch: for a decision, the epoch it was decided under; for a control change, the epoch the
+    /// change moved to.
+    /// </summary>
+    public long? ControlEpoch { get; init; }
+
+    /// <summary>The protected detail, at most <see cref="StoreBounds.MaxGovernanceDetailBytes"/> bytes.</summary>
+    public byte[]? Detail { get; init; }
+
+    /// <summary>
+    /// On a write, index rows of <see cref="RunId"/>'s run to add to its audit attributes, which outlive the
+    /// run's own index. On a read, the run's audit attributes. They let a hold and a filtered read find the
+    /// run's records.
+    /// </summary>
+    public IReadOnlyCollection<RunAttribute> RunAttributes { get; init; } = [];
+}
+
+/// <summary>A governance record as stored.</summary>
+/// <param name="Sequence">The record's position in the trail, assigned by the store, ascending in insert order.</param>
+/// <param name="RecordedAt">When it was written.</param>
+/// <param name="Record">The record.</param>
+public sealed record GovernanceRecordRow(long Sequence, DateTimeOffset RecordedAt, GovernanceRecord Record);
+
+/// <summary>A filter and a page of <see cref="IGovernanceAuditStore.ListGovernanceRecordsAsync"/>.</summary>
+public sealed record GovernanceRecordQuery
+{
+    /// <summary>The last sequence of the previous page, or 0 for the first page.</summary>
+    public long After { get; init; }
+
+    /// <summary>The largest page, at least 1, clamped to <see cref="StoreBounds.MaxMonitorPageSize"/>. Defaults to 100.</summary>
+    public int Limit { get; init; } = 100;
+
+    /// <summary>Only the records of this run, or null.</summary>
+    public Guid? RunId { get; init; }
+
+    /// <summary>Only the records of this execution, or null.</summary>
+    public Guid? ExecutionId { get; init; }
+
+    /// <summary>Only the records of this kind, or null.</summary>
+    public GovernanceRecordKind? Kind { get; init; }
+
+    /// <summary>
+    /// Only the records of runs whose audit attributes hold every one of these rows, matched ordinally. A
+    /// record with no run matches only an empty set.
+    /// </summary>
+    public IReadOnlyCollection<RunAttribute> Attributes { get; init; } = [];
+}
+
+/// <summary>A hold to place.</summary>
+public sealed record GovernanceHold
+{
+    /// <summary>The hold's id, chosen by the caller.</summary>
+    public required Guid HoldId { get; init; }
+
+    /// <summary>The audit attribute whose runs' records it keeps.</summary>
+    public required RunAttribute Scope { get; init; }
+
+    /// <summary>Who places it.</summary>
+    public required string Actor { get; init; }
+
+    /// <summary>Why.</summary>
+    public required string Reason { get; init; }
+}
+
+/// <summary>A hold as stored.</summary>
+/// <param name="Hold">The hold.</param>
+/// <param name="PlacedAt">When it was placed.</param>
+/// <param name="ReleasedAt">When it was released, or null while it is open.</param>
+/// <param name="ReleasedBy">Who released it, or null while it is open.</param>
+public sealed record GovernanceHoldRow(GovernanceHold Hold, DateTimeOffset PlacedAt, DateTimeOffset? ReleasedAt, string? ReleasedBy);
+
+/// <summary>Derives a governance record's id from what it records.</summary>
+public static class GovernanceRecordIds
+{
+    /// <summary>
+    /// A version 8 UUID from SHA-256 over <paramref name="subject"/>, <paramref name="kind"/>, and
+    /// <paramref name="attempt"/>. The same three always give the same id.
+    /// </summary>
+    /// <param name="subject">What the record is about: an execution, a run, or a control.</param>
+    /// <param name="kind">The record's kind.</param>
+    /// <param name="attempt">The execution's attempt, or another counter that tells apart the subject's records of one kind.</param>
+    /// <returns>The record id.</returns>
+    public static Guid Derive(Guid subject, GovernanceRecordKind kind, int attempt)
+    {
+        Span<byte> input = stackalloc byte[16 + 64];
+        subject.TryWriteBytes(input, bigEndian: true, out _);
+        var length = 16 + Encoding.UTF8.GetBytes($"audit:{kind}:{attempt}", input[16..]);
+
+        Span<byte> hash = stackalloc byte[SHA256.HashSizeInBytes];
+        SHA256.HashData(input[..length], hash);
+        hash[6] = (byte)((hash[6] & 0x0F) | 0x80);
+        hash[8] = (byte)((hash[8] & 0x3F) | 0x80);
+        return new Guid(hash[..16], bigEndian: true);
+    }
+}

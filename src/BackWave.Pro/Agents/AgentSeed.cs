@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Text;
 using System.Text.Json;
+using BackWave.Operations;
 
 namespace BackWave.Pro.Agents;
 
@@ -42,7 +43,7 @@ internal sealed record AgentSeed(
 /// <param name="Branch">The branch this slot runs, under its parent's committed fan-out, or null.</param>
 internal sealed record AgentSlot(Guid? Parent, string? Branch = null)
 {
-    public const string WireName = "agent-slot";
+    public const string WireName = BackWaveOperator.AgentSlotWireName;
 
     private static readonly byte[] SeedKeyUtf8 = Encoding.UTF8.GetBytes(WorkflowInputEnvelope.InputKey);
 

@@ -115,6 +115,12 @@ public sealed record StoreBounds
     public int MaxPendingSignalsPerRun { get; init; } = 256;
 
     /// <summary>
+    /// The largest governance record detail a store with <see cref="IGovernanceAuditStore"/> accepts, in bytes.
+    /// An over-limit write is rejected, never truncated. Defaults to 64 KiB.
+    /// </summary>
+    public int MaxGovernanceDetailBytes { get; init; } = 65_536;
+
+    /// <summary>
     /// Clamps a failure-detail string to <see cref="MaxFailureDetailBytes"/> UTF-8 bytes, truncating
     /// (never rejecting) so every store bounds it identically. Null and already-short detail pass
     /// through untouched. Truncation is byte-exact and never splits a UTF-8 code point, so the result

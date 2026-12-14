@@ -1,0 +1,299 @@
+using System.Data.Common;
+using BackWave.Conformance;
+using BackWave.Storage;
+using BackWave.Storage.InMemory;
+using Xunit.Abstractions;
+using Xunit.Sdk;
+
+namespace BackWave.Tests;
+
+/// <summary>
+/// Proves the governance audit clauses can fail. Each planted fault breaks one guarantee of an otherwise correct
+/// store and must turn its clause red; the same store with no fault passes every clause, so each red comes from
+/// the planted fault alone. A store without the capability skips the clauses and says so.
+/// </summary>
+public sealed class GovernanceAuditConformanceGateTests
+{
+    public enum Fault
+    {
+        None,
+        DropsThePolicyVersion,
+        ReportsARepeatRecorded,
+        IgnoresTheEpoch,
+        IgnoresTheLeaseExpiry,
+        CascadesWithThePurge,
+        IgnoresTheHoldScope,
+        EndsTheReleaseWindowATickEarly,
+        SkipsTheFirstRowOfALaterPage,
+        IgnoresTheAttributeFilter,
+        TakesAnUnknownOutcomeAsOpen,
+        KeepsTheValidPrefixOfABatch,
+        IgnoresTheCallersTransaction,
+        DropsTheAuditHold,
+    }
+
+    private static readonly Dictionary<string, Func<ConformanceSuite, Task>> Clauses = new()
+    {
+        ["round trip"] = s => s.Clause_5_19_GovernanceAudit_ARecordReadsBackFieldForField(),
+        ["repeat"] = s => s.Clause_5_19_GovernanceAudit_ARepeatedRecordId_IsAlreadyRecorded_AndStoresOneRow(),
+        ["epoch"] = s => s.Clause_5_19_GovernanceAudit_ADecisionUnderAMovedEpoch_IsEpochMoved_AndStoresNothing(),
+        ["attempt"] = s => s.Clause_5_19_GovernanceAudit_ADecisionOfAnAttemptThatIsNotLive_IsAttemptNotLive_AndStoresNothing(),
+        ["survive"] = s => s.Clause_5_19_GovernanceAudit_RecordsSurviveThePurgeOfTheirRunsWorkflow(),
+        ["holds"] = s => s.Clause_5_19_GovernanceAudit_ThePurge_SkipsRecordsUnderAHold_UntilOneWindowAfterItsRelease(),
+        ["list"] = s => s.Clause_5_19_GovernanceAudit_TheListPagesInSequenceOrder_AndFiltersExactly(),
+        ["open dispatches"] = s => s.Clause_5_19_GovernanceAudit_OpenDispatches_AreTheAllowsWithNoOutcome_AndAnUnknownAndAKnownOutcomeCoexist(),
+        ["faulted"] = s => s.Clause_5_19_GovernanceAudit_AFaultedWrite_LeavesNothing(),
+        ["transaction"] = s => s.Clause_5_19_GovernanceAudit_WritesCommitAndRollBackWithTheCallersTransaction(),
+        ["control change"] = s => s.Clause_5_19_GovernanceAudit_AControlChange_IsRecordedWithItsEpoch_AndAQuarantineHoldsUntilItsLift(),
+        ["concurrent"] = s => s.Clause_5_19_GovernanceAudit_ConcurrentWritesOfOneRecordId_StoreItOnce(),
+    };
+
+    public static TheoryData<Fault, string> PlantedFaults => new()
+    {
+        { Fault.DropsThePolicyVersion, "round trip" },
+        { Fault.ReportsARepeatRecorded, "repeat" },
+        { Fault.ReportsARepeatRecorded, "concurrent" },
+        { Fault.IgnoresTheEpoch, "epoch" },
+        { Fault.IgnoresTheLeaseExpiry, "attempt" },
+        { Fault.CascadesWithThePurge, "survive" },
+        { Fault.IgnoresTheHoldScope, "holds" },
+        { Fault.EndsTheReleaseWindowATickEarly, "holds" },
+        { Fault.SkipsTheFirstRowOfALaterPage, "list" },
+        { Fault.IgnoresTheAttributeFilter, "list" },
+        { Fault.TakesAnUnknownOutcomeAsOpen, "open dispatches" },
+        { Fault.KeepsTheValidPrefixOfABatch, "faulted" },
+        { Fault.IgnoresTheCallersTransaction, "transaction" },
+        { Fault.DropsTheAuditHold, "control change" },
+    };
+
+    public static TheoryData<string> EveryClause => [.. Clauses.Keys];
+
+    [Theory]
+    [MemberData(nameof(PlantedFaults))]
+    public async Task APlantedFault_TurnsItsClauseRed(Fault fault, string clause)
+    {
+        var suite = new PlantedSuite(fault);
+
+        await Assert.ThrowsAnyAsync<XunitException>(() => Clauses[clause](suite));
+    }
+
+    [Theory]
+    [MemberData(nameof(EveryClause))]
+    public async Task TheUnfaultedStore_PassesEveryClause(string clause)
+    {
+        var output = new RecordingOutput();
+
+        await Clauses[clause](new PlantedSuite(Fault.None, output));
+
+        Assert.Empty(output.Lines);
+    }
+
+    [Theory]
+    [MemberData(nameof(EveryClause))]
+    public async Task AStoreWithoutTheCapability_SkipsEveryClause_AndSaysSo(string clause)
+    {
+        var output = new RecordingOutput();
+
+        await Clauses[clause](new WithoutGovernanceAudit(output));
+
+        var line = Assert.Single(output.Lines);
+        Assert.StartsWith("skipped: GovernanceAudit not declared", line);
+    }
+
+    [Fact]
+    public async Task DeclaringTheCapability_ForAStoreWithoutIt_FailsTheClause()
+    {
+        var suite = new WithoutGovernanceAudit(new RecordingOutput(), ConformanceCapabilities.GovernanceAudit);
+
+        var failure = await Assert.ThrowsAsync<FailException>(suite.Clause_5_19_GovernanceAudit_ARecordReadsBackFieldForField);
+
+        Assert.Contains(nameof(IGovernanceAuditStore), failure.Message);
+    }
+
+    [Fact]
+    public async Task AStoreWithTheCapability_ThatDoesNotDeclareIt_FailsTheClause()
+    {
+        var suite = new PlantedSuite(Fault.None, new RecordingOutput(), ConformanceCapabilities.None);
+
+        var failure = await Assert.ThrowsAsync<FailException>(suite.Clause_5_19_GovernanceAudit_ARecordReadsBackFieldForField);
+
+        Assert.Contains("does not declare GovernanceAudit", failure.Message);
+    }
+
+    private sealed class PlantedSuite(Fault fault, ITestOutputHelper? output = null, ConformanceCapabilities? capabilities = null)
+        : ConformanceSuite(output ?? new RecordingOutput())
+    {
+        protected override ConformanceCapabilities Capabilities => capabilities ?? ConformanceCapabilities.GovernanceAudit;
+
+        protected override ValueTask<IJobStore> CreateStoreAsync(JobHistoryPolicy historyPolicy)
+            => ValueTask.FromResult<IJobStore>(new PlantedAuditStore(new InMemoryJobStore(historyPolicy: historyPolicy), fault));
+
+        protected override DbTransaction BeginTransaction(IJobStore store) => ((PlantedAuditStore)store).Memory.BeginTransaction();
+    }
+
+    private sealed class WithoutGovernanceAudit(ITestOutputHelper output, ConformanceCapabilities capabilities = ConformanceCapabilities.None)
+        : ConformanceSuite(output)
+    {
+        protected override ConformanceCapabilities Capabilities => capabilities;
+
+        protected override ValueTask<IJobStore> CreateStoreAsync(JobHistoryPolicy historyPolicy)
+            => ValueTask.FromResult<IJobStore>(new DelegatingJobStore(new InMemoryJobStore(historyPolicy: historyPolicy)));
+    }
+
+    /// <summary>The In-Memory store's governance audit with one planted fault. With <see cref="Fault.None"/> every call forwards unchanged.</summary>
+    private sealed class PlantedAuditStore(InMemoryJobStore memory, Fault fault)
+        : DelegatingJobStore(memory), IJobStore, IGovernanceAuditStore, IAgentControlStore, IRunIndexStore
+    {
+        private static readonly RunAttribute Nowhere = new("$nowhere", "-");
+        private readonly Dictionary<Guid, (RunAttribute Scope, DateTimeOffset? ReleasedAt)> _rewritten = [];
+
+        public InMemoryJobStore Memory => memory;
+
+        public async ValueTask<GovernanceWriteResult> RecordDecisionAsync(
+            GovernanceRecord decision, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            => fault switch
+            {
+                Fault.IgnoresTheEpoch => await memory.RecordDecisionAsync(
+                    decision with { ControlEpoch = await memory.ReadControlEpochAsync(cancellationToken) }, now, transaction, cancellationToken),
+                Fault.IgnoresTheLeaseExpiry => await memory.RecordDecisionAsync(decision, now - TimeSpan.FromDays(1), transaction, cancellationToken),
+                Fault.IgnoresTheCallersTransaction => await memory.RecordDecisionAsync(decision, now, null, cancellationToken),
+                _ => await memory.RecordDecisionAsync(decision, now, transaction, cancellationToken),
+            };
+
+        public async ValueTask<IReadOnlyList<GovernanceWriteResult>> AppendGovernanceRecordsAsync(
+            IReadOnlyList<GovernanceRecord> records, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+        {
+            switch (fault)
+            {
+                case Fault.ReportsARepeatRecorded:
+                    await memory.AppendGovernanceRecordsAsync(records, now, transaction, cancellationToken);
+                    return [.. records.Select(_ => GovernanceWriteResult.Recorded)];
+                case Fault.KeepsTheValidPrefixOfABatch:
+                    var results = new List<GovernanceWriteResult>();
+                    foreach (var record in records)
+                    {
+                        results.AddRange(await memory.AppendGovernanceRecordsAsync([record], now, transaction, cancellationToken));
+                    }
+                    return results;
+                case Fault.IgnoresTheCallersTransaction:
+                    return await memory.AppendGovernanceRecordsAsync(records, now, null, cancellationToken);
+                default:
+                    return await memory.AppendGovernanceRecordsAsync(records, now, transaction, cancellationToken);
+            }
+        }
+
+        public async ValueTask<IReadOnlyList<GovernanceRecordRow>> ListGovernanceRecordsAsync(
+            GovernanceRecordQuery query, CancellationToken cancellationToken = default)
+        {
+            var page = await memory.ListGovernanceRecordsAsync(fault == Fault.IgnoresTheAttributeFilter ? query with { Attributes = [] } : query, cancellationToken);
+            return fault switch
+            {
+                Fault.DropsThePolicyVersion => [.. page.Select(r => r with { Record = r.Record with { PolicyVersion = null } })],
+                Fault.SkipsTheFirstRowOfALaterPage when query.After > 0 => [.. page.Skip(1)],
+                _ => page,
+            };
+        }
+
+        public async ValueTask<IReadOnlyList<GovernanceRecordRow>> ListOpenDispatchesAsync(
+            Guid? executionId, long after, int limit, CancellationToken cancellationToken = default)
+        {
+            var open = await memory.ListOpenDispatchesAsync(executionId, after, limit, cancellationToken);
+            if (fault != Fault.TakesAnUnknownOutcomeAsOpen || executionId is null)
+            {
+                return open;
+            }
+            var all = await memory.ListGovernanceRecordsAsync(new GovernanceRecordQuery { ExecutionId = executionId, Limit = 200 }, cancellationToken);
+            var known = all.Where(r => r.Record.Kind == GovernanceRecordKind.Outcome).Select(r => r.Record.RelatedId).ToHashSet();
+            return
+            [
+                .. all.Where(r => r.Record is { Kind: GovernanceRecordKind.EffectDecision, Decision: GovernanceDecision.Allow }
+                    && r.Sequence > after && !known.Contains(r.Record.RecordId)),
+            ];
+        }
+
+        public ValueTask<GovernanceHoldPlaceResult> PlaceGovernanceHoldAsync(
+            GovernanceHold hold, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+        {
+            if (fault == Fault.IgnoresTheHoldScope)
+            {
+                _rewritten[hold.HoldId] = (hold.Scope, null);
+                return memory.PlaceGovernanceHoldAsync(hold with { Scope = Nowhere }, now, transaction, cancellationToken);
+            }
+            return memory.PlaceGovernanceHoldAsync(hold, now, fault == Fault.IgnoresTheCallersTransaction ? null : transaction, cancellationToken);
+        }
+
+        public async ValueTask<GovernanceHoldReleaseResult> ReleaseGovernanceHoldAsync(
+            Guid holdId, string actor, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+        {
+            if (fault != Fault.EndsTheReleaseWindowATickEarly)
+            {
+                return await memory.ReleaseGovernanceHoldAsync(holdId, actor, now, transaction, cancellationToken);
+            }
+            var released = await memory.ReleaseGovernanceHoldAsync(holdId, actor, now - TimeSpan.FromTicks(1), transaction, cancellationToken);
+            if (released == GovernanceHoldReleaseResult.Released)
+            {
+                _rewritten[holdId] = ((await memory.GetGovernanceHoldAsync(holdId, cancellationToken))!.Hold.Scope, now);
+            }
+            return released;
+        }
+
+        public async ValueTask<GovernanceHoldRow?> GetGovernanceHoldAsync(Guid holdId, CancellationToken cancellationToken = default)
+        {
+            var row = await memory.GetGovernanceHoldAsync(holdId, cancellationToken);
+            return row is not null && _rewritten.TryGetValue(holdId, out var real)
+                ? row with { Hold = row.Hold with { Scope = real.Scope }, ReleasedAt = real.ReleasedAt ?? row.ReleasedAt }
+                : row;
+        }
+
+        public ValueTask<int> PurgeGovernanceRecordsAsync(DateTimeOffset cutoff, int maxRecords, CancellationToken cancellationToken = default)
+            => memory.PurgeGovernanceRecordsAsync(cutoff, maxRecords, cancellationToken);
+
+        async ValueTask<int> IJobStore.PurgeTerminalAsync(
+            TerminalStateClass stateClass, DateTimeOffset terminalBefore, int maxJobs, CancellationToken cancellationToken)
+        {
+            var purged = await memory.PurgeTerminalAsync(stateClass, terminalBefore, maxJobs, cancellationToken);
+            if (fault == Fault.CascadesWithThePurge)
+            {
+                while (await memory.PurgeGovernanceRecordsAsync(DateTimeOffset.MaxValue, 500, cancellationToken) > 0)
+                {
+                }
+            }
+            return purged;
+        }
+
+        public ValueTask<ControlApplyResult> ApplyControlAsync(
+            NewControl control, NewJob? job, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            => memory.ApplyControlAsync(fault == Fault.DropsTheAuditHold ? control with { AuditHold = null } : control, job, now, transaction, cancellationToken);
+
+        public ValueTask<ControlLiftResult> LiftControlAsync(
+            Guid controlId, string actor, NewJob? job, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            => memory.LiftControlAsync(controlId, actor, job, now, transaction, cancellationToken);
+
+        public ValueTask<ControlSet> ReadControlsAsync(CancellationToken cancellationToken = default) => memory.ReadControlsAsync(cancellationToken);
+
+        public ValueTask<long> ReadControlEpochAsync(CancellationToken cancellationToken = default) => memory.ReadControlEpochAsync(cancellationToken);
+
+        public ValueTask<ControlRow?> GetControlAsync(Guid controlId, CancellationToken cancellationToken = default)
+            => memory.GetControlAsync(controlId, cancellationToken);
+
+        public ValueTask<int> DeleteOrphanedControlsAsync(CancellationToken cancellationToken = default)
+            => memory.DeleteOrphanedControlsAsync(cancellationToken);
+
+        public ValueTask<WorkflowEnqueueResult> StartRunAsync(
+            WorkflowDefinition workflow, DateTimeOffset now, ReadOnlyMemory<byte> stateAddress, ReadOnlyMemory<byte> state,
+            IReadOnlyCollection<RunAttribute> attributes, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            => memory.StartRunAsync(workflow, now, stateAddress, state, attributes, transaction, cancellationToken);
+
+        public ValueTask<IReadOnlyList<Guid>> FindRunsAsync(string key, string value, Guid? after, int limit, CancellationToken cancellationToken = default)
+            => memory.FindRunsAsync(key, value, after, limit, cancellationToken);
+    }
+
+    private sealed class RecordingOutput : ITestOutputHelper
+    {
+        public List<string> Lines { get; } = [];
+
+        public void WriteLine(string message) => Lines.Add(message);
+
+        public void WriteLine(string format, params object[] args) => Lines.Add(string.Format(format, args));
+    }
+}
