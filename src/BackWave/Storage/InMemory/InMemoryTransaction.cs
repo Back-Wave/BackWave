@@ -243,7 +243,7 @@ internal sealed record PendingDenial(Guid WorkflowId, Guid SlotId, Guid SignalId
 /// One signal expiry buffered in an <see cref="InMemoryTransaction"/> until it commits, with the signals it
 /// expires as the call saw them.
 /// </summary>
-internal sealed record PendingExpiry(Guid RunId, string WaitKey, DateTimeOffset Now, IReadOnlySet<Guid> SignalIds);
+internal sealed record PendingExpiry(Guid RunId, string WaitKey, long ThroughSequence, DateTimeOffset Now, IReadOnlySet<Guid> SignalIds);
 
 /// <summary>A control write buffered in a transaction: an apply or a lift.</summary>
 internal abstract record PendingControl
