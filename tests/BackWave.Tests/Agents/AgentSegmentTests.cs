@@ -390,6 +390,28 @@ public sealed class AgentSegmentTests
     }
 
     [Fact]
+    public async Task AnExecutionCancelOnTheParentsStartSlot_CancelsEverySegmentOfAChildRunThatRolledOver()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything, agentOptions: Segments(1));
+        var runId = await host.Agents.StartAsync<GuardianAgent, GuardianState>(new GuardianState("wait"));
+        await host.DrainAsync();
+        var waiting = (await host.Agents.GetRunAsync(runId))!;
+        var child = waiting.Wait!.ChildRunId!.Value;
+        var childSegments = (await host.Agents.GetRunAsync(child))!.Segments;
+        Assert.Equal(3, childSegments.Count);
+        var start = (await host.SlotsAsync(waiting.Segments[^1])).Single(m => ChildReports.ChildRunId(m.JobId) == child).JobId;
+
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Cancel, AgentControlScope.Execution(start)));
+        await host.Harness.RunDueAsync();
+
+        Assert.Equal(AgentRunStatus.Cancelled, (await host.Agents.GetRunAsync(child))!.Status);
+        foreach (var segment in childSegments)
+        {
+            Assert.All((await host.Harness.Store.GetWorkflowAsync(segment))!.Members, m => Assert.True(m.State.IsTerminal()));
+        }
+    }
+
+    [Fact]
     public async Task ADisable_HoldsARunInALaterSegment_AndALiftResumesIt()
     {
         var host = new AgentTestHost(gates: AgentTestHost.AllowEverything, agentOptions: Segments<TickerAgent>(1));
