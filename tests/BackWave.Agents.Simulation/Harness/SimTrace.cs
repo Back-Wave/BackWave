@@ -67,6 +67,8 @@ internal sealed class SimTrace(DateTimeOffset start, bool keepAll) : IDisposable
         OutcomeReport row => $"{row.JobId:N} a{row.Attempt} {row.WorkerId} {row.Outcome} output {Of(row.Output)}",
         WorkflowGraph graph => $"{graph.WorkflowId:N} {graph.Status} {Of(graph.Members)}",
         WorkflowDefinition workflow => $"{workflow.WorkflowId:N} append {workflow.IsAppend} {Of(workflow.Members.Select(m => $"{m.JobId:N} due {m.DueTime.UtcTicks}"))}",
+        GovernanceRecord record => $"{record with { Detail = null, RunAttributes = null! }} detail {Of(record.Detail)} attributes {Of(record.RunAttributes)}",
+        GovernanceRecordRow row => $"#{row.Sequence} at {Of(row.RecordedAt)} {Of(row.Record)}",
         IEnumerable items => "[" + string.Join(", ", items.Cast<object?>().Select(Of)) + "]",
         IFormattable formattable => formattable.ToString(null, CultureInfo.InvariantCulture),
         _ => value.ToString() ?? "",

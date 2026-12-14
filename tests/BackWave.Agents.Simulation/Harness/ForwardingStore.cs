@@ -9,8 +9,8 @@ namespace BackWave.Agents.Simulation.Harness;
 /// It declares every member, default ones too, so no call can skip a wrapper through an interface default.
 /// </summary>
 internal abstract class ForwardingStore<TInner>(TInner inner)
-    : IJobStore, IStateBlobStore, IRunIndexStore, ISignalInboxStore, IAgentControlStore
-    where TInner : class, IJobStore, IStateBlobStore, IRunIndexStore, ISignalInboxStore, IAgentControlStore
+    : IJobStore, IStateBlobStore, IRunIndexStore, ISignalInboxStore, IAgentControlStore, IGovernanceAuditStore
+    where TInner : class, IJobStore, IStateBlobStore, IRunIndexStore, ISignalInboxStore, IAgentControlStore, IGovernanceAuditStore
 {
     protected TInner Inner { get; } = inner;
 
@@ -177,6 +177,9 @@ internal abstract class ForwardingStore<TInner>(TInner inner)
     public virtual ValueTask<WaitDecision> HoldAsync(ControlHoldRequest request, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
         => Call(nameof(HoldAsync), [request, now, transaction], () => Inner.HoldAsync(request, now, transaction, cancellationToken));
 
+    public virtual ValueTask<SignalDenyResult> DenySignalAsync(Guid workflowId, Guid slotId, Guid signalId, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+        => Call(nameof(DenySignalAsync), [workflowId, slotId, signalId, now, transaction], () => Inner.DenySignalAsync(workflowId, slotId, signalId, now, transaction, cancellationToken));
+
     public virtual ValueTask<IReadOnlyList<RunHold>> FindControlHoldsAsync(Guid controlId, DateTimeOffset now, Guid? after, int limit, CancellationToken cancellationToken = default)
         => Call(nameof(FindControlHoldsAsync), [controlId, now, after, limit], () => Inner.FindControlHoldsAsync(controlId, now, after, limit, cancellationToken));
 
@@ -203,4 +206,40 @@ internal abstract class ForwardingStore<TInner>(TInner inner)
 
     public virtual ValueTask<int> DeleteOrphanedControlsAsync(CancellationToken cancellationToken = default)
         => Call(nameof(DeleteOrphanedControlsAsync), [], () => Inner.DeleteOrphanedControlsAsync(cancellationToken));
+
+    public virtual ValueTask<GovernanceWriteResult> RecordDecisionAsync(GovernanceRecord decision, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+        => Call(nameof(RecordDecisionAsync), [decision, now, transaction], () => Inner.RecordDecisionAsync(decision, now, transaction, cancellationToken));
+
+    public virtual ValueTask<IReadOnlyList<GovernanceWriteResult>> AppendGovernanceRecordsAsync(IReadOnlyList<GovernanceRecord> records, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+        => Call(nameof(AppendGovernanceRecordsAsync), [records, now, transaction], () => Inner.AppendGovernanceRecordsAsync(records, now, transaction, cancellationToken));
+
+    public virtual ValueTask<IReadOnlyList<GovernanceRecordRow>> ListGovernanceRecordsAsync(GovernanceRecordQuery query, CancellationToken cancellationToken = default)
+        => Call(nameof(ListGovernanceRecordsAsync), [query], () => Inner.ListGovernanceRecordsAsync(query, cancellationToken));
+
+    public virtual ValueTask<IReadOnlyList<GovernanceRecordRow>> ListOpenDispatchesAsync(Guid? executionId, long after, int limit, CancellationToken cancellationToken = default)
+        => Call(nameof(ListOpenDispatchesAsync), [executionId, after, limit], () => Inner.ListOpenDispatchesAsync(executionId, after, limit, cancellationToken));
+
+    public virtual ValueTask<GovernanceHoldPlaceResult> PlaceGovernanceHoldAsync(GovernanceHold hold, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+        => Call(nameof(PlaceGovernanceHoldAsync), [hold, now, transaction], () => Inner.PlaceGovernanceHoldAsync(hold, now, transaction, cancellationToken));
+
+    public virtual ValueTask<GovernanceHoldReleaseResult> ReleaseGovernanceHoldAsync(Guid holdId, string actor, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+        => Call(nameof(ReleaseGovernanceHoldAsync), [holdId, actor, now, transaction], () => Inner.ReleaseGovernanceHoldAsync(holdId, actor, now, transaction, cancellationToken));
+
+    public virtual ValueTask<GovernanceHoldRow?> GetGovernanceHoldAsync(Guid holdId, CancellationToken cancellationToken = default)
+        => Call(nameof(GetGovernanceHoldAsync), [holdId], () => Inner.GetGovernanceHoldAsync(holdId, cancellationToken));
+
+    public virtual ValueTask<int> PurgeGovernanceRecordsAsync(DateTimeOffset cutoff, int maxRecords, CancellationToken cancellationToken = default)
+        => Call(nameof(PurgeGovernanceRecordsAsync), [cutoff, maxRecords], () => Inner.PurgeGovernanceRecordsAsync(cutoff, maxRecords, cancellationToken));
+
+    public virtual ValueTask<GovernanceExportClaim> ClaimGovernanceExportAsync(GovernanceExportClaimRequest request, CancellationToken cancellationToken = default)
+        => Call(nameof(ClaimGovernanceExportAsync), [request], () => Inner.ClaimGovernanceExportAsync(request, cancellationToken));
+
+    public virtual ValueTask<GovernanceExportReportResult> ReportGovernanceExportAsync(string exporterId, string workerId, long exportedThrough, DateTimeOffset now, CancellationToken cancellationToken = default)
+        => Call(nameof(ReportGovernanceExportAsync), [exporterId, workerId, exportedThrough, now], () => Inner.ReportGovernanceExportAsync(exporterId, workerId, exportedThrough, now, cancellationToken));
+
+    public virtual ValueTask<IReadOnlyList<GovernanceExporterRow>> ListGovernanceExportersAsync(CancellationToken cancellationToken = default)
+        => Call(nameof(ListGovernanceExportersAsync), [], () => Inner.ListGovernanceExportersAsync(cancellationToken));
+
+    public virtual ValueTask<bool> RemoveGovernanceExporterAsync(string exporterId, CancellationToken cancellationToken = default)
+        => Call(nameof(RemoveGovernanceExporterAsync), [exporterId], () => Inner.RemoveGovernanceExporterAsync(exporterId, cancellationToken));
 }
