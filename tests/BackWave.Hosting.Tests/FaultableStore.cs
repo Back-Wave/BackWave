@@ -22,7 +22,7 @@ public sealed class CancelledCommandException() : DbException("Operation cancell
 public sealed class TerminalStoreException(string operation) : DbException($"forced terminal store fault ({operation})");
 
 /// <summary>Wraps the In-Memory Store to force invariant violations on demand.</summary>
-public sealed class FaultableStore(IJobStore inner) : IJobStore, IWakeUpHintSource
+public sealed class FaultableStore(IJobStore inner) : IJobStore, IWakeUpHintSource, IStoreFaultClassifier
 {
     private readonly TaskCompletionSource _subscribed = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private Action<string>? _onHint;
@@ -71,6 +71,12 @@ public sealed class FaultableStore(IJobStore inner) : IJobStore, IWakeUpHintSour
     /// </summary>
     public bool ParkedCallFaultIsTransient { get; set; }
 
+    /// <summary>
+    /// A parked call throws <see cref="OperationCanceledException"/> with a <see cref="TransientStoreException"/>
+    /// as its inner exception, as the SQLite adapter does for a busy wait the stop cuts short.
+    /// </summary>
+    public bool ParkedCallFaultIsCancellationOverTransient { get; set; }
+
     private readonly TaskCompletionSource _parkedCallEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     private readonly TaskCompletionSource _parkedCallFaulted = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -83,11 +89,28 @@ public sealed class FaultableStore(IJobStore inner) : IJobStore, IWakeUpHintSour
 
     private bool Parks(string operation) => ParkedOperation == operation;
 
+    // Walks the inner exceptions, as the SQLite adapter's classifier does.
+    public bool IsTransientFault(Exception exception)
+    {
+        for (var current = exception; current is not null; current = current.InnerException)
+        {
+            if (current is TransientStoreException)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private async Task<T> FaultOnCancellationAsync<T>(CancellationToken cancellationToken)
     {
         _parkedCallEntered.TrySetResult();
         await Task.Delay(Timeout.Infinite, cancellationToken).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         _parkedCallFaulted.TrySetResult();
+        if (ParkedCallFaultIsCancellationOverTransient)
+        {
+            throw new OperationCanceledException("cut short", new TransientStoreException(), cancellationToken);
+        }
         throw ParkedCallFaultIsTransient ? new TransientStoreException() : new CancelledCommandException();
     }
 

@@ -648,6 +648,61 @@ public class FailStopTriggerTests
         AssertStoppedCleanly(app, logs, halted, store);
     }
 
+    [Theory]
+    [InlineData("purge terminal")]
+    [InlineData("expire leases")]
+    [InlineData("heartbeat")]
+    public async Task AStopThatCutsAStoreCallShort_IsACleanStop_EvenWhenTheCancellationWrapsATransientFault(
+        string operation)
+    {
+        var store = new FaultableStore(new InMemoryJobStore())
+        {
+            ParkedOperation = operation,
+            ParkedCallFaultIsCancellationOverTransient = true,
+        };
+        var logs = new CapturingLoggerProvider();
+        using var halted = new HaltedPumpRecorder("workers");
+        var group = Group("workers") with { HeartbeatInterval = TimeSpan.FromMilliseconds(50) };
+
+        await using var app = BuildHost(store, logs, group);
+        await app.StartAsync();
+        await app.Services.GetRequiredService<BackWaveClient>()
+            .EnqueueAsync(new ParkedJob("parked"), dueTime: DateTimeOffset.UtcNow);
+        await store.ParkedCallEntered.WaitAsync(TestTimeout);
+        await app.StopAsync();
+
+        AssertStoppedCleanly(app, logs, halted, store);
+        Assert.Empty(app.Services.GetRequiredService<BackWaveHealth>().DegradedGroups);
+    }
+
+    [Fact]
+    public async Task AStopThatCutsAClaimShort_WhileThePumpIsBusy_IsACleanStop_EvenWhenTheCancellationWrapsATransientFault()
+    {
+        var store = new FaultableStore(new InMemoryJobStore())
+        {
+            ParkedOperation = "claim",
+            ParkedCallFaultIsCancellationOverTransient = true,
+        };
+        var logs = new CapturingLoggerProvider();
+        using var halted = new HaltedPumpRecorder("workers");
+        var group = Group("workers") with { MaintenanceInterval = TimeSpan.Zero };
+
+        await using var app = BuildHost(store, logs, group);
+        await app.StartAsync();
+        await store.ParkedCallEntered.WaitAsync(TestTimeout);
+
+        store.HoldScheduleLists = true;
+        await store.HeldScheduleListEntered.WaitAsync(TestTimeout);
+        var stopping = app.StopAsync();
+        await store.ParkedCallFaulted.WaitAsync(TestTimeout);
+        await Task.Delay(100);
+        store.ReleaseScheduleLists();
+        await stopping.WaitAsync(TestTimeout);
+
+        AssertStoppedCleanly(app, logs, halted, store);
+        Assert.Empty(app.Services.GetRequiredService<BackWaveHealth>().DegradedGroups);
+    }
+
     [Fact]
     public async Task AStopThatCutsAStoreCallShort_LogsTheProviderFault_AtDebug()
     {
