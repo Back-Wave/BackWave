@@ -261,9 +261,9 @@ internal sealed class WorkerGroupService(
     }
 
     // <summary>
-    // The store fault raised after the stop cancelled the call that raised it. SqlClient reports a command
-    // cut short this way as a SqlException, not as an OperationCanceledException, so only the token tells
-    // it apart from a fault. Written and read on the pump loop alone.
+    // The store fault raised after the stop cancelled the call that raised it. A store may report a call cut
+    // short as a provider error, not as an OperationCanceledException, so only the token tells it apart from
+    // a fault. Written and read on the pump loop alone.
     // </summary>
     private Exception? _cutStoreFault;
 
@@ -287,6 +287,7 @@ internal sealed class WorkerGroupService(
             if (ending.FromStore)
             {
                 _storeFault = fault.SourceException;
+                _cutStoreFault = ending.CutShort ? fault.SourceException : null;
             }
             fault.Throw();
         }
@@ -507,6 +508,7 @@ internal sealed class WorkerGroupService(
                 catch (Exception exception) when (
                     exception is not OperationCanceledException && ReferenceEquals(exception, _cutStoreFault))
                 {
+                    HostingLog.StopCutStoreCallShort(logger, options.Name, exception);
                     throw new OperationCanceledException("The stop cut a store call short.", exception, stoppingToken);
                 }
                 catch (Exception exception) when (IsTransientStoreFault(exception))
