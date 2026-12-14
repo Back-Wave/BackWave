@@ -39,8 +39,8 @@ internal sealed partial class AgentSlotRunner
     /// charged at its bound by the sweep; an attempt cancelled, or failing to create the effect's handler, before
     /// the dispatch releases it. A Hard budget denies an effect with no bound. A budget with too little
     /// left records Held and holds the run until the budget changes. After the dispatch, the reservation settles
-    /// at what the dispatch reported, before the Outcome record; a settle that frees budget resumes the runs
-    /// that budget holds.
+    /// at what the dispatch reported, before the Outcome record; a settle or a release that frees budget resumes
+    /// the runs that budget holds.
     /// </para>
     /// </summary>
     private async ValueTask GovernAsync(
@@ -192,7 +192,11 @@ internal sealed partial class AgentSlotRunner
                 }
                 catch when (spend is not null)
                 {
-                    await budgets.ReleaseAsync(decision.RecordId, cancellationToken: CancellationToken.None).ConfigureAwait(false);
+                    if (await budgets.ReleaseAsync(decision.RecordId, cancellationToken: CancellationToken.None).ConfigureAwait(false) == BudgetCloseResult.Closed
+                        && bound > 0)
+                    {
+                        await ResumeHeldAsync(store, lines, clock, CancellationToken.None).ConfigureAwait(false);
+                    }
                     throw;
                 }
                 var (result, actual, unreadable) = await registration.DispatchAsync(
