@@ -199,7 +199,7 @@ internal sealed partial class AgentSlotRunner
                     if (await budgets.ReleaseAsync(decision.RecordId, cancellationToken: CancellationToken.None).ConfigureAwait(false) == BudgetCloseResult.Closed
                         && bound > 0)
                     {
-                        await ResumeHeldAsync(store, seed.RunId, [.. lines.Where(l => l.Mode == BudgetMode.Hard)], clock, CancellationToken.None).ConfigureAwait(false);
+                        await ResumeHeldOnHardAsync(store, seed.RunId, lines, clock, CancellationToken.None).ConfigureAwait(false);
                     }
                     throw;
                 }
@@ -390,6 +390,26 @@ internal sealed partial class AgentSlotRunner
         {
             AgentLog.BudgetResumeFailed(logger, exception, runId);
         }
+    }
+
+    /// <summary>
+    /// <see cref="ResumeHeldAsync"/> for the budgets of <paramref name="lines"/> whose stored mode is Hard. A failed
+    /// read is logged and resumes none.
+    /// </summary>
+    private async ValueTask ResumeHeldOnHardAsync(IJobStore store, Guid runId, IReadOnlyList<NewBudget> lines, TimeProvider clock, CancellationToken cancellationToken)
+    {
+        IReadOnlyList<BudgetRow> rows;
+        try
+        {
+            rows = await ((IBudgetStore)store).GetBudgetsAsync([.. lines.Select(l => l.BudgetKey)], cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception exception)
+        {
+            AgentLog.BudgetResumeFailed(logger, exception, runId);
+            return;
+        }
+        var hard = rows.Where(r => r.Mode == BudgetMode.Hard).Select(r => r.BudgetKey).ToHashSet(StringComparer.Ordinal);
+        await ResumeHeldAsync(store, runId, [.. lines.Where(l => hard.Contains(l.BudgetKey))], clock, cancellationToken).ConfigureAwait(false);
     }
 
     private static EffectRequest Request(
