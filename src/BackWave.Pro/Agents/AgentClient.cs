@@ -245,6 +245,12 @@ internal sealed class AgentClient(
         TState state, AgentStartOptions? options = null, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
         where TAgent : IAgent<TState>
     {
+        if (transaction is not null && !store.SupportsTransactionalEnqueue)
+        {
+            throw new NotSupportedException(
+                "This storage adapter does not support Transactional Enqueue " +
+                "(SupportsTransactionalEnqueue is false); start the run without a transaction instead.");
+        }
         var agent = catalog.Find<TAgent, TState>();
         if (!AgentCatalog.HasCapabilities(store))
         {
