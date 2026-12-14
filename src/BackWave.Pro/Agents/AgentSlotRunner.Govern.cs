@@ -37,7 +37,8 @@ internal sealed partial class AgentSlotRunner
     /// An allowed effect that spends reserves its bound on every budget the run draws on, in the transaction that
     /// records the Allow, so a retry reserves again for its own attempt and a dead attempt's reservation is
     /// charged at its bound by the sweep; an attempt cancelled, or failing to create the effect's handler, before
-    /// the dispatch releases it. A Hard budget denies an effect with no bound. A budget with too little
+    /// the dispatch releases it. A Hard budget denies an effect with no bound, and every budget denies one whose
+    /// bound selector throws or reads a negative value. A budget with too little
     /// left records Held and holds the run until the budget changes. After the dispatch, the reservation settles
     /// at what the dispatch reported, before the Outcome record; a settle or a release that frees budget resumes
     /// the runs that budget holds.
@@ -69,7 +70,7 @@ internal sealed partial class AgentSlotRunner
         }
 
         var spend = parsed is null ? null : registration!.Spend;
-        var bound = spend?.Bound(parsed!.Effect);
+        var (bound, unreadableBound) = spend?.BoundOf(parsed!.Effect) ?? default;
         var lines = spend is null ? [] : BudgetRules.Lines(seed, slot.WorkflowId, spend.Unit, slot.Agent.RunBudgets, catalog.Governance.Budgets, Ancestors(seed));
         PolicyVerdict verdict;
         GovernanceRecord decision;
@@ -97,6 +98,10 @@ internal sealed partial class AgentSlotRunner
                 external,
                 actionHash,
                 approval));
+            if (verdict.Decision == GovernanceDecision.Allow && unreadableBound is not null)
+            {
+                verdict = BudgetRules.BoundUnreadable(verdict, govern.Effect, unreadableBound);
+            }
             decision = AgentGovernance.EffectDecision(
                 seed, slot.WorkflowId, context.JobId, context.Attempt, govern.ActionId, govern.Effect, actionHash, controls.Epoch, verdict,
                 store.Bounds.MaxGovernanceDetailBytes);
@@ -337,7 +342,7 @@ internal sealed partial class AgentSlotRunner
            && registration.Parse(govern.Parameters, agent) is EffectParse.Parsed parsed
             ? BudgetFits(
                 (IBudgetStore)store, BudgetRules.Lines(seed, workflowId, spend.Unit, agent.RunBudgets, catalog.Governance.Budgets, Ancestors(seed)),
-                spend.Bound(parsed.Effect))
+                spend.BoundOf(parsed.Effect).Bound)
             : null;
 
     /// <summary>The runs above <paramref name="seed"/>'s run, whose budgets its spend draws on too.</summary>
