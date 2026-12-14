@@ -1165,11 +1165,15 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
         CROSS JOIN LATERAL (SELECT d.cancel_cause IS NOT NULL AND j.cancel_requested AS cancels) c
         """;
 
+    // The lock leaves out the fence's lease_expiry check, so it also locks a row whose lease has lapsed at
+    // @now. The same worker's heartbeat, stamped with an earlier instant, can renew such a row before the
+    // write, and the write then matches it. With the lock, every row the write matches is a row this
+    // command holds, so the cancel_requested the write reads is the row's latest.
     private const string LockOutcomeRows =
         $"""
         SELECT count(*) FROM (
             SELECT 1 FROM backwave.jobs j, {OutcomeRows}
-            WHERE {OutcomeFence}
+            WHERE j.job_id = d.job_id AND j.state = 2 AND j.lease_owner = d.worker AND j.attempt = d.attempt
             ORDER BY j.job_id
             FOR NO KEY UPDATE OF j
         ) locked

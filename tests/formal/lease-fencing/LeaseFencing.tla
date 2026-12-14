@@ -336,15 +336,17 @@ ClaimCommit(s) ==
        1166-1174, 1178-1194 (OutcomeCommandSql; ReportOutcomesUntracedAsync
        from 970 runs it as one implicit transaction, 1079, or inside a
        transaction, 1196):
-       SELECT ... FROM jobs j, unnest(...) d WHERE <fence> ORDER BY j.job_id
-         FOR NO KEY UPDATE OF j;
+       SELECT ... FROM jobs j, unnest(...) d WHERE <fence without
+         lease_expiry > @now> ORDER BY j.job_id FOR NO KEY UPDATE OF j;
        WITH d AS (SELECT ... j.cancel_requested ... FROM unnest(...)
                   JOIN jobs j), gate AS (...),
          written AS (UPDATE jobs j ... FROM d, gate
                      WHERE NOT gate.gated AND <fence>), <transitions> ...
-       Lock = the waiting lock with the EvalPlanQual re-check of the fence;
-       a row that fails it stays unlocked and the command goes on. The
-       model leaves such a row unlocked, which only allows more orders.
+       Lock = the waiting lock with the EvalPlanQual re-check of its
+       predicate; a row that fails it stays unlocked and the command goes
+       on. The model leaves such a row unlocked, which only allows more
+       orders. The lock takes a row whose lease has lapsed at @now too, so
+       every row the write matches is one the command holds.
        Commit = the UPDATE on a snapshot taken after the locks, its fence
        on the latest row, and the commit. The transaction form commits
        after the output, tag, and latch statements, which the model does
@@ -371,10 +373,14 @@ ClaimCommit(s) ==
    locks. The SQL Server batch reads it in the U-locked fence read
    (1016-1029). The Oracle batch reads it in its FOR UPDATE read, and the
    C# verdict sends a Failure row read with the flag set to the MERGE as
-   Cancelled (1084-1086, 1116-1118). In the model every row the batch writes is
-   locked from that read to the write, because one worker has one session.
-   So the value is that of the latest committed row when the write runs,
-   which ReportCommit passes to ApplyOutcome. The mutant
+   Cancelled (1084-1086, 1116-1118). Every row the batch writes is locked
+   from that read to the write. On Postgres this holds because the lock
+   statement leaves out the expiry check: a row that lapsed at the lock and
+   is renewed before the write by the same worker's heartbeat on another
+   connection is locked too. The model has one session per worker, so it
+   cannot reach that renewal; PostgresOutcomeHeartbeatCancelRaceTests runs
+   it on a real database. So the value is that of the latest committed row
+   when the write runs, which ReportCommit passes to ApplyOutcome. The mutant
    BatchCancelBeforeLock reads the flag in ReportRead, a read without a row
    lock before ReportLock, so a cancel can commit between the read and the
    lock. *)
@@ -440,9 +446,12 @@ ReportRead(s) ==
 
 ReportLockRow(s, j, a, kind, at, cancelSeen) ==
     LET w == WorkerOf(s)
-        locks == IF Adapter = "Oracle"
-                 THEN row[j].state = Leased /\ Unlapsed(row[j], at)
-                 ELSE Fence(row[j], w, a, at)
+        locks == CASE Adapter = "Oracle" -> row[j].state = Leased /\ Unlapsed(row[j], at)
+                   [] Adapter = "Postgres" ->
+                        /\ row[j].state = Leased
+                        /\ row[j].owner = w
+                        /\ (row[j].attempt = a \/ Has("OwnerOnlyFence"))
+                   [] OTHER -> Fence(row[j], w, a, at)
     IN /\ lockOf[j] = NoSession
        /\ IF locks \/ Adapter = "Postgres"
             THEN /\ lockOf' = IF locks THEN [lockOf EXCEPT ![j] = s] ELSE lockOf
