@@ -250,6 +250,51 @@ public sealed class AgentChildRunTests
         Assert.Equal(["ward-0-40"], host.Ledger.Refunds.Values.Select(r => r.OrderId));
     }
 
+    [Fact]
+    public async Task AChildsReleaseOnItsParentsHardRunBudget_ResumesTheRunHeldOnIt()
+    {
+        var host = new AgentTestHost(
+            governance: g =>
+            {
+                AgentTestHost.DefaultGovernance(g);
+                g.Spend<IssueRefund, RefundReceipt>(Cents, e => (long)(e.Amount * 100), r => (long)(r.Amount * 100));
+            },
+            agentOptions: (type, options) =>
+            {
+                if (type == typeof(GuardianAgent))
+                {
+                    options.Budget(Cents, BudgetMode.Hard, 5_000);
+                }
+            });
+        var guardian = await host.Agents.StartAsync<GuardianAgent, GuardianState>(new GuardianState("refund"), Acme);
+        AgentRun? whileReserved = null;
+        host.Ledger.CreateFailuresLeft = 1;
+        host.Ledger.BeforeCreate = () =>
+        {
+            host.Ledger.BeforeCreate = null;
+            var ward = Assert.Single(DescendantsAsync(host, guardian).GetAwaiter().GetResult());
+            var leased = host.SlotsAsync(ward).GetAwaiter().GetResult().Single(j => j.State == JobState.Leased);
+            var lapsed = host.Harness.Now + AgentTestHost.LeaseDuration + TimeSpan.FromMinutes(1);
+            host.Harness.Store.ExpireLeasesAsync(lapsed, 1, ["default"], Core.RetryPolicy.Default.ToDisposition()).AsTask().GetAwaiter().GetResult();
+            var retryAt = host.Harness.Store.GetJobAsync(leased.JobId).AsTask().GetAwaiter().GetResult()!.DueTime;
+            var watch = Assert.Single(host.Harness.Store.ClaimAsync(
+                new ClaimRequest("watch-worker", ["default"], 1, AgentTestHost.LeaseDuration, retryAt)).AsTask().GetAwaiter().GetResult());
+            Assert.Equal("agent-child-watch", watch.WireName);
+            var retry = host.RunAttemptWithoutOutcomeAsync("retry-worker", new ManualClock { Now = retryAt }, claimAt: retryAt).GetAwaiter().GetResult();
+            Assert.Equal(leased.JobId, retry.Job.JobId);
+            Assert.Equal(OutcomeResult.Applied, host.Harness.Store.ReportOutcomeAsync(
+                retry.Job.JobId, retry.WorkerId, retry.Job.Attempt, new JobOutcome.Success(), retryAt, output: retry.Output).AsTask().GetAwaiter().GetResult());
+            whileReserved = RunAsync(host, ward).GetAwaiter().GetResult();
+        };
+
+        await host.DrainAsync();
+
+        Assert.Equal(AgentWaitReason.BudgetExhausted, whileReserved!.Wait?.Reason);
+        var done = await RunAsync(host, guardian);
+        Assert.Equal((AgentRunStatus.Completed, "completed refunded 40"), (done.Status, OutcomeOf(done)));
+        Assert.Equal(4_000, done.Totals.Spend[Cents]);
+    }
+
     private static async Task<IReadOnlyList<JobRecord>> LiveWatchesAsync(AgentTestHost host)
         => [.. (await host.Harness.Store.ListJobsAsync(new JobQuery { WireName = "agent-child-watch" })).Where(j => !j.State.IsTerminal())];
 

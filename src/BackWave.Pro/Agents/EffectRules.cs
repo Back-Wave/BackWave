@@ -34,7 +34,7 @@ internal sealed record EffectProblem(string Code, string Reason);
 /// <param name="Effect">The proposed effect's name.</param>
 /// <param name="Controls">What the active controls decide at dispatch.</param>
 /// <param name="Hold">The control that holds the run at dispatch, or null.</param>
-/// <param name="Problem">Why the proposal cannot be evaluated, or null when it parsed.</param>
+/// <param name="Problem">Why the proposal cannot be evaluated: it did not parse, or its bound cannot be read. Null when neither.</param>
 /// <param name="Required">The capabilities the effect requires.</param>
 /// <param name="Declared">
 /// The capabilities the run may use (<see cref="Delegation.Grants"/>): those its agent and the agent of every run

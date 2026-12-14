@@ -327,6 +327,77 @@ public sealed class AgentBudgetTests
     }
 
     [Fact]
+    public async Task AReleaseThatFreesBudget_ResumesTheRunItHeld()
+    {
+        var host = new AgentTestHost(governance: Spending(budgets: g => g.Budget(AgentBudgetScope.Global, Cents, BudgetMode.Hard, 6_000)));
+        var released = await host.Agents.StartAsync<RefundAgent, RefundState>(Refund40);
+        var held = await host.Agents.StartAsync<RefundAgent, RefundState>(new RefundState("order-8", 30m));
+        await RunSlotAsync(host, "propose-worker", released);
+        await RunSlotAsync(host, "propose-worker", held);
+        AgentRun? whileReserved = null;
+        host.Ledger.CreateFailuresLeft = 1;
+        host.Ledger.BeforeCreate = () =>
+        {
+            host.Ledger.BeforeCreate = null;
+            RunSlotAsync(host, "held-worker", held).GetAwaiter().GetResult();
+            whileReserved = host.Agents.GetRunAsync(held).AsTask().GetAwaiter().GetResult();
+        };
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => host.RunAttemptWithoutOutcomeAsync("releasing-worker"));
+        await host.Harness.RunDueAsync();
+
+        Assert.Equal(AgentWaitReason.BudgetExhausted, whileReserved!.Wait!.Reason);
+        Assert.Equal("succeeded refund-1", OutcomeOf((await host.Agents.GetRunAsync(held))!));
+        var budget = (await BudgetAsync(host, BudgetRules.Key("$all", "*", Cents)))!;
+        Assert.Equal((3_000L, 0L), (budget.Consumed, budget.Reserved));
+    }
+
+    [Fact]
+    public async Task ARunHeldOnOneBudget_ThatASettleFreesBeforeItsHoldIsWritten_HoldsOnTheNextBudgetThatBlocksIt_AndItsRaiseResumesIt()
+    {
+        var host = new AgentTestHost(
+            gates: AllowBudgets,
+            governance: Spending(padding: 1_000, budgets: g => g.Budget(AgentBudgetScope.Global, Cents, BudgetMode.Hard, 6_000)),
+            agentOptions: ForRefunder(o => o.Budget(Cents, BudgetMode.Hard, 3_000)));
+        var settled = await host.Agents.StartAsync<RefundAgent, RefundState>(new RefundState("order-7", 10m));
+        var held = await host.Agents.StartAsync<RefundAgent, RefundState>(Refund40 with { Order = "order-8" });
+        await RunSlotAsync(host, "propose-worker", settled);
+        await RunSlotAsync(host, "propose-worker", held);
+        using var dispatched = new SemaphoreSlim(0);
+        using var settle = new SemaphoreSlim(0);
+        host.Ledger.AfterRefund = () =>
+        {
+            host.Ledger.AfterRefund = null;
+            dispatched.Release();
+            settle.Wait();
+        };
+        var settling = Task.Run(() => RunSlotAsync(host, "settle-worker", settled));
+        await dispatched.WaitAsync();
+        var holding = new AgentHoldTests.HookedHoldStore(host.Harness.Store)
+        {
+            AroundHold = async hold =>
+            {
+                settle.Release();
+                await settling;
+                return await hold();
+            },
+        };
+
+        var attempt = await host.RunAttemptWithoutOutcomeAsync("held-worker", store: holding);
+        Assert.Equal(OutcomeResult.Applied, await host.Harness.Store.ReportOutcomeAsync(
+            attempt.Job.JobId, "held-worker", attempt.Job.Attempt, new JobOutcome.Success(), host.Harness.Now, output: attempt.Output));
+        await host.DrainAsync();
+
+        Assert.Equal(AgentWaitReason.BudgetExhausted, (await host.Agents.GetRunAsync(held))!.Wait!.Reason);
+        Assert.Equal(2, (await RecordsAsync(host, held, GovernanceRecordKind.EffectDecision)).Count(d => d.Decision == GovernanceDecision.Held));
+
+        await host.Operator.SetBudgetAsync(Request(AgentBudgetScope.Run(held)));
+        await host.DrainAsync();
+
+        Assert.Equal("succeeded refund-2", OutcomeOf((await host.Agents.GetRunAsync(held))!));
+    }
+
+    [Fact]
     public async Task AJoinHeldAtItsStart_CountsItsBranchesOnce_WhenTheLiftResumesIt()
     {
         var entropy = new FixedEntropy();
@@ -369,6 +440,137 @@ public sealed class AgentBudgetTests
         Assert.Equal(5_000, run.Totals.Spend[Cents]);
         var unreadable = Assert.Single(await RecordsAsync(host, runId, GovernanceRecordKind.BudgetEvent));
         Assert.Equal("actual-unreadable", unreadable.ReasonCode);
+    }
+
+    public static TheoryData<string, Func<IssueRefund, long?>> UnreadableBounds => new()
+    {
+        { "throws", _ => throw new InvalidCastException("not a refund") },
+        { "negative", _ => -1 },
+    };
+
+    [Theory]
+    [MemberData(nameof(UnreadableBounds))]
+    public async Task ABoundThatCannotBeRead_DeniesTheEffectOnce_AndDispatchesNothing(string _, Func<IssueRefund, long?> bound)
+    {
+        var host = new AgentTestHost(governance: Spending(bound: bound), agentOptions: ForRefunder(o => o.Budget(Cents, BudgetMode.Soft, 10_000)));
+
+        var runId = await host.Agents.StartAsync<RefundAgent, RefundState>(Refund40);
+        await host.DrainAsync();
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Completed, run.Status);
+        Assert.StartsWith("denied: ", OutcomeOf(run));
+        Assert.Empty(host.Ledger.Calls);
+        var decision = Assert.Single(await RecordsAsync(host, runId, GovernanceRecordKind.EffectDecision));
+        Assert.Equal((GovernanceDecision.Deny, "budget-bound-unreadable"), (decision.Decision!.Value, decision.ReasonCode!));
+        var budget = (await BudgetAsync(host, BudgetRules.RunKey(runId, Cents)))!;
+        Assert.Equal((0L, 0L), (budget.Consumed, budget.Reserved));
+    }
+
+    [Theory]
+    [MemberData(nameof(UnreadableBounds))]
+    public async Task AnEffectThatNeedsAnApproval_AndWhoseBoundCannotBeRead_IsDeniedBeforeAnyoneIsAsked(string _, Func<IssueRefund, long?> bound)
+    {
+        var host = new AgentTestHost(governance: g => g
+            .Effect<IssueRefund, RefundReceipt, RefundHandler>()
+            .Policy<IssueRefund>("refund-limit", r => r.Approver is not null ? PolicyDecision.Allow : PolicyDecision.RequireApproval("every refund needs one"))
+            .Spend<IssueRefund, RefundReceipt>(Cents, bound, r => CentsOf(r.Amount)));
+
+        var runId = await host.Agents.StartAsync<RefundAgent, RefundState>(Refund500);
+        await host.DrainAsync();
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Completed, run.Status);
+        Assert.StartsWith("denied: ", OutcomeOf(run));
+        var decision = Assert.Single(await RecordsAsync(host, runId, GovernanceRecordKind.EffectDecision));
+        Assert.Equal((GovernanceDecision.Deny, "budget-bound-unreadable"), (decision.Decision!.Value, decision.ReasonCode!));
+    }
+
+    [Fact]
+    public async Task AReleaseWhoseWakeupFails_StillThrowsTheErrorThatEndedTheAttempt()
+    {
+        var host = new AgentTestHost(governance: Spending(budgets: g => g.Budget(AgentBudgetScope.Global, Cents, BudgetMode.Hard, 6_000)));
+        var runId = await host.Agents.StartAsync<RefundAgent, RefundState>(Refund40);
+        await RunSlotAsync(host, "propose-worker", runId);
+        host.Ledger.CreateFailuresLeft = 1;
+        var failingScans = new AgentHoldTests.HookedHoldStore(host.Harness.Store) { FailHoldScans = true };
+
+        var thrown = await Assert.ThrowsAsync<InvalidOperationException>(() => host.RunAttemptWithoutOutcomeAsync("releasing-worker", store: failingScans));
+
+        Assert.Equal("The refund handler could not be created.", thrown.Message);
+        var budget = (await BudgetAsync(host, BudgetRules.Key("$all", "*", Cents)))!;
+        Assert.Equal((0L, 0L), (budget.Consumed, budget.Reserved));
+    }
+
+    [Fact]
+    public async Task ASettleWhoseWakeupFails_StillCompletesTheDispatchedStep()
+    {
+        var host = new AgentTestHost(governance: Spending(padding: 2_000, budgets: g => g.Budget(AgentBudgetScope.Global, Cents, BudgetMode.Hard, 10_000)));
+        var runId = await host.Agents.StartAsync<RefundAgent, RefundState>(Refund40);
+        await RunSlotAsync(host, "propose-worker", runId);
+        var failingScans = new AgentHoldTests.HookedHoldStore(host.Harness.Store) { FailHoldScans = true };
+
+        var attempt = await host.RunAttemptWithoutOutcomeAsync("settling-worker", store: failingScans);
+        Assert.Equal(OutcomeResult.Applied, await host.Harness.Store.ReportOutcomeAsync(
+            attempt.Job.JobId, "settling-worker", attempt.Job.Attempt, new JobOutcome.Success(), host.Harness.Now, output: attempt.Output));
+        await host.DrainAsync();
+
+        Assert.Equal("succeeded refund-1", OutcomeOf((await host.Agents.GetRunAsync(runId))!));
+        Assert.Single(host.Ledger.Calls);
+    }
+
+    [Fact]
+    public async Task AReleaseOnASoftBudget_DoesNotWakeTheRunItHolds_AsAReleaseNeverLowersWhatItConsumed()
+    {
+        var host = new AgentTestHost(governance: Spending(budgets: g => g.Budget(AgentBudgetScope.Global, Cents, BudgetMode.Soft, 6_000)));
+        var released = await host.Agents.StartAsync<RefundAgent, RefundState>(Refund40);
+        var spender = await host.Agents.StartAsync<RefundAgent, RefundState>(new RefundState("order-8", 60m));
+        var held = await host.Agents.StartAsync<RefundAgent, RefundState>(new RefundState("order-9", 40m));
+        await RunSlotAsync(host, "propose-worker", released);
+        await RunSlotAsync(host, "propose-worker", spender);
+        await RunSlotAsync(host, "propose-worker", held);
+        host.Ledger.BeforeCreate = () =>
+        {
+            host.Ledger.BeforeCreate = null;
+            RunSlotAsync(host, "spending-worker", spender).GetAwaiter().GetResult();
+            RunSlotAsync(host, "held-worker", held).GetAwaiter().GetResult();
+            host.Ledger.CreateFailuresLeft = 1;
+        };
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => host.RunAttemptWithoutOutcomeAsync("releasing-worker"));
+        await host.Harness.RunDueAsync();
+
+        Assert.Equal(AgentWaitReason.BudgetExhausted, (await host.Agents.GetRunAsync(held))!.Wait!.Reason);
+        Assert.Equal(1, (await RecordsAsync(host, held, GovernanceRecordKind.EffectDecision)).Count(d => d.Decision == GovernanceDecision.Held));
+        var budget = (await BudgetAsync(host, BudgetRules.Key("$all", "*", Cents)))!;
+        Assert.Equal((6_000L, 0L), (budget.Consumed, budget.Reserved));
+    }
+
+    [Fact]
+    public async Task AReleaseOnABudgetDeclaredSoftThatAnOperatorSetHard_WakesTheRunItHolds()
+    {
+        var host = new AgentTestHost(
+            gates: AllowBudgets,
+            governance: Spending(budgets: g => g.Budget(AgentBudgetScope.Global, Cents, BudgetMode.Soft, 6_000)));
+        Assert.Equal(AgentBudgetSetResult.Created, await host.Operator.SetBudgetAsync(Request(AgentBudgetScope.Global, limit: 6_000)));
+        await host.DrainAsync();
+        var released = await host.Agents.StartAsync<RefundAgent, RefundState>(Refund40);
+        var held = await host.Agents.StartAsync<RefundAgent, RefundState>(Refund40 with { Order = "order-9" });
+        await RunSlotAsync(host, "propose-worker", released);
+        await RunSlotAsync(host, "propose-worker", held);
+        host.Ledger.BeforeCreate = () =>
+        {
+            host.Ledger.BeforeCreate = null;
+            RunSlotAsync(host, "held-worker", held).GetAwaiter().GetResult();
+            host.Ledger.CreateFailuresLeft = 1;
+        };
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => host.RunAttemptWithoutOutcomeAsync("releasing-worker"));
+        Assert.Equal(AgentWaitReason.BudgetExhausted, (await host.Agents.GetRunAsync(held))!.Wait!.Reason);
+        await host.Harness.RunDueAsync();
+
+        Assert.Null((await host.Agents.GetRunAsync(held))!.Wait);
+        Assert.Equal(1, (await RecordsAsync(host, held, GovernanceRecordKind.EffectDecision)).Count(d => d.Decision == GovernanceDecision.Held));
     }
 
     [Fact]

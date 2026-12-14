@@ -51,4 +51,8 @@ internal static partial class AgentLog
     [LoggerMessage(EventId = 3111, Level = LogLevel.Warning,
         Message = "BackWave Agents run {RunId} dispatched effect '{Effect}', and what it spent could not be read, so it was charged its bound. {Reason}")]
     internal static partial void ActualUnreadable(ILogger logger, Guid runId, string effect, string reason);
+
+    [LoggerMessage(EventId = 3112, Level = LogLevel.Warning,
+        Message = "BackWave Agents run {RunId} freed budget but could not resume the runs that budget holds; they resume at its next settle or change.")]
+    internal static partial void BudgetResumeFailed(ILogger logger, Exception exception, Guid runId);
 }

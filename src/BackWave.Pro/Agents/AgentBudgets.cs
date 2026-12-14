@@ -150,6 +150,24 @@ internal sealed record ScopedBudget(AgentBudgetScope Scope, string Unit, BudgetM
 internal sealed record EffectSpend(string Unit, Func<object, long?> Bound, Func<object, long?> Actual)
 {
     /// <summary>
+    /// The most a dispatch of <paramref name="effect"/> can spend, or, when the selector throws or reads a
+    /// negative value, no bound and why, so the effect is denied.
+    /// </summary>
+    public (long? Bound, string? Unreadable) BoundOf(object effect)
+    {
+        long? bound;
+        try
+        {
+            bound = Bound(effect);
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            return (null, $"Its bound selector threw {exception.GetType().Name}: {exception.Message}");
+        }
+        return bound < 0 ? (null, $"Its bound selector read {bound} {Unit}, and a bound is 0 or more.") : (bound, null);
+    }
+
+    /// <summary>
     /// What a dispatch that returned <paramref name="result"/> spent, or, when the selector throws or reads a
     /// negative value, no actual and why, so the dispatch is charged its bound.
     /// </summary>
@@ -182,6 +200,8 @@ internal static class BudgetRules
     public const string ExhaustedCode = "budget-exhausted";
 
     public const string NoBoundCode = "budget-no-bound";
+
+    public const string BoundUnreadableCode = "budget-bound-unreadable";
 
     public const string ActualUnreadableCode = "actual-unreadable";
 
@@ -266,6 +286,10 @@ internal static class BudgetRules
                 null, null, [.. allowed.Trace, $"deny {NoBoundCode}: {denied.BudgetKey}"])
             : new(GovernanceDecision.Held, ExhaustedCode, $"Budget {denied.BudgetKey} has too little left for effect '{effect}'.",
                 null, HoldId(denied.BudgetKey), [.. allowed.Trace, $"hold {ExhaustedCode}: {denied.BudgetKey}"]);
+
+    /// <summary>The problem that denies an effect whose bound selector failed for <paramref name="reason"/>, before any policy or approval is asked.</summary>
+    public static EffectProblem BoundUnreadable(string effect, string reason)
+        => new(BoundUnreadableCode, $"Effect '{effect}' has no bound to reserve. {reason}");
 
     /// <summary>True when every budget of <paramref name="lines"/> would take one more reservation of <paramref name="bound"/>, given the <paramref name="stored"/> rows.</summary>
     public static bool Fits(IReadOnlyList<NewBudget> lines, IReadOnlyList<BudgetRow> stored, long? bound)

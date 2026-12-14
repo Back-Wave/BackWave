@@ -424,18 +424,23 @@ public sealed partial class InMemoryJobStore : IBudgetStore
             WorkflowId = budget.Terms.WorkflowId,
         };
 
-        private long ReservedOn(string key) => _reservations.Values
-            .Where(r => r.State == ReservationState.Reserved && r.Reservation.Lines.Any(l => l.BudgetKey == key))
-            .Sum(r => r.Reservation.Bound ?? 0);
+        private long ReservedOn(string key) => (long)Int128.Min(
+            _reservations.Values
+                .Where(r => r.State == ReservationState.Reserved && r.Reservation.Lines.Any(l => l.BudgetKey == key))
+                .Aggregate(Int128.Zero, (sum, r) => sum + (r.Reservation.Bound ?? 0)),
+            long.MaxValue);
 
-        /// <summary>Adds <paramref name="amount"/> to every budget of <paramref name="reservation"/> that still exists.</summary>
+        /// <summary>
+        /// Adds <paramref name="amount"/> to every budget of <paramref name="reservation"/> that still exists. A
+        /// consumed that would pass the largest value stays at it, and nothing moves it from there.
+        /// </summary>
         private void Charge(BudgetReservation reservation, long amount)
         {
             foreach (var line in reservation.Lines)
             {
-                if (_budgets.TryGetValue(line.BudgetKey, out var budget))
+                if (_budgets.TryGetValue(line.BudgetKey, out var budget) && budget.Consumed != long.MaxValue)
                 {
-                    _budgets[line.BudgetKey] = budget with { Consumed = budget.Consumed + amount };
+                    _budgets[line.BudgetKey] = budget with { Consumed = (long)Int128.Min((Int128)budget.Consumed + amount, long.MaxValue) };
                 }
             }
         }

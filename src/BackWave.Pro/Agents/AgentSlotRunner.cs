@@ -304,14 +304,14 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
     /// Ends the slot when <paramref name="decided"/> stops it from doing its work. A hold for a control, now
     /// or on an earlier attempt, sets the output that hands the work to the held successor, then reads the
     /// control fresh: when it was lifted or released before the hold was written, the lift found no hold to
-    /// release, so the slot moves its own successor to now. A budget hold reads the budgets instead, through
-    /// <paramref name="budgetFits"/>: when they take the reservation now, a settle or a change freed them before
-    /// the hold was written, so the slot moves its successor to now. A run that ended sets the cancel. True when
+    /// release, so the slot moves its own successor to now. A budget hold reads the budget it names instead,
+    /// through <paramref name="budgetFits"/>: when it takes the reservation now, a settle or a change freed it
+    /// before the hold was written, so the slot moves its successor to now. A run that ended sets the cancel. True when
     /// the slot is done; false when it goes on, with the claim, the timeout, or the wait hold of a waiting slot.
     /// </summary>
     private async ValueTask<bool> HeldAsync(
         IJobStore store, AgentSeed seed, AgentSlot slot, SlotOutput? parentOutput, JobContext context, WaitDecision? decided, TimeProvider clock,
-        int nodes, Func<CancellationToken, ValueTask<bool>>? budgetFits, CancellationToken cancellationToken)
+        int nodes, Func<Guid, CancellationToken, ValueTask<bool>>? budgetFits, CancellationToken cancellationToken)
     {
         switch (decided)
         {
@@ -322,7 +322,7 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
                 var actor = AgentSlot.WireName;
                 if (hold.Reason == HoldReason.BudgetExhausted)
                 {
-                    resumes = budgetFits is null || await budgetFits(cancellationToken).ConfigureAwait(false);
+                    resumes = budgetFits is null || await budgetFits(controlId, cancellationToken).ConfigureAwait(false);
                 }
                 else
                 {

@@ -141,7 +141,9 @@ public sealed class GovernanceBuilder
     /// <see cref="Budget"/> sets that match the run, and every ancestor run's budget. After it, the step charges
     /// what <paramref name="actual"/> reads from the result. A run whose Hard budget has too little left waits as
     /// <see cref="AgentWaitReason.BudgetExhausted"/> until <see cref="AgentOperator.SetBudgetAsync"/> raises it or the
-    /// run is cancelled; a Hard budget denies an effect whose bound is null. Spend is counted per run in
+    /// run is cancelled; a Hard budget denies an effect whose bound is null. A spending effect whose
+    /// <paramref name="bound"/> throws or reads a negative value is denied before any policy or approval is asked,
+    /// whether or not a budget limits the run. Spend is counted per run in
     /// <see cref="AgentRun.Totals"/> whether or not a budget limits it.
     /// </summary>
     /// <typeparam name="TEffect">The effect, registered with <see cref="Effect{TEffect, TResult, THandler}"/>.</typeparam>

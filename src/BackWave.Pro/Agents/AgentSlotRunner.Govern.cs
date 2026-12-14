@@ -37,10 +37,11 @@ internal sealed partial class AgentSlotRunner
     /// An allowed effect that spends reserves its bound on every budget the run draws on, in the transaction that
     /// records the Allow, so a retry reserves again for its own attempt and a dead attempt's reservation is
     /// charged at its bound by the sweep; an attempt cancelled, or failing to create the effect's handler, before
-    /// the dispatch releases it. A Hard budget denies an effect with no bound. A budget with too little
-    /// left records Held and holds the run until the budget changes. After the dispatch, the reservation settles
-    /// at what the dispatch reported, before the Outcome record; a settle that frees budget resumes the runs
-    /// that budget holds.
+    /// the dispatch releases it. A Hard budget denies an effect with no bound. A spending effect whose bound
+    /// selector throws or reads a negative value is denied before any policy or approval is asked. A budget with
+    /// too little left records Held and holds the run until the budget changes. After the dispatch, the
+    /// reservation settles at what the dispatch reported, before the Outcome record; a settle that frees budget,
+    /// or a release that frees a Hard budget, resumes the runs that budget holds.
     /// </para>
     /// </summary>
     private async ValueTask GovernAsync(
@@ -69,7 +70,10 @@ internal sealed partial class AgentSlotRunner
         }
 
         var spend = parsed is null ? null : registration!.Spend;
-        var bound = spend?.Bound(parsed!.Effect);
+        var (bound, unreadableBound) = spend?.BoundOf(parsed!.Effect) ?? default;
+        var problem = parse is EffectParse.Invalid invalid ? new EffectProblem(invalid.Code, invalid.Reason)
+            : unreadableBound is not null ? BudgetRules.BoundUnreadable(govern.Effect, unreadableBound)
+            : null;
         var lines = spend is null ? [] : BudgetRules.Lines(seed, slot.WorkflowId, spend.Unit, slot.Agent.RunBudgets, catalog.Governance.Budgets, Ancestors(seed));
         PolicyVerdict verdict;
         GovernanceRecord decision;
@@ -82,14 +86,14 @@ internal sealed partial class AgentSlotRunner
                 ? null
                 : registration!.Typed(Request(seed, context, govern, registration, parsed, now) with { Approver = approver }, parsed.Effect);
             var atDispatch = AgentControlRules.Decide(ControlPoint.Dispatch, subject, controls.Active);
-            var external = request is null ? ExternalResult.NotConfigured
+            var external = request is null || problem is not null ? ExternalResult.NotConfigured
                 : EffectRules.ControlDenials(atDispatch, registration!.Requires).Count > 0 ? new ExternalResult.NotAsked()
                 : await AskEngineAsync(slot.Services, request, cancellationToken).ConfigureAwait(false);
             verdict = EffectRules.Evaluate(new EffectEvaluation(
                 govern.Effect,
                 atDispatch,
                 AgentControlRules.HoldOf(ControlPoint.Dispatch, subject, controls.Active),
-                parse is EffectParse.Invalid invalid ? new EffectProblem(invalid.Code, invalid.Reason) : null,
+                problem,
                 registration?.Requires ?? [],
                 Delegation.Grants(subject, controls.Active),
                 request is null ? [] : registration!.Policies(request, parsed!.Effect),
@@ -192,7 +196,11 @@ internal sealed partial class AgentSlotRunner
                 }
                 catch when (spend is not null)
                 {
-                    await budgets.ReleaseAsync(decision.RecordId, cancellationToken: CancellationToken.None).ConfigureAwait(false);
+                    if (await budgets.ReleaseAsync(decision.RecordId, cancellationToken: CancellationToken.None).ConfigureAwait(false) == BudgetCloseResult.Closed
+                        && bound > 0)
+                    {
+                        await ResumeHeldOnHardAsync(store, seed.RunId, lines, clock, CancellationToken.None).ConfigureAwait(false);
+                    }
                     throw;
                 }
                 var (result, actual, unreadable) = await registration.DispatchAsync(
@@ -215,7 +223,7 @@ internal sealed partial class AgentSlotRunner
                 await audit.AppendGovernanceRecordsAsync(outcome, clock.GetUtcNow(), cancellationToken: CancellationToken.None).ConfigureAwait(false);
                 if ((actual ?? bound) < bound)
                 {
-                    await ResumeHeldAsync(store, lines, clock, CancellationToken.None).ConfigureAwait(false);
+                    await ResumeHeldAsync(store, seed.RunId, lines, clock, CancellationToken.None).ConfigureAwait(false);
                 }
                 var address = await PutStateAsync(slot.Blobs, seed, slot.WorkflowId, result, cancellationToken).ConfigureAwait(false);
                 output = new SlotOutput.Governed(govern.Effect, govern.ActionId, EffectVerdict.Succeeded, null, address, govern.Then);
@@ -324,49 +332,84 @@ internal sealed partial class AgentSlotRunner
     }
 
     /// <summary>
-    /// For a governed slot whose effect spends, whether the budgets of its effect take its reservation now; null
+    /// For a governed slot whose effect spends, whether the budget its hold names takes its reservation now; null
     /// for any other slot.
     /// </summary>
-    private Func<CancellationToken, ValueTask<bool>>? BudgetFitsOf(IJobStore store, RegisteredAgent agent, AgentSeed seed, Guid workflowId, SlotWork work)
+    private Func<Guid, CancellationToken, ValueTask<bool>>? BudgetFitsOf(IJobStore store, RegisteredAgent agent, AgentSeed seed, Guid workflowId, SlotWork work)
         => work is SlotWork.Govern govern
            && catalog.Governance.Find(govern.Effect) is { Spend: { } spend } registration
            && registration.Parse(govern.Parameters, agent) is EffectParse.Parsed parsed
             ? BudgetFits(
                 (IBudgetStore)store, BudgetRules.Lines(seed, workflowId, spend.Unit, agent.RunBudgets, catalog.Governance.Budgets, Ancestors(seed)),
-                spend.Bound(parsed.Effect))
+                spend.BoundOf(parsed.Effect).Bound)
             : null;
 
     /// <summary>The runs above <paramref name="seed"/>'s run, whose budgets its spend draws on too.</summary>
     private static IReadOnlyList<Guid> Ancestors(AgentSeed seed) => [.. seed.Chain.Select(above => above.RunId)];
 
-    /// <summary>True when every budget of <paramref name="lines"/> takes one more reservation of <paramref name="bound"/> now.</summary>
-    private static Func<CancellationToken, ValueTask<bool>> BudgetFits(IBudgetStore budgets, IReadOnlyList<NewBudget> lines, long? bound)
-        => async cancellationToken => BudgetRules.Fits(
-            lines, await budgets.GetBudgetsAsync([.. lines.Select(l => l.BudgetKey)], cancellationToken).ConfigureAwait(false), bound);
+    /// <summary>
+    /// True when the budget of <paramref name="lines"/> that a hold names takes one more reservation of
+    /// <paramref name="bound"/> now. Only that budget is read: a settle or a change of it is the one that finds
+    /// the hold, so a run that another budget still blocks resumes, and holds again on that budget.
+    /// </summary>
+    private static Func<Guid, CancellationToken, ValueTask<bool>> BudgetFits(IBudgetStore budgets, IReadOnlyList<NewBudget> lines, long? bound)
+        => async (hold, cancellationToken) =>
+        {
+            NewBudget[] held = [.. lines.Where(l => BudgetRules.HoldId(l.BudgetKey) == hold)];
+            return BudgetRules.Fits(held, await budgets.GetBudgetsAsync([.. held.Select(l => l.BudgetKey)], cancellationToken).ConfigureAwait(false), bound);
+        };
 
     /// <summary>
     /// Enqueues the resume pass of each budget of <paramref name="lines"/> that holds a run. The pass's id comes
     /// from the budget and the first hold it will resume, so a settle while that pass waits to start finds it and
     /// enqueues none: the pass has paged nothing yet. A pass that started may have paged past a hold, so a settle
-    /// then enqueues one of its own.
+    /// then enqueues one of its own. A failure is logged and not thrown, so the caller's own result stands; the
+    /// held runs then wait for the next settle or change of their budget.
     /// </summary>
-    private async ValueTask ResumeHeldAsync(IJobStore store, IReadOnlyList<NewBudget> lines, TimeProvider clock, CancellationToken cancellationToken)
+    private async ValueTask ResumeHeldAsync(IJobStore store, Guid runId, IReadOnlyList<NewBudget> lines, TimeProvider clock, CancellationToken cancellationToken)
     {
-        foreach (var line in lines)
+        try
         {
-            var hold = BudgetRules.HoldId(line.BudgetKey);
-            var now = clock.GetUtcNow();
-            if (await ((ISignalInboxStore)store).FindControlHoldsAsync(hold, now, null, 1, cancellationToken).ConfigureAwait(false) is not [var first])
+            foreach (var line in lines)
             {
-                continue;
-            }
-            var pass = AgentControlSweep.BudgetResume(hold, LineageIds.Derive(hold, first.DecidingSlotId.ToString("D")), catalog.Queue, now);
-            if (await store.EnqueueAsync(pass, now, cancellationToken: cancellationToken).ConfigureAwait(false) == EnqueueResult.Duplicate
-                && await store.GetJobAsync(pass.JobId, cancellationToken).ConfigureAwait(false) is not { State: JobState.Scheduled, Attempt: 0 })
-            {
-                await store.EnqueueAsync(pass with { JobId = Guid.NewGuid() }, now, cancellationToken: cancellationToken).ConfigureAwait(false);
+                var hold = BudgetRules.HoldId(line.BudgetKey);
+                var now = clock.GetUtcNow();
+                if (await ((ISignalInboxStore)store).FindControlHoldsAsync(hold, now, null, 1, cancellationToken).ConfigureAwait(false) is not [var first])
+                {
+                    continue;
+                }
+                var pass = AgentControlSweep.BudgetResume(hold, LineageIds.Derive(hold, first.DecidingSlotId.ToString("D")), catalog.Queue, now);
+                if (await store.EnqueueAsync(pass, now, cancellationToken: cancellationToken).ConfigureAwait(false) == EnqueueResult.Duplicate
+                    && await store.GetJobAsync(pass.JobId, cancellationToken).ConfigureAwait(false) is not { State: JobState.Scheduled, Attempt: 0 })
+                {
+                    await store.EnqueueAsync(pass with { JobId = Guid.NewGuid() }, now, cancellationToken: cancellationToken).ConfigureAwait(false);
+                }
             }
         }
+        catch (Exception exception)
+        {
+            AgentLog.BudgetResumeFailed(logger, exception, runId);
+        }
+    }
+
+    /// <summary>
+    /// <see cref="ResumeHeldAsync"/> for the budgets of <paramref name="lines"/> whose stored mode is Hard. A failed
+    /// read is logged and resumes none.
+    /// </summary>
+    private async ValueTask ResumeHeldOnHardAsync(IJobStore store, Guid runId, IReadOnlyList<NewBudget> lines, TimeProvider clock, CancellationToken cancellationToken)
+    {
+        IReadOnlyList<BudgetRow> rows;
+        try
+        {
+            rows = await ((IBudgetStore)store).GetBudgetsAsync([.. lines.Select(l => l.BudgetKey)], cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception exception)
+        {
+            AgentLog.BudgetResumeFailed(logger, exception, runId);
+            return;
+        }
+        var hard = rows.Where(r => r.Mode == BudgetMode.Hard).Select(r => r.BudgetKey).ToHashSet(StringComparer.Ordinal);
+        await ResumeHeldAsync(store, runId, [.. lines.Where(l => hard.Contains(l.BudgetKey))], clock, cancellationToken).ConfigureAwait(false);
     }
 
     private static EffectRequest Request(
