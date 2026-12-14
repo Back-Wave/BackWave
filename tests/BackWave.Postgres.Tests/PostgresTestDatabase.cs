@@ -42,8 +42,8 @@ public static class PostgresTestDatabase
             await using var truncate = dataSource.CreateCommand(
                 "TRUNCATE backwave.jobs, backwave.job_parents, backwave.job_tags, backwave.schedules, backwave.queue_limits, " +
                 "backwave.operator_audit, backwave.observers, backwave.observer_deliveries, " +
-                "backwave.observer_dead_letters, backwave.workflows, backwave.workflow_edges, backwave.pumps, backwave.agent_inboxes " +
-                "RESTART IDENTITY CASCADE");
+                "backwave.observer_dead_letters, backwave.workflows, backwave.workflow_edges, backwave.pumps, backwave.agent_inboxes, " +
+                "backwave.agent_controls RESTART IDENTITY CASCADE; UPDATE backwave.agent_control_epoch SET epoch = 0");
             await truncate.ExecuteNonQueryAsync();
         }
         finally

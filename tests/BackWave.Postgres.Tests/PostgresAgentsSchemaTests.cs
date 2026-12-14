@@ -33,6 +33,8 @@ public sealed class PostgresAgentsSchemaTests
         Assert.Contains("table agent_signals", expected);
         Assert.Contains("table agent_holds", expected);
         Assert.Contains("table agent_timeouts", expected);
+        Assert.Contains("table agent_controls", expected);
+        Assert.Contains("table agent_control_epoch", expected);
         Assert.Equal(expected, await ObjectsAsync(dataSource, Schema));
     }
 
@@ -100,6 +102,51 @@ public sealed class PostgresAgentsSchemaTests
         Assert.Equal(2, await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, later, 10));
         Assert.Empty(await store.ListSignalsAsync(workflowId));
         Assert.Empty(await store.ListHoldsAsync(workflowId));
+    }
+
+    [Fact]
+    public async Task AgentControlOperations_RunUnderTheConfiguredSchema_WithNoDefaultSchemaInTheDatabase()
+    {
+        await using var store = await StoreInAnEmptyDatabaseAsync();
+        var goneRun = new NewControl
+        {
+            ControlId = Guid.NewGuid(),
+            ScopeKind = ControlScopeKind.Level,
+            ScopeKey = "run",
+            ScopeValue = Guid.NewGuid().ToString("D"),
+            Verb = ControlVerb.Quarantine,
+            Actor = "alice",
+            Reason = "incident",
+            AuditHold = new GovernanceHoldScope.Runs(new RunAttribute("tenant", "acme")),
+        };
+        var heldExecution = new NewControl
+        {
+            ControlId = Guid.NewGuid(),
+            ScopeKind = ControlScopeKind.Level,
+            ScopeKey = "execution",
+            ScopeValue = Guid.NewGuid().ToString("D"),
+            Verb = ControlVerb.Revoke,
+            Capability = "payments",
+            Actor = "alice",
+            Reason = "incident",
+            AuditHold = new GovernanceHoldScope.Capability("payments"),
+            RunId = Guid.NewGuid(),
+        };
+        var job = new NewJob(Guid.NewGuid(), "agents-schema", "{}"u8.ToArray(), "default", T0);
+
+        Assert.Equal(ControlApplyResult.Applied, await store.ApplyControlAsync(goneRun, job, T0));
+        Assert.Equal(ControlApplyResult.Applied, await store.ApplyControlAsync(heldExecution, null, T0));
+        Assert.Equal(ControlApplyResult.AlreadyPresent, await store.ApplyControlAsync(goneRun, null, T0));
+        Assert.NotNull(await store.GetJobAsync(job.JobId));
+        var held = (await store.GetControlAsync(heldExecution.ControlId))!;
+        Assert.Equal((heldExecution.AuditHold, heldExecution.RunId), (held.AuditHold, held.RunId));
+        Assert.Equal(ControlLiftResult.Lifted, await store.LiftControlAsync(goneRun.ControlId, "bob", null, T0));
+
+        var read = await store.ReadControlsAsync();
+        Assert.Equal((3L, heldExecution.ControlId), (read.Epoch, Assert.Single(read.Active).ControlId));
+        Assert.Equal(1, await store.DeleteOrphanedControlsAsync());
+        Assert.Null(await store.GetControlAsync(goneRun.ControlId));
+        Assert.Equal(3, await store.ReadControlEpochAsync());
     }
 
     private static WaitRequest Wait(Guid workflowId, Guid slotId, string waitKey) => new()

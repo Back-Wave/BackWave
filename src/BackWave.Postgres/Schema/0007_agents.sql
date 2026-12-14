@@ -94,5 +94,41 @@ CREATE TABLE IF NOT EXISTS backwave.agent_timeouts (
     PRIMARY KEY (workflow_id, slot_id)
 );
 
+-- agent_controls: the operator controls, keyed by the caller's control id. Operator configuration, so no
+-- cascade from workflows. scope_kind is 0 Level or 1 Attribute; verb is 0 Cancel, 1 Quarantine, 2 Disable,
+-- 3 Drain, or 4 Revoke. scope_id is the scope value parsed as an id at the Level kind, which the cleanup
+-- matches against the jobs. audit_hold_kind is 0 Runs, with the audit attribute's key and value, or
+-- 1 Capability, with its name in audit_hold_key. The instants are UTC ticks (100 ns), as in the inbox.
+CREATE TABLE IF NOT EXISTS backwave.agent_controls (
+    control_id       uuid PRIMARY KEY,
+    scope_kind       int NOT NULL,
+    scope_key        text NOT NULL,
+    scope_value      text NOT NULL,
+    scope_id         uuid NULL,
+    verb             int NOT NULL,
+    capability       text NULL,
+    actor            text NOT NULL,
+    reason           text NOT NULL,
+    audit_hold_kind  int NULL,
+    audit_hold_key   text NULL,
+    audit_hold_value text NULL,
+    run_id           uuid NULL,
+    created_at       bigint NOT NULL,
+    epoch            bigint NOT NULL,
+    lifted_at        bigint NULL,
+    lifted_by        text NULL
+);
+
+-- agent_control_epoch: one row. Every apply and lift moves it on by one with an UPDATE that holds the row to
+-- the commit, so control writes take their epochs one at a time.
+CREATE TABLE IF NOT EXISTS backwave.agent_control_epoch (
+    one   boolean PRIMARY KEY DEFAULT true CHECK (one),
+    epoch bigint NOT NULL
+);
+
+INSERT INTO backwave.agent_control_epoch (epoch)
+SELECT 0
+WHERE NOT EXISTS (SELECT 1 FROM backwave.agent_control_epoch);
+
 -- v1 seeds the row with an INSERT guarded by WHERE NOT EXISTS, so every later version stamps by UPDATE.
 UPDATE backwave.schema_version SET version = 7;
