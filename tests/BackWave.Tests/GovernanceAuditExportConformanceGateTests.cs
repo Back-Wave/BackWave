@@ -1,3 +1,4 @@
+using System.Data;
 using System.Data.Common;
 using BackWave.Conformance;
 using BackWave.Storage;
@@ -33,10 +34,25 @@ public sealed class GovernanceAuditExportConformanceGateTests
         ListsExportersIgnoringCase,
         StaysHeldBackUntilTheNextWrite,
         AcceptsAnEmptyExporterId,
-        AcceptsAnEmptyWorkerId,
+        AcceptsAnEmptyWorkerIdOnTheClaim,
+        AcceptsAnEmptyWorkerIdOnTheReport,
+    }
+
+    /// <summary>How the planted store's appends meet a caller transaction that holds an earlier record open.</summary>
+    public enum Writers
+    {
+        /// <summary>A later append commits while the caller transaction is open, as on the In-Memory store.</summary>
+        Concurrent,
+
+        /// <summary>A later append waits until the caller transaction ends.</summary>
+        Serialized,
+
+        /// <summary>A later append waits <see cref="BusyTimeout"/> for the caller transaction, then throws.</summary>
+        SerializedWithAShortBusyTimeout,
     }
 
     private static readonly TimeSpan SlowAppend = TimeSpan.FromSeconds(2.5);
+    private static readonly TimeSpan BusyTimeout = TimeSpan.FromMilliseconds(100);
 
     private static readonly Dictionary<string, Func<ConformanceSuite, Task>> Clauses = new()
     {
@@ -65,7 +81,8 @@ public sealed class GovernanceAuditExportConformanceGateTests
         { Fault.ListsExportersIgnoringCase, "held batch" },
         { Fault.StaysHeldBackUntilTheNextWrite, "rollback" },
         { Fault.AcceptsAnEmptyExporterId, "held batch" },
-        { Fault.AcceptsAnEmptyWorkerId, "held batch" },
+        { Fault.AcceptsAnEmptyWorkerIdOnTheClaim, "held batch" },
+        { Fault.AcceptsAnEmptyWorkerIdOnTheReport, "held batch" },
     };
 
     public static TheoryData<Fault, string> HorizonFaults => new()
@@ -105,14 +122,36 @@ public sealed class GovernanceAuditExportConformanceGateTests
     [Theory]
     [InlineData("late commit")]
     [InlineData("rollback")]
-    public async Task AStoreThatDeclaresSerializedWriters_ClosesTheCallerFirst_AndSaysSo(string clause)
+    public async Task AStoreThatDeclaresSerializedWriters_ButCommitsPastAnOpenWrite_FailsTheClause(string clause)
+    {
+        var failure = await Assert.ThrowsAnyAsync<XunitException>(
+            () => Clauses[clause](new PlantedSuite(Fault.None, declaresSerializedWriters: true)));
+
+        Assert.Contains("declares SerializedWriters", failure.Message);
+    }
+
+    [Theory]
+    [InlineData("late commit")]
+    [InlineData("rollback")]
+    public async Task AStoreThatSerializesWriters_AndDeclaresIt_PassesTheClause_AndSaysSo(string clause)
     {
         var output = new RecordingOutput();
 
-        await Clauses[clause](new PlantedSuite(Fault.None, output, serializedWriters: true));
+        await Clauses[clause](new PlantedSuite(Fault.None, output, writers: Writers.Serialized, declaresSerializedWriters: true));
 
         var line = Assert.Single(output.Lines);
         Assert.StartsWith("note: SerializedWriters is declared", line);
+    }
+
+    [Theory]
+    [InlineData("late commit")]
+    [InlineData("rollback")]
+    public async Task AStoreWhoseWriteGivesUpOnTheOpenTransaction_FailsTheClause_AndNamesSerializedWriters(string clause)
+    {
+        var failure = await Assert.ThrowsAnyAsync<XunitException>(
+            () => Clauses[clause](new PlantedSuite(Fault.None, writers: Writers.SerializedWithAShortBusyTimeout)));
+
+        Assert.Contains("declares SerializedWriters", failure.Message);
     }
 
     [Theory]
@@ -127,17 +166,19 @@ public sealed class GovernanceAuditExportConformanceGateTests
         Assert.StartsWith("skipped: GovernanceAudit not declared", line);
     }
 
-    private sealed class PlantedSuite(Fault fault, ITestOutputHelper? output = null, bool slowLaterAppend = false, bool serializedWriters = false)
+    private sealed class PlantedSuite(
+        Fault fault, ITestOutputHelper? output = null, bool slowLaterAppend = false, Writers writers = Writers.Concurrent,
+        bool declaresSerializedWriters = false)
         : ConformanceSuite(output ?? new RecordingOutput())
     {
-        protected override ConformanceCapabilities Capabilities => serializedWriters
+        protected override ConformanceCapabilities Capabilities => declaresSerializedWriters
             ? ConformanceCapabilities.GovernanceAudit | ConformanceCapabilities.SerializedWriters
             : ConformanceCapabilities.GovernanceAudit;
 
         protected override ValueTask<IJobStore> CreateStoreAsync(JobHistoryPolicy historyPolicy)
-            => ValueTask.FromResult<IJobStore>(new PlantedExportStore(new InMemoryJobStore(historyPolicy: historyPolicy), fault, slowLaterAppend));
+            => ValueTask.FromResult<IJobStore>(new PlantedExportStore(new InMemoryJobStore(historyPolicy: historyPolicy), fault, slowLaterAppend, writers));
 
-        protected override DbTransaction BeginTransaction(IJobStore store) => ((PlantedExportStore)store).Memory.BeginTransaction();
+        protected override DbTransaction BeginTransaction(IJobStore store) => ((PlantedExportStore)store).BeginTransaction();
     }
 
     private sealed class WithoutGovernanceAudit(ITestOutputHelper output) : ConformanceSuite(output)
@@ -150,17 +191,27 @@ public sealed class GovernanceAuditExportConformanceGateTests
 
     /// <summary>
     /// The In-Memory store's export cursor with one planted fault, and an append outside a transaction that takes
-    /// <see cref="SlowAppend"/> when <paramref name="slowLaterAppend"/> is set. With <see cref="Fault.None"/> every
-    /// call forwards unchanged.
+    /// <see cref="SlowAppend"/> when <paramref name="slowLaterAppend"/> is set. With <see cref="Fault.None"/> and
+    /// <see cref="Writers.Concurrent"/> every call forwards unchanged.
     /// </summary>
-    private sealed class PlantedExportStore(InMemoryJobStore memory, Fault fault, bool slowLaterAppend = false)
+    private sealed class PlantedExportStore(InMemoryJobStore memory, Fault fault, bool slowLaterAppend, Writers writers)
         : DelegatingJobStore(memory), IJobStore, IGovernanceAuditStore
     {
         private const string SharedWorker = "$shared";
         private const string Substitute = "$substitute";
+        private readonly SemaphoreSlim _writeLock = new(1, 1);
         private bool _heldBack;
 
-        public InMemoryJobStore Memory => memory;
+        /// <summary>A caller transaction, which holds the write lock until it ends unless writers are concurrent.</summary>
+        public DbTransaction BeginTransaction()
+        {
+            if (writers == Writers.Concurrent)
+            {
+                return memory.BeginTransaction();
+            }
+            _writeLock.Wait();
+            return new WriteLockTransaction(memory.BeginTransaction(), _writeLock);
+        }
 
         public async ValueTask<GovernanceExportClaim> ClaimGovernanceExportAsync(
             GovernanceExportClaimRequest request, CancellationToken cancellationToken = default)
@@ -177,7 +228,7 @@ public sealed class GovernanceAuditExportConformanceGateTests
                     Fault.AcceptsALeaseThatIsNotPositive when request.Lease <= TimeSpan.Zero => request with { Lease = TimeSpan.FromTicks(1) },
                     Fault.TruncatesAnOverlongExporterId when request.ExporterId.Length > maxId => request with { ExporterId = request.ExporterId[..maxId] },
                     Fault.AcceptsAnEmptyExporterId when request.ExporterId.Length == 0 => request with { ExporterId = Substitute },
-                    Fault.AcceptsAnEmptyWorkerId when request.WorkerId.Length == 0 => request with { WorkerId = Substitute },
+                    Fault.AcceptsAnEmptyWorkerIdOnTheClaim when request.WorkerId.Length == 0 => request with { WorkerId = Substitute },
                     _ => request,
                 },
                 cancellationToken);
@@ -217,7 +268,7 @@ public sealed class GovernanceAuditExportConformanceGateTests
             {
                 workerId = SharedWorker;
             }
-            if (fault == Fault.AcceptsAnEmptyWorkerId && workerId.Length == 0)
+            if (fault == Fault.AcceptsAnEmptyWorkerIdOnTheReport && workerId.Length == 0)
             {
                 workerId = Substitute;
             }
@@ -269,12 +320,32 @@ public sealed class GovernanceAuditExportConformanceGateTests
         public async ValueTask<IReadOnlyList<GovernanceWriteResult>> AppendGovernanceRecordsAsync(
             IReadOnlyList<GovernanceRecord> records, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
         {
+            if (transaction is WriteLockTransaction locked)
+            {
+                return await memory.AppendGovernanceRecordsAsync(records, now, locked.Inner, cancellationToken);
+            }
             if (slowLaterAppend && transaction is null)
             {
                 await Task.Delay(SlowAppend, cancellationToken);
             }
             _heldBack = false;
-            return await memory.AppendGovernanceRecordsAsync(records, now, transaction, cancellationToken);
+            if (writers == Writers.Concurrent)
+            {
+                return await memory.AppendGovernanceRecordsAsync(records, now, transaction, cancellationToken);
+            }
+            var busyTimeout = writers == Writers.Serialized ? Timeout.InfiniteTimeSpan : BusyTimeout;
+            if (!await _writeLock.WaitAsync(busyTimeout, cancellationToken))
+            {
+                throw new TimeoutException("The write lock is held by an open transaction.");
+            }
+            try
+            {
+                return await memory.AppendGovernanceRecordsAsync(records, now, null, cancellationToken);
+            }
+            finally
+            {
+                _writeLock.Release();
+            }
         }
 
         public ValueTask<IReadOnlyList<GovernanceRecordRow>> ListGovernanceRecordsAsync(GovernanceRecordQuery query, CancellationToken cancellationToken = default)
@@ -294,6 +365,48 @@ public sealed class GovernanceAuditExportConformanceGateTests
 
         public ValueTask<GovernanceHoldRow?> GetGovernanceHoldAsync(Guid holdId, CancellationToken cancellationToken = default)
             => memory.GetGovernanceHoldAsync(holdId, cancellationToken);
+    }
+
+    /// <summary>An In-Memory caller transaction that holds the planted store's write lock until it ends.</summary>
+    private sealed class WriteLockTransaction(InMemoryTransaction inner, SemaphoreSlim writeLock) : DbTransaction
+    {
+        private int _ended;
+
+        public InMemoryTransaction Inner => inner;
+
+        public override IsolationLevel IsolationLevel => inner.IsolationLevel;
+
+        protected override DbConnection? DbConnection => null;
+
+        public override void Commit()
+        {
+            inner.Commit();
+            End();
+        }
+
+        public override void Rollback()
+        {
+            inner.Rollback();
+            End();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                inner.Dispose();
+                End();
+            }
+            base.Dispose(disposing);
+        }
+
+        private void End()
+        {
+            if (Interlocked.Exchange(ref _ended, 1) == 0)
+            {
+                writeLock.Release();
+            }
+        }
     }
 
     private sealed class RecordingOutput : ITestOutputHelper

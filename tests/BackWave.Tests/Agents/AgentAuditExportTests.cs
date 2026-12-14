@@ -180,7 +180,7 @@ public sealed class AgentAuditExportTests
         {
             agents.AuditExport.Timeout = TimeSpan.FromMilliseconds(50);
             agents.AuditExport.LeaseDuration = TimeSpan.FromMilliseconds(200);
-            agents.AuditExport.PollInterval = TimeSpan.FromMilliseconds(200);
+            agents.AuditExport.PollInterval = TimeSpan.FromSeconds(2);
             agents.AddAuditExporter<SiemExporter>("siem");
         });
         host.Siem.Hangs = call => call == 1;
@@ -192,11 +192,11 @@ public sealed class AgentAuditExportTests
 
         Assert.Equal(LogLevel.Warning, Assert.Single(host.Logs.Records, log => log.EventId == 3121).Level);
         Assert.DoesNotContain(host.Logs.Records, log => log.EventId == 3122);
-        Assert.DoesNotContain(host.Logs.Records, log => log.Message.Contains("still runs", StringComparison.Ordinal));
+        Assert.DoesNotContain(host.Logs.Records, log => log.Message.Contains("has not returned", StringComparison.Ordinal));
     }
 
     [Fact]
-    public async Task ASinkThatIgnoresItsToken_IsLoggedAsStillRunning_OnceForItsSend()
+    public async Task ASinkThatIgnoresItsToken_IsLoggedAsNotReturned_OnceForItsSend()
     {
         await using var host = new ExportHost(agents =>
         {
@@ -216,7 +216,8 @@ public sealed class AgentAuditExportTests
         Assert.Equal(LogLevel.Warning, Assert.Single(host.Logs.Records, log => log.EventId == 3121).Level);
         var stillRunning = Assert.Single(host.Logs.Records, log => log.EventId == 3122);
         Assert.Equal(LogLevel.Error, stillRunning.Level);
-        Assert.Contains("still runs", stillRunning.Message, StringComparison.Ordinal);
+        Assert.Contains($"has not returned {PollCountingClock.PollInterval} after its cancellation token was cancelled", stillRunning.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("ignores", stillRunning.Message, StringComparison.Ordinal);
     }
 
     [Fact]
