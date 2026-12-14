@@ -1,4 +1,7 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Text.Json.Serialization;
+using BackWave.Diagnostics;
 using BackWave.Core;
 using BackWave.Driver;
 using BackWave.Jobs;
@@ -77,13 +80,28 @@ public sealed class DeterministicPumpReclaimTests
         _pump = new DeterministicPump(driver, _store, registry, services);
     }
 
+    // Without a SynchronizationContext a released gate finishes its handler inline, so the next pump call
+    // sees the execution complete. Under xUnit's context the ending is posted and can miss it. The body
+    // starts with no context, so every await in it resumes without one, and the test thread gets its
+    // context back before this returns.
+    private static Task WithoutSynchronizationContext(Func<Task> body)
+    {
+        var previous = SynchronizationContext.Current;
+        SynchronizationContext.SetSynchronizationContext(null);
+        try
+        {
+            return body();
+        }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(previous);
+        }
+    }
+
     // Attempt 1 starts, the node stops heartbeating past the Lease, and its own sweep reclaims the job and
     // claims attempt 2 while attempt 1 still runs.
     private async Task ReclaimWhileAttemptOneRunsAsync()
     {
-        // Without a SynchronizationContext a released gate finishes its handler inline, so the next pump
-        // call sees the execution complete. Under xUnit's context the ending is posted and can miss it.
-        SynchronizationContext.SetSynchronizationContext(null);
         _jobId = await _client.EnqueueAsync(new ImportLedger("q4"), dueTime: T0);
         await _pump.PumpAsync(T0);
         await _pump.PumpAsync(T0 + Lease + TimeSpan.FromSeconds(1));
@@ -91,7 +109,7 @@ public sealed class DeterministicPumpReclaimTests
     }
 
     [Fact]
-    public async Task AHeartbeatThatFindsAReclaimedJobsLeaseLost_AbandonsItWithoutThrowing()
+    public Task AHeartbeatThatFindsAReclaimedJobsLeaseLost_AbandonsItWithoutThrowing() => WithoutSynchronizationContext(async () =>
     {
         await ReclaimWhileAttemptOneRunsAsync();
 
@@ -108,10 +126,10 @@ public sealed class DeterministicPumpReclaimTests
         Assert.Equal([1, 2, 3], _gates.Started);
         var job = await _store.GetJobAsync(_jobId);
         Assert.Equal((JobState.Succeeded, 3), (job!.State, job.Attempt));
-    }
+    });
 
     [Fact]
-    public async Task AnEarlierAttemptThatEndsAfterItsJobWasReclaimed_LeavesTheLatestAttemptRunningOnItsLease()
+    public Task AnEarlierAttemptThatEndsAfterItsJobWasReclaimed_LeavesTheLatestAttemptRunningOnItsLease() => WithoutSynchronizationContext(async () =>
     {
         await ReclaimWhileAttemptOneRunsAsync();
 
@@ -128,5 +146,30 @@ public sealed class DeterministicPumpReclaimTests
         Assert.Equal([1, 2], _gates.Started);
         var job = await _store.GetJobAsync(_jobId);
         Assert.Equal((JobState.Succeeded, 2), (job!.State, job.Attempt));
-    }
+    });
+
+    [Fact]
+    public Task AnAttemptReplacedByAReclaim_KeepsItsSpanOpenUntilItEnds() => WithoutSynchronizationContext(async () =>
+    {
+        var stopped = new ConcurrentBag<Activity>();
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = source => source.Name == BackWaveDiagnostics.SourceName,
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllData,
+            ActivityStopped = stopped.Add,
+        };
+        ActivitySource.AddActivityListener(listener);
+        Activity? AttemptOneSpan() => stopped.SingleOrDefault(a =>
+            a.GetTagItem("messaging.message.id") as string == _jobId.ToString()
+            && a.GetTagItem("backwave.attempt") is 1);
+
+        await ReclaimWhileAttemptOneRunsAsync();
+        Assert.Null(AttemptOneSpan());
+
+        _gates.For(1).SetResult();
+        var span = AttemptOneSpan();
+        Assert.NotNull(span);
+        Assert.Equal(ActivityStatusCode.Ok, span.Status);
+        Assert.Contains(span.Events, e => e.Name == "lease-lost");
+    });
 }
