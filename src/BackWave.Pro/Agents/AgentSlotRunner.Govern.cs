@@ -13,7 +13,10 @@ internal sealed record GovernedSlot(
 
 internal sealed partial class AgentSlotRunner
 {
-    /// <summary>How many times a governed slot decides again after the control epoch moved under its decision.</summary>
+    /// <summary>
+    /// How many decisions an attempt makes before a moved control epoch retries the attempt instead. An
+    /// approval that another action used adds one decision, and no more.
+    /// </summary>
     private const int MaxDecisions = 3;
 
     /// <summary>
@@ -109,10 +112,10 @@ internal sealed partial class AgentSlotRunner
                 approval = new ApprovalEvidence.Used(verdict.ApprovalId!.Value);
                 continue;
             }
-            if (round == MaxDecisions)
+            if (round >= MaxDecisions)
             {
                 throw new InvalidOperationException(
-                    $"Agent run {seed.RunId}: the controls moved under each of {MaxDecisions} decisions of governed slot {context.JobId}; the attempt is retried.");
+                    $"Agent run {seed.RunId}: the controls moved under {MaxDecisions} or more decisions of governed slot {context.JobId}; the attempt is retried.");
             }
             controls = await AgentControlSnapshot.For((IAgentControlStore)store).ReadAsync(clock, fresh: true, cancellationToken).ConfigureAwait(false);
         }
