@@ -5,7 +5,7 @@ using BackWave.Storage;
 
 namespace BackWave.Tests.Agents;
 
-public sealed record RerunState(int Worked, bool Propose = false, string? Outcome = null, bool Delay = false, bool FanOut = false);
+public sealed record RerunState(int Worked, bool Propose = false, string? Outcome = null, bool Delay = false, bool FanOut = false, bool Wait = false);
 
 public sealed class RerunGate
 {
@@ -84,6 +84,7 @@ public partial class RerunAgent(NodeLog log, RerunGate gate)
             { Propose: true } => Effect(worked, new IssueRefund("order-9", 40m), then: Next.Finish),
             { Delay: true } => Delay(TimeSpan.FromMinutes(1), Next.Finish(worked)),
             { FanOut: true } => FanOut(Next.Finish(worked), ("a", Next.Branch(worked))),
+            { Wait: true } => Suspend.For<Approve>(worked),
             _ => Next.Finish(worked),
         };
     }

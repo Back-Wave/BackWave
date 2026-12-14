@@ -108,6 +108,29 @@ public sealed class ExecutionControlReachTests
         Assert.Equal(AgentRunStatus.Completed, (await host.Agents.GetRunAsync(childRun))!.Status);
     }
 
+    [Fact]
+    public async Task AnExecutionCancel_CancelsTheChildOfARerunsStartSlot_WhileTheChildWaitsOnASignal()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        host.Gate.HonorTheToken().Proceed().Proceed();
+        var parentRun = await host.Agents.StartAsync<RerunSpawnerAgent, RerunState>(new RerunState(0, Wait: true));
+        var root = Assert.Single(await host.SlotsAsync(parentRun)).JobId;
+        await host.Harness.RunDueAsync();
+        var rerun = await RerunAsync(host, root);
+        await host.DrainAsync();
+        var childRun = ChildReports.ChildRunId(Next(rerun));
+        var child = (await host.Agents.GetRunAsync(childRun))!;
+        Assert.Equal((AgentRunStatus.Waiting, AgentWaitReason.Signal), (child.Status, child.Wait?.Reason));
+
+        await host.Operator.ApplyControlAsync(new AgentControlRequest
+        {
+            Verb = ControlVerb.Cancel, Scope = AgentControlScope.Execution(root), Actor = Actor, Reason = "incident",
+        });
+        await host.DrainAsync();
+
+        Assert.Equal(AgentRunStatus.Cancelled, (await host.Agents.GetRunAsync(childRun))!.Status);
+    }
+
     private static async Task<(Guid RunId, Guid Reached)> ArrangeAsync(AgentTestHost host, Relation relation, Func<Guid, Task> apply)
     {
         switch (relation)
