@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using BackWave.Core;
+using BackWave.Diagnostics;
 using BackWave.Jobs;
 using BackWave.Monitor;
 using BackWave.Operations;
@@ -9,6 +11,7 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 
 namespace BackWave.Hosting.Tests;
 
@@ -18,6 +21,9 @@ namespace BackWave.Hosting.Tests;
 /// </summary>
 public class PendingCancelTests
 {
+    private const int RetryScheduledEventId = 1201;
+    private const int DeadLetteredEventId = 1203;
+
     private static readonly TimeSpan TestTimeout = TimeSpan.FromSeconds(15);
 
     private static readonly JobRegistry Registry = new(
@@ -25,10 +31,15 @@ public class PendingCancelTests
         JobRegistration.Create<PingJob, CancelProbeHandler>("ping", HostingJsonContext.Default.PingJob),
     ]);
 
-    private static WebApplication BuildHost(IJobStore store, CancelProbe probe, string workerName)
+    private static WebApplication BuildHost(
+        IJobStore store, CancelProbe probe, string workerName, int maxAttempts = 3, ILoggerProvider? logs = null)
     {
         var builder = WebApplication.CreateBuilder();
         builder.WebHost.UseTestServer();
+        if (logs is not null)
+        {
+            builder.Logging.AddProvider(logs);
+        }
         builder.Services.AddSingleton(probe);
         builder.Services.AddTransient<IJobHandler<PingJob>, CancelProbeHandler>();
         builder.Services.AddBackWave(backwave => backwave
@@ -42,7 +53,7 @@ public class PendingCancelTests
                 // No heartbeat lands inside the test, so the request is still pending when the lease ends.
                 LeaseDuration = TimeSpan.FromMinutes(5),
                 HeartbeatInterval = TimeSpan.FromMinutes(4),
-                RetryPolicy = new RetryPolicy { MaxAttempts = 3, Backoff = _ => TimeSpan.Zero },
+                RetryPolicy = new RetryPolicy { MaxAttempts = maxAttempts, Backoff = _ => TimeSpan.Zero },
             }));
         return builder.Build();
     }
@@ -102,6 +113,46 @@ public class PendingCancelTests
         Assert.Equal(JobState.Cancelled, job!.State);
         Assert.False(job.CancelRequested);
         Assert.Equal(JobState.Cancelled, (await monitor.GetJobHistoryAsync(jobId))[^1].State);
+    }
+
+    [Theory]
+    [InlineData(3)] // the Core asks for a retry
+    [InlineData(1)] // the Core asks for a dead-letter
+    public async Task AFailedAttempt_OfACancelledJob_LogsAndCountsNoRetryOrDeadLetter(int maxAttempts)
+    {
+        using var metrics = new MeterCapture("ping");
+        var spans = new ConcurrentBag<Activity>();
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = source => source.Name == BackWaveDiagnostics.SourceName,
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllData,
+            ActivityStopped = spans.Add,
+        };
+        ActivitySource.AddActivityListener(listener);
+        var logs = new CapturingLoggerProvider();
+        var store = new InMemoryJobStore();
+        var probe = new CancelProbe();
+        await using var node = BuildHost(store, probe, "node-a", maxAttempts, logs);
+        await node.StartAsync();
+        var client = node.Services.GetRequiredService<BackWaveClient>();
+        var monitor = node.Services.GetRequiredService<BackWaveMonitor>();
+
+        var jobId = await client.EnqueueAsync(new PingJob("fail"), dueTime: DateTimeOffset.UtcNow);
+        await probe.Started.Task.WaitAsync(TestTimeout);
+        await node.Services.GetRequiredService<BackWaveOperator>().CancelJobAsync(jobId, "operator");
+        probe.Fail.SetResult();
+        await WaitUntilAsync(async () => (await monitor.GetJobAsync(jobId))!.State != JobState.Leased);
+        await RunSentinelThroughAsync(client, monitor);
+        await node.StopAsync();
+
+        Assert.Equal(JobState.Cancelled, (await monitor.GetJobAsync(jobId))!.State);
+        Assert.DoesNotContain(logs.Entries, entry => entry.EventId is RetryScheduledEventId or DeadLetteredEventId);
+        Assert.Equal(0, metrics.Sum("backwave.jobs.dead_lettered"));
+        // The handler did throw, so its Attempt counts as failed whatever the store made of the job.
+        Assert.Equal(1, metrics.Sum("backwave.jobs.failed"));
+        var process = Assert.Single(spans, span =>
+            span.OperationName == "process" && Equals(span.GetTagItem("messaging.message.id"), jobId.ToString()));
+        Assert.DoesNotContain(process.Events, e => e.Name is "retry-scheduled" or "dead-lettered");
     }
 
     // A job enqueued now runs only after every job due before it was claimed, so once it succeeds a

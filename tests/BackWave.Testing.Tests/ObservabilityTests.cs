@@ -5,6 +5,7 @@ using System.Text.Json.Serialization;
 using BackWave.Core;
 using BackWave.Diagnostics;
 using BackWave.Jobs;
+using BackWave.Storage;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace BackWave.Testing.Tests;
@@ -13,9 +14,16 @@ public sealed record TraceProbe(string Name);
 
 public sealed class TraceProbeHandler(TraceLog log) : IJobHandler<TraceProbe>
 {
-    public Task HandleAsync(TraceProbe job, JobContext context, CancellationToken cancellationToken)
+    public async Task HandleAsync(TraceProbe job, JobContext context, CancellationToken cancellationToken)
     {
         log.Captured.Add(Activity.Current);
+        // "cancelled-then-fails" has an operator cancel land while it runs, then throws before any
+        // heartbeat delivers the request.
+        if (job.Name == "cancelled-then-fails")
+        {
+            await log.Harness!.Store.CancelJobAsync(context.JobId, "operator", log.Harness.Now, cancellationToken);
+            throw new InvalidOperationException("the handler failed after the cancel request");
+        }
         // "flaky" fails its first attempt then succeeds; "poison" fails every attempt (so it
         // dead-letters once the ceiling is spent). "handler-cancel" raises a cancellation of its OWN -
         // what an HttpClient timeout looks like - which is a plain failure, not a cancel the pump asked
@@ -24,15 +32,18 @@ public sealed class TraceProbeHandler(TraceLog log) : IJobHandler<TraceProbe>
         {
             throw new InvalidOperationException("first attempt fails");
         }
-        return job.Name == "handler-cancel"
-            ? throw new TaskCanceledException("the request timed out inside the handler")
-            : Task.CompletedTask;
+        if (job.Name == "handler-cancel")
+        {
+            throw new TaskCanceledException("the request timed out inside the handler");
+        }
     }
 }
 
 public sealed class TraceLog
 {
     public List<Activity?> Captured { get; } = [];
+
+    public BackWaveHarness? Harness { get; set; }
 }
 
 [JsonSerializable(typeof(TraceProbe))]
@@ -54,7 +65,9 @@ public class ObservabilityTests
         var options = retryPolicy is null
             ? new BackWaveHarnessOptions()
             : new BackWaveHarnessOptions { RetryPolicy = retryPolicy };
-        return (new BackWaveHarness(registry, services, options), services.GetRequiredService<TraceLog>());
+        var log = services.GetRequiredService<TraceLog>();
+        log.Harness = new BackWaveHarness(registry, services, options);
+        return (log.Harness, log);
     }
 
     private static ActivityListener ListenToBackWave(ConcurrentBag<Activity> stopped)
@@ -242,6 +255,26 @@ public class ObservabilityTests
         // The ceiling is spent, so the settled span carries dead-lettered, not retry-scheduled.
         Assert.Contains(processSpan.Events, e => e.Name == "dead-lettered");
         Assert.DoesNotContain(processSpan.Events, e => e.Name == "retry-scheduled");
+    }
+
+    [Theory]
+    [InlineData(3)] // the Core asks for a retry
+    [InlineData(1)] // the Core asks for a dead-letter
+    public async Task AFailedAttempt_OfACancelledJob_SettlesWithNoRetryOrDeadLetter(int maxAttempts)
+    {
+        var stopped = new ConcurrentBag<Activity>();
+        using var listener = ListenToBackWave(stopped);
+        using var capture = new MeterCapture();
+
+        var (harness, log) = CreateHarness(new RetryPolicy { MaxAttempts = maxAttempts });
+        var jobId = await harness.EnqueueAsync(new TraceProbe("cancelled-then-fails"));
+        await harness.AdvanceAsync(TimeSpan.Zero);
+
+        Assert.Equal(JobState.Cancelled, (await harness.Monitor.GetJobAsync(jobId))!.State);
+        var processSpan = Assert.Single(log.Captured);
+        Assert.NotNull(processSpan);
+        Assert.DoesNotContain(processSpan.Events, e => e.Name is "retry-scheduled" or "dead-lettered");
+        Assert.Equal(0, capture.SumProbe("backwave.jobs.dead_lettered"));
     }
 
     [Fact]
