@@ -15,6 +15,10 @@ public sealed partial class InMemoryJobStore : ISignalInboxStore
     private readonly Dictionary<Guid, long> _inboxVersions = [];
     private long _nextSignalSequence;
 
+    // The dedupe keys a slot took, per run, with the wait key and payload hash of the signal it took. A purge of the
+    // segment that took a signal keeps them; they go once no workflow holds the run's $run row or one of its signals.
+    private readonly Dictionary<Guid, Dictionary<string, (string WaitKey, byte[] Hash)>> _takenKeys = [];
+
     /// <inheritdoc/>
     public ValueTask<SignalPostResult> PostSignalAsync(
         SignalPost signal, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
@@ -81,6 +85,7 @@ public sealed partial class InMemoryJobStore : ISignalInboxStore
                 Present: s.ConsumedBy is not null || Counts(s.ExpiresAt, now)))
             .Concat(buffered.Where(p => p.Result == SignalPostResult.Posted && p.Signal.RunId == signal.RunId)
                 .Select(p => (p.Signal.DedupeKey, p.Signal.WaitKey, p.Hash, Pending: Counts(p.Signal.ExpiresAt, now), Present: Counts(p.Signal.ExpiresAt, now))))
+            .Concat(_takenKeys.GetValueOrDefault(signal.RunId)?.Select(t => (DedupeKey: t.Key, t.Value.WaitKey, t.Value.Hash, Pending: false, Present: true)) ?? [])
             .ToList();
         if (ofRun.FirstOrDefault(s => s.Present && s.DedupeKey == signal.DedupeKey) is { DedupeKey: not null } same)
         {
@@ -185,6 +190,7 @@ public sealed partial class InMemoryJobStore : ISignalInboxStore
             {
                 var claim = signals[next] with { ConsumedBy = request.SlotId, Disposition = SignalDisposition.Consumed, ConsumedAt = now };
                 signals[next] = claim;
+                TakenKeysOfLocked(claim.RunId)[claim.DedupeKey] = (claim.WaitKey, claim.PayloadHash.ToArray());
                 BumpInboxVersionLocked(request.WorkflowId);
                 return ValueTask.FromResult<WaitDecision>(new WaitDecision.Claimed(claim));
             }
@@ -515,12 +521,45 @@ public sealed partial class InMemoryJobStore : ISignalInboxStore
 
     private void BumpInboxVersionLocked(Guid workflowId) => _inboxVersions[workflowId] = InboxVersionLocked(workflowId) + 1;
 
-    private void RemoveInboxLocked(Guid workflowId)
+    private Dictionary<string, (string WaitKey, byte[] Hash)> TakenKeysOfLocked(Guid runId)
+    {
+        if (!_takenKeys.TryGetValue(runId, out var taken))
+        {
+            taken = new(StringComparer.Ordinal);
+            _takenKeys[runId] = taken;
+        }
+        return taken;
+    }
+
+    /// <summary>The runs whose taken keys may go with <paramref name="workflowId"/>: its <c>$run</c> row's and its signals'. The caller must hold the gate.</summary>
+    private HashSet<Guid> RunsOfInboxLocked(Guid workflowId)
+    {
+        var runs = _signals.GetValueOrDefault(workflowId)?.Select(s => s.RunId).ToHashSet() ?? [];
+        if (_runAttributes.GetValueOrDefault(workflowId)?.FirstOrDefault(a => a.Key == RunAttribute.RunKey) is { } run)
+        {
+            runs.Add(Guid.Parse(run.Value));
+        }
+        return runs;
+    }
+
+    /// <summary>
+    /// Removes the inbox of <paramref name="workflowId"/>, and the taken keys of each of <paramref name="runs"/> that no
+    /// workflow left holds a <c>$run</c> row or a signal of. The caller must hold the gate and remove the workflow's run
+    /// index rows first.
+    /// </summary>
+    private void RemoveInboxLocked(Guid workflowId, IEnumerable<Guid> runs)
     {
         _signals.Remove(workflowId);
         _holds.Remove(workflowId);
         _timeouts.Remove(workflowId);
         _inboxVersions.Remove(workflowId);
+        foreach (var run in runs)
+        {
+            if (!_runIndex.ContainsKey((RunAttribute.RunKey, run.ToString("D"))) && !_signals.Values.Any(signals => signals.Any(s => s.RunId == run)))
+            {
+                _takenKeys.Remove(run);
+            }
+        }
     }
 
     private static void RequireKey(string key, string name)

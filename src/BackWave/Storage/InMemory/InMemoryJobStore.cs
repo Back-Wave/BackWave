@@ -2061,12 +2061,13 @@ public sealed partial class InMemoryJobStore(
             {
                 if (!_jobs.Values.Any(j => j.WorkflowId == wf))
                 {
+                    var runs = RunsOfInboxLocked(wf);
                     _workflows.Remove(wf);
                     _workflowEdges.Remove(wf);
                     _cancelledWorkflows.Remove(wf);
                     _stateBlobs.Remove(wf);
                     RemoveRunIndexLocked(wf);
-                    RemoveInboxLocked(wf);
+                    RemoveInboxLocked(wf, runs);
                     RemoveBudgetsLocked(wf);
                     RemoveContinuationLocked(wf);
                 }
