@@ -518,7 +518,9 @@ public abstract partial class ConformanceSuite
     /// <summary>
     /// Certifies that a reserve, a settle, a release, and a budget change in a caller transaction commit or roll
     /// back with it. After a rollback nothing changed, not even an absent budget, and the reservation id is free;
-    /// after a commit the change and the change's job are there.
+    /// after a commit the change and the change's job are there. A reserve that funds a decision commits both
+    /// the reservation and the decision, and one whose decision the same transaction recorded already is
+    /// AlreadyReserved and reserves nothing.
     /// </summary>
     [Fact]
     public async Task Clause_5_20_Budgets_WritesCommitAndRollBackWithTheCallersTransaction()
@@ -572,6 +574,32 @@ public abstract partial class ConformanceSuite
             transaction.Commit();
         }
         Assert.Equal((4L, 0L), await SpendAsync(budgets, budget));
+
+        var audit = Assert.IsAssignableFrom<IGovernanceAuditStore>(store);
+        var epoch = await Assert.IsAssignableFrom<IAgentControlStore>(store).ReadControlEpochAsync();
+        var fundedSlot = await LeaseSlotAsync(store, T0);
+        var funded = Reservation(fundedSlot, 3, budget) with { Decision = Decision(fundedSlot, epoch) };
+        using (var transaction = BeginTransaction(store))
+        {
+            Assert.IsType<BudgetReserveResult.Reserved>(await budgets.ReserveAsync(funded, T0, transaction));
+            transaction.Commit();
+        }
+        Assert.Single(await audit.ListGovernanceRecordsAsync(new GovernanceRecordQuery { RecordId = funded.Decision!.RecordId }));
+        Assert.Equal((4L, 3L), await SpendAsync(budgets, budget));
+        Assert.Equal(BudgetCloseResult.Closed, await budgets.SettleAsync(funded.ReservationId, 3));
+        Assert.Equal((7L, 0L), await SpendAsync(budgets, budget));
+
+        var recordedSlot = await LeaseSlotAsync(store, T0);
+        var recorded = Reservation(recordedSlot, 3, budget) with { Decision = Decision(recordedSlot, epoch) };
+        using (var transaction = BeginTransaction(store))
+        {
+            Assert.Equal(GovernanceWriteResult.Recorded, await audit.RecordDecisionAsync(recorded.Decision!, T0, transaction));
+            Assert.IsType<BudgetReserveResult.AlreadyReserved>(await budgets.ReserveAsync(recorded, T0, transaction));
+            transaction.Commit();
+        }
+        Assert.Single(await audit.ListGovernanceRecordsAsync(new GovernanceRecordQuery { RecordId = recorded.Decision!.RecordId }));
+        Assert.Equal((7L, 0L), await SpendAsync(budgets, budget));
+        Assert.Equal(BudgetCloseResult.NotFound, await budgets.SettleAsync(recorded.ReservationId, 1));
 
         var raised = budget with { Limit = 200 };
         var (rolledBackJob, committedJob) = (Job(), Job());

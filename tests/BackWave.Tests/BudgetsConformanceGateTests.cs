@@ -46,6 +46,8 @@ public sealed class BudgetsConformanceGateTests
         AcceptsAMismatchedDecision,
         IgnoresTheCallersTransaction,
         SettleIgnoresTheCallersTransaction,
+        RecordsOnlyTheDecisionInATransaction,
+        IgnoresADecisionTheTransactionRecorded,
         DropsTheJob,
         EnqueuesTheJobOfAnUnchangedSet,
         ResetsConsumedOnAChange,
@@ -101,6 +103,8 @@ public sealed class BudgetsConformanceGateTests
         { Fault.AcceptsAMismatchedDecision, "decision" },
         { Fault.IgnoresTheCallersTransaction, "transaction" },
         { Fault.SettleIgnoresTheCallersTransaction, "transaction" },
+        { Fault.RecordsOnlyTheDecisionInATransaction, "transaction" },
+        { Fault.IgnoresADecisionTheTransactionRecorded, "transaction" },
         { Fault.DropsTheJob, "transaction" },
         { Fault.DropsTheJob, "set" },
         { Fault.EnqueuesTheJobOfAnUnchangedSet, "set" },
@@ -227,6 +231,12 @@ public sealed class BudgetsConformanceGateTests
                     reservation = reservation with { Lines = [reservation.Lines[0]] };
                     break;
                 case Fault.DropsTheDecision:
+                    reservation = reservation with { Decision = null };
+                    break;
+                case Fault.RecordsOnlyTheDecisionInATransaction when transaction is not null && reservation.Decision is { } decision:
+                    await memory.RecordDecisionAsync(decision, now, transaction, cancellationToken);
+                    return new BudgetReserveResult.Reserved();
+                case Fault.IgnoresADecisionTheTransactionRecorded when transaction is not null && reservation.Decision is not null:
                     reservation = reservation with { Decision = null };
                     break;
                 case Fault.IgnoresTheEpoch when reservation.Decision is { } decision:
