@@ -36,6 +36,44 @@ public sealed class InMemoryGovernanceAuditTests
         Assert.Throws<InvalidOperationException>(transaction.Commit);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AWriteIntoACompletedTransaction_Throws_AndLeavesTheExportHorizonFree(bool committed)
+    {
+        var store = new InMemoryJobStore();
+        var job = new NewJob(Guid.NewGuid(), "slot", "{}"u8.ToArray(), "default", T0);
+        await store.EnqueueAsync(job, T0);
+        var leased = Assert.Single(await store.ClaimAsync(new ClaimRequest("w1", ["default"], 1, TimeSpan.FromMinutes(1), T0)));
+        var decision = new GovernanceRecord
+        {
+            RecordId = GovernanceRecordIds.Derive(job.JobId, GovernanceRecordKind.EffectDecision, leased.Attempt),
+            Kind = GovernanceRecordKind.EffectDecision,
+            ExecutionId = job.JobId,
+            Attempt = leased.Attempt,
+            Decision = GovernanceDecision.Allow,
+            ControlEpoch = 0,
+        };
+        var append = new GovernanceRecord { RecordId = Guid.NewGuid(), Kind = GovernanceRecordKind.GrantChange, ActorKind = GovernanceActorKind.Application, Actor = "alice" };
+        var later = append with { RecordId = Guid.NewGuid() };
+        var transaction = store.BeginTransaction();
+        if (committed)
+        {
+            transaction.Commit();
+        }
+        else
+        {
+            transaction.Rollback();
+        }
+
+        await Assert.ThrowsAsync<InvalidOperationException>(async () => await store.RecordDecisionAsync(decision, T0, transaction));
+        await Assert.ThrowsAsync<InvalidOperationException>(async () => await store.AppendGovernanceRecordsAsync([append], T0, transaction));
+        await store.AppendGovernanceRecordsAsync([later], T0);
+
+        var claim = await store.ClaimGovernanceExportAsync(new GovernanceExportClaimRequest("siem", "w1", 10, TimeSpan.FromMinutes(1), T0));
+        Assert.Equal(later.RecordId, Assert.Single(claim.Records).Record.RecordId);
+    }
+
     [Fact]
     public void AHoldScope_RejectsAMissingValue_AlsoThroughWith()
     {

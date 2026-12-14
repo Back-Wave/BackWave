@@ -604,6 +604,23 @@ public sealed class AgentControlTests
         await cleanup.StopAsync(CancellationToken.None);
     }
 
+    [Fact]
+    public async Task TheCleanup_EndsQuietly_WhenDisposedWithoutAStop()
+    {
+        // A host that disposes without a stop fails every BackgroundService whose task does not run to
+        // completion: it logs a critical error and stops the host.
+        var store = new FailingCleanupStore(new InMemoryJobStore());
+        var cleanup = new AgentCleanup(store, null, TimeProvider.System, NullLogger<AgentCleanup>.Instance);
+        await cleanup.StartAsync(CancellationToken.None);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        await store.Called.Task.WaitAsync(timeout.Token);
+
+        cleanup.Dispose();
+        await cleanup.ExecuteTask!.WaitAsync(timeout.Token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing | ConfigureAwaitOptions.ContinueOnCapturedContext);
+
+        Assert.True(cleanup.ExecuteTask.IsCompletedSuccessfully, $"the cleanup ended {cleanup.ExecuteTask.Status}");
+    }
+
     private static Task ReportSuccessAsync(AgentTestHost host, OrphanAttempt attempt)
         => host.Harness.Store.ReportOutcomeAsync(
             attempt.Job.JobId, attempt.WorkerId, attempt.Job.Attempt, new JobOutcome.Success(), host.Harness.Now, output: attempt.Output).AsTask();
@@ -715,6 +732,19 @@ public sealed class AgentControlTests
 
         public ValueTask<int> PurgeGovernanceRecordsAsync(DateTimeOffset cutoff, int maxRecords, CancellationToken cancellationToken = default)
             => inner.PurgeGovernanceRecordsAsync(cutoff, maxRecords, cancellationToken);
+
+        public ValueTask<GovernanceExportClaim> ClaimGovernanceExportAsync(GovernanceExportClaimRequest request, CancellationToken cancellationToken = default)
+            => inner.ClaimGovernanceExportAsync(request, cancellationToken);
+
+        public ValueTask<GovernanceExportReportResult> ReportGovernanceExportAsync(
+            string exporterId, string workerId, long exportedThrough, DateTimeOffset now, CancellationToken cancellationToken = default)
+            => inner.ReportGovernanceExportAsync(exporterId, workerId, exportedThrough, now, cancellationToken);
+
+        public ValueTask<IReadOnlyList<GovernanceExporterRow>> ListGovernanceExportersAsync(CancellationToken cancellationToken = default)
+            => inner.ListGovernanceExportersAsync(cancellationToken);
+
+        public ValueTask<bool> RemoveGovernanceExporterAsync(string exporterId, CancellationToken cancellationToken = default)
+            => inner.RemoveGovernanceExporterAsync(exporterId, cancellationToken);
 
         public bool Started { get; private set; }
 

@@ -79,6 +79,7 @@ internal sealed class AgentSlotRunner(AgentCatalog catalog)
                     {
                         WorkflowId = workflowId,
                         SlotId = context.JobId,
+                        Attempt = context.Attempt,
                         Successor = AgentRuns.Successor(context.JobId, rawSeed, catalog.Queue, tags, DateTimeOffset.MaxValue),
                         Reason = holding.Reason,
                         ControlId = holding.ControlId,

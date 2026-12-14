@@ -73,21 +73,47 @@ internal static class SqlServerRoundTrips
         this SqlCommand command, CancellationToken cancellationToken)
     {
         CountStatement();
-        return command.ExecuteNonQueryAsync(cancellationToken);
+        return CancellableAsync(command.ExecuteNonQueryAsync(cancellationToken), cancellationToken);
     }
 
     internal static Task<SqlDataReader> ExecuteReaderCountedAsync(
         this SqlCommand command, CancellationToken cancellationToken)
     {
         CountStatement();
-        return command.ExecuteReaderAsync(cancellationToken);
+        return CancellableAsync(command.ExecuteReaderAsync(cancellationToken), cancellationToken);
     }
 
     internal static Task<object?> ExecuteScalarCountedAsync(
         this SqlCommand command, CancellationToken cancellationToken)
     {
         CountStatement();
-        return command.ExecuteScalarAsync(cancellationToken);
+        return CancellableAsync(command.ExecuteScalarAsync(cancellationToken), cancellationToken);
+    }
+
+    // The adapter's row reads. A multi-statement batch runs its later statements while the reader waits for
+    // their results, so a stop can cut a call short here as well as in the execute.
+    internal static Task<bool> ReadCancellableAsync(this SqlDataReader reader, CancellationToken cancellationToken)
+        => CancellableAsync(reader.ReadAsync(cancellationToken), cancellationToken);
+
+    internal static Task<bool> NextResultCancellableAsync(this SqlDataReader reader, CancellationToken cancellationToken)
+        => CancellableAsync(reader.NextResultAsync(cancellationToken), cancellationToken);
+
+    // A host stop cancels the store calls in flight, and SqlClient reports a command it cancelled
+    // mid-execute as a SqlException. Every caller reads OperationCanceledException as the stop and anything
+    // else as a store fault, so the cancel leaves here as the former, with the provider error kept as its
+    // inner exception.
+    private static async Task<T> CancellableAsync<T>(Task<T> call, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await call.ConfigureAwait(false);
+        }
+        catch (SqlException exception) when (cancellationToken.IsCancellationRequested)
+        {
+            // The cancelled token wins over the error number, because SqlClient has no reliable error number for a
+            // cancel. A real fault that lands as the caller leaves reads as the cancel too.
+            throw new OperationCanceledException(exception.Message, exception, cancellationToken);
+        }
     }
 }
 

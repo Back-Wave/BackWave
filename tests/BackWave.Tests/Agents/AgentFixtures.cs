@@ -363,7 +363,7 @@ public partial class SlowSleeperAgent(ManualClock clock)
 
 /// <summary>
 /// Asks for approval and waits two days for it, or until it comes when the request is "forever". Ends with
-/// who answered, or with the timeout.
+/// who answered, or with the timeout. A "flaky" request throws the first time it times out.
 /// </summary>
 [Agent("approver")]
 public partial class ApproverAgent(NodeLog log)
@@ -376,6 +376,11 @@ public partial class ApproverAgent(NodeLog log)
         log.Ran(context);
         if (context.TimedOut)
         {
+            if (state.Request == "flaky" && !log.Notes.Contains("flaked"))
+            {
+                log.Note("flaked");
+                throw new TimeoutException("the approval service did not answer");
+            }
             log.Note("timed out");
             return Complete(state with { Outcome = "timed out" });
         }

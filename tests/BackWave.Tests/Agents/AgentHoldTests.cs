@@ -213,6 +213,120 @@ public sealed class AgentHoldTests
         Assert.Equal(["Sleep", "Wake"], host.Log.Runs.Select(r => r.Node));
     }
 
+    [Theory]
+    [InlineData(ControlVerb.Disable)]
+    [InlineData(ControlVerb.Quarantine)]
+    public async Task AHoldOnARetryOfAWaitingSlotThatClaimedASignal_RunsNoNode_AndTheLiftDeliversTheSignal(ControlVerb verb)
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<CollectorAgent, CollectState>(new CollectState([], 2));
+        await host.DrainAsync();
+        Assert.Equal(AgentSignalResult.Posted, await host.Agents.SignalAsync(runId, new Approve(true, "ann"), "ann"));
+        await host.RunAttemptWithoutOutcomeAsync("w1");
+        var control = await host.Operator.ApplyControlAsync(Control(verb, AgentControlScope.Run(runId)));
+
+        await host.DrainAsync();
+
+        Assert.Equal(verb == ControlVerb.Disable ? AgentWaitReason.Paused : AgentWaitReason.Quarantined, (await host.Agents.GetRunAsync(runId))!.Wait!.Reason);
+        Assert.Equal(["ann"], host.Log.Notes);
+
+        var ended = verb == ControlVerb.Disable
+            ? await host.Operator.LiftControlAsync(control.ControlId, "bob")
+            : await host.Operator.ReleaseQuarantineAsync(control.ControlId, "carol");
+        Assert.Equal(ControlLiftResult.Lifted, ended);
+        await host.DrainAsync();
+        Assert.Equal(["ann", "ann"], host.Log.Notes);
+        Assert.Equal(AgentSignalResult.Posted, await host.Agents.SignalAsync(runId, new Approve(true, "ben"), "ben"));
+        await host.DrainAsync();
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Completed, run.Status);
+        Assert.Equal(["ann", "ann", "ben"], host.Log.Notes);
+        var signals = await host.Harness.Store.ListSignalsAsync(runId);
+        Assert.Equal([run.History[^2].ExecutionId, run.History[^1].ExecutionId], signals.Select(s => s.ConsumedBy));
+    }
+
+    [Fact]
+    public async Task AHoldOnARetryOfAWaitingSlotThatTimedOut_RunsNoNode_AndTheLiftDeliversTheTimeout()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<ApproverAgent, ApprovalState>(new ApprovalState("flaky", null));
+        await host.Harness.RunDueAsync();
+        await host.Harness.AdvanceAsync(ApproverAgent.Patience);
+        Assert.Equal(["flaked"], host.Log.Notes);
+        var disable = await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Run(runId)));
+
+        await host.DrainAsync();
+
+        Assert.Equal(new AgentWait(AgentWaitReason.Paused, null), (await host.Agents.GetRunAsync(runId))!.Wait);
+        Assert.Equal(["flaked"], host.Log.Notes);
+
+        await host.Operator.LiftControlAsync(disable.ControlId, "bob");
+        await host.DrainAsync();
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Completed, run.Status);
+        Assert.Equal(["flaked", "timed out"], host.Log.Notes);
+    }
+
+    [Fact]
+    public async Task AStaleAttemptOfAWaitingSlotWhoseRetryClaimedASignal_RunsNoNodeWhenItReadsAHold()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<CollectorAgent, CollectState>(new CollectState([], 2));
+        await host.DrainAsync();
+        Assert.Equal(AgentSignalResult.Posted, await host.Agents.SignalAsync(runId, new Approve(true, "ann"), "ann"));
+        AgentControl? disable = null;
+
+        var stale = await Record.ExceptionAsync(() => host.RunAttemptWithoutOutcomeAsync("w1", afterClaim: async _ =>
+        {
+            await host.Harness.AdvanceAsync(AgentTestHost.LeaseDuration + TimeSpan.FromMinutes(1));
+            disable = await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Run(runId)));
+        }));
+
+        Assert.Equal(["ann"], host.Log.Notes);
+        Assert.IsType<InvalidOperationException>(stale);
+        await host.DrainAsync();
+        Assert.Equal(new AgentWait(AgentWaitReason.Paused, null), (await host.Agents.GetRunAsync(runId))!.Wait);
+
+        await host.Operator.LiftControlAsync(disable!.ControlId, "bob");
+        Assert.Equal(AgentSignalResult.Posted, await host.Agents.SignalAsync(runId, new Approve(true, "ben"), "ben"));
+        await host.DrainAsync();
+
+        Assert.Equal(AgentRunStatus.Completed, (await host.Agents.GetRunAsync(runId))!.Status);
+        Assert.Equal(["ann", "ben"], host.Log.Notes);
+    }
+
+    [Fact]
+    public async Task AStaleAttemptThatHoldsWhileItsRetryRunsTheNode_LeavesTheClaimWithTheRetry()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<CollectorAgent, CollectState>(new CollectState([], 2));
+        await host.DrainAsync();
+        Assert.Equal(AgentSignalResult.Posted, await host.Agents.SignalAsync(runId, new Approve(true, "ann"), "ann"));
+        OrphanAttempt? retry = null;
+        AgentControl? disable = null;
+
+        var stale = await Record.ExceptionAsync(() => host.RunAttemptWithoutOutcomeAsync("w1", afterClaim: async slot =>
+        {
+            var lapsed = host.Harness.Now + AgentTestHost.LeaseDuration + TimeSpan.FromMinutes(1);
+            await host.Harness.Store.ExpireLeasesAsync(lapsed, 1, ["default"], Core.RetryPolicy.Default.ToDisposition());
+            var retryAt = (await host.Harness.Store.GetJobAsync(slot.JobId))!.DueTime;
+            retry = await host.RunAttemptWithoutOutcomeAsync("w2", new ManualClock { Now = retryAt }, claimAt: retryAt);
+            disable = await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Run(runId)));
+        }));
+        await ReportSuccessAsync(host, retry!);
+
+        Assert.Equal(["ann"], host.Log.Notes);
+        await host.Operator.LiftControlAsync(disable!.ControlId, "bob");
+        Assert.Equal(AgentSignalResult.Posted, await host.Agents.SignalAsync(runId, new Approve(true, "ben"), "ben"));
+        await host.DrainAsync();
+
+        Assert.Equal(AgentRunStatus.Completed, (await host.Agents.GetRunAsync(runId))!.Status);
+        Assert.Equal(["ann", "ben"], host.Log.Notes);
+        Assert.IsType<InvalidOperationException>(stale);
+    }
+
     [Fact]
     public async Task AWakeThatFindsTheRunStillHeld_HoldsItAgainWithOneMoreSlot_AndNothingElse()
     {
@@ -727,6 +841,19 @@ public sealed class AgentHoldTests
 
         public ValueTask<int> PurgeGovernanceRecordsAsync(DateTimeOffset cutoff, int maxRecords, CancellationToken cancellationToken = default)
             => inner.PurgeGovernanceRecordsAsync(cutoff, maxRecords, cancellationToken);
+
+        public ValueTask<GovernanceExportClaim> ClaimGovernanceExportAsync(GovernanceExportClaimRequest request, CancellationToken cancellationToken = default)
+            => inner.ClaimGovernanceExportAsync(request, cancellationToken);
+
+        public ValueTask<GovernanceExportReportResult> ReportGovernanceExportAsync(
+            string exporterId, string workerId, long exportedThrough, DateTimeOffset now, CancellationToken cancellationToken = default)
+            => inner.ReportGovernanceExportAsync(exporterId, workerId, exportedThrough, now, cancellationToken);
+
+        public ValueTask<IReadOnlyList<GovernanceExporterRow>> ListGovernanceExportersAsync(CancellationToken cancellationToken = default)
+            => inner.ListGovernanceExportersAsync(cancellationToken);
+
+        public ValueTask<bool> RemoveGovernanceExporterAsync(string exporterId, CancellationToken cancellationToken = default)
+            => inner.RemoveGovernanceExporterAsync(exporterId, cancellationToken);
 
         public Func<Func<Task<WaitDecision>>, Task<WaitDecision>> AroundHold { get; init; } = hold => hold();
 

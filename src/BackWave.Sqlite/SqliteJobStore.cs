@@ -224,7 +224,7 @@ public sealed class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultCl
         }
 
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        await using var ownTransaction = (SqliteTransaction)connection.BeginTransaction(deferred: false);
+        await using var ownTransaction = connection.BeginWriteCancellable(cancellationToken);
         var (ownResult, hintQueue) = await EnqueueCoreAsync(connection, ownTransaction, job, now, cancellationToken)
             .ConfigureAwait(false);
         await ownTransaction.CommitAsync(cancellationToken).ConfigureAwait(false);
@@ -422,7 +422,7 @@ public sealed class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultCl
                 }
             }
 
-            await using var transaction = (SqliteTransaction)connection.BeginTransaction(deferred: false);
+            await using var transaction = connection.BeginWriteCancellable(cancellationToken);
 
             // Concurrency Limit (I3) and Paused flag (§5.8) live in one row; whole-writer
             // serialization makes the read-then-claim atomic without an explicit row lock.
@@ -611,7 +611,7 @@ public sealed class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultCl
         var (sql, configure) = BuildOutcomeUpdate(outcome, attempt, output);
 
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        await using var transaction = (SqliteTransaction)connection.BeginTransaction(deferred: false);
+        await using var transaction = connection.BeginWriteCancellable(cancellationToken);
 
         int newState;
         await using (var update = Cmd(
@@ -773,7 +773,7 @@ public sealed class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultCl
         await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
 
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        await using var transaction = (SqliteTransaction)connection.BeginTransaction(deferred: false);
+        await using var transaction = connection.BeginWriteCancellable(cancellationToken);
 
         // Per-row fence/update/tags/transition, all inside the one transaction. A row whose lease is no
         // longer live changes nothing (StaleLease); a matched row applies. Latch cascades for matched
@@ -991,7 +991,7 @@ public sealed class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultCl
         }
 
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        await using var transaction = (SqliteTransaction)connection.BeginTransaction(deferred: false);
+        await using var transaction = connection.BeginWriteCancellable(cancellationToken);
 
         var renewed = new Dictionary<Guid, bool>();
         var (placeholders, ids) = IdPlaceholders(jobIds, "$j");
@@ -1056,7 +1056,7 @@ public sealed class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultCl
         await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
 
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        await using var transaction = (SqliteTransaction)connection.BeginTransaction(deferred: false);
+        await using var transaction = connection.BeginWriteCancellable(cancellationToken);
 
         // Whole-writer serialization disposes the expired set whole; scoped to the caller's served
         // Queues so each group applies its own policy (§5.5).
@@ -1180,7 +1180,7 @@ public sealed class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultCl
         await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
 
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        await using var transaction = (SqliteTransaction)connection.BeginTransaction(deferred: false);
+        await using var transaction = connection.BeginWriteCancellable(cancellationToken);
 
         // Fenced on the lease itself: only rows this worker still holds, still Leased, so a job that
         // already reported an outcome is never revived. Whole-writer serialization already rules out
@@ -1310,7 +1310,7 @@ public sealed class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultCl
         await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
 
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        await using var transaction = (SqliteTransaction)connection.BeginTransaction(deferred: false);
+        await using var transaction = connection.BeginWriteCancellable(cancellationToken);
 
         int state, attempt;
         await using (var current = Cmd(
@@ -1373,7 +1373,7 @@ public sealed class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultCl
         await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
 
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        await using var transaction = (SqliteTransaction)connection.BeginTransaction(deferred: false);
+        await using var transaction = connection.BeginWriteCancellable(cancellationToken);
 
         // Only Dead-Lettered or Quarantined recover; the state guard rejects anything else without
         // effect (§5.8). Attempt resets to 0, due now (§3).
@@ -1427,7 +1427,7 @@ public sealed class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultCl
         }
 
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        await using var ownTransaction = (SqliteTransaction)connection.BeginTransaction(deferred: false);
+        await using var ownTransaction = connection.BeginWriteCancellable(cancellationToken);
         var (ownResult, hintQueue) = await RescheduleCoreAsync(
             connection, ownTransaction, jobId, dueTime, actor, now, cancellationToken).ConfigureAwait(false);
         await ownTransaction.CommitAsync(cancellationToken).ConfigureAwait(false);
@@ -1511,7 +1511,7 @@ public sealed class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultCl
         await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
 
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        await using var transaction = (SqliteTransaction)connection.BeginTransaction(deferred: false);
+        await using var transaction = connection.BeginWriteCancellable(cancellationToken);
 
         // Upsert the flag, preserving any Concurrency Limit already on the row.
         await using (var upsert = Cmd(
@@ -1536,7 +1536,7 @@ public sealed class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultCl
         await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
 
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        await using var transaction = (SqliteTransaction)connection.BeginTransaction(deferred: false);
+        await using var transaction = connection.BeginWriteCancellable(cancellationToken);
 
         (string WireName, byte[] Payload, string Queue)? schedule = null;
         await using (var select = Cmd(
@@ -1926,7 +1926,7 @@ public sealed class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultCl
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         foreach (var decision in decisions)
         {
-            await using var transaction = (SqliteTransaction)connection.BeginTransaction(deferred: false);
+            await using var transaction = connection.BeginWriteCancellable(cancellationToken);
 
             // Cursor fencing: advancing the cursor claims the decision's ticks whole.
             (string WireName, byte[] Payload, string Queue, string SkippedTicks)? schedule = null;
@@ -2024,7 +2024,7 @@ public sealed class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultCl
 
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         // A transaction so the upsert and its audit record commit atomically, as SetPausedAsync does.
-        await using var transaction = (SqliteTransaction)connection.BeginTransaction(deferred: false);
+        await using var transaction = connection.BeginWriteCancellable(cancellationToken);
         await using (var command = Cmd(
             """
             INSERT INTO backwave_queue_limits (queue, max_concurrent) VALUES ($queue, $limit)
@@ -2503,7 +2503,7 @@ public sealed class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultCl
         }
 
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        await using var ownTransaction = (SqliteTransaction)connection.BeginTransaction(deferred: false);
+        await using var ownTransaction = connection.BeginWriteCancellable(cancellationToken);
         var (result, hintQueues) = await EnqueueWorkflowCoreAsync(connection, ownTransaction, workflow, now, cancellationToken)
             .ConfigureAwait(false);
         // All-or-nothing: a non-Ok validation leaves nothing inserted, so only Ok commits.
@@ -2971,7 +2971,7 @@ public sealed class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultCl
         await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
 
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        await using var transaction = (SqliteTransaction)connection.BeginTransaction(deferred: false);
+        await using var transaction = connection.BeginWriteCancellable(cancellationToken);
 
         await using (var ensure = Cmd(
             "INSERT INTO backwave_observers (observer_id) VALUES ($id) ON CONFLICT (observer_id) DO NOTHING",
@@ -3127,7 +3127,7 @@ public sealed class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultCl
         await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
 
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        await using var transaction = (SqliteTransaction)connection.BeginTransaction(deferred: false);
+        await using var transaction = connection.BeginWriteCancellable(cancellationToken);
 
         long cursor;
         string? leaseOwner;
@@ -3425,7 +3425,7 @@ public sealed class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultCl
         await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
 
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        await using var transaction = (SqliteTransaction)connection.BeginTransaction(deferred: false);
+        await using var transaction = connection.BeginWriteCancellable(cancellationToken);
 
         if (statuses.Count > 0)
         {

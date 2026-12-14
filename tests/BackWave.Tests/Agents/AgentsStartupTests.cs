@@ -124,6 +124,25 @@ public sealed class AgentsStartupTests
     }
 
     [Fact]
+    public async Task HostStart_Fails_WhenAnAuditExporterIdIsLongerThanTheStoresGovernanceTextBound()
+    {
+        using var host = new HostBuilder()
+            .ConfigureServices(services => services
+                .AddSingleton<IJobStore>(new InMemoryJobStore(new StoreBounds { MaxGovernanceTextLength = "default".Length }))
+                .UseAgents(a =>
+                {
+                    a.Add<BigAgent>(o => o.Json(AgentTestJson.Default));
+                    a.AddAuditExporter<NoSink>("siem-archive");
+                }))
+            .Build();
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => host.StartAsync());
+
+        Assert.Contains(nameof(StoreBounds.MaxGovernanceTextLength), error.Message);
+        Assert.Contains("'siem-archive'", error.Message);
+    }
+
+    [Fact]
     public async Task HostStart_Succeeds_WhenTheStoreKeepsStateBlobsAndIndexesRuns()
     {
         using var host = BuildHost(new InMemoryJobStore());
@@ -175,6 +194,11 @@ public sealed class AgentsStartupTests
         var error = Assert.Throws<InvalidOperationException>(
             () => new ServiceCollection().UseAgents(a => a.Add<BigAgent>(o => o.Json(AgentJson.Default))));
         Assert.Contains(nameof(BigState), error.Message);
+    }
+
+    private sealed class NoSink : IGovernanceAuditExporter
+    {
+        public ValueTask ExportAsync(IReadOnlyList<GovernanceRecordRow> records, CancellationToken cancellationToken) => ValueTask.CompletedTask;
     }
 
     private sealed class BlobsOnlyStore(InMemoryJobStore memory) : DelegatingJobStore(memory), IStateBlobStore

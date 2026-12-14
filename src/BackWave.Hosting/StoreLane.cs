@@ -39,13 +39,15 @@ internal sealed class StoreLane
         catch (Exception fault)
         {
             landed = unanswered();
-            _ending = new Ending(ExceptionDispatchInfo.Capture(fault), ReferenceEquals(fault, _storeFault));
+            _ending = new Ending(
+                ExceptionDispatchInfo.Capture(fault), ReferenceEquals(fault, _storeFault), _cancelled.IsCancellationRequested);
         }
         events.TryWrite(landed);
     }
 
-    public sealed record Ending(ExceptionDispatchInfo? Fault, bool FromStore)
+    // CutShort: the call faulted after the lane was cancelled.
+    public sealed record Ending(ExceptionDispatchInfo? Fault, bool FromStore, bool CutShort)
     {
-        public static readonly Ending Answered = new(null, false);
+        public static readonly Ending Answered = new(null, false, false);
     }
 }

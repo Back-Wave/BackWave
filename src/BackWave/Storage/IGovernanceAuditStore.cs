@@ -160,7 +160,8 @@ public interface IGovernanceAuditStore
     /// <see cref="PlaceGovernanceHoldAsync"/>): a hold keeps while it is open, or released at or after
     /// <paramref name="cutoff"/>. With
     /// <paramref name="cutoff"/> = now minus the retention window, a released hold keeps its records one full
-    /// window after its release. A run's audit attributes are deleted with its last record.
+    /// window after its release. It never deletes a record above the lowest cursor of a registered exporter, so
+    /// every exporter gets every record. A run's audit attributes are deleted with its last record.
     /// </summary>
     /// <param name="cutoff">Records stamped before this instant may be deleted.</param>
     /// <param name="maxRecords">The most records to delete, at least 1, clamped to <see cref="StoreBounds.MaxPurgeBatch"/>.</param>
@@ -168,7 +169,96 @@ public interface IGovernanceAuditStore
     /// <returns>How many records were deleted. Fewer than the clamped <paramref name="maxRecords"/> means none is left to delete.</returns>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="maxRecords"/> is less than 1.</exception>
     ValueTask<int> PurgeGovernanceRecordsAsync(DateTimeOffset cutoff, int maxRecords, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Claims the next records of an exporter under a lease, in ascending sequence after its cursor. Only one
+    /// worker holds an exporter's lease at a time; the worker that holds it may claim again, which renews it.
+    /// The first claim of an exporter registers it with a cursor of 0, and from then on the purge never deletes
+    /// a record above its cursor. The claim reads only records at or below the audit commit horizon: a
+    /// sequence at or below which every record write has committed or rolled back. So the cursor never passes
+    /// a record whose transaction is still open, even though its sequence is lower than one that committed.
+    /// A claim moves nothing: the cursor moves only with <see cref="ReportGovernanceExportAsync"/>, so a batch
+    /// that is never reported is claimed again.
+    /// </summary>
+    /// <param name="request">The exporter, the worker, the batch, the lease, and the instant.</param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>
+    /// The claim: acquired with up to <see cref="GovernanceExportClaimRequest.MaxRecords"/> records, or not
+    /// acquired with none while another worker's lease is live at <see cref="GovernanceExportClaimRequest.Now"/>.
+    /// </returns>
+    /// <exception cref="ArgumentException">
+    /// The exporter id is empty or longer than <see cref="StoreBounds.MaxGovernanceTextLength"/>, or the worker id is empty.
+    /// </exception>
+    /// <exception cref="ArgumentOutOfRangeException">The batch is less than 1, or the lease is not positive.</exception>
+    ValueTask<GovernanceExportClaim> ClaimGovernanceExportAsync(
+        GovernanceExportClaimRequest request, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Moves an exporter's cursor to <paramref name="exportedThrough"/>, the last sequence of a claimed batch
+    /// that the sink now holds, fenced by the claim's lease. A cursor never moves back, so a repeat is applied
+    /// and changes nothing.
+    /// </summary>
+    /// <param name="exporterId">The exporter.</param>
+    /// <param name="workerId">The worker that claimed the batch.</param>
+    /// <param name="exportedThrough">The last sequence of the batch.</param>
+    /// <param name="now">The instant the lease is checked at.</param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>
+    /// <see cref="GovernanceExportReportResult.Applied"/>; <see cref="GovernanceExportReportResult.FenceRejected"/>
+    /// when <paramref name="workerId"/> does not hold a lease that is live at <paramref name="now"/>; or
+    /// <see cref="GovernanceExportReportResult.UnknownExporter"/>. A refusal changes nothing.
+    /// </returns>
+    ValueTask<GovernanceExportReportResult> ReportGovernanceExportAsync(
+        string exporterId, string workerId, long exportedThrough, DateTimeOffset now, CancellationToken cancellationToken = default);
+
+    /// <summary>Reads every registered exporter with its cursor and lease, by exporter id.</summary>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>The exporters, ordered by id, ordinally.</returns>
+    ValueTask<IReadOnlyList<GovernanceExporterRow>> ListGovernanceExportersAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Removes an exporter and its cursor, so it no longer keeps records from the purge. A worker that claims
+    /// it again registers it again with a cursor of 0.
+    /// </summary>
+    /// <param name="exporterId">The exporter.</param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>True when it was registered; false when no exporter has this id.</returns>
+    ValueTask<bool> RemoveGovernanceExporterAsync(string exporterId, CancellationToken cancellationToken = default);
 }
+
+/// <summary>A claim of <see cref="IGovernanceAuditStore.ClaimGovernanceExportAsync"/>.</summary>
+/// <param name="ExporterId">The exporter, at most <see cref="StoreBounds.MaxGovernanceTextLength"/> characters.</param>
+/// <param name="WorkerId">The worker that claims and later reports.</param>
+/// <param name="MaxRecords">The largest batch, at least 1, clamped to <see cref="StoreBounds.MaxMonitorPageSize"/>.</param>
+/// <param name="Lease">How long the claim holds the exporter. It must cover the export of the batch.</param>
+/// <param name="Now">The instant the lease starts and the current lease is checked at.</param>
+public sealed record GovernanceExportClaimRequest(string ExporterId, string WorkerId, int MaxRecords, TimeSpan Lease, DateTimeOffset Now);
+
+/// <summary>What <see cref="IGovernanceAuditStore.ClaimGovernanceExportAsync"/> claimed.</summary>
+/// <param name="Acquired">Whether the worker holds the exporter's lease.</param>
+/// <param name="Cursor">The exporter's cursor: every record at or below it was exported.</param>
+/// <param name="Records">The records to export, in ascending sequence; empty when not acquired or none is due.</param>
+public sealed record GovernanceExportClaim(bool Acquired, long Cursor, IReadOnlyList<GovernanceRecordRow> Records);
+
+/// <summary>What <see cref="IGovernanceAuditStore.ReportGovernanceExportAsync"/> did.</summary>
+public enum GovernanceExportReportResult
+{
+    /// <summary>The cursor is at the reported sequence or past it.</summary>
+    Applied,
+
+    /// <summary>The worker does not hold a live lease on the exporter. Nothing changed; the batch is claimed again.</summary>
+    FenceRejected,
+
+    /// <summary>No exporter has this id. Nothing changed.</summary>
+    UnknownExporter,
+}
+
+/// <summary>A registered exporter.</summary>
+/// <param name="ExporterId">The exporter.</param>
+/// <param name="Cursor">Every record at or below this sequence was exported. The purge never deletes a record above it.</param>
+/// <param name="LeaseOwner">The worker that last acquired it.</param>
+/// <param name="LeaseExpiry">When that worker's lease ends.</param>
+public sealed record GovernanceExporterRow(string ExporterId, long Cursor, string LeaseOwner, DateTimeOffset LeaseExpiry);
 
 /// <summary>What a governance record records.</summary>
 public enum GovernanceRecordKind

@@ -13,6 +13,12 @@ public sealed partial class InMemoryJobStore : IGovernanceAuditStore
     private readonly Dictionary<Guid, long> _governanceSequences = [];
     private readonly Dictionary<Guid, HashSet<RunAttribute>> _governanceRunAttributes = [];
     private readonly Dictionary<Guid, GovernanceHoldRow> _governanceHolds = [];
+    private readonly SortedDictionary<string, GovernanceExporterRow> _governanceExporters = new(StringComparer.Ordinal);
+
+    // A write in a caller transaction takes its sequence when it is buffered, as a database row takes it from
+    // the sequence at insert, so it can commit below a sequence that committed first. The audit commit horizon
+    // stays below every sequence still open here.
+    private readonly SortedSet<long> _openGovernanceSequences = [];
     private long _governanceSequence;
 
     /// <inheritdoc/>
@@ -37,7 +43,7 @@ public sealed partial class InMemoryJobStore : IGovernanceAuditStore
                 }
                 else
                 {
-                    memoryTransaction.AddPendingGovernance(new PendingGovernance.Decision(decision, now));
+                    memoryTransaction.AddPendingGovernance(() => new PendingGovernance.Decision(decision, now, OpenGovernanceSequenceLocked()));
                 }
             }
             return ValueTask.FromResult(result);
@@ -76,7 +82,8 @@ public sealed partial class InMemoryJobStore : IGovernanceAuditStore
             }
             else
             {
-                memoryTransaction.AddPendingGovernance(new PendingGovernance.Append(records, now));
+                memoryTransaction.AddPendingGovernance(() => new PendingGovernance.Append(
+                    records, now, [.. results.Select(r => r == GovernanceWriteResult.Recorded ? OpenGovernanceSequenceLocked() : (long?)null)]));
             }
             return ValueTask.FromResult<IReadOnlyList<GovernanceWriteResult>>(results);
         }
@@ -141,7 +148,7 @@ public sealed partial class InMemoryJobStore : IGovernanceAuditStore
                 }
                 else
                 {
-                    memoryTransaction.AddPendingGovernance(new PendingGovernance.PlaceHold(hold, now));
+                    memoryTransaction.AddPendingGovernance(() => new PendingGovernance.PlaceHold(hold, now));
                 }
             }
             return ValueTask.FromResult(result);
@@ -165,7 +172,7 @@ public sealed partial class InMemoryJobStore : IGovernanceAuditStore
                 }
                 else
                 {
-                    memoryTransaction.AddPendingGovernance(new PendingGovernance.ReleaseHold(holdId, actor, now));
+                    memoryTransaction.AddPendingGovernance(() => new PendingGovernance.ReleaseHold(holdId, actor, now));
                 }
             }
             return ValueTask.FromResult(result);
@@ -188,9 +195,10 @@ public sealed partial class InMemoryJobStore : IGovernanceAuditStore
         var batch = Math.Min(maxRecords, _bounds.MaxPurgeBatch);
         lock (_gate)
         {
+            var floor = GovernanceExportLease.PurgeFloor(_governanceExporters.Values);
             var kept = HeldRecordsLocked(cutoff);
             var purged = _governance.Values
-                .Where(row => row.RecordedAt < cutoff && !kept.Contains(row.Record.RecordId))
+                .Where(row => row.RecordedAt < cutoff && row.Sequence <= floor && !kept.Contains(row.Record.RecordId))
                 .Take(batch)
                 .ToList();
             foreach (var row in purged)
@@ -271,6 +279,106 @@ public sealed partial class InMemoryJobStore : IGovernanceAuditStore
             throw new ArgumentException(
                 $"The actor of {what} is {actor.Length} characters, more than the MaxGovernanceTextLength bound of {_bounds.MaxGovernanceTextLength}.",
                 nameof(actor));
+        }
+    }
+
+    /// <inheritdoc/>
+    public ValueTask<GovernanceExportClaim> ClaimGovernanceExportAsync(
+        GovernanceExportClaimRequest request, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        RequireExporterId(request.ExporterId);
+        ArgumentException.ThrowIfNullOrEmpty(request.WorkerId, nameof(request));
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(request.Lease, TimeSpan.Zero, nameof(request));
+        var batch = ClampPage(request.MaxRecords, nameof(request));
+        lock (_gate)
+        {
+            var exporter = _governanceExporters.GetValueOrDefault(request.ExporterId);
+            if (!GovernanceExportLease.MayClaim(exporter, request.WorkerId, request.Now))
+            {
+                return ValueTask.FromResult(new GovernanceExportClaim(false, exporter!.Cursor, []));
+            }
+            var cursor = exporter?.Cursor ?? 0;
+            _governanceExporters[request.ExporterId] = new GovernanceExporterRow(request.ExporterId, cursor, request.WorkerId, request.Now + request.Lease);
+            var horizon = _openGovernanceSequences.Count == 0 ? _governanceSequence : _openGovernanceSequences.Min - 1;
+            return ValueTask.FromResult(new GovernanceExportClaim(
+                true,
+                cursor,
+                [.. _governance.Values.Where(row => row.Sequence > cursor && row.Sequence <= horizon).Take(batch).Select(ReadLocked)]));
+        }
+    }
+
+    /// <inheritdoc/>
+    public ValueTask<GovernanceExportReportResult> ReportGovernanceExportAsync(
+        string exporterId, string workerId, long exportedThrough, DateTimeOffset now, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(exporterId);
+        ArgumentException.ThrowIfNullOrEmpty(workerId);
+        lock (_gate)
+        {
+            var exporter = _governanceExporters.GetValueOrDefault(exporterId);
+            var result = GovernanceExportLease.Report(exporter, workerId, now);
+            if (result == GovernanceExportReportResult.Applied && exportedThrough > exporter!.Cursor)
+            {
+                _governanceExporters[exporterId] = exporter with { Cursor = exportedThrough };
+            }
+            return ValueTask.FromResult(result);
+        }
+    }
+
+    /// <inheritdoc/>
+    public ValueTask<IReadOnlyList<GovernanceExporterRow>> ListGovernanceExportersAsync(CancellationToken cancellationToken = default)
+    {
+        lock (_gate)
+        {
+            return ValueTask.FromResult<IReadOnlyList<GovernanceExporterRow>>([.. _governanceExporters.Values]);
+        }
+    }
+
+    /// <inheritdoc/>
+    public ValueTask<bool> RemoveGovernanceExporterAsync(string exporterId, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(exporterId);
+        lock (_gate)
+        {
+            return ValueTask.FromResult(_governanceExporters.Remove(exporterId));
+        }
+    }
+
+    /// <summary>Gives back the sequences a transaction's governance writes took when it rolls back.</summary>
+    internal void CloseGovernanceSequences(IReadOnlyList<PendingGovernance> pending)
+    {
+        lock (_gate)
+        {
+            foreach (var sequence in pending.SelectMany(OpenSequencesOf))
+            {
+                _openGovernanceSequences.Remove(sequence);
+            }
+        }
+    }
+
+    private static IEnumerable<long> OpenSequencesOf(PendingGovernance pending) => pending switch
+    {
+        PendingGovernance.Decision d => [d.Sequence],
+        PendingGovernance.Append a => a.Sequences.OfType<long>(),
+        _ => [],
+    };
+
+    private long OpenGovernanceSequenceLocked()
+    {
+        var sequence = ++_governanceSequence;
+        _openGovernanceSequences.Add(sequence);
+        return sequence;
+    }
+
+    private void RequireExporterId(string exporterId)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(exporterId);
+        if (exporterId.Length > _bounds.MaxGovernanceTextLength)
+        {
+            throw new ArgumentException(
+                $"The exporter id is {exporterId.Length} characters, more than the MaxGovernanceTextLength bound of {_bounds.MaxGovernanceTextLength}.",
+                nameof(exporterId));
         }
     }
 
@@ -391,15 +499,19 @@ public sealed partial class InMemoryJobStore : IGovernanceAuditStore
 
     private void ApplyPendingGovernanceLocked(PendingGovernance pending)
     {
+        foreach (var sequence in OpenSequencesOf(pending))
+        {
+            _openGovernanceSequences.Remove(sequence);
+        }
         switch (pending)
         {
             case PendingGovernance.Decision d:
-                AppendGovernanceRecordLocked(d.Record, d.Now);
+                AppendGovernanceRecordLocked(d.Record, d.Now, d.Sequence);
                 break;
             case PendingGovernance.Append a:
-                foreach (var record in a.Records)
+                for (var i = 0; i < a.Records.Count; i++)
                 {
-                    AppendGovernanceRecordLocked(record, a.Now);
+                    AppendGovernanceRecordLocked(a.Records[i], a.Now, a.Sequences[i]);
                 }
                 break;
             case PendingGovernance.PlaceHold p:
@@ -411,8 +523,11 @@ public sealed partial class InMemoryJobStore : IGovernanceAuditStore
         }
     }
 
-    /// <summary>Writes the record and adds its run attributes, unless its id exists. The caller must hold the gate.</summary>
-    private void AppendGovernanceRecordLocked(GovernanceRecord record, DateTimeOffset now)
+    /// <summary>
+    /// Writes the record and adds its run attributes, unless its id exists, at the sequence its transaction took,
+    /// or at the next one. The caller must hold the gate.
+    /// </summary>
+    private void AppendGovernanceRecordLocked(GovernanceRecord record, DateTimeOffset now, long? sequenceTaken = null)
     {
         if (_governanceSequences.ContainsKey(record.RecordId))
         {
@@ -426,7 +541,7 @@ public sealed partial class InMemoryJobStore : IGovernanceAuditStore
             }
             attributes.UnionWith(record.RunAttributes);
         }
-        var sequence = ++_governanceSequence;
+        var sequence = sequenceTaken ?? ++_governanceSequence;
         _governance.Add(sequence, new GovernanceRecordRow(sequence, now, record with { Detail = record.Detail?.ToArray(), RunAttributes = [] }));
         _governanceSequences.Add(record.RecordId, sequence);
     }

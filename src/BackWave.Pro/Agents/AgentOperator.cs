@@ -7,10 +7,11 @@ namespace BackWave.Pro.Agents;
 
 /// <summary>
 /// The operator controls of BackWave Agents: apply and lift a control, release a quarantine, list the active
-/// controls, explain what holds a run, ask whether a drained scope is empty, and read the governance audit
-/// trail. Every apply and lift writes a <see cref="GovernanceRecordKind.ControlChange"/> record. Get it with
-/// <c>operator.Agents(services)</c>. Every call first asks the gate that <see cref="AgentsBuilder.Controls"/>
-/// sets for it, and a call whose gate is not set is denied.
+/// controls, explain what holds a run, ask whether a drained scope is empty, read the governance audit trail,
+/// and list and remove its exporters. Every apply and lift writes a
+/// <see cref="GovernanceRecordKind.ControlChange"/> record. Get it with <c>operator.Agents(services)</c>. Every
+/// call first asks the gate that <see cref="AgentsBuilder.Controls"/> sets for it, and a call whose gate is not
+/// set is denied.
 /// <para>
 /// What each verb does to a run in its scope: a cancel ends it. A quarantine freezes it and a disable pauses
 /// it at its next node start, until a release or a lift; signals posted meanwhile wait in its inbox. A drain
@@ -294,6 +295,42 @@ public sealed class AgentOperator
     }
 
     /// <summary>
+    /// Reads every governance audit exporter that a process has registered, with its cursor and lease. An
+    /// exporter registers with its first batch, and the purge never deletes a record above its cursor.
+    /// </summary>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>The exporters, by id.</returns>
+    /// <exception cref="UnauthorizedAccessException">The view gate denied the request, or is not set.</exception>
+    public async ValueTask<IReadOnlyList<GovernanceExporterRow>> ListGovernanceExportersAsync(CancellationToken cancellationToken = default)
+    {
+        await AuthorizeAsync(null, new AgentOperatorRequest.ListExporters(), cancellationToken).ConfigureAwait(false);
+        return await _audit.ListGovernanceExportersAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Removes a governance audit exporter and its cursor, so the purge no longer keeps the records it has not
+    /// exported. Remove it from <c>UseAgents</c> in every process first: a process that still runs it registers
+    /// it again with its next batch, and sends it every record that is left from the start. The sink must drop
+    /// the records it already holds by <see cref="GovernanceRecord.RecordId"/>.
+    /// </summary>
+    /// <param name="exporterId">The exporter.</param>
+    /// <param name="actor">Who removes it.</param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>True when it was registered; false when no exporter has this id.</returns>
+    /// <exception cref="UnauthorizedAccessException">
+    /// The <see cref="AgentControlGates.AuthorizeRemoveExporter"/> gate denied the request, or is not set.
+    /// </exception>
+    public async ValueTask<bool> RemoveGovernanceExporterAsync(string exporterId, string actor, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(exporterId);
+        ArgumentException.ThrowIfNullOrEmpty(actor);
+        await AuthorizeAsync(
+            _catalog.Controls.AuthorizeRemoveExporter, nameof(AgentControlGates.AuthorizeRemoveExporter),
+            new AgentOperatorRequest.RemoveExporter(exporterId, actor), cancellationToken).ConfigureAwait(false);
+        return await _audit.RemoveGovernanceExporterAsync(exporterId, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
     /// For an execution, the run it belongs to; and for a quarantine, the records it holds: those of a capability
     /// at capability scope, else those of the runs with the scope's index row, or with an execution's run. The
     /// run and the hold are null for an execution that is not a slot of an agent run.
@@ -378,9 +415,15 @@ public sealed class AgentControlGates
     public Func<AgentOperatorRequest, CancellationToken, ValueTask<bool>>? AuthorizeRelease { get; set; }
 
     /// <summary>
-    /// Decides whether the controls may be listed, a run explained, or a scope's drain status read. A list
-    /// request carries no scope and returns the controls of every scope, every tenant's included, so allow it
-    /// only to an operator who may see them all.
+    /// Decides whether a governance audit exporter may be removed. A removal lets the purge delete records the
+    /// exporter has not exported, so allow it only to an operator who may decide that.
+    /// </summary>
+    public Func<AgentOperatorRequest, CancellationToken, ValueTask<bool>>? AuthorizeRemoveExporter { get; set; }
+
+    /// <summary>
+    /// Decides whether the controls may be listed, a run explained, a scope's drain status read, or the audit
+    /// exporters listed. A list request carries no scope and returns the controls of every scope, every tenant's
+    /// included, so allow it only to an operator who may see them all.
     /// </summary>
     public Func<AgentOperatorRequest, CancellationToken, ValueTask<bool>>? AuthorizeView { get; set; }
 
@@ -417,6 +460,12 @@ public abstract record AgentOperatorRequest
 
     /// <summary>A read of how many runs in <paramref name="Scope"/> have not ended.</summary>
     public sealed record DrainStatus(AgentControlScope Scope) : AgentOperatorRequest;
+
+    /// <summary>A read of the governance audit exporters.</summary>
+    public sealed record ListExporters : AgentOperatorRequest;
+
+    /// <summary>A removal of governance audit exporter <paramref name="ExporterId"/> by <paramref name="Actor"/>.</summary>
+    public sealed record RemoveExporter(string ExporterId, string Actor) : AgentOperatorRequest;
 }
 
 /// <summary>How many runs of a scope have not ended.</summary>
