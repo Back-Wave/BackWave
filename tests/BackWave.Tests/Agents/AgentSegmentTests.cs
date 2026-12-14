@@ -441,6 +441,67 @@ public sealed class AgentSegmentTests
         Assert.Null(await host.Agents.GetRunAsync(rolledBack));
     }
 
+    /// <summary>
+    /// Starts a counter run that rolls over after every node, and fails the first attempt of the new segment's root,
+    /// so the root waits to retry. Returns the run and that root.
+    /// </summary>
+    private static async Task<(Guid RunId, JobRecord Root)> StartWithAFailedSegmentRootAsync(AgentTestHost host)
+    {
+        var failed = false;
+        host.Probe.OnNode = (_, count) => count == 2 && !failed && (failed = true) ? throw new InvalidOperationException("flaky") : Task.CompletedTask;
+        var runId = await host.Agents.StartAsync<CounterAgent, CountState>(new CountState(1, 3));
+        await host.Harness.RunDueAsync();
+        var root = Assert.Single(await host.SlotsAsync(RunSegments.Next(runId)));
+        Assert.Equal((JobState.Scheduled, 1), (root.State, root.Attempt));
+        return (runId, root);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ARerunOfASegmentsRoot_RunsItsNodeAgain_FromTheOutputTheSegmentContinuesFrom(bool purgeTheSegmentBefore)
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything, agentOptions: Segments<CounterAgent>(1));
+        var (runId, root) = await StartWithAFailedSegmentRootAsync(host);
+        if (purgeTheSegmentBefore)
+        {
+            await PurgeFirstSegmentAsync(host, runId);
+        }
+
+        var rerun = await host.Operator.RerunAsync(root.JobId, "alice", "flaky");
+        Assert.Equal(AgentRerunOutcome.Requested, rerun.Outcome);
+        await host.DrainAsync();
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Completed, run.Status);
+        Assert.Equal(3, run.State.Deserialize(SegmentTestJson.Default.CountState)!.Count);
+        Assert.Contains(run.History, h => h.ExecutionId == rerun.RerunId && h.RerunOf == root.JobId);
+    }
+
+    [Fact]
+    public async Task ARerunOfTheRun_AfterARollOver_RerunsTheInFlightNodeOfItsCurrentSegment()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything, agentOptions: Segments<CounterAgent>(1));
+        var (runId, root) = await StartWithAFailedSegmentRootAsync(host);
+
+        var rerun = Assert.Single(await host.Operator.RerunRunAsync(runId, "alice", "flaky"));
+
+        Assert.Equal((root.JobId, AgentRerunOutcome.Requested), (rerun.ExecutionId, rerun.Outcome));
+    }
+
+    [Fact]
+    public async Task AfterTheFirstSegmentIsPurged_GetRunReadsARunWhoseNewRootWaitsForASignal()
+    {
+        var host = new AgentTestHost(agentOptions: Segments<CollectorAgent>(1));
+        var runId = await host.Agents.StartAsync<CollectorAgent, CollectState>(new CollectState([], 1));
+        await host.DrainAsync();
+
+        await PurgeFirstSegmentAsync(host, runId);
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal((AgentRunStatus.Waiting, AgentWaitReason.Signal), (run.Status, run.Wait?.Reason));
+    }
+
     [Theory]
     [InlineData(0)]
     [InlineData(AgentLimits.MaxNodesPerSegment + 1)]
