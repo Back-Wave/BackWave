@@ -72,7 +72,9 @@ public interface ISignalInboxStore
     /// unconsumed signal on the wait key that was received by the deadline and has not expired; else, at or
     /// after the deadline, record a timeout for the slot; else append the successor and write a wait hold.
     /// When the successor exists already, appended by an earlier attempt of the slot, the decision moves it to
-    /// the request's due time instead, in the same transaction, unless it has ended.
+    /// the request's due time instead, in the same transaction, unless it has ended. A claim also records the
+    /// signal's dedupe key under the run, so the key stays taken after the purge of the workflow that holds the
+    /// signal, until the purge of the run's last workflow.
     /// </summary>
     /// <param name="request">The waiting slot, its wait key and deadline, and the successor to append when it holds.</param>
     /// <param name="now">The instant of the decision.</param>

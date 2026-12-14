@@ -126,6 +126,35 @@ public sealed class BackWaveOperatorTests
     }
 
     [Fact]
+    public async Task Requeue_OfAJobInALaterSegmentOfARun_IsRefused_FromTheStoreAlone()
+    {
+        var store = new InMemoryJobStore();
+        var runId = Guid.NewGuid();
+        var first = new NewJob(Guid.NewGuid(), "unregistered", "{}"u8.ToArray(), "first", T0);
+        var later = new NewJob(Guid.NewGuid(), "unregistered", "{}"u8.ToArray(), "later", T0);
+        Assert.Equal(WorkflowEnqueueResult.Ok, await store.StartRunAsync(
+            new WorkflowDefinition { WorkflowId = runId, Members = [first] }, T0, new byte[32], "{}"u8.ToArray(),
+            [new(RunAttribute.RunKey, runId.ToString("D"))]));
+        Assert.Equal(WorkflowEnqueueResult.Ok, await store.ContinueRunAsync(
+            new RunContinuation
+            {
+                RunId = runId,
+                From = runId,
+                Segment = new WorkflowDefinition { WorkflowId = Guid.NewGuid(), Members = [later] },
+                Attributes = [],
+                States = [],
+                OutputAddress = new byte[32],
+                Output = "{}"u8.ToArray(),
+            },
+            T0));
+        var leased = Assert.Single(await store.ClaimAsync(new ClaimRequest("w1", ["later"], 1, TimeSpan.FromMinutes(1), T0)));
+        await store.ReportOutcomeAsync(later.JobId, "w1", leased.Attempt, new JobOutcome.Failure(null, "boom"), T0);
+
+        Assert.Equal(RequeueResult.Refused, await new BackWaveOperator(store, new FixedClock(T0)).RequeueAsync(later.JobId, "alice"));
+        Assert.Equal(JobState.DeadLettered, (await store.GetJobAsync(later.JobId))!.State);
+    }
+
+    [Fact]
     public async Task Reschedule_DefaultsTheRecordedInstant_ToTheInjectedClock_AndMovesTheDueTime()
     {
         var store = new InMemoryJobStore();

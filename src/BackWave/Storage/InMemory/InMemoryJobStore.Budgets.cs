@@ -80,6 +80,10 @@ public sealed partial class InMemoryJobStore : IBudgetStore
         var memoryTransaction = transaction is null ? null : Enlist(transaction);
         lock (_gate)
         {
+            if (budget.WorkflowId is { } segment)
+            {
+                budget = budget with { WorkflowId = CurrentSegmentLocked(segment) };
+            }
             if (budget.WorkflowId is { } workflowId && !_workflows.ContainsKey(workflowId) && memoryTransaction?.HasPendingWorkflow(workflowId) != true)
             {
                 return ValueTask.FromResult(BudgetSetResult.NotFound);
@@ -164,14 +168,16 @@ public sealed partial class InMemoryJobStore : IBudgetStore
 
     /// <summary>
     /// Fails the commit when a buffered budget write would now do something else than it said, or a budget it
-    /// sets names a workflow that <paramref name="workflowExists"/> no longer finds. The caller must hold the gate.
+    /// sets names a workflow that <paramref name="workflowExists"/> no longer finds or that a run continuation
+    /// committed since moved the run's budgets away from. The caller must hold the gate.
     /// </summary>
     private void ValidatePendingBudgetsLocked(IReadOnlyList<PendingBudget> pending, Func<Guid, bool> workflowExists)
     {
         var ledger = _ledger.Clone();
         foreach (var write in pending)
         {
-            if (!ReplayLocked(ledger, write) || write is PendingBudget.Set { Budget.WorkflowId: { } workflowId } && !workflowExists(workflowId))
+            if (!ReplayLocked(ledger, write)
+                || write is PendingBudget.Set { Budget.WorkflowId: { } workflowId } && (!workflowExists(workflowId) || _continuedIn.ContainsKey(workflowId)))
             {
                 throw new InvalidOperationException($"Transactional budget commit failed: {write} no longer applies.");
             }
@@ -410,6 +416,15 @@ public sealed partial class InMemoryJobStore : IBudgetStore
             foreach (var id in _reservations.Where(r => r.Value.Reservation.WorkflowId == workflowId).Select(r => r.Key).ToList())
             {
                 _reservations.Remove(id);
+            }
+        }
+
+        /// <summary>Moves every run-scoped budget of <paramref name="from"/> to <paramref name="to"/>, with its spend.</summary>
+        public void MoveWorkflow(Guid from, Guid to)
+        {
+            foreach (var (key, budget) in _budgets.Where(b => b.Value.Terms.WorkflowId == from).ToList())
+            {
+                _budgets[key] = budget with { Terms = budget.Terms with { WorkflowId = to } };
             }
         }
 

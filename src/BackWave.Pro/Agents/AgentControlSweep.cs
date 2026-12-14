@@ -81,10 +81,9 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
         if (scope.IndexRow is not { } index)
         {
             var execution = Guid.Parse(scope.Value);
-            if (await store.GetJobAsync(execution, cancellationToken).ConfigureAwait(false) is { WorkflowId: { } workflowId }
-                && await store.GetWorkflowAsync(workflowId, cancellationToken).ConfigureAwait(false) is { } graph)
+            if (await store.GetJobAsync(execution, cancellationToken).ConfigureAwait(false) is { WorkflowId: { } workflowId })
             {
-                var slots = await LineagesAsync(store, graph, cancellationToken).ConfigureAwait(false);
+                var slots = await LineagesAsync(store, workflowId, execution, cancellationToken).ConfigureAwait(false);
                 if (control.Verb == ControlVerb.Drain)
                 {
                     await WakeAsync(
@@ -109,21 +108,26 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
         else
         {
             Guid? after = null;
+            var cancelled = new HashSet<Guid>();
             while (await ((IRunIndexStore)store).FindRunsAsync(index.Key, index.Value, after, PageSize, cancellationToken).ConfigureAwait(false)
                    is { Count: > 0 } page)
             {
-                foreach (var run in page)
+                foreach (var segment in page)
                 {
                     if (control.Verb == ControlVerb.Drain)
                     {
-                        if (await store.GetWorkflowAsync(run, cancellationToken).ConfigureAwait(false) is { } graph)
+                        if (await store.GetWorkflowAsync(segment, cancellationToken).ConfigureAwait(false) is { } graph)
                         {
                             await WakeAsync(@operator, graph.Members, control.Actor, cancellationToken).ConfigureAwait(false);
                         }
                     }
                     else
                     {
-                        await CancelWithDescendantsAsync(@operator, catalog, logger, run, control.Actor, cancellationToken).ConfigureAwait(false);
+                        var run = await RunSegments.RunOfAsync(store, segment, cancellationToken).ConfigureAwait(false) ?? segment;
+                        if (cancelled.Add(run))
+                        {
+                            await CancelWithDescendantsAsync(@operator, catalog, logger, run, control.Actor, cancellationToken).ConfigureAwait(false);
+                        }
                     }
                 }
                 after = page[^1];
@@ -141,14 +145,17 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
     }
 
     /// <summary>
-    /// Cancels <paramref name="run"/> and every child run below it, which the run index finds by the run's id
-    /// under <c>$ancestor</c>, then reports the run's end to the run above it, when it is a child run. A report
-    /// that fails is logged and left to the child's watch, so the sweep goes on to the next run.
+    /// Cancels every segment of <paramref name="run"/> and every child run below it, which the run index finds by
+    /// the run's id under <c>$ancestor</c>, then reports the run's end to the run above it, when it is a child run. A
+    /// report that fails is logged and left to the child's watch, so the sweep goes on to the next run.
     /// </summary>
     private static async ValueTask CancelWithDescendantsAsync(
         BackWaveOperator @operator, AgentCatalog catalog, ILogger logger, Guid run, string actor, CancellationToken cancellationToken)
     {
-        await @operator.CancelWorkflowAsync(run, actor, cancellationToken: cancellationToken).ConfigureAwait(false);
+        foreach (var segment in await RunSegments.OfAsync(@operator.Store, run, cancellationToken).ConfigureAwait(false))
+        {
+            await @operator.CancelWorkflowAsync(segment, actor, cancellationToken: cancellationToken).ConfigureAwait(false);
+        }
         Guid? after = null;
         while (await ((IRunIndexStore)@operator.Store).FindRunsAsync(ReservedKeys.Ancestor, run.ToString("D"), after, PageSize, cancellationToken)
                    .ConfigureAwait(false) is { Count: > 0 } page)
@@ -169,13 +176,13 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
         }
     }
 
-    /// <summary>The child runs that exist and that one of <paramref name="startSlots"/> started.</summary>
+    /// <summary>The child runs that one of <paramref name="startSlots"/> started and that have a segment the run index finds.</summary>
     private static async ValueTask<IReadOnlyList<Guid>> ExistingChildrenAsync(IJobStore store, IEnumerable<Guid> startSlots, CancellationToken cancellationToken)
     {
         var children = new List<Guid>();
         foreach (var child in startSlots.Select(ChildReports.ChildRunId).Distinct())
         {
-            if (await store.GetWorkflowAsync(child, cancellationToken).ConfigureAwait(false) is not null)
+            if (await RunSegments.ExistsAsync(store, child, cancellationToken).ConfigureAwait(false))
             {
                 children.Add(child);
             }
@@ -214,14 +221,34 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
         }
     }
 
-    /// <summary>Every agent slot of <paramref name="graph"/>, ended ones too, with its <see cref="SlotLineage"/>.</summary>
+    /// <summary>
+    /// Every agent slot, ended ones too, with its <see cref="SlotLineage"/>, of segment <paramref name="workflowId"/>
+    /// and of each segment its run rolled over into after it, up to the first that has no slot whose lineage holds
+    /// <paramref name="execution"/>: a lineage reaches an earlier segment only through its roll-over slot.
+    /// </summary>
     private static async ValueTask<IReadOnlyList<(JobRecord Member, SlotLineage Lineage)>> LineagesAsync(
-        IJobStore store, WorkflowGraph graph, CancellationToken cancellationToken)
+        IJobStore store, Guid workflowId, Guid execution, CancellationToken cancellationToken)
     {
+        var run = await RunSegments.RunOfAsync(store, workflowId, cancellationToken).ConfigureAwait(false) ?? workflowId;
+        var segments = await RunSegments.OfAsync(store, run, cancellationToken).ConfigureAwait(false);
         var slots = new List<(JobRecord, SlotLineage)>();
-        foreach (var member in graph.Members.Where(m => m.WireName == AgentSlot.WireName))
+        foreach (var segment in segments.Contains(workflowId) ? segments.SkipWhile(s => s != workflowId) : [workflowId])
         {
-            slots.Add((member, await AgentSlotRunner.LineageAsync(store, member.JobId, Slot(member), cancellationToken).ConfigureAwait(false)));
+            if (await store.GetWorkflowAsync(segment, cancellationToken).ConfigureAwait(false) is not { } graph)
+            {
+                break;
+            }
+            var reached = false;
+            foreach (var member in graph.Members.Where(m => m.WireName == AgentSlot.WireName))
+            {
+                var lineage = await AgentSlotRunner.LineageAsync(store, member.JobId, Slot(member), cancellationToken).ConfigureAwait(false);
+                reached |= lineage.Executions.Contains(execution) || lineage.AfterAWait.Contains(execution);
+                slots.Add((member, lineage));
+            }
+            if (!reached)
+            {
+                break;
+            }
         }
         return slots;
     }

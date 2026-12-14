@@ -20,6 +20,7 @@ internal sealed class AgentTestHost
     {
         var services = new ServiceCollection()
             .AddSingleton<NodeLog>()
+            .AddSingleton<SegmentProbe>()
             .AddSingleton<ManualClock>()
             .AddSingleton<EffectLedger>()
             .AddSingleton<TestPolicyEngine>()
@@ -58,6 +59,8 @@ internal sealed class AgentTestHost
                 .Add<RerunAgent>(o => Configure<RerunAgent>(o.Json(AgentTestJson.Default)))
                 .Add<RerunGuardianAgent>(o => Configure<RerunGuardianAgent>(o.Json(AgentTestJson.Default)))
                 .Add<RerunSpawnerAgent>(o => Configure<RerunSpawnerAgent>(o.Json(AgentTestJson.Default)))
+                .Add<CounterAgent>(o => Configure<CounterAgent>(o.Json(SegmentTestJson.Default)))
+                .Add<FanCounterAgent>(o => Configure<FanCounterAgent>(o.Json(SegmentTestJson.Default)))
                 .UseGovernance(governance ?? DefaultGovernance);
 
             void Configure<TAgent>(AgentOptions options) => agentOptions?.Invoke(typeof(TAgent), options);
@@ -92,6 +95,8 @@ internal sealed class AgentTestHost
     public IAgentClient Agents { get; }
 
     public NodeLog Log => Services.GetRequiredService<NodeLog>();
+
+    public SegmentProbe Probe => Services.GetRequiredService<SegmentProbe>();
 
     /// <summary>The external system the test effects dispatch to.</summary>
     public EffectLedger Ledger => Services.GetRequiredService<EffectLedger>();

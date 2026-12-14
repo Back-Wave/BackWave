@@ -802,12 +802,14 @@ public sealed class AgentHoldTests
 
     /// <summary>
     /// The In-Memory store, with a hook around every control hold, so a test can commit a lift on either side of it,
-    /// a hook around every append, so a test can run a retry before a stale attempt appends, a hook around every wait
+    /// a hook around every append, so a test can run a retry before a stale attempt appends, a hook around every run
+    /// continuation, so a test can kill a roll-over on either side of its commit, a hook around every budget set,
+    /// so a test can commit a roll-over between the operator's read of the run and its set, a hook around every wait
     /// decision, so a test can commit a control just after a claim, and a switch that fails every scan for the holds
     /// of a control.
     /// </summary>
     internal sealed class HookedHoldStore(InMemoryJobStore inner)
-        : DelegatingJobStore(inner), IJobStore, IStateBlobStore, IRunIndexStore, ISignalInboxStore, IAgentControlStore, IGovernanceAuditStore, IBudgetStore
+        : DelegatingJobStore(inner), IJobStore, IStateBlobStore, IRunIndexStore, ISignalInboxStore, IAgentControlStore, IGovernanceAuditStore, IBudgetStore, IRunContinuationStore
     {
         public ValueTask<BudgetReserveResult> ReserveAsync(
             BudgetReservation reservation, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
@@ -823,9 +825,11 @@ public sealed class AgentHoldTests
         public ValueTask<int> ReclaimAsync(DateTimeOffset now, int limit, CancellationToken cancellationToken = default)
             => inner.ReclaimAsync(now, limit, cancellationToken);
 
-        public ValueTask<BudgetSetResult> SetBudgetAsync(
+        public Func<Func<Task<BudgetSetResult>>, Task<BudgetSetResult>> AroundSetBudget { get; init; } = set => set();
+
+        public async ValueTask<BudgetSetResult> SetBudgetAsync(
             NewBudget budget, NewJob? job, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
-            => inner.SetBudgetAsync(budget, job, now, transaction, cancellationToken);
+            => await AroundSetBudget(() => inner.SetBudgetAsync(budget, job, now, transaction, cancellationToken).AsTask());
 
         public ValueTask<IReadOnlyList<BudgetRow>> GetBudgetsAsync(IReadOnlyCollection<string> budgetKeys, CancellationToken cancellationToken = default)
             => inner.GetBudgetsAsync(budgetKeys, cancellationToken);
@@ -916,6 +920,15 @@ public sealed class AgentHoldTests
 
         public ValueTask<IReadOnlyList<Guid>> FindRunsAsync(string key, string value, Guid? after, int limit, CancellationToken cancellationToken = default)
             => inner.FindRunsAsync(key, value, after, limit, cancellationToken);
+
+        public ValueTask<IReadOnlyList<RunAttribute>> GetRunAttributesAsync(Guid workflowId, CancellationToken cancellationToken = default)
+            => inner.GetRunAttributesAsync(workflowId, cancellationToken);
+
+        public Func<Func<Task<WorkflowEnqueueResult>>, Task<WorkflowEnqueueResult>> AroundContinue { get; init; } = continue_ => continue_();
+
+        public async ValueTask<WorkflowEnqueueResult> ContinueRunAsync(
+            RunContinuation continuation, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            => await AroundContinue(() => inner.ContinueRunAsync(continuation, now, transaction, cancellationToken).AsTask());
 
         public ValueTask<StateBlobPutResult> PutStateBlobAsync(
             Guid workflowId, ReadOnlyMemory<byte> address, ReadOnlyMemory<byte> content, DbTransaction? transaction = null,

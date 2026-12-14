@@ -9,8 +9,8 @@ namespace BackWave.Agents.Simulation.Harness;
 /// It declares every member, default ones too, so no call can skip a wrapper through an interface default.
 /// </summary>
 internal abstract class ForwardingStore<TInner>(TInner inner)
-    : IJobStore, IStateBlobStore, IRunIndexStore, ISignalInboxStore, IAgentControlStore, IGovernanceAuditStore, IBudgetStore
-    where TInner : class, IJobStore, IStateBlobStore, IRunIndexStore, ISignalInboxStore, IAgentControlStore, IGovernanceAuditStore, IBudgetStore
+    : IJobStore, IStateBlobStore, IRunIndexStore, ISignalInboxStore, IAgentControlStore, IGovernanceAuditStore, IBudgetStore, IRunContinuationStore
+    where TInner : class, IJobStore, IStateBlobStore, IRunIndexStore, ISignalInboxStore, IAgentControlStore, IGovernanceAuditStore, IBudgetStore, IRunContinuationStore
 {
     protected TInner Inner { get; } = inner;
 
@@ -167,6 +167,12 @@ internal abstract class ForwardingStore<TInner>(TInner inner)
 
     public virtual ValueTask<IReadOnlyList<Guid>> FindRunsAsync(string key, string value, Guid? after, int limit, CancellationToken cancellationToken = default)
         => Call(nameof(FindRunsAsync), [key, value, after, limit], () => Inner.FindRunsAsync(key, value, after, limit, cancellationToken));
+
+    public virtual ValueTask<IReadOnlyList<RunAttribute>> GetRunAttributesAsync(Guid workflowId, CancellationToken cancellationToken = default)
+        => Call(nameof(GetRunAttributesAsync), [workflowId], () => Inner.GetRunAttributesAsync(workflowId, cancellationToken));
+
+    public virtual ValueTask<WorkflowEnqueueResult> ContinueRunAsync(RunContinuation continuation, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+        => Call(nameof(ContinueRunAsync), [continuation, now, transaction], () => Inner.ContinueRunAsync(continuation, now, transaction, cancellationToken));
 
     public virtual ValueTask<SignalPostResult> PostSignalAsync(SignalPost signal, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
         => Call(nameof(PostSignalAsync), [signal, now, transaction], () => Inner.PostSignalAsync(signal, now, transaction, cancellationToken));

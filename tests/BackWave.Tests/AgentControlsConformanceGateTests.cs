@@ -260,6 +260,9 @@ public sealed class AgentControlsConformanceGateTests
         public ValueTask<IReadOnlyList<Guid>> FindRunsAsync(string key, string value, Guid? after, int limit, CancellationToken cancellationToken = default)
             => memory.FindRunsAsync(key, value, after, limit, cancellationToken);
 
+        public ValueTask<IReadOnlyList<RunAttribute>> GetRunAttributesAsync(Guid workflowId, CancellationToken cancellationToken = default)
+            => memory.GetRunAttributesAsync(workflowId, cancellationToken);
+
         private bool HideOnce(Guid controlId)
         {
             lock (_hidden)

@@ -28,6 +28,7 @@ public sealed class RunIndexConformanceGateTests
         TearsAFaultedStart,
         RacesConcurrentStarts,
         IgnoresTheCallersTransaction,
+        ReadsNoRowsById,
     }
 
     private static readonly Dictionary<string, Func<ConformanceSuite, Task>> Clauses = new()
@@ -41,6 +42,7 @@ public sealed class RunIndexConformanceGateTests
         ["faulted start"] = s => s.Clause_5_16_RunIndex_ARunStartInterruptedBeforeCommit_WritesNothing(),
         ["caller transaction"] = s => s.Clause_5_16_RunIndex_ARunStartCommitsAndRollsBackWithTheCallersTransaction(),
         ["concurrent starts"] = s => s.Clause_5_16_RunIndex_ConcurrentStartsOfOneRun_WriteItOnce(),
+        ["rows by id"] = s => s.Clause_5_16_RunIndex_AWorkflowsRows_ReadBackByItsId(),
     };
 
     public static TheoryData<Fault, string> PlantedFaults => new()
@@ -55,6 +57,7 @@ public sealed class RunIndexConformanceGateTests
         { Fault.TearsAFaultedStart, "faulted start" },
         { Fault.IgnoresTheCallersTransaction, "caller transaction" },
         { Fault.RacesConcurrentStarts, "concurrent starts" },
+        { Fault.ReadsNoRowsById, "rows by id" },
     };
 
     public static TheoryData<string> EveryClause => [.. Clauses.Keys];
@@ -282,6 +285,9 @@ public sealed class RunIndexConformanceGateTests
             var start = after is { } from ? ordered.FindIndex(id => new SqlGuid(id).CompareTo(new SqlGuid(from)) > 0) : 0;
             return start < 0 ? [] : [.. ordered.Skip(start).Take(limit)];
         }
+
+        public async ValueTask<IReadOnlyList<RunAttribute>> GetRunAttributesAsync(Guid workflowId, CancellationToken cancellationToken = default)
+            => fault == Fault.ReadsNoRowsById ? [] : await memory.GetRunAttributesAsync(workflowId, cancellationToken);
 
         public ValueTask<StateBlobPutResult> PutStateBlobAsync(
             Guid workflowId, ReadOnlyMemory<byte> address, ReadOnlyMemory<byte> content,

@@ -25,10 +25,20 @@ namespace BackWave.Pro.Agents;
 [JsonDerivedType(typeof(Governed), "governed")]
 [JsonDerivedType(typeof(AwaitingApproval), "awaitingApproval")]
 [JsonDerivedType(typeof(Spawning), "spawning")]
+[JsonDerivedType(typeof(RolledOver), "rolledOver")]
 internal abstract record SlotOutput
 {
     /// <summary>The node executions the run started up to and with this slot.</summary>
     public int Nodes { get; init; }
+
+    /// <summary>The node executions the run started before the segment this slot is in.</summary>
+    public int SegmentStart { get; init; }
+
+    /// <summary>
+    /// The <see cref="SegmentStart"/> of a slot whose parent committed <paramref name="parent"/>: a segment's root reads the
+    /// roll-over it continues from, and every other slot keeps its parent's.
+    /// </summary>
+    public static int SegmentStartAfter(SlotOutput? parent) => parent is RolledOver rolled ? rolled.Nodes : parent?.SegmentStart ?? 0;
 
     /// <summary><paramref name="Node"/> continued the run at <paramref name="Next"/> with the state at <paramref name="State"/>.</summary>
     public sealed record Continued(string Node, string Next, StateAddress State) : SlotOutput;
@@ -99,6 +109,12 @@ internal abstract record SlotOutput
     /// <paramref name="From"/>, once the control is lifted or released. Both are null when the root slot held.
     /// </summary>
     public sealed record Paused(HoldReason Reason, Guid ControlId, Guid? From, SlotOutput? Resume) : SlotOutput;
+
+    /// <summary>
+    /// The run rolled over here into segment <paramref name="Segment"/>, whose root does the work that
+    /// <paramref name="Resume"/>, the committed output of <paramref name="From"/>, says comes next.
+    /// </summary>
+    public sealed record RolledOver(Guid Segment, Guid From, SlotOutput Resume) : SlotOutput;
 }
 
 /// <summary>How a governed effect ended.</summary>

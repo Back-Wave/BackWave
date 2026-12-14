@@ -370,6 +370,13 @@ public sealed record AgentRun
 
     /// <summary>The node executions the run started and what it spent, kept apart from the run's jobs.</summary>
     public required AgentRunTotals Totals { get; init; }
+
+    /// <summary>
+    /// The workflows the run holds now, in the order it ran in them: the first is the run id, unless a purge
+    /// removed it, and the last is the segment the run goes on in. A run rolls over into a new segment after
+    /// <see cref="AgentLimits.NodesPerSegment"/> node executions.
+    /// </summary>
+    public IReadOnlyList<Guid> Segments { get; init; } = [];
 }
 
 internal sealed class AgentClient(
@@ -481,20 +488,19 @@ internal sealed class AgentClient(
 
     public async ValueTask<AgentRun?> GetRunAsync(Guid runId, CancellationToken cancellationToken = default)
     {
-        if (await store.GetWorkflowAsync(runId, cancellationToken).ConfigureAwait(false) is not { } graph
-            || AgentRuns.Root(graph) is not (var root, var seed))
+        if (await RunSegments.ReadAsync(store, runId, cancellationToken).ConfigureAwait(false) is not { } run)
         {
             return null;
         }
+        var seed = run.Seed;
         var agent = catalog.Find(seed.Definition);
         var startNode = agent.Definition.StartNode;
 
         var controlStore = store as IAgentControlStore ?? throw AgentCatalog.MissingCapability(store);
         var controls = await AgentControlSnapshot.For(controlStore).ReadAsync(clock, fresh: false, cancellationToken).ConfigureAwait(false);
-        var slots = await SlotsAsync(store, graph, cancellationToken).ConfigureAwait(false);
-        var projection = AgentRuns.Project(seed, startNode, root.JobId, slots, clock.GetUtcNow(), controls.Active);
+        var projection = AgentRuns.Project(seed, startNode, run.RootId, run.Slots, clock.GetUtcNow(), controls.Active);
         var blobs = store as IStateBlobStore ?? throw AgentCatalog.MissingCapability(store);
-        var state = await AgentSlotRunner.ReadStateAsync(blobs, seed, runId, projection.State, cancellationToken).ConfigureAwait(false);
+        var state = await AgentSlotRunner.ReadStateAsync(blobs, seed, run.Current, projection.State, cancellationToken).ConfigureAwait(false);
         var units = catalog.Governance.Units.Union(agent.RunBudgets.Select(b => b.Unit), StringComparer.Ordinal).ToList();
         var spent = await ((IBudgetStore)store).GetBudgetsAsync([.. units.Select(unit => BudgetRules.RunKey(runId, unit))], cancellationToken)
             .ConfigureAwait(false);
@@ -512,20 +518,8 @@ internal sealed class AgentClient(
             Pending = projection.Pending,
             State = document.RootElement.Clone(),
             Totals = new AgentRunTotals(projection.Nodes, spent.ToDictionary(row => row.Unit, row => row.Consumed, StringComparer.Ordinal)),
+            Segments = run.Segments,
         };
-    }
-
-    /// <summary>Every slot of the run <paramref name="graph"/> holds, by id, as committed.</summary>
-    internal static async ValueTask<IReadOnlyDictionary<Guid, RunSlot>> SlotsAsync(IJobStore store, WorkflowGraph graph, CancellationToken cancellationToken)
-    {
-        var slots = new Dictionary<Guid, RunSlot>();
-        foreach (var member in graph.Members.Where(m => m.WireName == AgentSlot.WireName))
-        {
-            var payload = JsonSerializer.Deserialize(member.Payload.Span, AgentJson.Default.AgentSlot)!;
-            var output = await AgentSlotRunner.ReadOutputAsync(store, member, cancellationToken).ConfigureAwait(false);
-            slots.Add(member.JobId, new RunSlot(member, payload, output));
-        }
-        return slots;
     }
 
     public async ValueTask<AgentSignalResult> SignalAsync<TSignal>(
@@ -546,11 +540,10 @@ internal sealed class AgentClient(
         {
             throw AgentCatalog.MissingCapability(store);
         }
-        if (await store.GetWorkflowAsync(runId, cancellationToken).ConfigureAwait(false) is not { } graph)
+        if (await CurrentSegmentAsync(runId, "signal", cancellationToken).ConfigureAwait(false) is not var (segment, seed))
         {
             return AgentSignalResult.RunEnded;
         }
-        var (_, seed) = AgentRuns.Root(graph) ?? throw new InvalidOperationException($"Workflow {runId} is not an agent run, so it takes no signal.");
         var info = catalog.Find(seed.Definition).FindSignalTypeInfo<TSignal>() ?? throw new InvalidOperationException(
             $"Agent '{seed.Definition}' of run {runId} does not list signal {typeof(TSignal).Name} in its JsonSerializerContext. " +
             $"Add [JsonSerializable(typeof({typeof(TSignal).Name}))] to the context of the agent that waits for it.");
@@ -570,7 +563,7 @@ internal sealed class AgentClient(
             new SignalPost
             {
                 RunId = runId,
-                WorkflowId = runId,
+                WorkflowId = segment,
                 SignalId = entropy.NewSignalId(),
                 WaitKey = TSignal.SignalName,
                 DedupeKey = dedupeKey,
@@ -630,11 +623,10 @@ internal sealed class AgentClient(
         {
             throw AgentCatalog.MissingCapability(store);
         }
-        if (await store.GetWorkflowAsync(runId, cancellationToken).ConfigureAwait(false) is not { } graph)
+        if (await CurrentSegmentAsync(runId, "approval", cancellationToken).ConfigureAwait(false) is not var (segment, seed))
         {
             return AgentApprovalResult.RunEnded;
         }
-        var (_, seed) = AgentRuns.Root(graph) ?? throw new InvalidOperationException($"Workflow {runId} is not an agent run, so it takes no approval.");
         if (Approvals.Pending(await RunDecisionsAsync(runId, cancellationToken).ConfigureAwait(false), actionHash) is not { } pending
             || await store.GetJobAsync(pending.ExecutionId!.Value, cancellationToken).ConfigureAwait(false) is not { } asking
             || await AgentSlotRunner.ReadOutputAsync(store, asking, cancellationToken).ConfigureAwait(false) is not SlotOutput.AwaitingApproval awaiting
@@ -667,7 +659,7 @@ internal sealed class AgentClient(
             new SignalPost
             {
                 RunId = runId,
-                WorkflowId = runId,
+                WorkflowId = segment,
                 SignalId = Guid.NewGuid(),
                 WaitKey = key,
                 DedupeKey = dedupeKey,
@@ -685,6 +677,21 @@ internal sealed class AgentClient(
             SignalPostResult.RunEnded => AgentApprovalResult.RunEnded,
             _ => throw new InvalidOperationException($"Posting an approval to agent run {runId} returned {posted}."),
         };
+    }
+
+    /// <summary>
+    /// The segment run <paramref name="runId"/> goes on in now, with the run's seed, or null when the store holds
+    /// none of its segments. Throws when the workflow is not an agent run, so it takes no <paramref name="what"/>.
+    /// </summary>
+    private async ValueTask<(Guid Segment, AgentSeed Seed)?> CurrentSegmentAsync(Guid runId, string what, CancellationToken cancellationToken)
+    {
+        var segment = await RunSegments.CurrentAsync(store, runId, cancellationToken).ConfigureAwait(false);
+        if (await store.GetWorkflowAsync(segment, cancellationToken).ConfigureAwait(false) is not { } graph)
+        {
+            return null;
+        }
+        var (_, seed) = AgentRuns.Root(graph) ?? throw new InvalidOperationException($"Workflow {runId} is not an agent run, so it takes no {what}.");
+        return (segment, seed);
     }
 
     /// <summary>Every effect decision of run <paramref name="runId"/>, in sequence order.</summary>

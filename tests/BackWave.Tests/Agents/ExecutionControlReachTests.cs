@@ -18,6 +18,8 @@ public enum Relation
     JoinOfAFanOut,
     RerunInAChildOfTheStartSlot,
     ChildOfARerunsStartSlot,
+    SlotAfterARollOver,
+    SlotAfterARollOverAndASignalWait,
 }
 
 public sealed class ExecutionControlReachTests
@@ -31,7 +33,8 @@ public sealed class ExecutionControlReachTests
         {
             foreach (var relation in Enum.GetValues<Relation>()
                          .Where(r => r != Relation.PassedThrough || verb is not (ControlVerb.Cancel or ControlVerb.Revoke))
-                         .Where(r => r is not (Relation.RerunInAChildOfTheStartSlot or Relation.ChildOfARerunsStartSlot) || verb != ControlVerb.Drain))
+                         .Where(r => r is not (Relation.RerunInAChildOfTheStartSlot or Relation.ChildOfARerunsStartSlot) || verb != ControlVerb.Drain)
+                         .Where(r => r != Relation.SlotAfterARollOverAndASignalWait || verb is not (ControlVerb.Cancel or ControlVerb.Revoke)))
             {
                 rows.Add(verb, relation);
             }
@@ -43,7 +46,9 @@ public sealed class ExecutionControlReachTests
     [MemberData(nameof(Rows))]
     public async Task AnExecutionControl_AppliesToEverySlotThatStandsForTheExecution(ControlVerb verb, Relation relation)
     {
-        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var host = new AgentTestHost(
+            gates: AgentTestHost.AllowEverything,
+            agentOptions: relation is Relation.SlotAfterARollOver or Relation.SlotAfterARollOverAndASignalWait ? RollOverAfterEveryNode : null);
         var apply = (Guid execution) => host.Operator.ApplyControlAsync(new AgentControlRequest
         {
             Verb = verb,
@@ -130,6 +135,43 @@ public sealed class ExecutionControlReachTests
 
         Assert.Equal(AgentRunStatus.Cancelled, (await host.Agents.GetRunAsync(childRun))!.Status);
     }
+
+    [Fact]
+    public async Task TheDrainStatusOfAnExecution_CountsItsRun_WhileTheRunWaitsInALaterSegment()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything, agentOptions: RollOverAfterEveryNode);
+        var (runId, root) = await StartAsync(host, new RerunState(0, Wait: true));
+        var waiting = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal((AgentWaitReason.Signal, 2), (waiting.Wait?.Reason, waiting.Segments.Count));
+
+        Assert.Equal(new AgentDrainStatus(1), await host.Operator.DrainStatusAsync(AgentControlScope.Execution(root)));
+    }
+
+    [Fact]
+    public async Task AnExecutionCancel_CancelsARunWaitingForAnApprovalInTheSegmentAfterTheNode_BeforeTheApprovalIsAnswered()
+    {
+        var host = new AgentTestHost(
+            gates: AgentTestHost.AllowEverything,
+            governance: g => g
+                .Effect<IssueRefund, RefundReceipt, RefundHandler>()
+                .Policy<IssueRefund>("refund-limit", r => r.Approver is not null ? PolicyDecision.Allow : PolicyDecision.RequireApproval("review")),
+            agentOptions: RollOverAfterEveryNode);
+        var runId = await host.Agents.StartAsync<RefundAgent, RefundState>(new RefundState("order-7", 500m));
+        await host.Harness.RunDueAsync();
+        var waiting = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal((AgentWaitReason.Approval, 2), (waiting.Wait?.Reason, waiting.Segments.Count));
+
+        await host.Operator.ApplyControlAsync(new AgentControlRequest
+        {
+            Verb = ControlVerb.Cancel, Scope = AgentControlScope.Execution(waiting.History[0].ExecutionId), Actor = Actor, Reason = "incident",
+        });
+        await host.Harness.RunDueAsync();
+
+        Assert.Equal(AgentRunStatus.Cancelled, (await host.Agents.GetRunAsync(runId))!.Status);
+        Assert.Empty(host.Ledger.Calls);
+    }
+
+    private static void RollOverAfterEveryNode(Type _, AgentOptions options) => options.Limits(l => l.NodesPerSegment = 1);
 
     private static async Task<(Guid RunId, Guid Reached)> ArrangeAsync(AgentTestHost host, Relation relation, Func<Guid, Task> apply)
     {
@@ -260,6 +302,22 @@ public sealed class ExecutionControlReachTests
                 await host.Harness.RunDueAsync();
                 await ReleaseAsync(host, childRoot);
                 return (childRun, Next(childRoot));
+            }
+            case Relation.SlotAfterARollOver:
+            {
+                host.Gate.IgnoreTheToken();
+                var (runId, root) = await StartAsync(host, new RerunState(0));
+                await apply(root);
+                await ReleaseAsync(host, root);
+                return (runId, Next(Next(root)));
+            }
+            case Relation.SlotAfterARollOverAndASignalWait:
+            {
+                var (runId, root) = await StartAsync(host, new RerunState(0, Wait: true));
+                var waiting = (await host.Agents.GetRunAsync(runId))!;
+                Assert.Equal((AgentWaitReason.Signal, 2), (waiting.Wait?.Reason, waiting.Segments.Count));
+                await apply(root);
+                return (runId, Next(Next(root)));
             }
             default:
                 throw new ArgumentOutOfRangeException(nameof(relation), relation, null);

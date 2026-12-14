@@ -21,6 +21,7 @@ public sealed class InMemoryTransaction : DbTransaction
     private readonly List<PendingDenial> _pendingDenials = [];
     private readonly List<PendingGovernance> _pendingGovernance = [];
     private readonly List<PendingBudget> _pendingBudgets = [];
+    private readonly List<PendingContinuation> _pendingContinuations = [];
     private bool _completed;
 
     internal InMemoryTransaction(InMemoryJobStore store) => Store = store;
@@ -129,11 +130,19 @@ public sealed class InMemoryTransaction : DbTransaction
         _pendingBudgets.Add(budget);
     }
 
+    internal bool HasPendingContinuation(Guid from) => _pendingContinuations.Any(c => c.Continuation.From == from);
+
+    internal void AddPendingContinuation(PendingContinuation continuation)
+    {
+        ThrowIfCompleted();
+        _pendingContinuations.Add(continuation);
+    }
+
     /// <inheritdoc/>
     public override void Commit()
     {
         ThrowIfCompleted();
-        Store.CommitTransaction(_pending, _pendingWorkflows, _pendingReschedules, PendingJobs, _pendingStateBlobs, _pendingRunIndexes, _pendingSignals, _pendingControls, _pendingHolds, _pendingDenials, _pendingGovernance, _pendingBudgets);
+        Store.CommitTransaction(_pending, _pendingWorkflows, _pendingReschedules, PendingJobs, _pendingStateBlobs, _pendingRunIndexes, _pendingSignals, _pendingControls, _pendingHolds, _pendingDenials, _pendingGovernance, _pendingBudgets, _pendingContinuations);
         _completed = true;
         _pending.Clear();
         _pendingWorkflows.Clear();
@@ -146,6 +155,7 @@ public sealed class InMemoryTransaction : DbTransaction
         _pendingDenials.Clear();
         _pendingGovernance.Clear();
         _pendingBudgets.Clear();
+        _pendingContinuations.Clear();
     }
 
     /// <inheritdoc/>
@@ -165,6 +175,7 @@ public sealed class InMemoryTransaction : DbTransaction
         _pendingDenials.Clear();
         _pendingGovernance.Clear();
         _pendingBudgets.Clear();
+        _pendingContinuations.Clear();
     }
 
     /// <inheritdoc/>

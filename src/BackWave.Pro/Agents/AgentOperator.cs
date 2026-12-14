@@ -184,8 +184,9 @@ public sealed class AgentOperator
     /// lifted hold never sends the effect. Every execution control on the execution applies to its rerun too, as
     /// <see cref="AgentControlScope.Execution"/> says: a cancel or a revoke of an ended execution does not reach a
     /// rerun that the run reaches only past a delay or a signal wait after it, and a drain, a disable, or a
-    /// quarantine does. A cancel, a quarantine, or a drain that covers the node refuses the request and changes
-    /// nothing; under a disable the rerun holds, and under a revoke it runs as any node start does. Each operator's request and the
+    /// quarantine does. An execution in a segment the run rolled over from is refused, as
+    /// <see cref="AgentRerunOutcome.SegmentClosed"/>. A cancel, a quarantine, or a drain that covers the node
+    /// refuses the request and changes nothing; under a disable the rerun holds, and under a revoke it runs as any node start does. Each operator's request and the
     /// resolution each write a governance record. Asking again returns the same result and appends nothing.
     /// </summary>
     /// <param name="executionId">The execution, as <see cref="AgentNodeExecution.ExecutionId"/> reports it.</param>
@@ -229,7 +230,8 @@ public sealed class AgentOperator
         await AuthorizeAsync(
             _catalog.Controls.AuthorizeRerun, nameof(AgentControlGates.AuthorizeRerun), new AgentOperatorRequest.RerunRun(runId, actor, reason),
             cancellationToken).ConfigureAwait(false);
-        if (await _store.GetWorkflowAsync(runId, cancellationToken).ConfigureAwait(false) is not { } graph)
+        if (await _store.GetWorkflowAsync(await RunSegments.CurrentAsync(_store, runId, cancellationToken).ConfigureAwait(false), cancellationToken)
+                .ConfigureAwait(false) is not { } graph)
         {
             return [];
         }
@@ -266,7 +268,11 @@ public sealed class AgentOperator
 
         var slot = JsonSerializer.Deserialize(target.Payload.Span, AgentJson.Default.AgentSlot)!;
         SlotOutput? parentOutput = null;
-        if (slot.Parent is { } parent && await _store.GetJobAsync(parent, cancellationToken).ConfigureAwait(false) is { } parentJob)
+        if (slot.Continues is { } continues)
+        {
+            parentOutput = await AgentSlotRunner.ReadOutputAtAsync((IStateBlobStore)_store, seed, workflowId, continues, cancellationToken).ConfigureAwait(false);
+        }
+        else if (slot.Parent is { } parent && await _store.GetJobAsync(parent, cancellationToken).ConfigureAwait(false) is { } parentJob)
         {
             parentOutput = await AgentSlotRunner.ReadOutputAsync(_store, parentJob, cancellationToken).ConfigureAwait(false);
         }
@@ -277,7 +283,8 @@ public sealed class AgentOperator
         var atRequest = AgentControlRules.Decide(
             ControlPoint.NodeStart, AgentRuns.Subject(seed, rerunId, lineage with { Executions = new HashSet<Guid>(lineage.Executions) { rerunId } }), controls.Active);
         var now = _clock.GetUtcNow();
-        switch (RerunRules.Decide(target, work, atRequest, lineage.Reruns, _catalog.MaxReruns))
+        var inClosedSegment = workflowId != await RunSegments.CurrentAsync(_store, seed.RunId, cancellationToken).ConfigureAwait(false);
+        switch (RerunRules.Decide(target, inClosedSegment, work, atRequest, lineage.Reruns, _catalog.MaxReruns))
         {
             case AgentRerunOutcome.EndedFirst:
                 await _audit.AppendGovernanceRecordsAsync(
@@ -353,6 +360,7 @@ public sealed class AgentOperator
         AgentRerunOutcome.Cancelled => "The execution was cancelled, so its run is cancelled.",
         AgentRerunOutcome.NotStarted => "The execution has not run yet.",
         AgentRerunOutcome.NotRerunnable => "The execution is a fan-out branch, a waiting slot, a start slot, or a pass-through slot, which a rerun cannot repeat.",
+        AgentRerunOutcome.SegmentClosed => "The execution is in a segment the run rolled over from, and the run goes on in a later one.",
         _ => "Its lineage reached the rerun limit, AgentsBuilder.MaxReruns.",
     };
 
@@ -392,7 +400,8 @@ public sealed class AgentOperator
     public async ValueTask<AgentControlDecision?> ExplainAsync(Guid runId, CancellationToken cancellationToken = default)
     {
         await AuthorizeAsync(null, new AgentOperatorRequest.Explain(runId), cancellationToken).ConfigureAwait(false);
-        if (await _store.GetWorkflowAsync(runId, cancellationToken).ConfigureAwait(false) is not { } graph
+        if (await _store.GetWorkflowAsync(await RunSegments.CurrentAsync(_store, runId, cancellationToken).ConfigureAwait(false), cancellationToken)
+                .ConfigureAwait(false) is not { } graph
             || AgentRuns.Root(graph) is not (_, var seed))
         {
             return null;
@@ -418,27 +427,31 @@ public sealed class AgentOperator
         var live = 0;
         if (scope.IndexRow is not { } index)
         {
-            var slot = await _store.GetJobAsync(Guid.Parse(scope.Value), cancellationToken).ConfigureAwait(false);
-            if (slot?.WorkflowId is { } run && await IsLiveAsync(run, cancellationToken).ConfigureAwait(false))
+            if (await _store.GetJobAsync(Guid.Parse(scope.Value), cancellationToken).ConfigureAwait(false) is { WorkflowId: { } segment })
             {
-                live++;
-            }
-            return new AgentDrainStatus(live);
-        }
-        var runs = (IRunIndexStore)_store;
-        Guid? after = null;
-        while (await runs.FindRunsAsync(index.Key, index.Value, after, PageSize, cancellationToken).ConfigureAwait(false) is { Count: > 0 } page)
-        {
-            foreach (var run in page)
-            {
-                if (await IsLiveAsync(run, cancellationToken).ConfigureAwait(false))
+                var run = await RunSegments.RunOfAsync(_store, segment, cancellationToken).ConfigureAwait(false) ?? segment;
+                if (await IsLiveAsync(await RunSegments.CurrentAsync(_store, run, cancellationToken).ConfigureAwait(false), cancellationToken).ConfigureAwait(false))
                 {
                     live++;
                 }
             }
+            return new AgentDrainStatus(live);
+        }
+        var runs = (IRunIndexStore)_store;
+        var liveRuns = new HashSet<Guid>();
+        Guid? after = null;
+        while (await runs.FindRunsAsync(index.Key, index.Value, after, PageSize, cancellationToken).ConfigureAwait(false) is { Count: > 0 } page)
+        {
+            foreach (var segment in page)
+            {
+                if (await IsLiveAsync(segment, cancellationToken).ConfigureAwait(false))
+                {
+                    liveRuns.Add(await RunSegments.RunOfAsync(_store, segment, cancellationToken).ConfigureAwait(false) ?? segment);
+                }
+            }
             after = page[^1];
         }
-        return new AgentDrainStatus(live);
+        return new AgentDrainStatus(liveRuns.Count);
     }
 
     /// <summary>
@@ -530,9 +543,10 @@ public sealed class AgentOperator
         {
             return AgentBudgetSetResult.Undeclared;
         }
+        var segment = run is { } runId ? await RunSegments.CurrentAsync(_store, runId, cancellationToken).ConfigureAwait(false) : (Guid?)null;
         var now = _clock.GetUtcNow();
         var set = await ((IBudgetStore)_store).SetBudgetAsync(
-            new NewBudget { BudgetKey = key, Mode = request.Mode, Unit = request.Unit, Limit = request.Limit, WorkflowId = run },
+            new NewBudget { BudgetKey = key, Mode = request.Mode, Unit = request.Unit, Limit = request.Limit, WorkflowId = segment },
             AgentControlSweep.BudgetResume(BudgetRules.HoldId(key), Guid.NewGuid(), _catalog.Queue, now), now, cancellationToken: cancellationToken).ConfigureAwait(false);
         switch (set)
         {

@@ -156,7 +156,7 @@ public partial class RerunSpawnerAgent(NodeLog log, RerunGate gate)
 }
 
 /// <summary>Every store surface the agent operator uses, so that one proxy can stand in for the store.</summary>
-public interface IAgentStoreSurface : IJobStore, IStateBlobStore, IRunIndexStore, ISignalInboxStore, IAgentControlStore, IGovernanceAuditStore, IBudgetStore;
+public interface IAgentStoreSurface : IJobStore, IStateBlobStore, IRunIndexStore, ISignalInboxStore, IAgentControlStore, IGovernanceAuditStore, IBudgetStore, IRunContinuationStore;
 
 /// <summary>A store that calls a hook with the name of each method before it passes the call on, so a test can watch a call or fail it.</summary>
 public class StoreSpy : DispatchProxy
