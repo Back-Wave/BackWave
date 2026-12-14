@@ -18,6 +18,7 @@ Each rule is a TLA+ invariant. The harm is what a user sees when the rule breaks
 | `ClaimOnlyDue` | A claim leases only rows that are due at the claim's `@now`. A claim of a row that is not `Scheduled` breaks `SingleLease` or `TerminalStays` instead. | A job runs before its due time, for example after a Reschedule moved it. |
 | `ExpireOnce` | An expiry sweep writes only rows that are `Leased` and lapsed at the sweep's `@now`. | A finished run is reset, or a renewed lease is taken from a running worker. |
 | `LeaseEndHonorsCancel` | An expiry sweep, a relinquish, or a Failure outcome writes `Cancelled` to every row whose committed `cancel_requested` is set when it commits. | An operator's cancel is lost: the job retries and runs again after its worker died, stopped cleanly, or failed. |
+| `CancelOnlyWhileLeased` | `cancel_requested` is set only while the state is `Leased`. Every applied outcome, expiry, and relinquish clears it. | A finished job reads as cancel pending in the monitor and the MCP server, and the request outlives the lease it was made for. |
 | `RelinquishOnlyHeld` | A relinquish writes only leases the calling worker holds. | A finished or foreign job goes back to `Scheduled`. |
 | `TerminalStays` | A job that reached `Succeeded`, `Cancelled`, or `DeadLettered` stays there. | A finished job runs again. |
 | `NoHalt` | The Oracle claim's C# due check (`Invariant.Halt`) never fires. | The node fail-stops. |
@@ -35,14 +36,14 @@ The model describes the code at the sync commit, the last commit that changed `L
 | Operation | Postgres `PostgresJobStore.cs` | SQL Server `SqlServerJobStore.cs` | Oracle `OracleJobStore.cs` | Model actions |
 |---|---|---|---|---|
 | Claim | `ClaimUntracedAsync` 487, path choice 503-510; one-statement claim `ClaimInOneStatementAsync` 535, SQL 107-113; transaction claim `ClaimInTransactionAsync` 559, SQL 618, transition insert 625-628; `ClaimCandidates` 633-642, `ClaimUpdate` 649-661 | `ClaimQueueAsync` 495, SQL 567-586 | `ClaimUntracedAsync` 514, SQL 597-608, due check 629-640, write 648-653 | `ClaimBegin`, `ClaimLock`, `ClaimCommit` |
-| ReportOutcome | `ReportOutcomeUntracedAsync` 831, Failure SET 870-890, SQL 905-908 | `ReportOutcomeUntracedAsync` 785, Failure SET 825-845, SQL 862-865 | `ReportOutcomeUntracedAsync` 867, Failure SET 905-925, SQL 945-947 | `ReportUpdate`, `ApplyOutcome` |
-| ReportOutcomes | `ReportOutcomesUntracedAsync` 970, path choice 997-1000; `TryReportOutcomesInOneRoundTripAsync` 1081; `ReportOutcomesInTransactionAsync` 1202; SQL `OutcomeCommandSql` 1120-1128, `OutcomeFence` 1140-1144, `OutcomeTargets` 1156-1166, `LockOutcomeRows` 1172-1180, `OutcomeWrite` 1184-1200 | `ReportOutcomesUntracedAsync` 928, SQL 1018-1047 | `ReportOutcomesUntracedAsync` 1012, SQL 1084-1086, cancel verdict 1117-1119, MERGE 1143-1166 | `ReportLock`, `ReportCommit`, `ApplyOutcome` |
-| Heartbeat | `HeartbeatAsync` 1397, SQL 1406-1408 | `HeartbeatAsync` 1282, SQL 1298-1304 | `HeartbeatAsync` 1429, SQL 1454-1457, 1473 | `HeartbeatUpdate`, `HeartbeatLock`, `HeartbeatCommit` |
-| ExpireLeases | `ExpireLeasesUntracedAsync` 1451, SQL 1469-1474, 1536-1538, 1551-1554 | `ExpireLeasesUntracedAsync` 1347, SQL 1367-1370, 1435, 1449-1450 | `ExpireLeasesUntracedAsync` 1506, SQL 1527-1538, 1597-1606, 1618-1628 | `ExpireBegin`, `ExpireLock`, `ExpireCommit` |
-| RelinquishLeases | `RelinquishLeasesUntracedAsync` 1615, SQL 1629-1632, 1697-1700, 1720-1724 | `RelinquishLeasesUntracedAsync` 1517, SQL 1534-1537, 1594-1598, 1610-1615 | `RelinquishLeasesUntracedAsync` 1696, SQL 1710-1713, 1775-1782, 1795-1804 | `RelinquishBegin`, `RelinquishLock`, `RelinquishCommit` |
-| Reschedule | `RescheduleCoreAsync` 1896, SQL 1911-1918 | `RescheduleCoreAsync` 1793, SQL 1803-1805 | `RescheduleCoreAsync` 1982, SQL 1998-2003 | `RescheduleLock`, `RescheduleCommit` |
-| CancelJob (Leased branch) | `CancelJobAsync` 1769, SQL 1779, 1814 | `CancelJobAsync` 1663, SQL 1674, 1709 | `CancelJobAsync` 1857, SQL 1867, 1902 | `CancelLock`, `CancelCommit` |
-| Transition Log | `TransitionLogCtes` 672-692, `RecordTransitionsBatchAsync` 2105 | `RecordTransitionsBatchAsync` 2051 | `RecordTransitionsBatchAsync` 2239 | `LogAppend`, `Record`, in `ClaimCommit`, `ApplyOutcome`, `ExpireCommit`, `RelinquishCommit` |
+| ReportOutcome | `ReportOutcomeUntracedAsync` 831, Failure SET 870-890, SQL 906-909 | `ReportOutcomeUntracedAsync` 785, Failure SET 825-845, SQL 863-866 | `ReportOutcomeUntracedAsync` 867, Failure SET 905-925, SQL 946-948 | `ReportUpdate`, `ApplyOutcome` |
+| ReportOutcomes | `ReportOutcomesUntracedAsync` 971, path choice 998-1001; `TryReportOutcomesInOneRoundTripAsync` 1082; `ReportOutcomesInTransactionAsync` 1203; SQL `OutcomeCommandSql` 1121-1129, `OutcomeFence` 1141-1145, `OutcomeTargets` 1157-1167, `LockOutcomeRows` 1173-1181, `OutcomeWrite` 1185-1201 | `ReportOutcomesUntracedAsync` 929, SQL 1019-1048 | `ReportOutcomesUntracedAsync` 1013, SQL 1085-1087, cancel verdict 1118-1120, MERGE 1144-1167 | `ReportLock`, `ReportCommit`, `ApplyOutcome` |
+| Heartbeat | `HeartbeatAsync` 1398, SQL 1407-1409 | `HeartbeatAsync` 1283, SQL 1299-1305 | `HeartbeatAsync` 1430, SQL 1455-1458, 1474 | `HeartbeatUpdate`, `HeartbeatLock`, `HeartbeatCommit` |
+| ExpireLeases | `ExpireLeasesUntracedAsync` 1452, SQL 1470-1475, 1537-1539, 1552-1555 | `ExpireLeasesUntracedAsync` 1348, SQL 1368-1371, 1436, 1450-1451 | `ExpireLeasesUntracedAsync` 1507, SQL 1528-1539, 1598-1607, 1619-1629 | `ExpireBegin`, `ExpireLock`, `ExpireCommit` |
+| RelinquishLeases | `RelinquishLeasesUntracedAsync` 1616, SQL 1630-1633, 1698-1701, 1721-1725 | `RelinquishLeasesUntracedAsync` 1518, SQL 1535-1538, 1595-1599, 1611-1616 | `RelinquishLeasesUntracedAsync` 1697, SQL 1711-1714, 1776-1783, 1796-1805 | `RelinquishBegin`, `RelinquishLock`, `RelinquishCommit` |
+| Reschedule | `RescheduleCoreAsync` 1897, SQL 1912-1919 | `RescheduleCoreAsync` 1794, SQL 1804-1806 | `RescheduleCoreAsync` 1983, SQL 1999-2004 | `RescheduleLock`, `RescheduleCommit` |
+| CancelJob (Leased branch) | `CancelJobAsync` 1770, SQL 1780, 1815 | `CancelJobAsync` 1664, SQL 1675, 1710 | `CancelJobAsync` 1858, SQL 1868, 1903 | `CancelLock`, `CancelCommit` |
+| Transition Log | `TransitionLogCtes` 672-692, `RecordTransitionsBatchAsync` 2106 | `RecordTransitionsBatchAsync` 2052 | `RecordTransitionsBatchAsync` 2240 | `LogAppend`, `Record`, in `ClaimCommit`, `ApplyOutcome`, `ExpireCommit`, `RelinquishCommit` |
 
 The model also depends on these facts. A change to any of them touches the model too:
 
@@ -73,19 +74,19 @@ It runs TLC on every config in `tests/formal/lease-fencing/` and prints one row 
 
 When TLC exits with a code other than 0 or 12, the row reads `error:<code>` and the script prints the last 20 lines of TLC's output under it, which name the reason, such as a Java error.
 
-The baseline at the sync commit: every row matches, and the adapter configs pass with these distinct-state counts. A count that changes without a model change means the bounds or the TLC version changed. On 2026-12-13, at a load average of about 15 to 30 from other work on the machine, TLC itself took 74 seconds on `sqlserver.cfg`, 222 on `oracle.cfg`, 283 on `postgres.cfg`, 73 on `sqlserver-cancel.cfg`, 412 on `oracle-cancel.cfg`, and 535 on `postgres-cancel.cfg`. At a load average of about 25 to 70, `check.sh` took 210 seconds on `sqlserver-batch-cancel.cfg`, 834 on `oracle-batch-cancel.cfg`, and 998 on `postgres-batch-cancel.cfg`, with no wait for another run. After the Postgres batch lock stopped checking `lease_expiry` (2026-12-13), `check.sh` took 1,308 seconds on `postgres.cfg` and 3,147 on `postgres-batch-cancel.cfg` at a load average of about 150 to 800. The seconds that `check.sh` prints also include any wait for another TLC run, which on a shared machine can be tens of minutes. TLC keeps its state queue on disk, so check `df -h /` first: the `-cancel` configs need a few GiB free.
+The baseline at the sync commit: every row matches, and the adapter configs pass with these distinct-state counts. A count that changes without a model change means the bounds or the TLC version changed. On 2026-12-14, at a load average of about 60 to 340 from other work on the machine, `check.sh` took 89 seconds on `sqlserver.cfg`, 342 on `oracle.cfg`, 846 on `postgres.cfg`, 83 on `sqlserver-cancel.cfg`, 545 on `oracle-cancel.cfg`, 455 on `postgres-cancel.cfg`, 92 on `sqlserver-batch-cancel.cfg`, 540 on `oracle-batch-cancel.cfg`, and 833 on `postgres-batch-cancel.cfg`, with no wait for another run. The seconds that `check.sh` prints also include any wait for another TLC run, which on a shared machine can be tens of minutes. TLC keeps its state queue on disk, so check `df -h /` first: the `-cancel` configs need a few GiB free.
 
 | Config | Distinct states |
 |---|---|
 | `oracle.cfg` | 14,110,656 |
 | `postgres.cfg` | 19,590,206 |
 | `sqlserver.cfg` | 2,698,212 |
-| `oracle-cancel.cfg` | 36,600,508 |
-| `postgres-cancel.cfg` | 33,908,862 |
-| `sqlserver-cancel.cfg` | 7,394,420 |
-| `oracle-batch-cancel.cfg` | 54,968,116 |
-| `postgres-batch-cancel.cfg` | 67,623,314 |
-| `sqlserver-batch-cancel.cfg` | 10,308,456 |
+| `oracle-cancel.cfg` | 33,927,308 |
+| `postgres-cancel.cfg` | 31,351,938 |
+| `sqlserver-cancel.cfg` | 6,963,992 |
+| `oracle-batch-cancel.cfg` | 51,114,228 |
+| `postgres-batch-cancel.cfg` | 61,977,350 |
+| `sqlserver-batch-cancel.cfg` | 9,750,428 |
 
 Read every result with the pstack `/statechart` skill. A violation comes back as its shortest path in plain steps, and a pass comes back as a chart of the states. The raw TLC output of each config is in the folder that `check.sh` prints last.
 
@@ -131,18 +132,23 @@ Each config in `mutants/` plants one break and must end on the rule named in its
 | `relinquish-ignores-cancel-{postgres,sqlserver,oracle}` | RelinquishLeases decides from the attempt alone and ignores `cancel_requested`, as the code was at `b06a1f4` | `LeaseEndHonorsCancel` |
 | `outcome-ignores-cancel-{postgres,sqlserver,oracle}` | A Failure outcome writes the Core's retry or dead-letter and ignores `cancel_requested`, as the code was at `b06a1f4` | `LeaseEndHonorsCancel` |
 | `batch-cancel-before-lock-{postgres,sqlserver,oracle}` | The batch reads `cancel_requested` in a read without a row lock (`ReportRead`), before its lock statement, so a cancel can commit between the read and the write | `LeaseEndHonorsCancel` |
-| `cancel-no-lock-{postgres,sqlserver,oracle}` | CancelJob sets `cancel_requested` without the row lock, so the flag can commit while a sweep, a relinquish, or an outcome holds the row and has already read it unset | `LeaseEndHonorsCancel` |
+| `cancel-no-lock-{postgres,sqlserver,oracle}` | CancelJob sets `cancel_requested` without the row lock, so the flag can commit while a sweep, a relinquish, or an outcome holds the row and has already read it unset, or land on a row that the outcome already ended | `CancelOnlyWhileLeased` |
+| `success-keeps-cancel-{postgres,sqlserver,oracle}` | An outcome clears `cancel_requested` only when it writes `Cancelled`, so a `Succeeded` row keeps the request, as the code was at `60036d9` | `CancelOnlyWhileLeased` |
 
 Some mutant configs leave out a rule that would break first:
 
 - `claim-no-lock-*` leave out `ClaimOnlyDue`. With every rule on, it breaks first, when a reschedule commits between the read and the UPDATE. Without it, TLC shows the double lease.
 - `outcome-keeps-owner-postgres` and `relinquish-no-leased-check-and-outcome-keeps-owner-postgres` leave out `OwnerOnlyWhileLeased`, because a set `lease_owner` on a `Succeeded` row is the planted change itself.
 
+The `expire-ignores-cancel-*` and `relinquish-ignores-cancel-*` mutants break `LeaseEndHonorsCancel` and `CancelOnlyWhileLeased` in the same state, because the row they write back to `Scheduled` keeps the flag. TLC reports the first rule in the config's list that breaks, so those configs list `LeaseEndHonorsCancel` first.
+
+The `cancel-no-lock-*` mutants also break `LeaseEndHonorsCancel`, but they break `CancelOnlyWhileLeased` in an earlier state: the cancel reads the row as `Leased`, an outcome ends the lease, and the cancel then sets the flag on the ended row. TLC reports the shortest path, so those configs expect `CancelOnlyWhileLeased`.
+
 A mutant that passes removes a second guard. `relinquish-no-leased-check-postgres` passes because `OwnerOnlyWhileLeased` holds. The two Oracle claim mutants pass because the claim selects every column but `output`, which is written only with a Success state, so SKIP LOCKED skips any row that changed after the snapshot, and the outer predicates and the C# checks never see a row that is not Scheduled and due. The two single Oracle sweep mutants pass because the outer `WHERE` and the outer `ORDER BY` each read `lease_expiry`, so either one alone makes SKIP LOCKED skip a row that a lease write changed. They are second guards. Keep them: they stop being second guards if the select list or the lock rule changes.
 
 ## Oracle SKIP LOCKED rule
 
-The Oracle claim (`OracleJobStore.cs:597-608`) and the Oracle expiry sweep (1527-1538) pick their rows in a `ROWNUM` subquery and lock them in an outer `SELECT ... FOR UPDATE SKIP LOCKED`. The model uses this rule for that lock (`LockLevelCols` and `SnapshotCurrent` in the spec):
+The Oracle claim (`OracleJobStore.cs:597-608`) and the Oracle expiry sweep (1528-1539) pick their rows in a `ROWNUM` subquery and lock them in an outer `SELECT ... FOR UPDATE SKIP LOCKED`. The model uses this rule for that lock (`LockLevelCols` and `SnapshotCurrent` in the spec):
 
 - A row that another session holds is skipped.
 - A row is skipped when a column that the locking query level reads changed after the statement snapshot. The locking level is the outer select: its select list, its `WHERE`, and its `ORDER BY`.
