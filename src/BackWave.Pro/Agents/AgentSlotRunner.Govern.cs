@@ -3,10 +3,13 @@ using BackWave.Storage;
 
 namespace BackWave.Pro.Agents;
 
-/// <summary>What a governed slot works with: its attempt, its run, and its stores.</summary>
+/// <summary>
+/// What a governed slot works with: its attempt, its run, and its stores. <paramref name="DrainsAfter"/> is true
+/// when an active drain names this slot, so a wait it holds hands the run on at once.
+/// </summary>
 internal sealed record GovernedSlot(
     IServiceProvider Services, RegisteredAgent Agent, IJobStore Store, IStateBlobStore Blobs, AgentSeed Seed, byte[] RawSeed, JobTags Tags,
-    Guid WorkflowId, AgentSlot Slot, SlotOutput? ParentOutput, JobContext Context, TimeProvider Clock);
+    Guid WorkflowId, AgentSlot Slot, SlotOutput? ParentOutput, JobContext Context, TimeProvider Clock, bool DrainsAfter);
 
 internal sealed partial class AgentSlotRunner
 {
@@ -163,7 +166,8 @@ internal sealed partial class AgentSlotRunner
     /// <summary>
     /// The answer to the approval <paramref name="wait"/> names: the one a slot of the action took before, else
     /// the one this slot takes from the inbox, or Expired at the deadline. Null when the slot is done instead:
-    /// it holds, for a control or until the answer or the deadline, or the run ended.
+    /// it holds, for a control or until the answer or the deadline, or the run ended. A drain that names this
+    /// slot makes its wait's successor due at once, so the run ends Drained there.
     /// </summary>
     private async ValueTask<ApprovalEvidence?> AnswerOfAsync(
         GovernedSlot slot, SlotWork.Govern govern, ApprovalWait wait, CancellationToken cancellationToken)
@@ -175,16 +179,17 @@ internal sealed partial class AgentSlotRunner
         {
             return taken;
         }
+        var decidedAt = clock.GetUtcNow();
         var decided = await inbox.DecideAsync(
             new WaitRequest
             {
                 WorkflowId = slot.WorkflowId,
                 SlotId = context.JobId,
                 WaitKey = Approvals.WaitKey(wait.ActionHash),
-                Successor = AgentRuns.Successor(context.JobId, slot.RawSeed, catalog.Queue, slot.Tags, wait.Deadline),
+                Successor = AgentRuns.Successor(context.JobId, slot.RawSeed, catalog.Queue, slot.Tags, slot.DrainsAfter ? decidedAt : wait.Deadline),
                 Deadline = wait.Deadline,
             },
-            clock.GetUtcNow(), cancellationToken).ConfigureAwait(false);
+            decidedAt, cancellationToken).ConfigureAwait(false);
         if (await HeldAsync(store, slot.Seed, slot.Slot, slot.ParentOutput, context, decided, clock, cancellationToken).ConfigureAwait(false))
         {
             return null;

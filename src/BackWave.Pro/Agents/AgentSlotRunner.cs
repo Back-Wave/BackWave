@@ -189,7 +189,7 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog)
                 }
             case SlotWork.Govern govern:
                 await GovernAsync(
-                    new GovernedSlot(services, agent, store, blobs, seed, rawSeed, tags, workflowId, slot, parentOutput, context, clock), govern, controls!,
+                    new GovernedSlot(services, agent, store, blobs, seed, rawSeed, tags, workflowId, slot, parentOutput, context, clock, drainsAfter), govern, controls!,
                     subject!, cancellationToken).ConfigureAwait(false);
                 return;
             case SlotWork.RunBranch branch:
