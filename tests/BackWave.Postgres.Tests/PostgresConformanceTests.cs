@@ -26,7 +26,8 @@ public sealed class PostgresConformanceTests(ITestOutputHelper output) : Conform
         | ConformanceCapabilities.OutOfBandStateWrite
         | ConformanceCapabilities.PumpStatuses
         | ConformanceCapabilities.StateBlobs
-        | ConformanceCapabilities.RunIndex;
+        | ConformanceCapabilities.RunIndex
+        | ConformanceCapabilities.SignalInbox;
 
     protected override async ValueTask<IJobStore> CreateStoreAsync(JobHistoryPolicy historyPolicy)
         => await PostgresTestDatabase.CreateFreshStoreAsync(historyPolicy);

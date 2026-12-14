@@ -3314,19 +3314,42 @@ public sealed partial class PostgresJobStore : IJobStore, IWakeUpHintSource, IAs
     // the lock, so its snapshot sees every append that committed before it. In one DELETE, the check uses
     // the snapshot from before the lock wait and deletes a row an append just committed a job into. Each
     // sweep takes at most MaxPurgeBatch rows, and later sweeps take the rest of a backlog.
+    //
+    // An agent run's inbox row comes first, as in every inbox op. The sweep skips a workflow whose inbox row
+    // another transaction holds, and deletes the inbox rows it took that have no workflow left under their id.
     private async Task PruneEmptyWorkflowsAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
     {
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        var inboxes = new List<Guid>();
+        await using (var lockInboxes = Cmd(
+            """
+            SELECT i.run_id FROM backwave.agent_inboxes i
+            WHERE NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = i.run_id)
+            LIMIT @max
+            FOR NO KEY UPDATE SKIP LOCKED
+            """,
+            connection, transaction))
+        {
+            lockInboxes.Parameters.AddWithValue("max", _options.Bounds.MaxPurgeBatch);
+            await using var reader = await lockInboxes.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                inboxes.Add(reader.GetGuid(0));
+            }
+        }
         var candidates = new List<Guid>();
         await using (var lockEmpty = Cmd(
             """
             SELECT w.workflow_id FROM backwave.workflows w
             WHERE NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id)
+              AND (w.workflow_id = ANY(@inboxes)
+                   OR NOT EXISTS (SELECT 1 FROM backwave.agent_inboxes i WHERE i.run_id = w.workflow_id))
             LIMIT @max
             FOR UPDATE SKIP LOCKED
             """,
             connection, transaction))
         {
+            lockEmpty.Parameters.AddWithValue("inboxes", inboxes.ToArray());
             lockEmpty.Parameters.AddWithValue("max", _options.Bounds.MaxPurgeBatch);
             await using var reader = await lockEmpty.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
@@ -3345,6 +3368,18 @@ public sealed partial class PostgresJobStore : IJobStore, IWakeUpHintSource, IAs
                 connection, transaction);
             prune.Parameters.AddWithValue("ids", candidates.ToArray());
             await prune.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
+        }
+        if (inboxes.Count > 0)
+        {
+            await using var dropInboxes = Cmd(
+                """
+                DELETE FROM backwave.agent_inboxes i
+                WHERE i.run_id = ANY(@inboxes)
+                  AND NOT EXISTS (SELECT 1 FROM backwave.workflows w WHERE w.workflow_id = i.run_id)
+                """,
+                connection, transaction);
+            dropInboxes.Parameters.AddWithValue("inboxes", inboxes.ToArray());
+            await dropInboxes.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
         }
         await FailpointAsync("workflow-prune", cancellationToken).ConfigureAwait(false);
         await transaction.CommitCountedAsync(cancellationToken).ConfigureAwait(false);

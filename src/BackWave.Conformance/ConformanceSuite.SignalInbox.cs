@@ -73,6 +73,13 @@ public abstract partial class ConformanceSuite
             ExpiresAt = expiresAt,
         };
 
+    /// <summary>
+    /// A signal as plain values. The record compares its payload buffers by reference, and a store that reads
+    /// the signal back from a database returns new buffers.
+    /// </summary>
+    private static object Facts(InboxSignal signal)
+        => (signal with { PayloadHash = default, Payload = default }, Convert.ToHexString(signal.PayloadHash.Span), Convert.ToHexString(signal.Payload.Span));
+
     /// <summary>Succeeds the leased <paramref name="slot"/>, so its gated successor becomes due at its own due time.</summary>
     private static async Task SucceedAsync(IJobStore store, JobRecord slot, DateTimeOffset at)
         => Assert.Equal(OutcomeResult.Applied, await store.ReportOutcomeAsync(slot.JobId, "w1", slot.Attempt, new JobOutcome.Success(), at));
@@ -1007,7 +1014,7 @@ public abstract partial class ConformanceSuite
         Assert.Equal(SignalDisposition.Consumed, next.Signal.Disposition);
         Assert.Equal(accepted.SignalId, Assert.IsType<WaitDecision.Claimed>(await inbox.DecideAsync(WaitFor(workflowId, slot.JobId), T0.AddSeconds(4))).Signal.SignalId);
         Assert.Equal(SignalDenyResult.Denied, await inbox.DenySignalAsync(workflowId, slot.JobId, refused.SignalId, T0.AddSeconds(5)));
-        Assert.Equal(denied, (await inbox.ListSignalsAsync(workflowId)).Single(s => s.SignalId == refused.SignalId));
+        Assert.Equal(Facts(denied), Facts((await inbox.ListSignalsAsync(workflowId)).Single(s => s.SignalId == refused.SignalId)));
 
         var (waiting, waiter) = await LeaseWaitingSlotAsync(store);
         var lone = Signal(waiting, "lone");
@@ -1060,7 +1067,7 @@ public abstract partial class ConformanceSuite
         await SucceedAsync(store, first, T0);
         Assert.Equal(SignalDenyResult.NotLive, await inbox.DenySignalAsync(workflowId, first.JobId, one.SignalId, T0));
 
-        Assert.Equal(before, await inbox.ListSignalsAsync(workflowId));
+        Assert.Equal(before.Select(Facts), (await inbox.ListSignalsAsync(workflowId)).Select(Facts));
     }
 
     /// <summary>

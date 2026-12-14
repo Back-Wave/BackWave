@@ -29,6 +29,10 @@ public sealed class PostgresAgentsSchemaTests
         var expected = await ObjectsAsync(dataSource, "backwave");
         Assert.Contains("table state_blobs", expected);
         Assert.Contains("table agent_run_attributes", expected);
+        Assert.Contains("table agent_inboxes", expected);
+        Assert.Contains("table agent_signals", expected);
+        Assert.Contains("table agent_holds", expected);
+        Assert.Contains("table agent_timeouts", expected);
         Assert.Equal(expected, await ObjectsAsync(dataSource, Schema));
     }
 
@@ -50,6 +54,64 @@ public sealed class PostgresAgentsSchemaTests
         Assert.Equal("state"u8.ToArray(), (await store.GetStateBlobAsync(workflowId, address))!.Value.ToArray());
         Assert.Equal([workflowId], await store.FindRunsAsync("tenant", "acme", after: null, limit: 10));
     }
+
+    [Fact]
+    public async Task SignalInboxOperations_RunUnderTheConfiguredSchema_WithNoDefaultSchemaInTheDatabase()
+    {
+        await using var store = await StoreInAnEmptyDatabaseAsync();
+        var workflowId = Guid.NewGuid();
+        var slot = new NewJob(Guid.NewGuid(), "agents-schema", "{}"u8.ToArray(), "default", T0);
+        Assert.Equal(WorkflowEnqueueResult.Ok, await store.EnqueueWorkflowAsync(
+            new WorkflowDefinition { WorkflowId = workflowId, Members = [slot] }, T0));
+        var leased = Assert.Single(await store.ClaimAsync(new ClaimRequest("w1", ["default"], 1, TimeSpan.FromMinutes(5), T0)));
+        var signal = new SignalPost
+        {
+            RunId = workflowId,
+            WorkflowId = workflowId,
+            SignalId = Guid.NewGuid(),
+            WaitKey = "approve",
+            DedupeKey = "first",
+            Payload = "yes"u8.ToArray(),
+        };
+
+        Assert.Equal(SignalPostResult.Posted, await store.PostSignalAsync(signal, T0));
+        var claimed = Assert.IsType<WaitDecision.Claimed>(await store.DecideAsync(Wait(workflowId, slot.JobId, "approve"), T0));
+        Assert.Equal(signal.SignalId, claimed.Signal.SignalId);
+        Assert.Equal(SignalDenyResult.Denied, await store.DenySignalAsync(workflowId, slot.JobId, signal.SignalId, T0));
+        var hold = new ControlHoldRequest
+        {
+            WorkflowId = workflowId,
+            SlotId = slot.JobId,
+            Attempt = leased.Attempt,
+            Successor = Successor(slot.JobId),
+            Reason = HoldReason.Paused,
+            ControlId = Guid.NewGuid(),
+        };
+        Assert.IsType<WaitDecision.Held>(await store.HoldAsync(hold, T0));
+
+        Assert.Equal(SignalDisposition.Denied, Assert.Single(await store.ListSignalsAsync(workflowId)).Disposition);
+        Assert.Equal(hold.Successor.JobId, Assert.Single(await store.ListHoldsAsync(workflowId)).SuccessorJobId);
+        Assert.Equal(slot.JobId, Assert.Single(await store.FindControlHoldsAsync(hold.ControlId, T0, after: null, limit: 10)).DecidingSlotId);
+
+        var later = T0.AddDays(1);
+        Assert.Equal(OutcomeResult.Applied, await store.ReportOutcomeAsync(slot.JobId, "w1", leased.Attempt, new JobOutcome.Success(), T0));
+        var successor = Assert.Single(await store.ClaimAsync(new ClaimRequest("w1", ["default"], 1, TimeSpan.FromMinutes(5), later)));
+        Assert.Equal(OutcomeResult.Applied, await store.ReportOutcomeAsync(successor.JobId, "w1", successor.Attempt, new JobOutcome.Success(), later));
+        Assert.Equal(2, await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, later, 10));
+        Assert.Empty(await store.ListSignalsAsync(workflowId));
+        Assert.Empty(await store.ListHoldsAsync(workflowId));
+    }
+
+    private static WaitRequest Wait(Guid workflowId, Guid slotId, string waitKey) => new()
+    {
+        WorkflowId = workflowId,
+        SlotId = slotId,
+        WaitKey = waitKey,
+        Successor = Successor(slotId),
+    };
+
+    private static NewJob Successor(Guid slotId)
+        => new(Guid.NewGuid(), "agents-schema", "{}"u8.ToArray(), "default", T0.AddDays(1)) { Parents = [slotId] };
 
     private static async Task<PostgresJobStore> StoreInAnEmptyDatabaseAsync()
     {
