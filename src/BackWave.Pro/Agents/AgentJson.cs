@@ -9,6 +9,8 @@ namespace BackWave.Pro.Agents;
 [JsonSerializable(typeof(AgentSlot))]
 [JsonSerializable(typeof(SlotOutput))]
 [JsonSerializable(typeof(AgentControlSweep))]
+[JsonSerializable(typeof(AgentChildWatch))]
+[JsonSerializable(typeof(ChildReport))]
 [JsonSerializable(typeof(ApprovalAnswer))]
 [JsonSerializable(typeof(BoundExceededDetail))]
 [JsonSerializable(typeof(ActualUnreadableDetail))]

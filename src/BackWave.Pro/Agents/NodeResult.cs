@@ -6,11 +6,11 @@ namespace BackWave.Pro.Agents;
 /// What a node decided: the closed set of eight results. A node returns <see cref="Continue"/> to run
 /// another node with new state, <see cref="FanOut"/> to run named branches in parallel and then a join
 /// node, <see cref="Delay"/> to run the next node later, <see cref="Suspend"/> to wait for a signal,
-/// <see cref="Effect"/> to propose a governed effect, <see cref="Complete"/> to end the run with its final
-/// state, or <see cref="Fail"/> to end the run as failed. Inside an agent class, use the generated
+/// <see cref="Effect"/> to propose a governed effect, <see cref="StartChild"/> to start a child run and wait for
+/// it, <see cref="Complete"/> to end the run with its final state, or <see cref="Fail"/> to end the run as failed. Inside an agent class, use the generated
 /// <c>Next.&lt;Node&gt;(state)</c>, <c>FanOut(...)</c>, <c>Delay(...)</c>, <c>Suspend.For&lt;TSignal&gt;(...)</c>,
-/// <c>Effect(state, effect, then: Next.&lt;Node&gt;)</c>, <c>Complete(state)</c>, and <c>Fail(reason)</c>
-/// rather than these constructors. <see cref="StartChild"/> is not supported yet and cannot be created.
+/// <c>Effect(state, effect, then: Next.&lt;Node&gt;)</c>, <c>StartChild&lt;TChild, TChildState&gt;(state, child, then: Next.&lt;Node&gt;)</c>,
+/// <c>Complete(state)</c>, and <c>Fail(reason)</c> rather than these constructors.
 /// </summary>
 /// <typeparam name="TState">The agent's state type.</typeparam>
 public abstract class NodeResult<TState>
@@ -204,12 +204,62 @@ public abstract class NodeResult<TState>
             => Timeout is { } wait ? (wait > DateTimeOffset.MaxValue - now ? DateTimeOffset.MaxValue : now + wait) : null;
     }
 
-    /// <summary>Start a child run. Not supported yet.</summary>
+    /// <summary>
+    /// Start a child run of another agent, then wait for it to end and run <see cref="Then"/>. The child is a run of
+    /// its own: it starts with the start checks and a fresh read of the controls, inherits this run's principal,
+    /// subject, and scope attributes, may add attributes but never change one, and draws on this run's budgets as
+    /// well as its own. It may use a capability only when its own agent and every run above it declare it, and
+    /// the controls take it away from none of them. A cancel, disable, quarantine, or revoke of this run, or of the
+    /// execution that waits on the child, reaches the child too; a disable or quarantine at the child's start holds
+    /// this run until it is lifted, and a cancel there refuses the child. A drain of this run stops new work only:
+    /// this run ends drained at the slot that waits, and the child it started runs on to its own end. <see cref="Then"/> reads how the child ended with <see cref="AgentContext.Child{TChildState}"/>:
+    /// completed, failed, or cancelled. A child that fails never fails this run; the node decides. Inside an agent
+    /// class, use the generated <c>StartChild&lt;TChild, TChildState&gt;(state, child, then: Next.&lt;Node&gt;)</c>.
+    /// </summary>
     public sealed class StartChild : NodeResult<TState>
     {
-        internal StartChild()
+        /// <summary>The most runs a chain of child runs holds, the first run included.</summary>
+        public const int MaxDepth = 8;
+
+        private StartChild(Type agent, Func<RegisteredAgent, byte[]> serialize, ScopeAttributes attributes, Continue? then)
         {
+            Agent = agent;
+            Serialize = serialize;
+            Attributes = attributes;
+            Then = then ?? throw new InvalidNodeResultException("A child run runs no node after it. Run one with then: Next.<Node>.", nameof(then));
         }
+
+        /// <summary>The agent class the child runs.</summary>
+        public Type Agent { get; }
+
+        /// <summary>The scope attributes the child adds to this run's.</summary>
+        public ScopeAttributes Attributes { get; }
+
+        /// <summary>The node to run once the child has ended, and its state.</summary>
+        public Continue Then { get; }
+
+        internal Func<RegisteredAgent, byte[]> Serialize { get; }
+
+        /// <summary>Starts a run of <typeparamref name="TChild"/> with <paramref name="state"/>, then runs <paramref name="then"/> once it ends.</summary>
+        /// <typeparam name="TChild">A registered agent class.</typeparam>
+        /// <typeparam name="TChildState">The child agent's state type.</typeparam>
+        /// <param name="state">The state the child's start node receives.</param>
+        /// <param name="then">The node to run once the child has ended, and its state.</param>
+        /// <param name="attributes">
+        /// Scope attributes the child adds to this run's, or null for none. A key this run holds must keep its
+        /// value, and the child holds at most <see cref="ScopeAttributes.MaxPairs"/> pairs; otherwise this run fails
+        /// at once, with no retry, and no child starts.
+        /// </param>
+        /// <returns>The result.</returns>
+        public static StartChild Of<TChild, TChildState>(TChildState state, Continue then, ScopeAttributes? attributes = null)
+            where TChild : IAgent<TChildState>
+            => new(
+                typeof(TChild),
+                agent => agent is RegisteredAgent<TChildState> child
+                    ? child.Serialize(state)
+                    : throw new InvalidNodeResultException($"Agent {typeof(TChild).Name} does not keep its state as {typeof(TChildState).Name}."),
+                attributes ?? ScopeAttributes.Empty,
+                then);
     }
 
     /// <summary>

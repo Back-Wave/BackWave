@@ -36,6 +36,14 @@ internal static partial class AgentLog
         Message = "Governance audit exporter {ExporterId} has not returned {PollInterval} after its cancellation token was cancelled. The pump claims no batch for it until it returns, and its lease lapses if it keeps running.")]
     internal static partial void AuditExportStillRuns(ILogger logger, string exporterId, TimeSpan pollInterval);
 
+    [LoggerMessage(EventId = 3106, Level = LogLevel.Warning,
+        Message = "BackWave Agents cancelled child run {RunId} but could not report its end to the run above it; the child's watch reports it.")]
+    internal static partial void ChildReportFailed(ILogger logger, Exception exception, Guid runId);
+
+    [LoggerMessage(EventId = 3107, Level = LogLevel.Warning,
+        Message = "BackWave Agents could not enqueue the check of a child run's end after an attempt of slot {SlotId} failed; the child's watch reports the end.")]
+    internal static partial void ChildEndProbeFailed(ILogger logger, Exception exception, Guid slotId);
+
     [LoggerMessage(EventId = 3110, Level = LogLevel.Warning,
         Message = "BackWave Agents could not charge the budget reservations of attempts that ended without settling; it tries again in an hour.")]
     internal static partial void BudgetReclaimFailed(ILogger logger, Exception exception);

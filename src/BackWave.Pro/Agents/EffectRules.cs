@@ -36,7 +36,10 @@ internal sealed record EffectProblem(string Code, string Reason);
 /// <param name="Hold">The control that holds the run at dispatch, or null.</param>
 /// <param name="Problem">Why the proposal cannot be evaluated, or null when it parsed.</param>
 /// <param name="Required">The capabilities the effect requires.</param>
-/// <param name="Declared">The capabilities the run's agent declared at its start: its ceiling.</param>
+/// <param name="Declared">
+/// The capabilities the run may use (<see cref="Delegation.Grants"/>): those its agent and the agent of every run
+/// above it declared, less those the controls take away.
+/// </param>
 /// <param name="Policies">The effect's own policies, bound to the request.</param>
 /// <param name="Constraints">The constraints of every effect, bound to the request.</param>
 /// <param name="External">What the external engine said.</param>
@@ -109,7 +112,7 @@ internal static class EffectRules
         }
         else
         {
-            foreach (var capability in input.Required.Where(c => !input.Declared.Contains(c)))
+            foreach (var capability in input.Required.Where(c => !input.Declared.Contains(c) && !ControlsDeny(input.Controls, c)))
             {
                 Deny("not-declared", $"Agent does not declare capability '{capability}', which effect '{input.Effect}' requires.", capability);
             }
@@ -228,6 +231,9 @@ internal static class EffectRules
             }
         }
     }
+
+    /// <summary>True when <paramref name="controls"/> deny an effect that requires <paramref name="capability"/>.</summary>
+    public static bool ControlsDeny(AgentControlDecision controls, string capability) => ControlDenials(controls, [capability]).Count > 0;
 
     /// <summary>
     /// Every deny the controls alone give an effect that requires <paramref name="required"/>: a cancel, a

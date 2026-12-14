@@ -89,13 +89,14 @@ public interface IAgentClient
     /// <param name="signal">The signal.</param>
     /// <param name="dedupeKey">
     /// The sender's key for this signal, 1 to 128 characters, unique per run. A key that starts with
-    /// <c>approval:</c> is reserved for the answers of <see cref="ApproveAsync"/> and <see cref="RejectAsync"/>.
+    /// <c>approval:</c> is reserved for the answers of <see cref="ApproveAsync"/> and <see cref="RejectAsync"/>, and
+    /// one that starts with <c>child:</c> for the ends of child runs.
     /// </param>
     /// <param name="sender">Who sends the signal, or null. Stored with the signal as the poster states it.</param>
     /// <param name="cancellationToken">Cancels the post.</param>
     /// <returns>What happened to the signal.</returns>
     /// <exception cref="ArgumentException">
-    /// <paramref name="dedupeKey"/> is empty, too long, or starts with <c>approval:</c>, or the serialized signal
+    /// <paramref name="dedupeKey"/> is empty, too long, or starts with <c>approval:</c> or <c>child:</c>, or the serialized signal
     /// is larger than the store's <c>MaxSignalPayloadBytes</c>. Nothing is stored.
     /// </exception>
     /// <exception cref="InvalidOperationException">
@@ -301,6 +302,9 @@ public enum AgentWaitReason
     /// <see cref="AgentOperator.SetBudgetAsync"/> resumes the run, which tries the effect again; a cancel ends it.
     /// </summary>
     BudgetExhausted,
+
+    /// <summary>A node started a child run, and the run waits for it to end, as <see cref="AgentWait.ChildRunId"/> names it.</summary>
+    Child,
 }
 
 /// <summary>What a waiting run waits for.</summary>
@@ -311,6 +315,9 @@ public sealed record AgentWait(AgentWaitReason Reason, DateTimeOffset? Until, st
 {
     /// <summary>For an approval, the effect that waits for it and the action hash to approve; null otherwise.</summary>
     public AgentPendingApproval? Approval { get; init; }
+
+    /// <summary>For a child run, the child's id; null otherwise.</summary>
+    public Guid? ChildRunId { get; init; }
 }
 
 /// <summary>One node execution of a run: the slot that ran it, the node, and the fan-out branch it ran in.</summary>
@@ -480,16 +487,9 @@ internal sealed class AgentClient(
         var agent = catalog.Find(seed.Definition);
         var startNode = agent.Definition.StartNode;
 
-        var slots = new Dictionary<Guid, RunSlot>();
-        foreach (var member in graph.Members.Where(m => m.WireName == AgentSlot.WireName))
-        {
-            var payload = JsonSerializer.Deserialize(member.Payload.Span, AgentJson.Default.AgentSlot)!;
-            var output = await AgentSlotRunner.ReadOutputAsync(store, member, cancellationToken).ConfigureAwait(false);
-            slots.Add(member.JobId, new RunSlot(member, payload, output));
-        }
-
         var controlStore = store as IAgentControlStore ?? throw AgentCatalog.MissingCapability(store);
         var controls = await AgentControlSnapshot.For(controlStore).ReadAsync(clock, fresh: false, cancellationToken).ConfigureAwait(false);
+        var slots = await SlotsAsync(store, graph, cancellationToken).ConfigureAwait(false);
         var projection = AgentRuns.Project(seed, startNode, root.JobId, slots, clock.GetUtcNow(), controls.Active);
         var blobs = store as IStateBlobStore ?? throw AgentCatalog.MissingCapability(store);
         var state = await AgentSlotRunner.ReadStateAsync(blobs, seed, runId, projection.State, cancellationToken).ConfigureAwait(false);
@@ -513,6 +513,19 @@ internal sealed class AgentClient(
         };
     }
 
+    /// <summary>Every slot of the run <paramref name="graph"/> holds, by id, as committed.</summary>
+    internal static async ValueTask<IReadOnlyDictionary<Guid, RunSlot>> SlotsAsync(IJobStore store, WorkflowGraph graph, CancellationToken cancellationToken)
+    {
+        var slots = new Dictionary<Guid, RunSlot>();
+        foreach (var member in graph.Members.Where(m => m.WireName == AgentSlot.WireName))
+        {
+            var payload = JsonSerializer.Deserialize(member.Payload.Span, AgentJson.Default.AgentSlot)!;
+            var output = await AgentSlotRunner.ReadOutputAsync(store, member, cancellationToken).ConfigureAwait(false);
+            slots.Add(member.JobId, new RunSlot(member, payload, output));
+        }
+        return slots;
+    }
+
     public async ValueTask<AgentSignalResult> SignalAsync<TSignal>(
         Guid runId, TSignal signal, string dedupeKey, string? sender = null, CancellationToken cancellationToken = default)
         where TSignal : class, IAgentSignal
@@ -522,6 +535,10 @@ internal sealed class AgentClient(
         if (dedupeKey.StartsWith(Approvals.KeyPrefix, StringComparison.Ordinal))
         {
             throw new ArgumentException($"A dedupe key that starts with '{Approvals.KeyPrefix}' is reserved for approvals.", nameof(dedupeKey));
+        }
+        if (dedupeKey.StartsWith(ChildReports.KeyPrefix, StringComparison.Ordinal))
+        {
+            throw new ArgumentException($"A dedupe key that starts with '{ChildReports.KeyPrefix}' is reserved for the ends of child runs.", nameof(dedupeKey));
         }
         if (!AgentCatalog.HasCapabilities(store))
         {

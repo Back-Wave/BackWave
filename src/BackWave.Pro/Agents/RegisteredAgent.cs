@@ -43,6 +43,15 @@ internal abstract record NodeStep
         public override IEnumerable<byte[]> States => [];
     }
 
+    /// <summary>
+    /// A child run to start: its agent, its initial state, its scope attributes (the additions until
+    /// <see cref="AgentRuns.Admit"/> extends the run's own with them), and the node to run after it with its state.
+    /// </summary>
+    public sealed record StartChild(string Definition, byte[] ChildState, ScopeAttributes Attributes, string Then, byte[] State) : NodeStep
+    {
+        public override IEnumerable<byte[]> States => [ChildState, State];
+    }
+
     /// <summary>A proposed governed effect: its name, its parameters, and the node to run after it with its state.</summary>
     public sealed record Effect(string Name, JsonElement Parameters, string Then, byte[] State) : NodeStep
     {
@@ -81,10 +90,14 @@ internal abstract class RegisteredAgent
     /// <summary>The strict reading of its effects' parameters, over the same serializer context.</summary>
     public abstract JsonSerializerOptions StrictJson { get; }
 
+    /// <summary>The type the agent keeps its state as.</summary>
+    public abstract Type StateType { get; }
+
     /// <summary>
     /// Runs <paramref name="node"/>, and reads <paramref name="clock"/> after it returns, so a delay or a
     /// timeout counts from the end of the node. A join node also receives each branch's result, with the
-    /// state bytes of every completed branch. A woken node receives its signal or its timeout.
+    /// state bytes of every completed branch. A woken node receives its signal or its timeout. A child start
+    /// finds its agent in the <see cref="AgentCatalog"/> of <paramref name="services"/>.
     /// </summary>
     public abstract ValueTask<NodeStep> RunNodeAsync(
         IServiceProvider services, string node, ReadOnlyMemory<byte> state, AgentContext context, TimeProvider clock,
@@ -103,6 +116,8 @@ internal sealed class RegisteredAgent<TState>(AgentDefinition<TState> definition
     public override JsonSerializerOptions Json => state.Options;
 
     public override JsonSerializerOptions StrictJson => strict;
+
+    public override Type StateType => typeof(TState);
 
     public byte[] Serialize(TState value) => JsonSerializer.SerializeToUtf8Bytes(value, state);
 
@@ -126,7 +141,7 @@ internal sealed class RegisteredAgent<TState>(AgentDefinition<TState> definition
         var input = JsonSerializer.Deserialize(bytes.Span, state)!;
         try
         {
-            return Lower(await run(services, input, context).ConfigureAwait(false), clock.GetUtcNow());
+            return Lower(await run(services, input, context).ConfigureAwait(false), clock.GetUtcNow(), services.GetService(typeof(AgentCatalog)) as AgentCatalog);
         }
         catch (InvalidNodeResultException invalid)
         {
@@ -134,8 +149,11 @@ internal sealed class RegisteredAgent<TState>(AgentDefinition<TState> definition
         }
     }
 
-    /// <summary>Lowers a node's result to a step, refusing a route to a node the agent does not have.</summary>
-    internal NodeStep Lower(NodeResult<TState>? result, DateTimeOffset now) => result switch
+    /// <summary>
+    /// Lowers a node's result to a step, refusing a route to a node the agent does not have, and a child of an
+    /// agent <paramref name="catalog"/> does not register.
+    /// </summary>
+    internal NodeStep Lower(NodeResult<TState>? result, DateTimeOffset now, AgentCatalog? catalog = null) => result switch
     {
         NodeResult<TState>.Continue c => new NodeStep.Continue(Known(c.Node), Serialize(c.State)),
         NodeResult<TState>.FanOut f => new NodeStep.FanOut(
@@ -145,11 +163,14 @@ internal sealed class RegisteredAgent<TState>(AgentDefinition<TState> definition
         NodeResult<TState>.Fail f => new NodeStep.Fail(f.Reason),
         NodeResult<TState>.Suspend s => new NodeStep.Suspend(s.WaitKey, s.DeadlineAt(now), Serialize(s.State)),
         NodeResult<TState>.Effect e => new NodeStep.Effect(e.Name, e.Parameters(strict), Known(e.Then.Node), Serialize(e.Then.State)),
-        NodeResult<TState>.StartChild => throw NotYet(
-            "StartChild", "Child runs", "start a separate run with IAgentClient.StartAsync, which a node can take through its agent's constructor"),
+        NodeResult<TState>.StartChild c => ChildOf(c, catalog?.Find(c.Agent) ?? throw new InvalidNodeResultException(
+            $"It starts a child run of {c.Agent.Name}, which is not a registered agent. Add it with UseAgents(a => a.Add<{c.Agent.Name}>(...)).")),
         null => throw new InvalidNodeResultException("A node returns a result, not null."),
         _ => throw new InvalidOperationException($"Unknown node result {result.GetType().Name}."),
     };
+
+    private NodeStep.StartChild ChildOf(NodeResult<TState>.StartChild start, RegisteredAgent child)
+        => new(child.Definition.Name, start.Serialize(child), start.Attributes, Known(start.Then.Node), Serialize(start.Then.State));
 
     private string Known(string node) => definition.Nodes.ContainsKey(node)
         ? node
@@ -162,7 +183,4 @@ internal sealed class RegisteredAgent<TState>(AgentDefinition<TState> definition
         BranchResult.Skipped => new BranchOutcome<TState>.Skipped(),
         _ => throw new InvalidOperationException($"Unknown branch result {result.GetType().Name}."),
     };
-
-    private static NotSupportedException NotYet(string result, string feature, string meanwhile)
-        => new($"NodeResult.{result} is not supported yet. {feature} come in a later release of BackWave Agents. Until then, {meanwhile}.");
 }

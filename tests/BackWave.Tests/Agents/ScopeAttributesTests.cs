@@ -1,4 +1,5 @@
 using BackWave.Pro.Agents;
+using CsCheck;
 
 namespace BackWave.Tests.Agents;
 
@@ -80,4 +81,56 @@ public sealed class ScopeAttributesTests
         Assert.Equal("EU", extended["tenant.region"]);
         Assert.False(extended.ContainsKey("TENANT"));
     }
+
+    [Fact]
+    public void Extend_AddsPairs_AndKeepsEveryInheritedPair()
+    {
+        var parent = ScopeAttributes.Empty.With("tenant", "acme").With("region", "eu");
+
+        var child = parent.Extend(ScopeAttributes.Empty.With("team", "blue").With("tenant", "acme"));
+
+        Assert.Equal(ScopeAttributes.Empty.With("region", "eu").With("team", "blue").With("tenant", "acme"), child);
+        Assert.Equal(2, parent.Count);
+        Assert.Equal(parent, parent.Extend(ScopeAttributes.Empty));
+    }
+
+    [Fact]
+    public void Extend_RejectsAChangedValue_AndACountOverTheLimit()
+    {
+        var parent = ScopeAttributes.Empty.With("tenant", "acme");
+
+        var changed = Assert.Throws<ArgumentException>(() => parent.Extend(ScopeAttributes.Empty.With("tenant", "globex")));
+        Assert.Contains("'tenant'", changed.Message, StringComparison.Ordinal);
+        Assert.Throws<ArgumentException>(() => parent.Extend(ScopeAttributes.Empty.With("tenant", "Acme")));
+        var full = ScopeAttributes.From(Enumerable.Range(1, 7).Select(i => KeyValuePair.Create($"k{i}", $"v{i}")));
+        Assert.Equal(8, parent.Extend(full).Count);
+        Assert.Throws<ArgumentException>(() => parent.Extend(full.With("k8", "v8")));
+    }
+
+    [Fact]
+    public void Extend_NeverRemovesOrChangesAnInheritedPair()
+        => Gen.Select(Pairs, Pairs).Sample((parentPairs, additionPairs) =>
+        {
+            var parent = ScopeAttributes.From(parentPairs);
+            var additions = ScopeAttributes.From(additionPairs);
+            ScopeAttributes child;
+            try
+            {
+                child = parent.Extend(additions);
+            }
+            catch (ArgumentException)
+            {
+                Assert.True(
+                    parent.Keys.Union(additions.Keys).Count() > ScopeAttributes.MaxPairs
+                    || additions.Any(a => parent.TryGetValue(a.Key, out var value) && value != a.Value));
+                return;
+            }
+            Assert.All(parent, pair => Assert.Equal(pair.Value, child[pair.Key]));
+            Assert.All(additions, pair => Assert.Equal(pair.Value, child[pair.Key]));
+            Assert.Equal(parent.Keys.Union(additions.Keys).Count(), child.Count);
+        }, iter: 2_000);
+
+    private static readonly Gen<KeyValuePair<string, string>[]> Pairs =
+        Gen.Select(Gen.Int[0, 9], Gen.OneOfConst("a", "b")).Array[0, 6]
+            .Select(pairs => pairs.DistinctBy(p => p.Item1).Select(p => KeyValuePair.Create($"k{p.Item1}", p.Item2)).ToArray());
 }

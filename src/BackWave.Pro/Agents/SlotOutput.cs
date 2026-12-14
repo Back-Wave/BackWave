@@ -24,6 +24,7 @@ namespace BackWave.Pro.Agents;
 [JsonDerivedType(typeof(Proposed), "proposed")]
 [JsonDerivedType(typeof(Governed), "governed")]
 [JsonDerivedType(typeof(AwaitingApproval), "awaitingApproval")]
+[JsonDerivedType(typeof(Spawning), "spawning")]
 internal abstract record SlotOutput
 {
     /// <summary>The node executions the run started up to and with this slot.</summary>
@@ -83,6 +84,12 @@ internal abstract record SlotOutput
         string Effect, Guid ActionId, JsonElement Parameters, IReadOnlyList<string> Required, string ActionHash, DateTimeOffset Deadline, Route Then)
         : SlotOutput;
 
+    /// <summary>
+    /// <paramref name="Node"/> asked for child run <paramref name="Child"/>. The slot after it starts the child, waits
+    /// for its end, and then <paramref name="Then"/> runs.
+    /// </summary>
+    public sealed record Spawning(string Node, ChildRoute Child, Route Then) : SlotOutput;
+
     /// <summary>A control or a limit ended the run here, before the slot ran its node, for <paramref name="Reasons"/>.</summary>
     public sealed record Ended(RunEnd End, IReadOnlyList<string> Reasons) : SlotOutput;
 
@@ -115,6 +122,9 @@ internal enum RunEnd
 
 /// <summary>A node to run and the address of the state it receives.</summary>
 internal sealed record Route(string Node, StateAddress State);
+
+/// <summary>A child run to start: its agent, the address of its initial state in the run above it, and its scope attributes in full.</summary>
+internal sealed record ChildRoute(string Definition, StateAddress State, IReadOnlyDictionary<string, string> Attributes);
 
 /// <summary>A fan-out branch: its name, and the node and state it starts with.</summary>
 internal sealed record BranchRoute(string Name, string Node, StateAddress State);
