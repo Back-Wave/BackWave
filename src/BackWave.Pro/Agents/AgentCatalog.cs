@@ -12,9 +12,10 @@ internal sealed class AgentCatalog
     public AgentCatalog(
         string deployment, string queue, IReadOnlyList<(Type AgentType, RegisteredAgent Agent)> agents, TimeSpan signalRetention,
         Func<AgentSignalRequest, CancellationToken, ValueTask<bool>>? checkSignal = null, AgentControlGates? controls = null,
-        TimeSpan? governanceAuditRetention = null, IReadOnlyList<string>? exporterIds = null)
+        TimeSpan? governanceAuditRetention = null, IReadOnlyList<string>? exporterIds = null, AgentGovernanceSettings? governance = null)
     {
         ExporterIds = exporterIds ?? [];
+        Governance = governance ?? AgentGovernanceSettings.None;
         GovernanceAuditRetention = governanceAuditRetention;
         CheckSignal = checkSignal;
         SignalRetention = signalRetention;
@@ -27,6 +28,10 @@ internal sealed class AgentCatalog
         foreach (var (type, agent) in agents)
         {
             RequireIndexValue(agent.Definition.Name, "The agent name");
+            foreach (var capability in agent.Definition.Capabilities)
+            {
+                RequireIndexValue(capability, $"A capability of agent '{agent.Definition.Name}',");
+            }
             if (!_byName.TryAdd(agent.Definition.Name, agent))
             {
                 throw new InvalidOperationException(
@@ -51,6 +56,8 @@ internal sealed class AgentCatalog
     public TimeSpan? GovernanceAuditRetention { get; }
 
     public IReadOnlyList<string> ExporterIds { get; }
+
+    public AgentGovernanceSettings Governance { get; }
 
     public RegisteredAgent Find(string name) => _byName.TryGetValue(name, out var agent)
         ? agent

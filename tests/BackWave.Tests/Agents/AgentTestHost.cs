@@ -15,9 +15,13 @@ internal sealed class AgentTestHost
     public AgentTestHost(
         IAgentEntropy? entropy = null, int maxAttempts = 3, StoreBounds? bounds = null,
         Func<AgentSignalRequest, CancellationToken, ValueTask<bool>>? checkSignal = null, Action<AgentControlGates>? gates = null,
-        TimeSpan? signalRetention = null)
+        TimeSpan? signalRetention = null, Action<GovernanceBuilder>? governance = null)
     {
-        var services = new ServiceCollection().AddSingleton<NodeLog>().AddSingleton<ManualClock>();
+        var services = new ServiceCollection()
+            .AddSingleton<NodeLog>()
+            .AddSingleton<ManualClock>()
+            .AddSingleton<EffectLedger>()
+            .AddSingleton<TestPolicyEngine>();
         if (entropy is not null)
         {
             services.AddSingleton(entropy);
@@ -44,7 +48,9 @@ internal sealed class AgentTestHost
                 .Add<SlowSleeperAgent>(o => o.Json(AgentTestJson.Default))
                 .Add<ApproverAgent>(o => o.Json(AgentTestJson.Default))
                 .Add<TickerAgent>(o => o.Json(AgentTestJson.Default))
-                .Add<CollectorAgent>(o => o.Json(AgentTestJson.Default));
+                .Add<CollectorAgent>(o => o.Json(AgentTestJson.Default))
+                .Add<RefundAgent>(o => o.Json(AgentTestJson.Default))
+                .UseGovernance(governance ?? DefaultGovernance);
         });
         Services = services.BuildServiceProvider();
         Registry = new JobRegistry(Services.GetServices<JobRegistration>());
@@ -54,7 +60,18 @@ internal sealed class AgentTestHost
             Bounds = bounds,
         });
         Agents = Harness.Client.Agents(Services);
+        Ledger.Audit = Harness.Store;
     }
+
+    /// <summary>
+    /// The refund and mail effects with their test handlers, a policy that allows a refund of up to 100, and a
+    /// policy that allows every mail.
+    /// </summary>
+    public static void DefaultGovernance(GovernanceBuilder governance) => governance
+        .Effect<IssueRefund, RefundReceipt, RefundHandler>()
+        .Effect<SendMail, MailReceipt, MailHandler>()
+        .Policy<IssueRefund>("refund-limit", r => r.Effect.Amount <= 100m ? PolicyDecision.Allow : PolicyDecision.Deny($"a refund of {r.Effect.Amount} is over 100"))
+        .Policy<SendMail>("any-mail", _ => PolicyDecision.Allow);
 
     public IServiceProvider Services { get; }
 
@@ -65,6 +82,12 @@ internal sealed class AgentTestHost
     public IAgentClient Agents { get; }
 
     public NodeLog Log => Services.GetRequiredService<NodeLog>();
+
+    /// <summary>The external system the test effects dispatch to.</summary>
+    public EffectLedger Ledger => Services.GetRequiredService<EffectLedger>();
+
+    /// <summary>The external policy engine, when a test's governance sets it.</summary>
+    public TestPolicyEngine Engine => Services.GetRequiredService<TestPolicyEngine>();
 
     /// <summary>The agent controls of this host, through an operator on its store and clock.</summary>
     public AgentOperator Operator => new BackWaveOperator(Harness.Store, Harness.Client.Clock).Agents(Services);
@@ -85,7 +108,7 @@ internal sealed class AgentTestHost
     /// </summary>
     public async Task<OrphanAttempt> RunAttemptWithoutOutcomeAsync(
         string workerId, TimeProvider? clock = null, Func<JobRecord, Task>? afterClaim = null, IJobStore? store = null,
-        DateTimeOffset? claimAt = null)
+        DateTimeOffset? claimAt = null, IServiceProvider? services = null)
     {
         var claimed = await Harness.Store.ClaimAsync(
             new ClaimRequest(workerId, ["default"], 1, LeaseDuration, claimAt ?? Harness.Now));
@@ -107,7 +130,7 @@ internal sealed class AgentTestHost
             Clock = clock ?? Harness.Client.Clock,
             WorkflowId = job.WorkflowId,
         };
-        using (var scope = Services.CreateScope())
+        using (var scope = (services ?? Services).CreateScope())
         {
             await registration.Execute(scope.ServiceProvider, registration.Deserialize(job.Payload), context, CancellationToken.None);
         }

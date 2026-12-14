@@ -11,7 +11,7 @@ namespace BackWave.Pro.Agents;
 /// </param>
 /// <example>
 /// <code>
-/// [Agent("research", Version = 2)]
+/// [Agent("research", Version = 2, Requires = ["payments.refund"])]
 /// public partial class ResearchAgent(IResearcher researcher)
 /// {
 ///     [AgentNode(Start = true)]
@@ -34,6 +34,13 @@ public sealed class AgentAttribute(string name) : Attribute
 
     /// <summary>The definition version every new run records. Defaults to 1.</summary>
     public int Version { get; set; } = 1;
+
+    /// <summary>
+    /// The capabilities the agent may use: its ceiling. A governed effect that requires a capability outside
+    /// this set is denied. Every run records them at its start, so a control at one capability finds the runs
+    /// that may use it. Each is 1 to 128 visible ASCII characters, with no space.
+    /// </summary>
+    public string[] Requires { get; set; } = [];
 }
 
 /// <summary>

@@ -80,6 +80,14 @@ internal static class AgentGovernance
         RunAttributes = AgentRuns.IndexRows(seed),
     };
 
+    /// <summary>
+    /// Records <see cref="GovernanceRecordKind.OutcomeUnknown"/> for every open dispatch whose execution no
+    /// attempt runs again: its job is gone or ended.
+    /// </summary>
+    /// <returns>How many it recorded.</returns>
+    public static ValueTask<int> SweepOpenDispatchesAsync(IJobStore store, DateTimeOffset now, CancellationToken cancellationToken)
+        => throw new NotSupportedException("The governance sweep is not supported yet.");
+
     /// <summary>Deletes every record past <paramref name="retention"/> at <paramref name="now"/> that no hold keeps, a batch at a time.</summary>
     public static async ValueTask<int> PurgeAsync(IGovernanceAuditStore audit, DateTimeOffset now, TimeSpan retention, CancellationToken cancellationToken)
     {

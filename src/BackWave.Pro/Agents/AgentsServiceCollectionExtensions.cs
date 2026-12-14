@@ -107,8 +107,13 @@ public sealed class AgentsBuilder
     private readonly IServiceCollection _services;
     private readonly List<(Type, RegisteredAgent)> _agents = [];
     private readonly List<RegisteredExporter> _exporters = [];
+    private readonly GovernanceBuilder _governance;
 
-    internal AgentsBuilder(IServiceCollection services) => _services = services;
+    internal AgentsBuilder(IServiceCollection services)
+    {
+        _services = services;
+        _governance = new GovernanceBuilder(services);
+    }
 
     /// <summary>The deployment every run started in this host records. Defaults to <c>"default"</c>.</summary>
     public string DeploymentId { get; set; } = "default";
@@ -207,6 +212,19 @@ public sealed class AgentsBuilder
         return this;
     }
 
+    /// <summary>
+    /// Registers the governed effects that nodes may propose, and the policies that authorize them. A proposal
+    /// of an effect no call registers is denied. Calls add to each other.
+    /// </summary>
+    /// <param name="configure">Adds the effects, the policies, the constraints, and the external engine.</param>
+    /// <returns>This builder.</returns>
+    public AgentsBuilder UseGovernance(Action<GovernanceBuilder> configure)
+    {
+        ArgumentNullException.ThrowIfNull(configure);
+        configure(_governance);
+        return this;
+    }
+
     internal AgentCatalog Build()
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(DeploymentId);
@@ -220,7 +238,8 @@ public sealed class AgentsBuilder
         }
         AuditExport.Validate();
         return new AgentCatalog(
-            DeploymentId, Queue, _agents, SignalRetention, CheckSignal, Controls, GovernanceAuditRetention, [.. _exporters.Select(e => e.ExporterId)]);
+            DeploymentId, Queue, _agents, SignalRetention, CheckSignal, Controls, GovernanceAuditRetention, [.. _exporters.Select(e => e.ExporterId)],
+            _governance.Build());
     }
 }
 

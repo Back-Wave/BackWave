@@ -7,6 +7,7 @@ namespace BackWave.SourceGenerators.Tests;
 public sealed class AgentGeneratorTests
 {
     private const string Usings = """
+        using System.Collections.Generic;
         using System.Threading.Tasks;
         using BackWave.Pro.Agents;
 
@@ -20,9 +21,21 @@ public sealed class AgentGeneratorTests
     public void AValidAgent_GeneratesADefinitionAndTypedResults_ThatCompile()
     {
         var (generator, compilation) = Run(Usings + """
-            [Agent("demo", Version = 3)]
+            [Agent("demo", Version = 3, Requires = ["payments.refund"])]
             public partial class DemoAgent
             {
+                [AgentNode]
+                public NodeResult<S> Pay(S state) => state.N > 0
+                    ? Effect(state, new Refund("order-7", state.N), then: Next.Paid)
+                    : Effect(state, new Proposal("payments.refund", System.Text.Json.JsonDocument.Parse("{}").RootElement), then: Next.Paid);
+
+                [AgentNode]
+                public NodeResult<S> Paid(S state, AgentContext context) => context.Outcome<Receipt>() switch
+                {
+                    EffectOutcome<Receipt>.Succeeded succeeded => Complete(state with { N = succeeded.Result.Cents }),
+                    _ => Fail("not refunded"),
+                };
+
                 [AgentNode(Start = true)]
                 public NodeResult<S> First(S state) => Next.Second(state);
 
@@ -49,11 +62,22 @@ public sealed class AgentGeneratorTests
             [AgentSignal("go")]
             public sealed partial record Go(int Steps);
 
+            public sealed record Receipt(int Cents);
+
+            [Effect("payments.refund", Requires = ["payments.refund"])]
+            public sealed partial record Refund(string OrderId, int Cents) : IEffect<Receipt>;
+
             public static class Probe
             {
                 public static AgentDefinition Read() => Read<DemoAgent>();
 
                 public static string Name() => NameOf<Go>();
+
+                public static (string, IReadOnlyList<string>) Effect() => (EffectOf<Refund>(), CapabilitiesOf<Refund>());
+
+                private static string EffectOf<T>() where T : IEffectContract => T.EffectName;
+
+                private static IReadOnlyList<string> CapabilitiesOf<T>() where T : IEffectContract => T.RequiredCapabilities;
 
                 private static AgentDefinition Read<T>() where T : IAgent<S> => T.Definition;
 
@@ -160,6 +184,7 @@ public sealed class AgentGeneratorTests
     [InlineData("public static int Suspend() => 0;")]
     [InlineData("private static NodeResult<S> Complete(S s) => null!;")]
     [InlineData("public void Fail(string why) { }")]
+    [InlineData("public void Effect() { }")]
     public void AnyMemberWithAReservedName_ReportsBW0022_AndNoHelperClashesWithIt(string member)
     {
         var (generator, compilation) = Run(Usings + """
@@ -236,6 +261,55 @@ public sealed class AgentGeneratorTests
     }
 
     [Fact]
+    public void AnEffectRecord_GetsItsNameAndRequiredCapabilitiesFromTheAttribute()
+    {
+        var (generator, compilation, sources) = RunWithSources(Usings + """
+            public sealed record Receipt(string Id);
+
+            [Effect("payments.refund", Requires = ["payments.refund", "payments.read"])]
+            public sealed partial record Refund(string OrderId) : IEffect<Receipt>;
+
+            [Effect("audit.ping")]
+            public sealed partial record Ping : IEffect<Receipt>;
+            """);
+
+        Assert.Empty(generator);
+        Assert.DoesNotContain(compilation, d => d.Severity == DiagnosticSeverity.Error);
+        var refund = Assert.Single(sources, s => s.Contains("partial record Refund", StringComparison.Ordinal));
+        Assert.Contains("EffectName => \"payments.refund\";", refund, StringComparison.Ordinal);
+        Assert.Contains("new string[] { \"payments.refund\", \"payments.read\" }", refund, StringComparison.Ordinal);
+        Assert.Contains("=> global::System.Array.Empty<string>();", Assert.Single(sources, s => s.Contains("partial record Ping", StringComparison.Ordinal)), StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("[Effect(\"x\")] public sealed record NotPartial(int A) : IEffect<int>;", "must be partial")]
+    [InlineData("[Effect(\"x\")] public partial class NotARecord : IEffect<int>;", "must be a record class")]
+    [InlineData("[Effect(\"x\")] public partial record Generic<T>(T A) : IEffect<int>;", "non-generic")]
+    [InlineData("[Effect(\"x\")] public partial record NoResult(int A);", "must implement IEffect<TResult> once")]
+    [InlineData("[Effect(\"x\")] public partial record TwoResults(int A) : IEffect<int>, IEffect<string>;", "must implement IEffect<TResult> once")]
+    [InlineData("[Effect(\"\")] public partial record Empty : IEffect<int>;", "effect name of 1 to 128")]
+    [InlineData("[Effect(\"x\", Requires = [\"has space\"])] public partial record Spaced : IEffect<int>;", "requires capability 'has space'")]
+    public void AnInvalidEffect_ReportsBW0026(string declaration, string reason)
+    {
+        var diagnostic = Assert.Single(Run(Usings + declaration).Generator);
+
+        Assert.Equal("BW0026", diagnostic.Id);
+        Assert.Contains(reason, diagnostic.GetMessage(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void AnAgentThatRequiresACapabilityThatCannotIndexARun_ReportsBW0020()
+    {
+        var diagnostic = Assert.Single(Run(Usings + """
+            [Agent("x", Requires = ["payments refund"])]
+            public partial class X { [AgentNode(Start = true)] public NodeResult<S> A(S s) => null!; }
+            """).Generator);
+
+        Assert.Equal("BW0020", diagnostic.Id);
+        Assert.Contains("requires capability 'payments refund'", diagnostic.GetMessage(), StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void ANodeOutsideAnAgentClass_ReportsBW0023()
     {
         var diagnostic = Assert.Single(Run(Usings + "public class Y { [AgentNode] public NodeResult<S> A(S s) => null!; }").Generator);
@@ -245,6 +319,12 @@ public sealed class AgentGeneratorTests
 
     private static (IReadOnlyList<Diagnostic> Generator, IReadOnlyList<Diagnostic> Compilation) Run(string source)
     {
+        var (generator, compilation, _) = RunWithSources(source);
+        return (generator, compilation);
+    }
+
+    private static (IReadOnlyList<Diagnostic> Generator, IReadOnlyList<Diagnostic> Compilation, IReadOnlyList<string> Sources) RunWithSources(string source)
+    {
         var compilation = CSharpCompilation.Create(
             "AgentGeneratorTests",
             [CSharpSyntaxTree.ParseText(source)],
@@ -252,6 +332,6 @@ public sealed class AgentGeneratorTests
             new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, nullableContextOptions: NullableContextOptions.Enable));
         CSharpGeneratorDriver.Create(new AgentGenerator())
             .RunGeneratorsAndUpdateCompilation(compilation, out var output, out var diagnostics);
-        return (diagnostics, output.GetDiagnostics());
+        return (diagnostics, output.GetDiagnostics(), [.. output.SyntaxTrees.Skip(1).Select(tree => tree.ToString())]);
     }
 }

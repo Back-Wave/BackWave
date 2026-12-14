@@ -15,13 +15,22 @@ internal abstract record SlotWork
     /// <param name="State">The state it receives.</param>
     /// <param name="JoinOf">For a join, the pass-through slot that appended the branches.</param>
     /// <param name="Branches">For a join, the names of the branches it joins.</param>
-    public sealed record RunNode(string Node, StateAddress State, Guid? JoinOf = null, IReadOnlyList<string>? Branches = null) : SlotWork;
+    /// <param name="After">For the node after a governed effect, how the effect ended.</param>
+    public sealed record RunNode(
+        string Node, StateAddress State, Guid? JoinOf = null, IReadOnlyList<string>? Branches = null, SlotOutput.Governed? After = null) : SlotWork;
 
     /// <summary>Runs the one node of fan-out branch <paramref name="Branch"/>.</summary>
     public sealed record RunBranch(string Branch, string Node, StateAddress State) : SlotWork;
 
     /// <summary>A pass-through slot that appends the branches and the join of a committed fan-out.</summary>
     public sealed record Fork(IReadOnlyList<BranchRoute> Branches, Route Then) : SlotWork;
+
+    /// <summary>
+    /// A governed slot: it decides effect <paramref name="Effect"/> with <paramref name="Parameters"/>, which
+    /// the slot <paramref name="ActionId"/> proposed, dispatches it when it is allowed, and appends the
+    /// successor that runs <paramref name="Then"/>.
+    /// </summary>
+    public sealed record Govern(Guid ActionId, string Effect, JsonElement Parameters, Route Then) : SlotWork;
 
     /// <summary>A pass-through slot that appends the successor due at <paramref name="Until"/>.</summary>
     public sealed record Release(DateTimeOffset Until, Route Then) : SlotWork;
@@ -66,6 +75,8 @@ internal static class AgentRuns
             (_, null, SlotOutput.Delayed d) => new SlotWork.Release(d.Until, d.Then),
             (_, null, SlotOutput.Suspended w) => new SlotWork.Wait(w.WaitKey, w.Deadline, w.Then),
             (_, null, SlotOutput.Held h) => new SlotWork.Wait(h.WaitKey, h.Deadline, h.Then),
+            (var proposer, null, SlotOutput.Proposed p) => new SlotWork.Govern(proposer.Value, p.Effect, p.Parameters, p.Then),
+            (_, null, SlotOutput.Governed g) => new SlotWork.RunNode(g.Then.Node, g.Then.State, After: g),
             (_, null, SlotOutput.Paused p) => Resolve(slot with { Parent = p.From }, seed, startNode, p.Resume),
             (_, null, SlotOutput.Completed or SlotOutput.Failed or SlotOutput.Ended or null) => new SlotWork.NoOp(),
             (var fork, null, SlotOutput.Forked f) => new SlotWork.RunNode(f.Then.Node, f.Then.State, fork, [.. f.Branches.Select(b => b.Name)]),
@@ -94,6 +105,7 @@ internal static class AgentRuns
             new Route(f.Then, StateAddress.Of(runKey, f.ThenState))),
         NodeStep.Delay d => new SlotOutput.Delayed(node, d.Until, new Route(d.Next, StateAddress.Of(runKey, d.State))),
         NodeStep.Suspend w => new SlotOutput.Suspended(node, w.WaitKey, w.Deadline, new Route(node, StateAddress.Of(runKey, w.State))),
+        NodeStep.Effect e => new SlotOutput.Proposed(node, e.Name, e.Parameters, new Route(e.Then, StateAddress.Of(runKey, e.State))),
         NodeStep.Complete c => new SlotOutput.Completed(node, StateAddress.Of(runKey, c.State)),
         NodeStep.Fail f => new SlotOutput.Failed(node, input, f.Reason),
         _ => throw new InvalidOperationException($"Unknown node step {step.GetType().Name}."),
@@ -109,12 +121,13 @@ internal static class AgentRuns
 
     /// <summary>True when a node's output needs the one due-now successor that carries the run on.</summary>
     public static bool AppendsSuccessor(SlotOutput output)
-        => output is SlotOutput.Continued or SlotOutput.FannedOut or SlotOutput.Delayed or SlotOutput.Suspended;
+        => output is SlotOutput.Continued or SlotOutput.FannedOut or SlotOutput.Delayed or SlotOutput.Suspended or SlotOutput.Proposed
+            or SlotOutput.Governed;
 
     /// <summary>True when a slot's committed output carries the run on to the slot it appended.</summary>
     public static bool CarriesTheRunOn(SlotOutput? output)
         => output is SlotOutput.Continued or SlotOutput.FannedOut or SlotOutput.Delayed or SlotOutput.Forked or SlotOutput.Released
-            or SlotOutput.Suspended or SlotOutput.Held or SlotOutput.Paused;
+            or SlotOutput.Suspended or SlotOutput.Held or SlotOutput.Paused or SlotOutput.Proposed or SlotOutput.Governed;
 
     /// <summary>The one successor of <paramref name="slotId"/>, due at <paramref name="due"/>, gated on its success, with a lineage id.</summary>
     public static NewJob Successor(Guid slotId, ReadOnlySpan<byte> rawSeed, string queue, JobTags tags, DateTimeOffset due)
@@ -170,7 +183,10 @@ internal static class AgentRuns
             : null;
     }
 
-    /// <summary>The run's index rows: its scope attributes and the reserved keys that find it by run, deployment, definition, and as one of every run.</summary>
+    /// <summary>
+    /// The run's index rows: its scope attributes and the reserved keys that find it by run, deployment,
+    /// definition, each capability its agent declared, and as one of every run.
+    /// </summary>
     public static IReadOnlyList<RunAttribute> IndexRows(AgentSeed seed)
         =>
         [
@@ -178,6 +194,7 @@ internal static class AgentRuns
             new(ReservedKeys.Run, seed.RunId.ToString("D")),
             new(ReservedKeys.Deployment, seed.Deployment),
             new(ReservedKeys.Definition, seed.Definition),
+            .. seed.Capabilities.Select(capability => new RunAttribute(ReservedKeys.Capability, capability)),
             new(ReservedKeys.All, "*"),
         ];
 
@@ -186,7 +203,7 @@ internal static class AgentRuns
     /// continues from <paramref name="parent"/> and, before it, <paramref name="passedThrough"/>.
     /// </summary>
     public static ControlSubject Subject(AgentSeed seed, Guid? execution, Guid? parent, IReadOnlyCollection<Guid>? passedThrough = null)
-        => new(seed.RunId, execution, parent, passedThrough ?? [], seed.Deployment, seed.Definition, seed.Attributes, [], seed.StartEpoch);
+        => new(seed.RunId, execution, parent, passedThrough ?? [], seed.Deployment, seed.Definition, seed.Attributes, seed.Capabilities, seed.StartEpoch);
 
     /// <summary>The Keyed Tags every slot of the run carries: its scope attributes, for display only.</summary>
     public static JobTags Tags(AgentSeed seed) => JobTags.From(seed.Attributes.Select(pair => JobTag.Keyed(pair.Key, pair.Value)));
@@ -245,6 +262,12 @@ internal static class AgentRuns
                 case SlotOutput.Suspended w:
                     state = w.Then.State;
                     break;
+                case SlotOutput.Proposed p:
+                    state = p.Then.State;
+                    break;
+                case SlotOutput.Governed g:
+                    state = g.Then.State;
+                    break;
                 case SlotOutput.Forked f:
                     foreach (var branch in f.Branches)
                     {
@@ -273,7 +296,7 @@ internal static class AgentRuns
             (JobState.Succeeded, SlotOutput.Failed f) => (AgentRunStatus.Failed, f.Reason, null),
             (JobState.Succeeded, SlotOutput.Ended e) => (e.End == RunEnd.Drained ? AgentRunStatus.Drained : AgentRunStatus.Cancelled, null, null),
             (JobState.DeadLettered or JobState.Quarantined, _) => (AgentRunStatus.Failed,
-                $"{(work is SlotWork.RunNode n ? $"Node '{n.Node}'" : "A pass-through slot")} ended {last.State}: {last.TerminalCause}", null),
+                $"{work switch { SlotWork.RunNode n => $"Node '{n.Node}'", SlotWork.Govern g => $"The governed step of effect '{g.Effect}'", _ => "A pass-through slot" }} ended {last.State}: {last.TerminalCause}", null),
             (JobState.Cancelled, _) => (AgentRunStatus.Cancelled, (string?)null, (AgentWait?)null),
             (JobState.Scheduled, _) when delayed && last.Attempt == 0 && last.DueTime > now
                 => (AgentRunStatus.Waiting, null, new AgentWait(AgentWaitReason.Delay, last.DueTime)),

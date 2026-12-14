@@ -20,6 +20,7 @@ namespace BackWave.Pro.Agents;
 /// <param name="StartedAt">When the run started.</param>
 /// <param name="RunKey">The 32-byte key of the run's state addresses.</param>
 /// <param name="Input">The address of the run's initial state.</param>
+/// <param name="Capabilities">The capabilities the agent declared at the run's start. A seed written before they were recorded has none.</param>
 internal sealed record AgentSeed(
     Guid RunId,
     string Definition,
@@ -32,7 +33,11 @@ internal sealed record AgentSeed(
     long StartEpoch,
     DateTimeOffset StartedAt,
     byte[] RunKey,
-    StateAddress Input);
+    StateAddress Input,
+    IReadOnlyList<string>? Capabilities = null)
+{
+    public IReadOnlyList<string> Capabilities { get; init; } = Capabilities ?? [];
+}
 
 /// <summary>
 /// The payload of an <c>agent-slot</c> job: only the parent slot's id, the branch name of a fan-out branch,

@@ -273,7 +273,7 @@ internal sealed class AgentClient(
         var seed = new AgentSeed(
             runId, definition.Name, definition.Version, catalog.Deployment, definition.Name,
             options?.Principal, options?.Subject, options?.Attributes ?? ScopeAttributes.Empty, controls.Epoch, now, runKey,
-            StateAddress.Of(runKey, stateBytes));
+            StateAddress.Of(runKey, stateBytes), definition.Capabilities);
         var decision = AgentControlRules.Decide(ControlPoint.RunStart, AgentRuns.Subject(seed, null, null), controls.Active);
         if (decision.Mode != AgentControlMode.Proceed)
         {

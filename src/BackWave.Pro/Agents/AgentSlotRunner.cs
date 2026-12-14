@@ -151,6 +151,8 @@ internal sealed class AgentSlotRunner(AgentCatalog catalog)
                 await CommitAndContinueAsync(store, blobs, seed, rawSeed, tags, workflowId, context, wait.Then.Node, wait.Then.State, woken, clock, cancellationToken)
                     .ConfigureAwait(false);
                 return;
+            case SlotWork.Govern:
+                throw new NotSupportedException("Governed effects are not supported yet.");
             case SlotWork.RunBranch branch:
                 var branchStep = await RunNodeAsync(services, agent, blobs, seed, workflowId, context, branch.Node, branch.State, null, revoked, clock, cancellationToken)
                     .ConfigureAwait(false);
