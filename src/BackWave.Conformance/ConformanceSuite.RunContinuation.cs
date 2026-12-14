@@ -116,12 +116,12 @@ public abstract partial class ConformanceSuite
     }
 
     /// <summary>
-    /// Certifies the signals: the unconsumed signals move to the new segment in their order, a consumed one stays
-    /// with the old segment and still dedupes its key for the run, a post to the old segment after the continuation
-    /// is stored in the new one, and the new segment's slot claims the oldest moved signal first.
+    /// Certifies the signals: every signal of the old segment, consumed or not, moves to the new segment in its
+    /// order, a consumed one still dedupes its key for the run, a post to the old segment after the continuation is
+    /// stored in the new one, and the new segment's slot claims the oldest unconsumed signal first.
     /// </summary>
     [Fact]
-    public async Task Clause_5_21_RunContinuation_MovesTheUnconsumedSignalsInOrder_AndAPostToTheOldSegmentReachesTheNewOne()
+    public async Task Clause_5_21_RunContinuation_MovesEverySignalInOrder_AndAPostToTheOldSegmentReachesTheNewOne()
     {
         var store = await CreateStoreAsync();
         if (!ProvidesRunContinuation(store, out var runs))
@@ -130,7 +130,8 @@ public abstract partial class ConformanceSuite
         }
         var inbox = (ISignalInboxStore)store;
         var (runId, slot) = await StartRunToContinueAsync(store);
-        Assert.Equal(SignalPostResult.Posted, await inbox.PostSignalAsync(Signal(runId, "taken", content: 1), T0));
+        var taken = Signal(runId, "taken", content: 1);
+        Assert.Equal(SignalPostResult.Posted, await inbox.PostSignalAsync(taken, T0));
         Assert.IsType<WaitDecision.Claimed>(await inbox.DecideAsync(WaitFor(runId, slot.JobId), T0));
         var first = Signal(runId, "first", content: 3);
         var second = Signal(runId, "second", content: 5);
@@ -141,13 +142,15 @@ public abstract partial class ConformanceSuite
 
         Assert.Equal(WorkflowEnqueueResult.Ok, await runs.ContinueRunAsync(continuation, T0));
 
-        Assert.Equal(["taken"], (await inbox.ListSignalsAsync(runId)).Select(s => s.DedupeKey));
-        Assert.Equal([first.SignalId, second.SignalId], (await inbox.ListSignalsAsync(segment)).Select(s => s.SignalId));
+        Assert.Empty(await inbox.ListSignalsAsync(runId));
+        Assert.Equal([taken.SignalId, first.SignalId, second.SignalId], (await inbox.ListSignalsAsync(segment)).Select(s => s.SignalId));
         Assert.All(await inbox.ListSignalsAsync(segment), s => Assert.Equal(segment, s.WorkflowId));
+        Assert.Equal(slot.JobId, (await inbox.ListSignalsAsync(segment))[0].ConsumedBy);
         var late = Signal(runId, "late", content: 7);
         Assert.Equal(SignalPostResult.Posted, await inbox.PostSignalAsync(late, T0));
-        Assert.Equal([first.SignalId, second.SignalId, late.SignalId], (await inbox.ListSignalsAsync(segment)).Select(s => s.SignalId));
-        Assert.Equal(["taken"], (await inbox.ListSignalsAsync(runId)).Select(s => s.DedupeKey));
+        Assert.Equal(
+            [taken.SignalId, first.SignalId, second.SignalId, late.SignalId], (await inbox.ListSignalsAsync(segment)).Select(s => s.SignalId));
+        Assert.Empty(await inbox.ListSignalsAsync(runId));
         Assert.Equal(SignalPostResult.AlreadyPresent, await inbox.PostSignalAsync(Signal(segment, "taken", content: 1, runId: runId), T0));
 
         var root = Assert.Single(await ClaimAsync(store, T0, queue: ContinueQueue(runId)));
@@ -196,9 +199,76 @@ public abstract partial class ConformanceSuite
     }
 
     /// <summary>
+    /// Certifies that a signal's dedupe key lasts as long as the run: a key taken in the old segment is still
+    /// <see cref="SignalPostResult.AlreadyPresent"/> after the purge of that segment, so a sender's retry is not
+    /// taken twice.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_21_RunContinuation_ADedupeKeyTakenInAPurgedSegment_IsStillAlreadyPresent()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesRunContinuation(store, out var runs))
+        {
+            return;
+        }
+        var inbox = (ISignalInboxStore)store;
+        var (runId, slot) = await StartRunToContinueAsync(store);
+        Assert.Equal(SignalPostResult.Posted, await inbox.PostSignalAsync(Signal(runId, "taken", content: 1), T0));
+        Assert.IsType<WaitDecision.Claimed>(await inbox.DecideAsync(WaitFor(runId, slot.JobId), T0));
+        var continuation = Continuation(runId, runId);
+        var segment = continuation.Segment.WorkflowId;
+        Assert.Equal(WorkflowEnqueueResult.Ok, await runs.ContinueRunAsync(continuation, T0));
+        Assert.Equal(OutcomeResult.Applied, await store.ReportOutcomeAsync(slot.JobId, "w1", slot.Attempt, new JobOutcome.Success(), T0));
+        Assert.Equal(1, await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0.AddYears(10), maxJobs: 10));
+        Assert.Null(await store.GetWorkflowAsync(runId));
+
+        Assert.Equal(SignalPostResult.AlreadyPresent, await inbox.PostSignalAsync(Signal(segment, "taken", content: 1, runId: runId), T0));
+        Assert.Equal(["taken"], (await inbox.ListSignalsAsync(segment)).Select(s => s.DedupeKey));
+    }
+
+    /// <summary>
+    /// Certifies that a run-scoped budget set on the old segment after the continuation is set on the run's current
+    /// segment: a change of the run's budget changes it rather than conflicting, a new budget names the new segment,
+    /// and both outlive the purge of the old segment.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_21_RunContinuation_ABudgetSetOnTheOldSegment_IsSetOnTheRunsCurrentSegment()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesRunContinuation(store, out var runs))
+        {
+            return;
+        }
+        var budgets = (IBudgetStore)store;
+        var runId = Guid.NewGuid();
+        var own = new NewBudget { BudgetKey = $"run-{runId:N}/tokens", Mode = BudgetMode.Hard, Unit = "tokens", Limit = 100, WorkflowId = runId };
+        var added = new NewBudget { BudgetKey = $"run-{runId:N}/calls", Mode = BudgetMode.Soft, Unit = "calls", Limit = 5, WorkflowId = runId };
+        var member = WorkflowMember(queue: ContinueQueue(runId));
+        Assert.Equal(WorkflowEnqueueResult.Ok, await ((IRunIndexStore)store).StartRunAsync(
+            Workflow(runId, [member]), T0, BlobAddress(50), BlobContent(40, seed: 50), [new(RunAttribute.RunKey, runId.ToString("D"))], [own]));
+        var slot = Assert.Single(await ClaimAsync(store, T0, queue: member.Queue));
+        var continuation = Continuation(runId, runId);
+        var segment = continuation.Segment.WorkflowId;
+        Assert.Equal(WorkflowEnqueueResult.Ok, await runs.ContinueRunAsync(continuation, T0));
+
+        Assert.Equal(BudgetSetResult.Changed, await budgets.SetBudgetAsync(own with { Limit = 200 }, null, T0));
+        Assert.Equal(BudgetSetResult.Created, await budgets.SetBudgetAsync(added, null, T0));
+
+        Assert.Equal(
+            [(added.BudgetKey, segment, 5L), (own.BudgetKey, segment, 200L)],
+            (await budgets.GetBudgetsAsync([own.BudgetKey, added.BudgetKey])).Select(b => (b.BudgetKey, b.WorkflowId!.Value, b.Limit!.Value)));
+        Assert.Equal(OutcomeResult.Applied, await store.ReportOutcomeAsync(slot.JobId, "w1", slot.Attempt, new JobOutcome.Success(), T0));
+        Assert.Equal(1, await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0.AddYears(10), maxJobs: 10));
+        Assert.Equal(
+            [(added.BudgetKey, segment), (own.BudgetKey, segment)],
+            (await budgets.GetBudgetsAsync([own.BudgetKey, added.BudgetKey])).Select(b => (b.BudgetKey, b.WorkflowId!.Value)));
+    }
+
+    /// <summary>
     /// Certifies that a run never has two live segments: a cancelled segment does not continue, a segment
-    /// continues once, also into another new segment id, and an unknown segment is not found. None of them writes
-    /// a segment.
+    /// continues once, also into another new segment id, a retry after a cancel marked a segment that already
+    /// continued is a duplicate rather than a cancel, and an unknown segment is not found. None of them writes a
+    /// segment.
     /// </summary>
     [Fact]
     public async Task Clause_5_21_RunContinuation_ACancelledSegmentDoesNotContinue_AndASegmentContinuesOnce()
@@ -224,6 +294,8 @@ public abstract partial class ConformanceSuite
         var another = Continuation(runId, runId);
         Assert.Equal(WorkflowEnqueueResult.DuplicateWorkflow, await runs.ContinueRunAsync(another, T0));
         Assert.Null(await store.GetWorkflowAsync(another.Segment.WorkflowId));
+        Assert.True(await store.MarkWorkflowCancelledAsync(runId, T0));
+        Assert.Equal(WorkflowEnqueueResult.DuplicateWorkflow, await runs.ContinueRunAsync(continuation, T0));
         Assert.Equal(
             new HashSet<Guid> { runId, continuation.Segment.WorkflowId },
             (await ((IRunIndexStore)store).FindRunsAsync(RunAttribute.RunKey, runId.ToString("D"), null, 10)).ToHashSet());

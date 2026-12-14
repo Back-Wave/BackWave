@@ -24,8 +24,11 @@ public sealed class RunContinuationConformanceGateTests
         ReversesTheSignals,
         DropsALatePost,
         LeavesTheBudgetsBehind,
+        ForgetsAPurgedSegmentsDedupeKeys,
+        SetsTheBudgetOnTheOldSegment,
         ContinuesACancelledSegment,
         ContinuesASegmentTwice,
+        ChecksTheCancelMarkerBeforeTheContinuation,
         TearsARejectedContinue,
         TearsAFaultedContinue,
         IgnoresTheCallersTransaction,
@@ -34,8 +37,10 @@ public sealed class RunContinuationConformanceGateTests
     private static readonly Dictionary<string, Func<ConformanceSuite, Task>> Clauses = new()
     {
         ["writes"] = s => s.Clause_5_21_RunContinuation_AContinue_WritesTheSegmentItsStatesItsOutputAndItsRows(),
-        ["signals"] = s => s.Clause_5_21_RunContinuation_MovesTheUnconsumedSignalsInOrder_AndAPostToTheOldSegmentReachesTheNewOne(),
+        ["signals"] = s => s.Clause_5_21_RunContinuation_MovesEverySignalInOrder_AndAPostToTheOldSegmentReachesTheNewOne(),
         ["budgets"] = s => s.Clause_5_21_RunContinuation_MovesTheRunsBudgets_SoAPurgeOfTheOldSegmentKeepsThem(),
+        ["dedupe"] = s => s.Clause_5_21_RunContinuation_ADedupeKeyTakenInAPurgedSegment_IsStillAlreadyPresent(),
+        ["budget-set"] = s => s.Clause_5_21_RunContinuation_ABudgetSetOnTheOldSegment_IsSetOnTheRunsCurrentSegment(),
         ["once"] = s => s.Clause_5_21_RunContinuation_ACancelledSegmentDoesNotContinue_AndASegmentContinuesOnce(),
         ["rejected"] = s => s.Clause_5_21_RunContinuation_ARejectedContinue_WritesNothing(),
         ["faulted"] = s => s.Clause_5_21_RunContinuation_AContinueInterruptedBeforeCommit_WritesNothing(),
@@ -53,8 +58,11 @@ public sealed class RunContinuationConformanceGateTests
         { Fault.ReversesTheSignals, "signals" },
         { Fault.DropsALatePost, "signals" },
         { Fault.LeavesTheBudgetsBehind, "budgets" },
+        { Fault.ForgetsAPurgedSegmentsDedupeKeys, "dedupe" },
+        { Fault.SetsTheBudgetOnTheOldSegment, "budget-set" },
         { Fault.ContinuesACancelledSegment, "once" },
         { Fault.ContinuesASegmentTwice, "once" },
+        { Fault.ChecksTheCancelMarkerBeforeTheContinuation, "once" },
         { Fault.TearsARejectedContinue, "rejected" },
         { Fault.TearsAFaultedContinue, "faulted" },
         { Fault.IgnoresTheCallersTransaction, "transaction" },
@@ -144,10 +152,12 @@ public sealed class RunContinuationConformanceGateTests
     /// signals and budgets the continuation moved read back where a faulty store would have left them.
     /// </summary>
     private sealed class PlantedContinuationStore(InMemoryJobStore memory, Fault fault, bool armed = false)
-        : DelegatingJobStore(memory), IRunContinuationStore, IRunIndexStore, IStateBlobStore, ISignalInboxStore, IBudgetStore, IGovernanceAuditStore
+        : DelegatingJobStore(memory), IJobStore, IRunContinuationStore, IRunIndexStore, IStateBlobStore, ISignalInboxStore, IBudgetStore, IGovernanceAuditStore
     {
-        private readonly Dictionary<Guid, (Guid Segment, Guid[] Signals)> _continued = [];
+        private readonly Dictionary<Guid, (Guid Segment, Guid[] Signals, string[] TakenKeys)> _continued = [];
         private readonly Dictionary<string, Guid> _runBudgets = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, Guid> _setOnOldSegment = new(StringComparer.Ordinal);
+        private readonly HashSet<Guid> _cancelled = [];
 
         public InMemoryJobStore Memory => memory;
 
@@ -159,7 +169,9 @@ public sealed class RunContinuationConformanceGateTests
                 throw new FaultInjectedException("run-continue");
             }
             var segment = continuation.Segment.WorkflowId;
-            var moving = (await memory.ListSignalsAsync(continuation.From, cancellationToken)).Where(s => s.ConsumedBy is null).Select(s => s.SignalId).ToArray();
+            var signals = await memory.ListSignalsAsync(continuation.From, cancellationToken);
+            var moving = signals.Select(s => s.SignalId).ToArray();
+            var taken = signals.Where(s => s.ConsumedBy is not null).Select(s => s.DedupeKey).ToArray();
             WorkflowEnqueueResult result;
             switch (fault)
             {
@@ -203,11 +215,16 @@ public sealed class RunContinuationConformanceGateTests
             }
             if (result == WorkflowEnqueueResult.Ok)
             {
-                _continued[continuation.From] = (segment, moving);
+                _continued[continuation.From] = (segment, moving, taken);
             }
             if (fault == Fault.ContinuesACancelledSegment && result == WorkflowEnqueueResult.WorkflowCancelled)
             {
                 return WorkflowEnqueueResult.Ok;
+            }
+            if (fault == Fault.ChecksTheCancelMarkerBeforeTheContinuation && result == WorkflowEnqueueResult.DuplicateWorkflow
+                && _cancelled.Contains(continuation.From))
+            {
+                return WorkflowEnqueueResult.WorkflowCancelled;
             }
             if (fault == Fault.ContinuesASegmentTwice && result == WorkflowEnqueueResult.DuplicateWorkflow
                 && await memory.GetWorkflowAsync(segment, cancellationToken) is null)
@@ -245,11 +262,31 @@ public sealed class RunContinuationConformanceGateTests
             return signals;
         }
 
-        public ValueTask<SignalPostResult> PostSignalAsync(
+        public async ValueTask<SignalPostResult> PostSignalAsync(
             SignalPost signal, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
-            => fault == Fault.DropsALatePost && _continued.ContainsKey(signal.WorkflowId)
-                ? ValueTask.FromResult(SignalPostResult.Posted)
-                : memory.PostSignalAsync(signal, now, transaction, cancellationToken);
+        {
+            if (fault == Fault.DropsALatePost && _continued.ContainsKey(signal.WorkflowId))
+            {
+                return SignalPostResult.Posted;
+            }
+            if (fault == Fault.ForgetsAPurgedSegmentsDedupeKeys)
+            {
+                foreach (var (from, continued) in _continued)
+                {
+                    if (continued.TakenKeys.Contains(signal.DedupeKey) && await memory.GetWorkflowAsync(from, cancellationToken) is null)
+                    {
+                        return SignalPostResult.Posted;
+                    }
+                }
+            }
+            return await memory.PostSignalAsync(signal, now, transaction, cancellationToken);
+        }
+
+        public new async ValueTask<bool> MarkWorkflowCancelledAsync(Guid workflowId, DateTimeOffset now, CancellationToken cancellationToken = default)
+        {
+            _cancelled.Add(workflowId);
+            return await memory.MarkWorkflowCancelledAsync(workflowId, now, cancellationToken);
+        }
 
         public async ValueTask<WorkflowEnqueueResult> StartRunAsync(
             WorkflowDefinition workflow, DateTimeOffset now, ReadOnlyMemory<byte> stateAddress, ReadOnlyMemory<byte> state,
@@ -266,14 +303,20 @@ public sealed class RunContinuationConformanceGateTests
         public async ValueTask<IReadOnlyList<BudgetRow>> GetBudgetsAsync(IReadOnlyCollection<string> budgetKeys, CancellationToken cancellationToken = default)
         {
             var rows = await memory.GetBudgetsAsync(budgetKeys, cancellationToken);
-            if (fault != Fault.LeavesTheBudgetsBehind)
+            var leftBehind = fault switch
+            {
+                Fault.LeavesTheBudgetsBehind => _runBudgets,
+                Fault.SetsTheBudgetOnTheOldSegment => _setOnOldSegment,
+                _ => null,
+            };
+            if (leftBehind is null)
             {
                 return rows;
             }
             var left = new List<BudgetRow>();
             foreach (var row in rows)
             {
-                if (_runBudgets.TryGetValue(row.BudgetKey, out var from) && _continued.ContainsKey(from))
+                if (leftBehind.TryGetValue(row.BudgetKey, out var from) && _continued.ContainsKey(from))
                 {
                     if (await memory.GetWorkflowAsync(from, cancellationToken) is not null)
                     {
@@ -332,9 +375,19 @@ public sealed class RunContinuationConformanceGateTests
         public ValueTask<int> ReclaimAsync(DateTimeOffset now, int limit, CancellationToken cancellationToken = default)
             => memory.ReclaimAsync(now, limit, cancellationToken);
 
-        public ValueTask<BudgetSetResult> SetBudgetAsync(
+        public async ValueTask<BudgetSetResult> SetBudgetAsync(
             NewBudget budget, NewJob? job, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
-            => memory.SetBudgetAsync(budget, job, now, transaction, cancellationToken);
+        {
+            if (fault == Fault.SetsTheBudgetOnTheOldSegment && budget.WorkflowId is { } from && _continued.ContainsKey(from))
+            {
+                if ((await memory.GetBudgetsAsync([budget.BudgetKey], cancellationToken)).Count > 0)
+                {
+                    return BudgetSetResult.Conflict;
+                }
+                _setOnOldSegment[budget.BudgetKey] = from;
+            }
+            return await memory.SetBudgetAsync(budget, job, now, transaction, cancellationToken);
+        }
 
         public ValueTask<GovernanceWriteResult> RecordDecisionAsync(
             GovernanceRecord decision, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)

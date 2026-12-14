@@ -1,4 +1,5 @@
 using System.Text.Json;
+using BackWave.Operations;
 using BackWave.Pro.Agents;
 using BackWave.Storage;
 
@@ -33,6 +34,44 @@ public sealed class AgentSegmentTests
         Assert.Equal(members, await host.Harness.Store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, host.Harness.Now.AddDays(1), members));
         Assert.Null(await host.Harness.Store.GetWorkflowAsync(runId));
     }
+
+    /// <summary>Purges every segment of every run whose members all ended, and leaves each run's live segment.</summary>
+    private static async Task PurgeEndedSegmentsAsync(AgentTestHost host)
+        => Assert.True(await host.Harness.Store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, host.Harness.Now.AddDays(1), 1_000) > 0);
+
+    /// <summary>Claims the run's one due slot, runs it, and reports its outcome, as a worker does.</summary>
+    private static async Task RunDueSlotAsync(AgentTestHost host)
+    {
+        var attempt = await host.RunAttemptWithoutOutcomeAsync("worker");
+        Assert.Equal(OutcomeResult.Applied, await host.Harness.Store.ReportOutcomeAsync(
+            attempt.Job.JobId, attempt.WorkerId, attempt.Job.Attempt, new JobOutcome.Success(), host.Harness.Now, output: attempt.Output));
+    }
+
+    /// <summary>
+    /// An operator whose every budget set first lets the run's due roll-over slot run, so the run continues in a new
+    /// segment between the operator's read of the run's current segment and its set.
+    /// </summary>
+    private static AgentOperator RacingOperator(AgentTestHost host)
+    {
+        var racing = new AgentHoldTests.HookedHoldStore(host.Harness.Store)
+        {
+            AroundSetBudget = async set =>
+            {
+                await RunDueSlotAsync(host);
+                return await set();
+            },
+        };
+        return new BackWaveOperator(racing, host.Harness.Client.Clock).Agents(host.Services);
+    }
+
+    private static void AllowBudgets(AgentControlGates gates)
+    {
+        AgentTestHost.AllowEverything(gates);
+        gates.AuthorizeBudget = (_, _) => ValueTask.FromResult(true);
+    }
+
+    private static AgentBudgetRequest Budget(Guid runId, long limit)
+        => new() { Scope = AgentBudgetScope.Run(runId), Unit = Cents, Mode = BudgetMode.Hard, Limit = limit, Actor = "alice" };
 
     [Fact]
     public async Task ARunOf2500Nodes_SpansThreeSegments_WithOneLiveSegmentAtEveryNode()
@@ -203,6 +242,88 @@ public sealed class AgentSegmentTests
         var run = (await host.Agents.GetRunAsync(runId))!;
         Assert.Equal(AgentRunStatus.Completed, run.Status);
         Assert.Equal(["alice", "bob", "carol"], run.State.Deserialize(AgentTestJson.Default.CollectState)!.Answers);
+    }
+
+    [Fact]
+    public async Task ASignalRetriedAfterTheSegmentThatTookItIsPurged_IsAlreadyPresent_AndIsNotTakenTwice()
+    {
+        var host = new AgentTestHost(agentOptions: Segments<CollectorAgent>(1));
+        var runId = await host.Agents.StartAsync<CollectorAgent, CollectState>(new CollectState([], 2));
+        Assert.Equal(AgentSignalResult.Posted, await host.Agents.SignalAsync(runId, new Approve(true, "alice"), "first"));
+        await host.DrainAsync();
+        Assert.Equal(["alice"], host.Log.Notes);
+        var segments = (await host.Agents.GetRunAsync(runId))!.Segments;
+
+        await PurgeEndedSegmentsAsync(host);
+        Assert.Equal([segments[^1]], (await host.Agents.GetRunAsync(runId))!.Segments);
+
+        Assert.Equal(AgentSignalResult.AlreadyPresent, await host.Agents.SignalAsync(runId, new Approve(true, "alice"), "first"));
+        Assert.Equal(AgentSignalResult.Posted, await host.Agents.SignalAsync(runId, new Approve(true, "bob"), "second"));
+        await host.DrainAsync();
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Completed, run.Status);
+        Assert.Equal(["alice", "bob"], run.State.Deserialize(AgentTestJson.Default.CollectState)!.Answers);
+    }
+
+    [Fact]
+    public async Task ABudgetChangeThatRacesTheRollOver_ChangesTheRunsBudget_OnItsNewSegment()
+    {
+        var host = new AgentTestHost(gates: AllowBudgets, agentOptions: Segments<CounterAgent>(1, o => o.Budget(Cents, BudgetMode.Hard, 1_000)));
+        var runId = await host.Agents.StartAsync<CounterAgent, CountState>(new CountState(1, 3));
+        await RunDueSlotAsync(host);
+
+        Assert.Equal(AgentBudgetSetResult.Changed, await RacingOperator(host).SetBudgetAsync(Budget(runId, 2_000)));
+
+        var segment = RunSegments.Next(runId);
+        Assert.NotNull(await host.Harness.Store.GetWorkflowAsync(segment));
+        var budget = Assert.Single(await ((IBudgetStore)host.Harness.Store).GetBudgetsAsync([BudgetRules.RunKey(runId, Cents)]));
+        Assert.Equal((segment, 2_000L), (budget.WorkflowId!.Value, budget.Limit!.Value));
+    }
+
+    [Fact]
+    public async Task ABudgetCreatedThatRacesTheRollOver_OutlivesThePurgeOfTheOldSegment()
+    {
+        var host = new AgentTestHost(gates: AllowBudgets, agentOptions: Segments<CounterAgent>(1));
+        var runId = await host.Agents.StartAsync<CounterAgent, CountState>(new CountState(1, 3));
+        await RunDueSlotAsync(host);
+
+        Assert.Equal(AgentBudgetSetResult.Created, await RacingOperator(host).SetBudgetAsync(Budget(runId, 2_000)));
+        await PurgeFirstSegmentAsync(host, runId);
+
+        var budget = Assert.Single(await ((IBudgetStore)host.Harness.Store).GetBudgetsAsync([BudgetRules.RunKey(runId, Cents)]));
+        Assert.Equal((RunSegments.Next(runId), 2_000L), (budget.WorkflowId!.Value, budget.Limit!.Value));
+    }
+
+    [Fact]
+    public async Task TheDrainStatusOfAnAttributeScope_CountsARunOnce_WhileItHandsOverToItsNewSegment()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything, agentOptions: Segments<CounterAgent>(1));
+        await host.Agents.StartAsync<CounterAgent, CountState>(
+            new CountState(1, 3), new AgentStartOptions { Attributes = ScopeAttributes.Empty.With("tenant", "acme") });
+        await RunDueSlotAsync(host);
+        var rollOver = await host.RunAttemptWithoutOutcomeAsync("roll-over-worker");
+        Assert.IsType<SlotOutput.RolledOver>(JsonSerializer.Deserialize(rollOver.Output.Span, AgentJson.Default.SlotOutput));
+
+        Assert.Equal(new AgentDrainStatus(1), await host.Operator.DrainStatusAsync(AgentControlScope.Attribute("tenant", "acme")));
+    }
+
+    [Fact]
+    public async Task ACancelMarkAfterTheContinueCommits_LeavesTheRollOverRetryRolledOver()
+    {
+        var host = new AgentTestHost(agentOptions: Segments<CounterAgent>(1));
+        var runId = await host.Agents.StartAsync<CounterAgent, CountState>(new CountState(1, 3));
+        await RunDueSlotAsync(host);
+        var lapsed = host.Harness.Now + AgentTestHost.LeaseDuration + TimeSpan.FromSeconds(1);
+        var killed = await host.RunAttemptWithoutOutcomeAsync("killed-worker", new ManualClock { Now = lapsed + TimeSpan.FromHours(1) });
+        Assert.NotNull(await host.Harness.Store.GetWorkflowAsync(RunSegments.Next(runId)));
+        Assert.True(await host.Harness.Store.MarkWorkflowCancelledAsync(runId, host.Harness.Now));
+        await host.Harness.Store.ExpireLeasesAsync(lapsed, 1, ["default"], Core.RetryPolicy.Default.ToDisposition());
+        var retryAt = (await host.Harness.Store.GetJobAsync(killed.Job.JobId))!.DueTime;
+
+        var retry = await host.RunAttemptWithoutOutcomeAsync("retry-worker", new ManualClock { Now = retryAt }, claimAt: retryAt);
+
+        Assert.Equal(killed.Job.JobId, retry.Job.JobId);
+        Assert.Equal(killed.Output.ToArray(), retry.Output.ToArray());
     }
 
     [Fact]
