@@ -333,7 +333,7 @@ public sealed class AgentOperator
         var now = _clock.GetUtcNow();
         var set = await ((IBudgetStore)_store).SetBudgetAsync(
             new NewBudget { BudgetKey = key, Mode = request.Mode, Unit = request.Unit, Limit = request.Limit, WorkflowId = run },
-            AgentControlSweep.BudgetResume(BudgetRules.HoldId(key), _catalog.Queue, now), now, cancellationToken: cancellationToken).ConfigureAwait(false);
+            AgentControlSweep.BudgetResume(BudgetRules.HoldId(key), Guid.NewGuid(), _catalog.Queue, now), now, cancellationToken: cancellationToken).ConfigureAwait(false);
         if (set == BudgetSetResult.Conflict)
         {
             throw new InvalidOperationException($"Budget {key} exists and counts another unit or belongs to another run.");
