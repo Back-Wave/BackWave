@@ -216,9 +216,9 @@ public sealed partial class InMemoryJobStore : ISignalInboxStore
         ControlHoldRequest request, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(request);
-        if (request.Reason is not (HoldReason.Paused or HoldReason.Quarantined))
+        if (request.Reason == HoldReason.Wait)
         {
-            throw new ArgumentException($"A control holds a run as Paused or Quarantined, not {request.Reason}.", nameof(request));
+            throw new ArgumentException("A control or a budget holds a run as Paused, Quarantined, or BudgetExhausted, not Wait.", nameof(request));
         }
         var memoryTransaction = transaction is null ? null : Enlist(transaction);
         lock (_gate)
