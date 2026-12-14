@@ -476,7 +476,10 @@ internal sealed class WorkerGroupService(
                                     _faultingSweeps.Remove(swept.StateClass);
                                 }
                             }
-                            catch (Exception exception) when (command is Command.PurgeTerminal faulted && IsTransientStoreFault(exception))
+                            catch (Exception exception) when (
+                                command is Command.PurgeTerminal faulted
+                                && !ReferenceEquals(exception, _cutStoreFault)
+                                && IsTransientStoreFault(exception))
                             {
                                 // The next maintenance pass sweeps again, so a lost sweep costs neither the
                                 // other sweep nor the claim behind it.
