@@ -180,6 +180,64 @@ public partial class FlipAgent(NodeLog log)
     }
 }
 
+/// <summary>Fans out one branch more than a fan-out allows.</summary>
+[Agent("too-wide")]
+public partial class TooWideAgent(NodeLog log)
+{
+    [AgentNode(Start = true)]
+    public NodeResult<RouteState> Spread(RouteState state, AgentContext context)
+    {
+        log.Ran(context);
+        return FanOut(Next.Leaf(state), [.. Enumerable.Range(0, NodeResult<RouteState>.FanOut.MaxBranches + 1).Select(i => ($"b{i}", Next.Leaf(state)))]);
+    }
+
+    [AgentNode]
+    public NodeResult<RouteState> Leaf(RouteState state) => Complete(state);
+}
+
+/// <summary>Fans out to a branch that starts with no node: a null start, or a completion, as the state's path names.</summary>
+[Agent("misrouted-fan-out")]
+public partial class MisroutedFanOutAgent(NodeLog log)
+{
+    [AgentNode(Start = true)]
+    public NodeResult<RouteState> Spread(RouteState state, AgentContext context)
+    {
+        log.Ran(context);
+        return state.Path == "null"
+            ? new NodeResult<RouteState>.FanOut([("a", null!)], (NodeResult<RouteState>.Continue)Next.Leaf(state))
+            : FanOut(Next.Leaf(state), ("a", Complete(state)));
+    }
+
+    [AgentNode]
+    public NodeResult<RouteState> Leaf(RouteState state) => Complete(state);
+}
+
+/// <summary>Returns the invalid result the state's path names, or throws the node's own ArgumentException for "own".</summary>
+[Agent("invalid-result")]
+public partial class InvalidResultAgent(NodeLog log)
+{
+    [AgentNode(Start = true)]
+    public NodeResult<RouteState> Decide(RouteState state, AgentContext context)
+    {
+        log.Ran(context);
+        return state.Path switch
+        {
+            "delay-to-complete" => Delay(TimeSpan.FromMinutes(1), Complete(state)),
+            "delay-until-to-fail" => Delay(DateTimeOffset.UnixEpoch, Fail("no")),
+            "join-at-complete" => FanOut(Complete(state), ("a", Next.Leaf(state))),
+            "fan-out-of-null" => FanOut(Next.Leaf(state), null!),
+            "negative-delay" => Delay(TimeSpan.FromSeconds(-1), Next.Leaf(state)),
+            "negative-timeout" => Suspend.For<Approve>(state, TimeSpan.FromSeconds(-1)),
+            "null" => null!,
+            "nowhere" => new NodeResult<RouteState>.Continue("Nowhere", state),
+            _ => throw new ArgumentException("the input is bad", nameof(state)),
+        };
+    }
+
+    [AgentNode]
+    public NodeResult<RouteState> Leaf(RouteState state) => Complete(state);
+}
+
 /// <summary>Searches three sources in parallel, one of which always throws, and merges what each branch reports.</summary>
 [Agent("survey")]
 public partial class SurveyAgent(NodeLog log)

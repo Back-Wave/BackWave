@@ -9,6 +9,8 @@ public sealed class AgentFanOutAndDelayTests
 {
     private static readonly SurveyState Survey = new("", []);
 
+    private static readonly (string, string?)[] SurveyPending = [("Search", "web"), ("Search", "docs"), ("Explode", "broken"), ("Merge", null)];
+
     [Fact]
     public async Task AThreeBranchFanOutWithOneFailedBranch_JoinsOneFailedAndTwoCompleted_AndTheRunContinues()
     {
@@ -32,6 +34,118 @@ public sealed class AgentFanOutAndDelayTests
             run.History.Select(h => (h.Node, h.Branch)));
         Assert.Equal(2, host.Log.Runs.Count(r => r.Node == "Explode"));
         Assert.Single(host.Log.Runs, r => r.Node == "Merge");
+    }
+
+    [Fact]
+    public async Task AFanOutOverTheBranchLimit_FailsTheRunAtOnce_WithoutARetry()
+    {
+        var host = new AgentTestHost(maxAttempts: 3);
+        var runId = await host.Agents.StartAsync<TooWideAgent, RouteState>(new RouteState("start"));
+
+        await host.DrainAsync();
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Failed, run.Status);
+        Assert.Equal($"Node 'Spread' returned an invalid result. A fan-out runs 1 to {NodeResult<RouteState>.FanOut.MaxBranches} branches, not 17.", run.FailureReason);
+        Assert.Single(host.Log.Runs);
+        Assert.Equal(["Spread"], run.History.Select(h => h.Node));
+    }
+
+    [Theory]
+    [InlineData("null")]
+    [InlineData("complete")]
+    public async Task AFanOutWithABranchThatStartsNoNode_FailsTheRunAtOnce_WithoutARetry(string path)
+    {
+        var host = new AgentTestHost(maxAttempts: 3);
+        var runId = await host.Agents.StartAsync<MisroutedFanOutAgent, RouteState>(new RouteState(path));
+
+        await host.DrainAsync();
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Failed, run.Status);
+        Assert.Equal(
+            "Node 'Spread' returned an invalid result. Branch 'a' starts with no node. Start each branch with Next.<Node>(state).",
+            run.FailureReason);
+        Assert.Single(host.Log.Runs);
+    }
+
+    [Fact]
+    public async Task WhileABranchWaitsToRetry_HistoryListsOnlyTheNodesThatRan_AndPendingTheRest()
+    {
+        var host = new AgentTestHost(maxAttempts: 2);
+        var runId = await host.Agents.StartAsync<SurveyAgent, SurveyState>(Survey);
+
+        await host.Harness.RunDueAsync();
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Running, run.Status);
+        Assert.Equal([("Plan", null), ("Search", "web"), ("Search", "docs")], run.History.Select(h => (h.Node, h.Branch)));
+        Assert.Equal([("Explode", "broken"), ("Merge", null)], run.Pending.Select(h => (h.Node, h.Branch)));
+
+        await host.DrainAsync();
+
+        var ended = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Completed, ended.Status);
+        Assert.Empty(ended.Pending);
+    }
+
+    [Fact]
+    public async Task WhileAFanOutIsDue_PendingListsItsBranchesAndThenItsJoin_UnderTheIdsHistoryLaterShows()
+    {
+        var host = new AgentTestHost(maxAttempts: 2);
+        var runId = await host.Agents.StartAsync<SurveyAgent, SurveyState>(Survey);
+        await RunWithOutcomeAsync(host, "plan-worker");
+
+        var due = (await host.Agents.GetRunAsync(runId))!;
+
+        Assert.Equal(AgentRunStatus.Running, due.Status);
+        Assert.Equal(["Plan"], due.History.Select(h => h.Node));
+        Assert.Equal(SurveyPending, due.Pending.Select(h => (h.Node, h.Branch)));
+        await host.DrainAsync();
+        var ended = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(due.Pending.Select(h => h.ExecutionId), ended.History.Skip(1).Take(SurveyPending.Length).Select(h => h.ExecutionId));
+    }
+
+    [Fact]
+    public async Task WhileAFanOutIsHeld_PendingListsItsBranchesAndThenItsJoin()
+    {
+        var host = new AgentTestHost(maxAttempts: 2, gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<SurveyAgent, SurveyState>(Survey);
+        await RunWithOutcomeAsync(host, "plan-worker");
+        var disable = await host.Operator.ApplyControlAsync(Disable(runId));
+        await host.DrainAsync();
+
+        var held = (await host.Agents.GetRunAsync(runId))!;
+
+        Assert.Equal(new AgentWait(AgentWaitReason.Paused, null), held.Wait);
+        Assert.Equal(["Plan"], held.History.Select(h => h.Node));
+        Assert.Equal(SurveyPending, held.Pending.Select(h => (h.Node, h.Branch)));
+        await host.Operator.LiftControlAsync(disable.ControlId, "bob");
+        await host.DrainAsync();
+        var ended = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Completed, ended.Status);
+        Assert.Equal(held.Pending.Select(h => h.ExecutionId), ended.History.Skip(1).Take(SurveyPending.Length).Select(h => h.ExecutionId));
+    }
+
+    [Fact]
+    public async Task WhileADelayIsHeld_PendingListsTheNodeAfterIt()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<SleeperAgent, RouteState>(new RouteState("start"));
+        await RunWithOutcomeAsync(host, "sleep-worker");
+        var disable = await host.Operator.ApplyControlAsync(Disable(runId));
+        await host.DrainAsync();
+
+        var held = (await host.Agents.GetRunAsync(runId))!;
+
+        Assert.Equal(new AgentWait(AgentWaitReason.Paused, null), held.Wait);
+        Assert.Equal(["Sleep"], held.History.Select(h => h.Node));
+        Assert.Equal(["Wake"], held.Pending.Select(h => h.Node));
+        await host.Operator.LiftControlAsync(disable.ControlId, "bob");
+        await host.DrainAsync();
+        var delayed = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentWaitReason.Delay, delayed.Wait?.Reason);
+        Assert.Equal(held.Pending, delayed.Pending);
     }
 
     [Theory]
@@ -192,19 +306,19 @@ public sealed class AgentFanOutAndDelayTests
         static IEnumerable<(string, NodeResult<SurveyState>.Continue)> Named(NodeResult<SurveyState>.Continue start, params string[] names)
             => names.Select(n => (n, start));
 
-        Assert.Throws<ArgumentException>(() => new NodeResult<SurveyState>.FanOut([], join));
-        Assert.Throws<ArgumentException>(() => new NodeResult<SurveyState>.FanOut(Named(start, [.. Enumerable.Range(0, 17).Select(i => $"b{i}")]), join));
-        Assert.Throws<ArgumentException>(() => new NodeResult<SurveyState>.FanOut(Named(start, "a", "a"), join));
-        Assert.Throws<ArgumentException>(() => new NodeResult<SurveyState>.FanOut(Named(start, ""), join));
-        Assert.Throws<ArgumentException>(() => new NodeResult<SurveyState>.FanOut(Named(start, new string('b', 65)), join));
+        Assert.ThrowsAny<ArgumentException>(() => new NodeResult<SurveyState>.FanOut([], join));
+        Assert.ThrowsAny<ArgumentException>(() => new NodeResult<SurveyState>.FanOut(Named(start, [.. Enumerable.Range(0, 17).Select(i => $"b{i}")]), join));
+        Assert.ThrowsAny<ArgumentException>(() => new NodeResult<SurveyState>.FanOut(Named(start, "a", "a"), join));
+        Assert.ThrowsAny<ArgumentException>(() => new NodeResult<SurveyState>.FanOut(Named(start, ""), join));
+        Assert.ThrowsAny<ArgumentException>(() => new NodeResult<SurveyState>.FanOut(Named(start, new string('b', 65)), join));
         Assert.Equal(16, new NodeResult<SurveyState>.FanOut(Named(start, [.. Enumerable.Range(0, 16).Select(i => $"b{i}")]), join).Branches.Count);
 
         var agent = (RegisteredAgent<SurveyState>)SurveyAgent.Definition.Bind(AgentTestJson.Default);
         var nowhere = new NodeResult<SurveyState>.Continue("Nowhere", Survey);
-        Assert.Throws<InvalidOperationException>(() => agent.Lower(new NodeResult<SurveyState>.FanOut(Named(nowhere, "a"), join), DateTimeOffset.UnixEpoch));
-        Assert.Throws<InvalidOperationException>(() => agent.Lower(new NodeResult<SurveyState>.FanOut(Named(start, "a"), nowhere), DateTimeOffset.UnixEpoch));
-        Assert.Throws<InvalidOperationException>(() => agent.Lower(new NodeResult<SurveyState>.Delay(TimeSpan.Zero, nowhere), DateTimeOffset.UnixEpoch));
-        Assert.Throws<ArgumentOutOfRangeException>(() => new NodeResult<SurveyState>.Delay(TimeSpan.FromSeconds(-1), join));
+        Assert.Throws<InvalidNodeResultException>(() => agent.Lower(new NodeResult<SurveyState>.FanOut(Named(nowhere, "a"), join), DateTimeOffset.UnixEpoch));
+        Assert.Throws<InvalidNodeResultException>(() => agent.Lower(new NodeResult<SurveyState>.FanOut(Named(start, "a"), nowhere), DateTimeOffset.UnixEpoch));
+        Assert.Throws<InvalidNodeResultException>(() => agent.Lower(new NodeResult<SurveyState>.Delay(TimeSpan.Zero, nowhere), DateTimeOffset.UnixEpoch));
+        Assert.ThrowsAny<ArgumentException>(() => new NodeResult<SurveyState>.Delay(TimeSpan.FromSeconds(-1), join));
     }
 
     [Fact]
@@ -219,7 +333,8 @@ public sealed class AgentFanOutAndDelayTests
         var waiting = (await host.Agents.GetRunAsync(runId))!;
         Assert.Equal(AgentRunStatus.Waiting, waiting.Status);
         Assert.Equal(new AgentWait(AgentWaitReason.Delay, started + SleeperAgent.Nap), waiting.Wait);
-        Assert.Equal(["Sleep", "Wake"], waiting.History.Select(h => h.Node));
+        Assert.Equal(["Sleep"], waiting.History.Select(h => h.Node));
+        Assert.Equal(["Wake"], waiting.Pending.Select(h => h.Node));
         var slots = await host.SlotsAsync(runId);
         Assert.Equal(3, slots.Count);
         var drained = slots.Where(s => s.State == JobState.Succeeded).Max(s => s.TerminalAt!.Value);
@@ -240,6 +355,9 @@ public sealed class AgentFanOutAndDelayTests
         Assert.Equal("slept and woke", woke.State.Deserialize(AgentTestJson.Default.RouteState)!.Path);
         Assert.Single(host.Log.Runs, r => r.Node == "Wake");
     }
+
+    private static AgentControlRequest Disable(Guid runId)
+        => new() { Verb = ControlVerb.Disable, Scope = AgentControlScope.Run(runId), Actor = "alice", Reason = "incident" };
 
     private static async Task<OrphanAttempt> RunWithOutcomeAsync(AgentTestHost host, string workerId)
     {

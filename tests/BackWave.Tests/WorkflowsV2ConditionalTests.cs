@@ -1,10 +1,14 @@
 using System.Text.Json.Serialization;
+using BackWave.Core;
+using BackWave.Hosting;
 using BackWave.Jobs;
 using BackWave.Operations;
 using BackWave.Pro;
 using BackWave.Storage;
+using BackWave.Storage.InMemory;
 using BackWave.Testing;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
 namespace BackWave.Tests;
@@ -896,6 +900,25 @@ public class WorkflowsV2ConditionalTests
         Assert.Equal(2, wireNames.Count);
         Assert.Contains("gate-a", wireNames);
         Assert.Contains("gate-b", wireNames);
+    }
+
+    [Fact]
+    public async Task AHostWithAWorkflowGate_ButNoJobsOfItsOwn_FailsToStart()
+    {
+        using var host = new HostBuilder()
+            .ConfigureServices(services =>
+            {
+                services.AddBackWave(backwave => backwave
+                    .UseStore(new InMemoryJobStore())
+                    .AddWorkerGroup(new WorkerGroupOptions { Name = "default", Policy = new DispatchPolicy.Strict(["default"]) }));
+                services.AddWorkflowGate<BigOrder, PriceStep, OrderTotal>(
+                    "cond-gate", WorkflowsV2CondJsonContext.Default.WorkflowGateBigOrderPriceStepOrderTotal);
+            })
+            .Build();
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => host.StartAsync());
+
+        Assert.StartsWith("AddBackWave requires UseJobs(BackWaveJobs.Module)", error.Message, StringComparison.Ordinal);
     }
 
     [Fact]

@@ -577,9 +577,14 @@ public sealed class AgentHoldTests
     /// The In-Memory store, with a hook around every control hold, so a test can commit a lift on either side of it,
     /// and a switch that fails every scan for the holds of a control.
     /// </summary>
-    private sealed class HookedHoldStore(InMemoryJobStore inner)
+    internal sealed class HookedHoldStore(InMemoryJobStore inner)
         : DelegatingJobStore(inner), IStateBlobStore, IRunIndexStore, ISignalInboxStore, IAgentControlStore
     {
+        /// <summary>Whether the store says it enlists in a caller's transaction.</summary>
+        public bool Transactional { get; init; } = true;
+
+        public override bool SupportsTransactionalEnqueue => Transactional;
+
         public Func<Func<Task<WaitDecision>>, Task<WaitDecision>> AroundHold { get; init; } = hold => hold();
 
         /// <summary>Fails every scan for the holds of a control, as a database that went down after the lift would.</summary>

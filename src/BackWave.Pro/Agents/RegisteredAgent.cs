@@ -102,8 +102,14 @@ internal sealed class RegisteredAgent<TState>(AgentDefinition<TState> definition
         context.Wake = wake;
         context.Json = state.Options;
         var input = JsonSerializer.Deserialize(bytes.Span, state)!;
-        var result = await run(services, input, context).ConfigureAwait(false);
-        return Lower(result, clock.GetUtcNow());
+        try
+        {
+            return Lower(await run(services, input, context).ConfigureAwait(false), clock.GetUtcNow());
+        }
+        catch (InvalidNodeResultException invalid)
+        {
+            return new NodeStep.Fail($"Node '{node}' returned an invalid result. {invalid.Reason}");
+        }
     }
 
     /// <summary>Lowers a node's result to a step, refusing a route to a node the agent does not have.</summary>
@@ -116,15 +122,16 @@ internal sealed class RegisteredAgent<TState>(AgentDefinition<TState> definition
         NodeResult<TState>.Complete c => new NodeStep.Complete(Serialize(c.State)),
         NodeResult<TState>.Fail f => new NodeStep.Fail(f.Reason),
         NodeResult<TState>.Suspend s => new NodeStep.Suspend(s.WaitKey, s.DeadlineAt(now), Serialize(s.State)),
-        NodeResult<TState>.StartChild => throw NotYet("StartChild"),
-        NodeResult<TState>.Effect => throw NotYet("Effect"),
-        null => throw new InvalidOperationException($"A node of agent '{definition.Name}' returned null."),
+        NodeResult<TState>.StartChild => throw NotYet(
+            "StartChild", "Child runs", "start a separate run with IAgentClient.StartAsync, which a node can take through its agent's constructor"),
+        NodeResult<TState>.Effect => throw NotYet("Effect", "Governed effects", "call the service from the node"),
+        null => throw new InvalidNodeResultException("A node returns a result, not null."),
         _ => throw new InvalidOperationException($"Unknown node result {result.GetType().Name}."),
     };
 
     private string Known(string node) => definition.Nodes.ContainsKey(node)
         ? node
-        : throw new InvalidOperationException($"A node of agent '{definition.Name}' routed to '{node}', which is not one of its nodes.");
+        : throw new InvalidNodeResultException($"It routes to '{node}', which is not a node of agent '{definition.Name}'.");
 
     private BranchOutcome<TState> Outcome(BranchResult result, ReadOnlyMemory<byte> bytes) => result switch
     {
@@ -134,6 +141,6 @@ internal sealed class RegisteredAgent<TState>(AgentDefinition<TState> definition
         _ => throw new InvalidOperationException($"Unknown branch result {result.GetType().Name}."),
     };
 
-    private static NotSupportedException NotYet(string result)
-        => new($"NodeResult.{result} is not supported yet.");
+    private static NotSupportedException NotYet(string result, string feature, string meanwhile)
+        => new($"NodeResult.{result} is not supported yet. {feature} come in a later release of BackWave Agents. Until then, {meanwhile}.");
 }

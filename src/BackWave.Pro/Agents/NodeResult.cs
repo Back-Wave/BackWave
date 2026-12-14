@@ -64,28 +64,36 @@ public abstract class NodeResult<TState>
         /// </param>
         /// <param name="then">The join node, and the state it receives with the branch outcomes.</param>
         /// <exception cref="ArgumentException">
-        /// There are no branches or more than <see cref="MaxBranches"/>, a name is empty or too long, or two branches share a name.
+        /// There are no branches or more than <see cref="MaxBranches"/>, a name is empty or too long, a branch has no
+        /// start, two branches share a name, or there is no join node. When a node builds such a fan-out, the run fails
+        /// at once, with no retry, so a node that makes one branch per item of its input caps the items at
+        /// <see cref="MaxBranches"/> itself.
         /// </exception>
         public FanOut(IEnumerable<(string Name, Continue Start)> branches, Continue then)
         {
-            ArgumentNullException.ThrowIfNull(branches);
-            ArgumentNullException.ThrowIfNull(then);
+            if (then is null)
+            {
+                throw new InvalidNodeResultException("A fan-out joins at no node. Join at one with Next.<Node>(state).", nameof(then));
+            }
             var byName = new Dictionary<string, Continue>(StringComparer.Ordinal);
-            foreach (var (name, start) in branches)
+            foreach (var (name, start) in branches ?? [])
             {
                 if (string.IsNullOrEmpty(name) || name.Length > MaxBranchNameLength)
                 {
-                    throw new ArgumentException($"A branch name is 1 to {MaxBranchNameLength} characters; got '{name}'.", nameof(branches));
+                    throw new InvalidNodeResultException($"A branch name is 1 to {MaxBranchNameLength} characters; got '{name}'.", nameof(branches));
                 }
-                ArgumentNullException.ThrowIfNull(start, nameof(branches));
+                if (start is null)
+                {
+                    throw new InvalidNodeResultException($"Branch '{name}' starts with no node. Start each branch with Next.<Node>(state).", nameof(branches));
+                }
                 if (!byName.TryAdd(name, start))
                 {
-                    throw new ArgumentException($"Two branches of a fan-out are named '{name}'. A branch name must be unique.", nameof(branches));
+                    throw new InvalidNodeResultException($"Two branches of a fan-out are named '{name}'. A branch name must be unique.", nameof(branches));
                 }
             }
             if (byName.Count is 0 or > MaxBranches)
             {
-                throw new ArgumentException($"A fan-out runs 1 to {MaxBranches} branches, not {byName.Count}.", nameof(branches));
+                throw new InvalidNodeResultException($"A fan-out runs 1 to {MaxBranches} branches, not {byName.Count}.", nameof(branches));
             }
             Branches = byName;
             Then = then;
@@ -104,23 +112,31 @@ public abstract class NodeResult<TState>
         /// <summary>Run <paramref name="then"/> once <paramref name="delay"/> has passed from now.</summary>
         /// <param name="delay">How long to wait, zero or more.</param>
         /// <param name="then">The node to run after the delay, and its state.</param>
-        /// <exception cref="ArgumentOutOfRangeException"><paramref name="delay"/> is negative.</exception>
+        /// <exception cref="ArgumentException">
+        /// <paramref name="delay"/> is negative, or there is no node to run. When a node builds such a delay, the run fails
+        /// at once, with no retry.
+        /// </exception>
         public Delay(TimeSpan delay, Continue then)
         {
-            ArgumentOutOfRangeException.ThrowIfLessThan(delay, TimeSpan.Zero);
-            ArgumentNullException.ThrowIfNull(then);
+            if (delay < TimeSpan.Zero)
+            {
+                throw new InvalidNodeResultException(
+                    $"A delay is zero or more, not {delay}. To run at an instant that may have passed, pass a DateTimeOffset.", nameof(delay));
+            }
             For = delay;
-            Then = then;
+            Then = RunsANode(then);
         }
 
         /// <summary>Run <paramref name="then"/> at <paramref name="until"/>.</summary>
         /// <param name="until">When to run it. An instant in the past runs it at once.</param>
         /// <param name="then">The node to run, and its state.</param>
+        /// <exception cref="ArgumentException">
+        /// There is no node to run. When a node builds such a delay, the run fails at once, with no retry.
+        /// </exception>
         public Delay(DateTimeOffset until, Continue then)
         {
-            ArgumentNullException.ThrowIfNull(then);
             Until = until;
-            Then = then;
+            Then = RunsANode(then);
         }
 
         /// <summary>How long to wait, when the delay was given as a duration.</summary>
@@ -131,6 +147,9 @@ public abstract class NodeResult<TState>
 
         /// <summary>The node to run after the delay, and its state.</summary>
         public Continue Then { get; }
+
+        private static Continue RunsANode(Continue? then)
+            => then ?? throw new InvalidNodeResultException("A delay runs no node after it. Run one with Next.<Node>(state).", nameof(then));
 
         internal DateTimeOffset DueAt(DateTimeOffset now)
             => Until ?? (For!.Value > DateTimeOffset.MaxValue - now ? DateTimeOffset.MaxValue : now + For.Value);
@@ -166,13 +185,15 @@ public abstract class NodeResult<TState>
         /// <param name="state">The state the node receives when it runs again.</param>
         /// <param name="timeout">How long to wait, zero or more, or null to wait until the signal comes.</param>
         /// <returns>The result.</returns>
-        /// <exception cref="ArgumentOutOfRangeException"><paramref name="timeout"/> is negative.</exception>
+        /// <exception cref="ArgumentException">
+        /// <paramref name="timeout"/> is negative. When a node builds such a wait, the run fails at once, with no retry.
+        /// </exception>
         public static Suspend For<TSignal>(TState state, TimeSpan? timeout = null)
             where TSignal : class, IAgentSignal
         {
-            if (timeout is { } wait)
+            if (timeout < TimeSpan.Zero)
             {
-                ArgumentOutOfRangeException.ThrowIfLessThan(wait, TimeSpan.Zero, nameof(timeout));
+                throw new InvalidNodeResultException($"A signal timeout is zero or more, not {timeout}.", nameof(timeout));
             }
             return new Suspend(TSignal.SignalName, state, timeout);
         }
@@ -196,4 +217,10 @@ public abstract class NodeResult<TState>
         {
         }
     }
+}
+
+/// <summary>A node result that can never run. A node that returns or builds one fails the run with <see cref="Reason"/>, with no retry.</summary>
+internal sealed class InvalidNodeResultException(string reason, string? paramName = null) : ArgumentException(reason, paramName)
+{
+    public string Reason { get; } = reason;
 }

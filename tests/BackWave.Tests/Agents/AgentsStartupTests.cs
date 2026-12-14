@@ -1,3 +1,6 @@
+using System.Text.Json;
+using BackWave.Core;
+using BackWave.Hosting;
 using BackWave.Pro.Agents;
 using BackWave.Storage;
 using BackWave.Storage.InMemory;
@@ -83,6 +86,33 @@ public sealed class AgentsStartupTests
 
         await host.StartAsync();
         await host.StopAsync();
+    }
+
+    [Fact]
+    public async Task AHostThatRunsOnlyAgents_NeedsNoJobsOfItsOwn()
+    {
+        using var host = new HostBuilder()
+            .ConfigureServices(services => services
+                .AddBackWave(backwave => backwave
+                    .UseStore(new InMemoryJobStore())
+                    .AddWorkerGroup(new WorkerGroupOptions
+                    {
+                        Name = "agents",
+                        Policy = new DispatchPolicy.Strict(["default"]),
+                        PollInterval = TimeSpan.FromMilliseconds(25),
+                    }))
+                .UseAgents(a => a.Add<BigAgent>(o => o.Json(AgentTestJson.Default))))
+            .Build();
+        await host.StartAsync();
+        var agents = host.Services.GetRequiredService<IAgentClient>();
+
+        var runId = await agents.StartAsync<BigAgent, BigState>(new BigState("hi"));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var run = await agents.WaitAsync(runId, TimeSpan.FromMilliseconds(25), timeout.Token);
+        await host.StopAsync();
+
+        Assert.Equal(AgentRunStatus.Completed, run.Status);
+        Assert.Equal("hi!", run.State.Deserialize(AgentTestJson.Default.BigState)!.Text);
     }
 
     [Fact]

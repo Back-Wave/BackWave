@@ -18,8 +18,11 @@ public static class AgentsServiceCollectionExtensions
     /// Registers the agents of this host, the <c>agent-slot</c> job that runs their nodes, the
     /// <c>agent-control-sweep</c> job that cancels the runs of a cancel control, an hourly cleanup of the
     /// controls of runs that are gone, and <see cref="IAgentClient"/>. Call it once, next to
-    /// <c>AddBackWave</c>. The host fails to start when the configured store does not keep state blobs,
-    /// index runs, keep a signal inbox, and keep controls.
+    /// <c>AddBackWave</c>, which needs no <c>UseJobs</c> or <c>UseRegistry</c> when the host runs only
+    /// agents. A host that runs only agents and shares a store with another app must put the agents on their
+    /// own queue (<c>Queue = "agents"</c>) and serve only that queue: a worker group that claims another
+    /// app's job types quarantines them as Unroutable. The host fails to start when the configured store does
+    /// not keep state blobs, index runs, keep a signal inbox, and keep controls.
     /// </summary>
     /// <param name="services">The service collection.</param>
     /// <param name="configure">Adds the agents.</param>
@@ -65,6 +68,7 @@ public static class AgentsServiceCollectionExtensions
             Serialize = job => AgentControlSweep.Payload((AgentControlSweep)job),
             Execute = (_, job, context, ct) => ((AgentControlSweep)job).RunAsync(context, catalog.Queue, ct),
         });
+        services.AddSingleton(new ContributedJobsSuffice());
         services.AddSingleton<IAgentClient>(sp => sp.GetRequiredService<BackWaveClient>().Agents(sp));
         services.AddSingleton<IHostedService, AgentsStartupCheck>();
         services.AddSingleton<IHostedService, AgentControlCleanup>();

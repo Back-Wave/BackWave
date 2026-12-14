@@ -191,19 +191,29 @@ internal static class AgentRuns
         IReadOnlyCollection<ControlRow> active)
     {
         var history = new List<AgentNodeExecution>();
+        var pending = new List<AgentNodeExecution>();
         var state = seed.Input;
         var current = slots[rootId];
         SlotWork work;
         while (true)
         {
             work = Resolve(current.Payload, seed, startNode, current.Payload.Parent is { } parent ? slots[parent].Output : null);
-            if (work is SlotWork.RunNode run && current.Output is not (SlotOutput.Ended or SlotOutput.Paused))
+            if (work is SlotWork.RunNode run)
             {
-                history.Add(new AgentNodeExecution(current.Job.JobId, run.Node));
+                Record(current, new AgentNodeExecution(current.Job.JobId, run.Node));
             }
-            else if (work is SlotWork.Wait woke && current.Output is not (null or SlotOutput.Held or SlotOutput.Ended or SlotOutput.Paused))
+            else if (work is SlotWork.Wait woke && (current.Output is not (null or SlotOutput.Held) || !current.Job.State.IsTerminal()))
             {
-                history.Add(new AgentNodeExecution(current.Job.JobId, woke.Then.Node));
+                Record(current, new AgentNodeExecution(current.Job.JobId, woke.Then.Node));
+            }
+            else if (work is SlotWork.Fork fork && !current.Job.State.IsTerminal())
+            {
+                pending.AddRange(fork.Branches.Select(b => new AgentNodeExecution(LineageIds.Branch(current.Job.JobId, b.Name), b.Node, b.Name)));
+                pending.Add(new AgentNodeExecution(LineageIds.Derive(current.Job.JobId, LineageIds.Join), fork.Then.Node));
+            }
+            else if (work is SlotWork.Release release && !current.Job.State.IsTerminal())
+            {
+                pending.Add(new AgentNodeExecution(LineageIds.Derive(current.Job.JobId, LineageIds.Next), release.Then.Node));
             }
             switch (current.Output)
             {
@@ -226,9 +236,9 @@ internal static class AgentRuns
                     foreach (var branch in f.Branches)
                     {
                         var id = LineageIds.Branch(current.Job.JobId, branch.Name);
-                        if (slots.ContainsKey(id))
+                        if (slots.TryGetValue(id, out var branchSlot))
                         {
-                            history.Add(new AgentNodeExecution(id, branch.Node, branch.Name));
+                            Record(branchSlot, new AgentNodeExecution(id, branch.Node, branch.Name));
                         }
                     }
                     break;
@@ -266,7 +276,19 @@ internal static class AgentRuns
         {
             wait = HeldBy(hold.Reason);
         }
-        return new RunProjection(status, reason, wait, state, history);
+        return new RunProjection(status, reason, wait, state, history, pending);
+
+        void Record(RunSlot slot, AgentNodeExecution execution)
+        {
+            if (!slot.Job.State.IsTerminal())
+            {
+                pending.Add(execution);
+            }
+            else if (slot.Job.Attempt > 0 && slot.Output is not (SlotOutput.Ended or SlotOutput.Paused))
+            {
+                history.Add(execution);
+            }
+        }
     }
 
     private static AgentWait HeldBy(HoldReason reason)
@@ -308,4 +330,5 @@ internal static class ReservedKeys
 }
 
 internal sealed record RunProjection(
-    AgentRunStatus Status, string? FailureReason, AgentWait? Wait, StateAddress State, IReadOnlyList<AgentNodeExecution> History);
+    AgentRunStatus Status, string? FailureReason, AgentWait? Wait, StateAddress State, IReadOnlyList<AgentNodeExecution> History,
+    IReadOnlyList<AgentNodeExecution> Pending);

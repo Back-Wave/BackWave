@@ -118,22 +118,61 @@ public sealed class AgentGeneratorTests
     }
 
     [Theory]
+    [InlineData("[Agent(\"x\")]", "[AgentNode] public static NodeResult<S> Broken(S s) => Complete(s);", "BW0022")]
+    [InlineData("[Agent(\"x\")]", "[AgentNode] public NodeResult<S> Broken(string s) => Next.Begin(new S(0));", "BW0022")]
+    [InlineData("[Agent(\"x\")]", "[AgentNode(Start = true)] public NodeResult<S> Again(S s) => Next.Begin(s);", "BW0021")]
+    [InlineData("[Agent(\"x\")]", "private readonly string Resolve = \"\";", "BW0022")]
+    [InlineData("[Agent(\"\")]", "", "BW0020")]
+    [InlineData("[Agent(\"x\", Version = 0)]", "", "BW0020")]
+    public void AnAgentWithAnError_StillGetsItsRoutingHelpers_SoTheGeneratorsErrorIsTheOnlyOne(string attribute, string member, string id)
+    {
+        var (generator, compilation) = Run(Usings + attribute + """
+
+            public partial class X
+            {
+                [AgentNode(Start = true)]
+                public NodeResult<S> Begin(S s) => s.N > 0 ? Next.Work(s) : Complete(s);
+
+                [AgentNode]
+                public NodeResult<S> Work(S s) => s.N < 0 ? Fail("negative")
+                    : s.N > 9 ? FanOut(Next.Begin(s), ("a", Next.Work(s)))
+                    : s.N > 5 ? Delay(System.TimeSpan.FromMinutes(1), Next.Begin(s))
+                    : s.N > 3 ? Suspend.For<Go>(s)
+                    : Next.Begin(s with { N = s.N + 1 });
+
+            """ + member + """
+
+            }
+
+            [AgentSignal("go")]
+            public sealed partial record Go(int Steps);
+            """);
+
+        Assert.Equal(id, Assert.Single(generator).Id);
+        Assert.DoesNotContain(compilation, d => d.Severity == DiagnosticSeverity.Error);
+    }
+
+    [Theory]
     [InlineData("public int Next { get; set; }")]
     [InlineData("private readonly string Resolve = \"\";")]
     [InlineData("public void Fail() { }")]
     [InlineData("private sealed class Definition;")]
     [InlineData("public static int Suspend() => 0;")]
-    public void AnyMemberWithAReservedName_ReportsBW0022(string member)
+    [InlineData("private static NodeResult<S> Complete(S s) => null!;")]
+    [InlineData("public void Fail(string why) { }")]
+    public void AnyMemberWithAReservedName_ReportsBW0022_AndNoHelperClashesWithIt(string member)
     {
-        var diagnostic = Assert.Single(Run(Usings + """
+        var (generator, compilation) = Run(Usings + """
             [Agent("x")]
             public partial class X
             {
                 [AgentNode(Start = true)]
                 public NodeResult<S> Begin(S s) => null!;
 
-            """ + member + "\n}").Generator);
+            """ + member + "\n}");
 
+        var diagnostic = Assert.Single(generator);
+        Assert.DoesNotContain(compilation, d => d.Severity == DiagnosticSeverity.Error);
         Assert.Equal("BW0022", diagnostic.Id);
         Assert.StartsWith("Member '", diagnostic.GetMessage(), StringComparison.Ordinal);
         Assert.Contains("Rename it", diagnostic.GetMessage(), StringComparison.Ordinal);

@@ -34,6 +34,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\BackWave\BackWave.csproj" />
+    <ProjectReference Include="..\..\src\BackWave.Hosting\BackWave.Hosting.csproj" />
     <ProjectReference Include="..\..\src\BackWave.Pro\BackWave.Pro.csproj" />
     <ProjectReference Include="..\..\src\BackWave.Testing\BackWave.Testing.csproj" />
     <ProjectReference Include="..\..\tests\BackWave.Simulation\BackWave.Simulation.csproj" />
