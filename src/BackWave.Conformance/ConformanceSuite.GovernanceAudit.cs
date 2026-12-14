@@ -532,7 +532,8 @@ public abstract partial class ConformanceSuite
     /// Certifies the purge floor of an open execution. Past the cutoff and with no hold, the effect decision of a
     /// leased slot stays with its outcome, and so does the decision of a finished member of a workflow that still
     /// runs, so a later attempt of the action and a waiting approval still find them. The decision of a finished
-    /// slot and of an unknown execution go. Once the slot and the workflow end, the next purge deletes the rest.
+    /// slot, of a member of a workflow that ended, and of an unknown execution go. Once the slot and the workflow
+    /// end, the next purge deletes the rest.
     /// </summary>
     [Fact]
     public async Task Clause_5_19_GovernanceAudit_ThePurge_KeepsTheDecisionsOfAnOpenExecution_UntilItsJobAndItsWorkflowEnd()
@@ -548,13 +549,19 @@ public abstract partial class ConformanceSuite
         var (asking, waiting) = (WorkflowMember(queue: $"audit-{workflowId:N}-a"), WorkflowMember(queue: $"audit-{workflowId:N}-b"));
         Assert.Equal(WorkflowEnqueueResult.Ok, await store.EnqueueWorkflowAsync(Workflow(workflowId, [asking, waiting]), T0));
         var member = Assert.Single(await ClaimAsync(store, T0, queue: asking.Queue));
+        var endedWorkflowId = Guid.NewGuid();
+        var ended = WorkflowMember(queue: $"audit-{endedWorkflowId:N}");
+        Assert.Equal(WorkflowEnqueueResult.Ok, await store.EnqueueWorkflowAsync(Workflow(endedWorkflowId, [ended]), T0));
+        var endedMember = Assert.Single(await ClaimAsync(store, T0, queue: ended.Queue));
         var (allow, request, done) = (Decision(slot, 0), Decision(member, 0, GovernanceDecision.RequireApproval), Decision(finished, 0));
+        var endedRequest = Decision(endedMember, 0, GovernanceDecision.RequireApproval);
         var unknownExecution = Decision(finished, 0) with { RecordId = Guid.NewGuid(), ExecutionId = Guid.NewGuid() };
-        await audit.AppendGovernanceRecordsAsync([allow, request, done, unknownExecution], T0);
+        await audit.AppendGovernanceRecordsAsync([allow, request, done, endedRequest, unknownExecution], T0);
         var outcome = OutcomeOf(new GovernanceRecordRow(0, T0, allow), GovernanceRecordKind.OutcomeUnknown);
         await audit.AppendGovernanceRecordsAsync([outcome], T0);
         await store.ReportOutcomeAsync(finished.JobId, "w1", finished.Attempt, new JobOutcome.Success(), T0);
         await store.ReportOutcomeAsync(member.JobId, "w1", member.Attempt, new JobOutcome.Success(), T0);
+        await store.ReportOutcomeAsync(endedMember.JobId, "w1", endedMember.Attempt, new JobOutcome.Success(), T0);
 
         await PurgeAllAsync(audit, T0 + AuditWindow);
 
@@ -564,6 +571,7 @@ public abstract partial class ConformanceSuite
         Assert.Contains(outcome.RecordId, left);
         Assert.Contains(request.RecordId, left);
         Assert.DoesNotContain(done.RecordId, left);
+        Assert.DoesNotContain(endedRequest.RecordId, left);
         Assert.DoesNotContain(unknownExecution.RecordId, left);
 
         await store.ReportOutcomeAsync(slot.JobId, "w1", slot.Attempt, new JobOutcome.Success(), T0);
