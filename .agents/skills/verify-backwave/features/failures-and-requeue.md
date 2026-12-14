@@ -6,7 +6,7 @@ A job that fails every attempt goes to Dead-Lettered, and a job that the store r
 
 - `failures-dead-lettered` lists the Dead-Lettered jobs with their count on the `Dead-Lettered` tab.
 - `failures-quarantined` lists the Quarantined jobs on the `Quarantined` tab.
-- `failures-retrying` lists on the `Retrying` tab the jobs that went back to Scheduled after a failed attempt.
+- `failures-retrying` lists on the `Retrying` tab the jobs that went back to Scheduled after a failed attempt or an expired lease. The `Retry Cause` column shows `Handler failed` or `Lease expired`. The tab has no `Requeue` button.
 - `failures-requeue` requeues one job from its row, and opens the job detail page.
 - `failures-requeue-from-jobs` requeues the same kind of job from its row on the Jobs list.
 - `failures-overview` shows the failed jobs in the Overview "Needs attention" table and the `DEAD-LETTERED` count.
@@ -27,7 +27,7 @@ Preconditions:
 - **Create a failure.** Enqueue a job that always fails. Run `bwv api POST '/jobs/flaky?label=proof' flaky`, then `bwv wait-job <jobId> DeadLettered`. The job reaches `DeadLettered` in about 3 s, after 3 attempts.
 - **Open Failures.** Choose `Failures`. Run `bwv browser open /backwave/failures`, then `bwv shot failures-before`. The page has `heading "Failures"`, `link "Dead-Lettered1"`, `link "Quarantined0"`, `link "Retrying0"`, and a row with the job id prefix, `flaky`, `low`, `Dead-Lettered`, `3`, and `button "Requeue"`.
 - **Requeue.** Choose `Requeue` in the job's row. Run `bwv browser snapshot | grep -A12 'link "<first 8 chars>'` to find the button uid, then `bwv browser click @<uid>`. The browser lands on `/backwave/jobs/<id>`.
-- **See the new attempts.** Wait for the job to fail again. Run `bwv wait-job <jobId> DeadLettered`, then `bwv browser open /backwave/jobs/<jobId>` and `bwv shot failures-after`. The Transition Log shows `14 RECORDED`, newest first. The top row is the second `Dead-Lettered` at attempt 3. The requeue is the middle row, a `Scheduled` at attempt 0. The last row is the first `Scheduled` at attempt 0.
+- **See the new attempts.** Wait for the job to fail again. Run `bwv wait-job <jobId> DeadLettered`, then `bwv browser open /backwave/jobs/<jobId>` and `bwv shot failures-after`. The Transition Log shows `14 RECORDED`, newest first. The top row is the second `Dead-Lettered` at attempt 3. The requeue is the 7th row, a `Scheduled` at attempt 0. The last row is the first `Scheduled` at attempt 0.
 - **Requeue from Jobs.** Create a second failure and requeue it from the Jobs list. Run `bwv api POST '/jobs/flaky?label=two' flaky-2`, `bwv wait-job <jobId> DeadLettered`, and `bwv browser open '/backwave/jobs?state=DeadLettered'`. Click the `Requeue` button in that row. The browser lands on the job detail page.
 - **Proof.** Read the audit and the job. Run `bwv sql failures-audit "select actor, action, target from backwave_operator_audit"` (`backwave.operator_audit` on Postgres). There is one row for each click, with actor `sample-operator`, action 1 (Requeue), and the job id. Run `bwv api GET /monitor/jobs/<jobId> failures-job`. The job is back in state 5 (Dead-Lettered), because the handler always fails.
 
@@ -40,4 +40,4 @@ Preconditions:
 - To put a job on the `Quarantined` tab, run `bwv api POST /jobs/quarantine`. It enqueues an unregistered Wire Name (`ghost-job`), so the pump quarantines the job. `bwv api POST /demo/seed seed` also seeds quarantined jobs.
 - The `state` query value is the enum name, not the display label. Use `?state=DeadLettered`, not `?state=Dead-Lettered`. A hyphen returns `400 Unknown state`. The `State` dropdown sends the correct value on its own.
 - `POST /ops/jobs/<id>/requeue` does the same action through the API. It is not a dashboard proof.
-- The `Dead-Lettered` tab count updates only when the page loads again.
+- The page refreshes live over SSE about every 4 s. The tab counts and the rows change without a reload, so a uid from an older snapshot can go stale.

@@ -39,3 +39,4 @@ Preconditions:
 - `amount=12` gives `amount-band:low`. Assert the band that the amount gives, not a fixed value.
 - A key suggestion (`tenant ›`) does not filter. It opens the values of that key. The link `tenant ›` in the listbox goes back to all tags.
 - A pill for a tag that is already in the filter adds the same `tk`/`tv` pair again. The result is the same list.
+- A Label that is already in the filter shows in "Top labels" as plain text, not as a link. After the combine step, `billing` is not clickable.
