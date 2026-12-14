@@ -134,7 +134,8 @@ public sealed class AgentSignalSenderTests
             },
         };
 
-        await ReportSuccessAsync(host, await host.RunAttemptWithoutOutcomeAsync("w1", store: store));
+        var claimer = await host.RunAttemptWithoutOutcomeAsync("w1", store: store);
+        await ReportSuccessAsync(host, claimer);
         await host.DrainAsync();
 
         var run = (await host.Agents.GetRunAsync(runId))!;
@@ -142,6 +143,13 @@ public sealed class AgentSignalSenderTests
         Assert.Equal(["Ask"], host.Log.Runs.Select(r => r.Node));
         Assert.Equal(0, checks);
         Assert.Empty(await SignalDecisionsAsync(host, runId));
+        if (held is not null)
+        {
+            var successor = (await host.SlotsAsync(runId)).Single(s => !s.State.IsTerminal()).JobId;
+            var claimed = Assert.Single(await host.Harness.Store.ListSignalsAsync(runId));
+            Assert.Equal((successor, SignalDisposition.Consumed), (claimed.ConsumedBy!.Value, claimed.Disposition));
+            Assert.NotEqual(claimer.Job.JobId, successor);
+        }
     }
 
     [Fact]
