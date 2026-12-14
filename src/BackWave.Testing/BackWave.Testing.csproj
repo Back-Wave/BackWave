@@ -8,6 +8,7 @@
     <!-- The low-level pump stays internal; BackWave's own test suites drive it directly. -->
     <InternalsVisibleTo Include="BackWave.Tests" />
     <InternalsVisibleTo Include="BackWave.Testing.Tests" />
+    <InternalsVisibleTo Include="BackWave.Agents.Simulation" />
   </ItemGroup>
 
   <PropertyGroup>

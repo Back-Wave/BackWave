@@ -646,6 +646,8 @@ public sealed class AgentControlTests
         }
 
         public byte[] NewRunKey() => RandomNumberGenerator.GetBytes(32);
+
+        public Guid NewSignalId() => Guid.NewGuid();
     }
 
     /// <summary>A clock whose wall time and elapsed time a test sets apart, as a wall clock that steps would.</summary>

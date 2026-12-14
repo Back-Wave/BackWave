@@ -36,6 +36,18 @@ public sealed class AgentSignalTests
     }
 
     [Fact]
+    public async Task ASignal_IsStoredWithTheIdTheHostsEntropyMints()
+    {
+        var entropy = new FixedEntropy();
+        var host = new AgentTestHost(entropy);
+        var runId = await host.Agents.StartAsync<ApproverAgent, ApprovalState>(Deploy);
+
+        Assert.Equal(AgentSignalResult.Posted, await host.Agents.SignalAsync(runId, new Approve(true, "alice"), "answer-1"));
+
+        Assert.Equal(entropy.SignalId, Assert.Single(await host.Harness.Store.ListSignalsAsync(runId)).SignalId);
+    }
+
+    [Fact]
     public async Task ASignalPostedBeforeTheRunSuspends_IsTakenWhenItSuspends()
     {
         var host = new AgentTestHost();
