@@ -19,10 +19,19 @@ internal sealed class ScriptedCalls(AgentSimulation simulation)
 internal sealed class RunLedger(AgentSimulation simulation, SimEntropy entropy)
 {
     public void Ran<TState>(AgentContext context, JsonTypeInfo<TState> type, TState state, string? signal = null)
-    {
-        var input = StateAddress.Of(entropy.RunKeyOf(context.RunId), JsonSerializer.SerializeToUtf8Bytes(state, type));
-        simulation.Ran(context, Convert.ToHexString(input.Bytes.Span), signal);
-    }
+        => simulation.Ran(context, Address(context, type, state), signal, null);
+
+    /// <summary>A join's row: its input, and how each branch it joins ended, with a completed branch's state by address.</summary>
+    public void Joined<TState>(AgentContext context, JsonTypeInfo<TState> type, TState state, IReadOnlyDictionary<string, BranchOutcome<TState>> branches)
+        => simulation.Ran(context, Address(context, type, state), null, string.Join(';', branches.OrderBy(b => b.Key, StringComparer.Ordinal).Select(b => b.Value switch
+        {
+            BranchOutcome<TState>.Completed completed => $"{b.Key}=completed:{Address(context, type, completed.State)}",
+            BranchOutcome<TState>.Failed => $"{b.Key}=failed",
+            _ => $"{b.Key}=skipped",
+        })));
+
+    private string Address<TState>(AgentContext context, JsonTypeInfo<TState> type, TState state)
+        => Convert.ToHexString(StateAddress.Of(entropy.RunKeyOf(context.RunId), JsonSerializer.SerializeToUtf8Bytes(state, type)).Bytes.Span);
 }
 
 /// <summary>Run ids, root slot ids, run keys, and signal ids derived from the seed and a counter, so every replay mints the same ones.</summary>

@@ -3,7 +3,8 @@ namespace BackWave.Agents.Simulation.Plan;
 /// <summary>
 /// The places in one slot attempt where a crash can stop its process, in the order an attempt reaches them:
 /// from the slot's start, through its reads, its scripted call, its writes, and its append, to the pump's
-/// outcome write and the loss of that write's ack.
+/// outcome write and the loss of that write's ack. A control sweep reaches its start, the point after each
+/// page it swept, and the two outcome-write points.
 /// </summary>
 internal enum FaultPoint
 {
@@ -17,6 +18,9 @@ internal enum FaultPoint
     AfterStatePut,
     BeforeAppend,
     AfterAppend,
+
+    /// <summary>A control sweep finished a page and asks for the next. Its key's path names the page.</summary>
+    AfterSweepPage,
     BeforeOutcomeWrite,
     OutcomeAckLost,
 }

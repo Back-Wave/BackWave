@@ -79,11 +79,17 @@ internal sealed record ClaimFact(Guid JobId, int Attempt, string Process, DateTi
 internal sealed record ReportFact(
     Guid JobId, int Attempt, JobOutcome Outcome, ReadOnlyMemory<byte>? Output, bool Applied, string Process, DateTimeOffset At, long Line);
 
-/// <summary>One node run, as the node itself saw it: its input state's address and the signal it consumed.</summary>
+/// <summary>
+/// One node run, as the node itself saw it: its input state's address, the signal it consumed, and, for a
+/// join, how each branch ended.
+/// </summary>
+/// <param name="Branches">A join's branches in name order, each as <c>name=completed:address</c>, <c>name=failed</c>, or <c>name=skipped</c>.</param>
+/// <param name="PausedAfterParentRead">The attempt's process paused between its read of the controls and this run.</param>
 internal sealed record LedgerRow(
-    Guid RunId, Guid SlotId, string Path, int Attempt, string Node, string InputState, string? Signal, string Process, DateTimeOffset At, long Line);
+    Guid RunId, Guid SlotId, string Path, int Attempt, string Node, string InputState, string? Signal, string? Branches, bool PausedAfterParentRead,
+    string Process, DateTimeOffset At, long Line);
 
-internal sealed record SignalFact(int Run, string DedupeKey, AgentSignalResult Result, DateTimeOffset At, long Line);
+internal sealed record SignalFact(int Run, string WaitKey, string DedupeKey, AgentSignalResult Result, DateTimeOffset At, long Line);
 
 internal sealed record ControlFact(int Run, ControlVerb Verb, Guid ControlId, ControlAction Action, DateTimeOffset At, long Line);
 

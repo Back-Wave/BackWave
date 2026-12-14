@@ -9,10 +9,10 @@ internal static class Minimizer
     /// <param name="entries">The entries of a failing case.</param>
     /// <param name="reproduces">True when a sublist still fails the same way.</param>
     /// <param name="budget">The most sublists to try. The search stops with the smallest so far when it runs out.</param>
-    public static IReadOnlyList<T> Minimize<T>(IReadOnlyList<T> entries, Func<IReadOnlyList<T>, bool> reproduces, int budget)
+    public static async Task<IReadOnlyList<T>> MinimizeAsync<T>(IReadOnlyList<T> entries, Func<IReadOnlyList<T>, Task<bool>> reproduces, int budget)
     {
         var tried = new Dictionary<string, bool>();
-        bool Try(List<int> candidate)
+        async Task<bool> Try(List<int> candidate)
         {
             var key = string.Join(',', candidate);
             if (!tried.TryGetValue(key, out var result))
@@ -21,14 +21,26 @@ internal static class Minimizer
                 {
                     return false;
                 }
-                result = reproduces([.. candidate.Select(i => entries[i])]);
+                result = await reproduces([.. candidate.Select(i => entries[i])]);
                 tried.Add(key, result);
             }
             return result;
         }
 
+        async Task<List<int>?> FirstAsync(IEnumerable<List<int>> candidates)
+        {
+            foreach (var candidate in candidates)
+            {
+                if (await Try(candidate))
+                {
+                    return candidate;
+                }
+            }
+            return null;
+        }
+
         var current = Enumerable.Range(0, entries.Count).ToList();
-        if (current.Count > 0 && Try([]))
+        if (current.Count > 0 && await Try([]))
         {
             return [];
         }
@@ -36,13 +48,13 @@ internal static class Minimizer
         while (current.Count >= 2 && tried.Count < budget)
         {
             var chunks = Split(current, granularity);
-            if (chunks.FirstOrDefault(Try) is { } subset)
+            if (await FirstAsync(chunks) is { } subset)
             {
                 current = subset;
                 granularity = 2;
                 continue;
             }
-            if (chunks.Count > 2 && chunks.Select(chunk => current.Except(chunk).ToList()).FirstOrDefault(Try) is { } complement)
+            if (chunks.Count > 2 && await FirstAsync(chunks.Select(chunk => current.Except(chunk).ToList())) is { } complement)
             {
                 current = complement;
                 granularity = Math.Max(granularity - 1, 2);

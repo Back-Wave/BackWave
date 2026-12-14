@@ -17,6 +17,10 @@ public sealed class SabotageTwinTests
         [Sabotage.SignalDroppedWithoutHold] = InvariantId.SignalNotLost,
         [Sabotage.OutputOverwritten] = InvariantId.NoOverwrite,
         [Sabotage.WakeUndone] = InvariantId.NoSilentStuck,
+        [Sabotage.DecideConsumesAndHolds] = InvariantId.SignalNotLost,
+        [Sabotage.ForkBranchDropped] = InvariantId.ContinuationNotLost,
+        [Sabotage.StaleBranchRead] = InvariantId.SingleCommit,
+        [Sabotage.HoldNotStored] = InvariantId.NoWorkAfterTerminalOrCancel,
     };
 
     public static TheoryData<string> Sabotages() => [.. Breaks.Keys.Select(sabotage => sabotage.ToString())];
@@ -25,7 +29,7 @@ public sealed class SabotageTwinTests
     public void EverySabotage_HasATwin_AndEveryInvariantIsBrokenByOne()
     {
         Assert.Equal(Enum.GetValues<Sabotage>().Where(s => s != Sabotage.None).Order(), Breaks.Keys.Order());
-        Assert.Equal(Enum.GetValues<InvariantId>().Where(i => i < InvariantId.HandlerNotParked).Order(), Breaks.Values.Order());
+        Assert.Equal(Enum.GetValues<InvariantId>().Where(i => i < InvariantId.HandlerNotParked).Order(), Breaks.Values.Distinct().Order());
     }
 
     [Theory]
@@ -46,10 +50,11 @@ public sealed class SabotageTwinTests
         }
         Assert.True(red is not null, $"{sabotage} left {invariant} green on every battery seed");
 
-        var minimal = await AgentSimulation.MinimizeAsync(red.Realized, sabotage, invariant, MinimizeBudget);
+        var minimal = await AgentSimulation.MinimizeAsync(red.Realized, sabotage, red.Violation!, MinimizeBudget);
 
         Assert.True(minimal.FaultMap.Count < red.Realized.FaultMap.Count, $"{red.Realized.FaultMap.Count} faults did not shrink");
-        Assert.Equal(invariant, (await AgentSimulation.ReplayAsync(minimal, sabotage)).Violation?.Invariant);
+        var replayed = (await AgentSimulation.ReplayAsync(minimal, sabotage)).Violation;
+        Assert.Equal((invariant, red.Violation!.Subject), (replayed?.Invariant, replayed?.Subject));
     }
 
     [Theory]

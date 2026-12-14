@@ -52,6 +52,9 @@ internal sealed class AgentSimulation : IDisposable
     private readonly PriorityQueue<SimEvent, (DateTimeOffset At, long Sequence)> _events = new();
     private readonly List<HandlerRecord> _handlers = [];
     private readonly Dictionary<Guid, string> _paths = [];
+    private readonly Dictionary<(Guid JobId, int Attempt), SlotKind> _kinds = [];
+    private readonly Dictionary<Guid, string> _controlLabels = [];
+    private readonly List<RealizedCrash> _crashes = [];
     private readonly Dictionary<ControlFault, Guid> _openControls = [];
     private readonly RunInvariants _invariants;
     private long _sequence;
@@ -66,7 +69,7 @@ internal sealed class AgentSimulation : IDisposable
         _clock = new SimClock(this);
         _store = new SabotageStore(new InMemoryJobStore(), sabotage);
         _entropy = new SimEntropy(scenario.Seed);
-        _invariants = new RunInvariants(Start + Never, slotId => _paths.GetValueOrDefault(slotId) ?? slotId.ToString("N"));
+        _invariants = NewInvariants(slotId => _paths.GetValueOrDefault(slotId) ?? slotId.ToString("N"));
 
         var services = new ServiceCollection()
             .AddSingleton(this)
@@ -98,6 +101,9 @@ internal sealed class AgentSimulation : IDisposable
 
     public DateTimeOffset Now { get; private set; } = Start;
 
+    /// <summary>A fresh set of the run invariants, with the loop's never and <paramref name="pathOf"/> naming slots.</summary>
+    public static RunInvariants NewInvariants(Func<Guid, string> pathOf) => new(Start + Never, pathOf);
+
     public SimTrace Trace { get; }
 
     public SimRecord Record { get; } = new();
@@ -111,15 +117,16 @@ internal sealed class AgentSimulation : IDisposable
         => RunAsync(scenario, FaultSource.Generate(scenario), sabotage, keepTrace);
 
     /// <summary>
-    /// The smallest part of <paramref name="plan"/>'s Fault Map that ddmin finds still trips
-    /// <paramref name="invariant"/> under <paramref name="sabotage"/>, as the realized plan of its replay.
+    /// The smallest part of <paramref name="plan"/>'s Fault Map that ddmin finds still trips the invariant of
+    /// <paramref name="violation"/> at the same subject under <paramref name="sabotage"/>, as the realized plan of its replay.
     /// </summary>
-    public static async Task<AgentFaultPlan> MinimizeAsync(AgentFaultPlan plan, Sabotage sabotage, InvariantId invariant, int budget)
+    public static async Task<AgentFaultPlan> MinimizeAsync(AgentFaultPlan plan, Sabotage sabotage, Violation violation, int budget)
     {
-        var minimal = await Task.Run(() => Minimizer.Minimize(
+        var minimal = await Minimizer.MinimizeAsync(
             plan.FaultMap,
-            candidate => ReplayAsync(plan with { FaultMap = candidate }, sabotage).GetAwaiter().GetResult().Violation?.Invariant == invariant,
-            budget));
+            async candidate => (await ReplayAsync(plan with { FaultMap = candidate }, sabotage)).Violation is { } found
+                && found.Invariant == violation.Invariant && found.Subject == violation.Subject,
+            budget);
         return (await ReplayAsync(plan with { FaultMap = minimal }, sabotage)).Realized;
     }
 
@@ -169,7 +176,7 @@ internal sealed class AgentSimulation : IDisposable
         {
             if (++steps > StepCap)
             {
-                Violate(InvariantId.RunawayEventLoop, $"no quiescence after {StepCap} steps");
+                Violate(new Finding(InvariantId.RunawayEventLoop, "loop", $"no quiescence after {StepCap} steps"));
                 break;
             }
             Now = next;
@@ -179,7 +186,7 @@ internal sealed class AgentSimulation : IDisposable
             GuardParked();
             if (_violation is null && _invariants.After(await ObserveAsync(), Record) is { } finding)
             {
-                Violate(finding.Invariant, finding.Detail);
+                Violate(finding);
             }
         }
         foreach (var unused in _faults.Unused)
@@ -195,10 +202,15 @@ internal sealed class AgentSimulation : IDisposable
         }
         if (_violation is null && RunInvariants.Quiescent(await ObserveAsync(), runs) is { } stuck)
         {
-            Violate(stuck.Invariant, stuck.Detail);
+            Violate(stuck);
         }
         return new SimResult(
-            new AgentFaultPlan(_scenario, [.. _faults.Realized]), Trace.Hash(), steps, _violation, _faults.Vetoes, runs, [.. Trace.Tail], Trace.All);
+            new AgentFaultPlan(_scenario, [.. _faults.Realized]), Trace.Hash(), steps, _violation, _faults.Vetoes, runs, [.. Trace.Tail], Trace.All)
+        {
+            Crashes = _crashes,
+            Final = await ObserveAsync(),
+            Record = Record,
+        };
     }
 
     // What an observer reads from the shared store, past every process's wrapper.
@@ -286,7 +298,7 @@ internal sealed class AgentSimulation : IDisposable
             }
             catch (Exception exception)
             {
-                Violate(InvariantId.UnexpectedException, $"{next} threw {exception}");
+                Violate(new Finding(InvariantId.UnexpectedException, next.GetType().Name, $"{next} threw {exception}"));
             }
         }
     }
@@ -317,7 +329,7 @@ internal sealed class AgentSimulation : IDisposable
                 break;
             case SimEvent.Inject { Entry: SignalFault signal }:
                 var result = await _client.SignalAsync(_entropy.Runs[signal.Run], new Answer(signal.Payload), signal.DedupeKey);
-                Record.Signals.Add(new SignalFact(signal.Run, signal.DedupeKey, result, Now, Trace.Count));
+                Record.Signals.Add(new SignalFact(signal.Run, WaitKeyOf<Answer>(), signal.DedupeKey, result, Now, Trace.Count));
                 Trace.Line(Now, $"client signal r{signal.Run} {signal.DedupeKey} = {result}");
                 break;
             case SimEvent.Inject { Entry: ControlFault control }:
@@ -335,6 +347,9 @@ internal sealed class AgentSimulation : IDisposable
         }
     }
 
+    private static string WaitKeyOf<TSignal>()
+        where TSignal : IAgentSignal => TSignal.SignalName;
+
     private void Complete(Waiter waiter, int value)
     {
         Trace.Line(Now, $"{waiter.Handler} {waiter.What} done");
@@ -344,6 +359,7 @@ internal sealed class AgentSimulation : IDisposable
     private async Task ApplyAsync(ControlFault control)
     {
         var controlId = LineageIds.Derive(_entropy.Runs[control.Run], control.Key);
+        _controlLabels[controlId] = string.Create(CultureInfo.InvariantCulture, $"r{control.Run}-{control.Verb}@{control.At.TotalSeconds:0.###}");
         var applied = await _operator.ApplyControlAsync(new AgentControlRequest
         {
             ControlId = controlId,
@@ -439,7 +455,7 @@ internal sealed class AgentSimulation : IDisposable
         }
         catch (Exception exception)
         {
-            Violate(InvariantId.UnexpectedException, $"{node.Process.Name} pump threw {exception}");
+            Violate(new Finding(InvariantId.UnexpectedException, $"n{node.Index}", $"{node.Process.Name} pump threw {exception}"));
         }
     }
 
@@ -447,7 +463,7 @@ internal sealed class AgentSimulation : IDisposable
     {
         if (_violation is null && _handlers.FirstOrDefault(h => !h.Done && h.ParkedOn is null) is { } loose)
         {
-            Violate(InvariantId.HandlerNotParked, $"{loose} is neither done nor parked on a call or gate of the harness");
+            Violate(new Finding(InvariantId.HandlerNotParked, loose.Label, $"{loose} is neither done nor parked on a call or gate of the harness"));
         }
         _handlers.RemoveAll(h => h.Done);
     }
@@ -484,8 +500,16 @@ internal sealed class AgentSimulation : IDisposable
         Retry = registration.Retry,
         Execute = async (services, payload, context, cancellationToken) =>
         {
-            var path = payload is AgentSlot slot ? PathOf(context.JobId, slot) : null;
-            var handler = new HandlerRecord(process, context.Attempt, path ?? $"{registration.WireName}:{context.JobId:N}", path, cancellationToken);
+            var (path, kind) = payload switch
+            {
+                AgentSlot slot => (PathOf(context.JobId, slot), SlotKinds.Of(slot, await ParentOutputAsync(slot))),
+                AgentControlSweep sweep => (SweepPath(context.JobId, sweep), SlotKinds.Of(sweep)),
+                _ => ((string?)null, SlotKind.NoOp),
+            };
+            var handler = new HandlerRecord(process, context.JobId, context.Attempt, path ?? $"{registration.WireName}:{context.JobId:N}", path, cancellationToken)
+            {
+                Kind = kind,
+            };
             _handlers.Add(handler);
             HandlerRecord.Current = handler;
             Trace.Line(Now, $"{handler} starts");
@@ -493,6 +517,7 @@ internal sealed class AgentSimulation : IDisposable
             {
                 await using var scope = services.CreateAsyncScope();
                 await ConsultAsync(handler, FaultPoint.SlotStart);
+                handler.PastParentRead = payload is AgentSlot { Parent: null };
                 await registration.Execute(scope.ServiceProvider, payload, context, cancellationToken);
             }
             finally
@@ -517,44 +542,54 @@ internal sealed class AgentSimulation : IDisposable
         return _paths[jobId] = $"{_paths[parent]}/{label}";
     }
 
-    /// <summary>Consults the Fault Map at a handler-side point, and parks the handler if the crash halts its process.</summary>
-    public async ValueTask ConsultAsync(HandlerRecord handler, FaultPoint point)
+    // The parent's committed output, read past every wrapper, so the read is no step of the run.
+    private async ValueTask<SlotOutput?> ParentOutputAsync(AgentSlot slot)
+        => slot.Parent is { } parent ? RunInvariants.Decode(await _store.Truth.GetJobOutputAsync(parent)) : null;
+
+    // A sweep's path names its control and pass, so its faults replay whatever ids the run mints.
+    private string SweepPath(Guid jobId, AgentControlSweep sweep)
+        => _paths[jobId] = $"sweep:{_controlLabels.GetValueOrDefault(sweep.ControlId) ?? sweep.ControlId.ToString("N")}:{(sweep.Resume ? "resume" : sweep.Pass)}";
+
+    /// <summary>
+    /// Consults the Fault Map at a handler-side point, and parks the handler if the crash halts its process.
+    /// <paramref name="at"/> names a point an attempt reaches more than once, such as a sweep's page.
+    /// </summary>
+    public async ValueTask ConsultAsync(HandlerRecord handler, FaultPoint point, string? at = null)
     {
-        if (TakeCrash(handler, point) is { } crash)
+        if (TakeCrash(handler, point, at) is { } crash)
         {
             Crash(handler.Process, crash);
             await GateAsync(handler.Process, handler);
         }
     }
 
-    /// <summary>The crash at a pump-side point of an outcome write for a slot attempt, or null. The caller applies it.</summary>
-    public CrashFault? PumpCrash(SimProcess process, Guid jobId, int attempt, FaultPoint point)
-        => _paths.GetValueOrDefault(jobId) is { } path && _faults.Crash(path, attempt, point, _settling) is { } crash && Allowed(process, crash)
+    /// <summary>The crash at a pump-side point of an outcome write for an attempt, or null. The caller applies it.</summary>
+    public CrashFault? PumpCrash(Guid jobId, int attempt, FaultPoint point)
+        => _paths.GetValueOrDefault(jobId) is { } path && _kinds.GetValueOrDefault((jobId, attempt)) is var kind
+           && _faults.Crash(path, null, attempt, point, kind, _settling) is { } crash && Allowed(crash, kind)
             ? crash
             : null;
 
-    private CrashFault? TakeCrash(HandlerRecord handler, FaultPoint point)
-        => handler.Path is { } path && !handler.Cancelled && _faults.Crash(path, handler.Attempt, point, _settling) is { } crash
-           && Allowed(handler.Process, crash)
-            ? crash
-            : null;
+    private CrashFault? TakeCrash(HandlerRecord handler, FaultPoint point, string? at)
+    {
+        if (handler.Path is not { } path || handler.Cancelled)
+        {
+            return null;
+        }
+        _kinds[(handler.JobId, handler.Attempt)] = handler.Kind;
+        return _faults.Crash(path, at, handler.Attempt, point, handler.Kind, _settling) is { } crash && Allowed(crash, handler.Kind) ? crash : null;
+    }
 
-    // A crash the harness cannot apply is vetoed: a pause where the harness cannot pause a process, or a kill
-    // that leaves no node alive and none coming back.
-    private bool Allowed(SimProcess process, CrashFault crash)
+    // A pause where the harness cannot pause a process is vetoed. A kill that leaves no node alive is not: the
+    // settle phase brings every node back.
+    private bool Allowed(CrashFault crash, SlotKind kind)
     {
         if (!FaultLegality.IsLegal(crash.Point, crash.Crash))
         {
             _faults.Veto(crash, $"a {crash.Crash} is illegal at {crash.Point}");
             return false;
         }
-        if (crash.Crash == CrashKind.Kill && crash.ResumeAfter is null
-            && !_nodes.Any(node => node.Process != process && node.Process.Status != ProcessStatus.Dead)
-            && !_events.UnorderedItems.Any(item => item.Element is SimEvent.Restart))
-        {
-            _faults.Veto(crash, "the kill leaves no node alive and none coming back");
-            return false;
-        }
+        _crashes.Add(new RealizedCrash(kind, crash.Point, crash.Crash));
         return true;
     }
 
@@ -611,6 +646,7 @@ internal sealed class AgentSimulation : IDisposable
             {
                 throw Halted(process);
             }
+            handler.PausedAfterParentRead |= handler.PastParentRead;
             var gate = new Waiter(handler, $"halted on {process.Name}");
             if (process.Status == ProcessStatus.Zombie)
             {
@@ -630,7 +666,7 @@ internal sealed class AgentSimulation : IDisposable
         var token = context.CancellationToken;
         waiter.Cancellation = token.Register(() => waiter.Completion.TrySetCanceled(token));
         Schedule(Now + call.Latency, new SimEvent.CallDone(waiter, call.Value));
-        if (TakeCrash(handler, FaultPoint.InCall) is { } crash)
+        if (TakeCrash(handler, FaultPoint.InCall, null) is { } crash)
         {
             Crash(handler.Process, crash);
         }
@@ -639,11 +675,12 @@ internal sealed class AgentSimulation : IDisposable
         return value;
     }
 
-    public void Ran(AgentContext context, string inputState, string? signal)
+    public void Ran(AgentContext context, string inputState, string? signal, string? branches)
     {
         var handler = HandlerRecord.Current ?? throw new InvalidOperationException("A node runs only inside a slot handler.");
         Record.Ledger.Add(new LedgerRow(
-            context.RunId, context.ExecutionId, handler.Path!, context.Attempt, context.Node, inputState, signal, handler.Process.Name, Now, Trace.Count));
+            context.RunId, context.ExecutionId, handler.Path!, context.Attempt, context.Node, inputState, signal, branches,
+            handler.PausedAfterParentRead, handler.Process.Name, Now, Trace.Count));
         Trace.Line(Now, $"{handler} runs {context.Node} on {inputState[..12]}{(signal is null ? "" : $" with {signal}")}");
     }
 
@@ -663,9 +700,9 @@ internal sealed class AgentSimulation : IDisposable
 
     private void Schedule(DateTimeOffset at, SimEvent next) => _events.Enqueue(next, (at, _sequence++));
 
-    private void Violate(InvariantId invariant, string detail)
+    private void Violate(Finding finding)
     {
-        _violation ??= new Violation(invariant, detail, Now);
+        _violation ??= new Violation(finding.Invariant, finding.Subject, finding.Detail, Now);
         Trace.Line(Now, $"violation {_violation}");
     }
 

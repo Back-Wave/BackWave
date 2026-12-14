@@ -1,0 +1,122 @@
+{
+  "Scenario": {
+    "Seed": 2,
+    "Nodes": 2,
+    "PoolSize": 1,
+    "Horizon": "00:04:00",
+    "Runs": [
+      {
+        "Agent": "Loop",
+        "Size": 4
+      },
+      {
+        "Agent": "FanOut",
+        "Size": 2
+      },
+      {
+        "Agent": "CollectWithDeadline",
+        "Size": 2
+      },
+      {
+        "Agent": "CollectWithoutDeadline",
+        "Size": 2
+      }
+    ]
+  },
+  "FaultMap": [
+    {
+      "fault": "signal",
+      "At": "00:00:54.2270000",
+      "Run": 3,
+      "DedupeKey": "r3-k0",
+      "Payload": "r3-k0"
+    },
+    {
+      "fault": "control",
+      "At": "00:02:10.8800000",
+      "Run": 0,
+      "Verb": "Quarantine",
+      "EndAfter": "00:01:01.0890000"
+    },
+    {
+      "fault": "call",
+      "Path": "r0",
+      "Attempt": 1,
+      "Index": 0,
+      "Value": 5,
+      "Latency": "00:00:16.3980000"
+    },
+    {
+      "fault": "crash",
+      "Path": "r1",
+      "Attempt": 1,
+      "Point": "BeforeAppend",
+      "Crash": "Kill",
+      "ResumeAfter": "00:00:16.0300000"
+    },
+    {
+      "fault": "call",
+      "Path": "r0/next",
+      "Attempt": 1,
+      "Index": 0,
+      "Value": 7,
+      "Latency": "00:00:13.8540000"
+    },
+    {
+      "fault": "crash",
+      "Path": "r0/next/next",
+      "Attempt": 1,
+      "Point": "SlotStart",
+      "Crash": "Kill",
+      "ResumeAfter": "00:00:14.6980000"
+    },
+    {
+      "fault": "call",
+      "Path": "r1/next/branch:a",
+      "Attempt": 1,
+      "Index": 0,
+      "Value": 7,
+      "Latency": "00:00:08.8680000"
+    },
+    {
+      "fault": "crash",
+      "Path": "r1/next/join",
+      "Attempt": 1,
+      "Point": "AfterParentRead",
+      "Crash": "Kill",
+      "ResumeAfter": "00:00:33.1010000"
+    },
+    {
+      "fault": "crash",
+      "Path": "r3/next/next",
+      "Attempt": 1,
+      "Point": "AfterInboxDecision",
+      "Crash": "Kill",
+      "ResumeAfter": null
+    },
+    {
+      "fault": "call",
+      "Path": "r0/next/next",
+      "Attempt": 2,
+      "Index": 0,
+      "Value": 7,
+      "Latency": "00:00:15.1530000"
+    },
+    {
+      "fault": "crash",
+      "Path": "r1/next/join",
+      "Attempt": 2,
+      "Point": "SlotStart",
+      "Crash": "Kill",
+      "ResumeAfter": "00:00:21.7460000"
+    },
+    {
+      "fault": "crash",
+      "Path": "r3/next/next",
+      "Attempt": 2,
+      "Point": "BeforeOutcomeWrite",
+      "Crash": "Kill",
+      "ResumeAfter": "00:00:27.1380000"
+    }
+  ]
+}

@@ -1,6 +1,7 @@
 using BackWave.Agents.Simulation.Harness;
 using BackWave.Agents.Simulation.Plan;
 using BackWave.Pro.Agents;
+using BackWave.Storage;
 
 namespace BackWave.Agents.Simulation;
 
@@ -65,6 +66,25 @@ public sealed class SimulationTests
         var afterResume = result.Trace!.SkipWhile(line => !line.EndsWith(" resumes", StringComparison.Ordinal)).ToList();
         Assert.NotEmpty(afterResume);
         Assert.Contains(afterResume, line => line.Contains("Result = StaleLease", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task ACancelSweepKilledAfterItsPage_RunsAgain_AndTheRunEndsCancelled()
+    {
+        var plan = new AgentFaultPlan(
+            AgentScenario.Generate(1),
+            [
+                new ControlFault(TimeSpan.FromSeconds(1), 0, ControlVerb.Cancel, null),
+                new CrashFault("sweep:r0-Cancel@1:1/page1", 1, FaultPoint.AfterSweepPage, CrashKind.Kill, TimeSpan.FromSeconds(5)),
+            ]);
+
+        var result = await AgentSimulation.ReplayAsync(plan, keepTrace: true);
+
+        Assert.True(result.Violation is null, result.ToString());
+        Assert.Equal([new RealizedCrash(SlotKind.SweepFirstPass, FaultPoint.AfterSweepPage, CrashKind.Kill)], result.Crashes);
+        Assert.Contains(result.Trace!, line => line.Contains("sweep:r0-Cancel@1:1 attempt 2 on", StringComparison.Ordinal));
+        Assert.Contains(result.Trace!, line => line.Contains("sweep:r0-Cancel@1:2 attempt 1 on", StringComparison.Ordinal));
+        Assert.Equal(AgentRunStatus.Cancelled, result.Runs[0]!.Status);
     }
 
     [Fact]

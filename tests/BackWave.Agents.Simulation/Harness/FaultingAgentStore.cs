@@ -6,12 +6,13 @@ namespace BackWave.Agents.Simulation.Harness;
 /// <summary>
 /// One process's view of the shared store. It traces each call and its answer, records what the process saw,
 /// stops the calls of a halted process, and applies the crashes the Fault Map puts at the store-side points:
-/// around the reads and writes of a slot's handler, and at the pump's outcome write.
+/// around the reads and writes of a slot's handler, after each page a control sweep pages, and at the pump's
+/// outcome write.
 /// </summary>
 internal sealed class FaultingAgentStore(SabotageStore inner, SimProcess process, AgentSimulation simulation)
     : ForwardingStore<SabotageStore>(inner)
 {
-    private static readonly Dictionary<string, (FaultPoint? Before, FaultPoint? After)> Points = new()
+    internal static readonly Dictionary<string, (FaultPoint? Before, FaultPoint? After)> Points = new()
     {
         [nameof(GetJobOutputAsync)] = (null, FaultPoint.AfterParentRead),
         [nameof(ReadControlEpochAsync)] = (null, FaultPoint.AfterControlRead),
@@ -38,9 +39,17 @@ internal sealed class FaultingAgentStore(SabotageStore inner, SimProcess process
             simulation.Crash(process, ackLost);
             throw simulation.Halted(process);
         }
+        if (handler is not null && result is WaitDecision.Held { Hold.Reason: not HoldReason.Wait } && method == nameof(HoldAsync))
+        {
+            handler.Kind = SlotKind.ControlHeld;
+        }
         if (handler is not null && points.After is { } after)
         {
             await simulation.ConsultAsync(handler, after);
+        }
+        if (handler is not null && method == nameof(GetJobOutputAsync))
+        {
+            handler.PastParentRead = true;
         }
         return result;
     }
@@ -60,6 +69,10 @@ internal sealed class FaultingAgentStore(SabotageStore inner, SimProcess process
     private async ValueTask<(FaultPoint? Before, FaultPoint? After)> BeforeAsync(HandlerRecord? handler, string method)
     {
         await simulation.GateAsync(process, handler);
+        if (handler is { Kind: var kind } && kind.IsSweep() && method is nameof(FindRunsAsync) or nameof(FindControlHoldsAsync) && handler.Pages++ > 0)
+        {
+            await simulation.ConsultAsync(handler, FaultPoint.AfterSweepPage, $"/page{handler.Pages - 1}");
+        }
         var points = Points.GetValueOrDefault(method);
         if (handler is not null && points.Before is { } before)
         {
@@ -82,7 +95,7 @@ internal sealed class FaultingAgentStore(SabotageStore inner, SimProcess process
         };
         foreach (var (jobId, attempt) in rows)
         {
-            if (simulation.PumpCrash(process, jobId, attempt, FaultPoint.BeforeOutcomeWrite) is { } crash)
+            if (simulation.PumpCrash(jobId, attempt, FaultPoint.BeforeOutcomeWrite) is { } crash)
             {
                 simulation.Crash(process, crash);
                 throw simulation.Halted(process);
@@ -91,7 +104,7 @@ internal sealed class FaultingAgentStore(SabotageStore inner, SimProcess process
         CrashFault? ackLost = null;
         foreach (var (jobId, attempt) in rows)
         {
-            ackLost ??= simulation.PumpCrash(process, jobId, attempt, FaultPoint.OutcomeAckLost);
+            ackLost ??= simulation.PumpCrash(jobId, attempt, FaultPoint.OutcomeAckLost);
         }
         return ackLost;
     }

@@ -79,8 +79,9 @@ internal sealed partial class FanAgent(ScriptedCalls calls, RunLedger ledger)
     [AgentNode]
     public NodeResult<FanState> Join(FanState state, AgentContext context)
     {
-        ledger.Ran(context, SimJson.Default.FanState, state);
-        var joined = context.Branches<FanState>()!.OrderBy(b => b.Key, StringComparer.Ordinal).Select(b => b.Value switch
+        var branches = context.Branches<FanState>()!;
+        ledger.Joined(context, SimJson.Default.FanState, state, branches);
+        var joined = branches.OrderBy(b => b.Key, StringComparer.Ordinal).Select(b => b.Value switch
         {
             BranchOutcome<FanState>.Completed completed => $"{b.Key}={completed.State.Found}",
             BranchOutcome<FanState>.Failed => $"{b.Key} failed",

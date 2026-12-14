@@ -1,10 +1,12 @@
 using System.Data.Common;
+using System.Text.Json;
+using BackWave.Pro.Agents;
 using BackWave.Storage;
 using BackWave.Storage.InMemory;
 
 namespace BackWave.Agents.Simulation.Harness;
 
-/// <summary>A planted store bug. Each one breaks exactly one run invariant, to prove its check can see it.</summary>
+/// <summary>A planted store bug. Each one breaks one run invariant, to prove its check can see it.</summary>
 internal enum Sabotage
 {
     None,
@@ -29,6 +31,18 @@ internal enum Sabotage
 
     /// <summary>A post that wakes a waiting successor moves it back to the far future.</summary>
     WakeUndone,
+
+    /// <summary>A wait that claims a signal appends its successor and answers Held, so the claimed signal reaches no node.</summary>
+    DecideConsumesAndHolds,
+
+    /// <summary>An append of a fork's branches and join stores every member but the first branch.</summary>
+    ForkBranchDropped,
+
+    /// <summary>A handler's read of a fan-out branch's output returns the first output any attempt reported, even one the store fenced out.</summary>
+    StaleBranchRead,
+
+    /// <summary>A disable or quarantine control answers Applied, and stores nothing.</summary>
+    HoldNotStored,
 }
 
 /// <summary>The one store every process shares: the in-memory store, with at most one planted bug.</summary>
@@ -71,6 +85,8 @@ internal sealed class SabotageStore(InMemoryJobStore inner, Sabotage sabotage) :
         return stored is null ? null
             : _overwritten.TryGetValue(jobId, out var overwritten) ? overwritten
             : sabotage == Sabotage.StaleOutputRead && _firstReported.TryGetValue(jobId, out var first) ? first
+            : sabotage == Sabotage.StaleBranchRead && HandlerRecord.Current is not null && _firstReported.TryGetValue(jobId, out var firstOfBranch)
+              && await IsBranchAsync(jobId, cancellationToken) ? firstOfBranch
             : stored;
     }
 
@@ -83,13 +99,19 @@ internal sealed class SabotageStore(InMemoryJobStore inner, Sabotage sabotage) :
         {
             return WorkflowEnqueueResult.DuplicateMember;
         }
+        if (sabotage == Sabotage.ForkBranchDropped && workflow.IsAppend && workflow.Members is [var dropped, .., var join]
+            && workflow.Members.Count >= 3 && join.Parents.Contains(dropped.JobId))
+        {
+            workflow = workflow with { Members = [.. workflow.Members.Skip(1).SkipLast(1), join with { Parents = [.. join.Parents.Skip(1)] }] };
+        }
         return await base.EnqueueWorkflowAsync(workflow, now, transaction, cancellationToken);
     }
 
     public override async ValueTask<ControlApplyResult> ApplyControlAsync(
         NewControl control, NewJob? job, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
     {
-        if (sabotage == Sabotage.CancelNotStored && control.Verb == ControlVerb.Cancel)
+        if ((sabotage == Sabotage.CancelNotStored && control.Verb == ControlVerb.Cancel)
+            || (sabotage == Sabotage.HoldNotStored && control.Verb is ControlVerb.Disable or ControlVerb.Quarantine))
         {
             _phantomControls[control.ControlId] = new ControlRow
             {
@@ -118,6 +140,21 @@ internal sealed class SabotageStore(InMemoryJobStore inner, Sabotage sabotage) :
         if (sabotage == Sabotage.WaitWakesEarly && decision is WaitDecision.Held { Hold.Reason: HoldReason.Wait } held)
         {
             await Inner.RescheduleAsync(held.Hold.SuccessorJobId, now.AddSeconds(1), "sabotage", now, cancellationToken: cancellationToken);
+        }
+        if (sabotage == Sabotage.DecideConsumesAndHolds && decision is WaitDecision.Claimed)
+        {
+            await Inner.EnqueueWorkflowAsync(
+                new WorkflowDefinition { WorkflowId = request.WorkflowId, Members = [request.Successor], IsAppend = true }, now, cancellationToken: cancellationToken);
+            return new WaitDecision.Held(new RunHold
+            {
+                WorkflowId = request.WorkflowId,
+                DecidingSlotId = request.SlotId,
+                SuccessorJobId = request.Successor.JobId,
+                Reason = HoldReason.Wait,
+                WaitKey = request.WaitKey,
+                Deadline = request.Deadline,
+                DecidedAt = now,
+            });
         }
         return decision;
     }
@@ -153,6 +190,10 @@ internal sealed class SabotageStore(InMemoryJobStore inner, Sabotage sabotage) :
         }
         return live;
     }
+
+    private async ValueTask<bool> IsBranchAsync(Guid jobId, CancellationToken cancellationToken)
+        => await Inner.GetJobAsync(jobId, cancellationToken) is { WireName: AgentSlot.WireName } job
+           && JsonSerializer.Deserialize(job.Payload.Span, AgentJson.Default.AgentSlot)!.Branch is not null;
 
     private void Reported(Guid jobId, JobOutcome outcome, ReadOnlyMemory<byte>? output)
     {

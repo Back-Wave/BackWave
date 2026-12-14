@@ -1,3 +1,4 @@
+using BackWave.Agents.Simulation.Invariants;
 using BackWave.Agents.Simulation.Plan;
 using BackWave.Pro.Agents;
 
@@ -24,10 +25,14 @@ internal enum InvariantId
     UnexpectedException,
 }
 
-internal sealed record Violation(InvariantId Invariant, string Detail, DateTimeOffset At)
+/// <param name="Subject">What the violation is about, such as a slot's lineage path or a run, so a minimized plan keeps the same bug.</param>
+internal sealed record Violation(InvariantId Invariant, string Subject, string Detail, DateTimeOffset At)
 {
     public override string ToString() => $"{Invariant} at {At:O}: {Detail}";
 }
+
+/// <summary>A crash the run applied: what the attempt was doing, where it stopped, and how.</summary>
+internal sealed record RealizedCrash(SlotKind Kind, FaultPoint Point, CrashKind Crash);
 
 /// <param name="Realized">The plan of the run: its scenario and every fault entry it applied. It replays to the same run.</param>
 /// <param name="Hash">The SHA-256 of the trace.</param>
@@ -42,6 +47,13 @@ internal sealed record SimResult(
     IReadOnlyList<string> TraceTail,
     IReadOnlyList<string>? Trace)
 {
+    public IReadOnlyList<RealizedCrash> Crashes { get; init; } = [];
+
+    /// <summary>The store as an observer read it once the run ended.</summary>
+    public Snapshot? Final { get; init; }
+
+    public SimRecord Record { get; init; } = new();
+
     public override string ToString()
         => $"{Violation?.ToString() ?? "green"} after {Steps} steps, {Realized.FaultMap.Count} faults, hash {Hash[..12]}"
            + (Violation is null ? "" : "\n" + string.Join("\n", TraceTail));

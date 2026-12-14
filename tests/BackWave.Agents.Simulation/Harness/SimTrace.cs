@@ -50,6 +50,20 @@ internal sealed class SimTrace(DateTimeOffset start, bool keepAll) : IDisposable
         JobRecord job => string.Create(
             CultureInfo.InvariantCulture,
             $"{job.JobId:N} {job.WireName} {job.State} a{job.Attempt} due {job.DueTime.UtcTicks} lease {job.LeaseOwner}"),
+        ClaimResult claim => $"{Of(claim.Jobs)} next {Of(claim.NextDue)}",
+        ClaimRequest request => $"{request.WorkerId} {Of(request.Queues)} max {request.MaxJobs} lease {Of(request.LeaseDuration)} at {Of(request.Now)}",
+        ControlSet controls => $"epoch {controls.Epoch} {Of(controls.Active)}",
+        Core.RetryDisposition retry => $"max {retry.MaxAttempts} backoff {Of(retry.BackoffByAttempt)}",
+        NewJob job => string.Create(
+            CultureInfo.InvariantCulture,
+            $"{job.JobId:N} {job.WireName} {job.Queue} due {job.DueTime.UtcTicks} payload {Of(job.Payload)} {job.Mode} after {Of(job.Parents)}"),
+        WaitRequest wait => $"{wait.WorkflowId:N} slot {wait.SlotId:N} waits {wait.WaitKey} until {Of(wait.Deadline)} then {Of(wait.Successor)}",
+        ControlHoldRequest hold => $"{hold.WorkflowId:N} slot {hold.SlotId:N} {hold.Reason} by {hold.ControlId:N} then {Of(hold.Successor)}",
+        SignalPost post => $"{post.WorkflowId:N} {post.SignalId:N} {post.WaitKey} {post.DedupeKey} payload {Of(post.Payload)}",
+        InboxSignal signal => string.Create(
+            CultureInfo.InvariantCulture,
+            $"#{signal.Sequence} {signal.SignalId:N} {signal.WaitKey} {signal.DedupeKey} payload {Of(signal.Payload)} by {Of(signal.ConsumedBy)}"),
+        WaitDecision.Claimed claimed => $"Claimed {Of(claimed.Signal)}",
         OutcomeReport row => $"{row.JobId:N} a{row.Attempt} {row.WorkerId} {row.Outcome} output {Of(row.Output)}",
         WorkflowGraph graph => $"{graph.WorkflowId:N} {graph.Status} {Of(graph.Members)}",
         WorkflowDefinition workflow => $"{workflow.WorkflowId:N} append {workflow.IsAppend} {Of(workflow.Members.Select(m => $"{m.JobId:N} due {m.DueTime.UtcTicks}"))}",

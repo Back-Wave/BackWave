@@ -28,31 +28,32 @@ public sealed class PlanTests
     }
 
     [Fact]
-    public void TheMinimizer_FindsTheTwoEntriesThatTogetherReproduce()
+    public async Task TheMinimizer_FindsTheTwoEntriesThatTogetherReproduce()
     {
         var entries = Enumerable.Range(0, 20).ToList();
 
-        var minimal = Minimizer.Minimize(entries, candidate => candidate.Contains(3) && candidate.Contains(17), budget: 200);
+        var minimal = await Minimizer.MinimizeAsync(entries, candidate => Task.FromResult(candidate.Contains(3) && candidate.Contains(17)), budget: 200);
 
         Assert.Equal([3, 17], minimal);
     }
 
     [Fact]
-    public void TheMinimizer_ReturnsTheInputWhenNoSmallerListReproduces()
+    public async Task TheMinimizer_ReturnsTheInputWhenNoSmallerListReproduces()
     {
         var entries = Enumerable.Range(0, 6).ToList();
 
-        var minimal = Minimizer.Minimize(entries, candidate => candidate.Count == entries.Count, budget: 200);
+        var minimal = await Minimizer.MinimizeAsync(entries, candidate => Task.FromResult(candidate.Count == entries.Count), budget: 200);
 
         Assert.Equal(entries, minimal);
     }
 
     [Fact]
-    public void TheMinimizer_TriesNoMoreCandidatesThanItsBudget()
+    public async Task TheMinimizer_TriesNoMoreCandidatesThanItsBudget()
     {
         var tries = 0;
 
-        var minimal = Minimizer.Minimize(Enumerable.Range(0, 64).ToList(), candidate => { tries++; return candidate.Contains(5); }, budget: 4);
+        var minimal = await Minimizer.MinimizeAsync(
+            Enumerable.Range(0, 64).ToList(), candidate => { tries++; return Task.FromResult(candidate.Contains(5)); }, budget: 4);
 
         Assert.Equal(4, tries);
         Assert.Contains(5, minimal);

@@ -13,8 +13,6 @@ internal sealed class FaultSource
 {
     public const int DefaultCallValue = 1;
 
-    private const double CrashChance = 0.02;
-    private const double KillShare = 0.4;
     private const double KillRestartChance = 0.75;
 
     private static readonly TimeSpan MaxCallLatency = TimeSpan.FromSeconds(20);
@@ -48,12 +46,40 @@ internal sealed class FaultSource
     }
 
     /// <summary>
-    /// The crash at <paramref name="point"/> of an attempt, or null. Each point of an attempt is consulted once.
-    /// The settle phase takes none.
+    /// The odds that one of an attempt's first two tries crashes, by what the attempt does. The kinds a battery
+    /// seed runs few of get higher odds. A later try crashes at <see cref="LateOdds"/>, so a slot rarely runs
+    /// out of attempts.
     /// </summary>
-    public CrashFault? Crash(string path, int attempt, FaultPoint point, bool settling)
+    private static readonly Dictionary<SlotKind, double> Odds = new()
     {
-        var key = CrashFault.KeyOf(path, attempt, point);
+        [SlotKind.Node] = 0.25,
+        [SlotKind.Wait] = 0.3,
+        [SlotKind.Branch] = 0.4,
+        [SlotKind.Fork] = 0.5,
+        [SlotKind.Join] = 0.7,
+        [SlotKind.Release] = 0.7,
+        [SlotKind.Delayed] = 0.8,
+        [SlotKind.ControlHeld] = 0.8,
+        [SlotKind.Resumed] = 1,
+        [SlotKind.SweepFirstPass] = 0.8,
+        [SlotKind.SweepSecondPass] = 0.8,
+        [SlotKind.SweepResume] = 0.8,
+    };
+
+    private const double LateOdds = 0.1;
+
+    private readonly Dictionary<(string Path, int Attempt, SlotKind Kind), (FaultPoint Point, CrashKind Crash)?> _targets = [];
+
+    /// <summary>
+    /// The crash at <paramref name="point"/> of an attempt, or null. Each point of an attempt is consulted once;
+    /// <paramref name="at"/> names a point an attempt reaches more than once. Generation draws, at an attempt's
+    /// first consult as each kind, whether it crashes and at which point and how, uniformly over the cells
+    /// the kind reaches, so the crashes spread over every cell rather than piling up at the first points. The
+    /// settle phase takes none.
+    /// </summary>
+    public CrashFault? Crash(string path, string? at, int attempt, FaultPoint point, SlotKind kind, bool settling)
+    {
+        var key = CrashFault.KeyOf(path + at, attempt, point);
         if (!_consulted.Add(key))
         {
             return null;
@@ -72,17 +98,34 @@ internal sealed class FaultSource
             Realized.Add(entry);
             return (CrashFault)entry;
         }
-        if (settling || _random.NextDouble() >= CrashChance)
+        if (settling)
         {
             return null;
         }
-        var kill = !FaultLegality.IsLegal(point, CrashKind.Zombie) || _random.NextDouble() < KillShare;
-        TimeSpan? resumeAfter = kill
+        if (!_targets.TryGetValue((path, attempt, kind), out var target))
+        {
+            target = _random.NextDouble() < (attempt <= 2 ? Odds.GetValueOrDefault(kind) : LateOdds) && CrashCoverage.Reached.TryGetValue(kind, out var points)
+                ? Aim(_random, points)
+                : null;
+            _targets[(path, attempt, kind)] = target;
+        }
+        if (target?.Point != point)
+        {
+            return null;
+        }
+        _targets[(path, attempt, kind)] = null;
+        TimeSpan? resumeAfter = target.Value.Crash == CrashKind.Kill
             ? _random.NextDouble() < KillRestartChance ? Seconds(_random, 5, 60) : null
             : Seconds(_random, 1, 100);
-        var crash = new CrashFault(path, attempt, point, kill ? CrashKind.Kill : CrashKind.Zombie, resumeAfter);
+        var crash = new CrashFault(path + at, attempt, point, target.Value.Crash, resumeAfter);
         Realized.Add(crash);
         return crash;
+    }
+
+    private static (FaultPoint Point, CrashKind Crash) Aim(DeterministicRandom random, FaultPoint[] points)
+    {
+        var point = points[random.Next(points.Length)];
+        return (point, FaultLegality.IsLegal(point, CrashKind.Zombie) && random.Next(2) == 0 ? CrashKind.Zombie : CrashKind.Kill);
     }
 
     /// <summary>The answer and latency of scripted call <paramref name="index"/> of an attempt. The settle phase gets the default.</summary>
@@ -147,7 +190,7 @@ internal sealed class FaultSource
                 timeline.Add(new SignalFault(At(), run, $"r{run}-k0", $"r{run}-k0"));
             }
         }
-        var controls = random.Next(3);
+        var controls = 1 + random.Next(3);
         for (var index = 0; index < controls; index++)
         {
             var verb = random.Next(3) switch

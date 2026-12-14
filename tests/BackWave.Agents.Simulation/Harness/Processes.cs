@@ -1,3 +1,5 @@
+using BackWave.Agents.Simulation.Plan;
+
 namespace BackWave.Agents.Simulation.Harness;
 
 internal enum ProcessStatus
@@ -27,7 +29,7 @@ internal sealed class SimProcess(string name, int? node)
 /// One handler execution: an attempt of a job on a process. A handler that is not done must be parked on
 /// exactly one <see cref="Waiter"/> the harness owns after every step.
 /// </summary>
-internal sealed class HandlerRecord(SimProcess process, int attempt, string label, string? path, CancellationToken cancellation)
+internal sealed class HandlerRecord(SimProcess process, Guid jobId, int attempt, string label, string? path, CancellationToken cancellation)
 {
     private static readonly AsyncLocal<HandlerRecord?> Running = new();
 
@@ -39,6 +41,8 @@ internal sealed class HandlerRecord(SimProcess process, int attempt, string labe
     }
 
     public SimProcess Process { get; } = process;
+
+    public Guid JobId { get; } = jobId;
 
     public int Attempt { get; } = attempt;
 
@@ -52,6 +56,21 @@ internal sealed class HandlerRecord(SimProcess process, int attempt, string labe
     public bool Cancelled => cancellation.IsCancellationRequested;
 
     public int Calls { get; set; }
+
+    /// <summary>What the attempt is doing, for the crash odds and the coverage tally. A hold for a control changes it.</summary>
+    public SlotKind Kind { get; set; }
+
+    /// <summary>True once the handler has its parent's output, or is a root slot past its start: it reads the controls next.</summary>
+    public bool PastParentRead { get; set; }
+
+    /// <summary>
+    /// True once the handler parked on its halted process after <see cref="PastParentRead"/>, so time passed
+    /// between its read of the controls and what it did next.
+    /// </summary>
+    public bool PausedAfterParentRead { get; set; }
+
+    /// <summary>The pages a control sweep has asked for.</summary>
+    public int Pages { get; set; }
 
     public Waiter? ParkedOn { get; set; }
 
