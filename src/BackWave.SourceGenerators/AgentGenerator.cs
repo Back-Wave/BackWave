@@ -360,7 +360,7 @@ public sealed class AgentGenerator : IIncrementalGenerator
         {
             sb.AppendLine($"    private static {result} FanOut({result} then, params (string Name, {result} Start)[] branches)");
             sb.AppendLine($"        => new {result}.FanOut(");
-            sb.AppendLine($"            global::System.Linq.Enumerable.Select(branches, static b => (b.Name, (b.Start as {result}.Continue)!)),");
+            sb.AppendLine($"            global::System.Linq.Enumerable.Select(branches ?? [], static b => (b.Name, (b.Start as {result}.Continue)!)),");
             sb.AppendLine($"            (then as {result}.Continue)!);");
             sb.AppendLine();
         }
