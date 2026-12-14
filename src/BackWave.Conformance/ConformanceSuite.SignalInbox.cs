@@ -1061,6 +1061,63 @@ public abstract partial class ConformanceSuite
     }
 
     /// <summary>
+    /// Certifies that a denied signal does not count toward the cap of
+    /// <see cref="StoreBounds.MaxPendingSignalsPerRun"/>: after a denial the run takes a full cap of new signals,
+    /// and only the post past it is InboxFull.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_17_SignalInbox_ADeniedSignal_DoesNotCountTowardTheCap()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesSignalInbox(store, out var inbox))
+        {
+            return;
+        }
+        var (workflowId, slot) = await LeaseWaitingSlotAsync(store);
+        var refused = Signal(workflowId, "refused");
+        await inbox.PostSignalAsync(refused, T0);
+        Assert.IsType<WaitDecision.Claimed>(await inbox.DecideAsync(WaitFor(workflowId, slot.JobId), T0));
+        Assert.Equal(SignalDenyResult.Denied, await inbox.DenySignalAsync(workflowId, slot.JobId, refused.SignalId, T0));
+
+        for (var i = 0; i < store.Bounds.MaxPendingSignalsPerRun; i++)
+        {
+            Assert.Equal(SignalPostResult.Posted, await inbox.PostSignalAsync(Signal(workflowId, $"s{i}"), T0));
+        }
+
+        Assert.Equal(SignalPostResult.InboxFull, await inbox.PostSignalAsync(Signal(workflowId, "one-too-many"), T0));
+    }
+
+    /// <summary>
+    /// Certifies that no other slot claims a denied signal: a second waiting slot of the run passes over it,
+    /// claims the next signal, and holds when no other signal is left. The denied signal stays with its denier.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_17_SignalInbox_ADeniedSignal_IsNeverClaimedByAnotherSlot()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesSignalInbox(store, out var inbox))
+        {
+            return;
+        }
+        var (workflowId, denier) = await LeaseWaitingSlotAsync(store);
+        var refused = Signal(workflowId, "refused");
+        await inbox.PostSignalAsync(refused, T0);
+        Assert.IsType<WaitDecision.Claimed>(await inbox.DecideAsync(WaitFor(workflowId, denier.JobId), T0));
+        Assert.Equal(SignalDenyResult.Denied, await inbox.DenySignalAsync(workflowId, denier.JobId, refused.SignalId, T0));
+        var accepted = Signal(workflowId, "accepted");
+        await inbox.PostSignalAsync(accepted, T0.AddSeconds(1));
+        var (second, third) = (WorkflowMember(), WorkflowMember());
+        Assert.Equal(WorkflowEnqueueResult.Ok, await store.EnqueueWorkflowAsync(Workflow(workflowId, [second, third], isAppend: true), T0));
+        Assert.Equal(2, (await ClaimAsync(store, T0)).Count);
+
+        Assert.Equal(accepted.SignalId, Assert.IsType<WaitDecision.Claimed>(await inbox.DecideAsync(WaitFor(workflowId, second.JobId), T0.AddSeconds(2))).Signal.SignalId);
+        Assert.IsType<WaitDecision.Held>(await inbox.DecideAsync(WaitFor(workflowId, third.JobId), T0.AddSeconds(3)));
+
+        var stored = (await inbox.ListSignalsAsync(workflowId)).Single(s => s.SignalId == refused.SignalId);
+        Assert.Equal((denier.JobId, SignalDisposition.Denied), (stored.ConsumedBy, stored.Disposition));
+    }
+
+    /// <summary>
     /// Certifies that a denial in a caller transaction commits or rolls back with it: after a rollback the
     /// claim is Consumed and the slot's next decision reads it back; after a commit it is Denied.
     /// </summary>

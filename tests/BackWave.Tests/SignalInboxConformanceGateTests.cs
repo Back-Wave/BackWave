@@ -69,6 +69,8 @@ public sealed class SignalInboxConformanceGateTests
         DeniesAnotherSlotsClaim,
         DeniesForASlotThatIsNotLeased,
         IgnoresTheCallersTransactionForADenial,
+        CountsADeniedSignalTowardTheCap,
+        ClaimsADeniedSignalForAnotherSlot,
     }
 
     private static readonly Dictionary<string, Func<ConformanceSuite, Task>> Clauses = new()
@@ -103,6 +105,8 @@ public sealed class SignalInboxConformanceGateTests
         ["denial"] = s => s.Clause_5_17_SignalInbox_ADeniedSignal_StaysClaimed_AndTheSlotDecidesAgain(),
         ["live denial"] = s => s.Clause_5_17_SignalInbox_ADenial_NeedsALiveSlotAndItsOwnClaim(),
         ["denial transaction"] = s => s.Clause_5_17_SignalInbox_ADenialCommitsAndRollsBackWithTheCallersTransaction(),
+        ["denial cap"] = s => s.Clause_5_17_SignalInbox_ADeniedSignal_DoesNotCountTowardTheCap(),
+        ["denial stays"] = s => s.Clause_5_17_SignalInbox_ADeniedSignal_IsNeverClaimedByAnotherSlot(),
     };
 
     public static TheoryData<Fault, string> PlantedFaults => new()
@@ -161,6 +165,8 @@ public sealed class SignalInboxConformanceGateTests
         { Fault.DeniesAnotherSlotsClaim, "live denial" },
         { Fault.DeniesForASlotThatIsNotLeased, "live denial" },
         { Fault.IgnoresTheCallersTransactionForADenial, "denial transaction" },
+        { Fault.CountsADeniedSignalTowardTheCap, "denial cap" },
+        { Fault.ClaimsADeniedSignalForAnotherSlot, "denial stays" },
     };
 
     public static TheoryData<string> EveryClause => [.. Clauses.Keys];
@@ -310,6 +316,12 @@ public sealed class SignalInboxConformanceGateTests
             {
                 case Fault.KeysTheRunOnTheWorkflow:
                     return await memory.PostSignalAsync(signal with { RunId = signal.WorkflowId }, now, inner, cancellationToken);
+                case Fault.CountsADeniedSignalTowardTheCap:
+                    var held = (await memory.ListSignalsAsync(signal.WorkflowId, cancellationToken))
+                        .Count(s => s.ConsumedBy is null || s.Disposition == SignalDisposition.Denied);
+                    return held >= StoreBounds.Default.MaxPendingSignalsPerRun
+                        ? SignalPostResult.InboxFull
+                        : await memory.PostSignalAsync(signal, now, inner, cancellationToken);
                 case Fault.CountsAnExpiredSignalTowardTheCap:
                     var unconsumed = (await memory.ListSignalsAsync(signal.WorkflowId, cancellationToken)).Count(s => s.ConsumedBy is null);
                     return unconsumed >= StoreBounds.Default.MaxPendingSignalsPerRun
@@ -400,6 +412,9 @@ public sealed class SignalInboxConformanceGateTests
                     }
                     await _twoRacersRead.Task.WaitAsync(cancellationToken);
                     break;
+                case Fault.ClaimsADeniedSignalForAnotherSlot when (await memory.ListSignalsAsync(request.WorkflowId, cancellationToken))
+                    .FirstOrDefault(s => s.Disposition == SignalDisposition.Denied && s.ConsumedBy != request.SlotId) is { } othersDenial:
+                    return new WaitDecision.Claimed(othersDenial with { ConsumedBy = request.SlotId, Disposition = SignalDisposition.Consumed });
                 case Fault.KeepsAnEarlierSuccessorDueOnAWait when await memory.GetJobAsync(request.Successor.JobId, cancellationToken) is { } earlier:
                     var kept = await memory.DecideAsync(request, now, cancellationToken);
                     await memory.RescheduleAsync(earlier.JobId, earlier.DueTime, "planted-fault", now, cancellationToken: cancellationToken);
