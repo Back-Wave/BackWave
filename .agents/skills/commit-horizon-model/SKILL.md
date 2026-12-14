@@ -1,6 +1,6 @@
 ---
 name: commit-horizon-model
-description: Model-check the Observer Commit Horizon with TLA+ and TLC. Use before you merge a change to observer_log_horizon, the writer epoch registration (the Postgres or Oracle observer_log_register trigger, the SQL Server RegisterTransitionWriter prefix), AdvanceCommitHorizonAsync, AdvanceObserverCursorAsync, the claim's catch-up sweep, CommitHorizon.Advance, or the observer_log_position sequence, and when a Transition Observer skips or stalls on a transition.
+description: Model-check the Observer Commit Horizon and the governance audit export horizon with TLA+ and TLC. Use before you merge a change to observer_log_horizon, agent_audit_horizon, the governance audit export claim or report, the writer epoch registration (the Postgres or Oracle observer_log_register trigger, the SQL Server RegisterTransitionWriter prefix), AdvanceCommitHorizonAsync, AdvanceObserverCursorAsync, the claim's catch-up sweep, CommitHorizon.Advance, or the observer_log_position sequence, and when a Transition Observer skips or stalls on a transition.
 ---
 
 # Commit Horizon model
@@ -10,6 +10,8 @@ description: Model-check the Observer Commit Horizon with TLA+ and TLC. Use befo
 - **CursorSafe** (storage contract 5.13): every committed matching Transition Log row at or below an Observer's cursor was delivered or dead-lettered. When it breaks, a transition commits below the cursor and no claim ever scans it, so the Observer never sees it. This is the late-commit skip that the Commit Horizon fixes.
 - **HorizonSafe** (the lemma that localizes a break): every Position at or below `horizon_pos`, and at or below the horizon a report is using, is final. Its row committed or rolled back, and no session can still draw it.
 - **Liveness**: after writers stop, `horizon_pos` reaches every committed row an Observer matches, and each Observer's cursor passes every committed row it matches.
+
+With `Export = TRUE`, each Observer is a governance audit exporter (storage contract 5.19) and a row is an `agent_audit` record under the second commit horizon, `agent_audit_horizon`. An exporter has a cursor and no per-record state. Its claim runs the horizon step, then reads only records at or below the horizon, and a report moves the cursor to the last record of the batch. A failing sink reports nothing, so the cursor holds. CursorSafe then says that every committed record at or below an exporter's cursor was exported.
 
 The Simulator and the in-memory store give a row its Position at commit, so they cannot show a row that takes its Position at insert and commits late. This model can. Tests cannot replace it.
 
@@ -38,6 +40,9 @@ The three store files are large, so a file in this list may not have changes in 
 | `AdvanceCommitHorizonAsync` in each store: the row lock with SKIP LOCKED or READPAST, the read of P, the two probes, the skipped-lock fallback, the `UPDATE` | `Snap`, `Lock`, `ReadH`, `ProbePrev`, `ProbeCur`, `Decided` |
 | Postgres `observer_log_epoch_free`, SQL Server `APPLOCK_TEST`, Oracle `observer_log_epoch_free` | `EpochFree` |
 | `AdvanceObserverCursorAsync` in each store: the block query, the target query, dead letters, the `observer_deliveries` delete, the cursor update, the commit | `Sweep` (and `Block`, `Target`, `Finish` for the no-horizon mutant) |
+| `IGovernanceAuditStore.ClaimGovernanceExportAsync` (`src/BackWave/Storage/IGovernanceAuditStore.cs`): the exporter row lock and the horizon step on `agent_audit_horizon`. No SQL adapter has it yet; each SQL slice must run the claim in this order | `ExportClaim`, then the horizon actions |
+| The claim's scan at or below the horizon, the sink's export, and `ReportGovernanceExportAsync` | `ExportFinish` |
+| The registration of every `agent_audit` insert on `agent_audit_horizon`'s epoch | `Register`, as for `job_transitions` |
 
 Each action's comment in the spec cites the file and line it models, and says why a fold of several statements into one action loses no order.
 
@@ -86,6 +91,10 @@ What each config checks:
 | `MutantSequenceCache.cfg` | HorizonSafe, then CursorSafe | A sequence with a per-session cache of 2, so Positions are drawn out of order. |
 | `MutantDrawBeforeRegister.cfg` | HorizonSafe, then CursorSafe | A row can draw its Position before its statement registers, as a SQL Server insert without the `RegisterTransitionWriter` prefix does. |
 | `MutantNoHorizon.cfg` | CursorSafe | The rule before the Commit Horizon: the cursor ignores the horizon. |
+| `AuditExport.cfg` | pass | The audit export, Postgres form, with one failing batch. |
+| `AuditExportLockFirst.cfg` | pass | `AuditExport.cfg` in the SQL Server and Oracle form. |
+| `AuditExportLiveness.cfg` | pass | `Liveness.cfg` with exporters. Skipped by `--quick`. |
+| `MutantAuditExportNoHorizon.cfg` | CursorSafe | The export claim reads every visible record, not only those at or below the horizon. |
 
 For each horizon mutant the script runs twice. The first run reports the lemma, which breaks first. The second run checks CursorSafe alone and shows the lost delivery itself.
 
@@ -96,6 +105,7 @@ The counterexamples the mutants produce, in the code's words. A, B are writer se
 - **P after the probes:** a report locks the row and finds both epochs free. Then A inserts row 1, and B inserts and commits row 2. The report reads P = 2 and publishes `horizon_pos` = 2. The Observer's report skips the lock, reads `horizon_pos` = 2, and moves the cursor to 2. A commits row 1.
 - **Sequence cache 2:** A's session reserves Positions 1-2 and commits row 1. B's session reserves 3-4 and commits row 3. The report reads P = 3, finds both epochs free, and decides `horizon_pos` = 3. A's next transaction registers and draws 2 from its cache. The cursor moves to 3, and A commits row 2 below it.
 - **Draw before register:** B's statement draws row 1 without registering. A registers on epoch 0, inserts row 2, and commits. The report reads P = 2, finds both epochs free, and sets `horizon_pos` = 2 and the cursor to 2. B commits row 1 below the cursor.
+- **Audit export, no horizon:** A holds record 1 open, and B commits record 2. The exporter claims record 2, exports it, and moves its cursor to 2. A commits record 1 below the cursor, and no claim reads it again.
 - **No horizon:** row 1 is committed and A holds row 2 open. The claim delivers row 1. The block query finds no undelivered row, A commits row 2, and the target query returns 2. The cursor moves to 2, and row 2 is never delivered.
 
 ## Read a result
@@ -130,9 +140,9 @@ To bring the model back in line after changes that skipped this skill, use `/mai
 
 ## Scope
 
-Bounds of `CommitHorizon.cfg` and `LockFirst.cfg`: 3 writer sessions (symmetric), up to 2 rows a transaction, Positions 1-4, one Observer with `maxRows` 2, and one stand-in report that runs once. `RetryFiltered.cfg` has 2 writers, 1 Retry, and an odd-only Observer. `Liveness.cfg` and `LivenessLockFirst.cfg` have 2 writers, Positions 1-3, and 1 Retry. `Deep.cfg` has Positions 1-5.
+Bounds of `CommitHorizon.cfg` and `LockFirst.cfg`: 3 writer sessions (symmetric), up to 2 rows a transaction, Positions 1-4, one Observer with `maxRows` 2, and one stand-in report that runs once. `RetryFiltered.cfg` has 2 writers, 1 Retry, and an odd-only Observer. `Liveness.cfg` and `LivenessLockFirst.cfg` have 2 writers, Positions 1-3, and 1 Retry. `Deep.cfg` has Positions 1-5. `AuditExport.cfg` and `AuditExportLockFirst.cfg` have the bounds of `CommitHorizon.cfg` and 1 failing batch, and `AuditExportLiveness.cfg` has those of `Liveness.cfg`. In the audit configs the stand-in report is a second exporter's claim.
 
-Distinct states (time on a 10-core Mac, from idle to a load average near 350): `CommitHorizon.cfg` 1,657,076 (16-74 s), `LockFirst.cfg` 1,357,962 (47 s loaded), `RetryFiltered.cfg` 1,108,972 (9-17 s), `Liveness.cfg` 544,924 (24-55 s), `LivenessLockFirst.cfg` 480,406 (56 s loaded), `Deep.cfg` 12,933,881 (144 s). Each mutant fails in 1-5 s. The example above is a full run at that load, 4 minutes 37 seconds.
+Distinct states (time on a 10-core Mac, from idle to a load average near 350): `CommitHorizon.cfg` 1,657,076 (16-74 s), `LockFirst.cfg` 1,357,962 (47 s loaded), `RetryFiltered.cfg` 1,108,972 (9-17 s), `Liveness.cfg` 544,924 (24-55 s), `LivenessLockFirst.cfg` 480,406 (56 s loaded), `Deep.cfg` 12,933,881 (144 s), `AuditExport.cfg` 5,335,633 (198 s), `AuditExportLockFirst.cfg` 4,190,862 (311 s), `AuditExportLiveness.cfg` 642,651 (136 s); the audit times are at a load average near 700 (2026-12-14). Each mutant fails in 1-5 s. The example above is a full run at that load, 4 minutes 37 seconds.
 
 What the model assumes:
 

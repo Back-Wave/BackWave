@@ -72,11 +72,15 @@ run RetryFiltered.cfg pass
 [[ "$mode" == --quick ]] || run Liveness.cfg pass
 [[ "$mode" == --quick ]] || run LivenessLockFirst.cfg pass
 [[ "$mode" == --deep || "$only" == Deep.cfg ]] && run Deep.cfg pass
+run AuditExport.cfg pass
+run AuditExportLockFirst.cfg pass
+[[ "$mode" == --quick ]] || run AuditExportLiveness.cfg pass
 for m in ProbePreviousOnly ProbeCurrentOnly PAfterProbes SequenceCache DrawBeforeRegister; do
   run "Mutant$m.cfg" HorizonSafe
   cursor_only "Mutant$m.cfg"
 done
 run MutantNoHorizon.cfg CursorSafe
+run MutantAuditExportNoHorizon.cfg CursorSafe
 
 if [[ $ran -eq 0 ]]; then
   echo "no config named $only in $here" >&2
