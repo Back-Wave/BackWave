@@ -318,6 +318,37 @@ public class HostingShellTests
     }
 
     [Fact]
+    public async Task TransientFaultOnOneRetentionSweep_StillRunsTheOtherSweepAndTheClaim()
+    {
+        var store = new FaultableStore(new InMemoryJobStore())
+        {
+            TransientPurgeFaults = TerminalStateClass.SucceededOrCancelled,
+        };
+        var logs = new CapturingLoggerProvider();
+        // Every poll runs maintenance, so a sweep that skipped the rest of its tick would skip every claim.
+        await using var app = BuildHost(
+            store, Registry(), logs, Group("workers", "default") with { MaintenanceInterval = TimeSpan.Zero });
+        await app.StartAsync();
+
+        var monitor = app.Services.GetRequiredService<BackWaveMonitor>();
+        var health = app.Services.GetRequiredService<BackWaveHealth>();
+        var jobId = await app.Services.GetRequiredService<BackWaveClient>()
+            .EnqueueAsync(new PingJob("swept"), dueTime: DateTimeOffset.UtcNow);
+
+        await WaitForAsync(
+            async () => (await monitor.GetJobAsync(jobId))?.State == JobState.Succeeded,
+            "the job to run while every Succeeded sweep faults");
+
+        Assert.True(store.PurgeCalls(TerminalStateClass.DeadLetteredOrQuarantined) > 0);
+        Assert.True(health.DegradedGroups.ContainsKey("workers"), "a sweep that keeps faulting must keep the group Degraded");
+        Assert.False(health.HaltedGroups.ContainsKey("workers"));
+        Assert.Contains(logs.Entries, e => e.EventId == 1301);
+        Assert.DoesNotContain(logs.Entries, e => e.Level == LogLevel.Critical);
+
+        await app.StopAsync();
+    }
+
+    [Fact]
     public async Task InvariantViolation_FailStops_EmitsOneCriticalLog_AndNamesTheExceptionType()
     {
         var store = new FaultableStore(new InMemoryJobStore()) { PoisonedQueue = "poison" };

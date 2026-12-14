@@ -6,7 +6,7 @@ using BackWave.Storage;
 
 namespace BackWave.Hosting.Tests;
 
-/// <summary>A transient store fault: <see cref="DbException.IsTransient"/> is what both real adapters surface.</summary>
+/// <summary>A transient store fault, flagged through <see cref="DbException.IsTransient"/> as most providers flag one.</summary>
 public sealed class TransientStoreException() : DbException("forced transient store fault")
 {
     public override bool IsTransient => true;
@@ -206,6 +206,14 @@ public sealed class FaultableStore(IJobStore inner) : IJobStore, IWakeUpHintSour
         get => Volatile.Read(ref _unclassifiedMaintenanceFaults);
         set => Volatile.Write(ref _unclassifiedMaintenanceFaults, value);
     }
+
+    /// <summary>Every retention sweep of this class throws a transient store fault.</summary>
+    public TerminalStateClass? TransientPurgeFaults { get; set; }
+
+    private readonly ConcurrentDictionary<TerminalStateClass, int> _purgeCalls = new();
+
+    /// <summary>How many retention sweeps of this class reached the store, faulted ones included.</summary>
+    public int PurgeCalls(TerminalStateClass stateClass) => _purgeCalls.GetValueOrDefault(stateClass);
 
     /// <summary>How many heartbeats carrying at least one job came back with every Lease renewed.</summary>
     public int RenewingHeartbeats => Volatile.Read(ref _renewingHeartbeats);
@@ -665,6 +673,11 @@ public sealed class FaultableStore(IJobStore inner) : IJobStore, IWakeUpHintSour
         CancellationToken cancellationToken = default)
     {
         ThrowIfMaintenanceArmed("purge terminal");
+        _purgeCalls.AddOrUpdate(stateClass, 1, (_, calls) => calls + 1);
+        if (TransientPurgeFaults == stateClass)
+        {
+            throw new TransientStoreException();
+        }
         return inner.PurgeTerminalAsync(stateClass, terminalBefore, maxJobs, cancellationToken);
     }
 
