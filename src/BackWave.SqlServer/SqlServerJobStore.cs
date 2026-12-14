@@ -1395,19 +1395,19 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         // insert per job. Each job appears once here (job_id is the key), so its ordinal holds.
         // Built in this same pass, because the ceiling is the policy's answer and asking it
         // twice for one job invites two answers.
-        var retries = new List<(Guid JobId, DateTimeOffset Due)>();
-        var ended = new List<(Guid JobId, JobState State, string Cause)>();
+        var retries = new List<RetryRow>();
+        var ended = new List<EndedRow>();
         var transitions = new List<(Guid JobId, JobState State, int Attempt, string? FailureDetail)>(expired.Count);
         foreach (var (jobId, attempt, cancelRequested) in expired)
         {
             switch (LeaseEnd.Expire(attempt, cancelRequested, now, disposition))
             {
                 case LeaseEnd.Retry retry:
-                    retries.Add((jobId, retry.DueTime));
+                    retries.Add(new RetryRow(jobId, retry.DueTime));
                     transitions.Add((jobId, JobState.Scheduled, attempt, null));
                     break;
                 case LeaseEnd.End end:
-                    ended.Add((jobId, end.State, end.Cause));
+                    ended.Add(new EndedRow(jobId, (int)end.State, end.Cause));
                     transitions.Add((jobId, end.State, attempt, null));
                     break;
             }
@@ -1422,46 +1422,39 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         // S lock per row, and S is compatible with the U locks the READPAST select above holds, so
         // concurrent sweeps pass through each other. Writing it last instead puts the same scan behind
         // every other sweeper's X locks, and two sweeps then deadlock on jobs (§5.5).
-        // Set-based disposition: one UPDATE joins the whole retry set to a VALUES list of
-        // (job_id, due_time), one more does the ended set - O(1) statements, not one per job.
-        // Both put the VALUES list first and hint INNER LOOP JOIN so each seeks the clustered PK per
-        // row and locks only its own jobs. See the note on the fenced outcome UPDATE above.
+        // Set-based disposition: one UPDATE does the whole retry set, one more does the ended set -
+        // O(1) statements, not one per job. The sweep takes up to the group's MaxClaimBatch rows,
+        // which nothing caps, so each set rides in as one JSON parameter and OPENJSON unpacks it: a
+        // per-row parameter list passes the 2,100-parameter limit of one statement. Both put the
+        // payload first and hint INNER LOOP JOIN so each seeks the clustered PK per row and locks only
+        // its own jobs. See the note on the fenced outcome UPDATE above.
         if (retries.Count > 0)
         {
-            var rows = string.Join(", ", retries.Select((_, i) => $"(@rid{i}, @rdue{i})"));
             await using var reschedule = Cmd(
-                $"""
+                """
                 UPDATE j SET state = 0, due_time = d.due, lease_owner = NULL, lease_expiry = NULL, retry_cause = 2
-                FROM (VALUES {rows}) AS d(job_id, due)
+                FROM OPENJSON(@payload) WITH (job_id uniqueidentifier '$.JobId', due datetimeoffset '$.Due') d
                 INNER LOOP JOIN backwave.jobs j ON j.job_id = d.job_id
                 """,
                 connection, transaction);
-            for (var i = 0; i < retries.Count; i++)
-            {
-                reschedule.Parameters.Add($"rid{i}", SqlDbType.UniqueIdentifier).Value = retries[i].JobId;
-                reschedule.Parameters.Add($"rdue{i}", SqlDbType.DateTimeOffset).Value = retries[i].Due;
-            }
+            reschedule.Parameters.Add("payload", SqlDbType.NVarChar, -1).Value = JsonSerializer.Serialize(retries);
             await reschedule.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
         }
 
         if (ended.Count > 0)
         {
-            var rows = string.Join(", ", ended.Select((_, i) => $"(@did{i}, @dstate{i}, @dcause{i})"));
+            var payload = JsonSerializer.Serialize(ended);
             await using var end = Cmd(
-                $"""
+                """
                 UPDATE j SET state = d.state, lease_owner = NULL, lease_expiry = NULL, cancel_requested = 0,
                     terminal_at = @now, terminal_cause = d.cause
-                FROM (VALUES {rows}) AS d(job_id, state, cause)
+                FROM OPENJSON(@payload)
+                    WITH (job_id uniqueidentifier '$.JobId', state int '$.State', cause nvarchar(max) '$.Cause') d
                 INNER LOOP JOIN backwave.jobs j ON j.job_id = d.job_id
                 """,
                 connection, transaction);
             end.Parameters.AddWithValue("now", now);
-            for (var i = 0; i < ended.Count; i++)
-            {
-                end.Parameters.Add($"did{i}", SqlDbType.UniqueIdentifier).Value = ended[i].JobId;
-                end.Parameters.Add($"dstate{i}", SqlDbType.Int).Value = (int)ended[i].State;
-                end.Parameters.Add($"dcause{i}", SqlDbType.NVarChar).Value = ended[i].Cause;
-            }
+            end.Parameters.Add("payload", SqlDbType.NVarChar, -1).Value = payload;
             await end.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
 
             // Crash after the terminal write, before the latch cascade: rollback must leave the
@@ -1472,15 +1465,14 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
             // lookup for the whole set, then cascade just those (§5.6, I2). The common
             // no-children sweep adds zero per-job statements.
             var parents = new List<Guid>();
-            var inList = string.Join(", ", ended.Select((_, i) => $"@p{i}"));
             await using (var withChildren = Cmd(
-                $"SELECT DISTINCT parent_id FROM backwave.job_parents WHERE parent_id IN ({inList})",
+                """
+                SELECT DISTINCT parent_id FROM backwave.job_parents
+                WHERE parent_id IN (SELECT job_id FROM OPENJSON(@payload) WITH (job_id uniqueidentifier '$.JobId'))
+                """,
                 connection, transaction))
             {
-                for (var i = 0; i < ended.Count; i++)
-                {
-                    withChildren.Parameters.Add($"p{i}", SqlDbType.UniqueIdentifier).Value = ended[i].JobId;
-                }
+                withChildren.Parameters.Add("payload", SqlDbType.NVarChar, -1).Value = payload;
                 await using var reader = await withChildren.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
                 while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
                 {
@@ -1490,7 +1482,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
             parents.Sort(); // deterministic lock order, as everywhere else (issue 0032)
             foreach (var parentId in parents)
             {
-                var parentState = ended.Find(e => e.JobId == parentId).State;
+                var parentState = (JobState)ended.Find(e => e.JobId == parentId)!.State;
                 await ResolveChildLatchesAsync(connection, transaction, parentId, parentState, now, cancellationToken)
                     .ConfigureAwait(false);
             }
@@ -1499,6 +1491,9 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         return expired.Count;
     }
+
+    // The set-valued payload row for the sweep's retry UPDATE.
+    private sealed record RetryRow(Guid JobId, DateTimeOffset Due);
 
     /// <inheritdoc/>
     public async ValueTask<int> RelinquishLeasesAsync(
@@ -1584,12 +1579,11 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         await RecordTransitionsBatchAsync(connection, transaction, transitions, now, cancellationToken)
             .ConfigureAwait(false);
 
-        // The held set is every job this worker still holds, and a worker's pool has no ceiling, so
-        // unlike the expiry sweep's TOP-bounded batch it can pass the 2,100-parameter limit of one
-        // statement. Each set rides in as one JSON parameter and OPENJSON unpacks it, as ReportOutcomes
-        // does. The two UPDATEs on jobs use INNER LOOP JOIN to pin the seek per row: OPENJSON carries
-        // no cardinality, and left to itself the optimizer scans backwave.jobs and locks every row it
-        // passes (§5.5).
+        // The held set is every job this worker still holds, and a worker's pool has no ceiling, so it
+        // can pass the 2,100-parameter limit of one statement. Each set rides in as one JSON parameter
+        // and OPENJSON unpacks it, as the expiry sweep and ReportOutcomes do. The two UPDATEs on jobs
+        // use INNER LOOP JOIN to pin the seek per row: OPENJSON carries no cardinality, and left to
+        // itself the optimizer scans backwave.jobs and locks every row it passes (§5.5).
         if (ready.Count > 0)
         {
             // Every relinquished job comes back due at the same instant, so the ready set needs no
@@ -1658,7 +1652,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         return held.Count;
     }
 
-    // The set-valued payload row for the hand-back's terminal UPDATE and its parent lookup.
+    // The set-valued payload row for the terminal UPDATE and parent lookup of the sweep and the hand-back.
     private sealed record EndedRow(Guid JobId, int State, string Cause);
 
     // ── §5.8 Cancel ─────────────────────────────────────────────────────────────
