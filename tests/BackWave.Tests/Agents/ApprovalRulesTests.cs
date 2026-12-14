@@ -207,16 +207,18 @@ public sealed class ApprovalRulesTests
 
     private static EffectEvaluation Evaluation(
         ApprovalEvidence approval, IReadOnlyList<NamedCheck>? policies = null, IReadOnlyList<NamedCheck>? constraints = null,
-        AgentControlDecision? controls = null, (HoldReason, Guid)? hold = null, bool unbindable = false)
+        AgentControlDecision? controls = null, (HoldReason, Guid)? hold = null, bool unbindable = false, ExternalResult? external = null)
         => new(
             "payments.refund", controls ?? AgentControlDecision.Proceed, hold, null, ["payments.refund"], ["payments.refund"],
-            policies ?? [NeedsApproval], constraints ?? [], ExternalResult.NotConfigured, unbindable ? null : Hash, approval);
+            policies ?? [NeedsApproval], constraints ?? [], external ?? ExternalResult.NotConfigured, unbindable ? null : Hash, approval);
 
     public static TheoryData<string, GovernanceDecision, string> ApprovalRows => new()
     {
         { "no approval yet", GovernanceDecision.RequireApproval, "approval-required" },
         { "an approval the checks accept", GovernanceDecision.Allow, "allowed" },
-        { "an approval a check still asks about", GovernanceDecision.RequireApproval, "approval-insufficient" },
+        { "an approval of a policy that requires one", GovernanceDecision.Allow, "allowed" },
+        { "an approval of a constraint that requires one", GovernanceDecision.Allow, "allowed" },
+        { "an approval of an engine that requires one", GovernanceDecision.Allow, "allowed" },
         { "an approval of another hash", GovernanceDecision.Deny, "approval-mismatch" },
         { "a rejection", GovernanceDecision.Deny, "approval-rejected" },
         { "the deadline passed", GovernanceDecision.Deny, "approval-expired" },
@@ -242,7 +244,10 @@ public sealed class ApprovalRulesTests
         {
             "no approval yet" => Evaluation(new ApprovalEvidence.None()),
             "an approval the checks accept" => Evaluation(approved, policies: [allow]),
-            "an approval a check still asks about" => Evaluation(approved),
+            "an approval of a policy that requires one" => Evaluation(approved),
+            "an approval of a constraint that requires one" => Evaluation(approved, policies: [allow], constraints: [NeedsApproval]),
+            "an approval of an engine that requires one" => Evaluation(
+                approved, policies: [], external: new ExternalResult.Decided(PolicyDecision.RequireApproval("the engine asks"))),
             "an approval of another hash" => Evaluation(approved with { ActionHash = new string('b', 64) }),
             "a rejection" => Evaluation(new ApprovalEvidence.Rejected(ApprovalId, Hash, "carol", "shipped")),
             "the deadline passed" => Evaluation(new ApprovalEvidence.Expired()),
@@ -260,7 +265,7 @@ public sealed class ApprovalRulesTests
         var verdict = EffectRules.Evaluate(input);
 
         Assert.Equal((decision, code), (verdict.Decision, verdict.ReasonCode));
-        Assert.Equal(row == "an approval the checks accept" ? ApprovalId : null, verdict.ApprovalId);
+        Assert.Equal(decision == GovernanceDecision.Allow ? ApprovalId : null, verdict.ApprovalId);
     }
 
     [Fact]

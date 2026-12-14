@@ -580,6 +580,27 @@ public sealed class AgentApprovalTests
     }
 
     [Fact]
+    public async Task APolicyThatRequiresAnApproval_IsMetByTheFirstApproval_WithoutReadingTheApprover()
+    {
+        var host = new AgentTestHost(governance: g => g
+            .Effect<IssueRefund, RefundReceipt, RefundHandler>()
+            .Policy<IssueRefund>("refund-limit", r => r.Effect.Amount > 100m ? PolicyDecision.RequireApproval("a refund over 100") : PolicyDecision.Allow));
+        var (runId, approval) = await WaitingAsync(host, Refund500);
+
+        Assert.Equal(AgentApprovalResult.Posted, await host.Agents.ApproveAsync(runId, approval.ActionHash, "bob"));
+        var run = await FinishAsync(host, runId);
+
+        Assert.Equal((AgentRunStatus.Completed, "succeeded refund-1"), (run.Status, OutcomeOf(run)));
+        var bob = Assert.Single(await SignalsAsync(host, runId));
+        var decisions = await DecisionsAsync(host, runId);
+        Assert.Equal(
+            [(GovernanceDecision.RequireApproval, "approval-required"), (GovernanceDecision.Allow, "allowed")],
+            decisions.Select(d => (d.Decision!.Value, d.ReasonCode!)));
+        Assert.Equal(bob.SignalId, decisions[1].ApprovalId);
+        Assert.Single(host.Ledger.Calls);
+    }
+
+    [Fact]
     public async Task WithNoApproverCheck_TheSignalCheckVetsTheApprover()
     {
         var asked = new List<AgentSignalRequest>();
