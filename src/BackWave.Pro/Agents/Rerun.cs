@@ -47,6 +47,12 @@ public enum AgentRerunOutcome
 
     /// <summary>The execution's lineage was already rerun <see cref="AgentsBuilder.MaxReruns"/> times.</summary>
     LimitReached,
+
+    /// <summary>
+    /// The execution is in a segment the run already rolled over from: the run goes on in a later segment, so a
+    /// rerun there could never carry the run on. Nothing is recorded or cancelled.
+    /// </summary>
+    SegmentClosed,
 }
 
 /// <summary>The answer to a rerun request for one execution.</summary>

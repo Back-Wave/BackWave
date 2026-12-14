@@ -512,6 +512,24 @@ public sealed class AgentSegmentTests
     }
 
     [Fact]
+    public async Task ARerunOfANodeInAClosedSegment_IsRefused_AndRecordsNothing()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything, agentOptions: Segments<CollectorAgent>(1));
+        var runId = await host.Agents.StartAsync<CollectorAgent, CollectState>(new CollectState([], 1));
+        await host.DrainAsync();
+        var waiting = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal((AgentRunStatus.Waiting, 2), (waiting.Status, waiting.Segments.Count));
+        var closed = waiting.History[0].ExecutionId;
+        Assert.Contains(await host.SlotsAsync(runId), m => m.JobId == closed);
+
+        var rerun = await host.Operator.RerunAsync(closed, "alice", "redo");
+
+        Assert.Equal((AgentRerunOutcome.SegmentClosed, (Guid?)null), (rerun.Outcome, rerun.RerunId));
+        Assert.Empty(await host.Harness.Store.ListGovernanceRecordsAsync(new GovernanceRecordQuery { RunId = runId, Kind = GovernanceRecordKind.RerunRequested }));
+        Assert.Null(await host.Harness.Store.GetJobAsync(LineageIds.Rerun(closed)));
+    }
+
+    [Fact]
     public async Task AfterTheFirstSegmentIsPurged_GetRunReadsARunWhoseNewRootWaitsForASignal()
     {
         var host = new AgentTestHost(agentOptions: Segments<CollectorAgent>(1));
