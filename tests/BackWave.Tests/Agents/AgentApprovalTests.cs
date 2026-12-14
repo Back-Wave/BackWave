@@ -232,9 +232,11 @@ public sealed class AgentApprovalTests
         Assert.Single(await DecisionsAsync(host, runId));
         var request = Assert.Single(asked);
         Assert.Equal(
-            new AgentApproverRequest(runId, approval.ActionId, "payments.refund", approval.ActionHash, "ann", "ann", "ticket-9", request.Attributes),
-            request);
+            (runId, approval.ActionId, "payments.refund", approval.ActionHash, "ann", "ann", "ticket-9"),
+            (request.RunId, request.ActionId, request.Effect, request.ActionHash, request.Approver, request.Principal, request.Subject));
         Assert.Empty(request.Attributes);
+        Assert.Equal(approval.Parameters.GetRawText(), request.Parameters.GetRawText());
+        Assert.Equal(["payments.refund"], request.RequiredCapabilities);
 
         Assert.Equal(AgentApprovalResult.Posted, await host.Agents.ApproveAsync(runId, approval.ActionHash, "bob"));
         var run = await FinishAsync(host, runId);
