@@ -24,10 +24,9 @@ internal sealed partial class AgentSlotRunner
     /// action that recorded no outcome gets an OutcomeUnknown record. A slot that waits for an approval takes
     /// the answer that a slot of the action took before and no decision turned away, or asks the signal inbox:
     /// it takes the answer, times out, or holds until the answer or the deadline. The proposal is parsed and
-    /// evaluated, with the answer and its approver,
-    /// and the decision is recorded only while this attempt is live, the controls it read are current, and no
-    /// other action used its approval; when the controls moved, it reads them again and decides again, and
-    /// when the approval was used, it decides again without it. An allowed effect is dispatched with the
+    /// evaluated, with the answer and its approver, and the decision is recorded only while this attempt is
+    /// live, the controls it read are current, and no other action used its approval; when the controls moved,
+    /// it reads them again and decides again, and when the approval was used, it decides again without it. An allowed effect is dispatched with the
     /// action's idempotency key, its Outcome record is written even when the attempt is cancelled by then, its
     /// result is stored, and the output names the result. A denied effect is Unknown when an earlier attempt
     /// was allowed to dispatch it. A held effect pauses the run, so the lift runs this step again. An effect
@@ -172,10 +171,10 @@ internal sealed partial class AgentSlotRunner
 
     /// <summary>
     /// The answer to the approval <paramref name="wait"/> names: the one a slot of the action took before and
-    /// that is not in <paramref name="turnedAway"/>, else
-    /// the one this slot takes from the inbox, or Expired at the deadline. Null when the slot is done instead:
-    /// it holds, for a control or until the answer or the deadline, or the run ended. A drain that names this
-    /// slot makes its wait's successor due at once, so the run ends Drained there.
+    /// that is not in <paramref name="turnedAway"/>, else the one this slot takes from the inbox, or Expired at
+    /// the deadline. Null when the slot is done instead: it holds, for a control or until the answer or the
+    /// deadline, or the run ended. A drain that names this slot makes its wait's successor due at once, so the
+    /// run ends Drained there.
     /// </summary>
     private async ValueTask<ApprovalEvidence?> AnswerOfAsync(
         GovernedSlot slot, SlotWork.Govern govern, ApprovalWait wait, IReadOnlySet<Guid> turnedAway, CancellationToken cancellationToken)
