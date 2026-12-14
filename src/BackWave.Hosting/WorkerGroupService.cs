@@ -253,11 +253,19 @@ internal sealed class WorkerGroupService(
     // An exception filter that never matches: it records the fault and lets it unwind untouched, so its
     // type and stack reach the halt site exactly as they would with no filter at all.
     // </summary>
-    private bool NoteStoreFault(Exception fault)
+    private bool NoteStoreFault(Exception fault, CancellationToken cancellationToken)
     {
         _storeFault = fault;
+        _cutStoreFault = cancellationToken.IsCancellationRequested ? fault : null;
         return false;
     }
+
+    // <summary>
+    // The store fault raised after the stop cancelled the call that raised it. SqlClient reports a command
+    // cut short this way as a SqlException, not as an OperationCanceledException, so only the token tells
+    // it apart from a fault. Written and read on the pump loop alone.
+    // </summary>
+    private Exception? _cutStoreFault;
 
     // The retention sweeps whose last pass faulted. The group stays Degraded while any is here, so a
     // sweep that faults every pass shows on the health check even though the claims behind it succeed.
@@ -495,6 +503,11 @@ internal sealed class WorkerGroupService(
                     // own fault classifier gets a say in whether it is retryable. Rethrown to the single
                     // halt call site in ExecuteAsync, which stops this group exactly as it does today.
                     throw;
+                }
+                catch (Exception exception) when (
+                    exception is not OperationCanceledException && ReferenceEquals(exception, _cutStoreFault))
+                {
+                    throw new OperationCanceledException("The stop cut a store call short.", exception, stoppingToken);
                 }
                 catch (Exception exception) when (IsTransientStoreFault(exception))
                 {
@@ -937,7 +950,7 @@ internal sealed class WorkerGroupService(
                 {
                     reclaimed = await store.ExpireLeasesAsync(now, expire.MaxJobs, expire.Queues, expire.Disposition, stoppingToken).ConfigureAwait(false);
                 }
-                catch (Exception fault) when (NoteStoreFault(fault))
+                catch (Exception fault) when (NoteStoreFault(fault, stoppingToken))
                 {
                     throw;
                 }
@@ -954,7 +967,7 @@ internal sealed class WorkerGroupService(
                     purged = await store.PurgeTerminalAsync(
                         purge.StateClass, purge.TerminalBefore, purge.MaxJobs, stoppingToken).ConfigureAwait(false);
                 }
-                catch (Exception fault) when (NoteStoreFault(fault))
+                catch (Exception fault) when (NoteStoreFault(fault, stoppingToken))
                 {
                     throw;
                 }
@@ -967,7 +980,7 @@ internal sealed class WorkerGroupService(
                 {
                     schedules = await store.ListSchedulesAsync(stoppingToken).ConfigureAwait(false);
                 }
-                catch (Exception fault) when (NoteStoreFault(fault))
+                catch (Exception fault) when (NoteStoreFault(fault, stoppingToken))
                 {
                     throw;
                 }
@@ -983,7 +996,7 @@ internal sealed class WorkerGroupService(
                 {
                     minted = await store.MintDueAsync(mint.Decisions, stoppingToken).ConfigureAwait(false);
                 }
-                catch (Exception fault) when (NoteStoreFault(fault))
+                catch (Exception fault) when (NoteStoreFault(fault, stoppingToken))
                 {
                     throw;
                 }
@@ -1021,7 +1034,7 @@ internal sealed class WorkerGroupService(
                     results = await store.HeartbeatAsync(
                         heartbeat.WorkerId, heartbeat.JobIds, heartbeat.LeaseDuration, now, stoppingToken).ConfigureAwait(false);
                 }
-                catch (Exception fault) when (NoteStoreFault(fault))
+                catch (Exception fault) when (NoteStoreFault(fault, stoppingToken))
                 {
                     throw;
                 }
