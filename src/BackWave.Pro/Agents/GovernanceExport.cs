@@ -34,18 +34,21 @@ public sealed class GovernanceExportOptions
     /// <summary>The most records in one batch. Defaults to 100; the store may send fewer.</summary>
     public int BatchSize { get; set; } = 100;
 
-    /// <summary>How long the pump waits to claim again after an exporter has nothing new or fails. Defaults to 5 seconds.</summary>
+    /// <summary>
+    /// How long the pump waits to claim again after an exporter has nothing new or fails. Defaults to 5 seconds;
+    /// at most 1 hour.
+    /// </summary>
     public TimeSpan PollInterval { get; set; } = TimeSpan.FromSeconds(5);
 
     /// <summary>
     /// How long one batch may take. A batch that takes longer counts as failed, and the pump goes on without
-    /// waiting for it. Defaults to 30 seconds.
+    /// waiting for it. Defaults to 30 seconds; at most 1 hour.
     /// </summary>
     public TimeSpan Timeout { get; set; } = TimeSpan.FromSeconds(30);
 
     /// <summary>
     /// How long a claim holds an exporter, so only one process sends its batches at a time. It must be longer
-    /// than <see cref="Timeout"/>. Defaults to 2 minutes.
+    /// than <see cref="Timeout"/>. Defaults to 2 minutes; at most 1 day.
     /// </summary>
     public TimeSpan LeaseDuration { get; set; } = TimeSpan.FromMinutes(2);
 
@@ -59,8 +62,11 @@ public sealed class GovernanceExportOptions
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(BatchSize, 1, nameof(BatchSize));
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(PollInterval, TimeSpan.Zero, nameof(PollInterval));
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(PollInterval, MaxPollInterval, nameof(PollInterval));
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(Timeout, TimeSpan.Zero, nameof(Timeout));
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(Timeout, MaxTimeout, nameof(Timeout));
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(LeaseDuration, Timeout, nameof(LeaseDuration));
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(LeaseDuration, MaxLeaseDuration, nameof(LeaseDuration));
     }
 }
 
