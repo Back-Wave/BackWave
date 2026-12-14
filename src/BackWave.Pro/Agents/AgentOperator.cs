@@ -310,7 +310,8 @@ public sealed class AgentOperator
     /// <summary>
     /// Removes a governance audit exporter and its cursor, so the purge no longer keeps the records it has not
     /// exported. Remove it from <c>UseAgents</c> in every process first: a process that still runs it registers
-    /// it again with its next batch, and sends it every record that is left from the start.
+    /// it again with its next batch, and sends it every record that is left from the start. The sink must drop
+    /// the records it already holds by <see cref="GovernanceRecord.RecordId"/>.
     /// </summary>
     /// <param name="exporterId">The exporter.</param>
     /// <param name="actor">Who removes it.</param>

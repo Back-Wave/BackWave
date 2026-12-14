@@ -8,9 +8,10 @@ namespace BackWave.Pro.Agents;
 /// <summary>
 /// A sink for the governance audit trail, such as a SIEM or a write-once archive. Add it with
 /// <see cref="AgentsBuilder.AddAuditExporter{TExporter}"/>. BackWave sends it every record at least once, in
-/// ascending sequence, a batch at a time. A batch can arrive again after a crash, a timeout, or a lost lease, so
-/// store each record under its <see cref="GovernanceRecord.RecordId"/> and drop a record you already hold.
-/// It resolves from DI in a new scope for each batch.
+/// ascending sequence, a batch at a time. A batch can arrive again after a crash, a timeout, or a lost lease, and
+/// an exporter that an operator removed and a host adds again starts over and gets every kept record again. So
+/// the sink must de-duplicate by <see cref="GovernanceRecord.RecordId"/>: store each record under it and drop a
+/// record you already hold. It resolves from DI in a new scope for each batch.
 /// </summary>
 public interface IGovernanceAuditExporter
 {

@@ -362,7 +362,7 @@ A hold that keeps Governance Records from the retention purge, until one full re
 _Avoid_: Hold (the decision that an Agent Run waits)
 
 **Audit Exporter**:
-An app's sink for Governance Records, such as a SIEM. Every process that adds it sends it batches from one shared cursor, at least once, keyed by record id. The cursor stops below any record whose write is still open, and the retention purge keeps every record above it until an operator removes the exporter.
+An app's sink for Governance Records, such as a SIEM. Every process that adds it sends it batches from one shared cursor, at least once, so the sink de-duplicates by record id. An exporter removed and added again starts over from the first kept record. It gets a record's protected detail only when its registration opts in. The cursor stops below any record whose write is still open, and the retention purge keeps every record above it until an operator removes the exporter.
 _Avoid_: Transition Observer (which follows the Transition Log and dead-letters a delivery), Exporter (alone, for OpenTelemetry exporters)
 
 **Scope Attributes**:
