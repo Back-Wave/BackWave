@@ -223,11 +223,11 @@ public sealed class AgentGenerator : IIncrementalGenerator
         return sb.ToString();
     }
 
-    /// <summary>The string array value of the attribute's named argument, empty when it is not set.</summary>
+    /// <summary>The string array value of the attribute's named argument, empty when it is not set or is null.</summary>
     private static EquatableArray<string> Strings(AttributeData attribute, string argument)
     {
         var value = attribute.NamedArguments.FirstOrDefault(a => a.Key == argument).Value;
-        return value.Kind == TypedConstantKind.Array
+        return value is { Kind: TypedConstantKind.Array, IsNull: false }
             ? new EquatableArray<string>(value.Values.Select(v => v.Value as string ?? "").ToImmutableArray())
             : default;
     }
