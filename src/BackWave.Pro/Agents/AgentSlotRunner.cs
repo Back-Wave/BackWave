@@ -80,8 +80,8 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
                 .ConfigureAwait(false);
         }
 
-        var resumes = await HeldChainAsync(store, context.JobId, slot, parentOutput, cancellationToken).ConfigureAwait(false);
-        var rerun = resumes.FirstOrDefault(h => h.Slot.Reruns is not null);
+        var lineage = await LineageAsync(store, context.JobId, slot, cancellationToken).ConfigureAwait(false);
+        var rerun = lineage.Resumes.FirstOrDefault(h => h.Slot.Reruns is not null);
         JobRecord? rerunOf = null;
         if (rerun.Slot?.Reruns is [.., var of])
         {
@@ -116,12 +116,7 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
             };
             controls = await AgentControlSnapshot.For((IAgentControlStore)store).ReadAsync(clock, fresh: dueAt > clock.GetUtcNow(), cancellationToken)
                 .ConfigureAwait(false);
-            var passedThrough = slot.Parent is { } from
-                ? await PassedThroughAsync(store, from, parentOutput, cancellationToken).ConfigureAwait(false)
-                : [];
-            var action = (work as SlotWork.Govern)?.ActionId;
-            subject = AgentRuns.Subject(
-                seed, context.JobId, slot.Parent, passedThrough, action, await LineageAsync(store, resumes, action, cancellationToken).ConfigureAwait(false));
+            subject = AgentRuns.Subject(seed, context.JobId, lineage.Executions);
             var decision = AgentControlRules.Decide(ControlPoint.NodeStart, subject, controls.Active);
             if (AgentRuns.EndOf(decision) is { } end)
             {
@@ -132,6 +127,7 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
             }
             if (BudgetRules.Exceeded(agent.Limits, work, nodesBefore, seed.StartedAt, clock.GetUtcNow()) is { } exceeded)
             {
+                await ResolveRerunAsync(store, seed, workflowId, rerun.Id, rerunOf, ran: false, clock, cancellationToken).ConfigureAwait(false);
                 await EndAsync(
                     store, seed, rawSeed, tags, workflowId, context, new SlotOutput.Ended(RunEnd.LimitExceeded, [exceeded]) { Nodes = nodesBefore }, clock,
                     cancellationToken).ConfigureAwait(false);
@@ -469,27 +465,6 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
     }
 
     /// <summary>
-    /// The slots before <paramref name="parent"/> that the run passed through to reach it: while a slot only
-    /// passed the run through (<see cref="AgentRuns.PassesThrough"/>), the slot it continues from, back to the
-    /// node whose output the run goes on from.
-    /// </summary>
-    internal static async ValueTask<IReadOnlyList<Guid>> PassedThroughAsync(
-        IJobStore store, Guid parent, SlotOutput? parentOutput, CancellationToken cancellationToken)
-    {
-        var passedThrough = new List<Guid>();
-        var (slot, output) = (parent, parentOutput);
-        while (AgentRuns.PassesThrough(output)
-               && await store.GetJobAsync(slot, cancellationToken).ConfigureAwait(false) is { } job
-               && JsonSerializer.Deserialize(job.Payload.Span, AgentJson.Default.AgentSlot)!.Parent is { } before
-               && await store.GetJobAsync(before, cancellationToken).ConfigureAwait(false) is { } beforeJob)
-        {
-            passedThrough.Add(before);
-            (slot, output) = (before, await ReadOutputAsync(store, beforeJob, cancellationToken).ConfigureAwait(false));
-        }
-        return passedThrough;
-    }
-
-    /// <summary>
     /// Records how <paramref name="rerunOf"/>, the execution that rerun slot <paramref name="rerun"/> runs again,
     /// ended, and whether the node ran again. Nothing for a slot that neither is a rerun nor resumes a held one.
     /// </summary>
@@ -504,45 +479,26 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
         }
     }
 
-    /// <summary>
-    /// Slot <paramref name="id"/>, whose parent committed <paramref name="parentOutput"/>, and the slots whose work
-    /// it does: while its parent held the run before doing its work, that parent, nearest first.
-    /// </summary>
-    internal static async ValueTask<IReadOnlyList<(Guid Id, AgentSlot Slot)>> HeldChainAsync(
-        IJobStore store, Guid id, AgentSlot slot, SlotOutput? parentOutput, CancellationToken cancellationToken)
+    /// <summary>The lineage of slot <paramref name="id"/>, whose payload is <paramref name="slot"/>, read from the store one ancestor at a time.</summary>
+    internal static async ValueTask<SlotLineage> LineageAsync(IJobStore store, Guid id, AgentSlot slot, CancellationToken cancellationToken)
     {
-        var chain = new List<(Guid, AgentSlot)> { (id, slot) };
-        while (parentOutput is SlotOutput.Paused && slot.Parent is { } parent
-               && await store.GetJobAsync(parent, cancellationToken).ConfigureAwait(false) is { } heldJob)
+        var read = new Dictionary<Guid, RunSlot>();
+        while (true)
         {
-            slot = JsonSerializer.Deserialize(heldJob.Payload.Span, AgentJson.Default.AgentSlot)!;
-            chain.Add((parent, slot));
-            parentOutput = await ParentOutputAsync(store, slot, cancellationToken).ConfigureAwait(false);
+            switch (SlotLineage.Walk(id, slot, read))
+            {
+                case LineageWalk.Known known:
+                    return known.Lineage;
+                case LineageWalk.Needs { SlotId: var needed }:
+                    var job = await store.GetJobAsync(needed, cancellationToken).ConfigureAwait(false)
+                        ?? throw new InvalidOperationException($"Slot {id} continues from slot {needed}, which does not exist.");
+                    read.Add(needed, new RunSlot(
+                        job, JsonSerializer.Deserialize(job.Payload.Span, AgentJson.Default.AgentSlot)!,
+                        await ReadOutputAsync(store, job, cancellationToken).ConfigureAwait(false)));
+                    break;
+            }
         }
-        return chain;
     }
-
-    /// <summary>
-    /// The executions that the slots of <paramref name="held"/>, and the slots whose work the slot that proposed
-    /// <paramref name="action"/> does, run again, as <see cref="AgentRuns.Lineage"/> states them.
-    /// </summary>
-    internal static async ValueTask<IReadOnlyList<Guid>> LineageAsync(
-        IJobStore store, IReadOnlyList<(Guid Id, AgentSlot Slot)> held, Guid? action, CancellationToken cancellationToken)
-    {
-        IReadOnlyList<(Guid Id, AgentSlot Slot)> proposer = [];
-        if (action is { } id && await store.GetJobAsync(id, cancellationToken).ConfigureAwait(false) is { } proposerJob)
-        {
-            var slot = JsonSerializer.Deserialize(proposerJob.Payload.Span, AgentJson.Default.AgentSlot)!;
-            proposer = await HeldChainAsync(store, id, slot, await ParentOutputAsync(store, slot, cancellationToken).ConfigureAwait(false), cancellationToken)
-                .ConfigureAwait(false);
-        }
-        return AgentRuns.Lineage(held.Select(h => h.Slot), proposer.Select(p => p.Slot));
-    }
-
-    private static async ValueTask<SlotOutput?> ParentOutputAsync(IJobStore store, AgentSlot slot, CancellationToken cancellationToken)
-        => slot.Parent is { } parent && await store.GetJobAsync(parent, cancellationToken).ConfigureAwait(false) is { } parentJob
-            ? await ReadOutputAsync(store, parentJob, cancellationToken).ConfigureAwait(false)
-            : null;
 
     internal static async ValueTask<ReadOnlyMemory<byte>> ReadStateAsync(
         IStateBlobStore blobs, AgentSeed seed, Guid workflowId, StateAddress address, CancellationToken cancellationToken)

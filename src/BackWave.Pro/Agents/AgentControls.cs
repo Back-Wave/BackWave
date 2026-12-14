@@ -178,10 +178,9 @@ internal enum ControlPoint
 /// <summary>The facts of a run that controls match on.</summary>
 /// <param name="RunId">The run.</param>
 /// <param name="Execution">The slot deciding, or null before the run has one.</param>
-/// <param name="Parent">The slot the deciding slot continues from, or null.</param>
-/// <param name="PassedThrough">
-/// When the parent only passed the run through (<see cref="AgentRuns.PassesThrough"/>), the slots before it
-/// that the run passed through, back to the node whose output the run goes on from. Empty otherwise.
+/// <param name="Executions">
+/// The node executions the deciding slot stands for, as <see cref="SlotLineage.Executions"/> states them. Every
+/// execution control on one of them applies to the slot, whatever its verb. Empty before the run has a slot.
 /// </param>
 /// <param name="Deployment">The deployment the run started in.</param>
 /// <param name="Definition">The agent definition.</param>
@@ -189,24 +188,11 @@ internal enum ControlPoint
 /// <param name="Capabilities">The capabilities the run is indexed under.</param>
 /// <param name="StartEpoch">The control epoch at the run's start.</param>
 internal sealed record ControlSubject(
-    Guid RunId, Guid? Execution, Guid? Parent, IReadOnlyCollection<Guid> PassedThrough, string Deployment, string Definition,
+    Guid RunId, Guid? Execution, IReadOnlySet<Guid> Executions, string Deployment, string Definition,
     IReadOnlyDictionary<string, string> Attributes, IReadOnlyCollection<string> Capabilities, long StartEpoch)
 {
-    /// <summary>
-    /// The action, the execution that proposed it, whose governed effect the deciding slot decides, or null.
-    /// Every execution control on it applies to every slot that decides its effect.
-    /// </summary>
-    public Guid? Action { get; init; }
-
     /// <summary>For a child run, the runs above it, the first run first and its parent last; empty otherwise.</summary>
     public IReadOnlyList<Delegator> Chain { get; init; } = [];
-
-    /// <summary>
-    /// The executions that the deciding slot runs again as a rerun, and those that the action's slot runs again.
-    /// A rerun takes the place of the execution it runs again, so every execution control on one of them applies
-    /// to the deciding slot, whatever its verb.
-    /// </summary>
-    public IReadOnlyCollection<Guid> Lineage { get; init; } = [];
 }
 
 /// <summary>The level names a <see cref="ControlScopeKind.Level"/> control row stores.</summary>
@@ -236,12 +222,10 @@ internal static class AgentControlRules
     /// mode is the most restrictive of every row that applies there: Cancel, then Quarantine, Disable, Drain,
     /// and Proceed. A row other than a drain that applies to a run above a child run applies to the child too,
     /// and an execution row applies to it when it names the start slot of the child below that run or the slot
-    /// that waits after it.
-    /// A drain refuses a start but never a child start, and ends a running run only at the run or execution
-    /// level; an execution drain lets that execution run and ends the run at the slot after it, past the slots
-    /// that only passed the run through. An execution disable or quarantine holds the run at that
-    /// execution and past those slots too, and every execution control on an action applies to each slot that
-    /// decides its effect. A capability is revoked by a revoke, by a disable or quarantine of the capability,
+    /// that waits after it. A drain refuses a start but never a child start, and ends a running run only at the run
+    /// or execution level. An execution control applies to every slot that stands for the execution it names
+    /// (<see cref="SlotLineage.Executions"/>), except that an execution drain lets the slot it names run, and ends
+    /// the run at the slots that stand for that execution after it. A capability is revoked by a revoke, by a disable or quarantine of the capability,
     /// and by a drain of the capability for runs that started after it, and an effect checks the capability it
     /// needs against that set. A revoke never changes the mode. The order and repeats of the rows change nothing.
     /// </summary>
@@ -288,8 +272,8 @@ internal static class AgentControlRules
     /// of its own with the same value, so an attribute row matches it only when it matches the child too.
     /// </summary>
     private static ControlSubject Above(ControlSubject child, Delegator above) => new(
-        above.RunId, LineageIds.Derive(above.Execution, LineageIds.Next), above.Execution, [], above.Deployment, above.Definition, child.Attributes,
-        above.Capabilities, above.StartEpoch);
+        above.RunId, LineageIds.Derive(above.Execution, LineageIds.Next), new HashSet<Guid> { LineageIds.Derive(above.Execution, LineageIds.Next), above.Execution },
+        above.Deployment, above.Definition, child.Attributes, above.Capabilities, above.StartEpoch);
 
     /// <summary>The mode one row sets for the subject at the point, and the capability it revokes, if any.</summary>
     private static (AgentControlMode Mode, string? Revokes) Effect(ControlPoint point, ControlSubject subject, ControlRow row)
@@ -357,11 +341,7 @@ internal static class AgentControlRules
         ControlScopeKind.Attribute => subject.Attributes.TryGetValue(row.ScopeKey, out var value) && value == row.ScopeValue,
         _ => row.ScopeKey switch
         {
-            ControlLevels.Execution => row.ScopeValue == subject.Execution?.ToString("D") || row.ScopeValue == subject.Parent?.ToString("D")
-                || row.ScopeValue == subject.Action?.ToString("D")
-                || subject.Lineage.Any(execution => row.ScopeValue == execution.ToString("D"))
-                || (row.Verb is ControlVerb.Drain or ControlVerb.Disable or ControlVerb.Quarantine
-                    && subject.PassedThrough.Any(slot => row.ScopeValue == slot.ToString("D"))),
+            ControlLevels.Execution => Guid.TryParse(row.ScopeValue, out var execution) && subject.Executions.Contains(execution),
             ControlLevels.Run => row.ScopeValue == subject.RunId.ToString("D"),
             ControlLevels.Deployment => row.ScopeValue == subject.Deployment,
             ControlLevels.Definition => row.ScopeValue == subject.Definition,

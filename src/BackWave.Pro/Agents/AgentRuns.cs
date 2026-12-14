@@ -196,18 +196,6 @@ internal static class AgentRuns
     public static bool PassesThrough(SlotOutput? output)
         => output is SlotOutput.Held or SlotOutput.Released or SlotOutput.Paused or SlotOutput.AwaitingApproval;
 
-    /// <summary>
-    /// The action whose governed effect the slot after <paramref name="parent"/> decides, from the parent's
-    /// committed <paramref name="parentOutput"/>, or null when that slot decides no effect.
-    /// </summary>
-    public static Guid? ActionOf(Guid? parent, SlotOutput? parentOutput) => parentOutput switch
-    {
-        SlotOutput.Proposed => parent,
-        SlotOutput.AwaitingApproval asked => asked.ActionId,
-        SlotOutput.Paused paused => ActionOf(paused.From, paused.Resume),
-        _ => null,
-    };
-
     /// <summary>True when a slot's committed output carries the run on to the slot it appended.</summary>
     public static bool CarriesTheRunOn(SlotOutput? output)
         => output is SlotOutput.Continued or SlotOutput.FannedOut or SlotOutput.Delayed or SlotOutput.Forked or SlotOutput.Released
@@ -297,41 +285,14 @@ internal static class AgentRuns
         ];
 
     /// <summary>
-    /// The facts the controls match <paramref name="seed"/>'s run on, at <paramref name="execution"/>, which
-    /// continues from <paramref name="parent"/> and, before it, <paramref name="passedThrough"/>, and decides the
-    /// effect of <paramref name="action"/>, if any, and runs <paramref name="lineage"/> again.
+    /// The facts the controls match <paramref name="seed"/>'s run on, at slot <paramref name="execution"/>, which
+    /// stands for <paramref name="executions"/>.
     /// </summary>
-    public static ControlSubject Subject(
-        AgentSeed seed, Guid? execution, Guid? parent, IReadOnlyCollection<Guid>? passedThrough = null, Guid? action = null,
-        IReadOnlyCollection<Guid>? lineage = null)
-        => new(seed.RunId, execution, parent, passedThrough ?? [], seed.Deployment, seed.Definition, seed.Attributes, seed.Capabilities, seed.StartEpoch)
+    public static ControlSubject Subject(AgentSeed seed, Guid? execution, IReadOnlySet<Guid>? executions = null)
+        => new(seed.RunId, execution, executions ?? new HashSet<Guid>(), seed.Deployment, seed.Definition, seed.Attributes, seed.Capabilities, seed.StartEpoch)
         {
-            Action = action,
             Chain = seed.Chain,
-            Lineage = lineage ?? [],
         };
-
-    /// <summary>
-    /// The executions that the deciding slot runs again as a rerun: those of each slot of <paramref name="held"/>,
-    /// the deciding slot and the held slots whose work it resumes, and of each slot of <paramref name="proposer"/>,
-    /// the same for the slot that proposed the effect it decides.
-    /// </summary>
-    public static IReadOnlyList<Guid> Lineage(IEnumerable<AgentSlot> held, IEnumerable<AgentSlot> proposer)
-        => [.. held.Concat(proposer).SelectMany(slot => slot.Reruns ?? [])];
-
-    /// <summary>
-    /// The slots of <paramref name="slot"/>'s run whose work it does: itself and, while its parent held the run
-    /// before doing its work, that parent, nearest first, as <see cref="AgentSlotRunner.HeldChainAsync"/> reads them.
-    /// </summary>
-    private static IEnumerable<AgentSlot> HeldChain(IReadOnlyDictionary<Guid, RunSlot> slots, RunSlot slot)
-    {
-        yield return slot.Payload;
-        while (slot.Payload.Parent is { } parent && slots.TryGetValue(parent, out var held) && held.Output is SlotOutput.Paused)
-        {
-            slot = held;
-            yield return slot.Payload;
-        }
-    }
 
     /// <summary>The Keyed Tags every slot of the run carries: its scope attributes, for display only.</summary>
     public static JobTags Tags(AgentSeed seed) => JobTags.From(seed.Attributes.Select(pair => JobTag.Keyed(pair.Key, pair.Value)));
@@ -465,11 +426,7 @@ internal static class AgentRuns
         if (wait is { Reason: AgentWaitReason.Signal or AgentWaitReason.Approval or AgentWaitReason.Child }
             && AgentControlRules.HoldOf(
                 ControlPoint.NodeStart,
-                Subject(
-                    seed, last.JobId, current.Payload.Parent, PassedThrough(slots, current.Payload.Parent), (work as SlotWork.Govern)?.ActionId,
-                    Lineage(
-                        HeldChain(slots, current),
-                        work is SlotWork.Govern { ActionId: var action } && slots.TryGetValue(action, out var proposer) ? HeldChain(slots, proposer) : [])),
+                Subject(seed, last.JobId, LineageOf(last.JobId, current.Payload, slots).Executions),
                 active)
                 is { } hold)
         {
@@ -499,21 +456,11 @@ internal static class AgentRuns
         },
         null);
 
-    /// <summary>
-    /// The slots before <paramref name="parent"/> that the run passed through to reach it, as
-    /// <see cref="AgentSlotRunner.PassedThroughAsync"/> reads them from the store.
-    /// </summary>
-    private static List<Guid> PassedThrough(IReadOnlyDictionary<Guid, RunSlot> slots, Guid? parent)
-    {
-        var passedThrough = new List<Guid>();
-        var slot = parent is { } from ? slots[from] : null;
-        while (slot is { Payload.Parent: { } before } && PassesThrough(slot.Output) && slots.TryGetValue(before, out var beforeSlot))
-        {
-            passedThrough.Add(before);
-            slot = beforeSlot;
-        }
-        return passedThrough;
-    }
+    /// <summary>The lineage of slot <paramref name="id"/> from every committed slot of its run.</summary>
+    private static SlotLineage LineageOf(Guid id, AgentSlot slot, IReadOnlyDictionary<Guid, RunSlot> slots)
+        => SlotLineage.Walk(id, slot, slots) is LineageWalk.Known known
+            ? known.Lineage
+            : throw new InvalidOperationException($"Slot {id} continues from a slot that its run does not hold.");
 }
 
 /// <summary>One slot of a run as committed: its job, its payload, and its output when it succeeded with one.</summary>
