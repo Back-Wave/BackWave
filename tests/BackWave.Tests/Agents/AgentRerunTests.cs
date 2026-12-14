@@ -1,6 +1,7 @@
 using BackWave.Operations;
 using BackWave.Pro.Agents;
 using BackWave.Storage;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace BackWave.Tests.Agents;
 
@@ -527,6 +528,30 @@ public sealed class AgentRerunTests
         Assert.Equal(JobState.Cancelled, (await JobAsync(host, result.RerunId.Value)).State);
         Assert.Equal(AgentRunStatus.Cancelled, (await host.Agents.GetRunAsync(runId))!.Status);
         Assert.Equal(0, RunsOf(host, "Finish"));
+    }
+
+    [Fact]
+    public async Task AnOperatorHostThatDoesNotRegisterTheAgent_Throws_AndChangesNothing()
+    {
+        var host = Host();
+        host.Gate.HonorTheToken();
+        var (runId, root) = await StartAsync(host);
+        var services = new ServiceCollection();
+        services.UseAgents(agents =>
+        {
+            AgentTestHost.AllowEverything(agents.Controls);
+            agents.Add<CamelAgent>(o => o.Json(CamelTestJson.Default));
+        });
+        var elsewhere = new BackWaveOperator(host.Harness.Store, host.Harness.Client.Clock).Agents(services.BuildServiceProvider());
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => elsewhere.RerunAsync(root, Actor, "stuck").AsTask());
+        Assert.Single(await host.SlotsAsync(runId));
+        Assert.False((await JobAsync(host, root)).CancelRequested);
+        Assert.Empty(await RecordsAsync(host, runId, GovernanceRecordKind.RerunRequested));
+
+        await host.Operator.RerunAsync(root, Actor, "stuck");
+        await Assert.ThrowsAsync<InvalidOperationException>(() => elsewhere.RerunAsync(root, "bob", "still stuck").AsTask());
+        Assert.DoesNotContain(await RecordsAsync(host, runId, GovernanceRecordKind.RerunRequested), r => r.Actor == "bob");
     }
 
     [Fact]
