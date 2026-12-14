@@ -186,6 +186,9 @@ internal abstract class ForwardingStore<TInner>(TInner inner)
     public virtual ValueTask<SignalDenyResult> DenySignalAsync(Guid workflowId, Guid slotId, Guid signalId, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
         => Call(nameof(DenySignalAsync), [workflowId, slotId, signalId, now, transaction], () => Inner.DenySignalAsync(workflowId, slotId, signalId, now, transaction, cancellationToken));
 
+    public virtual ValueTask<int> ExpireSignalsAsync(Guid runId, string waitKey, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+        => Call(nameof(ExpireSignalsAsync), [runId, waitKey, now, transaction], () => Inner.ExpireSignalsAsync(runId, waitKey, now, transaction, cancellationToken));
+
     public virtual ValueTask<IReadOnlyList<RunHold>> FindControlHoldsAsync(Guid controlId, DateTimeOffset now, Guid? after, int limit, CancellationToken cancellationToken = default)
         => Call(nameof(FindControlHoldsAsync), [controlId, now, after, limit], () => Inner.FindControlHoldsAsync(controlId, now, after, limit, cancellationToken));
 

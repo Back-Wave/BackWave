@@ -71,6 +71,12 @@ public sealed class SignalInboxConformanceGateTests
         IgnoresTheCallersTransactionForADenial,
         CountsADeniedSignalTowardTheCap,
         ClaimsADeniedSignalForAnotherSlot,
+        ExpiresNothing,
+        ExpiresAClaimedSignal,
+        ExpiresEveryKey,
+        ExpiresTheKeyInEveryRun,
+        MovesAnEarlierExpiry,
+        IgnoresTheCallersTransactionForAnExpiry,
     }
 
     private static readonly Dictionary<string, Func<ConformanceSuite, Task>> Clauses = new()
@@ -109,6 +115,8 @@ public sealed class SignalInboxConformanceGateTests
         ["denial cap"] = s => s.Clause_5_17_SignalInbox_ADeniedSignal_DoesNotCountTowardTheCap(),
         ["denial stays"] = s => s.Clause_5_17_SignalInbox_ADeniedSignal_IsNeverClaimedByAnotherSlot(),
         ["denial hold"] = s => s.Clause_5_17_SignalInbox_AHoldAfterADenial_PassesTheConsumedClaim_NotTheDeniedOne(),
+        ["expiry of a key"] = s => s.Clause_5_17_SignalInbox_AnExpiry_EndsOnlyTheUnclaimedSignalsOfItsRunOnItsKey(),
+        ["expiry transaction"] = s => s.Clause_5_17_SignalInbox_AnExpiryCommitsAndRollsBackWithTheCallersTransaction(),
     };
 
     public static TheoryData<Fault, string> PlantedFaults => new()
@@ -169,6 +177,12 @@ public sealed class SignalInboxConformanceGateTests
         { Fault.IgnoresTheCallersTransactionForADenial, "denial transaction" },
         { Fault.CountsADeniedSignalTowardTheCap, "denial cap" },
         { Fault.ClaimsADeniedSignalForAnotherSlot, "denial stays" },
+        { Fault.ExpiresNothing, "expiry of a key" },
+        { Fault.ExpiresAClaimedSignal, "expiry of a key" },
+        { Fault.ExpiresEveryKey, "expiry of a key" },
+        { Fault.ExpiresTheKeyInEveryRun, "expiry of a key" },
+        { Fault.MovesAnEarlierExpiry, "expiry of a key" },
+        { Fault.IgnoresTheCallersTransactionForAnExpiry, "expiry transaction" },
     };
 
     public static TheoryData<string> EveryClause => [.. Clauses.Keys];
@@ -303,6 +317,8 @@ public sealed class SignalInboxConformanceGateTests
         private readonly HashSet<Guid> _workflowIds = [];
         private readonly List<(Guid WorkflowId, Guid Successor)> _controlHoldSuccessors = [];
         private readonly HashSet<Guid> _timedOut = [];
+        private readonly HashSet<Guid> _signalWorkflows = [];
+        private readonly Dictionary<Guid, DateTimeOffset?> _expiryShown = [];
         private bool _purged;
         private readonly TaskCompletionSource _twoRacersRead = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private int _racersThatRead;
@@ -315,6 +331,10 @@ public sealed class SignalInboxConformanceGateTests
             SignalPost signal, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
         {
             var inner = (transaction as PlantedTransaction)?.Inner ?? transaction;
+            lock (_shadowSignals)
+            {
+                _signalWorkflows.Add(signal.WorkflowId);
+            }
             switch (fault)
             {
                 case Fault.KeysTheRunOnTheWorkflow:
@@ -551,6 +571,56 @@ public sealed class SignalInboxConformanceGateTests
             };
         }
 
+        public async ValueTask<int> ExpireSignalsAsync(
+            Guid runId, string waitKey, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+        {
+            var inner = (transaction as PlantedTransaction)?.Inner ?? transaction;
+            List<InboxSignal> stored = [];
+            List<Guid> workflowIds;
+            lock (_shadowSignals)
+            {
+                workflowIds = [.. _signalWorkflows];
+            }
+            foreach (var workflowId in workflowIds)
+            {
+                stored.AddRange(await memory.ListSignalsAsync(workflowId, cancellationToken));
+            }
+            var ofKey = stored.Where(s => s.RunId == runId && s.WaitKey == waitKey).ToList();
+            switch (fault)
+            {
+                case Fault.ExpiresNothing:
+                    return ofKey.Count(s => s.ConsumedBy is null && (s.ExpiresAt is not { } expiry || expiry > now));
+                case Fault.IgnoresTheCallersTransactionForAnExpiry:
+                    return await memory.ExpireSignalsAsync(runId, waitKey, now, cancellationToken: cancellationToken);
+                case Fault.ExpiresEveryKey:
+                    var expired = 0;
+                    foreach (var key in stored.Where(s => s.RunId == runId).Select(s => s.WaitKey).Distinct())
+                    {
+                        expired += await memory.ExpireSignalsAsync(runId, key, now, inner, cancellationToken);
+                    }
+                    return expired;
+                case Fault.ExpiresTheKeyInEveryRun:
+                    var inEveryRun = 0;
+                    foreach (var run in stored.Where(s => s.WaitKey == waitKey).Select(s => s.RunId).Distinct())
+                    {
+                        inEveryRun += await memory.ExpireSignalsAsync(run, waitKey, now, inner, cancellationToken);
+                    }
+                    return inEveryRun;
+            }
+            lock (_shadowSignals)
+            {
+                foreach (var signal in ofKey)
+                {
+                    if (fault == Fault.ExpiresAClaimedSignal && signal.ConsumedBy is not null
+                        || fault == Fault.MovesAnEarlierExpiry && signal.ExpiresAt <= now)
+                    {
+                        _expiryShown[signal.SignalId] = now;
+                    }
+                }
+            }
+            return await memory.ExpireSignalsAsync(runId, waitKey, now, inner, cancellationToken);
+        }
+
         private async ValueTask<InboxSignal?> DeniedClaimAsync(Guid workflowId, Guid slotId, CancellationToken cancellationToken)
             => (await memory.ListSignalsAsync(workflowId, cancellationToken))
                 .FirstOrDefault(s => s.ConsumedBy == slotId && s.Disposition == SignalDisposition.Denied);
@@ -615,6 +685,7 @@ public sealed class SignalInboxConformanceGateTests
                         : s.ConsumedBy is { } by && _claimsKeptBySuccessor.TryGetValue(by, out var slot) ? s with { ConsumedBy = slot }
                         : s)];
                 }
+                signals = [.. signals.Select(s => _expiryShown.TryGetValue(s.SignalId, out var shown) ? s with { ExpiresAt = shown } : s)];
                 return [.. signals, .. _shadowSignals.Where(s => s.WorkflowId == workflowId)];
             }
         }

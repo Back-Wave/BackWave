@@ -950,6 +950,10 @@ public sealed class AgentHoldTests
             CancellationToken cancellationToken = default)
             => inner.DenySignalAsync(workflowId, slotId, signalId, now, transaction, cancellationToken);
 
+        public ValueTask<int> ExpireSignalsAsync(
+            Guid runId, string waitKey, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            => inner.ExpireSignalsAsync(runId, waitKey, now, transaction, cancellationToken);
+
         public ValueTask<IReadOnlyList<InboxSignal>> ListSignalsAsync(Guid workflowId, CancellationToken cancellationToken = default)
             => inner.ListSignalsAsync(workflowId, cancellationToken);
 

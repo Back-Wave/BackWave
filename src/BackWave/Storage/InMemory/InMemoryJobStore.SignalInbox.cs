@@ -325,6 +325,11 @@ public sealed partial class InMemoryJobStore : ISignalInboxStore
     private void ApplyPendingDenialLocked(PendingDenial pending) => DenyLocked(pending.WorkflowId, pending.SignalId);
 
     /// <inheritdoc/>
+    public ValueTask<int> ExpireSignalsAsync(
+        Guid runId, string waitKey, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+        => throw new NotImplementedException();
+
+    /// <inheritdoc/>
     public ValueTask<IReadOnlyList<RunHold>> FindControlHoldsAsync(
         Guid controlId, DateTimeOffset now, Guid? after, int limit, CancellationToken cancellationToken = default)
     {

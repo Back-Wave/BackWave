@@ -165,6 +165,35 @@ public interface ISignalInboxStore
         CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// Ends the signals on a wait key that no slot will take: expires, at <paramref name="now"/>, every signal
+    /// of run <paramref name="runId"/> on <paramref name="waitKey"/>, in every workflow of the run, that no slot
+    /// claimed and that has not expired at <paramref name="now"/>. It runs in one transaction of its own unless
+    /// <paramref name="transaction"/> is supplied, under the run's inbox row. An expired signal is never
+    /// claimed, does not count toward <see cref="StoreBounds.MaxPendingSignalsPerRun"/>, and a post with its
+    /// dedupe key stores a new signal in its place. A claimed signal, a signal on another key or of another run,
+    /// and a signal that expired before stay as they are, and nothing is woken.
+    /// </summary>
+    /// <param name="runId">The run.</param>
+    /// <param name="waitKey">The wait key whose unclaimed signals expire.</param>
+    /// <param name="now">The instant of the expiry.</param>
+    /// <param name="transaction">
+    /// Optional. When supplied, the expiry commits or rolls back with the caller's transaction, and the result
+    /// is provisional. A store whose <see cref="IJobStore.SupportsTransactionalEnqueue"/> is <c>false</c>
+    /// rejects a non-null transaction.
+    /// </param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>How many signals this call expired: 0 when none was pending.</returns>
+    /// <exception cref="ArgumentException">
+    /// The wait key is empty or longer than <see cref="InboxSignal.MaxKeyLength"/>, or
+    /// <paramref name="transaction"/> is not a transaction of this store.
+    /// </exception>
+    /// <exception cref="NotSupportedException">
+    /// A <paramref name="transaction"/> was supplied to a store that does not support transactional writes.
+    /// </exception>
+    ValueTask<int> ExpireSignalsAsync(
+        Guid runId, string waitKey, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// Reads one page of the holds that <paramref name="controlId"/> wrote, in every workflow, whose successor
     /// still waits: it is Scheduled or AwaitingParent and due after <paramref name="now"/>. The page is in a
     /// total order on the deciding slot's id that the store defines and keeps the same across pages.
