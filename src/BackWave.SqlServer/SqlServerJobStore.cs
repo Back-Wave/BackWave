@@ -811,7 +811,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         var (sql, configure) = outcome switch
         {
             JobOutcome.Success =>
-                ("state = 3, lease_owner = NULL, lease_expiry = NULL, terminal_at = @now"
+                ("state = 3, lease_owner = NULL, lease_expiry = NULL, cancel_requested = 0, terminal_at = @now"
                  + (writeOutput ? ", output = @output" : string.Empty),
                     (Action<SqlCommand>)(command =>
                     {
@@ -848,7 +848,8 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
                  "terminal_at = @now, terminal_cause = @cause",
                     command => command.Parameters.AddWithValue("cause", cancelled.Cause)),
             JobOutcome.Unroutable unroutable =>
-                ("state = 6, lease_owner = NULL, lease_expiry = NULL, terminal_at = @now, terminal_cause = @cause",
+                ("state = 6, lease_owner = NULL, lease_expiry = NULL, cancel_requested = 0, terminal_at = @now, " +
+                 "terminal_cause = @cause",
                     command => command.Parameters.AddWithValue("cause", unroutable.Reason)),
             _ => throw new ArgumentOutOfRangeException(nameof(outcome)),
         };
@@ -994,7 +995,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         // longer live simply fails to join and changes nothing (StaleLease). The fenced rows go into
         // @batch under UPDLOCK, so they hold only U locks until the UPDATE. The UPDATE returns each
         // applied row via OUTPUT, keyed by job id. due_time moves only for a retry row (COALESCE keeps
-        // it for everyone else); cancel_requested clears only for a Cancelled row (CASE).
+        // it for everyone else); cancel_requested clears on every row, since the lease ends.
         // terminal_at/terminal_cause carry per-row (null for a retry). retry_cause records a
         // handler-failure retry and is left alone on every terminal row. A Failure row whose job has
         // cancel_requested set, read under the same UPDLOCK as the fence, enters @batch as Cancelled.
@@ -1040,7 +1041,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
                 terminal_at = d.terminal_at,
                 terminal_cause = d.cause,
                 due_time = COALESCE(d.due, j.due_time),
-                cancel_requested = CASE WHEN d.state = 4 THEN 0 ELSE j.cancel_requested END,
+                cancel_requested = 0,
                 retry_cause = CASE WHEN d.state = 0 THEN 1 ELSE j.retry_cause END
             OUTPUT inserted.job_id, inserted.state
             FROM @batch d
