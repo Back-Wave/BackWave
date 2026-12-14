@@ -132,9 +132,11 @@ public abstract partial class ConformanceSuite
 
     /// <summary>
     /// Certifies the export lease. While one worker's lease is live, another worker's claim is not acquired and
-    /// its report is refused. The lease is dead at its expiry instant: another worker then claims the same records,
-    /// because the first never reported them, and the first worker's late report is refused. A report on an
-    /// exporter that was never claimed names it unknown. The exporter reads back with its cursor and its lease.
+    /// its report is refused. The holder's claim renews the lease from its own instant. A lease is dead at its
+    /// expiry instant: the holder's own report then is refused even when no one took the exporter over, another
+    /// worker claims the same records, because the first never reported them, and the first worker's late report
+    /// is refused. A report on an exporter that was never claimed names it unknown. A lease that is not positive
+    /// throws. The exporter reads back with its cursor and its lease.
     /// </summary>
     [Fact]
     public async Task Clause_5_19_GovernanceAudit_TheExportClaim_IsLeased_AndOnlyItsHolderMovesTheCursor()
@@ -145,6 +147,8 @@ public abstract partial class ConformanceSuite
             return;
         }
         await audit.AppendGovernanceRecordsAsync([AuditRecord(), AuditRecord(), AuditRecord()], T0);
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(async () => await audit.ClaimGovernanceExportAsync(
+            new GovernanceExportClaimRequest("siem", "w1", 2, TimeSpan.Zero, T0)));
 
         var first = await ClaimExportAsync(audit, "siem", T0, "w1");
         Assert.True(first.Acquired);
@@ -158,7 +162,16 @@ public abstract partial class ConformanceSuite
             await audit.ReportGovernanceExportAsync("siem", "w2", first.Records[^1].Sequence, T0.AddSeconds(1)));
         Assert.Equal(0, await ExportCursorAsync(audit, "siem"));
 
-        var expiry = T0 + ExportLease;
+        var renewedAt = T0.AddSeconds(10);
+        Assert.True((await ClaimExportAsync(audit, "siem", renewedAt, "w1")).Acquired);
+        Assert.False((await ClaimExportAsync(audit, "siem", T0 + ExportLease, "w2")).Acquired);
+
+        var expiry = renewedAt + ExportLease;
+        Assert.Equal(
+            GovernanceExportReportResult.FenceRejected,
+            await audit.ReportGovernanceExportAsync("siem", "w1", first.Records[^1].Sequence, expiry));
+        Assert.Equal(0, await ExportCursorAsync(audit, "siem"));
+
         var takeover = await ClaimExportAsync(audit, "siem", expiry, "w2");
         Assert.True(takeover.Acquired);
         Assert.Equal(first.Records.Select(r => r.Record.RecordId), takeover.Records.Select(r => r.Record.RecordId));
@@ -181,7 +194,9 @@ public abstract partial class ConformanceSuite
     /// Certifies that only a report moves the export cursor. A batch that is never reported, as when the sink
     /// fails, is claimed again from the same cursor. After the report, the next claim resumes after the batch. A
     /// report of an earlier sequence never moves the cursor back. A batch below 1 throws, and a larger one than
-    /// <see cref="StoreBounds.MaxMonitorPageSize"/> is clamped.
+    /// <see cref="StoreBounds.MaxMonitorPageSize"/> is clamped. An exporter id up to
+    /// <see cref="StoreBounds.MaxGovernanceTextLength"/> characters is kept whole, and a longer one throws. The
+    /// exporters list by id, ordinally.
     /// </summary>
     [Fact]
     public async Task Clause_5_19_GovernanceAudit_AnUnreportedBatch_HoldsTheCursor_AndTheNextClaimResumesFromIt()
@@ -215,6 +230,12 @@ public abstract partial class ConformanceSuite
         await Assert.ThrowsAsync<ArgumentOutOfRangeException>(async () => await ClaimExportAsync(audit, "siem", T0.AddSeconds(3), maxRecords: 0));
         await audit.AppendGovernanceRecordsAsync([.. Enumerable.Range(0, store.Bounds.MaxMonitorPageSize + 1).Select(_ => AuditRecord())], T0);
         Assert.Equal(store.Bounds.MaxMonitorPageSize, (await ClaimExportAsync(audit, "archive", T0, maxRecords: int.MaxValue)).Records.Count);
+
+        var longest = new string('x', store.Bounds.MaxGovernanceTextLength);
+        await Assert.ThrowsAnyAsync<ArgumentException>(async () => await ClaimExportAsync(audit, longest + "y", T0));
+        Assert.True((await ClaimExportAsync(audit, longest, T0)).Acquired);
+        Assert.True((await ClaimExportAsync(audit, "Zeta", T0)).Acquired);
+        Assert.Equal(["Zeta", "archive", "siem", longest], (await audit.ListGovernanceExportersAsync()).Select(e => e.ExporterId));
     }
 
     /// <summary>
