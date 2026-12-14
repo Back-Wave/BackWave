@@ -390,6 +390,50 @@ public sealed class AgentSegmentTests
     }
 
     [Fact]
+    public async Task ARepeatOfAnAnswerTakenInAPurgedSegment_IsTooLate_AndItsKeyStillBlocksASecondSignal()
+    {
+        var host = new AgentTestHost(
+            governance: g => g
+                .Effect<IssueRefund, RefundReceipt, RefundHandler>()
+                .Policy<IssueRefund>(
+                    "refund-limit",
+                    r => r.Effect.Amount <= 100m || r.Approver is not null ? PolicyDecision.Allow : PolicyDecision.RequireApproval("over 100")),
+            agentOptions: Segments<RefundAgent>(1));
+        var runId = await host.Agents.StartAsync<RefundAgent, RefundState>(new RefundState("order-7", 500m, Rounds: 2));
+        await host.DrainAsync();
+        var first = (await host.Agents.GetRunAsync(runId))!.Wait!.Approval!;
+        Assert.Equal(AgentApprovalResult.Posted, await host.Agents.ApproveAsync(runId, first.ActionHash, "bob"));
+        Assert.Equal(AgentApprovalResult.AlreadyPresent, await host.Agents.ApproveAsync(runId, first.ActionHash, "bob"));
+        await host.DrainAsync();
+        var waiting = (await host.Agents.GetRunAsync(runId))!;
+        Assert.NotEqual(first.ActionHash, waiting.Wait!.Approval!.ActionHash);
+        var inbox = (ISignalInboxStore)host.Harness.Store;
+        var taken = Assert.Single(await inbox.ListRunSignalsAsync(runId, $"approval:{first.ActionHash}"));
+
+        await PurgeEndedSegmentsAsync(host);
+
+        Assert.Null(await host.Harness.Store.GetWorkflowAsync(taken.WorkflowId));
+        Assert.Empty(await inbox.ListRunSignalsAsync(runId, taken.WaitKey));
+        Assert.Equal(AgentApprovalResult.TooLate, await host.Agents.ApproveAsync(runId, first.ActionHash, "bob"));
+        Assert.Equal(AgentApprovalResult.TooLate, await host.Agents.RejectAsync(runId, first.ActionHash, "bob", "no"));
+        var current = (await host.Agents.GetRunAsync(runId))!.Segments[^1];
+        Assert.Equal(SignalPostResult.AlreadyPresent, await inbox.PostSignalAsync(
+            new SignalPost
+            {
+                RunId = runId,
+                WorkflowId = current,
+                SignalId = Guid.NewGuid(),
+                WaitKey = taken.WaitKey,
+                DedupeKey = taken.DedupeKey,
+                Payload = taken.Payload,
+                Sender = taken.Sender,
+                ExpiresAt = taken.ExpiresAt,
+            },
+            host.Harness.Now));
+        Assert.Empty(await inbox.ListRunSignalsAsync(runId, taken.WaitKey));
+    }
+
+    [Fact]
     public async Task AChildRunThatRollsOver_TakesItsSignal_AndReportsItsEnd_ToTheParentsCurrentSegment()
     {
         var host = new AgentTestHost(agentOptions: Segments(1));
