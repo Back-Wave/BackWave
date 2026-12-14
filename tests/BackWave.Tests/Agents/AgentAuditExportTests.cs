@@ -5,6 +5,7 @@ using BackWave.Storage;
 using BackWave.Storage.InMemory;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 
 namespace BackWave.Tests.Agents;
 
@@ -135,6 +136,7 @@ public sealed class AgentAuditExportTests
             agents.AddAuditExporter<SiemExporter>("siem").AddAuditExporter<ArchiveExporter>("archive");
         });
         host.Siem.Hangs = call => call == 1;
+        host.Siem.HonorsItsToken = true;
         host.Archive.Hangs = _ => true;
         var records = await AppendAsync(host.Store, 2);
 
@@ -144,6 +146,69 @@ public sealed class AgentAuditExportTests
         Assert.Equal(records.Select(r => r.RecordId), host.Siem.Exported.Select(r => r.Record.RecordId));
         Assert.Equal(records.Select(r => r.RecordId), host.Siem.Batches[0].Select(r => r.Record.RecordId));
         Assert.Empty(host.Archive.Exported);
+    }
+
+    [Fact]
+    public async Task ASinkThatIgnoresItsTokenPastTheTimeout_IsNotSentAnotherBatch_UntilItReturns_SoItsLeaseLapses()
+    {
+        await using var host = new ExportHost(agents =>
+        {
+            agents.AuditExport.Timeout = TimeSpan.FromMilliseconds(50);
+            agents.AuditExport.LeaseDuration = TimeSpan.FromMilliseconds(200);
+            agents.AddAuditExporter<SiemExporter>("siem");
+        });
+        host.Siem.Hangs = call => call == 1;
+        var records = await AppendAsync(host.Store, 2);
+
+        await host.StartAsync();
+        await WaitUntilAsync(() => host.Siem.Batches.Count == 1, "the sink takes its first batch");
+        await Task.Delay(TimeSpan.FromMilliseconds(600));
+
+        Assert.Single(host.Siem.Batches);
+        Assert.True(Assert.Single(await host.Store.ListGovernanceExportersAsync()).LeaseExpiry <= DateTimeOffset.UtcNow);
+        host.Siem.Release();
+        await WaitUntilAsync(() => host.Siem.Batches.Count == 2 && host.Siem.Exported.Count == 4, "the sink takes the same batch again");
+        Assert.Equal(records.Select(r => r.RecordId), host.Siem.Batches[1].Select(r => r.Record.RecordId));
+    }
+
+    [Fact]
+    public async Task ASinkWhoseConstructorRunsPastTheTimeout_IsStillHandedItsCancelledToken()
+    {
+        await using var host = new ExportHost(agents =>
+        {
+            agents.AuditExport.Timeout = TimeSpan.FromMilliseconds(50);
+            agents.AddAuditExporter<SlowExporter>("siem");
+        });
+        await AppendAsync(host.Store, 1);
+
+        await host.StartAsync();
+        await WaitUntilAsync(() => host.Siem.Exported.Count >= 1, "the sink holds the record");
+
+        Assert.True(host.Siem.TokensCancelledOnArrival.First());
+    }
+
+    [Fact]
+    public async Task AnAbandonedSendThatFailsAfterTheHostStops_IsStillLogged()
+    {
+        var host = new ExportHost(agents =>
+        {
+            agents.AuditExport.Timeout = TimeSpan.FromMinutes(1);
+            agents.AuditExport.LeaseDuration = TimeSpan.FromMinutes(2);
+            agents.AddAuditExporter<SiemExporter>("siem");
+        });
+        await using (host)
+        {
+            host.Siem.Hangs = _ => true;
+            host.Siem.Fails = _ => true;
+            await AppendAsync(host.Store, 1);
+            await host.StartAsync();
+            await WaitUntilAsync(() => host.Siem.Batches.Count == 1, "the sink takes its batch");
+
+            await host.StopAsync();
+            host.Siem.Release();
+
+            await WaitUntilAsync(() => host.Logs.Records.Any(log => log.EventId == 3120), "the failed send is logged");
+        }
     }
 
     [Fact]
@@ -237,6 +302,8 @@ public sealed class AgentAuditExportTests
         public ExportHost(Action<AgentsBuilder> configure, Action<AgentControlGates>? gates = null)
         {
             var services = new ServiceCollection()
+                .AddSingleton<ILoggerFactory>(new CapturingLoggerFactory(Logs))
+                .AddSingleton(typeof(ILogger<>), typeof(Logger<>))
                 .AddSingleton<IJobStore>(Store)
                 .AddKeyedSingleton<Sink>("siem")
                 .AddKeyedSingleton<Sink>("archive");
@@ -250,6 +317,8 @@ public sealed class AgentAuditExportTests
         }
 
         public InMemoryJobStore Store { get; } = new();
+
+        public LogCapture Logs { get; } = new();
 
         public Sink Siem => _services.GetRequiredKeyedService<Sink>("siem");
 
@@ -294,14 +363,21 @@ public sealed class AgentAuditExportTests
 
         public Func<int, bool> Hangs { get; set; } = _ => false;
 
+        /// <summary>Whether a hung batch ends when its token is cancelled. By default it ignores the token.</summary>
+        public bool HonorsItsToken { get; set; }
+
+        /// <summary>For each call, whether its token was already cancelled when the sink got it.</summary>
+        public ConcurrentQueue<bool> TokensCancelledOnArrival { get; } = [];
+
         public List<IReadOnlyList<GovernanceRecordRow>> Batches { get; } = [];
 
         public ConcurrentQueue<GovernanceRecordRow> Exported { get; } = [];
 
         public ConcurrentQueue<object> Instances { get; } = [];
 
-        public async ValueTask TakeAsync(object instance, IReadOnlyList<GovernanceRecordRow> records)
+        public async ValueTask TakeAsync(object instance, IReadOnlyList<GovernanceRecordRow> records, CancellationToken cancellationToken)
         {
+            TokensCancelledOnArrival.Enqueue(cancellationToken.IsCancellationRequested);
             var call = Interlocked.Increment(ref _calls);
             lock (Batches)
             {
@@ -310,7 +386,7 @@ public sealed class AgentAuditExportTests
             Instances.Enqueue(instance);
             if (Hangs(call))
             {
-                await _released.Task;
+                await (HonorsItsToken ? _released.Task.WaitAsync(cancellationToken) : _released.Task);
             }
             if (Fails(call))
             {
@@ -328,11 +404,30 @@ public sealed class AgentAuditExportTests
 
     internal sealed class SiemExporter([FromKeyedServices("siem")] Sink sink) : IGovernanceAuditExporter
     {
-        public ValueTask ExportAsync(IReadOnlyList<GovernanceRecordRow> records, CancellationToken cancellationToken) => sink.TakeAsync(this, records);
+        public ValueTask ExportAsync(IReadOnlyList<GovernanceRecordRow> records, CancellationToken cancellationToken) => sink.TakeAsync(this, records, cancellationToken);
+    }
+
+    /// <summary>A siem sink whose first instance takes longer to build than the timeout allows.</summary>
+    internal sealed class SlowExporter : IGovernanceAuditExporter
+    {
+        private static int s_built;
+        private readonly Sink _sink;
+
+        public SlowExporter([FromKeyedServices("siem")] Sink sink)
+        {
+            _sink = sink;
+            if (Interlocked.Increment(ref s_built) == 1)
+            {
+                Thread.Sleep(TimeSpan.FromMilliseconds(300));
+            }
+        }
+
+        public ValueTask ExportAsync(IReadOnlyList<GovernanceRecordRow> records, CancellationToken cancellationToken)
+            => _sink.TakeAsync(this, records, cancellationToken);
     }
 
     internal sealed class ArchiveExporter([FromKeyedServices("archive")] Sink sink) : IGovernanceAuditExporter
     {
-        public ValueTask ExportAsync(IReadOnlyList<GovernanceRecordRow> records, CancellationToken cancellationToken) => sink.TakeAsync(this, records);
+        public ValueTask ExportAsync(IReadOnlyList<GovernanceRecordRow> records, CancellationToken cancellationToken) => sink.TakeAsync(this, records, cancellationToken);
     }
 }
