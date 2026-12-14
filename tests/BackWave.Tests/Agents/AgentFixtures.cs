@@ -195,6 +195,23 @@ public partial class TooWideAgent(NodeLog log)
     public NodeResult<RouteState> Leaf(RouteState state) => Complete(state);
 }
 
+/// <summary>Fans out to a branch that starts with no node: a null start, or a completion, as the state's path names.</summary>
+[Agent("misrouted-fan-out")]
+public partial class MisroutedFanOutAgent(NodeLog log)
+{
+    [AgentNode(Start = true)]
+    public NodeResult<RouteState> Spread(RouteState state, AgentContext context)
+    {
+        log.Ran(context);
+        return state.Path == "null"
+            ? new NodeResult<RouteState>.FanOut([("a", null!)], (NodeResult<RouteState>.Continue)Next.Leaf(state))
+            : FanOut(Next.Leaf(state), ("a", Complete(state)));
+    }
+
+    [AgentNode]
+    public NodeResult<RouteState> Leaf(RouteState state) => Complete(state);
+}
+
 /// <summary>Searches three sources in parallel, one of which always throws, and merges what each branch reports.</summary>
 [Agent("survey")]
 public partial class SurveyAgent(NodeLog log)

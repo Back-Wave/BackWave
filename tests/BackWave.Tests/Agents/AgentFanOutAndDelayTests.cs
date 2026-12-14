@@ -51,6 +51,24 @@ public sealed class AgentFanOutAndDelayTests
         Assert.Equal(["Spread"], run.History.Select(h => h.Node));
     }
 
+    [Theory]
+    [InlineData("null")]
+    [InlineData("complete")]
+    public async Task AFanOutWithABranchThatStartsNoNode_FailsTheRunAtOnce_WithoutARetry(string path)
+    {
+        var host = new AgentTestHost(maxAttempts: 3);
+        var runId = await host.Agents.StartAsync<MisroutedFanOutAgent, RouteState>(new RouteState(path));
+
+        await host.DrainAsync();
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Failed, run.Status);
+        Assert.Equal(
+            "Node 'Spread' returned an invalid fan-out. Branch 'a' starts with no node. Start each branch with Next.<Node>(state).",
+            run.FailureReason);
+        Assert.Single(host.Log.Runs);
+    }
+
     [Fact]
     public async Task WhileABranchWaitsToRetry_HistoryListsOnlyTheNodesThatRan_AndPendingTheRest()
     {
