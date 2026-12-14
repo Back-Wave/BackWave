@@ -8,9 +8,9 @@ namespace BackWave.Pro.Agents;
 /// Runs one <c>agent-slot</c> attempt. A node slot reads its committed route, runs the node, puts the new
 /// states, sets the output to their addresses, and appends its successor when the run goes on. A pass-through
 /// slot appends the branches and the join of a committed fan-out, or the successor of a committed delay. A
-/// waiting slot asks the signal inbox for its decision, checks and records the sender of a signal it claimed,
-/// denies the signal and decides again when the check refuses it, and runs the suspended node again with the
-/// signal or the timeout, or holds. Before a slot does any of this, it reads the controls, from the store when it runs
+/// waiting slot asks the signal inbox for its decision, checks and records the sender of a signal it claimed
+/// when the app set a sender check, denies the signal and decides again when the check refuses it, and runs
+/// the suspended node again with the signal or the timeout, or holds. Before a slot does any of this, it reads the controls, from the store when it runs
 /// before the due time its parent set: a cancel or a drain ends the run there, and a revoke reaches the node
 /// through its context. The root slot first writes the run's RunStarted governance record, which the start
 /// wrote unless it failed after the run was stored. A slot whose parent's committed output ended the run, or
@@ -122,9 +122,9 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog)
             case SlotWork.Wait wait:
                 var inbox = (ISignalInboxStore)store;
                 var decision = decided ?? await DecideAsync().ConfigureAwait(false);
-                while (decision is WaitDecision.Claimed taken)
+                while (decision is WaitDecision.Claimed taken && catalog.CheckSignal is { } check)
                 {
-                    var sender = await CheckSenderAsync(store, seed, workflowId, context, taken.Signal, subject!, clock, cancellationToken)
+                    var sender = await CheckSenderAsync(check, store, seed, workflowId, context, taken.Signal, subject!, clock, cancellationToken)
                         .ConfigureAwait(false);
                     if (sender is SenderCheck.Ended ended)
                     {

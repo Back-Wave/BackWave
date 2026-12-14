@@ -127,8 +127,9 @@ public sealed class AgentsBuilder
     /// as advice that rejects early: the post then returns <see cref="AgentSignalResult.Rejected"/> and stores
     /// nothing. The waiting node's slot runs it again when it takes the signal, and that check decides: a
     /// refused signal, or one whose check throws, is taken as denied, its node never sees it, and the run waits
-    /// for the next signal. Each signal a run takes gets one governance record of the decision, which a retry
-    /// reads back, so the signal is judged once.
+    /// for the next signal. With a check set, each signal a run takes gets one governance record of the
+    /// decision, which a retry reads back, so the signal is judged once. With none, a run takes each signal as
+    /// posted and records nothing.
     /// </summary>
     public Func<AgentSignalRequest, CancellationToken, ValueTask<bool>>? CheckSignal { get; set; }
 

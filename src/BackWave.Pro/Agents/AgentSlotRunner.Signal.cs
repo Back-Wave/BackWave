@@ -23,18 +23,14 @@ internal abstract record SenderCheck
 /// <summary>The sender decision of a claimed signal, as a pure function of the app's check.</summary>
 internal static class SignalRules
 {
-    /// <summary>
-    /// What the app's sender check decided: no check allows, true allows, false denies, and a check that
-    /// threw denies.
-    /// </summary>
-    public static PolicyVerdict SenderVerdict(InboxSignal signal, bool configured, bool allowed, string? failure)
+    /// <summary>What the app's sender check decided: true allows, false denies, and a check that threw denies.</summary>
+    public static PolicyVerdict SenderVerdict(InboxSignal signal, bool allowed, string? failure)
     {
         var sender = signal.Sender is null ? "no sender" : $"sender '{signal.Sender}'";
-        return (configured, allowed, failure) switch
+        return (allowed, failure) switch
         {
-            (false, _, _) => new(GovernanceDecision.Allow, "no-sender-check", $"No sender check is configured, so {sender} is taken as posted.", null, null, []),
-            (_, _, { } threw) => new(GovernanceDecision.Deny, "sender-check-failed", $"The sender check {threw}, which denies {sender}.", null, null, []),
-            (_, true, _) => new(GovernanceDecision.Allow, "sender-allowed", $"The sender check allowed {sender}.", null, null, []),
+            (_, { } threw) => new(GovernanceDecision.Deny, "sender-check-failed", $"The sender check {threw}, which denies {sender}.", null, null, []),
+            (true, _) => new(GovernanceDecision.Allow, "sender-allowed", $"The sender check allowed {sender}.", null, null, []),
             _ => new(GovernanceDecision.Deny, "sender-denied", $"The sender check refused {sender}.", null, null, []),
         };
     }
@@ -43,14 +39,15 @@ internal static class SignalRules
 internal sealed partial class AgentSlotRunner
 {
     /// <summary>
-    /// Checks the sender of the signal a waiting slot claimed, before the node runs, and records the decision.
+    /// Checks the sender of the signal a waiting slot claimed with the app's <paramref name="check"/>, before
+    /// the node runs, and records the decision.
     /// It reads the controls fresh first, and a cancel or a drain ends the run there. The record is written
     /// only while this attempt is live and the controls it read are current; when they moved, it reads them
     /// again and decides again. A later attempt reads the recorded decision back, so a signal is judged once.
     /// </summary>
-    private async ValueTask<SenderCheck> CheckSenderAsync(
-        IJobStore store, AgentSeed seed, Guid workflowId, JobContext context, InboxSignal signal, ControlSubject subject, TimeProvider clock,
-        CancellationToken cancellationToken)
+    private static async ValueTask<SenderCheck> CheckSenderAsync(
+        Func<AgentSignalRequest, CancellationToken, ValueTask<bool>> check, IJobStore store, AgentSeed seed, Guid workflowId, JobContext context,
+        InboxSignal signal, ControlSubject subject, TimeProvider clock, CancellationToken cancellationToken)
     {
         var audit = (IGovernanceAuditStore)store;
         for (var round = 1; ; round++)
@@ -61,7 +58,7 @@ internal sealed partial class AgentSlotRunner
             {
                 return new SenderCheck.Ended(end, control.Reasons);
             }
-            var verdict = await AskSenderCheckAsync(seed, signal, cancellationToken).ConfigureAwait(false);
+            var verdict = await AskSenderCheckAsync(check, seed, signal, cancellationToken).ConfigureAwait(false);
             var decision = AgentGovernance.SignalDecision(
                 seed, workflowId, context.JobId, context.Attempt, signal, controls.Epoch, verdict, store.Bounds);
             var written = await audit.RecordDecisionAsync(decision, clock.GetUtcNow(), cancellationToken: cancellationToken).ConfigureAwait(false);
@@ -90,21 +87,18 @@ internal sealed partial class AgentSlotRunner
     }
 
     /// <summary>What the app's <see cref="AgentsBuilder.CheckSignal"/> says about <paramref name="signal"/>, read now.</summary>
-    private async ValueTask<PolicyVerdict> AskSenderCheckAsync(AgentSeed seed, InboxSignal signal, CancellationToken cancellationToken)
+    private static async ValueTask<PolicyVerdict> AskSenderCheckAsync(
+        Func<AgentSignalRequest, CancellationToken, ValueTask<bool>> check, AgentSeed seed, InboxSignal signal, CancellationToken cancellationToken)
     {
-        if (catalog.CheckSignal is not { } check)
-        {
-            return SignalRules.SenderVerdict(signal, configured: false, allowed: false, failure: null);
-        }
         try
         {
             var allowed = await check(new AgentSignalRequest(seed.RunId, signal.WaitKey, signal.DedupeKey, signal.Sender), cancellationToken)
                 .ConfigureAwait(false);
-            return SignalRules.SenderVerdict(signal, configured: true, allowed, failure: null);
+            return SignalRules.SenderVerdict(signal, allowed, failure: null);
         }
         catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
         {
-            return SignalRules.SenderVerdict(signal, configured: true, allowed: false, failure: $"threw {exception.GetType().Name}");
+            return SignalRules.SenderVerdict(signal, allowed: false, failure: $"threw {exception.GetType().Name}");
         }
     }
 }
