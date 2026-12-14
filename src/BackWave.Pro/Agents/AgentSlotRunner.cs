@@ -116,7 +116,7 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
             };
             controls = await AgentControlSnapshot.For((IAgentControlStore)store).ReadAsync(clock, fresh: dueAt > clock.GetUtcNow(), cancellationToken)
                 .ConfigureAwait(false);
-            subject = AgentRuns.Subject(seed, context.JobId, lineage.Executions);
+            subject = AgentRuns.Subject(seed, context.JobId, lineage);
             var decision = AgentControlRules.Decide(ControlPoint.NodeStart, subject, controls.Active);
             if (AgentRuns.EndOf(decision) is { } end)
             {
@@ -479,7 +479,7 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
         }
     }
 
-    /// <summary>The lineage of slot <paramref name="id"/>, whose payload is <paramref name="slot"/>, read from the store one ancestor at a time.</summary>
+    /// <summary>The lineage of slot <paramref name="id"/>, whose payload is <paramref name="slot"/>, from the store.</summary>
     internal static async ValueTask<SlotLineage> LineageAsync(IJobStore store, Guid id, AgentSlot slot, CancellationToken cancellationToken)
     {
         var read = new Dictionary<Guid, RunSlot>();

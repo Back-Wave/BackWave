@@ -273,7 +273,7 @@ public sealed class AgentOperator
         var controls = await _controls.ReadControlsAsync(cancellationToken).ConfigureAwait(false);
         var lineage = await AgentSlotRunner.LineageAsync(_store, executionId, slot, cancellationToken).ConfigureAwait(false);
         var atRequest = AgentControlRules.Decide(
-            ControlPoint.NodeStart, AgentRuns.Subject(seed, rerunId, new HashSet<Guid>(lineage.Executions) { rerunId }), controls.Active);
+            ControlPoint.NodeStart, AgentRuns.Subject(seed, rerunId, lineage with { Executions = new HashSet<Guid>(lineage.Executions) { rerunId } }), controls.Active);
         var now = _clock.GetUtcNow();
         switch (RerunRules.Decide(target, work, atRequest, lineage.Reruns, _catalog.MaxReruns))
         {
@@ -401,7 +401,7 @@ public sealed class AgentOperator
             : await AgentSlotRunner.LineageAsync(
                 _store, live.JobId, JsonSerializer.Deserialize(live.Payload.Span, AgentJson.Default.AgentSlot)!, cancellationToken).ConfigureAwait(false);
         var controls = await _controls.ReadControlsAsync(cancellationToken).ConfigureAwait(false);
-        return AgentControlRules.Decide(ControlPoint.NodeStart, AgentRuns.Subject(seed, live?.JobId, lineage?.Executions), controls.Active);
+        return AgentControlRules.Decide(ControlPoint.NodeStart, AgentRuns.Subject(seed, live?.JobId, lineage), controls.Active);
     }
 
     /// <summary>Counts the runs in <paramref name="scope"/> that have not ended, so a drain can tell when its scope is empty.</summary>

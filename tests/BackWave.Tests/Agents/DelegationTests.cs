@@ -16,7 +16,7 @@ public sealed class DelegationTests
     private static ControlSubject Run(
         Guid runId, string definition, string[] capabilities, long startEpoch = 1, IReadOnlyList<Delegator>? chain = null, string deployment = "eu-1",
         Dictionary<string, string>? attributes = null)
-        => new(runId, null, null, [], deployment, definition, attributes ?? new() { ["tenant"] = "acme" }, capabilities, startEpoch)
+        => new(runId, null, new HashSet<Guid>(), new HashSet<Guid>(), deployment, definition, attributes ?? new() { ["tenant"] = "acme" }, capabilities, startEpoch)
         {
             Chain = chain ?? [],
         };

@@ -285,11 +285,13 @@ internal static class AgentRuns
         ];
 
     /// <summary>
-    /// The facts the controls match <paramref name="seed"/>'s run on, at slot <paramref name="execution"/>, which
-    /// stands for <paramref name="executions"/>.
+    /// The facts the controls match <paramref name="seed"/>'s run on, at slot <paramref name="execution"/>, with
+    /// <paramref name="lineage"/>, or before the run has a slot.
     /// </summary>
-    public static ControlSubject Subject(AgentSeed seed, Guid? execution, IReadOnlySet<Guid>? executions = null)
-        => new(seed.RunId, execution, executions ?? new HashSet<Guid>(), seed.Deployment, seed.Definition, seed.Attributes, seed.Capabilities, seed.StartEpoch)
+    public static ControlSubject Subject(AgentSeed seed, Guid? execution, SlotLineage? lineage)
+        => new(
+            seed.RunId, execution, lineage?.Executions ?? new HashSet<Guid>(), lineage?.AfterAWait ?? new HashSet<Guid>(), seed.Deployment, seed.Definition,
+            seed.Attributes, seed.Capabilities, seed.StartEpoch)
         {
             Chain = seed.Chain,
         };
@@ -426,7 +428,7 @@ internal static class AgentRuns
         if (wait is { Reason: AgentWaitReason.Signal or AgentWaitReason.Approval or AgentWaitReason.Child }
             && AgentControlRules.HoldOf(
                 ControlPoint.NodeStart,
-                Subject(seed, last.JobId, LineageOf(last.JobId, current.Payload, slots).Executions),
+                Subject(seed, last.JobId, LineageOf(last.JobId, current.Payload, slots)),
                 active)
                 is { } hold)
         {

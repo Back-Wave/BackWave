@@ -1,38 +1,31 @@
 namespace BackWave.Pro.Agents;
 
-/// <summary>
-/// The node executions one slot stands for, so every execution control on one of them applies to the slot,
-/// and the slots whose work the slot does.
-/// </summary>
+/// <summary>The node executions one slot stands for, and the slots whose work it does.</summary>
 /// <param name="Executions">
-/// The slot itself and every execution it takes the place of or continues: each execution it or a held slot it
-/// resumes runs again as a rerun; each held slot whose work it resumes; the slot it continues from; and, before
-/// that one, each slot that only passed the run through (<see cref="AgentRuns.PassesThrough"/>), back to the node
-/// whose output the run goes on from. Each slot in that walk adds what it takes the place of, its reruns and the
-/// held slots whose work it resumes, so a control reaches a continuation however the slot before it was rerun or
-/// held. A governed step continues from the slot that proposed its effect, so that slot is one of them.
+/// The slot, the slot it continues from, and each slot before that one that only passed the run through
+/// (<see cref="AgentRuns.PassesThrough"/>) or appended a fan-out's branches and join; for each of them, every execution it reruns and every held slot whose
+/// work it resumes. A governed step continues from the slot that proposed its effect. A delay or a signal wait
+/// ends it: what the slot continues past one is in <paramref name="AfterAWait"/>.
 /// </param>
+/// <param name="AfterAWait">The executions the walk reaches only past a slot that released a delay or held a signal wait.</param>
 /// <param name="Resumes">The slot itself and, while its parent held the run before doing its work, that parent, nearest first.</param>
-internal sealed record SlotLineage(IReadOnlySet<Guid> Executions, IReadOnlyList<(Guid Id, AgentSlot Slot)> Resumes)
+internal sealed record SlotLineage(IReadOnlySet<Guid> Executions, IReadOnlySet<Guid> AfterAWait, IReadOnlyList<(Guid Id, AgentSlot Slot)> Resumes)
 {
-    /// <summary>How many times the execution whose work the slot does was rerun: the distinct executions the slots of <see cref="Resumes"/> run again.</summary>
+    /// <summary>How many times the execution whose work the slot does was rerun.</summary>
     public int Reruns => Resumes.SelectMany(r => r.Slot.Reruns ?? []).Distinct().Count();
 
-    /// <summary>
-    /// The lineage of slot <paramref name="id"/>, whose payload is <paramref name="slot"/>, from the committed
-    /// <paramref name="slots"/> of its run, or the first ancestor slot the walk needs and <paramref name="slots"/>
-    /// does not hold.
-    /// </summary>
+    /// <summary>The lineage of slot <paramref name="id"/> from the committed <paramref name="slots"/> of its run, or the first ancestor slot that <paramref name="slots"/> lacks.</summary>
     public static LineageWalk Walk(Guid id, AgentSlot slot, IReadOnlyDictionary<Guid, RunSlot> slots)
     {
-        var executions = new HashSet<Guid>();
+        var (executions, afterAWait) = (new HashSet<Guid>(), new HashSet<Guid>());
+        var reached = executions;
         var resumes = new List<(Guid, AgentSlot)> { (id, slot) };
         var (at, payload, output, reach) = (id, slot, (SlotOutput?)null, Reach.Start);
         var resuming = true;
         while (true)
         {
-            executions.Add(at);
-            executions.UnionWith(payload.Reruns ?? []);
+            reached.Add(at);
+            reached.UnionWith(payload.Reruns ?? []);
             if (payload.Parent is not { } parentId)
             {
                 break;
@@ -45,13 +38,17 @@ internal sealed record SlotLineage(IReadOnlySet<Guid> Executions, IReadOnlyList<
             reach = reach switch
             {
                 Reach.Start => Reach.Continued,
-                Reach.Continued when AgentRuns.PassesThrough(output) => Reach.Continued,
+                Reach.Continued when AgentRuns.PassesThrough(output) || output is SlotOutput.Forked => Reach.Continued,
                 _ when held => Reach.Resumed,
                 _ => Reach.None,
             };
             if (reach == Reach.None)
             {
                 break;
+            }
+            if (reach == Reach.Continued && output is SlotOutput.Released or SlotOutput.Held)
+            {
+                reached = afterAWait;
             }
             resuming &= held;
             if (resuming)
@@ -60,7 +57,7 @@ internal sealed record SlotLineage(IReadOnlySet<Guid> Executions, IReadOnlyList<
             }
             (at, payload, output) = (parentId, parent.Payload, parent.Output);
         }
-        return new LineageWalk.Known(new SlotLineage(executions, resumes));
+        return new LineageWalk.Known(new SlotLineage(executions, afterAWait, resumes));
     }
 
     /// <summary>What the slot the walk is at is to the slot whose lineage it reads.</summary>
@@ -75,7 +72,7 @@ internal sealed record SlotLineage(IReadOnlySet<Guid> Executions, IReadOnlyList<
         /// <summary>A held slot whose work a slot of the walk resumes.</summary>
         Resumed,
 
-        /// <summary>None: the walk ends.</summary>
+        /// <summary>The walk ends.</summary>
         None,
     }
 }

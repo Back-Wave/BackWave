@@ -61,11 +61,10 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
 
     /// <summary>
     /// Sweeps the control's scope, unless the control was lifted. A cancel cancels every run in the scope and every
-    /// child run below one, or each slot that stands for an execution and has not ended, and the child run that the
-    /// execution's slot, the slot after it, or the slot before it started, with every run below it: a run cancel
-    /// marks the run's workflow and cancels each member that has not ended, a waiting successor too. A drain moves
-    /// every waiting slot of the run, or of the slots that stand for the execution, to now. A resume pass resumes
-    /// the runs the lifted control holds.
+    /// child run below one, or each live slot that stands for the execution, and the child run that the
+    /// execution's slot, the slot after it, or the slot before it started, with every run below it. A drain moves to
+    /// now every waiting slot of those runs, or of those slots. A resume pass resumes the runs the lifted control
+    /// holds.
     /// </summary>
     public async Task RunAsync(JobContext context, AgentCatalog catalog, ILogger logger, CancellationToken cancellationToken)
     {
@@ -91,7 +90,7 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
             if (await store.GetJobAsync(execution, cancellationToken).ConfigureAwait(false) is { WorkflowId: { } workflowId }
                 && await store.GetWorkflowAsync(workflowId, cancellationToken).ConfigureAwait(false) is { } graph)
             {
-                var standing = await StandingForAsync(store, graph, execution, cancellationToken).ConfigureAwait(false);
+                var standing = await StandingForAsync(store, graph, execution, control.Verb == ControlVerb.Drain, cancellationToken).ConfigureAwait(false);
                 if (control.Verb == ControlVerb.Drain)
                 {
                     await WakeAsync(@operator, standing, control.Actor, cancellationToken).ConfigureAwait(false);
@@ -212,7 +211,7 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
         }
     }
 
-    /// <summary>Moves to now each of <paramref name="members"/> that waits for a later due time. A slot that already runs or ended is left alone.</summary>
+    /// <summary>Moves to now each of <paramref name="members"/> that waits for a later due time.</summary>
     private static async ValueTask WakeAsync(
         BackWaveOperator @operator, IEnumerable<JobRecord> members, string actor, CancellationToken cancellationToken)
     {
@@ -228,16 +227,17 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
 
     /// <summary>
     /// The slots of <paramref name="graph"/> that have not ended and stand for <paramref name="execution"/>
-    /// (<see cref="SlotLineage.Executions"/>), so an execution control reaches each of them.
+    /// (<see cref="SlotLineage.Executions"/>), or, <paramref name="pastAWait"/>, continue it past a delay or a signal wait.
     /// </summary>
     private static async ValueTask<IReadOnlyList<JobRecord>> StandingForAsync(
-        IJobStore store, WorkflowGraph graph, Guid execution, CancellationToken cancellationToken)
+        IJobStore store, WorkflowGraph graph, Guid execution, bool pastAWait, CancellationToken cancellationToken)
     {
         var standing = new List<JobRecord>();
         foreach (var member in graph.Members.Where(m => m.WireName == AgentSlot.WireName && !m.State.IsTerminal()))
         {
             var slot = JsonSerializer.Deserialize(member.Payload.Span, AgentJson.Default.AgentSlot)!;
-            if ((await AgentSlotRunner.LineageAsync(store, member.JobId, slot, cancellationToken).ConfigureAwait(false)).Executions.Contains(execution))
+            var lineage = await AgentSlotRunner.LineageAsync(store, member.JobId, slot, cancellationToken).ConfigureAwait(false);
+            if (lineage.Executions.Contains(execution) || (pastAWait && lineage.AfterAWait.Contains(execution)))
             {
                 standing.Add(member);
             }

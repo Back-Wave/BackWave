@@ -178,17 +178,15 @@ internal enum ControlPoint
 /// <summary>The facts of a run that controls match on.</summary>
 /// <param name="RunId">The run.</param>
 /// <param name="Execution">The slot deciding, or null before the run has one.</param>
-/// <param name="Executions">
-/// The node executions the deciding slot stands for, as <see cref="SlotLineage.Executions"/> states them. Every
-/// execution control on one of them applies to the slot, whatever its verb. Empty before the run has a slot.
-/// </param>
+/// <param name="Executions">The node executions the deciding slot stands for (<see cref="SlotLineage.Executions"/>); empty before the run has a slot.</param>
+/// <param name="AfterAWait">The executions the deciding slot continues past a delay or a signal wait (<see cref="SlotLineage.AfterAWait"/>).</param>
 /// <param name="Deployment">The deployment the run started in.</param>
 /// <param name="Definition">The agent definition.</param>
 /// <param name="Attributes">The run's scope attributes.</param>
 /// <param name="Capabilities">The capabilities the run is indexed under.</param>
 /// <param name="StartEpoch">The control epoch at the run's start.</param>
 internal sealed record ControlSubject(
-    Guid RunId, Guid? Execution, IReadOnlySet<Guid> Executions, string Deployment, string Definition,
+    Guid RunId, Guid? Execution, IReadOnlySet<Guid> Executions, IReadOnlySet<Guid> AfterAWait, string Deployment, string Definition,
     IReadOnlyDictionary<string, string> Attributes, IReadOnlyCollection<string> Capabilities, long StartEpoch)
 {
     /// <summary>For a child run, the runs above it, the first run first and its parent last; empty otherwise.</summary>
@@ -224,9 +222,11 @@ internal static class AgentControlRules
     /// and an execution row applies to it when it names the start slot of the child below that run or the slot
     /// that waits after it. A drain refuses a start but never a child start, and ends a running run only at the run
     /// or execution level. An execution control applies to every slot that stands for the execution it names
-    /// (<see cref="SlotLineage.Executions"/>), except that an execution drain lets the slot it names run, and ends
-    /// the run at the slots that stand for that execution after it. A capability is revoked by a revoke, by a disable or quarantine of the capability,
-    /// and by a drain of the capability for runs that started after it, and an effect checks the capability it
+    /// (<see cref="SlotLineage.Executions"/>), except that an execution drain lets the slot it names run. A drain,
+    /// a disable, or a quarantine applies past a delay or a signal wait too (<see cref="SlotLineage.AfterAWait"/>);
+    /// a cancel or a revoke does not, so an execution cancel or revoke of a node that ended leaves the run going on
+    /// once it waited after that node. A capability is revoked by a revoke, by a disable or quarantine of the
+    /// capability, and by a drain of the capability for runs that started after it, and an effect checks the capability it
     /// needs against that set. A revoke never changes the mode. The order and repeats of the rows change nothing.
     /// </summary>
     /// <param name="point">Where the decision is made.</param>
@@ -273,7 +273,7 @@ internal static class AgentControlRules
     /// </summary>
     private static ControlSubject Above(ControlSubject child, Delegator above) => new(
         above.RunId, LineageIds.Derive(above.Execution, LineageIds.Next), new HashSet<Guid> { LineageIds.Derive(above.Execution, LineageIds.Next), above.Execution },
-        above.Deployment, above.Definition, child.Attributes, above.Capabilities, above.StartEpoch);
+        new HashSet<Guid>(), above.Deployment, above.Definition, child.Attributes, above.Capabilities, above.StartEpoch);
 
     /// <summary>The mode one row sets for the subject at the point, and the capability it revokes, if any.</summary>
     private static (AgentControlMode Mode, string? Revokes) Effect(ControlPoint point, ControlSubject subject, ControlRow row)
@@ -341,7 +341,9 @@ internal static class AgentControlRules
         ControlScopeKind.Attribute => subject.Attributes.TryGetValue(row.ScopeKey, out var value) && value == row.ScopeValue,
         _ => row.ScopeKey switch
         {
-            ControlLevels.Execution => Guid.TryParse(row.ScopeValue, out var execution) && subject.Executions.Contains(execution),
+            ControlLevels.Execution => Guid.TryParse(row.ScopeValue, out var execution)
+                && (subject.Executions.Contains(execution)
+                    || (row.Verb is ControlVerb.Drain or ControlVerb.Disable or ControlVerb.Quarantine && subject.AfterAWait.Contains(execution))),
             ControlLevels.Run => row.ScopeValue == subject.RunId.ToString("D"),
             ControlLevels.Deployment => row.ScopeValue == subject.Deployment,
             ControlLevels.Definition => row.ScopeValue == subject.Definition,
