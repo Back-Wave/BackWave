@@ -81,10 +81,9 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
         if (scope.IndexRow is not { } index)
         {
             var execution = Guid.Parse(scope.Value);
-            if (await store.GetJobAsync(execution, cancellationToken).ConfigureAwait(false) is { WorkflowId: { } workflowId }
-                && await store.GetWorkflowAsync(workflowId, cancellationToken).ConfigureAwait(false) is { } graph)
+            if (await store.GetJobAsync(execution, cancellationToken).ConfigureAwait(false) is { WorkflowId: { } workflowId })
             {
-                var slots = await LineagesAsync(store, graph, cancellationToken).ConfigureAwait(false);
+                var slots = await LineagesAsync(store, workflowId, execution, cancellationToken).ConfigureAwait(false);
                 if (control.Verb == ControlVerb.Drain)
                 {
                     await WakeAsync(
@@ -215,14 +214,34 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
         }
     }
 
-    /// <summary>Every agent slot of <paramref name="graph"/>, ended ones too, with its <see cref="SlotLineage"/>.</summary>
+    /// <summary>
+    /// Every agent slot, ended ones too, with its <see cref="SlotLineage"/>, of segment <paramref name="workflowId"/>
+    /// and of each segment its run rolled over into after it, up to the first that has no slot whose lineage holds
+    /// <paramref name="execution"/>: a lineage reaches an earlier segment only through its roll-over slot.
+    /// </summary>
     private static async ValueTask<IReadOnlyList<(JobRecord Member, SlotLineage Lineage)>> LineagesAsync(
-        IJobStore store, WorkflowGraph graph, CancellationToken cancellationToken)
+        IJobStore store, Guid workflowId, Guid execution, CancellationToken cancellationToken)
     {
+        var run = await RunSegments.RunOfAsync(store, workflowId, cancellationToken).ConfigureAwait(false) ?? workflowId;
+        var segments = await RunSegments.OfAsync(store, run, cancellationToken).ConfigureAwait(false);
         var slots = new List<(JobRecord, SlotLineage)>();
-        foreach (var member in graph.Members.Where(m => m.WireName == AgentSlot.WireName))
+        foreach (var segment in segments.Contains(workflowId) ? segments.SkipWhile(s => s != workflowId) : [workflowId])
         {
-            slots.Add((member, await AgentSlotRunner.LineageAsync(store, member.JobId, Slot(member), cancellationToken).ConfigureAwait(false)));
+            if (await store.GetWorkflowAsync(segment, cancellationToken).ConfigureAwait(false) is not { } graph)
+            {
+                break;
+            }
+            var reached = false;
+            foreach (var member in graph.Members.Where(m => m.WireName == AgentSlot.WireName))
+            {
+                var lineage = await AgentSlotRunner.LineageAsync(store, member.JobId, Slot(member), cancellationToken).ConfigureAwait(false);
+                reached |= lineage.Executions.Contains(execution) || lineage.AfterAWait.Contains(execution);
+                slots.Add((member, lineage));
+            }
+            if (!reached)
+            {
+                break;
+            }
         }
         return slots;
     }

@@ -424,10 +424,13 @@ public sealed class AgentOperator
         var live = 0;
         if (scope.IndexRow is not { } index)
         {
-            var slot = await _store.GetJobAsync(Guid.Parse(scope.Value), cancellationToken).ConfigureAwait(false);
-            if (slot?.WorkflowId is { } run && await IsLiveAsync(run, cancellationToken).ConfigureAwait(false))
+            if (await _store.GetJobAsync(Guid.Parse(scope.Value), cancellationToken).ConfigureAwait(false) is { WorkflowId: { } segment })
             {
-                live++;
+                var run = await RunSegments.RunOfAsync(_store, segment, cancellationToken).ConfigureAwait(false) ?? segment;
+                if (await IsLiveAsync(await RunSegments.CurrentAsync(_store, run, cancellationToken).ConfigureAwait(false), cancellationToken).ConfigureAwait(false))
+                {
+                    live++;
+                }
             }
             return new AgentDrainStatus(live);
         }
