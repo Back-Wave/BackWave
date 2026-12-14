@@ -57,6 +57,13 @@ internal static class RunSegments
         return kept.Count == 0 ? [runId] : Order(runId, kept);
     }
 
+    /// <summary>True when the run index finds a segment of run <paramref name="runId"/>, also when the purge deleted its first.</summary>
+    public static async ValueTask<bool> ExistsAsync(IJobStore store, Guid runId, CancellationToken cancellationToken)
+    {
+        var index = store as IRunIndexStore ?? throw AgentCatalog.MissingCapability(store);
+        return await index.FindRunsAsync(ReservedKeys.Run, runId.ToString("D"), null, 1, cancellationToken).ConfigureAwait(false) is { Count: > 0 };
+    }
+
     /// <summary>The segment run <paramref name="runId"/> goes on in now, as <see cref="OfAsync"/> finds it.</summary>
     public static async ValueTask<Guid> CurrentAsync(IJobStore store, Guid runId, CancellationToken cancellationToken)
         => (await OfAsync(store, runId, cancellationToken).ConfigureAwait(false))[^1];

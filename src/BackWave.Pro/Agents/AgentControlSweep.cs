@@ -182,7 +182,7 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
         var children = new List<Guid>();
         foreach (var child in startSlots.Select(ChildReports.ChildRunId).Distinct())
         {
-            if (await ((IRunIndexStore)store).FindRunsAsync(ReservedKeys.Run, child.ToString("D"), null, 1, cancellationToken).ConfigureAwait(false) is { Count: > 0 })
+            if (await RunSegments.ExistsAsync(store, child, cancellationToken).ConfigureAwait(false))
             {
                 children.Add(child);
             }
