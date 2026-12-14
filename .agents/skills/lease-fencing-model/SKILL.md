@@ -133,6 +133,7 @@ Each config in `mutants/` plants one break and must end on the rule named in its
 | `outcome-ignores-cancel-{postgres,sqlserver,oracle}` | A Failure outcome writes the Core's retry or dead-letter and ignores `cancel_requested`, as the code was at `b06a1f4` | `LeaseEndHonorsCancel` |
 | `batch-cancel-before-lock-{postgres,sqlserver,oracle}` | The batch reads `cancel_requested` in a read without a row lock (`ReportRead`), before its lock statement, so a cancel can commit between the read and the write | `LeaseEndHonorsCancel` |
 | `cancel-no-lock-{postgres,sqlserver,oracle}` | CancelJob sets `cancel_requested` without the row lock, so the flag can commit while a sweep, a relinquish, or an outcome holds the row and has already read it unset, or land on a row that the outcome already ended | `CancelOnlyWhileLeased` |
+| `cancel-no-lock-honors-{postgres,sqlserver,oracle}` | The same break, with `CancelOnlyWhileLeased` left out | `LeaseEndHonorsCancel` |
 | `success-keeps-cancel-{postgres,sqlserver,oracle}` | An outcome clears `cancel_requested` only when it writes `Cancelled`, so a `Succeeded` row keeps the request, as the code was at `60036d9` | `CancelOnlyWhileLeased` |
 
 Some mutant configs leave out a rule that would break first:
@@ -142,7 +143,7 @@ Some mutant configs leave out a rule that would break first:
 
 The `expire-ignores-cancel-*` and `relinquish-ignores-cancel-*` mutants break `LeaseEndHonorsCancel` and `CancelOnlyWhileLeased` in the same state, because the row they write back to `Scheduled` keeps the flag. TLC reports the first rule in the config's list that breaks, so those configs list `LeaseEndHonorsCancel` first.
 
-The `cancel-no-lock-*` mutants also break `LeaseEndHonorsCancel`, but they break `CancelOnlyWhileLeased` in an earlier state: the cancel reads the row as `Leased`, an outcome ends the lease, and the cancel then sets the flag on the ended row. TLC reports the shortest path, so those configs expect `CancelOnlyWhileLeased`.
+The `cancel-no-lock-*` mutants also break `LeaseEndHonorsCancel`, but they break `CancelOnlyWhileLeased` in an earlier state: the cancel reads the row as `Leased`, an outcome ends the lease, and the cancel then sets the flag on the ended row. TLC reports the shortest path, so those configs expect `CancelOnlyWhileLeased`. The `cancel-no-lock-honors-*` copies leave that rule out, so they keep the lost-cancel trace pinned: an outcome locks the row and reads the flag unset, the cancel commits, and the outcome writes a retry that clears the flag, which only `LeaseEndHonorsCancel` catches.
 
 A mutant that passes removes a second guard. `relinquish-no-leased-check-postgres` passes because `OwnerOnlyWhileLeased` holds. The two Oracle claim mutants pass because the claim selects every column but `output`, which is written only with a Success state, so SKIP LOCKED skips any row that changed after the snapshot, and the outer predicates and the C# checks never see a row that is not Scheduled and due. The two single Oracle sweep mutants pass because the outer `WHERE` and the outer `ORDER BY` each read `lease_expiry`, so either one alone makes SKIP LOCKED skip a row that a lease write changed. They are second guards. Keep them: they stop being second guards if the select list or the lock rule changes.
 
