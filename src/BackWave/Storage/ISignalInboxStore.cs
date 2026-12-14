@@ -12,7 +12,8 @@ namespace BackWave.Storage;
 /// <para>
 /// A signal is an insert-only fact. A wait decision, a claimed signal, a hold, or a timeout, is keyed by the
 /// deciding slot's job id, not by its attempt, so every attempt of the slot reads the same decision back and
-/// a signal is consumed at most once. Signals, holds, and timeouts are deleted only with their workflow.
+/// a signal is consumed at most once. A control hold passes the slot's claim or timeout to the successor that
+/// does the slot's work after the hold. Signals, holds, and timeouts are deleted only with their workflow.
 /// </para>
 /// <para>
 /// Every post, decision, and hold of one run is serialized on the run's inbox row: a row of its own, keyed by
@@ -90,14 +91,15 @@ public interface ISignalInboxStore
     /// <summary>
     /// Holds the run at slot <see cref="ControlHoldRequest.SlotId"/> for a disable or a quarantine control,
     /// in one transaction of its own unless <paramref name="transaction"/> is supplied. In order: return the
-    /// signal the slot claimed before, the hold it wrote before, whatever its reason, or the timeout it got
-    /// before; else, when the slot is not leased, hold nothing; else, when the slot has a pending cancel,
-    /// report the run ended; else append the successor and write a hold with the request's reason and
-    /// control. When the successor exists already, appended by an earlier attempt of the slot before it died
-    /// or lost its lease, the hold moves it to the request's due time instead, in the same transaction, so no
-    /// worker takes it while the run is held. It is gated on the holding slot, which is leased, so it has not
-    /// started; one that an operator cancelled stays cancelled. A post never moves the successor of such a
-    /// hold. Only a lift or a release of its control does.
+    /// hold the slot wrote before, whatever its reason; else, when the slot is not leased, hold nothing; else,
+    /// when the slot has a pending cancel, report the run ended; else append the successor and write a hold
+    /// with the request's reason and control. A signal the slot claimed before, or a timeout it got before,
+    /// passes to the successor in the same transaction, so the successor decides it when it runs the slot's
+    /// work after the hold, and no node runs on it while the run is held. When the successor exists already,
+    /// appended by an earlier attempt of the slot before it died or lost its lease, the hold moves it to the
+    /// request's due time instead, in the same transaction, so no worker takes it while the run is held. It is
+    /// gated on the holding slot, which is leased, so it has not started; one that an operator cancelled stays
+    /// cancelled. A post never moves the successor of such a hold. Only a lift or a release of its control does.
     /// </summary>
     /// <param name="request">The holding slot, its successor, and the control that holds it.</param>
     /// <param name="now">The instant of the hold.</param>
@@ -108,11 +110,10 @@ public interface ISignalInboxStore
     /// </param>
     /// <param name="cancellationToken">Cancels the request.</param>
     /// <returns>
-    /// <see cref="WaitDecision.Held"/> with the new or earlier hold; <see cref="WaitDecision.Claimed"/> or
-    /// <see cref="WaitDecision.TimedOut"/> when the slot decided so before; <see cref="WaitDecision.NotLive"/>
-    /// when the slot has no earlier decision and is not leased; or <see cref="WaitDecision.RunEnded"/> when the
-    /// workflow is gone, the slot has a pending cancel, or the workflow was cancelled before the hold. Only a
-    /// new hold writes anything.
+    /// <see cref="WaitDecision.Held"/> with the new or earlier hold; <see cref="WaitDecision.NotLive"/> when the
+    /// slot has no earlier hold and is not leased; or <see cref="WaitDecision.RunEnded"/> when the workflow is
+    /// gone, the slot has a pending cancel, or the workflow was cancelled before the hold. Only a new hold
+    /// writes anything.
     /// </returns>
     /// <exception cref="ArgumentNullException"><paramref name="request"/> is null.</exception>
     /// <exception cref="ArgumentException">
@@ -314,7 +315,7 @@ public abstract record WaitDecision
     {
     }
 
-    /// <summary>The slot claimed <see cref="Signal"/>, now or on an earlier attempt.</summary>
+    /// <summary>The slot claimed <see cref="Signal"/>, now or on an earlier attempt, or a control hold passed it the claim.</summary>
     /// <param name="Signal">The claimed signal.</param>
     public sealed record Claimed(InboxSignal Signal) : WaitDecision;
 
@@ -322,7 +323,10 @@ public abstract record WaitDecision
     /// <param name="Hold">The hold.</param>
     public sealed record Held(RunHold Hold) : WaitDecision;
 
-    /// <summary>The deadline had passed and no signal counted, now or on an earlier attempt. A signal that comes later never changes it.</summary>
+    /// <summary>
+    /// The deadline had passed and no signal counted, now or on an earlier attempt, or a control hold passed the
+    /// slot the timeout. A signal that comes later never changes it.
+    /// </summary>
     public sealed record TimedOut : WaitDecision;
 
     /// <summary>The slot has no earlier decision and is not leased, so it decides nothing. Nothing was written.</summary>
