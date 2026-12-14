@@ -557,7 +557,7 @@ public sealed partial class InMemoryJobStore : ISignalInboxStore
         lock (_gate)
         {
             return ValueTask.FromResult<IReadOnlyList<InboxSignal>>(
-                [.. _signals.Values.SelectMany(s => s).Where(s => s.RunId == runId).OrderBy(s => s.Sequence)]);
+                [.. _signals.Values.SelectMany(s => s).Where(s => s.RunId == runId && s.WaitKey == waitKey).OrderBy(s => s.Sequence)]);
         }
     }
 
