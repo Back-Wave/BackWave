@@ -150,7 +150,7 @@ public sealed class AgentBudgetTests
         });
         await host.DrainAsync();
 
-        Assert.Equal(AgentBudgetSetResult.Created, raised);
+        Assert.Equal(AgentBudgetSetResult.Changed, raised);
         var run = (await host.Agents.GetRunAsync(runId))!;
         Assert.Equal("succeeded refund-1", OutcomeOf(run));
         Assert.Single(host.Ledger.Calls);

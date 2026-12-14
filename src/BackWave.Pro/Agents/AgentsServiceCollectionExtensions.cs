@@ -291,7 +291,7 @@ public sealed class AgentOptions
     /// <summary>
     /// Gives each run of the agent a budget of its own in <paramref name="unit"/>, which the effects that spend
     /// it (<see cref="GovernanceBuilder.Spend{TEffect, TResult}"/>) draw on, and which every child run draws on too.
-    /// It is created with the run's first spend and deleted with the run.
+    /// It is created when the run starts, in the start's transaction, and deleted with the run.
     /// </summary>
     /// <param name="unit">What it counts.</param>
     /// <param name="mode">Hard or Soft.</param>

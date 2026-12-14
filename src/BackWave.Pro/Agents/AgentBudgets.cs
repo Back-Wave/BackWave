@@ -199,27 +199,32 @@ internal static class BudgetRules
     public static bool IsUnit(string? unit)
         => unit is { Length: > 0 and <= MaxUnitLength } && unit.All(c => c is >= '!' and <= '~' and not '/');
 
+    /// <summary>The terms of the budget <paramref name="budget"/> gives the run <paramref name="runId"/>, which its start creates in <paramref name="segment"/>.</summary>
+    public static NewBudget Own(Guid runId, Guid segment, RunBudget budget) => new()
+    {
+        BudgetKey = RunKey(runId, budget.Unit),
+        Mode = budget.Mode,
+        Unit = budget.Unit,
+        Limit = budget.Limit,
+        WorkflowId = segment,
+    };
+
     /// <summary>
     /// The terms of every budget a spend of <paramref name="unit"/> by <paramref name="seed"/>'s run draws on: the
-    /// run's own budget, or a budget that only counts when the agent sets none; that of each run in
-    /// <paramref name="ancestors"/>, which only counts until that run's own terms create it; and each host budget
-    /// whose scope matches the run. An attribute budget takes the place of a per-value one with the same key.
+    /// run's own budget, which its start created, or a budget that only counts when the agent sets none; that of
+    /// each run in <paramref name="ancestors"/>, which the store skips when it is absent, as that run has no
+    /// budget; and each host budget whose scope matches the run. An attribute budget takes the place of a
+    /// per-value one with the same key.
     /// </summary>
     public static IReadOnlyList<NewBudget> Lines(
         AgentSeed seed, Guid segment, string unit, IReadOnlyList<RunBudget> runBudgets, IReadOnlyList<ScopedBudget> scoped,
         IReadOnlyList<Guid> ancestors)
     {
-        var own = runBudgets.FirstOrDefault(b => b.Unit == unit);
         var lines = new Dictionary<string, NewBudget>(StringComparer.Ordinal)
         {
-            [RunKey(seed.RunId, unit)] = new()
-            {
-                BudgetKey = RunKey(seed.RunId, unit),
-                Mode = own?.Mode ?? BudgetMode.Soft,
-                Unit = unit,
-                Limit = own?.Limit,
-                WorkflowId = segment,
-            },
+            [RunKey(seed.RunId, unit)] = runBudgets.FirstOrDefault(b => b.Unit == unit) is { } own
+                ? Own(seed.RunId, segment, own)
+                : new() { BudgetKey = RunKey(seed.RunId, unit), Mode = BudgetMode.Soft, Unit = unit, WorkflowId = segment },
         };
         foreach (var ancestor in ancestors)
         {
