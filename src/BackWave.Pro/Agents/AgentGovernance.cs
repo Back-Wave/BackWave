@@ -56,6 +56,11 @@ public sealed record GovernanceAccess
     public bool ViewSensitiveData { get; init; }
 }
 
+/// <summary>What the earlier decisions on an action leave the attempt about to decide it.</summary>
+/// <param name="Unknown">The OutcomeUnknown records that close every earlier Allow with no outcome.</param>
+/// <param name="MayHaveHappened">Whether an earlier attempt was allowed to dispatch the effect.</param>
+internal sealed record EarlierDispatches(IReadOnlyList<GovernanceRecord> Unknown, bool MayHaveHappened);
+
 /// <summary>The governance records BackWave Agents writes, as pure functions of committed data.</summary>
 internal static class AgentGovernance
 {
@@ -171,6 +176,23 @@ internal static class AgentGovernance
         Detail = null,
         RunAttributes = [],
     };
+
+    /// <summary>
+    /// What <paramref name="action"/>, every record of one action, leaves attempt <paramref name="attempt"/> of
+    /// <paramref name="execution"/>: an Allow of any other attempt, in this execution or another, means the
+    /// effect may have happened, and one that no Outcome or OutcomeUnknown names gets an OutcomeUnknown.
+    /// </summary>
+    public static EarlierDispatches EarlierDispatches(IReadOnlyList<GovernanceRecord> action, Guid execution, int attempt)
+    {
+        var allows = action
+            .Where(r => r is { Kind: GovernanceRecordKind.EffectDecision, Decision: GovernanceDecision.Allow } && (r.ExecutionId, r.Attempt) != (execution, attempt))
+            .ToList();
+        var closed = action
+            .Where(r => r.Kind is GovernanceRecordKind.Outcome or GovernanceRecordKind.OutcomeUnknown)
+            .Select(r => r.RelatedId)
+            .ToHashSet();
+        return new([.. allows.Where(allow => !closed.Contains(allow.RecordId)).Select(OutcomeUnknown)], allows.Count > 0);
+    }
 
     /// <summary>The verdict a recorded decision holds, as <see cref="EffectDecision"/> wrote it.</summary>
     public static PolicyVerdict VerdictOf(GovernanceRecord decision)

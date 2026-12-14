@@ -14,12 +14,12 @@ internal sealed partial class AgentSlotRunner
     private const int MaxDecisions = 3;
 
     /// <summary>
-    /// Decides and dispatches the governed effect a node proposed, in this order. An Allow of an earlier
-    /// attempt that recorded no outcome gets an OutcomeUnknown record. The proposal is parsed and evaluated,
+    /// Decides and dispatches the governed effect a node proposed, in this order. An earlier Allow of the same
+    /// action that recorded no outcome gets an OutcomeUnknown record. The proposal is parsed and evaluated,
     /// and the decision is recorded only while this attempt is live and the controls it read are current;
     /// when they moved, it reads them again and decides again. An allowed effect is dispatched with the
     /// action's idempotency key, its Outcome record and its result are stored, and the output names the
-    /// result. A denied effect is Unknown when an earlier attempt may have dispatched it. A held effect pauses
+    /// result. A denied effect is Unknown when an earlier attempt was allowed to dispatch it. A held effect pauses
     /// the run, so the lift runs this step again. Every case but the hold appends the successor that runs the
     /// node after the effect.
     /// </summary>
@@ -28,7 +28,7 @@ internal sealed partial class AgentSlotRunner
     {
         var (store, seed, context, clock) = (slot.Store, slot.Seed, slot.Context, slot.Clock);
         var audit = (IGovernanceAuditStore)store;
-        var mayHaveHappened = await CloseEarlierDispatchesAsync(audit, context, clock, cancellationToken).ConfigureAwait(false);
+        var mayHaveHappened = await CloseEarlierDispatchesAsync(audit, govern.ActionId, context, clock, cancellationToken).ConfigureAwait(false);
 
         var registration = catalog.Governance.Find(govern.Effect);
         var parse = registration?.Parse(govern.Parameters, slot.Agent)
@@ -114,7 +114,7 @@ internal sealed partial class AgentSlotRunner
                 output = mayHaveHappened
                     ? new SlotOutput.Governed(
                         govern.Effect, govern.ActionId, EffectVerdict.Unknown,
-                        $"An earlier attempt dispatched the effect and ended before it recorded the outcome, so it may have happened. It was then denied: {verdict.Reason}",
+                        $"An earlier attempt was allowed to dispatch the effect, so it may have happened. It was then denied: {verdict.Reason}",
                         null, govern.Then)
                     : new SlotOutput.Governed(govern.Effect, govern.ActionId, EffectVerdict.Denied, verdict.Reason, null, govern.Then);
                 break;
@@ -127,23 +127,27 @@ internal sealed partial class AgentSlotRunner
     }
 
     /// <summary>
-    /// Records OutcomeUnknown for every Allow of an earlier attempt of this slot that recorded no outcome.
-    /// True when this slot's effect may have happened: it has an OutcomeUnknown record, from this call, an
-    /// earlier attempt, or the governance sweep.
+    /// Reads every record of <paramref name="action"/> and records OutcomeUnknown for each earlier Allow of it
+    /// that has no outcome, in this execution or one this slot continues after a hold. True when the effect may
+    /// have happened: an earlier attempt was allowed to dispatch it.
     /// </summary>
     private static async ValueTask<bool> CloseEarlierDispatchesAsync(
-        IGovernanceAuditStore audit, JobContext context, TimeProvider clock, CancellationToken cancellationToken)
+        IGovernanceAuditStore audit, Guid action, JobContext context, TimeProvider clock, CancellationToken cancellationToken)
     {
-        var open = await audit.ListOpenDispatchesAsync(context.JobId, 0, int.MaxValue, cancellationToken).ConfigureAwait(false);
-        var unknown = open.Where(row => row.Record.Attempt < context.Attempt).Select(row => AgentGovernance.OutcomeUnknown(row.Record)).ToList();
-        if (unknown.Count > 0)
+        var records = new List<GovernanceRecord>();
+        var after = 0L;
+        while (await audit.ListGovernanceRecordsAsync(new GovernanceRecordQuery { ActionId = action, After = after }, cancellationToken)
+                   .ConfigureAwait(false) is { Count: > 0 } page)
         {
-            await audit.AppendGovernanceRecordsAsync(unknown, clock.GetUtcNow(), cancellationToken: cancellationToken).ConfigureAwait(false);
+            records.AddRange(page.Select(row => row.Record));
+            after = page[^1].Sequence;
         }
-        var recorded = await audit.ListGovernanceRecordsAsync(
-            new GovernanceRecordQuery { ExecutionId = context.JobId, Kind = GovernanceRecordKind.OutcomeUnknown, Limit = 1 }, cancellationToken)
-            .ConfigureAwait(false);
-        return recorded.Count > 0;
+        var earlier = AgentGovernance.EarlierDispatches(records, context.JobId, context.Attempt);
+        if (earlier.Unknown.Count > 0)
+        {
+            await audit.AppendGovernanceRecordsAsync(earlier.Unknown, clock.GetUtcNow(), cancellationToken: cancellationToken).ConfigureAwait(false);
+        }
+        return earlier.MayHaveHappened;
     }
 
     private static EffectRequest Request(
