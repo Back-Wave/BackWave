@@ -128,6 +128,7 @@ public sealed class InMemoryTransaction : DbTransaction
     public override void Rollback()
     {
         ThrowIfCompleted();
+        Store.CloseGovernanceSequences(_pendingGovernance);
         _completed = true;
         _pending.Clear();
         _pendingWorkflows.Clear();
@@ -205,9 +206,10 @@ internal abstract record PendingGovernance
     {
     }
 
-    public sealed record Decision(GovernanceRecord Record, DateTimeOffset Now) : PendingGovernance;
+    public sealed record Decision(GovernanceRecord Record, DateTimeOffset Now, long Sequence) : PendingGovernance;
 
-    public sealed record Append(IReadOnlyList<GovernanceRecord> Records, DateTimeOffset Now) : PendingGovernance;
+    /// <summary>An append, with the sequence each record took, or null for a repeat.</summary>
+    public sealed record Append(IReadOnlyList<GovernanceRecord> Records, DateTimeOffset Now, IReadOnlyList<long?> Sequences) : PendingGovernance;
 
     public sealed record PlaceHold(GovernanceHold Hold, DateTimeOffset Now) : PendingGovernance;
 
