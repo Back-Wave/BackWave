@@ -92,6 +92,7 @@ internal sealed partial class AgentSlotRunner
                     {
                         WorkflowId = slot.WorkflowId,
                         SlotId = context.JobId,
+                        Attempt = context.Attempt,
                         Successor = AgentRuns.Successor(context.JobId, slot.RawSeed, catalog.Queue, slot.Tags, DateTimeOffset.MaxValue),
                         Reason = HoldReason.Paused,
                         ControlId = verdict.HoldControl!.Value,
