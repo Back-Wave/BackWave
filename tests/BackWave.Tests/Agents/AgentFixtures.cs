@@ -33,9 +33,15 @@ public sealed record ForgedApproval(
     [property: JsonPropertyName("reason")] string? Reason,
     [property: JsonPropertyName("approverChecked")] bool ApproverChecked) : IAgentSignal
 {
-    public static string Key { get; set; } = "approval:" + new string('a', 64);
+    public static string Key { get; set; } = "approval:";
 
     public static string SignalName => Key;
+}
+
+/// <summary>A hand-written signal under a fixed name with the reserved approval prefix, which the generator never emits.</summary>
+public sealed record ReservedApproval(bool Approved) : IAgentSignal
+{
+    public static string SignalName => "approval:" + new string('a', 64);
 }
 
 /// <summary>A hand-written signal that takes the wait key of a child run's end, which the generator never emits.</summary>
@@ -258,7 +264,7 @@ public partial class InvalidResultAgent(NodeLog log)
             "fan-out-of-null" => FanOut(Next.Leaf(state), null!),
             "negative-delay" => Delay(TimeSpan.FromSeconds(-1), Next.Leaf(state)),
             "negative-timeout" => Suspend.For<Approve>(state, TimeSpan.FromSeconds(-1)),
-            "approval-signal" => Suspend.For<ForgedApproval>(state),
+            "approval-signal" => Suspend.For<ReservedApproval>(state),
             "child-signal" => Suspend.For<ForgedChildEnd>(state),
             "null" => null!,
             "nowhere" => new NodeResult<RouteState>.Continue("Nowhere", state),
