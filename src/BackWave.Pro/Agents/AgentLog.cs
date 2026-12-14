@@ -19,4 +19,12 @@ internal static partial class AgentLog
     [LoggerMessage(EventId = 3104, Level = LogLevel.Warning,
         Message = "BackWave Agents started run {RunId} but could not write its RunStarted governance record; its first node writes it.")]
     internal static partial void RunStartedRecordFailed(ILogger logger, Exception exception, Guid runId);
+
+    [LoggerMessage(EventId = 3120, Level = LogLevel.Warning,
+        Message = "BackWave Agents could not export a batch of governance records to exporter {ExporterId}; its cursor holds, and it sends the same batch again.")]
+    internal static partial void AuditExportFailed(ILogger logger, Exception exception, string exporterId);
+
+    [LoggerMessage(EventId = 3121, Level = LogLevel.Error,
+        Message = "Governance audit exporter {ExporterId} did not finish a batch within {Timeout}; its cursor holds, and it sends the same batch again. The exporter ignores its cancellation token and still runs, and the pump claims no batch for it until that send returns.")]
+    internal static partial void AuditExportTimedOut(ILogger logger, string exporterId, TimeSpan timeout);
 }

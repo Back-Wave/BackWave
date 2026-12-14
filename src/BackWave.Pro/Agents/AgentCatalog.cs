@@ -12,8 +12,9 @@ internal sealed class AgentCatalog
     public AgentCatalog(
         string deployment, string queue, IReadOnlyList<(Type AgentType, RegisteredAgent Agent)> agents, TimeSpan signalRetention,
         Func<AgentSignalRequest, CancellationToken, ValueTask<bool>>? checkSignal = null, AgentControlGates? controls = null,
-        TimeSpan? governanceAuditRetention = null)
+        TimeSpan? governanceAuditRetention = null, IReadOnlyList<string>? exporterIds = null)
     {
+        ExporterIds = exporterIds ?? [];
         GovernanceAuditRetention = governanceAuditRetention;
         CheckSignal = checkSignal;
         SignalRetention = signalRetention;
@@ -48,6 +49,8 @@ internal sealed class AgentCatalog
     public TimeSpan SignalRetention { get; }
 
     public TimeSpan? GovernanceAuditRetention { get; }
+
+    public IReadOnlyList<string> ExporterIds { get; }
 
     public RegisteredAgent Find(string name) => _byName.TryGetValue(name, out var agent)
         ? agent

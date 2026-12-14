@@ -17,13 +17,14 @@ public static class AgentsServiceCollectionExtensions
     /// <summary>
     /// Registers the agents of this host, the <c>agent-slot</c> job that runs their nodes, the
     /// <c>agent-control-sweep</c> job that cancels the runs of a cancel control, an hourly cleanup of the
-    /// controls of runs that are gone and of the governance records past their retention, and
-    /// <see cref="IAgentClient"/>. Call it once, next to <c>AddBackWave</c>, which needs no <c>UseJobs</c> or
-    /// <c>UseRegistry</c> when the host runs only agents. A host that runs only agents and shares a store with
-    /// another app must put the agents on their own queue (<c>Queue = "agents"</c>) and serve only that queue: a
-    /// worker group that claims another app's job types quarantines them as Unroutable. The host fails to start
-    /// when the configured store does not keep state blobs, index runs, keep a signal inbox, keep controls, and
-    /// keep a governance audit trail, or when an agent name or the deployment is longer than the store's
+    /// controls of runs that are gone and of the governance records past their retention, the pump that sends
+    /// governance records to each audit exporter, and <see cref="IAgentClient"/>. Call it once, next to
+    /// <c>AddBackWave</c>, which needs no <c>UseJobs</c> or <c>UseRegistry</c> when the host runs only agents. A
+    /// host that runs only agents and shares a store with another app must put the agents on their own queue
+    /// (<c>Queue = "agents"</c>) and serve only that queue: a worker group that claims another app's job types
+    /// quarantines them as Unroutable. The host fails to start when the configured store does not keep state
+    /// blobs, index runs, keep a signal inbox, keep controls, and keep a governance audit trail, or when an agent
+    /// name, the deployment, or an audit exporter id is longer than the store's
     /// <see cref="StoreBounds.MaxGovernanceTextLength"/>.
     /// </summary>
     /// <param name="services">The service collection.</param>
@@ -77,6 +78,13 @@ public static class AgentsServiceCollectionExtensions
         services.AddSingleton<IHostedService>(sp => new AgentCleanup(
             sp.GetRequiredService<IJobStore>(), catalog.GovernanceAuditRetention, sp.GetService<TimeProvider>() ?? TimeProvider.System,
             sp.GetService<ILogger<AgentCleanup>>() ?? NullLogger<AgentCleanup>.Instance));
+        if (builder.Exporters.Count > 0)
+        {
+            services.AddSingleton<IHostedService>(sp => new GovernanceExportService(
+                sp.GetRequiredService<IJobStore>() is var store && store is IGovernanceAuditStore audit ? audit : throw AgentCatalog.MissingCapability(store),
+                sp.GetRequiredService<IServiceScopeFactory>(), builder.Exporters, builder.AuditExport, sp.GetService<TimeProvider>() ?? TimeProvider.System,
+                sp.GetService<ILogger<GovernanceExportService>>() ?? NullLogger<GovernanceExportService>.Instance));
+        }
         return services;
     }
 
@@ -98,6 +106,7 @@ public sealed class AgentsBuilder
 
     private readonly IServiceCollection _services;
     private readonly List<(Type, RegisteredAgent)> _agents = [];
+    private readonly List<RegisteredExporter> _exporters = [];
 
     internal AgentsBuilder(IServiceCollection services) => _services = services;
 
@@ -126,11 +135,17 @@ public sealed class AgentsBuilder
 
     /// <summary>
     /// How long a governance audit record is kept, from when it was written. The hourly cleanup deletes older
-    /// records, except those a quarantine holds: a quarantine keeps every record of the runs in its scope until
-    /// one full retention window after its release. Records do not go with their run's jobs. Set it to null to
-    /// keep every record forever. Defaults to 400 days; at most 100 years.
+    /// records, except those a quarantine holds and those an audit exporter has not exported yet: a quarantine
+    /// keeps every record of the runs in its scope until one full retention window after its release. Records do
+    /// not go with their run's jobs. Set it to null to keep every record forever. Defaults to 400 days; at most
+    /// 100 years.
     /// </summary>
     public TimeSpan? GovernanceAuditRetention { get; set; } = TimeSpan.FromDays(400);
+
+    /// <summary>How the pump sends governance records to the exporters that <see cref="AddAuditExporter{TExporter}"/> adds.</summary>
+    public GovernanceExportOptions AuditExport { get; } = new();
+
+    internal IReadOnlyList<RegisteredExporter> Exporters => _exporters;
 
     /// <summary>
     /// The gates of the <see cref="AgentOperator"/> calls. Every gate denies until it is set, so an operator
@@ -157,6 +172,41 @@ public sealed class AgentsBuilder
         return this;
     }
 
+    /// <summary>
+    /// Adds a sink for the governance audit trail. Every process that adds it sends it batches from one shared
+    /// cursor under a lease, at least once, in ascending sequence. From its first batch on, the purge keeps every
+    /// record it has not exported, past <see cref="GovernanceAuditRetention"/> too, until
+    /// <see cref="AgentOperator.RemoveGovernanceExporterAsync"/> removes it. Its constructor dependencies resolve
+    /// from DI, once per batch.
+    /// </summary>
+    /// <typeparam name="TExporter">The sink.</typeparam>
+    /// <param name="exporterId">
+    /// The exporter's lasting name, at most the store's <see cref="StoreBounds.MaxGovernanceTextLength"/>
+    /// characters, which the host checks when it starts. Its cursor is stored under it, so a new name starts
+    /// from the first record that is still kept.
+    /// </param>
+    /// <param name="includeDetail">
+    /// Whether the sink gets each record's protected <see cref="GovernanceRecord.Detail"/>, which holds
+    /// parameters, policy traces, and free-text reasons. Defaults to false: the sink gets every record with
+    /// <see cref="GovernanceRecord.Detail"/> null. Set it to true only for a sink that may hold what
+    /// <see cref="GovernanceAccess.ViewSensitiveData"/> guards.
+    /// </param>
+    /// <returns>This builder.</returns>
+    /// <exception cref="ArgumentException"><paramref name="exporterId"/> is empty, or another exporter of this host has it.</exception>
+    public AgentsBuilder AddAuditExporter<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TExporter>(
+        string exporterId, bool includeDetail = false)
+        where TExporter : class, IGovernanceAuditExporter
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(exporterId);
+        if (_exporters.Any(e => e.ExporterId == exporterId))
+        {
+            throw new ArgumentException($"Audit exporter {exporterId} was already added. Give each exporter its own id.", nameof(exporterId));
+        }
+        _exporters.Add(new RegisteredExporter(exporterId, typeof(TExporter), includeDetail));
+        _services.TryAddScoped<TExporter>();
+        return this;
+    }
+
     internal AgentCatalog Build()
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(DeploymentId);
@@ -168,7 +218,9 @@ public sealed class AgentsBuilder
             ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(retention, TimeSpan.Zero, nameof(GovernanceAuditRetention));
             ArgumentOutOfRangeException.ThrowIfGreaterThan(retention, MaxGovernanceAuditRetention, nameof(GovernanceAuditRetention));
         }
-        return new AgentCatalog(DeploymentId, Queue, _agents, SignalRetention, CheckSignal, Controls, GovernanceAuditRetention);
+        AuditExport.Validate();
+        return new AgentCatalog(
+            DeploymentId, Queue, _agents, SignalRetention, CheckSignal, Controls, GovernanceAuditRetention, [.. _exporters.Select(e => e.ExporterId)]);
     }
 }
 
@@ -204,6 +256,12 @@ internal sealed class AgentsStartupCheck(IJobStore store, AgentCatalog catalog) 
         {
             throw new InvalidOperationException(
                 $"Every run records its agent name and deployment in the governance audit, and '{tooLong}' is longer than the " +
+                $"{maxText} characters {store.GetType().Name} allows. Shorten it, or raise the store's MaxGovernanceTextLength.");
+        }
+        if (catalog.ExporterIds.FirstOrDefault(id => id.Length > maxText) is { } tooLongId)
+        {
+            throw new InvalidOperationException(
+                $"The store keeps each audit exporter's cursor under its id, and '{tooLongId}' is longer than the " +
                 $"{maxText} characters {store.GetType().Name} allows. Shorten it, or raise the store's MaxGovernanceTextLength.");
         }
         const int maxBranches = NodeResult<object>.FanOut.MaxBranches;

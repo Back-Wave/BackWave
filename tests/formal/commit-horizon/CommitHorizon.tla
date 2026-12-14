@@ -20,7 +20,9 @@ CONSTANTS
     HorizonOrder,   \* "postgres" | "lockFirst" (SQL Server, Oracle) | mutant "pAfterProbes"
     ProbeMode,
     UseHorizon,
-    RegisterFirst   \* FALSE in a mutant: a row can draw its Position before its statement registers
+    RegisterFirst,  \* FALSE in a mutant: a row can draw its Position before its statement registers
+    Export          \* TRUE: each Observer is a governance audit exporter, and a row is an agent_audit
+                    \* record under the second commit horizon (agent_audit_horizon)
 
 ASSUME /\ MaxPos \in Nat \ {0} /\ MaxRowsPerTxn \in Nat \ {0} /\ MaxRows \in Nat \ {0}
        /\ MaxRetries \in Nat /\ ReporterRuns \in Nat /\ Cache \in Nat \ {0} /\ OddOnly \subseteq Observers /\ Observers \cap Reporters = {}
@@ -28,6 +30,8 @@ ASSUME /\ MaxPos \in Nat \ {0} /\ MaxRowsPerTxn \in Nat \ {0} /\ MaxRows \in Nat
        /\ ProbeMode \in {"both", "previousOnly", "currentOnly"}
        /\ UseHorizon \in BOOLEAN
        /\ RegisterFirst \in BOOLEAN
+       /\ Export \in BOOLEAN
+       /\ Export => OddOnly = {}
 
 None == -1
 Pos == 1..MaxPos
@@ -218,6 +222,62 @@ Claim(o) ==
     /\ ob' = [ob EXCEPT ![o].pc = HorizonEntry]
     /\ UNCHANGED <<writerVars, horizonVars, cursor, runs>>
 
+(* The governance audit export: IGovernanceAuditStore.ClaimGovernanceExportAsync
+   (src/BackWave/Storage/IGovernanceAuditStore.cs). An exporter has a cursor
+   and no per-record state: it never dead-letters, and its claim reads only
+   records at or below the audit commit horizon. The claim transaction locks
+   the exporter row and runs the horizon step on agent_audit_horizon, the same
+   step as AdvanceCommitHorizonAsync on observer_log_horizon, before it scans.
+   A writer of agent_audit registers on agent_audit_horizon's epoch as a writer
+   of job_transitions does on observer_log_horizon's, so Register, NextVal,
+   and EndTxn model it unchanged. The claim may run at any moment, with
+   nothing to export too, because the pump polls. Without the horizon (the
+   rule the mutant checks), the claim scans at once. *)
+ExportClaim(o) ==
+    /\ ob[o].pc = "idle"
+    /\ ob' = [ob EXCEPT ![o].pc = IF UseHorizon THEN HorizonEntry ELSE "sweep"]
+    /\ UNCHANGED <<writerVars, horizonVars, cursor, resolved, backoff, delivered, retries, runs>>
+
+(* The claim's scan, the sink's export, and ReportGovernanceExportAsync, which
+   moves the cursor to the last record of the batch. They are a scan in the
+   claim transaction, a call to the sink, and a later report transaction, here
+   for one worker per exporter. The scan reads only committed records at or
+   below the horizon, and HorizonSafe (checked in the same run) says each of
+   those is final, so no writer's step can change what the scan read. The
+   report writes only this exporter's row. With one worker per exporter they
+   fold into the claim's commit.
+
+   Two workers can share an exporter, one of them a zombie whose lease lapsed,
+   and then another worker's report can fall between this scan and this
+   report. The model does not hold the lease, the takeover, or the fence on a
+   zombie's report; Conformance clause 5.19 covers them. CursorSafe still
+   holds with two workers: each report moves the cursor only forward, to the
+   end of a batch that is a contiguous run of final records after the cursor
+   its own scan read, and every record of that batch was exported. A failing
+   sink reports nothing and holds the cursor, and the next claim scans the
+   same batch again; MaxRetries bounds the failures in one run. Without the
+   horizon the scan bound is MaxPos, the highest visible record. *)
+ExportFinish(o) ==
+    LET bound == IF UseHorizon THEN ob[o].hz ELSE MaxPos
+        elig == {p \in Pos : p > cursor[o] /\ p <= bound /\ rows[p] = "committed"}
+        batch == SmallestK(elig, MaxRows)
+    IN /\ \/ /\ batch # {}
+             /\ cursor' = [cursor EXCEPT ![o] = Max(batch)]
+             /\ delivered' = [delivered EXCEPT ![o] = @ \cup batch]
+             /\ UNCHANGED retries
+          \/ /\ batch # {} /\ retries < MaxRetries
+             /\ retries' = retries + 1
+             /\ UNCHANGED <<cursor, delivered>>
+          \/ /\ batch = {}
+             /\ UNCHANGED <<cursor, delivered, retries>>
+       /\ IF hLock = {o}
+          THEN /\ hEpoch' = ob[o].nxt.epoch /\ hCand' = ob[o].nxt.candidate /\ hPos' = ob[o].nxt.horizon
+               /\ hLock' = {}
+               /\ epochsSeen' = epochsSeen \cup {ob[o].nxt.epoch}
+          ELSE UNCHANGED horizonVars
+       /\ ob' = [ob EXCEPT ![o] = Idle]
+       /\ UNCHANGED <<writerVars, resolved, backoff, runs>>
+
 \* After the probes: run CommitHorizon.Advance and stage the UPDATE of the row.
 \* The UPDATE (PG :3667-3677) writes a row this transaction has locked, and no
 \* other actor sees it before commit, so it folds into the step that decides.
@@ -353,7 +413,8 @@ FinishWith(o, t) ==
 Sweep(o) ==
     /\ ob[o].pc = "sweep"
     /\ IF o \in Observers
-       THEN LET b == BlockOf(o, ob[o].hz) IN FinishWith(o, TargetOf(o, ob[o].hz, b))
+       THEN IF Export THEN ExportFinish(o)
+            ELSE LET b == BlockOf(o, ob[o].hz) IN FinishWith(o, TargetOf(o, ob[o].hz, b))
        ELSE FinishWith(o, None)
 
 (* The rule before the Commit Horizon has no horizon, so the commutation above
@@ -379,6 +440,7 @@ Elapse(o) ==
     /\ UNCHANGED <<writerVars, horizonVars, cursor, resolved, delivered, retries, runs, ob>>
 
 Done ==
+    /\ ~Export
     /\ \A w \in Writers : wstep[w] = "idle" /\ ~Avail(w)
     /\ \A a \in Actors : ob[a].pc = "idle"
     /\ UNCHANGED vars
@@ -395,7 +457,9 @@ ReporterStart(r) ==
 HorizonStep(a) ==
     Snap(a) \/ Lock(a) \/ ReadH(a) \/ ProbePrev(a) \/ ProbeCur(a) \/ Sweep(a)
 
-ObserverStep(o) == Claim(o) \/ HorizonStep(o) \/ Block(o) \/ Target(o) \/ Finish(o)
+ObserverStep(o) ==
+    \/ IF Export THEN ExportClaim(o) ELSE Claim(o)
+    \/ HorizonStep(o) \/ Block(o) \/ Target(o) \/ Finish(o)
 
 Next ==
     \/ \E w \in Writers : Register(w) \/ NextVal(w) \/ Commit(w) \/ Rollback(w)
@@ -426,7 +490,9 @@ TypeOK ==
     /\ cursor \in [Observers -> 0..MaxPos]
 
 (* The storage contract, section 5.13: the cursor is a Position up to and
-   including which every matching row has been delivered or dead-lettered. *)
+   including which every matching row has been delivered or dead-lettered.
+   For an exporter (section 5.19): every committed record at or below its
+   cursor was exported. *)
 CursorSafe ==
     \A o \in Observers : \A p \in Pos :
         (p <= cursor[o] /\ rows[p] = "committed" /\ Matches(o, p)) => p \in delivered[o]

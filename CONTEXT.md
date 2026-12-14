@@ -361,6 +361,10 @@ _Avoid_: Operator audit record (the fixed-shape log of Operator Actions), Transi
 A hold that keeps Governance Records from the retention purge, until one full retention window after its release: those of the runs in a scope, or those of one capability, and every record related to a kept one, such as a held decision's outcome. An Agent Quarantine places one.
 _Avoid_: Hold (the decision that an Agent Run waits)
 
+**Audit Exporter**:
+An app's sink for Governance Records, such as a SIEM. Every process that adds it sends it batches from one shared cursor, at least once, so the sink de-duplicates by record id. An exporter removed and added again starts over from the first kept record. It gets a record's protected detail only when its registration opts in. The cursor stops below any record whose write is still open, and the retention purge keeps every record above it until an operator removes the exporter.
+_Avoid_: Transition Observer (which follows the Transition Log and dead-letters a delivery), Exporter (alone, for OpenTelemetry exporters)
+
 **Scope Attributes**:
 Immutable key/value pairs that an app attaches to an Agent Run at start, such as `tenant=acme`. Controls, budgets, and policies select runs by them.
 _Avoid_: Tag (for display only, and a Control never reads one), tenancy
