@@ -55,8 +55,29 @@ public sealed class RenderReportHandler(ExportGate gate) : IJobHandler<RenderRep
     public async Task HandleAsync(RenderReport job, JobContext context, CancellationToken cancellationToken)
     {
         await gate.Finish.Task.WaitAsync(cancellationToken);
-        Thread.Sleep(TimeSpan.FromMilliseconds(20)); // renders synchronously once the data arrives
+        // Synchronous work after the gate. With the handler on the test framework's context this widens the
+        // window in which AdvanceAsync runs before the posted continuation finishes; without a context the
+        // handler finishes inline in SetResult, so the sleep only costs time.
+        Thread.Sleep(TimeSpan.FromMilliseconds(20));
     }
+}
+
+public sealed record InspectContext(string Name);
+
+public sealed class InspectContextHandler(ContextProbe probe) : IJobHandler<InspectContext>
+{
+    public Task HandleAsync(InspectContext job, JobContext context, CancellationToken cancellationToken)
+    {
+        probe.Seen = SynchronizationContext.Current;
+        probe.Ran = true;
+        return Task.CompletedTask;
+    }
+}
+
+public sealed class ContextProbe
+{
+    public bool Ran { get; set; }
+    public SynchronizationContext? Seen { get; set; }
 }
 
 public sealed class ExportGate
@@ -69,6 +90,7 @@ public sealed class ExportGate
 [JsonSerializable(typeof(WriteReceipt))]
 [JsonSerializable(typeof(ExportReport))]
 [JsonSerializable(typeof(RenderReport))]
+[JsonSerializable(typeof(InspectContext))]
 internal sealed partial class HarnessJsonContext : JsonSerializerContext;
 
 public class BackWaveHarnessTests
@@ -282,15 +304,11 @@ public class BackWaveHarnessTests
         Assert.Equal([1], gate.Started);
     }
 
-    public static TheoryData<int> Runs => [.. Enumerable.Range(1, 25)];
-
-    // Each case starts on xUnit's SynchronizationContext, so the handler starts on it too; the gate is
-    // released from another thread, as a fake gateway calling back would.
-    [Theory]
-    [MemberData(nameof(Runs))]
-    public async Task AHandlerReleasedFromAnotherThread_IsCollectedByTheNextAdvance(int run)
+    // The test starts on xUnit's SynchronizationContext; the gate is released from another thread, as a fake
+    // gateway calling back would.
+    [Fact]
+    public async Task AHandlerReleasedFromAnotherThread_IsCollectedByTheNextAdvance()
     {
-        _ = run;
         var services = new ServiceCollection()
             .AddSingleton<ExportGate>()
             .AddTransient<IJobHandler<RenderReport>, RenderReportHandler>()
@@ -310,6 +328,29 @@ public class BackWaveHarnessTests
 
         var job = await harness.Monitor.GetJobAsync(jobId);
         Assert.Equal(JobState.Succeeded, job!.State);
+    }
+
+    [Fact]
+    public async Task AHandlerStartedFromATestWithAContext_RunsWithNoSynchronizationContext()
+    {
+        Assert.NotNull(SynchronizationContext.Current);
+        var services = new ServiceCollection()
+            .AddSingleton<ContextProbe>()
+            .AddTransient<IJobHandler<InspectContext>, InspectContextHandler>()
+            .BuildServiceProvider();
+        var registry = new JobRegistry(
+        [
+            JobRegistration.Create<InspectContext, InspectContextHandler>(
+                "inspect-context", HarnessJsonContext.Default.InspectContext),
+        ]);
+        var harness = new BackWaveHarness(registry, services);
+        var probe = services.GetRequiredService<ContextProbe>();
+
+        await harness.EnqueueAsync(new InspectContext("current"));
+        await harness.RunDueAsync();
+
+        Assert.True(probe.Ran);
+        Assert.Null(probe.Seen);
     }
 
     [Fact]
