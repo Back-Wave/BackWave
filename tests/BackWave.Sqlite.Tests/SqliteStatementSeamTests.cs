@@ -77,6 +77,40 @@ public sealed class SqliteStatementSeamTests
              """);
     }
 
+    private static readonly Regex BareWriteBegin = new(
+        @"\.BeginTransaction\s*\(\s*deferred:\s*false", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    // A writer waits on another in BEGIN IMMEDIATE, so a stop can cut a call short there, and only the
+    // wrapper turns the provider error that raises into the OperationCanceledException every caller reads
+    // as the stop.
+    [Fact]
+    public void EveryAdapterWriteTransactionBeginsThroughTheCancellableWrapper()
+    {
+        var offenders = new List<string>();
+        foreach (var file in AdapterSources().Where(file => !Path.GetFileName(file).Equals(WrapperFile, StringComparison.Ordinal)))
+        {
+            var lines = File.ReadAllLines(file);
+            for (var line = 0; line < lines.Length; line++)
+            {
+                if (!IsComment(lines[line]) && BareWriteBegin.IsMatch(lines[line]))
+                {
+                    offenders.Add($"  {Path.GetFileName(file)}({line + 1}): {lines[line].Trim()}");
+                }
+            }
+        }
+
+        Assert.True(
+            offenders.Count == 0,
+            $"""
+             {offenders.Count} SQLite write transaction(s) bypass the cancellable wrapper, so a stop that cuts
+             their lock wait short surfaces as a provider error instead of a cancellation:
+
+             {string.Join(Environment.NewLine, offenders)}
+
+             Call BeginWriteCancellable instead.
+             """);
+    }
+
     // Every .cs the adapter compiles, build output excluded: obj/ holds generated copies of these same
     // files, which would report each hit twice under a path nobody edits.
     private static IEnumerable<string> AdapterSources()
