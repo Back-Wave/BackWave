@@ -180,6 +180,21 @@ public partial class FlipAgent(NodeLog log)
     }
 }
 
+/// <summary>Fans out one branch more than a fan-out allows.</summary>
+[Agent("too-wide")]
+public partial class TooWideAgent(NodeLog log)
+{
+    [AgentNode(Start = true)]
+    public NodeResult<RouteState> Spread(RouteState state, AgentContext context)
+    {
+        log.Ran(context);
+        return FanOut(Next.Leaf(state), [.. Enumerable.Range(0, NodeResult<RouteState>.FanOut.MaxBranches + 1).Select(i => ($"b{i}", Next.Leaf(state)))]);
+    }
+
+    [AgentNode]
+    public NodeResult<RouteState> Leaf(RouteState state) => Complete(state);
+}
+
 /// <summary>Searches three sources in parallel, one of which always throws, and merges what each branch reports.</summary>
 [Agent("survey")]
 public partial class SurveyAgent(NodeLog log)

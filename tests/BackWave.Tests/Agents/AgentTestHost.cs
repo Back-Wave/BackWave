@@ -34,6 +34,7 @@ internal sealed class AgentTestHost
                 .Add<BigAgent>(o => o.Json(AgentTestJson.Default))
                 .Add<RefuseAgent>(o => o.Json(AgentTestJson.Default))
                 .Add<FlipAgent>(o => o.Json(AgentTestJson.Default))
+                .Add<TooWideAgent>(o => o.Json(AgentTestJson.Default))
                 .Add<SurveyAgent>(o => o.Json(AgentTestJson.Default))
                 .Add<WanderingSurveyAgent>(o => o.Json(AgentTestJson.Default))
                 .Add<SleeperAgent>(o => o.Json(AgentTestJson.Default))
