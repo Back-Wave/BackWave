@@ -1,3 +1,4 @@
+using System.Text.Json;
 using BackWave.Operations;
 using BackWave.Pro.Agents;
 using BackWave.Storage;
@@ -373,6 +374,30 @@ public sealed class AgentRerunTests
         Assert.Equal(AgentRunStatus.Completed, (await host.Agents.GetRunAsync(runId))!.Status);
         Assert.Equal([("Work", 1), ("Work", 2), ("Work", 1), ("Finish", 1)], host.Log.Runs);
         await ResolvedAsync(host, runId, root, RerunResolution.EndedBeforeRequest, "ran");
+    }
+
+    [Fact]
+    public async Task ARerunOfADeadLetteredGovernedSlot_AfterAPurgePastTheCutoff_ThenARevoke_TellsTheNodeUnknown()
+    {
+        var retention = TimeSpan.FromMinutes(1);
+        var host = Host(maxAttempts: 1);
+        host.Ledger.CrashesLeft = 1;
+        var runId = await host.Agents.StartAsync<RefundAgent, RefundState>(new RefundState("order-7", 40m));
+        await host.DrainAsync();
+        var governed = Assert.Single(await host.SlotsAsync(runId), s => s.State == JobState.DeadLettered).JobId;
+        Assert.Equal(AgentRunStatus.Failed, (await host.Agents.GetRunAsync(runId))!.Status);
+
+        await AgentGovernance.PurgeAsync(host.Harness.Store, host.Harness.Now + retention + TimeSpan.FromSeconds(1), retention, CancellationToken.None);
+        Assert.Equal(AgentRerunOutcome.Requested, (await host.Operator.RerunAsync(governed, Actor, "the refund service is back")).Outcome);
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Revoke, AgentControlScope.Capability("payments.refund")));
+        await host.DrainAsync();
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.StartsWith("unknown: ", run.State.Deserialize(AgentTestJson.Default.RefundState)!.Outcome);
+        Assert.Equal(
+            [GovernanceDecision.Allow, GovernanceDecision.Deny],
+            (await RecordsAsync(host, runId, GovernanceRecordKind.EffectDecision)).Select(d => d.Decision!.Value));
+        Assert.Single(host.Ledger.Calls);
     }
 
     [Fact]
