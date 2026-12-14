@@ -35,4 +35,8 @@ internal static partial class AgentLog
     [LoggerMessage(EventId = 3122, Level = LogLevel.Error,
         Message = "Governance audit exporter {ExporterId} has not returned {PollInterval} after its cancellation token was cancelled. The pump claims no batch for it until it returns, and its lease lapses if it keeps running.")]
     internal static partial void AuditExportStillRuns(ILogger logger, string exporterId, TimeSpan pollInterval);
+
+    [LoggerMessage(EventId = 3110, Level = LogLevel.Warning,
+        Message = "BackWave Agents could not charge the budget reservations of attempts that ended without settling; it tries again in an hour.")]
+    internal static partial void BudgetReclaimFailed(ILogger logger, Exception exception);
 }

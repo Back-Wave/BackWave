@@ -56,6 +56,12 @@ public sealed record GovernanceAccess
     public bool ViewSensitiveData { get; init; }
 }
 
+/// <summary>The detail of a bound-exceeded <see cref="GovernanceRecordKind.BudgetEvent"/> record.</summary>
+internal sealed record BoundExceededDetail(string Unit, long? Bound, long Actual, string Reason);
+
+/// <summary>The detail of a budget-set <see cref="GovernanceRecordKind.BudgetEvent"/> record.</summary>
+internal sealed record BudgetSetDetail(string Budget, string Mode, long Limit, string Reason);
+
 /// <summary>What the earlier decisions on an action leave the attempt about to decide it.</summary>
 /// <param name="Unknown">The OutcomeUnknown records that close every earlier Allow with no outcome.</param>
 /// <param name="MayHaveHappened">Whether an earlier attempt was allowed to dispatch the effect.</param>
@@ -164,6 +170,40 @@ internal static class AgentGovernance
     /// </summary>
     public static GovernanceRecord OutcomeUnknown(GovernanceRecord decision)
         => OutcomeOf(decision, GovernanceRecordKind.OutcomeUnknown, GovernanceActorKind.System, "Unknown");
+
+    /// <summary>
+    /// The <see cref="GovernanceRecordKind.BudgetEvent"/> record of the allowed <paramref name="decision"/>, whose
+    /// dispatch spent <paramref name="actual"/>, more than its <paramref name="bound"/> of <paramref name="unit"/>.
+    /// Its id comes from the decision's execution and attempt, so a retry writes one record.
+    /// </summary>
+    public static GovernanceRecord BoundExceeded(GovernanceRecord decision, string unit, long? bound, long actual) => decision with
+    {
+        RecordId = GovernanceRecordIds.Derive(decision.ExecutionId!.Value, GovernanceRecordKind.BudgetEvent, decision.Attempt!.Value),
+        Kind = GovernanceRecordKind.BudgetEvent,
+        RelatedId = decision.RecordId,
+        Decision = null,
+        ReasonCode = "bound-exceeded",
+        ControlEpoch = null,
+        Detail = JsonSerializer.SerializeToUtf8Bytes(
+            new BoundExceededDetail(unit, bound, actual, $"The dispatch spent {actual} {unit}, more than its bound of {bound}."),
+            AgentJson.Default.BoundExceededDetail),
+        RunAttributes = [],
+    };
+
+    /// <summary>The <see cref="GovernanceRecordKind.BudgetEvent"/> record of an operator's change of budget <paramref name="key"/>.</summary>
+    public static GovernanceRecord BudgetSet(AgentBudgetRequest request, string key, Guid? run) => new()
+    {
+        RecordId = GovernanceRecordIds.Derive(request.ChangeId, GovernanceRecordKind.BudgetEvent, 0),
+        Kind = GovernanceRecordKind.BudgetEvent,
+        RunId = run,
+        RelatedId = request.ChangeId,
+        ActorKind = GovernanceActorKind.Operator,
+        Actor = request.Actor,
+        ReasonCode = "budget-set",
+        Detail = JsonSerializer.SerializeToUtf8Bytes(
+            new BudgetSetDetail(key, request.Mode.ToString(), request.Limit, request.Reason ?? $"{request.Actor} set budget {key} to {request.Mode} {request.Limit}."),
+            AgentJson.Default.BudgetSetDetail),
+    };
 
     private static GovernanceRecord OutcomeOf(GovernanceRecord decision, GovernanceRecordKind kind, GovernanceActorKind actor, string outcome) => decision with
     {
@@ -289,6 +329,20 @@ internal static class AgentGovernance
             after = page[^1].Sequence;
         }
         return recorded;
+    }
+
+    /// <summary>Charges every reservation whose attempt is dead at <paramref name="now"/> at its bound, a batch at a time.</summary>
+    public static async ValueTask<int> ReclaimBudgetsAsync(IBudgetStore budgets, DateTimeOffset now, CancellationToken cancellationToken)
+    {
+        var total = 0;
+        int reclaimed;
+        do
+        {
+            reclaimed = await budgets.ReclaimAsync(now, PurgeBatch, cancellationToken).ConfigureAwait(false);
+            total += reclaimed;
+        }
+        while (reclaimed == PurgeBatch);
+        return total;
     }
 
     /// <summary>Deletes every record past <paramref name="retention"/> at <paramref name="now"/> that no hold keeps, a batch at a time.</summary>

@@ -69,6 +69,12 @@ internal abstract class RegisteredAgent
 {
     public abstract AgentDefinition Definition { get; }
 
+    /// <summary>The limits of each run.</summary>
+    public AgentLimits Limits { get; set; } = new();
+
+    /// <summary>The budgets each run gets for itself.</summary>
+    public IReadOnlyList<RunBudget> RunBudgets { get; set; } = [];
+
     /// <summary>The agent's serializer options, which read and write its state, its signals, and its effects' results.</summary>
     public abstract JsonSerializerOptions Json { get; }
 

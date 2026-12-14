@@ -332,6 +332,7 @@ internal static class AgentRuns
         {
             (JobState.Succeeded, SlotOutput.Completed) => (AgentRunStatus.Completed, null, null),
             (JobState.Succeeded, SlotOutput.Failed f) => (AgentRunStatus.Failed, f.Reason, null),
+            (JobState.Succeeded, SlotOutput.Ended { End: RunEnd.LimitExceeded } e) => (AgentRunStatus.Failed, string.Join(" ", e.Reasons), null),
             (JobState.Succeeded, SlotOutput.Ended e) => (e.End == RunEnd.Drained ? AgentRunStatus.Drained : AgentRunStatus.Cancelled, null, null),
             (JobState.DeadLettered or JobState.Quarantined, _) => (AgentRunStatus.Failed,
                 $"{work switch { SlotWork.RunNode n => $"Node '{n.Node}'", SlotWork.Govern g => $"The governed step of effect '{g.Effect}'", _ => "A pass-through slot" }} ended {last.State}: {last.TerminalCause}", null),
@@ -358,7 +359,7 @@ internal static class AgentRuns
         {
             wait = HeldBy(hold.Reason);
         }
-        return new RunProjection(status, reason, wait, state, history, pending);
+        return new RunProjection(status, reason, wait, state, history, pending, current.Output?.Nodes ?? parentOutput?.Nodes ?? 0);
 
         void Record(RunSlot slot, AgentNodeExecution execution)
         {
@@ -373,8 +374,14 @@ internal static class AgentRuns
         }
     }
 
-    private static AgentWait HeldBy(HoldReason reason)
-        => new(reason == HoldReason.Quarantined ? AgentWaitReason.Quarantined : AgentWaitReason.Paused, null);
+    private static AgentWait HeldBy(HoldReason reason) => new(
+        reason switch
+        {
+            HoldReason.Quarantined => AgentWaitReason.Quarantined,
+            HoldReason.BudgetExhausted => AgentWaitReason.BudgetExhausted,
+            _ => AgentWaitReason.Paused,
+        },
+        null);
 
     /// <summary>
     /// The slots before <paramref name="parent"/> that the run passed through to reach it, as
@@ -412,4 +419,4 @@ internal static class ReservedKeys
 
 internal sealed record RunProjection(
     AgentRunStatus Status, string? FailureReason, AgentWait? Wait, StateAddress State, IReadOnlyList<AgentNodeExecution> History,
-    IReadOnlyList<AgentNodeExecution> Pending);
+    IReadOnlyList<AgentNodeExecution> Pending, int Nodes);

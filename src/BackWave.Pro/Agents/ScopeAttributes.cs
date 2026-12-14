@@ -108,7 +108,7 @@ public sealed class ScopeAttributes : IReadOnlyDictionary<string, string>
     internal static bool IsValue(string? value)
         => value is { Length: > 0 and <= MaxValueLength } && value.All(c => c is >= '!' and <= '~');
 
-    private static void RequireKey(string key)
+    internal static void RequireKey(string key)
     {
         var valid = key is { Length: > 0 and <= MaxKeyLength }
             && key[0] is >= 'a' and <= 'z'
@@ -121,7 +121,7 @@ public sealed class ScopeAttributes : IReadOnlyDictionary<string, string>
         }
     }
 
-    private static void RequireValue(string key, string value)
+    internal static void RequireValue(string key, string value)
     {
         if (!IsValue(value))
         {

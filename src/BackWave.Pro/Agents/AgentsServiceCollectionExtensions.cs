@@ -17,13 +17,14 @@ public static class AgentsServiceCollectionExtensions
     /// <summary>
     /// Registers the agents of this host, the <c>agent-slot</c> job that runs their nodes, the
     /// <c>agent-control-sweep</c> job that cancels the runs of a cancel control, an hourly cleanup of the
-    /// controls of runs that are gone and of the governance records past their retention, the pump that sends
+    /// controls of runs that are gone, of the governance records past their retention, and of the budget
+    /// reservations of attempts that ended without settling, which it charges at their bound, the pump that sends
     /// governance records to each audit exporter, and <see cref="IAgentClient"/>. Call it once, next to
     /// <c>AddBackWave</c>, which needs no <c>UseJobs</c> or <c>UseRegistry</c> when the host runs only agents. A
     /// host that runs only agents and shares a store with another app must put the agents on their own queue
     /// (<c>Queue = "agents"</c>) and serve only that queue: a worker group that claims another app's job types
     /// quarantines them as Unroutable. The host fails to start when the configured store does not keep state
-    /// blobs, index runs, keep a signal inbox, keep controls, and keep a governance audit trail, or when an agent
+    /// blobs, index runs, keep a signal inbox, keep controls, keep a governance audit trail, and keep budgets, or when an agent
     /// name, the deployment, or an audit exporter id is longer than the store's
     /// <see cref="StoreBounds.MaxGovernanceTextLength"/>.
     /// </summary>
@@ -178,7 +179,11 @@ public sealed class AgentsBuilder
         configure(options);
         var json = options.JsonContext ?? throw new InvalidOperationException(
             $"Agent {typeof(TAgent).Name} has no state serializer. Call o.Json(yourJsonSerializerContext).");
-        _agents.Add((typeof(TAgent), TAgent.Definition.Bind(json)));
+        var agent = TAgent.Definition.Bind(json);
+        options.LimitSettings.Validate(agent.Definition.Name);
+        agent.Limits = options.LimitSettings;
+        agent.RunBudgets = options.RunBudgets;
+        _agents.Add((typeof(TAgent), agent));
         _services.TryAddScoped<TAgent>();
         return this;
     }
@@ -254,12 +259,53 @@ public sealed class AgentOptions
 {
     internal JsonSerializerContext? JsonContext { get; private set; }
 
+    internal AgentLimits LimitSettings { get; } = new();
+
+    internal List<RunBudget> RunBudgets { get; } = [];
+
     /// <summary>The source-generated serializer context that lists the agent's state type.</summary>
     /// <param name="context">The context.</param>
     /// <returns>These options.</returns>
     public AgentOptions Json(JsonSerializerContext context)
     {
         JsonContext = context ?? throw new ArgumentNullException(nameof(context));
+        return this;
+    }
+
+    /// <summary>Sets the limits of each run of the agent: how many node executions it may start and how long it may go on.</summary>
+    /// <param name="configure">Sets the limits.</param>
+    /// <returns>These options.</returns>
+    /// <example>
+    /// <code>
+    /// o.Limits(l => { l.MaxNodeExecutions = 100; l.MaxDuration = TimeSpan.FromHours(2); })
+    /// </code>
+    /// </example>
+    public AgentOptions Limits(Action<AgentLimits> configure)
+    {
+        ArgumentNullException.ThrowIfNull(configure);
+        configure(LimitSettings);
+        return this;
+    }
+
+    /// <summary>
+    /// Gives each run of the agent a budget of its own in <paramref name="unit"/>, which the effects that spend
+    /// it (<see cref="GovernanceBuilder.Spend{TEffect, TResult}"/>) draw on, and which every child run draws on too.
+    /// It is created with the run's first spend and deleted with the run.
+    /// </summary>
+    /// <param name="unit">What it counts.</param>
+    /// <param name="mode">Hard or Soft.</param>
+    /// <param name="limit">The most one run may spend, 0 or more.</param>
+    /// <returns>These options.</returns>
+    /// <exception cref="ArgumentException"><paramref name="unit"/> is not valid, or the agent already has a budget of it.</exception>
+    public AgentOptions Budget(string unit, BudgetMode mode, long limit)
+    {
+        GovernanceBuilder.RequireUnit(unit);
+        ArgumentOutOfRangeException.ThrowIfNegative(limit);
+        if (RunBudgets.Any(b => b.Unit == unit))
+        {
+            throw new ArgumentException($"The agent already has a budget of {unit}.", nameof(unit));
+        }
+        RunBudgets.Add(new RunBudget(unit, mode, limit));
         return this;
     }
 }
@@ -332,6 +378,11 @@ internal sealed class AgentCleanup(IJobStore store, TimeSpan? auditRetention, Ti
                 if (store is IGovernanceAuditStore)
                 {
                     await RunAsync(() => AgentGovernance.SweepOpenDispatchesAsync(store, clock.GetUtcNow(), stoppingToken), AgentLog.DispatchSweepFailed, stoppingToken)
+                        .ConfigureAwait(false);
+                }
+                if (store is IBudgetStore budgets)
+                {
+                    await RunAsync(() => AgentGovernance.ReclaimBudgetsAsync(budgets, clock.GetUtcNow(), stoppingToken), AgentLog.BudgetReclaimFailed, stoppingToken)
                         .ConfigureAwait(false);
                 }
                 if (store is IGovernanceAuditStore audit && auditRetention is { } retention)

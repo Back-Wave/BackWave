@@ -7,9 +7,16 @@ namespace BackWave.Pro.Agents;
 /// <summary>The governed effects of this host by name, the constraints of every effect, and the external engine.</summary>
 internal sealed class AgentGovernanceSettings(
     IReadOnlyDictionary<string, EffectRegistration> effects, IReadOnlyList<NamedConstraint> constraints, ExternalEngine? engine,
-    TimeSpan approvalTimeout, Func<AgentApproverRequest, CancellationToken, ValueTask<bool>>? checkApprover)
+    TimeSpan approvalTimeout, Func<AgentApproverRequest, CancellationToken, ValueTask<bool>>? checkApprover,
+    IReadOnlyList<ScopedBudget>? budgets = null)
 {
     public static readonly AgentGovernanceSettings None = new(new Dictionary<string, EffectRegistration>(), [], null, TimeSpan.FromDays(7), null);
+
+    /// <summary>The budgets this host sets above the run.</summary>
+    public IReadOnlyList<ScopedBudget> Budgets { get; } = budgets ?? [];
+
+    /// <summary>Every unit an effect of this host spends.</summary>
+    public IEnumerable<string> Units => effects.Values.Select(e => e.Spend?.Unit).OfType<string>().Distinct(StringComparer.Ordinal);
 
     public IReadOnlyList<NamedConstraint> Constraints { get; } = constraints;
 
@@ -52,6 +59,9 @@ internal abstract class EffectRegistration
 
     public abstract IReadOnlyList<string> Requires { get; }
 
+    /// <summary>What one dispatch may spend and what it did, or null when the effect spends from no budget.</summary>
+    public EffectSpend? Spend { get; set; }
+
     public abstract void AddPolicy(string name, Func<EffectRequest, object, PolicyDecision> check);
 
     /// <summary>Parses <paramref name="parameters"/> strictly into the effect with <paramref name="agent"/>'s serializer context.</summary>
@@ -63,8 +73,11 @@ internal abstract class EffectRegistration
     /// <summary>The effect's own policies, bound to <paramref name="request"/>.</summary>
     public abstract IReadOnlyList<NamedCheck> Policies(EffectRequest request, object effect);
 
-    /// <summary>Dispatches the parsed <paramref name="effect"/> through its handler, and serializes the result with the agent's serializer.</summary>
-    public abstract ValueTask<byte[]> DispatchAsync(
+    /// <summary>
+    /// Dispatches the parsed <paramref name="effect"/> through its handler, and serializes the result with the
+    /// agent's serializer, with what the dispatch spent when the effect spends and reports it.
+    /// </summary>
+    public abstract ValueTask<(byte[] Result, long? Actual)> DispatchAsync(
         IServiceProvider services, object effect, EffectContext context, RegisteredAgent agent, CancellationToken cancellationToken);
 }
 
@@ -114,11 +127,11 @@ internal sealed class EffectRegistration<TEffect, TResult>(Func<IServiceProvider
     public override IReadOnlyList<NamedCheck> Policies(EffectRequest request, object effect)
         => [.. _policies.Select(policy => new NamedCheck(policy.Name, () => policy.Check(request, effect)))];
 
-    public override async ValueTask<byte[]> DispatchAsync(
+    public override async ValueTask<(byte[] Result, long? Actual)> DispatchAsync(
         IServiceProvider services, object effect, EffectContext context, RegisteredAgent agent, CancellationToken cancellationToken)
     {
         var result = await handler(services).DispatchAsync((TEffect)effect, context, cancellationToken).ConfigureAwait(false);
-        return JsonSerializer.SerializeToUtf8Bytes(result, StrictJson.TypeInfo<TResult>(agent.Json)!);
+        return (JsonSerializer.SerializeToUtf8Bytes(result, StrictJson.TypeInfo<TResult>(agent.Json)!), Spend?.Actual(result!));
     }
 }
 

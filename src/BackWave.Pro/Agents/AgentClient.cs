@@ -266,7 +266,7 @@ public enum AgentRunStatus
     /// <summary>A node completed the run.</summary>
     Completed,
 
-    /// <summary>A node failed the run, or a node kept failing until its attempts ran out.</summary>
+    /// <summary>A node failed the run, a node kept failing until its attempts ran out, or the run passed one of its limits.</summary>
     Failed,
 
     /// <summary>A node of the run was cancelled, or a cancel control ended the run.</summary>
@@ -296,6 +296,11 @@ public enum AgentWaitReason
 
     /// <summary>A governed effect waits for a person to approve it, as <see cref="AgentWait.Approval"/> shows.</summary>
     Approval,
+    /// <summary>
+    /// A budget had too little left for the run's next governed effect. Raising it with
+    /// <see cref="AgentOperator.SetBudgetAsync"/> resumes the run, which tries the effect again; a cancel ends it.
+    /// </summary>
+    BudgetExhausted,
 }
 
 /// <summary>What a waiting run waits for.</summary>
@@ -353,6 +358,9 @@ public sealed record AgentRun
 
     /// <summary>The latest committed state, as JSON. Deserialize it with the agent's state type.</summary>
     public required JsonElement State { get; init; }
+
+    /// <summary>The node executions the run started and what it spent, kept apart from the run's jobs.</summary>
+    public required AgentRunTotals Totals { get; init; }
 }
 
 internal sealed class AgentClient(
@@ -468,7 +476,8 @@ internal sealed class AgentClient(
         {
             return null;
         }
-        var startNode = catalog.Find(seed.Definition).Definition.StartNode;
+        var agent = catalog.Find(seed.Definition);
+        var startNode = agent.Definition.StartNode;
 
         var slots = new Dictionary<Guid, RunSlot>();
         foreach (var member in graph.Members.Where(m => m.WireName == AgentSlot.WireName))
@@ -483,6 +492,9 @@ internal sealed class AgentClient(
         var projection = AgentRuns.Project(seed, startNode, root.JobId, slots, clock.GetUtcNow(), controls.Active);
         var blobs = store as IStateBlobStore ?? throw AgentCatalog.MissingCapability(store);
         var state = await AgentSlotRunner.ReadStateAsync(blobs, seed, runId, projection.State, cancellationToken).ConfigureAwait(false);
+        var units = catalog.Governance.Units.Union(agent.RunBudgets.Select(b => b.Unit), StringComparer.Ordinal).ToList();
+        var spent = await ((IBudgetStore)store).GetBudgetsAsync([.. units.Select(unit => BudgetRules.RunKey(runId, unit))], cancellationToken)
+            .ConfigureAwait(false);
         using var document = JsonDocument.Parse(state);
         return new AgentRun
         {
@@ -496,6 +508,7 @@ internal sealed class AgentClient(
             History = projection.History,
             Pending = projection.Pending,
             State = document.RootElement.Clone(),
+            Totals = new AgentRunTotals(projection.Nodes, spent.ToDictionary(row => row.Unit, row => row.Consumed, StringComparer.Ordinal)),
         };
     }
 

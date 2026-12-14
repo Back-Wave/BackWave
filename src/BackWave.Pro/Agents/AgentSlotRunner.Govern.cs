@@ -140,7 +140,7 @@ internal sealed partial class AgentSlotRunner
                 }
                 return;
             case GovernanceDecision.Allow:
-                var result = await registration!.DispatchAsync(
+                var (result, _) = await registration!.DispatchAsync(
                     slot.Services, parsed!.Effect, new EffectContext(seed.RunId, context.JobId, govern.ActionId, context.Attempt), slot.Agent,
                     cancellationToken).ConfigureAwait(false);
                 await audit.AppendGovernanceRecordsAsync([AgentGovernance.Outcome(decision)], clock.GetUtcNow(), cancellationToken: CancellationToken.None)
