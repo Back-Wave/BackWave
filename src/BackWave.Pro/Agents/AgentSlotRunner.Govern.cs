@@ -328,10 +328,10 @@ internal sealed partial class AgentSlotRunner
     }
 
     /// <summary>
-    /// For a governed slot whose effect spends, whether the budgets of its effect take its reservation now; null
+    /// For a governed slot whose effect spends, whether the budget its hold names takes its reservation now; null
     /// for any other slot.
     /// </summary>
-    private Func<CancellationToken, ValueTask<bool>>? BudgetFitsOf(IJobStore store, RegisteredAgent agent, AgentSeed seed, Guid workflowId, SlotWork work)
+    private Func<Guid, CancellationToken, ValueTask<bool>>? BudgetFitsOf(IJobStore store, RegisteredAgent agent, AgentSeed seed, Guid workflowId, SlotWork work)
         => work is SlotWork.Govern govern
            && catalog.Governance.Find(govern.Effect) is { Spend: { } spend } registration
            && registration.Parse(govern.Parameters, agent) is EffectParse.Parsed parsed
@@ -343,10 +343,17 @@ internal sealed partial class AgentSlotRunner
     /// <summary>The runs above <paramref name="seed"/>'s run, whose budgets its spend draws on too.</summary>
     private static IReadOnlyList<Guid> Ancestors(AgentSeed seed) => [.. seed.Chain.Select(above => above.RunId)];
 
-    /// <summary>True when every budget of <paramref name="lines"/> takes one more reservation of <paramref name="bound"/> now.</summary>
-    private static Func<CancellationToken, ValueTask<bool>> BudgetFits(IBudgetStore budgets, IReadOnlyList<NewBudget> lines, long? bound)
-        => async cancellationToken => BudgetRules.Fits(
-            lines, await budgets.GetBudgetsAsync([.. lines.Select(l => l.BudgetKey)], cancellationToken).ConfigureAwait(false), bound);
+    /// <summary>
+    /// True when the budget of <paramref name="lines"/> that a hold names takes one more reservation of
+    /// <paramref name="bound"/> now. Only that budget is read: a settle or a change of it is the one that finds
+    /// the hold, so a run that another budget still blocks resumes, and holds again on that budget.
+    /// </summary>
+    private static Func<Guid, CancellationToken, ValueTask<bool>> BudgetFits(IBudgetStore budgets, IReadOnlyList<NewBudget> lines, long? bound)
+        => async (hold, cancellationToken) =>
+        {
+            NewBudget[] held = [.. lines.Where(l => BudgetRules.HoldId(l.BudgetKey) == hold)];
+            return BudgetRules.Fits(held, await budgets.GetBudgetsAsync([.. held.Select(l => l.BudgetKey)], cancellationToken).ConfigureAwait(false), bound);
+        };
 
     /// <summary>
     /// Enqueues the resume pass of each budget of <paramref name="lines"/> that holds a run. The pass's id comes
