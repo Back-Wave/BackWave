@@ -1641,14 +1641,21 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
 
             // Latch resolution touches only ended jobs that actually parent a Dependency - one lookup
             // for the whole set, then cascade just those. The common no-children sweep adds zero
-            // per-job statements.
-            var endedIds = ended.Select(e => e.JobId).ToList();
+            // per-job statements. The set rides JSON_TABLE, as the writes above do: the sweep takes up
+            // to the group's MaxClaimBatch rows, which nothing caps, and a bind list raises ORA-01795
+            // past 1000.
             var parents = new List<Guid>();
             await using (var withChildren = Cmd(
-                $"SELECT DISTINCT parent_id FROM backwave.job_parents WHERE parent_id IN ({ParameterList("p", endedIds.Count)})",
+                """
+                SELECT DISTINCT p.parent_id FROM backwave.job_parents p
+                JOIN JSON_TABLE(:payload, '$[*]' COLUMNS (
+                         job_hex VARCHAR2(32) PATH '$.JobHex')) d
+                  ON p.parent_id = HEXTORAW(d.job_hex)
+                """,
                 connection, transaction))
             {
-                AddIdList(withChildren, "p", endedIds);
+                withChildren.Parameters.Add(Clob("payload", JsonSerializer.Serialize(
+                    ended.Select(e => new IdRow(Convert.ToHexString(e.JobId.ToByteArray()))))));
                 await using var reader = (OracleDataReader)await withChildren.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
                 while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
                 {

@@ -68,6 +68,38 @@ public sealed class SqlServerAdapterTests
         }
     }
 
+    // One expiry sweep takes up to the Worker Group's MaxClaimBatch, which nothing caps, so the
+    // lapsed set can pass the 2,100-parameter limit of one SQL Server statement. A per-row list hit it
+    // at 700 ended rows (three parameters each) and at 1,050 retried rows (two each). Each case runs
+    // at its old limit or above it.
+    [Theory]
+    [InlineData(700, false)]
+    [InlineData(2_000, false)]
+    [InlineData(1_050, true)]
+    [InlineData(2_200, true)]
+    public async Task ExpireLeases_SweepsMoreJobsThanOneStatementHasParametersFor(int jobs, bool retries)
+    {
+        var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
+        for (var i = 0; i < jobs; i++)
+        {
+            await store.EnqueueAsync(Job(), T0);
+        }
+        var held = 0;
+        while (held < jobs)
+        {
+            var claimed = await store.ClaimAsync(new ClaimRequest("w", ["default"], jobs, TimeSpan.FromSeconds(1), T0));
+            Assert.NotEmpty(claimed);
+            held += claimed.Count;
+        }
+        var disposition = new RetryPolicy { MaxAttempts = retries ? 5 : 1 }.ToDisposition();
+
+        Assert.Equal(jobs, await store.ExpireLeasesAsync(T0.AddSeconds(2), jobs, ["default"], disposition));
+
+        var expected = retries ? JobState.Scheduled : JobState.DeadLettered;
+        var counts = await store.CountJobsAsync();
+        Assert.Equal(jobs, counts.Single(c => c.Queue == "default" && c.State == expected).Count);
+    }
+
     // A shutdown hand-back covers every job the worker still holds, and a worker's pool has no ceiling,
     // so the held set can pass the 2,100-parameter limit of one SQL Server statement. Both dispositions
     // run: the retry rung takes one parameter per id, and the dead-letter rung takes two plus the
