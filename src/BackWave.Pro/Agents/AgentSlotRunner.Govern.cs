@@ -18,10 +18,10 @@ internal sealed partial class AgentSlotRunner
     /// action that recorded no outcome gets an OutcomeUnknown record. The proposal is parsed and evaluated,
     /// and the decision is recorded only while this attempt is live and the controls it read are current;
     /// when they moved, it reads them again and decides again. An allowed effect is dispatched with the
-    /// action's idempotency key, its Outcome record and its result are stored, and the output names the
-    /// result. A denied effect is Unknown when an earlier attempt was allowed to dispatch it. A held effect pauses
-    /// the run, so the lift runs this step again. Every case but the hold appends the successor that runs the
-    /// node after the effect.
+    /// action's idempotency key, its Outcome record is written even when the attempt is cancelled by then, its
+    /// result is stored, and the output names the result. A denied effect is Unknown when an earlier attempt
+    /// was allowed to dispatch it. A held effect pauses the run, so the lift runs this step again. Every case
+    /// but the hold appends the successor that runs the node after the effect.
     /// </summary>
     private async ValueTask GovernAsync(
         GovernedSlot slot, SlotWork.Govern govern, ControlSet controls, ControlSubject subject, CancellationToken cancellationToken)
@@ -106,7 +106,7 @@ internal sealed partial class AgentSlotRunner
                 var result = await registration!.DispatchAsync(
                     slot.Services, parsed!.Effect, new EffectContext(seed.RunId, context.JobId, govern.ActionId, context.Attempt), slot.Agent,
                     cancellationToken).ConfigureAwait(false);
-                await audit.AppendGovernanceRecordsAsync([AgentGovernance.Outcome(decision)], clock.GetUtcNow(), cancellationToken: cancellationToken)
+                await audit.AppendGovernanceRecordsAsync([AgentGovernance.Outcome(decision)], clock.GetUtcNow(), cancellationToken: CancellationToken.None)
                     .ConfigureAwait(false);
                 var address = await PutStateAsync(slot.Blobs, seed, slot.WorkflowId, result, cancellationToken).ConfigureAwait(false);
                 output = new SlotOutput.Governed(govern.Effect, govern.ActionId, EffectVerdict.Succeeded, null, address, govern.Then);
