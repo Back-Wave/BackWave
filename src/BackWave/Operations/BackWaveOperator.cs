@@ -75,13 +75,13 @@ public sealed class BackWaveOperator(IJobStore store, TimeProvider? clock = null
 
     /// <summary>
     /// Why a requeue of a job of <paramref name="wireName"/> in <paramref name="workflowId"/> is refused, or null when
-    /// it is not. The registration's text comes first; a job whose workflow the store indexes as a run is refused with
-    /// <see cref="RunRequeueRefusal"/> when no registration says why.
+    /// it is not. The registration's text comes first; a job whose workflow the store indexes as a segment of a run,
+    /// the first or a later one, is refused with <see cref="RunRequeueRefusal"/> when no registration says why.
     /// </summary>
     internal async ValueTask<string?> RequeueRefusalAsync(string wireName, Guid? workflowId, CancellationToken cancellationToken)
         => registry?.RequeueRefusalOf(wireName)
            ?? (workflowId is { } id && store is IRunIndexStore runs
-               && (await runs.FindRunsAsync(RunAttribute.RunKey, id.ToString("D"), null, 1, cancellationToken).ConfigureAwait(false)).Count > 0
+               && (await runs.GetRunAttributesAsync(id, cancellationToken).ConfigureAwait(false)).Any(row => row.Key == RunAttribute.RunKey)
                    ? RunRequeueRefusal
                    : null);
 
