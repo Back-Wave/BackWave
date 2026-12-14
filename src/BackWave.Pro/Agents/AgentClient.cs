@@ -285,9 +285,6 @@ public enum AgentWaitReason
     /// <summary>A node suspended the run until a signal comes.</summary>
     Signal,
 
-    /// <summary>A governed effect waits for a person to approve it, as <see cref="AgentWait.Approval"/> shows.</summary>
-    Approval,
-
     /// <summary>A disable control paused the run before its next node. Lifting the disable resumes it.</summary>
     Paused,
 
@@ -296,6 +293,9 @@ public enum AgentWaitReason
     /// resumes it. Signals posted meanwhile wait in its inbox, in order.
     /// </summary>
     Quarantined,
+
+    /// <summary>A governed effect waits for a person to approve it, as <see cref="AgentWait.Approval"/> shows.</summary>
+    Approval,
 }
 
 /// <summary>What a waiting run waits for.</summary>
