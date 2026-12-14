@@ -20,8 +20,10 @@ internal sealed record SlotLineage(IReadOnlySet<Guid> Executions, IReadOnlySet<G
     /// The lineage of slot <paramref name="id"/> from the committed <paramref name="slots"/> of its run, or the first
     /// ancestor slot that <paramref name="slots"/> lacks. A roll-over passes the run through into a later segment,
     /// so the walk goes on into the segment before. It stops at a slot whose parent is <paramref name="purged"/>: a
-    /// segment's root after the purge of the segment before, or any slot of an ended segment the purge has deleted
-    /// in part, as it does across passes of a bounded batch.
+    /// segment's root after the purge of the segment before, or an ended slot of a segment the purge has deleted
+    /// in part, as it does across passes of a bounded batch. The purge deletes only ended segments, so a parent
+    /// missing under any other slot is a gap in the store, and the walk throws. <paramref name="state"/> is the
+    /// state of slot <paramref name="id"/>'s job.
     /// </summary>
     public static LineageWalk Walk(
         Guid id, AgentSlot slot, JobState state, IReadOnlyDictionary<Guid, RunSlot> slots, Func<Guid, bool>? purged = null)
@@ -29,7 +31,7 @@ internal sealed record SlotLineage(IReadOnlySet<Guid> Executions, IReadOnlySet<G
         var (executions, afterAWait) = (new HashSet<Guid>(), new HashSet<Guid>());
         var reached = executions;
         var resumes = new List<(Guid, AgentSlot)> { (id, slot) };
-        var (at, payload, output, reach) = (id, slot, (SlotOutput?)null, Reach.Start);
+        var (at, payload, atState, output, reach) = (id, slot, state, (SlotOutput?)null, Reach.Start);
         var resuming = true;
         while (true)
         {
@@ -44,6 +46,10 @@ internal sealed record SlotLineage(IReadOnlySet<Guid> Executions, IReadOnlySet<G
                 if (purged?.Invoke(parentId) != true)
                 {
                     return new LineageWalk.Needs(parentId);
+                }
+                if (payload.Continues is null && !atState.IsTerminal())
+                {
+                    throw new InvalidOperationException($"Slot {at} continues from slot {parentId}, which does not exist.");
                 }
                 break;
             }
@@ -68,7 +74,7 @@ internal sealed record SlotLineage(IReadOnlySet<Guid> Executions, IReadOnlySet<G
             {
                 resumes.Add((parentId, parent.Payload));
             }
-            (at, payload, output) = (parentId, parent.Payload, parent.Output);
+            (at, payload, atState, output) = (parentId, parent.Payload, parent.Job.State, parent.Output);
         }
         return new LineageWalk.Known(new SlotLineage(executions, afterAWait, resumes));
     }
