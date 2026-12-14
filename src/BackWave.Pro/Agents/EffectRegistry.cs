@@ -6,13 +6,20 @@ namespace BackWave.Pro.Agents;
 
 /// <summary>The governed effects of this host by name, the constraints of every effect, and the external engine.</summary>
 internal sealed class AgentGovernanceSettings(
-    IReadOnlyDictionary<string, EffectRegistration> effects, IReadOnlyList<NamedConstraint> constraints, ExternalEngine? engine)
+    IReadOnlyDictionary<string, EffectRegistration> effects, IReadOnlyList<NamedConstraint> constraints, ExternalEngine? engine,
+    TimeSpan approvalTimeout, Func<AgentApproverRequest, CancellationToken, ValueTask<bool>>? checkApprover)
 {
-    public static readonly AgentGovernanceSettings None = new(new Dictionary<string, EffectRegistration>(), [], null);
+    public static readonly AgentGovernanceSettings None = new(new Dictionary<string, EffectRegistration>(), [], null, TimeSpan.FromDays(7), null);
 
     public IReadOnlyList<NamedConstraint> Constraints { get; } = constraints;
 
     public ExternalEngine? Engine { get; } = engine;
+
+    /// <summary>How long a run waits for an approval, from the decision that asked for it.</summary>
+    public TimeSpan ApprovalTimeout { get; } = approvalTimeout;
+
+    /// <summary>The app's check of an approver at intake, or null to accept every approver.</summary>
+    public Func<AgentApproverRequest, CancellationToken, ValueTask<bool>>? CheckApprover { get; } = checkApprover;
 
     public EffectRegistration? Find(string effect) => effects.GetValueOrDefault(effect);
 }
@@ -31,8 +38,8 @@ internal abstract record EffectParse
     {
     }
 
-    /// <summary>The parsed effect, its members as the contract serializes them, and its action hash.</summary>
-    public sealed record Parsed(object Effect, JsonElement Parameters, string ActionHash) : EffectParse;
+    /// <summary>The parsed effect and its members as the contract serializes them.</summary>
+    public sealed record Parsed(object Effect, JsonElement Parameters) : EffectParse;
 
     /// <summary>The proposal does not parse into the effect, for <paramref name="Reason"/>.</summary>
     public sealed record Invalid(string Code, string Reason) : EffectParse;
@@ -99,7 +106,7 @@ internal sealed class EffectRegistration<TEffect, TResult>(Func<IServiceProvider
         {
             return new EffectParse.Invalid("invalid-parameters", $"The parameters of effect '{Name}' do not parse: member '{missing}' is missing.");
         }
-        return new EffectParse.Parsed(effect, canonical, EffectRules.ActionHash(Name, canonical));
+        return new EffectParse.Parsed(effect, canonical);
     }
 
     public override EffectRequest Typed(EffectRequest request, object effect) => new EffectRequest<TEffect>(request, (TEffect)effect);

@@ -129,7 +129,9 @@ public sealed class AgentsBuilder
     /// refused signal, or one whose check throws, is taken as denied, its node never sees it, and the run waits
     /// for the next signal. With a check set, each signal a run takes gets one governance record of the
     /// decision, which a retry reads back, so the signal is judged once. With none, a run takes each signal as
-    /// posted and records nothing.
+    /// posted and records nothing. When <see cref="GovernanceBuilder.CheckApprover"/> is not set, it also checks
+    /// each approver of <see cref="IAgentClient.ApproveAsync"/> and <see cref="IAgentClient.RejectAsync"/> at
+    /// intake, as the sender of a signal named <c>approval:</c> and the action hash.
     /// </summary>
     public Func<AgentSignalRequest, CancellationToken, ValueTask<bool>>? CheckSignal { get; set; }
 

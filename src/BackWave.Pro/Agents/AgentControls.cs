@@ -180,8 +180,8 @@ internal enum ControlPoint
 /// <param name="Execution">The slot deciding, or null before the run has one.</param>
 /// <param name="Parent">The slot the deciding slot continues from, or null.</param>
 /// <param name="PassedThrough">
-/// When the parent only held a wait, released a delay, or held for a control, the slots before it that the
-/// run passed through, back to the node whose output the run goes on from. Empty otherwise.
+/// When the parent only passed the run through (<see cref="AgentRuns.PassesThrough"/>), the slots before it
+/// that the run passed through, back to the node whose output the run goes on from. Empty otherwise.
 /// </param>
 /// <param name="Deployment">The deployment the run started in.</param>
 /// <param name="Definition">The agent definition.</param>
@@ -190,7 +190,14 @@ internal enum ControlPoint
 /// <param name="StartEpoch">The control epoch at the run's start.</param>
 internal sealed record ControlSubject(
     Guid RunId, Guid? Execution, Guid? Parent, IReadOnlyCollection<Guid> PassedThrough, string Deployment, string Definition,
-    IReadOnlyDictionary<string, string> Attributes, IReadOnlyCollection<string> Capabilities, long StartEpoch);
+    IReadOnlyDictionary<string, string> Attributes, IReadOnlyCollection<string> Capabilities, long StartEpoch)
+{
+    /// <summary>
+    /// The action, the execution that proposed it, whose governed effect the deciding slot decides, or null.
+    /// Every execution control on it applies to every slot that decides its effect.
+    /// </summary>
+    public Guid? Action { get; init; }
+}
 
 /// <summary>The level names a <see cref="ControlScopeKind.Level"/> control row stores.</summary>
 internal static class ControlLevels
@@ -219,11 +226,11 @@ internal static class AgentControlRules
     /// mode is the most restrictive of every row that applies there: Cancel, then Quarantine, Disable, Drain,
     /// and Proceed. A drain refuses a start but never a child start, and ends a running run only at the run or
     /// execution level; an execution drain lets that execution run and ends the run at the slot after it, past
-    /// the slots that only held a wait, released a delay, or held for a control. An execution disable or
-    /// quarantine holds the run at that execution and past those slots too. A
-    /// capability is revoked by a revoke, by a disable or quarantine of the capability, and by a drain of the
-    /// capability for runs that started after it, and an effect checks the capability it needs against that
-    /// set. A revoke never changes the mode. The order and repeats of the rows change nothing.
+    /// the slots that only passed the run through. An execution disable or quarantine holds the run at that
+    /// execution and past those slots too, and every execution control on an action applies to each slot that
+    /// decides its effect. A capability is revoked by a revoke, by a disable or quarantine of the capability,
+    /// and by a drain of the capability for runs that started after it, and an effect checks the capability it
+    /// needs against that set. A revoke never changes the mode. The order and repeats of the rows change nothing.
     /// </summary>
     /// <param name="point">Where the decision is made.</param>
     /// <param name="subject">The run.</param>
@@ -320,6 +327,7 @@ internal static class AgentControlRules
         _ => row.ScopeKey switch
         {
             ControlLevels.Execution => row.ScopeValue == subject.Execution?.ToString("D") || row.ScopeValue == subject.Parent?.ToString("D")
+                || row.ScopeValue == subject.Action?.ToString("D")
                 || (row.Verb is ControlVerb.Drain or ControlVerb.Disable or ControlVerb.Quarantine
                     && subject.PassedThrough.Any(slot => row.ScopeValue == slot.ToString("D"))),
             ControlLevels.Run => row.ScopeValue == subject.RunId.ToString("D"),

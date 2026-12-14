@@ -5,8 +5,12 @@ using BackWave.Storage;
 
 namespace BackWave.Tests.Agents;
 
-/// <summary>A refund to propose: typed, as raw JSON under an effect name, or a mail the agent does not declare.</summary>
-public sealed record RefundState(string Order, decimal Amount, string Kind = "typed", string? Raw = null, string? EffectName = null, string? Outcome = null);
+/// <summary>
+/// A refund to propose: typed, as raw JSON under an effect name, or a mail the agent does not declare, in as many
+/// rounds as <paramref name="Rounds"/> says.
+/// </summary>
+public sealed record RefundState(
+    string Order, decimal Amount, string Kind = "typed", string? Raw = null, string? EffectName = null, string? Outcome = null, int Rounds = 1);
 
 public sealed record RefundReceipt(string RefundId, string OrderId, decimal Amount);
 
@@ -33,7 +37,10 @@ public sealed record MailReceipt(string MessageId);
 [Effect("mail.send", Requires = ["mail.send"])]
 public sealed partial record SendMail(string To, string Body) : IEffect<MailReceipt>;
 
-/// <summary>Proposes a refund, then reports how it ended. It declares only the refund capability.</summary>
+/// <summary>
+/// Proposes a refund, then reports how it ended, and proposes it again while rounds are left. It declares only
+/// the refund capability.
+/// </summary>
 [Agent("refunder", Requires = ["payments.refund"])]
 public partial class RefundAgent(NodeLog log)
 {
@@ -61,7 +68,9 @@ public partial class RefundAgent(NodeLog log)
             _ => "no effect",
         };
         log.Note(outcome);
-        return Complete(state with { Outcome = outcome });
+        return state.Rounds > 1
+            ? Next.Propose(state with { Outcome = outcome, Rounds = state.Rounds - 1 })
+            : Complete(state with { Outcome = outcome });
     }
 }
 

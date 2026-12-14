@@ -1,6 +1,5 @@
 using System.Buffers;
 using System.Security.Cryptography;
-using System.Text;
 using System.Text.Json;
 using BackWave.Storage;
 
@@ -41,6 +40,8 @@ internal sealed record EffectProblem(string Code, string Reason);
 /// <param name="Policies">The effect's own policies, bound to the request.</param>
 /// <param name="Constraints">The constraints of every effect, bound to the request.</param>
 /// <param name="External">What the external engine said.</param>
+/// <param name="ActionHash">The action's hash, or null when the proposal did not parse or has no canonical form.</param>
+/// <param name="Approval">The answer to the action's approval that came, if any.</param>
 internal sealed record EffectEvaluation(
     string Effect,
     AgentControlDecision Controls,
@@ -50,7 +51,9 @@ internal sealed record EffectEvaluation(
     IReadOnlyCollection<string> Declared,
     IReadOnlyList<NamedCheck> Policies,
     IReadOnlyList<NamedCheck> Constraints,
-    ExternalResult External);
+    ExternalResult External,
+    string? ActionHash,
+    ApprovalEvidence Approval);
 
 /// <summary>A governed effect's decision.</summary>
 /// <param name="Decision">Allow, Deny, or Held.</param>
@@ -59,22 +62,32 @@ internal sealed record EffectEvaluation(
 /// <param name="Capability">The capability concerned, or null.</param>
 /// <param name="HoldControl">For Held, the control that holds the run.</param>
 /// <param name="Trace">One line per check, in the order they ran.</param>
+/// <param name="ApprovalId">For an Allow given with an approval, the approval.</param>
+/// <param name="TurnedAway">For a RequireApproval that an approval did not meet, that approval.</param>
 internal sealed record PolicyVerdict(
-    GovernanceDecision Decision, string ReasonCode, string Reason, string? Capability, Guid? HoldControl, IReadOnlyList<string> Trace);
+    GovernanceDecision Decision, string ReasonCode, string Reason, string? Capability, Guid? HoldControl, IReadOnlyList<string> Trace,
+    Guid? ApprovalId = null, Guid? TurnedAway = null);
 
 /// <summary>The decisions of a governed effect, as pure functions.</summary>
 internal static class EffectRules
 {
     /// <summary>
     /// Decides one proposal. The checks run in order: the controls, the proposal itself, the agent's declared
-    /// capabilities, the effect's policies, the constraints, and the external engine's result. The first deny
-    /// decides. With no deny, a disable at dispatch holds the run. Otherwise the effect is allowed only when a
-    /// policy of the effect or the engine covers it; a constraint never does. A check that throws denies.
+    /// capabilities, the effect's policies, the constraints, the external engine's result, and then the answer
+    /// to the approval, if any. The first deny decides. The checks run with the approver of an approval of this
+    /// action hash, so a check that still asks for an approval turns that approver's answer away; a rejection,
+    /// an approval of another hash, and, when a check asks, an expiry, an approval that another action used,
+    /// and an action with no hash deny. With no deny, a disable at dispatch holds the run, and then an ask
+    /// requires an approval, for the first time or after an answer it turned away. Otherwise the effect is
+    /// allowed, with the approval when one came, only when a policy of the effect or the engine covers it; a
+    /// constraint never does. A check that throws denies.
     /// </summary>
     public static PolicyVerdict Evaluate(EffectEvaluation input)
     {
         var trace = new List<string>();
         (string Code, string Reason, string? Capability)? denied = null;
+        var asks = new List<string>();
+        var approved = input.Approval as ApprovalEvidence.Approved;
         void Deny(string code, string reason, string? capability = null)
         {
             trace.Add($"deny {code}: {reason}");
@@ -111,6 +124,9 @@ internal static class EffectRules
                 case ExternalResult.Decided { Decision.IsAllowed: true }:
                     trace.Add("external: allow");
                     break;
+                case ExternalResult.Decided { Decision.RequiresApproval: true, Decision.Reason: var reason }:
+                    Ask($"The external engine requires an approval: {reason}");
+                    break;
                 case ExternalResult.Decided { Decision.Reason: var reason }:
                     Deny("external-denied", $"The external engine denied it: {reason}");
                     break;
@@ -118,6 +134,11 @@ internal static class EffectRules
                     Deny("external-unavailable", $"The external engine {failed.Why}.");
                     break;
             }
+        }
+
+        if (asks.Count > 0 || input.Approval is not ApprovalEvidence.None)
+        {
+            Approve();
         }
 
         var capabilityConcerned = denied?.Capability ?? input.Required.FirstOrDefault();
@@ -132,7 +153,52 @@ internal static class EffectRules
                 GovernanceDecision.Held, "disabled", $"A disable holds the run until it is lifted. {string.Join(" ", input.Controls.Reasons)}",
                 capabilityConcerned, control, trace);
         }
-        return new PolicyVerdict(GovernanceDecision.Allow, "allowed", $"Effect '{input.Effect}' is allowed.", capabilityConcerned, null, trace);
+        if (asks.Count > 0)
+        {
+            return approved is null
+                ? new PolicyVerdict(GovernanceDecision.RequireApproval, "approval-required", string.Join(" ", asks), capabilityConcerned, null, trace)
+                : new PolicyVerdict(
+                    GovernanceDecision.RequireApproval, "approval-insufficient",
+                    $"The approval of '{approved.Approver}' does not meet it, so the run waits for another answer. {string.Join(" ", asks)}",
+                    capabilityConcerned, null, trace, TurnedAway: approved.ApprovalId);
+        }
+        var allowed = approved is null
+            ? $"Effect '{input.Effect}' is allowed."
+            : $"Effect '{input.Effect}' is allowed with the approval of '{approved.Approver}'"
+                + (approved.ApproverChecked ? "." : ", whom no CheckApprover or CheckSignal checked.");
+        return new PolicyVerdict(GovernanceDecision.Allow, "allowed", allowed, capabilityConcerned, null, trace, approved?.ApprovalId);
+
+        void Ask(string reason)
+        {
+            trace.Add($"ask approval: {reason}");
+            asks.Add(reason);
+        }
+
+        void Approve()
+        {
+            switch (input.Approval)
+            {
+                case ApprovalEvidence.None when input.ActionHash is null:
+                    Deny("approval-unbindable", $"Effect '{input.Effect}' needs an approval, and a string of its parameters is not valid Unicode, so they have no canonical form to bind one to.");
+                    break;
+                case ApprovalEvidence.Approved { ActionHash: var hash } when hash != input.ActionHash:
+                case ApprovalEvidence.Rejected { ActionHash: var other } when other != input.ActionHash:
+                    Deny("approval-mismatch", "The answer is for another action hash, so it does not approve this action.");
+                    break;
+                case ApprovalEvidence.Approved { ApprovalId: var id, Approver: var approver, ApproverChecked: var vetted }:
+                    trace.Add($"approval {id:D} by {approver}{(vetted ? "" : ", unchecked")}{(asks.Count > 0 ? ": turned away" : "")}");
+                    break;
+                case ApprovalEvidence.Rejected rejected:
+                    Deny("approval-rejected", $"{rejected.Approver} rejected it: {rejected.Reason}");
+                    break;
+                case ApprovalEvidence.Expired when asks.Count > 0:
+                    Deny("approval-expired", "The approval expired: no answer came before the deadline.");
+                    break;
+                case ApprovalEvidence.Used used when asks.Count > 0:
+                    Deny("approval-used", $"Approval {used.ApprovalId:D} allowed another action, and an approval allows one action only.");
+                    break;
+            }
+        }
 
         void Run(string kind, IReadOnlyList<NamedCheck> checks, string code)
         {
@@ -146,6 +212,11 @@ internal static class EffectRules
                 catch (Exception exception)
                 {
                     Deny($"{kind}-threw", $"The {kind} '{check.Name}' threw {exception.GetType().Name}.");
+                    continue;
+                }
+                if (decision is { RequiresApproval: true })
+                {
+                    Ask($"The {kind} '{check.Name}' requires an approval: {decision.Reason}");
                     continue;
                 }
                 if (decision is not { IsAllowed: true })
@@ -188,46 +259,30 @@ internal static class EffectRules
     }
 
     /// <summary>
-    /// The SHA-256, as lower-case hex, of the effect's name and its members in canonical JSON: object keys sorted
-    /// by ordinal, no white space. The same effect with the same members always has the same hash.
+    /// The action hash: the SHA-256, as lower-case hex, of the canonical JSON (<see cref="CanonicalJson"/>) of
+    /// <c>{"action": action, "effect": effect, "parameters": parameters}</c>. An approval names it, so it binds the
+    /// approval to the proposing action, the effect, and its exact parameter values, whatever their key order or
+    /// number formatting. Null when a string of the parameters is not valid Unicode: such an action has no hash
+    /// to bind an approval to.
     /// </summary>
-    public static string ActionHash(string effect, JsonElement parameters)
+    public static string? ActionHash(Guid action, string effect, JsonElement parameters)
     {
         var buffer = new ArrayBufferWriter<byte>();
-        buffer.Write(Encoding.UTF8.GetBytes(effect));
-        buffer.Write("\n"u8);
-        using (var writer = new Utf8JsonWriter(buffer))
+        buffer.Write("{\"action\":"u8);
+        CanonicalJson.WriteString(buffer, action.ToString("D"));
+        buffer.Write(",\"effect\":"u8);
+        CanonicalJson.WriteString(buffer, effect);
+        buffer.Write(",\"parameters\":"u8);
+        try
         {
-            WriteCanonical(writer, parameters);
+            CanonicalJson.Write(buffer, parameters);
         }
+        catch (ArgumentException)
+        {
+            return null;
+        }
+        buffer.Write("}"u8);
         return Convert.ToHexString(SHA256.HashData(buffer.WrittenSpan)).ToLowerInvariant();
-    }
-
-    private static void WriteCanonical(Utf8JsonWriter writer, JsonElement element)
-    {
-        switch (element.ValueKind)
-        {
-            case JsonValueKind.Object:
-                writer.WriteStartObject();
-                foreach (var property in element.EnumerateObject().OrderBy(p => p.Name, StringComparer.Ordinal))
-                {
-                    writer.WritePropertyName(property.Name);
-                    WriteCanonical(writer, property.Value);
-                }
-                writer.WriteEndObject();
-                break;
-            case JsonValueKind.Array:
-                writer.WriteStartArray();
-                foreach (var item in element.EnumerateArray())
-                {
-                    WriteCanonical(writer, item);
-                }
-                writer.WriteEndArray();
-                break;
-            default:
-                element.WriteTo(writer);
-                break;
-        }
     }
 
     /// <summary>

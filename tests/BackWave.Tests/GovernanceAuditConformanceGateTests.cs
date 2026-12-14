@@ -47,6 +47,9 @@ public sealed class GovernanceAuditConformanceGateTests
         AcceptsTheRunOfAnyScope,
         IgnoresTheRecordIdFilter,
         IgnoresTheActionIdFilter,
+        IgnoresTheApprovalUse,
+        IgnoresAnOpenApprovalUse,
+        DropsTheApprovalId,
     }
 
     private static readonly Dictionary<string, Func<ConformanceSuite, Task>> Clauses = new()
@@ -69,6 +72,7 @@ public sealed class GovernanceAuditConformanceGateTests
         ["record id"] = s => s.Clause_5_19_GovernanceAudit_ARecordIdFilter_ReadsThatRecordAlone(),
         ["action id"] = s => s.Clause_5_19_GovernanceAudit_AnActionIdFilter_ReadsEveryRecordOfThatAction(),
         ["related chain"] = s => s.Clause_5_19_GovernanceAudit_ThePurge_KeepsTheRecordsRelatedToAKeptRecord_ToAFixedPoint(),
+        ["approval"] = s => s.Clause_5_19_GovernanceAudit_AnApproval_AllowsOneActionOnly(),
     };
 
     public static TheoryData<Fault, string> PlantedFaults => new()
@@ -104,6 +108,10 @@ public sealed class GovernanceAuditConformanceGateTests
         { Fault.AcceptsTheRunOfAnyScope, "control change" },
         { Fault.IgnoresTheRecordIdFilter, "record id" },
         { Fault.IgnoresTheActionIdFilter, "action id" },
+        { Fault.IgnoresTheApprovalUse, "approval" },
+        { Fault.IgnoresAnOpenApprovalUse, "approval" },
+        { Fault.DropsTheApprovalId, "round trip" },
+        { Fault.DropsTheApprovalId, "approval" },
     };
 
     public static TheoryData<string> EveryClause => [.. Clauses.Keys];
@@ -190,6 +198,7 @@ public sealed class GovernanceAuditConformanceGateTests
         private readonly HashSet<Guid> _hidden = [];
         private readonly Dictionary<Guid, Guid?> _relatedOf = [];
         private readonly Dictionary<Guid, Guid> _hiddenRelations = [];
+        private readonly Dictionary<Guid, Guid> _hiddenApprovals = [];
 
         public InMemoryJobStore Memory => memory;
 
@@ -261,8 +270,23 @@ public sealed class GovernanceAuditConformanceGateTests
                 Fault.ChecksTheEpochBeforeTheAttempt when decision.ControlEpoch != epoch => GovernanceWriteResult.EpochMoved,
                 Fault.TakesAZombieRetryAsAlreadyRecorded when recorded => GovernanceWriteResult.AlreadyRecorded,
                 Fault.TruncatesALongText => await memory.RecordDecisionAsync(Truncated(decision), now, transaction, cancellationToken),
+                Fault.IgnoresTheApprovalUse or Fault.IgnoresAnOpenApprovalUse when decision.ApprovalId is { } approval
+                    && (fault == Fault.IgnoresTheApprovalUse || transaction is not null) =>
+                    await RecordWithHiddenApprovalAsync(decision, approval, now, transaction, cancellationToken),
                 _ => await memory.RecordDecisionAsync(decision, now, transaction, cancellationToken),
             };
+        }
+
+        /// <summary>Records <paramref name="decision"/> without its approval, which reads back as if it were stored.</summary>
+        private async ValueTask<GovernanceWriteResult> RecordWithHiddenApprovalAsync(
+            GovernanceRecord decision, Guid approval, DateTimeOffset now, DbTransaction? transaction, CancellationToken cancellationToken)
+        {
+            var result = await memory.RecordDecisionAsync(decision with { ApprovalId = null }, now, transaction, cancellationToken);
+            if (result == GovernanceWriteResult.Recorded)
+            {
+                _hiddenApprovals[decision.RecordId] = approval;
+            }
+            return result;
         }
 
         public async ValueTask<IReadOnlyList<GovernanceWriteResult>> AppendGovernanceRecordsAsync(
@@ -315,9 +339,11 @@ public sealed class GovernanceAuditConformanceGateTests
                 },
                 cancellationToken);
             page = [.. page.Select(r => _hiddenRelations.TryGetValue(r.Record.RecordId, out var related) ? r with { Record = r.Record with { RelatedId = related } } : r)];
+            page = [.. page.Select(r => _hiddenApprovals.TryGetValue(r.Record.RecordId, out var approval) ? r with { Record = r.Record with { ApprovalId = approval } } : r)];
             return fault switch
             {
                 Fault.DropsThePolicyVersion => [.. page.Select(r => r with { Record = r.Record with { PolicyVersion = null } })],
+                Fault.DropsTheApprovalId => [.. page.Select(r => r with { Record = r.Record with { ApprovalId = null } })],
                 Fault.SkipsTheFirstRowOfALaterPage when query.After > 0 => [.. page.Skip(1)],
                 _ => page,
             };

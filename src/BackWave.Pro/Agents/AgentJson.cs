@@ -9,6 +9,7 @@ namespace BackWave.Pro.Agents;
 [JsonSerializable(typeof(AgentSlot))]
 [JsonSerializable(typeof(SlotOutput))]
 [JsonSerializable(typeof(AgentControlSweep))]
+[JsonSerializable(typeof(ApprovalAnswer))]
 internal sealed partial class AgentJson : JsonSerializerContext
 {
     /// <summary>The serializer of <typeparamref name="TSignal"/> in an agent's serializer options.</summary>

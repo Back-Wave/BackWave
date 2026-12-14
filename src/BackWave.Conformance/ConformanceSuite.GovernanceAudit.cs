@@ -138,6 +138,7 @@ public abstract partial class ConformanceSuite
             Outcome = "Succeeded",
             ReasonCode = "BoundExceeded",
             ActionHash = "ab12",
+            ApprovalId = Guid.NewGuid(),
             ControlEpoch = 41,
             Detail = BlobContent(300, seed: 5),
             RunAttributes = [new("tenant", "acme"), new(RunAttribute.RunKey, runId.ToString("D"))],
@@ -276,6 +277,54 @@ public abstract partial class ConformanceSuite
 
         Assert.Equal(GovernanceWriteResult.AttemptNotLive, await audit.RecordDecisionAsync(decision, afterExpiry.AddMinutes(2)));
         Assert.Single(await audit.ListGovernanceRecordsAsync(new GovernanceRecordQuery { ExecutionId = slot.JobId }));
+    }
+
+    /// <summary>
+    /// Certifies that an approval allows one action. Two decisions of one action, in two executions, name one
+    /// approval and are both Recorded. A decision of another action that names it is ApprovalUsed and stores
+    /// nothing, and the same decision with another approval is Recorded. In a caller transaction, a use that is
+    /// still open counts, and once it rolls back the approval is free.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_19_GovernanceAudit_AnApproval_AllowsOneActionOnly()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesGovernanceAudit(store, out var audit))
+        {
+            return;
+        }
+        var epoch = await ((IAgentControlStore)store).ReadControlEpochAsync();
+        var approval = Guid.NewGuid();
+        var first = await LeaseSlotAsync(store, T0);
+        var again = await LeaseSlotAsync(store, T0);
+        var other = await LeaseSlotAsync(store, T0);
+
+        Assert.Equal(GovernanceWriteResult.Recorded, await audit.RecordDecisionAsync(Decision(first, epoch) with { ApprovalId = approval }, T0));
+        Assert.Equal(
+            GovernanceWriteResult.Recorded,
+            await audit.RecordDecisionAsync(Decision(again, epoch) with { ActionId = first.JobId, ApprovalId = approval }, T0));
+        Assert.Equal(GovernanceWriteResult.ApprovalUsed, await audit.RecordDecisionAsync(Decision(other, epoch) with { ApprovalId = approval }, T0));
+        Assert.Empty(await audit.ListGovernanceRecordsAsync(new GovernanceRecordQuery { ExecutionId = other.JobId }));
+
+        Assert.Equal(GovernanceWriteResult.Recorded, await audit.RecordDecisionAsync(Decision(other, epoch) with { ApprovalId = Guid.NewGuid() }, T0));
+        var used = await ListAllAsync(audit, new GovernanceRecordQuery { ActionId = first.JobId });
+        Assert.Equal([approval, approval], used.Select(r => r.Record.ApprovalId));
+
+        if (!store.SupportsTransactionalEnqueue)
+        {
+            return;
+        }
+        var open = Guid.NewGuid();
+        var (holder, waiter) = (await LeaseSlotAsync(store, T0), await LeaseSlotAsync(store, T0));
+        using (var transaction = BeginTransaction(store))
+        {
+            Assert.Equal(GovernanceWriteResult.Recorded, await audit.RecordDecisionAsync(Decision(holder, epoch) with { ApprovalId = open }, T0, transaction));
+            Assert.Equal(
+                GovernanceWriteResult.ApprovalUsed,
+                await audit.RecordDecisionAsync(Decision(waiter, epoch) with { ApprovalId = open }, T0, transaction));
+            transaction.Rollback();
+        }
+        Assert.Equal(GovernanceWriteResult.Recorded, await audit.RecordDecisionAsync(Decision(waiter, epoch) with { ApprovalId = open }, T0));
     }
 
     /// <summary>
