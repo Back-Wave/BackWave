@@ -561,6 +561,51 @@ public class FailStopTriggerTests
         Assert.DoesNotContain(logs.Entries, e => e.EventId == 2005);
     }
 
+    [Theory]
+    [InlineData(UnclassifiedStoreFaultAction.Halt)]
+    [InlineData(UnclassifiedStoreFaultAction.Degrade)]
+    public async Task AStopThatCutsAPurgeShort_IsACleanStop_EvenWhenTheStoreThrowsNoCancellationException(
+        UnclassifiedStoreFaultAction unclassified)
+    {
+        var store = new FaultableStore(new InMemoryJobStore()) { PurgesFaultOnCancellation = true };
+        var logs = new CapturingLoggerProvider();
+        using var halted = new HaltedPumpRecorder("workers");
+
+        await using var app = BuildHost(store, logs, Group("workers") with { UnclassifiedStoreFaults = unclassified });
+        await app.StartAsync();
+        await store.ParkedPurgeEntered.WaitAsync(TestTimeout);
+        await app.StopAsync();
+
+        Assert.Empty(app.Services.GetRequiredService<BackWaveHealth>().HaltedGroups);
+        Assert.Empty(halted.Measurements);
+        Assert.DoesNotContain(logs.Entries, e => e.Level >= LogLevel.Warning);
+        Assert.Equal(1, store.RelinquishCalls);
+    }
+
+    [Fact]
+    public async Task UnclassifiedPurgeFault_WithNoStop_FailStops()
+    {
+        var store = new FaultableStore(new InMemoryJobStore())
+        {
+            UnclassifiedMaintenanceOperation = "purge terminal",
+            UnclassifiedMaintenanceFaults = 1,
+        };
+        var logs = new CapturingLoggerProvider();
+
+        await using var app = BuildHost(store, logs, Group("workers"));
+        await app.StartAsync();
+
+        var health = app.Services.GetRequiredService<BackWaveHealth>();
+        await WaitForAsync(
+            () => ValueTask.FromResult(health.HaltedGroups.ContainsKey("workers")),
+            "the Worker Group to fail-stop on the purge fault");
+        Assert.Null(health.HaltedGroups["workers"].Trigger);
+        var critical = Assert.Single(logs.Entries, e => e.Level == LogLevel.Critical);
+        Assert.Equal(2001, critical.EventId);
+        Assert.Contains("purge terminal", critical.Exception!.Message);
+        await app.StopAsync();
+    }
+
     [Fact]
     public async Task NamedInvariantThrownByTheStore_UnderDegrade_StillFailStops()
     {

@@ -50,9 +50,16 @@ public sealed class FaultableStore(IJobStore inner) : IJobStore, IWakeUpHintSour
     public bool PumpStatusWritesFaultOnCancellation { get; set; }
 
     /// <summary>
-    /// Queue-depth counts wait until their token is cancelled and then throw a fault that is not an
+    /// Purges wait until their token is cancelled and then throw a fault that is not an
     /// <see cref="OperationCanceledException"/>, as SqlClient does for a command the stop cuts short.
     /// </summary>
+    public bool PurgesFaultOnCancellation { get; set; }
+
+    private readonly TaskCompletionSource _parkedPurgeEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    public Task ParkedPurgeEntered => _parkedPurgeEntered.Task;
+
+    /// <summary>Queue-depth counts behave as <see cref="PurgesFaultOnCancellation"/> describes.</summary>
     public bool CountsFaultOnCancellation { get; set; }
 
     private readonly TaskCompletionSource _countEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -711,6 +718,11 @@ public sealed class FaultableStore(IJobStore inner) : IJobStore, IWakeUpHintSour
         if (TransientPurgeFaults == stateClass)
         {
             throw new TransientStoreException();
+        }
+        if (PurgesFaultOnCancellation)
+        {
+            _parkedPurgeEntered.TrySetResult();
+            return new(FaultOnCancellationAsync<int>(cancellationToken));
         }
         return inner.PurgeTerminalAsync(stateClass, terminalBefore, maxJobs, cancellationToken);
     }
