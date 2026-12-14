@@ -199,7 +199,7 @@ internal sealed partial class AgentSlotRunner
                     if (await budgets.ReleaseAsync(decision.RecordId, cancellationToken: CancellationToken.None).ConfigureAwait(false) == BudgetCloseResult.Closed
                         && bound > 0)
                     {
-                        await ResumeHeldAsync(store, lines, clock, CancellationToken.None).ConfigureAwait(false);
+                        await ResumeHeldAsync(store, seed.RunId, lines, clock, CancellationToken.None).ConfigureAwait(false);
                     }
                     throw;
                 }
@@ -223,7 +223,7 @@ internal sealed partial class AgentSlotRunner
                 await audit.AppendGovernanceRecordsAsync(outcome, clock.GetUtcNow(), cancellationToken: CancellationToken.None).ConfigureAwait(false);
                 if ((actual ?? bound) < bound)
                 {
-                    await ResumeHeldAsync(store, lines, clock, CancellationToken.None).ConfigureAwait(false);
+                    await ResumeHeldAsync(store, seed.RunId, lines, clock, CancellationToken.None).ConfigureAwait(false);
                 }
                 var address = await PutStateAsync(slot.Blobs, seed, slot.WorkflowId, result, cancellationToken).ConfigureAwait(false);
                 output = new SlotOutput.Governed(govern.Effect, govern.ActionId, EffectVerdict.Succeeded, null, address, govern.Then);
@@ -363,24 +363,32 @@ internal sealed partial class AgentSlotRunner
     /// Enqueues the resume pass of each budget of <paramref name="lines"/> that holds a run. The pass's id comes
     /// from the budget and the first hold it will resume, so a settle while that pass waits to start finds it and
     /// enqueues none: the pass has paged nothing yet. A pass that started may have paged past a hold, so a settle
-    /// then enqueues one of its own.
+    /// then enqueues one of its own. A failure is logged and not thrown, so the caller's own result stands; the
+    /// held runs then wait for the next settle or change of their budget.
     /// </summary>
-    private async ValueTask ResumeHeldAsync(IJobStore store, IReadOnlyList<NewBudget> lines, TimeProvider clock, CancellationToken cancellationToken)
+    private async ValueTask ResumeHeldAsync(IJobStore store, Guid runId, IReadOnlyList<NewBudget> lines, TimeProvider clock, CancellationToken cancellationToken)
     {
-        foreach (var line in lines)
+        try
         {
-            var hold = BudgetRules.HoldId(line.BudgetKey);
-            var now = clock.GetUtcNow();
-            if (await ((ISignalInboxStore)store).FindControlHoldsAsync(hold, now, null, 1, cancellationToken).ConfigureAwait(false) is not [var first])
+            foreach (var line in lines)
             {
-                continue;
+                var hold = BudgetRules.HoldId(line.BudgetKey);
+                var now = clock.GetUtcNow();
+                if (await ((ISignalInboxStore)store).FindControlHoldsAsync(hold, now, null, 1, cancellationToken).ConfigureAwait(false) is not [var first])
+                {
+                    continue;
+                }
+                var pass = AgentControlSweep.BudgetResume(hold, LineageIds.Derive(hold, first.DecidingSlotId.ToString("D")), catalog.Queue, now);
+                if (await store.EnqueueAsync(pass, now, cancellationToken: cancellationToken).ConfigureAwait(false) == EnqueueResult.Duplicate
+                    && await store.GetJobAsync(pass.JobId, cancellationToken).ConfigureAwait(false) is not { State: JobState.Scheduled, Attempt: 0 })
+                {
+                    await store.EnqueueAsync(pass with { JobId = Guid.NewGuid() }, now, cancellationToken: cancellationToken).ConfigureAwait(false);
+                }
             }
-            var pass = AgentControlSweep.BudgetResume(hold, LineageIds.Derive(hold, first.DecidingSlotId.ToString("D")), catalog.Queue, now);
-            if (await store.EnqueueAsync(pass, now, cancellationToken: cancellationToken).ConfigureAwait(false) == EnqueueResult.Duplicate
-                && await store.GetJobAsync(pass.JobId, cancellationToken).ConfigureAwait(false) is not { State: JobState.Scheduled, Attempt: 0 })
-            {
-                await store.EnqueueAsync(pass with { JobId = Guid.NewGuid() }, now, cancellationToken: cancellationToken).ConfigureAwait(false);
-            }
+        }
+        catch (Exception exception)
+        {
+            AgentLog.BudgetResumeFailed(logger, exception, runId);
         }
     }
 
