@@ -28,6 +28,7 @@ public sealed class PostgresAgentsSchemaTests
 
         var expected = await ObjectsAsync(dataSource, "backwave");
         Assert.Contains("table state_blobs", expected);
+        Assert.Contains("table agent_run_attributes", expected);
         Assert.Equal(expected, await ObjectsAsync(dataSource, Schema));
     }
 
@@ -36,17 +37,18 @@ public sealed class PostgresAgentsSchemaTests
     {
         await using var store = await StoreInAnEmptyDatabaseAsync();
         var workflowId = Guid.NewGuid();
-        Assert.Equal(WorkflowEnqueueResult.Ok, await store.EnqueueWorkflowAsync(
+        var address = new byte[StateBlobAddress.Length];
+        Assert.Equal(WorkflowEnqueueResult.Ok, await store.StartRunAsync(
             new WorkflowDefinition
             {
                 WorkflowId = workflowId,
                 Members = [new NewJob(Guid.NewGuid(), "agents-schema", "{}"u8.ToArray(), "default", T0)],
             },
-            T0));
+            T0, address, "state"u8.ToArray(), [new RunAttribute("tenant", "acme")]));
 
-        var address = new byte[StateBlobAddress.Length];
-        Assert.Equal(StateBlobPutResult.Stored, await store.PutStateBlobAsync(workflowId, address, "state"u8.ToArray()));
+        Assert.Equal(StateBlobPutResult.AlreadyPresent, await store.PutStateBlobAsync(workflowId, address, "other"u8.ToArray()));
         Assert.Equal("state"u8.ToArray(), (await store.GetStateBlobAsync(workflowId, address))!.Value.ToArray());
+        Assert.Equal([workflowId], await store.FindRunsAsync("tenant", "acme", after: null, limit: 10));
     }
 
     private static async Task<PostgresJobStore> StoreInAnEmptyDatabaseAsync()
