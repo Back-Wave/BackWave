@@ -353,6 +353,51 @@ public sealed class AgentBudgetTests
     }
 
     [Fact]
+    public async Task ARunHeldOnOneBudget_ThatASettleFreesBeforeItsHoldIsWritten_HoldsOnTheNextBudgetThatBlocksIt_AndItsRaiseResumesIt()
+    {
+        var host = new AgentTestHost(
+            gates: AllowBudgets,
+            governance: Spending(padding: 1_000, budgets: g => g.Budget(AgentBudgetScope.Global, Cents, BudgetMode.Hard, 6_000)),
+            agentOptions: ForRefunder(o => o.Budget(Cents, BudgetMode.Hard, 3_000)));
+        var settled = await host.Agents.StartAsync<RefundAgent, RefundState>(new RefundState("order-7", 10m));
+        var held = await host.Agents.StartAsync<RefundAgent, RefundState>(Refund40 with { Order = "order-8" });
+        await RunSlotAsync(host, "propose-worker", settled);
+        await RunSlotAsync(host, "propose-worker", held);
+        using var dispatched = new SemaphoreSlim(0);
+        using var settle = new SemaphoreSlim(0);
+        host.Ledger.AfterRefund = () =>
+        {
+            host.Ledger.AfterRefund = null;
+            dispatched.Release();
+            settle.Wait();
+        };
+        var settling = Task.Run(() => RunSlotAsync(host, "settle-worker", settled));
+        await dispatched.WaitAsync();
+        var holding = new AgentHoldTests.HookedHoldStore(host.Harness.Store)
+        {
+            AroundHold = async hold =>
+            {
+                settle.Release();
+                await settling;
+                return await hold();
+            },
+        };
+
+        var attempt = await host.RunAttemptWithoutOutcomeAsync("held-worker", store: holding);
+        Assert.Equal(OutcomeResult.Applied, await host.Harness.Store.ReportOutcomeAsync(
+            attempt.Job.JobId, "held-worker", attempt.Job.Attempt, new JobOutcome.Success(), host.Harness.Now, output: attempt.Output));
+        await host.DrainAsync();
+
+        Assert.Equal(AgentWaitReason.BudgetExhausted, (await host.Agents.GetRunAsync(held))!.Wait!.Reason);
+        Assert.Equal(2, (await RecordsAsync(host, held, GovernanceRecordKind.EffectDecision)).Count(d => d.Decision == GovernanceDecision.Held));
+
+        await host.Operator.SetBudgetAsync(Request(AgentBudgetScope.Run(held)));
+        await host.DrainAsync();
+
+        Assert.Equal("succeeded refund-2", OutcomeOf((await host.Agents.GetRunAsync(held))!));
+    }
+
+    [Fact]
     public async Task AJoinHeldAtItsStart_CountsItsBranchesOnce_WhenTheLiftResumesIt()
     {
         var entropy = new FixedEntropy();
