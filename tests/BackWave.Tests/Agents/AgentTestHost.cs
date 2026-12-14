@@ -50,6 +50,8 @@ internal sealed class AgentTestHost
                 .Add<TickerAgent>(o => Configure<TickerAgent>(o.Json(AgentTestJson.Default)))
                 .Add<CollectorAgent>(o => Configure<CollectorAgent>(o.Json(AgentTestJson.Default)))
                 .Add<RefundAgent>(o => Configure<RefundAgent>(o.Json(AgentTestJson.Default)))
+                .Add<GuardianAgent>(o => Configure<GuardianAgent>(o.Json(ChildTestJson.Default)))
+                .Add<WardAgent>(o => Configure<WardAgent>(o.Json(ChildTestJson.Default)))
                 .UseGovernance(governance ?? DefaultGovernance);
 
             void Configure<TAgent>(AgentOptions options) => agentOptions?.Invoke(typeof(TAgent), options);

@@ -354,12 +354,10 @@ public sealed class AgentRunTests
     }
 
     [Fact]
-    public void AResultThatIsNotSupportedYet_Throws_AndNamesTheWayForward()
+    public void AResultThatRoutesToAnUnknownNode_IsInvalid()
     {
         var agent = (RegisteredAgent<RouteState>)RouteAgent.Definition.Bind(AgentTestJson.Default);
 
-        var child = Assert.Throws<NotSupportedException>(() => agent.Lower(NodeResult<RouteState>.StartChild.Of<RouteAgent, RouteState>(new RouteState("x"), new NodeResult<RouteState>.Continue("A", new RouteState("x"))), DateTimeOffset.UnixEpoch));
-        Assert.Contains("Until then, start a separate run with IAgentClient.StartAsync", child.Message, StringComparison.Ordinal);
         Assert.Throws<InvalidNodeResultException>(() => agent.Lower(new NodeResult<RouteState>.Continue("Nowhere", new RouteState("x")), DateTimeOffset.UnixEpoch));
     }
 
