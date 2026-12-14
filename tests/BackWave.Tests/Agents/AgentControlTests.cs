@@ -430,20 +430,16 @@ public sealed class AgentControlTests
     }
 
     [Fact]
-    public async Task ACancelAtCapabilityScope_IsRejected_AndTheOtherVerbsThereAreApplied()
+    public async Task EveryVerbAtCapabilityScope_IsApplied()
     {
         var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
 
-        var rejected = await Assert.ThrowsAsync<NotSupportedException>(async () =>
-            await host.Operator.ApplyControlAsync(Control(ControlVerb.Cancel, AgentControlScope.Capability("payments"))));
-
-        Assert.Contains("capabilit", rejected.Message);
-        Assert.Empty(await host.Operator.ListControlsAsync());
-        foreach (var verb in new[] { ControlVerb.Disable, ControlVerb.Quarantine, ControlVerb.Drain })
+        foreach (var verb in Enum.GetValues<ControlVerb>())
         {
             await host.Operator.ApplyControlAsync(Control(verb, AgentControlScope.Capability("payments")));
         }
-        Assert.Equal(3, (await host.Operator.ListControlsAsync()).Count);
+
+        Assert.Equal(Enum.GetValues<ControlVerb>().Length, (await host.Operator.ListControlsAsync()).Count);
     }
 
     [Fact]
@@ -781,6 +777,11 @@ public sealed class AgentControlTests
         public ValueTask<WaitDecision> HoldAsync(
             ControlHoldRequest request, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
             => inner.HoldAsync(request, now, transaction, cancellationToken);
+
+        public ValueTask<SignalDenyResult> DenySignalAsync(
+            Guid workflowId, Guid slotId, Guid signalId, DateTimeOffset now, DbTransaction? transaction = null,
+            CancellationToken cancellationToken = default)
+            => inner.DenySignalAsync(workflowId, slotId, signalId, now, transaction, cancellationToken);
 
         public ValueTask<IReadOnlyList<RunHold>> FindControlHoldsAsync(
             Guid controlId, DateTimeOffset now, Guid? after, int limit, CancellationToken cancellationToken = default)

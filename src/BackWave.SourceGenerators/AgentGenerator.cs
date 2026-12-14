@@ -11,8 +11,10 @@ namespace BackWave.SourceGenerators;
 /// <summary>
 /// Emits, for every [Agent] partial class, its IAgent implementation: the static definition with one
 /// delegate per [AgentNode] method, a typed Next.&lt;Node&gt;(state) per node, FanOut, Delay,
-/// Suspend.For&lt;TSignal&gt;, Complete(state), and Fail(reason). Nodes resolve the agent from the attempt's
-/// service provider. For every [AgentSignal] partial record, emits its IAgentSignal name. No reflection.
+/// Suspend.For&lt;TSignal&gt;, Effect(state, effect, then), Complete(state), and Fail(reason). Nodes resolve
+/// the agent from the attempt's service provider. For every [AgentSignal] partial record, emits its
+/// IAgentSignal name, and for every [Effect] partial record, its IEffectContract name and required
+/// capabilities. No reflection.
 /// </summary>
 [Generator(LanguageNames.CSharp)]
 public sealed class AgentGenerator : IIncrementalGenerator
@@ -20,11 +22,13 @@ public sealed class AgentGenerator : IIncrementalGenerator
     private const string AgentAttributeName = "BackWave.Pro.Agents.AgentAttribute";
     private const string NodeAttributeName = "BackWave.Pro.Agents.AgentNodeAttribute";
     private const string SignalAttributeName = "BackWave.Pro.Agents.AgentSignalAttribute";
+    private const string EffectAttributeName = "BackWave.Pro.Agents.EffectAttribute";
     private const int MaxSignalNameLength = 128;
+    private const int MaxEffectNameLength = 128;
     private const string AgentsNamespace = "BackWave.Pro.Agents";
 
     private static readonly ImmutableHashSet<string> ReservedNames =
-        ImmutableHashSet.Create("Next", "Complete", "Fail", "FanOut", "Delay", "Suspend", "Definition", "Resolve");
+        ImmutableHashSet.Create("Next", "Complete", "Fail", "FanOut", "Delay", "Suspend", "Effect", "Definition", "Resolve");
 
     public void Initialize(IncrementalGeneratorInitializationContext context)
     {
@@ -71,6 +75,22 @@ public sealed class AgentGenerator : IIncrementalGenerator
             if (result.Model is { } model)
             {
                 spc.AddSource(model.HintName, EmitSignal(model));
+            }
+        });
+
+        var effects = context.SyntaxProvider.ForAttributeWithMetadataName(
+            EffectAttributeName,
+            predicate: static (node, _) => node is ClassDeclarationSyntax or RecordDeclarationSyntax,
+            transform: static (ctx, _) => ParseEffect(ctx));
+        context.RegisterSourceOutput(effects, static (spc, result) =>
+        {
+            if (result.Diagnostic is { } diagnostic)
+            {
+                spc.ReportDiagnostic(diagnostic.ToDiagnostic());
+            }
+            if (result.Model is { } model)
+            {
+                spc.AddSource(model.HintName, EmitEffect(model));
             }
         });
 
@@ -139,6 +159,86 @@ public sealed class AgentGenerator : IIncrementalGenerator
         return sb.ToString();
     }
 
+    private static EffectParseResult ParseEffect(GeneratorAttributeSyntaxContext context)
+    {
+        var type = (INamedTypeSymbol)context.TargetSymbol;
+        var declaration = (TypeDeclarationSyntax)context.TargetNode;
+        var attribute = context.Attributes[0];
+        var name = attribute.ConstructorArguments.Length == 1 ? attribute.ConstructorArguments[0].Value as string : null;
+        var requires = Strings(attribute, "Requires");
+        var results = type.AllInterfaces.Where(i => i.ConstructedFrom.Name == "IEffect" && i.TypeArguments.Length == 1
+            && i.ContainingNamespace?.ToDisplayString() == AgentsNamespace).ToList();
+
+        string? problem = null;
+        if (declaration is not RecordDeclarationSyntax || type.IsValueType)
+        {
+            problem = "must be a record class";
+        }
+        else if (!declaration.Modifiers.Any(SyntaxKind.PartialKeyword))
+        {
+            problem = "must be partial, so the generator can add its effect contract";
+        }
+        else if (type.IsGenericType || type.ContainingType is not null || type.IsAbstract)
+        {
+            problem = "must be a non-generic, non-nested, non-abstract record";
+        }
+        else if (results.Count != 1)
+        {
+            problem = $"must implement IEffect<TResult> once, for the result its dispatch returns; it implements it {results.Count} times";
+        }
+        else if (string.IsNullOrEmpty(name) || name!.Length > MaxEffectNameLength)
+        {
+            problem = $"needs an effect name of 1 to {MaxEffectNameLength} characters, its stable identity";
+        }
+        else if (requires.FirstOrDefault(capability => !IsCapability(capability)) is { } bad)
+        {
+            problem = $"requires capability '{bad}', which is not 1 to {MaxEffectNameLength} visible ASCII characters with no space";
+        }
+        if (problem is not null)
+        {
+            return new EffectParseResult(null, DiagnosticInfo.Create(
+                AgentDiagnostics.InvalidEffect, LocationInfo.CreateFrom(declaration.GetLocation()), type.Name, problem));
+        }
+        var ns = type.ContainingNamespace.IsGlobalNamespace ? null : type.ContainingNamespace.ToDisplayString();
+        return new EffectParseResult(new EffectModel(ns, type.Name, name!, requires), null);
+    }
+
+    private static string EmitEffect(EffectModel model)
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine("// <auto-generated/>");
+        sb.AppendLine("#nullable enable");
+        if (model.Namespace is not null)
+        {
+            sb.AppendLine($"namespace {model.Namespace};");
+        }
+        sb.AppendLine();
+        sb.AppendLine($"partial record {model.TypeName} : global::BackWave.Pro.Agents.IEffectContract");
+        sb.AppendLine("{");
+        sb.AppendLine($"    static string global::BackWave.Pro.Agents.IEffectContract.EffectName => {Literal(model.Name)};");
+        sb.AppendLine();
+        sb.AppendLine("    static global::System.Collections.Generic.IReadOnlyList<string> global::BackWave.Pro.Agents.IEffectContract.RequiredCapabilities");
+        sb.AppendLine($"        => {StringArray(model.Requires)};");
+        sb.AppendLine("}");
+        return sb.ToString();
+    }
+
+    /// <summary>The string array value of the attribute's named argument, empty when it is not set or is null.</summary>
+    private static EquatableArray<string> Strings(AttributeData attribute, string argument)
+    {
+        var value = attribute.NamedArguments.FirstOrDefault(a => a.Key == argument).Value;
+        return value is { Kind: TypedConstantKind.Array, IsNull: false }
+            ? new EquatableArray<string>(value.Values.Select(v => v.Value as string ?? "").ToImmutableArray())
+            : default;
+    }
+
+    /// <summary>True when <paramref name="value"/> can index a run: 1 to 128 visible ASCII characters with no space.</summary>
+    private static bool IsCapability(string value)
+        => value.Length is > 0 and <= MaxEffectNameLength && value.All(c => c is > ' ' and <= '~');
+
+    private static string StringArray(EquatableArray<string> values)
+        => values.Count == 0 ? "global::System.Array.Empty<string>()" : $"new string[] {{ {string.Join(", ", values.Select(Literal))} }}";
+
     private static AgentParseResult Parse(GeneratorAttributeSyntaxContext context)
     {
         var type = (INamedTypeSymbol)context.TargetSymbol;
@@ -148,6 +248,7 @@ public sealed class AgentGenerator : IIncrementalGenerator
         var version = attribute.NamedArguments.FirstOrDefault(a => a.Key == "Version").Value.Value as int? ?? 1;
         var takesPartial = context.TargetNode is ClassDeclarationSyntax declaration && declaration.Modifiers.Any(SyntaxKind.PartialKeyword)
             && !type.IsGenericType && type.ContainingType is null && !type.IsStatic;
+        var capabilities = Strings(attribute, "Requires");
 
         string? classProblem = null;
         if (context.TargetNode is RecordDeclarationSyntax)
@@ -169,6 +270,10 @@ public sealed class AgentGenerator : IIncrementalGenerator
         else if (version < 1)
         {
             classProblem = "needs a Version of 1 or more";
+        }
+        else if (capabilities.FirstOrDefault(capability => !IsCapability(capability)) is { } bad)
+        {
+            classProblem = $"requires capability '{bad}', which is not 1 to {MaxEffectNameLength} visible ASCII characters with no space";
         }
         if (classProblem is not null && !takesPartial)
         {
@@ -237,7 +342,7 @@ public sealed class AgentGenerator : IIncrementalGenerator
 
         var ns = type.ContainingNamespace.IsGlobalNamespace ? null : type.ContainingNamespace.ToDisplayString();
         var definition = diagnostics.Count == 0
-            ? new AgentDefinitionModel(name!, version, starts[0], new EquatableArray<AgentNodeModel>(nodes.ToImmutableArray()))
+            ? new AgentDefinitionModel(name!, version, starts[0], new EquatableArray<AgentNodeModel>(nodes.ToImmutableArray()), capabilities)
             : null;
         var state = stateFqn ?? returnedState;
         var model = state is null
@@ -334,7 +439,8 @@ public sealed class AgentGenerator : IIncrementalGenerator
                 var body = node.Return == NodeReturn.ValueTask ? call : $"new global::System.Threading.Tasks.ValueTask<{result}>({call})";
                 sb.AppendLine($"                [{Literal(node.Name)}] = static (services, state, context) => {body},");
             }
-            sb.AppendLine("            });");
+            sb.AppendLine("            },");
+            sb.AppendLine($"            {StringArray(definition.Capabilities)});");
             sb.AppendLine();
             sb.AppendLine($"    private static {self} Resolve(global::System.IServiceProvider services)");
             sb.AppendLine($"        => ({self}?)services.GetService(typeof({self}))");
@@ -381,6 +487,16 @@ public sealed class AgentGenerator : IIncrementalGenerator
             sb.AppendLine("    }");
             sb.AppendLine();
         }
+        if (Free("Effect"))
+        {
+            sb.AppendLine($"    private static {result} Effect<TEffect>({state} state, TEffect effect, global::System.Func<{state}, {result}> then)");
+            sb.AppendLine("        where TEffect : class, global::BackWave.Pro.Agents.IEffectContract");
+            sb.AppendLine($"        => {result}.Effect.Propose(effect, (then?.Invoke(state) as {result}.Continue)!);");
+            sb.AppendLine();
+            sb.AppendLine($"    private static {result} Effect({state} state, global::BackWave.Pro.Agents.Proposal proposal, global::System.Func<{state}, {result}> then)");
+            sb.AppendLine($"        => {result}.Effect.Propose(proposal, (then?.Invoke(state) as {result}.Continue)!);");
+            sb.AppendLine();
+        }
         if (Free("Next"))
         {
             sb.AppendLine("    private static class Next");
@@ -409,7 +525,8 @@ internal enum NodeReturn
 
 internal sealed record AgentNodeModel(string Name, string StateFqn, bool TakesContext, NodeReturn Return);
 
-internal sealed record AgentDefinitionModel(string Name, int Version, string StartNode, EquatableArray<AgentNodeModel> Nodes);
+internal sealed record AgentDefinitionModel(
+    string Name, int Version, string StartNode, EquatableArray<AgentNodeModel> Nodes, EquatableArray<string> Capabilities);
 
 /// <summary>
 /// An agent class's routing helpers: its state type, the nodes <c>Next</c> routes to, and the helper
@@ -431,3 +548,10 @@ internal sealed record SignalModel(string? Namespace, string TypeName, string Na
 }
 
 internal sealed record SignalParseResult(SignalModel? Model, DiagnosticInfo? Diagnostic);
+
+internal sealed record EffectModel(string? Namespace, string TypeName, string Name, EquatableArray<string> Requires)
+{
+    public string HintName => $"{(Namespace is null ? "" : Namespace + ".")}{TypeName}.Effect.g.cs";
+}
+
+internal sealed record EffectParseResult(EffectModel? Model, DiagnosticInfo? Diagnostic);

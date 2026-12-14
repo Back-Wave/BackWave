@@ -42,6 +42,12 @@ internal abstract record NodeStep
     {
         public override IEnumerable<byte[]> States => [];
     }
+
+    /// <summary>A proposed governed effect: its name, its parameters, and the node to run after it with its state.</summary>
+    public sealed record Effect(string Name, JsonElement Parameters, string Then, byte[] State) : NodeStep
+    {
+        public override IEnumerable<byte[]> States => [State];
+    }
 }
 
 /// <summary>How a fan-out branch ended: completed with the state at an address, failed, or skipped.</summary>
@@ -63,6 +69,12 @@ internal abstract class RegisteredAgent
 {
     public abstract AgentDefinition Definition { get; }
 
+    /// <summary>The agent's serializer options, which read and write its state, its signals, and its effects' results.</summary>
+    public abstract JsonSerializerOptions Json { get; }
+
+    /// <summary>The strict reading of its effects' parameters, over the same serializer context.</summary>
+    public abstract JsonSerializerOptions StrictJson { get; }
+
     /// <summary>
     /// Runs <paramref name="node"/>, and reads <paramref name="clock"/> after it returns, so a delay or a
     /// timeout counts from the end of the node. A join node also receives each branch's result, with the
@@ -77,10 +89,14 @@ internal abstract class RegisteredAgent
         where TSignal : IAgentSignal;
 }
 
-internal sealed class RegisteredAgent<TState>(AgentDefinition<TState> definition, JsonTypeInfo<TState> state)
+internal sealed class RegisteredAgent<TState>(AgentDefinition<TState> definition, JsonTypeInfo<TState> state, JsonSerializerOptions strict)
     : RegisteredAgent
 {
     public override AgentDefinition Definition => definition;
+
+    public override JsonSerializerOptions Json => state.Options;
+
+    public override JsonSerializerOptions StrictJson => strict;
 
     public byte[] Serialize(TState value) => JsonSerializer.SerializeToUtf8Bytes(value, state);
 
@@ -122,9 +138,9 @@ internal sealed class RegisteredAgent<TState>(AgentDefinition<TState> definition
         NodeResult<TState>.Complete c => new NodeStep.Complete(Serialize(c.State)),
         NodeResult<TState>.Fail f => new NodeStep.Fail(f.Reason),
         NodeResult<TState>.Suspend s => new NodeStep.Suspend(s.WaitKey, s.DeadlineAt(now), Serialize(s.State)),
+        NodeResult<TState>.Effect e => new NodeStep.Effect(e.Name, e.Parameters(strict), Known(e.Then.Node), Serialize(e.Then.State)),
         NodeResult<TState>.StartChild => throw NotYet(
             "StartChild", "Child runs", "start a separate run with IAgentClient.StartAsync, which a node can take through its agent's constructor"),
-        NodeResult<TState>.Effect => throw NotYet("Effect", "Governed effects", "call the service from the node"),
         null => throw new InvalidNodeResultException("A node returns a result, not null."),
         _ => throw new InvalidOperationException($"Unknown node result {result.GetType().Name}."),
     };

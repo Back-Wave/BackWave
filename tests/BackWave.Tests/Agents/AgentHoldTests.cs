@@ -802,8 +802,9 @@ public sealed class AgentHoldTests
 
     /// <summary>
     /// The In-Memory store, with a hook around every control hold, so a test can commit a lift on either side of it,
-    /// a hook around every append, so a test can run a retry before a stale attempt appends, and a switch that fails
-    /// every scan for the holds of a control.
+    /// a hook around every append, so a test can run a retry before a stale attempt appends, a hook around every wait
+    /// decision, so a test can commit a control just after a claim, and a switch that fails every scan for the holds
+    /// of a control.
     /// </summary>
     internal sealed class HookedHoldStore(InMemoryJobStore inner)
         : DelegatingJobStore(inner), IJobStore, IStateBlobStore, IRunIndexStore, ISignalInboxStore, IAgentControlStore, IGovernanceAuditStore
@@ -817,9 +818,18 @@ public sealed class AgentHoldTests
             GovernanceRecord decision, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
             => inner.RecordDecisionAsync(decision, now, transaction, cancellationToken);
 
+        /// <summary>Whether a governance append honors a cancelled token, as a database driver does.</summary>
+        public bool HonorsCancellation { get; init; }
+
         public ValueTask<IReadOnlyList<GovernanceWriteResult>> AppendGovernanceRecordsAsync(
             IReadOnlyList<GovernanceRecord> records, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
-            => inner.AppendGovernanceRecordsAsync(records, now, transaction, cancellationToken);
+        {
+            if (HonorsCancellation)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+            return inner.AppendGovernanceRecordsAsync(records, now, transaction, cancellationToken);
+        }
 
         public ValueTask<IReadOnlyList<GovernanceRecordRow>> ListGovernanceRecordsAsync(GovernanceRecordQuery query, CancellationToken cancellationToken = default)
             => inner.ListGovernanceRecordsAsync(query, cancellationToken);
@@ -859,6 +869,8 @@ public sealed class AgentHoldTests
 
         public Func<Func<Task<WorkflowEnqueueResult>>, Task<WorkflowEnqueueResult>> AroundAppend { get; init; } = append => append();
 
+        public Func<Func<Task<WaitDecision>>, Task<WaitDecision>> AroundDecide { get; init; } = decide => decide();
+
         public new async ValueTask<WorkflowEnqueueResult> EnqueueWorkflowAsync(
             WorkflowDefinition workflow, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
             => await AroundAppend(() => inner.EnqueueWorkflowAsync(workflow, now, transaction, cancellationToken).AsTask());
@@ -896,8 +908,13 @@ public sealed class AgentHoldTests
             SignalPost signal, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
             => inner.PostSignalAsync(signal, now, transaction, cancellationToken);
 
-        public ValueTask<WaitDecision> DecideAsync(WaitRequest request, DateTimeOffset now, CancellationToken cancellationToken = default)
-            => inner.DecideAsync(request, now, cancellationToken);
+        public async ValueTask<WaitDecision> DecideAsync(WaitRequest request, DateTimeOffset now, CancellationToken cancellationToken = default)
+            => await AroundDecide(() => inner.DecideAsync(request, now, cancellationToken).AsTask());
+
+        public ValueTask<SignalDenyResult> DenySignalAsync(
+            Guid workflowId, Guid slotId, Guid signalId, DateTimeOffset now, DbTransaction? transaction = null,
+            CancellationToken cancellationToken = default)
+            => inner.DenySignalAsync(workflowId, slotId, signalId, now, transaction, cancellationToken);
 
         public ValueTask<IReadOnlyList<InboxSignal>> ListSignalsAsync(Guid workflowId, CancellationToken cancellationToken = default)
             => inner.ListSignalsAsync(workflowId, cancellationToken);

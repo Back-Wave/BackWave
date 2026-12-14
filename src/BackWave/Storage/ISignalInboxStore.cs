@@ -12,8 +12,8 @@ namespace BackWave.Storage;
 /// <para>
 /// A signal is an insert-only fact. A wait decision, a claimed signal, a hold, or a timeout, is keyed by the
 /// deciding slot's job id, not by its attempt, so every attempt of the slot reads the same decision back and
-/// a signal is consumed at most once. A control hold passes the slot's claim or timeout to the successor that
-/// does the slot's work after the hold. Signals, holds, and timeouts are deleted only with their workflow.
+/// a signal is consumed at most once. A control hold passes the slot's consumed claim or timeout to the successor
+/// that does the slot's work after the hold, and a denied claim stays with the slot that denied it. Signals, holds, and timeouts are deleted only with their workflow.
 /// </para>
 /// <para>
 /// Every post, decision, and hold of one run is serialized on the run's inbox row: a row of its own, keyed by
@@ -66,8 +66,8 @@ public interface ISignalInboxStore
 
     /// <summary>
     /// Decides what waiting slot <see cref="WaitRequest.SlotId"/> does, in one transaction of its own that
-    /// commits before the slot writes any output. In order: return the signal the slot claimed before, the
-    /// hold it wrote before, or the timeout it got before; else, when the slot is not leased, decide nothing;
+    /// commits before the slot writes any output. In order: return the signal the slot claimed before and did
+    /// not deny, the hold it wrote before, or the timeout it got before; else, when the slot is not leased, decide nothing;
     /// else, when the slot has a pending cancel, report the run ended; else claim the lowest-sequence
     /// unconsumed signal on the wait key that was received by the deadline and has not expired; else, at or
     /// after the deadline, record a timeout for the slot; else append the successor and write a wait hold.
@@ -94,11 +94,11 @@ public interface ISignalInboxStore
     /// hold the slot wrote before, whatever its reason; else, when the slot is not leased by the request's
     /// attempt with an unexpired lease, hold nothing; else, when the slot has a pending cancel, report the run
     /// ended; else append the successor and write a hold with the request's reason and control. A signal the
-    /// slot claimed before, or a timeout it got before, passes to the successor in the same transaction, so the
-    /// successor decides it when it runs the slot's work after the hold, and no node runs on it while the run is
-    /// held. When the successor exists already, appended by an earlier attempt of the slot before it died or
-    /// lost its lease, the hold moves it to the request's due time instead, in the same transaction, so no
-    /// worker takes it while the run is held. It is gated on the holding slot, which is leased, so it has not
+    /// slot claimed before and did not deny, or a timeout it got before, passes to the successor in the same
+    /// transaction, so the successor decides it when it runs the slot's work after the hold, and no node runs on
+    /// it while the run is held. When the successor exists already, appended by an earlier attempt of the slot
+    /// before it died or lost its lease, the hold moves it to the request's due time instead, in the same
+    /// transaction, so no worker takes it while the run is held. It is gated on the holding slot, which is leased, so it has not
     /// started; one that an operator cancelled stays cancelled. A post never moves the successor of such a
     /// hold. Only a lift or a release of its control does.
     /// </summary>
@@ -127,6 +127,40 @@ public interface ISignalInboxStore
     /// <exception cref="InvalidOperationException">The store rejected the successor for a reason other than a cancelled workflow.</exception>
     ValueTask<WaitDecision> HoldAsync(
         ControlHoldRequest request, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Marks the signal that slot <paramref name="slotId"/> claimed as <see cref="SignalDisposition.Denied"/>,
+    /// after the slot's sender check refused it, in one transaction of its own unless
+    /// <paramref name="transaction"/> is supplied. In order: when the slot denied the signal before, return
+    /// <see cref="SignalDenyResult.Denied"/>; else, when the slot is not leased, deny nothing; else, when the
+    /// signal is not the slot's <see cref="SignalDisposition.Consumed"/> claim, deny nothing; else set the
+    /// disposition. A denied signal stays claimed by the slot, so no slot takes it again, a hold does not pass it
+    /// to the successor, and <see cref="DecideAsync"/> no longer returns it: the slot's next decision claims the
+    /// next signal, times out, or holds.
+    /// </summary>
+    /// <param name="workflowId">The workflow (segment) of the slot.</param>
+    /// <param name="slotId">The slot that claimed the signal.</param>
+    /// <param name="signalId">The claimed signal.</param>
+    /// <param name="now">The instant of the denial.</param>
+    /// <param name="transaction">
+    /// Optional. When supplied, the denial commits or rolls back with the caller's transaction, and the result
+    /// is provisional. A store whose <see cref="IJobStore.SupportsTransactionalEnqueue"/> is <c>false</c>
+    /// rejects a non-null transaction.
+    /// </param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>
+    /// <see cref="SignalDenyResult.Denied"/> when the signal is now or was already denied by the slot;
+    /// <see cref="SignalDenyResult.NotLive"/> when the slot is not leased; or
+    /// <see cref="SignalDenyResult.NotClaimed"/> when the signal is not the slot's consumed claim. Only a new
+    /// denial writes anything.
+    /// </returns>
+    /// <exception cref="ArgumentException"><paramref name="transaction"/> is not a transaction of this store.</exception>
+    /// <exception cref="NotSupportedException">
+    /// A <paramref name="transaction"/> was supplied to a store that does not support transactional writes.
+    /// </exception>
+    ValueTask<SignalDenyResult> DenySignalAsync(
+        Guid workflowId, Guid slotId, Guid signalId, DateTimeOffset now, DbTransaction? transaction = null,
+        CancellationToken cancellationToken = default);
 
     /// <summary>
     /// Reads one page of the holds that <paramref name="controlId"/> wrote, in every workflow, whose successor
@@ -241,6 +275,22 @@ public enum SignalDisposition
 {
     /// <summary>The slot took the signal and passed it to its node.</summary>
     Consumed,
+
+    /// <summary>The slot took the signal, and its sender check refused it, so no node received it.</summary>
+    Denied,
+}
+
+/// <summary>The result of <see cref="ISignalInboxStore.DenySignalAsync"/>.</summary>
+public enum SignalDenyResult
+{
+    /// <summary>The signal is denied: by this call, or by an earlier one of the same slot.</summary>
+    Denied,
+
+    /// <summary>The signal is not the slot's consumed claim. Nothing changed.</summary>
+    NotClaimed,
+
+    /// <summary>The slot is not leased. Nothing changed.</summary>
+    NotLive,
 }
 
 /// <summary>The result of <see cref="ISignalInboxStore.PostSignalAsync"/>.</summary>
@@ -322,7 +372,7 @@ public abstract record WaitDecision
     {
     }
 
-    /// <summary>The slot claimed <see cref="Signal"/>, now or on an earlier attempt, or a control hold passed it the claim.</summary>
+    /// <summary>The slot claimed <see cref="Signal"/>, now or on an earlier attempt, or a control hold passed it the claim, and has not denied it.</summary>
     /// <param name="Signal">The claimed signal.</param>
     public sealed record Claimed(InboxSignal Signal) : WaitDecision;
 

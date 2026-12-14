@@ -401,7 +401,7 @@ public sealed record GovernanceRecord
     /// <summary>
     /// The record or row this one is about: for an outcome, the decision record; for a control change, the
     /// control. An <see cref="GovernanceRecordKind.Outcome"/> or <see cref="GovernanceRecordKind.OutcomeUnknown"/>
-    /// copies <see cref="RunId"/> and <see cref="Capability"/> from its decision.
+    /// copies <see cref="RunId"/>, <see cref="ActionId"/>, and <see cref="Capability"/> from its decision.
     /// </summary>
     public Guid? RelatedId { get; init; }
 
@@ -487,6 +487,12 @@ public sealed record GovernanceRecordQuery
 
     /// <summary>Only the records of this execution, or null.</summary>
     public Guid? ExecutionId { get; init; }
+
+    /// <summary>
+    /// Only the records of this action, or null: every decision on it, in every execution and attempt, and
+    /// every outcome of those decisions.
+    /// </summary>
+    public Guid? ActionId { get; init; }
 
     /// <summary>Only the records of this kind, or null.</summary>
     public GovernanceRecordKind? Kind { get; init; }

@@ -1,14 +1,16 @@
+using System.Text.Json;
+
 namespace BackWave.Pro.Agents;
 
 /// <summary>
 /// What a node decided: the closed set of eight results. A node returns <see cref="Continue"/> to run
 /// another node with new state, <see cref="FanOut"/> to run named branches in parallel and then a join
 /// node, <see cref="Delay"/> to run the next node later, <see cref="Suspend"/> to wait for a signal,
-/// <see cref="Complete"/> to end the run with its final state, or <see cref="Fail"/> to end the run as
-/// failed. Inside an agent class, use the generated <c>Next.&lt;Node&gt;(state)</c>, <c>FanOut(...)</c>,
-/// <c>Delay(...)</c>, <c>Suspend.For&lt;TSignal&gt;(...)</c>, <c>Complete(state)</c>, and
-/// <c>Fail(reason)</c> rather than these constructors. <see cref="StartChild"/> and <see cref="Effect"/>
-/// are not supported yet and cannot be created.
+/// <see cref="Effect"/> to propose a governed effect, <see cref="Complete"/> to end the run with its final
+/// state, or <see cref="Fail"/> to end the run as failed. Inside an agent class, use the generated
+/// <c>Next.&lt;Node&gt;(state)</c>, <c>FanOut(...)</c>, <c>Delay(...)</c>, <c>Suspend.For&lt;TSignal&gt;(...)</c>,
+/// <c>Effect(state, effect, then: Next.&lt;Node&gt;)</c>, <c>Complete(state)</c>, and <c>Fail(reason)</c>
+/// rather than these constructors. <see cref="StartChild"/> is not supported yet and cannot be created.
 /// </summary>
 /// <typeparam name="TState">The agent's state type.</typeparam>
 public abstract class NodeResult<TState>
@@ -210,12 +212,64 @@ public abstract class NodeResult<TState>
         }
     }
 
-    /// <summary>Propose a governed effect. Not supported yet.</summary>
+    /// <summary>
+    /// Propose a governed effect, then run <see cref="Then"/>. The node never does the effect: a governed step
+    /// parses the proposal, checks the controls, the agent's capabilities, and the policies, records the
+    /// decision, and dispatches it when it is allowed. <see cref="Then"/> reads how it ended with
+    /// <see cref="AgentContext.Outcome{TResult}"/>. Inside an agent class, use the generated
+    /// <c>Effect(state, effect, then: Next.&lt;Node&gt;)</c>.
+    /// </summary>
     public sealed class Effect : NodeResult<TState>
     {
-        internal Effect()
+        private readonly Func<JsonSerializerOptions, JsonElement> _parameters;
+
+        private Effect(string name, Func<JsonSerializerOptions, JsonElement> parameters, Continue? then)
         {
+            Name = name;
+            _parameters = parameters;
+            Then = then ?? throw new InvalidNodeResultException("An effect runs no node after it. Run one with then: Next.<Node>.", nameof(then));
         }
+
+        /// <summary>The effect's name.</summary>
+        public string Name { get; }
+
+        /// <summary>The node to run after the effect is decided, and its state.</summary>
+        public Continue Then { get; }
+
+        /// <summary>Proposes <paramref name="effect"/>, then runs <paramref name="then"/>.</summary>
+        /// <typeparam name="TEffect">An <see cref="EffectAttribute"/> record.</typeparam>
+        /// <param name="effect">The effect.</param>
+        /// <param name="then">The node to run after it, and its state.</param>
+        /// <returns>The result.</returns>
+        public static Effect Propose<TEffect>(TEffect effect, Continue then)
+            where TEffect : class, IEffectContract
+        {
+            if (effect is null)
+            {
+                throw new InvalidNodeResultException("A node proposes an effect, not null.", nameof(effect));
+            }
+            return new Effect(
+                TEffect.EffectName,
+                options => JsonSerializer.SerializeToElement(effect, StrictJson.TypeInfo<TEffect>(options) ?? throw new InvalidOperationException(
+                    $"Effect {typeof(TEffect).Name} is not in the agent's JsonSerializerContext. Add [JsonSerializable(typeof({typeof(TEffect).Name}))] to it.")),
+                then);
+        }
+
+        /// <summary>Proposes the effect <paramref name="proposal"/> names, with its raw parameters, then runs <paramref name="then"/>.</summary>
+        /// <param name="proposal">The effect's name and parameters.</param>
+        /// <param name="then">The node to run after it, and its state.</param>
+        /// <returns>The result.</returns>
+        public static Effect Propose(Proposal proposal, Continue then)
+        {
+            if (proposal is null)
+            {
+                throw new InvalidNodeResultException("A node proposes an effect, not null.", nameof(proposal));
+            }
+            return new Effect(proposal.Effect, _ => proposal.Parameters, then);
+        }
+
+        /// <summary>The effect's parameters, a typed effect serialized with <paramref name="strict"/>.</summary>
+        internal JsonElement Parameters(JsonSerializerOptions strict) => _parameters(strict);
     }
 }
 

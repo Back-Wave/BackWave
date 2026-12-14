@@ -53,4 +53,12 @@ internal static class AgentDiagnostics
         Category,
         DiagnosticSeverity.Warning,
         isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor InvalidEffect = new(
+        "BW0026",
+        "Invalid [Effect] record",
+        "[Effect] type '{0}' {1}",
+        Category,
+        DiagnosticSeverity.Error,
+        isEnabledByDefault: true);
 }

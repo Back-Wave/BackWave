@@ -417,6 +417,7 @@ public sealed partial class InMemoryJobStore : IGovernanceAuditStore
         => (query.RecordId is null || record.RecordId == query.RecordId)
            && (query.RunId is null || record.RunId == query.RunId)
            && (query.ExecutionId is null || record.ExecutionId == query.ExecutionId)
+           && (query.ActionId is null || record.ActionId == query.ActionId)
            && (query.Kind is null || record.Kind == query.Kind)
            && (query.Attributes.Count == 0
                || (record.RunId is { } run && _governanceRunAttributes.TryGetValue(run, out var attributes) && attributes.IsSupersetOf(query.Attributes)));

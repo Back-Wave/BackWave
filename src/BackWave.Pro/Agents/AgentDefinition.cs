@@ -31,7 +31,7 @@ public delegate ValueTask<NodeResult<TState>> AgentNode<TState>(IServiceProvider
 /// </summary>
 public abstract class AgentDefinition
 {
-    private protected AgentDefinition(string name, int version, string startNode, IReadOnlyCollection<string> nodes)
+    private protected AgentDefinition(string name, int version, string startNode, IReadOnlyCollection<string> nodes, IReadOnlyList<string> capabilities)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
         ArgumentOutOfRangeException.ThrowIfLessThan(version, 1);
@@ -42,6 +42,7 @@ public abstract class AgentDefinition
         Name = name;
         Version = version;
         StartNode = startNode;
+        Capabilities = [.. capabilities.Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)];
     }
 
     /// <summary>The agent's stable identity in storage.</summary>
@@ -52,6 +53,12 @@ public abstract class AgentDefinition
 
     /// <summary>The node a new run starts at.</summary>
     public string StartNode { get; }
+
+    /// <summary>
+    /// The capabilities the agent declares, sorted: the most its runs may use. A run records them at its start,
+    /// and an effect that requires another capability is denied.
+    /// </summary>
+    public IReadOnlyList<string> Capabilities { get; }
 
     /// <summary>The type of the state every node takes.</summary>
     public abstract Type StateType { get; }
@@ -68,8 +75,10 @@ public sealed class AgentDefinition<TState> : AgentDefinition
     /// <param name="version">The definition version, 1 or more.</param>
     /// <param name="startNode">The name of the node a new run starts at; one of <paramref name="nodes"/>.</param>
     /// <param name="nodes">Every node, by name.</param>
-    public AgentDefinition(string name, int version, string startNode, IReadOnlyDictionary<string, AgentNode<TState>> nodes)
-        : base(name, version, startNode, [.. nodes.Keys])
+    /// <param name="capabilities">The capabilities the agent declares, or null for none.</param>
+    public AgentDefinition(
+        string name, int version, string startNode, IReadOnlyDictionary<string, AgentNode<TState>> nodes, IReadOnlyList<string>? capabilities = null)
+        : base(name, version, startNode, [.. nodes.Keys], capabilities ?? [])
         => Nodes = nodes;
 
     /// <summary>Every node, by name.</summary>
@@ -86,6 +95,6 @@ public sealed class AgentDefinition<TState> : AgentDefinition
                 $"Agent '{Name}' keeps its state as {typeof(TState).Name}, but the JsonSerializerContext " +
                 $"{json.GetType().Name} does not list it. Add [JsonSerializable(typeof({typeof(TState).Name}))] to it.");
         }
-        return new RegisteredAgent<TState>(this, typeInfo);
+        return new RegisteredAgent<TState>(this, typeInfo, StrictJson.For(json));
     }
 }

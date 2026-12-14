@@ -58,10 +58,6 @@ public sealed class AgentOperator
     /// <exception cref="ArgumentException">
     /// <see cref="AgentControlRequest.Capability"/> is set for a verb other than revoke, or for a capability scope.
     /// </exception>
-    /// <exception cref="NotSupportedException">
-    /// The request is a cancel at capability scope. Runs do not record the capabilities they use yet, so it
-    /// would match no run.
-    /// </exception>
     /// <exception cref="InvalidOperationException">A control with the request's id and other content exists.</exception>
     public async ValueTask<AgentControl> ApplyControlAsync(AgentControlRequest request, CancellationToken cancellationToken = default)
     {
@@ -72,12 +68,6 @@ public sealed class AgentOperator
             throw new ArgumentException(
                 "A control names a capability only for a revoke below the capability level. A capability scope names its capability itself.",
                 nameof(request));
-        }
-        if (request is { Verb: ControlVerb.Cancel, Scope: { Kind: ControlScopeKind.Level, Key: ControlLevels.Capability } })
-        {
-            throw new NotSupportedException(
-                "A cancel at capability scope would match no run, because runs do not record the capabilities they use yet. " +
-                "Disable, quarantine, or drain the capability instead, or cancel at another scope.");
         }
         await AuthorizeAsync(request.Verb, new AgentOperatorRequest.Apply(request), cancellationToken).ConfigureAwait(false);
 

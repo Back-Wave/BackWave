@@ -20,3 +20,4 @@ BW0022  | BackWave | Error    | Invalid [AgentNode] method or reserved member na
 BW0023  | BackWave | Error    | [AgentNode] outside an [Agent] class
 BW0024  | BackWave | Error    | Invalid [AgentSignal] record
 BW0025  | BackWave | Warning  | Two [AgentSignal] records share a signal name
+BW0026  | BackWave | Error    | Invalid [Effect] record

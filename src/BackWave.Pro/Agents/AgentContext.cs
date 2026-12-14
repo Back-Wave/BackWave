@@ -1,5 +1,4 @@
 using System.Text.Json;
-using System.Text.Json.Serialization.Metadata;
 
 namespace BackWave.Pro.Agents;
 
@@ -38,6 +37,8 @@ public sealed class AgentContext(Guid runId, Guid executionId, int attempt, stri
 
     internal JsonSerializerOptions? Json { get; set; }
 
+    internal EffectResult? Effected { get; set; }
+
     /// <summary>
     /// True when the node runs again after a <see cref="NodeResult{TState}.Suspend"/> whose timeout passed
     /// before its signal came.
@@ -53,6 +54,24 @@ public sealed class AgentContext(Guid runId, Guid executionId, int attempt, stri
         => Wake is AgentWake.Signal signal && signal.WaitKey == TSignal.SignalName
             ? JsonSerializer.Deserialize(signal.Payload.Span, AgentJson.SignalTypeInfo<TSignal>(Json!))
             : null;
+
+    /// <summary>
+    /// How the governed effect proposed before this node ended, when the node runs as the <c>then</c> of a
+    /// <see cref="NodeResult{TState}.Effect"/>: succeeded with the dispatch's result, denied, or unknown.
+    /// </summary>
+    /// <typeparam name="TResult">What the effect's dispatch returns.</typeparam>
+    /// <returns>The outcome, or null when this node does not run after an effect.</returns>
+    /// <exception cref="InvalidOperationException">The agent's <c>JsonSerializerContext</c> does not list <typeparamref name="TResult"/>.</exception>
+    public EffectOutcome<TResult>? Outcome<TResult>() => Effected switch
+    {
+        null => null,
+        { Verdict: EffectVerdict.Succeeded } succeeded => new EffectOutcome<TResult>.Succeeded(JsonSerializer.Deserialize(
+            succeeded.Result.Span,
+            StrictJson.TypeInfo<TResult>(Json!) ?? throw new InvalidOperationException(
+                $"Effect result {typeof(TResult).Name} is not in the agent's JsonSerializerContext. Add [JsonSerializable(typeof({typeof(TResult).Name}))] to it."))!),
+        { Verdict: EffectVerdict.Denied } denied => new EffectOutcome<TResult>.Denied(denied.Reason!),
+        { } unknown => new EffectOutcome<TResult>.Unknown(unknown.Reason!),
+    };
 
     /// <summary>The outcome of every branch of the fan-out this node joins, by branch name.</summary>
     /// <typeparam name="TState">The agent's state type.</typeparam>

@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Text.Json.Serialization;
 using BackWave.Storage;
 
@@ -20,6 +21,8 @@ namespace BackWave.Pro.Agents;
 [JsonDerivedType(typeof(Held), "held")]
 [JsonDerivedType(typeof(Ended), "ended")]
 [JsonDerivedType(typeof(Paused), "paused")]
+[JsonDerivedType(typeof(Proposed), "proposed")]
+[JsonDerivedType(typeof(Governed), "governed")]
 internal abstract record SlotOutput
 {
     /// <summary><paramref name="Node"/> continued the run at <paramref name="Next"/> with the state at <paramref name="State"/>.</summary>
@@ -52,6 +55,20 @@ internal abstract record SlotOutput
     /// <summary>A waiting slot held: it appended the delayed successor that waits on for <paramref name="WaitKey"/>.</summary>
     public sealed record Held(string WaitKey, DateTimeOffset? Deadline, Route Then) : SlotOutput;
 
+    /// <summary>
+    /// <paramref name="Node"/> proposed governed effect <paramref name="Effect"/> with <paramref name="Parameters"/>.
+    /// The governed slot after it decides and dispatches the effect, then <paramref name="Then"/> runs.
+    /// </summary>
+    public sealed record Proposed(string Node, string Effect, JsonElement Parameters, Route Then) : SlotOutput;
+
+    /// <summary>
+    /// A governed slot decided effect <paramref name="Effect"/> of action <paramref name="ActionId"/>, the slot
+    /// that proposed it: it <paramref name="Verdict"/>, for <paramref name="Reason"/> when it did not succeed,
+    /// with the dispatch's result at <paramref name="Result"/> when it did. It appended the successor that runs
+    /// <paramref name="Then"/>.
+    /// </summary>
+    public sealed record Governed(string Effect, Guid ActionId, EffectVerdict Verdict, string? Reason, StateAddress? Result, Route Then) : SlotOutput;
+
     /// <summary>A control ended the run here, before the slot ran its node, for <paramref name="Reasons"/>.</summary>
     public sealed record Ended(RunEnd End, IReadOnlyList<string> Reasons) : SlotOutput;
 
@@ -62,6 +79,17 @@ internal abstract record SlotOutput
     /// </summary>
     public sealed record Paused(HoldReason Reason, Guid ControlId, Guid? From, SlotOutput? Resume) : SlotOutput;
 }
+
+/// <summary>How a governed effect ended.</summary>
+internal enum EffectVerdict
+{
+    Succeeded,
+    Denied,
+    Unknown,
+}
+
+/// <summary>How the effect before a node ended, with the dispatch's result bytes when it succeeded.</summary>
+internal sealed record EffectResult(EffectVerdict Verdict, string? Reason, ReadOnlyMemory<byte> Result);
 
 /// <summary>How a control ended a run.</summary>
 internal enum RunEnd

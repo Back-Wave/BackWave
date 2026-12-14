@@ -107,8 +107,13 @@ public sealed class AgentsBuilder
     private readonly IServiceCollection _services;
     private readonly List<(Type, RegisteredAgent)> _agents = [];
     private readonly List<RegisteredExporter> _exporters = [];
+    private readonly GovernanceBuilder _governance;
 
-    internal AgentsBuilder(IServiceCollection services) => _services = services;
+    internal AgentsBuilder(IServiceCollection services)
+    {
+        _services = services;
+        _governance = new GovernanceBuilder(services);
+    }
 
     /// <summary>The deployment every run started in this host records. Defaults to <c>"default"</c>.</summary>
     public string DeploymentId { get; set; } = "default";
@@ -117,10 +122,14 @@ public sealed class AgentsBuilder
     public string Queue { get; set; } = "default";
 
     /// <summary>
-    /// An optional check that <see cref="IAgentClient.SignalAsync{TSignal}"/> runs before it posts. Return
-    /// false to reject the signal, for example from a sender who may not answer this run; the post then
-    /// returns <see cref="AgentSignalResult.Rejected"/> and stores nothing. It is advice that rejects early:
-    /// the post asserts the sender, and the check is the app's own.
+    /// An optional sender check. Return false to refuse the signal, for example from a sender who may not
+    /// answer this run. It runs twice. <see cref="IAgentClient.SignalAsync{TSignal}"/> runs it before it posts,
+    /// as advice that rejects early: the post then returns <see cref="AgentSignalResult.Rejected"/> and stores
+    /// nothing. The waiting node's slot runs it again when it takes the signal, and that check decides: a
+    /// refused signal, or one whose check throws, is taken as denied, its node never sees it, and the run waits
+    /// for the next signal. With a check set, each signal a run takes gets one governance record of the
+    /// decision, which a retry reads back, so the signal is judged once. With none, a run takes each signal as
+    /// posted and records nothing.
     /// </summary>
     public Func<AgentSignalRequest, CancellationToken, ValueTask<bool>>? CheckSignal { get; set; }
 
@@ -207,6 +216,19 @@ public sealed class AgentsBuilder
         return this;
     }
 
+    /// <summary>
+    /// Registers the governed effects that nodes may propose, and the policies that authorize them. A proposal
+    /// of an effect no call registers is denied. Calls add to each other.
+    /// </summary>
+    /// <param name="configure">Adds the effects, the policies, the constraints, and the external engine.</param>
+    /// <returns>This builder.</returns>
+    public AgentsBuilder UseGovernance(Action<GovernanceBuilder> configure)
+    {
+        ArgumentNullException.ThrowIfNull(configure);
+        configure(_governance);
+        return this;
+    }
+
     internal AgentCatalog Build()
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(DeploymentId);
@@ -220,7 +242,8 @@ public sealed class AgentsBuilder
         }
         AuditExport.Validate();
         return new AgentCatalog(
-            DeploymentId, Queue, _agents, SignalRetention, CheckSignal, Controls, GovernanceAuditRetention, [.. _exporters.Select(e => e.ExporterId)]);
+            DeploymentId, Queue, _agents, SignalRetention, CheckSignal, Controls, GovernanceAuditRetention, [.. _exporters.Select(e => e.ExporterId)],
+            _governance.Build());
     }
 }
 
@@ -284,8 +307,9 @@ internal sealed class AgentsStartupCheck(IJobStore store, AgentCatalog catalog) 
 }
 
 /// <summary>
-/// Deletes, once an hour, the run and execution controls whose run is gone and the governance records past
-/// <see cref="AgentsBuilder.GovernanceAuditRetention"/> that no hold keeps. Control rows and audit records
+/// Once an hour, deletes the run and execution controls whose run is gone and the governance records past
+/// <see cref="AgentsBuilder.GovernanceAuditRetention"/> that no hold keeps, and records OutcomeUnknown for every
+/// dispatched effect whose execution ended before it recorded the outcome. Control rows and audit records
 /// outlive their runs. A store error is logged, and the next hour tries again.
 /// </summary>
 internal sealed class AgentCleanup(IJobStore store, TimeSpan? auditRetention, TimeProvider clock, ILogger<AgentCleanup> logger) : BackgroundService
@@ -302,6 +326,11 @@ internal sealed class AgentCleanup(IJobStore store, TimeSpan? auditRetention, Ti
                 if (store is IAgentControlStore controls)
                 {
                     await RunAsync(() => controls.DeleteOrphanedControlsAsync(stoppingToken), AgentLog.ControlCleanupFailed, stoppingToken).ConfigureAwait(false);
+                }
+                if (store is IGovernanceAuditStore)
+                {
+                    await RunAsync(() => AgentGovernance.SweepOpenDispatchesAsync(store, clock.GetUtcNow(), stoppingToken), AgentLog.DispatchSweepFailed, stoppingToken)
+                        .ConfigureAwait(false);
                 }
                 if (store is IGovernanceAuditStore audit && auditRetention is { } retention)
                 {

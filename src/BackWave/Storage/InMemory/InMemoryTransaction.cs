@@ -18,6 +18,7 @@ public sealed class InMemoryTransaction : DbTransaction
     private readonly List<PendingSignal> _pendingSignals = [];
     private readonly List<PendingControl> _pendingControls = [];
     private readonly List<PendingHold> _pendingHolds = [];
+    private readonly List<PendingDenial> _pendingDenials = [];
     private readonly List<PendingGovernance> _pendingGovernance = [];
     private bool _completed;
 
@@ -99,6 +100,14 @@ public sealed class InMemoryTransaction : DbTransaction
         _pendingHolds.Add(hold);
     }
 
+    internal IReadOnlyList<PendingDenial> PendingDenials => _pendingDenials;
+
+    internal void AddPendingDenial(PendingDenial denial)
+    {
+        ThrowIfCompleted();
+        _pendingDenials.Add(denial);
+    }
+
     internal IReadOnlyList<PendingGovernance> PendingGovernance => _pendingGovernance;
 
     /// <summary>
@@ -115,7 +124,7 @@ public sealed class InMemoryTransaction : DbTransaction
     public override void Commit()
     {
         ThrowIfCompleted();
-        Store.CommitTransaction(_pending, _pendingWorkflows, _pendingReschedules, PendingJobs, _pendingStateBlobs, _pendingRunIndexes, _pendingSignals, _pendingControls, _pendingHolds, _pendingGovernance);
+        Store.CommitTransaction(_pending, _pendingWorkflows, _pendingReschedules, PendingJobs, _pendingStateBlobs, _pendingRunIndexes, _pendingSignals, _pendingControls, _pendingHolds, _pendingDenials, _pendingGovernance);
         _completed = true;
         _pending.Clear();
         _pendingWorkflows.Clear();
@@ -125,6 +134,7 @@ public sealed class InMemoryTransaction : DbTransaction
         _pendingSignals.Clear();
         _pendingControls.Clear();
         _pendingHolds.Clear();
+        _pendingDenials.Clear();
         _pendingGovernance.Clear();
     }
 
@@ -142,6 +152,7 @@ public sealed class InMemoryTransaction : DbTransaction
         _pendingSignals.Clear();
         _pendingControls.Clear();
         _pendingHolds.Clear();
+        _pendingDenials.Clear();
         _pendingGovernance.Clear();
     }
 
@@ -190,6 +201,12 @@ internal sealed record PendingSignal(
 /// it saw and the holding slot as the call saw it.
 /// </summary>
 internal sealed record PendingHold(ControlHoldRequest Request, DateTimeOffset Now, long InboxVersion, JobRecord Slot);
+
+/// <summary>
+/// One signal denial buffered in an <see cref="InMemoryTransaction"/> until it commits, with the inbox version
+/// it saw and the denying slot as the call saw it.
+/// </summary>
+internal sealed record PendingDenial(Guid WorkflowId, Guid SlotId, Guid SignalId, long InboxVersion, JobRecord Slot);
 
 /// <summary>A control write buffered in a transaction: an apply or a lift.</summary>
 internal abstract record PendingControl

@@ -157,6 +157,7 @@ public sealed partial class InMemoryJobStore(
         IReadOnlyList<PendingSignal> pendingSignals,
         IReadOnlyList<PendingControl> pendingControls,
         IReadOnlyList<PendingHold> pendingHolds,
+        IReadOnlyList<PendingDenial> pendingDenials,
         IReadOnlyList<PendingGovernance> pendingGovernance)
     {
         lock (_gate)
@@ -262,6 +263,11 @@ public sealed partial class InMemoryJobStore(
                 ValidatePendingHoldLocked(hold);
             }
 
+            foreach (var denial in pendingDenials)
+            {
+                ValidatePendingDenialLocked(denial);
+            }
+
             ValidatePendingGovernanceLocked(pendingGovernance);
 
             // Apply Workflows first so a plain pending job may legitimately depend on a member.
@@ -304,6 +310,11 @@ public sealed partial class InMemoryJobStore(
             foreach (var hold in pendingHolds)
             {
                 ApplyPendingHoldLocked(hold);
+            }
+
+            foreach (var denial in pendingDenials)
+            {
+                ApplyPendingDenialLocked(denial);
             }
 
             foreach (var governance in pendingGovernance)
