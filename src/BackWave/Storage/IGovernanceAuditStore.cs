@@ -488,6 +488,12 @@ public sealed record GovernanceRecordQuery
     /// <summary>Only the records of this execution, or null.</summary>
     public Guid? ExecutionId { get; init; }
 
+    /// <summary>
+    /// Only the records of this action, or null: every decision on it, in every execution and attempt, and
+    /// every outcome of those decisions.
+    /// </summary>
+    public Guid? ActionId { get; init; }
+
     /// <summary>Only the records of this kind, or null.</summary>
     public GovernanceRecordKind? Kind { get; init; }
 

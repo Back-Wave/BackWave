@@ -562,6 +562,39 @@ public abstract partial class ConformanceSuite
     }
 
     /// <summary>
+    /// Certifies that an action id filter reads every record of that action, across executions and kinds, in
+    /// sequence order, and no record of another action or of none. It combines with the kind filter.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_19_GovernanceAudit_AnActionIdFilter_ReadsEveryRecordOfThatAction()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesGovernanceAudit(store, out var audit))
+        {
+            return;
+        }
+        var (first, second) = (await LeaseSlotAsync(store, T0), await LeaseSlotAsync(store, T0));
+        var epoch = await ((IAgentControlStore)store).ReadControlEpochAsync();
+        var action = Guid.NewGuid();
+        var allow = Decision(first, epoch) with { ActionId = action };
+        Assert.Equal(GovernanceWriteResult.Recorded, await audit.RecordDecisionAsync(allow, T0));
+        await audit.AppendGovernanceRecordsAsync([AuditRecord() with { ActionId = Guid.NewGuid() }, AuditRecord()], T0);
+        var allowed = Assert.Single(await audit.ListGovernanceRecordsAsync(new GovernanceRecordQuery { RecordId = allow.RecordId }));
+        var unknown = OutcomeOf(allowed, GovernanceRecordKind.OutcomeUnknown) with { ActionId = action };
+        await audit.AppendGovernanceRecordsAsync([unknown], T0);
+        var deny = Decision(second, epoch, GovernanceDecision.Deny) with { ActionId = action };
+        Assert.Equal(GovernanceWriteResult.Recorded, await audit.RecordDecisionAsync(deny, T0));
+
+        var read = await ListAllAsync(audit, new GovernanceRecordQuery { ActionId = action, Limit = 1 });
+
+        Assert.Equal([allow.RecordId, unknown.RecordId, deny.RecordId], read.Select(r => r.Record.RecordId));
+        Assert.Equal(
+            [allow.RecordId, deny.RecordId],
+            (await ListAllAsync(audit, new GovernanceRecordQuery { ActionId = action, Kind = GovernanceRecordKind.EffectDecision })).Select(r => r.Record.RecordId));
+        Assert.Empty(await audit.ListGovernanceRecordsAsync(new GovernanceRecordQuery { ActionId = Guid.NewGuid() }));
+    }
+
+    /// <summary>
     /// Certifies the open dispatches: an Allow decision with no outcome is open, until an Outcome or an
     /// OutcomeUnknown record names it. A Deny is never open. A late Outcome after an OutcomeUnknown is stored
     /// too, so the two coexist and a reader can prefer the known outcome. The execution filter is exact.

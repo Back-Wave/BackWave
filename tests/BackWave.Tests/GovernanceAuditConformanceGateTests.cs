@@ -46,6 +46,7 @@ public sealed class GovernanceAuditConformanceGateTests
         StopsTheChainAfterOneLink,
         AcceptsTheRunOfAnyScope,
         IgnoresTheRecordIdFilter,
+        IgnoresTheActionIdFilter,
     }
 
     private static readonly Dictionary<string, Func<ConformanceSuite, Task>> Clauses = new()
@@ -66,6 +67,7 @@ public sealed class GovernanceAuditConformanceGateTests
         ["orphan cleanup"] = s => s.Clause_5_19_GovernanceAudit_TheOrphanCleanup_KeepsAControlWhoseHoldIsOpen(),
         ["capability hold"] = s => s.Clause_5_19_GovernanceAudit_ACapabilityHold_KeepsTheRecordsOfItsCapability(),
         ["record id"] = s => s.Clause_5_19_GovernanceAudit_ARecordIdFilter_ReadsThatRecordAlone(),
+        ["action id"] = s => s.Clause_5_19_GovernanceAudit_AnActionIdFilter_ReadsEveryRecordOfThatAction(),
         ["related chain"] = s => s.Clause_5_19_GovernanceAudit_ThePurge_KeepsTheRecordsRelatedToAKeptRecord_ToAFixedPoint(),
     };
 
@@ -101,6 +103,7 @@ public sealed class GovernanceAuditConformanceGateTests
         { Fault.StopsTheChainAfterOneLink, "related chain" },
         { Fault.AcceptsTheRunOfAnyScope, "control change" },
         { Fault.IgnoresTheRecordIdFilter, "record id" },
+        { Fault.IgnoresTheActionIdFilter, "action id" },
     };
 
     public static TheoryData<string> EveryClause => [.. Clauses.Keys];
@@ -307,6 +310,7 @@ public sealed class GovernanceAuditConformanceGateTests
                 {
                     Fault.IgnoresTheAttributeFilter => query with { Attributes = [] },
                     Fault.IgnoresTheRecordIdFilter => query with { RecordId = null },
+                    Fault.IgnoresTheActionIdFilter => query with { ActionId = null },
                     _ => query,
                 },
                 cancellationToken);
