@@ -487,6 +487,39 @@ public sealed class AgentBudgetTests
     }
 
     [Fact]
+    public async Task AReleaseWhoseWakeupFails_StillThrowsTheErrorThatEndedTheAttempt()
+    {
+        var host = new AgentTestHost(governance: Spending(budgets: g => g.Budget(AgentBudgetScope.Global, Cents, BudgetMode.Hard, 6_000)));
+        var runId = await host.Agents.StartAsync<RefundAgent, RefundState>(Refund40);
+        await RunSlotAsync(host, "propose-worker", runId);
+        host.Ledger.CreateFailuresLeft = 1;
+        var failingScans = new AgentHoldTests.HookedHoldStore(host.Harness.Store) { FailHoldScans = true };
+
+        var thrown = await Assert.ThrowsAsync<InvalidOperationException>(() => host.RunAttemptWithoutOutcomeAsync("releasing-worker", store: failingScans));
+
+        Assert.Equal("The refund handler could not be created.", thrown.Message);
+        var budget = (await BudgetAsync(host, BudgetRules.Key("$all", "*", Cents)))!;
+        Assert.Equal((0L, 0L), (budget.Consumed, budget.Reserved));
+    }
+
+    [Fact]
+    public async Task ASettleWhoseWakeupFails_StillCompletesTheDispatchedStep()
+    {
+        var host = new AgentTestHost(governance: Spending(padding: 2_000, budgets: g => g.Budget(AgentBudgetScope.Global, Cents, BudgetMode.Hard, 10_000)));
+        var runId = await host.Agents.StartAsync<RefundAgent, RefundState>(Refund40);
+        await RunSlotAsync(host, "propose-worker", runId);
+        var failingScans = new AgentHoldTests.HookedHoldStore(host.Harness.Store) { FailHoldScans = true };
+
+        var attempt = await host.RunAttemptWithoutOutcomeAsync("settling-worker", store: failingScans);
+        Assert.Equal(OutcomeResult.Applied, await host.Harness.Store.ReportOutcomeAsync(
+            attempt.Job.JobId, "settling-worker", attempt.Job.Attempt, new JobOutcome.Success(), host.Harness.Now, output: attempt.Output));
+        await host.DrainAsync();
+
+        Assert.Equal("succeeded refund-1", OutcomeOf((await host.Agents.GetRunAsync(runId))!));
+        Assert.Single(host.Ledger.Calls);
+    }
+
+    [Fact]
     public async Task AnAttemptThatEndsBetweenItsReservationAndTheDispatch_ReleasesTheReservation_SoItsRetryFits()
     {
         var host = new AgentTestHost(governance: Spending(), agentOptions: ForRefunder(o => o.Budget(Cents, BudgetMode.Hard, 4_000)));
