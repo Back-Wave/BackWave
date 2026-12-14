@@ -33,6 +33,54 @@ public abstract partial class ConformanceSuite
         return exported;
     }
 
+    /// <summary>
+    /// Appends <paramref name="record"/> outside the caller transaction that holds an earlier record open, and
+    /// waits for it, so the caller transaction is still open when it returns. A store whose append waits for that
+    /// transaction, or gives up on it, fails here instead of hanging, unless it declares
+    /// <see cref="ConformanceCapabilities.SerializedWriters"/>.
+    /// </summary>
+    private static async Task AppendPastAnOpenWriteAsync(IGovernanceAuditStore audit, GovernanceRecord record)
+    {
+        const string Hint = $"A store whose writes wait for an open transaction declares {nameof(ConformanceCapabilities.SerializedWriters)}.";
+        var append = Task.Run(async () => await audit.AppendGovernanceRecordsAsync([record], T0));
+        if (await Task.WhenAny(append, Task.Delay(TimeSpan.FromSeconds(30))) != append)
+        {
+            Assert.Fail($"An append outside a caller transaction did not return in 30 s while that transaction held an earlier record open. {Hint}");
+        }
+        IReadOnlyList<GovernanceWriteResult> written = [];
+        try
+        {
+            written = await append;
+        }
+        catch (Exception exception)
+        {
+            Assert.Fail($"An append outside a caller transaction threw while that transaction held an earlier record open: {exception.Message} {Hint}");
+        }
+        Assert.Equal(GovernanceWriteResult.Recorded, Assert.Single(written));
+    }
+
+    /// <summary>
+    /// Starts an append of <paramref name="record"/> outside the caller transaction that holds an earlier record
+    /// open, for a store that declares <see cref="ConformanceCapabilities.SerializedWriters"/>, and fails if the
+    /// append returns within a probe shorter than SQLite's default busy timeout. The caller then ends its
+    /// transaction and awaits the returned append.
+    /// </summary>
+    private async Task<Task<IReadOnlyList<GovernanceWriteResult>>> AppendBehindAnOpenWriteAsync(
+        IGovernanceAuditStore audit, GovernanceRecord record, string clause)
+    {
+        _output?.WriteLine(
+            $"note: {ConformanceCapabilities.SerializedWriters} is declared, so the clause checks that a later write waits "
+            + $"for the open caller transaction, and ends that transaction before it claims ({clause})");
+        var append = Task.Run(async () => await audit.AppendGovernanceRecordsAsync([record], T0));
+        if (await Task.WhenAny(append, Task.Delay(TimeSpan.FromSeconds(1))) == append)
+        {
+            Assert.Fail(
+                $"The store declares {ConformanceCapabilities.SerializedWriters}, but an append outside a caller transaction "
+                + $"{(append.IsCompletedSuccessfully ? "committed" : "returned")} within 1 s while that transaction held an earlier record open.");
+        }
+        return append;
+    }
+
     private static async Task<long> ExportCursorAsync(IGovernanceAuditStore audit, string exporterId)
         => Assert.Single(await audit.ListGovernanceExportersAsync(), e => e.ExporterId == exporterId).Cursor;
 
@@ -40,8 +88,9 @@ public abstract partial class ConformanceSuite
     /// Certifies that the export cursor never passes a record whose transaction is still open. A record appended
     /// in a caller transaction may hold a lower sequence than a later record that commits first. Whatever the
     /// exporter claims meanwhile, once the caller commits, the held record is still exported, and the cursor then
-    /// reaches the last sequence. A store that serializes writers makes the later append wait for the caller, so
-    /// no record can commit late there: the clause commits first and certifies the same export and cursor.
+    /// reaches the last sequence. The claim runs while the caller transaction is still open, unless the store
+    /// declares <see cref="ConformanceCapabilities.SerializedWriters"/>: then the clause checks that the later
+    /// append waits for the caller transaction, commits, and certifies the same export and cursor.
     /// </summary>
     [Fact]
     public async Task Clause_5_19_GovernanceAudit_TheExportCursor_NeverPassesARecordThatCommitsLate()
@@ -59,21 +108,19 @@ public abstract partial class ConformanceSuite
         using (var transaction = BeginTransaction(store))
         {
             Assert.Equal(GovernanceWriteResult.Recorded, (await audit.AppendGovernanceRecordsAsync([held], T0, transaction))[0]);
-            var appendLater = Task.Run(async () => await audit.AppendGovernanceRecordsAsync([later], T0));
-            if (await Task.WhenAny(appendLater, Task.Delay(TimeSpan.FromSeconds(2))) == appendLater)
+            if (Capabilities.HasFlag(ConformanceCapabilities.SerializedWriters))
             {
-                Assert.Equal(GovernanceWriteResult.Recorded, (await appendLater)[0]);
-                exported.AddRange(await ExportDueAsync(audit, "siem", T0));
-                Assert.All(exported, row => Assert.Equal(later.RecordId, row.Record.RecordId));
+                var append = await AppendBehindAnOpenWriteAsync(
+                    audit, later, nameof(Clause_5_19_GovernanceAudit_TheExportCursor_NeverPassesARecordThatCommitsLate));
                 transaction.Commit();
+                Assert.Equal(GovernanceWriteResult.Recorded, (await append)[0]);
             }
             else
             {
-                _output?.WriteLine(
-                    "note: the later append waited for the open transaction, so this store serializes writers and the held "
-                    + $"record cannot commit late ({nameof(Clause_5_19_GovernanceAudit_TheExportCursor_NeverPassesARecordThatCommitsLate)})");
+                await AppendPastAnOpenWriteAsync(audit, later);
+                exported.AddRange(await ExportDueAsync(audit, "siem", T0));
+                Assert.All(exported, row => Assert.Equal(later.RecordId, row.Record.RecordId));
                 transaction.Commit();
-                Assert.Equal(GovernanceWriteResult.Recorded, (await appendLater)[0]);
             }
         }
 
@@ -87,9 +134,10 @@ public abstract partial class ConformanceSuite
     /// <summary>
     /// Certifies that the export cursor reaches the last record without another write. A record appended in a
     /// caller transaction holds back the export while a later record commits, and then the caller rolls back.
-    /// The exporter then gets the later record, and its cursor is at that record's sequence. A store that
-    /// serializes writers makes the later append wait for the caller, so there the clause rolls back first and
-    /// certifies the same export and cursor.
+    /// The exporter then gets the later record, and its cursor is at that record's sequence. The claim that the
+    /// open write holds back runs before the rollback, unless the store declares
+    /// <see cref="ConformanceCapabilities.SerializedWriters"/>: then the clause checks that the later append waits
+    /// for the caller transaction, rolls back, and certifies the same export and cursor.
     /// </summary>
     [Fact]
     public async Task Clause_5_19_GovernanceAudit_TheExportCursor_CatchesUpWhenAnOpenWriteRollsBack()
@@ -107,20 +155,18 @@ public abstract partial class ConformanceSuite
         using (var transaction = BeginTransaction(store))
         {
             Assert.Equal(GovernanceWriteResult.Recorded, (await audit.AppendGovernanceRecordsAsync([rolledBack], T0, transaction))[0]);
-            var appendLater = Task.Run(async () => await audit.AppendGovernanceRecordsAsync([later], T0));
-            if (await Task.WhenAny(appendLater, Task.Delay(TimeSpan.FromSeconds(2))) == appendLater)
+            if (Capabilities.HasFlag(ConformanceCapabilities.SerializedWriters))
             {
-                Assert.Equal(GovernanceWriteResult.Recorded, (await appendLater)[0]);
-                exported.AddRange(await ExportDueAsync(audit, "siem", T0));
+                var append = await AppendBehindAnOpenWriteAsync(
+                    audit, later, nameof(Clause_5_19_GovernanceAudit_TheExportCursor_CatchesUpWhenAnOpenWriteRollsBack));
                 transaction.Rollback();
+                Assert.Equal(GovernanceWriteResult.Recorded, (await append)[0]);
             }
             else
             {
-                _output?.WriteLine(
-                    "note: the later append waited for the open transaction, so this store serializes writers and the rolled-back "
-                    + $"record cannot hold the cursor ({nameof(Clause_5_19_GovernanceAudit_TheExportCursor_CatchesUpWhenAnOpenWriteRollsBack)})");
+                await AppendPastAnOpenWriteAsync(audit, later);
+                exported.AddRange(await ExportDueAsync(audit, "siem", T0));
                 transaction.Rollback();
-                Assert.Equal(GovernanceWriteResult.Recorded, (await appendLater)[0]);
             }
         }
 
@@ -195,8 +241,8 @@ public abstract partial class ConformanceSuite
     /// fails, is claimed again from the same cursor. After the report, the next claim resumes after the batch. A
     /// report of an earlier sequence never moves the cursor back. A batch below 1 throws, and a larger one than
     /// <see cref="StoreBounds.MaxMonitorPageSize"/> is clamped. An exporter id up to
-    /// <see cref="StoreBounds.MaxGovernanceTextLength"/> characters is kept whole, and a longer one throws. The
-    /// exporters list by id, ordinally.
+    /// <see cref="StoreBounds.MaxGovernanceTextLength"/> characters is kept whole, and a longer one throws. An empty
+    /// exporter id and an empty worker id throw. The exporters list by id, ordinally.
     /// </summary>
     [Fact]
     public async Task Clause_5_19_GovernanceAudit_AnUnreportedBatch_HoldsTheCursor_AndTheNextClaimResumesFromIt()
@@ -233,6 +279,9 @@ public abstract partial class ConformanceSuite
 
         var longest = new string('x', store.Bounds.MaxGovernanceTextLength);
         await Assert.ThrowsAnyAsync<ArgumentException>(async () => await ClaimExportAsync(audit, longest + "y", T0));
+        await Assert.ThrowsAnyAsync<ArgumentException>(async () => await ClaimExportAsync(audit, "", T0));
+        await Assert.ThrowsAnyAsync<ArgumentException>(async () => await ClaimExportAsync(audit, "Zeta", T0, workerId: ""));
+        await Assert.ThrowsAnyAsync<ArgumentException>(async () => await audit.ReportGovernanceExportAsync("siem", "", next.Records[^1].Sequence, T0));
         Assert.True((await ClaimExportAsync(audit, longest, T0)).Acquired);
         Assert.True((await ClaimExportAsync(audit, "Zeta", T0)).Acquired);
         Assert.Equal(["Zeta", "archive", "siem", longest], (await audit.ListGovernanceExportersAsync()).Select(e => e.ExporterId));

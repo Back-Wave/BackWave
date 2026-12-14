@@ -86,7 +86,8 @@ internal sealed record RegisteredExporter(string ExporterId, Type ExporterType, 
 /// The export pump, one per process. Each exporter has its own loop, so a slow sink never holds another: claim
 /// a batch under the exporter's lease, send it in a new DI scope within the timeout, and report it. A batch
 /// that fails is not reported, so the cursor holds and the next claim sends it again. An exporter has at most
-/// one send that outlived its timeout, and the loop claims nothing for it until that send returns.
+/// one send that outlived its timeout, and the loop claims nothing for it until that send returns. A poll that finds
+/// that send still running logs, once for the send, that it has not returned one poll after its token was cancelled.
 /// </summary>
 internal sealed class GovernanceExportService(
     IGovernanceAuditStore audit, IServiceScopeFactory scopes, IReadOnlyList<RegisteredExporter> exporters, GovernanceExportOptions options,
@@ -100,11 +101,13 @@ internal sealed class GovernanceExportService(
     private async Task PumpAsync(RegisteredExporter exporter, CancellationToken stoppingToken)
     {
         var abandoned = Task.CompletedTask;
+        var stillRunsLogged = false;
         while (!stoppingToken.IsCancellationRequested)
         {
             var again = false;
             if (abandoned.IsCompleted)
             {
+                stillRunsLogged = false;
                 try
                 {
                     (again, abandoned) = await ExportBatchAsync(exporter, stoppingToken).ConfigureAwait(false);
@@ -117,6 +120,11 @@ internal sealed class GovernanceExportService(
                 {
                     AgentLog.AuditExportFailed(logger, exception, exporter.ExporterId);
                 }
+            }
+            else if (!stillRunsLogged)
+            {
+                AgentLog.AuditExportStillRuns(logger, exporter.ExporterId, options.PollInterval);
+                stillRunsLogged = true;
             }
             if (!again)
             {

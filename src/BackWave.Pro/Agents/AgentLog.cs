@@ -24,11 +24,15 @@ internal static partial class AgentLog
         Message = "BackWave Agents could not export a batch of governance records to exporter {ExporterId}; its cursor holds, and it sends the same batch again.")]
     internal static partial void AuditExportFailed(ILogger logger, Exception exception, string exporterId);
 
-    [LoggerMessage(EventId = 3121, Level = LogLevel.Error,
-        Message = "Governance audit exporter {ExporterId} did not finish a batch within {Timeout}; its cursor holds, and it sends the same batch again. The exporter ignores its cancellation token and still runs, and the pump claims no batch for it until that send returns.")]
+    [LoggerMessage(EventId = 3121, Level = LogLevel.Warning,
+        Message = "Governance audit exporter {ExporterId} did not finish a batch within {Timeout}; its cancellation token is cancelled, its cursor holds, and it is sent the same batch again.")]
     internal static partial void AuditExportTimedOut(ILogger logger, string exporterId, TimeSpan timeout);
 
     [LoggerMessage(EventId = 3105, Level = LogLevel.Warning,
         Message = "BackWave Agents could not record the unknown outcomes of dispatched effects whose attempts ended; it tries again in an hour.")]
     internal static partial void DispatchSweepFailed(ILogger logger, Exception exception);
+
+    [LoggerMessage(EventId = 3122, Level = LogLevel.Error,
+        Message = "Governance audit exporter {ExporterId} has not returned {PollInterval} after its cancellation token was cancelled. The pump claims no batch for it until it returns, and its lease lapses if it keeps running.")]
+    internal static partial void AuditExportStillRuns(ILogger logger, string exporterId, TimeSpan pollInterval);
 }
