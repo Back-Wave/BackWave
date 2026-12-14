@@ -135,8 +135,9 @@ public sealed partial class InMemoryJobStore : IRunContinuationStore
         IndexRunLocked(segment, [.. continuation.Attributes.Append(RunRow(continuation.RunId)).Distinct()]);
 
         var left = SignalsOfLocked(from);
-        SignalsOfLocked(segment).AddRange(left.Where(s => s.ConsumedBy is null).Select(s => s with { WorkflowId = segment }));
-        left.RemoveAll(s => s.ConsumedBy is null);
+        bool Moves(InboxSignal s) => s.ConsumedBy is null && Counts(s.ExpiresAt, now);
+        SignalsOfLocked(segment).AddRange(left.Where(Moves).Select(s => s with { WorkflowId = segment }));
+        left.RemoveAll(Moves);
         BumpInboxVersionLocked(from);
         BumpInboxVersionLocked(segment);
 
