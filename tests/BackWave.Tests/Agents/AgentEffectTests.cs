@@ -193,7 +193,7 @@ public sealed class AgentEffectTests
 
         var decision = Assert.Single(await RecordsAsync(host, runId, GovernanceRecordKind.EffectDecision));
         Assert.Equal((GovernanceDecision.Deny, "revoked", revoke!.Epoch), (decision.Decision!.Value, decision.ReasonCode!, decision.ControlEpoch!.Value));
-        Assert.Equal(2, host.Engine.Calls);
+        Assert.Equal(1, host.Engine.Calls);
         Assert.StartsWith("denied: ", OutcomeOf(run));
         Assert.Empty(host.Ledger.Calls);
     }

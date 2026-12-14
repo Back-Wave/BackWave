@@ -41,12 +41,13 @@ internal sealed partial class AgentSlotRunner
         {
             var now = clock.GetUtcNow();
             var request = parsed is null ? null : registration!.Typed(Request(seed, context, govern, registration, parsed, now), parsed.Effect);
-            var external = request is null
-                ? ExternalResult.NotConfigured
+            var atDispatch = AgentControlRules.Decide(ControlPoint.Dispatch, subject, controls.Active);
+            var external = request is null ? ExternalResult.NotConfigured
+                : EffectRules.ControlDenials(atDispatch, registration!.Requires).Count > 0 ? new ExternalResult.NotAsked()
                 : await AskEngineAsync(slot.Services, request, cancellationToken).ConfigureAwait(false);
             verdict = EffectRules.Evaluate(new EffectEvaluation(
                 govern.Effect,
-                AgentControlRules.Decide(ControlPoint.Dispatch, subject, controls.Active),
+                atDispatch,
                 AgentControlRules.HoldOf(ControlPoint.Dispatch, subject, controls.Active),
                 parse is EffectParse.Invalid invalid ? new EffectProblem(invalid.Code, invalid.Reason) : null,
                 registration?.Requires ?? [],

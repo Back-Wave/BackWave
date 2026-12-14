@@ -18,6 +18,9 @@ internal abstract record ExternalResult
     /// <summary>No engine is set.</summary>
     public sealed record None : ExternalResult;
 
+    /// <summary>The controls denied first, so the engine was not asked.</summary>
+    public sealed record NotAsked : ExternalResult;
+
     /// <summary>The engine decided.</summary>
     public sealed record Decided(PolicyDecision Decision) : ExternalResult;
 
@@ -78,22 +81,9 @@ internal static class EffectRules
             denied ??= (code, reason, capability);
         }
 
-        switch (input.Controls.Mode)
+        foreach (var (code, reason, capability) in ControlDenials(input.Controls, input.Required))
         {
-            case AgentControlMode.Cancel:
-                Deny("cancelled", $"The run is cancelled. {string.Join(" ", input.Controls.Reasons)}");
-                break;
-            case AgentControlMode.Quarantine:
-                Deny("quarantined", $"The run is quarantined. {string.Join(" ", input.Controls.Reasons)}");
-                break;
-        }
-        if (input.Controls.Revoked.Contains(AgentControlRules.Every))
-        {
-            Deny("revoked", $"Every capability is revoked for this run. {string.Join(" ", input.Controls.Reasons)}");
-        }
-        else if (input.Required.FirstOrDefault(input.Controls.Revoked.Contains) is { } revoked)
-        {
-            Deny("revoked", $"Capability '{revoked}' is revoked for this run. {string.Join(" ", input.Controls.Reasons)}", revoked);
+            Deny(code, reason, capability);
         }
         if (denied is null)
         {
@@ -166,6 +156,35 @@ internal static class EffectRules
                 trace.Add($"{kind} {check.Name}: allow");
             }
         }
+    }
+
+    /// <summary>
+    /// Every deny the controls alone give an effect that requires <paramref name="required"/>: a cancel, a
+    /// quarantine, and a revoke of every capability or of one the effect requires. Empty when they deny nothing.
+    /// </summary>
+    public static IReadOnlyList<(string Code, string Reason, string? Capability)> ControlDenials(
+        AgentControlDecision controls, IReadOnlyList<string> required)
+    {
+        var reasons = string.Join(" ", controls.Reasons);
+        var denials = new List<(string, string, string?)>();
+        switch (controls.Mode)
+        {
+            case AgentControlMode.Cancel:
+                denials.Add(("cancelled", $"The run is cancelled. {reasons}", null));
+                break;
+            case AgentControlMode.Quarantine:
+                denials.Add(("quarantined", $"The run is quarantined. {reasons}", null));
+                break;
+        }
+        if (controls.Revoked.Contains(AgentControlRules.Every))
+        {
+            denials.Add(("revoked", $"Every capability is revoked for this run. {reasons}", null));
+        }
+        else if (required.FirstOrDefault(controls.Revoked.Contains) is { } revoked)
+        {
+            denials.Add(("revoked", $"Capability '{revoked}' is revoked for this run. {reasons}", revoked));
+        }
+        return denials;
     }
 
     /// <summary>
