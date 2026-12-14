@@ -35,21 +35,21 @@ The model describes the code at the sync commit, the last commit that changed `L
 | Operation | Postgres `PostgresJobStore.cs` | SQL Server `SqlServerJobStore.cs` | Oracle `OracleJobStore.cs` | Model actions |
 |---|---|---|---|---|
 | Claim | `ClaimUntracedAsync` 487, path choice 503-510; one-statement claim `ClaimInOneStatementAsync` 535, SQL 107-113; transaction claim `ClaimInTransactionAsync` 559, SQL 618, transition insert 625-628; `ClaimCandidates` 633-642, `ClaimUpdate` 649-661 | `ClaimQueueAsync` 492, SQL 564-583 | `ClaimUntracedAsync` 514, SQL 597-608, due check 629-640, write 648-653 | `ClaimBegin`, `ClaimLock`, `ClaimCommit` |
-| ReportOutcome | `ReportOutcomeUntracedAsync` 831, Failure SET 870-890, SQL 905-908 | `ReportOutcomeUntracedAsync` 782, Failure SET 822-842, SQL 859-862 | `ReportOutcomeUntracedAsync` | `ReportUpdate`, `ApplyOutcome` |
-| ReportOutcomes | `ReportOutcomesUntracedAsync` 970, path choice 997-1000; `TryReportOutcomesInOneRoundTripAsync` 1079; `ReportOutcomesInTransactionAsync` 1196; SQL `OutcomeCommandSql` 1118-1126, `OutcomeFence` 1138-1142, `OutcomeTargets` 1154-1164, `LockOutcomeRows` 1166-1174, `OutcomeWrite` 1178-1194 | `ReportOutcomesUntracedAsync` 925, SQL 1015-1044 | `ReportOutcomesUntracedAsync` | `ReportLock`, `ReportCommit`, `ApplyOutcome` |
-| Heartbeat | `HeartbeatAsync` 1358, SQL 1367-1369 | `HeartbeatAsync` 1251, SQL 1267-1273 | `HeartbeatAsync` 1394, SQL 1419-1422, 1438 | `HeartbeatUpdate`, `HeartbeatLock`, `HeartbeatCommit` |
-| ExpireLeases | `ExpireLeasesUntracedAsync` 1412, SQL 1430-1435, 1497-1499, 1512-1515 | `ExpireLeasesUntracedAsync` 1316, SQL 1336-1339, 1403, 1421-1422 | `ExpireLeasesUntracedAsync` 1471, SQL 1492-1503, 1562-1571, 1583-1593 | `ExpireBegin`, `ExpireLock`, `ExpireCommit` |
-| RelinquishLeases | `RelinquishLeasesUntracedAsync` 1609, SQL 1623-1626, 1691-1694, 1714-1718 | `RelinquishLeasesUntracedAsync` 1516, SQL 1531-1534, 1592-1596, 1608-1613 | `RelinquishLeasesUntracedAsync` | `RelinquishBegin`, `RelinquishLock`, `RelinquishCommit` |
-| Reschedule | `RescheduleCoreAsync` 1851, SQL 1866-1873 | `RescheduleCoreAsync` 1762, SQL 1772-1774 | `RescheduleCoreAsync` 1937, SQL 1953-1958 | `RescheduleLock`, `RescheduleCommit` |
-| CancelJob (Leased branch) | `CancelJobAsync` 1724, SQL 1734, 1769 | `CancelJobAsync` 1632, SQL 1643, 1678 | `CancelJobAsync` 1812, SQL 1822, 1857 | `CancelLock`, `CancelCommit` |
-| Transition Log | `TransitionLogCtes` 672-692, `RecordTransitionsBatchAsync` 2060 | `RecordTransitionsBatchAsync` 2020 | `RecordTransitionsBatchAsync` 2194 | `LogAppend`, `Record`, in `ClaimCommit`, `ApplyOutcome`, `ExpireCommit`, `RelinquishCommit` |
+| ReportOutcome | `ReportOutcomeUntracedAsync` 831, Failure SET 870-890, SQL 905-908 | `ReportOutcomeUntracedAsync` 782, Failure SET 822-842, SQL 859-862 | `ReportOutcomeUntracedAsync` 867, Failure SET 905-925, SQL 945-947 | `ReportUpdate`, `ApplyOutcome` |
+| ReportOutcomes | `ReportOutcomesUntracedAsync` 970, path choice 997-1000; `TryReportOutcomesInOneRoundTripAsync` 1079; `ReportOutcomesInTransactionAsync` 1196; SQL `OutcomeCommandSql` 1118-1126, `OutcomeFence` 1138-1142, `OutcomeTargets` 1154-1164, `LockOutcomeRows` 1166-1174, `OutcomeWrite` 1178-1194 | `ReportOutcomesUntracedAsync` 925, SQL 1015-1044 | `ReportOutcomesUntracedAsync` 1012, SQL 1084-1086, cancel verdict 1116-1118, MERGE 1142-1165 | `ReportLock`, `ReportCommit`, `ApplyOutcome` |
+| Heartbeat | `HeartbeatAsync` 1391, SQL 1400-1402 | `HeartbeatAsync` 1276, SQL 1292-1298 | `HeartbeatAsync` 1425, SQL 1450-1453, 1469 | `HeartbeatUpdate`, `HeartbeatLock`, `HeartbeatCommit` |
+| ExpireLeases | `ExpireLeasesUntracedAsync` 1445, SQL 1463-1468, 1530-1532, 1545-1548 | `ExpireLeasesUntracedAsync` 1341, SQL 1361-1364, 1428, 1446-1447 | `ExpireLeasesUntracedAsync` 1502, SQL 1523-1534, 1593-1602, 1614-1624 | `ExpireBegin`, `ExpireLock`, `ExpireCommit` |
+| RelinquishLeases | `RelinquishLeasesUntracedAsync` 1609, SQL 1623-1626, 1691-1694, 1714-1718 | `RelinquishLeasesUntracedAsync` 1516, SQL 1531-1534, 1592-1596, 1608-1613 | `RelinquishLeasesUntracedAsync` 1685, SQL 1699-1702, 1764-1771, 1784-1793 | `RelinquishBegin`, `RelinquishLock`, `RelinquishCommit` |
+| Reschedule | `RescheduleCoreAsync` 1890, SQL 1905-1912 | `RescheduleCoreAsync` 1791, SQL 1801-1803 | `RescheduleCoreAsync` 1971, SQL 1987-1992 | `RescheduleLock`, `RescheduleCommit` |
+| CancelJob (Leased branch) | `CancelJobAsync` 1763, SQL 1773, 1808 | `CancelJobAsync` 1661, SQL 1672, 1707 | `CancelJobAsync` 1846, SQL 1856, 1891 | `CancelLock`, `CancelCommit` |
+| Transition Log | `TransitionLogCtes` 672-692, `RecordTransitionsBatchAsync` 2099 | `RecordTransitionsBatchAsync` 2049 | `RecordTransitionsBatchAsync` 2228 | `LogAppend`, `Record`, in `ClaimCommit`, `ApplyOutcome`, `ExpireCommit`, `RelinquishCommit` |
 
 The model also depends on these facts. A change to any of them touches the model too:
 
 - `src/BackWave.SqlServer/SqlServerMigrator.cs:260` turns on READ_COMMITTED_SNAPSHOT.
 - `src/BackWave/Core/RetryPolicy.cs:56-57` (`RetryPolicy.NextAttemptAt`) and `166-167` (`RetryDisposition.NextAttemptAt`) dead-letter when the failed attempt reaches `MaxAttempts`.
 - `src/BackWave/Storage/LeaseEnd.cs` (`LeaseEnd.Expire`, `LeaseEnd.Relinquish`, `LeaseEnd.Fail`, `LeaseEnd.FailedWithACancel`) ends an expired, relinquished, or failed lease with `cancel_requested` set as `Cancelled`, before it asks the retry policy or takes the Core's verdict.
-- `src/BackWave/Driver/NodeDriver.cs:153-155` picks the outcome from the run's attempt, through a per-job `[Retry]` override or the Worker Group policy.
+- `src/BackWave/Driver/NodeDriver.cs:174-176` picks the outcome from the run's attempt, through a per-job `[Retry]` override or the Worker Group policy.
 
 To list the commits since the sync commit that touched covered code:
 
@@ -137,7 +137,7 @@ A mutant that passes removes a second guard. `relinquish-no-leased-check-postgre
 
 ## Oracle SKIP LOCKED rule
 
-The Oracle claim (`OracleJobStore.cs:597-608`) and the Oracle expiry sweep (1492-1503) pick their rows in a `ROWNUM` subquery and lock them in an outer `SELECT ... FOR UPDATE SKIP LOCKED`. The model uses this rule for that lock (`LockLevelCols` and `SnapshotCurrent` in the spec):
+The Oracle claim (`OracleJobStore.cs:597-608`) and the Oracle expiry sweep (1523-1534) pick their rows in a `ROWNUM` subquery and lock them in an outer `SELECT ... FOR UPDATE SKIP LOCKED`. The model uses this rule for that lock (`LockLevelCols` and `SnapshotCurrent` in the spec):
 
 - A row that another session holds is skipped.
 - A row is skipped when a column that the locking query level reads changed after the statement snapshot. The locking level is the outer select: its select list, its `WHERE`, and its `ORDER BY`.
