@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 using BackWave.Operations;
 using BackWave.Storage;
@@ -6,11 +7,11 @@ using Microsoft.Extensions.DependencyInjection;
 namespace BackWave.Pro.Agents;
 
 /// <summary>
-/// The operator controls of BackWave Agents: apply and lift a control, release a quarantine, list the active
-/// controls, explain what holds a run, ask whether a drained scope is empty, read the governance audit trail,
-/// and list and remove its exporters. Every apply and lift writes a
-/// <see cref="GovernanceRecordKind.ControlChange"/> record. Get it with <c>operator.Agents(services)</c>. Every
-/// call first asks the gate that <see cref="AgentsBuilder.Controls"/> sets for it, and a call whose gate is not
+/// The operator controls of BackWave Agents: apply and lift a control, release a quarantine, rerun a node
+/// execution or every in-flight execution of a run, list the active controls, explain what holds a run, ask
+/// whether a drained scope is empty, read the governance audit trail, and list and remove its exporters. Every
+/// apply and lift writes a <see cref="GovernanceRecordKind.ControlChange"/> record. Get it with
+/// <c>operator.Agents(services)</c>. Every call first asks the gate that <see cref="AgentsBuilder.Controls"/> sets for it, and a call whose gate is not
 /// set is denied.
 /// <para>
 /// What each verb does to a run in its scope: a cancel ends it. A quarantine freezes it and a disable pauses
@@ -174,6 +175,201 @@ public sealed class AgentOperator
         return released;
     }
 
+    /// <summary>
+    /// Reruns one node execution: records the request, appends the execution's rerun slot, which waits for it to
+    /// end, and cancels it cooperatively. When it ends cancelled or failed, the rerun runs its node again from the
+    /// same checkpoint, with a fresh attempt budget, as a new execution linked to it. When it ignores the cancel
+    /// and succeeds, the run goes on from its output and the rerun does nothing, and every effect the execution
+    /// proposed is denied with reason code <c>rerun-requested</c>. That denial is permanent: a later approval or a
+    /// lifted hold never sends the effect. Every execution control on the execution applies to its rerun too, as
+    /// <see cref="AgentControlScope.Execution"/> says: a cancel or a revoke of an ended execution does not reach a
+    /// rerun that the run reaches only past a delay or a signal wait after it, and a drain, a disable, or a
+    /// quarantine does. A cancel, a quarantine, or a drain that covers the node refuses the request and changes
+    /// nothing; under a disable the rerun holds, and under a revoke it runs as any node start does. Each operator's request and the
+    /// resolution each write a governance record. Asking again returns the same result and appends nothing.
+    /// </summary>
+    /// <param name="executionId">The execution, as <see cref="AgentNodeExecution.ExecutionId"/> reports it.</param>
+    /// <param name="actor">Who asks.</param>
+    /// <param name="reason">Why.</param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>What the request did.</returns>
+    /// <exception cref="UnauthorizedAccessException">The <see cref="AgentControlGates.AuthorizeRerun"/> gate denied the request, or is not set.</exception>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="actor"/> is empty or longer than the store's governance text bound, or <paramref name="reason"/>
+    /// is empty or larger than its governance detail bound.
+    /// </exception>
+    /// <exception cref="InvalidOperationException">
+    /// This host does not register the run's agent with <c>UseAgents</c>, so it cannot tell what the execution runs.
+    /// Nothing is recorded, appended, or cancelled.
+    /// </exception>
+    public async ValueTask<AgentRerunResult> RerunAsync(Guid executionId, string actor, string reason, CancellationToken cancellationToken = default)
+    {
+        RequireRerunText(actor, reason);
+        await AuthorizeAsync(
+            _catalog.Controls.AuthorizeRerun, nameof(AgentControlGates.AuthorizeRerun), new AgentOperatorRequest.Rerun(executionId, actor, reason),
+            cancellationToken).ConfigureAwait(false);
+        return await RerunOneAsync(executionId, actor, reason, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Reruns every in-flight node execution of a run, as <see cref="RerunAsync"/> does for one: each slot that
+    /// runs, or waits to retry after a failed attempt.
+    /// </summary>
+    /// <param name="runId">The run.</param>
+    /// <param name="actor">Who asks.</param>
+    /// <param name="reason">Why.</param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>One result per in-flight execution; empty when the run has none or does not exist.</returns>
+    /// <exception cref="UnauthorizedAccessException">The <see cref="AgentControlGates.AuthorizeRerun"/> gate denied the request, or is not set.</exception>
+    /// <exception cref="ArgumentException">As for <see cref="RerunAsync"/>.</exception>
+    /// <exception cref="InvalidOperationException">As for <see cref="RerunAsync"/>.</exception>
+    public async ValueTask<IReadOnlyList<AgentRerunResult>> RerunRunAsync(Guid runId, string actor, string reason, CancellationToken cancellationToken = default)
+    {
+        RequireRerunText(actor, reason);
+        await AuthorizeAsync(
+            _catalog.Controls.AuthorizeRerun, nameof(AgentControlGates.AuthorizeRerun), new AgentOperatorRequest.RerunRun(runId, actor, reason),
+            cancellationToken).ConfigureAwait(false);
+        if (await _store.GetWorkflowAsync(runId, cancellationToken).ConfigureAwait(false) is not { } graph)
+        {
+            return [];
+        }
+        var results = new List<AgentRerunResult>();
+        foreach (var member in graph.Members.Where(m => m.WireName == AgentSlot.WireName
+                     && (m.State == JobState.Leased || m is { State: JobState.Scheduled, Attempt: >= 1 })))
+        {
+            results.Add(await RerunOneAsync(member.JobId, actor, reason, cancellationToken).ConfigureAwait(false));
+        }
+        return results;
+    }
+
+    /// <summary>
+    /// Reruns one execution after the gate allowed it. A rerun that exists already is requested again, which
+    /// changes nothing that is done. The request is recorded before the rerun slot is appended, and the slot
+    /// before the execution is cancelled, so a stop between two steps never leaves a rerun without its request
+    /// record, or the execution cancelled without its rerun.
+    /// </summary>
+    private async ValueTask<AgentRerunResult> RerunOneAsync(Guid executionId, string actor, string reason, CancellationToken cancellationToken)
+    {
+        if (await _store.GetJobAsync(executionId, cancellationToken).ConfigureAwait(false) is not { WireName: AgentSlot.WireName, WorkflowId: { } workflowId } target
+            || await _store.GetWorkflowAsync(workflowId, cancellationToken).ConfigureAwait(false) is not { } graph
+            || AgentRuns.Root(graph) is not (_, var seed))
+        {
+            return new AgentRerunResult(executionId, AgentRerunOutcome.NotFound, Reason: $"No slot of an agent run has id {executionId}.");
+        }
+        var startNode = _catalog.Find(seed.Definition).Definition.StartNode;
+        var rerunId = LineageIds.Rerun(executionId);
+        if (await _store.GetJobAsync(rerunId, cancellationToken).ConfigureAwait(false) is not null)
+        {
+            var again = await RecordRequestAsync(seed, workflowId, executionId, rerunId, actor, reason, cancellationToken).ConfigureAwait(false);
+            return await CancelAsync(again, executionId, rerunId, cancellationToken).ConfigureAwait(false);
+        }
+
+        var slot = JsonSerializer.Deserialize(target.Payload.Span, AgentJson.Default.AgentSlot)!;
+        SlotOutput? parentOutput = null;
+        if (slot.Parent is { } parent && await _store.GetJobAsync(parent, cancellationToken).ConfigureAwait(false) is { } parentJob)
+        {
+            parentOutput = await AgentSlotRunner.ReadOutputAsync(_store, parentJob, cancellationToken).ConfigureAwait(false);
+        }
+        var rerunOf = slot.Reruns is [.., var of] ? (await _store.GetJobAsync(of, cancellationToken).ConfigureAwait(false))?.State : null;
+        var work = AgentRuns.Resolve(executionId, slot, seed, startNode, parentOutput, rerunOf);
+        var controls = await _controls.ReadControlsAsync(cancellationToken).ConfigureAwait(false);
+        var lineage = await AgentSlotRunner.LineageAsync(_store, executionId, slot, cancellationToken).ConfigureAwait(false);
+        var atRequest = AgentControlRules.Decide(
+            ControlPoint.NodeStart, AgentRuns.Subject(seed, rerunId, lineage with { Executions = new HashSet<Guid>(lineage.Executions) { rerunId } }), controls.Active);
+        var now = _clock.GetUtcNow();
+        switch (RerunRules.Decide(target, work, atRequest, lineage.Reruns, _catalog.MaxReruns))
+        {
+            case AgentRerunOutcome.EndedFirst:
+                await _audit.AppendGovernanceRecordsAsync(
+                    [
+                        AgentGovernance.RerunRequested(seed, workflowId, rerunId, executionId, actor, reason, nameof(CancelResult.NotCancellable)),
+                        AgentGovernance.RerunResolved(seed, workflowId, rerunId, executionId, RerunResolution.EndedBeforeRequest, ran: false),
+                    ],
+                    now, cancellationToken: cancellationToken).ConfigureAwait(false);
+                return new AgentRerunResult(
+                    executionId, AgentRerunOutcome.EndedFirst, Reason: $"Execution {executionId} succeeded before the request, and the run went on from its output.");
+            case AgentRerunOutcome.Requested:
+                var request = await RecordRequestAsync(seed, workflowId, executionId, rerunId, actor, reason, cancellationToken).ConfigureAwait(false);
+                var appended = await _store.EnqueueWorkflowAsync(
+                    new WorkflowDefinition
+                    {
+                        WorkflowId = workflowId,
+                        Members = [AgentRuns.RerunSlot(executionId, slot, AgentSlot.RawSeed(target.Payload), _catalog.Queue, AgentRuns.Tags(seed), now)],
+                        IsAppend = true,
+                    },
+                    now, cancellationToken: cancellationToken).ConfigureAwait(false);
+                return appended switch
+                {
+                    WorkflowEnqueueResult.Ok or WorkflowEnqueueResult.DuplicateMember
+                        => await CancelAsync(request, executionId, rerunId, cancellationToken).ConfigureAwait(false),
+                    WorkflowEnqueueResult.WorkflowCancelled => await RefusedAsync(
+                        request, new AgentRerunResult(executionId, AgentRerunOutcome.Cancelled, Reason: $"Run {seed.RunId} was cancelled."),
+                        cancellationToken).ConfigureAwait(false),
+                    WorkflowEnqueueResult.WorkflowNotFound => await RefusedAsync(
+                        request, new AgentRerunResult(executionId, AgentRerunOutcome.NotFound, Reason: $"The segment {workflowId} of run {seed.RunId} is gone."),
+                        cancellationToken).ConfigureAwait(false),
+                    _ => throw new InvalidOperationException($"Agent run {seed.RunId}: appending the rerun of {executionId} returned {appended}."),
+                };
+            case var refused:
+                return new AgentRerunResult(executionId, refused, Reason: RefusalOf(refused, atRequest));
+        }
+    }
+
+    /// <summary>
+    /// Records the actor's request as pending, before its rerun slot is appended, so the rerun slot and the fence
+    /// it sets never stand without a record of who asked. Idempotent.
+    /// </summary>
+    private async ValueTask<GovernanceRecord> RecordRequestAsync(
+        AgentSeed seed, Guid workflowId, Guid executionId, Guid rerunId, string actor, string reason, CancellationToken cancellationToken)
+    {
+        var request = AgentGovernance.RerunRequested(seed, workflowId, rerunId, executionId, actor, reason, AgentGovernance.RerunPending);
+        await _audit.AppendGovernanceRecordsAsync([request], _clock.GetUtcNow(), cancellationToken: cancellationToken).ConfigureAwait(false);
+        return request;
+    }
+
+    /// <summary>Cancels the execution, then completes the pending request with what the cancel did. Both are idempotent.</summary>
+    private async ValueTask<AgentRerunResult> CancelAsync(GovernanceRecord request, Guid executionId, Guid rerunId, CancellationToken cancellationToken)
+    {
+        var now = _clock.GetUtcNow();
+        var cancel = await _store.CancelJobAsync(executionId, RerunRules.CancelActor, now, cancellationToken).ConfigureAwait(false);
+        await _audit.AppendGovernanceRecordsAsync([AgentGovernance.RerunRequestOutcome(request, cancel.ToString())], now, cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
+        return new AgentRerunResult(executionId, AgentRerunOutcome.Requested, rerunId);
+    }
+
+    /// <summary>Completes the pending request with the refusal of its append.</summary>
+    private async ValueTask<AgentRerunResult> RefusedAsync(GovernanceRecord request, AgentRerunResult refused, CancellationToken cancellationToken)
+    {
+        await _audit.AppendGovernanceRecordsAsync(
+            [AgentGovernance.RerunRequestOutcome(request, refused.Outcome.ToString())], _clock.GetUtcNow(), cancellationToken: cancellationToken).ConfigureAwait(false);
+        return refused;
+    }
+
+    private static string RefusalOf(AgentRerunOutcome refused, AgentControlDecision atRequest) => refused switch
+    {
+        AgentRerunOutcome.Cancelled or AgentRerunOutcome.Quarantined when atRequest.Reasons.Count > 0
+            => $"The run is held: {string.Join(" ", atRequest.Reasons)}",
+        AgentRerunOutcome.Draining => $"A drain covers the node, so its rerun would only end the run drained: {string.Join(" ", atRequest.Reasons)}",
+        AgentRerunOutcome.Cancelled => "The execution was cancelled, so its run is cancelled.",
+        AgentRerunOutcome.NotStarted => "The execution has not run yet.",
+        AgentRerunOutcome.NotRerunnable => "The execution is a fan-out branch, a waiting slot, a start slot, or a pass-through slot, which a rerun cannot repeat.",
+        _ => "Its lineage reached the rerun limit, AgentsBuilder.MaxReruns.",
+    };
+
+    private void RequireRerunText(string actor, string reason)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(actor);
+        ArgumentException.ThrowIfNullOrEmpty(reason);
+        if (actor.Length > _store.Bounds.MaxGovernanceTextLength)
+        {
+            throw new ArgumentException($"The actor is longer than {_store.Bounds.MaxGovernanceTextLength} characters.", nameof(actor));
+        }
+        if (Encoding.UTF8.GetByteCount(reason) > _store.Bounds.MaxGovernanceDetailBytes)
+        {
+            throw new ArgumentException($"The reason is larger than {_store.Bounds.MaxGovernanceDetailBytes} bytes in UTF-8.", nameof(reason));
+        }
+    }
+
     /// <summary>Reads every active control.</summary>
     /// <param name="cancellationToken">Cancels the request.</param>
     /// <returns>The active controls, oldest first.</returns>
@@ -202,17 +398,12 @@ public sealed class AgentOperator
             return null;
         }
         var live = graph.Members.FirstOrDefault(m => m.WireName == AgentSlot.WireName && !m.State.IsTerminal());
-        var parent = live is null ? null : JsonSerializer.Deserialize(live.Payload.Span, AgentJson.Default.AgentSlot)!.Parent;
-        IReadOnlyList<Guid> passedThrough = [];
-        Guid? action = null;
-        if (parent is { } from && await _store.GetJobAsync(from, cancellationToken).ConfigureAwait(false) is { } parentJob)
-        {
-            var parentOutput = await AgentSlotRunner.ReadOutputAsync(_store, parentJob, cancellationToken).ConfigureAwait(false);
-            passedThrough = await AgentSlotRunner.PassedThroughAsync(_store, from, parentOutput, cancellationToken).ConfigureAwait(false);
-            action = AgentRuns.ActionOf(from, parentOutput);
-        }
+        var lineage = live is null
+            ? null
+            : await AgentSlotRunner.LineageAsync(
+                _store, live.JobId, JsonSerializer.Deserialize(live.Payload.Span, AgentJson.Default.AgentSlot)!, cancellationToken).ConfigureAwait(false);
         var controls = await _controls.ReadControlsAsync(cancellationToken).ConfigureAwait(false);
-        return AgentControlRules.Decide(ControlPoint.NodeStart, AgentRuns.Subject(seed, live?.JobId, parent, passedThrough, action), controls.Active);
+        return AgentControlRules.Decide(ControlPoint.NodeStart, AgentRuns.Subject(seed, live?.JobId, lineage), controls.Active);
     }
 
     /// <summary>Counts the runs in <paramref name="scope"/> that have not ended, so a drain can tell when its scope is empty.</summary>
@@ -470,6 +661,9 @@ public sealed class AgentControlGates
     /// <summary>Decides whether a budget may be created or changed. Raising a budget lets the runs it held spend again.</summary>
     public Func<AgentOperatorRequest, CancellationToken, ValueTask<bool>>? AuthorizeBudget { get; set; }
 
+    /// <summary>Decides whether a node execution, or every in-flight execution of a run, may be rerun.</summary>
+    public Func<AgentOperatorRequest, CancellationToken, ValueTask<bool>>? AuthorizeRerun { get; set; }
+
     /// <summary>
     /// Decides whether a governance audit exporter may be removed. A removal lets the purge delete records the
     /// exporter has not exported, so allow it only to an operator who may decide that.
@@ -507,6 +701,12 @@ public abstract record AgentOperatorRequest
 
     /// <summary>A release of quarantine <paramref name="ControlId"/> by <paramref name="Actor"/>. <paramref name="Control"/> is null when no control has the id.</summary>
     public sealed record Release(Guid ControlId, AgentControl? Control, string Actor) : AgentOperatorRequest;
+
+    /// <summary>A rerun of execution <paramref name="ExecutionId"/> by <paramref name="Actor"/>, for <paramref name="Reason"/>.</summary>
+    public sealed record Rerun(Guid ExecutionId, string Actor, string Reason) : AgentOperatorRequest;
+
+    /// <summary>A rerun of every in-flight execution of run <paramref name="RunId"/> by <paramref name="Actor"/>, for <paramref name="Reason"/>.</summary>
+    public sealed record RerunRun(Guid RunId, string Actor, string Reason) : AgentOperatorRequest;
 
     /// <summary>A read of the active controls.</summary>
     public sealed record List : AgentOperatorRequest;

@@ -18,11 +18,14 @@ namespace BackWave.Pro.Agents;
 /// check. With no sender check, nothing is read after the claim, and the node runs on the controls the slot
 /// read at its start, at most <see cref="AgentControlSnapshot.MaxAge"/> old, as at any node start. The root
 /// slot first writes the run's RunStarted governance record, which the start wrote unless it failed after the
-/// run was stored. A slot whose parent's committed output ended the run, or does not carry it on to this slot,
-/// does nothing. A start slot starts the child run its parent's node asked for, unless an earlier attempt did or
-/// the controls refuse it, and then waits for the child's end as a waiting slot does, with no sender check. The
-/// slot after the one that ended a child run reports the child's end to the run above it. The fenced outcome
-/// write that follows decides which attempt's output counts.
+/// run was stored. A rerun slot does the work of the execution it reruns when that execution ended other than in
+/// success, under the controls of that execution too, and nothing otherwise; it records how that execution
+/// ended, and whether the node ran, once the controls let the node run or ended the run. A slot whose parent's
+/// committed output ended the run, or does not carry it on to this slot, does nothing. A start slot starts the
+/// child run its parent's node asked for, unless an earlier attempt did or the controls refuse it, and then waits
+/// for the child's end as a waiting slot does, with no sender check. The slot after the one that ended a child run
+/// reports the child's end to the run above it. The fenced outcome write that follows decides which attempt's
+/// output counts.
 /// </summary>
 internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<AgentSlotRunner> logger)
 {
@@ -77,13 +80,24 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
                 .ConfigureAwait(false);
         }
 
-        var work = AgentRuns.Resolve(context.JobId, slot, seed, agent.Definition.StartNode, parentOutput);
+        var lineage = await LineageAsync(store, context.JobId, slot, cancellationToken).ConfigureAwait(false);
+        var rerun = lineage.Resumes.FirstOrDefault(h => h.Slot.Reruns is not null);
+        JobRecord? rerunOf = null;
+        if (rerun.Slot?.Reruns is [.., var of])
+        {
+            rerunOf = await store.GetJobAsync(of, cancellationToken).ConfigureAwait(false)
+                ?? throw new InvalidOperationException($"Agent run {seed.RunId}: the execution {of} that rerun slot {rerun.Id} reruns does not exist.");
+        }
+
+        var work = AgentRuns.Resolve(context.JobId, slot, seed, agent.Definition.StartNode, parentOutput, rerunOf?.State);
         if (work is SlotWork.Report)
         {
             await ChildReports.PostAsync(store, catalog, seed.RunId, clock, cancellationToken).ConfigureAwait(false);
             return;
         }
-        var nodesBefore = (parentOutput?.Nodes ?? 0) + (parentOutput is SlotOutput.Forked && work is SlotWork.RunNode { Branches: { } joining } ? joining.Count : 0);
+        var nodesBefore = (parentOutput?.Nodes ?? 0)
+            + (parentOutput is SlotOutput.Forked && work is SlotWork.RunNode { Branches: { } joining } ? joining.Count : 0)
+            + (work is SlotWork.RunNode && slot.Reruns is { } reruns ? reruns.Count : 0);
         var budgetFits = BudgetFitsOf(store, agent, seed, workflowId, work);
         IReadOnlyList<string> revoked = [];
         var drainsAfter = false;
@@ -102,19 +116,18 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
             };
             controls = await AgentControlSnapshot.For((IAgentControlStore)store).ReadAsync(clock, fresh: dueAt > clock.GetUtcNow(), cancellationToken)
                 .ConfigureAwait(false);
-            var passedThrough = slot.Parent is { } from
-                ? await PassedThroughAsync(store, from, parentOutput, cancellationToken).ConfigureAwait(false)
-                : [];
-            subject = AgentRuns.Subject(seed, context.JobId, slot.Parent, passedThrough, (work as SlotWork.Govern)?.ActionId);
+            subject = AgentRuns.Subject(seed, context.JobId, lineage);
             var decision = AgentControlRules.Decide(ControlPoint.NodeStart, subject, controls.Active);
             if (AgentRuns.EndOf(decision) is { } end)
             {
+                await ResolveRerunAsync(store, seed, workflowId, rerun.Id, rerunOf, ran: false, clock, cancellationToken).ConfigureAwait(false);
                 await EndAsync(store, seed, rawSeed, tags, workflowId, context, new SlotOutput.Ended(end, decision.Reasons), clock, cancellationToken)
                     .ConfigureAwait(false);
                 return;
             }
             if (BudgetRules.Exceeded(agent.Limits, work, nodesBefore, seed.StartedAt, clock.GetUtcNow()) is { } exceeded)
             {
+                await ResolveRerunAsync(store, seed, workflowId, rerun.Id, rerunOf, ran: false, clock, cancellationToken).ConfigureAwait(false);
                 await EndAsync(
                     store, seed, rawSeed, tags, workflowId, context, new SlotOutput.Ended(RunEnd.LimitExceeded, [exceeded]) { Nodes = nodesBefore }, clock,
                     cancellationToken).ConfigureAwait(false);
@@ -137,10 +150,11 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
             revoked = decision.Revoked;
             drainsAfter = AgentControlRules.DrainsAfter(context.JobId, controls.Active);
         }
+        await ResolveRerunAsync(store, seed, workflowId, rerun.Id, rerunOf, ran: work is not SlotWork.NoOp, clock, cancellationToken).ConfigureAwait(false);
 
         if (work is SlotWork.StartChild start)
         {
-            switch (await StartChildAsync(services, store, blobs, seed, workflowId, start.Child, context.JobId, clock, cancellationToken).ConfigureAwait(false))
+            switch (await StartChildAsync(services, store, blobs, seed, workflowId, start.Child, context.JobId, lineage, clock, cancellationToken).ConfigureAwait(false))
             {
                 case ChildStart.Held held:
                     var hold = await ((ISignalInboxStore)store).HoldAsync(HoldFor(held.Reason, held.ControlId), clock.GetUtcNow(), cancellationToken: cancellationToken)
@@ -451,24 +465,39 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
     }
 
     /// <summary>
-    /// The slots before <paramref name="parent"/> that the run passed through to reach it: while a slot only
-    /// passed the run through (<see cref="AgentRuns.PassesThrough"/>), the slot it continues from, back to the
-    /// node whose output the run goes on from.
+    /// Records how <paramref name="rerunOf"/>, the execution that rerun slot <paramref name="rerun"/> runs again,
+    /// ended, and whether the node ran again. Nothing for a slot that neither is a rerun nor resumes a held one.
     /// </summary>
-    internal static async ValueTask<IReadOnlyList<Guid>> PassedThroughAsync(
-        IJobStore store, Guid parent, SlotOutput? parentOutput, CancellationToken cancellationToken)
+    private static async ValueTask ResolveRerunAsync(
+        IJobStore store, AgentSeed seed, Guid workflowId, Guid rerun, JobRecord? rerunOf, bool ran, TimeProvider clock, CancellationToken cancellationToken)
     {
-        var passedThrough = new List<Guid>();
-        var (slot, output) = (parent, parentOutput);
-        while (AgentRuns.PassesThrough(output)
-               && await store.GetJobAsync(slot, cancellationToken).ConfigureAwait(false) is { } job
-               && JsonSerializer.Deserialize(job.Payload.Span, AgentJson.Default.AgentSlot)!.Parent is { } before
-               && await store.GetJobAsync(before, cancellationToken).ConfigureAwait(false) is { } beforeJob)
+        if (rerunOf is not null)
         {
-            passedThrough.Add(before);
-            (slot, output) = (before, await ReadOutputAsync(store, beforeJob, cancellationToken).ConfigureAwait(false));
+            await ((IGovernanceAuditStore)store).AppendGovernanceRecordsAsync(
+                [AgentGovernance.RerunResolved(seed, workflowId, rerun, rerunOf.JobId, RerunRules.Resolution(rerunOf), ran)],
+                clock.GetUtcNow(), cancellationToken: cancellationToken).ConfigureAwait(false);
         }
-        return passedThrough;
+    }
+
+    /// <summary>The lineage of slot <paramref name="id"/>, whose payload is <paramref name="slot"/>, from the store.</summary>
+    internal static async ValueTask<SlotLineage> LineageAsync(IJobStore store, Guid id, AgentSlot slot, CancellationToken cancellationToken)
+    {
+        var read = new Dictionary<Guid, RunSlot>();
+        while (true)
+        {
+            switch (SlotLineage.Walk(id, slot, read))
+            {
+                case LineageWalk.Known known:
+                    return known.Lineage;
+                case LineageWalk.Needs { SlotId: var needed }:
+                    var job = await store.GetJobAsync(needed, cancellationToken).ConfigureAwait(false)
+                        ?? throw new InvalidOperationException($"Slot {id} continues from slot {needed}, which does not exist.");
+                    read.Add(needed, new RunSlot(
+                        job, JsonSerializer.Deserialize(job.Payload.Span, AgentJson.Default.AgentSlot)!,
+                        await ReadOutputAsync(store, job, cancellationToken).ConfigureAwait(false)));
+                    break;
+            }
+        }
     }
 
     internal static async ValueTask<ReadOnlyMemory<byte>> ReadStateAsync(

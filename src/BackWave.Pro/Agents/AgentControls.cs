@@ -25,7 +25,12 @@ public sealed record AgentControlScope
     /// <summary>The value the level or attribute must have to match.</summary>
     public string Value { get; }
 
-    /// <summary>One node execution: the slot that runs it.</summary>
+    /// <summary>
+    /// One node execution: the slot that runs it, and every slot that stands for it, such as its rerun and the
+    /// slots that go on from its output. Every verb but a drain also reaches each child run one of those slots
+    /// started. Once the execution ended, a drain, a disable, or a quarantine also reaches the slots that go on past
+    /// a delay or a signal wait after it; a cancel or a revoke does not, so the run goes on past that wait.
+    /// </summary>
     /// <param name="executionId">The execution's id, as <see cref="AgentNodeExecution.ExecutionId"/> reports it.</param>
     /// <returns>The scope.</returns>
     public static AgentControlScope Execution(Guid executionId) => Level(ControlLevels.Execution, executionId.ToString("D"));
@@ -178,26 +183,17 @@ internal enum ControlPoint
 /// <summary>The facts of a run that controls match on.</summary>
 /// <param name="RunId">The run.</param>
 /// <param name="Execution">The slot deciding, or null before the run has one.</param>
-/// <param name="Parent">The slot the deciding slot continues from, or null.</param>
-/// <param name="PassedThrough">
-/// When the parent only passed the run through (<see cref="AgentRuns.PassesThrough"/>), the slots before it
-/// that the run passed through, back to the node whose output the run goes on from. Empty otherwise.
-/// </param>
+/// <param name="Executions">The node executions the deciding slot stands for (<see cref="SlotLineage.Executions"/>); empty before the run has a slot.</param>
+/// <param name="AfterAWait">The executions the deciding slot continues past a delay or a signal wait (<see cref="SlotLineage.AfterAWait"/>).</param>
 /// <param name="Deployment">The deployment the run started in.</param>
 /// <param name="Definition">The agent definition.</param>
 /// <param name="Attributes">The run's scope attributes.</param>
 /// <param name="Capabilities">The capabilities the run is indexed under.</param>
 /// <param name="StartEpoch">The control epoch at the run's start.</param>
 internal sealed record ControlSubject(
-    Guid RunId, Guid? Execution, Guid? Parent, IReadOnlyCollection<Guid> PassedThrough, string Deployment, string Definition,
+    Guid RunId, Guid? Execution, IReadOnlySet<Guid> Executions, IReadOnlySet<Guid> AfterAWait, string Deployment, string Definition,
     IReadOnlyDictionary<string, string> Attributes, IReadOnlyCollection<string> Capabilities, long StartEpoch)
 {
-    /// <summary>
-    /// The action, the execution that proposed it, whose governed effect the deciding slot decides, or null.
-    /// Every execution control on it applies to every slot that decides its effect.
-    /// </summary>
-    public Guid? Action { get; init; }
-
     /// <summary>For a child run, the runs above it, the first run first and its parent last; empty otherwise.</summary>
     public IReadOnlyList<Delegator> Chain { get; init; } = [];
 }
@@ -229,13 +225,13 @@ internal static class AgentControlRules
     /// mode is the most restrictive of every row that applies there: Cancel, then Quarantine, Disable, Drain,
     /// and Proceed. A row other than a drain that applies to a run above a child run applies to the child too,
     /// and an execution row applies to it when it names the start slot of the child below that run or the slot
-    /// that waits after it.
-    /// A drain refuses a start but never a child start, and ends a running run only at the run or execution
-    /// level; an execution drain lets that execution run and ends the run at the slot after it, past the slots
-    /// that only passed the run through. An execution disable or quarantine holds the run at that
-    /// execution and past those slots too, and every execution control on an action applies to each slot that
-    /// decides its effect. A capability is revoked by a revoke, by a disable or quarantine of the capability,
-    /// and by a drain of the capability for runs that started after it, and an effect checks the capability it
+    /// that waits after it. A drain refuses a start but never a child start, and ends a running run only at the run
+    /// or execution level. An execution control applies to every slot that stands for the execution it names
+    /// (<see cref="SlotLineage.Executions"/>), except that an execution drain lets the slot it names run. A drain,
+    /// a disable, or a quarantine applies past a delay or a signal wait too (<see cref="SlotLineage.AfterAWait"/>);
+    /// a cancel or a revoke does not, so an execution cancel or revoke of a node that ended leaves the run going on
+    /// once it waited after that node. A capability is revoked by a revoke, by a disable or quarantine of the
+    /// capability, and by a drain of the capability for runs that started after it, and an effect checks the capability it
     /// needs against that set. A revoke never changes the mode. The order and repeats of the rows change nothing.
     /// </summary>
     /// <param name="point">Where the decision is made.</param>
@@ -277,12 +273,16 @@ internal static class AgentControlRules
 
     /// <summary>
     /// The run <paramref name="above"/> as a subject at the slot that waits on the child below it: the slot after
-    /// the start slot, which continues from the start slot. It shares the child's attributes, which hold every pair
-    /// of its own with the same value, so an attribute row matches it only when it matches the child too.
+    /// the start slot. It shares the child's attributes, which hold every pair of its own with the same value, so an
+    /// attribute row matches it only when it matches the child too.
     /// </summary>
-    private static ControlSubject Above(ControlSubject child, Delegator above) => new(
-        above.RunId, LineageIds.Derive(above.Execution, LineageIds.Next), above.Execution, [], above.Deployment, above.Definition, child.Attributes,
-        above.Capabilities, above.StartEpoch);
+    private static ControlSubject Above(ControlSubject child, Delegator above)
+    {
+        var waiting = ChildReports.WaitingSlot(above.Execution);
+        return new(
+            above.RunId, waiting, new HashSet<Guid>(above.Executions) { waiting }, new HashSet<Guid>(above.AfterAWait), above.Deployment, above.Definition,
+            child.Attributes, above.Capabilities, above.StartEpoch);
+    }
 
     /// <summary>The mode one row sets for the subject at the point, and the capability it revokes, if any.</summary>
     private static (AgentControlMode Mode, string? Revokes) Effect(ControlPoint point, ControlSubject subject, ControlRow row)
@@ -350,10 +350,9 @@ internal static class AgentControlRules
         ControlScopeKind.Attribute => subject.Attributes.TryGetValue(row.ScopeKey, out var value) && value == row.ScopeValue,
         _ => row.ScopeKey switch
         {
-            ControlLevels.Execution => row.ScopeValue == subject.Execution?.ToString("D") || row.ScopeValue == subject.Parent?.ToString("D")
-                || row.ScopeValue == subject.Action?.ToString("D")
-                || (row.Verb is ControlVerb.Drain or ControlVerb.Disable or ControlVerb.Quarantine
-                    && subject.PassedThrough.Any(slot => row.ScopeValue == slot.ToString("D"))),
+            ControlLevels.Execution => Guid.TryParse(row.ScopeValue, out var execution)
+                && (subject.Executions.Contains(execution)
+                    || (row.Verb is ControlVerb.Drain or ControlVerb.Disable or ControlVerb.Quarantine && subject.AfterAWait.Contains(execution))),
             ControlLevels.Run => row.ScopeValue == subject.RunId.ToString("D"),
             ControlLevels.Deployment => row.ScopeValue == subject.Deployment,
             ControlLevels.Definition => row.ScopeValue == subject.Definition,

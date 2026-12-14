@@ -59,6 +59,9 @@ internal sealed class AgentCatalog
 
     public AgentGovernanceSettings Governance { get; }
 
+    /// <summary>How many times one execution's lineage may be rerun.</summary>
+    public int MaxReruns { get; init; } = 3;
+
     public RegisteredAgent Find(string name) => _byName.TryGetValue(name, out var agent)
         ? agent
         : throw new InvalidOperationException($"No agent named '{name}' is registered in this host. Register it with UseAgents.");

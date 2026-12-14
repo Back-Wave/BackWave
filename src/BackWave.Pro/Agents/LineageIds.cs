@@ -13,6 +13,9 @@ internal static class LineageIds
     /// <summary>The label of the join a fan-out pass-through slot appends.</summary>
     public const string Join = "join";
 
+    /// <summary>The id of the slot that reruns execution <paramref name="of"/>.</summary>
+    public static Guid Rerun(Guid of) => Derive(of, "rerun");
+
     /// <summary>The id of fan-out branch <paramref name="name"/> under pass-through slot <paramref name="fork"/>.</summary>
     public static Guid Branch(Guid fork, string name) => Derive(fork, "branch:" + name);
 

@@ -37,6 +37,7 @@ public sealed partial record Unlisted(string Text);
 [JsonSerializable(typeof(SendMail))]
 [JsonSerializable(typeof(MailReceipt))]
 [JsonSerializable(typeof(IssueRefunds))]
+[JsonSerializable(typeof(RerunState))]
 public partial class AgentTestJson : JsonSerializerContext;
 
 /// <summary>Names properties in camel case and lists signals of its own, so a signal it writes reads wrong elsewhere.</summary>

@@ -11,7 +11,8 @@ public sealed class AgentLimits
 {
     /// <summary>
     /// The most node executions a run may start, at least 1, or null for no limit. A retry of a node is the
-    /// same execution; each fan-out branch is one. A fan-out that would pass it starts none of its branches.
+    /// same execution; each fan-out branch is one, and so is each rerun of a node. A fan-out that would pass it
+    /// starts none of its branches.
     /// </summary>
     public int? MaxNodeExecutions { get; set; }
 

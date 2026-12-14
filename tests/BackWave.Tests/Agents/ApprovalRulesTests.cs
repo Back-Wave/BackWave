@@ -263,6 +263,20 @@ public sealed class ApprovalRulesTests
         Assert.Equal(row == "an approval the checks accept" ? ApprovalId : null, verdict.ApprovalId);
     }
 
+    [Fact]
+    public void ARerunRequest_DeniesBeforeAnUnreadableBound()
+    {
+        var input = Evaluation(new ApprovalEvidence.None()) with
+        {
+            Problem = BudgetRules.BoundUnreadable("payments.refund", "The bound threw."),
+            RerunRequested = true,
+        };
+
+        var verdict = EffectRules.Evaluate(input);
+
+        Assert.Equal((GovernanceDecision.Deny, "rerun-requested"), (verdict.Decision, verdict.ReasonCode));
+    }
+
     private static GovernanceRecord Decision(Guid action, GovernanceDecision decision, string? hash) => new()
     {
         RecordId = Guid.NewGuid(),

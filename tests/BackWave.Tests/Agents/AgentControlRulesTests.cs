@@ -15,7 +15,7 @@ public sealed class AgentControlRulesTests
     /// its deployment, definition, capability, and attribute.
     /// </summary>
     private static readonly ControlSubject Subject = new(
-        Run, Execution, Parent, [], "eu-1", "research", new Dictionary<string, string> { ["tenant"] = "acme" }, ["payments"], StartEpoch: 10);
+        Run, Execution, new HashSet<Guid> { Execution, Parent }, new HashSet<Guid>(), "eu-1", "research", new Dictionary<string, string> { ["tenant"] = "acme" }, ["payments"], StartEpoch: 10);
 
     private static readonly (string Name, AgentControlScope Scope)[] Scopes =
     [
@@ -95,7 +95,7 @@ public sealed class AgentControlRulesTests
         var onItself = Row(ControlVerb.Drain, AgentControlScope.Execution(Execution));
 
         Assert.Equal(AgentControlMode.Proceed, AgentControlRules.Decide(ControlPoint.NodeStart, Subject, [onItself]).Mode);
-        Assert.Equal(AgentControlMode.Drain, AgentControlRules.Decide(ControlPoint.NodeStart, Subject with { Execution = Guid.NewGuid(), Parent = Execution }, [onItself]).Mode);
+        Assert.Equal(AgentControlMode.Drain, AgentControlRules.Decide(ControlPoint.NodeStart, Subject with { Execution = Guid.NewGuid(), Executions = new HashSet<Guid> { Execution } }, [onItself]).Mode);
         Assert.Equal(AgentControlMode.Cancel, AgentControlRules.Decide(ControlPoint.NodeStart, Subject, [Row(ControlVerb.Cancel, AgentControlScope.Execution(Execution))]).Mode);
     }
 
@@ -163,15 +163,23 @@ public sealed class AgentControlRulesTests
     }
 
     [Fact]
-    public void AnExecutionDisableOrQuarantine_HoldsTheSlotsThatPassThroughItsHold()
+    public void AnExecutionControl_AppliesToASlotExactlyWhenTheSlotStandsForTheExecution()
     {
-        var through = Subject with { Execution = Guid.NewGuid(), Parent = Guid.NewGuid(), PassedThrough = [Execution] };
+        var standing = Subject with { Execution = Guid.NewGuid(), Executions = new HashSet<Guid> { Guid.NewGuid(), Execution } };
+        var unrelated = standing with { Executions = new HashSet<Guid> { Guid.NewGuid() } };
 
-        foreach (var verb in new[] { ControlVerb.Disable, ControlVerb.Quarantine })
+        foreach (var (verb, mode) in new[]
+                 {
+                     (ControlVerb.Cancel, AgentControlMode.Cancel), (ControlVerb.Quarantine, AgentControlMode.Quarantine),
+                     (ControlVerb.Disable, AgentControlMode.Disable), (ControlVerb.Drain, AgentControlMode.Drain),
+                 })
         {
-            Assert.NotNull(AgentControlRules.HoldOf(ControlPoint.NodeStart, through, [Row(verb, AgentControlScope.Execution(Execution))]));
+            Assert.Equal(mode, AgentControlRules.Decide(ControlPoint.NodeStart, standing, [Row(verb, AgentControlScope.Execution(Execution))]).Mode);
+            Assert.Equal(AgentControlMode.Proceed, AgentControlRules.Decide(ControlPoint.NodeStart, unrelated, [Row(verb, AgentControlScope.Execution(Execution))]).Mode);
         }
-        Assert.Equal(AgentControlMode.Proceed, AgentControlRules.Decide(ControlPoint.NodeStart, through, [Row(ControlVerb.Cancel, AgentControlScope.Execution(Execution))]).Mode);
+        var revoke = Row(ControlVerb.Revoke, AgentControlScope.Execution(Execution), capability: "payments");
+        Assert.Equal(["payments"], AgentControlRules.Decide(ControlPoint.Dispatch, standing, [revoke]).Revoked);
+        Assert.Empty(AgentControlRules.Decide(ControlPoint.Dispatch, unrelated, [revoke]).Revoked);
     }
 
     [Fact]

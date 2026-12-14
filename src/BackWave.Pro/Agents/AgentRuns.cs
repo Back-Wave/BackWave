@@ -70,12 +70,19 @@ internal static class AgentRuns
 {
     /// <summary>
     /// What slot <paramref name="slotId"/> does, from its payload, the seed, and its parent's committed output.
-    /// A slot that output does not carry the run on to does nothing.
+    /// A slot that output does not carry the run on to does nothing. A rerun slot does what the execution it
+    /// takes the place of does, once the execution it reruns ended in <paramref name="rerunOf"/> other than a
+    /// success, and nothing otherwise.
     /// </summary>
-    public static SlotWork Resolve(Guid slotId, AgentSlot slot, AgentSeed seed, string startNode, SlotOutput? parentOutput)
-        => slot is { Parent: { } parent, Branch: null } && slotId != NextOf(parent, parentOutput)
-            ? new SlotWork.NoOp()
-            : Resolve(slot, seed, startNode, parentOutput);
+    public static SlotWork Resolve(Guid slotId, AgentSlot slot, AgentSeed seed, string startNode, SlotOutput? parentOutput, JobState? rerunOf = null)
+        => slot switch
+        {
+            { Reruns: [var original, ..] } => RerunRules.RunsAgain(rerunOf)
+                ? Resolve(original, slot with { Reruns = null }, seed, startNode, parentOutput)
+                : new SlotWork.NoOp(),
+            { Parent: { } parent, Branch: null } when slotId != NextOf(parent, parentOutput) => new SlotWork.NoOp(),
+            _ => Resolve(slot, seed, startNode, parentOutput),
+        };
 
     /// <summary>The slot that <paramref name="output"/> of slot <paramref name="slotId"/> carries the run on to: its join after a fork, else its successor.</summary>
     public static Guid NextOf(Guid slotId, SlotOutput? output)
@@ -189,18 +196,6 @@ internal static class AgentRuns
     public static bool PassesThrough(SlotOutput? output)
         => output is SlotOutput.Held or SlotOutput.Released or SlotOutput.Paused or SlotOutput.AwaitingApproval;
 
-    /// <summary>
-    /// The action whose governed effect the slot after <paramref name="parent"/> decides, from the parent's
-    /// committed <paramref name="parentOutput"/>, or null when that slot decides no effect.
-    /// </summary>
-    public static Guid? ActionOf(Guid? parent, SlotOutput? parentOutput) => parentOutput switch
-    {
-        SlotOutput.Proposed => parent,
-        SlotOutput.AwaitingApproval asked => asked.ActionId,
-        SlotOutput.Paused paused => ActionOf(paused.From, paused.Resume),
-        _ => null,
-    };
-
     /// <summary>True when a slot's committed output carries the run on to the slot it appended.</summary>
     public static bool CarriesTheRunOn(SlotOutput? output)
         => output is SlotOutput.Continued or SlotOutput.FannedOut or SlotOutput.Delayed or SlotOutput.Forked or SlotOutput.Released
@@ -213,6 +208,18 @@ internal static class AgentRuns
         {
             Parents = [slotId],
             Mode = DependencyMode.OnSuccess,
+            Tags = tags,
+        };
+
+    /// <summary>
+    /// The slot that reruns <paramref name="of"/>, which <paramref name="slot"/> describes: gated on it ending in
+    /// any terminal state, from the same parent, with <paramref name="of"/> added to the executions it reruns.
+    /// </summary>
+    public static NewJob RerunSlot(Guid of, AgentSlot slot, ReadOnlySpan<byte> rawSeed, string queue, JobTags tags, DateTimeOffset due)
+        => new(LineageIds.Rerun(of), AgentSlot.WireName, AgentSlot.Payload(slot.Parent, rawSeed, reruns: [.. slot.Reruns ?? [], of]), queue, due)
+        {
+            Parents = [of],
+            Mode = DependencyMode.OnAnyTerminal,
             Tags = tags,
         };
 
@@ -278,15 +285,14 @@ internal static class AgentRuns
         ];
 
     /// <summary>
-    /// The facts the controls match <paramref name="seed"/>'s run on, at <paramref name="execution"/>, which
-    /// continues from <paramref name="parent"/> and, before it, <paramref name="passedThrough"/>, and decides the
-    /// effect of <paramref name="action"/>, if any.
+    /// The facts the controls match <paramref name="seed"/>'s run on, at slot <paramref name="execution"/>, with
+    /// <paramref name="lineage"/>, or before the run has a slot.
     /// </summary>
-    public static ControlSubject Subject(
-        AgentSeed seed, Guid? execution, Guid? parent, IReadOnlyCollection<Guid>? passedThrough = null, Guid? action = null)
-        => new(seed.RunId, execution, parent, passedThrough ?? [], seed.Deployment, seed.Definition, seed.Attributes, seed.Capabilities, seed.StartEpoch)
+    public static ControlSubject Subject(AgentSeed seed, Guid? execution, SlotLineage? lineage)
+        => new(
+            seed.RunId, execution, lineage?.Executions ?? new HashSet<Guid>(), lineage?.AfterAWait ?? new HashSet<Guid>(), seed.Deployment, seed.Definition,
+            seed.Attributes, seed.Capabilities, seed.StartEpoch)
         {
-            Action = action,
             Chain = seed.Chain,
         };
 
@@ -297,9 +303,10 @@ internal static class AgentRuns
     /// The run's status, history, and latest state from its slots by id, each with its payload and committed
     /// output. The walk follows the run's chain from the root: a fork's branches come after it, by their
     /// committed order, and the chain goes on at its join. It goes on only from a slot whose committed output
-    /// carries the run on, so a successor that a stale attempt appended is ignored. The Core workflow status
-    /// is never read. A run that waits for a signal while one of the <paramref name="active"/> controls holds
-    /// it at its waiting slot waits for the lift or the release instead.
+    /// carries the run on, so a successor that a stale attempt appended is ignored. A slot that ended other
+    /// than in success goes on at its rerun slot when one was appended. The Core workflow status is never read.
+    /// A run that waits for a signal while one of the <paramref name="active"/> controls holds it at its waiting
+    /// slot waits for the lift or the release instead.
     /// </summary>
     public static RunProjection Project(
         AgentSeed seed, string startNode, Guid rootId, IReadOnlyDictionary<Guid, RunSlot> slots, DateTimeOffset now,
@@ -312,14 +319,17 @@ internal static class AgentRuns
         SlotWork work;
         while (true)
         {
-            work = Resolve(current.Job.JobId, current.Payload, seed, startNode, current.Payload.Parent is { } parent ? slots[parent].Output : null);
+            var rerunOf = current.Payload.Reruns is [.., var of] ? of : (Guid?)null;
+            work = Resolve(
+                current.Job.JobId, current.Payload, seed, startNode, current.Payload.Parent is { } parent ? slots[parent].Output : null,
+                rerunOf is { } gate ? slots[gate].Job.State : null);
             if (work is SlotWork.StartChild start)
             {
                 work = WaitFor(current.Job.JobId, start);
             }
             if (work is SlotWork.RunNode run)
             {
-                Record(current, new AgentNodeExecution(current.Job.JobId, run.Node));
+                Record(current, new AgentNodeExecution(current.Job.JobId, run.Node, RerunOf: rerunOf));
             }
             else if (work is SlotWork.Wait woke && (current.Output is not (null or SlotOutput.Held) || !current.Job.State.IsTerminal()))
             {
@@ -374,6 +384,12 @@ internal static class AgentRuns
                     }
                     break;
             }
+            if (current.Job.State is JobState.Cancelled or JobState.DeadLettered or JobState.Quarantined
+                && slots.TryGetValue(LineageIds.Rerun(current.Job.JobId), out var rerun))
+            {
+                current = rerun;
+                continue;
+            }
             var next = NextOf(current.Job.JobId, current.Output);
             if (!CarriesTheRunOn(current.Output) || !slots.TryGetValue(next, out var successor))
             {
@@ -412,7 +428,7 @@ internal static class AgentRuns
         if (wait is { Reason: AgentWaitReason.Signal or AgentWaitReason.Approval or AgentWaitReason.Child }
             && AgentControlRules.HoldOf(
                 ControlPoint.NodeStart,
-                Subject(seed, last.JobId, current.Payload.Parent, PassedThrough(slots, current.Payload.Parent), (work as SlotWork.Govern)?.ActionId),
+                Subject(seed, last.JobId, LineageOf(last.JobId, current.Payload, slots)),
                 active)
                 is { } hold)
         {
@@ -442,21 +458,11 @@ internal static class AgentRuns
         },
         null);
 
-    /// <summary>
-    /// The slots before <paramref name="parent"/> that the run passed through to reach it, as
-    /// <see cref="AgentSlotRunner.PassedThroughAsync"/> reads them from the store.
-    /// </summary>
-    private static List<Guid> PassedThrough(IReadOnlyDictionary<Guid, RunSlot> slots, Guid? parent)
-    {
-        var passedThrough = new List<Guid>();
-        var slot = parent is { } from ? slots[from] : null;
-        while (slot is { Payload.Parent: { } before } && PassesThrough(slot.Output) && slots.TryGetValue(before, out var beforeSlot))
-        {
-            passedThrough.Add(before);
-            slot = beforeSlot;
-        }
-        return passedThrough;
-    }
+    /// <summary>The lineage of slot <paramref name="id"/> from every committed slot of its run.</summary>
+    private static SlotLineage LineageOf(Guid id, AgentSlot slot, IReadOnlyDictionary<Guid, RunSlot> slots)
+        => SlotLineage.Walk(id, slot, slots) is LineageWalk.Known known
+            ? known.Lineage
+            : throw new InvalidOperationException($"Slot {id} continues from a slot that its run does not hold.");
 }
 
 /// <summary>One slot of a run as committed: its job, its payload, and its output when it succeeded with one.</summary>

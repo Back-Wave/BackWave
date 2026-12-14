@@ -166,6 +166,12 @@ public sealed class AgentsBuilder
     /// </summary>
     public TimeSpan? GovernanceAuditRetention { get; set; } = TimeSpan.FromDays(400);
 
+    /// <summary>
+    /// How many times one node execution's lineage may be rerun: a rerun of a rerun counts toward the same
+    /// limit, since each one gets a fresh attempt budget. Defaults to 3; at least 1.
+    /// </summary>
+    public int MaxReruns { get; set; } = 3;
+
     /// <summary>How the pump sends governance records to the exporters that <see cref="AddAuditExporter{TExporter}"/> adds.</summary>
     public GovernanceExportOptions AuditExport { get; } = new();
 
@@ -260,9 +266,10 @@ public sealed class AgentsBuilder
             ArgumentOutOfRangeException.ThrowIfGreaterThan(retention, MaxGovernanceAuditRetention, nameof(GovernanceAuditRetention));
         }
         AuditExport.Validate();
+        ArgumentOutOfRangeException.ThrowIfLessThan(MaxReruns, 1, nameof(MaxReruns));
         return new AgentCatalog(
             DeploymentId, Queue, _agents, SignalRetention, CheckSignal, Controls, GovernanceAuditRetention, [.. _exporters.Select(e => e.ExporterId)],
-            _governance.Build());
+            _governance.Build()) { MaxReruns = MaxReruns };
     }
 }
 
