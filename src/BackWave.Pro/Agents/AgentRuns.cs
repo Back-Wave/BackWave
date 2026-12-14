@@ -206,6 +206,15 @@ internal static class AgentRuns
             {
                 Record(current, new AgentNodeExecution(current.Job.JobId, woke.Then.Node));
             }
+            else if (work is SlotWork.Fork fork && !current.Job.State.IsTerminal())
+            {
+                pending.AddRange(fork.Branches.Select(b => new AgentNodeExecution(LineageIds.Branch(current.Job.JobId, b.Name), b.Node, b.Name)));
+                pending.Add(new AgentNodeExecution(LineageIds.Derive(current.Job.JobId, LineageIds.Join), fork.Then.Node));
+            }
+            else if (work is SlotWork.Release release && !current.Job.State.IsTerminal())
+            {
+                pending.Add(new AgentNodeExecution(LineageIds.Derive(current.Job.JobId, LineageIds.Next), release.Then.Node));
+            }
             switch (current.Output)
             {
                 case SlotOutput.Continued c:
