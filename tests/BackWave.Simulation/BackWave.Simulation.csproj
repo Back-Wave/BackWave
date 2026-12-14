@@ -21,6 +21,7 @@
     <!-- The harness surface is reached by the xUnit battery and the VOPR console; it never ships. -->
     <InternalsVisibleTo Include="BackWave.Tests" />
     <InternalsVisibleTo Include="BackWave.Vopr" />
+    <InternalsVisibleTo Include="BackWave.Agents.Simulation" />
   </ItemGroup>
 
 </Project>

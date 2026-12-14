@@ -27,6 +27,7 @@
     <InternalsVisibleTo Include="BackWave.Pro.Dashboard.Tests" />
     <InternalsVisibleTo Include="BackWave.Pro.Mcp.Tests" />
     <InternalsVisibleTo Include="BackWave.Pro.LicenseTool" />
+    <InternalsVisibleTo Include="BackWave.Agents.Simulation" />
   </ItemGroup>
 
   <!-- Release gate: never ship the package with a license verification key whose PRIVATE half is

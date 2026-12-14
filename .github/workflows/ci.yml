@@ -91,6 +91,7 @@ jobs:
             tests/BackWave.Testing.Tests \
             tests/BackWave.SourceGenerators.Tests \
             tests/BackWave.Pro.Tests \
+            tests/BackWave.Agents.Simulation \
             tests/BackWave.Pro.Dashboard.Tests \
             tests/BackWave.Pro.Mcp.Tests \
             tests/BackWave.Torture.Tests \

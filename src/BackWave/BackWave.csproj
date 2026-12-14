@@ -38,6 +38,7 @@
     <InternalsVisibleTo Include="BackWave.Conformance" />
     <InternalsVisibleTo Include="BackWave.Simulation" />
     <InternalsVisibleTo Include="BackWave.Vopr" />
+    <InternalsVisibleTo Include="BackWave.Agents.Simulation" />
   </ItemGroup>
 
   <!-- The optional ILoggerFactory the Core takes for the logs pillar: the [LoggerMessage] catalog and

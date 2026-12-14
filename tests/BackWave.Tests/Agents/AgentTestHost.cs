@@ -152,11 +152,15 @@ internal sealed class FixedEntropy : IAgentEntropy
 
     public byte[] RunKey { get; } = [.. Enumerable.Range(1, 32).Select(i => (byte)i)];
 
+    public Guid SignalId { get; } = Guid.Parse("0193a1b2-0000-7000-8000-000000000003");
+
     public Guid NewRunId() => RunId;
 
     public Guid NewRootSlotId() => RootSlotId;
 
     public byte[] NewRunKey() => RunKey;
+
+    public Guid NewSignalId() => SignalId;
 }
 
 /// <summary>A clock that moves only when a test or a node moves it.</summary>

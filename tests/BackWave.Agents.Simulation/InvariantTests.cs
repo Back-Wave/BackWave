@@ -1,0 +1,123 @@
+using BackWave.Agents.Simulation.Harness;
+using BackWave.Agents.Simulation.Invariants;
+using BackWave.Agents.Simulation.Plan;
+using BackWave.Pro.Agents;
+using BackWave.Storage;
+
+namespace BackWave.Agents.Simulation;
+
+/// <summary>Planted cases a check must turn red, where the check before it stayed green.</summary>
+public sealed class InvariantTests
+{
+    private static readonly AgentScenario OneNodeOneLoop = new(1, Nodes: 1, PoolSize: 1, TimeSpan.FromMinutes(4), [new RunStart(SimAgentKind.Loop, 3)]);
+
+    /// <summary>
+    /// The root slot is claimed before the cancel and pauses at its start, before it reads the controls, for
+    /// 100 s. It resumes long past the cancel, reads controls that do not hold the cancel, and runs its node.
+    /// The claim came before the cancel, so only the node's own time shows the break.
+    /// </summary>
+    [Fact]
+    public async Task ANodeRunLongAfterACancel_IsRed_ThoughItsAttemptWasClaimedBeforeIt()
+    {
+        var plan = new AgentFaultPlan(OneNodeOneLoop,
+        [
+            new ControlFault(TimeSpan.FromSeconds(1), 0, ControlVerb.Cancel, null),
+            new CrashFault("r0", 1, FaultPoint.SlotStart, CrashKind.Zombie, TimeSpan.FromSeconds(100)),
+        ]);
+
+        var sabotaged = await AgentSimulation.ReplayAsync(plan, Sabotage.CancelNotStored);
+        var clean = await AgentSimulation.ReplayAsync(plan);
+
+        Assert.Equal((InvariantId.NoWorkAfterTerminalOrCancel, "r0"), (sabotaged.Violation?.Invariant, sabotaged.Violation?.Subject));
+        Assert.True(sabotaged.Record.Claims[0].At < sabotaged.Record.Controls[0].At);
+        Assert.True(clean.Violation is null, clean.ToString());
+    }
+
+    /// <summary>
+    /// The root slot reads the controls, then pauses for 100 s, and a cancel commits meanwhile. It resumes and
+    /// runs its node on the controls it read: the stated limit, which is green. The same row from an attempt
+    /// that did not pause after its read is red.
+    /// </summary>
+    [Fact]
+    public async Task ANodeRunAfterAPauseThatFollowedItsControlRead_IsTheStatedLimit_AndTheSameRunWithoutThePauseIsRed()
+    {
+        var plan = new AgentFaultPlan(OneNodeOneLoop,
+        [
+            new ControlFault(TimeSpan.FromSeconds(1), 0, ControlVerb.Cancel, null),
+            new CrashFault("r0", 1, FaultPoint.BeforeStateRead, CrashKind.Zombie, TimeSpan.FromSeconds(100)),
+        ]);
+
+        var result = await AgentSimulation.ReplayAsync(plan);
+        var late = result.Record.Ledger.Single(row => row.Path == "r0");
+        var unpaused = Copy(result.Record, row => row == late ? row with { PausedAfterParentRead = false } : row);
+
+        Assert.True(result.Violation is null, result.ToString());
+        Assert.True(late.PausedAfterParentRead);
+        Assert.Equal(TimeSpan.FromSeconds(100), late.At - result.Record.Claims[0].At);
+        Assert.Equal(InvariantId.NoWorkAfterTerminalOrCancel, Check(result.Final!, unpaused)?.Invariant);
+    }
+
+    /// <summary>A node run whose node is not the one its parent's committed output names is red, whatever the slot code decided.</summary>
+    [Fact]
+    public async Task ANodeRunOffTheRouteOfItsParentsCommittedOutput_IsRed()
+    {
+        var result = await AgentSimulation.GenerateAsync(AgentScenario.Generate(1));
+        var routed = result.Record.Ledger.First(row => row.Path == "r0/next");
+        var misrouted = Copy(result.Record, row => row == routed ? row with { Node = routed.Node == "Act" ? "Think" : "Act" } : row);
+
+        Assert.True(result.Violation is null, result.ToString());
+        Assert.Null(Check(result.Final!, result.Record));
+        Assert.Equal((InvariantId.SingleCommit, "r0/next"), Check(result.Final!, misrouted) is { } finding ? (finding.Invariant, finding.Subject) : default);
+    }
+
+    /// <summary>A state whose content does not hash to its address is red the first time it is seen, before any change could show.</summary>
+    [Fact]
+    public async Task AStateWhoseContentIsNotItsAddress_IsRedAtItsFirstSighting()
+    {
+        var result = await AgentSimulation.GenerateAsync(AgentScenario.Generate(1));
+        var run = result.Final!.Runs[0];
+        var (address, content) = run.States.First();
+        var states = run.States.ToDictionary(pair => pair.Key, pair => pair.Key == address ? (ReadOnlyMemory<byte>?)content!.Value.ToArray().Append((byte)'x').ToArray() : pair.Value);
+        var overwritten = result.Final with { Runs = [run with { States = states }, .. result.Final.Runs.Skip(1)] };
+
+        Assert.Null(Check(result.Final, result.Record));
+        Assert.Equal((InvariantId.NoOverwrite, "r0"), Check(overwritten, result.Record) is { } finding ? (finding.Invariant, finding.Subject) : default);
+    }
+
+    /// <summary>A signal consumed by no slot of its run, or by a slot that dead-lettered, never reached a node.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ASignalConsumedByAMissingOrDeadLetteredSlot_IsRed(bool deadLettered)
+    {
+        var result = await AgentSimulation.GenerateAsync(AgentScenario.Generate(1));
+        var run = result.Final!.Runs.First(r => r.Signals.Any(s => s.ConsumedBy is not null));
+        var signal = run.Signals.First(s => s.ConsumedBy is not null);
+        var planted = deadLettered
+            ? run with
+            {
+                Slots = run.Slots.ToDictionary(
+                    pair => pair.Key,
+                    pair => pair.Key == signal.ConsumedBy ? pair.Value with { Job = pair.Value.Job with { State = JobState.DeadLettered } } : pair.Value),
+            }
+            : run with { Signals = [.. run.Signals.Select(s => s == signal ? s with { ConsumedBy = Guid.Empty } : s)] };
+        var snapshot = result.Final with { Runs = [.. result.Final.Runs.Select(r => r == run ? planted : r)] };
+
+        Assert.Null(Check(result.Final, result.Record));
+        Assert.Equal((InvariantId.SignalNotLost, $"r{run.Index}:{signal.DedupeKey}"), Check(snapshot, result.Record) is { } finding ? (finding.Invariant, finding.Subject) : default);
+    }
+
+    private static Finding? Check(Snapshot snapshot, SimRecord record) => AgentSimulation.NewInvariants(id => id.ToString("N")).After(snapshot, record);
+
+    private static SimRecord Copy(SimRecord record, Func<LedgerRow, LedgerRow> ledger)
+    {
+        var copy = new SimRecord();
+        copy.Claims.AddRange(record.Claims);
+        copy.Reports.AddRange(record.Reports);
+        copy.Ledger.AddRange(record.Ledger.Select(ledger));
+        copy.Signals.AddRange(record.Signals);
+        copy.Controls.AddRange(record.Controls);
+        copy.CancelledWorkflows.UnionWith(record.CancelledWorkflows);
+        return copy;
+    }
+}

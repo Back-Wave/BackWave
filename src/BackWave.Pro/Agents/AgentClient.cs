@@ -421,7 +421,7 @@ internal sealed class AgentClient(
             {
                 RunId = runId,
                 WorkflowId = runId,
-                SignalId = Guid.NewGuid(),
+                SignalId = entropy.NewSignalId(),
                 WaitKey = TSignal.SignalName,
                 DedupeKey = dedupeKey,
                 Payload = payload,

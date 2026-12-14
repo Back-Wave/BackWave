@@ -95,7 +95,7 @@ internal sealed class AgentCatalog
     }
 }
 
-/// <summary>Mints the random identities of a new run. Tests replace it to make a run predictable.</summary>
+/// <summary>Mints the random identities of a new run and of each signal. Tests replace it to make a run predictable.</summary>
 internal interface IAgentEntropy
 {
     Guid NewRunId();
@@ -103,6 +103,8 @@ internal interface IAgentEntropy
     Guid NewRootSlotId();
 
     byte[] NewRunKey();
+
+    Guid NewSignalId();
 }
 
 internal sealed class RandomAgentEntropy : IAgentEntropy
@@ -112,4 +114,6 @@ internal sealed class RandomAgentEntropy : IAgentEntropy
     public Guid NewRootSlotId() => Guid.NewGuid();
 
     public byte[] NewRunKey() => RandomNumberGenerator.GetBytes(32);
+
+    public Guid NewSignalId() => Guid.NewGuid();
 }

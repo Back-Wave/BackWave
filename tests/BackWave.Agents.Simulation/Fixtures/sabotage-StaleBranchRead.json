@@ -1,0 +1,52 @@
+{
+  "Scenario": {
+    "Seed": 34,
+    "Nodes": 3,
+    "PoolSize": 2,
+    "Horizon": "00:04:00",
+    "Runs": [
+      {
+        "Agent": "Loop",
+        "Size": 3
+      },
+      {
+        "Agent": "FanOut",
+        "Size": 2
+      },
+      {
+        "Agent": "CollectWithDeadline",
+        "Size": 2
+      },
+      {
+        "Agent": "CollectWithoutDeadline",
+        "Size": 2
+      }
+    ]
+  },
+  "FaultMap": [
+    {
+      "fault": "crash",
+      "Path": "r1/next/branch:a",
+      "Attempt": 1,
+      "Point": "AfterCall",
+      "Crash": "Zombie",
+      "ResumeAfter": "00:00:36.6490000"
+    },
+    {
+      "fault": "crash",
+      "Path": "r1/next/branch:a",
+      "Attempt": 2,
+      "Point": "AfterCall",
+      "Crash": "Zombie",
+      "ResumeAfter": "00:01:27.3150000"
+    },
+    {
+      "fault": "call",
+      "Path": "r1/next/branch:a",
+      "Attempt": 3,
+      "Index": 0,
+      "Value": 4,
+      "Latency": "00:00:02.8290000"
+    }
+  ]
+}
