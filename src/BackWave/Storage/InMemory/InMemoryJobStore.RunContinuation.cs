@@ -92,13 +92,13 @@ public sealed partial class InMemoryJobStore : IRunContinuationStore
         {
             throw new ArgumentException($"Workflow {from} is not a segment of run {continuation.RunId}: it has no $run row with the run id.", nameof(continuation));
         }
-        if (_cancelledWorkflows.Contains(from))
-        {
-            return WorkflowEnqueueResult.WorkflowCancelled;
-        }
         if (_continuedIn.ContainsKey(from) || transaction?.HasPendingContinuation(from) == true)
         {
             return WorkflowEnqueueResult.DuplicateWorkflow;
+        }
+        if (_cancelledWorkflows.Contains(from))
+        {
+            return WorkflowEnqueueResult.WorkflowCancelled;
         }
         var result = ValidateWorkflowLocked(
             continuation.Segment,
@@ -135,8 +135,8 @@ public sealed partial class InMemoryJobStore : IRunContinuationStore
         IndexRunLocked(segment, [.. continuation.Attributes.Append(RunRow(continuation.RunId)).Distinct()]);
 
         var left = SignalsOfLocked(from);
-        SignalsOfLocked(segment).AddRange(left.Where(s => s.ConsumedBy is null).Select(s => s with { WorkflowId = segment }));
-        left.RemoveAll(s => s.ConsumedBy is null);
+        SignalsOfLocked(segment).AddRange(left.Select(s => s with { WorkflowId = segment }));
+        left.Clear();
         BumpInboxVersionLocked(from);
         BumpInboxVersionLocked(segment);
 

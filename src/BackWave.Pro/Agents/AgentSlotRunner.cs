@@ -393,7 +393,7 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
     /// <summary>
     /// Continues the run in its next segment, with the root slot that does the work <paramref name="resume"/>, the
     /// committed output of this slot's parent, says comes next. The new segment holds the states that work reads,
-    /// the output it continues from, and the run's index rows; the store moves the run's waiting signals and its
+    /// the output it continues from, and the run's index rows; the store moves the run's signals and its
     /// budgets there. <paramref name="from"/> is the parent slot. A retry after the continue committed finds the segment there and sets the same output. When
     /// the run was cancelled first, the slot's output becomes the cancel instead.
     /// </summary>

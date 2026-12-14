@@ -112,7 +112,8 @@ public interface IBudgetStore
 
     /// <summary>
     /// Creates a budget with consumed 0, or changes the mode and the limit of the one with its key, and enqueues
-    /// <paramref name="job"/>, all in one transaction. What was consumed and reserved is kept.
+    /// <paramref name="job"/>, all in one transaction. What was consumed and reserved is kept. Terms that name a
+    /// segment a run continued from (see <see cref="IRunContinuationStore"/>) are set on the run's current segment.
     /// </summary>
     /// <param name="budget">The budget's terms.</param>
     /// <param name="job">A job to enqueue with the change, or null. Not enqueued unless the result is Created or Changed.</param>

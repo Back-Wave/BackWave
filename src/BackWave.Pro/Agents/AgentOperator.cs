@@ -427,19 +427,20 @@ public sealed class AgentOperator
             return new AgentDrainStatus(live);
         }
         var runs = (IRunIndexStore)_store;
+        var liveRuns = new HashSet<Guid>();
         Guid? after = null;
         while (await runs.FindRunsAsync(index.Key, index.Value, after, PageSize, cancellationToken).ConfigureAwait(false) is { Count: > 0 } page)
         {
-            foreach (var run in page)
+            foreach (var segment in page)
             {
-                if (await IsLiveAsync(run, cancellationToken).ConfigureAwait(false))
+                if (await IsLiveAsync(segment, cancellationToken).ConfigureAwait(false))
                 {
-                    live++;
+                    liveRuns.Add(await RunSegments.RunOfAsync(_store, segment, cancellationToken).ConfigureAwait(false) ?? segment);
                 }
             }
             after = page[^1];
         }
-        return new AgentDrainStatus(live);
+        return new AgentDrainStatus(liveRuns.Count);
     }
 
     /// <summary>

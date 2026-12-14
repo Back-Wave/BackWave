@@ -9,7 +9,8 @@ namespace BackWave.Storage;
 /// current segment passes its threshold.
 /// <para>
 /// A store that implements this interface also implements <see cref="IRunIndexStore"/>,
-/// <see cref="ISignalInboxStore"/>, and <see cref="IBudgetStore"/>, whose rows a continuation writes or moves.
+/// <see cref="IStateBlobStore"/>, <see cref="ISignalInboxStore"/>, and <see cref="IBudgetStore"/>, whose rows a
+/// continuation writes or moves.
 /// </para>
 /// </summary>
 public interface IRunContinuationStore
@@ -19,12 +20,13 @@ public interface IRunContinuationStore
     /// segment <see cref="RunContinuation.Segment"/>, all in one transaction: it locks the old segment, creates the
     /// new one with its root members, copies the states at <see cref="RunContinuation.States"/> from the old
     /// segment, stores <see cref="RunContinuation.Output"/>, writes the new segment's index rows with
-    /// <c>$run</c> = the run id, moves the old segment's unconsumed signals to it in order, and moves the run-scoped
-    /// budgets of the old segment to it. Anything but <see cref="WorkflowEnqueueResult.Ok"/> writes nothing.
+    /// <c>$run</c> = the run id, moves the old segment's signals to it in order, consumed or not, so their dedupe keys
+    /// outlive the old segment, and moves the run-scoped budgets of the old segment to it. Anything but <see cref="WorkflowEnqueueResult.Ok"/> writes nothing.
     /// <para>
     /// A segment continues once. A later continuation of the same old segment, with any new segment id, returns
-    /// <see cref="WorkflowEnqueueResult.DuplicateWorkflow"/>, so a run never has two live segments. A signal posted
-    /// to the old segment afterwards is stored in the run's current segment.
+    /// <see cref="WorkflowEnqueueResult.DuplicateWorkflow"/>, so a run never has two live segments, also when a cancel
+    /// marked the old segment after it continued. A signal posted, or a run-scoped budget set, on the old segment
+    /// afterwards is stored on the run's current segment.
     /// </para>
     /// </summary>
     /// <param name="continuation">What to continue, and from where.</param>
@@ -38,8 +40,8 @@ public interface IRunContinuationStore
     /// <returns>
     /// <see cref="WorkflowEnqueueResult.Ok"/> when the run continued;
     /// <see cref="WorkflowEnqueueResult.WorkflowNotFound"/> when the old segment does not exist;
-    /// <see cref="WorkflowEnqueueResult.WorkflowCancelled"/> when it was cancelled;
     /// <see cref="WorkflowEnqueueResult.DuplicateWorkflow"/> when it continued before or the new segment exists;
+    /// <see cref="WorkflowEnqueueResult.WorkflowCancelled"/> when it was cancelled;
     /// else the reason the new segment was rejected.
     /// </returns>
     /// <exception cref="ArgumentNullException"><paramref name="continuation"/> or one of its lists is null.</exception>

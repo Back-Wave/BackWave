@@ -30,7 +30,9 @@ public sealed class AgentLimits
     /// default. A run that passes it rolls over into a new segment, a new workflow that carries the run on, so
     /// no one workflow of a long run grows without end. The run keeps its id, and every read by the run id spans
     /// its segments. A run rolls over only between two nodes of its main line: the branches of a fan-out and
-    /// their join stay in the segment the fan-out started in, however many nodes they run.
+    /// their join stay in the segment the fan-out started in, however many nodes they run. Only node executions
+    /// count toward it: the slots a run adds without running a node, such as a pause and its lift, a budget hold
+    /// and its resume, or a drain wake, do not, so they never start a roll-over.
     /// </summary>
     public int NodesPerSegment { get; set; } = 1_000;
 

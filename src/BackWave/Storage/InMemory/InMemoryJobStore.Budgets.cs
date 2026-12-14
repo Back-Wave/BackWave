@@ -80,6 +80,10 @@ public sealed partial class InMemoryJobStore : IBudgetStore
         var memoryTransaction = transaction is null ? null : Enlist(transaction);
         lock (_gate)
         {
+            if (budget.WorkflowId is { } segment)
+            {
+                budget = budget with { WorkflowId = CurrentSegmentLocked(segment) };
+            }
             if (budget.WorkflowId is { } workflowId && !_workflows.ContainsKey(workflowId) && memoryTransaction?.HasPendingWorkflow(workflowId) != true)
             {
                 return ValueTask.FromResult(BudgetSetResult.NotFound);
