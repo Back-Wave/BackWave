@@ -34,7 +34,7 @@ namespace BackWave.SqlServer;
 /// });
 /// </code>
 /// </example>
-public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
+public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore, IStoreFaultClassifier
 {
     // The EFFECTIVE Job History Policy (§5.12, ADR 0011): the configured rung with the top one
     // downgraded by the Failure Detail env kill-switch. Resolved once — env is an input to the run.
@@ -190,8 +190,12 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
     // than the batch, and the statements that make the footprint are shaped to seek their own rows in
     // §5.2, §5.5 and §5.6. What no shape controls is the plan the optimizer picks for a foreign-key
     // check, so a rare loss can still occur, and the fleet pays milliseconds for it instead of failing
-    // a maintenance sweep. On exhaustion the last fault propagates (fail-stop preserved).
+    // a maintenance sweep. On exhaustion the last fault propagates, and IsTransientFault tells the host to
+    // retry it on the next poll instead of fail-stopping the group.
     private const int DeadlockVictim = 1205;
+
+    /// <inheritdoc/>
+    public bool IsTransientFault(Exception exception) => exception is SqlException { Number: DeadlockVictim };
 
     private static async ValueTask<T> RetryOnDeadlockAsync<T>(
         Func<ValueTask<T>> operation, CancellationToken cancellationToken)
