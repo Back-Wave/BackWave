@@ -103,6 +103,19 @@ public sealed class GovernanceAuditExportConformanceGateTests
     }
 
     [Theory]
+    [InlineData("late commit")]
+    [InlineData("rollback")]
+    public async Task AStoreThatDeclaresSerializedWriters_ClosesTheCallerFirst_AndSaysSo(string clause)
+    {
+        var output = new RecordingOutput();
+
+        await Clauses[clause](new PlantedSuite(Fault.None, output, serializedWriters: true));
+
+        var line = Assert.Single(output.Lines);
+        Assert.StartsWith("note: SerializedWriters is declared", line);
+    }
+
+    [Theory]
     [MemberData(nameof(EveryClause))]
     public async Task AStoreWithoutTheCapability_SkipsEveryClause_AndSaysSo(string clause)
     {
@@ -114,10 +127,12 @@ public sealed class GovernanceAuditExportConformanceGateTests
         Assert.StartsWith("skipped: GovernanceAudit not declared", line);
     }
 
-    private sealed class PlantedSuite(Fault fault, ITestOutputHelper? output = null, bool slowLaterAppend = false)
+    private sealed class PlantedSuite(Fault fault, ITestOutputHelper? output = null, bool slowLaterAppend = false, bool serializedWriters = false)
         : ConformanceSuite(output ?? new RecordingOutput())
     {
-        protected override ConformanceCapabilities Capabilities => ConformanceCapabilities.GovernanceAudit;
+        protected override ConformanceCapabilities Capabilities => serializedWriters
+            ? ConformanceCapabilities.GovernanceAudit | ConformanceCapabilities.SerializedWriters
+            : ConformanceCapabilities.GovernanceAudit;
 
         protected override ValueTask<IJobStore> CreateStoreAsync(JobHistoryPolicy historyPolicy)
             => ValueTask.FromResult<IJobStore>(new PlantedExportStore(new InMemoryJobStore(historyPolicy: historyPolicy), fault, slowLaterAppend));

@@ -141,4 +141,13 @@ public enum ConformanceCapabilities
     /// clauses are skipped.
     /// </summary>
     GovernanceAudit = 1 << 15,
+
+    /// <summary>
+    /// The store makes every write wait while another transaction that wrote is open, as SQLite's
+    /// <c>BEGIN IMMEDIATE</c> does. No record can then commit while an earlier one is open, so the audit export
+    /// clauses close the caller transaction before the later write and say so. Without the declaration they
+    /// write the later record while the caller transaction is open, and a store whose write waits for it fails
+    /// them.
+    /// </summary>
+    SerializedWriters = 1 << 16,
 }
