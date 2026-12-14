@@ -596,10 +596,9 @@ public sealed class AgentOperator
     {
         var scope = request.Scope;
         Guid? runId = scope is { Kind: ControlScopeKind.Level, Key: ControlLevels.Execution }
-                      && await _store.GetJobAsync(Guid.Parse(scope.Value), cancellationToken).ConfigureAwait(false) is { WorkflowId: { } workflowId }
-                      && await _store.GetWorkflowAsync(workflowId, cancellationToken).ConfigureAwait(false) is { } graph
-                      && AgentRuns.Root(graph) is (_, var seed)
-            ? seed.RunId
+                      && await _store.GetJobAsync(Guid.Parse(scope.Value), cancellationToken).ConfigureAwait(false) is
+                          { WireName: AgentSlot.WireName, WorkflowId: not null } job
+            ? JsonSerializer.Deserialize(AgentSlot.RawSeed(job.Payload), AgentJson.Default.AgentSeed)!.RunId
             : null;
         if (request.Verb != ControlVerb.Quarantine)
         {

@@ -690,8 +690,9 @@ internal sealed class AgentClient(
         {
             return null;
         }
-        var (_, seed) = AgentRuns.Root(graph) ?? throw new InvalidOperationException($"Workflow {runId} is not an agent run, so it takes no {what}.");
-        return (segment, seed);
+        var slot = graph.Members.FirstOrDefault(m => m.WireName == AgentSlot.WireName)
+                   ?? throw new InvalidOperationException($"Workflow {runId} is not an agent run, so it takes no {what}.");
+        return (segment, JsonSerializer.Deserialize(AgentSlot.RawSeed(slot.Payload), AgentJson.Default.AgentSeed)!);
     }
 
     /// <summary>Every effect decision of run <paramref name="runId"/>, in sequence order.</summary>
