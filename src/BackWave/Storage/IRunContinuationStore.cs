@@ -20,8 +20,10 @@ public interface IRunContinuationStore
     /// segment <see cref="RunContinuation.Segment"/>, all in one transaction: it locks the old segment, creates the
     /// new one with its root members, copies the states at <see cref="RunContinuation.States"/> from the old
     /// segment, stores <see cref="RunContinuation.Output"/>, writes the new segment's index rows with
-    /// <c>$run</c> = the run id, moves the old segment's signals to it in order, consumed or not, so their dedupe keys
-    /// outlive the old segment, and moves the run-scoped budgets of the old segment to it. Anything but <see cref="WorkflowEnqueueResult.Ok"/> writes nothing.
+    /// <c>$run</c> = the run id, moves the old segment's unconsumed signals to it in order, and moves the run-scoped
+    /// budgets of the old segment to it. A consumed or denied signal stays with the old segment, and the run's taken
+    /// dedupe keys keep its key past that segment's purge. Anything but <see cref="WorkflowEnqueueResult.Ok"/> writes
+    /// nothing.
     /// <para>
     /// A segment continues once. A later continuation of the same old segment, with any new segment id, returns
     /// <see cref="WorkflowEnqueueResult.DuplicateWorkflow"/>, so a run never has two live segments, also when a cancel
