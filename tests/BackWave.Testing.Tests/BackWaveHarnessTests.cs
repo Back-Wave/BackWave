@@ -304,6 +304,34 @@ public class BackWaveHarnessTests
         Assert.Equal([1], gate.Started);
     }
 
+    [Fact]
+    public async Task AHandlerReleasedInsideTaskRunFromAThreadWithAContext_IsCollectedByTheNextRunDue()
+    {
+        var xunitContext = SynchronizationContext.Current;
+        Assert.NotNull(xunitContext);
+        var services = new ServiceCollection()
+            .AddSingleton<ExportGate>()
+            .AddTransient<IJobHandler<RenderReport>, RenderReportHandler>()
+            .BuildServiceProvider();
+        var registry = new JobRegistry(
+        [
+            JobRegistration.Create<RenderReport, RenderReportHandler>(
+                "render-report", HarnessJsonContext.Default.RenderReport),
+        ]);
+        var harness = new BackWaveHarness(registry, services);
+        var gate = services.GetRequiredService<ExportGate>();
+
+        var jobId = await harness.EnqueueAsync(new RenderReport("yearly"));
+        await harness.RunDueAsync();
+        // xUnit 2 resumes a test with no context after its first await that yields. Put the context back so the
+        // release starts on a thread that has one.
+        SynchronizationContext.SetSynchronizationContext(xunitContext);
+        await Task.Run(gate.Finish.SetResult);
+        await harness.RunDueAsync();
+
+        Assert.Equal(JobState.Succeeded, (await harness.Monitor.GetJobAsync(jobId))!.State);
+    }
+
     // The test starts on xUnit's SynchronizationContext; the gate is released from another thread, as a fake
     // gateway calling back would.
     [Fact]

@@ -68,11 +68,22 @@ and only moves when you advance it. No wall clock, no sleeps, no polling — the
 input always produces the same execution order.
 
 Handlers run with no `SynchronizationContext`, as they do in a Worker Group, whatever test
-framework calls the harness. A handler that waits on a gate your test controls finishes inline
-when the test releases the gate, so the next `RunDueAsync` or `AdvanceAsync` collects its
-outcome. This holds only if the release resumes the handler synchronously and every later await
-in the handler is already complete. Use a plain `TaskCompletionSource` as the gate. The handler
-resumes on the thread pool, and can race the next harness call, if it waits on any of these:
+framework calls the harness. A handler can wait on a gate that your test controls. When the test
+releases the gate, the handler finishes before the next `RunDueAsync` or `AdvanceAsync` only if
+the release runs on a thread with no `SynchronizationContext`. On a thread with a context, .NET
+sends the rest of the handler to the thread pool, and the handler can race the next harness call.
+A test thread can have a context, so release the gate inside `Task.Run`:
+
+```csharp
+await Task.Run(() => gate.SetResult());
+await harness.RunDueAsync(); // collects the handler's outcome
+```
+
+`Task.Run` runs the release on a thread pool thread, which has no context. The handler continues
+on that thread, and `Task.Run` completes only when the handler finishes or reaches an await that
+is not complete. Use a plain `TaskCompletionSource` as the gate. Every await in the handler after
+the gate must also be complete already. The handler still goes to the thread pool, and can race
+the next harness call, if it waits on any of these:
 
 - a `TaskCompletionSource` created with `TaskCreationOptions.RunContinuationsAsynchronously`
 - `SemaphoreSlim.WaitAsync`
