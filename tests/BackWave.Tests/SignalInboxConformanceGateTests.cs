@@ -47,7 +47,8 @@ public sealed class SignalInboxConformanceGateTests
         DedupesAnExpiredSignal,
         HoldsAgainOnEveryCall,
         AcceptsAWaitReasonForAControlHold,
-        HoldsOverAnEarlierClaim,
+        ReturnsAnEarlierClaimForAHold,
+        KeepsAnEarlierTimeoutOnTheHoldingSlot,
         HoldsForASlotThatIsNotLeased,
         WakesAControlHold,
         FindsHoldsOfEveryControl,
@@ -83,7 +84,8 @@ public sealed class SignalInboxConformanceGateTests
         ["concurrent claims"] = s => s.Clause_5_17_SignalInbox_ConcurrentDecisions_ClaimASignalOnce(),
         ["bounds"] = s => s.Clause_5_17_SignalInbox_APayloadOrKeyOverItsBound_IsRejected(),
         ["control hold"] = s => s.Clause_5_17_SignalInbox_AControlHold_AppendsItsSuccessor_AndIsReadBackOnEveryCall(),
-        ["live control hold"] = s => s.Clause_5_17_SignalInbox_AControlHold_ReadsBackTheSlotsEarlierClaim_AndOnlyALiveSlotHolds(),
+        ["decided control hold"] = s => s.Clause_5_17_SignalInbox_AControlHold_PassesTheSlotsEarlierClaimOrTimeoutToItsSuccessor(),
+        ["live control hold"] = s => s.Clause_5_17_SignalInbox_AControlHold_HoldsOnlyALiveSlot(),
         ["no wake of a control hold"] = s => s.Clause_5_17_SignalInbox_APost_NeverWakesAControlHold(),
         ["control hold scan"] = s => s.Clause_5_17_SignalInbox_ControlHolds_AreFoundByTheirControl_WhileTheirSuccessorWaits(),
         ["held purge"] = s => s.Clause_5_17_SignalInbox_AHeldRun_KeepsEveryRowThroughAPurge(),
@@ -122,7 +124,9 @@ public sealed class SignalInboxConformanceGateTests
         { Fault.DedupesAnExpiredSignal, "expired dedupe" },
         { Fault.HoldsAgainOnEveryCall, "control hold" },
         { Fault.AcceptsAWaitReasonForAControlHold, "control hold" },
-        { Fault.HoldsOverAnEarlierClaim, "live control hold" },
+        { Fault.ReturnsAnEarlierClaimForAHold, "decided control hold" },
+        { Fault.ReturnsAnEarlierClaimForAHold, "live control hold" },
+        { Fault.KeepsAnEarlierTimeoutOnTheHoldingSlot, "decided control hold" },
         { Fault.HoldsForASlotThatIsNotLeased, "live control hold" },
         { Fault.WakesAControlHold, "no wake of a control hold" },
         { Fault.FindsHoldsOfEveryControl, "control hold scan" },
@@ -266,6 +270,7 @@ public sealed class SignalInboxConformanceGateTests
         private readonly HashSet<(DbTransaction, string)> _postedInTransaction = [];
         private readonly HashSet<Guid> _workflowIds = [];
         private readonly List<(Guid WorkflowId, Guid Successor)> _controlHoldSuccessors = [];
+        private readonly HashSet<Guid> _timedOut = [];
         private bool _purged;
         private readonly TaskCompletionSource _twoRacersRead = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private int _racersThatRead;
@@ -379,6 +384,13 @@ public sealed class SignalInboxConformanceGateTests
             }
 
             var decided = await memory.DecideAsync(request, now, cancellationToken);
+            if (decided is WaitDecision.TimedOut)
+            {
+                lock (_shadowSignals)
+                {
+                    _timedOut.Add(request.SlotId);
+                }
+            }
             var slot = await memory.GetJobAsync(request.SlotId, cancellationToken);
             return (fault, decided) switch
             {
@@ -409,15 +421,21 @@ public sealed class SignalInboxConformanceGateTests
             {
                 case Fault.AcceptsAWaitReasonForAControlHold when request.Reason == HoldReason.Wait:
                     return await memory.HoldAsync(request with { Reason = HoldReason.Paused }, now, inner, cancellationToken);
-                case Fault.HoldsAgainOnEveryCall or Fault.HoldsOverAnEarlierClaim or Fault.HoldsForASlotThatIsNotLeased
-                    or Fault.HoldsForACancelRequestedSlot:
+                case Fault.ReturnsAnEarlierClaimForAHold
+                    when (await memory.ListSignalsAsync(request.WorkflowId, cancellationToken)).FirstOrDefault(s => s.ConsumedBy == request.SlotId) is { } claim:
+                    return new WaitDecision.Claimed(claim);
+                case Fault.KeepsAnEarlierTimeoutOnTheHoldingSlot when _timedOut.Contains(request.SlotId):
+                    await memory.EnqueueWorkflowAsync(
+                        new WorkflowDefinition { WorkflowId = request.WorkflowId, Members = [request.Successor], IsAppend = true }, now,
+                        cancellationToken: cancellationToken);
+                    return Shadow(request, now);
+                case Fault.HoldsAgainOnEveryCall or Fault.HoldsForASlotThatIsNotLeased or Fault.HoldsForACancelRequestedSlot:
                     var decided = await memory.HoldAsync(request, now, inner, cancellationToken);
                     return (fault, decided) switch
                     {
                         (Fault.HoldsAgainOnEveryCall, WaitDecision.Held { Hold: var earlier }) when earlier.ControlId != request.ControlId
                             => Shadow(request, now),
-                        (Fault.HoldsOverAnEarlierClaim, WaitDecision.Claimed) or (Fault.HoldsForASlotThatIsNotLeased, WaitDecision.NotLive)
-                            => Shadow(request, now),
+                        (Fault.HoldsForASlotThatIsNotLeased, WaitDecision.NotLive) => Shadow(request, now),
                         (Fault.HoldsForACancelRequestedSlot, WaitDecision.RunEnded)
                             when await memory.GetJobAsync(request.SlotId, cancellationToken) is { CancelRequested: true }
                             => Shadow(request, now),
