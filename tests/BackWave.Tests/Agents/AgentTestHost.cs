@@ -60,6 +60,7 @@ internal sealed class AgentTestHost
                 .Add<RerunGuardianAgent>(o => Configure<RerunGuardianAgent>(o.Json(AgentTestJson.Default)))
                 .Add<RerunSpawnerAgent>(o => Configure<RerunSpawnerAgent>(o.Json(AgentTestJson.Default)))
                 .Add<CounterAgent>(o => Configure<CounterAgent>(o.Json(SegmentTestJson.Default)))
+                .Add<FanCounterAgent>(o => Configure<FanCounterAgent>(o.Json(SegmentTestJson.Default)))
                 .UseGovernance(governance ?? DefaultGovernance);
 
             void Configure<TAgent>(AgentOptions options) => agentOptions?.Invoke(typeof(TAgent), options);

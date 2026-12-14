@@ -347,6 +347,25 @@ public sealed class AgentSegmentTests
     }
 
     [Fact]
+    public async Task AFanOutThatRunsPastTheThreshold_RollsOverOnce_AndEachLaterSegmentRunsItsShareOfNodes()
+    {
+        var host = new AgentTestHost(agentOptions: Segments<FanCounterAgent>(3));
+        var runId = await host.Agents.StartAsync<FanCounterAgent, CountState>(new CountState(1, 7));
+
+        await host.DrainAsync();
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal((AgentRunStatus.Completed, 12), (run.Status, run.Totals.NodeExecutions));
+        var perSegment = new List<int>();
+        foreach (var segment in run.Segments)
+        {
+            var members = (await host.SlotsAsync(segment)).Select(m => m.JobId).ToHashSet();
+            perSegment.Add(run.History.Count(h => members.Contains(h.ExecutionId)));
+        }
+        Assert.Equal([6, 3, 3], perSegment);
+    }
+
+    [Fact]
     public async Task AnApprovalAskedInALaterSegment_IsAnswered_AfterTheFirstSegmentIsPurged()
     {
         var host = new AgentTestHost(
@@ -409,6 +428,53 @@ public sealed class AgentSegmentTests
         {
             Assert.All((await host.Harness.Store.GetWorkflowAsync(segment))!.Members, m => Assert.True(m.State.IsTerminal()));
         }
+    }
+
+    [Fact]
+    public async Task AnExecutionCancelOnTheParentsStartSlot_CancelsAChildRunWhoseFirstSegmentWasPurged()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything, agentOptions: Segments(1));
+        var runId = await host.Agents.StartAsync<GuardianAgent, GuardianState>(new GuardianState("wait"));
+        await host.DrainAsync();
+        var waiting = (await host.Agents.GetRunAsync(runId))!;
+        var child = waiting.Wait!.ChildRunId!.Value;
+        var start = (await host.SlotsAsync(waiting.Segments[^1])).Single(m => ChildReports.ChildRunId(m.JobId) == child).JobId;
+        await PurgeEndedSegmentsAsync(host);
+        Assert.Null(await host.Harness.Store.GetWorkflowAsync(child));
+        var kept = (await host.Agents.GetRunAsync(child))!.Segments;
+        Assert.NotEmpty(kept);
+
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Cancel, AgentControlScope.Execution(start)));
+        await host.Harness.RunDueAsync();
+
+        Assert.Equal(AgentRunStatus.Cancelled, (await host.Agents.GetRunAsync(child))!.Status);
+        foreach (var segment in kept)
+        {
+            Assert.All((await host.Harness.Store.GetWorkflowAsync(segment))!.Members, m => Assert.True(m.State.IsTerminal()));
+        }
+    }
+
+    [Fact]
+    public async Task AStartSlotRetriedAfterItsChildsFirstSegmentIsPurged_DoesNotStartTheChildAgain()
+    {
+        var host = new AgentTestHost(agentOptions: Segments(1));
+        var runId = await host.Agents.StartAsync<GuardianAgent, GuardianState>(new GuardianState("wait"));
+        await RunDueSlotAsync(host);
+        await RunDueSlotAsync(host);
+        var killed = await host.RunAttemptWithoutOutcomeAsync("killed-worker");
+        var child = ChildReports.ChildRunId(killed.Job.JobId);
+        await host.Harness.RunDueAsync();
+        var childSegments = (await host.Agents.GetRunAsync(child))!.Segments;
+        Assert.Equal(3, childSegments.Count);
+        await PurgeEndedSegmentsAsync(host);
+        Assert.Null(await host.Harness.Store.GetWorkflowAsync(child));
+
+        await host.DrainAsync();
+
+        Assert.True((await host.Harness.Store.GetJobAsync(killed.Job.JobId))!.Attempt > 1);
+        Assert.Null(await host.Harness.Store.GetWorkflowAsync(child));
+        Assert.Equal(childSegments[^1], (await host.Agents.GetRunAsync(child))!.Segments[^1]);
+        Assert.Equal(AgentRunStatus.Waiting, (await host.Agents.GetRunAsync(runId))!.Status);
     }
 
     [Fact]

@@ -25,3 +25,19 @@ public partial class CounterAgent(SegmentProbe probe)
         return state.Count < state.Limit ? Next.Count(state with { Count = state.Count + 1 }) : Complete(state);
     }
 }
+
+/// <summary>Fans out to four branches that each end at once, then counts from its state's count to its limit in the join.</summary>
+[Agent("fan-counter")]
+public partial class FanCounterAgent
+{
+    [AgentNode(Start = true)]
+    public NodeResult<CountState> Spread(CountState state)
+        => FanOut(Next.Count(state), ("a", Next.Leaf(state)), ("b", Next.Leaf(state)), ("c", Next.Leaf(state)), ("d", Next.Leaf(state)));
+
+    [AgentNode]
+    public NodeResult<CountState> Leaf(CountState state) => Complete(state);
+
+    [AgentNode]
+    public NodeResult<CountState> Count(CountState state)
+        => state.Count < state.Limit ? Next.Count(state with { Count = state.Count + 1 }) : Complete(state);
+}
