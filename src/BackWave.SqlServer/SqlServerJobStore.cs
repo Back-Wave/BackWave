@@ -164,12 +164,11 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
     private string JobsCollection => _schema.Rewrite("backwave.jobs");
 
     // Classifies a store fault for the backwave.store.faults metric tag, mirroring the host's own
-    // transient/terminal split: SqlClient surfaces its transient conditions (connection reset, failover,
-    // deadlock victim, command timeout) through DbException.IsTransient, so that flag plus a bare
-    // TimeoutException is the whole transient set. This is emit-only - the host still makes the real
-    // retry/fail-stop decision from the rethrown exception.
-    private static bool IsTransientStoreFault(Exception exception)
-        => exception is DbException { IsTransient: true } or TimeoutException;
+    // transient/terminal split: DbException.IsTransient, a bare TimeoutException, and this adapter's
+    // IsTransientFault, which adds the deadlock victim that SqlClient leaves IsTransient false on. This is
+    // emit-only - the host still makes the real retry/fail-stop decision from the rethrown exception.
+    private bool IsTransientStoreFault(Exception exception)
+        => exception is DbException { IsTransient: true } or TimeoutException || IsTransientFault(exception);
 
     // Bounded deadlock retry for the hot-path writes. SQL Server picks one victim of a deadlock and
     // rolls its transaction back whole, so a losing attempt leaves no effect behind and the operation
@@ -3345,11 +3344,13 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         // A drained Workflow takes the class of its WORST member: has_dead (MAX over "is DeadLettered or
         // Quarantined") puts every member in the DeadLetteredOrQuarantined class whatever its own state,
         // so the graph purges whole at that cutoff, never half-present.
-        // The delete's cascades and foreign-key checks lock key ranges in the child tables. Those keys lead
-        // with random job ids, so a concurrent insert of a transition, tag or edge can land in a gap the
-        // delete holds, and no statement order removes that. So the sweep volunteers as the deadlock victim:
-        // the delete is one autocommit statement that replays cleanly, while an enqueue or an append can
-        // ride a caller's transaction that only the caller can start over.
+        // The job delete and the workflow prune below cascade into child tables, and a cascade locks key
+        // ranges there. Those keys lead with random job or workflow ids, so a concurrent insert of a
+        // transition, tag or edge can land in a gap the sweep holds, and no statement order removes that.
+        // So both volunteer as the deadlock victim and replay on a loss, while an enqueue or an append can
+        // ride a caller's transaction that only the caller can start over. FORCESEEK keeps the delete on the
+        // rows it picked: a scan of the target U-locks every live row it passes and waits on any job an
+        // append has not committed yet.
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         await using var command = Cmd(
             """
@@ -3363,8 +3364,8 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
                 WHERE workflow_id IS NOT NULL
                 GROUP BY workflow_id
             )
-            DELETE FROM backwave.jobs
-            WHERE job_id IN (
+            DELETE purge FROM backwave.jobs purge WITH (FORCESEEK)
+            WHERE purge.job_id IN (
                 SELECT TOP (@max) j.job_id
                 FROM backwave.jobs j WITH (UPDLOCK, READPAST, ROWLOCK)
                 LEFT JOIN drained d ON d.workflow_id = j.workflow_id
@@ -3396,28 +3397,35 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         // are read without a lock and then locked by key seek: an XLOCK on the scan that filters them is
         // held to commit on every row it reads, so it would block appends and cancels on every live
         // workflow for the whole batch. Each sweep takes at most MaxPurgeBatch rows, and later sweeps take
-        // the rest of a backlog.
-        await using var transaction = (SqlTransaction)await connection
-            .BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-        await using var prune = Cmd(
-            """
-            DECLARE @candidates TABLE (workflow_id uniqueidentifier PRIMARY KEY);
-            INSERT INTO @candidates (workflow_id)
-            SELECT TOP (@max) w.workflow_id FROM backwave.workflows w
-            WHERE NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id);
-            DECLARE @empty TABLE (workflow_id uniqueidentifier PRIMARY KEY);
-            INSERT INTO @empty (workflow_id)
-            SELECT w.workflow_id FROM @candidates c
-            JOIN backwave.workflows w WITH (XLOCK, ROWLOCK, READPAST, FORCESEEK) ON w.workflow_id = c.workflow_id;
-            DELETE w FROM backwave.workflows w WITH (FORCESEEK)
-            JOIN @empty e ON e.workflow_id = w.workflow_id
-            WHERE NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id);
-            """,
-            connection, transaction);
-        prune.Parameters.AddWithValue("max", options.Bounds.MaxPurgeBatch);
-        await prune.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
-        await FailpointAsync("workflow-prune", cancellationToken).ConfigureAwait(false);
-        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        // the rest of a backlog. A replay opens a new transaction and picks its candidates again.
+        await RetryOnDeadlockAsync(
+            async () =>
+            {
+                await using var transaction = (SqlTransaction)await connection
+                    .BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+                await using var prune = Cmd(
+                    """
+                    SET DEADLOCK_PRIORITY LOW;
+                    DECLARE @candidates TABLE (workflow_id uniqueidentifier PRIMARY KEY);
+                    INSERT INTO @candidates (workflow_id)
+                    SELECT TOP (@max) w.workflow_id FROM backwave.workflows w
+                    WHERE NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id);
+                    DECLARE @empty TABLE (workflow_id uniqueidentifier PRIMARY KEY);
+                    INSERT INTO @empty (workflow_id)
+                    SELECT w.workflow_id FROM @candidates c
+                    JOIN backwave.workflows w WITH (XLOCK, ROWLOCK, READPAST, FORCESEEK) ON w.workflow_id = c.workflow_id;
+                    DELETE w FROM backwave.workflows w WITH (FORCESEEK)
+                    JOIN @empty e ON e.workflow_id = w.workflow_id
+                    WHERE NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id);
+                    """,
+                    connection, transaction);
+                prune.Parameters.AddWithValue("max", options.Bounds.MaxPurgeBatch);
+                await prune.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
+                await FailpointAsync("workflow-prune", cancellationToken).ConfigureAwait(false);
+                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+                return true;
+            },
+            cancellationToken).ConfigureAwait(false);
 
         return purged;
     }
