@@ -954,7 +954,32 @@ public abstract partial class ConformanceSuite
         Assert.Equal(JobState.Succeeded, (await store.GetJobHistoryAsync(succeeded.JobId))[^1].State);
         var quarantine = await store.GetJobAsync(quarantined.JobId);
         Assert.Equal((JobState.Quarantined, false, "no handler"), (quarantine!.State, quarantine.CancelRequested, quarantine.TerminalCause));
+        Assert.Equal(JobState.Quarantined, (await store.GetJobHistoryAsync(quarantined.JobId))[^1].State);
         Assert.Equal(JobState.Scheduled, (await store.GetJobAsync(child.JobId))!.State);
+    }
+
+    /// <summary>
+    /// Certifies that a fenced-out outcome leaves a pending cancel request alone: a report from the wrong worker
+    /// or for the wrong attempt returns StaleLease, and the job stays Leased with the request still set.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_6_StaleOutcome_WithACancelRequested_LeavesTheRequestPending()
+    {
+        var store = await CreateStoreAsync();
+        await store.EnqueueAsync(Job(), now: T0);
+        var claimed = Assert.Single(await ClaimAsync(store, T0));
+        Assert.Equal(CancelResult.CancellationRequested, await store.CancelJobAsync(claimed.JobId, "operator", T0));
+
+        var doneAt = T0.AddSeconds(5);
+        Assert.Equal(OutcomeResult.StaleLease, await store.ReportOutcomeAsync(
+            claimed.JobId, "impostor", claimed.Attempt, new JobOutcome.Success(), doneAt));
+        Assert.Equal(OutcomeResult.StaleLease, await store.ReportOutcomeAsync(
+            claimed.JobId, "w1", claimed.Attempt + 1, new JobOutcome.Unroutable("no handler"), doneAt));
+        Assert.Equal(OutcomeResult.StaleLease, await store.ReportOutcomeAsync(
+            claimed.JobId, "w1", claimed.Attempt + 1, new JobOutcome.Failure(null, "boom"), doneAt));
+
+        var job = await store.GetJobAsync(claimed.JobId);
+        Assert.Equal((JobState.Leased, true, claimed.Attempt), (job!.State, job.CancelRequested, job.Attempt));
     }
 
     /// <summary>
@@ -1392,7 +1417,8 @@ public abstract partial class ConformanceSuite
     /// <summary>
     /// Certifies that a batched outcome report applies the rule of the single report per row: a Success or an
     /// Unroutable row on a job with a pending cancel request keeps its own outcome and clears the request, in a
-    /// batch with children and in one without.
+    /// batch with children and in one without. The two batches take the two Postgres batch paths: the one with a
+    /// child runs in the transaction that cascades the latches, and the one without runs in one round trip.
     /// </summary>
     [Fact]
     public async Task Clause_5_6b_Batch_SuccessOrUnroutable_WithACancelRequested_KeepsItsOutcome_AndClearsTheRequest()
@@ -1433,6 +1459,47 @@ public abstract partial class ConformanceSuite
         var quarantine = await store.GetJobAsync(quarantined.JobId);
         Assert.Equal((JobState.Quarantined, false, "no handler"), (quarantine!.State, quarantine.CancelRequested, quarantine.TerminalCause));
         Assert.Equal(JobState.Scheduled, (await store.GetJobAsync(child.JobId))!.State);
+    }
+
+    /// <summary>
+    /// Certifies that a fenced-out row of a batched report leaves the pending cancel request of its job alone:
+    /// next to a live row that applies, a row from the wrong worker or for the wrong attempt returns StaleLease,
+    /// and its job stays Leased with the request still set. The batch whose live row has a child takes the
+    /// Postgres transaction path, and the other batch takes its one-round-trip path.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_6b_Batch_StaleRow_WithACancelRequested_LeavesTheRequestPending()
+    {
+        var store = await CreateStoreAsync();
+        var requested = Job();
+        var lone = Job();
+        var parent = Job();
+        foreach (var enqueued in new[] { requested, lone, parent })
+        {
+            await store.EnqueueAsync(enqueued, now: T0);
+        }
+        await store.EnqueueAsync(Job() with { Parents = [parent.JobId] }, now: T0);
+        Assert.Equal(3, (await ClaimAsync(store, T0)).Count);
+        Assert.Equal(CancelResult.CancellationRequested, await store.CancelJobAsync(requested.JobId, "operator", T0));
+
+        var doneAt = T0.AddSeconds(5);
+        var wrongAttempt = await store.ReportOutcomesAsync(
+        [
+            new OutcomeReport(lone.JobId, "w1", 1, new JobOutcome.Success()),
+            new OutcomeReport(requested.JobId, "w1", 2, new JobOutcome.Success()),
+        ], doneAt);
+        Assert.Equal(new[] { OutcomeResult.Applied, OutcomeResult.StaleLease }, wrongAttempt.Select(row => row.Result));
+        var wrongWorker = await store.ReportOutcomesAsync(
+        [
+            new OutcomeReport(requested.JobId, "impostor", 1, new JobOutcome.Failure(null, "boom")),
+            new OutcomeReport(parent.JobId, "w1", 1, new JobOutcome.Success()),
+        ], doneAt);
+        Assert.Equal(new[] { OutcomeResult.StaleLease, OutcomeResult.Applied }, wrongWorker.Select(row => row.Result));
+
+        var job = await store.GetJobAsync(requested.JobId);
+        Assert.Equal((JobState.Leased, true, 1), (job!.State, job.CancelRequested, job.Attempt));
+        Assert.Equal(JobState.Succeeded, (await store.GetJobAsync(lone.JobId))!.State);
+        Assert.Equal(JobState.Succeeded, (await store.GetJobAsync(parent.JobId))!.State);
     }
 
     /// <summary>
