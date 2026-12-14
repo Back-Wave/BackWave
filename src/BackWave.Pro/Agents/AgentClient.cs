@@ -370,6 +370,13 @@ public sealed record AgentRun
 
     /// <summary>The node executions the run started and what it spent, kept apart from the run's jobs.</summary>
     public required AgentRunTotals Totals { get; init; }
+
+    /// <summary>
+    /// The workflows the run holds now, in the order it ran in them: the first is the run id, unless a purge
+    /// removed it, and the last is the segment the run goes on in. A run rolls over into a new segment after
+    /// <see cref="AgentLimits.NodesPerSegment"/> node executions.
+    /// </summary>
+    public IReadOnlyList<Guid> Segments { get; init; } = [];
 }
 
 internal sealed class AgentClient(

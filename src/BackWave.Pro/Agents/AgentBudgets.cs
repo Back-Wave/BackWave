@@ -22,6 +22,18 @@ public sealed class AgentLimits
     /// </summary>
     public TimeSpan? MaxDuration { get; set; }
 
+    /// <summary>The most a run may set <see cref="NodesPerSegment"/> to.</summary>
+    public const int MaxNodesPerSegment = 5_000;
+
+    /// <summary>
+    /// How many node executions a run makes in one segment, 1 to <see cref="MaxNodesPerSegment"/>; 1,000 by
+    /// default. A run that passes it rolls over into a new segment, a new workflow that carries the run on, so
+    /// no one workflow of a long run grows without end. The run keeps its id, and every read by the run id spans
+    /// its segments. A run rolls over only between two nodes of its main line: the branches of a fan-out and
+    /// their join stay in the segment the fan-out started in, however many nodes they run.
+    /// </summary>
+    public int NodesPerSegment { get; set; } = 1_000;
+
     internal void Validate(string agent)
     {
         if (MaxNodeExecutions < 1)

@@ -802,7 +802,8 @@ public sealed class AgentHoldTests
 
     /// <summary>
     /// The In-Memory store, with a hook around every control hold, so a test can commit a lift on either side of it,
-    /// a hook around every append, so a test can run a retry before a stale attempt appends, a hook around every wait
+    /// a hook around every append, so a test can run a retry before a stale attempt appends, a hook around every run
+    /// continuation, so a test can kill a roll-over on either side of its commit, a hook around every wait
     /// decision, so a test can commit a control just after a claim, and a switch that fails every scan for the holds
     /// of a control.
     /// </summary>
@@ -920,9 +921,11 @@ public sealed class AgentHoldTests
         public ValueTask<IReadOnlyList<RunAttribute>> GetRunAttributesAsync(Guid workflowId, CancellationToken cancellationToken = default)
             => inner.GetRunAttributesAsync(workflowId, cancellationToken);
 
-        public ValueTask<WorkflowEnqueueResult> ContinueRunAsync(
+        public Func<Func<Task<WorkflowEnqueueResult>>, Task<WorkflowEnqueueResult>> AroundContinue { get; init; } = continue_ => continue_();
+
+        public async ValueTask<WorkflowEnqueueResult> ContinueRunAsync(
             RunContinuation continuation, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
-            => inner.ContinueRunAsync(continuation, now, transaction, cancellationToken);
+            => await AroundContinue(() => inner.ContinueRunAsync(continuation, now, transaction, cancellationToken).AsTask());
 
         public ValueTask<StateBlobPutResult> PutStateBlobAsync(
             Guid workflowId, ReadOnlyMemory<byte> address, ReadOnlyMemory<byte> content, DbTransaction? transaction = null,
