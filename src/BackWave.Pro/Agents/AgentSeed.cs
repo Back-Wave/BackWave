@@ -45,11 +45,15 @@ internal sealed record AgentSeed(
 
 /// <summary>
 /// The payload of an <c>agent-slot</c> job: only the parent slot's id, the branch name of a fan-out branch,
-/// and the raw seed under the reserved Workflow Input key.
+/// the executions a rerun slot runs again, and the raw seed under the reserved Workflow Input key.
 /// </summary>
 /// <param name="Parent">The slot whose committed output this slot continues from, or null for the root slot.</param>
 /// <param name="Branch">The branch this slot runs, under its parent's committed fan-out, or null.</param>
-internal sealed record AgentSlot(Guid? Parent, string? Branch = null)
+/// <param name="Reruns">
+/// For a rerun slot, the executions it runs again, oldest first: the first is the execution whose place in the
+/// run it takes, and the last is the one it is gated on. Null for every other slot.
+/// </param>
+internal sealed record AgentSlot(Guid? Parent, string? Branch = null, IReadOnlyList<Guid>? Reruns = null)
 {
     public const string WireName = "agent-slot";
 
@@ -61,8 +65,8 @@ internal sealed record AgentSlot(Guid? Parent, string? Branch = null)
 
     private static readonly byte[] SeedKeyUtf8 = Encoding.UTF8.GetBytes(WorkflowInputEnvelope.InputKey);
 
-    /// <summary>A slot payload holding <paramref name="parent"/>, <paramref name="branch"/>, and the raw <paramref name="seed"/> JSON verbatim.</summary>
-    public static byte[] Payload(Guid? parent, ReadOnlySpan<byte> seed, string? branch = null)
+    /// <summary>A slot payload holding <paramref name="parent"/>, <paramref name="branch"/>, <paramref name="reruns"/>, and the raw <paramref name="seed"/> JSON verbatim.</summary>
+    public static byte[] Payload(Guid? parent, ReadOnlySpan<byte> seed, string? branch = null, IReadOnlyList<Guid>? reruns = null)
     {
         var buffer = new ArrayBufferWriter<byte>();
         using (var writer = new Utf8JsonWriter(buffer))
@@ -80,6 +84,15 @@ internal sealed record AgentSlot(Guid? Parent, string? Branch = null)
             if (branch is not null)
             {
                 writer.WriteString("branch", branch);
+            }
+            if (reruns is not null)
+            {
+                writer.WriteStartArray("reruns");
+                foreach (var rerun in reruns)
+                {
+                    writer.WriteStringValue(rerun);
+                }
+                writer.WriteEndArray();
             }
             writer.WritePropertyName(SeedKeyUtf8);
             writer.WriteRawValue(seed, skipInputValidation: true);

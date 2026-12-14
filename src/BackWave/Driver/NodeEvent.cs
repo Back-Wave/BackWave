@@ -32,7 +32,11 @@ internal abstract record NodeEvent
     public sealed record ExecutionFailed(JobRecord Job, string Error, DateTimeOffset Now) : NodeEvent;
 
     /// <summary>The Shell caught the handler observing cooperative cancellation.</summary>
-    public sealed record ExecutionCancelled(JobRecord Job, string Cause, DateTimeOffset Now) : NodeEvent;
+    public sealed record ExecutionCancelled(JobRecord Job, string Cause, DateTimeOffset Now) : NodeEvent
+    {
+        /// <summary>The cause a Shell reports when the handler stopped on an operator's cancel, which the job keeps as its terminal cause.</summary>
+        public const string OperatorCancel = "operator-cancel";
+    }
 
     /// <summary>
     /// The Shell could not route the job: unregistered Wire Name or undecodable payload.

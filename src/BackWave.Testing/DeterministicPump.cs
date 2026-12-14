@@ -146,7 +146,7 @@ internal sealed class DeterministicPump(
                 _events.Enqueue(verdict.Failure is { } exception
                     ? StashFailureAndReport(flight.Job, exception, now)
                     : verdict.IsCancelled
-                        ? new NodeEvent.ExecutionCancelled(flight.Job, "operator-cancel", now)
+                        ? new NodeEvent.ExecutionCancelled(flight.Job, NodeEvent.ExecutionCancelled.OperatorCancel, now)
                         : new NodeEvent.ExecutionSucceeded(flight.Job, now));
             }
         }

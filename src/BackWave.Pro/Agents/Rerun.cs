@@ -66,13 +66,34 @@ public enum RerunResolution
 /// <summary>The decisions of a rerun, as pure functions of committed data.</summary>
 internal static class RerunRules
 {
-    /// <summary>What a rerun request for <paramref name="target"/> does.</summary>
+    /// <summary>
+    /// What a rerun request for <paramref name="target"/>, which does <paramref name="work"/>, does under the
+    /// controls as they decide at its node start, when its lineage was rerun <paramref name="lineage"/> times.
+    /// The first that applies wins: a succeeded execution ended first; a cancelled one, or a cancel of the run,
+    /// refuses; so does a quarantine; a slot that has not run has nothing to rerun; only a node or a
+    /// governed step reruns; and the cap refuses.
+    /// </summary>
     public static AgentRerunOutcome Decide(JobRecord target, SlotWork work, AgentControlDecision atRequest, int lineage, int maxReruns)
-        => throw new NotImplementedException();
+        => (target, atRequest.Mode) switch
+        {
+            ({ State: JobState.Succeeded }, _) => AgentRerunOutcome.EndedFirst,
+            ({ State: JobState.Cancelled }, _) or (_, AgentControlMode.Cancel) => AgentRerunOutcome.Cancelled,
+            (_, AgentControlMode.Quarantine) => AgentRerunOutcome.Quarantined,
+            ({ State: JobState.AwaitingParent } or { State: JobState.Scheduled, Attempt: 0 }, _) => AgentRerunOutcome.NotStarted,
+            _ when work is not (SlotWork.RunNode or SlotWork.Govern) => AgentRerunOutcome.NotRerunnable,
+            _ when lineage >= maxReruns => AgentRerunOutcome.LimitReached,
+            _ => AgentRerunOutcome.Requested,
+        };
 
-    /// <summary>How the execution a rerun names ended.</summary>
-    public static RerunResolution Resolution(JobRecord rerunOf) => throw new NotImplementedException();
+    /// <summary>How the execution a rerun names ended, from its terminal job.</summary>
+    public static RerunResolution Resolution(JobRecord rerunOf) => rerunOf switch
+    {
+        { State: JobState.Succeeded } => RerunResolution.ReturnedAfterRequest,
+        { State: JobState.Cancelled, TerminalCause: Driver.NodeEvent.ExecutionCancelled.OperatorCancel } => RerunResolution.TokenHonored,
+        { State: JobState.Cancelled } => RerunResolution.CancelOrShutdownWon,
+        _ => RerunResolution.EndedBeforeRequest,
+    };
 
-    /// <summary>True when a rerun runs the node again after its execution ended in <paramref name="state"/>.</summary>
-    public static bool RunsAgain(JobState? state) => throw new NotImplementedException();
+    /// <summary>True when a rerun runs the node again after its execution ended in <paramref name="state"/>: any end but a success.</summary>
+    public static bool RunsAgain(JobState? state) => state is JobState.Cancelled or JobState.DeadLettered or JobState.Quarantined;
 }

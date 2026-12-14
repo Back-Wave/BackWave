@@ -45,6 +45,7 @@ internal sealed record EffectProblem(string Code, string Reason);
 /// <param name="External">What the external engine said.</param>
 /// <param name="ActionHash">The action's hash, or null when the proposal did not parse or has no canonical form.</param>
 /// <param name="Approval">The answer to the action's approval that came, if any.</param>
+/// <param name="RerunRequested">Whether a rerun of the execution that proposed the effect was requested.</param>
 internal sealed record EffectEvaluation(
     string Effect,
     AgentControlDecision Controls,
@@ -56,7 +57,8 @@ internal sealed record EffectEvaluation(
     IReadOnlyList<NamedCheck> Constraints,
     ExternalResult External,
     string? ActionHash,
-    ApprovalEvidence Approval);
+    ApprovalEvidence Approval,
+    bool RerunRequested = false);
 
 /// <summary>A governed effect's decision.</summary>
 /// <param name="Decision">Allow, Deny, or Held.</param>
@@ -75,7 +77,7 @@ internal sealed record PolicyVerdict(
 internal static class EffectRules
 {
     /// <summary>
-    /// Decides one proposal. The checks run in order: the controls, the proposal itself, the agent's declared
+    /// Decides one proposal. The checks run in order: the controls, a rerun of the proposer, the proposal itself, the agent's declared
     /// capabilities, the effect's policies, the constraints, the external engine's result, and then the answer
     /// to the approval, if any. The first deny decides. The checks run with the approver of an approval of this
     /// action hash, so a check that still asks for an approval turns that approver's answer away; a rejection,
@@ -104,6 +106,10 @@ internal static class EffectRules
         if (denied is null)
         {
             trace.Add($"controls: {input.Controls.Mode}");
+        }
+        if (input.RerunRequested)
+        {
+            Deny("rerun-requested", "A rerun of the execution that proposed it was requested, so its proposal never goes out.");
         }
 
         if (input.Problem is { } problem)

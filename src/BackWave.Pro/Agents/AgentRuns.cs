@@ -70,12 +70,19 @@ internal static class AgentRuns
 {
     /// <summary>
     /// What slot <paramref name="slotId"/> does, from its payload, the seed, and its parent's committed output.
-    /// A slot that output does not carry the run on to does nothing.
+    /// A slot that output does not carry the run on to does nothing. A rerun slot does what the execution it
+    /// takes the place of does, once the execution it reruns ended in <paramref name="rerunOf"/> other than a
+    /// success, and nothing otherwise.
     /// </summary>
-    public static SlotWork Resolve(Guid slotId, AgentSlot slot, AgentSeed seed, string startNode, SlotOutput? parentOutput)
-        => slot is { Parent: { } parent, Branch: null } && slotId != NextOf(parent, parentOutput)
-            ? new SlotWork.NoOp()
-            : Resolve(slot, seed, startNode, parentOutput);
+    public static SlotWork Resolve(Guid slotId, AgentSlot slot, AgentSeed seed, string startNode, SlotOutput? parentOutput, JobState? rerunOf = null)
+        => slot switch
+        {
+            { Reruns: [var original, ..] } => RerunRules.RunsAgain(rerunOf)
+                ? Resolve(original, slot with { Reruns = null }, seed, startNode, parentOutput)
+                : new SlotWork.NoOp(),
+            { Parent: { } parent, Branch: null } when slotId != NextOf(parent, parentOutput) => new SlotWork.NoOp(),
+            _ => Resolve(slot, seed, startNode, parentOutput),
+        };
 
     /// <summary>The slot that <paramref name="output"/> of slot <paramref name="slotId"/> carries the run on to: its join after a fork, else its successor.</summary>
     public static Guid NextOf(Guid slotId, SlotOutput? output)
@@ -217,6 +224,18 @@ internal static class AgentRuns
         };
 
     /// <summary>
+    /// The slot that reruns <paramref name="of"/>, which <paramref name="slot"/> describes: gated on it ending in
+    /// any terminal state, from the same parent, with <paramref name="of"/> added to the executions it reruns.
+    /// </summary>
+    public static NewJob RerunSlot(Guid of, AgentSlot slot, ReadOnlySpan<byte> rawSeed, string queue, JobTags tags, DateTimeOffset due)
+        => new(LineageIds.Rerun(of), AgentSlot.WireName, AgentSlot.Payload(slot.Parent, rawSeed, reruns: [.. slot.Reruns ?? [], of]), queue, due)
+        {
+            Parents = [of],
+            Mode = DependencyMode.OnAnyTerminal,
+            Tags = tags,
+        };
+
+    /// <summary>
     /// What a fan-out pass-through slot appends in one append: one slot per branch, gated on its success,
     /// and the join, gated on every branch ending in any terminal state.
     /// </summary>
@@ -297,9 +316,10 @@ internal static class AgentRuns
     /// The run's status, history, and latest state from its slots by id, each with its payload and committed
     /// output. The walk follows the run's chain from the root: a fork's branches come after it, by their
     /// committed order, and the chain goes on at its join. It goes on only from a slot whose committed output
-    /// carries the run on, so a successor that a stale attempt appended is ignored. The Core workflow status
-    /// is never read. A run that waits for a signal while one of the <paramref name="active"/> controls holds
-    /// it at its waiting slot waits for the lift or the release instead.
+    /// carries the run on, so a successor that a stale attempt appended is ignored. A slot that ended other
+    /// than in success goes on at its rerun slot when one was appended. The Core workflow status is never read.
+    /// A run that waits for a signal while one of the <paramref name="active"/> controls holds it at its waiting
+    /// slot waits for the lift or the release instead.
     /// </summary>
     public static RunProjection Project(
         AgentSeed seed, string startNode, Guid rootId, IReadOnlyDictionary<Guid, RunSlot> slots, DateTimeOffset now,
@@ -312,14 +332,17 @@ internal static class AgentRuns
         SlotWork work;
         while (true)
         {
-            work = Resolve(current.Job.JobId, current.Payload, seed, startNode, current.Payload.Parent is { } parent ? slots[parent].Output : null);
+            var rerunOf = current.Payload.Reruns is [.., var of] ? of : (Guid?)null;
+            work = Resolve(
+                current.Job.JobId, current.Payload, seed, startNode, current.Payload.Parent is { } parent ? slots[parent].Output : null,
+                rerunOf is { } gate ? slots[gate].Job.State : null);
             if (work is SlotWork.StartChild start)
             {
                 work = WaitFor(current.Job.JobId, start);
             }
             if (work is SlotWork.RunNode run)
             {
-                Record(current, new AgentNodeExecution(current.Job.JobId, run.Node));
+                Record(current, new AgentNodeExecution(current.Job.JobId, run.Node, RerunOf: rerunOf));
             }
             else if (work is SlotWork.Wait woke && (current.Output is not (null or SlotOutput.Held) || !current.Job.State.IsTerminal()))
             {
@@ -373,6 +396,12 @@ internal static class AgentRuns
                         }
                     }
                     break;
+            }
+            if (current.Job.State is JobState.Cancelled or JobState.DeadLettered or JobState.Quarantined
+                && slots.TryGetValue(LineageIds.Rerun(current.Job.JobId), out var rerun))
+            {
+                current = rerun;
+                continue;
             }
             var next = NextOf(current.Job.JobId, current.Output);
             if (!CarriesTheRunOn(current.Output) || !slots.TryGetValue(next, out var successor))

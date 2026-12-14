@@ -1511,7 +1511,7 @@ internal sealed class WorkerGroupService(
                                 _failureDetail[(job.JobId, job.Attempt)] = FailureDetail(cancelled);
                             }
                             outcome = operatorCancel
-                                ? new NodeEvent.ExecutionCancelled(job, "operator-cancel", _clock.GetUtcNow())
+                                ? new NodeEvent.ExecutionCancelled(job, NodeEvent.ExecutionCancelled.OperatorCancel, _clock.GetUtcNow())
                                 : shutdown
                                     ? null
                                     : new NodeEvent.ExecutionFailed(job, cancelled.Message, _clock.GetUtcNow());

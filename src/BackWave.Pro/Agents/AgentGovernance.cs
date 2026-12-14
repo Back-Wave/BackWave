@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Text;
 using System.Text.Json;
 using BackWave.Storage;
 
@@ -161,6 +162,46 @@ internal static class AgentGovernance
         ReasonCode = verdict.ReasonCode,
         ControlEpoch = epoch,
         Detail = Detail(verdict, bounds.MaxGovernanceDetailBytes),
+    };
+
+    /// <summary>
+    /// The <see cref="GovernanceRecordKind.RerunRequested"/> record of rerun slot <paramref name="rerun"/>, which
+    /// runs <paramref name="of"/> again, as <paramref name="actor"/> asked for <paramref name="reason"/>. Its related
+    /// id is <paramref name="of"/>, the target of the Core cancel record, and its outcome what the cancel did.
+    /// </summary>
+    public static GovernanceRecord RerunRequested(AgentSeed seed, Guid segment, Guid rerun, Guid of, string actor, string reason, string cancel)
+        => Rerun(seed, segment, rerun, of, GovernanceRecordKind.RerunRequested) with
+        {
+            ActorKind = GovernanceActorKind.Operator,
+            Actor = actor,
+            Outcome = cancel,
+            Detail = Encoding.UTF8.GetBytes(reason),
+        };
+
+    /// <summary>
+    /// The <see cref="GovernanceRecordKind.RerunResolved"/> record of rerun slot <paramref name="rerun"/>: how
+    /// <paramref name="of"/> ended, and whether the rerun runs its node again.
+    /// </summary>
+    public static GovernanceRecord RerunResolved(AgentSeed seed, Guid segment, Guid rerun, Guid of, RerunResolution resolution, bool ran)
+        => Rerun(seed, segment, rerun, of, GovernanceRecordKind.RerunResolved) with
+        {
+            ActorKind = GovernanceActorKind.System,
+            Outcome = resolution.ToString(),
+            ReasonCode = ran ? "ran" : "no-op",
+        };
+
+    private static GovernanceRecord Rerun(AgentSeed seed, Guid segment, Guid rerun, Guid of, GovernanceRecordKind kind) => new()
+    {
+        RecordId = GovernanceRecordIds.Derive(rerun, kind, 0),
+        Kind = kind,
+        RunId = seed.RunId,
+        SegmentId = segment,
+        ExecutionId = rerun,
+        RelatedId = of,
+        Subject = seed.Subject,
+        Agent = seed.Agent,
+        DefinitionVersion = seed.Version,
+        Deployment = seed.Deployment,
     };
 
     /// <summary>The <see cref="GovernanceRecordKind.Outcome"/> record of the allowed <paramref name="decision"/>, whose dispatch returned.</summary>

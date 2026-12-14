@@ -266,9 +266,10 @@ public sealed class AgentsBuilder
             ArgumentOutOfRangeException.ThrowIfGreaterThan(retention, MaxGovernanceAuditRetention, nameof(GovernanceAuditRetention));
         }
         AuditExport.Validate();
+        ArgumentOutOfRangeException.ThrowIfLessThan(MaxReruns, 1, nameof(MaxReruns));
         return new AgentCatalog(
             DeploymentId, Queue, _agents, SignalRetention, CheckSignal, Controls, GovernanceAuditRetention, [.. _exporters.Select(e => e.ExporterId)],
-            _governance.Build());
+            _governance.Build()) { MaxReruns = MaxReruns };
     }
 }
 

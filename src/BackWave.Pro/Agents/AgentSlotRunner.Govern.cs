@@ -24,7 +24,8 @@ internal sealed partial class AgentSlotRunner
     /// action that recorded no outcome gets an OutcomeUnknown record. A slot that waits for an approval takes
     /// the answer that a slot of the action took before and no decision turned away, or asks the signal inbox:
     /// it takes the answer, times out, or holds until the answer or the deadline. The proposal is parsed and
-    /// evaluated, with the answer and its approver, and the decision is recorded only while this attempt is
+    /// evaluated, with the answer and its approver and with a denial while a rerun of the proposing execution
+    /// is requested, and the decision is recorded only while this attempt is
     /// live, the controls it read are current, and no other action used its approval; when the controls moved,
     /// it reads them again and decides again, and when the approval was used, it decides again without it. An allowed effect is dispatched with the
     /// action's idempotency key, its Outcome record is written even when the attempt is cancelled by then, its
@@ -86,8 +87,9 @@ internal sealed partial class AgentSlotRunner
                 ? null
                 : registration!.Typed(Request(seed, context, govern, registration, parsed, now) with { Approver = approver }, parsed.Effect);
             var atDispatch = AgentControlRules.Decide(ControlPoint.Dispatch, subject, controls.Active);
+            var rerunRequested = await store.GetJobAsync(LineageIds.Rerun(govern.ActionId), cancellationToken).ConfigureAwait(false) is not null;
             var external = request is null || problem is not null ? ExternalResult.NotConfigured
-                : EffectRules.ControlDenials(atDispatch, registration!.Requires).Count > 0 ? new ExternalResult.NotAsked()
+                : rerunRequested || EffectRules.ControlDenials(atDispatch, registration!.Requires).Count > 0 ? new ExternalResult.NotAsked()
                 : await AskEngineAsync(slot.Services, request, cancellationToken).ConfigureAwait(false);
             verdict = EffectRules.Evaluate(new EffectEvaluation(
                 govern.Effect,
@@ -100,7 +102,8 @@ internal sealed partial class AgentSlotRunner
                 request is null ? [] : [.. catalog.Governance.Constraints.Select(c => new NamedCheck(c.Name, () => c.Check(request)))],
                 external,
                 actionHash,
-                approval));
+                approval,
+                rerunRequested));
             decision = AgentGovernance.EffectDecision(
                 seed, slot.WorkflowId, context.JobId, context.Attempt, govern.ActionId, govern.Effect, actionHash, controls.Epoch, verdict,
                 store.Bounds.MaxGovernanceDetailBytes);
