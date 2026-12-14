@@ -1,0 +1,115 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using BackWave.Storage;
+using DeterministicRandom = BackWave.Tests.Simulation.DeterministicRandom;
+
+namespace BackWave.Agents.Simulation.Plan;
+
+/// <summary>
+/// One simulation: the frozen <see cref="AgentScenario"/> and the Fault Map, the ordered faults and values the
+/// run consults. A replay of the same plan runs the same steps.
+/// </summary>
+internal sealed record AgentPlan(AgentScenario Scenario, IReadOnlyList<FaultEntry> FaultMap)
+{
+    private static readonly JsonSerializerOptions Json = new()
+    {
+        WriteIndented = true,
+        Converters = { new JsonStringEnumConverter() },
+    };
+
+    public string ToJson() => JsonSerializer.Serialize(this, Json);
+
+    public static AgentPlan FromJson(string json)
+        => JsonSerializer.Deserialize<AgentPlan>(json, Json) ?? throw new InvalidDataException("The plan JSON is empty.");
+}
+
+/// <summary>What a seed simulates: how many nodes, how many slots each runs at once, how long, and which runs.</summary>
+internal sealed record AgentScenario(ulong Seed, int Nodes, int PoolSize, TimeSpan Horizon, IReadOnlyList<RunStart> Runs)
+{
+    public static AgentScenario Generate(ulong seed)
+    {
+        var random = new DeterministicRandom(seed);
+        return new AgentScenario(
+            seed,
+            Nodes: 2 + random.Next(2),
+            PoolSize: 1 + random.Next(2),
+            Horizon: TimeSpan.FromMinutes(4),
+            Runs:
+            [
+                new RunStart(SimAgentKind.Loop, 3 + random.Next(3)),
+                new RunStart(SimAgentKind.FanOut, 2 + random.Next(2)),
+                new RunStart(SimAgentKind.CollectWithDeadline, 2),
+                new RunStart(SimAgentKind.CollectWithoutDeadline, 2),
+            ]);
+    }
+}
+
+/// <summary>A run the scenario starts. <paramref name="Size"/> is the loop's steps, the fan-out's branches, or the signals a collector wants.</summary>
+internal sealed record RunStart(SimAgentKind Agent, int Size);
+
+internal enum SimAgentKind
+{
+    Loop,
+    FanOut,
+    CollectWithDeadline,
+    CollectWithoutDeadline,
+}
+
+/// <summary>
+/// One entry of the Fault Map. Each has a stable key, so a replay finds the entry a consult asks for. A slot is
+/// named by its lineage path: the run index, then the label of each slot that appended it, for example
+/// <c>r0/next/next/branch:b</c>.
+/// </summary>
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "fault")]
+[JsonDerivedType(typeof(CrashFault), "crash")]
+[JsonDerivedType(typeof(CallFault), "call")]
+[JsonDerivedType(typeof(SignalFault), "signal")]
+[JsonDerivedType(typeof(ControlFault), "control")]
+[JsonDerivedType(typeof(RestartFault), "restart")]
+internal abstract record FaultEntry
+{
+    [JsonIgnore]
+    public abstract string Key { get; }
+}
+
+/// <summary>
+/// Stops the process that runs attempt <paramref name="Attempt"/> of the slot at <paramref name="Path"/> when
+/// it reaches <paramref name="Point"/>. A zombie resumes after <paramref name="ResumeAfter"/>. A killed node
+/// restarts as a new process after it, or, when it is null, only at a restart or in the settle phase.
+/// </summary>
+internal sealed record CrashFault(string Path, int Attempt, FaultPoint Point, CrashKind Crash, TimeSpan? ResumeAfter) : FaultEntry
+{
+    public override string Key => KeyOf(Path, Attempt, Point);
+
+    public static string KeyOf(string path, int attempt, FaultPoint point) => $"crash {path} a{attempt} {point}";
+}
+
+/// <summary>Scripted call <paramref name="Index"/> of an attempt answers <paramref name="Value"/> after <paramref name="Latency"/>.</summary>
+internal sealed record CallFault(string Path, int Attempt, int Index, int Value, TimeSpan Latency) : FaultEntry
+{
+    public override string Key => KeyOf(Path, Attempt, Index);
+
+    public static string KeyOf(string path, int attempt, int index) => $"call {path} a{attempt} #{index}";
+}
+
+/// <summary>A client posts a signal to run <paramref name="Run"/> at <paramref name="At"/> after the start.</summary>
+internal sealed record SignalFault(TimeSpan At, int Run, string DedupeKey, string Payload) : FaultEntry
+{
+    public override string Key => $"signal r{Run} {DedupeKey} @{At.Ticks}";
+}
+
+/// <summary>
+/// An operator applies <paramref name="Verb"/> to run <paramref name="Run"/> at <paramref name="At"/> after the
+/// start, and lifts or releases it <paramref name="EndAfter"/> later, or in the settle phase when it is null.
+/// A cancel is never lifted.
+/// </summary>
+internal sealed record ControlFault(TimeSpan At, int Run, ControlVerb Verb, TimeSpan? EndAfter) : FaultEntry
+{
+    public override string Key => $"control r{Run} {Verb} @{At.Ticks}";
+}
+
+/// <summary>Node <paramref name="Node"/> starts again as a new process at <paramref name="At"/> after the start, if it is dead.</summary>
+internal sealed record RestartFault(TimeSpan At, int Node) : FaultEntry
+{
+    public override string Key => $"restart n{Node} @{At.Ticks}";
+}

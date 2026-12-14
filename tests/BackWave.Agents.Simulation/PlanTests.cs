@@ -1,0 +1,60 @@
+using BackWave.Agents.Simulation.Plan;
+using BackWave.Storage;
+
+namespace BackWave.Agents.Simulation;
+
+public sealed class PlanTests
+{
+    [Fact]
+    public void APlan_ReadsBackFromItsJson_WithEveryKindOfEntry()
+    {
+        var plan = new AgentPlan(
+            AgentScenario.Generate(7),
+            [
+                new CrashFault("r0/next", 1, FaultPoint.AfterCall, CrashKind.Zombie, TimeSpan.FromSeconds(40)),
+                new CrashFault("r1/next/branch:a", 2, FaultPoint.OutcomeAckLost, CrashKind.Kill, null),
+                new CallFault("r0", 1, 0, 4, TimeSpan.FromSeconds(3)),
+                new SignalFault(TimeSpan.FromSeconds(70), 2, "r2-k0", "r2-k0"),
+                new ControlFault(TimeSpan.FromSeconds(90), 0, ControlVerb.Quarantine, TimeSpan.FromSeconds(30)),
+                new RestartFault(TimeSpan.FromSeconds(100), 1),
+            ]);
+
+        var json = plan.ToJson();
+        var read = AgentPlan.FromJson(json);
+
+        Assert.Equal(plan.Scenario.Runs, read.Scenario.Runs);
+        Assert.Equal(plan.FaultMap, read.FaultMap);
+        Assert.Equal(json, read.ToJson());
+    }
+
+    [Fact]
+    public void TheMinimizer_FindsTheTwoEntriesThatTogetherReproduce()
+    {
+        var entries = Enumerable.Range(0, 20).ToList();
+
+        var minimal = Minimizer.Minimize(entries, candidate => candidate.Contains(3) && candidate.Contains(17), budget: 200);
+
+        Assert.Equal([3, 17], minimal);
+    }
+
+    [Fact]
+    public void TheMinimizer_ReturnsTheInputWhenNoSmallerListReproduces()
+    {
+        var entries = Enumerable.Range(0, 6).ToList();
+
+        var minimal = Minimizer.Minimize(entries, candidate => candidate.Count == entries.Count, budget: 200);
+
+        Assert.Equal(entries, minimal);
+    }
+
+    [Fact]
+    public void TheMinimizer_TriesNoMoreCandidatesThanItsBudget()
+    {
+        var tries = 0;
+
+        var minimal = Minimizer.Minimize(Enumerable.Range(0, 64).ToList(), candidate => { tries++; return candidate.Contains(5); }, budget: 4);
+
+        Assert.Equal(4, tries);
+        Assert.Contains(5, minimal);
+    }
+}
