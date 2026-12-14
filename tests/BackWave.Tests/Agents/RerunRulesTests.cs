@@ -73,7 +73,17 @@ public sealed class RerunRulesTests
         string because, JobRecord target, string work, AgentControlMode mode, int lineage, AgentRerunOutcome expected)
     {
         var atRequest = mode == AgentControlMode.Proceed ? Proceed : new AgentControlDecision(mode, [], [$"{mode} run"]);
-        Assert.True(expected == RerunRules.Decide(target, Works[work], atRequest, lineage, maxReruns: 3), because);
+        Assert.True(expected == RerunRules.Decide(target, inClosedSegment: false, Works[work], atRequest, lineage, maxReruns: 3), because);
+    }
+
+    [Theory]
+    [MemberData(nameof(Requests))]
+    public void ARerunRequestForASlotInAClosedSegment_IsRefusedBeforeEveryOtherRule(
+        string because, JobRecord target, string work, AgentControlMode mode, int lineage, AgentRerunOutcome _)
+    {
+        var atRequest = mode == AgentControlMode.Proceed ? Proceed : new AgentControlDecision(mode, [], [$"{mode} run"]);
+        Assert.True(
+            AgentRerunOutcome.SegmentClosed == RerunRules.Decide(target, inClosedSegment: true, Works[work], atRequest, lineage, maxReruns: 3), because);
     }
 
     public static TheoryData<JobRecord, RerunResolution, bool> Ends => new()

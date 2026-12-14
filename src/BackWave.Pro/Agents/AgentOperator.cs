@@ -184,7 +184,8 @@ public sealed class AgentOperator
     /// lifted hold never sends the effect. Every execution control on the execution applies to its rerun too, as
     /// <see cref="AgentControlScope.Execution"/> says: a cancel or a revoke of an ended execution does not reach a
     /// rerun that the run reaches only past a delay or a signal wait after it, and a drain, a disable, or a
-    /// quarantine does. A cancel, a quarantine, or a drain that covers the node refuses the request and changes
+    /// quarantine does. An execution in a segment the run rolled over from is refused, as
+    /// <see cref="AgentRerunOutcome.SegmentClosed"/>. A cancel, a quarantine, or a drain that covers the node refuses the request and changes
     /// nothing; under a disable the rerun holds, and under a revoke it runs as any node start does. Each operator's request and the
     /// resolution each write a governance record. Asking again returns the same result and appends nothing.
     /// </summary>
@@ -282,7 +283,8 @@ public sealed class AgentOperator
         var atRequest = AgentControlRules.Decide(
             ControlPoint.NodeStart, AgentRuns.Subject(seed, rerunId, lineage with { Executions = new HashSet<Guid>(lineage.Executions) { rerunId } }), controls.Active);
         var now = _clock.GetUtcNow();
-        switch (RerunRules.Decide(target, work, atRequest, lineage.Reruns, _catalog.MaxReruns))
+        var inClosedSegment = workflowId != await RunSegments.CurrentAsync(_store, seed.RunId, cancellationToken).ConfigureAwait(false);
+        switch (RerunRules.Decide(target, inClosedSegment, work, atRequest, lineage.Reruns, _catalog.MaxReruns))
         {
             case AgentRerunOutcome.EndedFirst:
                 await _audit.AppendGovernanceRecordsAsync(
@@ -358,6 +360,7 @@ public sealed class AgentOperator
         AgentRerunOutcome.Cancelled => "The execution was cancelled, so its run is cancelled.",
         AgentRerunOutcome.NotStarted => "The execution has not run yet.",
         AgentRerunOutcome.NotRerunnable => "The execution is a fan-out branch, a waiting slot, a start slot, or a pass-through slot, which a rerun cannot repeat.",
+        AgentRerunOutcome.SegmentClosed => "The execution is in a segment the run rolled over from, and the run goes on in a later one.",
         _ => "Its lineage reached the rerun limit, AgentsBuilder.MaxReruns.",
     };
 

@@ -97,13 +97,15 @@ internal static class RerunRules
     /// <summary>
     /// What a rerun request for <paramref name="target"/>, which does <paramref name="work"/>, does under the
     /// controls as they decide at the node start of its rerun slot, when its lineage was rerun <paramref name="lineage"/> times.
-    /// The first that applies wins: a succeeded execution ended first; a cancelled one, or a cancel of the run,
-    /// refuses; so do a quarantine and a drain; a slot that has not run has nothing to rerun; only a node or a
-    /// governed step reruns; and the cap refuses.
+    /// The first that applies wins: a target in a segment the run rolled over from refuses; a succeeded execution
+    /// ended first; a cancelled one, or a cancel of the run, refuses; so do a quarantine and a drain; a slot that
+    /// has not run has nothing to rerun; only a node or a governed step reruns; and the cap refuses.
     /// </summary>
-    public static AgentRerunOutcome Decide(JobRecord target, SlotWork work, AgentControlDecision atRequest, int lineage, int maxReruns)
+    public static AgentRerunOutcome Decide(
+        JobRecord target, bool inClosedSegment, SlotWork work, AgentControlDecision atRequest, int lineage, int maxReruns)
         => (target, atRequest.Mode) switch
         {
+            _ when inClosedSegment => AgentRerunOutcome.SegmentClosed,
             ({ State: JobState.Succeeded }, _) => AgentRerunOutcome.EndedFirst,
             ({ State: JobState.Cancelled }, _) or (_, AgentControlMode.Cancel) => AgentRerunOutcome.Cancelled,
             (_, AgentControlMode.Quarantine) => AgentRerunOutcome.Quarantined,
