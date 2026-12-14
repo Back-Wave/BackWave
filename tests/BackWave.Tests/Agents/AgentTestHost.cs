@@ -57,6 +57,7 @@ internal sealed class AgentTestHost
                 .Add<WardAgent>(o => Configure<WardAgent>(o.Json(ChildTestJson.Default)))
                 .Add<RerunAgent>(o => Configure<RerunAgent>(o.Json(AgentTestJson.Default)))
                 .Add<RerunGuardianAgent>(o => Configure<RerunGuardianAgent>(o.Json(AgentTestJson.Default)))
+                .Add<RerunSpawnerAgent>(o => Configure<RerunSpawnerAgent>(o.Json(AgentTestJson.Default)))
                 .UseGovernance(governance ?? DefaultGovernance);
 
             void Configure<TAgent>(AgentOptions options) => agentOptions?.Invoke(typeof(TAgent), options);

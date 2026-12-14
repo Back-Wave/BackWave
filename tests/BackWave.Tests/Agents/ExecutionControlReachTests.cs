@@ -17,6 +17,7 @@ public enum Relation
     SlotAfterARerunOfAHeldSuccessor,
     JoinOfAFanOut,
     RerunInAChildOfTheStartSlot,
+    ChildOfARerunsStartSlot,
 }
 
 public sealed class ExecutionControlReachTests
@@ -30,7 +31,7 @@ public sealed class ExecutionControlReachTests
         {
             foreach (var relation in Enum.GetValues<Relation>()
                          .Where(r => r != Relation.PassedThrough || verb is not (ControlVerb.Cancel or ControlVerb.Revoke))
-                         .Where(r => r != Relation.RerunInAChildOfTheStartSlot || verb != ControlVerb.Drain))
+                         .Where(r => r is not (Relation.RerunInAChildOfTheStartSlot or Relation.ChildOfARerunsStartSlot) || verb != ControlVerb.Drain))
             {
                 rows.Add(verb, relation);
             }
@@ -193,6 +194,23 @@ public sealed class ExecutionControlReachTests
                 var rerun = await RerunAsync(host, childRoot);
                 await apply(start);
                 return (childRun, rerun);
+            }
+            case Relation.ChildOfARerunsStartSlot:
+            {
+                host.Gate.HonorTheToken().Proceed().ReleaseOrHonorTheToken();
+                var parentRun = await host.Agents.StartAsync<RerunSpawnerAgent, RerunState>(new RerunState(0));
+                var root = Assert.Single(await host.SlotsAsync(parentRun)).JobId;
+                await host.Harness.RunDueAsync();
+                var rerun = await RerunAsync(host, root);
+                await host.DrainAsync();
+                var childRun = ChildReports.ChildRunId(Next(rerun));
+                Assert.Equal(childRun, (await host.Agents.GetRunAsync(parentRun))!.Wait?.ChildRunId);
+                var childRoot = Assert.Single(await host.SlotsAsync(childRun)).JobId;
+                Assert.Equal(JobState.Leased, (await JobAsync(host, childRoot)).State);
+                await apply(root);
+                await host.Harness.RunDueAsync();
+                await ReleaseAsync(host, childRoot);
+                return (childRun, Next(childRoot));
             }
             default:
                 throw new ArgumentOutOfRangeException(nameof(relation), relation, null);

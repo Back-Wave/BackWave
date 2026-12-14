@@ -135,6 +135,26 @@ public partial class RerunGuardianAgent(NodeLog log)
     }
 }
 
+/// <summary>Waits on the gate, then starts one <see cref="RerunAgent"/> child run from the same state, and completes once it ends.</summary>
+[Agent("rerun-spawner", Requires = ["payments.refund"])]
+public partial class RerunSpawnerAgent(NodeLog log, RerunGate gate)
+{
+    [AgentNode(Start = true)]
+    public async Task<NodeResult<RerunState>> Start(RerunState state, AgentContext context)
+    {
+        log.Ran(context);
+        await gate.EnterAsync(context.CancellationToken);
+        return StartChild<RerunAgent, RerunState>(state, state, then: Next.Merge);
+    }
+
+    [AgentNode]
+    public NodeResult<RerunState> Merge(RerunState state, AgentContext context)
+    {
+        log.Ran(context);
+        return Complete(state);
+    }
+}
+
 /// <summary>Every store surface the agent operator uses, so that one proxy can stand in for the store.</summary>
 public interface IAgentStoreSurface : IJobStore, IStateBlobStore, IRunIndexStore, ISignalInboxStore, IAgentControlStore, IGovernanceAuditStore, IBudgetStore;
 
