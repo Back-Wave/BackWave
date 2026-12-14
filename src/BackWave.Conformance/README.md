@@ -40,6 +40,14 @@ need one are gated on that declaration:
 
 Each `ConformanceCapabilities` flag documents the hook it pairs with and what implementing it proves.
 
+`SerializedWriters` is the one flag that changes how clauses run rather than which run. Declare it
+when your store makes every write wait while another transaction that wrote is open, as SQLite's
+`BEGIN IMMEDIATE` does. The two governance audit commit horizon clauses then start a later write
+while the caller transaction is open and fail if it returns within 1 s, so a store that commits
+past an open write cannot declare it to pass. Without the declaration, a store whose later write
+waits for the open transaction, or throws because it cannot wait, fails those clauses with a line
+that names `SerializedWriters`.
+
 ## Notes
 
 - Brings xUnit with it, so reference it from a test project.

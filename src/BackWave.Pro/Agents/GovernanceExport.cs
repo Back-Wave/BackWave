@@ -87,7 +87,7 @@ internal sealed record RegisteredExporter(string ExporterId, Type ExporterType, 
 /// a batch under the exporter's lease, send it in a new DI scope within the timeout, and report it. A batch
 /// that fails is not reported, so the cursor holds and the next claim sends it again. An exporter has at most
 /// one send that outlived its timeout, and the loop claims nothing for it until that send returns. A poll that finds
-/// that send still running logs, once for the send, that the sink ignores its token.
+/// that send still running logs, once for the send, that it has not returned one poll after its token was cancelled.
 /// </summary>
 internal sealed class GovernanceExportService(
     IGovernanceAuditStore audit, IServiceScopeFactory scopes, IReadOnlyList<RegisteredExporter> exporters, GovernanceExportOptions options,
@@ -123,7 +123,7 @@ internal sealed class GovernanceExportService(
             }
             else if (!stillRunsLogged)
             {
-                AgentLog.AuditExportStillRuns(logger, exporter.ExporterId);
+                AgentLog.AuditExportStillRuns(logger, exporter.ExporterId, options.PollInterval);
                 stillRunsLogged = true;
             }
             if (!again)

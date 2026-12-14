@@ -33,6 +33,6 @@ internal static partial class AgentLog
     internal static partial void DispatchSweepFailed(ILogger logger, Exception exception);
 
     [LoggerMessage(EventId = 3122, Level = LogLevel.Error,
-        Message = "Governance audit exporter {ExporterId} ignores its cancellation token: a batch it timed out on still runs. The pump claims no batch for it until that send returns, so its lease lapses and another process can take it over.")]
-    internal static partial void AuditExportStillRuns(ILogger logger, string exporterId);
+        Message = "Governance audit exporter {ExporterId} has not returned {PollInterval} after its cancellation token was cancelled. The pump claims no batch for it until it returns, and its lease lapses if it keeps running.")]
+    internal static partial void AuditExportStillRuns(ILogger logger, string exporterId, TimeSpan pollInterval);
 }
