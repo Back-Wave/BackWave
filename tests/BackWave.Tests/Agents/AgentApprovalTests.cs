@@ -160,7 +160,8 @@ public sealed class AgentApprovalTests
         var second = await PendingAsync(host, runId);
         Assert.NotEqual(first.ActionId, second.ActionId);
         Assert.NotEqual(first.ActionHash, second.ActionHash);
-        Assert.Equal(AgentApprovalResult.NotPending, await host.Agents.ApproveAsync(runId, first.ActionHash, "bob"));
+        Assert.Equal(AgentApprovalResult.AlreadyPresent, await host.Agents.ApproveAsync(runId, first.ActionHash, "bob"));
+        Assert.Equal(AgentApprovalResult.TooLate, await host.Agents.ApproveAsync(runId, first.ActionHash, "carol"));
         await host.DrainAsync();
         AssertSamePending(second, await PendingAsync(host, runId));
         Assert.Single(host.Ledger.Calls);

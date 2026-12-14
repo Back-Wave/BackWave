@@ -304,19 +304,67 @@ public sealed class ApprovalRulesTests
     };
 
     [Fact]
-    public void AnApprovalIsPending_UntilItsActionIsAllowedOrDenied()
+    public void AnApprovalWaits_UntilItsActionIsAllowedOrDenied()
     {
         var other = Guid.NewGuid();
         var request = Decision(Action, GovernanceDecision.RequireApproval, Hash);
+        var waiting = new ApprovalStage.Waiting(request);
 
-        Assert.Equal(request, Approvals.Pending([request], Hash));
-        Assert.Equal(request, Approvals.Pending([request, Decision(other, GovernanceDecision.Allow, new string('b', 64))], Hash));
-        Assert.Equal(request, Approvals.Pending([Decision(Action, GovernanceDecision.Held, Hash), request], Hash));
-        Assert.Equal(request, Approvals.Pending([request, Decision(Action, GovernanceDecision.Held, Hash)], Hash));
-        Assert.Null(Approvals.Pending([request], new string('b', 64)));
-        Assert.Null(Approvals.Pending([Decision(Action, GovernanceDecision.Allow, Hash)], Hash));
-        Assert.Null(Approvals.Pending([request, Decision(Action, GovernanceDecision.Allow, Hash)], Hash));
-        Assert.Null(Approvals.Pending([request, Decision(Action, GovernanceDecision.Deny, Hash)], Hash));
+        Assert.Equal(waiting, Approvals.StageOf([request], Hash));
+        Assert.Equal(waiting, Approvals.StageOf([request, Decision(other, GovernanceDecision.Allow, new string('b', 64))], Hash));
+        Assert.Equal(waiting, Approvals.StageOf([Decision(Action, GovernanceDecision.Held, Hash), request], Hash));
+        Assert.Equal(waiting, Approvals.StageOf([request, Decision(Action, GovernanceDecision.Held, Hash)], Hash));
+        Assert.IsType<ApprovalStage.NotAsked>(Approvals.StageOf([request], new string('b', 64)));
+        Assert.IsType<ApprovalStage.NotAsked>(Approvals.StageOf([Decision(Action, GovernanceDecision.Allow, Hash)], Hash));
+        Assert.IsType<ApprovalStage.Decided>(Approvals.StageOf([request, Decision(Action, GovernanceDecision.Allow, Hash)], Hash));
+        Assert.IsType<ApprovalStage.Decided>(Approvals.StageOf([request, Decision(Action, GovernanceDecision.Deny, Hash)], Hash));
+    }
+
+    private static readonly DateTimeOffset Deadline = DateTimeOffset.UnixEpoch.AddDays(7);
+
+    public static TheoryData<string, AgentApprovalResult?> SettledRows => new()
+    {
+        { "waiting, before the deadline", null },
+        { "waiting, at the deadline", null },
+        { "waiting, past the deadline", AgentApprovalResult.TooLate },
+        { "waiting, past the deadline, with an earlier answer by it", null },
+        { "waiting, past the deadline, with an earlier answer after it", AgentApprovalResult.TooLate },
+        { "waiting, past the deadline, with an earlier answer that expired", AgentApprovalResult.TooLate },
+        { "decided", AgentApprovalResult.TooLate },
+        { "decided, with the same answer taken", AgentApprovalResult.AlreadyPresent },
+        { "decided, with another answer taken", AgentApprovalResult.Conflict },
+        { "waiting, with the same answer taken", AgentApprovalResult.AlreadyPresent },
+        { "never asked", AgentApprovalResult.NotPending },
+    };
+
+    [Theory]
+    [MemberData(nameof(SettledRows))]
+    public void AnAnswer_IsTooLateOnceTheWaitEnded_UnlessTheApproversEarlierAnswerCounts(string row, AgentApprovalResult? expected)
+    {
+        var waiting = new ApprovalStage.Waiting(Decision(Action, GovernanceDecision.RequireApproval, Hash));
+        var approve = Approvals.Answer(approved: true, "bob", reason: null, approverChecked: true);
+        var reject = Approvals.Answer(approved: false, "bob", "no", approverChecked: true);
+        var key = Approvals.WaitKey(Hash);
+        InboxSignal Earlier(byte[] payload, DateTimeOffset receivedAt, Guid? consumedBy = null, DateTimeOffset? expiresAt = null)
+            => Signal(key, payload, consumedBy) with { ReceivedAt = receivedAt, ExpiresAt = expiresAt };
+        var late = Deadline.AddTicks(1);
+        var (stage, now, earlier) = row switch
+        {
+            "waiting, before the deadline" => ((ApprovalStage)waiting, Deadline.AddTicks(-1), (InboxSignal?)null),
+            "waiting, at the deadline" => (waiting, Deadline, null),
+            "waiting, past the deadline" => (waiting, late, null),
+            "waiting, past the deadline, with an earlier answer by it" => (waiting, late, Earlier(approve, Deadline)),
+            "waiting, past the deadline, with an earlier answer after it" => (waiting, late, Earlier(approve, late)),
+            "waiting, past the deadline, with an earlier answer that expired" => (waiting, late, Earlier(approve, Deadline, expiresAt: late)),
+            "decided" => (new ApprovalStage.Decided(), Deadline.AddDays(-1), null),
+            "decided, with the same answer taken" => (new ApprovalStage.Decided(), late, Earlier(approve, Deadline, Guid.NewGuid())),
+            "decided, with another answer taken" => (new ApprovalStage.Decided(), late, Earlier(reject, Deadline, Guid.NewGuid())),
+            "waiting, with the same answer taken" => (waiting, Deadline.AddDays(-1), Earlier(approve, Deadline.AddDays(-2), Guid.NewGuid())),
+            "never asked" => (new ApprovalStage.NotAsked(), Deadline.AddDays(-1), null),
+            _ => throw new ArgumentOutOfRangeException(nameof(row)),
+        };
+
+        Assert.Equal(expected, Approvals.Settled(stage, stage is ApprovalStage.Waiting ? Deadline : null, now, earlier, approved: true, reason: null));
     }
 
     private static InboxSignal Signal(string waitKey, byte[] payload, Guid? consumedBy, SignalDisposition? disposition = SignalDisposition.Consumed) => new()

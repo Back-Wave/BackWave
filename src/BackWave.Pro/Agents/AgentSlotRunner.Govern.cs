@@ -33,7 +33,8 @@ internal sealed partial class AgentSlotRunner
     /// was allowed to dispatch it. A held effect pauses the run, so the lift runs this step again. An effect
     /// that requires an approval hands the wait to its successor, with the deadline counted from the first
     /// decision that asked; when it turned an answer away, the decision names it and the wait goes on to the
-    /// same deadline. Every case but the hold appends the due-now successor.
+    /// same deadline. An Allow or a Deny after a wait ends it for good, so the answers to the approval that no
+    /// slot took expire then. Every case but the hold appends the due-now successor.
     /// <para>
     /// An allowed effect that spends reserves its bound on every budget the run draws on, in the transaction that
     /// records the Allow, so a retry reserves again for its own attempt and a dead attempt's reservation is
@@ -167,6 +168,12 @@ internal sealed partial class AgentSlotRunner
                     $"Agent run {seed.RunId}: the controls moved under {MaxDecisions} or more decisions of governed slot {context.JobId}; the attempt is retried.");
             }
             controls = await AgentControlSnapshot.For((IAgentControlStore)store).ReadAsync(clock, fresh: true, cancellationToken).ConfigureAwait(false);
+        }
+
+        if (govern.Approval is { } asked && Approvals.EndsTheWait(verdict.Decision))
+        {
+            await ((ISignalInboxStore)store).ExpireSignalsAsync(seed.RunId, Approvals.WaitKey(asked.ActionHash), clock.GetUtcNow(), cancellationToken: cancellationToken)
+                .ConfigureAwait(false);
         }
 
         SlotOutput output;
