@@ -274,6 +274,42 @@ public sealed class AgentEffectTests
     }
 
     [Fact]
+    public async Task AZombieThatReadsTheRetrysAllow_WhileTheRetryDispatches_RecordsNoOutcomeUnknownForIt()
+    {
+        var host = new AgentTestHost();
+        var runId = await host.Agents.StartAsync<RefundAgent, RefundState>(Refund40);
+        await RunWithOutcomeAsync(host, "propose-worker");
+        var dispatching = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var zombieDone = new ManualResetEventSlim();
+        host.Ledger.AfterRefund = () =>
+        {
+            dispatching.SetResult();
+            zombieDone.Wait();
+        };
+        Task<OrphanAttempt>? retry = null;
+
+        var zombie = await Record.ExceptionAsync(() => host.RunAttemptWithoutOutcomeAsync("zombie", afterClaim: async slot =>
+        {
+            var lapsed = host.Harness.Now + AgentTestHost.LeaseDuration + TimeSpan.FromMinutes(1);
+            await host.Harness.Store.ExpireLeasesAsync(lapsed, 1, ["default"], Core.RetryPolicy.Default.ToDisposition());
+            var retryAt = (await host.Harness.Store.GetJobAsync(slot.JobId))!.DueTime;
+            retry = Task.Run(() => host.RunAttemptWithoutOutcomeAsync("retry-worker", new ManualClock { Now = retryAt }, claimAt: retryAt));
+            await dispatching.Task;
+        }));
+        zombieDone.Set();
+        var live = await retry!;
+        Assert.Equal(OutcomeResult.Applied, await host.Harness.Store.ReportOutcomeAsync(
+            live.Job.JobId, live.WorkerId, live.Job.Attempt, new JobOutcome.Success(), live.Job.DueTime, output: live.Output));
+
+        Assert.Contains("not live", Assert.IsType<InvalidOperationException>(zombie).Message);
+        var records = (await RecordsAsync(host, runId)).Where(r => r.Kind != GovernanceRecordKind.RunStarted).ToList();
+        Assert.Equal(
+            [(GovernanceRecordKind.EffectDecision, 2), (GovernanceRecordKind.Outcome, 2)],
+            records.Select(r => (r.Kind, r.Attempt!.Value)));
+        Assert.Equal(2, Assert.Single(host.Ledger.Calls).Attempt);
+    }
+
+    [Fact]
     public async Task AKillAfterDispatch_RecordsOutcomeUnknown_AndTheRetryDispatchesAgainWithTheSameKey()
     {
         var host = new AgentTestHost();
