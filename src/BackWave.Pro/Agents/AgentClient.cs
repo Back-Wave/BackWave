@@ -297,6 +297,7 @@ public enum AgentWaitReason
 
     /// <summary>A governed effect waits for a person to approve it, as <see cref="AgentWait.Approval"/> shows.</summary>
     Approval,
+
     /// <summary>
     /// A budget had too little left for the run's next governed effect. Raising it with
     /// <see cref="AgentOperator.SetBudgetAsync"/> resumes the run, which tries the effect again; a cancel ends it.

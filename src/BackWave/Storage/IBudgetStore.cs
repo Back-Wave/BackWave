@@ -121,8 +121,9 @@ public interface IBudgetStore
     /// <param name="cancellationToken">Cancels the request.</param>
     /// <returns>
     /// <see cref="BudgetSetResult.Created"/>, <see cref="BudgetSetResult.Changed"/>, or
-    /// <see cref="BudgetSetResult.Unchanged"/> when the budget has these terms already; or
-    /// <see cref="BudgetSetResult.Conflict"/> when it counts another unit or names another workflow, which changes nothing.
+    /// <see cref="BudgetSetResult.Unchanged"/> when the budget has these terms already; or, changing nothing,
+    /// <see cref="BudgetSetResult.NotFound"/> when the terms name a workflow that does not exist, or
+    /// <see cref="BudgetSetResult.Conflict"/> when it counts another unit or names another workflow.
     /// </returns>
     /// <exception cref="ArgumentException">
     /// The terms are not valid (see <see cref="NewBudget"/>), or <paramref name="transaction"/> is not a transaction of this store.
