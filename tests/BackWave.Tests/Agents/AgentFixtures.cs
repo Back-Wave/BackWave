@@ -212,6 +212,31 @@ public partial class MisroutedFanOutAgent(NodeLog log)
     public NodeResult<RouteState> Leaf(RouteState state) => Complete(state);
 }
 
+/// <summary>Returns the invalid result the state's path names, or throws the node's own ArgumentException for "own".</summary>
+[Agent("invalid-result")]
+public partial class InvalidResultAgent(NodeLog log)
+{
+    [AgentNode(Start = true)]
+    public NodeResult<RouteState> Decide(RouteState state, AgentContext context)
+    {
+        log.Ran(context);
+        return state.Path switch
+        {
+            "delay-to-complete" => Delay(TimeSpan.FromMinutes(1), Complete(state)),
+            "delay-until-to-fail" => Delay(DateTimeOffset.UnixEpoch, Fail("no")),
+            "join-at-complete" => FanOut(Complete(state), ("a", Next.Leaf(state))),
+            "negative-delay" => Delay(TimeSpan.FromSeconds(-1), Next.Leaf(state)),
+            "negative-timeout" => Suspend.For<Approve>(state, TimeSpan.FromSeconds(-1)),
+            "null" => null!,
+            "nowhere" => new NodeResult<RouteState>.Continue("Nowhere", state),
+            _ => throw new ArgumentException("the input is bad", nameof(state)),
+        };
+    }
+
+    [AgentNode]
+    public NodeResult<RouteState> Leaf(RouteState state) => Complete(state);
+}
+
 /// <summary>Searches three sources in parallel, one of which always throws, and merges what each branch reports.</summary>
 [Agent("survey")]
 public partial class SurveyAgent(NodeLog log)
