@@ -100,6 +100,61 @@ public sealed class AgentHoldTests
         Assert.Equal(ThreeTicks, host.Log.Notes);
     }
 
+    [Theory]
+    [InlineData(ControlVerb.Disable)]
+    [InlineData(ControlVerb.Quarantine)]
+    public async Task AHoldOnARetry_KeepsTheSuccessorAnEarlierAttemptAppendedWaiting_AndTheLiftResumesTheRunOnce(ControlVerb verb)
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<TickerAgent, TickState>(new TickState(0, 2));
+        var killed = await host.RunAttemptWithoutOutcomeAsync("w1");
+        var control = await host.Operator.ApplyControlAsync(Control(verb, AgentControlScope.Run(runId)));
+
+        await host.DrainAsync();
+
+        var slots = await host.SlotsAsync(runId);
+        Assert.Equal(2, slots.Count);
+        var successor = Assert.Single(slots, s => s.JobId != killed.Job.JobId);
+        Assert.Equal((JobState.Scheduled, 0), (successor.State, successor.Attempt));
+        Assert.Equal(successor.JobId, Assert.Single(await host.Harness.Store.ListHoldsAsync(runId)).SuccessorJobId);
+        Assert.Equal(verb == ControlVerb.Disable ? AgentWaitReason.Paused : AgentWaitReason.Quarantined, (await host.Agents.GetRunAsync(runId))!.Wait!.Reason);
+        Assert.Equal(["tick 0"], host.Log.Notes);
+
+        var ended = verb == ControlVerb.Disable
+            ? await host.Operator.LiftControlAsync(control.ControlId, "bob")
+            : await host.Operator.ReleaseQuarantineAsync(control.ControlId, "carol");
+        Assert.Equal(ControlLiftResult.Lifted, ended);
+        await host.DrainAsync();
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Completed, run.Status);
+        Assert.Equal(["Tick", "Tick", "Tick"], run.History.Select(h => h.Node));
+        Assert.Equal(["tick 0", .. ThreeTicks], host.Log.Notes);
+    }
+
+    [Fact]
+    public async Task AHoldOnARetryOfAForkThatAppendedItsBranches_FailsNoBranch_AndTheLiftForksTheRunOnce()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<SurveyAgent, SurveyState>(new SurveyState("", []));
+        await ReportSuccessAsync(host, await host.RunAttemptWithoutOutcomeAsync("w1"));
+        await host.RunAttemptWithoutOutcomeAsync("w2");
+        var disable = await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Run(runId)));
+
+        await host.DrainAsync();
+
+        Assert.DoesNotContain(await host.SlotsAsync(runId), s => s.State == JobState.DeadLettered);
+        Assert.Single(await host.Harness.Store.ListHoldsAsync(runId));
+        Assert.Equal(new AgentWait(AgentWaitReason.Paused, null), (await host.Agents.GetRunAsync(runId))!.Wait);
+
+        await host.Operator.LiftControlAsync(disable.ControlId, "bob");
+        await host.DrainAsync();
+
+        Assert.Equal(AgentRunStatus.Completed, (await host.Agents.GetRunAsync(runId))!.Status);
+        Assert.Equal(2, host.Log.Runs.Count(r => r.Node == "Search"));
+        Assert.Single(host.Log.Runs, r => r.Node == "Merge");
+    }
+
     [Fact]
     public async Task AWakeThatFindsTheRunStillHeld_HoldsItAgainWithOneMoreSlot_AndNothingElse()
     {
