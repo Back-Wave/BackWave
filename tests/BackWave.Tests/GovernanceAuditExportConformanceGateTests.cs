@@ -26,6 +26,11 @@ public sealed class GovernanceAuditExportConformanceGateTests
         MovesTheCursorBack,
         PurgesPastTheExporterCursor,
         KeepsARemovedExporter,
+        AcceptsTheHoldersReportPastItsExpiry,
+        KeepsTheLeaseWhenTheHolderClaimsAgain,
+        AcceptsALeaseThatIsNotPositive,
+        TruncatesAnOverlongExporterId,
+        ListsExportersIgnoringCase,
     }
 
     private static readonly Dictionary<string, Func<ConformanceSuite, Task>> Clauses = new()
@@ -48,6 +53,11 @@ public sealed class GovernanceAuditExportConformanceGateTests
         { Fault.MovesTheCursorBack, "held batch" },
         { Fault.PurgesPastTheExporterCursor, "purge floor" },
         { Fault.KeepsARemovedExporter, "purge floor" },
+        { Fault.AcceptsTheHoldersReportPastItsExpiry, "lease" },
+        { Fault.KeepsTheLeaseWhenTheHolderClaimsAgain, "lease" },
+        { Fault.AcceptsALeaseThatIsNotPositive, "lease" },
+        { Fault.TruncatesAnOverlongExporterId, "held batch" },
+        { Fault.ListsExportersIgnoringCase, "held batch" },
     };
 
     public static TheoryData<string> EveryClause => [.. Clauses.Keys];
@@ -110,11 +120,17 @@ public sealed class GovernanceAuditExportConformanceGateTests
         public async ValueTask<GovernanceExportClaim> ClaimGovernanceExportAsync(
             GovernanceExportClaimRequest request, CancellationToken cancellationToken = default)
         {
+            var held = (await memory.ListGovernanceExportersAsync(cancellationToken)).FirstOrDefault(e => e.ExporterId == request.ExporterId);
+            var maxId = memory.Bounds.MaxGovernanceTextLength;
             var claim = await memory.ClaimGovernanceExportAsync(
                 fault switch
                 {
                     Fault.SharesTheLeaseAcrossWorkers => request with { WorkerId = SharedWorker },
                     Fault.KeepsTheLeaseAtItsExpiry => request with { Now = request.Now - TimeSpan.FromTicks(1) },
+                    Fault.KeepsTheLeaseWhenTheHolderClaimsAgain when held?.LeaseOwner == request.WorkerId && held.LeaseExpiry > request.Now
+                        => request with { Now = held.LeaseExpiry - request.Lease },
+                    Fault.AcceptsALeaseThatIsNotPositive when request.Lease <= TimeSpan.Zero => request with { Lease = TimeSpan.FromTicks(1) },
+                    Fault.TruncatesAnOverlongExporterId when request.ExporterId.Length > maxId => request with { ExporterId = request.ExporterId[..maxId] },
                     _ => request,
                 },
                 cancellationToken);
@@ -152,13 +168,22 @@ public sealed class GovernanceAuditExportConformanceGateTests
                 await memory.ClaimGovernanceExportAsync(new GovernanceExportClaimRequest(exporterId, workerId, 1, exporter.LeaseExpiry - now, now), cancellationToken);
             }
             var result = await memory.ReportGovernanceExportAsync(exporterId, workerId, exportedThrough, now, cancellationToken);
-            return fault == Fault.AcceptsAStaleReport && result == GovernanceExportReportResult.FenceRejected && exporter is not null
-                ? await memory.ReportGovernanceExportAsync(exporterId, exporter.LeaseOwner, exportedThrough, exporter.LeaseExpiry - TimeSpan.FromTicks(1), cancellationToken)
+            var replay = result == GovernanceExportReportResult.FenceRejected && exporter is not null && fault switch
+            {
+                Fault.AcceptsAStaleReport => true,
+                Fault.AcceptsTheHoldersReportPastItsExpiry => exporter.LeaseOwner == workerId,
+                _ => false,
+            };
+            return replay
+                ? await memory.ReportGovernanceExportAsync(exporterId, exporter!.LeaseOwner, exportedThrough, exporter.LeaseExpiry - TimeSpan.FromTicks(1), cancellationToken)
                 : result;
         }
 
-        public ValueTask<IReadOnlyList<GovernanceExporterRow>> ListGovernanceExportersAsync(CancellationToken cancellationToken = default)
-            => memory.ListGovernanceExportersAsync(cancellationToken);
+        public async ValueTask<IReadOnlyList<GovernanceExporterRow>> ListGovernanceExportersAsync(CancellationToken cancellationToken = default)
+        {
+            var exporters = await memory.ListGovernanceExportersAsync(cancellationToken);
+            return fault == Fault.ListsExportersIgnoringCase ? [.. exporters.OrderBy(e => e.ExporterId, StringComparer.OrdinalIgnoreCase)] : exporters;
+        }
 
         public async ValueTask<bool> RemoveGovernanceExporterAsync(string exporterId, CancellationToken cancellationToken = default)
             => fault == Fault.KeepsARemovedExporter
