@@ -22,6 +22,7 @@ public sealed class RunContinuationConformanceGateTests
         IndexesNothing,
         LeavesTheSignalsBehind,
         MovesTheConsumedSignals,
+        MovesTheExpiredSignals,
         ReversesTheSignals,
         DropsALatePost,
         LeavesTheBudgetsBehind,
@@ -41,6 +42,7 @@ public sealed class RunContinuationConformanceGateTests
         ["writes"] = s => s.Clause_5_21_RunContinuation_AContinue_WritesTheSegmentItsStatesItsOutputAndItsRows(),
         ["signals"] = s => s.Clause_5_21_RunContinuation_MovesEveryUnconsumedSignalInOrder_AndAPostToTheOldSegmentReachesTheNewOne(),
         ["consumed"] = s => s.Clause_5_21_RunContinuation_MovesNoConsumedSignal_AndTheSlotThatTookOneReadsItBack(),
+        ["expired"] = s => s.Clause_5_21_RunContinuation_LeavesAnExpiredSignalInTheOldSegment(),
         ["budgets"] = s => s.Clause_5_21_RunContinuation_MovesTheRunsBudgets_SoAPurgeOfTheOldSegmentKeepsThem(),
         ["dedupe"] = s => s.Clause_5_21_RunContinuation_ADedupeKeyTakenInAPurgedSegment_IsStillAlreadyPresent(),
         ["taken-keys"] = s => s.Clause_5_21_RunContinuation_ARunsTakenDedupeKeys_AreDeletedWithItsLastSegment(),
@@ -62,6 +64,7 @@ public sealed class RunContinuationConformanceGateTests
         { Fault.ReversesTheSignals, "signals" },
         { Fault.MovesTheConsumedSignals, "signals" },
         { Fault.MovesTheConsumedSignals, "consumed" },
+        { Fault.MovesTheExpiredSignals, "expired" },
         { Fault.DropsALatePost, "signals" },
         { Fault.LeavesTheBudgetsBehind, "budgets" },
         { Fault.ForgetsAPurgedSegmentsDedupeKeys, "dedupe" },
@@ -165,7 +168,7 @@ public sealed class RunContinuationConformanceGateTests
         private readonly Dictionary<string, Guid> _runBudgets = new(StringComparer.Ordinal);
         private readonly Dictionary<string, Guid> _setOnOldSegment = new(StringComparer.Ordinal);
         private readonly HashSet<Guid> _cancelled = [];
-        private readonly Dictionary<Guid, (Guid Segment, InboxSignal[] Signals)> _movedConsumed = [];
+        private readonly Dictionary<Guid, (Guid Segment, InboxSignal[] Signals)> _movedWrongly = [];
 
         public InMemoryJobStore Memory => memory;
 
@@ -180,6 +183,7 @@ public sealed class RunContinuationConformanceGateTests
             var signals = await memory.ListSignalsAsync(continuation.From, cancellationToken);
             var moving = signals.Where(s => s.ConsumedBy is null).Select(s => s.SignalId).ToArray();
             var taken = signals.Where(s => s.ConsumedBy is not null).ToArray();
+            var expired = signals.Where(s => s.ConsumedBy is null && s.ExpiresAt <= now).ToArray();
             WorkflowEnqueueResult result;
             switch (fault)
             {
@@ -226,7 +230,11 @@ public sealed class RunContinuationConformanceGateTests
                 _continued[continuation.From] = (continuation.RunId, segment, moving, [.. taken.Select(s => s.DedupeKey)]);
                 if (fault == Fault.MovesTheConsumedSignals)
                 {
-                    _movedConsumed[continuation.From] = (segment, taken);
+                    _movedWrongly[continuation.From] = (segment, taken);
+                }
+                if (fault == Fault.MovesTheExpiredSignals)
+                {
+                    _movedWrongly[continuation.From] = (segment, expired);
                 }
             }
             if (fault == Fault.ContinuesACancelledSegment && result == WorkflowEnqueueResult.WorkflowCancelled)
@@ -267,11 +275,11 @@ public sealed class RunContinuationConformanceGateTests
                     return [.. signals.Where(s => !gone.Contains(s.SignalId))];
                 }
             }
-            if (_movedConsumed.TryGetValue(workflowId, out var movedAway))
+            if (_movedWrongly.TryGetValue(workflowId, out var movedAway))
             {
                 return [.. signals.Where(s => movedAway.Signals.All(m => m.SignalId != s.SignalId))];
             }
-            if (_movedConsumed.Values.FirstOrDefault(m => m.Segment == workflowId) is { Signals: { } arrived })
+            if (_movedWrongly.Values.FirstOrDefault(m => m.Segment == workflowId) is { Signals: { } arrived })
             {
                 return [.. arrived.Select(s => s with { WorkflowId = workflowId }), .. signals];
             }

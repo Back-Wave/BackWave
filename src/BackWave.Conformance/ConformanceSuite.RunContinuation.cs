@@ -200,6 +200,37 @@ public abstract partial class ConformanceSuite
     }
 
     /// <summary>
+    /// Certifies that a continuation moves no expired signal: an unconsumed signal whose expiry has passed stays in
+    /// the old segment, so a continue moves at most the run's pending signals, and its dedupe key is free in the new
+    /// segment.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_21_RunContinuation_LeavesAnExpiredSignalInTheOldSegment()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesRunContinuation(store, out var runs))
+        {
+            return;
+        }
+        var inbox = (ISignalInboxStore)store;
+        var (runId, _) = await StartRunToContinueAsync(store);
+        var expired = Signal(runId, "expired", content: 1, expiresAt: T0.AddSeconds(1));
+        var pending = Signal(runId, "pending", content: 3);
+        Assert.Equal(SignalPostResult.Posted, await inbox.PostSignalAsync(expired, T0));
+        Assert.Equal(SignalPostResult.Posted, await inbox.PostSignalAsync(pending, T0));
+        var continuation = Continuation(runId, runId);
+        var segment = continuation.Segment.WorkflowId;
+
+        Assert.Equal(WorkflowEnqueueResult.Ok, await runs.ContinueRunAsync(continuation, T0.AddSeconds(1)));
+
+        Assert.Equal([expired.SignalId], (await inbox.ListSignalsAsync(runId)).Select(s => s.SignalId));
+        Assert.Equal([pending.SignalId], (await inbox.ListSignalsAsync(segment)).Select(s => s.SignalId));
+        var again = Signal(segment, "expired", content: 5, runId: runId);
+        Assert.Equal(SignalPostResult.Posted, await inbox.PostSignalAsync(again, T0.AddSeconds(1)));
+        Assert.Equal([pending.SignalId, again.SignalId], (await inbox.ListSignalsAsync(segment)).Select(s => s.SignalId));
+    }
+
+    /// <summary>
     /// Certifies the budgets: the run-scoped budget of the old segment moves to the new one with its spend, so the
     /// purge of the old segment keeps it.
     /// </summary>
