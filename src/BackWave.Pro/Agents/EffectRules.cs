@@ -167,7 +167,7 @@ internal static class EffectRules
             switch (input.Approval)
             {
                 case ApprovalEvidence.None when input.ActionHash is null:
-                    Deny("approval-unbindable", $"Effect '{input.Effect}' needs an approval, and its parameters have no canonical form to bind one to.");
+                    Deny("approval-unbindable", $"Effect '{input.Effect}' needs an approval, and a string of its parameters is not valid Unicode, so they have no canonical form to bind one to.");
                     break;
                 case ApprovalEvidence.Approved approved when approved.ActionHash == input.ActionHash:
                     trace.Add($"approval {approved.ApprovalId:D} by {approved.Approver}");
@@ -247,38 +247,30 @@ internal static class EffectRules
     }
 
     /// <summary>
-    /// The action hash: the SHA-256, as lower-case hex, of the RFC 8785 canonical JSON of
+    /// The action hash: the SHA-256, as lower-case hex, of the canonical JSON (<see cref="CanonicalJson"/>) of
     /// <c>{"action": action, "effect": effect, "parameters": parameters}</c>. An approval names it, so it binds the
     /// approval to the proposing action, the effect, and its exact parameter values, whatever their key order or
-    /// number formatting. Null when a number would lose its value in the canonical form, or a string is not valid
-    /// Unicode: such an action has no hash to bind an approval to.
+    /// number formatting. Null when a string of the parameters is not valid Unicode: such an action has no hash
+    /// to bind an approval to.
     /// </summary>
     public static string? ActionHash(Guid action, string effect, JsonElement parameters)
     {
         var buffer = new ArrayBufferWriter<byte>();
-        using (var writer = new Utf8JsonWriter(buffer))
-        {
-            writer.WriteStartObject();
-            writer.WriteString("action", action.ToString("D"));
-            writer.WriteString("effect", effect);
-            writer.WritePropertyName("parameters");
-            parameters.WriteTo(writer);
-            writer.WriteEndObject();
-        }
-        using var document = JsonDocument.Parse(buffer.WrittenMemory);
-        var element = document.RootElement;
-        if (!CanonicalJson.IsLossless(element))
-        {
-            return null;
-        }
+        buffer.Write("{\"action\":"u8);
+        CanonicalJson.WriteString(buffer, action.ToString("D"));
+        buffer.Write(",\"effect\":"u8);
+        CanonicalJson.WriteString(buffer, effect);
+        buffer.Write(",\"parameters\":"u8);
         try
         {
-            return Convert.ToHexString(SHA256.HashData(CanonicalJson.Serialize(element))).ToLowerInvariant();
+            CanonicalJson.Write(buffer, parameters);
         }
         catch (ArgumentException)
         {
             return null;
         }
+        buffer.Write("}"u8);
+        return Convert.ToHexString(SHA256.HashData(buffer.WrittenSpan)).ToLowerInvariant();
     }
 
     /// <summary>

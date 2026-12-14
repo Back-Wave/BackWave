@@ -1,14 +1,18 @@
 using System.Buffers;
 using System.Globalization;
+using System.Numerics;
 using System.Text;
 using System.Text.Json;
 
 namespace BackWave.Pro.Agents;
 
 /// <summary>
-/// The JSON Canonicalization Scheme of RFC 8785: object members sorted by the UTF-16 code units of their names,
-/// no white space, strings with only the escapes JSON requires, and each number as the shortest form of its
-/// IEEE 754 double that reads back to it, written the way ECMAScript writes a number.
+/// The canonical JSON of the action hash, after the JSON Canonicalization Scheme of RFC 8785: object members
+/// sorted by the UTF-16 code units of their names, no white space, and strings with only the escapes JSON
+/// requires. It parts from the RFC on numbers: each number is written as its exact decimal value, in the layout
+/// ECMAScript gives a number, and never through a double. So any JSON number has one canonical form, two
+/// numbers share it only when they are equal, and a number no double can hold, such as a long above 2^53, keeps
+/// every digit. A number written as the shortest form of its double gets the RFC's output.
 /// </summary>
 internal static class CanonicalJson
 {
@@ -21,21 +25,9 @@ internal static class CanonicalJson
         return buffer.WrittenSpan.ToArray();
     }
 
-    /// <summary>
-    /// True when every number of <paramref name="element"/> keeps its decimal value in its canonical form, so two
-    /// documents with one canonical form hold the same values. A number with more digits than a double holds,
-    /// such as <c>9007199254740993</c>, is not.
-    /// </summary>
-    public static bool IsLossless(JsonElement element) => element.ValueKind switch
-    {
-        JsonValueKind.Object => element.EnumerateObject().All(member => IsLossless(member.Value)),
-        JsonValueKind.Array => element.EnumerateArray().All(IsLossless),
-        JsonValueKind.Number => !element.TryGetDecimal(out var exact)
-            || (decimal.TryParse(Number(element.GetDouble()), NumberStyles.Float, CultureInfo.InvariantCulture, out var canonical) && canonical == exact),
-        _ => true,
-    };
-
-    private static void Write(ArrayBufferWriter<byte> buffer, JsonElement element)
+    /// <summary>Writes the canonical UTF-8 bytes of <paramref name="element"/> to <paramref name="buffer"/>.</summary>
+    /// <exception cref="ArgumentException">A string or a member name is not valid Unicode, so it has no canonical form.</exception>
+    public static void Write(ArrayBufferWriter<byte> buffer, JsonElement element)
     {
         switch (element.ValueKind)
         {
@@ -72,7 +64,7 @@ internal static class CanonicalJson
                 WriteString(buffer, Text(element.GetString)!);
                 break;
             case JsonValueKind.Number:
-                buffer.Write(Encoding.ASCII.GetBytes(Number(element.GetDouble())));
+                buffer.Write(Encoding.ASCII.GetBytes(Number(element.GetRawText())));
                 break;
             case JsonValueKind.True:
                 buffer.Write("true"u8);
@@ -99,7 +91,8 @@ internal static class CanonicalJson
         }
     }
 
-    private static void WriteString(ArrayBufferWriter<byte> buffer, string text)
+    /// <summary>Writes <paramref name="text"/> as a canonical JSON string to <paramref name="buffer"/>.</summary>
+    public static void WriteString(ArrayBufferWriter<byte> buffer, string text)
     {
         var escaped = new StringBuilder(text.Length + 2).Append('"');
         foreach (var c in text)
@@ -122,34 +115,49 @@ internal static class CanonicalJson
     }
 
     /// <summary>
-    /// <paramref name="value"/> as ECMAScript's Number::toString writes it: the shortest digits that read back to
-    /// the same double, in plain notation for decimal exponents from -6 to 20, and in exponent notation otherwise.
+    /// The number JSON <paramref name="text"/> writes, as its exact decimal value laid out the way ECMAScript's
+    /// Number::toString lays out its digits: plain notation for decimal exponents from -6 to 20, and exponent
+    /// notation otherwise. Zero, negative or not, is <c>0</c>.
     /// </summary>
-    private static string Number(double value)
+    private static string Number(string text)
     {
-        if (value == 0)
+        var negative = text[0] == '-';
+        var (digits, exponent) = Digits(negative ? text[1..] : text);
+        if (digits.Length == 0)
         {
             return "0";
         }
-        var (digits, exponent) = Digits(Math.Abs(value).ToString("R", CultureInfo.InvariantCulture));
-        var sign = value < 0 ? "-" : "";
         var k = digits.Length;
         var n = exponent + 1;
-        var text = n switch
+        string body;
+        if (k <= n && n <= 21)
         {
-            _ when k <= n && n <= 21 => digits + new string('0', n - k),
-            > 0 and <= 21 => $"{digits[..n]}.{digits[n..]}",
-            > -6 and <= 0 => $"0.{new string('0', -n)}{digits}",
-            _ => $"{digits[0]}{(k > 1 ? "." + digits[1..] : "")}e{(n - 1 >= 0 ? "+" : "-")}{Math.Abs(n - 1)}",
-        };
-        return sign + text;
+            body = digits + new string('0', (int)n - k);
+        }
+        else if (n > 0 && n <= 21)
+        {
+            body = $"{digits[..(int)n]}.{digits[(int)n..]}";
+        }
+        else if (n > -6 && n <= 0)
+        {
+            body = $"0.{new string('0', (int)-n)}{digits}";
+        }
+        else
+        {
+            var e = n - 1;
+            body = FormattableString.Invariant($"{digits[0]}{(k > 1 ? "." + digits[1..] : "")}e{(e.Sign < 0 ? "-" : "+")}{BigInteger.Abs(e)}");
+        }
+        return negative ? "-" + body : body;
     }
 
-    /// <summary>The significant digits of a positive number's text, without leading or trailing zeros, and the decimal exponent of the first one.</summary>
-    private static (string Digits, int Exponent) Digits(string text)
+    /// <summary>
+    /// The significant digits of an unsigned JSON number's text, without leading or trailing zeros, and the
+    /// decimal exponent of the first one. Zero has no digits.
+    /// </summary>
+    private static (string Digits, BigInteger Exponent) Digits(string text)
     {
         var e = text.IndexOfAny(['E', 'e']);
-        var exponent = e < 0 ? 0 : int.Parse(text[(e + 1)..], NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture);
+        var exponent = e < 0 ? BigInteger.Zero : BigInteger.Parse(text[(e + 1)..], NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture);
         var mantissa = e < 0 ? text : text[..e];
         var point = mantissa.IndexOf('.');
         var whole = point < 0 ? mantissa.Length : point;
