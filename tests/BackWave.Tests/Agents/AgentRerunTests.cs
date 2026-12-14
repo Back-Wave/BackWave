@@ -105,6 +105,31 @@ public sealed class AgentRerunTests
     }
 
     [Fact]
+    public async Task ARerun_CountsAsANewNodeExecution_TowardMaxNodeExecutions()
+    {
+        var host = new AgentTestHost(
+            gates: AgentTestHost.AllowEverything,
+            agentOptions: (type, options) =>
+            {
+                if (type == typeof(RerunAgent))
+                {
+                    options.Limits(l => l.MaxNodeExecutions = 2);
+                }
+            });
+        host.Gate.HonorTheToken();
+        var (runId, root) = await StartAsync(host);
+
+        await host.Operator.RerunAsync(root, Actor, "stuck");
+        await host.DrainAsync();
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Failed, run.Status);
+        Assert.StartsWith("LimitExceeded", run.FailureReason);
+        Assert.Equal(["Work", "Work"], host.Log.Runs.Select(r => r.Node));
+        Assert.Equal(2, run.Totals.NodeExecutions);
+    }
+
+    [Fact]
     public async Task ARepeatedRequest_ReturnsTheSameResult_AndAppendsNothing()
     {
         var host = Host();
