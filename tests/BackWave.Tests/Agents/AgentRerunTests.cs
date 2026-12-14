@@ -382,19 +382,27 @@ public sealed class AgentRerunTests
         Assert.Equal(2, RunsOf(host, "Work"));
     }
 
-    [Fact]
-    public async Task UnderADrain_TheRerunIsAllowed_AndItsStartEndsTheRunDrained()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task UnderADrainThatCoversTheNode_TheRerunIsRefused_AndCancelsNothing(bool ofTheRun)
     {
         var host = Host();
-        host.Gate.HonorTheToken();
+        host.Gate.IgnoreTheToken();
         var (runId, root) = await StartAsync(host);
-        await host.Operator.ApplyControlAsync(Control(ControlVerb.Drain, AgentControlScope.Run(runId)));
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Drain, ofTheRun ? AgentControlScope.Run(runId) : AgentControlScope.Execution(root)));
+        var members = (await host.SlotsAsync(runId)).Count;
 
         var result = await host.Operator.RerunAsync(root, Actor, "stuck");
-        await host.DrainAsync();
 
-        Assert.Equal(AgentRerunOutcome.Requested, result.Outcome);
-        Assert.Equal(AgentRunStatus.Drained, (await host.Agents.GetRunAsync(runId))!.Status);
+        Assert.Equal(AgentRerunOutcome.Draining, result.Outcome);
+        Assert.Null(result.RerunId);
+        Assert.Equal(members, (await host.SlotsAsync(runId)).Count);
+        Assert.False((await JobAsync(host, root)).CancelRequested);
+        Assert.Empty(await RecordsAsync(host, runId, GovernanceRecordKind.RerunRequested));
+        await ReleaseAsync(host, runId, members: members + 1);
+        await host.DrainAsync();
+        Assert.Equal(1, RunsOf(host, "Work"));
     }
 
     [Fact]
