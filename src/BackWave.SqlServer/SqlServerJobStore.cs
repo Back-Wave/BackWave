@@ -3341,9 +3341,15 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         // A drained Workflow takes the class of its WORST member: has_dead (MAX over "is DeadLettered or
         // Quarantined") puts every member in the DeadLetteredOrQuarantined class whatever its own state,
         // so the graph purges whole at that cutoff, never half-present.
+        // The delete's cascades and foreign-key checks lock key ranges in the child tables. Those keys lead
+        // with random job ids, so a concurrent insert of a transition, tag or edge can land in a gap the
+        // delete holds, and no statement order removes that. So the sweep volunteers as the deadlock victim:
+        // the delete is one autocommit statement that replays cleanly, while an enqueue or an append can
+        // ride a caller's transaction that only the caller can start over.
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         await using var command = Cmd(
             """
+            SET DEADLOCK_PRIORITY LOW;
             WITH drained AS (
                 SELECT workflow_id,
                        CASE WHEN MIN(CASE WHEN state IN (3, 4, 5, 6) THEN 1 ELSE 0 END) = 1
@@ -3372,7 +3378,9 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         command.Parameters.AddWithValue("dead", stateClass == TerminalStateClass.DeadLetteredOrQuarantined ? 1 : 0);
         command.Parameters.AddWithValue("before", terminalBefore);
         command.Parameters.AddWithValue("max", Math.Min(maxJobs, options.Bounds.MaxPurgeBatch));
-        var purged = await command.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
+        var purged = await RetryOnDeadlockAsync(
+            async () => await command.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false),
+            cancellationToken).ConfigureAwait(false);
 
         // When a Workflow's last member is purged, drop its now-orphaned identity row (structural edges
         // cascade via FK) so the tables never leak rows for Workflows with no surviving jobs. An append
