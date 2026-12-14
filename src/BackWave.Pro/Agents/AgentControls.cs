@@ -25,7 +25,12 @@ public sealed record AgentControlScope
     /// <summary>The value the level or attribute must have to match.</summary>
     public string Value { get; }
 
-    /// <summary>One node execution: the slot that runs it.</summary>
+    /// <summary>
+    /// One node execution: the slot that runs it, and every slot that stands for it, such as its rerun and the
+    /// slots that go on from its output. Once the execution ended, a drain, a disable, or a quarantine also reaches
+    /// the slots that go on past a delay or a signal wait after it; a cancel or a revoke does not, so the run goes
+    /// on past that wait.
+    /// </summary>
     /// <param name="executionId">The execution's id, as <see cref="AgentNodeExecution.ExecutionId"/> reports it.</param>
     /// <returns>The scope.</returns>
     public static AgentControlScope Execution(Guid executionId) => Level(ControlLevels.Execution, executionId.ToString("D"));

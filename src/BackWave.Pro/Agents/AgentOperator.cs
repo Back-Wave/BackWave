@@ -181,9 +181,11 @@ public sealed class AgentOperator
     /// same checkpoint, with a fresh attempt budget, as a new execution linked to it. When it ignores the cancel
     /// and succeeds, the run goes on from its output and the rerun does nothing, and every effect the execution
     /// proposed is denied with reason code <c>rerun-requested</c>. That denial is permanent: a later approval or a
-    /// lifted hold never sends the effect. Every execution control on the execution applies to its rerun too. A
-    /// cancel, a quarantine, or a drain that covers the node refuses the request and changes nothing; under a
-    /// disable the rerun holds, and under a revoke it runs as any node start does. Each operator's request and the
+    /// lifted hold never sends the effect. Every execution control on the execution applies to its rerun too, as
+    /// <see cref="AgentControlScope.Execution"/> says: a cancel or a revoke of an ended execution does not reach a
+    /// rerun that the run reaches only past a delay or a signal wait after it, and a drain, a disable, or a
+    /// quarantine does. A cancel, a quarantine, or a drain that covers the node refuses the request and changes
+    /// nothing; under a disable the rerun holds, and under a revoke it runs as any node start does. Each operator's request and the
     /// resolution each write a governance record. Asking again returns the same result and appends nothing.
     /// </summary>
     /// <param name="executionId">The execution, as <see cref="AgentNodeExecution.ExecutionId"/> reports it.</param>
