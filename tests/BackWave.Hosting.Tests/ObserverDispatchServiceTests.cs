@@ -227,7 +227,7 @@ public class ObserverDispatchServiceTests
     }
 
     [Fact]
-    public async Task AStopThatCutsAClaimShort_LogsNoFault_EvenWhenTheStoreThrowsAProviderFault()
+    public async Task AStopThatCutsAClaimShort_LogsTheProviderFault_AtDebug()
     {
         var logs = new CapturingLoggerProvider();
         using var loggerFactory = LoggerFactory.Create(b => b.AddProvider(logs).SetMinimumLevel(LogLevel.Trace));

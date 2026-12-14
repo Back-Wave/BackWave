@@ -82,6 +82,12 @@ internal static partial class HostingLog
             + "The cursor Lease will lapse and another node re-claims; the host keeps serving.")]
     internal static partial void ObserverPumpFaulted(ILogger logger, Exception exception);
 
+    // Debug, because the pump is stopping and the cursor Lease lapses either way. Logged so a real fault that
+    // lands at the same moment still leaves a trace.
+    [LoggerMessage(EventId = 2107, Level = LogLevel.Debug,
+        Message = "BackWave Observer dispatch pump is stopping, and a fault arrived during the stop.")]
+    internal static partial void ObserverPumpFaultedWhileStopping(ILogger logger, Exception exception);
+
     [LoggerMessage(EventId = 2102, Level = LogLevel.Warning,
         Message = "BackWave Observer '{observer_id}' claim faulted; releasing and re-claiming next poll.")]
     internal static partial void ObserverClaimFaulted(ILogger logger, string observer_id, Exception exception);

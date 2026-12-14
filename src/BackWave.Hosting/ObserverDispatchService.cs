@@ -99,10 +99,15 @@ internal sealed class ObserverDispatchService : BackgroundService
                 }
             }
         }
-        catch (Exception) when (stoppingToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
         {
-            // Normal shutdown: in-flight claims lapse and other nodes re-claim the cursor. Any exception, because
-            // some stores report a call the stop cut short as a provider error, not as a cancellation.
+            // Normal shutdown: in-flight claims lapse and other nodes re-claim the cursor.
+        }
+        catch (Exception exception) when (
+            exception is not InvariantViolationException && stoppingToken.IsCancellationRequested)
+        {
+            // Some stores report a call the stop cut short as a provider error, not as a cancellation.
+            HostingLog.ObserverPumpFaultedWhileStopping(_logger, exception);
         }
         catch (Exception exception)
         {
