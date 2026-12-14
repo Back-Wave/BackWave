@@ -7,7 +7,8 @@ namespace BackWave.Postgres;
 
 // Every post, decision, hold, and denial of a run takes the run's row in agent_inboxes first and holds it to the
 // commit, never the workflows row that an append locks. A post names its run. A decision, a hold, and a denial
-// name only the workflow, whose id is the run id while a run has one workflow. Instants are UTC ticks.
+// name only the workflow, so they take the row of the workflow's run, which is the same row in every segment of
+// the run. Instants are UTC ticks.
 public sealed partial class PostgresJobStore : ISignalInboxStore
 {
     private const string SignalColumns =
@@ -17,11 +18,23 @@ public sealed partial class PostgresJobStore : ISignalInboxStore
     private const string HoldColumns =
         "h.workflow_id, h.deciding_slot_id, h.successor_job_id, h.reason, h.wait_key, h.control_id, h.deadline, h.decided_at";
 
+    // A $run value that casts to a uuid: the run id in "D" format.
+    private const string RunIdPattern = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$";
+
+    // The run a workflow belongs to: the run id its $run index row names, or the workflow id when it has none.
+    private static string RunOf(string workflowId) =>
+        $"""
+        COALESCE((SELECT a.value::uuid FROM backwave.agent_run_attributes a
+                  WHERE a.workflow_id = {workflowId} AND a.key = '{RunAttribute.RunKey}' AND a.value ~ '{RunIdPattern}'
+                  ORDER BY a.value
+                  LIMIT 1), {workflowId})
+        """;
+
     // The first statement of every inbox op. The first take creates the row. Counting in takes, a column
     // outside the key, makes the upsert lock an existing row FOR NO KEY UPDATE.
-    private const string TakeInbox =
-        """
-        INSERT INTO backwave.agent_inboxes AS i (run_id) VALUES (@runId)
+    private static string TakeInbox(string runId) =>
+        $"""
+        INSERT INTO backwave.agent_inboxes AS i (run_id) VALUES ({runId})
         ON CONFLICT (run_id) DO UPDATE SET takes = i.takes + 1
         RETURNING takes;
         """;
@@ -54,39 +67,45 @@ public sealed partial class PostgresJobStore : ISignalInboxStore
         var (result, wake) = DecidePost(facts, signal.WaitKey, hash, _options.Bounds.MaxPendingSignalsPerRun);
         if (wake)
         {
-            await WakeWaitingSuccessorsAsync(connection, transaction, signal.WorkflowId, signal.WaitKey, now, hintQueues, cancellationToken)
+            await WakeWaitingSuccessorsAsync(connection, transaction, facts!.Segment, signal.WaitKey, now, hintQueues, cancellationToken)
                 .ConfigureAwait(false);
         }
         if (result == SignalPostResult.Posted)
         {
-            await StoreSignalAsync(connection, transaction, signal, hash, now, replace: facts!.Same is not null, cancellationToken)
+            await StoreSignalAsync(
+                connection, transaction, signal with { WorkflowId = facts!.Segment }, hash, now, replace: facts.Same is not null, cancellationToken)
                 .ConfigureAwait(false);
         }
         return (result, result is SignalPostResult.Posted or SignalPostResult.AlreadyPresent);
     }
 
-    // The workflow is read under a key share lock held to the commit. A purge that deleted the row first leaves
-    // no row, so the post is RunEnded; a later purge waits for the post, so the signal insert never meets a
-    // foreign-key error. The lock does not conflict with the share lock of an append.
+    // Under the run's inbox row, the post follows the continuations of the workflow it names to the run's current
+    // segment, so a post that races a continue lands in the segment the continue wrote. The segment is read under
+    // a key share lock held to the commit. A purge that deleted the row first leaves no row, so the post is
+    // RunEnded; a later purge waits for the post, so the signal insert never meets a foreign-key error. The lock
+    // does not conflict with the share lock of an append.
     private async ValueTask<PostFacts?> TakeInboxAndReadPostAsync(
         NpgsqlConnection connection, NpgsqlTransaction transaction, SignalPost signal, DateTimeOffset now,
         CancellationToken cancellationToken)
     {
         await using var command = Cmd(
-            TakeInbox +
-            """
-            SELECT w.cancelled_at IS NULL,
+            TakeInbox("@runId") +
+            $"""
+            SELECT w.workflow_id,
+                   w.cancelled_at IS NULL,
                    EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id AND j.state IN (0, 1, 2)),
                    s.wait_key, s.payload_hash,
                    s.consumed_by IS NOT NULL OR s.expires_at IS NULL OR s.expires_at > @now,
                    s.consumed_by IS NULL AND (s.expires_at IS NULL OR s.expires_at > @now),
+                   t.wait_key, t.payload_hash,
                    (SELECT count(*) FROM (
                        SELECT 1 FROM backwave.agent_signals p
                        WHERE p.run_id = @runId AND p.consumed_by IS NULL AND (p.expires_at IS NULL OR p.expires_at > @now)
                        LIMIT @cap) pending)
-            FROM backwave.workflows w
+            FROM {CurrentSegment} current
+            JOIN backwave.workflows w ON w.workflow_id = current.workflow_id
             LEFT JOIN backwave.agent_signals s ON s.run_id = @runId AND s.dedupe_key = @dedupeKey
-            WHERE w.workflow_id = @workflowId
+            LEFT JOIN backwave.agent_taken_keys t ON t.run_id = @runId AND t.dedupe_key = @dedupeKey
             FOR KEY SHARE OF w
             """,
             connection, transaction);
@@ -101,21 +120,24 @@ public sealed partial class PostgresJobStore : ISignalInboxStore
         {
             return null;
         }
-        var same = reader.IsDBNull(2)
+        var same = reader.IsDBNull(3)
             ? null
-            : new StoredDedupe(reader.GetString(2), reader.GetFieldValue<byte[]>(3), reader.GetBoolean(4), reader.GetBoolean(5));
-        return new PostFacts(reader.GetBoolean(0), reader.GetBoolean(1), same, reader.GetInt64(6));
+            : new StoredDedupe(reader.GetString(3), reader.GetFieldValue<byte[]>(4), reader.GetBoolean(5), reader.GetBoolean(6));
+        var taken = reader.IsDBNull(7)
+            ? null
+            : new StoredDedupe(reader.GetString(7), reader.GetFieldValue<byte[]>(8), Present: true, Pending: false);
+        return new PostFacts(reader.GetGuid(0), reader.GetBoolean(1), reader.GetBoolean(2), same, taken, reader.GetInt64(9));
     }
 
-    // In order: the run ended, the run has a present signal with the dedupe key, or the run is at the cap. A
-    // repeat wakes again only while its signal is pending.
+    // In order: the run ended, the run has a present signal with the dedupe key or a slot of the run took the key,
+    // or the run is at the cap. A repeat wakes again only while its signal is pending.
     private static (SignalPostResult Result, bool Wake) DecidePost(PostFacts? facts, string waitKey, byte[] hash, int cap)
     {
         if (facts is not { Open: true, Live: true })
         {
             return (SignalPostResult.RunEnded, false);
         }
-        if (facts.Same is { Present: true } same)
+        if ((facts.Same is { Present: true } ? facts.Same : facts.Taken) is { } same)
         {
             return same.WaitKey == waitKey && same.PayloadHash.AsSpan().SequenceEqual(hash)
                 ? (SignalPostResult.AlreadyPresent, same.Pending)
@@ -236,7 +258,8 @@ public sealed partial class PostgresJobStore : ISignalInboxStore
     }
 
     // The lowest-sequence pending signal on the wait key that was received by the deadline and has not expired,
-    // claimed for the slot. The claim checks consumed_by again on the locked row.
+    // claimed for the slot. The claim checks consumed_by again on the locked row, and records the dedupe key
+    // under the run, where it outlives the segment that holds the signal.
     private async ValueTask<InboxSignal?> ClaimSignalAsync(
         NpgsqlConnection connection, NpgsqlTransaction transaction, WaitRequest request, DateTimeOffset now,
         CancellationToken cancellationToken)
@@ -251,11 +274,19 @@ public sealed partial class PostgresJobStore : ISignalInboxStore
                 ORDER BY sequence
                 LIMIT 1
                 FOR UPDATE
+            ),
+            claimed AS (
+                UPDATE backwave.agent_signals AS s SET consumed_by = @slotId, disposition = 0, consumed_at = @now
+                FROM next
+                WHERE s.workflow_id = next.w AND s.sequence = next.seq AND s.consumed_by IS NULL
+                RETURNING s.*
+            ),
+            taken AS (
+                INSERT INTO backwave.agent_taken_keys (run_id, dedupe_key, wait_key, payload_hash)
+                SELECT run_id, dedupe_key, wait_key, payload_hash FROM claimed
+                ON CONFLICT (run_id, dedupe_key) DO UPDATE SET wait_key = EXCLUDED.wait_key, payload_hash = EXCLUDED.payload_hash
             )
-            UPDATE backwave.agent_signals AS s SET consumed_by = @slotId, disposition = 0, consumed_at = @now
-            FROM next
-            WHERE s.workflow_id = next.w AND s.sequence = next.seq AND s.consumed_by IS NULL
-            RETURNING {SignalColumns}
+            SELECT {SignalColumns} FROM claimed s
             """,
             connection, transaction);
         command.Parameters.AddWithValue("workflowId", request.WorkflowId);
@@ -376,12 +407,12 @@ public sealed partial class PostgresJobStore : ISignalInboxStore
         return new WaitDecision.Held(hold);
     }
 
-    // The slot's decision so far and its lease, read after the take of the workflow's inbox row.
+    // The slot's decision so far and its lease, read after the take of the inbox row of the workflow's run.
     private async ValueTask<SlotFacts> TakeInboxAndReadSlotAsync(
         NpgsqlConnection connection, NpgsqlTransaction transaction, Guid workflowId, Guid slotId, CancellationToken cancellationToken)
     {
         await using var command = Cmd(
-            TakeInbox +
+            TakeInbox(RunOf("@workflowId")) +
             $"""
             SELECT EXISTS (SELECT 1 FROM backwave.workflows WHERE workflow_id = @workflowId),
                    EXISTS (SELECT 1 FROM backwave.agent_timeouts WHERE workflow_id = @workflowId AND slot_id = @slotId),
@@ -396,7 +427,6 @@ public sealed partial class PostgresJobStore : ISignalInboxStore
             WHERE h.workflow_id = @workflowId AND h.deciding_slot_id = @slotId
             """,
             connection, transaction);
-        command.Parameters.AddWithValue("runId", workflowId);
         command.Parameters.AddWithValue("workflowId", workflowId);
         command.Parameters.AddWithValue("slotId", slotId);
         await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
@@ -464,7 +494,7 @@ public sealed partial class PostgresJobStore : ISignalInboxStore
     {
         DenyFacts facts;
         await using (var read = Cmd(
-            TakeInbox +
+            TakeInbox(RunOf("@workflowId")) +
             """
             SELECT s.sequence, s.consumed_by, s.disposition, j.workflow_id, j.state
             FROM (SELECT 1) one
@@ -477,7 +507,6 @@ public sealed partial class PostgresJobStore : ISignalInboxStore
             """,
             connection, transaction))
         {
-            read.Parameters.AddWithValue("runId", workflowId);
             read.Parameters.AddWithValue("workflowId", workflowId);
             read.Parameters.AddWithValue("signalId", signalId);
             read.Parameters.AddWithValue("slotId", slotId);
@@ -655,7 +684,7 @@ public sealed partial class PostgresJobStore : ISignalInboxStore
         }
     }
 
-    private sealed record PostFacts(bool Open, bool Live, StoredDedupe? Same, long PendingCount);
+    private sealed record PostFacts(Guid Segment, bool Open, bool Live, StoredDedupe? Same, StoredDedupe? Taken, long PendingCount);
 
     private sealed record StoredDedupe(string WaitKey, byte[] PayloadHash, bool Present, bool Pending);
 

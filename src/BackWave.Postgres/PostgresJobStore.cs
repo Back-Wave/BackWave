@@ -3315,16 +3315,26 @@ public sealed partial class PostgresJobStore : IJobStore, IWakeUpHintSource, IAs
     // the snapshot from before the lock wait and deletes a row an append just committed a job into. Each
     // sweep takes at most MaxPurgeBatch rows, and later sweeps take the rest of a backlog.
     //
-    // An agent run's inbox row comes first, as in every inbox op. The sweep skips a workflow whose inbox row
-    // another transaction holds, and deletes the inbox rows it took that have no workflow left under their id.
+    // An agent run's inbox row comes first, as in every inbox op. It takes the inbox rows of the runs that have an
+    // empty workflow or no workflow at all, skips a workflow whose run's inbox row another transaction holds, and
+    // deletes the inbox rows it took whose run has no workflow left. A run's taken dedupe keys go with the last
+    // workflow that holds its $run row or one of its signals.
     private async Task PruneEmptyWorkflowsAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
     {
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
         var inboxes = new List<Guid>();
         await using (var lockInboxes = Cmd(
-            """
+            $"""
             SELECT i.run_id FROM backwave.agent_inboxes i
-            WHERE NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = i.run_id)
+            WHERE EXISTS (SELECT 1 FROM backwave.workflows w
+                          WHERE w.workflow_id = i.run_id
+                            AND NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id))
+               OR EXISTS (SELECT 1 FROM backwave.agent_run_attributes a
+                          WHERE a.key = '{RunAttribute.RunKey}' AND a.value = i.run_id::text
+                            AND NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = a.workflow_id))
+               OR NOT EXISTS (SELECT 1 FROM backwave.workflows w WHERE w.workflow_id = i.run_id)
+                  AND NOT EXISTS (SELECT 1 FROM backwave.agent_run_attributes a
+                                  WHERE a.key = '{RunAttribute.RunKey}' AND a.value = i.run_id::text)
             LIMIT @max
             FOR NO KEY UPDATE SKIP LOCKED
             """,
@@ -3339,13 +3349,14 @@ public sealed partial class PostgresJobStore : IJobStore, IWakeUpHintSource, IAs
         }
         var candidates = new List<Guid>();
         await using (var lockEmpty = Cmd(
-            """
+            $"""
             SELECT w.workflow_id FROM backwave.workflows w
+            CROSS JOIN LATERAL (SELECT {RunOf("w.workflow_id")} AS run_id) r
             WHERE NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id)
-              AND (w.workflow_id = ANY(@inboxes)
-                   OR NOT EXISTS (SELECT 1 FROM backwave.agent_inboxes i WHERE i.run_id = w.workflow_id))
+              AND (r.run_id = ANY(@inboxes)
+                   OR NOT EXISTS (SELECT 1 FROM backwave.agent_inboxes i WHERE i.run_id = r.run_id))
             LIMIT @max
-            FOR UPDATE SKIP LOCKED
+            FOR UPDATE OF w SKIP LOCKED
             """,
             connection, transaction))
         {
@@ -3376,17 +3387,33 @@ public sealed partial class PostgresJobStore : IJobStore, IWakeUpHintSource, IAs
         if (empty.Count > 0)
         {
             await PurgeSegmentBudgetsAsync(connection, transaction, [.. empty], cancellationToken).ConfigureAwait(false);
-            await using var prune = Cmd("DELETE FROM backwave.workflows WHERE workflow_id = ANY(@ids)", connection, transaction);
+            // The taken keys are checked before the workflows rows go, against the rows of every other workflow.
+            await using var prune = Cmd(
+                $"""
+                DELETE FROM backwave.agent_taken_keys t
+                WHERE t.run_id IN (
+                        SELECT a.value::uuid FROM backwave.agent_run_attributes a
+                        WHERE a.workflow_id = ANY(@ids) AND a.key = '{RunAttribute.RunKey}' AND a.value ~ '{RunIdPattern}'
+                        UNION
+                        SELECT s.run_id FROM backwave.agent_signals s WHERE s.workflow_id = ANY(@ids))
+                  AND NOT EXISTS (SELECT 1 FROM backwave.agent_run_attributes a
+                                  WHERE a.key = '{RunAttribute.RunKey}' AND a.value = t.run_id::text AND a.workflow_id <> ALL(@ids))
+                  AND NOT EXISTS (SELECT 1 FROM backwave.agent_signals s WHERE s.run_id = t.run_id AND s.workflow_id <> ALL(@ids));
+                DELETE FROM backwave.workflows WHERE workflow_id = ANY(@ids)
+                """,
+                connection, transaction);
             prune.Parameters.AddWithValue("ids", empty.ToArray());
             await prune.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
         }
         if (inboxes.Count > 0)
         {
             await using var dropInboxes = Cmd(
-                """
+                $"""
                 DELETE FROM backwave.agent_inboxes i
                 WHERE i.run_id = ANY(@inboxes)
                   AND NOT EXISTS (SELECT 1 FROM backwave.workflows w WHERE w.workflow_id = i.run_id)
+                  AND NOT EXISTS (SELECT 1 FROM backwave.agent_run_attributes a
+                                  WHERE a.key = '{RunAttribute.RunKey}' AND a.value = i.run_id::text)
                 """,
                 connection, transaction);
             dropInboxes.Parameters.AddWithValue("inboxes", inboxes.ToArray());

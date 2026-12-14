@@ -25,13 +25,23 @@ CREATE TABLE IF NOT EXISTS backwave.agent_run_attributes (
 CREATE INDEX IF NOT EXISTS ix_backwave_agent_run_attributes_workflow
     ON backwave.agent_run_attributes (workflow_id);
 
+-- agent_run_continuations: one row per segment a run continued from, naming the segment it continued in. A
+-- segment continues once. A post or a run-scoped budget set that names a continued segment follows these rows to
+-- the run's current segment. A row lives as long as the workflow row of the segment it continued from.
+CREATE TABLE IF NOT EXISTS backwave.agent_run_continuations (
+    workflow_id  uuid PRIMARY KEY REFERENCES backwave.workflows (workflow_id) ON DELETE CASCADE,
+    continued_in uuid NOT NULL
+);
+
 -- The signal inbox. Its instants are UTC ticks (100 ns), not timestamptz, which keeps only microseconds: a
 -- wait counts a signal received at its deadline and not one received a tick after it.
 --
--- agent_inboxes: one row per run, keyed by the run id. Every post, decision, hold, and denial of the run
--- takes it first and holds it to the commit, so none of them locks the workflows row that an append locks.
--- The first take creates it, and the retention sweep deletes it once no workflow is left under its id. A
--- take is an upsert that counts in takes, a column outside the key, so it locks the row FOR NO KEY UPDATE.
+-- agent_inboxes: one row per run, keyed by the run id. Every post, decision, hold, denial, continuation, and
+-- run-scoped budget set of the run takes it first and holds it to the commit, so none of them locks the workflows
+-- row that an append locks. The run of a workflow is the run id its $run index row names, or the workflow id
+-- when it has none. The first take creates the row, and the retention sweep deletes it once the run has no
+-- workflow left. A take is an upsert that counts in takes, a column outside the key, so it locks the row FOR NO
+-- KEY UPDATE.
 CREATE TABLE IF NOT EXISTS backwave.agent_inboxes (
     run_id uuid PRIMARY KEY,
     takes  bigint NOT NULL DEFAULT 0
@@ -67,6 +77,18 @@ CREATE INDEX IF NOT EXISTS ix_backwave_agent_signals_claim
 
 CREATE INDEX IF NOT EXISTS ix_backwave_agent_signals_pending
     ON backwave.agent_signals (run_id) WHERE consumed_by IS NULL;
+
+-- agent_taken_keys: the dedupe keys a slot took, per run, with the wait key and the payload hash of the signal it
+-- took. A post checks them as it checks a taken signal, so a key stays taken after the purge of the segment that
+-- holds its signal. The retention sweep deletes a run's rows with the last workflow that holds its $run row or
+-- one of its signals.
+CREATE TABLE IF NOT EXISTS backwave.agent_taken_keys (
+    run_id       uuid NOT NULL,
+    dedupe_key   text NOT NULL,
+    wait_key     text NOT NULL,
+    payload_hash bytea NOT NULL,
+    PRIMARY KEY (run_id, dedupe_key)
+);
 
 -- agent_holds: one row per hold decision, keyed by the deciding slot. The reason is 0 Wait, 1 Paused,
 -- 2 Quarantined, or 3 BudgetExhausted. sequence is the write order.
@@ -281,7 +303,7 @@ $$;
 -- agent_budgets: one row per budget. budget_key compares and sorts byte for byte, so the lock order is the
 -- ordinal key order. mode is 0 Hard or 1 Soft. consumed stops at the largest bigint. What is reserved is not
 -- stored: it is the sum of the bounds of the budget's Reserved lines, read under the row's lock. workflow_id
--- names the segment of a run-scoped budget.
+-- names the segment of a run-scoped budget, which a continuation moves to the new segment.
 CREATE TABLE IF NOT EXISTS backwave.agent_budgets (
     budget_key  text COLLATE "C" PRIMARY KEY,
     mode        int NOT NULL,

@@ -29,10 +29,12 @@ public sealed class PostgresAgentsSchemaTests
         var expected = await ObjectsAsync(dataSource, "backwave");
         Assert.Contains("table state_blobs", expected);
         Assert.Contains("table agent_run_attributes", expected);
+        Assert.Contains("table agent_run_continuations", expected);
         Assert.Contains("table agent_inboxes", expected);
         Assert.Contains("table agent_signals", expected);
         Assert.Contains("table agent_holds", expected);
         Assert.Contains("table agent_timeouts", expected);
+        Assert.Contains("table agent_taken_keys", expected);
         Assert.Contains("table agent_controls", expected);
         Assert.Contains("table agent_control_epoch", expected);
         Assert.Contains("table agent_audit", expected);
@@ -276,6 +278,64 @@ public sealed class PostgresAgentsSchemaTests
         Assert.Equal((global.BudgetKey, 12L, 0L), (kept.BudgetKey, kept.Consumed, kept.Reserved));
         Assert.Equal(BudgetCloseResult.NotFound, await store.SettleAsync(open.ReservationId, 1));
     }
+
+    [Fact]
+    public async Task RunContinuationOperations_RunUnderTheConfiguredSchema_WithNoDefaultSchemaInTheDatabase()
+    {
+        await using var store = await StoreInAnEmptyDatabaseAsync();
+        var run = Guid.NewGuid();
+        var address = new byte[StateBlobAddress.Length];
+        var budget = new NewBudget { BudgetKey = $"run:{run:N}", Mode = BudgetMode.Hard, Unit = "tokens", Limit = 100, WorkflowId = run };
+        Assert.Equal(WorkflowEnqueueResult.Ok, await store.StartRunAsync(
+            new WorkflowDefinition { WorkflowId = run, Members = [new NewJob(Guid.NewGuid(), "agents-schema", "{}"u8.ToArray(), "default", T0)] },
+            T0, address, "state"u8.ToArray(), [new RunAttribute(RunAttribute.RunKey, run.ToString("D"))], [budget]));
+        var slot = Assert.Single(await store.ClaimAsync(new ClaimRequest("w1", ["default"], 1, TimeSpan.FromMinutes(5), T0)));
+        var taken = Signal(run, "taken");
+        Assert.Equal(SignalPostResult.Posted, await store.PostSignalAsync(taken, T0));
+        Assert.IsType<WaitDecision.Claimed>(await store.DecideAsync(Wait(run, slot.JobId, "approve"), T0));
+        var segment = Guid.NewGuid();
+        var root = new NewJob(Guid.NewGuid(), "agents-schema", "{}"u8.ToArray(), "default", T0);
+        var continuation = new RunContinuation
+        {
+            RunId = run,
+            From = run,
+            Segment = new WorkflowDefinition { WorkflowId = segment, Members = [root] },
+            Attributes = [new RunAttribute("tenant", "acme")],
+            States = [address],
+            OutputAddress = Enumerable.Repeat((byte)1, StateBlobAddress.Length).ToArray(),
+            Output = "output"u8.ToArray(),
+        };
+
+        Assert.Equal(WorkflowEnqueueResult.Ok, await store.ContinueRunAsync(continuation, T0));
+        Assert.Equal(WorkflowEnqueueResult.DuplicateWorkflow, await store.ContinueRunAsync(continuation, T0));
+        var late = Signal(run, "late");
+        Assert.Equal(SignalPostResult.Posted, await store.PostSignalAsync(late, T0));
+        Assert.Equal(BudgetSetResult.Changed, await store.SetBudgetAsync(budget with { Limit = 50 }, null, T0));
+        Assert.Equal(segment, Assert.Single(await store.GetBudgetsAsync([budget.BudgetKey])).WorkflowId);
+        Assert.Equal(new HashSet<Guid> { run, segment }, (await store.FindRunsAsync(RunAttribute.RunKey, run.ToString("D"), null, 10)).ToHashSet());
+        var leased = Assert.Single(await store.ClaimAsync(new ClaimRequest("w1", ["default"], 1, TimeSpan.FromMinutes(5), T0)));
+        Assert.Equal(late.SignalId, Assert.IsType<WaitDecision.Claimed>(await store.DecideAsync(Wait(segment, leased.JobId, "approve"), T0)).Signal.SignalId);
+
+        Assert.Equal(OutcomeResult.Applied, await store.ReportOutcomeAsync(slot.JobId, "w1", slot.Attempt, new JobOutcome.Success(), T0));
+        Assert.Equal(1, await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0.AddDays(1), 10));
+        Assert.Null(await store.GetWorkflowAsync(run));
+        Assert.Equal(SignalPostResult.AlreadyPresent, await store.PostSignalAsync(taken with { WorkflowId = segment, SignalId = Guid.NewGuid() }, T0));
+        Assert.Equal(segment, Assert.Single(await store.GetBudgetsAsync([budget.BudgetKey])).WorkflowId);
+        Assert.Equal(OutcomeResult.Applied, await store.ReportOutcomeAsync(leased.JobId, "w1", leased.Attempt, new JobOutcome.Success(), T0));
+        Assert.Equal(1, await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0.AddDays(1), 10));
+        Assert.Null(await store.GetWorkflowAsync(segment));
+        Assert.Empty(await store.GetBudgetsAsync([budget.BudgetKey]));
+    }
+
+    private static SignalPost Signal(Guid run, string dedupeKey) => new()
+    {
+        RunId = run,
+        WorkflowId = run,
+        SignalId = Guid.NewGuid(),
+        WaitKey = "approve",
+        DedupeKey = dedupeKey,
+        Payload = "yes"u8.ToArray(),
+    };
 
     private static WaitRequest Wait(Guid workflowId, Guid slotId, string waitKey) => new()
     {

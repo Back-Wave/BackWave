@@ -365,20 +365,31 @@ public sealed partial class PostgresJobStore : IBudgetStore
             cancellationToken).ConfigureAwait(false);
     }
 
-    // A run-scoped budget holds its segment's workflows row FOR KEY SHARE to the commit, as a reserve does, so the
-    // sweep cannot delete the segment under it. The upsert inserts the budget or locks the row that has its key.
+    // A run-scoped budget takes the inbox row of its workflow's run first and lands on the run's current segment,
+    // read under that lock, so a continuation either moves it or commits before it. It holds the segment's
+    // workflows row FOR KEY SHARE to the commit, as a reserve does, so the sweep cannot delete the segment under
+    // it. The upsert inserts the budget or locks the row that has its key.
     private async ValueTask<(BudgetSetResult Result, bool Wrote)> SetBudgetCoreAsync(
         NpgsqlConnection connection, NpgsqlTransaction transaction, NewBudget budget, CancellationToken cancellationToken)
     {
         if (budget.WorkflowId is { } workflowId)
         {
-            await using var segment = Cmd(
-                "SELECT 1 FROM backwave.workflows WHERE workflow_id = @workflowId FOR KEY SHARE", connection, transaction);
-            segment.Parameters.AddWithValue("workflowId", workflowId);
-            if (await segment.ExecuteScalarCountedAsync(cancellationToken).ConfigureAwait(false) is null)
+            await using var current = Cmd(
+                TakeInbox(RunOf("@workflowId")) +
+                $"""
+                SELECT w.workflow_id FROM {CurrentSegment} current
+                JOIN backwave.workflows w ON w.workflow_id = current.workflow_id
+                FOR KEY SHARE OF w
+                """,
+                connection, transaction);
+            current.Parameters.AddWithValue("workflowId", workflowId);
+            await using var reader = await current.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+            await reader.NextResultAsync(cancellationToken).ConfigureAwait(false);
+            if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
                 return (BudgetSetResult.NotFound, false);
             }
+            budget = budget with { WorkflowId = reader.GetGuid(0) };
         }
         bool created;
         NewBudget existing;
