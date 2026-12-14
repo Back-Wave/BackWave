@@ -287,10 +287,9 @@ internal static class BudgetRules
             : new(GovernanceDecision.Held, ExhaustedCode, $"Budget {denied.BudgetKey} has too little left for effect '{effect}'.",
                 null, HoldId(denied.BudgetKey), [.. allowed.Trace, $"hold {ExhaustedCode}: {denied.BudgetKey}"]);
 
-    /// <summary>The verdict a governed step records instead of an Allow whose effect's bound selector failed for <paramref name="reason"/>.</summary>
-    public static PolicyVerdict BoundUnreadable(PolicyVerdict allowed, string effect, string reason)
-        => new(GovernanceDecision.Deny, BoundUnreadableCode, $"Effect '{effect}' has no bound to reserve. {reason}",
-            null, null, [.. allowed.Trace, $"deny {BoundUnreadableCode}: {effect}"]);
+    /// <summary>The problem that denies an effect whose bound selector failed for <paramref name="reason"/>, before any policy or approval is asked.</summary>
+    public static EffectProblem BoundUnreadable(string effect, string reason)
+        => new(BoundUnreadableCode, $"Effect '{effect}' has no bound to reserve. {reason}");
 
     /// <summary>True when every budget of <paramref name="lines"/> would take one more reservation of <paramref name="bound"/>, given the <paramref name="stored"/> rows.</summary>
     public static bool Fits(IReadOnlyList<NewBudget> lines, IReadOnlyList<BudgetRow> stored, long? bound)

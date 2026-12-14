@@ -71,6 +71,9 @@ internal sealed partial class AgentSlotRunner
 
         var spend = parsed is null ? null : registration!.Spend;
         var (bound, unreadableBound) = spend?.BoundOf(parsed!.Effect) ?? default;
+        var problem = parse is EffectParse.Invalid invalid ? new EffectProblem(invalid.Code, invalid.Reason)
+            : unreadableBound is not null ? BudgetRules.BoundUnreadable(govern.Effect, unreadableBound)
+            : null;
         var lines = spend is null ? [] : BudgetRules.Lines(seed, slot.WorkflowId, spend.Unit, slot.Agent.RunBudgets, catalog.Governance.Budgets, Ancestors(seed));
         PolicyVerdict verdict;
         GovernanceRecord decision;
@@ -83,14 +86,14 @@ internal sealed partial class AgentSlotRunner
                 ? null
                 : registration!.Typed(Request(seed, context, govern, registration, parsed, now) with { Approver = approver }, parsed.Effect);
             var atDispatch = AgentControlRules.Decide(ControlPoint.Dispatch, subject, controls.Active);
-            var external = request is null ? ExternalResult.NotConfigured
+            var external = request is null || problem is not null ? ExternalResult.NotConfigured
                 : EffectRules.ControlDenials(atDispatch, registration!.Requires).Count > 0 ? new ExternalResult.NotAsked()
                 : await AskEngineAsync(slot.Services, request, cancellationToken).ConfigureAwait(false);
             verdict = EffectRules.Evaluate(new EffectEvaluation(
                 govern.Effect,
                 atDispatch,
                 AgentControlRules.HoldOf(ControlPoint.Dispatch, subject, controls.Active),
-                parse is EffectParse.Invalid invalid ? new EffectProblem(invalid.Code, invalid.Reason) : null,
+                problem,
                 registration?.Requires ?? [],
                 Delegation.Grants(subject, controls.Active),
                 request is null ? [] : registration!.Policies(request, parsed!.Effect),
@@ -98,10 +101,6 @@ internal sealed partial class AgentSlotRunner
                 external,
                 actionHash,
                 approval));
-            if (verdict.Decision == GovernanceDecision.Allow && unreadableBound is not null)
-            {
-                verdict = BudgetRules.BoundUnreadable(verdict, govern.Effect, unreadableBound);
-            }
             decision = AgentGovernance.EffectDecision(
                 seed, slot.WorkflowId, context.JobId, context.Attempt, govern.ActionId, govern.Effect, actionHash, controls.Epoch, verdict,
                 store.Bounds.MaxGovernanceDetailBytes);
