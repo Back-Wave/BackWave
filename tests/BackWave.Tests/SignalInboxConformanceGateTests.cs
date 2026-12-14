@@ -57,6 +57,8 @@ public sealed class SignalInboxConformanceGateTests
         IgnoresTheScanCursor,
         HoldsForACancelRequestedSlot,
         PurgesTheEndedMembersOfAHeldRun,
+        KeepsAnEarlierSuccessorDue,
+        KeepsAnEarlierSuccessorDueOnAWait,
     }
 
     private static readonly Dictionary<string, Func<ConformanceSuite, Task>> Clauses = new()
@@ -86,6 +88,7 @@ public sealed class SignalInboxConformanceGateTests
         ["control hold scan"] = s => s.Clause_5_17_SignalInbox_ControlHolds_AreFoundByTheirControl_WhileTheirSuccessorWaits(),
         ["held purge"] = s => s.Clause_5_17_SignalInbox_AHeldRun_KeepsEveryRowThroughAPurge(),
         ["control hold transaction"] = s => s.Clause_5_17_SignalInbox_AControlHoldCommitsAndRollsBackWithTheCallersTransaction(),
+        ["earlier successor"] = s => s.Clause_5_17_SignalInbox_AHold_MovesTheSuccessorAnEarlierAttemptAppended_ToTheHoldsDueTime(),
     };
 
     public static TheoryData<Fault, string> PlantedFaults => new()
@@ -130,6 +133,8 @@ public sealed class SignalInboxConformanceGateTests
         { Fault.HoldsForACancelRequestedSlot, "live control hold" },
         { Fault.PurgesTheEndedMembersOfAHeldRun, "held purge" },
         { Fault.DeletesRowsWhileTheRunWaits, "held purge" },
+        { Fault.KeepsAnEarlierSuccessorDue, "earlier successor" },
+        { Fault.KeepsAnEarlierSuccessorDueOnAWait, "earlier successor" },
     };
 
     public static TheoryData<string> EveryClause => [.. Clauses.Keys];
@@ -367,6 +372,10 @@ public sealed class SignalInboxConformanceGateTests
                     }
                     await _twoRacersRead.Task.WaitAsync(cancellationToken);
                     break;
+                case Fault.KeepsAnEarlierSuccessorDueOnAWait when await memory.GetJobAsync(request.Successor.JobId, cancellationToken) is { } earlier:
+                    var kept = await memory.DecideAsync(request, now, cancellationToken);
+                    await memory.RescheduleAsync(earlier.JobId, earlier.DueTime, "planted-fault", now, cancellationToken: cancellationToken);
+                    return kept;
             }
 
             var decided = await memory.DecideAsync(request, now, cancellationToken);
@@ -427,6 +436,10 @@ public sealed class SignalInboxConformanceGateTests
                     return cancelled;
                 case Fault.IgnoresTheCallersTransactionForAHold:
                     return await memory.HoldAsync(request, now, cancellationToken: cancellationToken);
+                case Fault.KeepsAnEarlierSuccessorDue when await memory.GetJobAsync(request.Successor.JobId, cancellationToken) is { } earlier:
+                    var kept = await memory.HoldAsync(request, now, inner, cancellationToken);
+                    await memory.RescheduleAsync(earlier.JobId, earlier.DueTime, "planted-fault", now, cancellationToken: cancellationToken);
+                    return kept;
             }
             return await memory.HoldAsync(request, now, inner, cancellationToken);
         }

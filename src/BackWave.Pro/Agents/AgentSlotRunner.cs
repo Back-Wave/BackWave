@@ -11,8 +11,8 @@ namespace BackWave.Pro.Agents;
 /// waiting slot asks the signal inbox for its decision, and runs the suspended node again with the signal or
 /// the timeout, or holds. Before a slot does any of this, it reads the controls, from the store when it runs
 /// before the due time its parent set: a cancel or a drain ends the run there, and a revoke reaches the node
-/// through its context. A slot whose parent's committed output
-/// ended the run does nothing. The fenced outcome write that follows decides which attempt's output counts.
+/// through its context. A slot whose parent's committed output ended the run, or does not carry it on to this
+/// slot, does nothing. The fenced outcome write that follows decides which attempt's output counts.
 /// </summary>
 internal sealed class AgentSlotRunner(AgentCatalog catalog)
 {
@@ -38,7 +38,7 @@ internal sealed class AgentSlotRunner(AgentCatalog catalog)
             parentOutput = read.HasOutput ? read.Output : null;
         }
 
-        var work = AgentRuns.Resolve(slot, seed, agent.Definition.StartNode, parentOutput);
+        var work = AgentRuns.Resolve(context.JobId, slot, seed, agent.Definition.StartNode, parentOutput);
         IReadOnlyList<string> revoked = [];
         var drainsAfter = false;
         WaitDecision? decided = null;
