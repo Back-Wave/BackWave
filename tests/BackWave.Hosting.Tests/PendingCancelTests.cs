@@ -17,7 +17,8 @@ namespace BackWave.Hosting.Tests;
 
 /// <summary>
 /// An operator cancel of a running job is final: when the lease ends before a heartbeat delivers the
-/// request, by a clean stop or by a failed attempt, the job ends Cancelled and no node starts it again.
+/// request, by a clean stop or by a failed attempt, the job ends Cancelled and no node starts it again. An
+/// attempt that succeeds first ends the job Succeeded with no cancel pending.
 /// </summary>
 public class PendingCancelTests
 {
@@ -202,6 +203,31 @@ public class PendingCancelTests
         Assert.Contains(process.Events, e => e.Name == "fenced-out");
     }
 
+    [Fact]
+    public async Task ASucceededAttempt_OfACancelledJob_EndsSucceeded_WithNoCancelPending()
+    {
+        var store = new InMemoryJobStore();
+        var probe = new CancelProbe();
+        await using var node = BuildHost(store, probe, "node-a");
+        await node.StartAsync();
+        var client = node.Services.GetRequiredService<BackWaveClient>();
+        var monitor = node.Services.GetRequiredService<BackWaveMonitor>();
+
+        var jobId = await client.EnqueueAsync(new PingJob("succeed"), dueTime: DateTimeOffset.UtcNow);
+        await probe.Started.Task.WaitAsync(TestTimeout);
+        var cancel = await node.Services.GetRequiredService<BackWaveOperator>().CancelJobAsync(jobId, "operator");
+        Assert.Equal(CancelResult.CancellationRequested, cancel);
+
+        // The handler returns after the request landed and before any heartbeat delivered it.
+        probe.Succeed.SetResult();
+        await WaitUntilAsync(async () => (await monitor.GetJobAsync(jobId))!.State != JobState.Leased);
+        await node.StopAsync();
+
+        var job = await monitor.GetJobAsync(jobId);
+        Assert.Equal(JobState.Succeeded, job!.State);
+        Assert.False(job.CancelRequested);
+    }
+
     // A job enqueued now runs only after every job due before it was claimed, so once it succeeds a
     // node has had its chance at anything a cancel left claimable.
     private static async Task RunSentinelThroughAsync(BackWaveClient client, BackWaveMonitor monitor)
@@ -229,6 +255,8 @@ public sealed class CancelProbe
 
     public TaskCompletionSource Fail { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
+    public TaskCompletionSource Succeed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
     public void Record(string name, int attempt)
     {
         _starts.Enqueue((name, attempt));
@@ -242,7 +270,8 @@ public sealed class CancelProbe
 }
 
 /// <summary>
-/// "block" waits for its token, "fail" throws once the test releases it, "sentinel" succeeds at once.
+/// "block" waits for its token, "fail" throws once the test releases it, "succeed" returns once the test
+/// releases it, "sentinel" succeeds at once.
 /// </summary>
 public sealed class CancelProbeHandler(CancelProbe probe) : IJobHandler<PingJob>
 {
@@ -257,6 +286,9 @@ public sealed class CancelProbeHandler(CancelProbe probe) : IJobHandler<PingJob>
             case "fail":
                 await probe.Fail.Task.WaitAsync(cancellationToken);
                 throw new InvalidOperationException("the handler failed after the cancel request");
+            case "succeed":
+                await probe.Succeed.Task.WaitAsync(cancellationToken);
+                break;
         }
     }
 }

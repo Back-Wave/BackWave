@@ -923,6 +923,41 @@ public abstract partial class ConformanceSuite
     }
 
     /// <summary>
+    /// Certifies that a Success or an Unroutable outcome on a job with a pending cancel request keeps its own
+    /// outcome and clears the request: the job reads Succeeded or Quarantined with no cancel pending, and the
+    /// on-success child of the Succeeded job is released.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_6_SuccessOrUnroutable_WithACancelRequested_KeepsItsOutcome_AndClearsTheRequest()
+    {
+        var store = await CreateStoreAsync();
+        var succeeded = Job();
+        var quarantined = Job();
+        await store.EnqueueAsync(succeeded, now: T0);
+        await store.EnqueueAsync(quarantined, now: T0);
+        var child = Job() with { Parents = [succeeded.JobId] };
+        await store.EnqueueAsync(child, now: T0);
+        Assert.Equal(2, (await ClaimAsync(store, T0)).Count);
+        foreach (var jobId in new[] { succeeded.JobId, quarantined.JobId })
+        {
+            Assert.Equal(CancelResult.CancellationRequested, await store.CancelJobAsync(jobId, "operator", T0));
+        }
+
+        var doneAt = T0.AddSeconds(5);
+        Assert.Equal(OutcomeResult.Applied, await store.ReportOutcomeAsync(
+            succeeded.JobId, "w1", 1, new JobOutcome.Success(), doneAt));
+        Assert.Equal(OutcomeResult.Applied, await store.ReportOutcomeAsync(
+            quarantined.JobId, "w1", 1, new JobOutcome.Unroutable("no handler"), doneAt));
+
+        var success = await store.GetJobAsync(succeeded.JobId);
+        Assert.Equal((JobState.Succeeded, false, doneAt), (success!.State, success.CancelRequested, success.TerminalAt));
+        Assert.Equal(JobState.Succeeded, (await store.GetJobHistoryAsync(succeeded.JobId))[^1].State);
+        var quarantine = await store.GetJobAsync(quarantined.JobId);
+        Assert.Equal((JobState.Quarantined, false, "no handler"), (quarantine!.State, quarantine.CancelRequested, quarantine.TerminalCause));
+        Assert.Equal(JobState.Scheduled, (await store.GetJobAsync(child.JobId))!.State);
+    }
+
+    /// <summary>
     /// Certifies that a batched outcome report applies every row whose lease is live, fences every
     /// stale row, and returns one result per row, in order, keyed by job id.
     /// </summary>
@@ -1352,6 +1387,52 @@ public abstract partial class ConformanceSuite
 
         var reclaimed = Assert.Single(await ClaimAsync(store, retryAt));
         Assert.Equal(retried.JobId, reclaimed.JobId);
+    }
+
+    /// <summary>
+    /// Certifies that a batched outcome report applies the rule of the single report per row: a Success or an
+    /// Unroutable row on a job with a pending cancel request keeps its own outcome and clears the request, in a
+    /// batch with children and in one without.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_6b_Batch_SuccessOrUnroutable_WithACancelRequested_KeepsItsOutcome_AndClearsTheRequest()
+    {
+        var store = await CreateStoreAsync();
+        var parent = Job();
+        var lone = Job();
+        var quarantined = Job();
+        foreach (var job in new[] { parent, lone, quarantined })
+        {
+            await store.EnqueueAsync(job, now: T0);
+        }
+        var child = Job() with { Parents = [parent.JobId] };
+        await store.EnqueueAsync(child, now: T0);
+        Assert.Equal(3, (await ClaimAsync(store, T0)).Count);
+        foreach (var jobId in new[] { parent.JobId, lone.JobId, quarantined.JobId })
+        {
+            Assert.Equal(CancelResult.CancellationRequested, await store.CancelJobAsync(jobId, "operator", T0));
+        }
+
+        var doneAt = T0.AddSeconds(5);
+        var noChildren = await store.ReportOutcomesAsync(
+        [
+            new OutcomeReport(lone.JobId, "w1", 1, new JobOutcome.Success()),
+            new OutcomeReport(quarantined.JobId, "w1", 1, new JobOutcome.Unroutable("no handler")),
+        ], doneAt);
+        Assert.All(noChildren, row => Assert.Equal(OutcomeResult.Applied, row.Result));
+        var withChild = await store.ReportOutcomesAsync(
+            [new OutcomeReport(parent.JobId, "w1", 1, new JobOutcome.Success())], doneAt);
+        Assert.Equal(OutcomeResult.Applied, Assert.Single(withChild).Result);
+
+        foreach (var jobId in new[] { parent.JobId, lone.JobId })
+        {
+            var job = await store.GetJobAsync(jobId);
+            Assert.Equal((JobState.Succeeded, false, doneAt), (job!.State, job.CancelRequested, job.TerminalAt));
+            Assert.Equal(JobState.Succeeded, (await store.GetJobHistoryAsync(jobId))[^1].State);
+        }
+        var quarantine = await store.GetJobAsync(quarantined.JobId);
+        Assert.Equal((JobState.Quarantined, false, "no handler"), (quarantine!.State, quarantine.CancelRequested, quarantine.TerminalCause));
+        Assert.Equal(JobState.Scheduled, (await store.GetJobAsync(child.JobId))!.State);
     }
 
     /// <summary>
