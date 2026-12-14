@@ -24,7 +24,8 @@ public static class AgentsServiceCollectionExtensions
     /// (<c>Queue = "agents"</c>) and serve only that queue: a worker group that claims another app's job types
     /// quarantines them as Unroutable. The host fails to start when the configured store does not keep state
     /// blobs, index runs, keep a signal inbox, keep controls, and keep a governance audit trail, or when an agent
-    /// name or the deployment is longer than the store's <see cref="StoreBounds.MaxGovernanceTextLength"/>.
+    /// name, the deployment, or an audit exporter id is longer than the store's
+    /// <see cref="StoreBounds.MaxGovernanceTextLength"/>.
     /// </summary>
     /// <param name="services">The service collection.</param>
     /// <param name="configure">Adds the agents.</param>
@@ -180,7 +181,8 @@ public sealed class AgentsBuilder
     /// </summary>
     /// <typeparam name="TExporter">The sink.</typeparam>
     /// <param name="exporterId">
-    /// The exporter's lasting name, at most 256 characters. Its cursor is stored under it, so a new name starts
+    /// The exporter's lasting name, at most the store's <see cref="StoreBounds.MaxGovernanceTextLength"/>
+    /// characters, which the host checks when it starts. Its cursor is stored under it, so a new name starts
     /// from the first record that is still kept.
     /// </param>
     /// <param name="includeDetail">
@@ -217,7 +219,8 @@ public sealed class AgentsBuilder
             ArgumentOutOfRangeException.ThrowIfGreaterThan(retention, MaxGovernanceAuditRetention, nameof(GovernanceAuditRetention));
         }
         AuditExport.Validate();
-        return new AgentCatalog(DeploymentId, Queue, _agents, SignalRetention, CheckSignal, Controls, GovernanceAuditRetention);
+        return new AgentCatalog(
+            DeploymentId, Queue, _agents, SignalRetention, CheckSignal, Controls, GovernanceAuditRetention, [.. _exporters.Select(e => e.ExporterId)]);
     }
 }
 
@@ -253,6 +256,12 @@ internal sealed class AgentsStartupCheck(IJobStore store, AgentCatalog catalog) 
         {
             throw new InvalidOperationException(
                 $"Every run records its agent name and deployment in the governance audit, and '{tooLong}' is longer than the " +
+                $"{maxText} characters {store.GetType().Name} allows. Shorten it, or raise the store's MaxGovernanceTextLength.");
+        }
+        if (catalog.ExporterIds.FirstOrDefault(id => id.Length > maxText) is { } tooLongId)
+        {
+            throw new InvalidOperationException(
+                $"The store keeps each audit exporter's cursor under its id, and '{tooLongId}' is longer than the " +
                 $"{maxText} characters {store.GetType().Name} allows. Shorten it, or raise the store's MaxGovernanceTextLength.");
         }
         const int maxBranches = NodeResult<object>.FanOut.MaxBranches;
