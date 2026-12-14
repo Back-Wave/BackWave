@@ -1,0 +1,130 @@
+{
+  "Scenario": {
+    "Seed": 12,
+    "Nodes": 3,
+    "PoolSize": 2,
+    "Horizon": "00:04:00",
+    "Runs": [
+      {
+        "Agent": "Loop",
+        "Size": 3
+      },
+      {
+        "Agent": "FanOut",
+        "Size": 2
+      },
+      {
+        "Agent": "CollectWithDeadline",
+        "Size": 2
+      },
+      {
+        "Agent": "CollectWithoutDeadline",
+        "Size": 2
+      }
+    ]
+  },
+  "FaultMap": [
+    {
+      "fault": "signal",
+      "At": "00:00:27.7610000",
+      "Run": 2,
+      "DedupeKey": "r2-k0",
+      "Payload": "r2-k0"
+    },
+    {
+      "fault": "control",
+      "At": "00:02:20.9410000",
+      "Run": 0,
+      "Verb": "Quarantine",
+      "EndAfter": null
+    },
+    {
+      "fault": "call",
+      "Path": "r0",
+      "Attempt": 1,
+      "Index": 0,
+      "Value": 4,
+      "Latency": "00:00:18.9470000"
+    },
+    {
+      "fault": "crash",
+      "Path": "r3",
+      "Attempt": 1,
+      "Point": "BeforeAppend",
+      "Crash": "Kill",
+      "ResumeAfter": "00:00:43.8380000"
+    },
+    {
+      "fault": "crash",
+      "Path": "r1/next",
+      "Attempt": 1,
+      "Point": "BeforeOutcomeWrite",
+      "Crash": "Kill",
+      "ResumeAfter": null
+    },
+    {
+      "fault": "crash",
+      "Path": "r2/next",
+      "Attempt": 1,
+      "Point": "BeforeAppend",
+      "Crash": "Zombie",
+      "ResumeAfter": "00:00:14.8520000"
+    },
+    {
+      "fault": "crash",
+      "Path": "r1/next",
+      "Attempt": 2,
+      "Point": "OutcomeAckLost",
+      "Crash": "Kill",
+      "ResumeAfter": "00:00:11.2460000"
+    },
+    {
+      "fault": "crash",
+      "Path": "r2/next/next",
+      "Attempt": 1,
+      "Point": "AfterInboxDecision",
+      "Crash": "Kill",
+      "ResumeAfter": "00:00:05.6600000"
+    },
+    {
+      "fault": "crash",
+      "Path": "r1/next/branch:a",
+      "Attempt": 2,
+      "Point": "AfterControlRead",
+      "Crash": "Zombie",
+      "ResumeAfter": "00:01:10.4510000"
+    },
+    {
+      "fault": "crash",
+      "Path": "r0/next",
+      "Attempt": 1,
+      "Point": "BeforeStateRead",
+      "Crash": "Zombie",
+      "ResumeAfter": "00:01:23.0840000"
+    },
+    {
+      "fault": "crash",
+      "Path": "r1/next/branch:a",
+      "Attempt": 2,
+      "Point": "BeforeStateRead",
+      "Crash": "Kill",
+      "ResumeAfter": "00:00:43.1800000"
+    },
+    {
+      "fault": "call",
+      "Path": "r0/next",
+      "Attempt": 1,
+      "Index": 0,
+      "Value": 9,
+      "Latency": "00:00:13.7940000"
+    },
+    {
+      "fault": "crash",
+      "Path": "r0/next",
+      "Attempt": 2,
+      "Point": "AfterInboxDecision",
+      "Crash": "Zombie",
+      "ResumeAfter": "00:01:28.8820000"
+    }
+  ]
+}
