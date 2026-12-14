@@ -837,6 +837,18 @@ public static class BackWaveDiagnostics
         CloseProcess(activity);
     }
 
+    // Settles an outcome the store's identity fence refused: the store did not take this report, so the
+    // span records why it ended and carries no retry, Dead-Letter, or cancel of its own.
+    internal static void RecordFencedOut(Activity? activity)
+    {
+        if (activity is null)
+        {
+            return;
+        }
+        activity.AddEvent(new ActivityEvent("fenced-out"));
+        CloseProcess(activity);
+    }
+
     // Stops (and thus exports) a deferred process span without disturbing the caller's ambient Activity.
     internal static void CloseProcess(Activity? activity)
     {

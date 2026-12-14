@@ -318,13 +318,19 @@ internal sealed class DeterministicPump(
                 {
                     // Settle each held-open process span from the store's answer: a Failure lands
                     // retry-scheduled or dead-lettered as the Driver computed its next-due time, unless a
-                    // pending cancel ended it Cancelled, then the span stops. In a finally, so a store
-                    // fault settles each span from the outcome the Core asked for instead of leaving it open.
+                    // pending cancel ended it Cancelled, then the span stops. A row the store's fence refused
+                    // settles fenced-out. In a finally, so a store fault settles each span from the outcome
+                    // the Core asked for instead of leaving it open.
                     for (var i = 0; i < batch.Outcomes.Count; i++)
                     {
                         var outcome = batch.Outcomes[i];
                         if (_pendingProcessOutcomes.Remove((outcome.JobId, outcome.Attempt), out var span))
                         {
+                            if (answers?[i].Result is OutcomeResult.StaleLease)
+                            {
+                                BackWaveDiagnostics.RecordFencedOut(span.Span);
+                                continue;
+                            }
                             var settled = answers is null
                                 ? outcome
                                 : outcome with

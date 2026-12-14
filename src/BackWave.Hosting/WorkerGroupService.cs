@@ -1192,18 +1192,17 @@ internal sealed class WorkerGroupService(
             // alerting on any of the three is blind to the whole class. A Failure lands
             // retry-scheduled or dead-lettered (the disposition the Driver computed into this row's
             // next-due time), unless the store answered that a pending cancel ended it Cancelled,
-            // then it stops.
+            // then it stops. A row the store's fence refused settles fenced-out: the store did not
+            // take it, so the job's real end is decided elsewhere.
             // In a finally, because a store fault on the apply would otherwise leave every span in
             // the batch open forever - the pump already took them out of _pendingProcessOutcomes.
             for (var i = 0; i < reports.Count; i++)
             {
                 if (pendingSpans[i] is { } settling)
                 {
-                    if (batchResults?[i].Result is OutcomeResult.StaleLease && fencedByDesign[i])
+                    if (batchResults?[i].Result is OutcomeResult.StaleLease)
                     {
-                        // The rejected pass may already have settled this row, and its answer died with
-                        // that pass, so a retry, a Dead-Letter, and a cancel are all possible here.
-                        BackWaveDiagnostics.CloseProcess(settling.Span);
+                        BackWaveDiagnostics.RecordFencedOut(settling.Span);
                         continue;
                     }
                     var settled = batchResults is null
