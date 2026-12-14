@@ -78,7 +78,8 @@ internal sealed record RegisteredExporter(string ExporterId, Type ExporterType, 
 /// <summary>
 /// The export pump, one per process. Each exporter has its own loop, so a slow sink never holds another: claim
 /// a batch under the exporter's lease, send it in a new DI scope within the timeout, and report it. A batch
-/// that fails is not reported, so the cursor holds and the next claim sends it again.
+/// that fails is not reported, so the cursor holds and the next claim sends it again. An exporter has at most
+/// one send that outlived its timeout, and the loop claims nothing for it until that send returns.
 /// </summary>
 internal sealed class GovernanceExportService(
     IGovernanceAuditStore audit, IServiceScopeFactory scopes, IReadOnlyList<RegisteredExporter> exporters, GovernanceExportOptions options,
@@ -91,21 +92,24 @@ internal sealed class GovernanceExportService(
 
     private async Task PumpAsync(RegisteredExporter exporter, CancellationToken stoppingToken)
     {
+        var abandoned = Task.CompletedTask;
         while (!stoppingToken.IsCancellationRequested)
         {
-            bool again;
-            try
+            var again = false;
+            if (abandoned.IsCompleted)
             {
-                again = await ExportBatchAsync(exporter, stoppingToken).ConfigureAwait(false);
-            }
-            catch (Exception) when (stoppingToken.IsCancellationRequested)
-            {
-                return;
-            }
-            catch (Exception exception)
-            {
-                AgentLog.AuditExportFailed(logger, exception, exporter.ExporterId);
-                again = false;
+                try
+                {
+                    (again, abandoned) = await ExportBatchAsync(exporter, stoppingToken).ConfigureAwait(false);
+                }
+                catch (Exception) when (stoppingToken.IsCancellationRequested)
+                {
+                    return;
+                }
+                catch (Exception exception)
+                {
+                    AgentLog.AuditExportFailed(logger, exception, exporter.ExporterId);
+                }
             }
             if (!again)
             {
@@ -121,56 +125,67 @@ internal sealed class GovernanceExportService(
         }
     }
 
-    /// <summary>Claims, sends, and reports one batch. Returns whether a full turn went through, so the next batch may follow at once.</summary>
-    private async Task<bool> ExportBatchAsync(RegisteredExporter exporter, CancellationToken stoppingToken)
+    /// <summary>
+    /// Claims, sends, and reports one batch. Returns whether a full turn went through, so the next batch may
+    /// follow at once, and the send, which still runs when the sink ignored its token past the timeout.
+    /// </summary>
+    private async Task<(bool Again, Task Send)> ExportBatchAsync(RegisteredExporter exporter, CancellationToken stoppingToken)
     {
         var claim = await audit.ClaimGovernanceExportAsync(
             new GovernanceExportClaimRequest(exporter.ExporterId, _workerId, options.BatchSize, options.LeaseDuration, clock.GetUtcNow()),
             stoppingToken).ConfigureAwait(false);
-        if (claim.Records.Count == 0 || !await SendAsync(exporter, exporter.Visible(claim.Records), stoppingToken).ConfigureAwait(false))
+        if (claim.Records.Count == 0)
         {
-            return false;
+            return (false, Task.CompletedTask);
         }
-        return await audit.ReportGovernanceExportAsync(exporter.ExporterId, _workerId, claim.Records[^1].Sequence, clock.GetUtcNow(), stoppingToken)
-            .ConfigureAwait(false) == GovernanceExportReportResult.Applied;
+        var (sent, send) = await SendAsync(exporter, exporter.Visible(claim.Records), stoppingToken).ConfigureAwait(false);
+        if (!sent)
+        {
+            return (false, send);
+        }
+        var report = await audit.ReportGovernanceExportAsync(exporter.ExporterId, _workerId, claim.Records[^1].Sequence, clock.GetUtcNow(), stoppingToken)
+            .ConfigureAwait(false);
+        return (report == GovernanceExportReportResult.Applied, send);
     }
 
     /// <summary>
     /// Sends a batch within the timeout. A sink that ignores its token past the timeout is left running, and the
-    /// pump goes on: waiting for it would stop this exporter here, and on every process that claims it next.
+    /// pump claims nothing for this exporter until it returns, so the lease lapses and another process can take
+    /// the exporter over. Waiting for it here would also stop the host from stopping.
     /// </summary>
-    private async Task<bool> SendAsync(RegisteredExporter exporter, IReadOnlyList<GovernanceRecordRow> records, CancellationToken stoppingToken)
+    private async Task<(bool Sent, Task Send)> SendAsync(
+        RegisteredExporter exporter, IReadOnlyList<GovernanceRecordRow> records, CancellationToken stoppingToken)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+        var token = deadline.Token;
         var send = Task.Run(
             async () =>
             {
                 await using var scope = scopes.CreateAsyncScope();
                 var sink = (IGovernanceAuditExporter)scope.ServiceProvider.GetRequiredService(exporter.ExporterType);
-                await sink.ExportAsync(records, deadline.Token).ConfigureAwait(false);
+                await sink.ExportAsync(records, token).ConfigureAwait(false);
             },
             CancellationToken.None);
-        var timeout = Task.Delay(options.Timeout, clock, deadline.Token);
-        var first = await Task.WhenAny(send, timeout).ConfigureAwait(false);
+        var first = await Task.WhenAny(send, Task.Delay(options.Timeout, clock, token)).ConfigureAwait(false);
         await deadline.CancelAsync().ConfigureAwait(false);
-        stoppingToken.ThrowIfCancellationRequested();
-        if (first != send)
+        if (first != send || stoppingToken.IsCancellationRequested)
         {
-            AgentLog.AuditExportTimedOut(logger, exporter.ExporterId, options.Timeout);
             _ = send.ContinueWith(
                 t => AgentLog.AuditExportFailed(logger, t.Exception!, exporter.ExporterId),
                 CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
-            return false;
+            stoppingToken.ThrowIfCancellationRequested();
+            AgentLog.AuditExportTimedOut(logger, exporter.ExporterId, options.Timeout);
+            return (false, send);
         }
         try
         {
             await send.ConfigureAwait(false);
-            return true;
+            return (true, send);
         }
-        catch (Exception exception) when (!stoppingToken.IsCancellationRequested)
+        catch (Exception exception)
         {
             AgentLog.AuditExportFailed(logger, exception, exporter.ExporterId);
-            return false;
+            return (false, send);
         }
     }
 }
