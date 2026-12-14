@@ -194,6 +194,10 @@ public sealed class AgentOperator
     /// <paramref name="actor"/> is empty or longer than the store's governance text bound, or <paramref name="reason"/>
     /// is empty or larger than its governance detail bound.
     /// </exception>
+    /// <exception cref="InvalidOperationException">
+    /// This host does not register the run's agent with <c>UseAgents</c>, so it cannot tell what the execution runs.
+    /// Nothing is recorded, appended, or cancelled.
+    /// </exception>
     public async ValueTask<AgentRerunResult> RerunAsync(Guid executionId, string actor, string reason, CancellationToken cancellationToken = default)
     {
         RequireRerunText(actor, reason);
@@ -214,6 +218,7 @@ public sealed class AgentOperator
     /// <returns>One result per in-flight execution; empty when the run has none or does not exist.</returns>
     /// <exception cref="UnauthorizedAccessException">The <see cref="AgentControlGates.AuthorizeRerun"/> gate denied the request, or is not set.</exception>
     /// <exception cref="ArgumentException">As for <see cref="RerunAsync"/>.</exception>
+    /// <exception cref="InvalidOperationException">As for <see cref="RerunAsync"/>.</exception>
     public async ValueTask<IReadOnlyList<AgentRerunResult>> RerunRunAsync(Guid runId, string actor, string reason, CancellationToken cancellationToken = default)
     {
         RequireRerunText(actor, reason);
@@ -247,6 +252,7 @@ public sealed class AgentOperator
         {
             return new AgentRerunResult(executionId, AgentRerunOutcome.NotFound, Reason: $"No slot of an agent run has id {executionId}.");
         }
+        var startNode = _catalog.Find(seed.Definition).Definition.StartNode;
         var rerunId = LineageIds.Rerun(executionId);
         if (await _store.GetJobAsync(rerunId, cancellationToken).ConfigureAwait(false) is not null)
         {
@@ -263,7 +269,7 @@ public sealed class AgentOperator
             passedThrough = await AgentSlotRunner.PassedThroughAsync(_store, parent, parentOutput, cancellationToken).ConfigureAwait(false);
         }
         var rerunOf = slot.Reruns is [.., var of] ? (await _store.GetJobAsync(of, cancellationToken).ConfigureAwait(false))?.State : null;
-        var work = AgentRuns.Resolve(executionId, slot, seed, _catalog.Find(seed.Definition).Definition.StartNode, parentOutput, rerunOf);
+        var work = AgentRuns.Resolve(executionId, slot, seed, startNode, parentOutput, rerunOf);
         var controls = await _controls.ReadControlsAsync(cancellationToken).ConfigureAwait(false);
         var action = (work as SlotWork.Govern)?.ActionId;
         var held = await AgentSlotRunner.HeldChainAsync(_store, rerunId, slot with { Reruns = [.. slot.Reruns ?? [], executionId] }, parentOutput, cancellationToken)
