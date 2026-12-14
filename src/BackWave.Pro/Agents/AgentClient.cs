@@ -705,7 +705,7 @@ internal sealed class AgentClient(
             {
                 if (after is ApprovalStage.Decided && mine is not null)
                 {
-                    await inbox.ExpireSignalsAsync(runId, key, mine.Sequence, clock.GetUtcNow(), cancellationToken: cancellationToken).ConfigureAwait(false);
+                    await ExpireLateAnswerAsync(runId, key, mine.Sequence).ConfigureAwait(false);
                 }
                 return AgentApprovalResult.TooLate;
             }
@@ -722,6 +722,24 @@ internal sealed class AgentClient(
 
         async ValueTask<InboxSignal?> EarlierAnswerAsync()
             => (await inbox.ListRunSignalsAsync(runId, key, cancellationToken).ConfigureAwait(false)).LastOrDefault(s => s.DedupeKey == dedupeKey);
+    }
+
+    /// <summary>
+    /// Expires the run's unclaimed answers on <paramref name="key"/> through <paramref name="throughSequence"/>, the
+    /// sequence of the late answer this call stored. The answer is already stored, so a failure is logged, not
+    /// thrown: the expiry of the step that decided the action, or the answer's retention, removes it.
+    /// </summary>
+    private async ValueTask ExpireLateAnswerAsync(Guid runId, string key, long throughSequence)
+    {
+        try
+        {
+            await ((ISignalInboxStore)store).ExpireSignalsAsync(runId, key, throughSequence, clock.GetUtcNow(), cancellationToken: CancellationToken.None)
+                .ConfigureAwait(false);
+        }
+        catch (Exception exception)
+        {
+            AgentLog.LateAnswerNotExpired(logger, exception, runId);
+        }
     }
 
     /// <summary>

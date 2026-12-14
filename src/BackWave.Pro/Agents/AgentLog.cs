@@ -59,4 +59,8 @@ internal static partial class AgentLog
     [LoggerMessage(EventId = 3113, Level = LogLevel.Warning,
         Message = "BackWave Agents run {RunId} decided an effect it waited to have approved but could not expire the answers it did not take; they expire at their retention.")]
     internal static partial void UnusedAnswersNotExpired(ILogger logger, Exception exception, Guid runId);
+
+    [LoggerMessage(EventId = 3114, Level = LogLevel.Warning,
+        Message = "BackWave Agents run {RunId} decided an effect before an approver's answer to it was stored, and the answer could not be expired; it expires when the run's step expires it or at its retention.")]
+    internal static partial void LateAnswerNotExpired(ILogger logger, Exception exception, Guid runId);
 }
