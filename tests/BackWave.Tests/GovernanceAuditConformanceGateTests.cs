@@ -390,6 +390,19 @@ public sealed class GovernanceAuditConformanceGateTests
         public ValueTask<int> PurgeGovernanceRecordsAsync(DateTimeOffset cutoff, int maxRecords, CancellationToken cancellationToken = default)
             => memory.PurgeGovernanceRecordsAsync(cutoff, maxRecords, cancellationToken);
 
+        public ValueTask<GovernanceExportClaim> ClaimGovernanceExportAsync(GovernanceExportClaimRequest request, CancellationToken cancellationToken = default)
+            => memory.ClaimGovernanceExportAsync(request, cancellationToken);
+
+        public ValueTask<GovernanceExportReportResult> ReportGovernanceExportAsync(
+            string exporterId, string workerId, long exportedThrough, DateTimeOffset now, CancellationToken cancellationToken = default)
+            => memory.ReportGovernanceExportAsync(exporterId, workerId, exportedThrough, now, cancellationToken);
+
+        public ValueTask<IReadOnlyList<GovernanceExporterRow>> ListGovernanceExportersAsync(CancellationToken cancellationToken = default)
+            => memory.ListGovernanceExportersAsync(cancellationToken);
+
+        public ValueTask<bool> RemoveGovernanceExporterAsync(string exporterId, CancellationToken cancellationToken = default)
+            => memory.RemoveGovernanceExporterAsync(exporterId, cancellationToken);
+
         async ValueTask<int> IJobStore.PurgeTerminalAsync(
             TerminalStateClass stateClass, DateTimeOffset terminalBefore, int maxJobs, CancellationToken cancellationToken)
         {

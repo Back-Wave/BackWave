@@ -274,6 +274,24 @@ public sealed partial class InMemoryJobStore : IGovernanceAuditStore
         }
     }
 
+    /// <inheritdoc/>
+    public ValueTask<GovernanceExportClaim> ClaimGovernanceExportAsync(
+        GovernanceExportClaimRequest request, CancellationToken cancellationToken = default)
+        => throw new NotImplementedException();
+
+    /// <inheritdoc/>
+    public ValueTask<GovernanceExportReportResult> ReportGovernanceExportAsync(
+        string exporterId, string workerId, long exportedThrough, DateTimeOffset now, CancellationToken cancellationToken = default)
+        => throw new NotImplementedException();
+
+    /// <inheritdoc/>
+    public ValueTask<IReadOnlyList<GovernanceExporterRow>> ListGovernanceExportersAsync(CancellationToken cancellationToken = default)
+        => throw new NotImplementedException();
+
+    /// <inheritdoc/>
+    public ValueTask<bool> RemoveGovernanceExporterAsync(string exporterId, CancellationToken cancellationToken = default)
+        => throw new NotImplementedException();
+
     private void RequireWritable(GovernanceRecord record)
     {
         if (record.Detail is { Length: var length } && length > _bounds.MaxGovernanceDetailBytes)

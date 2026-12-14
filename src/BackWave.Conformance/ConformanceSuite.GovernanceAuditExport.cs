@@ -1,0 +1,258 @@
+using BackWave.Storage;
+
+namespace BackWave.Conformance;
+
+public abstract partial class ConformanceSuite
+{
+    // ── §5.19 Governance audit: the export cursor ───────────────────────────────
+
+    private static readonly TimeSpan ExportLease = TimeSpan.FromSeconds(30);
+
+    private static ValueTask<GovernanceExportClaim> ClaimExportAsync(
+        IGovernanceAuditStore audit, string exporterId, DateTimeOffset now, string workerId = "w1", int maxRecords = 2)
+        => audit.ClaimGovernanceExportAsync(new GovernanceExportClaimRequest(exporterId, workerId, maxRecords, ExportLease, now));
+
+    /// <summary>Claims and reports every batch of <paramref name="exporterId"/> that is due, and returns what it exported.</summary>
+    private static async Task<List<GovernanceRecordRow>> ExportDueAsync(IGovernanceAuditStore audit, string exporterId, DateTimeOffset now)
+    {
+        var exported = new List<GovernanceRecordRow>();
+        for (var round = 0; round < 50; round++)
+        {
+            var claim = await ClaimExportAsync(audit, exporterId, now);
+            Assert.True(claim.Acquired, $"Worker w1 could not claim exporter {exporterId}, whose lease it holds.");
+            if (claim.Records.Count == 0)
+            {
+                return exported;
+            }
+            exported.AddRange(claim.Records);
+            Assert.Equal(
+                GovernanceExportReportResult.Applied,
+                await audit.ReportGovernanceExportAsync(exporterId, "w1", claim.Records[^1].Sequence, now));
+        }
+        Assert.Fail($"Exporter {exporterId} still had records to claim after 50 rounds.");
+        return exported;
+    }
+
+    private static async Task<long> ExportCursorAsync(IGovernanceAuditStore audit, string exporterId)
+        => Assert.Single(await audit.ListGovernanceExportersAsync(), e => e.ExporterId == exporterId).Cursor;
+
+    /// <summary>
+    /// Certifies that the export cursor never passes a record whose transaction is still open. A record appended
+    /// in a caller transaction may hold a lower sequence than a later record that commits first. Whatever the
+    /// exporter claims meanwhile, once the caller commits, the held record is still exported, and the cursor then
+    /// reaches the last sequence. A store that serializes writers makes the later append wait for the caller, so
+    /// no record can commit late there: the clause commits first and certifies the same export and cursor.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_19_GovernanceAudit_TheExportCursor_NeverPassesARecordThatCommitsLate()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesGovernanceAudit(store, out var audit) || !store.SupportsTransactionalEnqueue)
+        {
+            return;
+        }
+        Assert.Empty((await ClaimExportAsync(audit, "siem", T0)).Records);
+        var held = AuditRecord();
+        var later = AuditRecord();
+        var exported = new List<GovernanceRecordRow>();
+
+        using (var transaction = BeginTransaction(store))
+        {
+            Assert.Equal(GovernanceWriteResult.Recorded, (await audit.AppendGovernanceRecordsAsync([held], T0, transaction))[0]);
+            var appendLater = Task.Run(async () => await audit.AppendGovernanceRecordsAsync([later], T0));
+            if (await Task.WhenAny(appendLater, Task.Delay(TimeSpan.FromSeconds(2))) == appendLater)
+            {
+                Assert.Equal(GovernanceWriteResult.Recorded, (await appendLater)[0]);
+                exported.AddRange(await ExportDueAsync(audit, "siem", T0));
+                Assert.All(exported, row => Assert.Equal(later.RecordId, row.Record.RecordId));
+                transaction.Commit();
+            }
+            else
+            {
+                _output?.WriteLine(
+                    "note: the later append waited for the open transaction, so this store serializes writers and the held "
+                    + $"record cannot commit late ({nameof(Clause_5_19_GovernanceAudit_TheExportCursor_NeverPassesARecordThatCommitsLate)})");
+                transaction.Commit();
+                Assert.Equal(GovernanceWriteResult.Recorded, (await appendLater)[0]);
+            }
+        }
+
+        exported.AddRange(await ExportDueAsync(audit, "siem", T0));
+        var ids = exported.Select(row => row.Record.RecordId).ToList();
+        Assert.Contains(held.RecordId, ids);
+        Assert.Contains(later.RecordId, ids);
+        Assert.Equal(exported.Max(row => row.Sequence), await ExportCursorAsync(audit, "siem"));
+    }
+
+    /// <summary>
+    /// Certifies that the export cursor reaches the last record without another write. A record appended in a
+    /// caller transaction holds back the export while a later record commits, and then the caller rolls back.
+    /// The exporter then gets the later record, and its cursor is at that record's sequence. A store that
+    /// serializes writers makes the later append wait for the caller, so there the clause rolls back first and
+    /// certifies the same export and cursor.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_19_GovernanceAudit_TheExportCursor_CatchesUpWhenAnOpenWriteRollsBack()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesGovernanceAudit(store, out var audit) || !store.SupportsTransactionalEnqueue)
+        {
+            return;
+        }
+        Assert.Empty((await ClaimExportAsync(audit, "siem", T0)).Records);
+        var rolledBack = AuditRecord();
+        var later = AuditRecord();
+        var exported = new List<GovernanceRecordRow>();
+
+        using (var transaction = BeginTransaction(store))
+        {
+            Assert.Equal(GovernanceWriteResult.Recorded, (await audit.AppendGovernanceRecordsAsync([rolledBack], T0, transaction))[0]);
+            var appendLater = Task.Run(async () => await audit.AppendGovernanceRecordsAsync([later], T0));
+            if (await Task.WhenAny(appendLater, Task.Delay(TimeSpan.FromSeconds(2))) == appendLater)
+            {
+                Assert.Equal(GovernanceWriteResult.Recorded, (await appendLater)[0]);
+                exported.AddRange(await ExportDueAsync(audit, "siem", T0));
+                transaction.Rollback();
+            }
+            else
+            {
+                _output?.WriteLine(
+                    "note: the later append waited for the open transaction, so this store serializes writers and the rolled-back "
+                    + $"record cannot hold the cursor ({nameof(Clause_5_19_GovernanceAudit_TheExportCursor_CatchesUpWhenAnOpenWriteRollsBack)})");
+                transaction.Rollback();
+                Assert.Equal(GovernanceWriteResult.Recorded, (await appendLater)[0]);
+            }
+        }
+
+        exported.AddRange(await ExportDueAsync(audit, "siem", T0));
+        var only = Assert.Single(exported);
+        Assert.Equal(later.RecordId, only.Record.RecordId);
+        Assert.Equal(only.Sequence, await ExportCursorAsync(audit, "siem"));
+    }
+
+    /// <summary>
+    /// Certifies the export lease. While one worker's lease is live, another worker's claim is not acquired and
+    /// its report is refused. The lease is dead at its expiry instant: another worker then claims the same records,
+    /// because the first never reported them, and the first worker's late report is refused. A report on an
+    /// exporter that was never claimed names it unknown. The exporter reads back with its cursor and its lease.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_19_GovernanceAudit_TheExportClaim_IsLeased_AndOnlyItsHolderMovesTheCursor()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesGovernanceAudit(store, out var audit))
+        {
+            return;
+        }
+        await audit.AppendGovernanceRecordsAsync([AuditRecord(), AuditRecord(), AuditRecord()], T0);
+
+        var first = await ClaimExportAsync(audit, "siem", T0, "w1");
+        Assert.True(first.Acquired);
+        Assert.Equal(2, first.Records.Count);
+
+        var second = await ClaimExportAsync(audit, "siem", T0.AddSeconds(1), "w2");
+        Assert.False(second.Acquired);
+        Assert.Empty(second.Records);
+        Assert.Equal(
+            GovernanceExportReportResult.FenceRejected,
+            await audit.ReportGovernanceExportAsync("siem", "w2", first.Records[^1].Sequence, T0.AddSeconds(1)));
+        Assert.Equal(0, await ExportCursorAsync(audit, "siem"));
+
+        var expiry = T0 + ExportLease;
+        var takeover = await ClaimExportAsync(audit, "siem", expiry, "w2");
+        Assert.True(takeover.Acquired);
+        Assert.Equal(first.Records.Select(r => r.Record.RecordId), takeover.Records.Select(r => r.Record.RecordId));
+        Assert.Equal(
+            GovernanceExportReportResult.FenceRejected,
+            await audit.ReportGovernanceExportAsync("siem", "w1", first.Records[^1].Sequence, expiry));
+        Assert.Equal(
+            GovernanceExportReportResult.Applied,
+            await audit.ReportGovernanceExportAsync("siem", "w2", takeover.Records[^1].Sequence, expiry));
+        Assert.Equal(
+            GovernanceExportReportResult.UnknownExporter,
+            await audit.ReportGovernanceExportAsync("archive", "w2", takeover.Records[^1].Sequence, expiry));
+
+        Assert.Equal(
+            new GovernanceExporterRow("siem", takeover.Records[^1].Sequence, "w2", expiry + ExportLease),
+            Assert.Single(await audit.ListGovernanceExportersAsync()));
+    }
+
+    /// <summary>
+    /// Certifies that only a report moves the export cursor. A batch that is never reported, as when the sink
+    /// fails, is claimed again from the same cursor. After the report, the next claim resumes after the batch. A
+    /// report of an earlier sequence never moves the cursor back. A batch below 1 throws, and a larger one than
+    /// <see cref="StoreBounds.MaxMonitorPageSize"/> is clamped.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_19_GovernanceAudit_AnUnreportedBatch_HoldsTheCursor_AndTheNextClaimResumesFromIt()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesGovernanceAudit(store, out var audit))
+        {
+            return;
+        }
+        var records = new[] { AuditRecord(), AuditRecord(), AuditRecord() };
+        await audit.AppendGovernanceRecordsAsync(records, T0);
+
+        var failed = await ClaimExportAsync(audit, "siem", T0);
+        var retried = await ClaimExportAsync(audit, "siem", T0.AddSeconds(1));
+        Assert.Equal([records[0].RecordId, records[1].RecordId], failed.Records.Select(r => r.Record.RecordId));
+        Assert.Equal([records[0].RecordId, records[1].RecordId], retried.Records.Select(r => r.Record.RecordId));
+        Assert.Equal(0, retried.Cursor);
+
+        Assert.Equal(
+            GovernanceExportReportResult.Applied,
+            await audit.ReportGovernanceExportAsync("siem", "w1", retried.Records[^1].Sequence, T0.AddSeconds(1)));
+        var next = await ClaimExportAsync(audit, "siem", T0.AddSeconds(2));
+        Assert.Equal(retried.Records[^1].Sequence, next.Cursor);
+        Assert.Equal(records[2].RecordId, Assert.Single(next.Records).Record.RecordId);
+
+        Assert.Equal(
+            GovernanceExportReportResult.Applied,
+            await audit.ReportGovernanceExportAsync("siem", "w1", retried.Records[0].Sequence, T0.AddSeconds(2)));
+        Assert.Equal(retried.Records[^1].Sequence, await ExportCursorAsync(audit, "siem"));
+
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(async () => await ClaimExportAsync(audit, "siem", T0.AddSeconds(3), maxRecords: 0));
+        await audit.AppendGovernanceRecordsAsync([.. Enumerable.Range(0, store.Bounds.MaxMonitorPageSize + 1).Select(_ => AuditRecord())], T0);
+        Assert.Equal(store.Bounds.MaxMonitorPageSize, (await ClaimExportAsync(audit, "archive", T0, maxRecords: int.MaxValue)).Records.Count);
+    }
+
+    /// <summary>
+    /// Certifies that the purge never deletes a record above the lowest exporter cursor, and that removing an
+    /// exporter lets the purge pass it. Two exporters export one and two of four old records. A purge past every
+    /// record deletes only the first. Removing the slower exporter lets the next purge delete the second, and
+    /// removing the last exporter lets it delete the rest. A second removal finds nothing.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_19_GovernanceAudit_ThePurge_StopsAtTheLowestExporterCursor_AndARemovedExporterStopsBlockingIt()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesGovernanceAudit(store, out var audit))
+        {
+            return;
+        }
+        var records = new[] { AuditRecord(), AuditRecord(), AuditRecord(), AuditRecord() };
+        await audit.AppendGovernanceRecordsAsync(records, T0);
+        var fast = await ClaimExportAsync(audit, "siem", T0, maxRecords: 2);
+        await audit.ReportGovernanceExportAsync("siem", "w1", fast.Records[^1].Sequence, T0);
+        var slow = await ClaimExportAsync(audit, "archive", T0, maxRecords: 1);
+        await audit.ReportGovernanceExportAsync("archive", "w1", slow.Records[^1].Sequence, T0);
+        var cutoff = T0 + AuditWindow;
+
+        async Task<IEnumerable<Guid>> RemainingAsync()
+            => (await ListAllAsync(audit, new GovernanceRecordQuery())).Select(row => row.Record.RecordId);
+
+        await PurgeAllAsync(audit, cutoff);
+        Assert.Equal(records.Skip(1).Select(r => r.RecordId), await RemainingAsync());
+
+        Assert.True(await audit.RemoveGovernanceExporterAsync("archive"));
+        Assert.False(await audit.RemoveGovernanceExporterAsync("archive"));
+        await PurgeAllAsync(audit, cutoff);
+        Assert.Equal(records.Skip(2).Select(r => r.RecordId), await RemainingAsync());
+
+        Assert.True(await audit.RemoveGovernanceExporterAsync("siem"));
+        await PurgeAllAsync(audit, cutoff);
+        Assert.Empty(await RemainingAsync());
+        Assert.Empty(await audit.ListGovernanceExportersAsync());
+    }
+}

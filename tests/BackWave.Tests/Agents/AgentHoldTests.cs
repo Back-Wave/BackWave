@@ -728,6 +728,19 @@ public sealed class AgentHoldTests
         public ValueTask<int> PurgeGovernanceRecordsAsync(DateTimeOffset cutoff, int maxRecords, CancellationToken cancellationToken = default)
             => inner.PurgeGovernanceRecordsAsync(cutoff, maxRecords, cancellationToken);
 
+        public ValueTask<GovernanceExportClaim> ClaimGovernanceExportAsync(GovernanceExportClaimRequest request, CancellationToken cancellationToken = default)
+            => inner.ClaimGovernanceExportAsync(request, cancellationToken);
+
+        public ValueTask<GovernanceExportReportResult> ReportGovernanceExportAsync(
+            string exporterId, string workerId, long exportedThrough, DateTimeOffset now, CancellationToken cancellationToken = default)
+            => inner.ReportGovernanceExportAsync(exporterId, workerId, exportedThrough, now, cancellationToken);
+
+        public ValueTask<IReadOnlyList<GovernanceExporterRow>> ListGovernanceExportersAsync(CancellationToken cancellationToken = default)
+            => inner.ListGovernanceExportersAsync(cancellationToken);
+
+        public ValueTask<bool> RemoveGovernanceExporterAsync(string exporterId, CancellationToken cancellationToken = default)
+            => inner.RemoveGovernanceExporterAsync(exporterId, cancellationToken);
+
         public Func<Func<Task<WaitDecision>>, Task<WaitDecision>> AroundHold { get; init; } = hold => hold();
 
         public Func<Func<Task<WorkflowEnqueueResult>>, Task<WorkflowEnqueueResult>> AroundAppend { get; init; } = append => append();
