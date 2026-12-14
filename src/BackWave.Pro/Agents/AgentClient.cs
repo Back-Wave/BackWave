@@ -189,6 +189,12 @@ public enum AgentApprovalResult
 
     /// <summary>A cancel control matches the run, so it takes no more answers. Nothing changed.</summary>
     Refused,
+
+    /// <summary>
+    /// The run's wait for this approval ended before the answer could count: the run decided the effect, or
+    /// the deadline passed. The run never takes the answer, and it is not kept.
+    /// </summary>
+    TooLate,
 }
 
 /// <summary>An approver that <see cref="GovernanceBuilder.CheckApprover"/> checks, and the approval they answer.</summary>

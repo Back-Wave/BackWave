@@ -92,7 +92,10 @@ public sealed class AgentApprovalTests
         Assert.Equal((signal.SignalId, approval.ActionHash, approval.ActionId), (decisions[1].ApprovalId!.Value, decisions[1].ActionHash!, decisions[1].ActionId!.Value));
         Assert.Equal(approval.ActionId.ToString("D"), Assert.Single(host.Ledger.Calls).Key);
         Assert.Empty(host.Ledger.Undecided);
-        Assert.Equal(AgentApprovalResult.NotPending, await host.Agents.ApproveAsync(runId, approval.ActionHash, "bob"));
+        Assert.Equal(AgentApprovalResult.AlreadyPresent, await host.Agents.ApproveAsync(runId, approval.ActionHash, "bob"));
+        Assert.Equal(AgentApprovalResult.Conflict, await host.Agents.RejectAsync(runId, approval.ActionHash, "bob", "no"));
+        Assert.Equal(AgentApprovalResult.TooLate, await host.Agents.ApproveAsync(runId, approval.ActionHash, "carol"));
+        Assert.Single(await SignalsAsync(host, runId));
     }
 
     [Fact]
@@ -396,7 +399,9 @@ public sealed class AgentApprovalTests
             decisions.Select(d => (d.Decision!.Value, d.ReasonCode!)));
         Assert.Equal(approval.ActionHash, decisions[1].ActionHash);
         Assert.Empty(host.Ledger.Calls);
-        Assert.Equal(AgentApprovalResult.NotPending, await host.Agents.ApproveAsync(runId, approval.ActionHash, "bob"));
+        Assert.Equal(AgentApprovalResult.TooLate, await host.Agents.ApproveAsync(runId, approval.ActionHash, "bob"));
+        Assert.Equal(AgentApprovalResult.NotPending, await host.Agents.ApproveAsync(runId, new string('c', 64), "bob"));
+        Assert.Empty(await SignalsAsync(host, runId));
     }
 
     [Fact]
@@ -431,6 +436,66 @@ public sealed class AgentApprovalTests
         var signals = await SignalsAsync(host, runId);
         Assert.Equal([("bob", SignalDisposition.Consumed), ("carol", (SignalDisposition?)null)], signals.Select(s => (s.Sender, s.Disposition)));
         Assert.Equal(signals[0].SignalId, (await DecisionsAsync(host, runId))[^1].ApprovalId);
+    }
+
+    [Fact]
+    public async Task TheAnswersTheRunDidNotTake_ExpireWhenTheEffectIsDecided_SoTheyLeaveRoomInTheInbox()
+    {
+        var host = new AgentTestHost(bounds: StoreBounds.Default with { MaxPendingSignalsPerRun = 2 }, governance: g => Approvals(g));
+        var (runId, first) = await WaitingAsync(host, Refund500 with { Rounds = 2 });
+        Assert.Equal(AgentApprovalResult.Posted, await host.Agents.ApproveAsync(runId, first.ActionHash, "bob"));
+        Assert.Equal(AgentApprovalResult.Posted, await host.Agents.RejectAsync(runId, first.ActionHash, "carol", "no"));
+        await host.DrainAsync();
+
+        var second = await PendingAsync(host, runId);
+        Assert.NotEqual(first.ActionHash, second.ActionHash);
+        Assert.Equal(AgentApprovalResult.Posted, await host.Agents.RejectAsync(runId, second.ActionHash, "dave", "no"));
+        Assert.Equal(AgentApprovalResult.Posted, await host.Agents.ApproveAsync(runId, second.ActionHash, "erin"));
+        var carol = (await SignalsAsync(host, runId)).Single(s => s.Sender == "carol");
+        Assert.Null(carol.ConsumedBy);
+        Assert.True(carol.ExpiresAt <= host.Harness.Now, $"carol's unused answer expires at {carol.ExpiresAt:O}, after {host.Harness.Now:O}");
+    }
+
+    [Fact]
+    public async Task AnAnswerAfterTheDeadline_IsTooLate_AndStoresNothing_WhileADisableHoldsTheWait()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything, governance: g => Approvals(g).ApprovalTimeout(TimeSpan.FromDays(2)));
+        var (runId, approval) = await WaitingAsync(host, Refund500);
+        var disable = await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Run(runId)));
+        await host.Harness.AdvanceAsync(TimeSpan.FromDays(3));
+        Assert.Single(await DecisionsAsync(host, runId));
+
+        Assert.Equal(AgentApprovalResult.TooLate, await host.Agents.ApproveAsync(runId, approval.ActionHash, "bob"));
+
+        Assert.Empty(await SignalsAsync(host, runId));
+        await host.Operator.LiftControlAsync(disable.ControlId, "alice");
+        var run = await FinishAsync(host, runId);
+        Assert.Equal((GovernanceDecision.Deny, "approval-expired"), ((await DecisionsAsync(host, runId))[^1].Decision!.Value, (await DecisionsAsync(host, runId))[^1].ReasonCode!));
+        Assert.StartsWith("denied: ", OutcomeOf(run));
+    }
+
+    [Fact]
+    public async Task AnAnswerPostedJustAfterTheRunDecidedTheEffect_IsTooLate_AndExpires()
+    {
+        var host = new AgentTestHost(governance: g => Approvals(g));
+        var (runId, first) = await WaitingAsync(host, Refund500 with { Rounds = 2 });
+        var store = new AgentHoldTests.HookedHoldStore(host.Harness.Store)
+        {
+            AroundPost = async post =>
+            {
+                Assert.Equal(AgentApprovalResult.Posted, await host.Agents.ApproveAsync(runId, first.ActionHash, "bob"));
+                await host.DrainAsync();
+                return await post();
+            },
+        };
+        var racing = new BackWaveClient(store, host.Registry, host.Harness.Client.Clock).Agents(host.Services);
+
+        Assert.Equal(AgentApprovalResult.TooLate, await racing.ApproveAsync(runId, first.ActionHash, "carol"));
+
+        Assert.NotEqual(first.ActionHash, (await PendingAsync(host, runId)).ActionHash);
+        var carol = (await SignalsAsync(host, runId)).Single(s => s.Sender == "carol");
+        Assert.Null(carol.ConsumedBy);
+        Assert.True(carol.ExpiresAt <= host.Harness.Now, $"carol's late answer expires at {carol.ExpiresAt:O}, after {host.Harness.Now:O}");
     }
 
     [Fact]
