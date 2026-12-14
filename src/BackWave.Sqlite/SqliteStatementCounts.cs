@@ -81,21 +81,51 @@ internal static class SqliteStatementCounts
         this SqliteCommand command, CancellationToken cancellationToken)
     {
         CountStatement();
-        return command.ExecuteNonQueryAsync(cancellationToken);
+        return CancellableAsync(command.ExecuteNonQueryAsync(cancellationToken), cancellationToken);
     }
 
     internal static Task<SqliteDataReader> ExecuteReaderCountedAsync(
         this SqliteCommand command, CancellationToken cancellationToken)
     {
         CountStatement();
-        return command.ExecuteReaderAsync(cancellationToken);
+        return CancellableAsync(command.ExecuteReaderAsync(cancellationToken), cancellationToken);
     }
 
     internal static Task<object?> ExecuteScalarCountedAsync(
         this SqliteCommand command, CancellationToken cancellationToken)
     {
         CountStatement();
-        return command.ExecuteScalarAsync(cancellationToken);
+        return CancellableAsync(command.ExecuteScalarAsync(cancellationToken), cancellationToken);
+    }
+
+    // BEGIN IMMEDIATE takes the write lock, so this is where one writer waits on another.
+    internal static SqliteTransaction BeginWriteCancellable(
+        this SqliteConnection connection, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return connection.BeginTransaction(deferred: false);
+        }
+        catch (SqliteException exception) when (cancellationToken.IsCancellationRequested)
+        {
+            throw new OperationCanceledException(exception.Message, exception, cancellationToken);
+        }
+    }
+
+    // A host stop cancels the store calls in flight, and Microsoft.Data.Sqlite does not cut a busy wait
+    // short: it waits out the busy timeout and throws a SqliteException. Every caller reads
+    // OperationCanceledException as the stop and anything else as a store fault, so the cancel leaves here as
+    // the former, with the provider error kept as its inner exception.
+    private static async Task<T> CancellableAsync<T>(Task<T> call, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await call.ConfigureAwait(false);
+        }
+        catch (SqliteException exception) when (cancellationToken.IsCancellationRequested)
+        {
+            throw new OperationCanceledException(exception.Message, exception, cancellationToken);
+        }
     }
 }
 
