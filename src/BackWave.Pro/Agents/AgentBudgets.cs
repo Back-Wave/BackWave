@@ -294,8 +294,4 @@ internal static class BudgetRules
             ? $"LimitExceeded: the run has started {nodesBefore} node executions, and {starting} more would pass its MaxNodeExecutions of {max}."
             : null;
     }
-
-    /// <summary>The node executions a slot that does <paramref name="work"/> leaves the run at, after <paramref name="nodesBefore"/>.</summary>
-    public static int NodesAfter(SlotWork work, int nodesBefore)
-        => work is SlotWork.RunNode or SlotWork.Wait or SlotWork.RunBranch ? nodesBefore + 1 : nodesBefore;
 }
