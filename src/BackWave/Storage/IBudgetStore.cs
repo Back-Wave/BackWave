@@ -35,18 +35,23 @@ public interface IBudgetStore
     /// <param name="reservation">The reservation. Its id is the caller's, so a retry reserves nothing new.</param>
     /// <param name="now">The instant the lease is checked at and the decision is stamped with.</param>
     /// <param name="transaction">
-    /// Optional. When supplied, the reservation commits or rolls back with the caller's transaction, and the
-    /// result is provisional: the checks run again at its commit, which fails when one no longer holds. A
+    /// Optional. When supplied, the reservation commits or rolls back with the caller's transaction, sees the
+    /// decisions the transaction recorded, and a Reserved result is provisional: the checks run again at its
+    /// commit, which fails when one no longer holds. A
     /// store whose <see cref="IJobStore.SupportsTransactionalEnqueue"/> is <c>false</c> rejects a non-null transaction.
     /// </param>
     /// <param name="cancellationToken">Cancels the request.</param>
     /// <returns>
     /// The first that applies, checked in this order: <see cref="BudgetReserveResult.AttemptNotLive"/> when the
     /// job is not leased at the reservation's attempt or its lease expired at <paramref name="now"/>;
-    /// <see cref="BudgetReserveResult.AlreadyReserved"/> when a reservation with this id exists, in any state, or
-    /// its decision's record does; <see cref="BudgetReserveResult.EpochMoved"/> when the decision's control epoch
-    /// moved; <see cref="BudgetReserveResult.Denied"/> for the first line, in key order, that does not fit; else
-    /// <see cref="BudgetReserveResult.Reserved"/>.
+    /// <see cref="BudgetReserveResult.AlreadyReserved"/> when a reservation with this id exists, in any state;
+    /// then, for a decision, the result for each outcome of
+    /// <see cref="IGovernanceAuditStore.RecordDecisionAsync"/> other than <see cref="GovernanceWriteResult.Recorded"/>,
+    /// which writes nothing: <see cref="BudgetReserveResult.AlreadyReserved"/> when its record exists and
+    /// <see cref="BudgetReserveResult.EpochMoved"/> when its control epoch moved;
+    /// <see cref="BudgetReserveResult.Denied"/> for the first line, in key order, that does not fit; else
+    /// <see cref="BudgetReserveResult.Reserved"/>. A store whose decision write gains an outcome also gains its
+    /// result here, and never reserves for it.
     /// </returns>
     /// <exception cref="ArgumentException">
     /// The reservation has no line, two lines with one key, lines of two units, or a line whose existing budget
@@ -247,24 +252,17 @@ public abstract record BudgetReserveResult
 
     /// <summary>
     /// What a reservation returns for the result its decision's write would have, or null when the decision lets
-    /// it go on: it has none, or the write would record it.
+    /// it go on: it has none, or the write would record it. A result it does not know throws, so a new refusal
+    /// of the decision write can never reserve.
     /// </summary>
-    internal static BudgetReserveResult? RefusalOf(GovernanceWriteResult? decided)
+    internal static BudgetReserveResult? RefusalOf(GovernanceWriteResult? decided) => decided switch
     {
-        if (decided == GovernanceWriteResult.AlreadyRecorded)
-        {
-            return new AlreadyReserved();
-        }
-        if (decided == GovernanceWriteResult.AttemptNotLive)
-        {
-            return new AttemptNotLive();
-        }
-        if (decided == GovernanceWriteResult.EpochMoved)
-        {
-            return new EpochMoved();
-        }
-        return null;
-    }
+        null or GovernanceWriteResult.Recorded => null,
+        GovernanceWriteResult.AlreadyRecorded => new AlreadyReserved(),
+        GovernanceWriteResult.AttemptNotLive => new AttemptNotLive(),
+        GovernanceWriteResult.EpochMoved => new EpochMoved(),
+        _ => throw new InvalidOperationException($"A reservation's decision write would return {decided}, and a reservation has no result for it."),
+    };
 }
 
 /// <summary>Why a budget denied a reservation.</summary>
