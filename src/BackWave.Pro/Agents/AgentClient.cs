@@ -721,7 +721,7 @@ internal sealed class AgentClient(
         {
             if (result == AgentApprovalResult.TooLate && at is ApprovalStage.Decided)
             {
-                await inbox.ExpireSignalsAsync(runId, key, clock.GetUtcNow(), cancellationToken: cancellationToken).ConfigureAwait(false);
+                await inbox.ExpireSignalsAsync(runId, key, long.MaxValue, clock.GetUtcNow(), cancellationToken: cancellationToken).ConfigureAwait(false);
             }
             return result;
         }

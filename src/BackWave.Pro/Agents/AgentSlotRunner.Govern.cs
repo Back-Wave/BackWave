@@ -172,7 +172,7 @@ internal sealed partial class AgentSlotRunner
 
         if (govern.Approval is { } asked && Approvals.EndsTheWait(verdict.Decision))
         {
-            await ((ISignalInboxStore)store).ExpireSignalsAsync(seed.RunId, Approvals.WaitKey(asked.ActionHash), clock.GetUtcNow(), cancellationToken: cancellationToken)
+            await ((ISignalInboxStore)store).ExpireSignalsAsync(seed.RunId, Approvals.WaitKey(asked.ActionHash), long.MaxValue, clock.GetUtcNow(), cancellationToken: cancellationToken)
                 .ConfigureAwait(false);
         }
 

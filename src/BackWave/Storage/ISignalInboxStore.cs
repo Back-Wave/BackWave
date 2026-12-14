@@ -168,15 +168,20 @@ public interface ISignalInboxStore
 
     /// <summary>
     /// Ends the signals on a wait key that no slot will take: expires, at <paramref name="now"/>, every signal
-    /// of run <paramref name="runId"/> on <paramref name="waitKey"/>, in every workflow of the run, that no slot
-    /// claimed and that has not expired at <paramref name="now"/>. It runs in one transaction of its own unless
-    /// <paramref name="transaction"/> is supplied, under the run's inbox row. An expired signal is never
-    /// claimed, does not count toward <see cref="StoreBounds.MaxPendingSignalsPerRun"/>, and a post with its
-    /// dedupe key stores a new signal in its place. A claimed signal, a signal on another key or of another run,
-    /// and a signal that expired before stay as they are, and nothing is woken.
+    /// of run <paramref name="runId"/> on <paramref name="waitKey"/>, in every workflow of the run, whose sequence
+    /// is at most <paramref name="throughSequence"/>, that no slot claimed, and that has not expired at
+    /// <paramref name="now"/>. It runs in one transaction of its own unless <paramref name="transaction"/> is
+    /// supplied, under the run's inbox row. An expired signal is never claimed, does not count toward
+    /// <see cref="StoreBounds.MaxPendingSignalsPerRun"/>, and a post with its dedupe key stores a new signal in its
+    /// place. A claimed or denied signal, a signal past <paramref name="throughSequence"/>, a signal on another key
+    /// or of another run, and a signal that expired before stay as they are, and nothing is woken.
     /// </summary>
     /// <param name="runId">The run.</param>
     /// <param name="waitKey">The wait key whose unclaimed signals expire.</param>
+    /// <param name="throughSequence">
+    /// The highest <see cref="InboxSignal.Sequence"/> that expires, so a signal posted after the caller read the
+    /// inbox stays.
+    /// </param>
     /// <param name="now">The instant of the expiry.</param>
     /// <param name="transaction">
     /// Optional. When supplied, the expiry commits or rolls back with the caller's transaction, and the result
@@ -193,7 +198,8 @@ public interface ISignalInboxStore
     /// A <paramref name="transaction"/> was supplied to a store that does not support transactional writes.
     /// </exception>
     ValueTask<int> ExpireSignalsAsync(
-        Guid runId, string waitKey, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default);
+        Guid runId, string waitKey, long throughSequence, DateTimeOffset now, DbTransaction? transaction = null,
+        CancellationToken cancellationToken = default);
 
     /// <summary>
     /// Reads one page of the holds that <paramref name="controlId"/> wrote, in every workflow, whose successor
@@ -218,6 +224,12 @@ public interface ISignalInboxStore
     /// <param name="cancellationToken">Cancels the request.</param>
     /// <returns>The workflow's signals, consumed or not; empty when it has none or is gone.</returns>
     ValueTask<IReadOnlyList<InboxSignal>> ListSignalsAsync(Guid workflowId, CancellationToken cancellationToken = default);
+
+    /// <summary>Reads every signal posted to a run, in every workflow of the run, in sequence order.</summary>
+    /// <param name="runId">The run.</param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>The run's signals, consumed or not; empty when it has none.</returns>
+    ValueTask<IReadOnlyList<InboxSignal>> ListRunSignalsAsync(Guid runId, CancellationToken cancellationToken = default);
 
     /// <summary>Reads every hold a workflow's slots wrote, in the order they were written.</summary>
     /// <param name="workflowId">The workflow.</param>

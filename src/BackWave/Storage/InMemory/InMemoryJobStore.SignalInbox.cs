@@ -326,7 +326,8 @@ public sealed partial class InMemoryJobStore : ISignalInboxStore
 
     /// <inheritdoc/>
     public ValueTask<int> ExpireSignalsAsync(
-        Guid runId, string waitKey, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+        Guid runId, string waitKey, long throughSequence, DateTimeOffset now, DbTransaction? transaction = null,
+        CancellationToken cancellationToken = default)
     {
         RequireKey(waitKey, nameof(waitKey));
         var memoryTransaction = transaction is null ? null : Enlist(transaction);
@@ -548,6 +549,10 @@ public sealed partial class InMemoryJobStore : ISignalInboxStore
                 _signals.TryGetValue(workflowId, out var signals) ? [.. signals] : []);
         }
     }
+
+    /// <inheritdoc/>
+    public ValueTask<IReadOnlyList<InboxSignal>> ListRunSignalsAsync(Guid runId, CancellationToken cancellationToken = default)
+        => throw new NotImplementedException();
 
     /// <inheritdoc/>
     public ValueTask<IReadOnlyList<RunHold>> ListHoldsAsync(Guid workflowId, CancellationToken cancellationToken = default)
