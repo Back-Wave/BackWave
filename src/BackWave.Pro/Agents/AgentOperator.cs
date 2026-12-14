@@ -269,7 +269,7 @@ public sealed class AgentOperator
         var lineage = await AgentSlotRunner.LineageAsync(_store, slot with { Reruns = [.. slot.Reruns ?? [], executionId] }, action, cancellationToken)
             .ConfigureAwait(false);
         var atRequest = AgentControlRules.Decide(
-            ControlPoint.NodeStart, AgentRuns.Subject(seed, executionId, slot.Parent, passedThrough, action, lineage), controls.Active);
+            ControlPoint.NodeStart, AgentRuns.Subject(seed, rerunId, slot.Parent, passedThrough, action, lineage), controls.Active);
         var now = _clock.GetUtcNow();
         switch (RerunRules.Decide(target, work, atRequest, slot.Reruns?.Count ?? 0, _catalog.MaxReruns))
         {
@@ -343,6 +343,7 @@ public sealed class AgentOperator
     {
         AgentRerunOutcome.Cancelled or AgentRerunOutcome.Quarantined when atRequest.Reasons.Count > 0
             => $"The run is held: {string.Join(" ", atRequest.Reasons)}",
+        AgentRerunOutcome.Draining => $"A drain covers the node, so its rerun would only end the run drained: {string.Join(" ", atRequest.Reasons)}",
         AgentRerunOutcome.Cancelled => "The execution was cancelled, so its run is cancelled.",
         AgentRerunOutcome.NotStarted => "The execution has not run yet.",
         AgentRerunOutcome.NotRerunnable => "The execution is a fan-out branch, a waiting slot, or a pass-through slot, which a rerun cannot repeat.",
