@@ -666,9 +666,9 @@ public sealed class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultCl
     // the batch loop below so neither can drift from the §5.6 semantics: Success → Succeeded (output
     // folded into the SET only on a Success carrying a blob); a Failure with a retry instant →
     // Scheduled at that instant; a Failure at the ceiling → Dead-Lettered; a Failure on a job with a
-    // cancel requested → Cancelled, read from the row the UPDATE fences; Cancelled clears the
-    // cancellation flag; Unroutable → Quarantined. Output over the cap is rejected by the caller
-    // BEFORE any write, so the SET never persists a clipped blob.
+    // cancel requested → Cancelled, read from the row the UPDATE fences; Unroutable → Quarantined.
+    // Every outcome ends the lease, so every one clears the cancel request. Output over the cap is
+    // rejected by the caller BEFORE any write, so the SET never persists a clipped blob.
     private static (string Sql, Action<SqliteCommand> Configure) BuildOutcomeUpdate(
         JobOutcome outcome, int attempt, ReadOnlyMemory<byte>? output)
     {
@@ -676,7 +676,7 @@ public sealed class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultCl
         return outcome switch
         {
             JobOutcome.Success =>
-                ($"state = {(int)JobState.Succeeded}, lease_owner = NULL, lease_expiry = NULL, terminal_at = $now"
+                ($"state = {(int)JobState.Succeeded}, lease_owner = NULL, lease_expiry = NULL, cancel_requested = 0, terminal_at = $now"
                  + (writeOutput ? ", output = $output" : string.Empty),
                     (Action<SqliteCommand>)(command =>
                     {
@@ -715,7 +715,8 @@ public sealed class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultCl
                  + "terminal_at = $now, terminal_cause = $cause",
                     command => command.Parameters.AddWithValue("$cause", cancelled.Cause)),
             JobOutcome.Unroutable unroutable =>
-                ($"state = {(int)JobState.Quarantined}, lease_owner = NULL, lease_expiry = NULL, terminal_at = $now, terminal_cause = $cause",
+                ($"state = {(int)JobState.Quarantined}, lease_owner = NULL, lease_expiry = NULL, cancel_requested = 0, "
+                 + "terminal_at = $now, terminal_cause = $cause",
                     command => command.Parameters.AddWithValue("$cause", unroutable.Reason)),
             _ => throw new ArgumentOutOfRangeException(nameof(outcome)),
         };
