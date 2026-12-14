@@ -319,6 +319,32 @@ public sealed class OperatorWritePathContractTests
     }
 
     [Fact]
+    public async Task Requeue_OfAJobOfAnAgentRun_InAHostWithoutAgents_IsRefused_AndSaysToRerun()
+    {
+        var (app, store, http) = await StartAsync(new BackWaveDashboardOptions { AuthorizeRequeue = _ => ValueTask.FromResult(true) });
+        await using (app)
+        {
+            var runId = Guid.NewGuid();
+            var slot = Job("agent-slot");
+            Assert.Equal(WorkflowEnqueueResult.Ok, await store.StartRunAsync(
+                new WorkflowDefinition { WorkflowId = runId, Members = [slot] }, T0, new byte[32], "{}"u8.ToArray(),
+                [new RunAttribute(RunAttribute.RunKey, runId.ToString("D"))]));
+            var claimed = (await store.ClaimAsync(new ClaimRequest("w1", [slot.Queue], 32, Lease, T0))).Single(j => j.JobId == slot.JobId);
+            await store.ReportOutcomeAsync(claimed.JobId, "w1", claimed.Attempt, new JobOutcome.Failure(null, "exhausted"), T0);
+
+            var (cookie, token) = await AntiforgeryAsync(http, "/backwave/jobs");
+            var resp = await PostActionAsync(http, $"/backwave/jobs/{slot.JobId}/requeue", cookie, token);
+
+            Assert.Equal(HttpStatusCode.SeeOther, resp.StatusCode);
+            var detail = await http.GetStringAsync(resp.Headers.Location!.ToString());
+            Assert.Contains("Requeue refused.", detail);
+            Assert.Contains("Rerun", detail);
+            Assert.Equal(JobState.DeadLettered, (await new BackWaveMonitor(store).GetJobAsync(slot.JobId))!.State);
+            Assert.DoesNotContain(await store.ListAuditRecordsAsync(slot.JobId.ToString()), r => r.Actor == DashboardActor);
+        }
+    }
+
+    [Fact]
     public async Task Requeue_OnMissingOrIneligibleJob_Is303NoOp_NeverA500()
     {
         var (app, store, http) = await StartAsync(new BackWaveDashboardOptions

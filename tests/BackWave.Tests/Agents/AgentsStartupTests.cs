@@ -102,6 +102,28 @@ public sealed class AgentsStartupTests
     }
 
     [Fact]
+    public async Task HostStart_Fails_WhenTheDeploymentIsLongerThanTheStoresGovernanceTextBound()
+    {
+        using var host = BuildHost(new InMemoryJobStore(new StoreBounds { MaxGovernanceTextLength = "default".Length - 1 }));
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => host.StartAsync());
+
+        Assert.Contains(nameof(StoreBounds.MaxGovernanceTextLength), error.Message);
+        Assert.Contains("'default'", error.Message);
+    }
+
+    [Fact]
+    public async Task HostStart_Fails_WhenAnAgentNameIsLongerThanTheStoresGovernanceTextBound()
+    {
+        using var host = BuildHost(new InMemoryJobStore(new StoreBounds { MaxGovernanceTextLength = "big".Length - 1 }), deployment: "d");
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => host.StartAsync());
+
+        Assert.Contains(nameof(StoreBounds.MaxGovernanceTextLength), error.Message);
+        Assert.Contains("'big'", error.Message);
+    }
+
+    [Fact]
     public async Task HostStart_Succeeds_WhenTheStoreKeepsStateBlobsAndIndexesRuns()
     {
         using var host = BuildHost(new InMemoryJobStore());
@@ -167,9 +189,13 @@ public sealed class AgentsStartupTests
             => memory.GetStateBlobAsync(workflowId, address, cancellationToken);
     }
 
-    private static IHost BuildHost(IJobStore store) => new HostBuilder()
+    private static IHost BuildHost(IJobStore store, string deployment = "default") => new HostBuilder()
         .ConfigureServices(services => services
             .AddSingleton(store)
-            .UseAgents(a => a.Add<BigAgent>(o => o.Json(AgentTestJson.Default))))
+            .UseAgents(a =>
+            {
+                a.DeploymentId = deployment;
+                a.Add<BigAgent>(o => o.Json(AgentTestJson.Default));
+            }))
         .Build();
 }

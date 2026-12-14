@@ -35,4 +35,17 @@ public sealed class InMemoryGovernanceAuditTests
 
         Assert.Throws<InvalidOperationException>(transaction.Commit);
     }
+
+    [Fact]
+    public void AHoldScope_RejectsAMissingValue_AlsoThroughWith()
+    {
+        var capability = new GovernanceHoldScope.Capability("refund");
+        var runs = new GovernanceHoldScope.Runs(new RunAttribute("tenant", "acme"));
+
+        Assert.ThrowsAny<ArgumentException>(() => new GovernanceHoldScope.Capability(""));
+        Assert.ThrowsAny<ArgumentException>(() => capability with { Name = "" });
+        Assert.ThrowsAny<ArgumentException>(() => capability with { Name = null! });
+        Assert.ThrowsAny<ArgumentException>(() => new GovernanceHoldScope.Runs(null!));
+        Assert.ThrowsAny<ArgumentException>(() => runs with { Attribute = null! });
+    }
 }

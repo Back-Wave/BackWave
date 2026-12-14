@@ -42,6 +42,9 @@ public sealed class GovernanceAuditConformanceGateTests
         IgnoresTheCapabilityScope,
         TruncatesALongText,
         DropsTheControlsRun,
+        DropsTheRelatedRecordChain,
+        StopsTheChainAfterOneLink,
+        AcceptsTheRunOfAnyScope,
     }
 
     private static readonly Dictionary<string, Func<ConformanceSuite, Task>> Clauses = new()
@@ -61,6 +64,7 @@ public sealed class GovernanceAuditConformanceGateTests
         ["zombie"] = s => s.Clause_5_19_GovernanceAudit_AZombieRetryOfARecordedDecision_IsAttemptNotLive(),
         ["orphan cleanup"] = s => s.Clause_5_19_GovernanceAudit_TheOrphanCleanup_KeepsAControlWhoseHoldIsOpen(),
         ["capability hold"] = s => s.Clause_5_19_GovernanceAudit_ACapabilityHold_KeepsTheRecordsOfItsCapability(),
+        ["related chain"] = s => s.Clause_5_19_GovernanceAudit_ThePurge_KeepsTheRecordsRelatedToAKeptRecord_ToAFixedPoint(),
     };
 
     public static TheoryData<Fault, string> PlantedFaults => new()
@@ -91,6 +95,9 @@ public sealed class GovernanceAuditConformanceGateTests
         { Fault.IgnoresTheCapabilityScope, "capability hold" },
         { Fault.TruncatesALongText, "faulted" },
         { Fault.DropsTheControlsRun, "control change" },
+        { Fault.DropsTheRelatedRecordChain, "related chain" },
+        { Fault.StopsTheChainAfterOneLink, "related chain" },
+        { Fault.AcceptsTheRunOfAnyScope, "control change" },
     };
 
     public static TheoryData<string> EveryClause => [.. Clauses.Keys];
@@ -175,6 +182,8 @@ public sealed class GovernanceAuditConformanceGateTests
         private readonly Dictionary<Guid, (GovernanceHoldScope Scope, DateTimeOffset? ReleasedAt)> _rewritten = [];
         private readonly Dictionary<Guid, Guid> _aliases = [];
         private readonly HashSet<Guid> _hidden = [];
+        private readonly Dictionary<Guid, Guid?> _relatedOf = [];
+        private readonly Dictionary<Guid, Guid> _hiddenRelations = [];
 
         public InMemoryJobStore Memory => memory;
 
@@ -196,12 +205,36 @@ public sealed class GovernanceAuditConformanceGateTests
             RunId = control.RunId,
         };
 
-        private GovernanceRecord Truncated(GovernanceRecord record)
+        private string Cut(string text) => text[..Math.Min(text.Length, memory.Bounds.MaxGovernanceTextLength)];
+
+        private GovernanceHold Truncated(GovernanceHold hold) => hold with
         {
-            var max = memory.Bounds.MaxGovernanceTextLength;
-            string? Cut(string? text) => text?[..Math.Min(text.Length, max)];
-            return record with { Actor = Cut(record.Actor), Effect = Cut(record.Effect), Resource = Cut(record.Resource) };
+            Actor = Cut(hold.Actor),
+            Reason = hold.Reason[..Math.Min(hold.Reason.Length, memory.Bounds.MaxGovernanceDetailBytes / 2)],
+            Scope = hold.Scope is GovernanceHoldScope.Capability capability ? new GovernanceHoldScope.Capability(Cut(capability.Name)) : hold.Scope,
+        };
+
+        /// <summary>
+        /// The record as the store sees it under a related-record fault: its relation to another record is hidden,
+        /// always, or only when that record is itself related to a record.
+        /// </summary>
+        private GovernanceRecord Unrelated(GovernanceRecord record)
+        {
+            var hide = record.RelatedId is { } related && _relatedOf.TryGetValue(related, out var next)
+                && (fault == Fault.DropsTheRelatedRecordChain || (fault == Fault.StopsTheChainAfterOneLink && next is { } n && _relatedOf.ContainsKey(n)));
+            _relatedOf.TryAdd(record.RecordId, record.RelatedId);
+            if (!hide)
+            {
+                return record;
+            }
+            _hiddenRelations[record.RecordId] = record.RelatedId!.Value;
+            return record with { RelatedId = null };
         }
+
+        private GovernanceRecord Truncated(GovernanceRecord record)
+            => record with { Actor = CutOrNull(record.Actor), Effect = CutOrNull(record.Effect), Resource = CutOrNull(record.Resource) };
+
+        private string? CutOrNull(string? text) => text is null ? null : Cut(text);
 
         public async ValueTask<GovernanceWriteResult> RecordDecisionAsync(
             GovernanceRecord decision, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
@@ -245,6 +278,8 @@ public sealed class GovernanceAuditConformanceGateTests
                     return await memory.AppendGovernanceRecordsAsync(records, now, null, cancellationToken);
                 case Fault.TruncatesALongText:
                     return await memory.AppendGovernanceRecordsAsync([.. records.Select(Truncated)], now, transaction, cancellationToken);
+                case Fault.DropsTheRelatedRecordChain or Fault.StopsTheChainAfterOneLink:
+                    return await memory.AppendGovernanceRecordsAsync([.. records.Select(Unrelated)], now, transaction, cancellationToken);
                 case Fault.WidensTheRunOfARepeat:
                     var written = await memory.AppendGovernanceRecordsAsync(records, now, transaction, cancellationToken);
                     var widening = records
@@ -265,6 +300,7 @@ public sealed class GovernanceAuditConformanceGateTests
             GovernanceRecordQuery query, CancellationToken cancellationToken = default)
         {
             var page = await memory.ListGovernanceRecordsAsync(fault == Fault.IgnoresTheAttributeFilter ? query with { Attributes = [] } : query, cancellationToken);
+            page = [.. page.Select(r => _hiddenRelations.TryGetValue(r.Record.RecordId, out var related) ? r with { Record = r.Record with { RelatedId = related } } : r)];
             return fault switch
             {
                 Fault.DropsThePolicyVersion => [.. page.Select(r => r with { Record = r.Record with { PolicyVersion = null } })],
@@ -298,6 +334,10 @@ public sealed class GovernanceAuditConformanceGateTests
                 _rewritten[hold.HoldId] = (hold.Scope, null);
                 return memory.PlaceGovernanceHoldAsync(hold with { Scope = Nowhere }, now, transaction, cancellationToken);
             }
+            if (fault == Fault.TruncatesALongText)
+            {
+                return memory.PlaceGovernanceHoldAsync(Truncated(hold), now, transaction, cancellationToken);
+            }
             if (fault == Fault.DropsTheRelatedRecordsRule && !_aliases.ContainsKey(hold.HoldId))
             {
                 _aliases[hold.HoldId] = Guid.NewGuid();
@@ -309,6 +349,10 @@ public sealed class GovernanceAuditConformanceGateTests
         public async ValueTask<GovernanceHoldReleaseResult> ReleaseGovernanceHoldAsync(
             Guid holdId, string actor, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
         {
+            if (fault == Fault.TruncatesALongText)
+            {
+                return await memory.ReleaseGovernanceHoldAsync(holdId, Cut(actor), now, transaction, cancellationToken);
+            }
             if (fault != Fault.EndsTheReleaseWindowATickEarly)
             {
                 return await memory.ReleaseGovernanceHoldAsync(Alias(holdId), actor, now, transaction, cancellationToken);
@@ -357,6 +401,8 @@ public sealed class GovernanceAuditConformanceGateTests
                 case Fault.DropsTheAuditHold:
                     return await memory.ApplyControlAsync(control with { AuditHold = null }, job, now, transaction, cancellationToken);
                 case Fault.DropsTheControlsRun:
+                    return await memory.ApplyControlAsync(control with { RunId = null }, job, now, transaction, cancellationToken);
+                case Fault.AcceptsTheRunOfAnyScope when control is not { ScopeKind: ControlScopeKind.Level, ScopeKey: "execution" }:
                     return await memory.ApplyControlAsync(control with { RunId = null }, job, now, transaction, cancellationToken);
                 case Fault.TruncatesALongText:
                     return await memory.ApplyControlAsync(

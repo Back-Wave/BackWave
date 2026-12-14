@@ -49,6 +49,21 @@ public sealed class AgentGovernanceTests
     }
 
     [Fact]
+    public async Task AStart_WithAPrincipalOrSubjectOverTheTextBound_IsRejected_AndStartsNoRun()
+    {
+        var host = new AgentTestHost(gates: Gates(GovernanceAccess.Everything));
+        var tooLong = new string('p', host.Harness.Store.Bounds.MaxGovernanceTextLength + 1);
+
+        foreach (var options in new[] { Tenant("acme") with { Principal = tooLong }, Tenant("acme") with { Subject = tooLong } })
+        {
+            await Assert.ThrowsAsync<ArgumentException>(async () => await host.Agents.StartAsync<TickerAgent, TickState>(new TickState(0, 0), options));
+        }
+
+        Assert.Empty(await ((IRunIndexStore)host.Harness.Store).FindRunsAsync("tenant", "acme", null, 10));
+        Assert.Empty(await ReadAllAsync(host.Operator));
+    }
+
+    [Fact]
     public async Task ARunWhoseStartLostItsRecord_GetsItFromItsFirstNode()
     {
         var host = new AgentTestHost(gates: Gates(GovernanceAccess.Everything));
