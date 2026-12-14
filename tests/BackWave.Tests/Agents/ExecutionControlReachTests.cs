@@ -16,6 +16,7 @@ public enum Relation
     GovernSlotOfARerunProposal,
     SlotAfterARerunOfAHeldSuccessor,
     JoinOfAFanOut,
+    RerunInAChildOfTheStartSlot,
 }
 
 public sealed class ExecutionControlReachTests
@@ -27,7 +28,9 @@ public sealed class ExecutionControlReachTests
         var rows = new TheoryData<ControlVerb, Relation>();
         foreach (var verb in new[] { ControlVerb.Cancel, ControlVerb.Revoke, ControlVerb.Drain, ControlVerb.Disable, ControlVerb.Quarantine })
         {
-            foreach (var relation in Enum.GetValues<Relation>().Where(r => r != Relation.PassedThrough || verb is not (ControlVerb.Cancel or ControlVerb.Revoke)))
+            foreach (var relation in Enum.GetValues<Relation>()
+                         .Where(r => r != Relation.PassedThrough || verb is not (ControlVerb.Cancel or ControlVerb.Revoke))
+                         .Where(r => r != Relation.RerunInAChildOfTheStartSlot || verb != ControlVerb.Drain))
             {
                 rows.Add(verb, relation);
             }
@@ -175,6 +178,21 @@ public sealed class ExecutionControlReachTests
                 await host.Harness.RunDueAsync();
                 await ReleaseAsync(host, branch);
                 return (runId, LineageIds.Derive(Next(root), LineageIds.Join));
+            }
+            case Relation.RerunInAChildOfTheStartSlot:
+            {
+                host.Gate.HonorTheToken();
+                var parentRun = await host.Agents.StartAsync<RerunGuardianAgent, RerunState>(new RerunState(0));
+                var start = Next(Assert.Single(await host.SlotsAsync(parentRun)).JobId);
+                await host.Harness.RunDueAsync();
+                await host.Harness.RunDueAsync();
+                var childRun = ChildReports.ChildRunId(start);
+                Assert.Equal(childRun, (await host.Agents.GetRunAsync(parentRun))!.Wait?.ChildRunId);
+                var childRoot = Assert.Single(await host.SlotsAsync(childRun)).JobId;
+                await host.Harness.RunDueAsync();
+                var rerun = await RerunAsync(host, childRoot);
+                await apply(start);
+                return (childRun, rerun);
             }
             default:
                 throw new ArgumentOutOfRangeException(nameof(relation), relation, null);

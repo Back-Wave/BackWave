@@ -116,6 +116,25 @@ public partial class RerunAgent(NodeLog log, RerunGate gate)
     private void NoteRevoked(AgentContext context) => log.Note(RevokedNote(context.ExecutionId, context.Revoked));
 }
 
+/// <summary>Starts one <see cref="RerunAgent"/> child run from the same state, then completes once it ends.</summary>
+[Agent("rerun-guardian", Requires = ["payments.refund"])]
+public partial class RerunGuardianAgent(NodeLog log)
+{
+    [AgentNode(Start = true)]
+    public NodeResult<RerunState> Start(RerunState state, AgentContext context)
+    {
+        log.Ran(context);
+        return StartChild<RerunAgent, RerunState>(state, state, then: Next.Merge);
+    }
+
+    [AgentNode]
+    public NodeResult<RerunState> Merge(RerunState state, AgentContext context)
+    {
+        log.Ran(context);
+        return Complete(state);
+    }
+}
+
 /// <summary>Every store surface the agent operator uses, so that one proxy can stand in for the store.</summary>
 public interface IAgentStoreSurface : IJobStore, IStateBlobStore, IRunIndexStore, ISignalInboxStore, IAgentControlStore, IGovernanceAuditStore, IBudgetStore;
 
