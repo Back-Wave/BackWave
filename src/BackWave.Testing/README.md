@@ -70,5 +70,11 @@ input always produces the same execution order.
 Handlers run with no `SynchronizationContext`, as they do in a Worker Group, whatever test
 framework calls the harness. A handler that waits on a gate your test controls finishes inline
 when the test releases the gate, so the next `RunDueAsync` or `AdvanceAsync` collects its
-outcome. A gate created with `TaskCreationOptions.RunContinuationsAsynchronously` gives up
-that guarantee, because the handler then resumes on the thread pool.
+outcome. This holds only if the release resumes the handler synchronously and every later await
+in the handler is already complete. Use a plain `TaskCompletionSource` as the gate. The handler
+resumes on the thread pool, and can race the next harness call, if it waits on any of these:
+
+- a `TaskCompletionSource` created with `TaskCreationOptions.RunContinuationsAsynchronously`
+- `SemaphoreSlim.WaitAsync`
+- a `Channel<T>` read, unless the channel sets `AllowSynchronousContinuations`
+- `Task.Yield()`, `Task.Delay` or real I/O after the gate
