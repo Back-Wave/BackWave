@@ -14,8 +14,13 @@ internal sealed record SlotLineage(IReadOnlySet<Guid> Executions, IReadOnlySet<G
     /// <summary>How many times the execution whose work the slot does was rerun.</summary>
     public int Reruns => Resumes.SelectMany(r => r.Slot.Reruns ?? []).Distinct().Count();
 
-    /// <summary>The lineage of slot <paramref name="id"/> from the committed <paramref name="slots"/> of its run, or the first ancestor slot that <paramref name="slots"/> lacks.</summary>
-    public static LineageWalk Walk(Guid id, AgentSlot slot, IReadOnlyDictionary<Guid, RunSlot> slots)
+    /// <summary>
+    /// The lineage of slot <paramref name="id"/> from the committed <paramref name="slots"/> of its run, or the first
+    /// ancestor slot that <paramref name="slots"/> lacks. A roll-over passes the run through into a later segment,
+    /// so the walk goes on into the segment before; it stops at a segment's root when that segment is
+    /// <paramref name="purged"/>.
+    /// </summary>
+    public static LineageWalk Walk(Guid id, AgentSlot slot, IReadOnlyDictionary<Guid, RunSlot> slots, Func<Guid, bool>? purged = null)
     {
         var (executions, afterAWait) = (new HashSet<Guid>(), new HashSet<Guid>());
         var reached = executions;
@@ -32,7 +37,15 @@ internal sealed record SlotLineage(IReadOnlySet<Guid> Executions, IReadOnlySet<G
             }
             if (!slots.TryGetValue(parentId, out var parent))
             {
-                return new LineageWalk.Needs(parentId);
+                if (purged?.Invoke(parentId) != true)
+                {
+                    return new LineageWalk.Needs(parentId);
+                }
+                if (payload.Continues is null)
+                {
+                    throw new InvalidOperationException($"Slot {at} continues from slot {parentId}, which does not exist.");
+                }
+                break;
             }
             var held = parent.Output is SlotOutput.Paused;
             reach = reach switch

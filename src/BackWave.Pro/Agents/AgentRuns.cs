@@ -265,10 +265,11 @@ internal static class AgentRuns
 
     /// <summary>
     /// The slot that reruns <paramref name="of"/>, which <paramref name="slot"/> describes: gated on it ending in
-    /// any terminal state, from the same parent, with <paramref name="of"/> added to the executions it reruns.
+    /// any terminal state, from the same parent and, for a segment's root, the same output it continues from, with
+    /// <paramref name="of"/> added to the executions it reruns.
     /// </summary>
     public static NewJob RerunSlot(Guid of, AgentSlot slot, ReadOnlySpan<byte> rawSeed, string queue, JobTags tags, DateTimeOffset due)
-        => new(LineageIds.Rerun(of), AgentSlot.WireName, AgentSlot.Payload(slot.Parent, rawSeed, reruns: [.. slot.Reruns ?? [], of]), queue, due)
+        => new(LineageIds.Rerun(of), AgentSlot.WireName, AgentSlot.Payload(slot.Parent, rawSeed, reruns: [.. slot.Reruns ?? [], of], continues: slot.Continues), queue, due)
         {
             Parents = [of],
             Mode = DependencyMode.OnAnyTerminal,
@@ -504,11 +505,9 @@ internal static class AgentRuns
         },
         null);
 
-    /// <summary>The lineage of slot <paramref name="id"/> from every committed slot of its run.</summary>
+    /// <summary>The lineage of slot <paramref name="id"/> from every committed slot of its kept segments: a slot they lack was purged.</summary>
     private static SlotLineage LineageOf(Guid id, AgentSlot slot, IReadOnlyDictionary<Guid, RunSlot> slots)
-        => SlotLineage.Walk(id, slot, slots) is LineageWalk.Known known
-            ? known.Lineage
-            : throw new InvalidOperationException($"Slot {id} continues from a slot that its run does not hold.");
+        => ((LineageWalk.Known)SlotLineage.Walk(id, slot, slots, purged: _ => true)).Lineage;
 }
 
 /// <summary>

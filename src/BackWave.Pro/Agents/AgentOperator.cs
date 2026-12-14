@@ -229,7 +229,8 @@ public sealed class AgentOperator
         await AuthorizeAsync(
             _catalog.Controls.AuthorizeRerun, nameof(AgentControlGates.AuthorizeRerun), new AgentOperatorRequest.RerunRun(runId, actor, reason),
             cancellationToken).ConfigureAwait(false);
-        if (await _store.GetWorkflowAsync(runId, cancellationToken).ConfigureAwait(false) is not { } graph)
+        if (await _store.GetWorkflowAsync(await RunSegments.CurrentAsync(_store, runId, cancellationToken).ConfigureAwait(false), cancellationToken)
+                .ConfigureAwait(false) is not { } graph)
         {
             return [];
         }
@@ -266,7 +267,11 @@ public sealed class AgentOperator
 
         var slot = JsonSerializer.Deserialize(target.Payload.Span, AgentJson.Default.AgentSlot)!;
         SlotOutput? parentOutput = null;
-        if (slot.Parent is { } parent && await _store.GetJobAsync(parent, cancellationToken).ConfigureAwait(false) is { } parentJob)
+        if (slot.Continues is { } continues)
+        {
+            parentOutput = await AgentSlotRunner.ReadOutputAtAsync((IStateBlobStore)_store, seed, workflowId, continues, cancellationToken).ConfigureAwait(false);
+        }
+        else if (slot.Parent is { } parent && await _store.GetJobAsync(parent, cancellationToken).ConfigureAwait(false) is { } parentJob)
         {
             parentOutput = await AgentSlotRunner.ReadOutputAsync(_store, parentJob, cancellationToken).ConfigureAwait(false);
         }

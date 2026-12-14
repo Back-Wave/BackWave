@@ -545,15 +545,19 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
     internal static async ValueTask<SlotLineage> LineageAsync(IJobStore store, Guid id, AgentSlot slot, CancellationToken cancellationToken)
     {
         var read = new Dictionary<Guid, RunSlot>();
+        var purged = new HashSet<Guid>();
         while (true)
         {
-            switch (SlotLineage.Walk(id, slot, read))
+            switch (SlotLineage.Walk(id, slot, read, purged.Contains))
             {
                 case LineageWalk.Known known:
                     return known.Lineage;
                 case LineageWalk.Needs { SlotId: var needed }:
-                    var job = await store.GetJobAsync(needed, cancellationToken).ConfigureAwait(false)
-                        ?? throw new InvalidOperationException($"Slot {id} continues from slot {needed}, which does not exist.");
+                    if (await store.GetJobAsync(needed, cancellationToken).ConfigureAwait(false) is not { } job)
+                    {
+                        purged.Add(needed);
+                        break;
+                    }
                     read.Add(needed, new RunSlot(
                         job, JsonSerializer.Deserialize(job.Payload.Span, AgentJson.Default.AgentSlot)!,
                         await ReadOutputAsync(store, job, cancellationToken).ConfigureAwait(false)));
