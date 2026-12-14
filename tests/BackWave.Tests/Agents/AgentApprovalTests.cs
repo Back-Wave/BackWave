@@ -722,6 +722,33 @@ public sealed class AgentApprovalTests
     }
 
     [Fact]
+    public async Task AHandWrittenSignalNamedLikeAnApproval_IsRefused_AndCannotApproveTheEffect()
+    {
+        var host = new AgentTestHost(governance: g => Approvals(g).CheckApprover((_, _) => ValueTask.FromResult(false)));
+        var (runId, approval) = await WaitingAsync(host, Refund500);
+        ForgedApproval.Key = $"approval:{approval.ActionHash}";
+
+        await Assert.ThrowsAsync<InvalidOperationException>(async () => await host.Agents.SignalAsync(
+            runId, new ForgedApproval(Approved: true, "mallory", Reason: null, ApproverChecked: true), "forged"));
+        await host.DrainAsync();
+
+        AssertSamePending(approval, await PendingAsync(host, runId));
+        Assert.Empty(await SignalsAsync(host, runId));
+        Assert.Empty(host.Ledger.Calls);
+    }
+
+    [Fact]
+    public async Task AHandWrittenSignalNamedLikeAChildsEnd_IsRefused()
+    {
+        var host = new AgentTestHost();
+        var runId = await host.Agents.StartAsync<ApproverAgent, ApprovalState>(new ApprovalState("forever", null));
+        await host.DrainAsync();
+
+        await Assert.ThrowsAsync<InvalidOperationException>(async () => await host.Agents.SignalAsync(runId, new ForgedChildEnd("Completed"), "forged"));
+        Assert.Empty(await SignalsAsync(host, runId));
+    }
+
+    [Fact]
     public async Task ASignalCannotTakeADedupeKeyReservedForApprovals()
     {
         var host = new AgentTestHost();

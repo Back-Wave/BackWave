@@ -11,6 +11,8 @@ public sealed class AgentInvalidResultTests
     [InlineData("join-at-complete", "A fan-out joins at no node. Join at one with Next.<Node>(state).")]
     [InlineData("negative-delay", "A delay is zero or more, not -00:00:01. To run at an instant that may have passed, pass a DateTimeOffset.")]
     [InlineData("negative-timeout", "A signal timeout is zero or more, not -00:00:01.")]
+    [InlineData("approval-signal", "Signal ForgedApproval is named 'approval:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', and a name that starts with 'approval:' is reserved for BackWave Agents' own signals.")]
+    [InlineData("child-signal", "Signal ForgedChildEnd is named 'child:0193a1b2-0000-7000-8000-0000000000cc', and a name that starts with 'child:' is reserved for BackWave Agents' own signals.")]
     [InlineData("null", "A node returns a result, not null.")]
     [InlineData("nowhere", "It routes to 'Nowhere', which is not a node of agent 'invalid-result'.")]
     public async Task ANodeResultThatCanNeverRun_FailsTheRunAtOnce_WithoutARetry(string path, string reason)

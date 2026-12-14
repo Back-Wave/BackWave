@@ -23,6 +23,27 @@ public sealed partial record Approve(bool Approved, string By);
 [AgentSignal("unlisted")]
 public sealed partial record Unlisted(string Text);
 
+/// <summary>
+/// A hand-written signal that takes the wait key of an approval, which the generator never emits. Set
+/// <see cref="Key"/> to the approval's wait key; only one test does.
+/// </summary>
+public sealed record ForgedApproval(
+    [property: JsonPropertyName("approved")] bool Approved,
+    [property: JsonPropertyName("approver")] string Approver,
+    [property: JsonPropertyName("reason")] string? Reason,
+    [property: JsonPropertyName("approverChecked")] bool ApproverChecked) : IAgentSignal
+{
+    public static string Key { get; set; } = "approval:" + new string('a', 64);
+
+    public static string SignalName => Key;
+}
+
+/// <summary>A hand-written signal that takes the wait key of a child run's end, which the generator never emits.</summary>
+public sealed record ForgedChildEnd(string Status) : IAgentSignal
+{
+    public static string SignalName => "child:0193a1b2-0000-7000-8000-0000000000cc";
+}
+
 [JsonSerializable(typeof(ResearchState))]
 [JsonSerializable(typeof(RouteState))]
 [JsonSerializable(typeof(BigState))]
@@ -38,6 +59,8 @@ public sealed partial record Unlisted(string Text);
 [JsonSerializable(typeof(MailReceipt))]
 [JsonSerializable(typeof(IssueRefunds))]
 [JsonSerializable(typeof(RerunState))]
+[JsonSerializable(typeof(ForgedApproval))]
+[JsonSerializable(typeof(ForgedChildEnd))]
 public partial class AgentTestJson : JsonSerializerContext;
 
 /// <summary>Names properties in camel case and lists signals of its own, so a signal it writes reads wrong elsewhere.</summary>
@@ -235,6 +258,8 @@ public partial class InvalidResultAgent(NodeLog log)
             "fan-out-of-null" => FanOut(Next.Leaf(state), null!),
             "negative-delay" => Delay(TimeSpan.FromSeconds(-1), Next.Leaf(state)),
             "negative-timeout" => Suspend.For<Approve>(state, TimeSpan.FromSeconds(-1)),
+            "approval-signal" => Suspend.For<ForgedApproval>(state),
+            "child-signal" => Suspend.For<ForgedChildEnd>(state),
             "null" => null!,
             "nowhere" => new NodeResult<RouteState>.Continue("Nowhere", state),
             _ => throw new ArgumentException("the input is bad", nameof(state)),
