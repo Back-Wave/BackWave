@@ -96,7 +96,7 @@ public sealed class AgentAuditExportTests
         {
             await host.Store.AppendGovernanceRecordsAsync([held], T0, transaction);
             await host.Store.AppendGovernanceRecordsAsync([later], T0);
-            await Task.Delay(TimeSpan.FromMilliseconds(300));
+            await host.WaitForPollTurnsAsync(2);
 
             Assert.Empty(host.Siem.Exported);
             Assert.Equal(0, Assert.Single(await host.Store.ListGovernanceExportersAsync()).Cursor);
@@ -162,7 +162,9 @@ public sealed class AgentAuditExportTests
 
         await host.StartAsync();
         await WaitUntilAsync(() => host.Siem.Batches.Count == 1, "the sink takes its first batch");
-        await Task.Delay(TimeSpan.FromMilliseconds(600));
+        await WaitUntilAsync(
+            () => host.Store.ListGovernanceExportersAsync().AsTask().Result.Single().LeaseExpiry <= DateTimeOffset.UtcNow, "the lease lapses");
+        await host.WaitForPollTurnsAsync(2);
 
         Assert.Single(host.Siem.Batches);
         Assert.True(Assert.Single(await host.Store.ListGovernanceExportersAsync()).LeaseExpiry <= DateTimeOffset.UtcNow);
@@ -182,6 +184,8 @@ public sealed class AgentAuditExportTests
         await AppendAsync(host.Store, 1);
 
         await host.StartAsync();
+        await WaitUntilAsync(() => host.Logs.Records.Any(log => log.EventId == 3121), "the send times out");
+        host.Siem.Release();
         await WaitUntilAsync(() => host.Siem.Exported.Count >= 1, "the sink holds the record");
 
         Assert.True(host.Siem.TokensCancelledOnArrival.First());
@@ -331,10 +335,11 @@ public sealed class AgentAuditExportTests
         gates.AuthorizeRemoveExporter = (_, _) => ValueTask.FromResult(true);
     }
 
-    /// <summary>A host with UseAgents on an In-Memory store, its export pump polling every 20 ms.</summary>
+    /// <summary>A host with UseAgents on an In-Memory store, its export pump polling every 20 ms on a clock that counts its poll turns.</summary>
     private sealed class ExportHost : IAsyncDisposable
     {
         private readonly ServiceProvider _services;
+        private readonly PollCountingClock _clock = new();
         private List<IHostedService> _started = [];
 
         public ExportHost(Action<AgentsBuilder> configure, Action<AgentControlGates>? gates = null)
@@ -343,11 +348,12 @@ public sealed class AgentAuditExportTests
                 .AddSingleton<ILoggerFactory>(new CapturingLoggerFactory(Logs))
                 .AddSingleton(typeof(ILogger<>), typeof(Logger<>))
                 .AddSingleton<IJobStore>(Store)
+                .AddSingleton<TimeProvider>(_clock)
                 .AddKeyedSingleton<Sink>("siem")
                 .AddKeyedSingleton<Sink>("archive");
             services.UseAgents(agents =>
             {
-                agents.AuditExport.PollInterval = TimeSpan.FromMilliseconds(20);
+                agents.AuditExport.PollInterval = PollCountingClock.PollInterval;
                 (gates ?? AllowEverything)(agents.Controls);
                 configure(agents);
             });
@@ -363,6 +369,13 @@ public sealed class AgentAuditExportTests
         public Sink Archive => _services.GetRequiredKeyedService<Sink>("archive");
 
         public AgentOperator Operator => new BackWaveOperator(Store).Agents(_services);
+
+        /// <summary>Waits until the pump starts that many more poll waits, so at least one claim ran wholly after the call.</summary>
+        public Task WaitForPollTurnsAsync(int turns)
+        {
+            var target = _clock.PollTurns + turns;
+            return WaitUntilAsync(() => _clock.PollTurns >= target, $"the pump polls {turns} more times");
+        }
 
         public async Task StartAsync()
         {
@@ -388,6 +401,24 @@ public sealed class AgentAuditExportTests
             Siem.Release();
             Archive.Release();
             await _services.DisposeAsync();
+        }
+    }
+
+    /// <summary>The system clock, counting each poll wait the export pump starts.</summary>
+    private sealed class PollCountingClock : TimeProvider
+    {
+        public static readonly TimeSpan PollInterval = TimeSpan.FromMilliseconds(20);
+        private int _pollTurns;
+
+        public int PollTurns => Volatile.Read(ref _pollTurns);
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            if (dueTime == PollInterval)
+            {
+                Interlocked.Increment(ref _pollTurns);
+            }
+            return base.CreateTimer(callback, state, dueTime, period);
         }
     }
 
@@ -438,6 +469,8 @@ public sealed class AgentAuditExportTests
 
         /// <summary>Ends every hung batch, which ignored its cancellation token.</summary>
         public void Release() => _released.TrySetResult();
+
+        public void WaitUntilReleased() => _released.Task.Wait();
     }
 
     internal sealed class SiemExporter([FromKeyedServices("siem")] Sink sink) : IGovernanceAuditExporter
@@ -445,19 +478,15 @@ public sealed class AgentAuditExportTests
         public ValueTask ExportAsync(IReadOnlyList<GovernanceRecordRow> records, CancellationToken cancellationToken) => sink.TakeAsync(this, records, cancellationToken);
     }
 
-    /// <summary>A siem sink whose first instance takes longer to build than the timeout allows.</summary>
+    /// <summary>A siem sink that takes until the test releases it to build, so its send outlives the timeout.</summary>
     internal sealed class SlowExporter : IGovernanceAuditExporter
     {
-        private static int s_built;
         private readonly Sink _sink;
 
         public SlowExporter([FromKeyedServices("siem")] Sink sink)
         {
             _sink = sink;
-            if (Interlocked.Increment(ref s_built) == 1)
-            {
-                Thread.Sleep(TimeSpan.FromMilliseconds(300));
-            }
+            sink.WaitUntilReleased();
         }
 
         public ValueTask ExportAsync(IReadOnlyList<GovernanceRecordRow> records, CancellationToken cancellationToken)
