@@ -7019,6 +7019,53 @@ public abstract partial class ConformanceSuite
     }
 
     /// <summary>
+    /// Certifies that an appended member gated on-any-terminal on an existing member is released by
+    /// however that member ends. Under a leased member it awaits, and the member's cancel releases it
+    /// Scheduled while an on-success sibling under the same member ends Cancelled. Under a member that
+    /// already dead-lettered it is Scheduled at the append. A repeat of the append is
+    /// <see cref="WorkflowEnqueueResult.DuplicateMember"/> and changes nothing.
+    /// </summary>
+    [Fact]
+    public async Task Clause_Workflow_AnAppendGatedOnAnyTerminal_IsReleasedByItsParentsEnd()
+    {
+        var store = await CreateStoreAsync();
+        var workflowId = Guid.NewGuid();
+        var running = WorkflowMember("running");
+        var failing = WorkflowMember("failing");
+        await store.EnqueueWorkflowAsync(Workflow(workflowId, [running, failing]), T0);
+        var claimed = await ClaimAsync(store, T0);
+        Assert.Equal(2, claimed.Count);
+        var failed = claimed.Single(j => j.JobId == failing.JobId);
+        await store.ReportOutcomeAsync(failed.JobId, "w1", failed.Attempt, new JobOutcome.Failure(null, "boom"), T0);
+        Assert.Equal(JobState.DeadLettered, (await store.GetJobAsync(failing.JobId))!.State);
+
+        var afterRunning = WorkflowMember("after-running") with { Parents = [running.JobId], Mode = DependencyMode.OnAnyTerminal };
+        var onSuccess = WorkflowMember("on-success") with { Parents = [running.JobId] };
+        var afterFailing = WorkflowMember("after-failing") with { Parents = [failing.JobId], Mode = DependencyMode.OnAnyTerminal };
+        Assert.Equal(WorkflowEnqueueResult.Ok,
+            await store.EnqueueWorkflowAsync(Workflow(workflowId, [afterRunning, onSuccess], isAppend: true), T0.AddSeconds(1)));
+        Assert.Equal(WorkflowEnqueueResult.Ok,
+            await store.EnqueueWorkflowAsync(Workflow(workflowId, [afterFailing], isAppend: true), T0.AddSeconds(1)));
+        Assert.Equal(JobState.AwaitingParent, (await store.GetJobAsync(afterRunning.JobId))!.State);
+        Assert.Equal(JobState.AwaitingParent, (await store.GetJobAsync(onSuccess.JobId))!.State);
+        Assert.Equal(JobState.Scheduled, (await store.GetJobAsync(afterFailing.JobId))!.State);
+
+        Assert.Equal(WorkflowEnqueueResult.DuplicateMember,
+            await store.EnqueueWorkflowAsync(Workflow(workflowId, [afterRunning], isAppend: true), T0.AddSeconds(2)));
+        var graph = await store.GetWorkflowAsync(workflowId);
+        Assert.Equal(5, graph!.Members.Count);
+        Assert.Equal(3, graph.Edges.Count);
+        Assert.Equal(JobState.AwaitingParent, (await store.GetJobAsync(afterRunning.JobId))!.State);
+
+        Assert.Equal(CancelResult.CancellationRequested, await store.CancelJobAsync(running.JobId, "operator", T0.AddSeconds(3)));
+        var leased = claimed.Single(j => j.JobId == running.JobId);
+        await store.ReportOutcomeAsync(leased.JobId, "w1", leased.Attempt, new JobOutcome.Cancelled("operator-cancel"), T0.AddSeconds(4));
+        Assert.Equal(JobState.Cancelled, (await store.GetJobAsync(running.JobId))!.State);
+        Assert.Equal(JobState.Scheduled, (await store.GetJobAsync(afterRunning.JobId))!.State);
+        Assert.Equal(JobState.Cancelled, (await store.GetJobAsync(onSuccess.JobId))!.State);
+    }
+
+    /// <summary>
     /// Certifies that one failed member dominates the projection: the drained workflow's status is
     /// Failed.
     /// </summary>
