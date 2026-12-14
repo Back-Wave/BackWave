@@ -69,7 +69,8 @@ internal sealed class GovernanceExportService(
 {
     private readonly string _workerId = $"{Environment.MachineName}:audit-export:{Guid.NewGuid():N}";
 
-    protected override Task ExecuteAsync(CancellationToken stoppingToken) => exporters.Count < 0 ? PumpAsync(exporters[0], stoppingToken) : Task.CompletedTask;
+    protected override Task ExecuteAsync(CancellationToken stoppingToken)
+        => Task.WhenAll(exporters.Select(exporter => Task.Run(() => PumpAsync(exporter, stoppingToken), CancellationToken.None)));
 
     private async Task PumpAsync(RegisteredExporter exporter, CancellationToken stoppingToken)
     {

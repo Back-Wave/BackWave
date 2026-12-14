@@ -302,8 +302,8 @@ public sealed class AgentOperator
     /// <exception cref="UnauthorizedAccessException">The view gate denied the request, or is not set.</exception>
     public async ValueTask<IReadOnlyList<GovernanceExporterRow>> ListGovernanceExportersAsync(CancellationToken cancellationToken = default)
     {
-        await Task.Yield();
-        throw new NotImplementedException();
+        await AuthorizeAsync(null, new AgentOperatorRequest.ListExporters(), cancellationToken).ConfigureAwait(false);
+        return await _audit.ListGovernanceExportersAsync(cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -325,7 +325,7 @@ public sealed class AgentOperator
         await AuthorizeAsync(
             _catalog.Controls.AuthorizeRemoveExporter, nameof(AgentControlGates.AuthorizeRemoveExporter),
             new AgentOperatorRequest.RemoveExporter(exporterId, actor), cancellationToken).ConfigureAwait(false);
-        throw new NotImplementedException();
+        return await _audit.RemoveGovernanceExporterAsync(exporterId, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
