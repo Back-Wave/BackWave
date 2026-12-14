@@ -28,7 +28,29 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
 {
     private static readonly SlotOutput RunCancelled = new SlotOutput.Ended(RunEnd.Cancelled, ["The run was cancelled."]);
 
+    /// <summary>Runs the attempt. When it fails and its run is a child run, it first enqueues a probe of the child's end.</summary>
     public async Task RunAsync(IServiceProvider services, AgentSlot slot, JobContext context, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await RunSlotAsync(services, slot, context, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception) when (!cancellationToken.IsCancellationRequested && context.Store is { } store)
+        {
+            try
+            {
+                var seed = JsonSerializer.Deserialize(AgentSlot.RawSeed(context.Payload!.Value), AgentJson.Default.AgentSeed)!;
+                await ProbeChildEndAsync(store, seed, context, (context.Clock ?? TimeProvider.System).GetUtcNow()).ConfigureAwait(false);
+            }
+            catch (Exception probe)
+            {
+                AgentLog.ChildEndProbeFailed(logger, probe, context.JobId);
+            }
+            throw;
+        }
+    }
+
+    private async Task RunSlotAsync(IServiceProvider services, AgentSlot slot, JobContext context, CancellationToken cancellationToken)
     {
         var store = context.Store ?? throw new InvalidOperationException("An agent slot runs only on a handler-execution context.");
         var blobs = store as IStateBlobStore ?? throw AgentCatalog.MissingCapability(store);
@@ -118,16 +140,27 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
 
         if (work is SlotWork.StartChild start)
         {
-            var child = ChildReports.ChildRunId(context.JobId);
-            if (await StartChildAsync(services, store, blobs, seed, workflowId, start.Child, child, clock, cancellationToken).ConfigureAwait(false) is { } refused)
+            switch (await StartChildAsync(services, store, blobs, seed, workflowId, start.Child, context.JobId, clock, cancellationToken).ConfigureAwait(false))
             {
-                var afterRefusal = await RunNodeAsync(
-                    services, agent, blobs, seed, workflowId, context, start.Then.Node, start.Then.State, null, revoked, clock, cancellationToken,
-                    child: new ChildEnd(child, ChildEndKind.Cancelled, refused, ReadOnlyMemory<byte>.Empty, null)).ConfigureAwait(false);
-                await CommitAndContinueAsync(
-                    store, blobs, seed, rawSeed, tags, workflowId, context, start.Then.Node, start.Then.State, afterRefusal, nodesBefore + 1, clock,
-                    cancellationToken).ConfigureAwait(false);
-                return;
+                case ChildStart.Held held:
+                    var hold = await ((ISignalInboxStore)store).HoldAsync(HoldFor(held.Reason, held.ControlId), clock.GetUtcNow(), cancellationToken: cancellationToken)
+                        .ConfigureAwait(false);
+                    if (!await HeldAsync(store, seed, slot, parentOutput, context, hold, clock, nodesBefore, null, cancellationToken).ConfigureAwait(false))
+                    {
+                        throw new InvalidOperationException($"Agent run {seed.RunId}: holding start slot {context.JobId} returned {hold.GetType().Name}.");
+                    }
+                    return;
+                case ChildStart.Refused refused:
+                    var child = new ChildEnd(
+                        ChildReports.ChildRunId(context.JobId), ChildEndKind.Cancelled, refused.Reason, ReadOnlyMemory<byte>.Empty, null,
+                        catalog.Find(start.Child.Definition).StateType.FullName);
+                    var afterRefusal = await RunNodeAsync(
+                        services, agent, blobs, seed, workflowId, context, start.Then.Node, start.Then.State, null, revoked, clock, cancellationToken, child: child)
+                        .ConfigureAwait(false);
+                    await CommitAndContinueAsync(
+                        store, blobs, seed, rawSeed, tags, workflowId, context, start.Then.Node, start.Then.State, afterRefusal, nodesBefore + 1, clock,
+                        cancellationToken).ConfigureAwait(false);
+                    return;
             }
             work = AgentRuns.WaitFor(context.JobId, start);
         }
@@ -196,7 +229,8 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
                 {
                     case WaitDecision.Claimed claimed when waitsOnChild is { } child:
                         wake = null;
-                        childEnd = await ChildReports.ReadAsync(store, catalog, child, claimed.Signal.Payload, cancellationToken).ConfigureAwait(false);
+                        childEnd = await ChildReports.ReadAsync(blobs, catalog, seed, workflowId, child, claimed.Signal.Payload, cancellationToken)
+                            .ConfigureAwait(false);
                         break;
                     case WaitDecision.Claimed claimed:
                         wake = new AgentWake.Signal(claimed.Signal.WaitKey, claimed.Signal.Payload);
@@ -275,7 +309,7 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
     /// the hold was written, so the slot moves its successor to now. A run that ended sets the cancel. True when
     /// the slot is done; false when it goes on, with the claim, the timeout, or the wait hold of a waiting slot.
     /// </summary>
-    private static async ValueTask<bool> HeldAsync(
+    private async ValueTask<bool> HeldAsync(
         IJobStore store, AgentSeed seed, AgentSlot slot, SlotOutput? parentOutput, JobContext context, WaitDecision? decided, TimeProvider clock,
         int nodes, Func<CancellationToken, ValueTask<bool>>? budgetFits, CancellationToken cancellationToken)
     {
@@ -303,7 +337,7 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
                 }
                 return true;
             case WaitDecision.RunEnded:
-                context.SetOutput(RunCancelled, AgentJson.Default.SlotOutput);
+                await EndCancelledAsync(store, seed, context, clock.GetUtcNow()).ConfigureAwait(false);
                 return true;
             case WaitDecision.NotLive:
                 throw new InvalidOperationException($"Agent run {seed.RunId}: slot {context.JobId} is no longer leased, so it decides nothing.");
@@ -390,7 +424,7 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
     /// Appends <paramref name="members"/> to the run. When the run was cancelled first, the slot's output
     /// becomes the cancel instead, so the run reads Cancelled whether or not this attempt is.
     /// </summary>
-    private static async ValueTask AppendAsync(
+    private async ValueTask AppendAsync(
         IJobStore store, AgentSeed seed, Guid workflowId, JobContext context, IReadOnlyList<NewJob> members, DateTimeOffset now,
         CancellationToken cancellationToken)
     {
@@ -402,11 +436,18 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
             case WorkflowEnqueueResult.Ok or WorkflowEnqueueResult.DuplicateMember:
                 return;
             case WorkflowEnqueueResult.WorkflowCancelled:
-                context.SetOutput(RunCancelled, AgentJson.Default.SlotOutput);
+                await EndCancelledAsync(store, seed, context, now).ConfigureAwait(false);
                 return;
             default:
                 throw new InvalidOperationException($"Agent run {seed.RunId}: appending {members.Count} slot(s) returned {appended}.");
         }
+    }
+
+    /// <summary>Sets the slot's output to the cancel of a run that ended while it ran, and probes a child run's end.</summary>
+    private async ValueTask EndCancelledAsync(IJobStore store, AgentSeed seed, JobContext context, DateTimeOffset now)
+    {
+        context.SetOutput(RunCancelled, AgentJson.Default.SlotOutput);
+        await ProbeChildEndAsync(store, seed, context, now).ConfigureAwait(false);
     }
 
     /// <summary>

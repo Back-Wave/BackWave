@@ -91,7 +91,7 @@ internal sealed partial class AgentSlotRunner
                 AgentControlRules.HoldOf(ControlPoint.Dispatch, subject, controls.Active),
                 parse is EffectParse.Invalid invalid ? new EffectProblem(invalid.Code, invalid.Reason) : null,
                 registration?.Requires ?? [],
-                Delegation.Ceiling(subject),
+                Delegation.Grants(subject, controls.Active),
                 request is null ? [] : registration!.Policies(request, parsed!.Effect),
                 request is null ? [] : [.. catalog.Governance.Constraints.Select(c => new NamedCheck(c.Name, () => c.Check(request)))],
                 external,

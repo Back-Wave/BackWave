@@ -2,6 +2,7 @@ using System.Text.Json;
 using BackWave.Jobs;
 using BackWave.Operations;
 using BackWave.Storage;
+using Microsoft.Extensions.Logging;
 
 namespace BackWave.Pro.Agents;
 
@@ -60,12 +61,13 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
 
     /// <summary>
     /// Sweeps the control's scope, unless the control was lifted. A cancel cancels every run in the scope and every
-    /// child run below one, or the slot of an execution and the slot after it: a run cancel marks the run's workflow
+    /// child run below one, or the slot of an execution, the slot after it, and the child run that either slot or
+    /// the slot before it started, with every run below it: a run cancel marks the run's workflow
     /// and cancels each member that has not ended, a waiting successor too. A drain moves every waiting slot of
     /// the run, or the slot the run is at from the execution on, to now. A resume pass resumes the runs the
     /// lifted control holds.
     /// </summary>
-    public async Task RunAsync(JobContext context, AgentCatalog catalog, CancellationToken cancellationToken)
+    public async Task RunAsync(JobContext context, AgentCatalog catalog, ILogger logger, CancellationToken cancellationToken)
     {
         var queue = catalog.Queue;
         var store = context.Store ?? throw new InvalidOperationException("A control sweep runs only on a handler-execution context.");
@@ -98,6 +100,10 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
                 await @operator.CancelJobAsync(execution, control.Actor, cancellationToken: cancellationToken).ConfigureAwait(false);
                 await @operator.CancelJobAsync(LineageIds.Derive(execution, LineageIds.Next), control.Actor, cancellationToken: cancellationToken)
                     .ConfigureAwait(false);
+                foreach (var child in await ChildrenOfAsync(store, execution, cancellationToken).ConfigureAwait(false))
+                {
+                    await CancelWithDescendantsAsync(@operator, catalog, logger, child, control.Actor, cancellationToken).ConfigureAwait(false);
+                }
             }
         }
         else
@@ -114,7 +120,7 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
                     }
                     else
                     {
-                        await CancelWithDescendantsAsync(@operator, catalog, run, control.Actor, cancellationToken).ConfigureAwait(false);
+                        await CancelWithDescendantsAsync(@operator, catalog, logger, run, control.Actor, cancellationToken).ConfigureAwait(false);
                     }
                 }
                 after = page[^1];
@@ -133,10 +139,11 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
 
     /// <summary>
     /// Cancels <paramref name="run"/> and every child run below it, which the run index finds by the run's id
-    /// under <c>$ancestor</c>, then reports the run's end to the run above it, when it is a child run.
+    /// under <c>$ancestor</c>, then reports the run's end to the run above it, when it is a child run. A report
+    /// that fails is logged and left to the child's watch, so the sweep goes on to the next run.
     /// </summary>
     private static async ValueTask CancelWithDescendantsAsync(
-        BackWaveOperator @operator, AgentCatalog catalog, Guid run, string actor, CancellationToken cancellationToken)
+        BackWaveOperator @operator, AgentCatalog catalog, ILogger logger, Guid run, string actor, CancellationToken cancellationToken)
     {
         await @operator.CancelWorkflowAsync(run, actor, cancellationToken: cancellationToken).ConfigureAwait(false);
         Guid? after = null;
@@ -149,7 +156,37 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
             }
             after = page[^1];
         }
-        await ChildReports.PostAsync(@operator.Store, catalog, run, @operator.Clock, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await ChildReports.PostAsync(@operator.Store, catalog, run, @operator.Clock, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            AgentLog.ChildReportFailed(logger, exception, run);
+        }
+    }
+
+    /// <summary>
+    /// The child runs that exist and that agent slot <paramref name="execution"/>, the slot after it, or the slot
+    /// before it started: the waiting execution of a parent is its start slot or the slot after that.
+    /// </summary>
+    private static async ValueTask<IReadOnlyList<Guid>> ChildrenOfAsync(IJobStore store, Guid execution, CancellationToken cancellationToken)
+    {
+        if (await store.GetJobAsync(execution, cancellationToken).ConfigureAwait(false) is not { WireName: AgentSlot.WireName } job)
+        {
+            return [];
+        }
+        var before = JsonSerializer.Deserialize(job.Payload.Span, AgentJson.Default.AgentSlot)!.Parent;
+        var children = new List<Guid>();
+        foreach (var slot in new[] { execution, LineageIds.Derive(execution, LineageIds.Next), before }.OfType<Guid>())
+        {
+            var child = ChildReports.ChildRunId(slot);
+            if (await store.GetWorkflowAsync(child, cancellationToken).ConfigureAwait(false) is not null)
+            {
+                children.Add(child);
+            }
+        }
+        return children;
     }
 
     /// <summary>Moves to now the held slot of every run that the control holds.</summary>

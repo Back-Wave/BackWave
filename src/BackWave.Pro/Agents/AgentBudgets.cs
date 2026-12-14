@@ -289,7 +289,7 @@ internal static class BudgetRules
         }
         var starting = work switch
         {
-            SlotWork.RunNode or SlotWork.Wait => 1,
+            SlotWork.RunNode or SlotWork.Wait or SlotWork.StartChild => 1,
             SlotWork.Fork fork => fork.Branches.Count,
             _ => 0,
         };

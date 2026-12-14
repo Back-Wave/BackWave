@@ -90,6 +90,9 @@ internal abstract class RegisteredAgent
     /// <summary>The strict reading of its effects' parameters, over the same serializer context.</summary>
     public abstract JsonSerializerOptions StrictJson { get; }
 
+    /// <summary>The type the agent keeps its state as.</summary>
+    public abstract Type StateType { get; }
+
     /// <summary>
     /// Runs <paramref name="node"/>, and reads <paramref name="clock"/> after it returns, so a delay or a
     /// timeout counts from the end of the node. A join node also receives each branch's result, with the
@@ -113,6 +116,8 @@ internal sealed class RegisteredAgent<TState>(AgentDefinition<TState> definition
     public override JsonSerializerOptions Json => state.Options;
 
     public override JsonSerializerOptions StrictJson => strict;
+
+    public override Type StateType => typeof(TState);
 
     public byte[] Serialize(TState value) => JsonSerializer.SerializeToUtf8Bytes(value, state);
 

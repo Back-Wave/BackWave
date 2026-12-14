@@ -27,6 +27,8 @@ public sealed class AgentGenerator : IIncrementalGenerator
     private const int MaxEffectNameLength = 128;
     private const string AgentsNamespace = "BackWave.Pro.Agents";
 
+    private static readonly string[] ReservedSignalPrefixes = ["child:", "approval:"];
+
     private static readonly ImmutableHashSet<string> ReservedNames =
         ImmutableHashSet.Create("Next", "Complete", "Fail", "FanOut", "Delay", "Suspend", "Effect", "StartChild", "Definition", "Resolve");
 
@@ -132,6 +134,10 @@ public sealed class AgentGenerator : IIncrementalGenerator
         else if (string.IsNullOrEmpty(name) || name!.Length > MaxSignalNameLength)
         {
             problem = $"needs a signal name of 1 to {MaxSignalNameLength} characters, its stable identity in storage";
+        }
+        else if (ReservedSignalPrefixes.FirstOrDefault(prefix => name.StartsWith(prefix, StringComparison.Ordinal)) is { } reserved)
+        {
+            problem = $"needs a signal name that does not start with '{reserved}', which BackWave Agents reserves for its own signals";
         }
         if (problem is not null)
         {

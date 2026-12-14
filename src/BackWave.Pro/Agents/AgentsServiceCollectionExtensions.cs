@@ -73,7 +73,8 @@ public static class AgentsServiceCollectionExtensions
             Queue = catalog.Queue,
             Deserialize = payload => JsonSerializer.Deserialize(payload.Span, AgentJson.Default.AgentControlSweep)!,
             Serialize = job => AgentControlSweep.Payload((AgentControlSweep)job),
-            Execute = (_, job, context, ct) => ((AgentControlSweep)job).RunAsync(context, catalog, ct),
+            Execute = (sp, job, context, ct) => ((AgentControlSweep)job).RunAsync(
+                context, catalog, sp.GetService<ILogger<AgentControlSweep>>() ?? NullLogger<AgentControlSweep>.Instance, ct),
         });
         services.AddSingleton(new JobRegistration
         {

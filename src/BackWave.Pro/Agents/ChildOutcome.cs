@@ -20,8 +20,8 @@ public abstract class ChildOutcome<TChildState>
     }
 
     /// <summary>
-    /// A node of the child failed it, a node kept failing until its attempts ran out, or the child passed one of
-    /// its limits.
+    /// A node of the child failed it, a node kept failing until its attempts ran out, the child passed one of
+    /// its limits, or the child was purged before its end reached this run.
     /// </summary>
     public sealed class Failed : ChildOutcome<TChildState>
     {
@@ -33,8 +33,7 @@ public abstract class ChildOutcome<TChildState>
     }
 
     /// <summary>
-    /// The child was cancelled or drained before it completed, or the controls refused its start, so it never
-    /// ran.
+    /// The child was cancelled or drained before it completed, or a cancel refused its start, so it never ran.
     /// </summary>
     public sealed class Cancelled : ChildOutcome<TChildState>
     {

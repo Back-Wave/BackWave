@@ -209,8 +209,10 @@ public abstract class NodeResult<TState>
     /// its own: it starts with the start checks and a fresh read of the controls, inherits this run's principal,
     /// subject, and scope attributes, may add attributes but never change one, and draws on this run's budgets as
     /// well as its own. It may use a capability only when its own agent and every run above it declare it, and
-    /// the controls take it away from none of them. A cancel, disable, quarantine, or revoke of this run reaches
-    /// the child too. <see cref="Then"/> reads how the child ended with <see cref="AgentContext.Child{TChildState}"/>:
+    /// the controls take it away from none of them. A cancel, disable, quarantine, or revoke of this run, or of the
+    /// execution that waits on the child, reaches the child too; a disable or quarantine at the child's start holds
+    /// this run until it is lifted, and a cancel there refuses the child. A drain of this run stops new work only:
+    /// this run ends drained at the slot that waits, and the child it started runs on to its own end. <see cref="Then"/> reads how the child ended with <see cref="AgentContext.Child{TChildState}"/>:
     /// completed, failed, or cancelled. A child that fails never fails this run; the node decides. Inside an agent
     /// class, use the generated <c>StartChild&lt;TChild, TChildState&gt;(state, child, then: Next.&lt;Node&gt;)</c>.
     /// </summary>

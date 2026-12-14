@@ -8,16 +8,18 @@ namespace BackWave.Pro.Agents;
 internal sealed partial class AgentSlotRunner
 {
     /// <summary>
-    /// Starts child run <paramref name="child"/> of <paramref name="route"/>, unless an earlier attempt did, and
-    /// enqueues its watch. The start reads the controls fresh and checks them at the child start, where a drain
-    /// never refuses. The child inherits the run's principal and subject, takes the attributes the node gave it,
-    /// records the run's chain with the run last, and gets its own agent's budgets. Null when the child runs;
-    /// otherwise why the controls refused it, and nothing is stored.
+    /// Starts the child run of <paramref name="route"/> that start slot <paramref name="startSlot"/> names,
+    /// unless an earlier attempt did, and enqueues its watch. The start reads the controls fresh and checks them
+    /// at the child start, where a drain never refuses: a cancel refuses the child, and a disable or quarantine
+    /// holds this run until it is lifted. The child inherits the run's principal and subject, takes the attributes
+    /// the node gave it, records the run's chain with the run and the start slot last, and gets its own agent's
+    /// budgets. Nothing is stored unless the child starts.
     /// </summary>
-    private async ValueTask<string?> StartChildAsync(
-        IServiceProvider services, IJobStore store, IStateBlobStore blobs, AgentSeed seed, Guid workflowId, ChildRoute route, Guid child,
+    private async ValueTask<ChildStart> StartChildAsync(
+        IServiceProvider services, IJobStore store, IStateBlobStore blobs, AgentSeed seed, Guid workflowId, ChildRoute route, Guid startSlot,
         TimeProvider clock, CancellationToken cancellationToken)
     {
+        var child = ChildReports.ChildRunId(startSlot);
         if (await store.GetWorkflowAsync(child, cancellationToken).ConfigureAwait(false) is null)
         {
             var agent = catalog.Find(route.Definition);
@@ -29,11 +31,16 @@ internal sealed partial class AgentSlotRunner
             var runKey = entropy.NewRunKey();
             var childSeed = new AgentSeed(
                 child, definition.Name, definition.Version, catalog.Deployment, definition.Name, seed.Principal, seed.Subject, route.Attributes,
-                controls.Epoch, now, runKey, StateAddress.Of(runKey, state.Span), definition.Capabilities, [.. seed.Chain, Delegator.Of(seed)]);
-            var decision = AgentControlRules.Decide(ControlPoint.ChildStart, AgentRuns.Subject(childSeed, null, null), controls.Active);
+                controls.Epoch, now, runKey, StateAddress.Of(runKey, state.Span), definition.Capabilities, [.. seed.Chain, Delegator.Of(seed, startSlot)]);
+            var subject = AgentRuns.Subject(childSeed, null, null);
+            var decision = AgentControlRules.Decide(ControlPoint.ChildStart, subject, controls.Active);
+            if (AgentControlRules.HoldOf(ControlPoint.ChildStart, subject, controls.Active) is { } hold)
+            {
+                return new ChildStart.Held(hold.Reason, hold.ControlId);
+            }
             if (decision.Mode != AgentControlMode.Proceed)
             {
-                return $"The controls refused the child's start. {string.Join(" ", decision.Reasons)}";
+                return new ChildStart.Refused($"The controls refused the child's start. {string.Join(" ", decision.Reasons)}");
             }
             var rawSeed = JsonSerializer.SerializeToUtf8Bytes(childSeed, AgentJson.Default.AgentSeed);
             var root = new NewJob(entropy.NewRootSlotId(), AgentSlot.WireName, AgentSlot.Payload(null, rawSeed), catalog.Queue, now)
@@ -50,8 +57,23 @@ internal sealed partial class AgentSlotRunner
             }
         }
         var watchedAt = clock.GetUtcNow();
-        await store.EnqueueAsync(AgentChildWatch.First(child, catalog.Queue, watchedAt), watchedAt, cancellationToken: cancellationToken).ConfigureAwait(false);
-        return null;
+        await store.EnqueueAsync(AgentChildWatch.First(child, seed.RunId, catalog.Queue, watchedAt), watchedAt, cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
+        return new ChildStart.Started();
+    }
+
+    /// <summary>
+    /// Enqueues a probe of this child run's end, a few seconds on, after an attempt of one of its slots failed or
+    /// found the run ended, so the run above it learns of the end without waiting for the watch.
+    /// </summary>
+    private async ValueTask ProbeChildEndAsync(IJobStore store, AgentSeed seed, JobContext context, DateTimeOffset now)
+    {
+        if (seed.Chain.Count > 0)
+        {
+            await store.EnqueueAsync(
+                AgentChildWatch.ProbeAfter(seed.RunId, seed.Chain[^1].RunId, context.JobId, context.Attempt, catalog.Queue, now), now,
+                cancellationToken: CancellationToken.None).ConfigureAwait(false);
+        }
     }
 
     /// <summary>
@@ -69,5 +91,15 @@ internal sealed partial class AgentSlotRunner
             await AppendAsync(store, seed, workflowId, context, [AgentRuns.Successor(context.JobId, rawSeed, catalog.Queue, tags, now)], now, cancellationToken)
                 .ConfigureAwait(false);
         }
+    }
+
+    /// <summary>What a child start did: started the child, held this run under a control, or was refused.</summary>
+    private abstract record ChildStart
+    {
+        public sealed record Started : ChildStart;
+
+        public sealed record Held(HoldReason Reason, Guid ControlId) : ChildStart;
+
+        public sealed record Refused(string Reason) : ChildStart;
     }
 }

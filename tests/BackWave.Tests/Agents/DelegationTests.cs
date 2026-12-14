@@ -30,9 +30,12 @@ public sealed class DelegationTests
         }
         return Run(
             runId, definition, capabilities, startEpoch,
-            [.. parent.Chain, new Delegator(parent.RunId, parent.Definition, parent.Deployment, [.. parent.Capabilities], parent.StartEpoch)],
+            [.. parent.Chain, new Delegator(parent.RunId, parent.Definition, parent.Deployment, [.. parent.Capabilities], parent.StartEpoch, StartOf(parent.RunId))],
             deployment, attributes);
     }
+
+    /// <summary>The start slot from which run <paramref name="runId"/> started the run below it.</summary>
+    private static Guid StartOf(Guid runId) => LineageIds.Derive(runId, "start");
 
     private static ControlRow Row(ControlVerb verb, AgentControlScope scope, long epoch = 1, string? capability = null) => new()
     {
@@ -101,6 +104,29 @@ public sealed class DelegationTests
     }
 
     [Fact]
+    public void AnExecutionControlOnTheSlotThatStartedTheChild_OrTheSlotThatWaitsAfterIt_ReachesTheChild()
+    {
+        var root = Run(Root, "planner", ["payments"]);
+        var child = ChildOf(ChildOf(root, Parent, "worker", ["payments"], 1, "eu-1"), Child, "worker", ["payments"], 1, "eu-1") with { Execution = Guid.NewGuid() };
+        Guid[] waiting = [StartOf(Root), LineageIds.Derive(StartOf(Root), LineageIds.Next), StartOf(Parent), LineageIds.Derive(StartOf(Parent), LineageIds.Next)];
+
+        foreach (var execution in waiting)
+        {
+            foreach (var (verb, mode) in new[]
+                     {
+                         (ControlVerb.Cancel, AgentControlMode.Cancel), (ControlVerb.Quarantine, AgentControlMode.Quarantine),
+                         (ControlVerb.Disable, AgentControlMode.Disable), (ControlVerb.Drain, AgentControlMode.Proceed),
+                     })
+            {
+                Assert.Equal(mode, AgentControlRules.Decide(ControlPoint.NodeStart, child, [Row(verb, AgentControlScope.Execution(execution))]).Mode);
+                Assert.Equal(mode, AgentControlRules.Decide(ControlPoint.ChildStart, child, [Row(verb, AgentControlScope.Execution(execution))]).Mode);
+            }
+            Assert.Empty(Delegation.Grants(child, [Row(ControlVerb.Revoke, AgentControlScope.Execution(execution))]));
+        }
+        Assert.Equal(["payments"], Delegation.Grants(child, [Row(ControlVerb.Revoke, AgentControlScope.Execution(LineageIds.Derive(StartOf(Root), "other")))]));
+    }
+
+    [Fact]
     public void AChildsGrants_NeverExceedItsParents()
         => Cases.Sample(c =>
         {
@@ -134,6 +160,7 @@ public sealed class DelegationTests
     private static readonly Gen<ControlRow> RowGen =
         from scope in Gen.OneOfConst(
             AgentControlScope.Run(Root), AgentControlScope.Run(Parent), AgentControlScope.Run(Child), AgentControlScope.Execution(Child),
+            AgentControlScope.Execution(StartOf(Root)), AgentControlScope.Execution(LineageIds.Derive(StartOf(Parent), LineageIds.Next)),
             AgentControlScope.Definition("planner"), AgentControlScope.Definition("worker"), AgentControlScope.Deployment("eu-1"),
             AgentControlScope.Deployment("us-1"), AgentControlScope.Capability("payments"), AgentControlScope.Capability("mail"),
             AgentControlScope.Global, AgentControlScope.Attribute("tenant", "acme"), AgentControlScope.Attribute("region", "eu"))

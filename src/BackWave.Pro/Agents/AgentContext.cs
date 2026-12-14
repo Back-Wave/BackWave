@@ -86,6 +86,8 @@ public sealed class AgentContext(Guid runId, Guid executionId, int attempt, stri
     public ChildOutcome<TChildState>? Child<TChildState>() => ChildEnded switch
     {
         null => null,
+        { StateType: { } type } when type != typeof(TChildState).FullName => throw new InvalidOperationException(
+            $"Agent node '{Node}' read its child run as {typeof(TChildState).FullName}, but the child agent keeps its state as {type}."),
         { Kind: ChildEndKind.Completed } completed => new ChildOutcome<TChildState>.Completed(
             completed.RunId,
             JsonSerializer.Deserialize(
