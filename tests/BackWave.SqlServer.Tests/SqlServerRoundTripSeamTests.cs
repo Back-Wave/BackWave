@@ -72,6 +72,39 @@ public sealed class SqlServerRoundTripSeamTests
              """);
     }
 
+    private static readonly Regex BareRead = new(
+        @"\.(ReadAsync|NextResultAsync)\s*\(", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    // A stop can cut a call short in a row read as well as in an execute, and only the wrappers turn the
+    // provider error that raises into the OperationCanceledException every caller reads as the stop.
+    [Fact]
+    public void EveryAdapterRowReadGoesThroughACancellableWrapper()
+    {
+        var offenders = new List<string>();
+        foreach (var file in AdapterSources().Where(file => !Path.GetFileName(file).Equals(WrapperFile, StringComparison.Ordinal)))
+        {
+            var lines = File.ReadAllLines(file);
+            for (var line = 0; line < lines.Length; line++)
+            {
+                if (!IsComment(lines[line]) && BareRead.IsMatch(lines[line]))
+                {
+                    offenders.Add($"  {Path.GetFileName(file)}({line + 1}): {lines[line].Trim()}");
+                }
+            }
+        }
+
+        Assert.True(
+            offenders.Count == 0,
+            $"""
+             {offenders.Count} SQL Server row read(s) bypass the cancellable wrappers, so a stop that cuts them short
+             surfaces as a provider error instead of a cancellation:
+
+             {string.Join(Environment.NewLine, offenders)}
+
+             Call ReadCancellableAsync or NextResultCancellableAsync instead.
+             """);
+    }
+
     // Every .cs the adapter compiles, build output excluded: obj/ holds generated copies of these same
     // files, which would report each hit twice under a path nobody edits.
     private static IEnumerable<string> AdapterSources()

@@ -524,7 +524,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
             {
                 limit.Parameters.AddWithValue("queue", queue);
                 await using var reader = await limit.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-                if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                if (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
                 {
                     configured = reader.IsDBNull(0) ? null : reader.GetInt32(0);
                     paused = reader.GetBoolean(1);
@@ -598,9 +598,9 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
             if (recordTransitions)
             {
                 maxNewOrdinal = await ReadMaxOrdinalAsync(reader, cancellationToken).ConfigureAwait(false);
-                await reader.NextResultAsync(cancellationToken).ConfigureAwait(false);
+                await reader.NextResultCancellableAsync(cancellationToken).ConfigureAwait(false);
             }
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 var job = ReadJob(reader);
                 if (job.State != JobState.Leased || !string.Equals(job.LeaseOwner, request.WorkerId, StringComparison.Ordinal))
@@ -1054,9 +1054,9 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
             if (recordTransitions)
             {
                 maxNewOrdinal = await ReadMaxOrdinalAsync(reader, cancellationToken).ConfigureAwait(false);
-                await reader.NextResultAsync(cancellationToken).ConfigureAwait(false);
+                await reader.NextResultCancellableAsync(cancellationToken).ConfigureAwait(false);
             }
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 matched[reader.GetGuid(0)] = reader.GetInt32(1);
             }
@@ -1117,7 +1117,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
                     connection, transaction);
                 AddIdList(withChildren, "p", slice);
                 await using var reader = await withChildren.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-                while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
                 {
                     parents.Add(reader.GetGuid(0));
                 }
@@ -1181,7 +1181,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
             {
                 edges.Parameters.AddWithValue("parent", currentParent);
                 await using var reader = await edges.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-                while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
                 {
                     children.Add(reader.GetGuid(0));
                 }
@@ -1202,7 +1202,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
                 {
                     child.Parameters.AddWithValue("id", childId);
                     await using var reader = await child.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-                    if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                    if (!await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
                     {
                         throw Invariant.Halt(
                             InvariantTrigger.DanglingGatingEdge,
@@ -1312,7 +1312,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         var renewed = new Dictionary<Guid, bool>();
         await using (var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false))
         {
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 renewed[reader.GetGuid(0)] = reader.GetBoolean(1);
             }
@@ -1379,7 +1379,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
                 select.Parameters.AddWithValue($"q{i}", queues[i]);
             }
             await using var reader = await select.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 expired.Add((reader.GetGuid(0), reader.GetInt32(1), reader.GetBoolean(2)));
             }
@@ -1482,7 +1482,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
                     withChildren.Parameters.Add($"p{i}", SqlDbType.UniqueIdentifier).Value = ended[i].JobId;
                 }
                 await using var reader = await withChildren.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-                while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
                 {
                     parents.Add(reader.GetGuid(0));
                 }
@@ -1543,7 +1543,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         {
             select.Parameters.AddWithValue("owner", workerId);
             await using var reader = await select.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 held.Add((reader.GetGuid(0), reader.GetInt32(1), reader.GetBoolean(2)));
             }
@@ -1640,7 +1640,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
             {
                 withChildren.Parameters.Add("payload", SqlDbType.NVarChar, -1).Value = payload;
                 await using var reader = await withChildren.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-                while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
                 {
                     parents.Add(reader.GetGuid(0));
                 }
@@ -1679,7 +1679,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         {
             current.Parameters.AddWithValue("id", jobId);
             await using var reader = await current.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            if (!await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 return CancelResult.NotCancellable;
             }
@@ -1883,7 +1883,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         {
             select.Parameters.AddWithValue("id", scheduleId);
             await using var reader = await select.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            if (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 schedule = (reader.GetString(0), reader.GetFieldValue<byte[]>(1), reader.GetString(2));
             }
@@ -1937,7 +1937,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
 
         var records = new List<OperatorAuditRecord>();
         await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
         {
             var action = (OperatorAction)reader.GetInt32(1);
             records.Add(new OperatorAuditRecord(
@@ -2152,7 +2152,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
     private static async ValueTask<long> ReadMaxOrdinalAsync(SqlDataReader reader, CancellationToken cancellationToken)
     {
         var maxNewOrdinal = -1L;
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
         {
             var ordinal = reader.GetInt64(0);
             if (ordinal > maxNewOrdinal)
@@ -2269,7 +2269,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
 
         var snapshots = new List<ScheduleSnapshot>();
         await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
         {
             snapshots.Add(new ScheduleSnapshot(
                 new ScheduleRecord
@@ -2318,7 +2318,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
                 fence.Parameters.AddWithValue("expected", decision.ExpectedCursor);
                 fence.Parameters.AddWithValue("newCursor", decision.NewCursor);
                 await using var reader = await fence.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-                if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                if (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
                 {
                     schedule = (reader.GetString(0), reader.GetFieldValue<byte[]>(1),
                         reader.GetString(2), reader.GetString(3));
@@ -2428,7 +2428,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         JobRecord? record;
         await using (var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false))
         {
-            record = await reader.ReadAsync(cancellationToken).ConfigureAwait(false) ? ReadJob(reader) : null;
+            record = await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false) ? ReadJob(reader) : null;
         }
         if (record is null)
         {
@@ -2475,7 +2475,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
 
         var transitions = new List<JobTransition>();
         await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
         {
             transitions.Add(new JobTransition(
                 reader.GetInt64(0),
@@ -2515,7 +2515,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         var jobs = new List<JobRecord>();
         await using (var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false))
         {
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 jobs.Add(ReadJob(reader));
             }
@@ -2535,7 +2535,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
 
         var counts = new List<QueueStateCount>();
         await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
         {
             counts.Add(new QueueStateCount(
                 reader.GetString(0), ReadState(reader, 1), reader.GetInt32(2)));
@@ -2645,7 +2645,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
 
         var facets = new List<TagFacet>();
         await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
         {
             facets.Add(new TagFacet(reader.GetString(0), reader.GetInt32(1)));
         }
@@ -2698,7 +2698,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
                 + "ORDER BY LOWER(v) COLLATE Latin1_General_BIN2, v COLLATE Latin1_General_BIN2");
 
             await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 suggestions.Add(new TagSuggestion(query.Key, reader.GetString(0)));
             }
@@ -2736,7 +2736,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
             + "ORDER BY section, LOWER(name) COLLATE Latin1_General_BIN2, name COLLATE Latin1_General_BIN2");
 
         await using var stageOneReader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-        while (await stageOneReader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        while (await stageOneReader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
         {
             var name = stageOneReader.GetString(1);
             suggestions.Add(stageOneReader.GetInt32(0) == 0
@@ -2767,7 +2767,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
 
         var settings = new List<QueueSettings>();
         await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
         {
             settings.Add(new QueueSettings(
                 reader.GetString(0), reader.GetBoolean(1), reader.IsDBNull(2) ? null : reader.GetInt32(2)));
@@ -3051,7 +3051,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
             command.Parameters.AddWithValue("id", workflowId);
             AddIdList(command, "p", slice);
             await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 members.Add(reader.GetGuid(0));
             }
@@ -3125,7 +3125,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
             "SELECT workflow_id, state FROM backwave.jobs WHERE workflow_id IS NOT NULL", connection))
         {
             await using var reader = await members.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 var wf = reader.GetGuid(0);
                 (statesByWorkflow.TryGetValue(wf, out var list) ? list : statesByWorkflow[wf] = [])
@@ -3139,7 +3139,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
             "ORDER BY created_at, workflow_id", connection))
         {
             await using var reader = await workflows.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 var workflowId = reader.GetGuid(0);
                 var states = statesByWorkflow.GetValueOrDefault(workflowId) ?? [];
@@ -3186,7 +3186,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
                 $"SELECT TOP (@take) workflow_id, name, created_at, restarted_from FROM backwave.workflows {where}{order}");
             workflows.Parameters.AddWithValue("take", query.ClampedMaxResults(options.Bounds));
             await using var reader = await workflows.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 page.Add((
                     reader.GetGuid(0),
@@ -3204,7 +3204,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
                 $"SELECT workflow_id, state FROM backwave.jobs WHERE workflow_id IN ({ParameterList("w", ids.Count)})", connection);
             AddIdList(members, "w", ids);
             await using var reader = await members.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 var wf = reader.GetGuid(0);
                 (statesByWorkflow.TryGetValue(wf, out var list) ? list : statesByWorkflow[wf] = [])
@@ -3244,7 +3244,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         {
             row.Parameters.AddWithValue("id", workflowId);
             await using var reader = await row.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            if (!await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 return null;
             }
@@ -3261,7 +3261,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         {
             memberRows.Parameters.AddWithValue("id", workflowId);
             await using var reader = await memberRows.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 members.Add(ReadJob(reader));
             }
@@ -3275,7 +3275,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         {
             edgeRows.Parameters.AddWithValue("id", workflowId);
             await using var reader = await edgeRows.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 edges.Add(new WorkflowEdge(reader.GetGuid(0), reader.GetGuid(1)));
             }
@@ -3308,7 +3308,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         {
             parents.Parameters.AddWithValue("id", jobId);
             await using var reader = await parents.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 gatingParents.Add(reader.GetGuid(0));
             }
@@ -3320,7 +3320,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         {
             childRows.Parameters.AddWithValue("id", jobId);
             await using var reader = await childRows.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 children.Add(reader.GetGuid(0));
             }
@@ -3492,7 +3492,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         {
             locked.Parameters.AddWithValue("id", request.ObserverId);
             await using var reader = await locked.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            if (!await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 // Degrade, not Halt. The only caller of this path is the observer dispatch pump, which is
                 // fail-soft on purpose: it catches every exception without reading a trigger, logs it, and
@@ -3560,7 +3560,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
             scan.Parameters.Add("queue", SqlDbType.NVarChar, -1).Value = (object?)request.Queue ?? DBNull.Value;
             scan.Parameters.AddWithValue("take", Math.Max(0, request.MaxRows));
             await using var reader = await scan.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 var nextAttemptAt = reader.IsDBNull(10) ? (DateTimeOffset?)null : reader.GetFieldValue<DateTimeOffset>(10);
                 // Head-of-line (§0077): a row still in its backoff window holds the cursor — claim
@@ -3651,7 +3651,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         {
             locked.Parameters.AddWithValue("id", report.ObserverId);
             await using var reader = await locked.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            found = await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+            found = await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false);
             if (found)
             {
                 cursor = reader.GetInt64(0);
@@ -3876,7 +3876,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
             connection, transaction))
         {
             await using var reader = await step.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            if (!await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 Invariant.Degrade(
                     _logger, InvariantTrigger.GuaranteedRowAbsent,
@@ -3958,7 +3958,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         command.Parameters.AddWithValue("queue", (object?)request.Queue ?? DBNull.Value);
 
         await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        if (!await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
         {
             // Degrade, not Halt. This is a Monitor read, reached from the dashboard and the MCP tools
             // rather than from any pump, so a throw here fail-stops nothing and surfaces as a failed
@@ -3990,7 +3990,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
 
         var records = new List<ObserverDeadLetterRecord>();
         await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
         {
             records.Add(new ObserverDeadLetterRecord(
                 reader.GetInt64(0), reader.GetGuid(1), reader.GetInt64(2), ReadState(reader, 3),
@@ -4096,7 +4096,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
 
         var statuses = new List<PumpStatus>();
         await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
         {
             var state = (PumpState)reader.GetInt32(2);
             var trigger = reader.IsDBNull(4) ? null : reader.GetString(4);
@@ -4261,7 +4261,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
                 connection);
             AddIdList(command, "id", slice);
             await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 var jobId = reader.GetGuid(0);
                 var key = reader.GetString(1);
