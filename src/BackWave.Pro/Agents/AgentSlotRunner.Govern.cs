@@ -199,7 +199,7 @@ internal sealed partial class AgentSlotRunner
                     if (await budgets.ReleaseAsync(decision.RecordId, cancellationToken: CancellationToken.None).ConfigureAwait(false) == BudgetCloseResult.Closed
                         && bound > 0)
                     {
-                        await ResumeHeldAsync(store, seed.RunId, lines, clock, CancellationToken.None).ConfigureAwait(false);
+                        await ResumeHeldAsync(store, seed.RunId, [.. lines.Where(l => l.Mode == BudgetMode.Hard)], clock, CancellationToken.None).ConfigureAwait(false);
                     }
                     throw;
                 }
