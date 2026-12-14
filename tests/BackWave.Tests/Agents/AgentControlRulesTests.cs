@@ -163,6 +163,26 @@ public sealed class AgentControlRulesTests
     }
 
     [Fact]
+    public void EveryExecutionControlOnAnExecutionTheSlotReruns_AppliesToIt_AsItWouldToThatExecution()
+    {
+        var rerun = Subject with { Execution = Guid.NewGuid(), Parent = Guid.NewGuid(), Lineage = [Execution] };
+        var unrelated = rerun with { Lineage = [Guid.NewGuid()] };
+
+        foreach (var (verb, mode) in new[]
+                 {
+                     (ControlVerb.Cancel, AgentControlMode.Cancel), (ControlVerb.Quarantine, AgentControlMode.Quarantine),
+                     (ControlVerb.Disable, AgentControlMode.Disable), (ControlVerb.Drain, AgentControlMode.Drain),
+                 })
+        {
+            Assert.Equal(mode, AgentControlRules.Decide(ControlPoint.NodeStart, rerun, [Row(verb, AgentControlScope.Execution(Execution))]).Mode);
+            Assert.Equal(AgentControlMode.Proceed, AgentControlRules.Decide(ControlPoint.NodeStart, unrelated, [Row(verb, AgentControlScope.Execution(Execution))]).Mode);
+        }
+        var revoke = Row(ControlVerb.Revoke, AgentControlScope.Execution(Execution), capability: "payments");
+        Assert.Equal(["payments"], AgentControlRules.Decide(ControlPoint.Dispatch, rerun, [revoke]).Revoked);
+        Assert.Empty(AgentControlRules.Decide(ControlPoint.Dispatch, unrelated, [revoke]).Revoked);
+    }
+
+    [Fact]
     public void AnExecutionDisableOrQuarantine_HoldsTheSlotsThatPassThroughItsHold()
     {
         var through = Subject with { Execution = Guid.NewGuid(), Parent = Guid.NewGuid(), PassedThrough = [Execution] };

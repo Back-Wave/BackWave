@@ -61,8 +61,9 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
 
     /// <summary>
     /// Sweeps the control's scope, unless the control was lifted. A cancel cancels every run in the scope and every
-    /// child run below one, or the slot of an execution, the slot after it, and the child run that either slot or
-    /// the slot before it started, with every run below it: a run cancel marks the run's workflow
+    /// child run below one, or the slot of an execution, the slot after it, and the same for each rerun of it, and
+    /// the child run that the execution's slot, the slot after it, or the slot before it started, with every run
+    /// below it: a run cancel marks the run's workflow
     /// and cancels each member that has not ended, a waiting successor too. A drain moves every waiting slot of
     /// the run, or the slot the run is at from the execution on, to now. A resume pass resumes the runs the
     /// lifted control holds.
@@ -97,9 +98,12 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
             }
             else
             {
-                await @operator.CancelJobAsync(execution, control.Actor, cancellationToken: cancellationToken).ConfigureAwait(false);
-                await @operator.CancelJobAsync(LineageIds.Derive(execution, LineageIds.Next), control.Actor, cancellationToken: cancellationToken)
-                    .ConfigureAwait(false);
+                for (var slot = execution; await store.GetJobAsync(slot, cancellationToken).ConfigureAwait(false) is not null; slot = LineageIds.Rerun(slot))
+                {
+                    await @operator.CancelJobAsync(slot, control.Actor, cancellationToken: cancellationToken).ConfigureAwait(false);
+                    await @operator.CancelJobAsync(LineageIds.Derive(slot, LineageIds.Next), control.Actor, cancellationToken: cancellationToken)
+                        .ConfigureAwait(false);
+                }
                 foreach (var child in await ChildrenOfAsync(store, execution, cancellationToken).ConfigureAwait(false))
                 {
                     await CancelWithDescendantsAsync(@operator, catalog, logger, child, control.Actor, cancellationToken).ConfigureAwait(false);

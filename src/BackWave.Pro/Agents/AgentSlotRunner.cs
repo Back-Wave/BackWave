@@ -118,7 +118,9 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
             var passedThrough = slot.Parent is { } from
                 ? await PassedThroughAsync(store, from, parentOutput, cancellationToken).ConfigureAwait(false)
                 : [];
-            subject = AgentRuns.Subject(seed, context.JobId, slot.Parent, [.. passedThrough, .. slot.Reruns ?? []], (work as SlotWork.Govern)?.ActionId);
+            var action = (work as SlotWork.Govern)?.ActionId;
+            subject = AgentRuns.Subject(
+                seed, context.JobId, slot.Parent, passedThrough, action, await LineageAsync(store, slot, action, cancellationToken).ConfigureAwait(false));
             var decision = AgentControlRules.Decide(ControlPoint.NodeStart, subject, controls.Active);
             if (AgentRuns.EndOf(decision) is { } end)
             {
@@ -483,6 +485,14 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
         }
         return passedThrough;
     }
+
+    /// <summary>The executions that <paramref name="slot"/> and the slot of <paramref name="action"/> run again, as <see cref="AgentRuns.Lineage"/> states them.</summary>
+    internal static async ValueTask<IReadOnlyList<Guid>> LineageAsync(IJobStore store, AgentSlot slot, Guid? action, CancellationToken cancellationToken)
+        => AgentRuns.Lineage(
+            slot,
+            action is { } id && await store.GetJobAsync(id, cancellationToken).ConfigureAwait(false) is { } proposer
+                ? JsonSerializer.Deserialize(proposer.Payload.Span, AgentJson.Default.AgentSlot)
+                : null);
 
     internal static async ValueTask<ReadOnlyMemory<byte>> ReadStateAsync(
         IStateBlobStore blobs, AgentSeed seed, Guid workflowId, StateAddress address, CancellationToken cancellationToken)

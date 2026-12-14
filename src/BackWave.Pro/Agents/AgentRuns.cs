@@ -299,15 +299,23 @@ internal static class AgentRuns
     /// <summary>
     /// The facts the controls match <paramref name="seed"/>'s run on, at <paramref name="execution"/>, which
     /// continues from <paramref name="parent"/> and, before it, <paramref name="passedThrough"/>, and decides the
-    /// effect of <paramref name="action"/>, if any.
+    /// effect of <paramref name="action"/>, if any, and runs <paramref name="lineage"/> again.
     /// </summary>
     public static ControlSubject Subject(
-        AgentSeed seed, Guid? execution, Guid? parent, IReadOnlyCollection<Guid>? passedThrough = null, Guid? action = null)
+        AgentSeed seed, Guid? execution, Guid? parent, IReadOnlyCollection<Guid>? passedThrough = null, Guid? action = null,
+        IReadOnlyCollection<Guid>? lineage = null)
         => new(seed.RunId, execution, parent, passedThrough ?? [], seed.Deployment, seed.Definition, seed.Attributes, seed.Capabilities, seed.StartEpoch)
         {
             Action = action,
             Chain = seed.Chain,
+            Lineage = lineage ?? [],
         };
+
+    /// <summary>
+    /// The executions that <paramref name="slot"/> runs again as a rerun, and those that <paramref name="action"/>,
+    /// the slot whose effect it decides, runs again.
+    /// </summary>
+    public static IReadOnlyList<Guid> Lineage(AgentSlot slot, AgentSlot? action) => [.. slot.Reruns ?? [], .. action?.Reruns ?? []];
 
     /// <summary>The Keyed Tags every slot of the run carries: its scope attributes, for display only.</summary>
     public static JobTags Tags(AgentSeed seed) => JobTags.From(seed.Attributes.Select(pair => JobTag.Keyed(pair.Key, pair.Value)));
@@ -441,7 +449,9 @@ internal static class AgentRuns
         if (wait is { Reason: AgentWaitReason.Signal or AgentWaitReason.Approval or AgentWaitReason.Child }
             && AgentControlRules.HoldOf(
                 ControlPoint.NodeStart,
-                Subject(seed, last.JobId, current.Payload.Parent, PassedThrough(slots, current.Payload.Parent), (work as SlotWork.Govern)?.ActionId),
+                Subject(
+                    seed, last.JobId, current.Payload.Parent, PassedThrough(slots, current.Payload.Parent), (work as SlotWork.Govern)?.ActionId,
+                    Lineage(current.Payload, work is SlotWork.Govern { ActionId: var action } && slots.TryGetValue(action, out var proposer) ? proposer.Payload : null)),
                 active)
                 is { } hold)
         {

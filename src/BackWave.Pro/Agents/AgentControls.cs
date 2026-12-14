@@ -200,6 +200,13 @@ internal sealed record ControlSubject(
 
     /// <summary>For a child run, the runs above it, the first run first and its parent last; empty otherwise.</summary>
     public IReadOnlyList<Delegator> Chain { get; init; } = [];
+
+    /// <summary>
+    /// The executions that the deciding slot runs again as a rerun, and those that the action's slot runs again.
+    /// A rerun takes the place of the execution it runs again, so every execution control on one of them applies
+    /// to the deciding slot, whatever its verb.
+    /// </summary>
+    public IReadOnlyCollection<Guid> Lineage { get; init; } = [];
 }
 
 /// <summary>The level names a <see cref="ControlScopeKind.Level"/> control row stores.</summary>
@@ -352,6 +359,7 @@ internal static class AgentControlRules
         {
             ControlLevels.Execution => row.ScopeValue == subject.Execution?.ToString("D") || row.ScopeValue == subject.Parent?.ToString("D")
                 || row.ScopeValue == subject.Action?.ToString("D")
+                || subject.Lineage.Any(execution => row.ScopeValue == execution.ToString("D"))
                 || (row.Verb is ControlVerb.Drain or ControlVerb.Disable or ControlVerb.Quarantine
                     && subject.PassedThrough.Any(slot => row.ScopeValue == slot.ToString("D"))),
             ControlLevels.Run => row.ScopeValue == subject.RunId.ToString("D"),

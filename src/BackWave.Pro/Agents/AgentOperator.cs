@@ -263,10 +263,11 @@ public sealed class AgentOperator
         var rerunOf = slot.Reruns is [.., var of] ? (await _store.GetJobAsync(of, cancellationToken).ConfigureAwait(false))?.State : null;
         var work = AgentRuns.Resolve(executionId, slot, seed, _catalog.Find(seed.Definition).Definition.StartNode, parentOutput, rerunOf);
         var controls = await _controls.ReadControlsAsync(cancellationToken).ConfigureAwait(false);
+        var action = (work as SlotWork.Govern)?.ActionId;
+        var lineage = await AgentSlotRunner.LineageAsync(_store, slot with { Reruns = [.. slot.Reruns ?? [], executionId] }, action, cancellationToken)
+            .ConfigureAwait(false);
         var atRequest = AgentControlRules.Decide(
-            ControlPoint.NodeStart,
-            AgentRuns.Subject(seed, executionId, slot.Parent, [.. passedThrough, .. slot.Reruns ?? []], (work as SlotWork.Govern)?.ActionId),
-            controls.Active);
+            ControlPoint.NodeStart, AgentRuns.Subject(seed, executionId, slot.Parent, passedThrough, action, lineage), controls.Active);
         var now = _clock.GetUtcNow();
         switch (RerunRules.Decide(target, work, atRequest, slot.Reruns?.Count ?? 0, _catalog.MaxReruns))
         {
@@ -367,17 +368,19 @@ public sealed class AgentOperator
             return null;
         }
         var live = graph.Members.FirstOrDefault(m => m.WireName == AgentSlot.WireName && !m.State.IsTerminal());
-        var parent = live is null ? null : JsonSerializer.Deserialize(live.Payload.Span, AgentJson.Default.AgentSlot)!.Parent;
+        var slot = live is null ? null : JsonSerializer.Deserialize(live.Payload.Span, AgentJson.Default.AgentSlot)!;
         IReadOnlyList<Guid> passedThrough = [];
         Guid? action = null;
-        if (parent is { } from && await _store.GetJobAsync(from, cancellationToken).ConfigureAwait(false) is { } parentJob)
+        if (slot?.Parent is { } from && await _store.GetJobAsync(from, cancellationToken).ConfigureAwait(false) is { } parentJob)
         {
             var parentOutput = await AgentSlotRunner.ReadOutputAsync(_store, parentJob, cancellationToken).ConfigureAwait(false);
             passedThrough = await AgentSlotRunner.PassedThroughAsync(_store, from, parentOutput, cancellationToken).ConfigureAwait(false);
             action = AgentRuns.ActionOf(from, parentOutput);
         }
+        var lineage = slot is null ? [] : await AgentSlotRunner.LineageAsync(_store, slot, action, cancellationToken).ConfigureAwait(false);
         var controls = await _controls.ReadControlsAsync(cancellationToken).ConfigureAwait(false);
-        return AgentControlRules.Decide(ControlPoint.NodeStart, AgentRuns.Subject(seed, live?.JobId, parent, passedThrough, action), controls.Active);
+        return AgentControlRules.Decide(
+            ControlPoint.NodeStart, AgentRuns.Subject(seed, live?.JobId, slot?.Parent, passedThrough, action, lineage), controls.Active);
     }
 
     /// <summary>Counts the runs in <paramref name="scope"/> that have not ended, so a drain can tell when its scope is empty.</summary>
