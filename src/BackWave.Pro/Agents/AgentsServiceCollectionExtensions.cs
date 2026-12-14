@@ -66,6 +66,7 @@ public static class AgentsServiceCollectionExtensions
             Serialize = job => AgentControlSweep.Payload((AgentControlSweep)job),
             Execute = (_, job, context, ct) => ((AgentControlSweep)job).RunAsync(context, catalog.Queue, ct),
         });
+        services.AddSingleton(new ContributedJobsSuffice());
         services.AddSingleton<IAgentClient>(sp => sp.GetRequiredService<BackWaveClient>().Agents(sp));
         services.AddSingleton<IHostedService, AgentsStartupCheck>();
         services.AddSingleton<IHostedService, AgentControlCleanup>();
