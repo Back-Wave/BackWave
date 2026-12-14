@@ -80,6 +80,10 @@ public sealed partial class InMemoryJobStore : IBudgetStore
         var memoryTransaction = transaction is null ? null : Enlist(transaction);
         lock (_gate)
         {
+            if (budget.WorkflowId is { } workflowId && !_workflows.ContainsKey(workflowId) && memoryTransaction?.HasPendingWorkflow(workflowId) != true)
+            {
+                return ValueTask.FromResult(BudgetSetResult.NotFound);
+            }
             if (memoryTransaction is not null)
             {
                 var planned = PendingLedgerLocked(memoryTransaction).Set(budget);
@@ -158,13 +162,16 @@ public sealed partial class InMemoryJobStore : IBudgetStore
         return ledger;
     }
 
-    /// <summary>Fails the commit when a buffered budget write would now do something else than it said. The caller must hold the gate.</summary>
-    private void ValidatePendingBudgetsLocked(IReadOnlyList<PendingBudget> pending)
+    /// <summary>
+    /// Fails the commit when a buffered budget write would now do something else than it said, or a budget it
+    /// sets names a workflow that <paramref name="workflowExists"/> no longer finds. The caller must hold the gate.
+    /// </summary>
+    private void ValidatePendingBudgetsLocked(IReadOnlyList<PendingBudget> pending, Func<Guid, bool> workflowExists)
     {
         var ledger = _ledger.Clone();
         foreach (var write in pending)
         {
-            if (!ReplayLocked(ledger, write))
+            if (!ReplayLocked(ledger, write) || write is PendingBudget.Set { Budget.WorkflowId: { } workflowId } && !workflowExists(workflowId))
             {
                 throw new InvalidOperationException($"Transactional budget commit failed: {write} no longer applies.");
             }
@@ -201,6 +208,35 @@ public sealed partial class InMemoryJobStore : IBudgetStore
     };
 
     private void RemoveBudgetsLocked(Guid workflowId) => _ledger.RemoveWorkflow(workflowId);
+
+    /// <summary>Checks a run's own budgets before its start writes anything.</summary>
+    private static NewBudget[] RequireRunBudgets(Guid workflowId, IReadOnlyCollection<NewBudget>? budgets)
+    {
+        NewBudget[] owned = [.. budgets ?? []];
+        foreach (var budget in owned)
+        {
+            ArgumentNullException.ThrowIfNull(budget, nameof(budgets));
+            budget.Validate(nameof(budgets));
+            if (budget.WorkflowId != workflowId)
+            {
+                throw new ArgumentException($"Budget {budget.BudgetKey} of run {workflowId} names workflow {budget.WorkflowId}; a run's own budget names the run.", nameof(budgets));
+            }
+        }
+        if (owned.Select(b => b.BudgetKey).Distinct(StringComparer.Ordinal).Count() != owned.Length)
+        {
+            throw new ArgumentException($"Two budgets of run {workflowId} have one key.", nameof(budgets));
+        }
+        return owned;
+    }
+
+    /// <summary>Creates a started run's own budgets. The caller must hold the gate.</summary>
+    private void CreateRunBudgetsLocked(IEnumerable<NewBudget> budgets)
+    {
+        foreach (var budget in budgets)
+        {
+            _ledger.Set(budget);
+        }
+    }
 
     private void RequireValid(BudgetReservation reservation)
     {
@@ -267,7 +303,8 @@ public sealed partial class InMemoryJobStore : IBudgetStore
 
         /// <summary>
         /// Checks <paramref name="reservation"/> after its attempt was found live, with <paramref name="decided"/>
-        /// the result its decision would have, and inserts it with every absent budget when it fits.
+        /// the result its decision would have, and inserts it with every absent budget when it fits. A line of
+        /// another workflow's run budget that is absent is skipped: that run has no budget.
         /// </summary>
         public BudgetReserveResult Reserve(BudgetReservation reservation, GovernanceWriteResult? decided)
         {
@@ -279,7 +316,10 @@ public sealed partial class InMemoryJobStore : IBudgetStore
             {
                 return refused;
             }
-            var lines = reservation.Lines.OrderBy(l => l.BudgetKey, StringComparer.Ordinal).ToList();
+            var lines = reservation.Lines
+                .Where(l => l.WorkflowId is not { } other || other == reservation.WorkflowId || _budgets.ContainsKey(l.BudgetKey))
+                .OrderBy(l => l.BudgetKey, StringComparer.Ordinal)
+                .ToList();
             foreach (var line in lines)
             {
                 var budget = _budgets.GetValueOrDefault(line.BudgetKey) ?? new BudgetEntry(line, 0);
@@ -298,7 +338,7 @@ public sealed partial class InMemoryJobStore : IBudgetStore
                 _budgets.TryAdd(line.BudgetKey, new BudgetEntry(line, 0));
             }
             _reservations.Add(
-                reservation.ReservationId, new ReservationEntry(reservation with { Decision = null }, ReservationState.Reserved, ++_sequence));
+                reservation.ReservationId, new ReservationEntry(reservation with { Lines = lines, Decision = null }, ReservationState.Reserved, ++_sequence));
             return new BudgetReserveResult.Reserved();
         }
 

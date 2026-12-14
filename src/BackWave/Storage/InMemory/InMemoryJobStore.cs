@@ -271,7 +271,8 @@ public sealed partial class InMemoryJobStore(
 
             ValidatePendingGovernanceLocked(pendingGovernance);
 
-            ValidatePendingBudgetsLocked(pendingBudgets);
+            ValidatePendingBudgetsLocked(
+                pendingBudgets, id => _workflows.ContainsKey(id) || pendingWorkflows.Any(w => !w.Def.IsAppend && w.Def.WorkflowId == id));
 
             // Apply Workflows first so a plain pending job may legitimately depend on a member.
             foreach (var (def, now) in pendingWorkflows)
@@ -585,6 +586,7 @@ public sealed partial class InMemoryJobStore(
         {
             throw new ArgumentException("A run's attributes hold a null.", nameof(attributes));
         }
+        var owned = RequireRunBudgets(workflow.WorkflowId, budgets);
         workflow = workflow.WithDistinctParents();
         var address = Convert.ToHexString(stateAddress.Span);
 
@@ -609,6 +611,10 @@ public sealed partial class InMemoryJobStore(
                     memoryTransaction.AddPendingWorkflow(workflow, now);
                     memoryTransaction.AddPendingStateBlob(new PendingStateBlob(workflow.WorkflowId, address, state.ToArray()));
                     memoryTransaction.AddPendingRunIndex(new PendingRunIndex(workflow.WorkflowId, rows));
+                    foreach (var budget in owned)
+                    {
+                        memoryTransaction.AddPendingBudget(new PendingBudget.Set(budget, BudgetSetResult.Created));
+                    }
                 }
                 return ValueTask.FromResult(result);
             }
@@ -625,6 +631,7 @@ public sealed partial class InMemoryJobStore(
             ApplyWorkflowLocked(workflow, now);
             PutStateBlobLocked(workflow.WorkflowId, address, state.ToArray());
             IndexRunLocked(workflow.WorkflowId, rows);
+            CreateRunBudgetsLocked(owned);
             return ValueTask.FromResult(WorkflowEnqueueResult.Ok);
         }
     }
