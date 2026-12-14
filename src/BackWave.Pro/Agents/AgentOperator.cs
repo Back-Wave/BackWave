@@ -252,12 +252,11 @@ public sealed class AgentOperator
     /// </summary>
     private async ValueTask<AgentRerunResult> RerunOneAsync(Guid executionId, string actor, string reason, CancellationToken cancellationToken)
     {
-        if (await _store.GetJobAsync(executionId, cancellationToken).ConfigureAwait(false) is not { WireName: AgentSlot.WireName, WorkflowId: { } workflowId } target
-            || await _store.GetWorkflowAsync(workflowId, cancellationToken).ConfigureAwait(false) is not { } graph
-            || AgentRuns.Root(graph) is not (_, var seed))
+        if (await _store.GetJobAsync(executionId, cancellationToken).ConfigureAwait(false) is not { WireName: AgentSlot.WireName, WorkflowId: { } workflowId } target)
         {
             return new AgentRerunResult(executionId, AgentRerunOutcome.NotFound, Reason: $"No slot of an agent run has id {executionId}.");
         }
+        var seed = JsonSerializer.Deserialize(AgentSlot.RawSeed(target.Payload), AgentJson.Default.AgentSeed)!;
         var startNode = _catalog.Find(seed.Definition).Definition.StartNode;
         var rerunId = LineageIds.Rerun(executionId);
         if (await _store.GetJobAsync(rerunId, cancellationToken).ConfigureAwait(false) is not null)

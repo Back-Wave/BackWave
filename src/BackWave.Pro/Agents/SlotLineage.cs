@@ -17,8 +17,9 @@ internal sealed record SlotLineage(IReadOnlySet<Guid> Executions, IReadOnlySet<G
     /// <summary>
     /// The lineage of slot <paramref name="id"/> from the committed <paramref name="slots"/> of its run, or the first
     /// ancestor slot that <paramref name="slots"/> lacks. A roll-over passes the run through into a later segment,
-    /// so the walk goes on into the segment before; it stops at a segment's root when that segment is
-    /// <paramref name="purged"/>.
+    /// so the walk goes on into the segment before. It stops at a slot whose parent is <paramref name="purged"/>: a
+    /// segment's root after the purge of the segment before, or any slot of an ended segment the purge has deleted
+    /// in part, as it does across passes of a bounded batch.
     /// </summary>
     public static LineageWalk Walk(Guid id, AgentSlot slot, IReadOnlyDictionary<Guid, RunSlot> slots, Func<Guid, bool>? purged = null)
     {
@@ -40,10 +41,6 @@ internal sealed record SlotLineage(IReadOnlySet<Guid> Executions, IReadOnlySet<G
                 if (purged?.Invoke(parentId) != true)
                 {
                     return new LineageWalk.Needs(parentId);
-                }
-                if (payload.Continues is null)
-                {
-                    throw new InvalidOperationException($"Slot {at} continues from slot {parentId}, which does not exist.");
                 }
                 break;
             }
