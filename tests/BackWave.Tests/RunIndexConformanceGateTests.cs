@@ -173,7 +173,7 @@ public sealed class RunIndexConformanceGateTests
 
         public async ValueTask<WorkflowEnqueueResult> StartRunAsync(
             WorkflowDefinition workflow, DateTimeOffset now, ReadOnlyMemory<byte> stateAddress, ReadOnlyMemory<byte> state,
-            IReadOnlyCollection<RunAttribute> attributes, DbTransaction? transaction = null,
+            IReadOnlyCollection<RunAttribute> attributes, IReadOnlyCollection<NewBudget>? budgets = null, DbTransaction? transaction = null,
             CancellationToken cancellationToken = default)
         {
             if (armed && fault != Fault.TearsAFaultedStart)
@@ -222,7 +222,7 @@ public sealed class RunIndexConformanceGateTests
                     return await memory.StartRunAsync(workflow, now, stateAddress, state, attributes, cancellationToken: cancellationToken);
             }
 
-            var result = await memory.StartRunAsync(workflow, now, stateAddress, state, attributes, transaction, cancellationToken);
+            var result = await memory.StartRunAsync(workflow, now, stateAddress, state, attributes, budgets, transaction, cancellationToken);
             if (fault == Fault.KeepsRowsAfterPurge && result == WorkflowEnqueueResult.Ok)
             {
                 Shadow(workflow.WorkflowId, attributes);

@@ -700,8 +700,29 @@ public sealed class AgentControlTests
 
     /// <summary>A store whose every read of the control epoch fails once a run has started, as a database that went down would.</summary>
     private sealed class PostCommitFailingStore(InMemoryJobStore inner)
-        : DelegatingJobStore(inner), IStateBlobStore, IRunIndexStore, ISignalInboxStore, IAgentControlStore, IGovernanceAuditStore
+        : DelegatingJobStore(inner), IStateBlobStore, IRunIndexStore, ISignalInboxStore, IAgentControlStore, IGovernanceAuditStore, IBudgetStore
     {
+        public ValueTask<BudgetReserveResult> ReserveAsync(
+            BudgetReservation reservation, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            => inner.ReserveAsync(reservation, now, transaction, cancellationToken);
+
+        public ValueTask<BudgetCloseResult> SettleAsync(
+            Guid reservationId, long? actual, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            => inner.SettleAsync(reservationId, actual, transaction, cancellationToken);
+
+        public ValueTask<BudgetCloseResult> ReleaseAsync(Guid reservationId, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            => inner.ReleaseAsync(reservationId, transaction, cancellationToken);
+
+        public ValueTask<int> ReclaimAsync(DateTimeOffset now, int limit, CancellationToken cancellationToken = default)
+            => inner.ReclaimAsync(now, limit, cancellationToken);
+
+        public ValueTask<BudgetSetResult> SetBudgetAsync(
+            NewBudget budget, NewJob? job, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            => inner.SetBudgetAsync(budget, job, now, transaction, cancellationToken);
+
+        public ValueTask<IReadOnlyList<BudgetRow>> GetBudgetsAsync(IReadOnlyCollection<string> budgetKeys, CancellationToken cancellationToken = default)
+            => inner.GetBudgetsAsync(budgetKeys, cancellationToken);
+
         public ValueTask<GovernanceWriteResult> RecordDecisionAsync(
             GovernanceRecord decision, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
             => inner.RecordDecisionAsync(decision, now, transaction, cancellationToken);
@@ -748,9 +769,9 @@ public sealed class AgentControlTests
 
         public async ValueTask<WorkflowEnqueueResult> StartRunAsync(
             WorkflowDefinition workflow, DateTimeOffset now, ReadOnlyMemory<byte> stateAddress, ReadOnlyMemory<byte> state,
-            IReadOnlyCollection<RunAttribute> attributes, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            IReadOnlyCollection<RunAttribute> attributes, IReadOnlyCollection<NewBudget>? budgets = null, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
         {
-            var started = await inner.StartRunAsync(workflow, now, stateAddress, state, attributes, transaction, cancellationToken);
+            var started = await inner.StartRunAsync(workflow, now, stateAddress, state, attributes, budgets, transaction, cancellationToken);
             Started = true;
             return started;
         }
@@ -857,7 +878,7 @@ public sealed class AgentControlTests
         };
         Assert.Equal(WorkflowEnqueueResult.Ok, await host.Harness.Store.StartRunAsync(
             new WorkflowDefinition { WorkflowId = runId, Name = "approver", Members = [root] }, host.Harness.Now, seed.Input.Bytes, state,
-            AgentRuns.IndexRows(seed), transaction));
+            AgentRuns.IndexRows(seed), transaction: transaction));
         return runId;
     }
 }

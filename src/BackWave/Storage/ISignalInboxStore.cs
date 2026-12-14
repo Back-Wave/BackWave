@@ -118,7 +118,7 @@ public interface ISignalInboxStore
     /// </returns>
     /// <exception cref="ArgumentNullException"><paramref name="request"/> is null.</exception>
     /// <exception cref="ArgumentException">
-    /// The reason is not <see cref="HoldReason.Paused"/> or <see cref="HoldReason.Quarantined"/>, or
+    /// The reason is <see cref="HoldReason.Wait"/>, or
     /// <paramref name="transaction"/> is not a transaction of this store.
     /// </exception>
     /// <exception cref="NotSupportedException">
@@ -432,4 +432,7 @@ public enum HoldReason
 
     /// <summary>A quarantine control froze the run.</summary>
     Quarantined,
+
+    /// <summary>A budget had too little left for the run's next governed effect. A change of the budget resumes it.</summary>
+    BudgetExhausted,
 }

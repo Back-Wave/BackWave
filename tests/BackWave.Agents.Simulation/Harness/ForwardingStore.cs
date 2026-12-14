@@ -9,8 +9,8 @@ namespace BackWave.Agents.Simulation.Harness;
 /// It declares every member, default ones too, so no call can skip a wrapper through an interface default.
 /// </summary>
 internal abstract class ForwardingStore<TInner>(TInner inner)
-    : IJobStore, IStateBlobStore, IRunIndexStore, ISignalInboxStore, IAgentControlStore, IGovernanceAuditStore
-    where TInner : class, IJobStore, IStateBlobStore, IRunIndexStore, ISignalInboxStore, IAgentControlStore, IGovernanceAuditStore
+    : IJobStore, IStateBlobStore, IRunIndexStore, ISignalInboxStore, IAgentControlStore, IGovernanceAuditStore, IBudgetStore
+    where TInner : class, IJobStore, IStateBlobStore, IRunIndexStore, ISignalInboxStore, IAgentControlStore, IGovernanceAuditStore, IBudgetStore
 {
     protected TInner Inner { get; } = inner;
 
@@ -162,8 +162,8 @@ internal abstract class ForwardingStore<TInner>(TInner inner)
     public virtual ValueTask<ReadOnlyMemory<byte>?> GetStateBlobAsync(Guid workflowId, ReadOnlyMemory<byte> address, CancellationToken cancellationToken = default)
         => Call(nameof(GetStateBlobAsync), [workflowId, address], () => Inner.GetStateBlobAsync(workflowId, address, cancellationToken));
 
-    public virtual ValueTask<WorkflowEnqueueResult> StartRunAsync(WorkflowDefinition workflow, DateTimeOffset now, ReadOnlyMemory<byte> stateAddress, ReadOnlyMemory<byte> state, IReadOnlyCollection<RunAttribute> attributes, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
-        => Call(nameof(StartRunAsync), [workflow, now, stateAddress, state, attributes, transaction], () => Inner.StartRunAsync(workflow, now, stateAddress, state, attributes, transaction, cancellationToken));
+    public virtual ValueTask<WorkflowEnqueueResult> StartRunAsync(WorkflowDefinition workflow, DateTimeOffset now, ReadOnlyMemory<byte> stateAddress, ReadOnlyMemory<byte> state, IReadOnlyCollection<RunAttribute> attributes, IReadOnlyCollection<NewBudget>? budgets = null, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+        => Call(nameof(StartRunAsync), [workflow, now, stateAddress, state, attributes, budgets, transaction], () => Inner.StartRunAsync(workflow, now, stateAddress, state, attributes, budgets, transaction, cancellationToken));
 
     public virtual ValueTask<IReadOnlyList<Guid>> FindRunsAsync(string key, string value, Guid? after, int limit, CancellationToken cancellationToken = default)
         => Call(nameof(FindRunsAsync), [key, value, after, limit], () => Inner.FindRunsAsync(key, value, after, limit, cancellationToken));
@@ -242,4 +242,22 @@ internal abstract class ForwardingStore<TInner>(TInner inner)
 
     public virtual ValueTask<bool> RemoveGovernanceExporterAsync(string exporterId, CancellationToken cancellationToken = default)
         => Call(nameof(RemoveGovernanceExporterAsync), [exporterId], () => Inner.RemoveGovernanceExporterAsync(exporterId, cancellationToken));
+
+    public virtual ValueTask<BudgetReserveResult> ReserveAsync(BudgetReservation reservation, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+        => Call(nameof(ReserveAsync), [reservation, now, transaction], () => Inner.ReserveAsync(reservation, now, transaction, cancellationToken));
+
+    public virtual ValueTask<BudgetCloseResult> SettleAsync(Guid reservationId, long? actual, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+        => Call(nameof(SettleAsync), [reservationId, actual, transaction], () => Inner.SettleAsync(reservationId, actual, transaction, cancellationToken));
+
+    public virtual ValueTask<BudgetCloseResult> ReleaseAsync(Guid reservationId, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+        => Call(nameof(ReleaseAsync), [reservationId, transaction], () => Inner.ReleaseAsync(reservationId, transaction, cancellationToken));
+
+    public virtual ValueTask<int> ReclaimAsync(DateTimeOffset now, int limit, CancellationToken cancellationToken = default)
+        => Call(nameof(ReclaimAsync), [now, limit], () => Inner.ReclaimAsync(now, limit, cancellationToken));
+
+    public virtual ValueTask<BudgetSetResult> SetBudgetAsync(NewBudget budget, NewJob? job, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+        => Call(nameof(SetBudgetAsync), [budget, job, now, transaction], () => Inner.SetBudgetAsync(budget, job, now, transaction, cancellationToken));
+
+    public virtual ValueTask<IReadOnlyList<BudgetRow>> GetBudgetsAsync(IReadOnlyCollection<string> budgetKeys, CancellationToken cancellationToken = default)
+        => Call(nameof(GetBudgetsAsync), [budgetKeys], () => Inner.GetBudgetsAsync(budgetKeys, cancellationToken));
 }

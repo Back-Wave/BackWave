@@ -1,5 +1,6 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Text.Json;
+using BackWave.Storage;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 
@@ -32,6 +33,8 @@ public sealed class GovernanceBuilder
     private readonly Dictionary<string, EffectRegistration> _effects = new(StringComparer.Ordinal);
     private readonly List<(string Effect, string Name, Func<EffectRequest, object, PolicyDecision> Check)> _policies = [];
     private readonly List<NamedConstraint> _constraints = [];
+    private readonly List<(string Effect, EffectSpend Spend)> _spends = [];
+    private readonly List<ScopedBudget> _budgets = [];
     private ExternalEngine? _engine;
     private TimeSpan _approvalTimeout = DefaultApprovalTimeout;
     private Func<AgentApproverRequest, CancellationToken, ValueTask<bool>>? _checkApprover;
@@ -132,6 +135,37 @@ public sealed class GovernanceBuilder
     }
 
     /// <summary>
+    /// Makes every dispatch of <typeparamref name="TEffect"/> spend <paramref name="unit"/>. Before the dispatch,
+    /// the governed step reserves <paramref name="bound"/> on every budget of that unit the run draws on, in the
+    /// transaction that records the Allow: the run's own budget (<see cref="AgentOptions.Budget"/>), the budgets
+    /// <see cref="Budget"/> sets that match the run, and every ancestor run's budget. After it, the step charges
+    /// what <paramref name="actual"/> reads from the result. A run whose Hard budget has too little left waits as
+    /// <see cref="AgentWaitReason.BudgetExhausted"/> until <see cref="AgentOperator.SetBudgetAsync"/> raises it or the
+    /// run is cancelled; a Hard budget denies an effect whose bound is null. Spend is counted per run in
+    /// <see cref="AgentRun.Totals"/> whether or not a budget limits it.
+    /// </summary>
+    /// <typeparam name="TEffect">The effect, registered with <see cref="Effect{TEffect, TResult, THandler}"/>.</typeparam>
+    /// <typeparam name="TResult">What its dispatch returns.</typeparam>
+    /// <param name="unit">What it spends, 1 to 64 visible ASCII characters without <c>/</c>, for example <c>usd-micros</c>.</param>
+    /// <param name="bound">The most one dispatch can spend, 0 or more, or null when it is not known. It must be pure.</param>
+    /// <param name="actual">
+    /// What a dispatch spent, read from its result, or null when it does not say, which charges the bound. Without
+    /// it every dispatch charges its bound. An actual above the bound is charged in full and recorded as a
+    /// <see cref="GovernanceRecordKind.BudgetEvent"/> with reason code <c>bound-exceeded</c>.
+    /// </param>
+    /// <returns>This builder.</returns>
+    /// <exception cref="ArgumentException"><paramref name="unit"/> is not valid.</exception>
+    public GovernanceBuilder Spend<TEffect, TResult>(string unit, Func<TEffect, long?> bound, Func<TResult, long?>? actual = null)
+        where TEffect : class, IEffect<TResult>, IEffectContract
+    {
+        RequireUnit(unit);
+        ArgumentNullException.ThrowIfNull(bound);
+        _spends.Add((TEffect.EffectName, new EffectSpend(
+            unit, effect => bound((TEffect)effect), result => actual is null ? null : actual((TResult)result))));
+        return this;
+    }
+
+    /// <summary>
     /// Checks each approver when <see cref="IAgentClient.ApproveAsync"/> or <see cref="IAgentClient.RejectAsync"/>
     /// is called, before the answer reaches the run, for example that the approver did not start the run or may
     /// approve these parameters. False turns the approver away, and the run goes on waiting. With no check set,
@@ -149,8 +183,50 @@ public sealed class GovernanceBuilder
         return this;
     }
 
+    /// <summary>
+    /// Sets a budget above the run: of one agent, of a scope attribute value, of each value of a scope attribute,
+    /// or of everything. It is created with these terms when a run first spends from it, and it outlives every run.
+    /// Later changes to its terms go through <see cref="AgentOperator.SetBudgetAsync"/>; changing them here
+    /// changes only a budget not created yet.
+    /// </summary>
+    /// <param name="scope">Where it applies.</param>
+    /// <param name="unit">What it counts, as an effect's <see cref="Spend{TEffect, TResult}"/> names it.</param>
+    /// <param name="mode">Hard, which reserves each bound before the dispatch, or Soft, which overruns by the calls in flight.</param>
+    /// <param name="limit">The most it may spend, 0 or more.</param>
+    /// <returns>This builder.</returns>
+    /// <exception cref="ArgumentException"><paramref name="unit"/> is not valid, or this scope already has a budget of the unit.</exception>
+    public GovernanceBuilder Budget(AgentBudgetScope scope, string unit, BudgetMode mode, long limit)
+    {
+        ArgumentNullException.ThrowIfNull(scope);
+        if (scope.Key == ReservedKeys.Run)
+        {
+            throw new ArgumentException("A run's own budget is set with AgentOptions.Budget, or for one run with AgentOperator.SetBudgetAsync.", nameof(scope));
+        }
+        RequireUnit(unit);
+        ArgumentOutOfRangeException.ThrowIfNegative(limit);
+        if (_budgets.Any(b => b.Scope == scope && b.Unit == unit))
+        {
+            throw new ArgumentException($"Scope {scope.Key}={scope.Value ?? "*"} already has a budget of {unit}.", nameof(scope));
+        }
+        _budgets.Add(new ScopedBudget(scope, unit, mode, limit));
+        return this;
+    }
+
     internal AgentGovernanceSettings Build()
     {
+        foreach (var (effect, spend) in _spends)
+        {
+            if (!_effects.TryGetValue(effect, out var spending))
+            {
+                throw new InvalidOperationException(
+                    $"Effect '{effect}' spends {spend.Unit}, and it is not registered. Register it with Effect<TEffect, TResult, THandler>().");
+            }
+            if (spending.Spend is not null)
+            {
+                throw new InvalidOperationException($"Effect '{effect}' spends twice. An effect spends one unit.");
+            }
+            spending.Spend = spend;
+        }
         foreach (var (effect, name, check) in _policies)
         {
             if (!_effects.TryGetValue(effect, out var registration))
@@ -172,7 +248,15 @@ public sealed class GovernanceBuilder
                 }
             }
         }
-        return new AgentGovernanceSettings(_effects, _constraints, _engine, _approvalTimeout, _checkApprover);
+        return new AgentGovernanceSettings(_effects, _constraints, _engine, _approvalTimeout, _checkApprover, _budgets);
+    }
+
+    internal static void RequireUnit(string unit)
+    {
+        if (!BudgetRules.IsUnit(unit))
+        {
+            throw new ArgumentException($"The unit '{unit}' is not valid. A unit is 1 to 64 visible ASCII characters without '/'.", nameof(unit));
+        }
     }
 }
 

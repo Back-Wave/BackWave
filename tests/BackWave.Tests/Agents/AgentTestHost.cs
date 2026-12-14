@@ -15,7 +15,7 @@ internal sealed class AgentTestHost
     public AgentTestHost(
         IAgentEntropy? entropy = null, int maxAttempts = 3, StoreBounds? bounds = null,
         Func<AgentSignalRequest, CancellationToken, ValueTask<bool>>? checkSignal = null, Action<AgentControlGates>? gates = null,
-        TimeSpan? signalRetention = null, Action<GovernanceBuilder>? governance = null)
+        TimeSpan? signalRetention = null, Action<GovernanceBuilder>? governance = null, Action<Type, AgentOptions>? agentOptions = null)
     {
         var services = new ServiceCollection()
             .AddSingleton<NodeLog>()
@@ -32,25 +32,27 @@ internal sealed class AgentTestHost
             agents.SignalRetention = signalRetention ?? agents.SignalRetention;
             gates?.Invoke(agents.Controls);
             agents
-                .Add<CamelAgent>(o => o.Json(CamelTestJson.Default))
-                .Add<ResearchAgent>(o => o.Json(AgentTestJson.Default))
-                .Add<RouteAgent>(o => o.Json(AgentTestJson.Default))
-                .Add<BigAgent>(o => o.Json(AgentTestJson.Default))
-                .Add<RefuseAgent>(o => o.Json(AgentTestJson.Default))
-                .Add<FlipAgent>(o => o.Json(AgentTestJson.Default))
-                .Add<TooWideAgent>(o => o.Json(AgentTestJson.Default))
-                .Add<MisroutedFanOutAgent>(o => o.Json(AgentTestJson.Default))
-                .Add<InvalidResultAgent>(o => o.Json(AgentTestJson.Default))
-                .Add<SurveyAgent>(o => o.Json(AgentTestJson.Default))
-                .Add<WanderingSurveyAgent>(o => o.Json(AgentTestJson.Default))
-                .Add<SleeperAgent>(o => o.Json(AgentTestJson.Default))
-                .Add<SecondThoughtsAgent>(o => o.Json(AgentTestJson.Default))
-                .Add<SlowSleeperAgent>(o => o.Json(AgentTestJson.Default))
-                .Add<ApproverAgent>(o => o.Json(AgentTestJson.Default))
-                .Add<TickerAgent>(o => o.Json(AgentTestJson.Default))
-                .Add<CollectorAgent>(o => o.Json(AgentTestJson.Default))
-                .Add<RefundAgent>(o => o.Json(AgentTestJson.Default))
+                .Add<CamelAgent>(o => Configure<CamelAgent>(o.Json(CamelTestJson.Default)))
+                .Add<ResearchAgent>(o => Configure<ResearchAgent>(o.Json(AgentTestJson.Default)))
+                .Add<RouteAgent>(o => Configure<RouteAgent>(o.Json(AgentTestJson.Default)))
+                .Add<BigAgent>(o => Configure<BigAgent>(o.Json(AgentTestJson.Default)))
+                .Add<RefuseAgent>(o => Configure<RefuseAgent>(o.Json(AgentTestJson.Default)))
+                .Add<FlipAgent>(o => Configure<FlipAgent>(o.Json(AgentTestJson.Default)))
+                .Add<TooWideAgent>(o => Configure<TooWideAgent>(o.Json(AgentTestJson.Default)))
+                .Add<MisroutedFanOutAgent>(o => Configure<MisroutedFanOutAgent>(o.Json(AgentTestJson.Default)))
+                .Add<InvalidResultAgent>(o => Configure<InvalidResultAgent>(o.Json(AgentTestJson.Default)))
+                .Add<SurveyAgent>(o => Configure<SurveyAgent>(o.Json(AgentTestJson.Default)))
+                .Add<WanderingSurveyAgent>(o => Configure<WanderingSurveyAgent>(o.Json(AgentTestJson.Default)))
+                .Add<SleeperAgent>(o => Configure<SleeperAgent>(o.Json(AgentTestJson.Default)))
+                .Add<SecondThoughtsAgent>(o => Configure<SecondThoughtsAgent>(o.Json(AgentTestJson.Default)))
+                .Add<SlowSleeperAgent>(o => Configure<SlowSleeperAgent>(o.Json(AgentTestJson.Default)))
+                .Add<ApproverAgent>(o => Configure<ApproverAgent>(o.Json(AgentTestJson.Default)))
+                .Add<TickerAgent>(o => Configure<TickerAgent>(o.Json(AgentTestJson.Default)))
+                .Add<CollectorAgent>(o => Configure<CollectorAgent>(o.Json(AgentTestJson.Default)))
+                .Add<RefundAgent>(o => Configure<RefundAgent>(o.Json(AgentTestJson.Default)))
                 .UseGovernance(governance ?? DefaultGovernance);
+
+            void Configure<TAgent>(AgentOptions options) => agentOptions?.Invoke(typeof(TAgent), options);
         });
         Services = services.BuildServiceProvider();
         Registry = new JobRegistry(Services.GetServices<JobRegistration>());

@@ -1,6 +1,7 @@
 using System.Text.Json;
 using BackWave.Jobs;
 using BackWave.Storage;
+using Microsoft.Extensions.Logging;
 
 namespace BackWave.Pro.Agents;
 
@@ -20,7 +21,7 @@ namespace BackWave.Pro.Agents;
 /// run was stored. A slot whose parent's committed output ended the run, or does not carry it on to this slot,
 /// does nothing. The fenced outcome write that follows decides which attempt's output counts.
 /// </summary>
-internal sealed partial class AgentSlotRunner(AgentCatalog catalog)
+internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<AgentSlotRunner> logger)
 {
     private static readonly SlotOutput RunCancelled = new SlotOutput.Ended(RunEnd.Cancelled, ["The run was cancelled."]);
 
@@ -52,6 +53,8 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog)
         }
 
         var work = AgentRuns.Resolve(context.JobId, slot, seed, agent.Definition.StartNode, parentOutput);
+        var nodesBefore = (parentOutput?.Nodes ?? 0) + (parentOutput is SlotOutput.Forked && work is SlotWork.RunNode { Branches: { } joining } ? joining.Count : 0);
+        var budgetFits = BudgetFitsOf(store, agent, seed, workflowId, work);
         IReadOnlyList<string> revoked = [];
         var drainsAfter = false;
         ControlSet? controls = null;
@@ -79,6 +82,11 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog)
                 context.SetOutput(new SlotOutput.Ended(end, decision.Reasons), AgentJson.Default.SlotOutput);
                 return;
             }
+            if (BudgetRules.Exceeded(agent.Limits, work, nodesBefore, seed.StartedAt, clock.GetUtcNow()) is { } exceeded)
+            {
+                context.SetOutput(new SlotOutput.Ended(RunEnd.LimitExceeded, [exceeded]) { Nodes = nodesBefore }, AgentJson.Default.SlotOutput);
+                return;
+            }
             if (work is not SlotWork.RunBranch && AgentControlRules.HoldOf(ControlPoint.NodeStart, subject, controls.Active) is { } holding)
             {
                 decided = await ((ISignalInboxStore)store).HoldAsync(HoldFor(holding.Reason, holding.ControlId), clock.GetUtcNow(), cancellationToken: cancellationToken)
@@ -89,7 +97,7 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog)
                 var holds = await ((ISignalInboxStore)store).ListHoldsAsync(workflowId, cancellationToken).ConfigureAwait(false);
                 decided = holds.FirstOrDefault(h => h.DecidingSlotId == context.JobId) is { } earlier ? new WaitDecision.Held(earlier) : null;
             }
-            if (await HeldAsync(store, seed, slot, parentOutput, context, decided, clock, cancellationToken).ConfigureAwait(false))
+            if (await HeldAsync(store, seed, slot, parentOutput, context, decided, clock, nodesBefore, budgetFits, cancellationToken).ConfigureAwait(false))
             {
                 return;
             }
@@ -102,14 +110,14 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog)
             case SlotWork.NoOp:
                 return;
             case SlotWork.Fork fork:
-                context.SetOutput(new SlotOutput.Forked(fork.Branches, fork.Then), AgentJson.Default.SlotOutput);
+                context.SetOutput(new SlotOutput.Forked(fork.Branches, fork.Then) { Nodes = nodesBefore }, AgentJson.Default.SlotOutput);
                 var forkedAt = clock.GetUtcNow();
                 await AppendAsync(
                     store, seed, workflowId, context, AgentRuns.ForkMembers(context.JobId, fork.Branches, rawSeed, catalog.Queue, tags, forkedAt), forkedAt,
                     cancellationToken).ConfigureAwait(false);
                 return;
             case SlotWork.Release release:
-                context.SetOutput(new SlotOutput.Released(release.Until, release.Then), AgentJson.Default.SlotOutput);
+                context.SetOutput(new SlotOutput.Released(release.Until, release.Then) { Nodes = nodesBefore }, AgentJson.Default.SlotOutput);
                 await AppendAsync(
                     store, seed, workflowId, context, [AgentRuns.Successor(context.JobId, rawSeed, catalog.Queue, tags, release.Until)], clock.GetUtcNow(),
                     cancellationToken).ConfigureAwait(false);
@@ -130,7 +138,7 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog)
                     {
                         var hold = await inbox.HoldAsync(HoldFor(heldBy.Reason, heldBy.ControlId), clock.GetUtcNow(), cancellationToken: cancellationToken)
                             .ConfigureAwait(false);
-                        if (!await HeldAsync(store, seed, slot, parentOutput, context, hold, clock, cancellationToken).ConfigureAwait(false))
+                        if (!await HeldAsync(store, seed, slot, parentOutput, context, hold, clock, nodesBefore, null, cancellationToken).ConfigureAwait(false))
                         {
                             throw new InvalidOperationException($"Agent run {seed.RunId}: holding waiting slot {context.JobId} returned {hold.GetType().Name}.");
                         }
@@ -149,7 +157,7 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog)
                     }
                     decision = await DecideAsync().ConfigureAwait(false);
                 }
-                if (await HeldAsync(store, seed, slot, parentOutput, context, decision, clock, cancellationToken).ConfigureAwait(false))
+                if (await HeldAsync(store, seed, slot, parentOutput, context, decision, clock, nodesBefore, null, cancellationToken).ConfigureAwait(false))
                 {
                     return;
                 }
@@ -163,12 +171,13 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog)
                         wake = new AgentWake.TimedOut();
                         break;
                     default:
-                        context.SetOutput(new SlotOutput.Held(wait.WaitKey, wait.Deadline, wait.Then), AgentJson.Default.SlotOutput);
+                        context.SetOutput(new SlotOutput.Held(wait.WaitKey, wait.Deadline, wait.Then) { Nodes = nodesBefore }, AgentJson.Default.SlotOutput);
                         return;
                 }
                 var woken = await RunNodeAsync(services, agent, blobs, seed, workflowId, context, wait.Then.Node, wait.Then.State, null, revoked, clock, cancellationToken, wake)
                     .ConfigureAwait(false);
-                await CommitAndContinueAsync(store, blobs, seed, rawSeed, tags, workflowId, context, wait.Then.Node, wait.Then.State, woken, clock, cancellationToken)
+                await CommitAndContinueAsync(
+                    store, blobs, seed, rawSeed, tags, workflowId, context, wait.Then.Node, wait.Then.State, woken, nodesBefore + 1, clock, cancellationToken)
                     .ConfigureAwait(false);
                 return;
 
@@ -189,13 +198,14 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog)
                 }
             case SlotWork.Govern govern:
                 await GovernAsync(
-                    new GovernedSlot(services, agent, store, blobs, seed, rawSeed, tags, workflowId, slot, parentOutput, context, clock, drainsAfter), govern, controls!,
+                    new GovernedSlot(services, agent, store, blobs, seed, rawSeed, tags, workflowId, slot, parentOutput, context, clock, drainsAfter, nodesBefore), govern, controls!,
                     subject!, cancellationToken).ConfigureAwait(false);
                 return;
             case SlotWork.RunBranch branch:
                 var branchStep = await RunNodeAsync(services, agent, blobs, seed, workflowId, context, branch.Node, branch.State, null, revoked, clock, cancellationToken)
                     .ConfigureAwait(false);
-                await CommitAsync(blobs, seed, workflowId, context, branch.Node, branch.State, AgentRuns.InBranch(branch.Node, branchStep), cancellationToken)
+                await CommitAsync(
+                    blobs, seed, workflowId, context, branch.Node, branch.State, AgentRuns.InBranch(branch.Node, branchStep), nodesBefore + 1, cancellationToken)
                     .ConfigureAwait(false);
                 return;
             case SlotWork.RunNode run:
@@ -205,7 +215,7 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog)
                 var step = await RunNodeAsync(
                     services, agent, blobs, seed, workflowId, context, run.Node, run.State, joined, revoked, clock, cancellationToken, after: run.After)
                     .ConfigureAwait(false);
-                await CommitAndContinueAsync(store, blobs, seed, rawSeed, tags, workflowId, context, run.Node, run.State, step, clock, cancellationToken)
+                await CommitAndContinueAsync(store, blobs, seed, rawSeed, tags, workflowId, context, run.Node, run.State, step, nodesBefore + 1, clock, cancellationToken)
                     .ConfigureAwait(false);
                 return;
         }
@@ -225,24 +235,36 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog)
     /// Ends the slot when <paramref name="decided"/> stops it from doing its work. A hold for a control, now
     /// or on an earlier attempt, sets the output that hands the work to the held successor, then reads the
     /// control fresh: when it was lifted or released before the hold was written, the lift found no hold to
-    /// release, so the slot moves its own successor to now. A run that ended sets the cancel. True when the
-    /// slot is done; false when it goes on, with the claim, the timeout, or the wait hold of a waiting slot.
+    /// release, so the slot moves its own successor to now. A budget hold reads the budgets instead, through
+    /// <paramref name="budgetFits"/>: when they take the reservation now, a settle or a change freed them before
+    /// the hold was written, so the slot moves its successor to now. A run that ended sets the cancel. True when
+    /// the slot is done; false when it goes on, with the claim, the timeout, or the wait hold of a waiting slot.
     /// </summary>
     private static async ValueTask<bool> HeldAsync(
         IJobStore store, AgentSeed seed, AgentSlot slot, SlotOutput? parentOutput, JobContext context, WaitDecision? decided, TimeProvider clock,
-        CancellationToken cancellationToken)
+        int nodes, Func<CancellationToken, ValueTask<bool>>? budgetFits, CancellationToken cancellationToken)
     {
         switch (decided)
         {
             case WaitDecision.Held { Hold: { Reason: not HoldReason.Wait, ControlId: { } controlId } hold }:
                 var (from, resume) = parentOutput is SlotOutput.Paused paused ? (paused.From, paused.Resume) : (slot.Parent, parentOutput);
-                context.SetOutput(new SlotOutput.Paused(hold.Reason, controlId, from, resume), AgentJson.Default.SlotOutput);
-                var control = await ((IAgentControlStore)store).GetControlAsync(controlId, cancellationToken).ConfigureAwait(false);
-                if (control is not { LiftedAt: null })
+                context.SetOutput(new SlotOutput.Paused(hold.Reason, controlId, from, resume) { Nodes = nodes }, AgentJson.Default.SlotOutput);
+                bool resumes;
+                var actor = AgentSlot.WireName;
+                if (hold.Reason == HoldReason.BudgetExhausted)
+                {
+                    resumes = budgetFits is null || await budgetFits(cancellationToken).ConfigureAwait(false);
+                }
+                else
+                {
+                    var control = await ((IAgentControlStore)store).GetControlAsync(controlId, cancellationToken).ConfigureAwait(false);
+                    resumes = control is not { LiftedAt: null };
+                    actor = control?.LiftedBy ?? actor;
+                }
+                if (resumes)
                 {
                     var now = clock.GetUtcNow();
-                    await store.RescheduleAsync(hold.SuccessorJobId, now, control?.LiftedBy ?? AgentSlot.WireName, now, cancellationToken: cancellationToken)
-                        .ConfigureAwait(false);
+                    await store.RescheduleAsync(hold.SuccessorJobId, now, actor, now, cancellationToken: cancellationToken).ConfigureAwait(false);
                 }
                 return true;
             case WaitDecision.RunEnded:
@@ -258,9 +280,9 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog)
     /// <summary>Commits a node's step, then appends the one due-now successor when the run goes on.</summary>
     private async ValueTask CommitAndContinueAsync(
         IJobStore store, IStateBlobStore blobs, AgentSeed seed, byte[] rawSeed, JobTags tags, Guid workflowId, JobContext context,
-        string node, StateAddress input, NodeStep step, TimeProvider clock, CancellationToken cancellationToken)
+        string node, StateAddress input, NodeStep step, int nodes, TimeProvider clock, CancellationToken cancellationToken)
     {
-        var output = await CommitAsync(blobs, seed, workflowId, context, node, input, step, cancellationToken).ConfigureAwait(false);
+        var output = await CommitAsync(blobs, seed, workflowId, context, node, input, step, nodes, cancellationToken).ConfigureAwait(false);
         if (AgentRuns.AppendsSuccessor(output))
         {
             var appendedAt = clock.GetUtcNow();
@@ -287,16 +309,19 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog)
         return await agent.RunNodeAsync(services, node, state, agentContext, clock, joined, wake).ConfigureAwait(false);
     }
 
-    /// <summary>Puts every state of <paramref name="step"/>, then sets the slot's output to their addresses.</summary>
+    /// <summary>
+    /// Puts every state of <paramref name="step"/>, then sets the slot's output to their addresses, with the run at
+    /// <paramref name="nodes"/> node executions.
+    /// </summary>
     private static async ValueTask<SlotOutput> CommitAsync(
-        IStateBlobStore blobs, AgentSeed seed, Guid workflowId, JobContext context, string node, StateAddress input, NodeStep step,
+        IStateBlobStore blobs, AgentSeed seed, Guid workflowId, JobContext context, string node, StateAddress input, NodeStep step, int nodes,
         CancellationToken cancellationToken)
     {
         foreach (var state in step.States)
         {
             await PutStateAsync(blobs, seed, workflowId, state, cancellationToken).ConfigureAwait(false);
         }
-        var output = AgentRuns.Output(node, input, step, seed.RunKey);
+        var output = AgentRuns.Output(node, input, step, seed.RunKey) with { Nodes = nodes };
         context.SetOutput(output, AgentJson.Default.SlotOutput);
         return output;
     }

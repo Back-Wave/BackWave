@@ -300,6 +300,67 @@ public sealed class AgentOperator
     }
 
     /// <summary>
+    /// Sets the terms of a budget: creates it, or changes its mode and limit and keeps what it consumed and
+    /// reserved. A budget of a run is that run's own budget, and the run must exist. Every other scope is a
+    /// budget the host's <see cref="GovernanceBuilder.Budget"/> sets, and a scope and unit that no budget it sets
+    /// matches, as no run would draw on it, change nothing. A change also enqueues, in the same transaction, the
+    /// pass that resumes every run the budget holds as <see cref="AgentWaitReason.BudgetExhausted"/>; each then
+    /// tries its effect again, and holds again when the budget still has too little left. It then writes a
+    /// <see cref="GovernanceRecordKind.BudgetEvent"/> record with reason code <c>budget-set</c>, once per
+    /// <see cref="AgentBudgetRequest.ChangeId"/>.
+    /// </summary>
+    /// <param name="request">The budget's new terms.</param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>
+    /// Whether the budget was created, changed, or already had these terms; <see cref="AgentBudgetSetResult.NotFound"/>
+    /// for a run that does not exist; or <see cref="AgentBudgetSetResult.Undeclared"/> for a scope and unit the host
+    /// sets no budget at. The last two write nothing, not even the record.
+    /// </returns>
+    /// <exception cref="UnauthorizedAccessException">The <see cref="AgentControlGates.AuthorizeBudget"/> gate denied the request, or is not set.</exception>
+    /// <exception cref="ArgumentException">
+    /// The scope is <see cref="AgentBudgetScope.EachValueOf"/>, which names no one budget, or the unit is not valid.
+    /// </exception>
+    /// <exception cref="InvalidOperationException">The budget counts another unit.</exception>
+    public async ValueTask<AgentBudgetSetResult> SetBudgetAsync(AgentBudgetRequest request, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        if (request.Scope.Value is not { } value)
+        {
+            throw new ArgumentException("A budget change names one budget. EachValueOf names one per value; name the value with Attribute.", nameof(request));
+        }
+        GovernanceBuilder.RequireUnit(request.Unit);
+        ArgumentOutOfRangeException.ThrowIfNegative(request.Limit);
+        await AuthorizeAsync(_catalog.Controls.AuthorizeBudget, nameof(AgentControlGates.AuthorizeBudget), new AgentOperatorRequest.SetBudget(request), cancellationToken)
+            .ConfigureAwait(false);
+
+        var key = BudgetRules.Key(request.Scope.Key, value, request.Unit);
+        var run = request.Scope.Key == ReservedKeys.Run ? Guid.Parse(value) : (Guid?)null;
+        if (run is null && !BudgetRules.IsDeclared(_catalog.Governance.Budgets, request.Scope, request.Unit))
+        {
+            return AgentBudgetSetResult.Undeclared;
+        }
+        var now = _clock.GetUtcNow();
+        var set = await ((IBudgetStore)_store).SetBudgetAsync(
+            new NewBudget { BudgetKey = key, Mode = request.Mode, Unit = request.Unit, Limit = request.Limit, WorkflowId = run },
+            AgentControlSweep.BudgetResume(BudgetRules.HoldId(key), Guid.NewGuid(), _catalog.Queue, now), now, cancellationToken: cancellationToken).ConfigureAwait(false);
+        switch (set)
+        {
+            case BudgetSetResult.Conflict:
+                throw new InvalidOperationException($"Budget {key} exists and counts another unit or belongs to another run.");
+            case BudgetSetResult.NotFound:
+                return AgentBudgetSetResult.NotFound;
+        }
+        await _audit.AppendGovernanceRecordsAsync([AgentGovernance.BudgetSet(request, key, run)], now, cancellationToken: cancellationToken).ConfigureAwait(false);
+        return set switch
+        {
+            BudgetSetResult.Created => AgentBudgetSetResult.Created,
+            BudgetSetResult.Changed => AgentBudgetSetResult.Changed,
+            BudgetSetResult.Unchanged => AgentBudgetSetResult.Unchanged,
+            _ => throw new InvalidOperationException($"Setting budget {key} returned {set}."),
+        };
+    }
+
+    /// <summary>
     /// Removes a governance audit exporter and its cursor, so the purge no longer keeps the records it has not
     /// exported. Remove it from <c>UseAgents</c> in every process first: a process that still runs it registers
     /// it again with its next batch, and sends it every record that is left from the start. The sink must drop
@@ -406,6 +467,9 @@ public sealed class AgentControlGates
     /// <summary>Decides whether a quarantine may be released, the only way a quarantine ends.</summary>
     public Func<AgentOperatorRequest, CancellationToken, ValueTask<bool>>? AuthorizeRelease { get; set; }
 
+    /// <summary>Decides whether a budget may be created or changed. Raising a budget lets the runs it held spend again.</summary>
+    public Func<AgentOperatorRequest, CancellationToken, ValueTask<bool>>? AuthorizeBudget { get; set; }
+
     /// <summary>
     /// Decides whether a governance audit exporter may be removed. A removal lets the purge delete records the
     /// exporter has not exported, so allow it only to an operator who may decide that.
@@ -446,6 +510,9 @@ public abstract record AgentOperatorRequest
 
     /// <summary>A read of the active controls.</summary>
     public sealed record List : AgentOperatorRequest;
+
+    /// <summary>A change of a budget to <paramref name="Budget"/>.</summary>
+    public sealed record SetBudget(AgentBudgetRequest Budget) : AgentOperatorRequest;
 
     /// <summary>An explanation of the controls that hold <paramref name="RunId"/>.</summary>
     public sealed record Explain(Guid RunId) : AgentOperatorRequest;

@@ -151,4 +151,14 @@ public enum ConformanceCapabilities
     /// cannot wait, fails them.
     /// </summary>
     SerializedWriters = 1 << 16,
+
+    /// <summary>
+    /// The store implements <see cref="IBudgetStore"/>. Declaring it proves a reservation reserves on every
+    /// budget it draws on or on none, that concurrent reservations never take a Hard budget past its limit,
+    /// that a Hard budget denies a reservation with no bound, that a settle charges once, that the reclaim
+    /// charges a dead attempt at its bound and a late settle corrects it, and that only run-scoped budgets
+    /// and the reservations go with their workflow. A store that does not implement the interface leaves it
+    /// undeclared, and the clauses are skipped.
+    /// </summary>
+    Budgets = 1 << 17,
 }

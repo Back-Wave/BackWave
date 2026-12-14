@@ -807,8 +807,29 @@ public sealed class AgentHoldTests
     /// of a control.
     /// </summary>
     internal sealed class HookedHoldStore(InMemoryJobStore inner)
-        : DelegatingJobStore(inner), IJobStore, IStateBlobStore, IRunIndexStore, ISignalInboxStore, IAgentControlStore, IGovernanceAuditStore
+        : DelegatingJobStore(inner), IJobStore, IStateBlobStore, IRunIndexStore, ISignalInboxStore, IAgentControlStore, IGovernanceAuditStore, IBudgetStore
     {
+        public ValueTask<BudgetReserveResult> ReserveAsync(
+            BudgetReservation reservation, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            => inner.ReserveAsync(reservation, now, transaction, cancellationToken);
+
+        public ValueTask<BudgetCloseResult> SettleAsync(
+            Guid reservationId, long? actual, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            => inner.SettleAsync(reservationId, actual, transaction, cancellationToken);
+
+        public ValueTask<BudgetCloseResult> ReleaseAsync(Guid reservationId, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            => inner.ReleaseAsync(reservationId, transaction, cancellationToken);
+
+        public ValueTask<int> ReclaimAsync(DateTimeOffset now, int limit, CancellationToken cancellationToken = default)
+            => inner.ReclaimAsync(now, limit, cancellationToken);
+
+        public ValueTask<BudgetSetResult> SetBudgetAsync(
+            NewBudget budget, NewJob? job, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            => inner.SetBudgetAsync(budget, job, now, transaction, cancellationToken);
+
+        public ValueTask<IReadOnlyList<BudgetRow>> GetBudgetsAsync(IReadOnlyCollection<string> budgetKeys, CancellationToken cancellationToken = default)
+            => inner.GetBudgetsAsync(budgetKeys, cancellationToken);
+
         /// <summary>Whether the store says it enlists in a caller's transaction.</summary>
         public bool Transactional { get; init; } = true;
 
@@ -890,8 +911,8 @@ public sealed class AgentHoldTests
 
         public ValueTask<WorkflowEnqueueResult> StartRunAsync(
             WorkflowDefinition workflow, DateTimeOffset now, ReadOnlyMemory<byte> stateAddress, ReadOnlyMemory<byte> state,
-            IReadOnlyCollection<RunAttribute> attributes, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
-            => inner.StartRunAsync(workflow, now, stateAddress, state, attributes, transaction, cancellationToken);
+            IReadOnlyCollection<RunAttribute> attributes, IReadOnlyCollection<NewBudget>? budgets = null, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            => inner.StartRunAsync(workflow, now, stateAddress, state, attributes, budgets, transaction, cancellationToken);
 
         public ValueTask<IReadOnlyList<Guid>> FindRunsAsync(string key, string value, Guid? after, int limit, CancellationToken cancellationToken = default)
             => inner.FindRunsAsync(key, value, after, limit, cancellationToken);

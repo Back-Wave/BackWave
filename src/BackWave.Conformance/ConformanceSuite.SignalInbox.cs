@@ -872,11 +872,14 @@ public abstract partial class ConformanceSuite
     }
 
     /// <summary>
-    /// Certifies that a post never wakes a control hold: signals on any key leave its successor where the hold
-    /// put it, and stay pending in the inbox, while a wait hold of another run on the same key is woken.
+    /// Certifies that a post never wakes a control hold or a budget hold: signals on any key leave its successor
+    /// where the hold put it, and stay pending in the inbox, while a wait hold of another run on the same key is
+    /// woken.
     /// </summary>
-    [Fact]
-    public async Task Clause_5_17_SignalInbox_APost_NeverWakesAControlHold()
+    [Theory]
+    [InlineData(HoldReason.Quarantined)]
+    [InlineData(HoldReason.BudgetExhausted)]
+    public async Task Clause_5_17_SignalInbox_APost_NeverWakesAControlHold(HoldReason reason)
     {
         var store = await CreateStoreAsync();
         if (!ProvidesSignalInbox(store, out var inbox))
@@ -884,8 +887,8 @@ public abstract partial class ConformanceSuite
             return;
         }
         var (workflowId, slot) = await LeaseWaitingSlotAsync(store);
-        var hold = HoldFor(workflowId, slot.JobId, Guid.NewGuid(), HoldReason.Quarantined);
-        Assert.IsType<WaitDecision.Held>(await inbox.HoldAsync(hold, T0));
+        var hold = HoldFor(workflowId, slot.JobId, Guid.NewGuid(), reason);
+        Assert.Equal(reason, Assert.IsType<WaitDecision.Held>(await inbox.HoldAsync(hold, T0)).Hold.Reason);
         await SucceedAsync(store, slot, T0);
         var (waiting, waiter) = await LeaseWaitingSlotAsync(store);
         var wait = WaitFor(waiting, waiter.JobId);

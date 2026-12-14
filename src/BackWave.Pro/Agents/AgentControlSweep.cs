@@ -48,6 +48,14 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
     public static NewJob ResumePass(Guid controlId, string queue, DateTimeOffset now)
         => new(LineageIds.Derive(controlId, "resume"), WireName, Payload(new AgentControlSweep(controlId, 1, Resume: true)), queue, now);
 
+    /// <summary>
+    /// A resume pass, with id <paramref name="passId"/>, of the runs that budget hold <paramref name="holdId"/>
+    /// holds, due at <paramref name="now"/>. A budget may be freed again for the runs held since an earlier pass,
+    /// so each pass that is not covered by one still waiting to start takes an id of its own.
+    /// </summary>
+    public static NewJob BudgetResume(Guid holdId, Guid passId, string queue, DateTimeOffset now)
+        => new(passId, WireName, Payload(new AgentControlSweep(holdId, 1, Resume: true)), queue, now);
+
     public static byte[] Payload(AgentControlSweep sweep) => JsonSerializer.SerializeToUtf8Bytes(sweep, AgentJson.Default.AgentControlSweep);
 
     /// <summary>

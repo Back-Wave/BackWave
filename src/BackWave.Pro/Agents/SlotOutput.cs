@@ -26,6 +26,9 @@ namespace BackWave.Pro.Agents;
 [JsonDerivedType(typeof(AwaitingApproval), "awaitingApproval")]
 internal abstract record SlotOutput
 {
+    /// <summary>The node executions the run started up to and with this slot.</summary>
+    public int Nodes { get; init; }
+
     /// <summary><paramref name="Node"/> continued the run at <paramref name="Next"/> with the state at <paramref name="State"/>.</summary>
     public sealed record Continued(string Node, string Next, StateAddress State) : SlotOutput;
 
@@ -80,7 +83,7 @@ internal abstract record SlotOutput
         string Effect, Guid ActionId, JsonElement Parameters, IReadOnlyList<string> Required, string ActionHash, DateTimeOffset Deadline, Route Then)
         : SlotOutput;
 
-    /// <summary>A control ended the run here, before the slot ran its node, for <paramref name="Reasons"/>.</summary>
+    /// <summary>A control or a limit ended the run here, before the slot ran its node, for <paramref name="Reasons"/>.</summary>
     public sealed record Ended(RunEnd End, IReadOnlyList<string> Reasons) : SlotOutput;
 
     /// <summary>
@@ -102,11 +105,12 @@ internal enum EffectVerdict
 /// <summary>How the effect before a node ended, with the dispatch's result bytes when it succeeded.</summary>
 internal sealed record EffectResult(EffectVerdict Verdict, string? Reason, ReadOnlyMemory<byte> Result);
 
-/// <summary>How a control ended a run.</summary>
+/// <summary>How a control or a limit ended a run.</summary>
 internal enum RunEnd
 {
     Cancelled,
     Drained,
+    LimitExceeded,
 }
 
 /// <summary>A node to run and the address of the state it receives.</summary>

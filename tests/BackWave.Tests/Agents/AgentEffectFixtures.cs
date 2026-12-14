@@ -94,6 +94,9 @@ public sealed class EffectLedger
     /// <summary>How many more dispatches do the refund and then die.</summary>
     public int CrashesLeft { get; set; }
 
+    /// <summary>How many more refund handlers fail as they are created, before any dispatch.</summary>
+    public int CreateFailuresLeft { get; set; }
+
     /// <summary>Runs after each refund is done, before the dispatch returns.</summary>
     public Action? AfterRefund { get; set; }
 
@@ -148,7 +151,26 @@ public sealed class EffectLedger
         }
     }
 
+    public void Created()
+    {
+        lock (_gate)
+        {
+            if (CreateFailuresLeft > 0)
+            {
+                CreateFailuresLeft--;
+                throw new InvalidOperationException("The refund handler could not be created.");
+            }
+        }
+    }
+
     public RefundReceipt Refund(IssueRefund refund, EffectContext context)
+    {
+        var receipt = Record(refund, context);
+        AfterRefund?.Invoke();
+        return receipt;
+    }
+
+    private RefundReceipt Record(IssueRefund refund, EffectContext context)
     {
         lock (_gate)
         {
@@ -163,14 +185,21 @@ public sealed class EffectLedger
                 CrashesLeft--;
                 throw new SimulatedCrash();
             }
-            AfterRefund?.Invoke();
             return receipt;
         }
     }
 }
 
-public sealed class RefundHandler(EffectLedger ledger) : IEffectHandler<IssueRefund, RefundReceipt>
+public sealed class RefundHandler : IEffectHandler<IssueRefund, RefundReceipt>
 {
+    private readonly EffectLedger ledger;
+
+    public RefundHandler(EffectLedger ledger)
+    {
+        ledger.Created();
+        this.ledger = ledger;
+    }
+
     public async ValueTask<RefundReceipt> DispatchAsync(IssueRefund effect, EffectContext context, CancellationToken cancellationToken)
     {
         await ledger.RequireDecisionAsync(context);
