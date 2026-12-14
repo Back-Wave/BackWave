@@ -692,12 +692,41 @@ public sealed class AgentHoldTests
     /// every scan for the holds of a control.
     /// </summary>
     internal sealed class HookedHoldStore(InMemoryJobStore inner)
-        : DelegatingJobStore(inner), IJobStore, IStateBlobStore, IRunIndexStore, ISignalInboxStore, IAgentControlStore
+        : DelegatingJobStore(inner), IJobStore, IStateBlobStore, IRunIndexStore, ISignalInboxStore, IAgentControlStore, IGovernanceAuditStore
     {
         /// <summary>Whether the store says it enlists in a caller's transaction.</summary>
         public bool Transactional { get; init; } = true;
 
         public override bool SupportsTransactionalEnqueue => Transactional;
+
+        public ValueTask<GovernanceWriteResult> RecordDecisionAsync(
+            GovernanceRecord decision, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            => inner.RecordDecisionAsync(decision, now, transaction, cancellationToken);
+
+        public ValueTask<IReadOnlyList<GovernanceWriteResult>> AppendGovernanceRecordsAsync(
+            IReadOnlyList<GovernanceRecord> records, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            => inner.AppendGovernanceRecordsAsync(records, now, transaction, cancellationToken);
+
+        public ValueTask<IReadOnlyList<GovernanceRecordRow>> ListGovernanceRecordsAsync(GovernanceRecordQuery query, CancellationToken cancellationToken = default)
+            => inner.ListGovernanceRecordsAsync(query, cancellationToken);
+
+        public ValueTask<IReadOnlyList<GovernanceRecordRow>> ListOpenDispatchesAsync(
+            Guid? executionId, long after, int limit, CancellationToken cancellationToken = default)
+            => inner.ListOpenDispatchesAsync(executionId, after, limit, cancellationToken);
+
+        public ValueTask<GovernanceHoldPlaceResult> PlaceGovernanceHoldAsync(
+            GovernanceHold hold, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            => inner.PlaceGovernanceHoldAsync(hold, now, transaction, cancellationToken);
+
+        public ValueTask<GovernanceHoldReleaseResult> ReleaseGovernanceHoldAsync(
+            Guid holdId, string actor, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            => inner.ReleaseGovernanceHoldAsync(holdId, actor, now, transaction, cancellationToken);
+
+        public ValueTask<GovernanceHoldRow?> GetGovernanceHoldAsync(Guid holdId, CancellationToken cancellationToken = default)
+            => inner.GetGovernanceHoldAsync(holdId, cancellationToken);
+
+        public ValueTask<int> PurgeGovernanceRecordsAsync(DateTimeOffset cutoff, int maxRecords, CancellationToken cancellationToken = default)
+            => inner.PurgeGovernanceRecordsAsync(cutoff, maxRecords, cancellationToken);
 
         public Func<Func<Task<WaitDecision>>, Task<WaitDecision>> AroundHold { get; init; } = hold => hold();
 

@@ -1,4 +1,5 @@
 using System.Data.Common;
+using System.Text;
 
 namespace BackWave.Storage;
 
@@ -11,14 +12,21 @@ namespace BackWave.Storage;
 /// read the epoch alone to learn whether its copy of the active controls is current. Control rows are
 /// operator configuration: deleting a workflow never deletes them. <see cref="DeleteOrphanedControlsAsync"/>
 /// deletes the run and execution rows whose run is gone. A store that implements this interface also
-/// implements <see cref="IRunIndexStore"/>.
+/// implements <see cref="IRunIndexStore"/> and <see cref="IGovernanceAuditStore"/>.
+/// </para>
+/// <para>
+/// Every apply and lift that changes a row also writes, in its transaction, a
+/// <see cref="GovernanceRecordKind.ControlChange"/> record built by <see cref="ControlChangeRecords.Of"/>, with
+/// the epoch it moved to. An apply with an <see cref="NewControl.AuditHold"/> places a governance hold with the
+/// control's id, and the lift releases it.
 /// </para>
 /// </summary>
 public interface IAgentControlStore
 {
     /// <summary>
-    /// Writes <paramref name="control"/> as an active row, moves the epoch on by one, and enqueues
-    /// <paramref name="job"/>, all in one transaction. A repeat of the same control id is harmless.
+    /// Writes <paramref name="control"/> as an active row, moves the epoch on by one, writes its
+    /// <see cref="GovernanceRecordKind.ControlChange"/> record, places its audit hold when it has one, and
+    /// enqueues <paramref name="job"/>, all in one transaction. A repeat of the same control id is harmless.
     /// </summary>
     /// <param name="control">The control. Its id is the caller's, so a retry of the same apply writes nothing new.</param>
     /// <param name="job">A job to enqueue with the row, or null. Not enqueued when the result is not <see cref="ControlApplyResult.Applied"/>.</param>
@@ -34,7 +42,11 @@ public interface IAgentControlStore
     /// when a row with this id and the same content exists; <see cref="ControlApplyResult.Conflict"/> when a
     /// row with this id has other content. Only <see cref="ControlApplyResult.Applied"/> moves the epoch.
     /// </returns>
-    /// <exception cref="ArgumentException"><paramref name="transaction"/> is not a transaction of this store.</exception>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="control"/> names a <see cref="NewControl.RunId"/> at a scope other than the execution level,
+    /// its change record or its audit hold breaks a bound of <see cref="IGovernanceAuditStore"/>, or
+    /// <paramref name="transaction"/> is not a transaction of this store. Nothing is written.
+    /// </exception>
     /// <exception cref="NotSupportedException">
     /// A <paramref name="transaction"/> was supplied to a store that does not support transactional writes.
     /// </exception>
@@ -42,8 +54,9 @@ public interface IAgentControlStore
         NewControl control, NewJob? job, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Marks an active control lifted by <paramref name="actor"/>, moves the epoch on by one, and enqueues
-    /// <paramref name="job"/>, all in one transaction.
+    /// Marks an active control lifted by <paramref name="actor"/>, moves the epoch on by one, writes its
+    /// <see cref="GovernanceRecordKind.ControlChange"/> record, releases its audit hold when it has one, and
+    /// enqueues <paramref name="job"/>, all in one transaction.
     /// </summary>
     /// <param name="controlId">The control to lift.</param>
     /// <param name="actor">Who lifts it.</param>
@@ -81,8 +94,9 @@ public interface IAgentControlStore
     /// <summary>
     /// Deletes every run-level row whose run has no <see cref="RunAttribute.RunKey"/> index row left, and every
     /// execution-level row whose job no longer exists, active or lifted. A run is found by its index row, never
-    /// by a workflow id. Rows at any other scope are kept. It does not move the epoch: a
-    /// deleted row matched nothing that still runs.
+    /// by a workflow id. Rows at any other scope are kept, and so is a row whose audit hold is still open, so its
+    /// lift still finds it and releases the hold. It does not move the epoch: a deleted row matched nothing that
+    /// still runs.
     /// </summary>
     /// <param name="cancellationToken">Cancels the request.</param>
     /// <returns>How many rows were deleted.</returns>
@@ -144,6 +158,18 @@ public sealed record NewControl
 
     /// <summary>Why.</summary>
     public required string Reason { get; init; }
+
+    /// <summary>
+    /// The governance records the control holds from the purge until its lift, or null. A quarantine sets it.
+    /// </summary>
+    public GovernanceHoldScope? AuditHold { get; init; }
+
+    /// <summary>
+    /// For an execution-level control, the run the execution belongs to, or null. The control's
+    /// <see cref="GovernanceRecordKind.ControlChange"/> records name it, so a reader of the run's records sees them.
+    /// A store rejects it on a control at any other scope.
+    /// </summary>
+    public Guid? RunId { get; init; }
 }
 
 /// <summary>A control as stored.</summary>
@@ -184,6 +210,12 @@ public sealed record ControlRow
 
     /// <summary>Who lifted it, or null while it is active.</summary>
     public string? LiftedBy { get; init; }
+
+    /// <summary>The governance records the control holds until its lift, or null.</summary>
+    public GovernanceHoldScope? AuditHold { get; init; }
+
+    /// <summary>For an execution-level control, the run the execution belongs to, or null.</summary>
+    public Guid? RunId { get; init; }
 }
 
 /// <summary>The control epoch and the controls that were active at it.</summary>
@@ -215,4 +247,39 @@ public enum ControlLiftResult
 
     /// <summary>No control has this id. Nothing changed.</summary>
     NotFound,
+}
+
+/// <summary>The governance record of a control change, as every store with <see cref="IAgentControlStore"/> writes it.</summary>
+public static class ControlChangeRecords
+{
+    /// <summary>
+    /// The <see cref="GovernanceRecordKind.ControlChange"/> record of <paramref name="row"/>'s apply, when
+    /// <paramref name="liftedBy"/> is null, or of its lift by <paramref name="liftedBy"/>. The epoch is the one the
+    /// change moved to. A run scope names the run, and an execution scope names the execution and the row's
+    /// <see cref="ControlRow.RunId"/>; the reason goes in the detail.
+    /// </summary>
+    /// <param name="row">The control as the change leaves it, with the epoch its apply moved to.</param>
+    /// <param name="epoch">The epoch the change moved to.</param>
+    /// <param name="liftedBy">Who lifted it, or null for the apply.</param>
+    /// <returns>The record.</returns>
+    public static GovernanceRecord Of(ControlRow row, long epoch, string? liftedBy = null)
+    {
+        Guid? scoped = row.ScopeKind == ControlScopeKind.Level && Guid.TryParse(row.ScopeValue, out var id) ? id : null;
+        return new GovernanceRecord
+        {
+            RecordId = GovernanceRecordIds.Derive(row.ControlId, GovernanceRecordKind.ControlChange, liftedBy is null ? 0 : 1),
+            Kind = GovernanceRecordKind.ControlChange,
+            RunId = row.ScopeKey == "run" ? scoped : row.RunId,
+            ExecutionId = row.ScopeKey == "execution" ? scoped : null,
+            RelatedId = row.ControlId,
+            ActorKind = GovernanceActorKind.Operator,
+            Actor = liftedBy ?? row.Actor,
+            Capability = row.Capability,
+            Resource = row.ScopeKind == ControlScopeKind.Attribute ? $"{row.ScopeKey}={row.ScopeValue}" : $"{row.ScopeKey} {row.ScopeValue}",
+            Outcome = liftedBy is null ? "Applied" : "Lifted",
+            ReasonCode = row.Verb.ToString(),
+            ControlEpoch = epoch,
+            Detail = liftedBy is null ? Encoding.UTF8.GetBytes(row.Reason) : null,
+        };
+    }
 }

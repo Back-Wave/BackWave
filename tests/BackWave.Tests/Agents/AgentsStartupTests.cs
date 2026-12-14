@@ -69,6 +69,28 @@ public sealed class AgentsStartupTests
             a.Add<BigAgent>(o => o.Json(AgentTestJson.Default));
         });
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(36_526)]
+    public void AGovernanceAuditRetentionOfNothingOrOverACentury_IsRejected(int days)
+    {
+        var error = Assert.Throws<ArgumentOutOfRangeException>(() => new ServiceCollection().UseAgents(a =>
+        {
+            a.GovernanceAuditRetention = TimeSpan.FromDays(days);
+            a.Add<BigAgent>(o => o.Json(AgentTestJson.Default));
+        }));
+
+        Assert.Equal(nameof(AgentsBuilder.GovernanceAuditRetention), error.ParamName);
+    }
+
+    [Fact]
+    public void AGovernanceAuditRetentionOfNull_KeepsEveryRecordForever_AndIsAccepted()
+        => new ServiceCollection().UseAgents(a =>
+        {
+            a.GovernanceAuditRetention = null;
+            a.Add<BigAgent>(o => o.Json(AgentTestJson.Default));
+        });
+
     [Fact]
     public async Task HostStart_Fails_WhenTheStoreCannotGateAJoinOnEveryBranch()
     {
@@ -77,6 +99,28 @@ public sealed class AgentsStartupTests
         var error = await Assert.ThrowsAsync<InvalidOperationException>(() => host.StartAsync());
 
         Assert.Contains(nameof(StoreBounds.MaxParentsPerJob), error.Message);
+    }
+
+    [Fact]
+    public async Task HostStart_Fails_WhenTheDeploymentIsLongerThanTheStoresGovernanceTextBound()
+    {
+        using var host = BuildHost(new InMemoryJobStore(new StoreBounds { MaxGovernanceTextLength = "default".Length - 1 }));
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => host.StartAsync());
+
+        Assert.Contains(nameof(StoreBounds.MaxGovernanceTextLength), error.Message);
+        Assert.Contains("'default'", error.Message);
+    }
+
+    [Fact]
+    public async Task HostStart_Fails_WhenAnAgentNameIsLongerThanTheStoresGovernanceTextBound()
+    {
+        using var host = BuildHost(new InMemoryJobStore(new StoreBounds { MaxGovernanceTextLength = "big".Length - 1 }), deployment: "d");
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => host.StartAsync());
+
+        Assert.Contains(nameof(StoreBounds.MaxGovernanceTextLength), error.Message);
+        Assert.Contains("'big'", error.Message);
     }
 
     [Fact]
@@ -145,9 +189,13 @@ public sealed class AgentsStartupTests
             => memory.GetStateBlobAsync(workflowId, address, cancellationToken);
     }
 
-    private static IHost BuildHost(IJobStore store) => new HostBuilder()
+    private static IHost BuildHost(IJobStore store, string deployment = "default") => new HostBuilder()
         .ConfigureServices(services => services
             .AddSingleton(store)
-            .UseAgents(a => a.Add<BigAgent>(o => o.Json(AgentTestJson.Default))))
+            .UseAgents(a =>
+            {
+                a.DeploymentId = deployment;
+                a.Add<BigAgent>(o => o.Json(AgentTestJson.Default));
+            }))
         .Build();
 }

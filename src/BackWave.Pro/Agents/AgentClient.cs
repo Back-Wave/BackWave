@@ -21,11 +21,13 @@ public interface IAgentClient
     /// </param>
     /// <param name="cancellationToken">Cancels the start until the run is stored.</param>
     /// <returns>
-    /// The new run's id, once the run is stored, even when a later step of the start fails. When a cancel of
-    /// the run's scope commits while the run starts, the run is cancelled at once and reads Cancelled; if that
-    /// check fails, it is logged, and the cancel's second sweep or a node start ends the run. In a
-    /// <paramref name="transaction"/>, the run is stored only when the transaction commits, and that
-    /// cancel always ends the run at its second sweep or at a node start.
+    /// The new run's id, once the run is stored, even when a later step of the start fails. The start writes the
+    /// run's <see cref="GovernanceRecordKind.RunStarted"/> record; if that write fails, it is logged, and the run's
+    /// first node writes it before it runs. When a cancel of the run's scope commits while the run starts, the
+    /// run is cancelled at once and reads Cancelled; if that check fails, it is logged, and the cancel's second
+    /// sweep or a node start ends the run. In a <paramref name="transaction"/>, the run is stored only when the
+    /// transaction commits, the run's first node writes its RunStarted record, and that cancel always ends the
+    /// run at its second sweep or at a node start.
     /// </returns>
     /// <exception cref="AgentStartRefusedException">
     /// A cancel, quarantine, disable, or drain control matches the run. The controls are read fresh, not from
@@ -38,7 +40,10 @@ public interface IAgentClient
     /// <exception cref="NotSupportedException">
     /// A <paramref name="transaction"/> was supplied, and the store does not support transactional enqueue.
     /// </exception>
-    /// <exception cref="ArgumentException"><paramref name="transaction"/> is not a transaction of the store.</exception>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="transaction"/> is not a transaction of the store, or the principal or the subject is longer
+    /// than the store's <see cref="StoreBounds.MaxGovernanceTextLength"/>. Nothing of the run is stored.
+    /// </exception>
     ValueTask<Guid> StartAsync<TAgent, TState>(
         TState state, AgentStartOptions? options = null, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
         where TAgent : IAgent<TState>;
@@ -256,6 +261,8 @@ internal sealed class AgentClient(
         {
             throw AgentCatalog.MissingCapability(store);
         }
+        RequireAuditable(options?.Principal, nameof(AgentStartOptions.Principal));
+        RequireAuditable(options?.Subject, nameof(AgentStartOptions.Subject));
         var index = (IRunIndexStore)store;
         var now = clock.GetUtcNow();
         var runId = entropy.NewRunId();
@@ -291,6 +298,15 @@ internal sealed class AgentClient(
         }
         try
         {
+            await ((IGovernanceAuditStore)store).AppendGovernanceRecordsAsync([AgentGovernance.RunStarted(seed)], now, cancellationToken: CancellationToken.None)
+                .ConfigureAwait(false);
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            AgentLog.RunStartedRecordFailed(logger, exception, runId);
+        }
+        try
+        {
             await CancelIfACancelCameFirstAsync(seed, controls.Epoch).ConfigureAwait(false);
         }
         catch (Exception exception) when (exception is not OutOfMemoryException)
@@ -298,6 +314,16 @@ internal sealed class AgentClient(
             AgentLog.StartCancelCheckFailed(logger, exception, runId);
         }
         return runId;
+    }
+
+    private void RequireAuditable(string? text, string what)
+    {
+        if (text?.Length > store.Bounds.MaxGovernanceTextLength)
+        {
+            throw new ArgumentException(
+                $"The run's {what} is {text.Length} characters, more than the store's MaxGovernanceTextLength bound of {store.Bounds.MaxGovernanceTextLength}.",
+                "options");
+        }
     }
 
     /// <summary>

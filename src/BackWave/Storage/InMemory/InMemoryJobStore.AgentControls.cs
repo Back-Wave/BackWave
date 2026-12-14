@@ -13,6 +13,17 @@ public sealed partial class InMemoryJobStore : IAgentControlStore
         NewControl control, NewJob? job, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(control);
+        if (control.RunId is not null && control is not { ScopeKind: ControlScopeKind.Level, ScopeKey: "execution" })
+        {
+            throw new ArgumentException(
+                $"Control {control.ControlId} names a run, and only a control at the execution level may: its scope is {control.ScopeKey}.",
+                nameof(control));
+        }
+        RequireWritable(ControlChangeRecords.Of(Applied(control, now, epoch: 0), 0));
+        if (AuditHoldOf(control) is { } hold)
+        {
+            RequireWritable(hold);
+        }
         if (transaction is not null)
         {
             var memoryTransaction = Enlist(transaction);
@@ -60,7 +71,7 @@ public sealed partial class InMemoryJobStore : IAgentControlStore
     public ValueTask<ControlLiftResult> LiftControlAsync(
         Guid controlId, string actor, NewJob? job, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
     {
-        ArgumentException.ThrowIfNullOrEmpty(actor);
+        RequireActor(actor, $"the lift of control {controlId}");
         if (transaction is not null)
         {
             var memoryTransaction = Enlist(transaction);
@@ -142,7 +153,7 @@ public sealed partial class InMemoryJobStore : IAgentControlStore
                     ("run", true) => !_runIndex.ContainsKey((RunAttribute.RunKey, c.ScopeValue)),
                     ("execution", true) => !_jobs.ContainsKey(id),
                     _ => false,
-                })
+                } && !(_governanceHolds.TryGetValue(c.ControlId, out var hold) && hold.ReleasedAt is null))
                 .Select(c => c.ControlId)
                 .ToList();
             foreach (var id in orphaned)
@@ -213,25 +224,46 @@ public sealed partial class InMemoryJobStore : IAgentControlStore
     }
 
     private void ApplyControlLocked(NewControl control, DateTimeOffset now)
-        => _controls.Add(control.ControlId, new ControlRow
+    {
+        var row = Applied(control, now, ++_controlEpoch);
+        _controls.Add(control.ControlId, row);
+        AppendGovernanceRecordLocked(ControlChangeRecords.Of(row, row.Epoch), now);
+        if (AuditHoldOf(control) is { } hold)
         {
-            ControlId = control.ControlId,
-            ScopeKind = control.ScopeKind,
-            ScopeKey = control.ScopeKey,
-            ScopeValue = control.ScopeValue,
-            Verb = control.Verb,
-            Capability = control.Capability,
-            Actor = control.Actor,
-            Reason = control.Reason,
-            CreatedAt = now,
-            Epoch = ++_controlEpoch,
-        });
+            PlaceGovernanceHoldLocked(hold, now);
+        }
+    }
+
+    private static GovernanceHold? AuditHoldOf(NewControl control)
+        => control.AuditHold is { } scope
+            ? new GovernanceHold { HoldId = control.ControlId, Scope = scope, Actor = control.Actor, Reason = control.Reason }
+            : null;
 
     private void LiftControlLocked(Guid controlId, string actor, DateTimeOffset now)
     {
-        _controls[controlId] = _controls[controlId] with { LiftedAt = now, LiftedBy = actor };
-        _controlEpoch++;
+        var row = _controls[controlId] = _controls[controlId] with { LiftedAt = now, LiftedBy = actor };
+        AppendGovernanceRecordLocked(ControlChangeRecords.Of(row, ++_controlEpoch, actor), now);
+        if (row.AuditHold is not null)
+        {
+            ReleaseGovernanceHoldLocked(controlId, actor, now);
+        }
     }
+
+    private static ControlRow Applied(NewControl control, DateTimeOffset now, long epoch) => new()
+    {
+        ControlId = control.ControlId,
+        ScopeKind = control.ScopeKind,
+        ScopeKey = control.ScopeKey,
+        ScopeValue = control.ScopeValue,
+        Verb = control.Verb,
+        Capability = control.Capability,
+        Actor = control.Actor,
+        Reason = control.Reason,
+        CreatedAt = now,
+        Epoch = epoch,
+        AuditHold = control.AuditHold,
+        RunId = control.RunId,
+    };
 
     private static NewControl Unapplied(ControlRow row) => new()
     {
@@ -243,5 +275,7 @@ public sealed partial class InMemoryJobStore : IAgentControlStore
         Capability = row.Capability,
         Actor = row.Actor,
         Reason = row.Reason,
+        AuditHold = row.AuditHold,
+        RunId = row.RunId,
     };
 }

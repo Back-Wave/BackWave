@@ -156,7 +156,8 @@ public sealed partial class InMemoryJobStore(
         IReadOnlyList<PendingRunIndex> pendingRunIndexes,
         IReadOnlyList<PendingSignal> pendingSignals,
         IReadOnlyList<PendingControl> pendingControls,
-        IReadOnlyList<PendingHold> pendingHolds)
+        IReadOnlyList<PendingHold> pendingHolds,
+        IReadOnlyList<PendingGovernance> pendingGovernance)
     {
         lock (_gate)
         {
@@ -261,6 +262,8 @@ public sealed partial class InMemoryJobStore(
                 ValidatePendingHoldLocked(hold);
             }
 
+            ValidatePendingGovernanceLocked(pendingGovernance);
+
             // Apply Workflows first so a plain pending job may legitimately depend on a member.
             foreach (var (def, now) in pendingWorkflows)
             {
@@ -301,6 +304,11 @@ public sealed partial class InMemoryJobStore(
             foreach (var hold in pendingHolds)
             {
                 ApplyPendingHoldLocked(hold);
+            }
+
+            foreach (var governance in pendingGovernance)
+            {
+                ApplyPendingGovernanceLocked(governance);
             }
 
             // Reschedules go last, so one may move a job enqueued earlier in the same transaction.

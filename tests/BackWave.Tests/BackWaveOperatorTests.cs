@@ -93,6 +93,39 @@ public sealed class BackWaveOperatorTests
     }
 
     [Fact]
+    public async Task Requeue_OfAJobWhoseTypeNoRegistrationRefuses_Requeues_WhateverItsWireName()
+    {
+        var store = new InMemoryJobStore();
+        var job = new NewJob(Guid.NewGuid(), "agent-slot", "{}"u8.ToArray(), "default", T0);
+        await store.EnqueueAsync(job, now: T0);
+        var leased = Assert.Single(await store.ClaimAsync(new ClaimRequest("w1", ["default"], 1, TimeSpan.FromMinutes(1), T0)));
+        await store.ReportOutcomeAsync(job.JobId, "w1", leased.Attempt, new JobOutcome.Failure(null, "boom"), T0);
+
+        Assert.Equal(RequeueResult.Requeued, await new BackWaveOperator(store, new FixedClock(T0)).RequeueAsync(job.JobId, "alice"));
+        Assert.Equal(JobState.Scheduled, (await store.GetJobAsync(job.JobId))!.State);
+    }
+
+    [Theory]
+    [InlineData(true, RequeueResult.Refused, JobState.DeadLettered)]
+    [InlineData(false, RequeueResult.Requeued, JobState.Scheduled)]
+    public async Task Requeue_OfAJobInARunsWorkflow_IsRefused_FromTheStoreAlone(bool indexedAsARun, RequeueResult expected, JobState state)
+    {
+        var store = new InMemoryJobStore();
+        var workflowId = Guid.NewGuid();
+        var job = new NewJob(Guid.NewGuid(), "unregistered", "{}"u8.ToArray(), "default", T0);
+        RunAttribute[] attributes = indexedAsARun
+            ? [new(RunAttribute.RunKey, workflowId.ToString("D")), new("tenant", "acme")]
+            : [new("tenant", "acme")];
+        Assert.Equal(WorkflowEnqueueResult.Ok, await store.StartRunAsync(
+            new WorkflowDefinition { WorkflowId = workflowId, Members = [job] }, T0, new byte[32], "{}"u8.ToArray(), attributes));
+        var leased = Assert.Single(await store.ClaimAsync(new ClaimRequest("w1", ["default"], 1, TimeSpan.FromMinutes(1), T0)));
+        await store.ReportOutcomeAsync(job.JobId, "w1", leased.Attempt, new JobOutcome.Failure(null, "boom"), T0);
+
+        Assert.Equal(expected, await new BackWaveOperator(store, new FixedClock(T0)).RequeueAsync(job.JobId, "alice"));
+        Assert.Equal(state, (await store.GetJobAsync(job.JobId))!.State);
+    }
+
+    [Fact]
     public async Task Reschedule_DefaultsTheRecordedInstant_ToTheInjectedClock_AndMovesTheDueTime()
     {
         var store = new InMemoryJobStore();

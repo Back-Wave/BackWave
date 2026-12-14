@@ -17,12 +17,14 @@ public static class AgentsServiceCollectionExtensions
     /// <summary>
     /// Registers the agents of this host, the <c>agent-slot</c> job that runs their nodes, the
     /// <c>agent-control-sweep</c> job that cancels the runs of a cancel control, an hourly cleanup of the
-    /// controls of runs that are gone, and <see cref="IAgentClient"/>. Call it once, next to
-    /// <c>AddBackWave</c>, which needs no <c>UseJobs</c> or <c>UseRegistry</c> when the host runs only
-    /// agents. A host that runs only agents and shares a store with another app must put the agents on their
-    /// own queue (<c>Queue = "agents"</c>) and serve only that queue: a worker group that claims another
-    /// app's job types quarantines them as Unroutable. The host fails to start when the configured store does
-    /// not keep state blobs, index runs, keep a signal inbox, and keep controls.
+    /// controls of runs that are gone and of the governance records past their retention, and
+    /// <see cref="IAgentClient"/>. Call it once, next to <c>AddBackWave</c>, which needs no <c>UseJobs</c> or
+    /// <c>UseRegistry</c> when the host runs only agents. A host that runs only agents and shares a store with
+    /// another app must put the agents on their own queue (<c>Queue = "agents"</c>) and serve only that queue: a
+    /// worker group that claims another app's job types quarantines them as Unroutable. The host fails to start
+    /// when the configured store does not keep state blobs, index runs, keep a signal inbox, keep controls, and
+    /// keep a governance audit trail, or when an agent name or the deployment is longer than the store's
+    /// <see cref="StoreBounds.MaxGovernanceTextLength"/>.
     /// </summary>
     /// <param name="services">The service collection.</param>
     /// <param name="configure">Adds the agents.</param>
@@ -58,6 +60,7 @@ public static class AgentsServiceCollectionExtensions
             Deserialize = payload => JsonSerializer.Deserialize(payload.Span, AgentJson.Default.AgentSlot)!,
             Serialize = job => JsonSerializer.SerializeToUtf8Bytes((AgentSlot)job, AgentJson.Default.AgentSlot),
             Execute = (sp, job, context, ct) => sp.GetRequiredService<AgentSlotRunner>().RunAsync(sp, (AgentSlot)job, context, ct),
+            RequeueRefusal = AgentSlot.RequeueRefusal,
         });
         services.AddSingleton(new JobRegistration
         {
@@ -71,7 +74,9 @@ public static class AgentsServiceCollectionExtensions
         services.AddSingleton(new ContributedJobsSuffice());
         services.AddSingleton<IAgentClient>(sp => sp.GetRequiredService<BackWaveClient>().Agents(sp));
         services.AddSingleton<IHostedService, AgentsStartupCheck>();
-        services.AddSingleton<IHostedService, AgentControlCleanup>();
+        services.AddSingleton<IHostedService>(sp => new AgentCleanup(
+            sp.GetRequiredService<IJobStore>(), catalog.GovernanceAuditRetention, sp.GetService<TimeProvider>() ?? TimeProvider.System,
+            sp.GetService<ILogger<AgentCleanup>>() ?? NullLogger<AgentCleanup>.Instance));
         return services;
     }
 
@@ -89,6 +94,7 @@ public static class AgentsServiceCollectionExtensions
 public sealed class AgentsBuilder
 {
     private static readonly TimeSpan MaxSignalRetention = TimeSpan.FromDays(365);
+    private static readonly TimeSpan MaxGovernanceAuditRetention = TimeSpan.FromDays(36_525);
 
     private readonly IServiceCollection _services;
     private readonly List<(Type, RegisteredAgent)> _agents = [];
@@ -117,6 +123,14 @@ public sealed class AgentsBuilder
     /// with the run. Defaults to 7 days; at most 365 days.
     /// </summary>
     public TimeSpan SignalRetention { get; set; } = TimeSpan.FromDays(7);
+
+    /// <summary>
+    /// How long a governance audit record is kept, from when it was written. The hourly cleanup deletes older
+    /// records, except those a quarantine holds: a quarantine keeps every record of the runs in its scope until
+    /// one full retention window after its release. Records do not go with their run's jobs. Set it to null to
+    /// keep every record forever. Defaults to 400 days; at most 100 years.
+    /// </summary>
+    public TimeSpan? GovernanceAuditRetention { get; set; } = TimeSpan.FromDays(400);
 
     /// <summary>
     /// The gates of the <see cref="AgentOperator"/> calls. Every gate denies until it is set, so an operator
@@ -149,7 +163,12 @@ public sealed class AgentsBuilder
         ArgumentException.ThrowIfNullOrWhiteSpace(Queue);
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(SignalRetention, TimeSpan.Zero);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(SignalRetention, MaxSignalRetention);
-        return new AgentCatalog(DeploymentId, Queue, _agents, SignalRetention, CheckSignal, Controls);
+        if (GovernanceAuditRetention is { } retention)
+        {
+            ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(retention, TimeSpan.Zero, nameof(GovernanceAuditRetention));
+            ArgumentOutOfRangeException.ThrowIfGreaterThan(retention, MaxGovernanceAuditRetention, nameof(GovernanceAuditRetention));
+        }
+        return new AgentCatalog(DeploymentId, Queue, _agents, SignalRetention, CheckSignal, Controls, GovernanceAuditRetention);
     }
 }
 
@@ -172,13 +191,20 @@ public sealed class AgentOptions
 /// Fails host start, before any worker starts, when the store lacks an Agents capability or cannot gate a
 /// join on every branch of the largest fan-out.
 /// </summary>
-internal sealed class AgentsStartupCheck(IJobStore store) : IHostedLifecycleService
+internal sealed class AgentsStartupCheck(IJobStore store, AgentCatalog catalog) : IHostedLifecycleService
 {
     public Task StartingAsync(CancellationToken cancellationToken)
     {
         if (!AgentCatalog.HasCapabilities(store))
         {
             throw AgentCatalog.MissingCapability(store);
+        }
+        var maxText = store.Bounds.MaxGovernanceTextLength;
+        if (catalog.AgentNames.Prepend(catalog.Deployment).FirstOrDefault(name => name.Length > maxText) is { } tooLong)
+        {
+            throw new InvalidOperationException(
+                $"Every run records its agent name and deployment in the governance audit, and '{tooLong}' is longer than the " +
+                $"{maxText} characters {store.GetType().Name} allows. Shorten it, or raise the store's MaxGovernanceTextLength.");
         }
         const int maxBranches = NodeResult<object>.FanOut.MaxBranches;
         return store.Bounds.MaxParentsPerJob >= maxBranches
@@ -200,34 +226,44 @@ internal sealed class AgentsStartupCheck(IJobStore store) : IHostedLifecycleServ
 }
 
 /// <summary>
-/// Deletes, once an hour, the run and execution controls whose run is gone. Control rows outlive their runs.
-/// A store error is logged, and the next hour tries again.
+/// Deletes, once an hour, the run and execution controls whose run is gone and the governance records past
+/// <see cref="AgentsBuilder.GovernanceAuditRetention"/> that no hold keeps. Control rows and audit records
+/// outlive their runs. A store error is logged, and the next hour tries again.
 /// </summary>
-internal sealed class AgentControlCleanup(IJobStore store, ILogger<AgentControlCleanup> logger) : BackgroundService
+internal sealed class AgentCleanup(IJobStore store, TimeSpan? auditRetention, TimeProvider clock, ILogger<AgentCleanup> logger) : BackgroundService
 {
     public static readonly TimeSpan Interval = TimeSpan.FromHours(1);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        if (store is not IAgentControlStore controls)
-        {
-            return;
-        }
         using var timer = new PeriodicTimer(Interval);
         do
         {
-            try
+            if (store is IAgentControlStore controls)
             {
-                await controls.DeleteOrphanedControlsAsync(stoppingToken).ConfigureAwait(false);
+                await RunAsync(() => controls.DeleteOrphanedControlsAsync(stoppingToken), AgentLog.ControlCleanupFailed, stoppingToken).ConfigureAwait(false);
             }
-            catch (Exception) when (stoppingToken.IsCancellationRequested)
+            if (store is IGovernanceAuditStore audit && auditRetention is { } retention)
             {
-            }
-            catch (Exception exception)
-            {
-                AgentLog.ControlCleanupFailed(logger, exception);
+                await RunAsync(() => AgentGovernance.PurgeAsync(audit, clock.GetUtcNow(), retention, stoppingToken), AgentLog.GovernancePurgeFailed, stoppingToken)
+                    .ConfigureAwait(false);
             }
         }
         while (await timer.WaitForNextTickAsync(stoppingToken).ConfigureAwait(false));
+    }
+
+    private async Task RunAsync(Func<ValueTask<int>> step, Action<ILogger, Exception> logFailure, CancellationToken stoppingToken)
+    {
+        try
+        {
+            await step().ConfigureAwait(false);
+        }
+        catch (Exception) when (stoppingToken.IsCancellationRequested)
+        {
+        }
+        catch (Exception exception)
+        {
+            logFailure(logger, exception);
+        }
     }
 }

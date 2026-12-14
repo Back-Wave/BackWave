@@ -129,4 +129,16 @@ public enum ConformanceCapabilities
     /// interface leaves it undeclared, and the clauses are skipped.
     /// </summary>
     AgentControls = 1 << 14,
+
+    /// <summary>
+    /// The store implements <see cref="IGovernanceAuditStore"/>. Declaring it proves a record is written once per
+    /// record id, a decision is written only under an unmoved control epoch by a live attempt, records outlive
+    /// their run's workflow, the purge skips every record a hold keeps until one window after its release, the
+    /// list pages in sequence order and filters exactly, open dispatches are the allows with no outcome, a
+    /// control change is recorded with its epoch, and a faulted write and a rolled-back caller transaction leave
+    /// nothing. A store that declares it also implements <see cref="IAgentControlStore"/> and
+    /// <see cref="IRunIndexStore"/>. A store that does not implement the interface leaves it undeclared, and the
+    /// clauses are skipped.
+    /// </summary>
+    GovernanceAudit = 1 << 15,
 }

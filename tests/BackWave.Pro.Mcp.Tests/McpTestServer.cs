@@ -49,7 +49,8 @@ public sealed class McpTestServer : IAsyncDisposable
         Action<BackWaveProMcpOptions>? configure = null,
         McpMountShape mountShape = McpMountShape.Use,
         string prefix = "/backwave-mcp",
-        StoreBounds? bounds = null)
+        StoreBounds? bounds = null,
+        JobRegistry? registry = null)
     {
         var store = new InMemoryJobStore(bounds);
         var builder = WebApplication.CreateBuilder();
@@ -59,7 +60,7 @@ public sealed class McpTestServer : IAsyncDisposable
         // registry suffices — the MCP read tools go through the Monitor, which needs no handlers.
         builder.Services.AddBackWave(bw => bw
             .UseStore(store)
-            .UseRegistry(new JobRegistry([]))
+            .UseRegistry(registry ?? new JobRegistry([]))
             .AddMcp(configure));
 
         var app = builder.Build();

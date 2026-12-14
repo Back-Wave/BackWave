@@ -353,6 +353,14 @@ _Avoid_: Drain (the Control verb that stops new Agent Runs while existing ones f
 The Control verb that freezes an Agent Run or a scope: no node runs, no effect goes out, and Signals wait, until a permitted operator releases it.
 _Avoid_: Quarantined (the job state of a job that cannot be routed or decoded)
 
+**Governance Record**:
+An insert-only audit record of a governance fact, such as a run start, an effect decision, an outcome, or a Control change. It has its own retention and never goes with the run's jobs.
+_Avoid_: Operator audit record (the fixed-shape log of Operator Actions), Transition
+
+**Audit Hold**:
+A hold that keeps Governance Records from the retention purge, until one full retention window after its release: those of the runs in a scope, or those of one capability, and every record related to a kept one, such as a held decision's outcome. An Agent Quarantine places one.
+_Avoid_: Hold (the decision that an Agent Run waits)
+
 **Scope Attributes**:
 Immutable key/value pairs that an app attaches to an Agent Run at start, such as `tenant=acme`. Controls, budgets, and policies select runs by them.
 _Avoid_: Tag (for display only, and a Control never reads one), tenancy

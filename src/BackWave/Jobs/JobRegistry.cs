@@ -86,6 +86,10 @@ public sealed class JobRegistry
     internal bool TryGetByWireName(string wireName, out JobRegistration registration)
         => _byWireName.TryGetValue(wireName, out registration!);
 
+    // Why an operator never requeues a job with this Wire Name, or null when a requeue is allowed.
+    internal string? RequeueRefusalOf(string wireName)
+        => _byWireName.TryGetValue(wireName, out var registration) ? registration.RequeueRefusal : null;
+
     /// <summary>
     /// Routes a claimed job to its registration and decoded payload, or to the Unroutable
     /// reason that sends it to Quarantined. The single owner of the quarantine taxonomy —

@@ -203,6 +203,21 @@ public sealed class AgentControlTests
     }
 
     [Fact]
+    public async Task AnExecutionControlsId_ReusedAtAnotherScope_IsAConflict()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<SleeperAgent, RouteState>(new RouteState("start"));
+        await host.DrainAsync();
+        var waiting = (await host.SlotsAsync(runId)).Single(s => !s.State.IsTerminal());
+        var onExecution = await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Execution(waiting.JobId)));
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(async () => await host.Operator.ApplyControlAsync(
+            Control(ControlVerb.Disable, AgentControlScope.Attribute("tenant", "acme")) with { ControlId = onExecution.ControlId }));
+
+        Assert.Contains("already exists with other content", error.Message);
+    }
+
+    [Fact]
     public async Task CancellingOneExecution_ReadsCancelledForTheRun()
     {
         var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
@@ -351,7 +366,7 @@ public sealed class AgentControlTests
         await host.Operator.ApplyControlAsync(Control(ControlVerb.Drain, AgentControlScope.Run(runId)));
         var scope = await host.Operator.ApplyControlAsync(Control(ControlVerb.Drain, AgentControlScope.Attribute("tenant", "acme")));
         await host.Harness.Store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, host.Harness.Now.AddDays(1), 100);
-        var cleanup = new AgentControlCleanup(host.Harness.Store, NullLogger<AgentControlCleanup>.Instance);
+        var cleanup = new AgentCleanup(host.Harness.Store, null, host.Harness.Client.Clock, NullLogger<AgentCleanup>.Instance);
 
         await cleanup.StartAsync(CancellationToken.None);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
@@ -578,7 +593,7 @@ public sealed class AgentControlTests
     public async Task TheCleanup_LogsAStoreError_AndKeepsRunning()
     {
         var store = new FailingCleanupStore(new InMemoryJobStore());
-        var cleanup = new AgentControlCleanup(store, NullLogger<AgentControlCleanup>.Instance);
+        var cleanup = new AgentCleanup(store, null, TimeProvider.System, NullLogger<AgentCleanup>.Instance);
 
         await cleanup.StartAsync(CancellationToken.None);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
@@ -670,8 +685,37 @@ public sealed class AgentControlTests
 
     /// <summary>A store whose every read of the control epoch fails once a run has started, as a database that went down would.</summary>
     private sealed class PostCommitFailingStore(InMemoryJobStore inner)
-        : DelegatingJobStore(inner), IStateBlobStore, IRunIndexStore, ISignalInboxStore, IAgentControlStore
+        : DelegatingJobStore(inner), IStateBlobStore, IRunIndexStore, ISignalInboxStore, IAgentControlStore, IGovernanceAuditStore
     {
+        public ValueTask<GovernanceWriteResult> RecordDecisionAsync(
+            GovernanceRecord decision, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            => inner.RecordDecisionAsync(decision, now, transaction, cancellationToken);
+
+        public ValueTask<IReadOnlyList<GovernanceWriteResult>> AppendGovernanceRecordsAsync(
+            IReadOnlyList<GovernanceRecord> records, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            => inner.AppendGovernanceRecordsAsync(records, now, transaction, cancellationToken);
+
+        public ValueTask<IReadOnlyList<GovernanceRecordRow>> ListGovernanceRecordsAsync(GovernanceRecordQuery query, CancellationToken cancellationToken = default)
+            => inner.ListGovernanceRecordsAsync(query, cancellationToken);
+
+        public ValueTask<IReadOnlyList<GovernanceRecordRow>> ListOpenDispatchesAsync(
+            Guid? executionId, long after, int limit, CancellationToken cancellationToken = default)
+            => inner.ListOpenDispatchesAsync(executionId, after, limit, cancellationToken);
+
+        public ValueTask<GovernanceHoldPlaceResult> PlaceGovernanceHoldAsync(
+            GovernanceHold hold, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            => inner.PlaceGovernanceHoldAsync(hold, now, transaction, cancellationToken);
+
+        public ValueTask<GovernanceHoldReleaseResult> ReleaseGovernanceHoldAsync(
+            Guid holdId, string actor, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            => inner.ReleaseGovernanceHoldAsync(holdId, actor, now, transaction, cancellationToken);
+
+        public ValueTask<GovernanceHoldRow?> GetGovernanceHoldAsync(Guid holdId, CancellationToken cancellationToken = default)
+            => inner.GetGovernanceHoldAsync(holdId, cancellationToken);
+
+        public ValueTask<int> PurgeGovernanceRecordsAsync(DateTimeOffset cutoff, int maxRecords, CancellationToken cancellationToken = default)
+            => inner.PurgeGovernanceRecordsAsync(cutoff, maxRecords, cancellationToken);
+
         public bool Started { get; private set; }
 
         public async ValueTask<WorkflowEnqueueResult> StartRunAsync(

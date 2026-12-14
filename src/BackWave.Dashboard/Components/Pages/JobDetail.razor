@@ -18,6 +18,13 @@
             }
         </header>
 
+        @if (RequeueRefusal is not null)
+        {
+            <div role="status" style="margin-bottom:16px;padding:12px 16px;border:1px solid var(--pen-amber);border-radius:8px;background:var(--pen-amber-tint);color:var(--text-body);font:var(--type-body);">
+                <strong>Requeue refused.</strong> @RequeueRefusal
+            </div>
+        }
+
         <JobDetailPanel BasePath="@BasePath" Job="@Job" GatingParents="@GatingParents"
                         History="@History" HistoryDisabled="@HistoryDisabled"
                         Payload="@Payload" Output="@Output" CanViewSensitiveData="@CanViewSensitiveData" />
@@ -28,6 +35,9 @@
     [Parameter, EditorRequired] public string BasePath { get; set; } = "";
     [Parameter, EditorRequired] public JobSnapshot Job { get; set; } = null!;
     [Parameter, EditorRequired] public DashboardActions Actions { get; set; } = DashboardActions.None;
+
+    /// <summary>Why the requeue just asked for was refused, from the job type's registration, or null.</summary>
+    [Parameter] public string? RequeueRefusal { get; set; }
 
     /// <summary>For an Awaiting-Parent job: the parents still gating it (issue 0056). Empty otherwise.</summary>
     [Parameter] public IReadOnlyList<Guid> GatingParents { get; set; } = [];

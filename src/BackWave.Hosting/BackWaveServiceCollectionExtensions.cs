@@ -373,7 +373,8 @@ public sealed class BackWaveBuilder
             // Time) governs the now an Operator Action records.
             new Operations.BackWaveOperator(
                 sp.GetRequiredService<IJobStore>(),
-                sp.GetService<TimeProvider>()));
+                sp.GetService<TimeProvider>(),
+                sp.GetRequiredService<JobRegistry>()));
         services.AddSingleton<BackWaveHealth>();
         services.AddSingleton<BackWaveHealthCheck>();
         services.AddSingleton<Microsoft.Extensions.Hosting.IHostedService>(sp =>

@@ -86,6 +86,63 @@ public sealed class WriteToolsTests
     }
 
     [Fact]
+    public async Task RequeueJob_OfAJobWhoseTypeRefusesIt_IsANormalRefusedResult_AndChangesNothing()
+    {
+        var registry = new JobRegistry(
+        [
+            new JobRegistration
+            {
+                WireName = "test-job",
+                JobType = typeof(object),
+                Queue = "critical",
+                Deserialize = _ => new object(),
+                Serialize = _ => [],
+                Execute = (_, _, _, _) => Task.CompletedTask,
+                RequeueRefusal = "Rerun the node instead.",
+            },
+        ]);
+        await using var server = await McpTestServer.StartAsync(GrantAllWrites, registry: registry);
+        var jobId = await DeadLetterAJobAsync(server, "critical");
+
+        var result = await server.Client.CallToolAsync("requeue_job", new { job_id = jobId.ToString() });
+
+        Assert.False(result.IsError);
+        Assert.Equal("Refused", result.StructuredContent!.Value.GetProperty("status").GetString());
+        Assert.Equal(JobState.DeadLettered, (await server.Store.GetJobAsync(jobId))!.State);
+    }
+
+    [Fact]
+    public async Task RequeueJob_OfAJobOfAnAgentRun_InAHostWithoutAgents_IsRefused_AndChangesNothing()
+    {
+        await using var server = await McpTestServer.StartAsync(GrantAllWrites);
+        var runId = Guid.NewGuid();
+        var slot = new NewJob(Guid.NewGuid(), "agent-slot", "{}"u8.ToArray(), "critical", DateTimeOffset.UtcNow);
+        Assert.Equal(WorkflowEnqueueResult.Ok, await server.Store.StartRunAsync(
+            new WorkflowDefinition { WorkflowId = runId, Members = [slot] }, DateTimeOffset.UtcNow, new byte[32], "{}"u8.ToArray(),
+            [new RunAttribute(RunAttribute.RunKey, runId.ToString("D"))]));
+        var now = DateTimeOffset.UtcNow;
+        var claimed = Assert.Single(await server.Store.ClaimAsync(new ClaimRequest("test-worker", ["critical"], 1, TimeSpan.FromMinutes(1), now)));
+        await server.Store.ReportOutcomeAsync(slot.JobId, "test-worker", claimed.Attempt, new JobOutcome.Failure(null, "boom"), now);
+
+        var result = await server.Client.CallToolAsync("requeue_job", new { job_id = slot.JobId.ToString() });
+
+        Assert.False(result.IsError);
+        Assert.Equal("Refused", result.StructuredContent!.Value.GetProperty("status").GetString());
+        Assert.Equal(JobState.DeadLettered, (await server.Store.GetJobAsync(slot.JobId))!.State);
+    }
+
+    [Fact]
+    public async Task RequeueJob_SaysOnlyARequeueThatHappensIsRecorded()
+    {
+        await using var server = await McpTestServer.StartAsync(GrantAllWrites);
+
+        var tool = Assert.Single(await server.Client.ListToolsAsync(), t => t.Name == "requeue_job");
+
+        Assert.DoesNotContain("The action is recorded", tool.Description);
+        Assert.Contains("nothing changes and nothing is recorded", tool.Description);
+    }
+
+    [Fact]
     public async Task PauseQueue_And_ResumeQueue_ToggleTheStoredPauseState()
     {
         await using var server = await McpTestServer.StartAsync(GrantAllWrites);
