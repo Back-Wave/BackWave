@@ -174,6 +174,37 @@ public sealed class AgentOperator
         return released;
     }
 
+    /// <summary>
+    /// Reruns one node execution: cancels it cooperatively and appends its rerun slot, which waits for it to end.
+    /// When it ends cancelled or failed, the rerun runs its node again from the same checkpoint, with a fresh
+    /// attempt budget, as a new execution linked to it. When it ignores the cancel and succeeds, the run goes on
+    /// from its output and the rerun does nothing. While a rerun of an execution is requested, every effect that
+    /// execution proposed is denied. A cancel or a quarantine of the run refuses the request; under a disable the
+    /// rerun holds, and under a drain or a revoke it runs as any node start does. The request and its resolution
+    /// each write a governance record. Asking again returns the same result and appends nothing.
+    /// </summary>
+    /// <param name="executionId">The execution, as <see cref="AgentNodeExecution.ExecutionId"/> reports it.</param>
+    /// <param name="actor">Who asks.</param>
+    /// <param name="reason">Why.</param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>What the request did.</returns>
+    /// <exception cref="UnauthorizedAccessException">The <see cref="AgentControlGates.AuthorizeRerun"/> gate denied the request, or is not set.</exception>
+    public ValueTask<AgentRerunResult> RerunAsync(Guid executionId, string actor, string reason, CancellationToken cancellationToken = default)
+        => throw new NotImplementedException();
+
+    /// <summary>
+    /// Reruns every in-flight node execution of a run, as <see cref="RerunAsync"/> does for one: each slot that
+    /// runs, or waits to retry after a failed attempt.
+    /// </summary>
+    /// <param name="runId">The run.</param>
+    /// <param name="actor">Who asks.</param>
+    /// <param name="reason">Why.</param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>One result per in-flight execution; empty when the run has none or does not exist.</returns>
+    /// <exception cref="UnauthorizedAccessException">The <see cref="AgentControlGates.AuthorizeRerun"/> gate denied the request, or is not set.</exception>
+    public ValueTask<IReadOnlyList<AgentRerunResult>> RerunRunAsync(Guid runId, string actor, string reason, CancellationToken cancellationToken = default)
+        => throw new NotImplementedException();
+
     /// <summary>Reads every active control.</summary>
     /// <param name="cancellationToken">Cancels the request.</param>
     /// <returns>The active controls, oldest first.</returns>
@@ -470,6 +501,9 @@ public sealed class AgentControlGates
     /// <summary>Decides whether a budget may be created or changed. Raising a budget lets the runs it held spend again.</summary>
     public Func<AgentOperatorRequest, CancellationToken, ValueTask<bool>>? AuthorizeBudget { get; set; }
 
+    /// <summary>Decides whether a node execution, or every in-flight execution of a run, may be rerun.</summary>
+    public Func<AgentOperatorRequest, CancellationToken, ValueTask<bool>>? AuthorizeRerun { get; set; }
+
     /// <summary>
     /// Decides whether a governance audit exporter may be removed. A removal lets the purge delete records the
     /// exporter has not exported, so allow it only to an operator who may decide that.
@@ -507,6 +541,12 @@ public abstract record AgentOperatorRequest
 
     /// <summary>A release of quarantine <paramref name="ControlId"/> by <paramref name="Actor"/>. <paramref name="Control"/> is null when no control has the id.</summary>
     public sealed record Release(Guid ControlId, AgentControl? Control, string Actor) : AgentOperatorRequest;
+
+    /// <summary>A rerun of execution <paramref name="ExecutionId"/> by <paramref name="Actor"/>, for <paramref name="Reason"/>.</summary>
+    public sealed record Rerun(Guid ExecutionId, string Actor, string Reason) : AgentOperatorRequest;
+
+    /// <summary>A rerun of every in-flight execution of run <paramref name="RunId"/> by <paramref name="Actor"/>, for <paramref name="Reason"/>.</summary>
+    public sealed record RerunRun(Guid RunId, string Actor, string Reason) : AgentOperatorRequest;
 
     /// <summary>A read of the active controls.</summary>
     public sealed record List : AgentOperatorRequest;

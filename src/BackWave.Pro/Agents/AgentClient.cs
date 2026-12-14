@@ -325,7 +325,8 @@ public sealed record AgentWait(AgentWaitReason Reason, DateTimeOffset? Until, st
 /// <param name="ExecutionId">The node execution, the same across its attempts.</param>
 /// <param name="Node">The node it ran.</param>
 /// <param name="Branch">The fan-out branch it ran as, or null on the run's main chain.</param>
-public sealed record AgentNodeExecution(Guid ExecutionId, string Node, string? Branch = null);
+/// <param name="RerunOf">For a rerun, the execution it runs again, or null.</param>
+public sealed record AgentNodeExecution(Guid ExecutionId, string Node, string? Branch = null, Guid? RerunOf = null);
 
 /// <summary>A run as committed so far.</summary>
 public sealed record AgentRun

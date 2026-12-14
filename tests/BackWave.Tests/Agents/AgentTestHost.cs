@@ -15,13 +15,15 @@ internal sealed class AgentTestHost
     public AgentTestHost(
         IAgentEntropy? entropy = null, int maxAttempts = 3, StoreBounds? bounds = null,
         Func<AgentSignalRequest, CancellationToken, ValueTask<bool>>? checkSignal = null, Action<AgentControlGates>? gates = null,
-        TimeSpan? signalRetention = null, Action<GovernanceBuilder>? governance = null, Action<Type, AgentOptions>? agentOptions = null)
+        TimeSpan? signalRetention = null, Action<GovernanceBuilder>? governance = null, Action<Type, AgentOptions>? agentOptions = null,
+        int? maxReruns = null)
     {
         var services = new ServiceCollection()
             .AddSingleton<NodeLog>()
             .AddSingleton<ManualClock>()
             .AddSingleton<EffectLedger>()
-            .AddSingleton<TestPolicyEngine>();
+            .AddSingleton<TestPolicyEngine>()
+            .AddSingleton<RerunGate>();
         if (entropy is not null)
         {
             services.AddSingleton(entropy);
@@ -30,6 +32,7 @@ internal sealed class AgentTestHost
         {
             agents.CheckSignal = checkSignal;
             agents.SignalRetention = signalRetention ?? agents.SignalRetention;
+            agents.MaxReruns = maxReruns ?? agents.MaxReruns;
             gates?.Invoke(agents.Controls);
             agents
                 .Add<CamelAgent>(o => Configure<CamelAgent>(o.Json(CamelTestJson.Default)))
@@ -52,6 +55,7 @@ internal sealed class AgentTestHost
                 .Add<RefundAgent>(o => Configure<RefundAgent>(o.Json(AgentTestJson.Default)))
                 .Add<GuardianAgent>(o => Configure<GuardianAgent>(o.Json(ChildTestJson.Default)))
                 .Add<WardAgent>(o => Configure<WardAgent>(o.Json(ChildTestJson.Default)))
+                .Add<RerunAgent>(o => Configure<RerunAgent>(o.Json(AgentTestJson.Default)))
                 .UseGovernance(governance ?? DefaultGovernance);
 
             void Configure<TAgent>(AgentOptions options) => agentOptions?.Invoke(typeof(TAgent), options);
@@ -93,6 +97,9 @@ internal sealed class AgentTestHost
     /// <summary>The external policy engine, when a test's governance sets it.</summary>
     public TestPolicyEngine Engine => Services.GetRequiredService<TestPolicyEngine>();
 
+    /// <summary>What the rerun test agent's work does on each call.</summary>
+    public RerunGate Gate => Services.GetRequiredService<RerunGate>();
+
     /// <summary>The agent controls of this host, through an operator on its store and clock.</summary>
     public AgentOperator Operator => new BackWaveOperator(Harness.Store, Harness.Client.Clock).Agents(Services);
 
@@ -100,7 +107,7 @@ internal sealed class AgentTestHost
     public static void AllowEverything(AgentControlGates gates)
     {
         gates.AuthorizeCancel = gates.AuthorizeQuarantine = gates.AuthorizeDisable = gates.AuthorizeDrain =
-            gates.AuthorizeRevoke = gates.AuthorizeRelease = gates.AuthorizeView = (_, _) => ValueTask.FromResult(true);
+            gates.AuthorizeRevoke = gates.AuthorizeRelease = gates.AuthorizeRerun = gates.AuthorizeView = (_, _) => ValueTask.FromResult(true);
     }
 
     /// <summary>Runs everything due now and everything a retry or a lease expiry makes due in the next hour.</summary>
