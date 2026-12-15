@@ -140,6 +140,82 @@ public sealed class AgentFanOutControlTests
         Assert.Single(host.Log.Runs, r => r.Node == "Merge");
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AnExecutionCancelOfThePendingJoin_EndsTheRunCancelled_AndNoNodeRunsAfterIt(bool heldBranch)
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await ForkAsync(host);
+        AgentControl? disable = null;
+        if (heldBranch)
+        {
+            var web = (await host.Agents.GetRunAsync(runId))!.Pending.Single(p => p.Branch == "web").ExecutionId;
+            disable = await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Execution(web)));
+            await host.DrainAsync();
+        }
+        var join = (await host.Agents.GetRunAsync(runId))!.Pending.Single(p => p.Branch is null);
+        Assert.Equal("Merge", join.Node);
+        var ranBefore = host.Log.Runs;
+
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Cancel, AgentControlScope.Execution(join.ExecutionId)));
+        await host.DrainAsync();
+        await AssertEndedCancelledAsync();
+        if (disable is not null)
+        {
+            await EndAsync(host, ControlVerb.Disable, disable.ControlId);
+            await host.DrainAsync();
+            await AssertEndedCancelledAsync();
+        }
+
+        async Task AssertEndedCancelledAsync()
+        {
+            var run = (await host.Agents.GetRunAsync(runId))!;
+            Assert.Equal(AgentRunStatus.Cancelled, run.Status);
+            Assert.Empty(run.Pending);
+            Assert.Equal(ranBefore, host.Log.Runs);
+            Assert.All(await host.SlotsAsync(runId), slot => Assert.True(slot.State.IsTerminal(), $"{slot.JobId} is {slot.State}"));
+        }
+    }
+
+    [Fact]
+    public async Task AnExecutionCancelOfOneBranch_SkipsOnlyThatBranch_AndTheJoinRuns()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await ForkAsync(host);
+        var web = (await host.Agents.GetRunAsync(runId))!.Pending.Single(p => p.Branch == "web").ExecutionId;
+
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Cancel, AgentControlScope.Execution(web)));
+        await host.DrainAsync();
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Completed, run.Status);
+        Assert.Equal(["docs: completed with docs result", "web: skipped"], run.State.Deserialize(AgentTestJson.Default.SurveyState)!.Found[1..]);
+        Assert.Single(host.Log.Runs, r => r.Node == "Search");
+        Assert.Single(host.Log.Runs, r => r.Node == "Merge");
+    }
+
+    [Fact]
+    public async Task AnExecutionDisableOfThePendingJoin_RunsEveryBranch_AndHoldsOnlyTheJoinUntilTheLift()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await ForkAsync(host);
+        var join = (await host.Agents.GetRunAsync(runId))!.Pending.Single(p => p.Branch is null).ExecutionId;
+
+        var disable = await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Execution(join)));
+        await host.DrainAsync();
+
+        Assert.Equal(2, host.Log.Runs.Count(r => r.Node == "Search"));
+        Assert.DoesNotContain(host.Log.Runs, r => r.Node == "Merge");
+        Assert.Equal(new AgentWait(AgentWaitReason.Paused, null), (await host.Agents.GetRunAsync(runId))!.Wait);
+
+        await EndAsync(host, ControlVerb.Disable, disable.ControlId);
+        await host.DrainAsync();
+
+        Assert.Equal(AgentRunStatus.Completed, (await host.Agents.GetRunAsync(runId))!.Status);
+        Assert.Single(host.Log.Runs, r => r.Node == "Merge");
+    }
+
     /// <summary>Starts a survey run and runs its start node and the slot that appends its branches.</summary>
     private static async Task<Guid> ForkAsync(AgentTestHost host)
     {
