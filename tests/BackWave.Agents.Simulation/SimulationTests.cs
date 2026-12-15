@@ -26,6 +26,34 @@ public sealed class SimulationTests
         Assert.Empty(result.Vetoes);
     }
 
+    [Theory]
+    [InlineData(358UL)]
+    [InlineData(432UL)]
+    [InlineData(1650UL)]
+    [InlineData(1961UL)]
+    public async Task ANodeThatHaltsAgainWhileItResumes_CompletesNoCallOfAHandlerUntilItIsAlive(ulong seed)
+    {
+        var result = await AgentSimulation.GenerateAsync(AgentScenario.Generate(seed), keepTrace: true);
+
+        Assert.True(result.Violation is null, result.ToString());
+        var halted = new HashSet<string>();
+        foreach (var words in result.Trace!.Select(line => line.Split(' ')[2..]))
+        {
+            switch (words)
+            {
+                case [var node, "Kill" or "Zombie", "at", ..]:
+                    halted.Add(node);
+                    break;
+                case [var node, "resumes"]:
+                    halted.Remove(node);
+                    break;
+                case [.., "call", _, "done"]:
+                    Assert.DoesNotContain(words[Array.IndexOf(words, "on") + 1], halted);
+                    break;
+            }
+        }
+    }
+
     [Fact]
     public async Task ACollectorWithNoDeadline_WaitsForTheSignalsItStillNeeds()
     {
