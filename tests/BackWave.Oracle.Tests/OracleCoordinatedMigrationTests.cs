@@ -220,6 +220,28 @@ public sealed class OracleCoordinatedMigrationTests : IAsyncLifetime
         Assert.Equal(OracleMigrator.ExpectedSchemaVersion, await DeployedVersionAsync());
     }
 
+    // A boot behind a session that holds a write on schema_version open, such as an operator's manual
+    // UPDATE, fails with an error that names the table instead of waiting with no end.
+    [Fact]
+    public async Task MigratingBehindAnUncommittedWriteOnSchemaVersion_FailsClearly_InsteadOfHanging()
+    {
+        await OracleTestDatabase.ResetUserAsync(Schema);
+        await OracleMigrator.MigrateAsync(MigrationConnectionString, Schema);
+        await using var operatorSession = new OracleConnection(MigrationConnectionString);
+        await operatorSession.OpenAsync();
+        await using var openWrite = operatorSession.BeginTransaction();
+        await ExecuteAsync(operatorSession, openWrite, $"UPDATE {Schema}.schema_version SET version = version");
+
+        var failure = await Assert.ThrowsAsync<OracleException>(
+            () => OracleMigrator.MigrateAsync(MigrationConnectionString, Schema).WaitAsync(TimeSpan.FromSeconds(90)));
+
+        Assert.Equal(20291, failure.Number);
+        Assert.Contains($"{Schema}.schema_version", failure.Message, StringComparison.Ordinal);
+        await openWrite.RollbackAsync();
+        await OracleMigrator.MigrateAsync(MigrationConnectionString, Schema);
+        Assert.Equal(OracleMigrator.ExpectedSchemaVersion, await DeployedVersionAsync());
+    }
+
     private static async Task ExecuteAsync(OracleConnection connection, OracleTransaction? transaction, string sql)
     {
         await using var command = connection.CreateCommand();
@@ -228,18 +250,24 @@ public sealed class OracleCoordinatedMigrationTests : IAsyncLifetime
         await command.ExecuteNonQueryAsync();
     }
 
-    // Polls until a session of the storm user waits on a row or table lock, so the step after it runs
-    // while the migrator is blocked. Gives up after 30 seconds and lets the test go on.
+    // Polls until a session of the storm user is waiting on a row or table lock now, so the step after it
+    // runs while the migrator is blocked. v$session keeps a session's last event after the wait ends, so
+    // the poll also requires state WAITING. Fails the test after 30 seconds.
     private static async Task WaitUntilAMigratorWaitsOnALockAsync()
     {
         await using var admin = new OracleConnection(OracleTestDatabase.SystemConnectionString);
         await admin.OpenAsync();
         await using var waiting = admin.CreateCommand();
         waiting.CommandText =
-            $"SELECT count(*) FROM v$session WHERE username = '{Schema.ToUpperInvariant()}' AND event LIKE 'enq: T%'";
+            $"SELECT count(*) FROM v$session WHERE username = '{Schema.ToUpperInvariant()}' " +
+            "AND state = 'WAITING' AND event LIKE 'enq: T%'";
         var deadline = DateTime.UtcNow.AddSeconds(30);
-        while (Convert.ToInt32(await waiting.ExecuteScalarAsync()) == 0 && DateTime.UtcNow < deadline)
+        while (Convert.ToInt32(await waiting.ExecuteScalarAsync()) == 0)
         {
+            if (DateTime.UtcNow >= deadline)
+            {
+                Assert.Fail("No migrator session waited on a lock within 30 seconds.");
+            }
             await Task.Delay(50);
         }
     }
