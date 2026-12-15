@@ -84,6 +84,15 @@ public sealed class RegressionTests
     public async Task ANodeKilledByTheFirstJobOfAClaim_StartsNoOtherJobOfIt()
         => Assert.Equal(AgentRunStatus.Completed, (await ReplayGreenAsync("regression-a-killed-node-starts-no-handler-of-its-claim")).Runs[3]!.Status);
 
+    /// <summary>
+    /// The fork slot of r1 appends its branch and its join, and its node is killed before the outcome write. An
+    /// execution cancel of the branch cancels it while it waits for the fork. The join must wait for the fork's retry
+    /// to commit, then run, so r1 ends instead of staying Running with nothing left to run.
+    /// </summary>
+    [Fact]
+    public async Task AJoinWhoseBranchesAreCancelledBeforeTheForkCommits_RunsAfterTheForkRetry()
+        => Assert.Equal(AgentRunStatus.Completed, (await ReplayGreenAsync("regression-a-join-waits-for-its-fork-after-every-branch-is-cancelled")).Runs[1]!.Status);
+
     private static async Task<SimResult> ReplayGreenAsync(string fixture)
     {
         var plan = AgentFaultPlan.FromJson(await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory, "Fixtures", fixture + ".json")));

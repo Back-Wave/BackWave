@@ -285,6 +285,34 @@ public sealed class AgentFanOutAndDelayTests
     }
 
     [Fact]
+    public async Task EveryBranchCancelledBeforeTheForkCommits_TheJoinWaitsForTheForkRetry_AndTheRunCompletes()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<SurveyAgent, SurveyState>(Survey);
+        await RunWithOutcomeAsync(host, "plan-worker");
+        var killed = await host.RunAttemptWithoutOutcomeAsync("killed-worker");
+
+        foreach (var name in new[] { "web", "docs", "broken" })
+        {
+            var branch = LineageIds.Branch(killed.Job.JobId, name);
+            Assert.Equal(JobState.AwaitingParent, (await host.Harness.Store.GetJobAsync(branch))!.State);
+            await host.Operator.ApplyControlAsync(new AgentControlRequest
+            {
+                Verb = ControlVerb.Cancel, Scope = AgentControlScope.Execution(branch), Actor = "operator", Reason = "incident",
+            });
+        }
+        await host.DrainAsync();
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Completed, run.Status);
+        Assert.Equal(
+            ["broken: skipped", "docs: skipped", "web: skipped"],
+            run.State.Deserialize(AgentTestJson.Default.SurveyState)!.Found);
+        var fork = (await host.Harness.Store.GetJobAsync(killed.Job.JobId))!;
+        Assert.Equal((JobState.Succeeded, 2), (fork.State, fork.Attempt));
+    }
+
+    [Fact]
     public async Task ABranchNodeThatContinues_FailsItsBranch()
     {
         var host = new AgentTestHost();
