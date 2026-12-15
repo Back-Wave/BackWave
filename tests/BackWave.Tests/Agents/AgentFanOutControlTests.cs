@@ -103,18 +103,61 @@ public sealed class AgentFanOutControlTests
         Assert.All(await host.SlotsAsync(runId), slot => Assert.True(slot.State.IsTerminal(), $"{slot.JobId} is {slot.State}"));
     }
 
+    [Theory]
+    [InlineData(ControlVerb.Disable, false)]
+    [InlineData(ControlVerb.Disable, true)]
+    [InlineData(ControlVerb.Quarantine, false)]
+    [InlineData(ControlVerb.Quarantine, true)]
+    public async Task AHoldOfEveryBranchOfTheWidestFanOut_StartsNoBranchNode_AndItsEndRunsEveryBranchAndTheJoin(ControlVerb verb, bool perBranch)
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<WideSurveyAgent, SurveyState>(new SurveyState("", []));
+        await RunToTheFanOutAsync(host);
+        var branches = (await host.Agents.GetRunAsync(runId))!.Pending.Where(p => p.Branch is not null).ToList();
+        Assert.Equal(NodeResult<SurveyState>.FanOut.MaxBranches, branches.Count);
+
+        var holds = new List<AgentControl>();
+        foreach (var scope in perBranch ? branches.Select(b => AgentControlScope.Execution(b.ExecutionId)) : [AgentControlScope.Run(runId)])
+        {
+            holds.Add(await host.Operator.ApplyControlAsync(Control(verb, scope)));
+        }
+        await host.DrainAsync();
+
+        Assert.Empty(host.Log.Runs);
+        var held = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal((AgentRunStatus.Waiting, WaitOf(verb)), (held.Status, held.Wait));
+
+        foreach (var hold in holds)
+        {
+            await EndAsync(host, verb, hold.ControlId);
+        }
+        await host.DrainAsync();
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Completed, run.Status);
+        Assert.Equal(branches.Select(b => b.Branch).Order(StringComparer.Ordinal), run.State.Deserialize(AgentTestJson.Default.SurveyState)!.Found);
+        Assert.Equal(branches.Count, host.Log.Runs.Count(r => r.Node == "Search"));
+        Assert.Single(host.Log.Runs, r => r.Node == "Merge");
+    }
+
     /// <summary>Starts a survey run and runs its start node and the slot that appends its branches.</summary>
     private static async Task<Guid> ForkAsync(AgentTestHost host)
     {
         var runId = await host.Agents.StartAsync<SurveyAgent, SurveyState>(new SurveyState("", []));
+        await RunToTheFanOutAsync(host);
+        Assert.Equal(EveryBranch, (await host.Agents.GetRunAsync(runId))!.Pending.Select(p => p.Branch).OfType<string>().Order(StringComparer.Ordinal));
+        return runId;
+    }
+
+    /// <summary>Runs the start node of the run just started and the slot that appends its branches.</summary>
+    private static async Task RunToTheFanOutAsync(AgentTestHost host)
+    {
         foreach (var _ in new[] { "Plan", "fork" })
         {
             var attempt = await host.RunAttemptWithoutOutcomeAsync("w1");
             await host.Harness.Store.ReportOutcomeAsync(
                 attempt.Job.JobId, attempt.WorkerId, attempt.Job.Attempt, new JobOutcome.Success(), host.Harness.Now, output: attempt.Output);
         }
-        Assert.Equal(EveryBranch, (await host.Agents.GetRunAsync(runId))!.Pending.Select(p => p.Branch).OfType<string>().Order(StringComparer.Ordinal));
-        return runId;
     }
 
     private static AgentWait WaitOf(ControlVerb verb)

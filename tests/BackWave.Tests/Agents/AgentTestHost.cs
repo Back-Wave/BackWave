@@ -46,6 +46,7 @@ internal sealed class AgentTestHost
                 .Add<MisroutedFanOutAgent>(o => Configure<MisroutedFanOutAgent>(o.Json(AgentTestJson.Default)))
                 .Add<InvalidResultAgent>(o => Configure<InvalidResultAgent>(o.Json(AgentTestJson.Default)))
                 .Add<SurveyAgent>(o => Configure<SurveyAgent>(o.Json(AgentTestJson.Default)))
+                .Add<WideSurveyAgent>(o => Configure<WideSurveyAgent>(o.Json(AgentTestJson.Default)))
                 .Add<WanderingSurveyAgent>(o => Configure<WanderingSurveyAgent>(o.Json(AgentTestJson.Default)))
                 .Add<SleeperAgent>(o => Configure<SleeperAgent>(o.Json(AgentTestJson.Default)))
                 .Add<SecondThoughtsAgent>(o => Configure<SecondThoughtsAgent>(o.Json(AgentTestJson.Default)))
