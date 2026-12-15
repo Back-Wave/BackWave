@@ -6,9 +6,9 @@
 -- objects are created in order (the sequence a column default reads must exist before the table). Oracle
 -- has no CREATE ... IF NOT EXISTS below 23ai and the 19c floor forbids it, so each object is created
 -- through the local ddl() procedure, which swallows the "already there" errors (ORA-00955 name in use,
--- ORA-01430 column exists, ORA-00001 unique row, and the constraint-exists codes). This makes the script
--- idempotent AND concurrency-safe: when a fleet cold-boots, Oracle serializes DDL on each object inside the
--- database, so the loser of every race gets ORA-00955 and no-ops. No application lock is needed.
+-- ORA-01430 column exists, and the constraint-exists codes). This makes the script idempotent AND
+-- concurrency-safe: when a fleet cold-boots, Oracle serializes DDL on each object inside the database, so
+-- the loser of every race gets ORA-00955 and no-ops. The version seed alone takes a table lock (see below).
 --
 -- Oracle notes that shape the mapping:
 --   * READ COMMITTED already gives non-blocking MVCC reads (readers never block writers), so no database
@@ -25,7 +25,7 @@
 --     also index rows outside the old filter. Function-based partial equivalents are a future optimization.
 
 DECLARE
-    -- Runs one DDL/DML statement and ignores the "object/row already exists" family, so re-running the
+    -- Runs one DDL statement and ignores the "object already exists" family, so re-running the
     -- script - or two fleet nodes running it at once - converges instead of failing.
     PROCEDURE ddl(statement IN VARCHAR2) IS
     BEGIN
@@ -34,8 +34,8 @@ DECLARE
         WHEN OTHERS THEN
             -- -955 name already used, -1430 column exists, -957 duplicate column name,
             -- -2260/-2261/-2264/-2275 constraint/PK already there, -1442/-1451 nullability already set,
-            -- -1408 index column list already indexed, -1 unique row already present (version seed).
-            IF SQLCODE NOT IN (-955, -1430, -957, -2260, -2261, -2264, -2275, -1442, -1451, -1408, -1) THEN
+            -- -1408 index column list already indexed.
+            IF SQLCODE NOT IN (-955, -1430, -957, -2260, -2261, -2264, -2275, -1442, -1451, -1408) THEN
                 RAISE;
             END IF;
     END;
@@ -241,8 +241,14 @@ BEGIN
         PRIMARY KEY (workflow_id, parent_id, child_id)
     )}');
 
-    -- Seed the schema version. The PK on `version` makes a concurrent second insert an ORA-00001 that
-    -- ddl() swallows, so a fleet cold-boot lands exactly one row.
-    ddl(q'{INSERT INTO backwave.schema_version (version)
-        SELECT 1 FROM dual WHERE NOT EXISTS (SELECT 1 FROM backwave.schema_version)}');
+    -- Seed the schema version, leaving exactly one row. The PK on `version` alone cannot keep a second row
+    -- out, because later versions stamp by UPDATE: an INSERT that read an empty table can wait out another
+    -- node's seed and v2 stamp, find key 1 free again, and add a row that fails every later stamp with
+    -- ORA-00001. The table lock makes the check and the insert one step. It is held until this block
+    -- commits, and a later stamp waits for it. The DELETE removes a second row an earlier build left.
+    EXECUTE IMMEDIATE q'{LOCK TABLE backwave.schema_version IN EXCLUSIVE MODE}';
+    EXECUTE IMMEDIATE q'{DELETE FROM backwave.schema_version
+        WHERE version < (SELECT MAX(version) FROM backwave.schema_version)}';
+    EXECUTE IMMEDIATE q'{INSERT INTO backwave.schema_version (version)
+        SELECT 1 FROM dual WHERE NOT EXISTS (SELECT 1 FROM backwave.schema_version)}';
 END;

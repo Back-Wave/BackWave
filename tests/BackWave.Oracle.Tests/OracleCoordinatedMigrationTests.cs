@@ -14,10 +14,10 @@ namespace BackWave.Oracle.Tests;
 ///
 /// Note on the negative control: the Postgres and SQL Server suites also run a coordinate:false control
 /// that reproduces the first-boot DDL race their coordination lock exists to serialize away. Oracle takes
-/// no such lock - the schema script is idempotent and concurrency-safe by construction (guarded object DDL
-/// plus Oracle serializing DDL on each object inside the database). There is no race to reproduce, so
-/// instead of a control that could never fire, the third test asserts the Oracle-true outcome: even with
-/// coordinate:false the same first-boot storm converges cleanly.
+/// no such lock - the schema script is idempotent and concurrency-safe by construction (guarded object DDL,
+/// Oracle serializing DDL on each object inside the database, and the version seed under a lock on its own
+/// table). There is no migration-wide race to reproduce, so instead of a control that could never fire, the
+/// storm test asserts the Oracle-true outcome: even with coordinate:false the first-boot storm converges.
 /// </summary>
 [Collection("oracle")]
 public sealed class OracleCoordinatedMigrationTests : IAsyncLifetime

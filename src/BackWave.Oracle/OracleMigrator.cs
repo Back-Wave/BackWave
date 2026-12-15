@@ -10,10 +10,10 @@ namespace BackWave.Oracle;
 /// Creates and upgrades the BackWave Oracle schema by running the adapter's versioned schema scripts.
 /// The scripts are idempotent, so running them more than once is safe. This is the same work the adapter
 /// does when auto-migration is enabled; call it directly from a deployment pipeline when you prefer to
-/// control schema changes yourself. When a whole fleet cold-boots with auto-migrate on, no database lock
-/// is needed: every object is created through a guarded block that swallows the duplicate-object and
-/// duplicate-key races, and Oracle serializes DDL on each object inside the database, so concurrent
-/// migrators converge on the same schema.
+/// control schema changes yourself. When a whole fleet cold-boots with auto-migrate on, no migration-wide
+/// lock is needed: every object is created through a guarded block that swallows the duplicate-object
+/// races, Oracle serializes DDL on each object inside the database, and the version row is seeded under a
+/// brief lock on its own table, so concurrent migrators converge on the same schema.
 /// </summary>
 public static class OracleMigrator
 {
@@ -54,9 +54,9 @@ public static class OracleMigrator
     /// <param name="coordinate">
     /// When <see langword="true"/> (the default), a cold-booting fleet rides out the transient connection
     /// faults of a first-boot handshake storm and the deadlocks (ORA-00060, ORA-04020) of nodes that create
-    /// the same object at once, with a bounded retry. The Oracle schema script is idempotent, so no database
-    /// lock is taken either way. Setting it to <see langword="false"/> runs the script once with no retry;
-    /// it is safe when the deployment already serializes migration itself.
+    /// the same object at once, with a bounded retry. The Oracle schema script is idempotent, so no
+    /// migration-wide lock is taken either way. Setting it to <see langword="false"/> runs the script once
+    /// with no retry; it is safe when the deployment already serializes migration itself.
     /// </param>
     /// <param name="cancellationToken">Token to cancel the migration.</param>
     /// <returns>A task that completes once every script has run.</returns>
