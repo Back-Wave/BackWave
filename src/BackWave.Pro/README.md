@@ -57,7 +57,9 @@ builder.Services.UseAgents(agents => agents
     .UseGovernance(g => g
         .Effect<IssueRefund, RefundReceipt, RefundHandler>()
         .Policy<IssueRefund>("refund-approval", r => r.Effect.Amount <= 50m || r.Approver is not null
-            ? PolicyDecision.Allow : PolicyDecision.RequireApproval("over 50"))));
+            ? PolicyDecision.Allow : PolicyDecision.RequireApproval("over 50"))
+        // No one approves a refund on a run they started.
+        .CheckApprover((r, _) => ValueTask.FromResult(r.Approver != r.Principal))));
 ```
 
 Limits of the prerelease:
