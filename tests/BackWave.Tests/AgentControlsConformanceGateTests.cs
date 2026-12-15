@@ -30,6 +30,8 @@ public sealed class AgentControlsConformanceGateTests
         DropsTheChildRun,
         IgnoresTheChildRunInTheContent,
         AcceptsTheChildRunOfAnyScope,
+        MatchesTheChildRunWithPlainEquality,
+        ConflictsOnTheChildRunWithPlainInequality,
     }
 
     private static readonly Dictionary<string, Func<ConformanceSuite, Task>> Clauses = new()
@@ -59,6 +61,8 @@ public sealed class AgentControlsConformanceGateTests
         { Fault.DropsTheChildRun, "child run" },
         { Fault.IgnoresTheChildRunInTheContent, "child run" },
         { Fault.AcceptsTheChildRunOfAnyScope, "child run" },
+        { Fault.MatchesTheChildRunWithPlainEquality, "repeat" },
+        { Fault.ConflictsOnTheChildRunWithPlainInequality, "child run" },
     };
 
     public static TheoryData<string> EveryClause => [.. Clauses.Keys];
@@ -163,6 +167,14 @@ public sealed class AgentControlsConformanceGateTests
                     return await memory.ApplyControlAsync(
                         control with { ChildRunId = fault == Fault.DropsTheChildRun ? null : stored?.ChildRunId ?? control.ChildRunId }, job, now, transaction,
                         cancellationToken);
+                case Fault.MatchesTheChildRunWithPlainEquality:
+                    var matched = await memory.ApplyControlAsync(control, job, now, transaction, cancellationToken);
+                    return matched == ControlApplyResult.AlreadyPresent && control.ChildRunId is null
+                        ? ControlApplyResult.Conflict
+                        : matched;
+                case Fault.ConflictsOnTheChildRunWithPlainInequality
+                    when await memory.GetControlAsync(control.ControlId, cancellationToken) is { } row && (row.ChildRunId is null || control.ChildRunId is null):
+                    return await memory.ApplyControlAsync(control with { ChildRunId = row.ChildRunId }, job, now, transaction, cancellationToken);
                 case Fault.AcceptsTheChildRunOfAnyScope when control is not { ScopeKind: ControlScopeKind.Level, ScopeKey: "execution" }:
                     return await memory.ApplyControlAsync(control with { ChildRunId = null }, job, now, transaction, cancellationToken);
                 case Fault.RacesTheEpoch:
