@@ -133,6 +133,75 @@ public sealed class PostgresWorkflowPruneTests
         Assert.Equal([live], await TakenKeyRunsAsync());
     }
 
+    [Fact]
+    public async Task A_run_segment_an_older_node_deleted_with_no_run_budget_loses_its_closed_reservations_at_the_next_sweep()
+    {
+        var store = await PostgresTestDatabase.CreateFreshStoreAsync();
+        var (gone, live) = (Guid.NewGuid(), Guid.NewGuid());
+        var shared = new NewBudget { BudgetKey = "prune-closed-shared", Mode = BudgetMode.Hard, Unit = "tokens", Limit = 100 };
+        var reservations = new Dictionary<Guid, Guid>();
+        foreach (var run in new[] { gone, live })
+        {
+            var member = new NewJob(Guid.NewGuid(), "prune-test", "{}"u8.ToArray(), $"prune-{run:N}", T0);
+            Assert.Equal(WorkflowEnqueueResult.Ok, await store.StartRunAsync(
+                new WorkflowDefinition { WorkflowId = run, Members = [member] },
+                T0, new byte[StateBlobAddress.Length], "state"u8.ToArray(), [new RunAttribute(RunAttribute.RunKey, run.ToString("D"))]));
+            var slot = Assert.Single(await store.ClaimAsync(new ClaimRequest("w1", [member.Queue], 1, TimeSpan.FromMinutes(5), T0)));
+            var reservation = new BudgetReservation
+            {
+                ReservationId = Guid.NewGuid(),
+                WorkflowId = run,
+                JobId = slot.JobId,
+                Attempt = slot.Attempt,
+                Bound = 10,
+                Lines = [shared],
+            };
+            Assert.IsType<BudgetReserveResult.Reserved>(await store.ReserveAsync(reservation, T0));
+            Assert.Equal(BudgetCloseResult.Closed, await store.SettleAsync(reservation.ReservationId, 3));
+            reservations[run] = reservation.ReservationId;
+        }
+
+        // A node on the previous schema version deletes the segment's jobs and then its empty workflow row, and
+        // knows nothing of the Agents tables.
+        await using (var connection = new NpgsqlConnection(PostgresTestDatabase.ConnectionString))
+        {
+            await connection.OpenAsync();
+            await using var oldSweep = new NpgsqlCommand(
+                "DELETE FROM backwave.jobs WHERE workflow_id = @gone; DELETE FROM backwave.workflows WHERE workflow_id = @gone", connection);
+            oldSweep.Parameters.AddWithValue("gone", gone);
+            await oldSweep.ExecuteNonQueryAsync();
+        }
+
+        await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0, 32);
+
+        Assert.Equal([live], await ReservationSegmentsAsync());
+        Assert.Equal(BudgetCloseResult.NotFound, await store.SettleAsync(reservations[gone], 1));
+        Assert.Equal(BudgetCloseResult.AlreadyClosed, await store.SettleAsync(reservations[live], 1));
+        var budget = Assert.Single(await store.GetBudgetsAsync([shared.BudgetKey]));
+        Assert.Equal((6L, 0L), (budget.Consumed, budget.Reserved));
+    }
+
+    private static async Task<List<Guid>> ReservationSegmentsAsync()
+    {
+        await using var connection = new NpgsqlConnection(PostgresTestDatabase.ConnectionString);
+        await connection.OpenAsync();
+        await using var read = new NpgsqlCommand(
+            """
+            SELECT r.workflow_id FROM backwave.agent_budget_reservations r
+            UNION
+            SELECT r.workflow_id FROM backwave.agent_budget_reservation_lines l
+            JOIN backwave.agent_budget_reservations r ON r.reservation_id = l.reservation_id
+            """,
+            connection);
+        var segments = new List<Guid>();
+        await using var reader = await read.ExecuteReaderAsync();
+        while (await reader.ReadAsync())
+        {
+            segments.Add(reader.GetGuid(0));
+        }
+        return segments;
+    }
+
     private static async Task<List<Guid>> TakenKeyRunsAsync()
     {
         await using var connection = new NpgsqlConnection(PostgresTestDatabase.ConnectionString);
