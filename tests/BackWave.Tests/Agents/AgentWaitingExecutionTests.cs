@@ -54,6 +54,58 @@ public sealed class AgentWaitingExecutionTests
         Assert.Equal(AgentRunStatus.Cancelled, (await RunAsync(host, runId)).Status);
     }
 
+    [Theory]
+    [InlineData(ControlVerb.Cancel)]
+    [InlineData(ControlVerb.Disable)]
+    [InlineData(ControlVerb.Quarantine)]
+    [InlineData(ControlVerb.Revoke)]
+    public async Task TheExecutionASignalWaitNamed_StillTakesAControl_AfterTheWaitHeldAgainForTwoDeniedSignals(ControlVerb verb)
+    {
+        var trustMallory = false;
+        var host = new AgentTestHost(
+            gates: AgentTestHost.AllowEverything,
+            checkSignal: (request, _) => ValueTask.FromResult(request.Sender == "alice" || (request.Sender == "mallory" && trustMallory)));
+        var runId = await host.Agents.StartAsync<RerunAgent, RerunState>(new RerunState(0, Wait: true));
+        await host.DrainAsync();
+        var named = (await RunAsync(host, runId)).Wait!.ExecutionId!.Value;
+        foreach (var dedupe in new[] { "m1", "m2" })
+        {
+            trustMallory = true;
+            Assert.Equal(AgentSignalResult.Posted, await host.Agents.SignalAsync(runId, new Approve(true, "mallory"), dedupe, sender: "mallory"));
+            trustMallory = false;
+            await host.DrainAsync();
+        }
+        var waiting = await RunAsync(host, runId);
+        Assert.Equal(AgentWaitReason.Signal, waiting.Wait?.Reason);
+        Assert.NotEqual(named, waiting.Wait!.ExecutionId);
+
+        await host.Operator.ApplyControlAsync(new AgentControlRequest
+        {
+            Verb = verb, Scope = AgentControlScope.Execution(named), Actor = "alice", Reason = "incident",
+        });
+        await host.DrainAsync();
+
+        var run = await RunAsync(host, runId);
+        switch (verb)
+        {
+            case ControlVerb.Cancel:
+                Assert.Equal(AgentRunStatus.Cancelled, run.Status);
+                break;
+            case ControlVerb.Disable:
+                Assert.Equal((AgentRunStatus.Waiting, AgentWaitReason.Paused), (run.Status, run.Wait?.Reason));
+                break;
+            case ControlVerb.Quarantine:
+                Assert.Equal((AgentRunStatus.Waiting, AgentWaitReason.Quarantined), (run.Status, run.Wait?.Reason));
+                break;
+            case ControlVerb.Revoke:
+                var woken = run.Wait!.ExecutionId!.Value;
+                await host.Agents.SignalAsync(runId, new Approve(true, "alice"), "a", sender: "alice");
+                await host.DrainAsync();
+                Assert.Contains(RerunAgent.RevokedNote(woken, [AgentControlRules.Every]), host.Log.Notes);
+                break;
+        }
+    }
+
     [Fact]
     public async Task ARunThatWaitsForAChild_NamesTheExecutionThatWaits_AsPendingListsIt()
     {
