@@ -54,30 +54,36 @@ public sealed class AgentWaitingExecutionTests
         Assert.Equal(AgentRunStatus.Cancelled, (await RunAsync(host, runId)).Status);
     }
 
-    [Theory]
-    [InlineData(ControlVerb.Cancel)]
-    [InlineData(ControlVerb.Disable)]
-    [InlineData(ControlVerb.Quarantine)]
-    [InlineData(ControlVerb.Revoke)]
-    public async Task TheExecutionASignalWaitNamed_StillTakesAControl_AfterTheWaitHeldAgainForTwoDeniedSignals(ControlVerb verb)
+    public static TheoryData<WaitPath, ControlVerb> PathsAndVerbs()
     {
-        var trustMallory = false;
-        var host = new AgentTestHost(
-            gates: AgentTestHost.AllowEverything,
-            checkSignal: (request, _) => ValueTask.FromResult(request.Sender == "alice" || (request.Sender == "mallory" && trustMallory)));
-        var runId = await host.Agents.StartAsync<RerunAgent, RerunState>(new RerunState(0, Wait: true));
-        await host.DrainAsync();
-        var named = (await RunAsync(host, runId)).Wait!.ExecutionId!.Value;
-        foreach (var dedupe in new[] { "m1", "m2" })
+        var rows = new TheoryData<WaitPath, ControlVerb>();
+        foreach (var path in Enum.GetValues<WaitPath>())
         {
-            trustMallory = true;
-            Assert.Equal(AgentSignalResult.Posted, await host.Agents.SignalAsync(runId, new Approve(true, "mallory"), dedupe, sender: "mallory"));
-            trustMallory = false;
-            await host.DrainAsync();
+            foreach (var verb in new[] { ControlVerb.Cancel, ControlVerb.Disable, ControlVerb.Quarantine, ControlVerb.Revoke })
+            {
+                rows.Add(path, verb);
+            }
         }
-        var waiting = await RunAsync(host, runId);
-        Assert.Equal(AgentWaitReason.Signal, waiting.Wait?.Reason);
-        Assert.NotEqual(named, waiting.Wait!.ExecutionId);
+        return rows;
+    }
+
+    public static TheoryData<WaitPath, ControlVerb> PathsPastANodeAndVerbs()
+    {
+        var rows = new TheoryData<WaitPath, ControlVerb>();
+        foreach (var path in Enum.GetValues<WaitPath>().Where(p => p.ToString().StartsWith("Signal", StringComparison.Ordinal)))
+        {
+            rows.Add(path, ControlVerb.Cancel);
+            rows.Add(path, ControlVerb.Revoke);
+        }
+        rows.Add(WaitPath.ChildWokenByADrainWhilePausedThenHeld, ControlVerb.Revoke);
+        return rows;
+    }
+
+    [Theory]
+    [MemberData(nameof(PathsAndVerbs))]
+    public async Task TheExecutionAWaitNamed_TakesEveryControl_ForAsLongAsTheWaitLasts(WaitPath path, ControlVerb verb)
+    {
+        var (host, runId, named) = await WaitAlongAsync(path);
 
         await host.Operator.ApplyControlAsync(new AgentControlRequest
         {
@@ -98,11 +104,142 @@ public sealed class AgentWaitingExecutionTests
                 Assert.Equal((AgentRunStatus.Waiting, AgentWaitReason.Quarantined), (run.Status, run.Wait?.Reason));
                 break;
             case ControlVerb.Revoke:
-                var woken = run.Wait!.ExecutionId!.Value;
-                await host.Agents.SignalAsync(runId, new Approve(true, "alice"), "a", sender: "alice");
-                await host.DrainAsync();
-                Assert.Contains(RerunAgent.RevokedNote(woken, [AgentControlRules.Every]), host.Log.Notes);
+                Assert.Equal([AgentControlRules.Every], (await host.Operator.ExplainAsync(runId))!.Revoked);
                 break;
+        }
+        Assert.Empty(host.Ledger.Calls);
+    }
+
+    [Theory]
+    [MemberData(nameof(PathsPastANodeAndVerbs))]
+    public async Task TheNodeThatStartedTheWait_TakesNoCancelOrRevoke_OnceTheWaitHeld(WaitPath path, ControlVerb verb)
+    {
+        var (host, runId, _) = await WaitAlongAsync(path);
+        var waitingFor = (await RunAsync(host, runId)).Wait;
+        var started = (await RunAsync(host, runId)).History[^1].ExecutionId;
+
+        await host.Operator.ApplyControlAsync(new AgentControlRequest
+        {
+            Verb = verb, Scope = AgentControlScope.Execution(started), Actor = "alice", Reason = "incident",
+        });
+        await host.DrainAsync();
+
+        var decision = (await host.Operator.ExplainAsync(runId))!;
+        Assert.Equal((AgentControlMode.Proceed, 0), (decision.Mode, decision.Revoked.Count));
+        var run = await RunAsync(host, runId);
+        Assert.Equal((AgentRunStatus.Waiting, waitingFor), (run.Status, run.Wait));
+    }
+
+    /// <summary>
+    /// Starts a run that waits along <paramref name="path"/>: it reads the execution the wait names at its start,
+    /// then drives the wait until a later slot waits in the same wait.
+    /// </summary>
+    private static async Task<(AgentTestHost Host, Guid RunId, Guid Named)> WaitAlongAsync(WaitPath path)
+    {
+        var senders = new Senders();
+        var host = new AgentTestHost(
+            gates: AgentTestHost.AllowEverything,
+            checkSignal: senders.CheckAsync,
+            governance: path == WaitPath.ApprovalWokenByADrainWhilePausedThenHeld ? (Action<GovernanceBuilder>)(g => Approvals(g)) : null,
+            agentOptions: path == WaitPath.SignalPausedThenHeldInALaterSegment ? (Action<Type, AgentOptions>)((_, o) => o.Limits(l => l.NodesPerSegment = 1)) : null);
+        var runId = path switch
+        {
+            WaitPath.ChildWokenByADrainWhilePausedThenHeld => await host.Agents.StartAsync<GuardianAgent, GuardianState>(new GuardianState("wait")),
+            WaitPath.ApprovalWokenByADrainWhilePausedThenHeld => await host.Agents.StartAsync<RefundAgent, RefundState>(new RefundState("order-7", 500m)),
+            _ => await host.Agents.StartAsync<RerunAgent, RerunState>(new RerunState(0, Wait: true)),
+        };
+        await host.DrainAsync();
+        var named = (await RunAsync(host, runId)).Wait!.ExecutionId!.Value;
+        var reason = (await RunAsync(host, runId)).Wait!.Reason;
+
+        switch (path)
+        {
+            case WaitPath.SignalHeldForTwoDeniedSignals:
+                await PostAsync(host, senders, runId, "m1");
+                await host.DrainAsync();
+                await PostAsync(host, senders, runId, "m2");
+                await host.DrainAsync();
+                break;
+            case WaitPath.SignalPausedAtTheWakeThenHeld or WaitPath.SignalPausedThenHeldInALaterSegment:
+                var disable = await ApplyAsync(host, ControlVerb.Disable, runId);
+                await PostAsync(host, senders, runId, "m1");
+                await host.DrainAsync();
+                Assert.Equal(AgentWaitReason.Paused, (await RunAsync(host, runId)).Wait?.Reason);
+                await host.Operator.EndControlAsync(disable, "alice");
+                await host.DrainAsync();
+                break;
+            case WaitPath.SignalPausedTwiceThenHeld:
+                var first = await ApplyAsync(host, ControlVerb.Disable, runId);
+                var second = await ApplyAsync(host, ControlVerb.Quarantine, runId);
+                await PostAsync(host, senders, runId, "m1");
+                await host.DrainAsync();
+                await host.Operator.EndControlAsync(second, "alice");
+                await host.DrainAsync();
+                Assert.Equal(AgentWaitReason.Paused, (await RunAsync(host, runId)).Wait?.Reason);
+                await host.Operator.EndControlAsync(first, "alice");
+                await host.DrainAsync();
+                break;
+            case WaitPath.SignalPausedDuringTheSenderCheckThenHeld:
+                Guid? during = null;
+                senders.OnFirstCheck = async () => during = await ApplyAsync(host, ControlVerb.Disable, runId);
+                await PostAsync(host, senders, runId, "m1");
+                await host.DrainAsync();
+                Assert.Equal(AgentWaitReason.Paused, (await RunAsync(host, runId)).Wait?.Reason);
+                await host.Operator.EndControlAsync(during!.Value, "alice");
+                await host.DrainAsync();
+                break;
+            default:
+                var held = await ApplyAsync(host, ControlVerb.Disable, runId);
+                var drain = await ApplyAsync(host, ControlVerb.Drain, runId);
+                await host.DrainAsync();
+                Assert.Equal(AgentWaitReason.Paused, (await RunAsync(host, runId)).Wait?.Reason);
+                await host.Operator.EndControlAsync(drain, "alice");
+                await host.Operator.EndControlAsync(held, "alice");
+                await host.DrainAsync();
+                break;
+        }
+
+        var waiting = await RunAsync(host, runId);
+        Assert.Equal((AgentRunStatus.Waiting, reason), (waiting.Status, waiting.Wait?.Reason));
+        Assert.NotEqual(named, waiting.Wait!.ExecutionId);
+        return (host, runId, named);
+    }
+
+    private static async Task PostAsync(AgentTestHost host, Senders senders, Guid runId, string dedupe)
+    {
+        senders.Posting = true;
+        Assert.Equal(AgentSignalResult.Posted, await host.Agents.SignalAsync(runId, new Approve(true, "mallory"), dedupe, sender: "mallory"));
+        senders.Posting = false;
+    }
+
+    private static async Task<Guid> ApplyAsync(AgentTestHost host, ControlVerb verb, Guid runId)
+        => (await host.Operator.ApplyControlAsync(new AgentControlRequest
+        {
+            Verb = verb, Scope = AgentControlScope.Run(runId), Actor = "alice", Reason = "incident",
+        })).ControlId;
+
+    /// <summary>
+    /// A sender check that lets mallory post, then denies her at the waiting slot, and runs a hook in its first
+    /// check there.
+    /// </summary>
+    private sealed class Senders
+    {
+        public bool Posting { get; set; }
+
+        public Func<Task>? OnFirstCheck { get; set; }
+
+        public async ValueTask<bool> CheckAsync(AgentSignalRequest request, CancellationToken cancellationToken)
+        {
+            if (Posting)
+            {
+                return true;
+            }
+            if (OnFirstCheck is { } hook)
+            {
+                OnFirstCheck = null;
+                await hook();
+            }
+            return request.Sender == "alice";
         }
     }
 
@@ -117,4 +254,17 @@ public sealed class AgentWaitingExecutionTests
         Assert.Equal(AgentWaitReason.Child, waiting.Wait?.Reason);
         Assert.Equal(Assert.Single(waiting.Pending).ExecutionId, waiting.Wait!.ExecutionId);
     }
+}
+
+/// <summary>How a slot that carries a wait hands the wait on to the slot after it, before a client applies a control.</summary>
+public enum WaitPath
+{
+    SignalHeldForTwoDeniedSignals,
+    SignalPausedAtTheWakeThenHeld,
+    SignalPausedTwiceThenHeld,
+    SignalPausedDuringTheSenderCheckThenHeld,
+    SignalPausedThenHeldInALaterSegment,
+    SignalWokenByADrainWhilePausedThenHeld,
+    ChildWokenByADrainWhilePausedThenHeld,
+    ApprovalWokenByADrainWhilePausedThenHeld,
 }
