@@ -81,16 +81,16 @@ internal static class AgentEndpoints
             ApplyAsync(op, verb, AgentControlScope.Attribute("tenant", tenant), reason, capability, actor))
             .WithSummary("Apply a control to every run started with tenant={tenant}: Cancel, Quarantine, Disable, Drain, or Revoke. It also refuses new starts for that tenant.");
 
+        agents.MapPost("/executions/{executionId:guid}/controls/{verb}", (AgentOperator op, Guid executionId, ControlVerb verb, string reason = DefaultReason, string? capability = null) =>
+            ApplyAsync(op, verb, AgentControlScope.Execution(executionId), reason, capability, actor))
+            .WithSummary("Apply a control to one node execution, such as the wait.executionId of a run that waits: Cancel, Quarantine, Disable, Drain, or Revoke.");
+
         agents.MapGet("/controls", async (AgentOperator op) => Results.Json(await op.ListControlsAsync(), Json))
             .WithSummary("List the active controls.");
 
-        agents.MapPost("/controls/{controlId:guid}/lift", async (AgentOperator op, Guid controlId) =>
-            Results.Json(new { result = await op.LiftControlAsync(controlId, actor) }, Json))
-            .WithSummary("Lift a Disable, a Drain, or a Cancel. A lifted Disable resumes the runs it paused.");
-
-        agents.MapPost("/controls/{controlId:guid}/release", async (AgentOperator op, Guid controlId) =>
-            Results.Json(new { result = await op.ReleaseQuarantineAsync(controlId, actor) }, Json))
-            .WithSummary("Release a Quarantine. The runs it froze resume.");
+        agents.MapPost("/controls/{controlId:guid}/end", async (AgentOperator op, Guid controlId) =>
+            Results.Json(new { result = await op.EndControlAsync(controlId, actor) }, Json))
+            .WithSummary("End a control: lift a Disable, a Drain, or a Cancel, or release a Quarantine. The runs it held resume. A Revoke never ends.");
 
         agents.MapGet("/runs/{runId:guid}/explain", async (AgentOperator op, Guid runId) =>
             await op.ExplainAsync(runId) is { } decision ? Results.Json(decision, Json) : Results.NotFound())

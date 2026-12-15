@@ -1,6 +1,5 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using BackWave.Operations;
 using BackWave.Pro.Agents;
 using BackWave.Storage;
 
@@ -36,7 +35,6 @@ internal static class SampleAgents
                     .Spend<IssueRefund, RefundReceipt>(RefundPolicy.Unit, refund => RefundPolicy.Cents(refund.Amount))
                     .CheckApprover((request, _) => ValueTask.FromResult(RefundPolicy.MayApprove(request))));
         });
-        services.AddSingleton(sp => sp.GetRequiredService<BackWaveOperator>().Agents(sp));
         return services;
     }
 

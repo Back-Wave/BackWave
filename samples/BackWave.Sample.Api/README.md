@@ -229,7 +229,7 @@ until_status $RUN Completed
 curl -s "$B/agents/runs/$RUN" | jq -c '.state.outcome'               # "refund denied: bob rejected it: voucher sent"
 ```
 
-Apply and lift the controls on a run that waits for its approval (the verb is `Cancel`,
+Apply and end the controls on a run that waits for its approval (the verb is `Cancel`,
 `Quarantine`, `Disable`, `Drain`, or `Revoke`):
 
 ```bash
@@ -240,12 +240,12 @@ until_status $RUN Waiting
 CID=$(curl -s -X POST "$B/agents/tenants/acme/controls/Disable?reason=incident" | jq -r .controlId)
 curl -s -w ' %{http_code}\n' -X POST "$B/agents/order-follow-up?orderId=ORD-1004&amount=10"   # 409
 curl -s "$B/agents/runs/$RUN/explain"; echo                         # what holds the run, and why
-curl -s -X POST "$B/agents/controls/$CID/lift"; echo                # enable the tenant again
+curl -s -X POST "$B/agents/controls/$CID/end"; echo                 # enable the tenant again
 
-# Quarantine the run, then release it. A quarantine is never lifted, only released.
+# Quarantine the run, then end it: ending a quarantine releases it.
 CID=$(curl -s -X POST "$B/agents/runs/$RUN/controls/Quarantine?reason=check" | jq -r .controlId)
 curl -s "$B/agents/runs/$RUN/explain"; echo
-curl -s -X POST "$B/agents/controls/$CID/release"; echo
+curl -s -X POST "$B/agents/controls/$CID/end"; echo
 
 # Revoke the refund capability while the run waits: an approval after it is still denied,
 # because the policies and controls run again before the refund dispatches.
@@ -255,10 +255,11 @@ curl -s -X POST "$B/agents/runs/$RUN/approve?approver=bob&actionHash=$HASH"; ech
 until_status $RUN Completed
 curl -s "$B/agents/runs/$RUN" | jq -c '.state.outcome'               # "refund denied: Capability ... is revoked"
 
-# Cancel a run.
+# Cancel the wait by the execution that waits: the refund never goes out, and the run ends.
 RUN=$(curl -s -X POST "$B/agents/order-follow-up?orderId=ORD-1005&amount=120" | jq -r .runId)
 until_status $RUN Waiting
-curl -s -X POST "$B/agents/runs/$RUN/controls/Cancel?reason=order%20returned"; echo
+EXEC=$(curl -s "$B/agents/runs/$RUN" | jq -r .wait.executionId)    # the execution that waits for the approval
+curl -s -X POST "$B/agents/executions/$EXEC/controls/Cancel?reason=order%20returned"; echo
 until_status $RUN Cancelled
 curl -s "$B/agents/audit?runId=$RUN" | jq -c '.[].record | {kind, decision, reasonCode}'
 ```
@@ -274,11 +275,12 @@ All `/agents` endpoints:
 - `POST /agents/runs/{runId}/approve?actionHash=&approver=` and
   `POST /agents/runs/{runId}/reject?actionHash=&approver=&reason=` answer the refund the run waits
   on. `actionHash` is required, and comes from `.wait.approval.actionHash` of the run.
-- `POST /agents/runs/{runId}/controls/{verb}` and `POST /agents/tenants/{tenant}/controls/{verb}`
-  apply a control (`?reason=`, and `?capability=` for a Revoke). `GET /agents/controls` lists the
-  active ones.
-- `POST /agents/controls/{controlId}/lift` lifts a Disable, a Drain, or a Cancel.
-  `POST /agents/controls/{controlId}/release` releases a Quarantine.
+- `POST /agents/runs/{runId}/controls/{verb}`, `POST /agents/tenants/{tenant}/controls/{verb}`, and
+  `POST /agents/executions/{executionId}/controls/{verb}` apply a control (`?reason=`, and
+  `?capability=` for a Revoke). For a run that waits, `.wait.executionId` of the run is the execution
+  that waits, and a control on it acts on the wait. `GET /agents/controls` lists the active ones.
+- `POST /agents/controls/{controlId}/end` ends a control: it lifts a Disable, a Drain, or a Cancel,
+  and releases a Quarantine. A Revoke never ends.
 - `POST /agents/runs/{runId}/rerun` reruns every in-flight node of a run, and
   `POST /agents/executions/{executionId}/rerun` reruns one node. They act only on a node that is
   running and stuck: on a healthy run they answer `EndedFirst` or an empty list.
