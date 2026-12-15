@@ -74,11 +74,15 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_backwave_agent_signals_dedupe
 CREATE INDEX IF NOT EXISTS ix_backwave_agent_signals_claim
     ON backwave.agent_signals (workflow_id, wait_key, sequence) WHERE consumed_by IS NULL;
 
--- A post counts the run's pending signals against the cap, and an expiry ends them. Each reads only the
--- unconsumed rows that have not expired at its instant, by the end of their life, which is the largest bigint for
--- a signal that never expires. So neither reads more rows than the cap, however many expired signals a run keeps.
+-- A post counts the run's pending signals against the cap, and an expiry ends them; a continue moves the pending
+-- signals of its old segment. Each reads only the unconsumed rows that have not expired at its instant, by the
+-- end of their life, which is the largest bigint for a signal that never expires. So none reads more rows than
+-- the cap, however many expired signals a segment keeps.
 CREATE INDEX IF NOT EXISTS ix_backwave_agent_signals_pending
     ON backwave.agent_signals (run_id, (COALESCE(expires_at, 9223372036854775807))) WHERE consumed_by IS NULL;
+
+CREATE INDEX IF NOT EXISTS ix_backwave_agent_signals_pending_segment
+    ON backwave.agent_signals (workflow_id, (COALESCE(expires_at, 9223372036854775807))) WHERE consumed_by IS NULL;
 
 -- A run's signals on a wait key list in sequence order.
 CREATE INDEX IF NOT EXISTS ix_backwave_agent_signals_run_key

@@ -99,8 +99,8 @@ public sealed partial class PostgresJobStore : IRunContinuationStore
         return result;
     }
 
-    // The new segment is written through the Core create. The unconsumed signals and the run-scoped budget rows
-    // move to it; the consumed signals, the holds, and the reservations stay with the old segment.
+    // The new segment is written through the Core create. The pending signals, unconsumed and not expired, and the
+    // run-scoped budget rows move to it; the other signals, the holds, and the reservations stay with the old segment.
     private async ValueTask<WorkflowEnqueueResult> ContinueRunCoreAsync(
         NpgsqlConnection connection, NpgsqlTransaction transaction, RunContinuation continuation, DateTimeOffset now,
         HashSet<string> hintQueues, CancellationToken cancellationToken)
@@ -152,7 +152,7 @@ public sealed partial class PostgresJobStore : IRunContinuationStore
 
         RunAttribute[] rows = [.. continuation.Attributes, new(RunAttribute.RunKey, continuation.RunId.ToString("D"))];
         await using var write = Cmd(
-            """
+            $"""
             INSERT INTO backwave.state_blobs (workflow_id, address, content)
             SELECT @segment, b.address, b.content FROM backwave.state_blobs b
             WHERE b.workflow_id = @from AND b.address = ANY(@states)
@@ -163,7 +163,7 @@ public sealed partial class PostgresJobStore : IRunContinuationStore
             SELECT key, value, @segment FROM unnest(@keys::text[], @values::text[]) AS a(key, value)
             ON CONFLICT DO NOTHING;
             UPDATE backwave.agent_signals SET workflow_id = @segment
-            WHERE workflow_id = @from AND consumed_by IS NULL AND (expires_at IS NULL OR expires_at > @nowTicks);
+            WHERE workflow_id = @from AND consumed_by IS NULL AND {PendingAt("expires_at")};
             SELECT 1 FROM backwave.agent_budgets WHERE workflow_id = @from ORDER BY budget_key FOR UPDATE;
             UPDATE backwave.agent_budgets SET workflow_id = @segment WHERE workflow_id = @from;
             INSERT INTO backwave.agent_run_continuations (workflow_id, continued_in) VALUES (@from, @segment)
@@ -171,7 +171,7 @@ public sealed partial class PostgresJobStore : IRunContinuationStore
             connection, transaction);
         write.Parameters.AddWithValue("from", from);
         write.Parameters.AddWithValue("segment", segment);
-        write.Parameters.AddWithValue("nowTicks", now.UtcTicks);
+                write.Parameters.AddWithValue("now", now.UtcTicks);
         write.Parameters.AddWithValue("states", states);
         write.Parameters.AddWithValue("outputAddress", continuation.OutputAddress.ToArray());
         write.Parameters.AddWithValue("output", continuation.Output.ToArray());
