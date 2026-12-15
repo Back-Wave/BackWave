@@ -382,9 +382,19 @@ internal sealed class AgentSimulation : IDisposable
             }
             execution = pending[control.Target % pending.Count].ExecutionId;
         }
+        else if (control.Scope == SimControlScope.Branch)
+        {
+            if ((await _client.GetRunAsync(runId))?.Pending.FirstOrDefault(p => p.Node == nameof(FanAgent.Plan)) is not { } plan)
+            {
+                _faults.Veto(control, "the run has no pending start node");
+                return;
+            }
+            execution = LineageIds.Branch(LineageIds.Derive(plan.ExecutionId, LineageIds.Next), ((char)('a' + control.Target)).ToString());
+        }
         var (scope, covered, what) = control.Scope switch
         {
-            SimControlScope.Execution => (AgentControlScope.Execution(execution!.Value), [control.Run], $" of {_paths.GetValueOrDefault(execution.Value, execution.Value.ToString("N"))}"),
+            SimControlScope.Execution or SimControlScope.Branch
+                => (AgentControlScope.Execution(execution!.Value), [control.Run], $" of {_paths.GetValueOrDefault(execution.Value, execution.Value.ToString("N"))}"),
             SimControlScope.Attribute => (
                 AgentControlScope.Attribute(TeamKey, TeamOf(control.Run)),
                 Enumerable.Range(0, _scenario.Runs.Count).Where(run => TeamOf(run) == TeamOf(control.Run)).ToList(),

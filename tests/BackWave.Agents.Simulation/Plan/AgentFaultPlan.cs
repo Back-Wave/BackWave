@@ -119,7 +119,7 @@ internal sealed record SignalFault(TimeSpan At, int Run, string DedupeKey, strin
 /// An operator applies <paramref name="Verb"/> to run <paramref name="Run"/> at <paramref name="At"/> after the
 /// start, and ends it <paramref name="EndAfter"/> later, or in the settle phase when it is null.
 /// A cancel is never lifted. <paramref name="Scope"/> names what the control covers, and for an execution,
-/// <paramref name="Target"/> picks one of the run's pending executions at the apply.
+/// <paramref name="Target"/> picks one of the run's pending executions at the apply, or for a branch, the branch.
 /// </summary>
 internal sealed record ControlFault(TimeSpan At, int Run, ControlVerb Verb, TimeSpan? EndAfter, SimControlScope Scope = SimControlScope.Run, int Target = 0)
     : FaultEntry
@@ -144,6 +144,12 @@ internal enum SimControlScope
 
     /// <summary>Every run that starts with the run's team attribute.</summary>
     Attribute,
+
+    /// <summary>
+    /// One branch of the fan-out that the run's pending start node appends, by the execution id the branch will have,
+    /// so the control is in place before the branch starts.
+    /// </summary>
+    Branch,
 }
 
 /// <summary>
