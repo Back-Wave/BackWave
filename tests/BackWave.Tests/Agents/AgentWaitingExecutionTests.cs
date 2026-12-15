@@ -243,6 +243,76 @@ public sealed class AgentWaitingExecutionTests
         }
     }
 
+    [Theory]
+    [InlineData(ControlVerb.Cancel)]
+    [InlineData(ControlVerb.Revoke)]
+    public async Task ASecondWaitOnTheSameKey_TakesNoCancelOrRevokeOnTheFirstWaitsExecution_AndItsOwnExecutionCancelsIt(ControlVerb verb)
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<RerunAgent, RerunState>(new RerunState(0, Wait: true));
+        await host.DrainAsync();
+        var first = (await RunAsync(host, runId)).Wait!.ExecutionId!.Value;
+        Assert.Equal(AgentSignalResult.Posted, await host.Agents.SignalAsync(runId, new Approve(true, "alice"), "s1", sender: "alice"));
+        await host.DrainAsync();
+        var waiting = await RunAsync(host, runId);
+        Assert.Equal((AgentRunStatus.Waiting, AgentWaitReason.Signal, first), (waiting.Status, waiting.Wait?.Reason, waiting.History[^1].ExecutionId));
+        var second = waiting.Wait!.ExecutionId!.Value;
+
+        await host.Operator.ApplyControlAsync(new AgentControlRequest
+        {
+            Verb = verb, Scope = AgentControlScope.Execution(first), Actor = "alice", Reason = "incident",
+        });
+        await host.DrainAsync();
+
+        var decision = (await host.Operator.ExplainAsync(runId))!;
+        Assert.Equal((AgentControlMode.Proceed, 0), (decision.Mode, decision.Revoked.Count));
+        Assert.Equal((AgentRunStatus.Waiting, waiting.Wait), ((await RunAsync(host, runId)).Status, (await RunAsync(host, runId)).Wait));
+
+        await host.Operator.ApplyControlAsync(Cancel(second));
+        await host.DrainAsync();
+
+        Assert.Equal(AgentRunStatus.Cancelled, (await RunAsync(host, runId)).Status);
+    }
+
+    [Theory]
+    [InlineData(ControlVerb.Cancel)]
+    [InlineData(ControlVerb.Revoke)]
+    public async Task ADelayPausedBeforeItsRelease_TakesNoCancelOrRevokeOnTheNodeThatStartedIt_AndItsPendingExecutionCancelsIt(ControlVerb verb)
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        host.Gate.IgnoreTheToken();
+        var runId = await host.Agents.StartAsync<RerunAgent, RerunState>(new RerunState(0, Delay: true));
+        await host.Harness.RunDueAsync();
+        var disable = await ApplyAsync(host, ControlVerb.Disable, runId);
+        host.Gate.Release.SetResult();
+        for (var tries = 0; (await host.SlotsAsync(runId)).Count < 2; tries++)
+        {
+            Assert.True(tries < 500, "The delaying node never appended its successor.");
+            await Task.Delay(10);
+        }
+        await host.Harness.RunDueAsync();
+        Assert.Equal(AgentWaitReason.Paused, (await RunAsync(host, runId)).Wait?.Reason);
+        await host.Operator.EndControlAsync(disable, "alice");
+        await host.Harness.RunDueAsync();
+        var delayed = await RunAsync(host, runId);
+        Assert.Equal((AgentRunStatus.Waiting, AgentWaitReason.Delay, "Work"), (delayed.Status, delayed.Wait?.Reason, delayed.History[^1].Node));
+
+        await host.Operator.ApplyControlAsync(new AgentControlRequest
+        {
+            Verb = verb, Scope = AgentControlScope.Execution(delayed.History[^1].ExecutionId), Actor = "alice", Reason = "incident",
+        });
+        await host.Harness.RunDueAsync();
+
+        var decision = (await host.Operator.ExplainAsync(runId))!;
+        Assert.Equal((AgentControlMode.Proceed, 0), (decision.Mode, decision.Revoked.Count));
+        Assert.Equal((AgentRunStatus.Waiting, delayed.Wait), ((await RunAsync(host, runId)).Status, (await RunAsync(host, runId)).Wait));
+
+        await host.Operator.ApplyControlAsync(Cancel(Assert.Single(delayed.Pending).ExecutionId));
+        await host.Harness.RunDueAsync();
+
+        Assert.Equal(AgentRunStatus.Cancelled, (await RunAsync(host, runId)).Status);
+    }
+
     [Fact]
     public async Task ARunThatWaitsForAChild_NamesTheExecutionThatWaits_AsPendingListsIt()
     {
