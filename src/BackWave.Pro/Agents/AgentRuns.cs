@@ -100,6 +100,20 @@ internal static class AgentRuns
     public static SlotWork At(SlotWork work, DateTimeOffset now)
         => work is SlotWork.RunNode { Due: { } due } early && due > now ? new SlotWork.Release(due, new Route(early.Node, early.State)) : work;
 
+    /// <summary>
+    /// The time a delay to <paramref name="until"/> ends: <paramref name="until"/> rounded up to a whole microsecond,
+    /// the finest instant every store keeps (Postgres drops the rest). The due time a store keeps for the delay is then
+    /// the time <see cref="At"/> compares with, so a slot due at it is never early, and the node never runs before
+    /// <paramref name="until"/>.
+    /// </summary>
+    private static DateTimeOffset DueTime(DateTimeOffset until)
+    {
+        var over = until.UtcTicks % TimeSpan.TicksPerMicrosecond;
+        return over == 0 ? until
+            : until.UtcTicks > DateTimeOffset.MaxValue.UtcTicks - TimeSpan.TicksPerMicrosecond ? until.AddTicks(-over)
+            : until.AddTicks(TimeSpan.TicksPerMicrosecond - over);
+    }
+
     /// <summary>The slot that <paramref name="output"/> of slot <paramref name="slotId"/> carries the run on to: its join after a fork, else its successor.</summary>
     public static Guid NextOf(Guid slotId, SlotOutput? output)
         => LineageIds.Derive(slotId, output is SlotOutput.Forked ? LineageIds.Join : LineageIds.Next);
@@ -148,7 +162,7 @@ internal static class AgentRuns
             node,
             [.. f.Branches.Select(b => new BranchRoute(b.Name, b.Node, StateAddress.Of(runKey, b.State)))],
             new Route(f.Then, StateAddress.Of(runKey, f.ThenState))),
-        NodeStep.Delay d => new SlotOutput.Delayed(node, d.Until, new Route(d.Next, StateAddress.Of(runKey, d.State))),
+        NodeStep.Delay d => new SlotOutput.Delayed(node, DueTime(d.Until), new Route(d.Next, StateAddress.Of(runKey, d.State))),
         NodeStep.Suspend w => new SlotOutput.Suspended(node, w.WaitKey, w.Deadline, new Route(node, StateAddress.Of(runKey, w.State))),
         NodeStep.Effect e => new SlotOutput.Proposed(node, e.Name, e.Parameters, new Route(e.Then, StateAddress.Of(runKey, e.State))),
         NodeStep.StartChild c => new SlotOutput.Spawning(
