@@ -58,9 +58,22 @@ public static class WorkflowOperatorExtensions
         string actor,
         DateTimeOffset? now = null,
         CancellationToken cancellationToken = default)
-        => await @operator.CancelRefusalAsync(workflowId, cancellationToken).ConfigureAwait(false) is { } refusal
-            ? new WorkflowCancelResult(Found: true, 0, 0) { Refusal = refusal }
-            : await @operator.CancelWorkflowMembersAsync(workflowId, actor, now, cancellationToken).ConfigureAwait(false);
+    {
+        if (@operator.Store is IRunIndexStore)
+        {
+            // A run publishes the id of its next segment before it creates it, and a segment's index rows commit with
+            // it, so a workflow read as absent is not cancelled even when it commits before the cancel would run.
+            if (await @operator.Store.GetWorkflowAsync(workflowId, cancellationToken).ConfigureAwait(false) is null)
+            {
+                return WorkflowCancelResult.NotFound;
+            }
+            if (await @operator.CancelRefusalAsync(workflowId, cancellationToken).ConfigureAwait(false) is { } refusal)
+            {
+                return new WorkflowCancelResult(Found: true, 0, 0) { Refusal = refusal };
+            }
+        }
+        return await @operator.CancelWorkflowMembersAsync(workflowId, actor, now, cancellationToken).ConfigureAwait(false);
+    }
 
     /// <summary>
     /// Why a cancel of <paramref name="workflowId"/> is refused, or null when it is not: a workflow that the store

@@ -47,9 +47,22 @@ public sealed class BackWaveOperator(IJobStore store, TimeProvider? clock = null
     /// <returns>Whether the job was cancelled immediately, asked to stop cooperatively, was not in a cancellable state, or is a job of a run.</returns>
     public async ValueTask<CancelResult> CancelJobAsync(
         Guid jobId, string actor, DateTimeOffset? now = null, CancellationToken cancellationToken = default)
-        => await IsJobOfRunAsync(jobId, cancellationToken).ConfigureAwait(false)
-            ? CancelResult.Refused
-            : await store.CancelJobAsync(jobId, actor, now ?? _clock.GetUtcNow(), cancellationToken).ConfigureAwait(false);
+    {
+        if (store is IRunIndexStore)
+        {
+            // A run publishes the ids of slots it has not created yet, so a job read as absent is not cancelled even
+            // when it commits before the cancel would run.
+            if (await store.GetJobAsync(jobId, cancellationToken).ConfigureAwait(false) is not { } job)
+            {
+                return CancelResult.NotCancellable;
+            }
+            if (await IsOfRunAsync(job.WorkflowId, cancellationToken).ConfigureAwait(false))
+            {
+                return CancelResult.Refused;
+            }
+        }
+        return await store.CancelJobAsync(jobId, actor, now ?? _clock.GetUtcNow(), cancellationToken).ConfigureAwait(false);
+    }
 
     internal const string RunCancelRefusal =
         "A job of a BackWave Agents run is never cancelled on its own: only a Cancel control ends a run or a node " +
@@ -97,10 +110,6 @@ public sealed class BackWaveOperator(IJobStore store, TimeProvider? clock = null
     internal async ValueTask<bool> IsOfRunAsync(Guid? workflowId, CancellationToken cancellationToken)
         => workflowId is { } id && store is IRunIndexStore runs
            && (await runs.GetRunAttributesAsync(id, cancellationToken).ConfigureAwait(false)).Any(row => row.Key == RunAttribute.RunKey);
-
-    private async ValueTask<bool> IsJobOfRunAsync(Guid jobId, CancellationToken cancellationToken)
-        => await store.GetJobAsync(jobId, cancellationToken).ConfigureAwait(false) is { } job
-           && await IsOfRunAsync(job.WorkflowId, cancellationToken).ConfigureAwait(false);
 
     /// <summary>
     /// Moves a waiting job's due time: a job that is scheduled, or waiting on its parents, gets
@@ -157,14 +166,28 @@ public sealed class BackWaveOperator(IJobStore store, TimeProvider? clock = null
                 "This storage adapter does not support transactional writes " +
                 "(SupportsTransactionalEnqueue is false); reschedule without a transaction instead.");
         }
-        return RescheduleUnlessOfRunAsync(jobId, dueTime, actor, transaction, now, cancellationToken);
+        return RescheduleUnlessRefusedAsync(jobId, dueTime, actor, transaction, now, cancellationToken);
     }
 
-    private async ValueTask<RescheduleResult> RescheduleUnlessOfRunAsync(
+    private async ValueTask<RescheduleResult> RescheduleUnlessRefusedAsync(
         Guid jobId, DateTimeOffset dueTime, string actor, DbTransaction? transaction, DateTimeOffset? now, CancellationToken cancellationToken)
-        => await IsJobOfRunAsync(jobId, cancellationToken).ConfigureAwait(false)
-            ? RescheduleResult.Refused
-            : await store.RescheduleAsync(jobId, dueTime, actor, now ?? _clock.GetUtcNow(), transaction, cancellationToken).ConfigureAwait(false);
+    {
+        if (store is IRunIndexStore)
+        {
+            // As for a cancel, a job read as absent is not moved, except in the caller's transaction: no outside read
+            // sees a job that the transaction itself enqueued.
+            var job = await store.GetJobAsync(jobId, cancellationToken).ConfigureAwait(false);
+            if (job is null && transaction is null)
+            {
+                return RescheduleResult.NotReschedulable;
+            }
+            if (job is not null && await IsOfRunAsync(job.WorkflowId, cancellationToken).ConfigureAwait(false))
+            {
+                return RescheduleResult.Refused;
+            }
+        }
+        return await store.RescheduleAsync(jobId, dueTime, actor, now ?? _clock.GetUtcNow(), transaction, cancellationToken).ConfigureAwait(false);
+    }
 
     /// <summary>
     /// Pauses a queue across the whole cluster: no worker claims work from it until it is resumed.
