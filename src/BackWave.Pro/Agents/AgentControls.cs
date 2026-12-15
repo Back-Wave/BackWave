@@ -31,7 +31,9 @@ public sealed record AgentControlScope
     /// at a segment's root once the purge deleted the segment before it, so it no longer reaches past that root
     /// from an execution of the purged segment. Every verb but a drain also reaches each child run that one of those
     /// slots started or waits on, and every run below it. Once the execution ended, a drain, a disable, or a quarantine also reaches the slots that go
-    /// on past a delay or a signal wait after it; a cancel or a revoke does not, so the run goes on past that wait.
+    /// on past a delay, a signal wait, or a child wait after it; a cancel or a revoke does not, so the run goes on past
+    /// that wait. An execution inside a wait, such as the one <see cref="AgentWait.ExecutionId"/> names, reaches each
+    /// later slot of that wait too, so every verb reaches the wait until it ends.
     /// </summary>
     /// <param name="executionId">The execution's id, as <see cref="AgentNodeExecution.ExecutionId"/> reports it.</param>
     /// <returns>The scope.</returns>
@@ -186,7 +188,7 @@ internal enum ControlPoint
 /// <param name="RunId">The run.</param>
 /// <param name="Execution">The slot deciding, or null before the run has one.</param>
 /// <param name="Executions">The node executions the deciding slot stands for (<see cref="SlotLineage.Executions"/>); empty before the run has a slot.</param>
-/// <param name="AfterAWait">The executions the deciding slot continues past a delay or a signal wait (<see cref="SlotLineage.AfterAWait"/>).</param>
+/// <param name="AfterAWait">The executions the deciding slot continues past a delay, a signal wait, or a child wait (<see cref="SlotLineage.AfterAWait"/>).</param>
 /// <param name="Deployment">The deployment the run started in.</param>
 /// <param name="Definition">The agent definition.</param>
 /// <param name="Attributes">The run's scope attributes.</param>
@@ -236,7 +238,7 @@ internal static class AgentControlRules
     /// stands for, or a slot that starts or waits on that child (<see cref="ControlRow.ChildRunId"/>). A drain
     /// refuses a start but never a child start, and ends a running run only at the run or execution level. An execution control applies to every slot that stands for the execution it names
     /// (<see cref="SlotLineage.Executions"/>), except that an execution drain lets the slot it names run. A drain,
-    /// a disable, or a quarantine applies past a delay or a signal wait too (<see cref="SlotLineage.AfterAWait"/>);
+    /// a disable, or a quarantine applies past a delay, a signal wait, or a child wait too (<see cref="SlotLineage.AfterAWait"/>);
     /// a cancel or a revoke does not, so an execution cancel or revoke of a node that ended leaves the run going on
     /// once it waited after that node. A capability is revoked by a revoke, by a disable or quarantine of the
     /// capability, and by a drain of the capability for runs that started after it, and an effect checks the capability it

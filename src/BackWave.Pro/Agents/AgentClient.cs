@@ -112,7 +112,9 @@ public interface IAgentClient
     /// <summary>
     /// Approves the governed effect that a run waits on, by the action hash that <see cref="AgentRun.Wait"/> shows
     /// in <see cref="AgentWait.Approval"/>. The hash binds the approval to that one action: its effect, its exact
-    /// parameters, and the node execution that proposed it. The approver is checked first by
+    /// parameters, and the node execution that proposed it. Read the hash with <see cref="GetRunAsync"/> before you
+    /// approve: there is no approval without it by design, so an approver never approves an action they did not
+    /// see. The approver is checked first by
     /// <see cref="GovernanceBuilder.CheckApprover"/>, or, when none is set, by <see cref="AgentsBuilder.CheckSignal"/>.
     /// With neither set, every approver is accepted, and the decision that uses the approval records that no
     /// check vetted the approver. The run takes the answers in the order they come, at once. The policies run
@@ -311,7 +313,7 @@ public enum AgentWaitReason
 
     /// <summary>
     /// A quarantine control froze the run before its next node. Only <see cref="AgentOperator.ReleaseQuarantineAsync"/>
-    /// resumes it. Signals posted meanwhile wait in its inbox, in order.
+    /// or <see cref="AgentOperator.EndControlAsync"/> resumes it. Signals posted meanwhile wait in its inbox, in order.
     /// </summary>
     Quarantined,
 
@@ -339,6 +341,17 @@ public sealed record AgentWait(AgentWaitReason Reason, DateTimeOffset? Until, st
 
     /// <summary>For a child run, the child's id; null otherwise.</summary>
     public Guid? ChildRunId { get; init; }
+
+    /// <summary>
+    /// For a signal, an approval, or a child run, the node execution that waits for it; null otherwise. Apply an
+    /// execution control to it with <see cref="AgentControlScope.Execution"/> to act on the wait. A cancel or a
+    /// disable stops the action the run waits to take. A drain lets that action finish first. The id stays a
+    /// handle for as long as the wait lasts, also after a signal that <see cref="AgentsBuilder.CheckSignal"/>
+    /// denies and after a control that held the run is lifted. A signal or a child run is waited for by the execution that
+    /// <see cref="AgentRun.Pending"/> lists. An approval is waited for by the governed step of the effect, which
+    /// runs no node, so no list shows it.
+    /// </summary>
+    public Guid? ExecutionId { get; init; }
 }
 
 /// <summary>One node execution of a run: the slot that ran it, the node, and the fan-out branch it ran in.</summary>

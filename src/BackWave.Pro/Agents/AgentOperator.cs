@@ -11,7 +11,7 @@ namespace BackWave.Pro.Agents;
 /// execution or every in-flight execution of a run, list the active controls, explain what holds a run, ask
 /// whether a drained scope is empty, read the governance audit trail, and list and remove its exporters. Every
 /// apply and lift writes a <see cref="GovernanceRecordKind.ControlChange"/> record. Get it with
-/// <c>operator.Agents(services)</c>. Every call first asks the gate that <see cref="AgentsBuilder.Controls"/> sets for it, and a call whose gate is not
+/// <c>operator.Agents(services)</c> or from DI. Every call first asks the gate that <see cref="AgentsBuilder.Controls"/> sets for it, and a call whose gate is not
 /// set is denied.
 /// <para>
 /// What each verb does to a run in its scope: a cancel ends it. A quarantine freezes it and a disable pauses
@@ -114,7 +114,10 @@ public sealed class AgentOperator
     /// <exception cref="UnauthorizedAccessException">
     /// The gate of the control's verb denied the request, or is not set. For an unknown id, the view gate decides.
     /// </exception>
-    /// <exception cref="InvalidOperationException">The control is a revoke, which is never lifted, or a quarantine, which only a release ends.</exception>
+    /// <exception cref="InvalidOperationException">
+    /// The control is a revoke, which is never lifted, or a quarantine, which only <see cref="ReleaseQuarantineAsync"/>
+    /// or <see cref="EndControlAsync"/> ends.
+    /// </exception>
     public async ValueTask<ControlLiftResult> LiftControlAsync(Guid controlId, string actor, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrEmpty(actor);
@@ -128,7 +131,7 @@ public sealed class AgentOperator
         if (row.Verb is ControlVerb.Revoke or ControlVerb.Quarantine)
         {
             throw new InvalidOperationException(
-                $"Control {controlId} is a {row.Verb}, which is never lifted. A revoke ends only with a new grant, and a quarantine only with a release.");
+                $"Control {controlId} is a {row.Verb}, which is never lifted. A revoke ends only with a new grant, and a quarantine only with ReleaseQuarantineAsync or EndControlAsync.");
         }
         var now = _clock.GetUtcNow();
         var resume = row.Verb == ControlVerb.Disable ? AgentControlSweep.ResumePass(controlId, _catalog.Queue, now) : null;
@@ -142,7 +145,8 @@ public sealed class AgentOperator
     /// every run it froze to now, so each run resumes once, also when this process stops after the release.
     /// Each run then takes the signals posted meanwhile, in order, while they have not expired
     /// (<see cref="AgentsBuilder.SignalRetention"/>). A run that froze while the release committed resumes
-    /// itself. Releasing a quarantine that is already released changes nothing. Only this call ends a quarantine.
+    /// itself. Releasing a quarantine that is already released changes nothing. Only this call, or
+    /// <see cref="EndControlAsync"/>, ends a quarantine.
     /// If the resume sweep, an <c>agent-control-sweep</c> job, dead-letters, requeue it with
     /// <see cref="BackWaveOperator.RequeueAsync"/>.
     /// </summary>
@@ -168,7 +172,7 @@ public sealed class AgentOperator
         }
         if (row.Verb != ControlVerb.Quarantine)
         {
-            throw new InvalidOperationException($"Control {controlId} is a {row.Verb}, not a quarantine. Lift it with LiftControlAsync.");
+            throw new InvalidOperationException($"Control {controlId} is a {row.Verb}, not a quarantine. Lift it with LiftControlAsync or EndControlAsync.");
         }
         var now = _clock.GetUtcNow();
         var released = await _controls.LiftControlAsync(controlId, actor, AgentControlSweep.ResumePass(controlId, _catalog.Queue, now), now, cancellationToken: cancellationToken)
@@ -178,6 +182,26 @@ public sealed class AgentOperator
     }
 
     /// <summary>
+    /// Ends a control by lifting it or, for a quarantine, releasing it, so the caller need not know its verb: it
+    /// releases a quarantine as <see cref="ReleaseQuarantineAsync"/> does, and lifts a disable, a drain, or a
+    /// cancel as <see cref="LiftControlAsync"/> does. Each asks the gate its own call asks, so ending a quarantine still
+    /// needs <see cref="AgentControlGates.AuthorizeRelease"/>.
+    /// </summary>
+    /// <param name="controlId">The control to end.</param>
+    /// <param name="actor">Who ends it.</param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>Whether the control was ended, had already ended, or does not exist.</returns>
+    /// <exception cref="UnauthorizedAccessException">
+    /// The gate for the control's verb, or <see cref="AgentControlGates.AuthorizeRelease"/> for a quarantine, denied
+    /// the request or is not set. For an unknown id, the view gate decides.
+    /// </exception>
+    /// <exception cref="InvalidOperationException">The control is a revoke, which never ends.</exception>
+    public async ValueTask<ControlLiftResult> EndControlAsync(Guid controlId, string actor, CancellationToken cancellationToken = default)
+        => (await _controls.GetControlAsync(controlId, cancellationToken).ConfigureAwait(false))?.Verb == ControlVerb.Quarantine
+            ? await ReleaseQuarantineAsync(controlId, actor, cancellationToken).ConfigureAwait(false)
+            : await LiftControlAsync(controlId, actor, cancellationToken).ConfigureAwait(false);
+
+    /// <summary>
     /// Reruns one node execution: records the request, appends the execution's rerun slot, which waits for it to
     /// end, and cancels it cooperatively. When it ends cancelled or failed, the rerun runs its node again from the
     /// same checkpoint, with a fresh attempt budget, as a new execution linked to it. When it ignores the cancel
@@ -185,8 +209,8 @@ public sealed class AgentOperator
     /// proposed is denied with reason code <c>rerun-requested</c>. That denial is permanent: a later approval or a
     /// lifted hold never sends the effect. Every execution control on the execution applies to its rerun too, as
     /// <see cref="AgentControlScope.Execution"/> says: a cancel or a revoke of an ended execution does not reach a
-    /// rerun that the run reaches only past a delay or a signal wait after it, and a drain, a disable, or a
-    /// quarantine does. An execution in a segment the run rolled over from is refused, as
+    /// rerun that the run reaches only past a delay, a signal wait, or a child wait after it, and a drain, a disable,
+    /// or a quarantine does. Every verb on an execution inside a wait reaches each later slot of that wait. An execution in a segment the run rolled over from is refused, as
     /// <see cref="AgentRerunOutcome.SegmentClosed"/>. A cancel, a quarantine, or a drain that covers the node
     /// refuses the request and changes nothing; under a disable the rerun holds, and under a revoke it runs as any node start does. Each operator's request and the
     /// resolution each write a governance record. Asking again returns the same result and appends nothing.

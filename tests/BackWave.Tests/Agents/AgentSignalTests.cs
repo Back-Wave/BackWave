@@ -20,7 +20,7 @@ public sealed class AgentSignalTests
 
         var waiting = await host.Agents.GetRunAsync(runId);
         Assert.Equal(AgentRunStatus.Waiting, waiting!.Status);
-        Assert.Equal(new AgentWait(AgentWaitReason.Signal, started + ApproverAgent.Patience, "approve"), waiting.Wait);
+        Assert.Equal(new AgentWait(AgentWaitReason.Signal, started + ApproverAgent.Patience, "approve") { ExecutionId = waiting.Pending[0].ExecutionId }, waiting.Wait);
         Assert.Equal(["Ask"], waiting.History.Select(h => h.Node));
 
         Assert.Equal(AgentSignalResult.Posted, await host.Agents.SignalAsync(runId, new Approve(true, "alice"), "answer-1", sender: "alice"));

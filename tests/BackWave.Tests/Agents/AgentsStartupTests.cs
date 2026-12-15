@@ -178,6 +178,40 @@ public sealed class AgentsStartupTests
         Assert.Equal("hi!", run.State.Deserialize(AgentTestJson.Default.BigState)!.Text);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AHost_ResolvesTheAgentOperator_WhoseGatesDenyUntilUseAgentsSetsThem(bool allow)
+    {
+        using var host = new HostBuilder()
+            .ConfigureServices(services => services
+                .AddBackWave(backwave => backwave.UseStore(new InMemoryJobStore()))
+                .UseAgents(a =>
+                {
+                    if (allow)
+                    {
+                        AgentTestHost.AllowEverything(a.Controls);
+                    }
+                    a.Add<BigAgent>(o => o.Json(AgentTestJson.Default));
+                }))
+            .Build();
+        var agentOperator = host.Services.GetRequiredService<AgentOperator>();
+        var request = new AgentControlRequest
+        {
+            Verb = ControlVerb.Disable, Scope = AgentControlScope.Definition("big"), Actor = "alice", Reason = "incident",
+        };
+
+        if (allow)
+        {
+            Assert.Equal(ControlVerb.Disable, (await agentOperator.ApplyControlAsync(request)).Verb);
+            Assert.Same(agentOperator, host.Services.GetRequiredService<AgentOperator>());
+        }
+        else
+        {
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(() => agentOperator.ApplyControlAsync(request).AsTask());
+        }
+    }
+
     [Fact]
     public void UseAgents_Twice_Throws()
     {
