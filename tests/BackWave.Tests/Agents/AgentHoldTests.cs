@@ -883,6 +883,31 @@ public sealed class AgentHoldTests
         Assert.Equal(AgentRunStatus.Running, (await host.Agents.GetRunAsync(runId))!.Status);
     }
 
+    [Fact]
+    public async Task TheRerunCap_CountsARerunThatAControlHeldBeforeItReleasedTheDelayAgain()
+    {
+        var (host, runId, delay, disable, drain) = await DelayWokenUnderADisableAsync(disableFirst: true, maxReruns: 1);
+        await host.Operator.LiftControlAsync(drain.ControlId, "bob");
+        await host.Operator.LiftControlAsync(disable.ControlId, "bob");
+        Assert.Equal(AgentControlSweep.WireName, (await host.RunAttemptWithoutOutcomeAsync("sweeper")).Job.WireName);
+        var woken = Assert.Single(await host.Harness.Store.ClaimAsync(
+            new ClaimRequest("killed-worker", ["default"], 1, AgentTestHost.LeaseDuration, host.Harness.Now)));
+        var again = await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Run(runId)));
+        var rerun = await host.Operator.RerunAsync(woken.JobId, "alice", "stuck");
+        await host.DrainAsync();
+        Assert.Equal(new AgentWait(AgentWaitReason.Paused, null), (await host.Agents.GetRunAsync(runId))!.Wait);
+        await host.Operator.LiftControlAsync(again.ControlId, "bob");
+        await host.DrainAsync();
+        var released = Assert.Single(await host.Harness.Store.ClaimAsync(
+            new ClaimRequest("killed-worker", ["default"], 1, AgentTestHost.LeaseDuration, delay.Until!.Value)));
+        Assert.Equal(LineageIds.Derive(LineageIds.Derive(rerun.RerunId!.Value, LineageIds.Next), LineageIds.Next), released.JobId);
+
+        var refused = await host.Operator.RerunAsync(released.JobId, "alice", "stuck again");
+
+        Assert.Equal(AgentRerunOutcome.LimitReached, refused.Outcome);
+        Assert.Equal(AgentRunStatus.Running, (await host.Agents.GetRunAsync(runId))!.Status);
+    }
+
     private static async Task<IReadOnlyList<GovernanceRecordRow>> RerunsResolvedAsync(AgentTestHost host, Guid runId)
         => await host.Harness.Store.ListGovernanceRecordsAsync(new GovernanceRecordQuery { RunId = runId, Kind = GovernanceRecordKind.RerunResolved, Limit = 10 });
 
