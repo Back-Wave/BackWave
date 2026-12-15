@@ -145,7 +145,7 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
             };
             controls = await AgentControlSnapshot.For((IAgentControlStore)store).ReadAsync(clock, fresh: dueAt > clock.GetUtcNow(), cancellationToken)
                 .ConfigureAwait(false);
-            subject = AgentRuns.Subject(seed, context.JobId, lineage);
+            subject = await SubjectAsync(store, seed, context.JobId, lineage, controls.Active, cancellationToken).ConfigureAwait(false);
             var decision = AgentControlRules.Decide(ControlPoint.NodeStart, subject, controls.Active);
             if (AgentRuns.EndOf(decision) is { } end)
             {
@@ -584,6 +584,52 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
                 [AgentGovernance.RerunResolved(seed, workflowId, rerun.Slot, rerunOf.JobId, RerunRules.Resolution(rerunOf), ran)],
                 clock.GetUtcNow(), cancellationToken: cancellationToken).ConfigureAwait(false);
         }
+    }
+
+    /// <summary>
+    /// The facts that the <paramref name="active"/> controls match on at the node start of slot <paramref name="slotId"/>
+    /// of <paramref name="seed"/>'s run, with <paramref name="lineage"/>, or of the run before it has a slot.
+    /// </summary>
+    internal static async ValueTask<ControlSubject> SubjectAsync(
+        IJobStore store, AgentSeed seed, Guid? slotId, SlotLineage? lineage, IReadOnlyList<ControlRow> active, CancellationToken cancellationToken)
+        => AgentRuns.Subject(seed, slotId, lineage) with
+        {
+            Joins = lineage is null ? new HashSet<Guid>() : await CancelledJoinsAsync(store, seed, lineage, active, cancellationToken).ConfigureAwait(false),
+        };
+
+    /// <summary>
+    /// The executions that the <paramref name="active"/> execution cancels name and that cancel the slot with
+    /// <paramref name="lineage"/> as a branch of their join; empty for a slot that runs no branch. A cancel of the join
+    /// itself matches without a read, since a run lists its join before the fork commits it. A cancel of another slot of
+    /// <paramref name="seed"/>'s run matches when that slot's lineage holds the join.
+    /// </summary>
+    private static async ValueTask<IReadOnlySet<Guid>> CancelledJoinsAsync(
+        IJobStore store, AgentSeed seed, SlotLineage lineage, IReadOnlyList<ControlRow> active, CancellationToken cancellationToken)
+    {
+        var joins = new HashSet<Guid>();
+        if (AgentRuns.JoinOf(lineage) is not { } join)
+        {
+            return joins;
+        }
+        foreach (var row in active)
+        {
+            if (row is not { Verb: ControlVerb.Cancel, ScopeKind: ControlScopeKind.Level, ScopeKey: ControlLevels.Execution }
+                || !Guid.TryParse(row.ScopeValue, out var execution))
+            {
+                continue;
+            }
+            if (execution == join
+                || (row.RunId == seed.RunId
+                    && await store.GetJobAsync(execution, cancellationToken).ConfigureAwait(false) is { WireName: AgentSlot.WireName } named
+                    && AgentControlRules.CancelsBranch(
+                        await LineageAsync(store, execution, JsonSerializer.Deserialize(named.Payload.Span, AgentJson.Default.AgentSlot)!, named.State, cancellationToken)
+                            .ConfigureAwait(false),
+                        lineage)))
+            {
+                joins.Add(execution);
+            }
+        }
+        return joins;
     }
 
     /// <summary>The lineage of slot <paramref name="id"/>, whose payload is <paramref name="slot"/> and whose job is in <paramref name="state"/>, from the store.</summary>

@@ -110,17 +110,27 @@ internal sealed class PostgresAgentHost : TimeProvider
 
     private readonly DeterministicPump _pump;
 
+    private readonly PostgresJobStore _store;
+
+    private readonly JobRegistry _registry;
+
+    private readonly IServiceProvider _services;
+
     private PostgresAgentHost(PostgresJobStore store, DateTimeOffset start)
     {
         Now = start;
+        _store = store;
         var services = new ServiceCollection().AddSingleton<NapLog>();
         services.UseAgents(agents =>
         {
-            agents.Controls.AuthorizeDisable = agents.Controls.AuthorizeDrain = agents.Controls.AuthorizeView = (_, _) => ValueTask.FromResult(true);
+            agents.Controls.AuthorizeCancel = agents.Controls.AuthorizeDisable = agents.Controls.AuthorizeDrain = agents.Controls.AuthorizeView =
+                (_, _) => ValueTask.FromResult(true);
             agents.Add<PostgresSleeperAgent>(o => o.Json(PostgresAgentJson.Default));
+            agents.Add<PostgresSurveyAgent>(o => o.Json(PostgresAgentJson.Default));
         });
         var provider = services.BuildServiceProvider();
         var registry = new JobRegistry(provider.GetServices<JobRegistration>());
+        (_registry, _services) = (registry, provider);
         Log = provider.GetRequiredService<NapLog>();
         Agents = new BackWaveClient(store, registry, this).Agents(provider);
         Operator = new BackWaveOperator(store, this).Agents(provider);
@@ -140,6 +150,8 @@ internal sealed class PostgresAgentHost : TimeProvider
     public AgentOperator Operator { get; }
 
     public NapLog Log { get; }
+
+    public IJobStore Store => _store;
 
     /// <summary>A host whose clock starts at <paramref name="start"/>, or at <see cref="T0"/>.</summary>
     public static async Task<PostgresAgentHost> StartAsync(DateTimeOffset? start = null) => new(await PostgresTestDatabase.CreateFreshStoreAsync(), start ?? T0);
@@ -163,6 +175,31 @@ internal sealed class PostgresAgentHost : TimeProvider
     {
         Now = at;
         await RunDueAsync();
+    }
+
+    /// <summary>Claims one job due at <see cref="Now"/> as another worker, runs its handler, and reports its success with its output.</summary>
+    public async Task RunOneAsync()
+    {
+        var job = Assert.Single(await _store.ClaimAsync(
+            new ClaimRequest("postgres-agents-step", [.. _registry.Registrations.Select(r => r.Queue).Distinct()], 1, TimeSpan.FromSeconds(30), Now)));
+        var registration = _registry.Registrations.Single(r => r.WireName == job.WireName);
+        var context = new JobContext
+        {
+            JobId = job.JobId,
+            Attempt = job.Attempt,
+            DependencyResolver = new StoreDependencyResolver(_store),
+            Payload = job.Payload,
+            Registry = _registry,
+            RunningWireName = job.WireName,
+            Store = _store,
+            Clock = this,
+            WorkflowId = job.WorkflowId,
+        };
+        using (var scope = _services.CreateScope())
+        {
+            await registration.Execute(scope.ServiceProvider, registration.Deserialize(job.Payload), context, CancellationToken.None);
+        }
+        await _store.ReportOutcomeAsync(job.JobId, "postgres-agents-step", job.Attempt, new JobOutcome.Success(), Now, output: context.BufferedOutput);
     }
 
     /// <summary>Runs what is due at <see cref="Now"/>, and waits for each handler's store calls, so the clock never moves under one.</summary>
@@ -222,6 +259,31 @@ public partial class PostgresSleeperAgent(NapLog log)
     {
         log.Ran(context);
         return Complete(state with { Path = state.Path + " and woke" });
+    }
+}
+
+/// <summary>Searches two sources in parallel and joins what each branch found.</summary>
+[Agent("postgres-survey")]
+public partial class PostgresSurveyAgent(NapLog log)
+{
+    [AgentNode(Start = true)]
+    public NodeResult<NapState> Plan(NapState state) => FanOut(
+        Next.Merge(state),
+        ("web", Next.Search(state with { Path = "web" })),
+        ("docs", Next.Search(state with { Path = "docs" })));
+
+    [AgentNode]
+    public NodeResult<NapState> Search(NapState state, AgentContext context)
+    {
+        log.Ran(context);
+        return Complete(state);
+    }
+
+    [AgentNode]
+    public NodeResult<NapState> Merge(NapState state, AgentContext context)
+    {
+        log.Ran(context);
+        return Complete(state);
     }
 }
 

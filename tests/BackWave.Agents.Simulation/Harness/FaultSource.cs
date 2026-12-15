@@ -27,7 +27,7 @@ internal sealed class FaultSource
     {
         _random = random;
         _map = map.ToDictionary(entry => entry.Key);
-        Timeline = [.. map.Where(entry => entry is SignalFault or ControlFault or RestartFault)];
+        Timeline = [.. map.Where(entry => entry is SignalFault or ControlFault or JoinCancelFault or RestartFault)];
         Realized.AddRange(Timeline);
     }
 
@@ -43,7 +43,7 @@ internal sealed class FaultSource
     public static FaultSource Generate(AgentScenario scenario)
     {
         var random = new DeterministicRandom(scenario.Seed ^ 0xA6E7_5F00_0326_0000UL);
-        return new FaultSource(random, DrawTimeline(random, scenario));
+        return new FaultSource(random, [.. DrawTimeline(random, scenario), .. DrawJoinCancels(scenario)]);
     }
 
     /// <summary>
@@ -232,6 +232,29 @@ internal sealed class FaultSource
             }
         }
         return timeline;
+    }
+
+    /// <summary>
+    /// A cancel of the pending join of a fan-out run in a third of the seeds, early enough to find its branches
+    /// live, and in half of those a disable or a quarantine of the first branch, applied before the fork appends it,
+    /// so the join waits on a held branch. It draws from a stream of its own, so every other fault of a seed stays as it was.
+    /// </summary>
+    private static IEnumerable<FaultEntry> DrawJoinCancels(AgentScenario scenario)
+    {
+        var random = new DeterministicRandom(scenario.Seed ^ 0x0380_0000_0000_0000UL);
+        for (var run = 0; run < scenario.Runs.Count; run++)
+        {
+            if (scenario.Runs[run].Agent == SimAgentKind.FanOut && random.Next(3) == 0)
+            {
+                yield return new JoinCancelFault(Seconds(random, 0, 40), run);
+                if (random.Next(2) == 0)
+                {
+                    var verb = random.Next(2) == 0 ? ControlVerb.Disable : ControlVerb.Quarantine;
+                    TimeSpan? endAfter = random.Next(10) < 7 ? Seconds(random, 5, 90) : null;
+                    yield return new ControlFault(TimeSpan.FromMilliseconds(random.Next(1000)), run, verb, endAfter, SimControlScope.Branch);
+                }
+            }
+        }
     }
 
     private static TimeSpan Seconds(DeterministicRandom random, int from, int to) => TimeSpan.FromMilliseconds(random.Next((to - from) * 1000) + (from * 1000));

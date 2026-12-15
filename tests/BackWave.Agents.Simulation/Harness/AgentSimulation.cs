@@ -164,6 +164,9 @@ internal sealed class AgentSimulation : IDisposable
                 case ControlFault control:
                     Schedule(Start + control.At, new SimEvent.Inject(control));
                     break;
+                case JoinCancelFault cancel:
+                    Schedule(Start + cancel.At, new SimEvent.Inject(cancel));
+                    break;
                 case RestartFault restart:
                     Schedule(Start + restart.At, new SimEvent.Restart(restart.Node, restart));
                     break;
@@ -336,6 +339,9 @@ internal sealed class AgentSimulation : IDisposable
             case SimEvent.Inject { Entry: ControlFault control }:
                 await ApplyAsync(control);
                 break;
+            case SimEvent.Inject { Entry: JoinCancelFault cancel }:
+                await CancelJoinAsync(cancel);
+                break;
             case SimEvent.EndControl end:
                 await EndAsync(end.Control);
                 break;
@@ -376,9 +382,19 @@ internal sealed class AgentSimulation : IDisposable
             }
             execution = pending[control.Target % pending.Count].ExecutionId;
         }
+        else if (control.Scope == SimControlScope.Branch)
+        {
+            if ((await _client.GetRunAsync(runId))?.Pending.FirstOrDefault(p => p.Node == nameof(FanAgent.Plan)) is not { } plan)
+            {
+                _faults.Veto(control, "the run has no pending start node");
+                return;
+            }
+            execution = LineageIds.Branch(LineageIds.Derive(plan.ExecutionId, LineageIds.Next), ((char)('a' + control.Target)).ToString());
+        }
         var (scope, covered, what) = control.Scope switch
         {
-            SimControlScope.Execution => (AgentControlScope.Execution(execution!.Value), [control.Run], $" of {_paths.GetValueOrDefault(execution.Value, execution.Value.ToString("N"))}"),
+            SimControlScope.Execution or SimControlScope.Branch
+                => (AgentControlScope.Execution(execution!.Value), [control.Run], $" of {_paths.GetValueOrDefault(execution.Value, execution.Value.ToString("N"))}"),
             SimControlScope.Attribute => (
                 AgentControlScope.Attribute(TeamKey, TeamOf(control.Run)),
                 Enumerable.Range(0, _scenario.Runs.Count).Where(run => TeamOf(run) == TeamOf(control.Run)).ToList(),
@@ -408,6 +424,32 @@ internal sealed class AgentSimulation : IDisposable
                 Schedule(Now + after, new SimEvent.EndControl(control));
             }
         }
+    }
+
+    /// <summary>
+    /// Cancels the execution of the run's pending join, which the random execution controls reach only now and then.
+    /// </summary>
+    private async Task CancelJoinAsync(JoinCancelFault cancel)
+    {
+        var runId = _entropy.Runs[cancel.Run];
+        var observer = new BackWaveClient(_store, _registry, _clock).Agents(_services);
+        if ((await observer.GetRunAsync(runId))?.Pending.FirstOrDefault(p => p.Node == nameof(FanAgent.Join)) is not { } join)
+        {
+            _faults.Veto(cancel, "the run has no pending join");
+            return;
+        }
+        var controlId = LineageIds.Derive(runId, cancel.Key);
+        _controlLabels[controlId] = string.Create(CultureInfo.InvariantCulture, $"r{cancel.Run}-CancelJoin@{cancel.At.TotalSeconds:0.###}");
+        var applied = await _operator.ApplyControlAsync(new AgentControlRequest
+        {
+            ControlId = controlId,
+            Verb = ControlVerb.Cancel,
+            Scope = AgentControlScope.Execution(join.ExecutionId),
+            Actor = "sim",
+            Reason = cancel.Key,
+        });
+        Record.Controls.Add(new ControlFact(cancel.Run, ControlVerb.Cancel, controlId, ControlAction.Applied, Now, Trace.Count, SimControlScope.Execution, join.ExecutionId));
+        Trace.Line(Now, $"operator Cancel r{cancel.Run} join {_paths.GetValueOrDefault(join.ExecutionId) ?? join.ExecutionId.ToString("N")} epoch {applied.Epoch}");
     }
 
     private async Task EndAsync(ControlFault control)

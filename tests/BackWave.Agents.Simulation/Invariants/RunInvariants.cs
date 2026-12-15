@@ -199,8 +199,10 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
     /// <summary>
     /// NoWorkAfterTerminalOrCancel: no node runs once the snapshot age has passed since a cancel of the run or of
     /// its attribute committed, or while a disable, quarantine, or drain that committed that long before is still
-    /// open, and no node runs in an attempt claimed after the run's terminal output committed. A drain of an
-    /// attribute stops only run starts. A control of an execution stops only the slots <see cref="StoppedBy"/>
+    /// open, and no node runs in an attempt claimed after the run's terminal output committed. A cancel of the join
+    /// that a committed fork appended, or of a slot that does the join's work after a control held it, stops every node
+    /// after the fork as a cancel of the run does, unless an attempt of the join that committed ran before every node
+    /// start read the cancel. A drain of an attribute stops only run starts. A control of an execution stops only the slots <see cref="StoppedBy"/>
     /// names. A fan-out branch is a node start like any other. An attempt whose process paused after its parent
     /// read may still run a node on the controls it read before the pause: that is the stated limit, from the
     /// control read to the node, not a violation.
@@ -212,6 +214,14 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
             var cancelled = record.Controls
                 .Where(c => c.Run == run.Index && c is { Verb: ControlVerb.Cancel, Action: ControlAction.Applied, Execution: null })
                 .Select(c => (DateTimeOffset?)c.At).Min();
+            var joinCancels = record.Controls
+                .Where(c => c.Run == run.Index && c is { Verb: ControlVerb.Cancel, Action: ControlAction.Applied, Execution: not null }
+                    && !record.Ledger.Any(r => r.RunId == run.RunId && r.Node == nameof(FanAgent.Join) && r.At < c.At + AgentControlSnapshot.MaxAge
+                        && record.Reports.Any(p => p.JobId == r.SlotId && p.Attempt == r.Attempt && p is { Applied: true, Outcome: JobOutcome.Success })))
+                .Select(c => (c.At, Fork: ForkOfJoin(run, c.Execution!.Value)))
+                .Where(c => c.Fork is not null)
+                .Select(c => (c.At, BeforeTheFork: UpTo(run, c.Fork!.Value)))
+                .ToList();
             var holds = record.Controls
                 .Where(c => c.Run == run.Index && c is { Verb: ControlVerb.Disable or ControlVerb.Quarantine or ControlVerb.Drain, Action: ControlAction.Applied }
                     && c is not { Verb: ControlVerb.Drain, Scope: SimControlScope.Attribute })
@@ -230,6 +240,13 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
                     return new(InvariantId.NoWorkAfterTerminalOrCancel, row.Path,
                         $"{row.Path} attempt {row.Attempt} ran {row.Node} {(row.At - cancelled!.Value).TotalSeconds:0.###} s after r{run.Index}'s cancel committed");
                 }
+                if (!row.PausedAfterParentRead
+                    && joinCancels.Where(c => row.At >= c.At + AgentControlSnapshot.MaxAge && !c.BeforeTheFork.Contains(row.SlotId)).Select(c => (DateTimeOffset?)c.At).Min()
+                        is { } joinCancelled)
+                {
+                    return new(InvariantId.NoWorkAfterTerminalOrCancel, row.Path,
+                        $"{row.Path} attempt {row.Attempt} ran {row.Node} {(row.At - joinCancelled).TotalSeconds:0.###} s after the cancel of r{run.Index}'s join committed");
+                }
                 if (!row.PausedAfterParentRead && holds.FirstOrDefault(h => h.Holds(row.At) && h.Stops(row.SlotId)) is { } hold)
                 {
                     var of = hold.Execution is { } execution ? $" of {pathOf(execution)}" : "";
@@ -245,6 +262,36 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
             }
         }
         return null;
+    }
+
+    /// <summary>
+    /// The fork whose join slot <paramref name="execution"/> stands for, or null: the join a committed fork appended, or a
+    /// slot that does its work after a control held it, by parents that each committed as paused.
+    /// </summary>
+    private static Guid? ForkOfJoin(RunView run, Guid execution)
+    {
+        var at = run.Slots.GetValueOrDefault(execution);
+        while (at?.Payload is { Branch: null, Parent: { } parentId } && run.Slots.GetValueOrDefault(parentId) is { } parent)
+        {
+            if (parent.Output is SlotOutput.Forked)
+            {
+                return parentId;
+            }
+            at = parent.Output is SlotOutput.Paused ? parent : null;
+        }
+        return null;
+    }
+
+    /// <summary>Slot <paramref name="slotId"/> and every slot before it, by each slot's parent.</summary>
+    private static HashSet<Guid> UpTo(RunView run, Guid slotId)
+    {
+        var slots = new HashSet<Guid>();
+        Guid? at = slotId;
+        while (at is { } id && slots.Add(id))
+        {
+            at = run.Slots.TryGetValue(id, out var slot) ? slot.Payload.Parent : null;
+        }
+        return slots;
     }
 
     /// <summary>

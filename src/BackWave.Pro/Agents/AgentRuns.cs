@@ -114,6 +114,10 @@ internal static class AgentRuns
             : until.AddTicks(TimeSpan.TicksPerMicrosecond - over);
     }
 
+    /// <summary>The join that the slot with <paramref name="lineage"/> feeds when it runs a fan-out branch, or null.</summary>
+    public static Guid? JoinOf(SlotLineage lineage)
+        => lineage.Resumes[^1].Slot is { Branch: not null, Parent: { } fork } ? LineageIds.Derive(fork, LineageIds.Join) : null;
+
     /// <summary>The slot that <paramref name="output"/> of slot <paramref name="slotId"/> carries the run on to: its join after a fork, else its successor.</summary>
     public static Guid NextOf(Guid slotId, SlotOutput? output)
         => LineageIds.Derive(slotId, output is SlotOutput.Forked ? LineageIds.Join : LineageIds.Next);

@@ -104,6 +104,27 @@ public sealed class RegressionTests
     public async Task ADrainSweepThatPausesAcrossTheLift_WakesNoHoldThatCameAfter(string fixture)
         => await ReplayGreenAsync(fixture);
 
+    /// <summary>
+    /// An Execution Cancel of r1's pending join also ends the branches it joins, so no node of r1 runs after it.
+    /// <list type="bullet">
+    /// <item><c>a-branch-retry-runs-no-node</c>: branch b dies in its call; the cancel commits at 25.2 s; its retry
+    /// must not run Search.</item>
+    /// <item><c>before-the-fork-commits</c>: the fork dies after its parent read, so the run lists its join before the
+    /// join exists; the cancel commits at 18.4 s; the fork's retry appends that join, and no branch may run.</item>
+    /// <item><c>while-a-disable-holds-the-fork</c>: a run disable holds the fork; the cancel of the join the held fork
+    /// lists commits at 30 s; after the lift at 62 s the fork appends its branches, and none may run.</item>
+    /// <item><c>past-a-join-paused-on-a-held-branch</c>: a disable of branch a holds it from its start; the join pauses on
+    /// it at 9.9 s, and the cancel names the slot that joins after it at 25.6 s; after the lift at 62 s branch a must not run.</item>
+    /// </list>
+    /// </summary>
+    [Theory]
+    [InlineData("regression-join-cancel-a-branch-retry-runs-no-node")]
+    [InlineData("regression-join-cancel-before-the-fork-commits")]
+    [InlineData("regression-join-cancel-while-a-disable-holds-the-fork")]
+    [InlineData("regression-join-cancel-past-a-join-paused-on-a-held-branch")]
+    public async Task AnExecutionCancelOfAPendingJoin_RunsNoNodeOfTheRunAfterIt_AndEndsItCancelled(string fixture)
+        => Assert.Equal(AgentRunStatus.Cancelled, (await ReplayGreenAsync(fixture)).Runs[1]!.Status);
+
     private static async Task<SimResult> ReplayGreenAsync(string fixture)
     {
         var plan = AgentFaultPlan.FromJson(await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory, "Fixtures", fixture + ".json")));

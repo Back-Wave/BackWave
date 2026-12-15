@@ -427,7 +427,8 @@ public sealed class AgentOperator
             : await AgentSlotRunner.LineageAsync(
                 _store, live.JobId, JsonSerializer.Deserialize(live.Payload.Span, AgentJson.Default.AgentSlot)!, live.State, cancellationToken).ConfigureAwait(false);
         var controls = await _controls.ReadControlsAsync(cancellationToken).ConfigureAwait(false);
-        return AgentControlRules.Decide(ControlPoint.NodeStart, AgentRuns.Subject(seed, live?.JobId, lineage), controls.Active);
+        var subject = await AgentSlotRunner.SubjectAsync(_store, seed, live?.JobId, lineage, controls.Active, cancellationToken).ConfigureAwait(false);
+        return AgentControlRules.Decide(ControlPoint.NodeStart, subject, controls.Active);
     }
 
     /// <summary>Counts the runs in <paramref name="scope"/> that have not ended, so a drain can tell when its scope is empty.</summary>
