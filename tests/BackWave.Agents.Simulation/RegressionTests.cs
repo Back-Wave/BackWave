@@ -93,6 +93,17 @@ public sealed class RegressionTests
     public async Task AJoinWhoseBranchesAreCancelledBeforeTheForkCommits_RunsAfterTheForkRetry()
         => Assert.Equal(AgentRunStatus.Completed, (await ReplayGreenAsync("regression-a-join-waits-for-its-fork-after-every-branch-is-cancelled")).Runs[1]!.Status);
 
+    /// <summary>
+    /// A drain sweep pauses after it reads a page, past the drain's end. Meanwhile a quarantine holds a slot of r2
+    /// (<c>quarantine-hold</c>), or a slot waits for a signal (<c>signal-wait</c>). When the sweep goes on, it must
+    /// wake neither: the drain it serves has ended, so no worker takes the held slot before its wait ends.
+    /// </summary>
+    [Theory]
+    [InlineData("regression-a-sweep-paused-across-the-drain-lift-wakes-no-quarantine-hold")]
+    [InlineData("regression-a-sweep-paused-across-the-drain-lift-wakes-no-signal-wait")]
+    public async Task ADrainSweepThatPausesAcrossTheLift_WakesNoHoldThatCameAfter(string fixture)
+        => await ReplayGreenAsync(fixture);
+
     private static async Task<SimResult> ReplayGreenAsync(string fixture)
     {
         var plan = AgentFaultPlan.FromJson(await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory, "Fixtures", fixture + ".json")));
