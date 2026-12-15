@@ -462,18 +462,20 @@ public sealed partial class PostgresJobStore : IBudgetStore
     // their reservation rows, and charges each reservation still Reserved at its bound, as the reclaim does, so a
     // shared budget keeps what a dead attempt may have spent. Then it deletes the run-scoped budget rows, the lines,
     // and the reservations itself, in that order: a cascade from the workflows row would take the lines first and
-    // deadlock with a reclaim.
+    // deadlock with a reclaim. The keys are gathered into an array first, so each source seeks its index and the
+    // lock seeks the primary key, also for a full batch of segments.
     private async Task PurgeSegmentBudgetsAsync(
         NpgsqlConnection connection, NpgsqlTransaction transaction, Guid[] segments, CancellationToken cancellationToken)
     {
         await using var purge = Cmd(
             """
             SELECT 1 FROM backwave.agent_budgets b
-            WHERE b.workflow_id = ANY(@segments)
-               OR b.budget_key IN (
-                   SELECT l.budget_key FROM backwave.agent_budget_reservation_lines l
-                   JOIN backwave.agent_budget_reservations r ON r.reservation_id = l.reservation_id
-                   WHERE r.workflow_id = ANY(@segments) AND r.reservation_state = 0)
+            WHERE b.budget_key = ANY(ARRAY(
+                SELECT budget_key FROM backwave.agent_budgets WHERE workflow_id = ANY(@segments)
+                UNION
+                SELECT l.budget_key FROM backwave.agent_budget_reservation_lines l
+                JOIN backwave.agent_budget_reservations r ON r.reservation_id = l.reservation_id
+                WHERE r.workflow_id = ANY(@segments) AND r.reservation_state = 0))
             ORDER BY b.budget_key
             FOR UPDATE;
             SELECT 1 FROM backwave.agent_budget_reservations WHERE workflow_id = ANY(@segments) ORDER BY reservation_id FOR UPDATE;

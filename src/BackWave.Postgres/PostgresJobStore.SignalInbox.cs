@@ -261,21 +261,24 @@ public sealed partial class PostgresJobStore : ISignalInboxStore
     }
 
     // The lowest-sequence pending signal on the wait key that was received by the deadline and has not expired,
-    // claimed for the slot. The claim checks consumed_by again on the locked row, and records the dedupe key
-    // under the run, where it outlives the segment that holds the signal.
+    // claimed for the slot. The pending set is read whole, at most the cap, so the planner cannot walk the segment
+    // in sequence order through its expired signals. The claim checks consumed_by again on the locked row, and
+    // records the dedupe key under the run, where it outlives the segment that holds the signal.
     private async ValueTask<InboxSignal?> ClaimSignalAsync(
         NpgsqlConnection connection, NpgsqlTransaction transaction, WaitRequest request, DateTimeOffset now,
         CancellationToken cancellationToken)
     {
         await using var command = Cmd(
             $"""
-            WITH next AS (
-                SELECT workflow_id AS w, sequence AS seq FROM backwave.agent_signals
+            WITH pending AS MATERIALIZED (
+                SELECT sequence FROM backwave.agent_signals
                 WHERE workflow_id = @workflowId AND wait_key = @waitKey AND consumed_by IS NULL
                   AND (@deadline::bigint IS NULL OR received_at <= @deadline::bigint)
-                  AND (expires_at IS NULL OR expires_at > @now)
-                ORDER BY sequence
-                LIMIT 1
+                  AND {PendingAt("expires_at")}
+            ),
+            next AS (
+                SELECT workflow_id AS w, sequence AS seq FROM backwave.agent_signals
+                WHERE workflow_id = @workflowId AND sequence = (SELECT min(sequence) FROM pending)
                 FOR UPDATE
             ),
             claimed AS (

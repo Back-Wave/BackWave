@@ -3319,6 +3319,10 @@ public sealed partial class PostgresJobStore : IJobStore, IWakeUpHintSource, IAs
     // empty workflow or no workflow at all, skips a workflow whose run's inbox row another transaction holds, and
     // deletes the inbox rows it took whose run has no workflow left. A run's taken dedupe keys go with the last
     // workflow that holds its $run row or one of its signals.
+    //
+    // A node on an older schema version deletes an empty segment without its run budgets, its reservations, or its
+    // run's taken keys. So the sweep also purges the budgets of segments whose workflows row is gone, as it does for
+    // the segments it deletes, and deletes the taken keys with the inbox row of a run that has nothing left.
     private async Task PruneEmptyWorkflowsAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
     {
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
@@ -3384,9 +3388,29 @@ public sealed partial class PostgresJobStore : IJobStore, IWakeUpHintSource, IAs
                 empty.Add(reader.GetGuid(0));
             }
         }
+        var orphaned = new List<Guid>();
+        await using (var findOrphaned = Cmd(
+            """
+            SELECT DISTINCT b.workflow_id FROM backwave.agent_budgets b
+            WHERE b.workflow_id IS NOT NULL
+              AND NOT EXISTS (SELECT 1 FROM backwave.workflows w WHERE w.workflow_id = b.workflow_id)
+            LIMIT @max
+            """,
+            connection, transaction))
+        {
+            findOrphaned.Parameters.AddWithValue("max", _options.Bounds.MaxPurgeBatch);
+            await using var reader = await findOrphaned.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                orphaned.Add(reader.GetGuid(0));
+            }
+        }
+        if (empty.Count + orphaned.Count > 0)
+        {
+            await PurgeSegmentBudgetsAsync(connection, transaction, [.. empty, .. orphaned], cancellationToken).ConfigureAwait(false);
+        }
         if (empty.Count > 0)
         {
-            await PurgeSegmentBudgetsAsync(connection, transaction, [.. empty], cancellationToken).ConfigureAwait(false);
             // The taken keys are checked before the workflows rows go, against the rows of every other workflow.
             await using var prune = Cmd(
                 $"""
@@ -3409,6 +3433,12 @@ public sealed partial class PostgresJobStore : IJobStore, IWakeUpHintSource, IAs
         {
             await using var dropInboxes = Cmd(
                 $"""
+                DELETE FROM backwave.agent_taken_keys t
+                WHERE t.run_id = ANY(@inboxes)
+                  AND NOT EXISTS (SELECT 1 FROM backwave.workflows w WHERE w.workflow_id = t.run_id)
+                  AND NOT EXISTS (SELECT 1 FROM backwave.agent_run_attributes a
+                                  WHERE a.key = '{RunAttribute.RunKey}' AND a.value = t.run_id::text)
+                  AND NOT EXISTS (SELECT 1 FROM backwave.agent_signals s WHERE s.run_id = t.run_id);
                 DELETE FROM backwave.agent_inboxes i
                 WHERE i.run_id = ANY(@inboxes)
                   AND NOT EXISTS (SELECT 1 FROM backwave.workflows w WHERE w.workflow_id = i.run_id)

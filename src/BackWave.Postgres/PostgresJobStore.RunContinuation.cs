@@ -171,7 +171,7 @@ public sealed partial class PostgresJobStore : IRunContinuationStore
             connection, transaction);
         write.Parameters.AddWithValue("from", from);
         write.Parameters.AddWithValue("segment", segment);
-                write.Parameters.AddWithValue("now", now.UtcTicks);
+        write.Parameters.AddWithValue("now", now.UtcTicks);
         write.Parameters.AddWithValue("states", states);
         write.Parameters.AddWithValue("outputAddress", continuation.OutputAddress.ToArray());
         write.Parameters.AddWithValue("output", continuation.Output.ToArray());

@@ -108,7 +108,8 @@ public sealed partial class PostgresJobStore : IRunIndexStore
                 SELECT b.key, b.mode, b.unit, b.limit_value, 0, @workflowId
                 FROM unnest(@keys::text[], @modes::int[], @units::text[], @limits::bigint[]) AS b(key, mode, unit, limit_value)
                 ORDER BY b.key COLLATE "C"
-                ON CONFLICT (budget_key) DO NOTHING
+                ON CONFLICT (budget_key) DO UPDATE SET mode = EXCLUDED.mode, limit_value = EXCLUDED.limit_value
+                WHERE agent_budgets.workflow_id = EXCLUDED.workflow_id AND agent_budgets.unit = EXCLUDED.unit
                 """,
                 connection, transaction);
             create.Parameters.AddWithValue("workflowId", workflow.WorkflowId);

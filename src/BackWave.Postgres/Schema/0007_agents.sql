@@ -21,8 +21,11 @@ CREATE TABLE IF NOT EXISTS backwave.agent_run_attributes (
     PRIMARY KEY (key, value, workflow_id)
 );
 
+-- The index names in this script leave out the schema name. An index lives in the schema of its table, and a name
+-- that held a long configured schema name would be cut at 63 bytes and collide with another.
+--
 -- The cascade from workflows and the read of one workflow's rows seek by the workflow.
-CREATE INDEX IF NOT EXISTS ix_backwave_agent_run_attributes_workflow
+CREATE INDEX IF NOT EXISTS ix_agent_run_attributes_workflow
     ON backwave.agent_run_attributes (workflow_id);
 
 -- agent_run_continuations: one row per segment a run continued from, naming the segment it continued in. A
@@ -67,26 +70,30 @@ CREATE TABLE IF NOT EXISTS backwave.agent_signals (
     PRIMARY KEY (workflow_id, sequence)
 );
 
-CREATE UNIQUE INDEX IF NOT EXISTS ux_backwave_agent_signals_dedupe
+CREATE UNIQUE INDEX IF NOT EXISTS ux_agent_signals_dedupe
     ON backwave.agent_signals (run_id, dedupe_key);
 
--- A decision claims the lowest pending sequence on its wait key. It reads only unconsumed rows.
-CREATE INDEX IF NOT EXISTS ix_backwave_agent_signals_claim
-    ON backwave.agent_signals (workflow_id, wait_key, sequence) WHERE consumed_by IS NULL;
-
 -- A post counts the run's pending signals against the cap, and an expiry ends them; a continue moves the pending
--- signals of its old segment. Each reads only the unconsumed rows that have not expired at its instant, by the
--- end of their life, which is the largest bigint for a signal that never expires. So none reads more rows than
--- the cap, however many expired signals a segment keeps.
-CREATE INDEX IF NOT EXISTS ix_backwave_agent_signals_pending
+-- signals of its old segment, and a decision claims the lowest of them on its wait key. Each reads only the
+-- unconsumed rows that have not expired at its instant, by the end of their life, which is the largest bigint for
+-- a signal that never expires. So none reads more rows than the cap, however many expired signals a segment keeps.
+CREATE INDEX IF NOT EXISTS ix_agent_signals_pending
     ON backwave.agent_signals (run_id, (COALESCE(expires_at, 9223372036854775807))) WHERE consumed_by IS NULL;
 
-CREATE INDEX IF NOT EXISTS ix_backwave_agent_signals_pending_segment
+CREATE INDEX IF NOT EXISTS ix_agent_signals_pending_segment
     ON backwave.agent_signals (workflow_id, (COALESCE(expires_at, 9223372036854775807))) WHERE consumed_by IS NULL;
 
 -- A run's signals on a wait key list in sequence order.
-CREATE INDEX IF NOT EXISTS ix_backwave_agent_signals_run_key
+CREATE INDEX IF NOT EXISTS ix_agent_signals_run_key
     ON backwave.agent_signals (run_id, wait_key, sequence);
+
+-- A decision and a hold read the slot's claim, and a hold passes it on to the successor.
+CREATE INDEX IF NOT EXISTS ix_agent_signals_consumed
+    ON backwave.agent_signals (workflow_id, consumed_by) WHERE consumed_by IS NOT NULL;
+
+-- A denial finds the signal it names.
+CREATE INDEX IF NOT EXISTS ix_agent_signals_signal
+    ON backwave.agent_signals (workflow_id, signal_id);
 
 -- agent_taken_keys: the dedupe keys a slot took, per run, with the wait key and the payload hash of the signal it
 -- took. A post checks them as it checks a taken signal, so a key stays taken after the purge of the segment that
@@ -116,7 +123,7 @@ CREATE TABLE IF NOT EXISTS backwave.agent_holds (
 );
 
 -- A lift or a release pages the holds of its control by the deciding slot.
-CREATE INDEX IF NOT EXISTS ix_backwave_agent_holds_control
+CREATE INDEX IF NOT EXISTS ix_agent_holds_control
     ON backwave.agent_holds (control_id, deciding_slot_id) WHERE control_id IS NOT NULL;
 
 -- agent_timeouts: the slots whose wait timed out. A control hold passes the row on to its successor.
@@ -201,20 +208,24 @@ CREATE TABLE IF NOT EXISTS backwave.agent_audit (
 
 -- The list filters page by sequence within a run, an execution, or an action. An open dispatch and the
 -- purge of an approval look a record up by what it names.
-CREATE INDEX IF NOT EXISTS ix_backwave_agent_audit_run
+CREATE INDEX IF NOT EXISTS ix_agent_audit_run
     ON backwave.agent_audit (run_id, sequence) WHERE run_id IS NOT NULL;
 
-CREATE INDEX IF NOT EXISTS ix_backwave_agent_audit_execution
+CREATE INDEX IF NOT EXISTS ix_agent_audit_execution
     ON backwave.agent_audit (execution_id, sequence) WHERE execution_id IS NOT NULL;
 
-CREATE INDEX IF NOT EXISTS ix_backwave_agent_audit_action
+CREATE INDEX IF NOT EXISTS ix_agent_audit_action
     ON backwave.agent_audit (action_id, sequence) WHERE action_id IS NOT NULL;
 
-CREATE INDEX IF NOT EXISTS ix_backwave_agent_audit_related
+CREATE INDEX IF NOT EXISTS ix_agent_audit_related
     ON backwave.agent_audit (related_id) WHERE related_id IS NOT NULL;
 
-CREATE INDEX IF NOT EXISTS ix_backwave_agent_audit_approval
+CREATE INDEX IF NOT EXISTS ix_agent_audit_approval
     ON backwave.agent_audit (approval_id) WHERE approval_id IS NOT NULL;
+
+-- The open dispatches are allow decisions on effects, which the sweep pages by sequence.
+CREATE INDEX IF NOT EXISTS ix_agent_audit_open
+    ON backwave.agent_audit (sequence) WHERE kind = 1 AND decision = 0;
 
 -- agent_audit_run_attributes: a run's audit attributes, which outlive its run index rows. The purge deletes
 -- them with the run's last record. A write locks the rows it names, so the purge waits for it.
@@ -323,7 +334,7 @@ CREATE TABLE IF NOT EXISTS backwave.agent_budgets (
     workflow_id uuid NULL
 );
 
-CREATE INDEX IF NOT EXISTS ix_backwave_agent_budgets_workflow
+CREATE INDEX IF NOT EXISTS ix_agent_budgets_workflow
     ON backwave.agent_budgets (workflow_id) WHERE workflow_id IS NOT NULL;
 
 -- agent_budget_reservations: one row per reservation, keyed by the caller's id. reservation_state is 0 Reserved,
@@ -339,10 +350,10 @@ CREATE TABLE IF NOT EXISTS backwave.agent_budget_reservations (
 );
 
 -- The reclaim walks the Reserved reservations oldest first for a dead attempt, and the sweep finds a segment's.
-CREATE INDEX IF NOT EXISTS ix_backwave_agent_budget_reservations_reclaim
+CREATE INDEX IF NOT EXISTS ix_agent_budget_reservations_reclaim
     ON backwave.agent_budget_reservations (sequence) WHERE reservation_state = 0;
 
-CREATE INDEX IF NOT EXISTS ix_backwave_agent_budget_reservations_workflow
+CREATE INDEX IF NOT EXISTS ix_agent_budget_reservations_workflow
     ON backwave.agent_budget_reservations (workflow_id);
 
 -- agent_budget_reservation_lines: one row per budget a reservation draws on, with the reservation's state,
@@ -355,7 +366,7 @@ CREATE TABLE IF NOT EXISTS backwave.agent_budget_reservation_lines (
 );
 
 -- A reserve sums the bounds of a budget's Reserved lines under the budget's lock.
-CREATE INDEX IF NOT EXISTS ix_backwave_agent_budget_reservation_lines_live
+CREATE INDEX IF NOT EXISTS ix_agent_budget_reservation_lines_live
     ON backwave.agent_budget_reservation_lines (budget_key, reservation_state);
 
 -- v1 seeds the row with an INSERT guarded by WHERE NOT EXISTS, so every later version stamps by UPDATE.
