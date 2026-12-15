@@ -33,5 +33,41 @@ var workflowId = await client.Workflow("order-fulfillment")
 If a node dead-letters, its on-success dependents cancel and the whole workflow projects Failed. Failure
 dominates.
 
+## Agents (prerelease)
+
+**Agents** are durable, governed agent runs on the same engine. An agent is a class of nodes, and each
+node returns what comes next: another node, a wait for a signal, a delay, a governed effect, or the end.
+Every effect passes your policies before it dispatches and can wait for a person's approval. Operators can
+cancel, quarantine, disable, drain, or revoke at run, tenant, or global scope, and every decision lands in a
+governance audit trail. No AI package is needed.
+
+```csharp
+[Agent("order-follow-up", Requires = ["payments.refund"])]
+public sealed partial class OrderFollowUpAgent
+{
+    [AgentNode(Start = true)]
+    public NodeResult<FollowUp> Propose(FollowUp s) => Effect(s, new IssueRefund(s.OrderId, s.Amount), then: Next.Done);
+
+    [AgentNode]
+    public NodeResult<FollowUp> Done(FollowUp s) => Complete(s);
+}
+
+builder.Services.UseAgents(agents => agents
+    .Add<OrderFollowUpAgent>(o => o.Json(AppJson.Default))
+    .UseGovernance(g => g
+        .Effect<IssueRefund, RefundReceipt, RefundHandler>()
+        .Policy<IssueRefund>("refund-approval", r => r.Effect.Amount <= 50m || r.Approver is not null
+            ? PolicyDecision.Allow : PolicyDecision.RequireApproval("over 50"))));
+```
+
+Limits of the prerelease:
+
+- It runs on the **In-Memory** and **Postgres** stores only. SQL Server, Oracle, and SQLite do not support
+  Agents yet, and the host refuses to start when `UseAgents` meets a store that lacks a capability.
+- Agent state, signals, and audit detail are stored **without encryption at rest**, the same as job payloads.
+- The operator controls deny every request until you set their gates.
+
+Full documentation: https://backwave.app/docs/agents/overview
+
 To see workflows in the dashboard (a Workflows tab with a live graph), add **BackWave.Pro.Dashboard**.
 Full documentation and licensing details: https://backwave.app
