@@ -39,5 +39,6 @@ Preconditions:
 - A requeue sets the attempt back to 0. Each attempt gets its own `Failure Detail` row in the Transition Log.
 - To put a job on the `Quarantined` tab, run `bwv api POST /jobs/quarantine`. It enqueues an unregistered Wire Name (`ghost-job`), so the pump quarantines the job. `bwv api POST /demo/seed seed` also seeds quarantined jobs.
 - The `state` query value is the enum name, not the display label. Use `?state=DeadLettered`, not `?state=Dead-Lettered`. A hyphen returns `400 Unknown state`. The `State` dropdown sends the correct value on its own.
+- A job type can refuse every requeue. Its Dead-Lettered and Quarantined rows show `—` in place of `Requeue`. A refused requeue lands on `/backwave/jobs/<id>?requeue-refused=1`, which shows a "Requeue refused." status banner, and it writes no audit row. Only a host that calls `AddAgents` (Pro Agents) has such job types. The sample does not call it, so this skill cannot reach the `—` cell or the banner. The `requeue-refused=1` query alone shows no banner.
 - `POST /ops/jobs/<id>/requeue` does the same action through the API. It is not a dashboard proof.
 - The page refreshes live over SSE about every 4 s. The tab counts and the rows change without a reload, so a uid from an older snapshot can go stale.

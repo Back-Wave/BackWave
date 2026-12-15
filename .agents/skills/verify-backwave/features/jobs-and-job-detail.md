@@ -5,7 +5,7 @@ An operator finds a job on the Jobs page, filters the list by state, queue, wire
 ## Sub-features
 
 - `jobs-list` lists jobs with job id, wire name, queue, state, attempt, due time, terminal time, tags, and actions.
-- `jobs-filter` narrows the list with the `State`, `Queue`, `Wire Name`, and `Rows` controls, and jumps to one job with the `Job ID` box.
+- `jobs-filter` narrows the list with the `State` (which also offers `Retrying`), `Queue`, `Wire Name`, and `Rows` controls, and jumps to one job with the `Job ID` box.
 - `job-detail` shows the fields, the payload card, and the Transition Log of one job.
 - `job-failure-detail` shows `TERMINAL CAUSE` and the exception text of a failed job.
 - `job-cancel` cancels a Scheduled job from its row on the Jobs list.
@@ -37,7 +37,7 @@ Preconditions:
 
 - The list shows the first 8 characters of the job id and `…`. Match the link on that prefix.
 - The `Wire Name` combobox lists every registered job type, also types with no jobs yet.
-- A Jobs list row shows one action button that depends on the job's state: `Requeue` for a Dead-Lettered or Quarantined job, `Cancel` for a job that is not terminal, and no button for a Succeeded or Cancelled job. The job detail page has a `Cancel` button for a job that is not terminal, but no `Requeue` button.
+- A Jobs list row shows one action button that depends on the job's state: `Requeue` for a Dead-Lettered or Quarantined job, `Cancel` for a job that is not terminal, and `—` for a Succeeded or Cancelled job. A Dead-Lettered or Quarantined job whose type refuses a requeue also shows `—` (see the Failures and Requeue gotchas). The job detail page has a `Cancel` button for a job that is not terminal, but no `Requeue` button.
 - The `Job ID` box jumps to one job. A valid job id opens that job's detail page. It does not narrow the list.
 - A Scheduled job with a due time in the past runs at once. Use `seconds=600` so that the job stays Scheduled while you click.
 - The Transition Log lists the newest transition first.
