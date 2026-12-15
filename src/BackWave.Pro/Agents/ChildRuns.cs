@@ -99,7 +99,10 @@ internal static class ChildReports
     public static Guid? ChildOf(string waitKey)
         => waitKey.StartsWith(KeyPrefix, StringComparison.Ordinal) && Guid.TryParse(waitKey.AsSpan(KeyPrefix.Length), out var child) ? child : null;
 
-    /// <summary>The id of the child run that slot <paramref name="startSlot"/> starts.</summary>
+    /// <summary>
+    /// The id of the child run that start slot <paramref name="startSlot"/> starts, and that each slot resuming its
+    /// work after a hold finds started: pass the <see cref="SlotLineage.Original"/> of the slot that starts it.
+    /// </summary>
     public static Guid ChildRunId(Guid startSlot) => LineageIds.Derive(startSlot, "child");
 
     /// <summary>The slot that waits on the child run that slot <paramref name="startSlot"/> starts.</summary>

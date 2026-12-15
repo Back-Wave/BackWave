@@ -9,8 +9,9 @@ internal sealed partial class AgentSlotRunner
 {
     /// <summary>
     /// Starts the child run of <paramref name="route"/> that start slot <paramref name="startSlot"/> names,
-    /// unless the run index finds a segment of it that an earlier attempt started, and enqueues its watch. The
-    /// start reads the controls fresh and checks them at the child start, where a drain never refuses: a cancel
+    /// unless the run index finds a segment of it that an earlier attempt started, also an attempt of the slot whose
+    /// work it resumes after a hold, and enqueues its watch. The start reads the controls fresh and checks them at
+    /// the child start, where a drain never refuses: a cancel
     /// refuses the child, and a disable or quarantine holds this run until it is lifted. The child inherits the run's principal and subject, takes the attributes
     /// the node gave it, extends the run's chain, and gets its own agent's budgets. Nothing is stored unless the child starts.
     /// </summary>
@@ -18,7 +19,7 @@ internal sealed partial class AgentSlotRunner
         IServiceProvider services, IJobStore store, IStateBlobStore blobs, AgentSeed seed, Guid workflowId, ChildRoute route, Guid startSlot,
         SlotLineage lineage, TimeProvider clock, CancellationToken cancellationToken)
     {
-        var child = ChildReports.ChildRunId(startSlot);
+        var child = ChildReports.ChildRunId(lineage.Original);
         if (!await RunSegments.ExistsAsync(store, child, cancellationToken).ConfigureAwait(false))
         {
             var agent = catalog.Find(route.Definition);

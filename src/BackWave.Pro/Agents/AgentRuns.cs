@@ -166,9 +166,9 @@ internal static class AgentRuns
             or SlotOutput.Governed or SlotOutput.Spawning
            || (isChild && output is SlotOutput.Completed or SlotOutput.Failed or SlotOutput.Ended);
 
-    /// <summary>What start slot <paramref name="slotId"/> does once its child runs: it waits for the child's end, then runs the node after it.</summary>
-    public static SlotWork.Wait WaitFor(Guid slotId, SlotWork.StartChild start)
-        => new(ChildReports.WaitKey(ChildReports.ChildRunId(slotId)), null, start.Then);
+    /// <summary>What the start slot of <paramref name="lineage"/> does once its child runs: it waits for the child's end, then runs the node after it.</summary>
+    public static SlotWork.Wait WaitFor(SlotLineage lineage, SlotWork.StartChild start)
+        => new(ChildReports.WaitKey(ChildReports.ChildRunId(lineage.Original)), null, start.Then);
 
     /// <summary>
     /// The step a node's child start becomes before it commits: a failure when the chain would hold more than
@@ -377,7 +377,7 @@ internal static class AgentRuns
                 rerunOf is { } gate ? slots[gate].Job.State : null);
             if (work is SlotWork.StartChild start)
             {
-                work = WaitFor(current.Job.JobId, start);
+                work = WaitFor(LineageOf(current.Job.JobId, current.Payload, current.Job.State, slots), start);
             }
             if (work is SlotWork.RunNode run)
             {
