@@ -246,7 +246,21 @@ BEGIN
     -- node's seed and v2 stamp, find key 1 free again, and add a row that fails every later stamp with
     -- ORA-00001. The table lock makes the check and the insert one step. It is held until this block
     -- commits, and a later stamp waits for it. The DELETE removes a second row an earlier build left.
-    EXECUTE IMMEDIATE q'{LOCK TABLE backwave.schema_version IN EXCLUSIVE MODE}';
+    -- LOCK TABLE ignores ddl_lock_timeout, so WAIT bounds it the same 30 seconds. A migrator holds the
+    -- lock for milliseconds, so a timeout (ORA-00054) means another session holds a write open, and the
+    -- boot fails naming it instead of hanging.
+    BEGIN
+        EXECUTE IMMEDIATE q'{LOCK TABLE backwave.schema_version IN EXCLUSIVE MODE WAIT 30}';
+    EXCEPTION
+        WHEN OTHERS THEN
+            IF SQLCODE = -54 THEN
+                RAISE_APPLICATION_ERROR(-20291,
+                    'BackWave migration waited 30 seconds for a lock on backwave.schema_version and gave up: '
+                    || 'another session holds an uncommitted write on that table. Commit or roll back that '
+                    || 'session, then migrate again.');
+            END IF;
+            RAISE;
+    END;
     EXECUTE IMMEDIATE q'{DELETE FROM backwave.schema_version
         WHERE version < (SELECT MAX(version) FROM backwave.schema_version)}';
     EXECUTE IMMEDIATE q'{INSERT INTO backwave.schema_version (version)
