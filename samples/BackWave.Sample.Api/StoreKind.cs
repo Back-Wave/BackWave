@@ -46,6 +46,9 @@ internal abstract class StoreKind
     /// <summary>Whether <c>POST /tx</c> can run here, or must answer 409.</summary>
     public abstract bool SupportsTransactionalEnqueue { get; }
 
+    /// <summary>Whether the Agents prerelease runs here, or the /agents endpoints must answer 409.</summary>
+    public abstract bool SupportsAgents { get; }
+
     /// <summary>
     /// Builds the store handed to <c>UseStore(...)</c>. The <paramref name="loggerFactory"/> comes from
     /// the <c>UseStore</c> factory overload's service provider and goes onto the store options: it is what
@@ -89,6 +92,7 @@ internal abstract class StoreKind
     {
         public override string Name => "InMemory";
         public override bool SupportsTransactionalEnqueue => false;
+        public override bool SupportsAgents => true;
         // No schema and no migration, so no LoggerFactory to hand it.
         public override IJobStore CreateStore(IConfiguration configuration, ILoggerFactory loggerFactory)
             => new InMemoryJobStore();
@@ -112,6 +116,7 @@ internal abstract class StoreKind
             "Host=localhost;Port=5398;Username=backwave;Password=backwave;Database=backwave_sample";
 
         public override string Name => "Postgres";
+        public override bool SupportsAgents => true;
 
         public override IJobStore CreateStore(IConfiguration configuration, ILoggerFactory loggerFactory)
             => new PostgresJobStore(new PostgresStoreOptions
@@ -138,6 +143,7 @@ internal abstract class StoreKind
             "Server=localhost,14331;Database=backwave_sample;User Id=sa;Password=BackWave!Passw0rd;TrustServerCertificate=true";
 
         public override string Name => "SqlServer";
+        public override bool SupportsAgents => false;
 
         public override IJobStore CreateStore(IConfiguration configuration, ILoggerFactory loggerFactory)
             => new SqlServerJobStore(new SqlServerStoreOptions
@@ -169,6 +175,7 @@ internal abstract class StoreKind
 
         public override string Name => "Oracle";
         public override bool SupportsTransactionalEnqueue => false;
+        public override bool SupportsAgents => false;
 
         public override IJobStore CreateStore(IConfiguration configuration, ILoggerFactory loggerFactory)
             => new OracleJobStore(new OracleStoreOptions
@@ -192,6 +199,8 @@ internal abstract class StoreKind
     /// </summary>
     private abstract class SqliteStore : RelationalStore
     {
+        public override bool SupportsAgents => false;
+
         /// <summary>Where the BackWave <c>backwave_*</c> tables live.</summary>
         protected abstract string BackWaveDataSource(IConfiguration configuration);
 

@@ -434,6 +434,7 @@ public sealed class AgentGenerator : IIncrementalGenerator
         {
             sb.AppendLine($"partial class {model.ClassName} : global::BackWave.Pro.Agents.IAgent<{state}>");
             sb.AppendLine("{");
+            sb.AppendLine("    /// <inheritdoc cref=\"global::BackWave.Pro.Agents.IAgent.Definition\"/>");
             sb.AppendLine($"    public static global::BackWave.Pro.Agents.AgentDefinition Definition {{ get; }} =");
             sb.AppendLine($"        new global::BackWave.Pro.Agents.AgentDefinition<{state}>(");
             sb.AppendLine($"            {Literal(definition.Name)}, {definition.Version}, {Literal(definition.StartNode)},");

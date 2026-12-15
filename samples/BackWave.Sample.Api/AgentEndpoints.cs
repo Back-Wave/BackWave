@@ -1,0 +1,127 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using BackWave.Pro.Agents;
+using BackWave.Storage;
+
+namespace BackWave.Sample.Api;
+
+/// <summary>
+/// The /agents endpoints: start both agents, answer them, apply and lift each control, and read the audit trail.
+/// SAMPLE ONLY: who starts a run (<c>principal</c>), who answers it (<c>approver</c>, <c>by</c>), and the operator
+/// actor come from the request or the config. A real host takes each of them from the signed-in user.
+/// </summary>
+internal static class AgentEndpoints
+{
+    private const string DefaultReason = "operator request from the sample";
+
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { Converters = { new JsonStringEnumConverter() } };
+
+    public static void MapAgents(this WebApplication app, StoreKind store, string actor)
+    {
+        if (!store.SupportsAgents)
+        {
+            var reason = SampleAgents.OffReason(store);
+            app.Map("/agents/{**path}", () => Results.Conflict(new { error = reason }))
+                .WithTags("Agents")
+                .WithSummary("Answers 409: this store does not run Agents in the prerelease.");
+            return;
+        }
+
+        var agents = app.MapGroup("/agents").WithTags("Agents").AddEndpointFilter(async (context, next) =>
+        {
+            try
+            {
+                return await next(context);
+            }
+            catch (Exception e) when (e is AgentStartRefusedException or InvalidOperationException)
+            {
+                return Results.Conflict(new { error = e.Message });
+            }
+            catch (ArgumentException e)
+            {
+                return Results.BadRequest(new { error = e.Message });
+            }
+            catch (UnauthorizedAccessException e)
+            {
+                return Results.Json(new { error = e.Message }, statusCode: StatusCodes.Status403Forbidden);
+            }
+        });
+
+        agents.MapPost("/research", async (IAgentClient client, string objective = "durable queues", string tenant = "acme", string principal = "carol") =>
+            Started(await client.StartAsync<ResearchAgent, ResearchState>(
+                new ResearchState(objective, Round: 0, Findings: [], WideScope: false, Note: null), StartOptions(tenant, principal))))
+            .WithSummary("Start the research agent. Round 2 needs a wider scope, so the run waits for POST /agents/runs/{runId}/scope.");
+
+        agents.MapPost("/order-follow-up", async (IAgentClient client, string orderId = "ORD-1001", decimal amount = 120m, string tenant = "acme", string principal = "carol") =>
+            Started(await client.StartAsync<OrderFollowUpAgent, FollowUpState>(
+                new FollowUpState(orderId, amount, Outcome: null), StartOptions(tenant, principal))))
+            .WithSummary($"Start the order follow-up agent. A refund over {RefundPolicy.AutoApproveLimit} waits for POST /agents/runs/{{runId}}/approve.");
+
+        agents.MapGet("/runs/{runId:guid}", async (IAgentClient client, Guid runId) =>
+            await client.GetRunAsync(runId) is { } run ? Results.Json(run, Json) : Results.NotFound())
+            .WithSummary("Read a run: its status, what it waits for, the nodes it ran, and its latest state.");
+
+        agents.MapPost("/runs/{runId:guid}/scope", async (IAgentClient client, Guid runId, bool approved = true, string by = "alice") =>
+            Results.Json(new { result = await client.SignalAsync(runId, new ApproveScope(approved, by), dedupeKey: $"scope-{by}", sender: by) }, Json))
+            .WithSummary("Send the research agent the approve-scope signal: approved=true widens the scope, false ends the run with what it has.");
+
+        agents.MapPost("/runs/{runId:guid}/approve", async (IAgentClient client, Guid runId, string actionHash, string approver = "bob") =>
+            Results.Json(new { result = await client.ApproveAsync(runId, actionHash, approver) }, Json))
+            .WithSummary("Approve the refund with the actionHash the approver saw in GET /agents/runs/{runId}. The policies run again, and then the refund dispatches.");
+
+        agents.MapPost("/runs/{runId:guid}/reject", async (IAgentClient client, Guid runId, string actionHash, string approver = "bob", string reason = "the buyer already got a voucher") =>
+            Results.Json(new { result = await client.RejectAsync(runId, actionHash, approver, reason) }, Json))
+            .WithSummary("Reject the refund with the actionHash the approver saw in GET /agents/runs/{runId}. The run reads the denial and ends.");
+
+        agents.MapPost("/runs/{runId:guid}/controls/{verb}", (AgentOperator op, Guid runId, ControlVerb verb, string reason = DefaultReason, string? capability = null) =>
+            ApplyAsync(op, verb, AgentControlScope.Run(runId), reason, capability, actor))
+            .WithSummary("Apply a control to one run: Cancel, Quarantine, Disable, Drain, or Revoke (with ?capability=payments.refund).");
+
+        agents.MapPost("/tenants/{tenant}/controls/{verb}", (AgentOperator op, string tenant, ControlVerb verb, string reason = DefaultReason, string? capability = null) =>
+            ApplyAsync(op, verb, AgentControlScope.Attribute("tenant", tenant), reason, capability, actor))
+            .WithSummary("Apply a control to every run started with tenant={tenant}: Cancel, Quarantine, Disable, Drain, or Revoke. It also refuses new starts for that tenant.");
+
+        agents.MapGet("/controls", async (AgentOperator op) => Results.Json(await op.ListControlsAsync(), Json))
+            .WithSummary("List the active controls.");
+
+        agents.MapPost("/controls/{controlId:guid}/lift", async (AgentOperator op, Guid controlId) =>
+            Results.Json(new { result = await op.LiftControlAsync(controlId, actor) }, Json))
+            .WithSummary("Lift a Disable, a Drain, or a Cancel. A lifted Disable resumes the runs it paused.");
+
+        agents.MapPost("/controls/{controlId:guid}/release", async (AgentOperator op, Guid controlId) =>
+            Results.Json(new { result = await op.ReleaseQuarantineAsync(controlId, actor) }, Json))
+            .WithSummary("Release a Quarantine. The runs it froze resume.");
+
+        agents.MapGet("/runs/{runId:guid}/explain", async (AgentOperator op, Guid runId) =>
+            await op.ExplainAsync(runId) is { } decision ? Results.Json(decision, Json) : Results.NotFound())
+            .WithSummary("Explain what the active controls decide for a run, and why.");
+
+        agents.MapPost("/runs/{runId:guid}/rerun", async (AgentOperator op, Guid runId, string reason = DefaultReason) =>
+            Results.Json(await op.RerunRunAsync(runId, actor, reason), Json))
+            .WithSummary("Rerun every in-flight node execution of a run.");
+
+        agents.MapPost("/executions/{executionId:guid}/rerun", async (AgentOperator op, Guid executionId, string reason = DefaultReason) =>
+            Results.Json(await op.RerunAsync(executionId, actor, reason), Json))
+            .WithSummary("Rerun one node execution, by the executionId the run's history shows.");
+
+        agents.MapGet("/audit", async (AgentOperator op, Guid? runId, long after = 0, int limit = 100) =>
+            Results.Json(await op.ListGovernanceRecordsAsync(new AgentGovernanceQuery { RunId = runId, After = after, Limit = limit }), Json))
+            .WithSummary("Read the governance audit trail, oldest first: run starts, effect decisions, approvals, and control changes. Page with ?after=<last sequence>.");
+    }
+
+    private static AgentStartOptions StartOptions(string tenant, string principal)
+        => new() { Principal = principal, Attributes = ScopeAttributes.Empty.With("tenant", tenant) };
+
+    private static IResult Started(Guid runId) => Results.Ok(new { runId, run = $"/agents/runs/{runId}" });
+
+    private static async Task<IResult> ApplyAsync(
+        AgentOperator op, ControlVerb verb, AgentControlScope scope, string reason, string? capability, string actor)
+        => Results.Json(await op.ApplyControlAsync(new AgentControlRequest
+        {
+            Verb = verb,
+            Scope = scope,
+            Capability = capability,
+            Actor = actor,
+            Reason = reason,
+        }), Json);
+}

@@ -1,3 +1,4 @@
+using System.Globalization;
 using BackWave.SourceGenerators;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
@@ -338,20 +339,63 @@ public sealed class AgentGeneratorTests
         Assert.Equal("BW0023", diagnostic.Id);
     }
 
-    private static (IReadOnlyList<Diagnostic> Generator, IReadOnlyList<Diagnostic> Compilation) Run(string source)
+    [Fact]
+    public void APublicAgent_InAProjectThatGeneratesDocs_GetsNoWarningOnItsGeneratedMembers()
     {
-        var (generator, compilation, _) = RunWithSources(source);
+        var (generator, compilation) = Run(Usings + """
+            /// <summary>A documented agent.</summary>
+            [Agent("documented", Requires = ["payments.refund"])]
+            public partial class DocumentedAgent
+            {
+                /// <summary>Starts.</summary>
+                /// <param name="state">The state.</param>
+                /// <param name="context">The context.</param>
+                /// <returns>What comes next.</returns>
+                [AgentNode(Start = true)]
+                public NodeResult<S> Start(S state, AgentContext context) => context.Signal<Ready>() is null
+                    ? Suspend.For<Ready>(state)
+                    : Effect(state, new Pay(state.N), then: Next.End);
+
+                /// <summary>Ends.</summary>
+                /// <param name="state">The state.</param>
+                /// <returns>The end.</returns>
+                [AgentNode]
+                public NodeResult<S> End(S state) => Complete(state);
+            }
+
+            /// <summary>A documented signal.</summary>
+            /// <param name="Go">Whether to go.</param>
+            [AgentSignal("ready")]
+            public sealed partial record Ready(bool Go);
+
+            /// <summary>A documented effect.</summary>
+            /// <param name="Cents">The amount.</param>
+            [Effect("payments.refund", Requires = ["payments.refund"])]
+            public sealed partial record Pay(int Cents) : IEffect<S>;
+            """, DocumentationMode.Diagnose);
+
+        Assert.Empty(generator);
+        Assert.DoesNotContain(compilation, d => d.Severity >= DiagnosticSeverity.Warning && d.Location.SourceTree!.FilePath.EndsWith(".g.cs", StringComparison.Ordinal));
+        Assert.Contains(compilation, d => d.Id == "CS1591" && d.GetMessage(CultureInfo.InvariantCulture).EndsWith("'S'", StringComparison.Ordinal));
+    }
+
+    private static (IReadOnlyList<Diagnostic> Generator, IReadOnlyList<Diagnostic> Compilation) Run(
+        string source, DocumentationMode documentation = DocumentationMode.Parse)
+    {
+        var (generator, compilation, _) = RunWithSources(source, documentation);
         return (generator, compilation);
     }
 
-    private static (IReadOnlyList<Diagnostic> Generator, IReadOnlyList<Diagnostic> Compilation, IReadOnlyList<string> Sources) RunWithSources(string source)
+    private static (IReadOnlyList<Diagnostic> Generator, IReadOnlyList<Diagnostic> Compilation, IReadOnlyList<string> Sources) RunWithSources(
+        string source, DocumentationMode documentation = DocumentationMode.Parse)
     {
+        var parseOptions = CSharpParseOptions.Default.WithDocumentationMode(documentation);
         var compilation = CSharpCompilation.Create(
             "AgentGeneratorTests",
-            [CSharpSyntaxTree.ParseText(source)],
+            [CSharpSyntaxTree.ParseText(source, parseOptions)],
             GeneratorHarness.MetadataReferences,
             new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, nullableContextOptions: NullableContextOptions.Enable));
-        CSharpGeneratorDriver.Create(new AgentGenerator())
+        CSharpGeneratorDriver.Create([new AgentGenerator().AsSourceGenerator()], parseOptions: parseOptions)
             .RunGeneratorsAndUpdateCompilation(compilation, out var output, out var diagnostics);
         return (diagnostics, output.GetDiagnostics(), [.. output.SyntaxTrees.Skip(1).Select(tree => tree.ToString())]);
     }
