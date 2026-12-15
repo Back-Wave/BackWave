@@ -178,6 +178,46 @@ public abstract partial class ConformanceSuite
     }
 
     /// <summary>
+    /// Certifies that a wake moves a waiting job to now, with the audit record of a reschedule by its actor, only while
+    /// its control is active. A leased or absent job is NotWaiting. After the lift, or for an id with no row, the wake
+    /// is ControlEnded and moves nothing.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_18_AgentControls_AWake_MovesAWaitingJob_OnlyWhileItsControlIsActive()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesAgentControls(store, out var controls))
+        {
+            return;
+        }
+        var drain = Control(ControlVerb.Drain, "run", Guid.NewGuid().ToString("D"), ControlScopeKind.Level);
+        Assert.Equal(ControlApplyResult.Applied, await controls.ApplyControlAsync(drain, null, T0));
+        var leased = Job();
+        var woken = Job(dueTime: T0.AddDays(30));
+        var later = Job(dueTime: T0.AddDays(30));
+        foreach (var job in new[] { leased, woken, later })
+        {
+            await store.EnqueueAsync(job, T0);
+        }
+        Assert.Equal(leased.JobId, Assert.Single(await ClaimAsync(store, T0)).JobId);
+
+        Assert.Equal(ControlWakeResult.Woken, await controls.WakeWhileActiveAsync(drain.ControlId, woken.JobId, "sweeper", T0.AddSeconds(5)));
+        Assert.Equal(ControlWakeResult.NotWaiting, await controls.WakeWhileActiveAsync(drain.ControlId, leased.JobId, "sweeper", T0.AddSeconds(5)));
+        Assert.Equal(ControlWakeResult.NotWaiting, await controls.WakeWhileActiveAsync(drain.ControlId, Guid.NewGuid(), "sweeper", T0.AddSeconds(5)));
+        Assert.Equal(ControlLiftResult.Lifted, await controls.LiftControlAsync(drain.ControlId, "bob", null, T0.AddSeconds(6)));
+        Assert.Equal(ControlWakeResult.ControlEnded, await controls.WakeWhileActiveAsync(drain.ControlId, later.JobId, "sweeper", T0.AddSeconds(7)));
+        Assert.Equal(ControlWakeResult.ControlEnded, await controls.WakeWhileActiveAsync(Guid.NewGuid(), later.JobId, "sweeper", T0.AddSeconds(7)));
+
+        Assert.Equal(T0.AddSeconds(5), (await store.GetJobAsync(woken.JobId))!.DueTime);
+        Assert.Equal(
+            [(OperatorAction.Reschedule, "sweeper", T0.AddSeconds(5), (OperatorAuditDetail?)new RescheduleAuditDetail(T0.AddDays(30), T0.AddSeconds(5)))],
+            (await store.ListAuditRecordsAsync(woken.JobId.ToString())).Select(a => (a.Action, a.Actor, a.RecordedAt, a.Detail)).ToList());
+        Assert.Equal(JobState.Leased, (await store.GetJobAsync(leased.JobId))!.State);
+        Assert.Equal(T0.AddDays(30), (await store.GetJobAsync(later.JobId))!.DueTime);
+        Assert.Empty(await store.ListAuditRecordsAsync(later.JobId.ToString()));
+    }
+
+    /// <summary>
     /// Certifies that the job an apply or a lift carries is enqueued in its transaction: present after an
     /// apply, and with a caller transaction, the row, the epoch, and the jobs all commit or all roll back.
     /// </summary>

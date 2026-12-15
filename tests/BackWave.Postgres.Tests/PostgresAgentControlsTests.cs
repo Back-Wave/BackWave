@@ -6,7 +6,8 @@ namespace BackWave.Postgres.Tests;
 /// <summary>
 /// The Postgres agent controls beyond the Conformance clauses: concurrent applies of one id apply it once, a
 /// job the store rejects in a caller's transaction takes back the whole control write and leaves the
-/// transaction usable, and the job of an apply or a lift sends its queue a wake-up hint with the commit.
+/// transaction usable, the job of an apply or a lift sends its queue a wake-up hint with the commit, and a wake
+/// that meets a lift in flight waits for it.
 /// </summary>
 [Collection("postgres")]
 public sealed class PostgresAgentControlsTests
@@ -64,6 +65,26 @@ public sealed class PostgresAgentControlsTests
         Assert.Equal([queue], For(await listener.DrainAsync(), queue));
         await transaction.CommitAsync();
         Assert.Equal([queue, queue], For(await listener.DrainAsync(), queue));
+    }
+
+    [Fact]
+    public async Task AWakeThatMeetsALiftInFlight_WaitsForTheLift_AndThenWakesNothing()
+    {
+        await using var store = await PostgresTestDatabase.CreateFreshStoreAsync();
+        var drain = Control() with { Verb = ControlVerb.Drain };
+        Assert.Equal(ControlApplyResult.Applied, await store.ApplyControlAsync(drain, null, T0));
+        var waiting = Job("default") with { DueTime = T0.AddDays(30) };
+        Assert.Equal(EnqueueResult.Ok, await store.EnqueueAsync(waiting, T0));
+        await using var connection = await OpenAsync();
+        await using var transaction = await connection.BeginTransactionAsync();
+        Assert.Equal(ControlLiftResult.Lifted, await store.LiftControlAsync(drain.ControlId, "bob", null, T0.AddSeconds(1), transaction));
+
+        var wake = store.WakeWhileActiveAsync(drain.ControlId, waiting.JobId, "sweeper", T0.AddSeconds(2)).AsTask();
+        Assert.NotSame(wake, await Task.WhenAny(wake, Task.Delay(TimeSpan.FromMilliseconds(500))));
+        await transaction.CommitAsync();
+
+        Assert.Equal(ControlWakeResult.ControlEnded, await wake);
+        Assert.Equal(T0.AddDays(30), (await store.GetJobAsync(waiting.JobId))!.DueTime);
     }
 
     private static NewControl Control() => new()

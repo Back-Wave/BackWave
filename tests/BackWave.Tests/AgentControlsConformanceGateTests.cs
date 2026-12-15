@@ -32,6 +32,7 @@ public sealed class AgentControlsConformanceGateTests
         AcceptsTheChildRunOfAnyScope,
         MatchesTheChildRunWithPlainEquality,
         ConflictsOnTheChildRunWithPlainInequality,
+        WakesAfterTheLift,
     }
 
     private static readonly Dictionary<string, Func<ConformanceSuite, Task>> Clauses = new()
@@ -43,6 +44,7 @@ public sealed class AgentControlsConformanceGateTests
         ["orphans"] = s => s.Clause_5_18_AgentControls_RowsOutliveTheirRun_UntilTheCleanupDeletesTheOrphans(),
         ["concurrent"] = s => s.Clause_5_18_AgentControls_ConcurrentApplies_EachGetTheirOwnEpoch(),
         ["child run"] = s => s.Clause_5_18_AgentControls_AnExecutionControl_KeepsItsChildRun_AndNoOtherScopeNamesOne(),
+        ["wake"] = s => s.Clause_5_18_AgentControls_AWake_MovesAWaitingJob_OnlyWhileItsControlIsActive(),
     };
 
     public static TheoryData<Fault, string> PlantedFaults => new()
@@ -63,6 +65,7 @@ public sealed class AgentControlsConformanceGateTests
         { Fault.AcceptsTheChildRunOfAnyScope, "child run" },
         { Fault.MatchesTheChildRunWithPlainEquality, "repeat" },
         { Fault.ConflictsOnTheChildRunWithPlainInequality, "child run" },
+        { Fault.WakesAfterTheLift, "wake" },
     };
 
     public static TheoryData<string> EveryClause => [.. Clauses.Keys];
@@ -246,6 +249,14 @@ public sealed class AgentControlsConformanceGateTests
 
         public ValueTask<ControlRow?> GetControlAsync(Guid controlId, CancellationToken cancellationToken = default)
             => memory.GetControlAsync(controlId, cancellationToken);
+
+        public async ValueTask<ControlWakeResult> WakeWhileActiveAsync(
+            Guid controlId, Guid jobId, string actor, DateTimeOffset now, CancellationToken cancellationToken = default)
+            => fault == Fault.WakesAfterTheLift
+                ? await memory.RescheduleAsync(jobId, now, actor, now, cancellationToken: cancellationToken) == RescheduleResult.Rescheduled
+                    ? ControlWakeResult.Woken
+                    : ControlWakeResult.NotWaiting
+                : await memory.WakeWhileActiveAsync(controlId, jobId, actor, now, cancellationToken);
 
         public async ValueTask<int> DeleteOrphanedControlsAsync(CancellationToken cancellationToken = default)
         {

@@ -538,6 +538,10 @@ public sealed class GovernanceAuditConformanceGateTests
         public async ValueTask<ControlRow?> GetControlAsync(Guid controlId, CancellationToken cancellationToken = default)
             => _hidden.Contains(controlId) ? null : await memory.GetControlAsync(controlId, cancellationToken);
 
+        public ValueTask<ControlWakeResult> WakeWhileActiveAsync(
+            Guid controlId, Guid jobId, string actor, DateTimeOffset now, CancellationToken cancellationToken = default)
+            => memory.WakeWhileActiveAsync(controlId, jobId, actor, now, cancellationToken);
+
         public async ValueTask<int> DeleteOrphanedControlsAsync(CancellationToken cancellationToken = default)
         {
             var deleted = await memory.DeleteOrphanedControlsAsync(cancellationToken);

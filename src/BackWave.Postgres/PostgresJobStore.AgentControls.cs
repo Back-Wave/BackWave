@@ -138,6 +138,29 @@ public sealed partial class PostgresJobStore : IAgentControlStore
     }
 
     /// <inheritdoc/>
+    public async ValueTask<ControlWakeResult> WakeWhileActiveAsync(
+        Guid controlId, Guid jobId, string actor, DateTimeOffset now, CancellationToken cancellationToken = default)
+    {
+        await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
+        await using var connection = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        // FOR SHARE conflicts with the lift's UPDATE of lifted_at: a lift that committed first fails the filter
+        // when the row is re-read, and a lift that starts meanwhile waits for this commit.
+        await using (var active = Cmd(
+            "SELECT 1 FROM backwave.agent_controls WHERE control_id = @controlId AND lifted_at IS NULL FOR SHARE", connection, transaction))
+        {
+            active.Parameters.AddWithValue("controlId", controlId);
+            if (await active.ExecuteScalarCountedAsync(cancellationToken).ConfigureAwait(false) is null)
+            {
+                return ControlWakeResult.ControlEnded;
+            }
+        }
+        var moved = await RescheduleCoreAsync(connection, transaction, jobId, now, actor, now, cancellationToken).ConfigureAwait(false);
+        await transaction.CommitCountedAsync(cancellationToken).ConfigureAwait(false);
+        return moved == RescheduleResult.Rescheduled ? ControlWakeResult.Woken : ControlWakeResult.NotWaiting;
+    }
+
+    /// <inheritdoc/>
     public async ValueTask<ControlSet> ReadControlsAsync(CancellationToken cancellationToken = default)
     {
         await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
