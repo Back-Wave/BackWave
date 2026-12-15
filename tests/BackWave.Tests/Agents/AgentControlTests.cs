@@ -553,6 +553,19 @@ public sealed class AgentControlTests
         Assert.Equal(AgentRunStatus.Completed, (await host.Agents.GetRunAsync(runId))!.Status);
     }
 
+    [Theory]
+    [InlineData(false, "names a child run")]
+    [InlineData(true, "names a run")]
+    public async Task AControlAtAnotherScope_ThatNamesARunOrAChildRun_IsRefusedNamingTheFieldItSets(bool runId, string named)
+    {
+        var store = new InMemoryJobStore();
+        var control = Control(ControlVerb.Disable) with { RunId = runId ? Guid.NewGuid() : null, ChildRunId = runId ? null : Guid.NewGuid() };
+
+        var refused = await Assert.ThrowsAsync<ArgumentException>(async () => await store.ApplyControlAsync(control, null, DateTimeOffset.UnixEpoch));
+
+        Assert.StartsWith($"Control {control.ControlId} {named},", refused.Message, StringComparison.Ordinal);
+    }
+
     [Fact]
     public async Task TheControlCopy_AgesByElapsedTime_NotByTheWallClock()
     {
