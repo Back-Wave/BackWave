@@ -37,9 +37,9 @@ dominates.
 
 **Agents** are durable, governed agent runs on the same engine. An agent is a class of nodes, and each
 node returns what comes next: another node, a wait for a signal, a delay, a governed effect, or the end.
-Every effect passes your policies before it dispatches and can wait for a person's approval. Operators can
-cancel, quarantine, disable, drain, or revoke at run, tenant, or global scope, and every decision lands in a
-governance audit trail. No AI package is needed.
+Every governed effect passes your policies before it dispatches and can wait for a person's approval.
+Operators can cancel, quarantine, disable, drain, or revoke at run, tenant, or global scope, and every
+decision lands in a governance audit trail. No AI package is needed.
 
 ```csharp
 [Agent("order-follow-up", Requires = ["payments.refund"])]
@@ -66,6 +66,18 @@ Limits of the prerelease:
   Agents yet, and the host refuses to start when `UseAgents` meets a store that lacks a capability.
 - Agent state, signals, and audit detail are stored **without encryption at rest**, the same as job payloads.
 - The operator controls deny every request until you set their gates.
+
+What governance does not do:
+
+- It holds only for effects that go through a governed step (an `[Effect]`). Code in a node with its own
+  credentials, file access, or network access bypasses it. The runtime is not a sandbox.
+- No control recalls an effect that was already dispatched. A control takes effect at the next enforcement
+  point: node start within 5 s, dispatch at once, and a running handler at its next heartbeat.
+- An effect is dispatched at least once, so a retry can repeat it. Pass the effect's idempotency key to the
+  provider.
+- A Hard budget holds only when each caller-supplied `Spend` bound holds. A Soft budget can overrun by the calls in
+  flight. A crash before dispatch is charged at the full bound.
+- Audit records have no tamper evidence yet.
 
 Full documentation: https://backwave.app/docs/agents/overview
 

@@ -5,7 +5,11 @@ namespace BackWave.Sample.Api;
 /// <summary>What one search round found, and whether the next sources lie outside the agreed scope.</summary>
 public sealed record SearchResult(IReadOnlyList<string> Items, bool NeedsWiderScope);
 
-/// <summary>The search the research agent calls. A real app puts a search API or a model behind it.</summary>
+/// <summary>
+/// The search the research agent calls. A real app puts a search API or a model behind it. It must only read:
+/// a call made straight from a node passes no policy, spends no budget, and no revoke stops it. Anything that
+/// spends money or writes goes through an <c>[Effect]</c> with a <c>Spend</c> budget, as <see cref="IssueRefund"/> does.
+/// </summary>
 public interface IResearcher
 {
     ValueTask<SearchResult> SearchAsync(string objective, int round, bool wideScope, CancellationToken cancellationToken);
@@ -37,7 +41,8 @@ public sealed partial record ApproveScope(bool Approved, string By);
 
 /// <summary>
 /// Plans, then searches and evaluates until it has enough findings or runs out of rounds. When a round needs
-/// sources outside the agreed scope, it suspends until a person approves or declines the wider scope.
+/// sources outside the agreed scope, it suspends until a person approves or declines the wider scope. Its search
+/// is a read with no side effects, so it calls <see cref="IResearcher"/> directly and needs no governance.
 /// </summary>
 [Agent("research")]
 public sealed partial class ResearchAgent(IResearcher researcher)

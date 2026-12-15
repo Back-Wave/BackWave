@@ -51,6 +51,10 @@ public static class RefundPolicy
             : PolicyDecision.RequireApproval($"a refund of {request.Effect.Amount:0.00} is over {AutoApproveLimit:0.00}");
 
     public static long Cents(decimal amount) => (long)decimal.Round(amount * 100m);
+
+    /// <summary>No one approves a refund on a run they started.</summary>
+    public static bool MayApprove(AgentApproverRequest request)
+        => !string.Equals(request.Approver, request.Principal, StringComparison.OrdinalIgnoreCase);
 }
 
 /// <summary>A fake payment gateway in this process. It refunds each idempotency key once.</summary>

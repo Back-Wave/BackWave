@@ -164,79 +164,124 @@ enqueued atomically (ADR 0023). Each renders as a graph at `/backwave/workflows/
 ## Agents (BackWave Pro)
 
 The sample registers two BackWave Agents in `SampleAgents.cs`, and maps their endpoints in
-`AgentEndpoints.cs`. No AI package is referenced.
+`AgentEndpoints.cs`. The Agents code references no AI package.
 
 - **research** (`ResearchAgent.cs`) loops Plan, Search, Evaluate over a scripted, in-process
   researcher (`IResearcher`, no network). Round 2 needs sources outside the agreed scope, so the
-  run suspends until it gets the `approve-scope` signal.
+  run suspends until it gets the `approve-scope` signal. The search only reads, so the node calls it
+  directly. A call that spends money or writes goes through an `[Effect]` with a budget instead,
+  because a call made straight from a node passes no policy and no revoke stops it.
 - **order-follow-up** (`OrderFollowUpAgent.cs`) proposes an `IssueRefund` effect, which a fake
-  in-process payment gateway dispatches. The `refund-approval` policy lets a refund of up to 50.00
-  go out at once. A larger refund waits for a person's approval. Each run has a Hard budget of
-  50,000 `usd-cents`.
+  in-process payment gateway dispatches with the effect's idempotency key. The `refund-approval`
+  policy lets a refund of up to 50.00 go out at once. A larger refund waits for a person's approval,
+  and no one may approve a refund on a run they started (`CheckApprover`). Each run has a Hard budget
+  of 50,000 `usd-cents`.
 
-Every run starts with the scope attribute `tenant` (default `acme`), so a control on a tenant
-applies to all of its runs and refuses its new starts. The agents run on their own `agents` queue,
-which the sample's `agents` Worker Group serves.
+Every run starts with a principal (`?principal=`, default `carol`) and the scope attribute `tenant`
+(default `acme`), so a control on a tenant applies to all of its runs and refuses its new starts.
+The agents run on their own `agents` queue, which the sample's `agents` Worker Group serves.
 
-> **Sample only.** Every Agents operator gate denies by default. This sample opens each one in
-> `SampleAgents.cs` so you can call the endpoints without a sign-in, and it lets the audit read
-> see the protected detail. A real host checks who asks, in each gate.
+> **Sample only.** Who starts a run (`principal`), who answers it (`approver`, `by`), and the
+> operator actor come from the request or the config. A real host takes each of them from the
+> signed-in user. Every Agents operator gate denies by default, and this sample opens each gate the
+> `/agents` endpoints use in `SampleAgents.cs`, so you can call them without a sign-in. A real host
+> checks who asks, in each gate. A closed gate answers 403.
 
-Try the research agent (In-Memory, from this folder, `dotnet run`):
+The worker runs each node a moment after a call returns, so the commands below read a run again
+until it reaches the status they need. They work on In-Memory and on Postgres. Set up once (needs `jq`):
 
 ```bash
 B=http://localhost:5283
-RUN=$(curl -s -X POST "$B/agents/research?objective=durable%20queues&tenant=acme" | jq -r .runId)
-curl -s "$B/agents/runs/$RUN" | jq '{status, wait}'                # Waiting, reason Signal, waitKey approve-scope
-curl -s -X POST "$B/agents/runs/$RUN/scope?approved=true&by=alice"  # approved=false ends it with what it has
-curl -s "$B/agents/runs/$RUN" | jq '{status, state}'               # Completed, 6 findings
+until_status() { until curl -s "$B/agents/runs/$1" | jq -e --arg s "$2" '.status == $s' >/dev/null; do sleep 0.5; done; }
 ```
 
-Try the order follow-up agent:
+Try the research agent:
 
 ```bash
-RUN=$(curl -s -X POST "$B/agents/order-follow-up?orderId=ORD-1001&amount=120&tenant=acme" | jq -r .runId)
-curl -s "$B/agents/runs/$RUN" | jq '.wait.approval'                # the refund it waits on, with its action hash
-curl -s -X POST "$B/agents/runs/$RUN/approve?approver=bob"         # or: /reject?approver=bob&reason=...
-curl -s "$B/agents/runs/$RUN" | jq '{status, state, totals}'       # Completed, "refunded 120.00 as rf_0001"
-curl -s "$B/agents/audit?runId=$RUN" | jq '.[].record | {kind, decision, reasonCode}'
+RUN=$(curl -s -X POST "$B/agents/research?objective=durable%20queues" | jq -r .runId)
+until_status $RUN Waiting
+curl -s "$B/agents/runs/$RUN" | jq -c '{status, wait}'              # reason Signal, waitKey approve-scope
+curl -s -X POST "$B/agents/runs/$RUN/scope?approved=true&by=alice"; echo   # approved=false ends it with what it has
+until_status $RUN Completed
+curl -s "$B/agents/runs/$RUN" | jq -c '{status, state}'             # 6 findings
 ```
 
-Apply and lift the controls (the verb is `Cancel`, `Quarantine`, `Disable`, `Drain`, or `Revoke`):
+Try the order follow-up agent. The approver reads the refund and its action hash, then answers
+that exact action. If the run proposes something else, the answer comes back `NotPending`.
 
 ```bash
+RUN=$(curl -s -X POST "$B/agents/order-follow-up?orderId=ORD-1001&amount=120" | jq -r .runId)
+until_status $RUN Waiting
+curl -s "$B/agents/runs/$RUN" | jq -c '.wait.approval'               # the refund it waits on
+HASH=$(curl -s "$B/agents/runs/$RUN" | jq -r .wait.approval.actionHash)
+curl -s -X POST "$B/agents/runs/$RUN/approve?approver=carol&actionHash=$HASH"; echo   # Ineligible: carol started it
+curl -s -X POST "$B/agents/runs/$RUN/approve?approver=bob&actionHash=$HASH"; echo     # Posted
+until_status $RUN Completed
+curl -s "$B/agents/runs/$RUN" | jq -c '{status, state, totals}'      # "refunded 120.00 as rf_0001"
+curl -s "$B/agents/audit?runId=$RUN" | jq -c '.[].record | {kind, decision, reasonCode}'
+
+# Reject a refund: the run reads the denial and ends.
+RUN=$(curl -s -X POST "$B/agents/order-follow-up?orderId=ORD-1002&amount=80" | jq -r .runId)
+until_status $RUN Waiting
+HASH=$(curl -s "$B/agents/runs/$RUN" | jq -r .wait.approval.actionHash)
+curl -s -X POST "$B/agents/runs/$RUN/reject?approver=bob&actionHash=$HASH&reason=voucher%20sent"; echo
+until_status $RUN Completed
+curl -s "$B/agents/runs/$RUN" | jq -c '.state.outcome'               # "refund denied: bob rejected it: voucher sent"
+```
+
+Apply and lift the controls on a run that waits for its approval (the verb is `Cancel`,
+`Quarantine`, `Disable`, `Drain`, or `Revoke`):
+
+```bash
+RUN=$(curl -s -X POST "$B/agents/order-follow-up?orderId=ORD-1003&amount=120" | jq -r .runId)
+until_status $RUN Waiting
+
 # Disable a tenant: its runs pause at their next node, and its new starts answer 409.
 CID=$(curl -s -X POST "$B/agents/tenants/acme/controls/Disable?reason=incident" | jq -r .controlId)
-curl -s "$B/agents/runs/$RUN/explain"                              # what holds the run, and why
-curl -s -X POST "$B/agents/controls/$CID/lift"                     # enable the tenant again
+curl -s -w ' %{http_code}\n' -X POST "$B/agents/order-follow-up?orderId=ORD-1004&amount=10"   # 409
+curl -s "$B/agents/runs/$RUN/explain"; echo                         # what holds the run, and why
+curl -s -X POST "$B/agents/controls/$CID/lift"; echo                # enable the tenant again
 
-# Quarantine one run, then release it. A quarantine is never lifted, only released.
+# Quarantine the run, then release it. A quarantine is never lifted, only released.
 CID=$(curl -s -X POST "$B/agents/runs/$RUN/controls/Quarantine?reason=check" | jq -r .controlId)
-curl -s -X POST "$B/agents/controls/$CID/release"
+curl -s "$B/agents/runs/$RUN/explain"; echo
+curl -s -X POST "$B/agents/controls/$CID/release"; echo
 
-# Revoke one capability from a run: its refund is then denied.
-curl -s -X POST "$B/agents/runs/$RUN/controls/Revoke?capability=payments.refund&reason=frozen"
+# Revoke the refund capability while the run waits: an approval after it is still denied,
+# because the policies and controls run again before the refund dispatches.
+curl -s -X POST "$B/agents/runs/$RUN/controls/Revoke?capability=payments.refund&reason=frozen"; echo
+HASH=$(curl -s "$B/agents/runs/$RUN" | jq -r .wait.approval.actionHash)
+curl -s -X POST "$B/agents/runs/$RUN/approve?approver=bob&actionHash=$HASH"; echo
+until_status $RUN Completed
+curl -s "$B/agents/runs/$RUN" | jq -c '.state.outcome'               # "refund denied: Capability ... is revoked"
 
 # Cancel a run.
-curl -s -X POST "$B/agents/runs/$RUN/controls/Cancel?reason=order%20returned"
+RUN=$(curl -s -X POST "$B/agents/order-follow-up?orderId=ORD-1005&amount=120" | jq -r .runId)
+until_status $RUN Waiting
+curl -s -X POST "$B/agents/runs/$RUN/controls/Cancel?reason=order%20returned"; echo
+until_status $RUN Cancelled
+curl -s "$B/agents/audit?runId=$RUN" | jq -c '.[].record | {kind, decision, reasonCode}'
 ```
 
 All `/agents` endpoints:
 
-- `POST /agents/research?objective=&tenant=` and `POST /agents/order-follow-up?orderId=&amount=&tenant=`
-  start a run. A control that refuses the start answers 409.
+- `POST /agents/research?objective=&tenant=&principal=` and
+  `POST /agents/order-follow-up?orderId=&amount=&tenant=&principal=` start a run. A control that
+  refuses the start answers 409.
 - `GET /agents/runs/{runId}` reads a run. `GET /agents/runs/{runId}/explain` shows what the controls
   decide for it.
 - `POST /agents/runs/{runId}/scope?approved=&by=` sends the research agent its signal.
-- `POST /agents/runs/{runId}/approve?approver=` and `POST /agents/runs/{runId}/reject?approver=&reason=`
-  answer the refund the run waits on.
+- `POST /agents/runs/{runId}/approve?actionHash=&approver=` and
+  `POST /agents/runs/{runId}/reject?actionHash=&approver=&reason=` answer the refund the run waits
+  on. `actionHash` is required, and comes from `.wait.approval.actionHash` of the run.
 - `POST /agents/runs/{runId}/controls/{verb}` and `POST /agents/tenants/{tenant}/controls/{verb}`
   apply a control (`?reason=`, and `?capability=` for a Revoke). `GET /agents/controls` lists the
   active ones.
 - `POST /agents/controls/{controlId}/lift` lifts a Disable, a Drain, or a Cancel.
   `POST /agents/controls/{controlId}/release` releases a Quarantine.
 - `POST /agents/runs/{runId}/rerun` reruns every in-flight node of a run, and
-  `POST /agents/executions/{executionId}/rerun` reruns one node.
+  `POST /agents/executions/{executionId}/rerun` reruns one node. They act only on a node that is
+  running and stuck: on a healthy run they answer `EndedFirst` or an empty list.
 - `GET /agents/audit?runId=&after=&limit=` reads the governance audit trail, oldest first.
 
 ## MCP server (BackWave Pro)

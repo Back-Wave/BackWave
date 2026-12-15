@@ -1,3 +1,4 @@
+using System.Globalization;
 using BackWave.SourceGenerators;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
@@ -375,7 +376,7 @@ public sealed class AgentGeneratorTests
 
         Assert.Empty(generator);
         Assert.DoesNotContain(compilation, d => d.Severity >= DiagnosticSeverity.Warning && d.Location.SourceTree!.FilePath.EndsWith(".g.cs", StringComparison.Ordinal));
-        Assert.Contains(compilation, d => d.Id == "CS1591");
+        Assert.Contains(compilation, d => d.Id == "CS1591" && d.GetMessage(CultureInfo.InvariantCulture).EndsWith("'S'", StringComparison.Ordinal));
     }
 
     private static (IReadOnlyList<Diagnostic> Generator, IReadOnlyList<Diagnostic> Compilation) Run(

@@ -33,15 +33,16 @@ internal static class SampleAgents
                 .UseGovernance(governance => governance
                     .Effect<IssueRefund, RefundReceipt, RefundHandler>()
                     .Policy<IssueRefund>(RefundPolicy.Name, RefundPolicy.Decide)
-                    .Spend<IssueRefund, RefundReceipt>(RefundPolicy.Unit, refund => RefundPolicy.Cents(refund.Amount)));
+                    .Spend<IssueRefund, RefundReceipt>(RefundPolicy.Unit, refund => RefundPolicy.Cents(refund.Amount))
+                    .CheckApprover((request, _) => ValueTask.FromResult(RefundPolicy.MayApprove(request))));
         });
         services.AddSingleton(sp => sp.GetRequiredService<BackWaveOperator>().Agents(sp));
         return services;
     }
 
     /// <summary>
-    /// SAMPLE ONLY. Every operator gate denies by default. This sample opens each one so the /agents endpoints
-    /// work without a sign-in. A real host checks who asks, in each gate, with its own authorization.
+    /// SAMPLE ONLY. Every operator gate denies by default. This sample opens each gate the /agents endpoints use,
+    /// so they work without a sign-in. A real host checks who asks, in each gate, with its own authorization.
     /// </summary>
     private static void OpenEveryGate(AgentControlGates gates)
     {

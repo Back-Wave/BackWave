@@ -5,7 +5,11 @@ using BackWave.Storage;
 
 namespace BackWave.Sample.Api;
 
-/// <summary>The /agents endpoints: start both agents, answer them, apply and lift each control, and read the audit trail.</summary>
+/// <summary>
+/// The /agents endpoints: start both agents, answer them, apply and lift each control, and read the audit trail.
+/// SAMPLE ONLY: who starts a run (<c>principal</c>), who answers it (<c>approver</c>, <c>by</c>), and the operator
+/// actor come from the request or the config. A real host takes each of them from the signed-in user.
+/// </summary>
 internal static class AgentEndpoints
 {
     private const string DefaultReason = "operator request from the sample";
@@ -37,16 +41,20 @@ internal static class AgentEndpoints
             {
                 return Results.BadRequest(new { error = e.Message });
             }
+            catch (UnauthorizedAccessException e)
+            {
+                return Results.Json(new { error = e.Message }, statusCode: StatusCodes.Status403Forbidden);
+            }
         });
 
-        agents.MapPost("/research", async (IAgentClient client, string objective = "durable queues", string tenant = "acme") =>
+        agents.MapPost("/research", async (IAgentClient client, string objective = "durable queues", string tenant = "acme", string principal = "carol") =>
             Started(await client.StartAsync<ResearchAgent, ResearchState>(
-                new ResearchState(objective, Round: 0, Findings: [], WideScope: false, Note: null), ForTenant(tenant))))
+                new ResearchState(objective, Round: 0, Findings: [], WideScope: false, Note: null), StartOptions(tenant, principal))))
             .WithSummary("Start the research agent. Round 2 needs a wider scope, so the run waits for POST /agents/runs/{runId}/scope.");
 
-        agents.MapPost("/order-follow-up", async (IAgentClient client, string orderId = "ORD-1001", decimal amount = 120m, string tenant = "acme") =>
+        agents.MapPost("/order-follow-up", async (IAgentClient client, string orderId = "ORD-1001", decimal amount = 120m, string tenant = "acme", string principal = "carol") =>
             Started(await client.StartAsync<OrderFollowUpAgent, FollowUpState>(
-                new FollowUpState(orderId, amount, Outcome: null), ForTenant(tenant))))
+                new FollowUpState(orderId, amount, Outcome: null), StartOptions(tenant, principal))))
             .WithSummary($"Start the order follow-up agent. A refund over {RefundPolicy.AutoApproveLimit} waits for POST /agents/runs/{{runId}}/approve.");
 
         agents.MapGet("/runs/{runId:guid}", async (IAgentClient client, Guid runId) =>
@@ -57,17 +65,13 @@ internal static class AgentEndpoints
             Results.Json(new { result = await client.SignalAsync(runId, new ApproveScope(approved, by), dedupeKey: $"scope-{by}", sender: by) }, Json))
             .WithSummary("Send the research agent the approve-scope signal: approved=true widens the scope, false ends the run with what it has.");
 
-        agents.MapPost("/runs/{runId:guid}/approve", async (IAgentClient client, Guid runId, string approver = "bob") =>
-            await PendingApprovalAsync(client, runId) is { } pending
-                ? Results.Json(new { result = await client.ApproveAsync(runId, pending.ActionHash, approver) }, Json)
-                : NotWaitingForApproval(runId))
-            .WithSummary("Approve the refund the run waits on. The policies run again, and then the refund dispatches.");
+        agents.MapPost("/runs/{runId:guid}/approve", async (IAgentClient client, Guid runId, string actionHash, string approver = "bob") =>
+            Results.Json(new { result = await client.ApproveAsync(runId, actionHash, approver) }, Json))
+            .WithSummary("Approve the refund with the actionHash the approver saw in GET /agents/runs/{runId}. The policies run again, and then the refund dispatches.");
 
-        agents.MapPost("/runs/{runId:guid}/reject", async (IAgentClient client, Guid runId, string approver = "bob", string reason = "the buyer already got a voucher") =>
-            await PendingApprovalAsync(client, runId) is { } pending
-                ? Results.Json(new { result = await client.RejectAsync(runId, pending.ActionHash, approver, reason) }, Json)
-                : NotWaitingForApproval(runId))
-            .WithSummary("Reject the refund the run waits on. The run reads the denial and ends.");
+        agents.MapPost("/runs/{runId:guid}/reject", async (IAgentClient client, Guid runId, string actionHash, string approver = "bob", string reason = "the buyer already got a voucher") =>
+            Results.Json(new { result = await client.RejectAsync(runId, actionHash, approver, reason) }, Json))
+            .WithSummary("Reject the refund with the actionHash the approver saw in GET /agents/runs/{runId}. The run reads the denial and ends.");
 
         agents.MapPost("/runs/{runId:guid}/controls/{verb}", (AgentOperator op, Guid runId, ControlVerb verb, string reason = DefaultReason, string? capability = null) =>
             ApplyAsync(op, verb, AgentControlScope.Run(runId), reason, capability, actor))
@@ -105,16 +109,10 @@ internal static class AgentEndpoints
             .WithSummary("Read the governance audit trail, oldest first: run starts, effect decisions, approvals, and control changes. Page with ?after=<last sequence>.");
     }
 
-    private static AgentStartOptions ForTenant(string tenant)
-        => new() { Attributes = ScopeAttributes.Empty.With("tenant", tenant) };
+    private static AgentStartOptions StartOptions(string tenant, string principal)
+        => new() { Principal = principal, Attributes = ScopeAttributes.Empty.With("tenant", tenant) };
 
     private static IResult Started(Guid runId) => Results.Ok(new { runId, run = $"/agents/runs/{runId}" });
-
-    private static async Task<AgentPendingApproval?> PendingApprovalAsync(IAgentClient client, Guid runId)
-        => (await client.GetRunAsync(runId))?.Wait?.Approval;
-
-    private static IResult NotWaitingForApproval(Guid runId)
-        => Results.Conflict(new { error = $"Run {runId} does not wait for an approval. Read it with GET /agents/runs/{runId}." });
 
     private static async Task<IResult> ApplyAsync(
         AgentOperator op, ControlVerb verb, AgentControlScope scope, string reason, string? capability, string actor)
