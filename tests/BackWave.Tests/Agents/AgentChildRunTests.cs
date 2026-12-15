@@ -671,22 +671,54 @@ public sealed class AgentChildRunTests
         await host.Agents.SignalAsync(ward, new Approve(true, "bob"), "go");
         await host.DrainAsync();
 
-        var child = await RunAsync(host, ward);
+        await AssertTheControlReachedAsync(host, verb, ward);
+        Assert.Equal([ward], await DescendantsAsync(host, guardian));
+    }
+
+    [Theory]
+    [InlineData(ControlVerb.Cancel)]
+    [InlineData(ControlVerb.Disable)]
+    [InlineData(ControlVerb.Quarantine)]
+    [InlineData(ControlVerb.Revoke)]
+    public async Task AnExecutionControlOnTheWaitingSlot_AppliedBeforeTheStartSlotCommitted_ReachesTheChild(ControlVerb verb)
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var guardian = await host.Agents.StartAsync<GuardianAgent, GuardianState>(new GuardianState("wait"), Acme);
+        var root = await host.RunAttemptWithoutOutcomeAsync("w1");
+        Assert.Equal(OutcomeResult.Applied, await host.Harness.Store.ReportOutcomeAsync(
+            root.Job.JobId, root.WorkerId, root.Job.Attempt, new JobOutcome.Success(), host.Harness.Now, output: root.Output));
+        var start = await host.RunAttemptWithoutOutcomeAsync("w1");
+        var ward = Assert.Single(await DescendantsAsync(host, guardian));
+        var waiting = LineageIds.Derive(start.Job.JobId, LineageIds.Next);
+        Assert.Equal(JobState.Leased, (await host.Harness.Store.GetJobAsync(start.Job.JobId))!.State);
+        Assert.NotNull(await host.Harness.Store.GetJobAsync(waiting));
+
+        await host.Operator.ApplyControlAsync(Control(verb, AgentControlScope.Execution(waiting)));
+        Assert.Equal(OutcomeResult.Applied, await host.Harness.Store.ReportOutcomeAsync(
+            start.Job.JobId, start.WorkerId, start.Job.Attempt, new JobOutcome.Success(), host.Harness.Now, output: start.Output));
+        await host.Agents.SignalAsync(ward, new Approve(true, "bob"), "go");
+        await host.DrainAsync();
+
+        await AssertTheControlReachedAsync(host, verb, ward);
+    }
+
+    private static async Task AssertTheControlReachedAsync(AgentTestHost host, ControlVerb verb, Guid child)
+    {
+        var run = await RunAsync(host, child);
         switch (verb)
         {
             case ControlVerb.Cancel:
-                Assert.Equal(AgentRunStatus.Cancelled, child.Status);
+                Assert.Equal(AgentRunStatus.Cancelled, run.Status);
                 break;
             case ControlVerb.Revoke:
-                Assert.Equal(["*"], (await host.Operator.ExplainAsync(ward))!.Revoked);
+                Assert.Equal(["*"], (await host.Operator.ExplainAsync(child))!.Revoked);
                 break;
             default:
                 Assert.Equal(
                     (AgentRunStatus.Waiting, verb == ControlVerb.Disable ? AgentWaitReason.Paused : AgentWaitReason.Quarantined),
-                    (child.Status, child.Wait?.Reason));
+                    (run.Status, run.Wait?.Reason));
                 break;
         }
-        Assert.Equal([ward], await DescendantsAsync(host, guardian));
     }
 
     [Fact]
