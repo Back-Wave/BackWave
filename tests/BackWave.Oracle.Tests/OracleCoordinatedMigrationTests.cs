@@ -176,6 +176,74 @@ public sealed class OracleCoordinatedMigrationTests : IAsyncLifetime
         Assert.Equal(OracleMigrator.ExpectedSchemaVersion, await DeployedVersionAsync());
     }
 
+    // The interleaving behind the storm's ORA-00001, held still. One Node's seed INSERT reads an empty
+    // schema_version and then waits on the row another Node is seeding. That other Node seeds and stamps v2
+    // before the waiter resumes, so key 1 is free again when the waiter inserts it. A second row then fails
+    // every later stamp, on every boot.
+    [Fact]
+    public async Task SeedThatWaitsOutAnotherNodesSeedAndStamp_StillConverges_OnOneSchemaVersionRow()
+    {
+        await OracleTestDatabase.ResetUserAsync(Schema);
+        await OracleMigrator.MigrateAsync(MigrationConnectionString, Schema);
+        await using var otherNode = new OracleConnection(MigrationConnectionString);
+        await otherNode.OpenAsync();
+        await ExecuteAsync(otherNode, null, $"DELETE FROM {Schema}.schema_version");
+        await using var seedAndStamp = otherNode.BeginTransaction();
+        await ExecuteAsync(otherNode, seedAndStamp, $"INSERT INTO {Schema}.schema_version (version) VALUES (1)");
+
+        var migration = Task.Run(() => OracleMigrator.MigrateAsync(MigrationConnectionString, Schema));
+        await WaitUntilAMigratorWaitsOnALockAsync();
+        await ExecuteAsync(
+            otherNode, seedAndStamp, $"UPDATE {Schema}.schema_version SET version = 2 WHERE version < 2");
+        await seedAndStamp.CommitAsync();
+        await migration;
+
+        Assert.Equal(1, await SchemaVersionRowCountAsync());
+        Assert.Equal(OracleMigrator.ExpectedSchemaVersion, await DeployedVersionAsync());
+    }
+
+    // The rows that race leaves behind, v1 and v2, fail every later stamp. A database an earlier build left
+    // that way converges on the next boot.
+    [Fact]
+    public async Task MigratingOverTheSecondRowThatRaceLeft_KeepsOnlyTheNewestRow()
+    {
+        await OracleTestDatabase.ResetUserAsync(Schema);
+        await OracleMigrator.MigrateAsync(MigrationConnectionString, Schema);
+        await using var connection = new OracleConnection(MigrationConnectionString);
+        await connection.OpenAsync();
+        await ExecuteAsync(connection, null, $"UPDATE {Schema}.schema_version SET version = 2");
+        await ExecuteAsync(connection, null, $"INSERT INTO {Schema}.schema_version (version) VALUES (1)");
+
+        await OracleMigrator.MigrateAsync(MigrationConnectionString, Schema);
+
+        Assert.Equal(1, await SchemaVersionRowCountAsync());
+        Assert.Equal(OracleMigrator.ExpectedSchemaVersion, await DeployedVersionAsync());
+    }
+
+    private static async Task ExecuteAsync(OracleConnection connection, OracleTransaction? transaction, string sql)
+    {
+        await using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = sql;
+        await command.ExecuteNonQueryAsync();
+    }
+
+    // Polls until a session of the storm user waits on a row or table lock, so the step after it runs
+    // while the migrator is blocked. Gives up after 30 seconds and lets the test go on.
+    private static async Task WaitUntilAMigratorWaitsOnALockAsync()
+    {
+        await using var admin = new OracleConnection(OracleTestDatabase.SystemConnectionString);
+        await admin.OpenAsync();
+        await using var waiting = admin.CreateCommand();
+        waiting.CommandText =
+            $"SELECT count(*) FROM v$session WHERE username = '{Schema.ToUpperInvariant()}' AND event LIKE 'enq: T%'";
+        var deadline = DateTime.UtcNow.AddSeconds(30);
+        while (Convert.ToInt32(await waiting.ExecuteScalarAsync()) == 0 && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(50);
+        }
+    }
+
     public Task InitializeAsync() => Task.CompletedTask;
 
     // Drop the storm's user at end of suite so bw_migtest and every object it owns do not linger in the
