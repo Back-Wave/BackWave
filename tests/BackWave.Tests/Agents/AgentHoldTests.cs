@@ -565,31 +565,6 @@ public sealed class AgentHoldTests
         Assert.Equal(ThreeTicks, host.Log.Notes);
     }
 
-    [Fact]
-    public async Task ADisableAppliedWhileAFanOutRuns_LetsItsBranchesFinish_AndHoldsTheRunAtTheJoin()
-    {
-        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
-        var runId = await host.Agents.StartAsync<SurveyAgent, SurveyState>(new SurveyState("", []));
-        await ReportSuccessAsync(host, await host.RunAttemptWithoutOutcomeAsync("w1"));
-        await ReportSuccessAsync(host, await host.RunAttemptWithoutOutcomeAsync("w1"));
-
-        var disable = await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Run(runId)));
-        await host.DrainAsync();
-
-        Assert.Equal(new AgentWait(AgentWaitReason.Paused, null), (await host.Agents.GetRunAsync(runId))!.Wait);
-        Assert.DoesNotContain("Merge", host.Log.Runs.Select(r => r.Node));
-        Assert.Equal(2, host.Log.Runs.Count(r => r.Node == "Search"));
-
-        await host.Operator.LiftControlAsync(disable.ControlId, "bob");
-        await host.DrainAsync();
-
-        var run = (await host.Agents.GetRunAsync(runId))!;
-        Assert.Equal(AgentRunStatus.Completed, run.Status);
-        var found = run.State.Deserialize(AgentTestJson.Default.SurveyState)!.Found;
-        Assert.StartsWith("broken: failed (The branch ended DeadLettered", found[0]);
-        Assert.Equal(["docs: completed with docs result", "web: completed with web result"], found[1..]);
-    }
-
     [Theory]
     [InlineData(ControlVerb.Disable)]
     [InlineData(ControlVerb.Quarantine)]
@@ -887,6 +862,52 @@ public sealed class AgentHoldTests
         Assert.Equal(delay.Until, resolved.RecordedAt);
     }
 
+    [Fact]
+    public async Task TheRerunCap_CountsTheRerunThatADelayReleasedAgainCarries()
+    {
+        var (host, runId, delay, disable, drain) = await DelayWokenUnderADisableAsync(disableFirst: true, maxReruns: 1);
+        await host.Operator.LiftControlAsync(drain.ControlId, "bob");
+        await host.Operator.LiftControlAsync(disable.ControlId, "bob");
+        Assert.Equal(AgentControlSweep.WireName, (await host.RunAttemptWithoutOutcomeAsync("sweeper")).Job.WireName);
+        var woken = Assert.Single(await host.Harness.Store.ClaimAsync(
+            new ClaimRequest("killed-worker", ["default"], 1, AgentTestHost.LeaseDuration, host.Harness.Now)));
+        var rerun = await host.Operator.RerunAsync(woken.JobId, "alice", "stuck");
+        await host.DrainAsync();
+        var released = Assert.Single(await host.Harness.Store.ClaimAsync(
+            new ClaimRequest("killed-worker", ["default"], 1, AgentTestHost.LeaseDuration, delay.Until!.Value)));
+        Assert.Equal(LineageIds.Derive(rerun.RerunId!.Value, LineageIds.Next), released.JobId);
+
+        var refused = await host.Operator.RerunAsync(released.JobId, "alice", "stuck again");
+
+        Assert.Equal(AgentRerunOutcome.LimitReached, refused.Outcome);
+        Assert.Equal(AgentRunStatus.Running, (await host.Agents.GetRunAsync(runId))!.Status);
+    }
+
+    [Fact]
+    public async Task TheRerunCap_CountsARerunThatAControlHeldBeforeItReleasedTheDelayAgain()
+    {
+        var (host, runId, delay, disable, drain) = await DelayWokenUnderADisableAsync(disableFirst: true, maxReruns: 1);
+        await host.Operator.LiftControlAsync(drain.ControlId, "bob");
+        await host.Operator.LiftControlAsync(disable.ControlId, "bob");
+        Assert.Equal(AgentControlSweep.WireName, (await host.RunAttemptWithoutOutcomeAsync("sweeper")).Job.WireName);
+        var woken = Assert.Single(await host.Harness.Store.ClaimAsync(
+            new ClaimRequest("killed-worker", ["default"], 1, AgentTestHost.LeaseDuration, host.Harness.Now)));
+        var again = await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Run(runId)));
+        var rerun = await host.Operator.RerunAsync(woken.JobId, "alice", "stuck");
+        await host.DrainAsync();
+        Assert.Equal(new AgentWait(AgentWaitReason.Paused, null), (await host.Agents.GetRunAsync(runId))!.Wait);
+        await host.Operator.LiftControlAsync(again.ControlId, "bob");
+        await host.DrainAsync();
+        var released = Assert.Single(await host.Harness.Store.ClaimAsync(
+            new ClaimRequest("killed-worker", ["default"], 1, AgentTestHost.LeaseDuration, delay.Until!.Value)));
+        Assert.Equal(LineageIds.Derive(LineageIds.Derive(rerun.RerunId!.Value, LineageIds.Next), LineageIds.Next), released.JobId);
+
+        var refused = await host.Operator.RerunAsync(released.JobId, "alice", "stuck again");
+
+        Assert.Equal(AgentRerunOutcome.LimitReached, refused.Outcome);
+        Assert.Equal(AgentRunStatus.Running, (await host.Agents.GetRunAsync(runId))!.Status);
+    }
+
     private static async Task<IReadOnlyList<GovernanceRecordRow>> RerunsResolvedAsync(AgentTestHost host, Guid runId)
         => await host.Harness.Store.ListGovernanceRecordsAsync(new GovernanceRecordQuery { RunId = runId, Kind = GovernanceRecordKind.RerunResolved, Limit = 10 });
 
@@ -895,9 +916,9 @@ public sealed class AgentHoldTests
     /// <paramref name="disableFirst"/> names, after the Drain's sweep woke the delay into the Disable's hold.
     /// </summary>
     private static async Task<(AgentTestHost Host, Guid RunId, AgentWait Delay, AgentControl Disable, AgentControl Drain)> DelayWokenUnderADisableAsync(
-        bool disableFirst)
+        bool disableFirst, int? maxReruns = null)
     {
-        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything, maxReruns: maxReruns);
         var runId = await host.Agents.StartAsync<SleeperAgent, RouteState>(new RouteState("start"));
         await host.DrainAsync();
         var delay = (await host.Agents.GetRunAsync(runId))!.Wait!;

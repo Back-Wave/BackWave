@@ -117,9 +117,10 @@ internal abstract record SlotOutput
     public sealed record Ended(RunEnd End, IReadOnlyList<string> Reasons) : SlotOutput;
 
     /// <summary>
-    /// Control <paramref name="ControlId"/> held the run here, before the slot did its work. The slot appended
-    /// the delayed successor that does that work, from <paramref name="Resume"/>, the committed output of
-    /// <paramref name="From"/>, once the control is lifted or released. Both are null when the root slot held.
+    /// Control <paramref name="ControlId"/> held the run here, before the slot did its work, or, at a join, held a
+    /// branch the join waits for. The slot appended the successor that does that work, from <paramref name="Resume"/>,
+    /// the committed output of <paramref name="From"/>, once the control is lifted or released, or once the held
+    /// branch ended. Both are null when the root slot held.
     /// </summary>
     public sealed record Paused(HoldReason Reason, Guid ControlId, Guid? From, SlotOutput? Resume) : SlotOutput;
 

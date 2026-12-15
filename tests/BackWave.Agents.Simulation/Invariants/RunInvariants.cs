@@ -108,7 +108,10 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
         }
         if (slot.Branch is { } name)
         {
-            return slotId == LineageIds.Branch(parent, name) && parentOutput is SlotOutput.Forked forked
+            var (expectedId, forkOutput) = parentOutput is SlotOutput.Paused paused
+                ? (LineageIds.Derive(parent, LineageIds.Next), paused.Resume)
+                : (LineageIds.Branch(parent, name), parentOutput);
+            return slotId == expectedId && forkOutput is SlotOutput.Forked forked
                    && forked.Branches.FirstOrDefault(b => b.Name == name) is { } branch
                 ? (branch.Node, branch.State, null)
                 : null;
@@ -143,13 +146,20 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
         _ => null,
     };
 
-    /// <summary>How each branch of <paramref name="fork"/> ended, by its job's state and the output it committed, in the ledger's form.</summary>
+    /// <summary>
+    /// How each branch of <paramref name="fork"/> ended, by the job state and committed output of its last slot, past
+    /// every slot a control held it at, in the ledger's form.
+    /// </summary>
     private static string Branches(Guid fork, RunView run, SimRecord record)
     {
         var forked = (SlotOutput.Forked)Decode(record.Committed(fork)!.Output)!;
         return string.Join(';', forked.Branches.OrderBy(b => b.Name, StringComparer.Ordinal).Select(b =>
         {
             var id = LineageIds.Branch(fork, b.Name);
+            while (Decode(record.Committed(id)?.Output) is SlotOutput.Paused)
+            {
+                id = LineageIds.Derive(id, LineageIds.Next);
+            }
             return (run.Slots[id].Job.State, Decode(record.Committed(id)?.Output)) switch
             {
                 (JobState.Succeeded, SlotOutput.Completed completed) => $"{b.Name}=completed:{Hex(completed.State)}",
@@ -187,9 +197,8 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
 
     /// <summary>
     /// NoWorkAfterTerminalOrCancel: no node runs once the snapshot age has passed since a cancel committed, or
-    /// while a disable or quarantine that committed that long before is still open, and no node runs in an
-    /// attempt claimed after the run's terminal output committed. A fan-out branch runs while a control holds
-    /// the run, since a hold stops the run's chain, not the branches it already appended. An attempt whose
+    /// while a disable, quarantine, or drain that committed that long before is still open, and no node runs in an
+    /// attempt claimed after the run's terminal output committed. A fan-out branch is a node start like any other. An attempt whose
     /// process paused after its parent read may still run a node on the controls it read before the pause:
     /// that is the stated limit, from the control read to the node, not a violation.
     /// </summary>
@@ -201,7 +210,7 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
                 .Where(c => c.Run == run.Index && c is { Verb: ControlVerb.Cancel, Action: ControlAction.Applied })
                 .Select(c => (DateTimeOffset?)c.At).Min();
             var holds = record.Controls
-                .Where(c => c.Run == run.Index && c is { Verb: ControlVerb.Disable or ControlVerb.Quarantine, Action: ControlAction.Applied })
+                .Where(c => c.Run == run.Index && c is { Verb: ControlVerb.Disable or ControlVerb.Quarantine or ControlVerb.Drain, Action: ControlAction.Applied })
                 .Select(c => new HoldWindow(c.Verb, c.At, record.Controls.FirstOrDefault(e => e.ControlId == c.ControlId && e.Action == ControlAction.Ended)?.At))
                 .ToList();
             var terminal = record.Reports
@@ -215,7 +224,7 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
                     return new(InvariantId.NoWorkAfterTerminalOrCancel, row.Path,
                         $"{row.Path} attempt {row.Attempt} ran {row.Node} {(row.At - cancelled!.Value).TotalSeconds:0.###} s after r{run.Index}'s cancel committed");
                 }
-                if (!row.PausedAfterParentRead && run.Slots[row.SlotId].Payload.Branch is null && holds.FirstOrDefault(h => h.Holds(row.At)) is { } hold)
+                if (!row.PausedAfterParentRead && holds.FirstOrDefault(h => h.Holds(row.At)) is { } hold)
                 {
                     return new(InvariantId.NoWorkAfterTerminalOrCancel, row.Path,
                         $"{row.Path} attempt {row.Attempt} ran {row.Node} {(row.At - hold.Applied).TotalSeconds:0.###} s into r{run.Index}'s {hold.Verb}");
@@ -268,7 +277,7 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
         return null;
     }
 
-    /// <summary>A disable or quarantine of a run, applied at <paramref name="Applied"/> and ended at <paramref name="Ended"/>, or still open.</summary>
+    /// <summary>A disable, quarantine, or drain of a run, applied at <paramref name="Applied"/> and ended at <paramref name="Ended"/>, or still open.</summary>
     private sealed record HoldWindow(ControlVerb Verb, DateTimeOffset Applied, DateTimeOffset? Ended)
     {
         /// <summary>True when every node start at <paramref name="at"/> reads the control: the snapshot age after it applied, and before it ended.</summary>

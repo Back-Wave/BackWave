@@ -111,6 +111,22 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
         var nodesBefore = (parentOutput?.Nodes ?? 0)
             + (parentOutput is SlotOutput.Forked && work is SlotWork.RunNode { Branches: { } joining } ? joining.Count : 0)
             + (resolved is SlotWork.RunNode && slot.Reruns is { } reruns ? reruns.Count : 0);
+        IReadOnlyList<BranchTip>? branches = null;
+        if (work is SlotWork.RunNode { JoinOf: { } forkId, Branches: { } names })
+        {
+            branches = await ReadBranchTipsAsync(store, seed, forkId, names, cancellationToken).ConfigureAwait(false);
+            if (branches.FirstOrDefault(b => !b.Slot.State.IsTerminal()) is { } first)
+            {
+                var heldBy = first.HeldBy
+                    ?? throw new InvalidOperationException($"Agent run {seed.RunId}: fan-out branch '{first.Name}' ({first.Slot.JobId}) has not ended, and no control held it.");
+                context.SetOutput(AgentRuns.Paused(heldBy.Reason, heldBy.ControlId, slot, parentOutput, nodesBefore), AgentJson.Default.SlotOutput);
+                var joinsAt = clock.GetUtcNow();
+                await AppendAsync(
+                    store, seed, workflowId, context, [AgentRuns.JoinAfter(context.JobId, first.Slot.JobId, rawSeed, catalog.Queue, tags, joinsAt)],
+                    joinsAt, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+        }
         var budgetFits = BudgetFitsOf(store, agent, seed, workflowId, work);
         IReadOnlyList<string> revoked = [];
         var drainsAfter = false;
@@ -146,12 +162,12 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
                     cancellationToken).ConfigureAwait(false);
                 return;
             }
-            if (work is not SlotWork.RunBranch && AgentControlRules.HoldOf(ControlPoint.NodeStart, subject, controls.Active) is { } holding)
+            if (AgentControlRules.HoldOf(ControlPoint.NodeStart, subject, controls.Active) is { } holding)
             {
                 decided = await ((ISignalInboxStore)store).HoldAsync(HoldFor(holding.Reason, holding.ControlId), clock.GetUtcNow(), cancellationToken: cancellationToken)
                     .ConfigureAwait(false);
             }
-            else if (work is not (SlotWork.Wait or SlotWork.RunBranch) && context.Attempt > 1)
+            else if (work is not SlotWork.Wait && context.Attempt > 1)
             {
                 var holds = await ((ISignalInboxStore)store).ListHoldsAsync(workflowId, cancellationToken).ConfigureAwait(false);
                 decided = holds.FirstOrDefault(h => h.DecidingSlotId == context.JobId) is { } earlier ? new WaitDecision.Held(earlier) : null;
@@ -311,9 +327,7 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
                     .ConfigureAwait(false);
                 return;
             case SlotWork.RunNode run:
-                var joined = run.JoinOf is { } forkId
-                    ? await ReadBranchesAsync(store, blobs, seed, workflowId, forkId, run.Branches!, cancellationToken).ConfigureAwait(false)
-                    : null;
+                var joined = branches is null ? null : await ReadBranchesAsync(blobs, seed, workflowId, branches, cancellationToken).ConfigureAwait(false);
                 var step = await RunNodeAsync(
                     services, agent, blobs, seed, workflowId, context, run.Node, run.State, joined, revoked, clock, cancellationToken, after: run.After)
                     .ConfigureAwait(false);
@@ -327,7 +341,7 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
             WorkflowId = workflowId,
             SlotId = context.JobId,
             Attempt = context.Attempt,
-            Successor = AgentRuns.Successor(context.JobId, rawSeed, catalog.Queue, tags, DateTimeOffset.MaxValue),
+            Successor = AgentRuns.Successor(context.JobId, rawSeed, catalog.Queue, tags, DateTimeOffset.MaxValue, slot.Branch),
             Reason = reason,
             ControlId = controlId,
         };
@@ -349,8 +363,7 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
         switch (decided)
         {
             case WaitDecision.Held { Hold: { Reason: not HoldReason.Wait, ControlId: { } controlId } hold }:
-                var (from, resume) = parentOutput is SlotOutput.Paused paused ? (paused.From, paused.Resume) : (slot.Parent, parentOutput);
-                context.SetOutput(new SlotOutput.Paused(hold.Reason, controlId, from, resume) { Nodes = nodes, SegmentStart = SlotOutput.SegmentStartAfter(parentOutput) }, AgentJson.Default.SlotOutput);
+                context.SetOutput(AgentRuns.Paused(hold.Reason, controlId, slot, parentOutput, nodes), AgentJson.Default.SlotOutput);
                 bool resumes;
                 var actor = AgentSlot.WireName;
                 if (hold.Reason == HoldReason.BudgetExhausted)
@@ -480,22 +493,45 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
     }
 
     private static async ValueTask<IReadOnlyDictionary<string, (BranchResult, ReadOnlyMemory<byte>)>> ReadBranchesAsync(
-        IJobStore store, IStateBlobStore blobs, AgentSeed seed, Guid workflowId, Guid fork, IReadOnlyList<string> names,
-        CancellationToken cancellationToken)
+        IStateBlobStore blobs, AgentSeed seed, Guid workflowId, IReadOnlyList<BranchTip> branches, CancellationToken cancellationToken)
     {
         var joined = new Dictionary<string, (BranchResult, ReadOnlyMemory<byte>)>(StringComparer.Ordinal);
-        foreach (var name in names)
+        foreach (var branch in branches)
         {
-            var id = LineageIds.Branch(fork, name);
-            var branch = await store.GetJobAsync(id, cancellationToken).ConfigureAwait(false)
-                ?? throw new InvalidOperationException($"Agent run {seed.RunId}: fan-out branch '{name}' ({id}) does not exist.");
-            var result = AgentRuns.BranchResultOf(branch, await ReadOutputAsync(store, branch, cancellationToken).ConfigureAwait(false));
+            var result = AgentRuns.BranchResultOf(branch.Slot, branch.Output);
             var state = result is BranchResult.Completed completed
                 ? await ReadStateAsync(blobs, seed, workflowId, completed.State, cancellationToken).ConfigureAwait(false)
                 : ReadOnlyMemory<byte>.Empty;
-            joined.Add(name, (result, state));
+            joined.Add(branch.Name, (result, state));
         }
         return joined;
+    }
+
+    /// <summary>
+    /// The latest slot of each branch of fork <paramref name="fork"/>, by name: the branch slot, or, after a control held
+    /// the branch, the slot that does its work once the control ends.
+    /// </summary>
+    private static async ValueTask<IReadOnlyList<BranchTip>> ReadBranchTipsAsync(
+        IJobStore store, AgentSeed seed, Guid fork, IReadOnlyList<string> names, CancellationToken cancellationToken)
+    {
+        var tips = new List<BranchTip>(names.Count);
+        foreach (var name in names)
+        {
+            var (id, heldBy) = (LineageIds.Branch(fork, name), (SlotOutput.Paused?)null);
+            while (true)
+            {
+                var branch = await store.GetJobAsync(id, cancellationToken).ConfigureAwait(false)
+                    ?? throw new InvalidOperationException($"Agent run {seed.RunId}: the slot {id} of fan-out branch '{name}' does not exist.");
+                var output = await ReadOutputAsync(store, branch, cancellationToken).ConfigureAwait(false);
+                if (output is not SlotOutput.Paused paused)
+                {
+                    tips.Add(new BranchTip(name, branch, output, heldBy));
+                    break;
+                }
+                (id, heldBy) = (AgentRuns.NextOf(id, paused), paused);
+            }
+        }
+        return tips;
     }
 
     internal static async ValueTask<SlotOutput?> ReadOutputAsync(IJobStore store, JobRecord slot, CancellationToken cancellationToken)

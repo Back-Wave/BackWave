@@ -333,6 +333,34 @@ public partial class SurveyAgent(NodeLog log)
     public NodeResult<SurveyState> Report(SurveyState state) => Complete(state);
 }
 
+/// <summary>Searches as many sources in parallel as a fan-out allows, and joins what each branch found.</summary>
+[Agent("wide-survey")]
+public partial class WideSurveyAgent(NodeLog log)
+{
+    [AgentNode(Start = true)]
+    public NodeResult<SurveyState> Plan(SurveyState state) => FanOut(
+        Next.Merge(state),
+        [.. Enumerable.Range(0, NodeResult<SurveyState>.FanOut.MaxBranches).Select(i => ($"b{i:D2}", Next.Search(state with { Source = $"b{i:D2}" })))]);
+
+    [AgentNode]
+    public NodeResult<SurveyState> Search(SurveyState state, AgentContext context)
+    {
+        log.Ran(context);
+        return Complete(state with { Found = [state.Source] });
+    }
+
+    [AgentNode]
+    public NodeResult<SurveyState> Merge(SurveyState state, AgentContext context)
+    {
+        log.Ran(context);
+        return Complete(state with
+        {
+            Found = [.. context.Branches<SurveyState>()!.OrderBy(b => b.Key, StringComparer.Ordinal)
+                .Select(b => b.Value is BranchOutcome<SurveyState>.Completed c ? string.Join(", ", c.State.Found) : $"{b.Key}: not completed")],
+        });
+    }
+}
+
 /// <summary>Fans out to a branch whose node continues instead of ending its branch.</summary>
 [Agent("wandering-survey")]
 public partial class WanderingSurveyAgent

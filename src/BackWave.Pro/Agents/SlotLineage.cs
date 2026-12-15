@@ -13,10 +13,15 @@ namespace BackWave.Pro.Agents;
 /// </param>
 /// <param name="AfterAWait">The node that started a wait that held or released, and the executions the walk reaches past it.</param>
 /// <param name="Resumes">The slot itself and, while its parent held the run before doing its work, that parent, nearest first.</param>
-internal sealed record SlotLineage(IReadOnlySet<Guid> Executions, IReadOnlySet<Guid> AfterAWait, IReadOnlyList<(Guid Id, AgentSlot Slot)> Resumes)
+/// <param name="Reran">
+/// Every execution that the execution whose work the slot does reruns: those the slot and each slot it resumes rerun, and,
+/// when its parent released the delay of a rerun again, those that parent's lineage reran.
+/// </param>
+internal sealed record SlotLineage(
+    IReadOnlySet<Guid> Executions, IReadOnlySet<Guid> AfterAWait, IReadOnlyList<(Guid Id, AgentSlot Slot)> Resumes, IReadOnlySet<Guid> Reran)
 {
     /// <summary>How many times the execution whose work the slot does was rerun.</summary>
-    public int Reruns => Resumes.SelectMany(r => r.Slot.Reruns ?? []).Distinct().Count();
+    public int Reruns => Reran.Count;
 
     /// <summary>The first slot of the held chain this slot resumes, or the slot itself: the slot whose work it does.</summary>
     public Guid Original => Resumes[^1].Id;
@@ -33,15 +38,19 @@ internal sealed record SlotLineage(IReadOnlySet<Guid> Executions, IReadOnlySet<G
     public static LineageWalk Walk(
         Guid id, AgentSlot slot, JobState state, IReadOnlyDictionary<Guid, RunSlot> slots, Func<Guid, bool>? purged = null)
     {
-        var (executions, afterAWait) = (new HashSet<Guid>(), new HashSet<Guid>());
+        var (executions, afterAWait, reran) = (new HashSet<Guid>(), new HashSet<Guid>(), new HashSet<Guid>());
         var reached = executions;
         var resumes = new List<(Guid, AgentSlot)> { (id, slot) };
         var (at, payload, atState, output, reach) = (id, slot, state, (SlotOutput?)null, Reach.Start);
-        var (resuming, waited) = (true, false);
+        var (resuming, rerunning, waited) = (true, true, false);
         while (true)
         {
             reached.Add(at);
             reached.UnionWith(payload.Reruns ?? []);
+            if (rerunning)
+            {
+                reran.UnionWith(payload.Reruns ?? []);
+            }
             if (payload.Parent is not { } parentId)
             {
                 break;
@@ -76,13 +85,14 @@ internal sealed record SlotLineage(IReadOnlySet<Guid> Executions, IReadOnlySet<G
                 reached = afterAWait;
             }
             resuming &= held;
+            rerunning &= held || parent.Output is SlotOutput.Released { Rerun: not null };
             if (resuming)
             {
                 resumes.Add((parentId, parent.Payload));
             }
             (at, payload, atState, output) = (parentId, parent.Payload, parent.Job.State, parent.Output);
         }
-        return new LineageWalk.Known(new SlotLineage(executions, afterAWait, resumes));
+        return new LineageWalk.Known(new SlotLineage(executions, afterAWait, resumes, reran));
     }
 
     /// <summary>What the slot the walk is at is to the slot whose lineage it reads.</summary>

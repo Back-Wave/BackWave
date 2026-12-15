@@ -76,6 +76,36 @@ public sealed class InvariantTests
         Assert.True(clean.Violation is null, clean.ToString());
     }
 
+    /// <summary>
+    /// A node run once a drain of its run had been open for the snapshot age is red. The same node is green when the
+    /// drain committed less than the snapshot age before it, or ended before it ran.
+    /// </summary>
+    [Fact]
+    public async Task ANodeRunAfterADrainWasOpenForTheSnapshotAge_IsRed()
+    {
+        var result = await AgentSimulation.GenerateAsync(AgentScenario.Generate(1));
+        var rows = result.Record.Ledger.Where(row => row.RunId == result.Final!.Runs[0].RunId && !row.PausedAfterParentRead).ToList();
+        var late = rows.First(row => row.At == rows[^1].At);
+        var drainId = Guid.NewGuid();
+        SimRecord Drained(TimeSpan before, TimeSpan? endedBefore)
+        {
+            var record = Copy(result.Record, row => row);
+            record.Controls.Add(new ControlFact(0, ControlVerb.Drain, drainId, ControlAction.Applied, late.At - before, 0));
+            if (endedBefore is { } ended)
+            {
+                record.Controls.Add(new ControlFact(0, ControlVerb.Drain, drainId, ControlAction.Ended, late.At - ended, 0));
+            }
+            return record;
+        }
+
+        Assert.True(result.Violation is null, result.ToString());
+        Assert.Equal(
+            (InvariantId.NoWorkAfterTerminalOrCancel, late.Path),
+            Check(result.Final!, Drained(AgentControlSnapshot.MaxAge, null)) is { } finding ? (finding.Invariant, finding.Subject) : default);
+        Assert.Null(Check(result.Final!, Drained(AgentControlSnapshot.MaxAge - TimeSpan.FromMilliseconds(1), null)));
+        Assert.Null(Check(result.Final!, Drained(AgentControlSnapshot.MaxAge, TimeSpan.FromMilliseconds(1))));
+    }
+
     /// <summary>A node run whose node is not the one its parent's committed output names is red, whatever the slot code decided.</summary>
     [Fact]
     public async Task ANodeRunOffTheRouteOfItsParentsCommittedOutput_IsRed()
