@@ -30,7 +30,7 @@ public sealed class DelegationTests
         }
         return Run(
             runId, definition, capabilities, startEpoch,
-            [.. parent.Chain, new Delegator(parent.RunId, parent.Definition, parent.Deployment, [.. parent.Capabilities], parent.StartEpoch, StartOf(parent.RunId), [StartOf(parent.RunId)], [])],
+            [.. parent.Chain, new Delegator(parent.RunId, parent.Definition, parent.Deployment, [.. parent.Capabilities], parent.StartEpoch, [StartOf(parent.RunId)], [])],
             deployment, attributes);
     }
 
@@ -104,13 +104,17 @@ public sealed class DelegationTests
     }
 
     [Fact]
-    public void AnExecutionControlOnTheSlotThatStartedTheChild_OrTheSlotThatWaitsAfterIt_ReachesTheChild()
+    public void AnExecutionControlOnTheSlotThatStartedTheChild_OrOnASlotThatStartsOrWaitsOnIt_ReachesTheChild()
     {
         var root = Run(Root, "planner", ["payments"]);
         var child = ChildOf(ChildOf(root, Parent, "worker", ["payments"], 1, "eu-1"), Child, "worker", ["payments"], 1, "eu-1") with { Execution = Guid.NewGuid() };
-        Guid[] waiting = [StartOf(Root), LineageIds.Derive(StartOf(Root), LineageIds.Next), StartOf(Parent), LineageIds.Derive(StartOf(Parent), LineageIds.Next)];
+        Func<ControlVerb, ControlRow>[] reaching =
+        [
+            verb => Row(verb, AgentControlScope.Execution(StartOf(Root))), verb => Waiting(verb, Parent),
+            verb => Row(verb, AgentControlScope.Execution(StartOf(Parent))), verb => Waiting(verb, Child),
+        ];
 
-        foreach (var execution in waiting)
+        foreach (var row in reaching)
         {
             foreach (var (verb, mode) in new[]
                      {
@@ -118,12 +122,19 @@ public sealed class DelegationTests
                          (ControlVerb.Disable, AgentControlMode.Disable), (ControlVerb.Drain, AgentControlMode.Proceed),
                      })
             {
-                Assert.Equal(mode, AgentControlRules.Decide(ControlPoint.NodeStart, child, [Row(verb, AgentControlScope.Execution(execution))]).Mode);
-                Assert.Equal(mode, AgentControlRules.Decide(ControlPoint.ChildStart, child, [Row(verb, AgentControlScope.Execution(execution))]).Mode);
+                Assert.Equal(mode, AgentControlRules.Decide(ControlPoint.NodeStart, child, [row(verb)]).Mode);
+                Assert.Equal(mode, AgentControlRules.Decide(ControlPoint.ChildStart, child, [row(verb)]).Mode);
             }
-            Assert.Empty(Delegation.Grants(child, [Row(ControlVerb.Revoke, AgentControlScope.Execution(execution))]));
+            Assert.Empty(Delegation.Grants(child, [row(ControlVerb.Revoke)]));
         }
-        Assert.Equal(["payments"], Delegation.Grants(child, [Row(ControlVerb.Revoke, AgentControlScope.Execution(LineageIds.Derive(StartOf(Root), "other")))]));
+        foreach (var below in new Guid?[] { null, Root, Guid.NewGuid() })
+        {
+            Assert.Equal(["payments"], Delegation.Grants(child, [Waiting(ControlVerb.Revoke, below)]));
+        }
+        Assert.Equal(
+            ["payments"], Delegation.Grants(child, [Row(ControlVerb.Revoke, AgentControlScope.Execution(LineageIds.Derive(StartOf(Root), LineageIds.Next)))]));
+
+        static ControlRow Waiting(ControlVerb verb, Guid? below) => Row(verb, AgentControlScope.Execution(Guid.NewGuid())) with { ChildRunId = below };
     }
 
     [Fact]

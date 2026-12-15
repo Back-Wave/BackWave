@@ -27,6 +27,9 @@ public sealed class AgentControlsConformanceGateTests
         KeysARunControlOnTheWorkflow,
         RacesTheEpoch,
         EnqueuesTheJobOfARepeatLift,
+        DropsTheChildRun,
+        IgnoresTheChildRunInTheContent,
+        AcceptsTheChildRunOfAnyScope,
     }
 
     private static readonly Dictionary<string, Func<ConformanceSuite, Task>> Clauses = new()
@@ -37,6 +40,7 @@ public sealed class AgentControlsConformanceGateTests
         ["job and transaction"] = s => s.Clause_5_18_AgentControls_TheApplysJob_AndTheCallersTransaction_CommitWithTheRow(),
         ["orphans"] = s => s.Clause_5_18_AgentControls_RowsOutliveTheirRun_UntilTheCleanupDeletesTheOrphans(),
         ["concurrent"] = s => s.Clause_5_18_AgentControls_ConcurrentApplies_EachGetTheirOwnEpoch(),
+        ["child run"] = s => s.Clause_5_18_AgentControls_AnExecutionControl_KeepsItsChildRun_AndNoOtherScopeNamesOne(),
     };
 
     public static TheoryData<Fault, string> PlantedFaults => new()
@@ -52,6 +56,9 @@ public sealed class AgentControlsConformanceGateTests
         { Fault.RacesTheEpoch, "concurrent" },
         { Fault.DropsTheJob, "lift" },
         { Fault.EnqueuesTheJobOfARepeatLift, "lift" },
+        { Fault.DropsTheChildRun, "child run" },
+        { Fault.IgnoresTheChildRunInTheContent, "child run" },
+        { Fault.AcceptsTheChildRunOfAnyScope, "child run" },
     };
 
     public static TheoryData<string> EveryClause => [.. Clauses.Keys];
@@ -151,6 +158,13 @@ public sealed class AgentControlsConformanceGateTests
                     return await memory.ApplyControlAsync(control, null, now, transaction, cancellationToken);
                 case Fault.IgnoresTheCallersTransaction:
                     return await memory.ApplyControlAsync(control, job, now, cancellationToken: cancellationToken);
+                case Fault.DropsTheChildRun or Fault.IgnoresTheChildRunInTheContent:
+                    var stored = await memory.GetControlAsync(control.ControlId, cancellationToken);
+                    return await memory.ApplyControlAsync(
+                        control with { ChildRunId = fault == Fault.DropsTheChildRun ? null : stored?.ChildRunId ?? control.ChildRunId }, job, now, transaction,
+                        cancellationToken);
+                case Fault.AcceptsTheChildRunOfAnyScope when control is not { ScopeKind: ControlScopeKind.Level, ScopeKey: "execution" }:
+                    return await memory.ApplyControlAsync(control with { ChildRunId = null }, job, now, transaction, cancellationToken);
                 case Fault.RacesTheEpoch:
                     var seen = await memory.ReadControlEpochAsync(cancellationToken);
                     if (Interlocked.Increment(ref _racersThatRead) >= 2)

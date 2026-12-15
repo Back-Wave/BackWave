@@ -557,4 +557,229 @@ public sealed class AgentChildRunTests
         Assert.Contains("GuardianState", failed.FailureReason, StringComparison.Ordinal);
         Assert.Contains("WardState", failed.FailureReason, StringComparison.Ordinal);
     }
+
+    /// <summary>
+    /// Starts a guardian whose ward waits for an approval, and runs its start slot's first attempt on a store whose
+    /// signal inbox fails once the ward is stored, so the attempt fails after it started the ward.
+    /// </summary>
+    private static async Task<(Guid Guardian, Guid Ward)> FailTheStartSlotAfterItStartedTheChildAsync(AgentTestHost host)
+    {
+        var guardian = await host.Agents.StartAsync<GuardianAgent, GuardianState>(new GuardianState("wait"), Acme);
+        var root = await host.RunAttemptWithoutOutcomeAsync("w1");
+        Assert.Equal(OutcomeResult.Applied, await host.Harness.Store.ReportOutcomeAsync(
+            root.Job.JobId, root.WorkerId, root.Job.Attempt, new JobOutcome.Success(), host.Harness.Now, output: root.Output));
+        var inboxDown = StoreSpy.Wrap(host.Harness.Store, method =>
+        {
+            if (method == nameof(ISignalInboxStore.DecideAsync))
+            {
+                throw new SimulatedCrash();
+            }
+        });
+        JobRecord? start = null;
+        await Assert.ThrowsAsync<SimulatedCrash>(() => host.RunAttemptWithoutOutcomeAsync("w1", store: inboxDown, afterClaim: job =>
+        {
+            start = job;
+            return Task.CompletedTask;
+        }));
+        Assert.Equal(OutcomeResult.Applied, await host.Harness.Store.ReportOutcomeAsync(
+            start!.JobId, "w1", start.Attempt, new JobOutcome.Failure(host.Harness.Now, "the inbox was down"), host.Harness.Now));
+        return (guardian, Assert.Single(await DescendantsAsync(host, guardian)));
+    }
+
+    [Theory]
+    [InlineData(ControlVerb.Disable)]
+    [InlineData(ControlVerb.Quarantine)]
+    public async Task AStartSlotWhoseRetryAControlHeld_AfterItsFailedAttemptStartedTheChild_StartsNoSecondChild(ControlVerb verb)
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var (guardian, ward) = await FailTheStartSlotAfterItStartedTheChildAsync(host);
+
+        var control = await host.Operator.ApplyControlAsync(Control(verb, AgentControlScope.Run(guardian)));
+        await host.DrainAsync();
+        var held = await RunAsync(host, guardian);
+        Assert.Equal(
+            (AgentRunStatus.Waiting, verb == ControlVerb.Disable ? AgentWaitReason.Paused : AgentWaitReason.Quarantined), (held.Status, held.Wait?.Reason));
+        await (verb == ControlVerb.Disable
+            ? host.Operator.LiftControlAsync(control.ControlId, "alice")
+            : host.Operator.ReleaseQuarantineAsync(control.ControlId, "alice"));
+        await host.DrainAsync();
+
+        Assert.Equal([ward], await DescendantsAsync(host, guardian));
+        Assert.Equal(ward, (await RunAsync(host, guardian)).Wait?.ChildRunId);
+        Assert.Equal(AgentSignalResult.Posted, await host.Agents.SignalAsync(ward, new Approve(true, "bob"), "go"));
+        await host.DrainAsync();
+        var done = await RunAsync(host, guardian);
+        Assert.Equal((AgentRunStatus.Completed, "completed approved"), (done.Status, OutcomeOf(done)));
+        Assert.Empty(await LiveWatchesAsync(host));
+    }
+
+    [Fact]
+    public async Task ACancelOfAStartSlotHeldTwice_CancelsTheChildItsFailedAttemptStarted()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var (guardian, ward) = await FailTheStartSlotAfterItStartedTheChildAsync(host);
+        var first = await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Run(guardian)));
+        await host.DrainAsync();
+        await host.Operator.LiftControlAsync(first.ControlId, "alice");
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Run(guardian)));
+        await host.DrainAsync();
+        Assert.Equal(AgentWaitReason.Paused, (await RunAsync(host, guardian)).Wait?.Reason);
+        Assert.Equal(4, (await host.SlotsAsync(guardian)).Count);
+        var pending = Assert.Single((await RunAsync(host, guardian)).Pending);
+
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Cancel, AgentControlScope.Execution(pending.ExecutionId)));
+        await host.DrainAsync();
+
+        Assert.Equal(AgentRunStatus.Cancelled, (await RunAsync(host, guardian)).Status);
+        Assert.Equal(AgentRunStatus.Cancelled, (await RunAsync(host, ward)).Status);
+    }
+
+    public static TheoryData<ControlVerb, int, bool> HeldStartControls()
+    {
+        var rows = new TheoryData<ControlVerb, int, bool>();
+        foreach (var verb in new[] { ControlVerb.Cancel, ControlVerb.Disable, ControlVerb.Quarantine, ControlVerb.Revoke })
+        {
+            foreach (var holds in new[] { 1, 2 })
+            {
+                rows.Add(verb, holds, true);
+                rows.Add(verb, holds, false);
+            }
+        }
+        return rows;
+    }
+
+    [Theory]
+    [MemberData(nameof(HeldStartControls))]
+    public async Task AnExecutionControlOnTheWaitingSlot_OrTheSlotThatRanTheStart_AfterTheStartSlotWasHeld_ReachesTheChild(
+        ControlVerb verb, int holds, bool onTheWait)
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var (guardian, ward) = await FailTheStartSlotAfterItStartedTheChildAsync(host);
+        for (var hold = 0; hold < holds; hold++)
+        {
+            var disable = await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Run(guardian)));
+            await host.DrainAsync();
+            await host.Operator.LiftControlAsync(disable.ControlId, "alice");
+        }
+        await host.DrainAsync();
+        var slots = await host.SlotsAsync(guardian);
+        Assert.Equal(holds + 3, slots.Count);
+        var waiting = Assert.Single((await RunAsync(host, guardian)).Pending).ExecutionId;
+        var start = slots.Single(s => LineageIds.Derive(s.JobId, LineageIds.Next) == waiting).JobId;
+
+        await host.Operator.ApplyControlAsync(Control(verb, AgentControlScope.Execution(onTheWait ? waiting : start)));
+        await host.Agents.SignalAsync(ward, new Approve(true, "bob"), "go");
+        await host.DrainAsync();
+
+        await AssertTheControlReachedAsync(host, verb, ward);
+        Assert.Equal([ward], await DescendantsAsync(host, guardian));
+    }
+
+    [Theory]
+    [InlineData(ControlVerb.Cancel)]
+    [InlineData(ControlVerb.Disable)]
+    [InlineData(ControlVerb.Quarantine)]
+    [InlineData(ControlVerb.Revoke)]
+    public async Task AnExecutionControlOnTheWaitingSlot_AppliedBeforeTheStartSlotCommitted_ReachesTheChild(ControlVerb verb)
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var guardian = await host.Agents.StartAsync<GuardianAgent, GuardianState>(new GuardianState("wait"), Acme);
+        var root = await host.RunAttemptWithoutOutcomeAsync("w1");
+        Assert.Equal(OutcomeResult.Applied, await host.Harness.Store.ReportOutcomeAsync(
+            root.Job.JobId, root.WorkerId, root.Job.Attempt, new JobOutcome.Success(), host.Harness.Now, output: root.Output));
+        var start = await host.RunAttemptWithoutOutcomeAsync("w1");
+        var ward = Assert.Single(await DescendantsAsync(host, guardian));
+        var waiting = LineageIds.Derive(start.Job.JobId, LineageIds.Next);
+        Assert.Equal(JobState.Leased, (await host.Harness.Store.GetJobAsync(start.Job.JobId))!.State);
+        Assert.NotNull(await host.Harness.Store.GetJobAsync(waiting));
+
+        await host.Operator.ApplyControlAsync(Control(verb, AgentControlScope.Execution(waiting)));
+        Assert.Equal(OutcomeResult.Applied, await host.Harness.Store.ReportOutcomeAsync(
+            start.Job.JobId, start.WorkerId, start.Job.Attempt, new JobOutcome.Success(), host.Harness.Now, output: start.Output));
+        await host.Agents.SignalAsync(ward, new Approve(true, "bob"), "go");
+        await host.DrainAsync();
+
+        await AssertTheControlReachedAsync(host, verb, ward);
+    }
+
+    [Theory]
+    [InlineData(ControlVerb.Cancel)]
+    [InlineData(ControlVerb.Disable)]
+    [InlineData(ControlVerb.Quarantine)]
+    [InlineData(ControlVerb.Revoke)]
+    public async Task AnExecutionControlOnTheHeldSuccessorOfTheStartSlot_AppliedBeforeTheStartSlotCommitted_ReachesTheChild(ControlVerb verb)
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var (guardian, ward) = await FailTheStartSlotAfterItStartedTheChildAsync(host);
+        var disable = await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Run(guardian)));
+        var retry = await host.RunAttemptWithoutOutcomeAsync("w1");
+        Assert.Equal(AgentSlot.WireName, retry.Job.WireName);
+        var held = LineageIds.Derive(retry.Job.JobId, LineageIds.Next);
+        Assert.Equal(JobState.Leased, (await host.Harness.Store.GetJobAsync(retry.Job.JobId))!.State);
+        Assert.NotNull(await host.Harness.Store.GetJobAsync(held));
+
+        await host.Operator.ApplyControlAsync(Control(verb, AgentControlScope.Execution(held)));
+        Assert.Equal(OutcomeResult.Applied, await host.Harness.Store.ReportOutcomeAsync(
+            retry.Job.JobId, retry.WorkerId, retry.Job.Attempt, new JobOutcome.Success(), host.Harness.Now, output: retry.Output));
+        await host.Operator.LiftControlAsync(disable.ControlId, "alice");
+        await host.DrainAsync();
+        await host.Agents.SignalAsync(ward, new Approve(true, "bob"), "go");
+        await host.DrainAsync();
+
+        await AssertTheControlReachedAsync(host, verb, ward);
+        Assert.Equal([ward], await DescendantsAsync(host, guardian));
+    }
+
+    [Fact]
+    public async Task ADrainOnTheWaitingSlot_NamesNoChildRun_AndADisableNamesTheChild()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var (guardian, ward) = await StartAsync(host, "wait");
+        var waiting = Assert.Single((await RunAsync(host, guardian)).Pending).ExecutionId;
+        var controls = (IAgentControlStore)host.Harness.Store;
+
+        var drain = await host.Operator.ApplyControlAsync(Control(ControlVerb.Drain, AgentControlScope.Execution(waiting)));
+        var disable = await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Execution(waiting)));
+
+        Assert.Null((await controls.GetControlAsync(drain.ControlId))!.ChildRunId);
+        Assert.Equal(ward, (await controls.GetControlAsync(disable.ControlId))!.ChildRunId);
+    }
+
+    private static async Task AssertTheControlReachedAsync(AgentTestHost host, ControlVerb verb, Guid child)
+    {
+        var run = await RunAsync(host, child);
+        switch (verb)
+        {
+            case ControlVerb.Cancel:
+                Assert.Equal(AgentRunStatus.Cancelled, run.Status);
+                break;
+            case ControlVerb.Revoke:
+                Assert.Equal(["*"], (await host.Operator.ExplainAsync(child))!.Revoked);
+                break;
+            default:
+                Assert.Equal(
+                    (AgentRunStatus.Waiting, verb == ControlVerb.Disable ? AgentWaitReason.Paused : AgentWaitReason.Quarantined),
+                    (run.Status, run.Wait?.Reason));
+                break;
+        }
+    }
+
+    [Fact]
+    public async Task ARerun_NeverReachesTheStartSlot_OrTheSlotThatTookTheChildsReport()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var taker = await host.Agents.StartAsync<GuardianAgent, GuardianState>(new GuardianState("complete", FlakyMerge: true), Acme);
+        await host.Harness.RunDueAsync();
+        Assert.Equal(("Merge", 1), host.Log.Runs[^1]);
+        var (retrying, _) = await FailTheStartSlotAfterItStartedTheChildAsync(host);
+
+        foreach (var run in new[] { retrying, taker })
+        {
+            var refused = Assert.Single(await host.Operator.RerunRunAsync(run, "alice", "stuck"));
+            Assert.Equal(AgentRerunOutcome.NotRerunnable, refused.Outcome);
+        }
+        await host.DrainAsync();
+        var done = await RunAsync(host, taker);
+        Assert.Equal((AgentRunStatus.Completed, "completed done"), (done.Status, OutcomeOf(done)));
+    }
 }

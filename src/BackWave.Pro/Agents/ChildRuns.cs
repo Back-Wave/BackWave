@@ -20,15 +20,15 @@ internal enum ChildEndKind
 
 /// <summary>
 /// One run above a child run, as the child's seed records it at its start: the run, its agent, the deployment
-/// it started in, the capabilities its agent declared, its control epoch at start, the start slot
-/// (<paramref name="Execution"/>) that started the run below it, and that slot's <see cref="SlotLineage"/> in its own run.
+/// it started in, the capabilities its agent declared, its control epoch at start, and the <see cref="SlotLineage"/>
+/// of the start slot that started the run below it.
 /// </summary>
 internal sealed record Delegator(
-    Guid RunId, string Definition, string Deployment, IReadOnlyList<string> Capabilities, long StartEpoch, Guid Execution,
+    Guid RunId, string Definition, string Deployment, IReadOnlyList<string> Capabilities, long StartEpoch,
     IReadOnlyList<Guid> Executions, IReadOnlyList<Guid> AfterAWait)
 {
-    public static Delegator Of(AgentSeed seed, Guid startSlot, SlotLineage lineage) => new(
-        seed.RunId, seed.Definition, seed.Deployment, seed.Capabilities, seed.StartEpoch, startSlot, [.. lineage.Executions], [.. lineage.AfterAWait]);
+    public static Delegator Of(AgentSeed seed, SlotLineage lineage) => new(
+        seed.RunId, seed.Definition, seed.Deployment, seed.Capabilities, seed.StartEpoch, [.. lineage.Executions], [.. lineage.AfterAWait]);
 }
 
 /// <summary>What a run may do through the runs above it, as pure functions of its chain and the active controls.</summary>
@@ -99,11 +99,19 @@ internal static class ChildReports
     public static Guid? ChildOf(string waitKey)
         => waitKey.StartsWith(KeyPrefix, StringComparison.Ordinal) && Guid.TryParse(waitKey.AsSpan(KeyPrefix.Length), out var child) ? child : null;
 
-    /// <summary>The id of the child run that slot <paramref name="startSlot"/> starts.</summary>
+    /// <summary>
+    /// The id of the child run that start slot <paramref name="startSlot"/> starts, and that each slot resuming its
+    /// work after a hold finds started: pass the <see cref="SlotLineage.Original"/> of the slot that starts it.
+    /// </summary>
     public static Guid ChildRunId(Guid startSlot) => LineageIds.Derive(startSlot, "child");
 
-    /// <summary>The slot that waits on the child run that slot <paramref name="startSlot"/> starts.</summary>
-    public static Guid WaitingSlot(Guid startSlot) => LineageIds.Derive(startSlot, LineageIds.Next);
+    /// <summary>The child run that a slot doing <paramref name="work"/>, with <paramref name="lineage"/>, starts or waits on, or null.</summary>
+    public static Guid? StartedOrAwaited(SlotWork work, SlotLineage lineage) => work switch
+    {
+        SlotWork.StartChild => ChildRunId(lineage.Original),
+        SlotWork.Wait wait => ChildOf(wait.WaitKey),
+        _ => null,
+    };
 
     /// <summary>The report of a child run that is gone before any report of its end reached the run above it.</summary>
     public static readonly ChildReport Purged = new(ChildEndKind.Failed, "The child run was purged.", null, null, null);

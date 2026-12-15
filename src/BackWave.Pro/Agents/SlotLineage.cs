@@ -16,6 +16,9 @@ internal sealed record SlotLineage(IReadOnlySet<Guid> Executions, IReadOnlySet<G
     /// <summary>How many times the execution whose work the slot does was rerun.</summary>
     public int Reruns => Resumes.SelectMany(r => r.Slot.Reruns ?? []).Distinct().Count();
 
+    /// <summary>The first slot of the held chain this slot resumes, or the slot itself: the slot whose work it does.</summary>
+    public Guid Original => Resumes[^1].Id;
+
     /// <summary>
     /// The lineage of slot <paramref name="id"/> from the committed <paramref name="slots"/> of its run, or the first
     /// ancestor slot that <paramref name="slots"/> lacks. A roll-over passes the run through into a later segment,

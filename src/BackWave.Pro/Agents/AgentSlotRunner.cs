@@ -164,7 +164,7 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
 
         if (work is SlotWork.StartChild start)
         {
-            switch (await StartChildAsync(services, store, blobs, seed, workflowId, start.Child, context.JobId, lineage, clock, cancellationToken).ConfigureAwait(false))
+            switch (await StartChildAsync(services, store, blobs, seed, workflowId, start.Child, lineage, clock, cancellationToken).ConfigureAwait(false))
             {
                 case ChildStart.Held held:
                     var hold = await ((ISignalInboxStore)store).HoldAsync(HoldFor(held.Reason, held.ControlId), clock.GetUtcNow(), cancellationToken: cancellationToken)
@@ -176,7 +176,7 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
                     return;
                 case ChildStart.Refused refused:
                     var child = new ChildEnd(
-                        ChildReports.ChildRunId(context.JobId), ChildEndKind.Cancelled, refused.Reason, ReadOnlyMemory<byte>.Empty, null,
+                        ChildReports.ChildRunId(lineage.Original), ChildEndKind.Cancelled, refused.Reason, ReadOnlyMemory<byte>.Empty, null,
                         catalog.Find(start.Child.Definition).StateType.FullName);
                     var afterRefusal = await RunNodeAsync(
                         services, agent, blobs, seed, workflowId, context, start.Then.Node, start.Then.State, null, revoked, clock, cancellationToken, child: child)
@@ -186,7 +186,7 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
                         cancellationToken).ConfigureAwait(false);
                     return;
             }
-            work = AgentRuns.WaitFor(context.JobId, start);
+            work = AgentRuns.WaitFor(lineage, start);
         }
 
         switch (work)

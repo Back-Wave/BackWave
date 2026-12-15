@@ -43,7 +43,8 @@ public interface IAgentControlStore
     /// row with this id has other content. Only <see cref="ControlApplyResult.Applied"/> moves the epoch.
     /// </returns>
     /// <exception cref="ArgumentException">
-    /// <paramref name="control"/> names a <see cref="NewControl.RunId"/> at a scope other than the execution level,
+    /// <paramref name="control"/> names a <see cref="NewControl.RunId"/> or a <see cref="NewControl.ChildRunId"/> at a
+    /// scope other than the execution level,
     /// its change record or its audit hold breaks a bound of <see cref="IGovernanceAuditStore"/>, or
     /// <paramref name="transaction"/> is not a transaction of this store. Nothing is written.
     /// </exception>
@@ -170,6 +171,12 @@ public sealed record NewControl
     /// A store rejects it on a control at any other scope.
     /// </summary>
     public Guid? RunId { get; init; }
+
+    /// <summary>
+    /// For an execution-level control on a slot that starts or waits on a child run, that child run, or null. The
+    /// control applies to the child run and every run below it. A store rejects it on a control at any other scope.
+    /// </summary>
+    public Guid? ChildRunId { get; init; }
 }
 
 /// <summary>A control as stored.</summary>
@@ -216,6 +223,9 @@ public sealed record ControlRow
 
     /// <summary>For an execution-level control, the run the execution belongs to, or null.</summary>
     public Guid? RunId { get; init; }
+
+    /// <summary>For an execution-level control on a slot that starts or waits on a child run, that child run, or null.</summary>
+    public Guid? ChildRunId { get; init; }
 }
 
 /// <summary>The control epoch and the controls that were active at it.</summary>

@@ -29,8 +29,8 @@ public sealed record AgentControlScope
     /// One node execution: the slot that runs it, and every slot that stands for it, such as its rerun and the
     /// slots that go on from its output, in a later segment too when the run rolled over after it. The scope stops
     /// at a segment's root once the purge deleted the segment before it, so it no longer reaches past that root
-    /// from an execution of the purged segment. Every verb but a drain also reaches each child run one of those
-    /// slots started. Once the execution ended, a drain, a disable, or a quarantine also reaches the slots that go
+    /// from an execution of the purged segment. Every verb but a drain also reaches each child run that one of those
+    /// slots started or waits on, and every run below it. Once the execution ended, a drain, a disable, or a quarantine also reaches the slots that go
     /// on past a delay or a signal wait after it; a cancel or a revoke does not, so the run goes on past that wait.
     /// </summary>
     /// <param name="executionId">The execution's id, as <see cref="AgentNodeExecution.ExecutionId"/> reports it.</param>
@@ -198,6 +198,12 @@ internal sealed record ControlSubject(
 {
     /// <summary>For a child run, the runs above it, the first run first and its parent last; empty otherwise.</summary>
     public IReadOnlyList<Delegator> Chain { get; init; } = [];
+
+    /// <summary>
+    /// For a run above a child run, the run below it, whose start or wait this subject stands for: an execution row
+    /// whose <see cref="ControlRow.ChildRunId"/> names it matches. Null otherwise.
+    /// </summary>
+    public Guid? Below { get; init; }
 }
 
 /// <summary>The level names a <see cref="ControlScopeKind.Level"/> control row stores.</summary>
@@ -226,9 +232,9 @@ internal static class AgentControlRules
     /// What <paramref name="active"/> decide for <paramref name="subject"/> at <paramref name="point"/>. The
     /// mode is the most restrictive of every row that applies there: Cancel, then Quarantine, Disable, Drain,
     /// and Proceed. A row other than a drain that applies to a run above a child run applies to the child too,
-    /// and an execution row applies to it when it names the start slot of the child below that run or the slot
-    /// that waits after it. A drain refuses a start but never a child start, and ends a running run only at the run
-    /// or execution level. An execution control applies to every slot that stands for the execution it names
+    /// and an execution row applies to it when it names a slot that the start slot of the child below that run
+    /// stands for, or a slot that starts or waits on that child (<see cref="ControlRow.ChildRunId"/>). A drain
+    /// refuses a start but never a child start, and ends a running run only at the run or execution level. An execution control applies to every slot that stands for the execution it names
     /// (<see cref="SlotLineage.Executions"/>), except that an execution drain lets the slot it names run. A drain,
     /// a disable, or a quarantine applies past a delay or a signal wait too (<see cref="SlotLineage.AfterAWait"/>);
     /// a cancel or a revoke does not, so an execution cancel or revoke of a node that ended leaves the run going on
@@ -250,9 +256,9 @@ internal static class AgentControlRules
             var (rowMode, rowRevokes) = Effect(point, subject, row);
             if (row.Verb != ControlVerb.Drain)
             {
-                foreach (var above in subject.Chain)
+                foreach (var (above, below) in subject.Chain.Zip([.. subject.Chain.Skip(1).Select(a => a.RunId), subject.RunId]))
                 {
-                    var (aboveMode, aboveRevokes) = Effect(point, Above(subject, above), row);
+                    var (aboveMode, aboveRevokes) = Effect(point, Above(subject, above, below), row);
                     rowMode = aboveMode > rowMode ? aboveMode : rowMode;
                     rowRevokes ??= aboveRevokes;
                 }
@@ -274,17 +280,17 @@ internal static class AgentControlRules
     }
 
     /// <summary>
-    /// The run <paramref name="above"/> as a subject at the slot that waits on the child below it: the slot after
-    /// the start slot. It shares the child's attributes, which hold every pair of its own with the same value, so an
+    /// The run <paramref name="above"/> as a subject at the slots that start or wait on run <paramref name="below"/>,
+    /// the run below it. It shares the child's attributes, which hold every pair of its own with the same value, so an
     /// attribute row matches it only when it matches the child too.
     /// </summary>
-    private static ControlSubject Above(ControlSubject child, Delegator above)
-    {
-        var waiting = ChildReports.WaitingSlot(above.Execution);
-        return new(
-            above.RunId, waiting, new HashSet<Guid>(above.Executions) { waiting }, new HashSet<Guid>(above.AfterAWait), above.Deployment, above.Definition,
-            child.Attributes, above.Capabilities, above.StartEpoch);
-    }
+    private static ControlSubject Above(ControlSubject child, Delegator above, Guid below)
+        => new(
+            above.RunId, null, new HashSet<Guid>(above.Executions), new HashSet<Guid>(above.AfterAWait), above.Deployment, above.Definition,
+            child.Attributes, above.Capabilities, above.StartEpoch)
+        {
+            Below = below,
+        };
 
     /// <summary>The mode one row sets for the subject at the point, and the capability it revokes, if any.</summary>
     private static (AgentControlMode Mode, string? Revokes) Effect(ControlPoint point, ControlSubject subject, ControlRow row)
@@ -352,9 +358,10 @@ internal static class AgentControlRules
         ControlScopeKind.Attribute => subject.Attributes.TryGetValue(row.ScopeKey, out var value) && value == row.ScopeValue,
         _ => row.ScopeKey switch
         {
-            ControlLevels.Execution => Guid.TryParse(row.ScopeValue, out var execution)
-                && (subject.Executions.Contains(execution)
-                    || (row.Verb is ControlVerb.Drain or ControlVerb.Disable or ControlVerb.Quarantine && subject.AfterAWait.Contains(execution))),
+            ControlLevels.Execution => (row.ChildRunId is { } child && child == subject.Below)
+                || (Guid.TryParse(row.ScopeValue, out var execution)
+                    && (subject.Executions.Contains(execution)
+                        || (row.Verb is ControlVerb.Drain or ControlVerb.Disable or ControlVerb.Quarantine && subject.AfterAWait.Contains(execution)))),
             ControlLevels.Run => row.ScopeValue == subject.RunId.ToString("D"),
             ControlLevels.Deployment => row.ScopeValue == subject.Deployment,
             ControlLevels.Definition => row.ScopeValue == subject.Definition,

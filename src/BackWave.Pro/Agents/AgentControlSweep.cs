@@ -92,13 +92,14 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
                 }
                 else
                 {
-                    var standing = slots.Where(s => s.Lineage.Executions.Contains(execution)).Select(s => s.Member).ToList();
-                    foreach (var slot in standing.Where(m => !m.State.IsTerminal()))
+                    var standing = slots.Where(s => s.Lineage.Executions.Contains(execution)).ToList();
+                    foreach (var (slot, _) in standing.Where(s => !s.Member.State.IsTerminal()))
                     {
                         await @operator.CancelJobAsync(slot.JobId, control.Actor, cancellationToken: cancellationToken).ConfigureAwait(false);
                     }
-                    var waitedOn = slots.Where(s => ChildReports.WaitingSlot(s.Member.JobId) == execution).Select(s => s.Member);
-                    foreach (var child in await ExistingChildrenAsync(store, standing.Concat(waitedOn).Select(m => m.JobId), cancellationToken).ConfigureAwait(false))
+                    var started = standing.Select(s => ChildReports.ChildRunId(s.Lineage.Original));
+                    foreach (var child in await ExistingChildrenAsync(store, control.ChildRunId is { } awaited ? started.Append(awaited) : started, cancellationToken)
+                                 .ConfigureAwait(false))
                     {
                         await CancelWithDescendantsAsync(@operator, catalog, logger, child, control.Actor, cancellationToken).ConfigureAwait(false);
                     }
@@ -176,11 +177,11 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
         }
     }
 
-    /// <summary>The child runs that one of <paramref name="startSlots"/> started and that have a segment the run index finds.</summary>
-    private static async ValueTask<IReadOnlyList<Guid>> ExistingChildrenAsync(IJobStore store, IEnumerable<Guid> startSlots, CancellationToken cancellationToken)
+    /// <summary>The runs of <paramref name="candidates"/> that have a segment the run index finds.</summary>
+    private static async ValueTask<IReadOnlyList<Guid>> ExistingChildrenAsync(IJobStore store, IEnumerable<Guid> candidates, CancellationToken cancellationToken)
     {
         var children = new List<Guid>();
-        foreach (var child in startSlots.Select(ChildReports.ChildRunId).Distinct())
+        foreach (var child in candidates.Distinct())
         {
             if (await RunSegments.ExistsAsync(store, child, cancellationToken).ConfigureAwait(false))
             {
