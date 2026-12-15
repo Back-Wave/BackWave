@@ -839,6 +839,24 @@ public sealed class AgentHoldTests
         Assert.Equal(["Sleep"], host.Log.Runs.Select(r => r.Node));
     }
 
+    [Fact]
+    public async Task AnExecutionDrainOnADelayedSlotThatAWakeReachedEarly_EndsTheRunWithoutWaitingOutTheDelay()
+    {
+        var (host, runId, _, disable, drain) = await DelayWokenUnderADisableAsync(disableFirst: true);
+        await host.Operator.LiftControlAsync(drain.ControlId, "bob");
+        await host.Operator.LiftControlAsync(disable.ControlId, "bob");
+        Assert.Equal(AgentControlSweep.WireName, (await host.RunAttemptWithoutOutcomeAsync("sweeper")).Job.WireName);
+        var woken = Assert.Single(await host.Harness.Store.ClaimAsync(
+            new ClaimRequest("killed-worker", ["default"], 1, AgentTestHost.LeaseDuration, host.Harness.Now)));
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Drain, AgentControlScope.Execution(woken.JobId)));
+
+        await host.DrainAsync();
+
+        Assert.Equal(AgentRunStatus.Drained, (await host.Agents.GetRunAsync(runId))!.Status);
+        Assert.Equal(new AgentDrainStatus(0), await host.Operator.DrainStatusAsync(AgentControlScope.Execution(woken.JobId)));
+        Assert.Equal(["Sleep"], host.Log.Runs.Select(r => r.Node));
+    }
+
     /// <summary>
     /// A run that waits on its delay, with a run Disable and a run Drain applied in the order
     /// <paramref name="disableFirst"/> names, after the Drain's sweep woke the delay into the Disable's hold.

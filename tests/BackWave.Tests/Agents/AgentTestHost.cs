@@ -152,7 +152,7 @@ internal sealed class AgentTestHost
         {
             await registration.Execute(scope.ServiceProvider, registration.Deserialize(job.Payload), context, cancellationToken);
         }
-        return new OrphanAttempt(job, workerId, context.BufferedOutput!.Value);
+        return new OrphanAttempt(job, workerId, context.BufferedOutput ?? ReadOnlyMemory<byte>.Empty);
     }
 
     public async Task<IReadOnlyList<JobRecord>> SlotsAsync(Guid runId)
