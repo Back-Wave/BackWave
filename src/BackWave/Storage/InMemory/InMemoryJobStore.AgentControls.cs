@@ -16,7 +16,7 @@ public sealed partial class InMemoryJobStore : IAgentControlStore
         if ((control.RunId ?? control.ChildRunId) is not null && control is not { ScopeKind: ControlScopeKind.Level, ScopeKey: "execution" })
         {
             throw new ArgumentException(
-                $"Control {control.ControlId} names a run, and only a control at the execution level may: its scope is {control.ScopeKey}.",
+                $"Control {control.ControlId} names {(control.RunId is null ? "a child run" : "a run")}, and only a control at the execution level may: its scope is {control.ScopeKey}.",
                 nameof(control));
         }
         RequireWritable(ControlChangeRecords.Of(Applied(control, now, epoch: 0), 0));

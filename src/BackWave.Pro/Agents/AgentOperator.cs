@@ -76,7 +76,7 @@ public sealed class AgentOperator
         var now = _clock.GetUtcNow();
         var stored = await _controls.GetControlAsync(request.ControlId, cancellationToken).ConfigureAwait(false);
         var (runId, auditHold) = stored is not null ? (stored.RunId, stored.AuditHold) : await AuditScopeOfAsync(request, cancellationToken).ConfigureAwait(false);
-        var childRunId = stored is not null ? stored.ChildRunId : await ChildOfAsync(request.Scope, cancellationToken).ConfigureAwait(false);
+        var childRunId = stored is not null ? stored.ChildRunId : await ChildOfAsync(request, cancellationToken).ConfigureAwait(false);
         var control = new NewControl
         {
             ControlId = request.ControlId,
@@ -605,25 +605,43 @@ public sealed class AgentOperator
     }
 
     /// <summary>
-    /// For a control on an execution, the child run the execution's slot starts or waits on, from the run's
-    /// committed slots; null for any other scope, or for a slot that does neither. A run's first slot runs its
-    /// start node and starts no child, so the agent's start node is never read, and the agent need not be
-    /// registered in this host.
+    /// For a control other than a drain on an execution, the child run the execution's slot starts or waits on,
+    /// from the run's committed slots; null for any other control, or for a slot that does neither. A slot whose
+    /// parent has not committed yet, such as the waiting slot or a held successor of a start slot that still
+    /// runs, takes the child its parent starts. A run's first slot runs its start node and starts no child, so
+    /// the agent's start node is never read, and the agent need not be registered in this host.
     /// </summary>
-    private async ValueTask<Guid?> ChildOfAsync(AgentControlScope scope, CancellationToken cancellationToken)
+    private async ValueTask<Guid?> ChildOfAsync(AgentControlRequest request, CancellationToken cancellationToken)
     {
-        if (scope is not { Kind: ControlScopeKind.Level, Key: ControlLevels.Execution }
-            || await _store.GetJobAsync(Guid.Parse(scope.Value), cancellationToken).ConfigureAwait(false) is not
-                { WireName: AgentSlot.WireName, WorkflowId: { } workflowId } job
-            || JsonSerializer.Deserialize(job.Payload.Span, AgentJson.Default.AgentSlot) is not { Parent: not null } slot)
+        if (request is not { Verb: not ControlVerb.Drain, Scope: { Kind: ControlScopeKind.Level, Key: ControlLevels.Execution } scope }
+            || await SlotAsync(Guid.Parse(scope.Value), cancellationToken).ConfigureAwait(false) is not { } target)
         {
             return null;
         }
-        var seed = JsonSerializer.Deserialize(AgentSlot.RawSeed(job.Payload), AgentJson.Default.AgentSeed)!;
-        var work = await WorkOfAsync(job.JobId, slot, seed, workflowId, startNode: "", cancellationToken).ConfigureAwait(false);
-        return ChildReports.StartedOrAwaited(
-            work, await AgentSlotRunner.LineageAsync(_store, job.JobId, slot, job.State, cancellationToken).ConfigureAwait(false));
+        var (work, lineage) = await WorkAndLineageAsync(target, cancellationToken).ConfigureAwait(false);
+        if (ChildReports.StartedOrAwaited(work, lineage) is { } child)
+        {
+            return child;
+        }
+        return target.Slot is { Continues: null, Parent: { } parent }
+               && await SlotAsync(parent, cancellationToken).ConfigureAwait(false) is { Job.State: not JobState.Succeeded } above
+               && await WorkAndLineageAsync(above, cancellationToken).ConfigureAwait(false) is (SlotWork.StartChild, var starter)
+            ? ChildReports.ChildRunId(starter.Original)
+            : null;
     }
+
+    private async ValueTask<(SlotWork Work, SlotLineage Lineage)> WorkAndLineageAsync(AgentSlotRecord target, CancellationToken cancellationToken)
+        => (await WorkOfAsync(target.Job.JobId, target.Slot, target.Seed, target.WorkflowId, startNode: "", cancellationToken).ConfigureAwait(false),
+            await AgentSlotRunner.LineageAsync(_store, target.Job.JobId, target.Slot, target.Job.State, cancellationToken).ConfigureAwait(false));
+
+    /// <summary>Slot <paramref name="slotId"/> of an agent run other than its first, or null.</summary>
+    private async ValueTask<AgentSlotRecord?> SlotAsync(Guid slotId, CancellationToken cancellationToken)
+        => await _store.GetJobAsync(slotId, cancellationToken).ConfigureAwait(false) is { WireName: AgentSlot.WireName, WorkflowId: { } workflowId } job
+           && JsonSerializer.Deserialize(job.Payload.Span, AgentJson.Default.AgentSlot) is { Parent: not null } slot
+            ? new AgentSlotRecord(job, slot, JsonSerializer.Deserialize(AgentSlot.RawSeed(job.Payload), AgentJson.Default.AgentSeed)!, workflowId)
+            : null;
+
+    private sealed record AgentSlotRecord(JobRecord Job, AgentSlot Slot, AgentSeed Seed, Guid WorkflowId);
 
     /// <summary>What slot <paramref name="slotId"/> of <paramref name="seed"/>'s run does, from its parent's committed output.</summary>
     private async ValueTask<SlotWork> WorkOfAsync(
