@@ -516,6 +516,7 @@ internal sealed class AgentSimulation : IDisposable
             try
             {
                 await using var scope = services.CreateAsyncScope();
+                await GateAsync(process, handler);
                 await ConsultAsync(handler, FaultPoint.SlotStart);
                 handler.PastParentRead = payload is AgentSlot { Parent: null };
                 await registration.Execute(scope.ServiceProvider, payload, context, cancellationToken);
@@ -622,9 +623,17 @@ internal sealed class AgentSimulation : IDisposable
         Trace.Line(Now, $"{process.Name} resumes");
         var deferred = process.Deferred.ToList();
         process.Deferred.Clear();
-        foreach (var release in deferred)
+        for (var index = 0; index < deferred.Count; index++)
         {
-            release();
+            if (process.Status != ProcessStatus.Alive)
+            {
+                if (process.Status == ProcessStatus.Zombie)
+                {
+                    process.Deferred.InsertRange(0, deferred.Skip(index));
+                }
+                return;
+            }
+            deferred[index]();
         }
     }
 

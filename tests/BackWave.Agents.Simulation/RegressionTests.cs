@@ -75,6 +75,15 @@ public sealed class RegressionTests
     public async Task ADelayWhoseDrainEndsBeforeTheWokenSlotReadsIt_RunsNoNodeBeforeItsEnd()
         => Assert.Equal(AgentRunStatus.Completed, (await ReplayGreenAsync("regression-delay-drain-lifted-before-the-woken-slot-reads-it")).Runs[0]!.Status);
 
+    /// <summary>
+    /// Node n0g4 claims r3/next/next/next/next and a control sweep in one claim. The slot kills the node at its
+    /// parent read. The dead node must start no handler of that claim, so the slot's lease expires, another node
+    /// retries it, and the run settles.
+    /// </summary>
+    [Fact]
+    public async Task ANodeKilledByTheFirstJobOfAClaim_StartsNoOtherJobOfIt()
+        => Assert.Equal(AgentRunStatus.Completed, (await ReplayGreenAsync("regression-a-killed-node-starts-no-handler-of-its-claim")).Runs[3]!.Status);
+
     private static async Task<SimResult> ReplayGreenAsync(string fixture)
     {
         var plan = AgentFaultPlan.FromJson(await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory, "Fixtures", fixture + ".json")));

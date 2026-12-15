@@ -1,3 +1,4 @@
+using BackWave.Agents.Simulation.Harness;
 using BackWave.Agents.Simulation.Plan;
 using BackWave.Storage;
 
@@ -25,6 +26,15 @@ public sealed class PlanTests
         Assert.Equal(plan.Scenario.Runs, read.Scenario.Runs);
         Assert.Equal(plan.FaultMap, read.FaultMap);
         Assert.Equal(json, read.ToJson());
+    }
+
+    [Fact]
+    public async Task ASeedThatDrawsTwoSignalsWithOneKeyAtOneInstant_RunsBothSignals()
+    {
+        var result = await AgentSimulation.GenerateAsync(AgentScenario.Generate(6007));
+
+        Assert.True(result.Violation is null, result.ToString());
+        Assert.Equal(2, result.Record.Signals.Count(signal => signal is { Run: 2, DedupeKey: "r2-k0" }));
     }
 
     [Fact]

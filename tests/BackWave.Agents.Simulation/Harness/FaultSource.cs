@@ -173,6 +173,15 @@ internal sealed class FaultSource
         var horizonMs = (int)scenario.Horizon.TotalMilliseconds;
         TimeSpan At() => TimeSpan.FromMilliseconds(random.Next(horizonMs));
         var timeline = new List<FaultEntry>();
+        var keys = new HashSet<string>();
+        void AddAtAFreeInstant(FaultEntry entry, Func<TimeSpan, FaultEntry> redrawAt)
+        {
+            while (!keys.Add(entry.Key))
+            {
+                entry = redrawAt(At());
+            }
+            timeline.Add(entry);
+        }
         for (var run = 0; run < scenario.Runs.Count; run++)
         {
             if (scenario.Runs[run].Agent is not (SimAgentKind.CollectWithDeadline or SimAgentKind.CollectWithoutDeadline))
@@ -183,11 +192,13 @@ internal sealed class FaultSource
             for (var index = 0; index < count; index++)
             {
                 var key = $"r{run}-k{index}";
-                timeline.Add(new SignalFault(At(), run, key, key));
+                var signal = new SignalFault(At(), run, key, key);
+                AddAtAFreeInstant(signal, at => signal with { At = at });
             }
             if (random.Next(4) == 0)
             {
-                timeline.Add(new SignalFault(At(), run, $"r{run}-k0", $"r{run}-k0"));
+                var resend = new SignalFault(At(), run, $"r{run}-k0", $"r{run}-k0");
+                AddAtAFreeInstant(resend, at => resend with { At = at });
             }
         }
         var controls = 1 + random.Next(3);
@@ -203,7 +214,8 @@ internal sealed class FaultSource
             var run = random.Next(scenario.Runs.Count);
             var at = At();
             TimeSpan? endAfter = verb != ControlVerb.Cancel && random.Next(10) < 7 ? Seconds(random, 5, 90) : null;
-            timeline.Add(new ControlFault(at, run, verb, endAfter));
+            var control = new ControlFault(at, run, verb, endAfter);
+            AddAtAFreeInstant(control, next => control with { At = next });
         }
         for (var node = 0; node < scenario.Nodes; node++)
         {

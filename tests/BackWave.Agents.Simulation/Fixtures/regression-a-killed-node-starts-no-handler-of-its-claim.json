@@ -1,0 +1,149 @@
+{
+  "Scenario": {
+    "Seed": 4983,
+    "Nodes": 2,
+    "PoolSize": 2,
+    "Horizon": "00:04:00",
+    "Runs": [
+      {
+        "Agent": "Loop",
+        "Size": 4
+      },
+      {
+        "Agent": "FanOut",
+        "Size": 2
+      },
+      {
+        "Agent": "CollectWithDeadline",
+        "Size": 2
+      },
+      {
+        "Agent": "CollectWithoutDeadline",
+        "Size": 2
+      }
+    ]
+  },
+  "FaultMap": [
+    {
+      "fault": "signal",
+      "At": "00:00:59.4720000",
+      "Run": 2,
+      "DedupeKey": "r2-k2",
+      "Payload": "r2-k2"
+    },
+    {
+      "fault": "signal",
+      "At": "00:02:38.8390000",
+      "Run": 3,
+      "DedupeKey": "r3-k0",
+      "Payload": "r3-k0"
+    },
+    {
+      "fault": "signal",
+      "At": "00:01:15.6780000",
+      "Run": 3,
+      "DedupeKey": "r3-k1",
+      "Payload": "r3-k1"
+    },
+    {
+      "fault": "control",
+      "At": "00:02:09.4410000",
+      "Run": 0,
+      "Verb": "Cancel",
+      "EndAfter": null
+    },
+    {
+      "fault": "restart",
+      "At": "00:02:28.3470000",
+      "Node": 0
+    },
+    {
+      "fault": "call",
+      "Path": "r0",
+      "Attempt": 1,
+      "Index": 0,
+      "Value": 4,
+      "Latency": "00:00:07.9070000"
+    },
+    {
+      "fault": "call",
+      "Path": "r0/next",
+      "Attempt": 1,
+      "Index": 0,
+      "Value": 6,
+      "Latency": "00:00:14.1000000"
+    },
+    {
+      "fault": "call",
+      "Path": "r1/next/branch:a",
+      "Attempt": 1,
+      "Index": 0,
+      "Value": 9,
+      "Latency": "00:00:06.5230000"
+    },
+    {
+      "fault": "crash",
+      "Path": "r1/next/join",
+      "Attempt": 1,
+      "Point": "AfterStatePut",
+      "Crash": "Kill",
+      "ResumeAfter": null
+    },
+    {
+      "fault": "crash",
+      "Path": "r1/next/join",
+      "Attempt": 2,
+      "Point": "AfterParentRead",
+      "Crash": "Zombie",
+      "ResumeAfter": "00:00:59.4120000"
+    },
+    {
+      "fault": "crash",
+      "Path": "r2/next/next",
+      "Attempt": 1,
+      "Point": "OutcomeAckLost",
+      "Crash": "Kill",
+      "ResumeAfter": "00:00:23.2170000"
+    },
+    {
+      "fault": "crash",
+      "Path": "sweep:r0-Cancel@129.441:1/page1",
+      "Attempt": 1,
+      "Point": "AfterSweepPage",
+      "Crash": "Kill",
+      "ResumeAfter": "00:00:53.1940000"
+    },
+    {
+      "fault": "crash",
+      "Path": "r3/next/next/next/next",
+      "Attempt": 1,
+      "Point": "AfterParentRead",
+      "Crash": "Zombie",
+      "ResumeAfter": "00:00:31.5300000"
+    },
+    {
+      "fault": "crash",
+      "Path": "sweep:r0-Cancel@129.441:1",
+      "Attempt": 2,
+      "Point": "BeforeOutcomeWrite",
+      "Crash": "Kill",
+      "ResumeAfter": "00:00:42.5090000"
+    },
+    {
+      "fault": "crash",
+      "Path": "r3/next/next/next/next",
+      "Attempt": 2,
+      "Point": "AfterParentRead",
+      "Crash": "Kill",
+      "ResumeAfter": "00:00:36.8090000"
+    },
+    {
+      "fault": "crash",
+      "Path": "sweep:r0-Cancel@129.441:2",
+      "Attempt": 1,
+      "Point": "SlotStart",
+      "Crash": "Zombie",
+      "ResumeAfter": "00:00:29.4150000"
+    }
+  ]
+}
