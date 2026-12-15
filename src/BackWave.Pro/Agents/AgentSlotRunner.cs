@@ -145,10 +145,7 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
             };
             controls = await AgentControlSnapshot.For((IAgentControlStore)store).ReadAsync(clock, fresh: dueAt > clock.GetUtcNow(), cancellationToken)
                 .ConfigureAwait(false);
-            subject = AgentRuns.Subject(seed, context.JobId, lineage) with
-            {
-                Joins = await CancelledJoinsAsync(store, seed, lineage, controls.Active, cancellationToken).ConfigureAwait(false),
-            };
+            subject = await SubjectAsync(store, seed, context.JobId, lineage, controls.Active, cancellationToken).ConfigureAwait(false);
             var decision = AgentControlRules.Decide(ControlPoint.NodeStart, subject, controls.Active);
             if (AgentRuns.EndOf(decision) is { } end)
             {
@@ -588,6 +585,17 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
                 clock.GetUtcNow(), cancellationToken: cancellationToken).ConfigureAwait(false);
         }
     }
+
+    /// <summary>
+    /// The facts that the <paramref name="active"/> controls match on at the node start of slot <paramref name="slotId"/>
+    /// of <paramref name="seed"/>'s run, with <paramref name="lineage"/>, or of the run before it has a slot.
+    /// </summary>
+    internal static async ValueTask<ControlSubject> SubjectAsync(
+        IJobStore store, AgentSeed seed, Guid? slotId, SlotLineage? lineage, IReadOnlyList<ControlRow> active, CancellationToken cancellationToken)
+        => AgentRuns.Subject(seed, slotId, lineage) with
+        {
+            Joins = lineage is null ? new HashSet<Guid>() : await CancelledJoinsAsync(store, seed, lineage, active, cancellationToken).ConfigureAwait(false),
+        };
 
     /// <summary>
     /// The executions that the <paramref name="active"/> execution cancels name and that cancel the slot with
