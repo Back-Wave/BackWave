@@ -862,6 +862,27 @@ public sealed class AgentHoldTests
         Assert.Equal(delay.Until, resolved.RecordedAt);
     }
 
+    [Fact]
+    public async Task TheRerunCap_CountsTheRerunThatADelayReleasedAgainCarries()
+    {
+        var (host, runId, delay, disable, drain) = await DelayWokenUnderADisableAsync(disableFirst: true, maxReruns: 1);
+        await host.Operator.LiftControlAsync(drain.ControlId, "bob");
+        await host.Operator.LiftControlAsync(disable.ControlId, "bob");
+        Assert.Equal(AgentControlSweep.WireName, (await host.RunAttemptWithoutOutcomeAsync("sweeper")).Job.WireName);
+        var woken = Assert.Single(await host.Harness.Store.ClaimAsync(
+            new ClaimRequest("killed-worker", ["default"], 1, AgentTestHost.LeaseDuration, host.Harness.Now)));
+        var rerun = await host.Operator.RerunAsync(woken.JobId, "alice", "stuck");
+        await host.DrainAsync();
+        var released = Assert.Single(await host.Harness.Store.ClaimAsync(
+            new ClaimRequest("killed-worker", ["default"], 1, AgentTestHost.LeaseDuration, delay.Until!.Value)));
+        Assert.Equal(LineageIds.Derive(rerun.RerunId!.Value, LineageIds.Next), released.JobId);
+
+        var refused = await host.Operator.RerunAsync(released.JobId, "alice", "stuck again");
+
+        Assert.Equal(AgentRerunOutcome.LimitReached, refused.Outcome);
+        Assert.Equal(AgentRunStatus.Running, (await host.Agents.GetRunAsync(runId))!.Status);
+    }
+
     private static async Task<IReadOnlyList<GovernanceRecordRow>> RerunsResolvedAsync(AgentTestHost host, Guid runId)
         => await host.Harness.Store.ListGovernanceRecordsAsync(new GovernanceRecordQuery { RunId = runId, Kind = GovernanceRecordKind.RerunResolved, Limit = 10 });
 
@@ -870,9 +891,9 @@ public sealed class AgentHoldTests
     /// <paramref name="disableFirst"/> names, after the Drain's sweep woke the delay into the Disable's hold.
     /// </summary>
     private static async Task<(AgentTestHost Host, Guid RunId, AgentWait Delay, AgentControl Disable, AgentControl Drain)> DelayWokenUnderADisableAsync(
-        bool disableFirst)
+        bool disableFirst, int? maxReruns = null)
     {
-        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything, maxReruns: maxReruns);
         var runId = await host.Agents.StartAsync<SleeperAgent, RouteState>(new RouteState("start"));
         await host.DrainAsync();
         var delay = (await host.Agents.GetRunAsync(runId))!.Wait!;
