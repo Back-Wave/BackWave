@@ -21,8 +21,8 @@ namespace BackWave.Agents.Simulation.Harness;
 /// Every step runs the due events, heartbeats the nodes on the lease tick, pumps the nodes until no claim or
 /// write is left at that instant, checks that every handler still running is parked on the harness, and
 /// checks the run invariants against what an observer reads from the store.
-/// At the horizon the settle phase takes no more faults, brings every node back, ends the open disables and
-/// quarantines, and runs to quiescence.
+/// At the horizon the settle phase takes no more faults, brings every node back, ends the open drains, disables,
+/// and quarantines, and runs to quiescence.
 /// </summary>
 internal sealed class AgentSimulation : IDisposable
 {
@@ -370,7 +370,7 @@ internal sealed class AgentSimulation : IDisposable
         });
         Record.Controls.Add(new ControlFact(control.Run, control.Verb, controlId, ControlAction.Applied, Now, Trace.Count));
         Trace.Line(Now, $"operator {control.Verb} r{control.Run} epoch {applied.Epoch}");
-        if (control.Verb is ControlVerb.Disable or ControlVerb.Quarantine)
+        if (control.Verb != ControlVerb.Cancel)
         {
             _openControls[control] = controlId;
             if (control.EndAfter is { } after)

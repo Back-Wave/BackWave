@@ -108,7 +108,7 @@ internal sealed record SignalFault(TimeSpan At, int Run, string DedupeKey, strin
 
 /// <summary>
 /// An operator applies <paramref name="Verb"/> to run <paramref name="Run"/> at <paramref name="At"/> after the
-/// start, and lifts or releases it <paramref name="EndAfter"/> later, or in the settle phase when it is null.
+/// start, and ends it <paramref name="EndAfter"/> later, or in the settle phase when it is null.
 /// A cancel is never lifted.
 /// </summary>
 internal sealed record ControlFault(TimeSpan At, int Run, ControlVerb Verb, TimeSpan? EndAfter) : FaultEntry

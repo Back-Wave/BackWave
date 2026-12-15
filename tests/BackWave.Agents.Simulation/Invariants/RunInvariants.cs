@@ -51,8 +51,9 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
 
     /// <summary>
     /// SingleCommit: a slot commits at most one success, and every node run, of any attempt, runs the node and
-    /// state that its parent's committed output routes it to. A join sees each branch as the branch committed it.
-    /// The route is read here from the output itself, not through the code the slots run.
+    /// state that its parent's committed output routes it to, and a node after a delay runs no earlier than the
+    /// delay's end. A join sees each branch as the branch committed it. The route is read here from the output
+    /// itself, not through the code the slots run.
     /// </summary>
     private Finding? SingleCommit(Snapshot snapshot, SimRecord record)
     {
@@ -80,6 +81,10 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
                 return new(InvariantId.SingleCommit, row.Path,
                     $"{row.Path} attempt {row.Attempt} ran {row.Node} on {row.InputState[..12]}, but its parent's committed output routes to "
                     + (route is { } r ? $"{r.Node} on {Hex(r.State)[..12]}" : "no node"));
+            }
+            if (DelayEnd(parentOutput) is { } end && row.At < end)
+            {
+                return new(InvariantId.SingleCommit, row.Path, $"{row.Path} attempt {row.Attempt} ran {row.Node} at {row.At:O}, before its delay ended at {end:O}");
             }
             var branches = expected.Fork is { } fork ? Branches(fork, run, record) : null;
             if (row.Branches != branches)
@@ -119,6 +124,14 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
             _ => Continuation(parent, parentOutput),
         };
     }
+
+    /// <summary>The end of the delay that <paramref name="output"/> released, held or not, or null when it released none.</summary>
+    private static DateTimeOffset? DelayEnd(SlotOutput? output) => output switch
+    {
+        SlotOutput.Released released => released.Until,
+        SlotOutput.Paused paused => DelayEnd(paused.Resume),
+        _ => null,
+    };
 
     private static (string Node, StateAddress State, Guid? Fork)? Continuation(Guid? from, SlotOutput? output) => output switch
     {
@@ -221,7 +234,7 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
     /// <summary>
     /// WaitingNeedsNoWorker: once a hold commits, no worker takes its successor before the wait's deadline, or,
     /// with no deadline, before the loop's never, and while it is not taken it is not due before then, unless
-    /// something woke it first: a signal posted since the hold, the end of the control that holds it, or a cancel.
+    /// something woke it first: a signal posted since the hold, the end of the control that holds it, a drain, or a cancel.
     /// </summary>
     private Finding? WaitingNeedsNoWorker(Snapshot snapshot, SimRecord record)
     {
@@ -266,7 +279,7 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
                 ? record.Signals.Any(s => s.Run == run.Index && s.WaitKey == hold.WaitKey && s.Result is AgentSignalResult.Posted or AgentSignalResult.AlreadyPresent
                     && s.At >= hold.DecidedAt && s.At <= by)
                 : record.Controls.Any(c => c.ControlId == hold.ControlId && c.Action == ControlAction.Ended && c.At <= by))
-            || record.Controls.Any(c => c.Run == run.Index && c.Verb == ControlVerb.Cancel && c.At <= by);
+            || record.Controls.Any(c => c.Run == run.Index && c.Verb is ControlVerb.Cancel or ControlVerb.Drain && c.At <= by);
 
     /// <summary>
     /// SignalNotLost: a posted signal stays in its run's inbox, consumed or pending. A consumed signal reaches

@@ -52,6 +52,29 @@ public sealed class RegressionTests
     public async Task ADeterministicPumpThatReclaimsAJobItStillRuns_AbandonsTheLostExecutionWithoutThrowing()
         => await ReplayGreenAsync("regression-pump-reclaims-a-job-it-still-runs");
 
+    /// <summary>
+    /// r0 joins at 2 s and delays until 32 s. A disable and a drain of r0 commit at 5 s and 5.5 s, in either order.
+    /// The drain's sweep wakes the delay, and the woken slot holds on the disable. When the drain ends first, the
+    /// disable's lift resumes the run at 25 s or 25.5 s, and Report must still wait until 32 s. When the disable
+    /// ends first, the resumed slot reads the drain and ends the run drained.
+    /// </summary>
+    [Theory]
+    [InlineData("regression-delay-disable-then-drain-drain-ends-first", AgentRunStatus.Completed)]
+    [InlineData("regression-delay-drain-then-disable-drain-ends-first", AgentRunStatus.Completed)]
+    [InlineData("regression-delay-disable-then-drain-disable-ends-first", AgentRunStatus.Drained)]
+    [InlineData("regression-delay-drain-then-disable-disable-ends-first", AgentRunStatus.Drained)]
+    public async Task ADelayThatADrainWakesWhileADisableHoldsTheRun_RunsNoNodeBeforeItsEnd(string fixture, AgentRunStatus status)
+        => Assert.Equal(status, (await ReplayGreenAsync(fixture)).Runs[0]!.Status);
+
+    /// <summary>
+    /// r0 joins at 2 s and delays until 32 s. A drain of r0 commits at 5 s, and its sweep wakes the delay at 10 s.
+    /// The node that takes the woken slot pauses at the slot's start until 20 s, and the drain ends at 12 s, so the
+    /// slot reads no control. It must wait out the delay, not run Report at 20 s.
+    /// </summary>
+    [Fact]
+    public async Task ADelayWhoseDrainEndsBeforeTheWokenSlotReadsIt_RunsNoNodeBeforeItsEnd()
+        => Assert.Equal(AgentRunStatus.Completed, (await ReplayGreenAsync("regression-delay-drain-lifted-before-the-woken-slot-reads-it")).Runs[0]!.Status);
+
     private static async Task<SimResult> ReplayGreenAsync(string fixture)
     {
         var plan = AgentFaultPlan.FromJson(await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory, "Fixtures", fixture + ".json")));
