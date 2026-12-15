@@ -47,8 +47,8 @@ public static class BackWaveOperatorDbContextExtensions
     /// </param>
     /// <param name="cancellationToken">Cancels the request.</param>
     /// <returns>
-    /// Whether the job was rescheduled, was not in a state whose due time can move, or is a job of a run, which
-    /// <see cref="RescheduleResult.Refused"/> reports.
+    /// Whether the job was rescheduled, was not in a state whose due time can move, or is a job of a run or of a
+    /// type that is never moved, which <see cref="RescheduleResult.Refused"/> reports.
     /// </returns>
     /// <exception cref="InvalidOperationException">No transaction is open on <paramref name="unitOfWork"/>.</exception>
     /// <exception cref="NotSupportedException">The storage adapter does not support transactional writes.</exception>
@@ -59,9 +59,9 @@ public static class BackWaveOperatorDbContextExtensions
     /// campaign.SendAt = newSendAt;
     /// await context.SaveChangesAsync();
     /// var result = await backWaveOperator.RescheduleAsync(campaign.SendJobId, newSendAt, userId, context);
-    /// if (result == RescheduleResult.NotReschedulable)
+    /// if (result != RescheduleResult.Rescheduled)
     /// {
-    ///     await tx.RollbackAsync(); // the campaign is already sending or sent
+    ///     await tx.RollbackAsync(); // the campaign is already sending or sent, or its job is never moved
     ///     return;
     /// }
     /// await tx.CommitAsync(); // the campaign date and the job's due time commit together

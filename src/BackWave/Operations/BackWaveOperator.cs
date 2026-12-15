@@ -156,9 +156,9 @@ public sealed class BackWaveOperator(IJobStore store, TimeProvider? clock = null
     /// <example>
     /// <code>
     /// var result = await backWaveOperator.RescheduleAsync(campaign.SendJobId, newSendAt, actor: userId);
-    /// if (result == RescheduleResult.NotReschedulable)
+    /// if (result != RescheduleResult.Rescheduled)
     /// {
-    ///     // The campaign is already sending or sent.
+    ///     // The campaign is already sending or sent, or its job is never moved by an operator.
     /// }
     /// </code>
     /// </example>
