@@ -53,6 +53,27 @@ public sealed class PostgresAgentsSchemaTests
     }
 
     [Fact]
+    public async Task EveryAgentsIndex_OfTheDefaultSchema_IsCreatedUnderASchemaNameOfTheLongestAllowedLength()
+    {
+        var longest = "bw_" + new string('x', 60);
+        await using var dataSource = NpgsqlDataSource.Create(PostgresTestDatabase.ConnectionString);
+        await using (var drop = dataSource.CreateCommand($"DROP SCHEMA IF EXISTS {longest} CASCADE"))
+        {
+            await drop.ExecuteNonQueryAsync();
+        }
+        await PostgresMigrator.MigrateAsync(dataSource);
+        await PostgresMigrator.MigrateAsync(dataSource, longest);
+
+        var expected = await AgentsIndexesAsync(dataSource, "backwave");
+        Assert.Contains(expected, index => index.StartsWith("agent_signals ", StringComparison.Ordinal));
+        Assert.Equal(expected, await AgentsIndexesAsync(dataSource, longest));
+        await using (var drop = dataSource.CreateCommand($"DROP SCHEMA {longest} CASCADE"))
+        {
+            await drop.ExecuteNonQueryAsync();
+        }
+    }
+
+    [Fact]
     public async Task AgentsOperations_RunUnderTheConfiguredSchema_WithNoDefaultSchemaInTheDatabase()
     {
         await using var store = await StoreInAnEmptyDatabaseAsync();
@@ -370,6 +391,25 @@ public sealed class PostgresAgentsSchemaTests
             SchemaName = Schema,
             AutoMigrate = true,
         });
+    }
+
+    // Each index of the Agents tables as its table, its name, and its definition with the schema taken out.
+    private static async Task<SortedSet<string>> AgentsIndexesAsync(NpgsqlDataSource dataSource, string schema)
+    {
+        await using var command = dataSource.CreateCommand(
+            """
+            SELECT tablename || ' ' || indexname || ' ' || replace(indexdef, schemaname || '.', '')
+            FROM pg_indexes
+            WHERE schemaname = @schema AND (tablename LIKE 'agent\_%' OR tablename = 'state_blobs')
+            """);
+        command.Parameters.AddWithValue("schema", schema);
+        var indexes = new SortedSet<string>(StringComparer.Ordinal);
+        await using var reader = await command.ExecuteReaderAsync();
+        while (await reader.ReadAsync())
+        {
+            indexes.Add(reader.GetString(0));
+        }
+        return indexes;
     }
 
     private static async Task<SortedSet<string>> ObjectsAsync(NpgsqlDataSource dataSource, string schema)

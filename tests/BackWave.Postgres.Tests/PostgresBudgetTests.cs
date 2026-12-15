@@ -142,6 +142,39 @@ public sealed class PostgresBudgetTests
         Assert.Equal((commit ? 4L : 10L, 0L), (row.Consumed, row.Reserved));
     }
 
+    [Fact]
+    public async Task ARunStart_SetsTheTermsOfABudgetItsRunAlreadyOwns_AndLeavesABudgetItDoesNotOwn()
+    {
+        await using var store = await PostgresTestDatabase.CreateFreshStoreAsync();
+        var run = Guid.NewGuid();
+        var (owned, otherOwner, otherUnit) = (Hard($"run:{run:N}", 10, run), Hard("start-other-owner", 10, Guid.NewGuid()), Hard("start-other-unit", 10, run));
+        await using (var connection = await OpenAsync())
+        {
+            await using var seed = new NpgsqlCommand(
+                """
+                INSERT INTO backwave.agent_budgets (budget_key, mode, unit, limit_value, consumed, workflow_id)
+                VALUES (@owned, 0, 'tokens', 10, 3, @run), (@otherOwner, 0, 'tokens', 10, 3, @other), (@otherUnit, 0, 'calls', 10, 3, @run)
+                """, connection);
+            seed.Parameters.AddWithValue("owned", owned.BudgetKey);
+            seed.Parameters.AddWithValue("otherOwner", otherOwner.BudgetKey);
+            seed.Parameters.AddWithValue("otherUnit", otherUnit.BudgetKey);
+            seed.Parameters.AddWithValue("run", run);
+            seed.Parameters.AddWithValue("other", otherOwner.WorkflowId!.Value);
+            await seed.ExecuteNonQueryAsync();
+        }
+        NewBudget Soft(NewBudget budget) => budget with { Mode = BudgetMode.Soft, Limit = 20, WorkflowId = run };
+
+        Assert.Equal(WorkflowEnqueueResult.Ok, await store.StartRunAsync(
+            new WorkflowDefinition { WorkflowId = run, Members = [Job("budget-start")] },
+            T0, new byte[StateBlobAddress.Length], "state"u8.ToArray(), [], [Soft(owned), Soft(otherOwner), Soft(otherUnit)]));
+
+        var rows = (await store.GetBudgetsAsync([owned.BudgetKey, otherOwner.BudgetKey, otherUnit.BudgetKey]))
+            .ToDictionary(b => b.BudgetKey, b => (b.Mode, b.Limit, b.Consumed));
+        Assert.Equal((BudgetMode.Soft, (long?)20, 3L), rows[owned.BudgetKey]);
+        Assert.Equal((BudgetMode.Hard, (long?)10, 3L), rows[otherOwner.BudgetKey]);
+        Assert.Equal((BudgetMode.Hard, (long?)10, 3L), rows[otherUnit.BudgetKey]);
+    }
+
     private static NewBudget Hard(string key, long limit, Guid? workflowId = null)
         => new() { BudgetKey = key, Mode = BudgetMode.Hard, Unit = "tokens", Limit = limit, WorkflowId = workflowId };
 
