@@ -115,14 +115,14 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
         if (work is SlotWork.RunNode { JoinOf: { } forkId, Branches: { } names })
         {
             branches = await ReadBranchTipsAsync(store, seed, forkId, names, cancellationToken).ConfigureAwait(false);
-            if (branches.Where(b => !b.Slot.State.IsTerminal()).ToList() is [var first, ..] held)
+            if (branches.FirstOrDefault(b => !b.Slot.State.IsTerminal()) is { } first)
             {
                 var heldBy = first.HeldBy
                     ?? throw new InvalidOperationException($"Agent run {seed.RunId}: fan-out branch '{first.Name}' ({first.Slot.JobId}) has not ended, and no control held it.");
                 context.SetOutput(AgentRuns.Paused(heldBy.Reason, heldBy.ControlId, slot, parentOutput, nodesBefore), AgentJson.Default.SlotOutput);
                 var joinsAt = clock.GetUtcNow();
                 await AppendAsync(
-                    store, seed, workflowId, context, [AgentRuns.JoinAfter(context.JobId, held.Select(b => b.Slot.JobId), rawSeed, catalog.Queue, tags, joinsAt)],
+                    store, seed, workflowId, context, [AgentRuns.JoinAfter(context.JobId, first.Slot.JobId, rawSeed, catalog.Queue, tags, joinsAt)],
                     joinsAt, cancellationToken).ConfigureAwait(false);
                 return;
             }

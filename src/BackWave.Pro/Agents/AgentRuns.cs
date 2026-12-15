@@ -289,11 +289,12 @@ internal static class AgentRuns
         };
 
     /// <summary>
-    /// The successor of join <paramref name="joinId"/> that a control held one of its branches at: it joins again once the join
-    /// and every one of the <paramref name="held"/> branch slots ended, however they ended.
+    /// The successor of join <paramref name="joinId"/> that a control held a branch at: it joins again once the join and
+    /// <paramref name="held"/>, the slot that runs that branch, ended, however they ended, and waits there for the next
+    /// branch still held.
     /// </summary>
-    public static NewJob JoinAfter(Guid joinId, IEnumerable<Guid> held, ReadOnlySpan<byte> rawSeed, string queue, JobTags tags, DateTimeOffset now)
-        => Successor(joinId, rawSeed, queue, tags, now) with { Parents = [joinId, .. held], Mode = DependencyMode.OnAnyTerminal };
+    public static NewJob JoinAfter(Guid joinId, Guid held, ReadOnlySpan<byte> rawSeed, string queue, JobTags tags, DateTimeOffset now)
+        => Successor(joinId, rawSeed, queue, tags, now) with { Parents = [joinId, held], Mode = DependencyMode.OnAnyTerminal };
 
     /// <summary>
     /// The output of a slot that control <paramref name="controlId"/> held, with <paramref name="nodes"/> node executions

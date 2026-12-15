@@ -120,7 +120,7 @@ internal abstract record SlotOutput
     /// Control <paramref name="ControlId"/> held the run here, before the slot did its work, or, at a join, held a
     /// branch the join waits for. The slot appended the successor that does that work, from <paramref name="Resume"/>,
     /// the committed output of <paramref name="From"/>, once the control is lifted or released, or once the held
-    /// branches ended. Both are null when the root slot held.
+    /// branch ended. Both are null when the root slot held.
     /// </summary>
     public sealed record Paused(HoldReason Reason, Guid ControlId, Guid? From, SlotOutput? Resume) : SlotOutput;
 
