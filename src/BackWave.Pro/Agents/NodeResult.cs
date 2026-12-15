@@ -54,8 +54,11 @@ public abstract class NodeResult<TState>
     /// </summary>
     public sealed class FanOut : NodeResult<TState>
     {
-        /// <summary>The most branches one fan-out can run.</summary>
-        public const int MaxBranches = 16;
+        /// <summary>
+        /// The most branches one fan-out can run: one fewer than the default <c>MaxParentsPerJob</c> of a store, because
+        /// the join waits on the slot that forked the branches as well as on every branch.
+        /// </summary>
+        public const int MaxBranches = 15;
 
         /// <summary>The longest branch name, in characters.</summary>
         public const int MaxBranchNameLength = 64;

@@ -970,6 +970,10 @@ public sealed class AgentHoldTests
         public ValueTask<ControlRow?> GetControlAsync(Guid controlId, CancellationToken cancellationToken = default)
             => inner.GetControlAsync(controlId, cancellationToken);
 
+        public ValueTask<ControlWakeResult> WakeWhileActiveAsync(
+            Guid controlId, Guid jobId, string actor, DateTimeOffset now, CancellationToken cancellationToken = default)
+            => inner.WakeWhileActiveAsync(controlId, jobId, actor, now, cancellationToken);
+
         public ValueTask<int> DeleteOrphanedControlsAsync(CancellationToken cancellationToken = default)
             => inner.DeleteOrphanedControlsAsync(cancellationToken);
     }
@@ -1158,6 +1162,10 @@ public sealed class AgentHoldTests
 
         public ValueTask<ControlRow?> GetControlAsync(Guid controlId, CancellationToken cancellationToken = default)
             => inner.GetControlAsync(controlId, cancellationToken);
+
+        public ValueTask<ControlWakeResult> WakeWhileActiveAsync(
+            Guid controlId, Guid jobId, string actor, DateTimeOffset now, CancellationToken cancellationToken = default)
+            => inner.WakeWhileActiveAsync(controlId, jobId, actor, now, cancellationToken);
 
         public ValueTask<int> DeleteOrphanedControlsAsync(CancellationToken cancellationToken = default)
             => inner.DeleteOrphanedControlsAsync(cancellationToken);

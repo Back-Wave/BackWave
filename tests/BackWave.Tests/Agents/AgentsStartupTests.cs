@@ -92,9 +92,9 @@ public sealed class AgentsStartupTests
         });
 
     [Fact]
-    public async Task HostStart_Fails_WhenTheStoreCannotGateAJoinOnEveryBranch()
+    public async Task HostStart_Fails_WhenTheStoreCannotGateAJoinOnItsForkAndEveryBranch()
     {
-        using var host = BuildHost(new InMemoryJobStore(new StoreBounds { MaxParentsPerJob = NodeResult<object>.FanOut.MaxBranches - 1 }));
+        using var host = BuildHost(new InMemoryJobStore(new StoreBounds { MaxParentsPerJob = NodeResult<object>.FanOut.MaxBranches }));
 
         var error = await Assert.ThrowsAsync<InvalidOperationException>(() => host.StartAsync());
 

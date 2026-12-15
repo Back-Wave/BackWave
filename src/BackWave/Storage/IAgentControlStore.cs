@@ -76,6 +76,29 @@ public interface IAgentControlStore
     ValueTask<ControlLiftResult> LiftControlAsync(
         Guid controlId, string actor, NewJob? job, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// Moves job <paramref name="jobId"/> to <paramref name="now"/>, as <see cref="IJobStore.RescheduleAsync"/> does,
+    /// with the audit record naming <paramref name="actor"/>, but only while control <paramref name="controlId"/> is
+    /// active, in one transaction. The check and the move are one write against the lift: a lift that commits first
+    /// leaves the job as it is, and a lift that commits after the check takes effect after the move. A store can make
+    /// a lift in flight wait for the check, or order the check first. The call takes no caller transaction, because
+    /// the check and the move must commit as one write of their own. The sweep of a drain wakes the waiting slots of the runs it covers through this call, so a
+    /// sweep that pauses past the drain's lift wakes no slot that holds or waits after it.
+    /// </summary>
+    /// <param name="controlId">The control the wake serves.</param>
+    /// <param name="jobId">The job to move.</param>
+    /// <param name="actor">Who wakes it; recorded in the audit log.</param>
+    /// <param name="now">The current instant: the job's new due time and the audit timestamp.</param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>
+    /// <see cref="ControlWakeResult.Woken"/> when a Scheduled or AwaitingParent job got the new due time;
+    /// <see cref="ControlWakeResult.NotWaiting"/> when the job is absent, leased, or terminal; or
+    /// <see cref="ControlWakeResult.ControlEnded"/> when the control is lifted or has no row. Only
+    /// <see cref="ControlWakeResult.Woken"/> writes anything.
+    /// </returns>
+    ValueTask<ControlWakeResult> WakeWhileActiveAsync(
+        Guid controlId, Guid jobId, string actor, DateTimeOffset now, CancellationToken cancellationToken = default);
+
     /// <summary>Reads the epoch and every active control in one consistent read.</summary>
     /// <param name="cancellationToken">Cancels the request.</param>
     /// <returns>The epoch and the rows that were active at it, in no particular order.</returns>
@@ -257,6 +280,19 @@ public enum ControlLiftResult
 
     /// <summary>No control has this id. Nothing changed.</summary>
     NotFound,
+}
+
+/// <summary>What <see cref="IAgentControlStore.WakeWhileActiveAsync"/> did.</summary>
+public enum ControlWakeResult
+{
+    /// <summary>The control was active, and the job is now due.</summary>
+    Woken,
+
+    /// <summary>The control was active, but the job is absent, leased, or terminal. Nothing changed.</summary>
+    NotWaiting,
+
+    /// <summary>The control is lifted or has no row. Nothing changed.</summary>
+    ControlEnded,
 }
 
 /// <summary>The governance record of a control change, as every store with <see cref="IAgentControlStore"/> writes it.</summary>

@@ -321,7 +321,9 @@ internal static class AgentRuns
 
     /// <summary>
     /// What a fan-out pass-through slot appends in one append: one slot per branch, gated on its success,
-    /// and the join, gated on every branch ending in any terminal state.
+    /// and the join, gated on the fork and every branch ending in any terminal state. The fork appends before
+    /// its outcome commits, and a branch cancelled while it waits for the fork ends at once, so the join waits
+    /// on the fork too: it reads the fork's committed output.
     /// </summary>
     public static IReadOnlyList<NewJob> ForkMembers(
         Guid forkId, IReadOnlyList<BranchRoute> branches, ReadOnlySpan<byte> rawSeed, string queue, JobTags tags, DateTimeOffset now)
@@ -338,7 +340,7 @@ internal static class AgentRuns
         }
         members.Add(new NewJob(LineageIds.Derive(forkId, LineageIds.Join), AgentSlot.WireName, AgentSlot.Payload(forkId, rawSeed), queue, now)
         {
-            Parents = [.. members.Select(m => m.JobId)],
+            Parents = [forkId, .. members.Select(m => m.JobId)],
             Mode = DependencyMode.OnAnyTerminal,
             Tags = tags,
         });

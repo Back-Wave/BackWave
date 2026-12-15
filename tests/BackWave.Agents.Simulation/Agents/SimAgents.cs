@@ -58,7 +58,7 @@ internal sealed partial class FanAgent(ScriptedCalls calls, RunLedger ledger)
 {
     public static readonly TimeSpan Pause = TimeSpan.FromSeconds(30);
 
-    private static readonly string[] Branches = ["a", "b", "c"];
+    private static readonly string[] Branches = [.. Enumerable.Range(0, NodeResult<FanState>.FanOut.MaxBranches).Select(i => ((char)('a' + i)).ToString())];
 
     [AgentNode(Start = true)]
     public async Task<NodeResult<FanState>> Plan(FanState state, AgentContext context)

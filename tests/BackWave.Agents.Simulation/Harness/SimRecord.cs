@@ -1,3 +1,4 @@
+using BackWave.Agents.Simulation.Plan;
 using BackWave.Pro.Agents;
 using BackWave.Storage;
 
@@ -91,7 +92,13 @@ internal sealed record LedgerRow(
 
 internal sealed record SignalFact(int Run, string WaitKey, string DedupeKey, AgentSignalResult Result, DateTimeOffset At, long Line);
 
-internal sealed record ControlFact(int Run, ControlVerb Verb, Guid ControlId, ControlAction Action, DateTimeOffset At, long Line);
+/// <summary>
+/// A control applied to or ended for run <paramref name="Run"/>. A control of an attribute has one fact for each run it
+/// covers. <paramref name="Execution"/> is the execution a control of <see cref="SimControlScope.Execution"/> names.
+/// </summary>
+internal sealed record ControlFact(
+    int Run, ControlVerb Verb, Guid ControlId, ControlAction Action, DateTimeOffset At, long Line,
+    SimControlScope Scope = SimControlScope.Run, Guid? Execution = null);
 
 internal enum ControlAction
 {

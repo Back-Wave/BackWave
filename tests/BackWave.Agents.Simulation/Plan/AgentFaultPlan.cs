@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using BackWave.Pro.Agents;
 using BackWave.Storage;
 using DeterministicRandom = BackWave.Tests.Simulation.DeterministicRandom;
 
@@ -37,10 +38,17 @@ internal sealed record AgentScenario(ulong Seed, int Nodes, int PoolSize, TimeSp
             Runs:
             [
                 new RunStart(SimAgentKind.Loop, 3 + random.Next(3)),
-                new RunStart(SimAgentKind.FanOut, 2 + random.Next(2)),
+                new RunStart(SimAgentKind.FanOut, FanOutWidth(random)),
                 new RunStart(SimAgentKind.CollectWithDeadline, 2),
                 new RunStart(SimAgentKind.CollectWithoutDeadline, 2),
             ]);
+    }
+
+    /// <summary>Two or three branches, or, one time in four, four up to as many as a fan-out allows.</summary>
+    private static int FanOutWidth(DeterministicRandom random)
+    {
+        var narrow = 2 + random.Next(2);
+        return random.Next(4) == 0 ? 4 + random.Next(NodeResult<object>.FanOut.MaxBranches - 3) : narrow;
     }
 }
 
@@ -109,12 +117,32 @@ internal sealed record SignalFault(TimeSpan At, int Run, string DedupeKey, strin
 /// <summary>
 /// An operator applies <paramref name="Verb"/> to run <paramref name="Run"/> at <paramref name="At"/> after the
 /// start, and ends it <paramref name="EndAfter"/> later, or in the settle phase when it is null.
-/// A cancel is never lifted.
+/// A cancel is never lifted. <paramref name="Scope"/> names what the control covers, and for an execution,
+/// <paramref name="Target"/> picks one of the run's pending executions at the apply.
 /// </summary>
-internal sealed record ControlFault(TimeSpan At, int Run, ControlVerb Verb, TimeSpan? EndAfter) : FaultEntry
+internal sealed record ControlFault(TimeSpan At, int Run, ControlVerb Verb, TimeSpan? EndAfter, SimControlScope Scope = SimControlScope.Run, int Target = 0)
+    : FaultEntry
 {
     [JsonIgnore]
-    public override string Key => $"control r{Run} {Verb} @{At.Ticks}";
+    public override string Key => Scope switch
+    {
+        SimControlScope.Run => $"control r{Run} {Verb} @{At.Ticks}",
+        SimControlScope.Execution => $"control r{Run} {Verb} execution#{Target} @{At.Ticks}",
+        _ => $"control r{Run} {Verb} {Scope} @{At.Ticks}",
+    };
+}
+
+/// <summary>What a control of the simulation covers.</summary>
+internal enum SimControlScope
+{
+    /// <summary>The run itself.</summary>
+    Run,
+
+    /// <summary>One pending execution of the run.</summary>
+    Execution,
+
+    /// <summary>Every run that starts with the run's team attribute.</summary>
+    Attribute,
 }
 
 /// <summary>Node <paramref name="Node"/> starts again as a new process at <paramref name="At"/> after the start, if it is dead.</summary>

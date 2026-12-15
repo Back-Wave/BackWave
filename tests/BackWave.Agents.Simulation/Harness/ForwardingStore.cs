@@ -219,6 +219,9 @@ internal abstract class ForwardingStore<TInner>(TInner inner)
     public virtual ValueTask<ControlRow?> GetControlAsync(Guid controlId, CancellationToken cancellationToken = default)
         => Call(nameof(GetControlAsync), [controlId], () => Inner.GetControlAsync(controlId, cancellationToken));
 
+    public virtual ValueTask<ControlWakeResult> WakeWhileActiveAsync(Guid controlId, Guid jobId, string actor, DateTimeOffset now, CancellationToken cancellationToken = default)
+        => Call(nameof(WakeWhileActiveAsync), [controlId, jobId, actor, now], () => Inner.WakeWhileActiveAsync(controlId, jobId, actor, now, cancellationToken));
+
     public virtual ValueTask<int> DeleteOrphanedControlsAsync(CancellationToken cancellationToken = default)
         => Call(nameof(DeleteOrphanedControlsAsync), [], () => Inner.DeleteOrphanedControlsAsync(cancellationToken));
 

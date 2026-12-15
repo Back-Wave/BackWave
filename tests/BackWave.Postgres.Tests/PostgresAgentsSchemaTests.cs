@@ -178,7 +178,9 @@ public sealed class PostgresAgentsSchemaTests
         Assert.NotNull(await store.GetJobAsync(job.JobId));
         var held = (await store.GetControlAsync(heldExecution.ControlId))!;
         Assert.Equal((heldExecution.AuditHold, heldExecution.RunId), (held.AuditHold, held.RunId));
+        Assert.Equal(ControlWakeResult.Woken, await store.WakeWhileActiveAsync(goneRun.ControlId, job.JobId, "sweeper", T0));
         Assert.Equal(ControlLiftResult.Lifted, await store.LiftControlAsync(goneRun.ControlId, "bob", null, T0));
+        Assert.Equal(ControlWakeResult.ControlEnded, await store.WakeWhileActiveAsync(goneRun.ControlId, job.JobId, "sweeper", T0));
 
         var read = await store.ReadControlsAsync();
         Assert.Equal((3L, heldExecution.ControlId), (read.Epoch, Assert.Single(read.Active).ControlId));

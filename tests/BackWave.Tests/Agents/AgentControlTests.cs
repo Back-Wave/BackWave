@@ -459,6 +459,25 @@ public sealed class AgentControlTests
     }
 
     [Fact]
+    public async Task ADrainSweepThatPausesAcrossTheLift_WakesNoSlotThatWaitsForASignal()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<ApproverAgent, ApprovalState>(Forever);
+        await host.DrainAsync();
+        var waiting = Assert.Single(await host.SlotsAsync(runId), slot => !slot.State.IsTerminal());
+        Assert.True(waiting.DueTime > host.Harness.Now + TimeSpan.FromDays(1));
+        var drain = await host.Operator.ApplyControlAsync(Control(ControlVerb.Drain, AgentControlScope.Run(runId)));
+        var paused = new PausingWorkflowReadStore(host.Harness.Store, () => host.Operator.LiftControlAsync(drain.ControlId, "bob").AsTask());
+
+        await host.RunAttemptWithoutOutcomeAsync("sweeper", store: paused, claimAt: host.Harness.Now + AgentControlSnapshot.MaxAge);
+        await host.DrainAsync();
+
+        var after = (await host.Harness.Store.GetJobAsync(waiting.JobId))!;
+        Assert.Equal((JobState.Scheduled, 0, waiting.DueTime), (after.State, after.Attempt, after.DueTime));
+        Assert.Equal(AgentRunStatus.Waiting, (await host.Agents.GetRunAsync(runId))!.Status);
+    }
+
+    [Fact]
     public async Task AScopeAttributeNamedCapability_IsAnAttribute_NotTheCapabilityLevel()
     {
         var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
@@ -707,6 +726,10 @@ public sealed class AgentControlTests
         public ValueTask<ControlRow?> GetControlAsync(Guid controlId, CancellationToken cancellationToken = default)
             => inner.GetControlAsync(controlId, cancellationToken);
 
+        public ValueTask<ControlWakeResult> WakeWhileActiveAsync(
+            Guid controlId, Guid jobId, string actor, DateTimeOffset now, CancellationToken cancellationToken = default)
+            => inner.WakeWhileActiveAsync(controlId, jobId, actor, now, cancellationToken);
+
         public ValueTask<int> DeleteOrphanedControlsAsync(CancellationToken cancellationToken = default)
             => inner.DeleteOrphanedControlsAsync(cancellationToken);
     }
@@ -857,14 +880,77 @@ public sealed class AgentControlTests
         public ValueTask<ControlRow?> GetControlAsync(Guid controlId, CancellationToken cancellationToken = default)
             => inner.GetControlAsync(controlId, cancellationToken);
 
+        public ValueTask<ControlWakeResult> WakeWhileActiveAsync(
+            Guid controlId, Guid jobId, string actor, DateTimeOffset now, CancellationToken cancellationToken = default)
+            => inner.WakeWhileActiveAsync(controlId, jobId, actor, now, cancellationToken);
+
         public ValueTask<int> DeleteOrphanedControlsAsync(CancellationToken cancellationToken = default)
             => inner.DeleteOrphanedControlsAsync(cancellationToken);
+    }
+
+    /// <summary>
+    /// A store whose first read of a workflow runs <paramref name="pause"/> after it read the workflow and before it
+    /// returns it, as a sweep page that pauses between its read and its writes would.
+    /// </summary>
+    private sealed class PausingWorkflowReadStore(InMemoryJobStore inner, Func<Task> pause)
+        : DelegatingJobStore(inner), IJobStore, IAgentControlStore, IRunIndexStore
+    {
+        private bool _paused;
+
+        async ValueTask<WorkflowGraph?> IJobStore.GetWorkflowAsync(Guid workflowId, CancellationToken cancellationToken)
+        {
+            var graph = await inner.GetWorkflowAsync(workflowId, cancellationToken);
+            if (!_paused)
+            {
+                _paused = true;
+                await pause();
+            }
+            return graph;
+        }
+
+        public ValueTask<ControlApplyResult> ApplyControlAsync(
+            NewControl control, NewJob? job, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            => inner.ApplyControlAsync(control, job, now, transaction, cancellationToken);
+
+        public ValueTask<ControlLiftResult> LiftControlAsync(
+            Guid controlId, string actor, NewJob? job, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            => inner.LiftControlAsync(controlId, actor, job, now, transaction, cancellationToken);
+
+        public ValueTask<ControlSet> ReadControlsAsync(CancellationToken cancellationToken = default) => inner.ReadControlsAsync(cancellationToken);
+
+        public ValueTask<long> ReadControlEpochAsync(CancellationToken cancellationToken = default) => inner.ReadControlEpochAsync(cancellationToken);
+
+        public ValueTask<ControlRow?> GetControlAsync(Guid controlId, CancellationToken cancellationToken = default)
+            => inner.GetControlAsync(controlId, cancellationToken);
+
+        public ValueTask<ControlWakeResult> WakeWhileActiveAsync(
+            Guid controlId, Guid jobId, string actor, DateTimeOffset now, CancellationToken cancellationToken = default)
+            => inner.WakeWhileActiveAsync(controlId, jobId, actor, now, cancellationToken);
+
+        public ValueTask<int> DeleteOrphanedControlsAsync(CancellationToken cancellationToken = default)
+            => inner.DeleteOrphanedControlsAsync(cancellationToken);
+
+        public ValueTask<WorkflowEnqueueResult> StartRunAsync(
+            WorkflowDefinition workflow, DateTimeOffset now, ReadOnlyMemory<byte> stateAddress, ReadOnlyMemory<byte> state,
+            IReadOnlyCollection<RunAttribute> attributes, IReadOnlyCollection<NewBudget>? budgets = null, DbTransaction? transaction = null,
+            CancellationToken cancellationToken = default)
+            => inner.StartRunAsync(workflow, now, stateAddress, state, attributes, budgets, transaction, cancellationToken);
+
+        public ValueTask<IReadOnlyList<Guid>> FindRunsAsync(string key, string value, Guid? after, int limit, CancellationToken cancellationToken = default)
+            => inner.FindRunsAsync(key, value, after, limit, cancellationToken);
+
+        public ValueTask<IReadOnlyList<RunAttribute>> GetRunAttributesAsync(Guid workflowId, CancellationToken cancellationToken = default)
+            => inner.GetRunAttributesAsync(workflowId, cancellationToken);
     }
 
     /// <summary>A store whose cleanup of orphaned controls fails, as a database that is down would.</summary>
     private sealed class FailingCleanupStore(InMemoryJobStore inner) : DelegatingJobStore(inner), IAgentControlStore
     {
         public TaskCompletionSource Called { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public ValueTask<ControlWakeResult> WakeWhileActiveAsync(
+            Guid controlId, Guid jobId, string actor, DateTimeOffset now, CancellationToken cancellationToken = default)
+            => inner.WakeWhileActiveAsync(controlId, jobId, actor, now, cancellationToken);
 
         public ValueTask<int> DeleteOrphanedControlsAsync(CancellationToken cancellationToken = default)
         {

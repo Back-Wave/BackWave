@@ -835,6 +835,38 @@ public sealed class AgentApprovalTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AnApproval_IsJudgedByCheckApprover_NotByACheckSignalForNamedSignals(bool heldWhileAnswered)
+    {
+        var signalChecks = new List<AgentSignalRequest>();
+        var host = new AgentTestHost(
+            checkSignal: (request, _) =>
+            {
+                signalChecks.Add(request);
+                return ValueTask.FromResult(request.Signal == "ops-note");
+            },
+            gates: AgentTestHost.AllowEverything,
+            governance: g => Approvals(g).CheckApprover((_, _) => ValueTask.FromResult(true)));
+        var (runId, approval) = await WaitingAsync(host, Refund500);
+        var disable = heldWhileAnswered ? await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Run(runId))) : null;
+
+        Assert.Equal(AgentApprovalResult.Posted, await host.Agents.ApproveAsync(runId, approval.ActionHash, "bob"));
+        if (disable is not null)
+        {
+            await host.DrainAsync();
+            Assert.Equal(AgentWaitReason.Paused, (await host.Agents.GetRunAsync(runId))!.Wait!.Reason);
+            await host.Operator.LiftControlAsync(disable.ControlId, "alice");
+        }
+        var run = await FinishAsync(host, runId);
+
+        Assert.Equal("succeeded refund-1", OutcomeOf(run));
+        Assert.Empty(signalChecks);
+        Assert.Empty(await host.Harness.Store.ListGovernanceRecordsAsync(
+            new GovernanceRecordQuery { RunId = runId, Kind = GovernanceRecordKind.SignalDecision }));
+    }
+
+    [Theory]
     [InlineData(false, true)]
     [InlineData(true, false)]
     public async Task AnApprovalThatNoCheckVetted_SaysSoInItsDecisionRecord(bool withApproverCheck, bool saysUnchecked)

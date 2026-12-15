@@ -659,6 +659,10 @@ public sealed class BudgetsConformanceGateTests
         public ValueTask<ControlRow?> GetControlAsync(Guid controlId, CancellationToken cancellationToken = default)
             => memory.GetControlAsync(controlId, cancellationToken);
 
+        public ValueTask<ControlWakeResult> WakeWhileActiveAsync(
+            Guid controlId, Guid jobId, string actor, DateTimeOffset now, CancellationToken cancellationToken = default)
+            => memory.WakeWhileActiveAsync(controlId, jobId, actor, now, cancellationToken);
+
         public ValueTask<int> DeleteOrphanedControlsAsync(CancellationToken cancellationToken = default)
             => memory.DeleteOrphanedControlsAsync(cancellationToken);
 

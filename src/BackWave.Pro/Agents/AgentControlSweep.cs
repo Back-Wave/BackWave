@@ -86,9 +86,12 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
                 var slots = await LineagesAsync(store, workflowId, execution, cancellationToken).ConfigureAwait(false);
                 if (control.Verb == ControlVerb.Drain)
                 {
-                    await WakeAsync(
-                        @operator, slots.Where(s => s.Lineage.Executions.Contains(execution) || s.Lineage.AfterAWait.Contains(execution)).Select(s => s.Member),
-                        control.Actor, cancellationToken).ConfigureAwait(false);
+                    if (!await WakeAsync(
+                            @operator, slots.Where(s => s.Lineage.Executions.Contains(execution) || s.Lineage.AfterAWait.Contains(execution)).Select(s => s.Member),
+                            control.Actor, cancellationToken).ConfigureAwait(false))
+                    {
+                        return;
+                    }
                 }
                 else
                 {
@@ -117,9 +120,10 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
                 {
                     if (control.Verb == ControlVerb.Drain)
                     {
-                        if (await store.GetWorkflowAsync(segment, cancellationToken).ConfigureAwait(false) is { } graph)
+                        if (await store.GetWorkflowAsync(segment, cancellationToken).ConfigureAwait(false) is { } graph
+                            && !await WakeAsync(@operator, graph.Members, control.Actor, cancellationToken).ConfigureAwait(false))
                         {
-                            await WakeAsync(@operator, graph.Members, control.Actor, cancellationToken).ConfigureAwait(false);
+                            return;
                         }
                     }
                     else
@@ -208,18 +212,24 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
         }
     }
 
-    /// <summary>Moves to now each of <paramref name="members"/> that waits for a later due time.</summary>
-    private static async ValueTask WakeAsync(
+    /// <summary>
+    /// Moves to now each of <paramref name="members"/> that waits for a later due time, each only while the drain is
+    /// still active, checked in the same write. False when the drain was lifted, which ends the sweep.
+    /// </summary>
+    private async ValueTask<bool> WakeAsync(
         BackWaveOperator @operator, IEnumerable<JobRecord> members, string actor, CancellationToken cancellationToken)
     {
         var now = @operator.Clock.GetUtcNow();
         foreach (var member in members)
         {
-            if (member.State is JobState.Scheduled or JobState.AwaitingParent && member.DueTime > now)
+            if (member.State is JobState.Scheduled or JobState.AwaitingParent && member.DueTime > now
+                && await ((IAgentControlStore)@operator.Store).WakeWhileActiveAsync(ControlId, member.JobId, actor, now, cancellationToken)
+                    .ConfigureAwait(false) == ControlWakeResult.ControlEnded)
             {
-                await @operator.RescheduleAsync(member.JobId, now, actor, now: now, cancellationToken: cancellationToken).ConfigureAwait(false);
+                return false;
             }
         }
+        return true;
     }
 
     /// <summary>

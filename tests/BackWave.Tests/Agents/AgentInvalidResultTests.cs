@@ -7,7 +7,7 @@ public sealed class AgentInvalidResultTests
     [Theory]
     [InlineData("delay-to-complete", "A delay runs no node after it. Run one with Next.<Node>(state).")]
     [InlineData("delay-until-to-fail", "A delay runs no node after it. Run one with Next.<Node>(state).")]
-    [InlineData("fan-out-of-null", "A fan-out runs 1 to 16 branches, not 0.")]
+    [InlineData("fan-out-of-null", "A fan-out runs 1 to 15 branches, not 0.")]
     [InlineData("join-at-complete", "A fan-out joins at no node. Join at one with Next.<Node>(state).")]
     [InlineData("negative-delay", "A delay is zero or more, not -00:00:01. To run at an instant that may have passed, pass a DateTimeOffset.")]
     [InlineData("negative-timeout", "A signal timeout is zero or more, not -00:00:01.")]

@@ -116,6 +116,25 @@ public sealed partial class InMemoryJobStore : IAgentControlStore
     }
 
     /// <inheritdoc/>
+    public ValueTask<ControlWakeResult> WakeWhileActiveAsync(
+        Guid controlId, Guid jobId, string actor, DateTimeOffset now, CancellationToken cancellationToken = default)
+    {
+        lock (_gate)
+        {
+            if (_controls.GetValueOrDefault(controlId) is not { LiftedAt: null })
+            {
+                return ValueTask.FromResult(ControlWakeResult.ControlEnded);
+            }
+            if (!_jobs.TryGetValue(jobId, out var job) || !IsReschedulable(job.State))
+            {
+                return ValueTask.FromResult(ControlWakeResult.NotWaiting);
+            }
+            RescheduleLocked(jobId, now, actor, now);
+            return ValueTask.FromResult(ControlWakeResult.Woken);
+        }
+    }
+
+    /// <inheritdoc/>
     public ValueTask<ControlSet> ReadControlsAsync(CancellationToken cancellationToken = default)
     {
         lock (_gate)

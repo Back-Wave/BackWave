@@ -46,7 +46,7 @@ public sealed class AgentFanOutAndDelayTests
 
         var run = (await host.Agents.GetRunAsync(runId))!;
         Assert.Equal(AgentRunStatus.Failed, run.Status);
-        Assert.Equal($"Node 'Spread' returned an invalid result. A fan-out runs 1 to {NodeResult<RouteState>.FanOut.MaxBranches} branches, not 17.", run.FailureReason);
+        Assert.Equal($"Node 'Spread' returned an invalid result. A fan-out runs 1 to {NodeResult<RouteState>.FanOut.MaxBranches} branches, not {NodeResult<RouteState>.FanOut.MaxBranches + 1}.", run.FailureReason);
         Assert.Single(host.Log.Runs);
         Assert.Equal(["Spread"], run.History.Select(h => h.Node));
     }
@@ -285,6 +285,34 @@ public sealed class AgentFanOutAndDelayTests
     }
 
     [Fact]
+    public async Task EveryBranchCancelledBeforeTheForkCommits_TheJoinWaitsForTheForkRetry_AndTheRunCompletes()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<SurveyAgent, SurveyState>(Survey);
+        await RunWithOutcomeAsync(host, "plan-worker");
+        var killed = await host.RunAttemptWithoutOutcomeAsync("killed-worker");
+
+        foreach (var name in new[] { "web", "docs", "broken" })
+        {
+            var branch = LineageIds.Branch(killed.Job.JobId, name);
+            Assert.Equal(JobState.AwaitingParent, (await host.Harness.Store.GetJobAsync(branch))!.State);
+            await host.Operator.ApplyControlAsync(new AgentControlRequest
+            {
+                Verb = ControlVerb.Cancel, Scope = AgentControlScope.Execution(branch), Actor = "operator", Reason = "incident",
+            });
+        }
+        await host.DrainAsync();
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Completed, run.Status);
+        Assert.Equal(
+            ["broken: skipped", "docs: skipped", "web: skipped"],
+            run.State.Deserialize(AgentTestJson.Default.SurveyState)!.Found);
+        var fork = (await host.Harness.Store.GetJobAsync(killed.Job.JobId))!;
+        Assert.Equal((JobState.Succeeded, 2), (fork.State, fork.Attempt));
+    }
+
+    [Fact]
     public async Task ABranchNodeThatContinues_FailsItsBranch()
     {
         var host = new AgentTestHost();
@@ -299,7 +327,7 @@ public sealed class AgentFanOutAndDelayTests
     }
 
     [Fact]
-    public void AFanOut_NeedsOneToSixteenUniquelyNamedBranches_ToNodesTheAgentHas()
+    public void AFanOut_NeedsOneToFifteenUniquelyNamedBranches_ToNodesTheAgentHas()
     {
         var start = new NodeResult<SurveyState>.Continue("Search", Survey);
         var join = new NodeResult<SurveyState>.Continue("Merge", Survey);
@@ -307,11 +335,11 @@ public sealed class AgentFanOutAndDelayTests
             => names.Select(n => (n, start));
 
         Assert.ThrowsAny<ArgumentException>(() => new NodeResult<SurveyState>.FanOut([], join));
-        Assert.ThrowsAny<ArgumentException>(() => new NodeResult<SurveyState>.FanOut(Named(start, [.. Enumerable.Range(0, 17).Select(i => $"b{i}")]), join));
+        Assert.ThrowsAny<ArgumentException>(() => new NodeResult<SurveyState>.FanOut(Named(start, [.. Enumerable.Range(0, 16).Select(i => $"b{i}")]), join));
         Assert.ThrowsAny<ArgumentException>(() => new NodeResult<SurveyState>.FanOut(Named(start, "a", "a"), join));
         Assert.ThrowsAny<ArgumentException>(() => new NodeResult<SurveyState>.FanOut(Named(start, ""), join));
         Assert.ThrowsAny<ArgumentException>(() => new NodeResult<SurveyState>.FanOut(Named(start, new string('b', 65)), join));
-        Assert.Equal(16, new NodeResult<SurveyState>.FanOut(Named(start, [.. Enumerable.Range(0, 16).Select(i => $"b{i}")]), join).Branches.Count);
+        Assert.Equal(15, new NodeResult<SurveyState>.FanOut(Named(start, [.. Enumerable.Range(0, 15).Select(i => $"b{i}")]), join).Branches.Count);
 
         var agent = (RegisteredAgent<SurveyState>)SurveyAgent.Definition.Bind(AgentTestJson.Default);
         var nowhere = new NodeResult<SurveyState>.Continue("Nowhere", Survey);

@@ -1,0 +1,111 @@
+{
+  "Scenario": {
+    "Seed": 4342,
+    "Nodes": 3,
+    "PoolSize": 2,
+    "Horizon": "00:04:00",
+    "Runs": [
+      {
+        "Agent": "Loop",
+        "Size": 3
+      },
+      {
+        "Agent": "FanOut",
+        "Size": 8
+      },
+      {
+        "Agent": "CollectWithDeadline",
+        "Size": 2
+      },
+      {
+        "Agent": "CollectWithoutDeadline",
+        "Size": 2
+      }
+    ]
+  },
+  "FaultMap": [
+    {
+      "fault": "control",
+      "At": "00:01:17.0320000",
+      "Run": 1,
+      "Verb": "Cancel",
+      "EndAfter": null,
+      "Scope": "Attribute",
+      "Target": 0
+    },
+    {
+      "fault": "control",
+      "At": "00:01:40.9990000",
+      "Run": 2,
+      "Verb": "Quarantine",
+      "EndAfter": null,
+      "Scope": "Run",
+      "Target": 0
+    },
+    {
+      "fault": "control",
+      "At": "00:01:16.4350000",
+      "Run": 2,
+      "Verb": "Drain",
+      "EndAfter": "00:01:01.1340000",
+      "Scope": "Execution",
+      "Target": 5
+    },
+    {
+      "fault": "crash",
+      "Path": "r0",
+      "Attempt": 1,
+      "Point": "InCall",
+      "Crash": "Kill",
+      "ResumeAfter": "00:00:17.1290000"
+    },
+    {
+      "fault": "call",
+      "Path": "r0/next",
+      "Attempt": 1,
+      "Index": 0,
+      "Value": 6,
+      "Latency": "00:00:18.3650000"
+    },
+    {
+      "fault": "crash",
+      "Path": "r1/next/branch:f",
+      "Attempt": 1,
+      "Point": "AfterParentRead",
+      "Crash": "Zombie",
+      "ResumeAfter": "00:01:34.4010000"
+    },
+    {
+      "fault": "call",
+      "Path": "r0/next/next",
+      "Attempt": 1,
+      "Index": 0,
+      "Value": 7,
+      "Latency": "00:00:10.9660000"
+    },
+    {
+      "fault": "crash",
+      "Path": "r0/next/next",
+      "Attempt": 1,
+      "Point": "AfterStatePut",
+      "Crash": "Zombie",
+      "ResumeAfter": "00:01:08.2990000"
+    },
+    {
+      "fault": "crash",
+      "Path": "sweep:r2-Drain of 1b08e0c29c888326bf28cba2fb5abb61@76.435:1/page1",
+      "Attempt": 1,
+      "Point": "AfterSweepPage",
+      "Crash": "Zombie",
+      "ResumeAfter": "00:01:19.6300000"
+    },
+    {
+      "fault": "crash",
+      "Path": "sweep:r1-Cancel of team=odd@77.032:2/page1",
+      "Attempt": 1,
+      "Point": "AfterSweepPage",
+      "Crash": "Zombie",
+      "ResumeAfter": "00:00:34.5790000"
+    }
+  ]
+}
