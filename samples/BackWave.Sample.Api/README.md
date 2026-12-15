@@ -29,14 +29,18 @@ Then open:
 Storage is chosen by the `BackWave:Store` config key: `InMemory` (default), `Sqlite`,
 `SqliteDedicated`, `Postgres`, `SqlServer`, or `Oracle`.
 
-| Store             | Infra needed           | Transactional Enqueue (`POST /tx`)         |
-| ----------------- | ---------------------- | ------------------------------------------ |
-| `InMemory`        | none — F5-and-go       | returns **409** with guidance              |
-| `Sqlite`          | none — a local file    | ✅ commits/rolls back atomically (co-resident) |
-| `SqliteDedicated` | none — a local file    | returns **409** (BackWave on its own file) |
-| `Postgres`        | `docker compose up -d` | ✅ commits/rolls back atomically           |
-| `SqlServer`       | `docker compose up -d` | ✅ commits/rolls back atomically           |
-| `Oracle`          | `docker compose up -d` | returns **409** (no business table)        |
+| Store             | Infra needed           | Transactional Enqueue (`POST /tx`)         | Agents (`/agents`) |
+| ----------------- | ---------------------- | ------------------------------------------ | ------------------ |
+| `InMemory`        | none — F5-and-go       | returns **409** with guidance              | ✅                 |
+| `Sqlite`          | none — a local file    | ✅ commits/rolls back atomically (co-resident) | returns **409**    |
+| `SqliteDedicated` | none — a local file    | returns **409** (BackWave on its own file) | returns **409**    |
+| `Postgres`        | `docker compose up -d` | ✅ commits/rolls back atomically           | ✅                 |
+| `SqlServer`       | `docker compose up -d` | ✅ commits/rolls back atomically           | returns **409**    |
+| `Oracle`          | `docker compose up -d` | returns **409** (no business table)        | returns **409**    |
+
+The Agents prerelease runs on In-Memory and Postgres only. On any other store the sample skips
+`UseAgents`, logs `Agents are off on the <store> store: ...` at startup, and every `/agents` route
+answers 409 with the same reason. See [Agents (BackWave Pro)](#agents-backwave-pro).
 
 The **SQLite Embedded Adapter** needs no server — just a local `.db` file (written under the content
 root). Two deployments demonstrate the spectrum:
@@ -156,6 +160,84 @@ enqueued atomically (ADR 0023). Each renders as a graph at `/backwave/workflows/
 - `POST /tx/reschedule?jobId=&seconds=&fail=false` moves a waiting job's due time in the same
   transaction as a business row. `?fail=true` rolls both back, so the job keeps its old due time.
   Relational stores only — `409` on In-Memory.
+
+## Agents (BackWave Pro)
+
+The sample registers two BackWave Agents in `SampleAgents.cs`, and maps their endpoints in
+`AgentEndpoints.cs`. No AI package is referenced.
+
+- **research** (`ResearchAgent.cs`) loops Plan, Search, Evaluate over a scripted, in-process
+  researcher (`IResearcher`, no network). Round 2 needs sources outside the agreed scope, so the
+  run suspends until it gets the `approve-scope` signal.
+- **order-follow-up** (`OrderFollowUpAgent.cs`) proposes an `IssueRefund` effect, which a fake
+  in-process payment gateway dispatches. The `refund-approval` policy lets a refund of up to 50.00
+  go out at once. A larger refund waits for a person's approval. Each run has a Hard budget of
+  50,000 `usd-cents`.
+
+Every run starts with the scope attribute `tenant` (default `acme`), so a control on a tenant
+applies to all of its runs and refuses its new starts. The agents run on their own `agents` queue,
+which the sample's `agents` Worker Group serves.
+
+> **Sample only.** Every Agents operator gate denies by default. This sample opens each one in
+> `SampleAgents.cs` so you can call the endpoints without a sign-in, and it lets the audit read
+> see the protected detail. A real host checks who asks, in each gate.
+
+Try the research agent (In-Memory, from this folder, `dotnet run`):
+
+```bash
+B=http://localhost:5283
+RUN=$(curl -s -X POST "$B/agents/research?objective=durable%20queues&tenant=acme" | jq -r .runId)
+curl -s "$B/agents/runs/$RUN" | jq '{status, wait}'                # Waiting, reason Signal, waitKey approve-scope
+curl -s -X POST "$B/agents/runs/$RUN/scope?approved=true&by=alice"  # approved=false ends it with what it has
+curl -s "$B/agents/runs/$RUN" | jq '{status, state}'               # Completed, 6 findings
+```
+
+Try the order follow-up agent:
+
+```bash
+RUN=$(curl -s -X POST "$B/agents/order-follow-up?orderId=ORD-1001&amount=120&tenant=acme" | jq -r .runId)
+curl -s "$B/agents/runs/$RUN" | jq '.wait.approval'                # the refund it waits on, with its action hash
+curl -s -X POST "$B/agents/runs/$RUN/approve?approver=bob"         # or: /reject?approver=bob&reason=...
+curl -s "$B/agents/runs/$RUN" | jq '{status, state, totals}'       # Completed, "refunded 120.00 as rf_0001"
+curl -s "$B/agents/audit?runId=$RUN" | jq '.[].record | {kind, decision, reasonCode}'
+```
+
+Apply and lift the controls (the verb is `Cancel`, `Quarantine`, `Disable`, `Drain`, or `Revoke`):
+
+```bash
+# Disable a tenant: its runs pause at their next node, and its new starts answer 409.
+CID=$(curl -s -X POST "$B/agents/tenants/acme/controls/Disable?reason=incident" | jq -r .controlId)
+curl -s "$B/agents/runs/$RUN/explain"                              # what holds the run, and why
+curl -s -X POST "$B/agents/controls/$CID/lift"                     # enable the tenant again
+
+# Quarantine one run, then release it. A quarantine is never lifted, only released.
+CID=$(curl -s -X POST "$B/agents/runs/$RUN/controls/Quarantine?reason=check" | jq -r .controlId)
+curl -s -X POST "$B/agents/controls/$CID/release"
+
+# Revoke one capability from a run: its refund is then denied.
+curl -s -X POST "$B/agents/runs/$RUN/controls/Revoke?capability=payments.refund&reason=frozen"
+
+# Cancel a run.
+curl -s -X POST "$B/agents/runs/$RUN/controls/Cancel?reason=order%20returned"
+```
+
+All `/agents` endpoints:
+
+- `POST /agents/research?objective=&tenant=` and `POST /agents/order-follow-up?orderId=&amount=&tenant=`
+  start a run. A control that refuses the start answers 409.
+- `GET /agents/runs/{runId}` reads a run. `GET /agents/runs/{runId}/explain` shows what the controls
+  decide for it.
+- `POST /agents/runs/{runId}/scope?approved=&by=` sends the research agent its signal.
+- `POST /agents/runs/{runId}/approve?approver=` and `POST /agents/runs/{runId}/reject?approver=&reason=`
+  answer the refund the run waits on.
+- `POST /agents/runs/{runId}/controls/{verb}` and `POST /agents/tenants/{tenant}/controls/{verb}`
+  apply a control (`?reason=`, and `?capability=` for a Revoke). `GET /agents/controls` lists the
+  active ones.
+- `POST /agents/controls/{controlId}/lift` lifts a Disable, a Drain, or a Cancel.
+  `POST /agents/controls/{controlId}/release` releases a Quarantine.
+- `POST /agents/runs/{runId}/rerun` reruns every in-flight node of a run, and
+  `POST /agents/executions/{executionId}/rerun` reruns one node.
+- `GET /agents/audit?runId=&after=&limit=` reads the governance audit trail, oldest first.
 
 ## MCP server (BackWave Pro)
 
