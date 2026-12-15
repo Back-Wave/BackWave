@@ -234,7 +234,8 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
     /// <summary>
     /// WaitingNeedsNoWorker: once a hold commits, no worker takes its successor before the wait's deadline, or,
     /// with no deadline, before the loop's never, and while it is not taken it is not due before then, unless
-    /// something woke it first: a signal posted since the hold, the end of the control that holds it, a drain, or a cancel.
+    /// something woke it first: a signal posted since the hold, the end of the control that holds it, a cancel, or a drain
+    /// that a node start could still read at the hold.
     /// </summary>
     private Finding? WaitingNeedsNoWorker(Snapshot snapshot, SimRecord record)
     {
@@ -279,7 +280,12 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
                 ? record.Signals.Any(s => s.Run == run.Index && s.WaitKey == hold.WaitKey && s.Result is AgentSignalResult.Posted or AgentSignalResult.AlreadyPresent
                     && s.At >= hold.DecidedAt && s.At <= by)
                 : record.Controls.Any(c => c.ControlId == hold.ControlId && c.Action == ControlAction.Ended && c.At <= by))
-            || record.Controls.Any(c => c.Run == run.Index && c.Verb is ControlVerb.Cancel or ControlVerb.Drain && c.At <= by);
+            || record.Controls.Any(c => c.Run == run.Index && c.Action == ControlAction.Applied && c.At <= by
+                && (c.Verb == ControlVerb.Cancel || (c.Verb == ControlVerb.Drain && !EndedBefore(c.ControlId, hold.DecidedAt - AgentControlSnapshot.MaxAge, record))));
+
+    /// <summary>True when the control <paramref name="controlId"/> ended before <paramref name="at"/>.</summary>
+    private static bool EndedBefore(Guid controlId, DateTimeOffset at, SimRecord record)
+        => record.Controls.Any(c => c.ControlId == controlId && c.Action == ControlAction.Ended && c.At < at);
 
     /// <summary>
     /// SignalNotLost: a posted signal stays in its run's inbox, consumed or pending. A consumed signal reaches

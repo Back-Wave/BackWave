@@ -1,0 +1,31 @@
+{
+  "Scenario": {
+    "Seed": 1,
+    "Nodes": 1,
+    "PoolSize": 1,
+    "Horizon": "00:04:00",
+    "Runs": [
+      {
+        "Agent": "CollectWithoutDeadline",
+        "Size": 2
+      }
+    ]
+  },
+  "FaultMap": [
+    {
+      "fault": "control",
+      "At": "00:00:02",
+      "Run": 0,
+      "Verb": "Drain",
+      "EndAfter": "00:00:02"
+    },
+    {
+      "fault": "crash",
+      "Path": "r0",
+      "Attempt": 1,
+      "Point": "SlotStart",
+      "Crash": "Zombie",
+      "ResumeAfter": "00:00:20"
+    }
+  ]
+}
