@@ -15,7 +15,7 @@ namespace BackWave.Pro.Agents;
 /// <param name="Resumes">The slot itself and, while its parent held the run before doing its work, that parent, nearest first.</param>
 /// <param name="Reran">
 /// Every execution that the execution whose work the slot does reruns: those the slot and each slot it resumes rerun, and,
-/// when its parent is a rerun that released its delay again, those that rerun's lineage reran.
+/// when its parent released the delay of a rerun again, those that parent's lineage reran.
 /// </param>
 internal sealed record SlotLineage(
     IReadOnlySet<Guid> Executions, IReadOnlySet<Guid> AfterAWait, IReadOnlyList<(Guid Id, AgentSlot Slot)> Resumes, IReadOnlySet<Guid> Reran)
@@ -85,7 +85,7 @@ internal sealed record SlotLineage(
                 reached = afterAWait;
             }
             resuming &= held;
-            rerunning &= held || parent.Output is SlotOutput.Released { Rerun.Slot: var released } && released == parentId;
+            rerunning &= held || parent.Output is SlotOutput.Released { Rerun: not null };
             if (resuming)
             {
                 resumes.Add((parentId, parent.Payload));
