@@ -142,7 +142,8 @@ enqueued atomically (ADR 0023). Each renders as a graph at `/backwave/workflows/
 - `POST /ops/queues/{queue}/pause` · `POST /ops/queues/{queue}/resume`
 - `POST /ops/schedules/{id}/trigger`
 - `POST /ops/workflows/{id}/cancel` — cancel a whole Workflow (fans the per-job Cancel out over its
-  non-terminal members; reuses the Cancel permission).
+  non-terminal members; reuses the Cancel permission). The Workflow of an agent run answers 409: end a
+  run with a `Cancel` control (`POST /agents/runs/{runId}/controls/Cancel`).
 
 **Monitor** (`/monitor`)
 - `GET /monitor/jobs/{id}` · `GET /monitor/jobs?state=&queue=` · `GET /monitor/queues`

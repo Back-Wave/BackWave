@@ -158,7 +158,7 @@ public sealed class AgentSignalTests
         var running = Assert.Single(await host.Harness.Store.ClaimAsync(
             new ClaimRequest("busy-worker", ["default"], 1, AgentTestHost.LeaseDuration, host.Harness.Now)));
 
-        var cancelled = await new BackWaveOperator(host.Harness.Store, host.Harness.Client.Clock).CancelWorkflowAsync(runId, "operator");
+        var cancelled = await new BackWaveOperator(host.Harness.Store, host.Harness.Client.Clock).CancelWorkflowMembersAsync(runId, "operator", null, default);
         Assert.Equal(1, cancelled.CancellationRequested);
         Assert.Equal(JobState.Leased, (await host.Harness.Store.GetJobAsync(running.JobId))!.State);
 
@@ -197,7 +197,7 @@ public sealed class AgentSignalTests
         await RunWithOutcomeAsync(host, "w0");
 
         var waiting = await RunWithOutcomeAsync(host, "w1", afterClaim: async _ =>
-            await new BackWaveOperator(host.Harness.Store, host.Harness.Client.Clock).CancelWorkflowAsync(runId, "operator"));
+            await new BackWaveOperator(host.Harness.Store, host.Harness.Client.Clock).CancelWorkflowMembersAsync(runId, "operator", null, default));
 
         Assert.Equal(AgentRunStatus.Cancelled, (await host.Agents.GetRunAsync(runId))!.Status);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));

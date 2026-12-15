@@ -239,7 +239,7 @@ public sealed class AgentControlTests
         var runId = await host.Agents.StartAsync<TickerAgent, TickState>(new TickState(0, 5));
 
         var attempt = await host.RunAttemptWithoutOutcomeAsync("w1", afterClaim: async _ =>
-            await new BackWaveOperator(host.Harness.Store, host.Harness.Client.Clock).CancelWorkflowAsync(runId, "operator"));
+            await new BackWaveOperator(host.Harness.Store, host.Harness.Client.Clock).CancelWorkflowMembersAsync(runId, "operator", null, default));
         await host.Harness.Store.ReportOutcomeAsync(
             attempt.Job.JobId, "w1", attempt.Job.Attempt, new JobOutcome.Success(), host.Harness.Now, output: attempt.Output);
 
@@ -256,7 +256,7 @@ public sealed class AgentControlTests
         await host.Agents.SignalAsync(runId, new Approve(true, "alice"), "alice");
 
         var attempt = await host.RunAttemptWithoutOutcomeAsync("w1", afterClaim: async _ =>
-            await new BackWaveOperator(host.Harness.Store, host.Harness.Client.Clock).CancelWorkflowAsync(runId, "operator"));
+            await new BackWaveOperator(host.Harness.Store, host.Harness.Client.Clock).CancelWorkflowMembersAsync(runId, "operator", null, default));
         await host.Harness.Store.ReportOutcomeAsync(
             attempt.Job.JobId, "w1", attempt.Job.Attempt, new JobOutcome.Success(), host.Harness.Now, output: attempt.Output);
 

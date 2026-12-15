@@ -163,7 +163,7 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
     {
         foreach (var segment in await RunSegments.OfAsync(@operator.Store, run, cancellationToken).ConfigureAwait(false))
         {
-            await @operator.CancelWorkflowAsync(segment, actor, cancellationToken: cancellationToken).ConfigureAwait(false);
+            await @operator.CancelWorkflowMembersAsync(segment, actor, null, cancellationToken).ConfigureAwait(false);
         }
         Guid? after = null;
         while (await ((IRunIndexStore)@operator.Store).FindRunsAsync(ReservedKeys.Ancestor, run.ToString("D"), after, PageSize, cancellationToken)
@@ -171,7 +171,7 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
         {
             foreach (var descendant in page)
             {
-                await @operator.CancelWorkflowAsync(descendant, actor, cancellationToken: cancellationToken).ConfigureAwait(false);
+                await @operator.CancelWorkflowMembersAsync(descendant, actor, null, cancellationToken).ConfigureAwait(false);
             }
             after = page[^1];
         }

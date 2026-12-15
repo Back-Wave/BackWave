@@ -690,7 +690,10 @@ ops.MapPost("/schedules/{id}/trigger", async (BackWaveOperator op, string id) =>
     .WithSummary("Trigger a Recurring Schedule now (mint one instance immediately).");
 
 ops.MapPost("/workflows/{id:guid}/cancel", async (BackWaveOperator op, Guid id) =>
-    Results.Ok(new { result = (await op.CancelWorkflowAsync(id, actor)).ToString() }))
+{
+    var result = await op.CancelWorkflowAsync(id, actor);
+    return result.Refusal is { } refusal ? Results.Conflict(new { error = refusal }) : Results.Ok(new { result = result.ToString() });
+})
     .WithSummary("Cancel a whole Workflow — fans the per-job Cancel out over its non-terminal members (reuses the Cancel permission).");
 
 // ── Monitor reads ────────────────────────────────────────────────────────────

@@ -321,6 +321,7 @@ public sealed class AgentSegmentTests
         var result = await new BackWaveOperator(host.Harness.Store, host.Harness.Client.Clock).CancelWorkflowAsync(later, "mallory");
 
         Assert.Equal((0, 0), (result.CancelledImmediately, result.CancellationRequested));
+        Assert.Contains($"AgentControlScope.Run({runId:D})", result.Refusal);
         await host.DrainAsync();
         Assert.Equal(AgentRunStatus.Completed, (await host.Agents.GetRunAsync(runId))!.Status);
     }

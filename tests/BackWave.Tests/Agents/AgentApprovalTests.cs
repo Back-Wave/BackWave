@@ -102,6 +102,7 @@ public sealed class AgentApprovalTests
         var result = await new BackWaveOperator(host.Harness.Store, host.Harness.Client.Clock).CancelWorkflowAsync(runId, "mallory");
 
         Assert.Equal((true, 0, 0), (result.Found, result.CancelledImmediately, result.CancellationRequested));
+        Assert.Contains(nameof(AgentOperator), result.Refusal);
         Assert.Equal(slots.Select(s => s.State), (await host.SlotsAsync(runId)).Select(s => s.State));
         foreach (var slot in slots)
         {

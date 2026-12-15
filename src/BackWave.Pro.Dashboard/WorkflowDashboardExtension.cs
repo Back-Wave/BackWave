@@ -105,6 +105,10 @@ public sealed class WorkflowDashboardExtension : IDashboardExtension
             ["BasePath"] = context.BasePath,
             ["Workflow"] = workflow,
             ["Actions"] = context.Actions,
+            ["CancelRefusal"] = context.Actions.CanCancel && workflow.Status == WorkflowStatus.Running
+                ? await context.Http.RequestServices.GetRequiredService<BackWaveOperator>().CancelRefusalAsync(workflowId, context.Http.RequestAborted)
+                    .ConfigureAwait(false)
+                : null,
         };
 
         // In-place member selection (?member=): when the query names a member of THIS Workflow, fetch
@@ -138,7 +142,8 @@ public sealed class WorkflowDashboardExtension : IDashboardExtension
 
     // Cancel the Workflow's non-terminal members through the Pro operator surface, stamped with the
     // resolved actor, then redirect back to the Workflow's detail page. A non-Guid id (only reachable
-    // by a hand-crafted POST) redirects to the list rather than acting.
+    // by a hand-crafted POST) redirects to the list rather than acting. The cancel of a workflow of an
+    // Agents run is refused and changes nothing; the detail page says why.
     private static async Task<string> CancelAsync(DashboardActionContext context)
     {
         if (!Guid.TryParse(context.RouteValues["id"], out var workflowId))

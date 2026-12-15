@@ -522,7 +522,7 @@ internal sealed class AgentClient(
                 && AgentControlRules.Decide(ControlPoint.RunStart, subject, [row]).Mode == AgentControlMode.Cancel);
         if (cancel is not null)
         {
-            await new BackWaveOperator(store, clock).CancelWorkflowAsync(seed.RunId, cancel.Actor, cancellationToken: CancellationToken.None)
+            await new BackWaveOperator(store, clock).CancelWorkflowMembersAsync(seed.RunId, cancel.Actor, null, CancellationToken.None)
                 .ConfigureAwait(false);
         }
     }

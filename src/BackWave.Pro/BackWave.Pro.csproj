@@ -24,6 +24,7 @@
          methods that reach their internal store/registry/clock, so Pro must see BackWave internals. -->
     <InternalsVisibleTo Include="BackWave.Pro.Tests" />
     <InternalsVisibleTo Include="BackWave.Tests" />
+    <InternalsVisibleTo Include="BackWave.Pro.Dashboard" />
     <InternalsVisibleTo Include="BackWave.Pro.Dashboard.Tests" />
     <InternalsVisibleTo Include="BackWave.Pro.Mcp.Tests" />
     <InternalsVisibleTo Include="BackWave.Pro.LicenseTool" />
