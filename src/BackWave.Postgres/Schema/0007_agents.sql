@@ -137,7 +137,8 @@ CREATE TABLE IF NOT EXISTS backwave.agent_timeouts (
 -- cascade from workflows. scope_kind is 0 Level or 1 Attribute; verb is 0 Cancel, 1 Quarantine, 2 Disable,
 -- 3 Drain, or 4 Revoke. scope_id is the scope value parsed as an id at the Level kind, which the cleanup
 -- matches against the jobs. audit_hold_kind is 0 Runs, with the audit attribute's key and value, or
--- 1 Capability, with its name in audit_hold_key. The instants are UTC ticks (100 ns), as in the inbox.
+-- 1 Capability, with its name in audit_hold_key. run_id and child_run_id are set only on an execution-level
+-- control. The instants are UTC ticks (100 ns), as in the inbox.
 CREATE TABLE IF NOT EXISTS backwave.agent_controls (
     control_id       uuid PRIMARY KEY,
     scope_kind       int NOT NULL,
@@ -155,7 +156,8 @@ CREATE TABLE IF NOT EXISTS backwave.agent_controls (
     created_at       bigint NOT NULL,
     epoch            bigint NOT NULL,
     lifted_at        bigint NULL,
-    lifted_by        text NULL
+    lifted_by        text NULL,
+    child_run_id     uuid NULL
 );
 
 -- agent_control_epoch: one row. Every apply and lift moves it on by one with an UPDATE that holds the row to

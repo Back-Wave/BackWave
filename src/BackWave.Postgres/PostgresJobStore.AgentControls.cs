@@ -8,17 +8,17 @@ public sealed partial class PostgresJobStore : IAgentControlStore
 {
     private const string ControlColumns =
         "c.control_id, c.scope_kind, c.scope_key, c.scope_value, c.verb, c.capability, c.actor, c.reason, "
-        + "c.audit_hold_kind, c.audit_hold_key, c.audit_hold_value, c.run_id, c.created_at, c.epoch, c.lifted_at, c.lifted_by";
+        + "c.audit_hold_kind, c.audit_hold_key, c.audit_hold_value, c.run_id, c.created_at, c.epoch, c.lifted_at, c.lifted_by, c.child_run_id";
 
     /// <inheritdoc/>
     public async ValueTask<ControlApplyResult> ApplyControlAsync(
         NewControl control, NewJob? job, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(control);
-        if (control.RunId is not null && control is not { ScopeKind: ControlScopeKind.Level, ScopeKey: "execution" })
+        if ((control.RunId ?? control.ChildRunId) is not null && control is not { ScopeKind: ControlScopeKind.Level, ScopeKey: "execution" })
         {
             throw new ArgumentException(
-                $"Control {control.ControlId} names a run, and only a control at the execution level may: its scope is {control.ScopeKey}.",
+                $"Control {control.ControlId} names {(control.RunId is null ? "a child run" : "a run")}, and only a control at the execution level may: its scope is {control.ScopeKey}.",
                 nameof(control));
         }
         RequireWritable(ControlChangeRecords.Of(Applied(control, now, epoch: 0), 0));
@@ -41,9 +41,9 @@ public sealed partial class PostgresJobStore : IAgentControlStore
             """
             INSERT INTO backwave.agent_controls
                 (control_id, scope_kind, scope_key, scope_value, scope_id, verb, capability, actor, reason,
-                 audit_hold_kind, audit_hold_key, audit_hold_value, run_id, created_at, epoch)
+                 audit_hold_kind, audit_hold_key, audit_hold_value, run_id, child_run_id, created_at, epoch)
             VALUES (@controlId, @scopeKind, @scopeKey, @scopeValue, @scopeId, @verb, @capability, @actor, @reason,
-                    @auditHoldKind, @auditHoldKey, @auditHoldValue, @runId, @createdAt, @epoch)
+                    @auditHoldKind, @auditHoldKey, @auditHoldValue, @runId, @childRunId, @createdAt, @epoch)
             ON CONFLICT (control_id) DO NOTHING
             """,
             connection, transaction))
@@ -63,6 +63,7 @@ public sealed partial class PostgresJobStore : IAgentControlStore
             insert.Parameters.AddWithValue("auditHoldKey", (object?)hold.Key ?? DBNull.Value);
             insert.Parameters.AddWithValue("auditHoldValue", (object?)hold.Value ?? DBNull.Value);
             insert.Parameters.AddWithValue("runId", (object?)control.RunId ?? DBNull.Value);
+            insert.Parameters.AddWithValue("childRunId", (object?)control.ChildRunId ?? DBNull.Value);
             insert.Parameters.AddWithValue("createdAt", now.UtcTicks);
             insert.Parameters.AddWithValue("epoch", epoch);
             if (await insert.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false) == 1)
@@ -315,6 +316,7 @@ public sealed partial class PostgresJobStore : IAgentControlStore
         Epoch = reader.GetInt64(first + 13),
         LiftedAt = reader.IsDBNull(first + 14) ? null : Instant(reader.GetInt64(first + 14)),
         LiftedBy = reader.IsDBNull(first + 15) ? null : reader.GetString(first + 15),
+        ChildRunId = reader.IsDBNull(first + 16) ? null : reader.GetGuid(first + 16),
     };
 
     private static GovernanceHold? AuditHoldOf(NewControl control)
@@ -336,6 +338,7 @@ public sealed partial class PostgresJobStore : IAgentControlStore
         Epoch = epoch,
         AuditHold = control.AuditHold,
         RunId = control.RunId,
+        ChildRunId = control.ChildRunId,
     };
 
     private static NewControl Unapplied(ControlRow row) => new()
@@ -350,5 +353,6 @@ public sealed partial class PostgresJobStore : IAgentControlStore
         Reason = row.Reason,
         AuditHold = row.AuditHold,
         RunId = row.RunId,
+        ChildRunId = row.ChildRunId,
     };
 }
