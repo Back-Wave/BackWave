@@ -28,6 +28,12 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
 {
     public const string WireName = "agent-control-sweep";
 
+    /// <summary>Why an operator never cancels or moves a sweep, as the cancel refusal shows it.</summary>
+    public const string OperatorRefusal =
+        "An agent control sweep is never cancelled or moved on its own: it carries out a Cancel, a Drain, or the lift of " +
+        "a control. To change what it does, lift or end its control with AgentOperator.LiftControlAsync or " +
+        "AgentOperator.EndControlAsync, which record the change in the governance audit trail.";
+
     private const int PageSize = 100;
 
     /// <summary>

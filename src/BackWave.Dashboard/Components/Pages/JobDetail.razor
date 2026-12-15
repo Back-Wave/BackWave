@@ -46,7 +46,7 @@
     /// <summary>Why the requeue just asked for was refused, from the job type's registration, or null.</summary>
     [Parameter] public string? RequeueRefusal { get; set; }
 
-    /// <summary>Why the viewer may not cancel this job, or null: a job of an Agents run ends only by a Cancel control.</summary>
+    /// <summary>Why the viewer may not cancel this job, or null: a job of an Agents run ends only by a Cancel control, and a job type may refuse every cancel.</summary>
     [Parameter] public string? CancelRefusal { get; set; }
 
     /// <summary>For an Awaiting-Parent job: the parents still gating it (issue 0056). Empty otherwise.</summary>

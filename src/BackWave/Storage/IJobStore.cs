@@ -1208,7 +1208,8 @@ public enum CancelResult
 
     /// <summary>
     /// The job belongs to a run that the store indexes, such as a BackWave Agents run, which only a Cancel control
-    /// ends; nothing changed and nothing was recorded.
+    /// ends, or its registration sets <see cref="Jobs.JobRegistration.CancelRefusal"/>; nothing changed and nothing
+    /// was recorded.
     /// </summary>
     Refused,
 }
@@ -1240,7 +1241,8 @@ public enum RescheduleResult
 
     /// <summary>
     /// The job belongs to a run that the store indexes, such as a BackWave Agents run, whose due times follow its
-    /// delays and controls; nothing changed and nothing was recorded.
+    /// delays and controls, or its registration sets <see cref="Jobs.JobRegistration.RescheduleRefusal"/>; nothing
+    /// changed and nothing was recorded.
     /// </summary>
     Refused,
 }

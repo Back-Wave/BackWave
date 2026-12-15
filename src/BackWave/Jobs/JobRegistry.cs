@@ -64,6 +64,8 @@ public sealed class JobRegistry
                 _retryOverrides[registration.WireName] = registration.Retry;
             }
         }
+        RefusesSomeCancel = _byWireName.Values.Any(r => r.CancelRefusal is not null);
+        RefusesSomeReschedule = _byWireName.Values.Any(r => r.RescheduleRefusal is not null);
     }
 
     // The per-job-type retry overrides, keyed by Wire Name (ADR 0051). Empty when no registered type
@@ -89,6 +91,17 @@ public sealed class JobRegistry
     // Why an operator never requeues a job with this Wire Name, or null when a requeue is allowed.
     internal string? RequeueRefusalOf(string wireName)
         => _byWireName.TryGetValue(wireName, out var registration) ? registration.RequeueRefusal : null;
+
+    // Whether some registered type refuses every operator cancel, or every operator reschedule.
+    internal bool RefusesSomeCancel { get; }
+
+    internal bool RefusesSomeReschedule { get; }
+
+    internal string? CancelRefusalOf(string wireName)
+        => _byWireName.TryGetValue(wireName, out var registration) ? registration.CancelRefusal : null;
+
+    internal string? RescheduleRefusalOf(string wireName)
+        => _byWireName.TryGetValue(wireName, out var registration) ? registration.RescheduleRefusal : null;
 
     /// <summary>
     /// Routes a claimed job to its registration and decoded payload, or to the Unroutable

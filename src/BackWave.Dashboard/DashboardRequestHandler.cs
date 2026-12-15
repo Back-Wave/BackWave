@@ -335,9 +335,8 @@ internal static class DashboardRequestHandler
             : default;
         return new DashboardActions
         {
-            NotRequeueable = context.RequestServices.GetService<JobRegistry>() is { } registry
-                ? registry.Registrations.Where(r => r.RequeueRefusal is not null).Select(r => r.WireName).ToHashSet(StringComparer.Ordinal)
-                : new HashSet<string>(),
+            NotRequeueable = WireNamesWhere(context, r => r.RequeueRefusal is not null),
+            NotCancellable = WireNamesWhere(context, r => r.CancelRefusal is not null),
             CanRequeue = canRequeue,
             CanCancel = canCancel,
             CanPauseQueue = canPauseQueue,
@@ -350,6 +349,11 @@ internal static class DashboardRequestHandler
 
     private const string RequeueRefusedKey = "requeue-refused";
     private const string RequeueRefusedQuery = RequeueRefusedKey + "=1";
+
+    private static HashSet<string> WireNamesWhere(HttpContext context, Func<JobRegistration, bool> refuses)
+        => context.RequestServices.GetService<JobRegistry>() is { } registry
+            ? registry.Registrations.Where(refuses).Select(r => r.WireName).ToHashSet(StringComparer.Ordinal)
+            : [];
 
     private static BackWaveOperator Operator(HttpContext context)
         => context.RequestServices.GetRequiredService<BackWaveOperator>();
@@ -732,10 +736,10 @@ internal static class DashboardRequestHandler
         var requeueRefusal = context.Request.Query.ContainsKey(RequeueRefusedKey)
             ? await Operator(context).RequeueRefusalAsync(job.WireName, job.WorkflowId, context.RequestAborted).ConfigureAwait(false)
             : null;
-        // A job of a run offers no Cancel: the page says why, and a POST is refused the same way.
+        // A job of a run, or of a type that refuses a cancel, offers no Cancel: the page says why, and a POST is
+        // refused the same way.
         var cancelRefusal = actions.CanCancel && !DashboardGlossary.IsTerminal(job.State)
-                            && await Operator(context).IsOfRunAsync(job.WorkflowId, context.RequestAborted).ConfigureAwait(false)
-            ? BackWaveOperator.RunCancelRefusal
+            ? await Operator(context).CancelRefusalAsync(job.WireName, job.WorkflowId, context.RequestAborted).ConfigureAwait(false)
             : null;
         var html = await DashboardRenderer.RenderDocumentAsync<JobDetail>(context, new Dictionary<string, object?>
         {
