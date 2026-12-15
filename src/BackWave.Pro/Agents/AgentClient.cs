@@ -308,12 +308,17 @@ public enum AgentWaitReason
     /// <summary>A node suspended the run until a signal comes.</summary>
     Signal,
 
-    /// <summary>A disable control paused the run before its next node. Lifting the disable resumes it.</summary>
+    /// <summary>
+    /// A disable control paused the run before its next node. Lifting the disable resumes it. When the run also waits
+    /// for a signal, an approval, or a child run, <see cref="AgentRun.Wait"/> still shows what it waits for.
+    /// </summary>
     Paused,
 
     /// <summary>
     /// A quarantine control froze the run before its next node. Only <see cref="AgentOperator.ReleaseQuarantineAsync"/>
     /// or <see cref="AgentOperator.EndControlAsync"/> resumes it. Signals posted meanwhile wait in its inbox, in order.
+    /// When the run also waits for a signal, an approval, or a child run, <see cref="AgentRun.Wait"/> still shows what
+    /// it waits for.
     /// </summary>
     Quarantined,
 
@@ -333,20 +338,23 @@ public enum AgentWaitReason
 /// <summary>What a waiting run waits for.</summary>
 /// <param name="Reason">Why it waits.</param>
 /// <param name="Until">When the wait ends without a signal, or null when it waits until the signal, the lift, or the release comes.</param>
-/// <param name="WaitKey">For a signal, the name of the signal the run waits for.</param>
+/// <param name="WaitKey">For a signal, the name of the signal the run waits for, also while a control holds the run.</param>
 public sealed record AgentWait(AgentWaitReason Reason, DateTimeOffset? Until, string? WaitKey = null)
 {
-    /// <summary>For an approval, the effect that waits for it and the action hash to approve; null otherwise.</summary>
+    /// <summary>
+    /// For an approval, the effect that waits for it and the action hash to approve, also while a control holds the
+    /// run; null otherwise. An approval posted while the run is held takes effect when the hold ends.
+    /// </summary>
     public AgentPendingApproval? Approval { get; init; }
 
-    /// <summary>For a child run, the child's id; null otherwise.</summary>
+    /// <summary>For a child run, the child's id, also while a control holds the run; null otherwise.</summary>
     public Guid? ChildRunId { get; init; }
 
     /// <summary>
-    /// For a signal, an approval, or a child run, the node execution that waits for it; null otherwise. Apply an
-    /// execution control to it with <see cref="AgentControlScope.Execution"/> to act on the wait. A cancel or a
-    /// disable stops the action the run waits to take. A drain lets that action finish first. The id stays a
-    /// handle for as long as the wait lasts, also after a signal that <see cref="AgentsBuilder.CheckSignal"/>
+    /// For a signal, an approval, or a child run, the node execution that waits for it, also while a control holds
+    /// the run; null otherwise. Apply an execution control to it with <see cref="AgentControlScope.Execution"/> to act
+    /// on the wait. A cancel or a disable stops the action the run waits to take. A drain lets that action finish
+    /// first. The id stays a handle for as long as the wait lasts, also after a signal that <see cref="AgentsBuilder.CheckSignal"/>
     /// denies and after a control that held the run is lifted. A signal or a child run is waited for by the execution that
     /// <see cref="AgentRun.Pending"/> lists. An approval is waited for by the governed step of the effect, which
     /// runs no node, so no list shows it.
