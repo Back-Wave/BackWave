@@ -1,0 +1,211 @@
+using System.Text.Json.Serialization;
+using BackWave.Core;
+using BackWave.Driver;
+using BackWave.Jobs;
+using BackWave.Operations;
+using BackWave.Pro.Agents;
+using BackWave.Storage;
+using BackWave.Testing;
+using Microsoft.Extensions.DependencyInjection;
+
+namespace BackWave.Postgres.Tests;
+
+/// <summary>
+/// An agent run on Postgres, which a deterministic pump drives at instants the test picks. A delay that a Drain
+/// wakes while a Disable holds the run keeps its due time when the Drain ends first, and the run ends drained
+/// when the Disable ends first.
+/// </summary>
+[Collection("postgres")]
+public sealed class PostgresAgentDelayTests
+{
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ADelayThatADrainWakesWhileADisableHoldsTheRun_WaitsUntilItsDueTime_WhenTheDrainEndsFirst(bool disableFirst)
+    {
+        var host = await PostgresAgentHost.StartAsync();
+        var (runId, delay, disable, drain) = await DelayWokenUnderADisableAsync(host, disableFirst);
+
+        await host.Operator.LiftControlAsync(drain.ControlId, "bob");
+        await host.AdvanceAsync(TimeSpan.FromMinutes(1));
+        Assert.Equal(new AgentWait(AgentWaitReason.Paused, null), (await host.Agents.GetRunAsync(runId))!.Wait);
+        await host.Operator.LiftControlAsync(disable.ControlId, "bob");
+        await host.AdvanceAsync(TimeSpan.FromMinutes(1));
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal((AgentRunStatus.Waiting, delay), (run.Status, run.Wait));
+        Assert.Equal(["Sleep"], host.Log.Nodes);
+
+        await host.AdvanceToAsync(delay.Until!.Value);
+
+        run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Completed, run.Status);
+        Assert.Equal(["Sleep", "Wake"], run.History.Select(h => h.Node));
+        Assert.Equal(["Sleep", "Wake"], host.Log.Nodes);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ADelayThatADrainWakesWhileADisableHoldsTheRun_EndsDrained_WhenTheDisableEndsFirst(bool disableFirst)
+    {
+        var host = await PostgresAgentHost.StartAsync();
+        var (runId, delay, disable, drain) = await DelayWokenUnderADisableAsync(host, disableFirst);
+
+        await host.Operator.LiftControlAsync(disable.ControlId, "bob");
+        await host.AdvanceAsync(TimeSpan.FromMinutes(1));
+        Assert.Equal(AgentRunStatus.Drained, (await host.Agents.GetRunAsync(runId))!.Status);
+        await host.Operator.LiftControlAsync(drain.ControlId, "bob");
+        await host.AdvanceToAsync(delay.Until!.Value);
+
+        Assert.Equal(AgentRunStatus.Drained, (await host.Agents.GetRunAsync(runId))!.Status);
+        Assert.Equal(["Sleep"], host.Log.Nodes);
+    }
+
+    /// <summary>
+    /// A run that waits on its delay, with a run Disable and a run Drain applied in the order
+    /// <paramref name="disableFirst"/> names, after the Drain's sweep woke the delay into the Disable's hold.
+    /// </summary>
+    private static async Task<(Guid RunId, AgentWait Delay, AgentControl Disable, AgentControl Drain)> DelayWokenUnderADisableAsync(
+        PostgresAgentHost host, bool disableFirst)
+    {
+        var runId = await host.Agents.StartAsync<PostgresSleeperAgent, NapState>(new NapState("start"));
+        await host.AdvanceAsync(TimeSpan.Zero);
+        var delay = (await host.Agents.GetRunAsync(runId))!.Wait!;
+        Assert.Equal(new AgentWait(AgentWaitReason.Delay, PostgresAgentHost.T0 + PostgresSleeperAgent.Nap), delay);
+
+        var verbs = disableFirst ? new[] { ControlVerb.Disable, ControlVerb.Drain } : [ControlVerb.Drain, ControlVerb.Disable];
+        var applied = new Dictionary<ControlVerb, AgentControl>();
+        foreach (var verb in verbs)
+        {
+            applied[verb] = await host.Operator.ApplyControlAsync(
+                new AgentControlRequest { Verb = verb, Scope = AgentControlScope.Run(runId), Actor = "alice", Reason = "incident" });
+        }
+        await host.AdvanceAsync(TimeSpan.FromMinutes(1));
+        Assert.Equal(new AgentWait(AgentWaitReason.Paused, null), (await host.Agents.GetRunAsync(runId))!.Wait);
+        return (runId, delay, applied[ControlVerb.Disable], applied[ControlVerb.Drain]);
+    }
+}
+
+/// <summary>Agents on a fresh Postgres store, run by one deterministic pump on a clock that moves only when the test moves it.</summary>
+internal sealed class PostgresAgentHost : TimeProvider
+{
+    public static readonly DateTimeOffset T0 = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+
+    private readonly DeterministicPump _pump;
+
+    private PostgresAgentHost(PostgresJobStore store)
+    {
+        var services = new ServiceCollection().AddSingleton<NapLog>();
+        services.UseAgents(agents =>
+        {
+            agents.Controls.AuthorizeDisable = agents.Controls.AuthorizeDrain = agents.Controls.AuthorizeView = (_, _) => ValueTask.FromResult(true);
+            agents.Add<PostgresSleeperAgent>(o => o.Json(PostgresAgentJson.Default));
+        });
+        var provider = services.BuildServiceProvider();
+        var registry = new JobRegistry(provider.GetServices<JobRegistration>());
+        Log = provider.GetRequiredService<NapLog>();
+        Agents = new BackWaveClient(store, registry, this).Agents(provider);
+        Operator = new BackWaveOperator(store, this).Agents(provider);
+        var driver = new NodeDriver(new NodeOptions
+        {
+            WorkerId = "postgres-agents",
+            Policy = new DispatchPolicy.Strict([.. registry.Registrations.Select(r => r.Queue).Append("default").Distinct().Order()]),
+            RetryOverrides = registry.RetryOverrides,
+        });
+        _pump = new DeterministicPump(driver, store, registry, provider, this);
+    }
+
+    public DateTimeOffset Now { get; private set; } = T0;
+
+    public IAgentClient Agents { get; }
+
+    public AgentOperator Operator { get; }
+
+    public NapLog Log { get; }
+
+    public static async Task<PostgresAgentHost> StartAsync() => new(await PostgresTestDatabase.CreateFreshStoreAsync());
+
+    public override DateTimeOffset GetUtcNow() => Now;
+
+    /// <summary>Runs what is due now, then moves the clock one second at a time for <paramref name="duration"/>, running what is due at each.</summary>
+    public async Task AdvanceAsync(TimeSpan duration)
+    {
+        var target = Now + duration;
+        await RunDueAsync();
+        while (Now < target)
+        {
+            Now += TimeSpan.FromSeconds(1);
+            await RunDueAsync();
+        }
+    }
+
+    /// <summary>Moves the clock to <paramref name="at"/> at once and runs what is due then.</summary>
+    public async Task AdvanceToAsync(DateTimeOffset at)
+    {
+        Now = at;
+        await RunDueAsync();
+    }
+
+    /// <summary>Runs what is due at <see cref="Now"/>, and waits for each handler's store calls, so the clock never moves under one.</summary>
+    private async Task RunDueAsync()
+    {
+        await _pump.PumpAsync(Now);
+        while (_pump.HasWorkInFlight)
+        {
+            await Task.Delay(5);
+            await _pump.PumpAsync(Now);
+        }
+    }
+}
+
+public sealed record NapState(string Path);
+
+/// <summary>The nodes the sleeper ran, in order.</summary>
+public sealed class NapLog
+{
+    private readonly List<string> _nodes = [];
+
+    public IReadOnlyList<string> Nodes
+    {
+        get
+        {
+            lock (_nodes)
+            {
+                return [.. _nodes];
+            }
+        }
+    }
+
+    public void Ran(AgentContext context)
+    {
+        lock (_nodes)
+        {
+            _nodes.Add(context.Node);
+        }
+    }
+}
+
+/// <summary>Waits thirty days, then wakes and completes.</summary>
+[Agent("postgres-sleeper")]
+public partial class PostgresSleeperAgent(NapLog log)
+{
+    public static readonly TimeSpan Nap = TimeSpan.FromDays(30);
+
+    [AgentNode(Start = true)]
+    public NodeResult<NapState> Sleep(NapState state, AgentContext context)
+    {
+        log.Ran(context);
+        return Delay(Nap, Next.Wake(state with { Path = "slept" }));
+    }
+
+    [AgentNode]
+    public NodeResult<NapState> Wake(NapState state, AgentContext context)
+    {
+        log.Ran(context);
+        return Complete(state with { Path = state.Path + " and woke" });
+    }
+}
+
+[JsonSerializable(typeof(NapState))]
+public partial class PostgresAgentJson : JsonSerializerContext;
