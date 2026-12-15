@@ -59,6 +59,50 @@ public sealed class AgentFanOutControlTests
         Assert.Empty(host.Log.Runs);
     }
 
+    [Fact]
+    public async Task ADisableOfOneBranch_HoldsTheJoinUntilTheLiftRunsThatBranch()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await ForkAsync(host);
+        var web = (await host.Agents.GetRunAsync(runId))!.Pending.Single(p => p.Branch == "web").ExecutionId;
+
+        var disable = await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Execution(web)));
+        await host.DrainAsync();
+
+        Assert.Single(host.Log.Runs, r => r.Node == "Search");
+        Assert.DoesNotContain(host.Log.Runs, r => r.Node == "Merge");
+        Assert.Equal(new AgentWait(AgentWaitReason.Paused, null), (await host.Agents.GetRunAsync(runId))!.Wait);
+
+        await EndAsync(host, ControlVerb.Disable, disable.ControlId);
+        await host.DrainAsync();
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Completed, run.Status);
+        Assert.Equal(["docs: completed with docs result", "web: completed with web result"], run.State.Deserialize(AgentTestJson.Default.SurveyState)!.Found[1..]);
+    }
+
+    [Fact]
+    public async Task ARunDrainWithADisableOfOneBranch_EndsTheRunDrainedOnlyOnceTheLiftEndsThatBranch()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await ForkAsync(host);
+        var web = (await host.Agents.GetRunAsync(runId))!.Pending.Single(p => p.Branch == "web").ExecutionId;
+
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Drain, AgentControlScope.Run(runId)));
+        var disable = await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Execution(web)));
+        await host.DrainAsync();
+
+        Assert.Empty(host.Log.Runs);
+        Assert.Equal(new AgentWait(AgentWaitReason.Paused, null), (await host.Agents.GetRunAsync(runId))!.Wait);
+
+        await EndAsync(host, ControlVerb.Disable, disable.ControlId);
+        await host.DrainAsync();
+
+        Assert.Equal(AgentRunStatus.Drained, (await host.Agents.GetRunAsync(runId))!.Status);
+        Assert.Empty(host.Log.Runs);
+        Assert.All(await host.SlotsAsync(runId), slot => Assert.True(slot.State.IsTerminal(), $"{slot.JobId} is {slot.State}"));
+    }
+
     /// <summary>Starts a survey run and runs its start node and the slot that appends its branches.</summary>
     private static async Task<Guid> ForkAsync(AgentTestHost host)
     {

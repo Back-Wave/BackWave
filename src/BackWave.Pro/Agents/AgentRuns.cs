@@ -134,7 +134,7 @@ internal static class AgentRuns
             (_, null, SlotOutput.Governed g) => new SlotWork.RunNode(g.Then.Node, g.Then.State, After: g),
             (_, null, SlotOutput.AwaitingApproval a) => new SlotWork.Govern(
                 a.ActionId, a.Effect, a.Parameters, a.Then, new ApprovalWait(a.ActionHash, a.Deadline, a.Required)),
-            (_, null, SlotOutput.Paused p) => Resolve(slot with { Parent = p.From }, seed, startNode, p.Resume),
+            (_, _, SlotOutput.Paused p) => Resolve(slot with { Parent = p.From }, seed, startNode, p.Resume),
             (_, null, SlotOutput.Spawning s) => new SlotWork.StartChild(s.Child, s.Then),
             (_, null, SlotOutput.Completed or SlotOutput.Failed or SlotOutput.Ended) when seed.Chain.Count > 0 => new SlotWork.Report(),
             (_, null, SlotOutput.Completed or SlotOutput.Failed or SlotOutput.Ended or null) => new SlotWork.NoOp(),
@@ -276,14 +276,34 @@ internal static class AgentRuns
             Tags = tags,
         };
 
-    /// <summary>The one successor of <paramref name="slotId"/>, due at <paramref name="due"/>, gated on its success, with a lineage id.</summary>
-    public static NewJob Successor(Guid slotId, ReadOnlySpan<byte> rawSeed, string queue, JobTags tags, DateTimeOffset due)
-        => new(LineageIds.Derive(slotId, LineageIds.Next), AgentSlot.WireName, AgentSlot.Payload(slotId, rawSeed), queue, due)
+    /// <summary>
+    /// The one successor of <paramref name="slotId"/>, due at <paramref name="due"/>, gated on its success, with a lineage id.
+    /// The successor of a slot of fan-out branch <paramref name="branch"/> runs that branch.
+    /// </summary>
+    public static NewJob Successor(Guid slotId, ReadOnlySpan<byte> rawSeed, string queue, JobTags tags, DateTimeOffset due, string? branch = null)
+        => new(LineageIds.Derive(slotId, LineageIds.Next), AgentSlot.WireName, AgentSlot.Payload(slotId, rawSeed, branch), queue, due)
         {
             Parents = [slotId],
             Mode = DependencyMode.OnSuccess,
             Tags = tags,
         };
+
+    /// <summary>
+    /// The successor of join <paramref name="joinId"/> that a control held one of its branches at: it joins again once the join
+    /// and every one of the <paramref name="held"/> branch slots ended, however they ended.
+    /// </summary>
+    public static NewJob JoinAfter(Guid joinId, IEnumerable<Guid> held, ReadOnlySpan<byte> rawSeed, string queue, JobTags tags, DateTimeOffset now)
+        => Successor(joinId, rawSeed, queue, tags, now) with { Parents = [joinId, .. held], Mode = DependencyMode.OnAnyTerminal };
+
+    /// <summary>
+    /// The output of a slot that control <paramref name="controlId"/> held, with <paramref name="nodes"/> node executions
+    /// before it: its successor does the work of the slot this one does, from the output that slot continues from.
+    /// </summary>
+    public static SlotOutput.Paused Paused(HoldReason reason, Guid controlId, AgentSlot slot, SlotOutput? parentOutput, int nodes)
+    {
+        var (from, resume) = parentOutput is SlotOutput.Paused paused ? (paused.From, paused.Resume) : (slot.Parent, parentOutput);
+        return new SlotOutput.Paused(reason, controlId, from, resume) { Nodes = nodes, SegmentStart = SlotOutput.SegmentStartAfter(parentOutput) };
+    }
 
     /// <summary>
     /// The slot that reruns <paramref name="of"/>, which <paramref name="slot"/> describes: gated on it ending in
@@ -391,6 +411,7 @@ internal static class AgentRuns
         var pending = new List<AgentNodeExecution>();
         var current = slots[rootId];
         var state = current.Continued is SlotOutput.RolledOver rolled ? StateAfter(rolled.Resume, seed.Input) : seed.Input;
+        HoldReason? branchHold = null;
         SlotWork work;
         while (true)
         {
@@ -425,12 +446,22 @@ internal static class AgentRuns
             state = StateAfter(current.Output, state);
             if (current.Output is SlotOutput.Forked f)
             {
+                branchHold = null;
                 foreach (var branch in f.Branches)
                 {
                     var id = LineageIds.Branch(current.Job.JobId, branch.Name);
-                    if (slots.TryGetValue(id, out var branchSlot))
+                    while (slots.TryGetValue(id, out var branchSlot))
                     {
                         Record(branchSlot, new AgentNodeExecution(id, branch.Node, branch.Name));
+                        if (branchSlot.Output is not SlotOutput.Paused paused)
+                        {
+                            break;
+                        }
+                        id = NextOf(id, paused);
+                        if (slots.TryGetValue(id, out var resumes) && resumes.Job is { State: JobState.Scheduled, Attempt: 0 } && resumes.Job.DueTime > now)
+                        {
+                            branchHold ??= paused.Reason;
+                        }
                     }
                 }
             }
@@ -476,6 +507,10 @@ internal static class AgentRuns
                 }),
             _ => (AgentRunStatus.Running, null, null),
         };
+        if (status == AgentRunStatus.Running && branchHold is { } heldBranch)
+        {
+            (status, wait) = (AgentRunStatus.Waiting, HeldBy(heldBranch));
+        }
         if (wait is { Reason: AgentWaitReason.Signal or AgentWaitReason.Approval or AgentWaitReason.Child }
             && AgentControlRules.HoldOf(
                 ControlPoint.NodeStart,
@@ -541,6 +576,12 @@ internal static class AgentRuns
 /// of a later segment, the output it continues from.
 /// </summary>
 internal sealed record RunSlot(JobRecord Job, AgentSlot Payload, SlotOutput? Output, SlotOutput? Continued = null);
+
+/// <summary>
+/// The latest slot of fan-out branch <paramref name="Name"/>, with its committed output, and the hold of the slot
+/// before it when a control held the branch.
+/// </summary>
+internal sealed record BranchTip(string Name, JobRecord Slot, SlotOutput? Output, SlotOutput.Paused? HeldBy);
 
 /// <summary>The run index keys BackWave writes at run start. They start with <c>$</c>, so no scope attribute can collide.</summary>
 internal static class ReservedKeys

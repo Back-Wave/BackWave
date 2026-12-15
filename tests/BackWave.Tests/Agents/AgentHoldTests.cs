@@ -565,31 +565,6 @@ public sealed class AgentHoldTests
         Assert.Equal(ThreeTicks, host.Log.Notes);
     }
 
-    [Fact]
-    public async Task ADisableAppliedWhileAFanOutRuns_LetsItsBranchesFinish_AndHoldsTheRunAtTheJoin()
-    {
-        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
-        var runId = await host.Agents.StartAsync<SurveyAgent, SurveyState>(new SurveyState("", []));
-        await ReportSuccessAsync(host, await host.RunAttemptWithoutOutcomeAsync("w1"));
-        await ReportSuccessAsync(host, await host.RunAttemptWithoutOutcomeAsync("w1"));
-
-        var disable = await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Run(runId)));
-        await host.DrainAsync();
-
-        Assert.Equal(new AgentWait(AgentWaitReason.Paused, null), (await host.Agents.GetRunAsync(runId))!.Wait);
-        Assert.DoesNotContain("Merge", host.Log.Runs.Select(r => r.Node));
-        Assert.Equal(2, host.Log.Runs.Count(r => r.Node == "Search"));
-
-        await host.Operator.LiftControlAsync(disable.ControlId, "bob");
-        await host.DrainAsync();
-
-        var run = (await host.Agents.GetRunAsync(runId))!;
-        Assert.Equal(AgentRunStatus.Completed, run.Status);
-        var found = run.State.Deserialize(AgentTestJson.Default.SurveyState)!.Found;
-        Assert.StartsWith("broken: failed (The branch ended DeadLettered", found[0]);
-        Assert.Equal(["docs: completed with docs result", "web: completed with web result"], found[1..]);
-    }
-
     [Theory]
     [InlineData(ControlVerb.Disable)]
     [InlineData(ControlVerb.Quarantine)]
