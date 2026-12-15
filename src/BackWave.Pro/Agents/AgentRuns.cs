@@ -381,9 +381,8 @@ internal static class AgentRuns
         while (true)
         {
             var rerunOf = current.Payload.Reruns is [.., var of] ? of : (Guid?)null;
-            work = Resolve(
-                current.Job.JobId, current.Payload, seed, startNode, ParentOutputOf(slots, current),
-                rerunOf is { } gate ? slots[gate].Job.State : null);
+            var parent = ParentOutputOf(slots, current);
+            work = Resolve(current.Job.JobId, current.Payload, seed, startNode, parent, rerunOf is { } gate ? slots[gate].Job.State : null);
             if (work is SlotWork.StartChild start)
             {
                 work = WaitFor(LineageOf(current.Job.JobId, current.Payload, current.Job.State, slots), start);
@@ -394,7 +393,7 @@ internal static class AgentRuns
             }
             if (work is SlotWork.RunNode run)
             {
-                Record(current, new AgentNodeExecution(current.Job.JobId, run.Node, RerunOf: rerunOf));
+                Record(current, new AgentNodeExecution(current.Job.JobId, run.Node, RerunOf: rerunOf ?? SlotOutput.RerunAfter(parent)?.Of));
             }
             else if (work is SlotWork.Wait woke && (current.Output is not (null or SlotOutput.Held) || !current.Job.State.IsTerminal()))
             {

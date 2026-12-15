@@ -85,15 +85,18 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
         }
 
         var lineage = await LineageAsync(store, context.JobId, slot, JobState.Leased, cancellationToken).ConfigureAwait(false);
-        var rerun = lineage.Resumes.FirstOrDefault(h => h.Slot.Reruns is not null);
+        var resumed = lineage.Resumes.FirstOrDefault(h => h.Slot.Reruns is not null);
+        var rerun = resumed.Slot?.Reruns is [.., var of] ? new RerunLink(resumed.Id, of) : SlotOutput.RerunAfter(parentOutput);
         JobRecord? rerunOf = null;
-        if (rerun.Slot?.Reruns is [.., var of])
+        if (rerun is not null)
         {
-            rerunOf = await store.GetJobAsync(of, cancellationToken).ConfigureAwait(false)
-                ?? throw new InvalidOperationException($"Agent run {seed.RunId}: the execution {of} that rerun slot {rerun.Id} reruns does not exist.");
+            rerunOf = await store.GetJobAsync(rerun.Of, cancellationToken).ConfigureAwait(false)
+                ?? throw new InvalidOperationException($"Agent run {seed.RunId}: the execution {rerun.Of} that rerun slot {rerun.Slot} reruns does not exist.");
         }
 
-        var work = AgentRuns.At(AgentRuns.Resolve(context.JobId, slot, seed, agent.Definition.StartNode, parentOutput, rerunOf?.State), clock.GetUtcNow());
+        var resolved = AgentRuns.Resolve(context.JobId, slot, seed, agent.Definition.StartNode, parentOutput, rerunOf?.State);
+        var work = AgentRuns.At(resolved, clock.GetUtcNow());
+        var releasesAgain = resolved is SlotWork.RunNode && work is SlotWork.Release;
         if (work is SlotWork.Report)
         {
             await ChildReports.PostAsync(store, catalog, seed.RunId, clock, cancellationToken).ConfigureAwait(false);
@@ -107,7 +110,7 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
         var segmentStart = SlotOutput.SegmentStartAfter(parentOutput);
         var nodesBefore = (parentOutput?.Nodes ?? 0)
             + (parentOutput is SlotOutput.Forked && work is SlotWork.RunNode { Branches: { } joining } ? joining.Count : 0)
-            + (work is SlotWork.RunNode && slot.Reruns is { } reruns ? reruns.Count : 0);
+            + (resolved is SlotWork.RunNode && slot.Reruns is { } reruns ? reruns.Count : 0);
         var budgetFits = BudgetFitsOf(store, agent, seed, workflowId, work);
         IReadOnlyList<string> revoked = [];
         var drainsAfter = false;
@@ -130,14 +133,14 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
             var decision = AgentControlRules.Decide(ControlPoint.NodeStart, subject, controls.Active);
             if (AgentRuns.EndOf(decision) is { } end)
             {
-                await ResolveRerunAsync(store, seed, workflowId, rerun.Id, rerunOf, ran: false, clock, cancellationToken).ConfigureAwait(false);
+                await ResolveRerunAsync(store, seed, workflowId, rerun, rerunOf, ran: false, clock, cancellationToken).ConfigureAwait(false);
                 await EndAsync(store, seed, rawSeed, tags, workflowId, context, new SlotOutput.Ended(end, decision.Reasons), clock, cancellationToken)
                     .ConfigureAwait(false);
                 return;
             }
             if (BudgetRules.Exceeded(agent.Limits, work, nodesBefore, seed.StartedAt, clock.GetUtcNow()) is { } exceeded)
             {
-                await ResolveRerunAsync(store, seed, workflowId, rerun.Id, rerunOf, ran: false, clock, cancellationToken).ConfigureAwait(false);
+                await ResolveRerunAsync(store, seed, workflowId, rerun, rerunOf, ran: false, clock, cancellationToken).ConfigureAwait(false);
                 await EndAsync(
                     store, seed, rawSeed, tags, workflowId, context, new SlotOutput.Ended(RunEnd.LimitExceeded, [exceeded]) { Nodes = nodesBefore }, clock,
                     cancellationToken).ConfigureAwait(false);
@@ -160,7 +163,10 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
             revoked = decision.Revoked;
             drainsAfter = AgentControlRules.DrainsAfter(context.JobId, controls.Active);
         }
-        await ResolveRerunAsync(store, seed, workflowId, rerun.Id, rerunOf, ran: work is not SlotWork.NoOp, clock, cancellationToken).ConfigureAwait(false);
+        if (!releasesAgain)
+        {
+            await ResolveRerunAsync(store, seed, workflowId, rerun, rerunOf, ran: work is not SlotWork.NoOp, clock, cancellationToken).ConfigureAwait(false);
+        }
 
         if (work is SlotWork.StartChild start)
         {
@@ -201,7 +207,9 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
                     cancellationToken).ConfigureAwait(false);
                 return;
             case SlotWork.Release release:
-                context.SetOutput(new SlotOutput.Released(release.Until, release.Then) { Nodes = nodesBefore, SegmentStart = segmentStart }, AgentJson.Default.SlotOutput);
+                context.SetOutput(
+                    new SlotOutput.Released(release.Until, release.Then) { Nodes = nodesBefore, SegmentStart = segmentStart, Rerun = releasesAgain ? rerun : null },
+                    AgentJson.Default.SlotOutput);
                 await AppendAsync(
                     store, seed, workflowId, context,
                     [AgentRuns.Successor(context.JobId, rawSeed, catalog.Queue, tags, drainsAfter ? clock.GetUtcNow() : release.Until)], clock.GetUtcNow(),
@@ -528,15 +536,16 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
 
     /// <summary>
     /// Records how <paramref name="rerunOf"/>, the execution that rerun slot <paramref name="rerun"/> runs again,
-    /// ended, and whether the node ran again. Nothing for a slot that neither is a rerun nor resumes a held one.
+    /// ended, and whether the node ran again. Nothing for a slot that is not a rerun, does not resume a held one, and
+    /// does not run the node of a rerun that released its delay again.
     /// </summary>
     private static async ValueTask ResolveRerunAsync(
-        IJobStore store, AgentSeed seed, Guid workflowId, Guid rerun, JobRecord? rerunOf, bool ran, TimeProvider clock, CancellationToken cancellationToken)
+        IJobStore store, AgentSeed seed, Guid workflowId, RerunLink? rerun, JobRecord? rerunOf, bool ran, TimeProvider clock, CancellationToken cancellationToken)
     {
-        if (rerunOf is not null)
+        if (rerun is not null && rerunOf is not null)
         {
             await ((IGovernanceAuditStore)store).AppendGovernanceRecordsAsync(
-                [AgentGovernance.RerunResolved(seed, workflowId, rerun, rerunOf.JobId, RerunRules.Resolution(rerunOf), ran)],
+                [AgentGovernance.RerunResolved(seed, workflowId, rerun.Slot, rerunOf.JobId, RerunRules.Resolution(rerunOf), ran)],
                 clock.GetUtcNow(), cancellationToken: cancellationToken).ConfigureAwait(false);
         }
     }

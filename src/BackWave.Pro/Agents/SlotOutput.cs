@@ -40,6 +40,14 @@ internal abstract record SlotOutput
     /// </summary>
     public static int SegmentStartAfter(SlotOutput? parent) => parent is RolledOver rolled ? rolled.Nodes : parent?.SegmentStart ?? 0;
 
+    /// <summary>The rerun that a slot whose parent committed <paramref name="parent"/> runs the node of, through a delay its rerun released again.</summary>
+    public static RerunLink? RerunAfter(SlotOutput? parent) => parent switch
+    {
+        Released released => released.Rerun,
+        Paused paused => RerunAfter(paused.Resume),
+        _ => null,
+    };
+
     /// <summary><paramref name="Node"/> continued the run at <paramref name="Next"/> with the state at <paramref name="State"/>.</summary>
     public sealed record Continued(string Node, string Next, StateAddress State) : SlotOutput;
 
@@ -59,7 +67,12 @@ internal abstract record SlotOutput
     public sealed record Forked(IReadOnlyList<BranchRoute> Branches, Route Then) : SlotOutput;
 
     /// <summary>A pass-through slot appended the successor that runs <paramref name="Then"/>, due at <paramref name="Until"/>.</summary>
-    public sealed record Released(DateTimeOffset Until, Route Then) : SlotOutput;
+    public sealed record Released(DateTimeOffset Until, Route Then) : SlotOutput
+    {
+        /// <summary>For a rerun that released its delay again, the rerun whose node the successor runs.</summary>
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public RerunLink? Rerun { get; init; }
+    }
 
     /// <summary>
     /// <paramref name="Node"/> suspended the run until a signal on <paramref name="WaitKey"/> or
