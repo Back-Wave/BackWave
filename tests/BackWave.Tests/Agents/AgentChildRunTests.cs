@@ -634,6 +634,61 @@ public sealed class AgentChildRunTests
         Assert.Equal(AgentRunStatus.Cancelled, (await RunAsync(host, ward)).Status);
     }
 
+    public static TheoryData<ControlVerb, int, bool> HeldStartControls()
+    {
+        var rows = new TheoryData<ControlVerb, int, bool>();
+        foreach (var verb in new[] { ControlVerb.Cancel, ControlVerb.Disable, ControlVerb.Quarantine, ControlVerb.Revoke })
+        {
+            foreach (var holds in new[] { 1, 2 })
+            {
+                rows.Add(verb, holds, true);
+                rows.Add(verb, holds, false);
+            }
+        }
+        return rows;
+    }
+
+    [Theory]
+    [MemberData(nameof(HeldStartControls))]
+    public async Task AnExecutionControlOnTheWaitingSlot_OrTheSlotThatRanTheStart_AfterTheStartSlotWasHeld_ReachesTheChild(
+        ControlVerb verb, int holds, bool onTheWait)
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var (guardian, ward) = await FailTheStartSlotAfterItStartedTheChildAsync(host);
+        for (var hold = 0; hold < holds; hold++)
+        {
+            var disable = await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Run(guardian)));
+            await host.DrainAsync();
+            await host.Operator.LiftControlAsync(disable.ControlId, "alice");
+        }
+        await host.DrainAsync();
+        var slots = await host.SlotsAsync(guardian);
+        Assert.Equal(holds + 3, slots.Count);
+        var waiting = Assert.Single((await RunAsync(host, guardian)).Pending).ExecutionId;
+        var start = slots.Single(s => LineageIds.Derive(s.JobId, LineageIds.Next) == waiting).JobId;
+
+        await host.Operator.ApplyControlAsync(Control(verb, AgentControlScope.Execution(onTheWait ? waiting : start)));
+        await host.Agents.SignalAsync(ward, new Approve(true, "bob"), "go");
+        await host.DrainAsync();
+
+        var child = await RunAsync(host, ward);
+        switch (verb)
+        {
+            case ControlVerb.Cancel:
+                Assert.Equal(AgentRunStatus.Cancelled, child.Status);
+                break;
+            case ControlVerb.Revoke:
+                Assert.Equal(["*"], (await host.Operator.ExplainAsync(ward))!.Revoked);
+                break;
+            default:
+                Assert.Equal(
+                    (AgentRunStatus.Waiting, verb == ControlVerb.Disable ? AgentWaitReason.Paused : AgentWaitReason.Quarantined),
+                    (child.Status, child.Wait?.Reason));
+                break;
+        }
+        Assert.Equal([ward], await DescendantsAsync(host, guardian));
+    }
+
     [Fact]
     public async Task ARerun_NeverReachesTheStartSlot_OrTheSlotThatTookTheChildsReport()
     {
