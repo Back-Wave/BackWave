@@ -30,6 +30,9 @@ public sealed partial class PostgresJobStore : ISignalInboxStore
                   LIMIT 1), {workflowId})
         """;
 
+    // A signal that has not expired at @now (UTC ticks), written as the pending index orders it.
+    private static string PendingAt(string expiresAt) => $"COALESCE({expiresAt}, 9223372036854775807) > @now";
+
     // The first statement of every inbox op. The first take creates the row. Counting in takes, a column
     // outside the key, makes the upsert lock an existing row FOR NO KEY UPDATE.
     private static string TakeInbox(string runId) =>
@@ -100,7 +103,7 @@ public sealed partial class PostgresJobStore : ISignalInboxStore
                    t.wait_key, t.payload_hash,
                    (SELECT count(*) FROM (
                        SELECT 1 FROM backwave.agent_signals p
-                       WHERE p.run_id = @runId AND p.consumed_by IS NULL AND (p.expires_at IS NULL OR p.expires_at > @now)
+                       WHERE p.run_id = @runId AND p.consumed_by IS NULL AND {PendingAt("p.expires_at")}
                        LIMIT @cap) pending)
             FROM {CurrentSegment} current
             JOIN backwave.workflows w ON w.workflow_id = current.workflow_id
@@ -546,6 +549,58 @@ public sealed partial class PostgresJobStore : ISignalInboxStore
             return SignalDenyResult.NotLive;
         }
         return facts is { Disposition: SignalDisposition.Consumed } && facts.ConsumedBy == slotId ? null : SignalDenyResult.NotClaimed;
+    }
+
+    /// <inheritdoc/>
+    public ValueTask<int> ExpireSignalsAsync(
+        Guid runId, string waitKey, long throughSequence, DateTimeOffset now, DbTransaction? transaction = null,
+        CancellationToken cancellationToken = default)
+    {
+        RequireSignalKey(waitKey, nameof(waitKey));
+        return InInboxTransactionAsync(
+            transaction,
+            (connection, inbox, _) => ExpireSignalsCoreAsync(connection, inbox, runId, waitKey, throughSequence, now, cancellationToken),
+            cancellationToken);
+    }
+
+    private async ValueTask<(int Result, bool Wrote)> ExpireSignalsCoreAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid runId, string waitKey, long throughSequence,
+        DateTimeOffset now, CancellationToken cancellationToken)
+    {
+        await using var command = Cmd(
+            TakeInbox("@runId") +
+            $"""
+            WITH expired AS (
+                UPDATE backwave.agent_signals SET expires_at = @now
+                WHERE run_id = @runId AND consumed_by IS NULL AND {PendingAt("expires_at")}
+                  AND wait_key = @waitKey AND sequence <= @through
+                RETURNING 1)
+            SELECT count(*)::int FROM expired
+            """,
+            connection, transaction);
+        command.Parameters.AddWithValue("runId", runId);
+        command.Parameters.AddWithValue("waitKey", waitKey);
+        command.Parameters.AddWithValue("through", throughSequence);
+        command.Parameters.AddWithValue("now", now.UtcTicks);
+        await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+        await reader.NextResultAsync(cancellationToken).ConfigureAwait(false);
+        await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+        var expired = reader.GetInt32(0);
+        return (expired, expired > 0);
+    }
+
+    /// <inheritdoc/>
+    public async ValueTask<IReadOnlyList<InboxSignal>> ListRunSignalsAsync(Guid runId, string waitKey, CancellationToken cancellationToken = default)
+    {
+        RequireSignalKey(waitKey, nameof(waitKey));
+        await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
+        await using var connection = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var command = Cmd(
+            $"SELECT {SignalColumns} FROM backwave.agent_signals s WHERE s.run_id = @runId AND s.wait_key = @waitKey ORDER BY s.sequence",
+            connection);
+        command.Parameters.AddWithValue("runId", runId);
+        command.Parameters.AddWithValue("waitKey", waitKey);
+        return await ReadAllAsync(command, ReadSignal, cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>

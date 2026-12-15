@@ -70,13 +70,19 @@ CREATE TABLE IF NOT EXISTS backwave.agent_signals (
 CREATE UNIQUE INDEX IF NOT EXISTS ux_backwave_agent_signals_dedupe
     ON backwave.agent_signals (run_id, dedupe_key);
 
--- A decision claims the lowest pending sequence on its wait key, and a post counts the run's pending signals
--- against the cap. Both read only unconsumed rows.
+-- A decision claims the lowest pending sequence on its wait key. It reads only unconsumed rows.
 CREATE INDEX IF NOT EXISTS ix_backwave_agent_signals_claim
     ON backwave.agent_signals (workflow_id, wait_key, sequence) WHERE consumed_by IS NULL;
 
+-- A post counts the run's pending signals against the cap, and an expiry ends them. Each reads only the
+-- unconsumed rows that have not expired at its instant, by the end of their life, which is the largest bigint for
+-- a signal that never expires. So neither reads more rows than the cap, however many expired signals a run keeps.
 CREATE INDEX IF NOT EXISTS ix_backwave_agent_signals_pending
-    ON backwave.agent_signals (run_id) WHERE consumed_by IS NULL;
+    ON backwave.agent_signals (run_id, (COALESCE(expires_at, 9223372036854775807))) WHERE consumed_by IS NULL;
+
+-- A run's signals on a wait key list in sequence order.
+CREATE INDEX IF NOT EXISTS ix_backwave_agent_signals_run_key
+    ON backwave.agent_signals (run_id, wait_key, sequence);
 
 -- agent_taken_keys: the dedupe keys a slot took, per run, with the wait key and the payload hash of the signal it
 -- took. A post checks them as it checks a taken signal, so a key stays taken after the purge of the segment that
