@@ -63,6 +63,27 @@ public sealed class PostgresAgentApprovalTests
         var run = (await host.Agents.GetRunAsync(runId))!;
         Assert.Equal((AgentRunStatus.Waiting, AgentWaitReason.Approval, approval.ActionHash), (run.Status, run.Wait!.Reason, run.Wait.Approval?.ActionHash));
     }
+
+    [Fact]
+    public async Task AJobCancelOrRescheduleOfTheExecutionThatWaitsForAnApproval_LeavesTheRunWaitingForIt()
+    {
+        var host = await PostgresAgentHost.StartAsync();
+        var runId = await host.Agents.StartAsync<PostgresRefundAgent, RefundTicket>(new RefundTicket("ORD-D", 140m), Globex);
+        await host.AdvanceAsync(TimeSpan.FromSeconds(1));
+        var waiting = (await host.Agents.GetRunAsync(runId))!.Wait!;
+        var @operator = new BackWaveOperator(host.Store, host);
+
+        await @operator.CancelJobAsync(waiting.ExecutionId!.Value, "mallory");
+        await @operator.RescheduleAsync(waiting.ExecutionId.Value, host.GetUtcNow(), "mallory");
+        await host.AdvanceAsync(TimeSpan.FromSeconds(10));
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(
+            (AgentRunStatus.Waiting, AgentWaitReason.Approval, waiting.Approval!.ActionHash),
+            (run.Status, run.Wait?.Reason, run.Wait?.Approval?.ActionHash));
+        Assert.Empty(await host.Store.ListAuditRecordsAsync(waiting.ExecutionId.Value.ToString()));
+        Assert.Equal(0, host.Refunds.Count);
+    }
 }
 
 public sealed record RefundTicket(string OrderId, decimal Amount, string? Outcome = null);

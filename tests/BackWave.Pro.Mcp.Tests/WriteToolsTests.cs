@@ -132,6 +132,24 @@ public sealed class WriteToolsTests
     }
 
     [Fact]
+    public async Task CancelJob_OfAJobOfAnAgentRun_IsRefused_AndChangesNothing()
+    {
+        await using var server = await McpTestServer.StartAsync(GrantAllWrites);
+        var runId = Guid.NewGuid();
+        var slot = new NewJob(Guid.NewGuid(), "agent-slot", "{}"u8.ToArray(), "critical", DateTimeOffset.UtcNow);
+        Assert.Equal(WorkflowEnqueueResult.Ok, await server.Store.StartRunAsync(
+            new WorkflowDefinition { WorkflowId = runId, Members = [slot] }, DateTimeOffset.UtcNow, new byte[32], "{}"u8.ToArray(),
+            [new RunAttribute(RunAttribute.RunKey, runId.ToString("D"))]));
+
+        var result = await server.Client.CallToolAsync("cancel_job", new { job_id = slot.JobId.ToString() });
+
+        Assert.False(result.IsError);
+        Assert.Equal("Refused", result.StructuredContent!.Value.GetProperty("status").GetString());
+        Assert.Equal(JobState.Scheduled, (await server.Store.GetJobAsync(slot.JobId))!.State);
+        Assert.Empty(await server.Store.ListAuditRecordsAsync(slot.JobId.ToString()));
+    }
+
+    [Fact]
     public async Task RequeueJob_SaysOnlyARequeueThatHappensIsRecorded()
     {
         await using var server = await McpTestServer.StartAsync(GrantAllWrites);
