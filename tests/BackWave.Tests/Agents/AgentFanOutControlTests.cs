@@ -178,6 +178,28 @@ public sealed class AgentFanOutControlTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AnExecutionCancelOfThePendingJoin_IsWhatExplainReports_WhileABranchIsLive(bool heldBranch)
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await ForkAsync(host);
+        if (heldBranch)
+        {
+            var web = (await host.Agents.GetRunAsync(runId))!.Pending.Single(p => p.Branch == "web").ExecutionId;
+            await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Execution(web)));
+            await host.DrainAsync();
+        }
+        var join = (await host.Agents.GetRunAsync(runId))!.Pending.Single(p => p.Branch is null).ExecutionId;
+
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Cancel, AgentControlScope.Execution(join)));
+
+        var explained = (await host.Operator.ExplainAsync(runId))!;
+        Assert.Equal(AgentControlMode.Cancel, explained.Mode);
+        Assert.Contains(explained.Reasons, r => r.StartsWith($"Cancel execution {join:D}", StringComparison.Ordinal));
+    }
+
     [Fact]
     public async Task AnExecutionCancelOfAJoinListedBeforeItsForkCommits_EndsTheRunCancelled_AndNoBranchRuns()
     {
