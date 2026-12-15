@@ -57,6 +57,25 @@ public sealed class InvariantTests
         Assert.Equal(InvariantId.NoWorkAfterTerminalOrCancel, Check(result.Final!, unpaused)?.Invariant);
     }
 
+    /// <summary>
+    /// A drain of r0 commits at 2 s and is lifted at 4 s, while the root slot pauses at its start until 20 s. The
+    /// wait that r0 holds at 20 s is then woken a second later with no signal. The lifted drain ended long before any
+    /// node start could read it at the hold, so it does not excuse the early wake.
+    /// </summary>
+    [Fact]
+    public async Task AWaitWokenEarlyAfterADrainWasLifted_IsRed()
+    {
+        var plan = AgentFaultPlan.FromJson(
+            await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory, "Fixtures", "sabotage-WaitWakesEarly-after-a-lifted-drain.json")));
+
+        var sabotaged = await AgentSimulation.ReplayAsync(plan, Sabotage.WaitWakesEarly);
+        var clean = await AgentSimulation.ReplayAsync(plan);
+
+        Assert.Equal(InvariantId.WaitingNeedsNoWorker, sabotaged.Violation?.Invariant);
+        Assert.Contains(sabotaged.Record.Controls, c => c is { Verb: ControlVerb.Drain, Action: ControlAction.Ended });
+        Assert.True(clean.Violation is null, clean.ToString());
+    }
+
     /// <summary>A node run whose node is not the one its parent's committed output names is red, whatever the slot code decided.</summary>
     [Fact]
     public async Task ANodeRunOffTheRouteOfItsParentsCommittedOutput_IsRed()

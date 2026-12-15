@@ -9,6 +9,7 @@
     <InternalsVisibleTo Include="BackWave.Tests" />
     <InternalsVisibleTo Include="BackWave.Testing.Tests" />
     <InternalsVisibleTo Include="BackWave.Agents.Simulation" />
+    <InternalsVisibleTo Include="BackWave.Postgres.Tests" />
   </ItemGroup>
 
   <PropertyGroup>

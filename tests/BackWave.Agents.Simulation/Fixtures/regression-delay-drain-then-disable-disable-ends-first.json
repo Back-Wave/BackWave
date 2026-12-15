@@ -1,0 +1,30 @@
+{
+  "Scenario": {
+    "Seed": 373,
+    "Nodes": 2,
+    "PoolSize": 1,
+    "Horizon": "00:04:00",
+    "Runs": [
+      {
+        "Agent": "FanOut",
+        "Size": 2
+      }
+    ]
+  },
+  "FaultMap": [
+    {
+      "fault": "control",
+      "At": "00:00:05",
+      "Run": 0,
+      "Verb": "Drain",
+      "EndAfter": "00:00:20"
+    },
+    {
+      "fault": "control",
+      "At": "00:00:05.5000000",
+      "Run": 0,
+      "Verb": "Disable",
+      "EndAfter": "00:00:10"
+    }
+  ]
+}

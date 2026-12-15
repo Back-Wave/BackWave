@@ -2,6 +2,9 @@ using BackWave.Storage;
 
 namespace BackWave.Pro.Agents;
 
+/// <summary>Rerun slot <paramref name="Slot"/>, which runs again the node of execution <paramref name="Of"/>.</summary>
+internal sealed record RerunLink(Guid Slot, Guid Of);
+
 /// <summary>What a rerun request did.</summary>
 public enum AgentRerunOutcome
 {

@@ -797,6 +797,123 @@ public sealed class AgentHoldTests
         Assert.Equal(["tick 0"], host.Log.Notes);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ADelayThatADrainWakesWhileADisableHoldsTheRun_WaitsUntilItsDueTime_WhenTheDrainEndsFirst(bool disableFirst)
+    {
+        var (host, runId, delay, disable, drain) = await DelayWokenUnderADisableAsync(disableFirst);
+
+        await host.Operator.LiftControlAsync(drain.ControlId, "bob");
+        await host.DrainAsync();
+        Assert.Equal(new AgentWait(AgentWaitReason.Paused, null), (await host.Agents.GetRunAsync(runId))!.Wait);
+        await host.Operator.LiftControlAsync(disable.ControlId, "bob");
+        await host.DrainAsync();
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal((AgentRunStatus.Waiting, delay), (run.Status, run.Wait));
+        Assert.Equal(["Sleep"], host.Log.Runs.Select(r => r.Node));
+
+        await host.Harness.AdvanceAsync(delay.Until!.Value - host.Harness.Now);
+
+        run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Completed, run.Status);
+        Assert.Equal(["Sleep", "Wake"], run.History.Select(h => h.Node));
+        Assert.Equal(["Sleep", "Wake"], host.Log.Runs.Select(r => r.Node));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ADelayThatADrainWakesWhileADisableHoldsTheRun_EndsDrained_WhenTheDisableEndsFirst(bool disableFirst)
+    {
+        var (host, runId, _, disable, drain) = await DelayWokenUnderADisableAsync(disableFirst);
+
+        await host.Operator.LiftControlAsync(disable.ControlId, "bob");
+        await host.DrainAsync();
+        Assert.Equal(AgentRunStatus.Drained, (await host.Agents.GetRunAsync(runId))!.Status);
+        await host.Operator.LiftControlAsync(drain.ControlId, "bob");
+        await host.Harness.AdvanceAsync(SleeperAgent.Nap);
+
+        Assert.Equal(AgentRunStatus.Drained, (await host.Agents.GetRunAsync(runId))!.Status);
+        Assert.Equal(["Sleep"], host.Log.Runs.Select(r => r.Node));
+    }
+
+    [Fact]
+    public async Task AnExecutionDrainOnADelayedSlotThatAWakeReachedEarly_EndsTheRunWithoutWaitingOutTheDelay()
+    {
+        var (host, runId, _, disable, drain) = await DelayWokenUnderADisableAsync(disableFirst: true);
+        await host.Operator.LiftControlAsync(drain.ControlId, "bob");
+        await host.Operator.LiftControlAsync(disable.ControlId, "bob");
+        Assert.Equal(AgentControlSweep.WireName, (await host.RunAttemptWithoutOutcomeAsync("sweeper")).Job.WireName);
+        var woken = Assert.Single(await host.Harness.Store.ClaimAsync(
+            new ClaimRequest("killed-worker", ["default"], 1, AgentTestHost.LeaseDuration, host.Harness.Now)));
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Drain, AgentControlScope.Execution(woken.JobId)));
+
+        await host.DrainAsync();
+
+        Assert.Equal(AgentRunStatus.Drained, (await host.Agents.GetRunAsync(runId))!.Status);
+        Assert.Equal(new AgentDrainStatus(0), await host.Operator.DrainStatusAsync(AgentControlScope.Execution(woken.JobId)));
+        Assert.Equal(["Sleep"], host.Log.Runs.Select(r => r.Node));
+    }
+
+    [Fact]
+    public async Task ARerunOfADelayedSlotThatAWakeReachedEarly_RunsTheNodeAtItsDueTime_AsTheRerun()
+    {
+        var (host, runId, delay, disable, drain) = await DelayWokenUnderADisableAsync(disableFirst: true);
+        await host.Operator.LiftControlAsync(drain.ControlId, "bob");
+        await host.Operator.LiftControlAsync(disable.ControlId, "bob");
+        Assert.Equal(AgentControlSweep.WireName, (await host.RunAttemptWithoutOutcomeAsync("sweeper")).Job.WireName);
+        var woken = Assert.Single(await host.Harness.Store.ClaimAsync(
+            new ClaimRequest("killed-worker", ["default"], 1, AgentTestHost.LeaseDuration, host.Harness.Now)));
+        var rerun = await host.Operator.RerunAsync(woken.JobId, "alice", "stuck");
+        Assert.Equal(AgentRerunOutcome.Requested, rerun.Outcome);
+
+        await host.DrainAsync();
+
+        var waiting = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal((AgentRunStatus.Waiting, delay), (waiting.Status, waiting.Wait));
+        Assert.Empty(await RerunsResolvedAsync(host, runId));
+
+        await host.Harness.AdvanceAsync(delay.Until!.Value - host.Harness.Now);
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Completed, run.Status);
+        Assert.Equal(["Sleep", "Wake"], host.Log.Runs.Select(r => r.Node));
+        Assert.Equal(("Wake", woken.JobId), (run.History[^1].Node, run.History[^1].RerunOf));
+        Assert.Equal(3, run.Totals.NodeExecutions);
+        var resolved = Assert.Single(await RerunsResolvedAsync(host, runId));
+        Assert.Equal((rerun.RerunId, "ran"), (resolved.Record.ExecutionId, resolved.Record.ReasonCode));
+        Assert.Equal(delay.Until, resolved.RecordedAt);
+    }
+
+    private static async Task<IReadOnlyList<GovernanceRecordRow>> RerunsResolvedAsync(AgentTestHost host, Guid runId)
+        => await host.Harness.Store.ListGovernanceRecordsAsync(new GovernanceRecordQuery { RunId = runId, Kind = GovernanceRecordKind.RerunResolved, Limit = 10 });
+
+    /// <summary>
+    /// A run that waits on its delay, with a run Disable and a run Drain applied in the order
+    /// <paramref name="disableFirst"/> names, after the Drain's sweep woke the delay into the Disable's hold.
+    /// </summary>
+    private static async Task<(AgentTestHost Host, Guid RunId, AgentWait Delay, AgentControl Disable, AgentControl Drain)> DelayWokenUnderADisableAsync(
+        bool disableFirst)
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<SleeperAgent, RouteState>(new RouteState("start"));
+        await host.DrainAsync();
+        var delay = (await host.Agents.GetRunAsync(runId))!.Wait!;
+        Assert.Equal(AgentWaitReason.Delay, delay.Reason);
+
+        var verbs = disableFirst ? new[] { ControlVerb.Disable, ControlVerb.Drain } : [ControlVerb.Drain, ControlVerb.Disable];
+        var applied = new Dictionary<ControlVerb, AgentControl>();
+        foreach (var verb in verbs)
+        {
+            applied[verb] = await host.Operator.ApplyControlAsync(Control(verb, AgentControlScope.Run(runId)));
+        }
+        await host.DrainAsync();
+        Assert.Equal(new AgentWait(AgentWaitReason.Paused, null), (await host.Agents.GetRunAsync(runId))!.Wait);
+        return (host, runId, delay, applied[ControlVerb.Disable], applied[ControlVerb.Drain]);
+    }
+
     [Fact]
     public async Task TheOperator_RefusesAStoreWithoutASignalInbox_BeforeItLiftsAnything()
     {

@@ -193,10 +193,11 @@ internal sealed class FaultSource
         var controls = 1 + random.Next(3);
         for (var index = 0; index < controls; index++)
         {
-            var verb = random.Next(3) switch
+            var verb = random.Next(4) switch
             {
                 0 => ControlVerb.Cancel,
                 1 => ControlVerb.Disable,
+                2 => ControlVerb.Drain,
                 _ => ControlVerb.Quarantine,
             };
             var run = random.Next(scenario.Runs.Count);
