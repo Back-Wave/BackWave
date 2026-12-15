@@ -1,4 +1,5 @@
 using BackWave.Agents.Simulation.Plan;
+using BackWave.Pro.Agents;
 using BackWave.Storage;
 using DeterministicRandom = BackWave.Tests.Simulation.DeterministicRandom;
 
@@ -214,7 +215,13 @@ internal sealed class FaultSource
             var run = random.Next(scenario.Runs.Count);
             var at = At();
             TimeSpan? endAfter = verb != ControlVerb.Cancel && random.Next(10) < 7 ? Seconds(random, 5, 90) : null;
-            var control = new ControlFault(at, run, verb, endAfter);
+            var scope = random.Next(4) switch
+            {
+                2 => SimControlScope.Execution,
+                3 => SimControlScope.Attribute,
+                _ => SimControlScope.Run,
+            };
+            var control = new ControlFault(at, run, verb, endAfter, scope, scope == SimControlScope.Execution ? random.Next(NodeResult<object>.FanOut.MaxBranches) : 0);
             AddAtAFreeInstant(control, next => control with { At = next });
         }
         for (var node = 0; node < scenario.Nodes; node++)

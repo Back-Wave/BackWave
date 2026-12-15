@@ -1,6 +1,7 @@
 using System.Text.Json;
 using BackWave.Agents.Simulation.Agents;
 using BackWave.Agents.Simulation.Harness;
+using BackWave.Agents.Simulation.Plan;
 using BackWave.Pro.Agents;
 using BackWave.Storage;
 
@@ -196,22 +197,27 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
     }
 
     /// <summary>
-    /// NoWorkAfterTerminalOrCancel: no node runs once the snapshot age has passed since a cancel committed, or
-    /// while a disable, quarantine, or drain that committed that long before is still open, and no node runs in an
-    /// attempt claimed after the run's terminal output committed. A fan-out branch is a node start like any other. An attempt whose
-    /// process paused after its parent read may still run a node on the controls it read before the pause:
-    /// that is the stated limit, from the control read to the node, not a violation.
+    /// NoWorkAfterTerminalOrCancel: no node runs once the snapshot age has passed since a cancel of the run or of
+    /// its attribute committed, or while a disable, quarantine, or drain that committed that long before is still
+    /// open, and no node runs in an attempt claimed after the run's terminal output committed. A drain of an
+    /// attribute stops only run starts. A control of an execution stops only the slots <see cref="StoppedBy"/>
+    /// names. A fan-out branch is a node start like any other. An attempt whose process paused after its parent
+    /// read may still run a node on the controls it read before the pause: that is the stated limit, from the
+    /// control read to the node, not a violation.
     /// </summary>
-    private static Finding? NoWorkAfterTerminalOrCancel(Snapshot snapshot, SimRecord record)
+    private Finding? NoWorkAfterTerminalOrCancel(Snapshot snapshot, SimRecord record)
     {
         foreach (var run in snapshot.Runs)
         {
             var cancelled = record.Controls
-                .Where(c => c.Run == run.Index && c is { Verb: ControlVerb.Cancel, Action: ControlAction.Applied })
+                .Where(c => c.Run == run.Index && c is { Verb: ControlVerb.Cancel, Action: ControlAction.Applied, Execution: null })
                 .Select(c => (DateTimeOffset?)c.At).Min();
             var holds = record.Controls
-                .Where(c => c.Run == run.Index && c is { Verb: ControlVerb.Disable or ControlVerb.Quarantine or ControlVerb.Drain, Action: ControlAction.Applied })
-                .Select(c => new HoldWindow(c.Verb, c.At, record.Controls.FirstOrDefault(e => e.ControlId == c.ControlId && e.Action == ControlAction.Ended)?.At))
+                .Where(c => c.Run == run.Index && c is { Verb: ControlVerb.Disable or ControlVerb.Quarantine or ControlVerb.Drain, Action: ControlAction.Applied }
+                    && c is not { Verb: ControlVerb.Drain, Scope: SimControlScope.Attribute })
+                .Select(c => new HoldWindow(
+                    c.Verb, c.At, record.Controls.FirstOrDefault(e => e.ControlId == c.ControlId && e.Action == ControlAction.Ended)?.At,
+                    c.Execution, c.Execution is { } execution ? StoppedBy(run, execution, c.Verb) : null))
                 .ToList();
             var terminal = record.Reports
                 .Where(r => r is { Applied: true, Outcome: JobOutcome.Success } && run.Slots.TryGetValue(r.JobId, out var slot) && slot.Payload.Branch is null
@@ -224,10 +230,11 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
                     return new(InvariantId.NoWorkAfterTerminalOrCancel, row.Path,
                         $"{row.Path} attempt {row.Attempt} ran {row.Node} {(row.At - cancelled!.Value).TotalSeconds:0.###} s after r{run.Index}'s cancel committed");
                 }
-                if (!row.PausedAfterParentRead && holds.FirstOrDefault(h => h.Holds(row.At)) is { } hold)
+                if (!row.PausedAfterParentRead && holds.FirstOrDefault(h => h.Holds(row.At) && h.Stops(row.SlotId)) is { } hold)
                 {
+                    var of = hold.Execution is { } execution ? $" of {pathOf(execution)}" : "";
                     return new(InvariantId.NoWorkAfterTerminalOrCancel, row.Path,
-                        $"{row.Path} attempt {row.Attempt} ran {row.Node} {(row.At - hold.Applied).TotalSeconds:0.###} s into r{run.Index}'s {hold.Verb}");
+                        $"{row.Path} attempt {row.Attempt} ran {row.Node} {(row.At - hold.Applied).TotalSeconds:0.###} s into r{run.Index}'s {hold.Verb}{of}");
                 }
                 var claim = record.Claims.Last(c => c.JobId == row.SlotId && c.Attempt == row.Attempt);
                 if (claim.Line > terminal)
@@ -277,11 +284,47 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
         return null;
     }
 
-    /// <summary>A disable, quarantine, or drain of a run, applied at <paramref name="Applied"/> and ended at <paramref name="Ended"/>, or still open.</summary>
-    private sealed record HoldWindow(ControlVerb Verb, DateTimeOffset Applied, DateTimeOffset? Ended)
+    /// <summary>
+    /// A disable, quarantine, or drain of a run, applied at <paramref name="Applied"/> and ended at <paramref name="Ended"/>,
+    /// or still open. A control of execution <paramref name="Execution"/> stops only the <paramref name="Slots"/>.
+    /// </summary>
+    private sealed record HoldWindow(ControlVerb Verb, DateTimeOffset Applied, DateTimeOffset? Ended, Guid? Execution = null, IReadOnlySet<Guid>? Slots = null)
     {
         /// <summary>True when every node start at <paramref name="at"/> reads the control: the snapshot age after it applied, and before it ended.</summary>
         public bool Holds(DateTimeOffset at) => at >= Applied + AgentControlSnapshot.MaxAge && (Ended is not { } ended || at < ended);
+
+        public bool Stops(Guid slot) => Slots?.Contains(slot) ?? true;
+    }
+
+    /// <summary>
+    /// The slots of <paramref name="run"/> whose node start a <paramref name="verb"/> of <paramref name="execution"/> stops.
+    /// The execution's own slots are the execution and each slot that resumes it after a hold. The slots after it continue
+    /// from one of those, or from a slot after it that only passed the run through or forked. A drain lets the
+    /// execution finish, so it stops only the slots after it; a disable or a quarantine stops both.
+    /// </summary>
+    private static HashSet<Guid> StoppedBy(RunView run, Guid execution, ControlVerb verb)
+    {
+        var (own, after) = (new HashSet<Guid> { execution }, new HashSet<Guid>());
+        for (var grew = true; grew;)
+        {
+            grew = false;
+            foreach (var (id, slot) in run.Slots)
+            {
+                if (slot.Payload.Parent is not { } parent || own.Contains(id) || after.Contains(id))
+                {
+                    continue;
+                }
+                var parentOutput = run.Slots.GetValueOrDefault(parent)?.Output;
+                grew |= own.Contains(parent)
+                    ? (parentOutput is SlotOutput.Paused ? own : after).Add(id)
+                    : after.Contains(parent) && (AgentRuns.PassesThrough(parentOutput) || parentOutput is SlotOutput.Forked) && after.Add(id);
+            }
+        }
+        if (verb != ControlVerb.Drain)
+        {
+            after.UnionWith(own);
+        }
+        return after;
     }
 
     private static bool Woken(RunHold hold, RunView run, SimRecord record, DateTimeOffset by)

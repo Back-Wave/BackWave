@@ -250,15 +250,16 @@ internal sealed class AgentSimulation : IDisposable
     {
         foreach (var (start, index) in _scenario.Runs.Select((start, index) => (start, index)))
         {
+            var options = new AgentStartOptions { Attributes = ScopeAttributes.Empty.With(TeamKey, TeamOf(index)) };
             var runId = start.Agent switch
             {
-                SimAgentKind.Loop => await _client.StartAsync<LoopAgent, LoopState>(new LoopState(0, start.Size, [])),
-                SimAgentKind.FanOut => await _client.StartAsync<FanAgent, FanState>(new FanState(start.Size, null, 0, [])),
+                SimAgentKind.Loop => await _client.StartAsync<LoopAgent, LoopState>(new LoopState(0, start.Size, []), options),
+                SimAgentKind.FanOut => await _client.StartAsync<FanAgent, FanState>(new FanState(start.Size, null, 0, []), options),
                 SimAgentKind.CollectWithDeadline => await _client.StartAsync<CollectAgent, CollectState>(
-                    new CollectState([], start.Size, (int)CollectPatience.TotalSeconds, false)),
-                SimAgentKind.CollectWithoutDeadline => await _client.StartAsync<CollectAgent, CollectState>(new CollectState([], start.Size, null, false)),
-                SimAgentKind.ForeignAwait => await _client.StartAsync<ForeignAwaitAgent, RogueState>(new RogueState("start")),
-                SimAgentKind.RandomState => await _client.StartAsync<RandomStateAgent, RogueState>(new RogueState("start")),
+                    new CollectState([], start.Size, (int)CollectPatience.TotalSeconds, false), options),
+                SimAgentKind.CollectWithoutDeadline => await _client.StartAsync<CollectAgent, CollectState>(new CollectState([], start.Size, null, false), options),
+                SimAgentKind.ForeignAwait => await _client.StartAsync<ForeignAwaitAgent, RogueState>(new RogueState("start"), options),
+                SimAgentKind.RandomState => await _client.StartAsync<RandomStateAgent, RogueState>(new RogueState("start"), options),
                 _ => throw new ArgumentOutOfRangeException(nameof(start), start.Agent, null),
             };
             _paths[_entropy.Roots[index]] = $"r{index}";
@@ -347,6 +348,11 @@ internal sealed class AgentSimulation : IDisposable
         }
     }
 
+    /// <summary>The scope attribute every run starts with: its team, which it shares with every other run of its parity.</summary>
+    private const string TeamKey = "team";
+
+    private static string TeamOf(int run) => run % 2 == 0 ? "even" : "odd";
+
     private static string WaitKeyOf<TSignal>()
         where TSignal : IAgentSignal => TSignal.SignalName;
 
@@ -358,18 +364,42 @@ internal sealed class AgentSimulation : IDisposable
 
     private async Task ApplyAsync(ControlFault control)
     {
-        var controlId = LineageIds.Derive(_entropy.Runs[control.Run], control.Key);
-        _controlLabels[controlId] = string.Create(CultureInfo.InvariantCulture, $"r{control.Run}-{control.Verb}@{control.At.TotalSeconds:0.###}");
+        var runId = _entropy.Runs[control.Run];
+        Guid? execution = null;
+        if (control.Scope == SimControlScope.Execution)
+        {
+            var pending = (await _client.GetRunAsync(runId))?.Pending.OrderBy(p => p.ExecutionId).ToList() ?? [];
+            if (pending.Count == 0)
+            {
+                _faults.Veto(control, "the run has no pending execution");
+                return;
+            }
+            execution = pending[control.Target % pending.Count].ExecutionId;
+        }
+        var (scope, covered, what) = control.Scope switch
+        {
+            SimControlScope.Execution => (AgentControlScope.Execution(execution!.Value), [control.Run], $" of {_paths.GetValueOrDefault(execution.Value, execution.Value.ToString("N"))}"),
+            SimControlScope.Attribute => (
+                AgentControlScope.Attribute(TeamKey, TeamOf(control.Run)),
+                Enumerable.Range(0, _scenario.Runs.Count).Where(run => TeamOf(run) == TeamOf(control.Run)).ToList(),
+                $" of {TeamKey}={TeamOf(control.Run)}"),
+            _ => (AgentControlScope.Run(runId), (List<int>)[control.Run], ""),
+        };
+        var controlId = LineageIds.Derive(runId, control.Key);
+        _controlLabels[controlId] = string.Create(CultureInfo.InvariantCulture, $"r{control.Run}-{control.Verb}{what}@{control.At.TotalSeconds:0.###}");
         var applied = await _operator.ApplyControlAsync(new AgentControlRequest
         {
             ControlId = controlId,
             Verb = control.Verb,
-            Scope = AgentControlScope.Run(_entropy.Runs[control.Run]),
+            Scope = scope,
             Actor = "sim",
             Reason = control.Key,
         });
-        Record.Controls.Add(new ControlFact(control.Run, control.Verb, controlId, ControlAction.Applied, Now, Trace.Count));
-        Trace.Line(Now, $"operator {control.Verb} r{control.Run} epoch {applied.Epoch}");
+        foreach (var run in covered)
+        {
+            Record.Controls.Add(new ControlFact(run, control.Verb, controlId, ControlAction.Applied, Now, Trace.Count, control.Scope, execution));
+        }
+        Trace.Line(Now, $"operator {control.Verb} r{control.Run}{what} epoch {applied.Epoch}");
         if (control.Verb != ControlVerb.Cancel)
         {
             _openControls[control] = controlId;
@@ -389,7 +419,10 @@ internal sealed class AgentSimulation : IDisposable
         var result = control.Verb == ControlVerb.Quarantine
             ? await _operator.ReleaseQuarantineAsync(controlId, "sim")
             : await _operator.LiftControlAsync(controlId, "sim");
-        Record.Controls.Add(new ControlFact(control.Run, control.Verb, controlId, ControlAction.Ended, Now, Trace.Count));
+        foreach (var applied in Record.Controls.Where(c => c.ControlId == controlId && c.Action == ControlAction.Applied).ToList())
+        {
+            Record.Controls.Add(applied with { Action = ControlAction.Ended, At = Now, Line = Trace.Count });
+        }
         Trace.Line(Now, $"operator ended {control.Verb} r{control.Run} = {result}");
     }
 
