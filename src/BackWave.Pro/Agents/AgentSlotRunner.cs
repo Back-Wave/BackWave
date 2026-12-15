@@ -203,7 +203,8 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
             case SlotWork.Release release:
                 context.SetOutput(new SlotOutput.Released(release.Until, release.Then) { Nodes = nodesBefore, SegmentStart = segmentStart }, AgentJson.Default.SlotOutput);
                 await AppendAsync(
-                    store, seed, workflowId, context, [AgentRuns.Successor(context.JobId, rawSeed, catalog.Queue, tags, release.Until)], clock.GetUtcNow(),
+                    store, seed, workflowId, context,
+                    [AgentRuns.Successor(context.JobId, rawSeed, catalog.Queue, tags, drainsAfter ? clock.GetUtcNow() : release.Until)], clock.GetUtcNow(),
                     cancellationToken).ConfigureAwait(false);
                 return;
             case SlotWork.Wait wait:
