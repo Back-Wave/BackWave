@@ -262,7 +262,7 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
 
     /// <summary>True when <paramref name="join"/> is a slot of the run that a fork appended and committed as forked.</summary>
     private static bool IsCommittedJoin(RunView run, Guid join)
-        => run.Slots.TryGetValue(join, out var slot) && slot.Payload.Parent is { } fork && run.Slots.GetValueOrDefault(fork)?.Output is SlotOutput.Forked;
+        => run.Slots.TryGetValue(join, out var slot) && slot.Payload is { Branch: null, Parent: { } fork } && run.Slots.GetValueOrDefault(fork)?.Output is SlotOutput.Forked;
 
     /// <summary>Slot <paramref name="slotId"/> and every slot before it, by each slot's parent.</summary>
     private static HashSet<Guid> UpTo(RunView run, Guid slotId)
