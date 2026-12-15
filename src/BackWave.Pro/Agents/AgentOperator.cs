@@ -114,7 +114,10 @@ public sealed class AgentOperator
     /// <exception cref="UnauthorizedAccessException">
     /// The gate of the control's verb denied the request, or is not set. For an unknown id, the view gate decides.
     /// </exception>
-    /// <exception cref="InvalidOperationException">The control is a revoke, which is never lifted, or a quarantine, which only a release ends.</exception>
+    /// <exception cref="InvalidOperationException">
+    /// The control is a revoke, which is never lifted, or a quarantine, which only <see cref="ReleaseQuarantineAsync"/>
+    /// or <see cref="EndControlAsync"/> ends.
+    /// </exception>
     public async ValueTask<ControlLiftResult> LiftControlAsync(Guid controlId, string actor, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrEmpty(actor);
@@ -128,7 +131,7 @@ public sealed class AgentOperator
         if (row.Verb is ControlVerb.Revoke or ControlVerb.Quarantine)
         {
             throw new InvalidOperationException(
-                $"Control {controlId} is a {row.Verb}, which is never lifted. A revoke ends only with a new grant, and a quarantine only with a release.");
+                $"Control {controlId} is a {row.Verb}, which is never lifted. A revoke ends only with a new grant, and a quarantine only with ReleaseQuarantineAsync or EndControlAsync.");
         }
         var now = _clock.GetUtcNow();
         var resume = row.Verb == ControlVerb.Disable ? AgentControlSweep.ResumePass(controlId, _catalog.Queue, now) : null;
@@ -169,7 +172,7 @@ public sealed class AgentOperator
         }
         if (row.Verb != ControlVerb.Quarantine)
         {
-            throw new InvalidOperationException($"Control {controlId} is a {row.Verb}, not a quarantine. Lift it with LiftControlAsync.");
+            throw new InvalidOperationException($"Control {controlId} is a {row.Verb}, not a quarantine. Lift it with LiftControlAsync or EndControlAsync.");
         }
         var now = _clock.GetUtcNow();
         var released = await _controls.LiftControlAsync(controlId, actor, AgentControlSweep.ResumePass(controlId, _catalog.Queue, now), now, cancellationToken: cancellationToken)
@@ -179,9 +182,9 @@ public sealed class AgentOperator
     }
 
     /// <summary>
-    /// Ends a control by the verb it has, so the caller need not know it: releases a quarantine as
-    /// <see cref="ReleaseQuarantineAsync"/> does, and lifts a disable, a drain, or a cancel as
-    /// <see cref="LiftControlAsync"/> does. Each asks the gate its own call asks, so ending a quarantine still
+    /// Ends a control by lifting it or, for a quarantine, releasing it, so the caller need not know its verb: it
+    /// releases a quarantine as <see cref="ReleaseQuarantineAsync"/> does, and lifts a disable, a drain, or a
+    /// cancel as <see cref="LiftControlAsync"/> does. Each asks the gate its own call asks, so ending a quarantine still
     /// needs <see cref="AgentControlGates.AuthorizeRelease"/>.
     /// </summary>
     /// <param name="controlId">The control to end.</param>
