@@ -34,7 +34,7 @@ public sealed class SimulationTests
         var result = await AgentSimulation.ReplayAsync(plan);
 
         Assert.Null(result.Violation);
-        Assert.Equal(new AgentWait(AgentWaitReason.Signal, null, "answer"), result.Runs[3]!.Wait);
+        Assert.Equal(new AgentWait(AgentWaitReason.Signal, null, "answer"), result.Runs[3]!.Wait! with { ExecutionId = null });
     }
 
     [Fact]

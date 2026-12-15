@@ -339,6 +339,14 @@ public sealed record AgentWait(AgentWaitReason Reason, DateTimeOffset? Until, st
 
     /// <summary>For a child run, the child's id; null otherwise.</summary>
     public Guid? ChildRunId { get; init; }
+
+    /// <summary>
+    /// For a signal, an approval, or a child run, the node execution that waits for it; null otherwise. Apply an
+    /// execution control to it with <see cref="AgentControlScope.Execution"/> to act on the wait. A signal or a
+    /// child run is waited for by the execution that <see cref="AgentRun.Pending"/> lists. An approval is waited
+    /// for by the governed step of the effect, which runs no node, so no list shows it.
+    /// </summary>
+    public Guid? ExecutionId { get; init; }
 }
 
 /// <summary>One node execution of a run: the slot that ran it, the node, and the fan-out branch it ran in.</summary>

@@ -440,12 +440,13 @@ internal static class AgentRuns
                 => (AgentRunStatus.Waiting, null, HeldBy(paused.Reason)),
             (JobState.Scheduled, null) when work is SlotWork.Wait waiting && parentOutput is SlotOutput.Held && last.Attempt == 0 && last.DueTime > now
                 => (AgentRunStatus.Waiting, null, ChildReports.ChildOf(waiting.WaitKey) is { } child
-                    ? new AgentWait(AgentWaitReason.Child, null) { ChildRunId = child }
-                    : new AgentWait(AgentWaitReason.Signal, waiting.Deadline, waiting.WaitKey)),
+                    ? new AgentWait(AgentWaitReason.Child, null) { ChildRunId = child, ExecutionId = last.JobId }
+                    : new AgentWait(AgentWaitReason.Signal, waiting.Deadline, waiting.WaitKey) { ExecutionId = last.JobId }),
             (JobState.Scheduled, null) when parentOutput is SlotOutput.AwaitingApproval asked && last.Attempt == 0 && last.DueTime > now
                 => (AgentRunStatus.Waiting, null, new AgentWait(AgentWaitReason.Approval, asked.Deadline, Approvals.WaitKey(asked.ActionHash))
                 {
                     Approval = new AgentPendingApproval(asked.ActionId, asked.Effect, asked.ActionHash, asked.Parameters),
+                    ExecutionId = last.JobId,
                 }),
             _ => (AgentRunStatus.Running, null, null),
         };
