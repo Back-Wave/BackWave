@@ -590,26 +590,33 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
     }
 
     /// <summary>
-    /// The executions that the <paramref name="active"/> execution cancels of <paramref name="seed"/>'s run name and that
-    /// cancel the slot with <paramref name="lineage"/> as a branch of their join; empty for a slot that runs no branch.
+    /// The executions that the <paramref name="active"/> execution cancels name and that cancel the slot with
+    /// <paramref name="lineage"/> as a branch of their join; empty for a slot that runs no branch. A cancel of the join
+    /// itself matches without a read, since a run lists its join before the fork commits it. A cancel of another slot of
+    /// <paramref name="seed"/>'s run matches when that slot's lineage holds the join.
     /// </summary>
     private static async ValueTask<IReadOnlySet<Guid>> CancelledJoinsAsync(
         IJobStore store, AgentSeed seed, SlotLineage lineage, IReadOnlyList<ControlRow> active, CancellationToken cancellationToken)
     {
         var joins = new HashSet<Guid>();
-        if (AgentRuns.JoinOf(lineage) is null)
+        if (AgentRuns.JoinOf(lineage) is not { } join)
         {
             return joins;
         }
         foreach (var row in active)
         {
-            if (row is { Verb: ControlVerb.Cancel, ScopeKind: ControlScopeKind.Level, ScopeKey: ControlLevels.Execution } && row.RunId == seed.RunId
-                && Guid.TryParse(row.ScopeValue, out var execution)
-                && await store.GetJobAsync(execution, cancellationToken).ConfigureAwait(false) is { WireName: AgentSlot.WireName } named
-                && AgentControlRules.CancelsBranch(
-                    await LineageAsync(store, execution, JsonSerializer.Deserialize(named.Payload.Span, AgentJson.Default.AgentSlot)!, named.State, cancellationToken)
-                        .ConfigureAwait(false),
-                    lineage))
+            if (row is not { Verb: ControlVerb.Cancel, ScopeKind: ControlScopeKind.Level, ScopeKey: ControlLevels.Execution }
+                || !Guid.TryParse(row.ScopeValue, out var execution))
+            {
+                continue;
+            }
+            if (execution == join
+                || (row.RunId == seed.RunId
+                    && await store.GetJobAsync(execution, cancellationToken).ConfigureAwait(false) is { WireName: AgentSlot.WireName } named
+                    && AgentControlRules.CancelsBranch(
+                        await LineageAsync(store, execution, JsonSerializer.Deserialize(named.Payload.Span, AgentJson.Default.AgentSlot)!, named.State, cancellationToken)
+                            .ConfigureAwait(false),
+                        lineage)))
             {
                 joins.Add(execution);
             }
