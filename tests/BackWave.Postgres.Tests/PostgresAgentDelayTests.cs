@@ -62,6 +62,22 @@ public sealed class PostgresAgentDelayTests
         Assert.Equal(["Sleep"], host.Log.Nodes);
     }
 
+    [Fact]
+    public async Task ADelayThatEndsBetweenTwoMicroseconds_RunsItsNode_WhenTheClockStandsAtTheDueTimeTheRunReports()
+    {
+        var host = await PostgresAgentHost.StartAsync(PostgresAgentHost.T0.AddTicks(5));
+        var runId = await host.Agents.StartAsync<PostgresSleeperAgent, NapState>(new NapState("start"));
+        await host.AdvanceAsync(TimeSpan.Zero);
+        var due = (await host.Agents.GetRunAsync(runId))!.Wait!.Until!.Value;
+
+        await host.AdvanceToAsync(due).WaitAsync(TimeSpan.FromSeconds(30));
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Completed, run.Status);
+        Assert.Equal(["Sleep", "Wake"], run.History.Select(h => h.Node));
+        Assert.Equal(["Sleep", "Wake"], host.Log.Nodes);
+    }
+
     /// <summary>
     /// A run that waits on its delay, with a run Disable and a run Drain applied in the order
     /// <paramref name="disableFirst"/> names, after the Drain's sweep woke the delay into the Disable's hold.
@@ -94,8 +110,9 @@ internal sealed class PostgresAgentHost : TimeProvider
 
     private readonly DeterministicPump _pump;
 
-    private PostgresAgentHost(PostgresJobStore store)
+    private PostgresAgentHost(PostgresJobStore store, DateTimeOffset start)
     {
+        Now = start;
         var services = new ServiceCollection().AddSingleton<NapLog>();
         services.UseAgents(agents =>
         {
@@ -116,7 +133,7 @@ internal sealed class PostgresAgentHost : TimeProvider
         _pump = new DeterministicPump(driver, store, registry, provider, this);
     }
 
-    public DateTimeOffset Now { get; private set; } = T0;
+    public DateTimeOffset Now { get; private set; }
 
     public IAgentClient Agents { get; }
 
@@ -124,7 +141,8 @@ internal sealed class PostgresAgentHost : TimeProvider
 
     public NapLog Log { get; }
 
-    public static async Task<PostgresAgentHost> StartAsync() => new(await PostgresTestDatabase.CreateFreshStoreAsync());
+    /// <summary>A host whose clock starts at <paramref name="start"/>, or at <see cref="T0"/>.</summary>
+    public static async Task<PostgresAgentHost> StartAsync(DateTimeOffset? start = null) => new(await PostgresTestDatabase.CreateFreshStoreAsync(), start ?? T0);
 
     public override DateTimeOffset GetUtcNow() => Now;
 
