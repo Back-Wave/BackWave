@@ -108,6 +108,9 @@ public sealed class PostgresAgentsSchemaTests
         Assert.Equal(SignalDisposition.Denied, Assert.Single(await store.ListSignalsAsync(workflowId)).Disposition);
         Assert.Equal(hold.Successor.JobId, Assert.Single(await store.ListHoldsAsync(workflowId)).SuccessorJobId);
         Assert.Equal(slot.JobId, Assert.Single(await store.FindControlHoldsAsync(hold.ControlId, T0, after: null, limit: 10)).DecidingSlotId);
+        Assert.Equal(SignalPostResult.Posted, await store.PostSignalAsync(signal with { SignalId = Guid.NewGuid(), DedupeKey = "second" }, T0));
+        Assert.Equal(1, await store.ExpireSignalsAsync(workflowId, "approve", long.MaxValue, T0));
+        Assert.Equal(2, (await store.ListRunSignalsAsync(workflowId, "approve")).Count);
 
         var later = T0.AddDays(1);
         Assert.Equal(OutcomeResult.Applied, await store.ReportOutcomeAsync(slot.JobId, "w1", leased.Attempt, new JobOutcome.Success(), T0));
