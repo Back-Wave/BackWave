@@ -206,6 +206,13 @@ internal sealed record ControlSubject(
     /// whose <see cref="ControlRow.ChildRunId"/> names it matches. Null otherwise.
     /// </summary>
     public Guid? Below { get; init; }
+
+    /// <summary>
+    /// For a slot of a fan-out branch, the executions that active execution cancels name and that stand for the join
+    /// the branch feeds (<see cref="AgentControlRules.CancelsBranch"/>); empty otherwise. An execution cancel of one of
+    /// them applies to the branch.
+    /// </summary>
+    public IReadOnlySet<Guid> Joins { get; init; } = new HashSet<Guid>();
 }
 
 /// <summary>The level names a <see cref="ControlScopeKind.Level"/> control row stores.</summary>
@@ -235,7 +242,9 @@ internal static class AgentControlRules
     /// mode is the most restrictive of every row that applies there: Cancel, then Quarantine, Disable, Drain,
     /// and Proceed. A row other than a drain that applies to a run above a child run applies to the child too,
     /// and an execution row applies to it when it names a slot that the start slot of the child below that run
-    /// stands for, or a slot that starts or waits on that child (<see cref="ControlRow.ChildRunId"/>). A drain
+    /// stands for, or a slot that starts or waits on that child (<see cref="ControlRow.ChildRunId"/>). An execution
+    /// cancel of a slot that stands for a fan-out's join applies to the branches of that fan-out too
+    /// (<see cref="ControlSubject.Joins"/>), so a run that reads cancelled runs no branch. A drain
     /// refuses a start but never a child start, and ends a running run only at the run or execution level. An execution control applies to every slot that stands for the execution it names
     /// (<see cref="SlotLineage.Executions"/>), except that an execution drain lets the slot it names run. A drain,
     /// a disable, or a quarantine applies past a delay, a signal wait, or a child wait too (<see cref="SlotLineage.AfterAWait"/>);
@@ -344,6 +353,13 @@ internal static class AgentControlRules
         _ => false,
     };
 
+    /// <summary>
+    /// True when an execution cancel of the slot with lineage <paramref name="named"/> applies to the slot with lineage
+    /// <paramref name="branch"/>: that slot runs a fan-out branch, and the named slot stands for the join it feeds.
+    /// </summary>
+    public static bool CancelsBranch(SlotLineage named, SlotLineage branch)
+        => AgentRuns.JoinOf(branch) is { } join && named.Executions.Contains(join);
+
     /// <summary>True when an active drain names <paramref name="execution"/>, so it runs and the run ends at the slot after it.</summary>
     public static bool DrainsAfter(Guid execution, IEnumerable<ControlRow> active)
         => active.Any(row => row.Verb == ControlVerb.Drain && IsExecutionOf(execution, row));
@@ -363,6 +379,7 @@ internal static class AgentControlRules
             ControlLevels.Execution => (row.ChildRunId is { } child && child == subject.Below)
                 || (Guid.TryParse(row.ScopeValue, out var execution)
                     && (subject.Executions.Contains(execution)
+                        || (row.Verb == ControlVerb.Cancel && subject.Joins.Contains(execution))
                         || (row.Verb is ControlVerb.Drain or ControlVerb.Disable or ControlVerb.Quarantine && subject.AfterAWait.Contains(execution)))),
             ControlLevels.Run => row.ScopeValue == subject.RunId.ToString("D"),
             ControlLevels.Deployment => row.ScopeValue == subject.Deployment,

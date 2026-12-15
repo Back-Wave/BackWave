@@ -8,7 +8,8 @@ namespace BackWave.Pro.Agents;
 
 /// <summary>
 /// The payload of an <c>agent-control-sweep</c> job: one pass of a control over the runs in its scope. A
-/// cancel pass cancels each run. A pass of a run or execution drain wakes the run's waiting slots, so the
+/// cancel pass cancels each run, or for an execution, each slot that stands for it and each branch of a fan-out
+/// whose join it stands for. A pass of a run or execution drain wakes the run's waiting slots, so the
 /// next one reads the drain at its start and ends the run as drained. The control's apply enqueues the first
 /// pass in its own transaction, due at once for a cancel and <see cref="AgentControlSnapshot.MaxAge"/> later
 /// for a drain, when every process reads the drain. The first pass enqueues the second at least
@@ -95,7 +96,10 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
                 }
                 else
                 {
-                    var standing = slots.Where(s => s.Lineage.Executions.Contains(execution)).ToList();
+                    var named = slots.FirstOrDefault(s => s.Member.JobId == execution).Lineage;
+                    var standing = slots
+                        .Where(s => s.Lineage.Executions.Contains(execution) || (named is not null && AgentControlRules.CancelsBranch(named, s.Lineage)))
+                        .ToList();
                     foreach (var (slot, _) in standing.Where(s => !s.Member.State.IsTerminal()))
                     {
                         await @operator.CancelJobAsync(slot.JobId, control.Actor, cancellationToken: cancellationToken).ConfigureAwait(false);
