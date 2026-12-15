@@ -516,6 +516,7 @@ internal sealed class AgentSimulation : IDisposable
             try
             {
                 await using var scope = services.CreateAsyncScope();
+                await GateAsync(process, handler);
                 await ConsultAsync(handler, FaultPoint.SlotStart);
                 handler.PastParentRead = payload is AgentSlot { Parent: null };
                 await registration.Execute(scope.ServiceProvider, payload, context, cancellationToken);
