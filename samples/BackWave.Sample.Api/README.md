@@ -139,10 +139,13 @@ enqueued atomically (ADR 0023). Each renders as a graph at `/backwave/workflows/
 **Operator Actions** (`/ops`)
 - `POST /ops/jobs/{id}/requeue` · `POST /ops/jobs/{id}/cancel`
 - `POST /ops/jobs/{id}/reschedule?seconds=` - move a waiting job's due time to now + `seconds`.
+  A job of an agent run answers `Refused` to all three: act on a run with a control
+  (`POST /agents/runs/{runId}/controls/{verb}`), or rerun a node.
 - `POST /ops/queues/{queue}/pause` · `POST /ops/queues/{queue}/resume`
 - `POST /ops/schedules/{id}/trigger`
 - `POST /ops/workflows/{id}/cancel` — cancel a whole Workflow (fans the per-job Cancel out over its
-  non-terminal members; reuses the Cancel permission).
+  non-terminal members; reuses the Cancel permission). The Workflow of an agent run answers 409: end a
+  run with a `Cancel` control (`POST /agents/runs/{runId}/controls/Cancel`).
 
 **Monitor** (`/monitor`)
 - `GET /monitor/jobs/{id}` · `GET /monitor/jobs?state=&queue=` · `GET /monitor/queues`

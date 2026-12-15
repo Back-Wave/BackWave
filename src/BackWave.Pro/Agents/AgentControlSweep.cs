@@ -28,6 +28,12 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
 {
     public const string WireName = "agent-control-sweep";
 
+    /// <summary>Why an operator never cancels or moves a sweep, as the cancel refusal shows it.</summary>
+    public const string OperatorRefusal =
+        "An agent control sweep is never cancelled or moved on its own: it carries out a Cancel, a Drain, or the lift of " +
+        "a control. To change what it does, lift or end its control with AgentOperator.LiftControlAsync or " +
+        "AgentOperator.EndControlAsync, which record the change in the governance audit trail.";
+
     private const int PageSize = 100;
 
     /// <summary>
@@ -102,7 +108,7 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
                         .ToList();
                     foreach (var (slot, _) in standing.Where(s => !s.Member.State.IsTerminal()))
                     {
-                        await @operator.CancelJobAsync(slot.JobId, control.Actor, cancellationToken: cancellationToken).ConfigureAwait(false);
+                        await store.CancelJobAsync(slot.JobId, control.Actor, clock.GetUtcNow(), cancellationToken).ConfigureAwait(false);
                     }
                     var started = standing.Select(s => ChildReports.ChildRunId(s.Lineage.Original));
                     foreach (var child in await ExistingChildrenAsync(store, control.ChildRunId is { } awaited ? started.Append(awaited) : started, cancellationToken)
@@ -163,7 +169,7 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
     {
         foreach (var segment in await RunSegments.OfAsync(@operator.Store, run, cancellationToken).ConfigureAwait(false))
         {
-            await @operator.CancelWorkflowAsync(segment, actor, cancellationToken: cancellationToken).ConfigureAwait(false);
+            await @operator.CancelWorkflowMembersAsync(segment, actor, null, cancellationToken).ConfigureAwait(false);
         }
         Guid? after = null;
         while (await ((IRunIndexStore)@operator.Store).FindRunsAsync(ReservedKeys.Ancestor, run.ToString("D"), after, PageSize, cancellationToken)
@@ -171,7 +177,7 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
         {
             foreach (var descendant in page)
             {
-                await @operator.CancelWorkflowAsync(descendant, actor, cancellationToken: cancellationToken).ConfigureAwait(false);
+                await @operator.CancelWorkflowMembersAsync(descendant, actor, null, cancellationToken).ConfigureAwait(false);
             }
             after = page[^1];
         }
@@ -210,7 +216,7 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
             foreach (var hold in page)
             {
                 var now = @operator.Clock.GetUtcNow();
-                await @operator.RescheduleAsync(hold.SuccessorJobId, now, actor, now: now, cancellationToken: cancellationToken).ConfigureAwait(false);
+                await @operator.Store.RescheduleAsync(hold.SuccessorJobId, now, actor, now, cancellationToken: cancellationToken).ConfigureAwait(false);
             }
             after = page[^1].DecidingSlotId;
         }

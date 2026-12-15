@@ -23,12 +23,20 @@
             @* The Cancel control is gated on the Cancel Permission (CanCancel) — the SAME Permission
                the per-job Cancel uses; CancelWorkflowAsync cancels the non-terminal members, so no new
                permission is introduced. Only offered while the Workflow is still Running (a drained
-               Workflow has nothing non-terminal to cancel). *@
-            @if (Actions.CanCancel && Workflow.Status == WorkflowStatus.Running)
+               Workflow has nothing non-terminal to cancel), and never for a Workflow of an Agents run,
+               which only a gated Cancel control ends: the page says so instead. *@
+            @if (Actions.CanCancel && Workflow.Status == WorkflowStatus.Running && CancelRefusal is null)
             {
                 <ActionForm Action="@($"{BasePath}/workflows/{Workflow.WorkflowId}/cancel")" Label="Cancel Workflow" Actions="Actions" ButtonClass="bw-btn--primary" />
             }
         </header>
+
+        @if (CancelRefusal is not null)
+        {
+            <div role="status" style="margin-bottom:16px;padding:12px 16px;border:1px solid var(--pen-amber);border-radius:8px;background:var(--pen-amber-tint);color:var(--text-body);font:var(--type-body);">
+                <strong>Cancel refused.</strong> @CancelRefusal
+            </div>
+        }
 
         <div class="bw-card">
             <table class="ptable ptable--plain">

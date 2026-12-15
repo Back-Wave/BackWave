@@ -29,7 +29,10 @@ internal sealed class WriteTools(
     [Description(
         "Cancels a job. A job that has not started yet is cancelled immediately; a running job is " +
         "asked to stop cooperatively and cancels when its handler next checks. A job that is absent " +
-        "or already terminal reports NotCancellable and nothing changes. The action is recorded in " +
+        "or already terminal reports NotCancellable and nothing changes. A job of a BackWave Agents " +
+        "run, or of a type that is never cancelled such as an Agents control sweep, reports Refused, " +
+        "nothing changes, and nothing is recorded: only a Cancel control, applied through " +
+        "AgentOperator, ends a run or a node execution of it. A cancel that happens is recorded in " +
         "the operator audit trail.")]
     public async Task<CancelJobResult> CancelJobAsync(
         [Description("The id of the job to cancel, as a GUID string.")] string job_id,
@@ -202,8 +205,10 @@ internal sealed class WriteTools(
 internal sealed record CancelJobResult(
     [property: Description(
         "How the cancel landed: CancelledImmediately (the job had not started and is now terminal " +
-        "Cancelled), CancellationRequested (the running job was asked to stop cooperatively), or " +
-        "NotCancellable (the job was absent or already terminal; nothing changed).")]
+        "Cancelled), CancellationRequested (the running job was asked to stop cooperatively), " +
+        "NotCancellable (the job was absent or already terminal; nothing changed), or Refused (the " +
+        "job belongs to a BackWave Agents run, which only a Cancel control applied through " +
+        "AgentOperator ends, or its type is never cancelled; nothing changed).")]
     string Status);
 
 /// <summary>The structured result of <c>requeue_job</c>.</summary>

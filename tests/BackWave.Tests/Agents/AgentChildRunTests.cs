@@ -353,7 +353,7 @@ public sealed class AgentChildRunTests
         var host = new AgentTestHost();
         var (guardian, ward) = await StartAsync(host, "wait");
 
-        await Raw(host).CancelWorkflowAsync(ward, "ops");
+        await Raw(host).CancelWorkflowMembersAsync(ward, "ops", null, default);
         await host.Harness.Store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, host.Harness.Now.AddDays(1), 500);
         Assert.Null(await host.Harness.Store.GetWorkflowAsync(ward));
         await host.DrainAsync();
@@ -384,7 +384,7 @@ public sealed class AgentChildRunTests
         await host.Harness.AdvanceAsync(TimeSpan.FromMinutes(70));
         Assert.Equal(AgentRunStatus.Waiting, (await RunAsync(host, guardian)).Status);
 
-        await Raw(host).CancelWorkflowAsync(ward, "ops");
+        await Raw(host).CancelWorkflowMembersAsync(ward, "ops", null, default);
         await host.Harness.AdvanceAsync(TimeSpan.FromMinutes(5) + TimeSpan.FromSeconds(1));
 
         var done = await RunAsync(host, guardian);
@@ -405,7 +405,7 @@ public sealed class AgentChildRunTests
                 if (!cancelled)
                 {
                     cancelled = true;
-                    Raw(host).CancelWorkflowAsync(r.RunId, "ops").AsTask().GetAwaiter().GetResult();
+                    Raw(host).CancelWorkflowMembersAsync(r.RunId, "ops", null, default).AsTask().GetAwaiter().GetResult();
                 }
                 return PolicyDecision.Allow;
             });
@@ -426,7 +426,7 @@ public sealed class AgentChildRunTests
         var (guardian, ward) = await StartAsync(host, "wait");
         Assert.NotEmpty(await LiveWatchesAsync(host));
 
-        await Raw(host).CancelWorkflowAsync(guardian, "ops");
+        await Raw(host).CancelWorkflowMembersAsync(guardian, "ops", null, default);
         await host.Harness.AdvanceAsync(TimeSpan.FromHours(3));
 
         Assert.Equal(AgentRunStatus.Waiting, (await RunAsync(host, ward)).Status);
@@ -455,7 +455,7 @@ public sealed class AgentChildRunTests
     {
         var host = new AgentTestHost();
         var (guardian, ward) = await StartAsync(host, "wait");
-        await Raw(host).CancelWorkflowAsync(ward, "ops");
+        await Raw(host).CancelWorkflowMembersAsync(ward, "ops", null, default);
 
         var catalog = (AgentCatalog)host.Services.GetService(typeof(AgentCatalog))!;
         var posts = await Task.WhenAll(

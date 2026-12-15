@@ -310,6 +310,30 @@ public sealed class WorkflowToolsTests
     }
 
     [Fact]
+    public async Task CancelWorkflow_OfARun_IsRefused_AndNamesTheGatedCancel()
+    {
+        await using var server = await McpTestServer.StartAsync(GrantCancel);
+        var (runId, slotId) = (Guid.NewGuid(), Guid.NewGuid());
+        Assert.Equal(WorkflowEnqueueResult.Ok, await server.Store.StartRunAsync(
+            new WorkflowDefinition
+            {
+                WorkflowId = runId,
+                Name = "order-follow-up",
+                Members = [new NewJob(slotId, "agent-slot", "{}"u8.ToArray(), "agents", DateTimeOffset.UtcNow)],
+            },
+            DateTimeOffset.UtcNow, new byte[32], "{}"u8.ToArray(), [new RunAttribute(RunAttribute.RunKey, runId.ToString("D"))]));
+
+        var result = await server.Client.CallToolAsync("cancel_workflow", new { workflow_id = runId.ToString() });
+
+        Assert.False(result.IsError);
+        Assert.NotEqual(JobState.Cancelled, (await server.Store.GetJobAsync(slotId))!.State);
+        Assert.Empty(await server.Store.ListAuditRecordsAsync(slotId.ToString()));
+        var structured = result.StructuredContent!.Value;
+        Assert.Equal(0, structured.GetProperty("cancelledImmediately").GetInt32());
+        Assert.Contains("AgentOperator", structured.GetProperty("refusal").GetString());
+    }
+
+    [Fact]
     public async Task CancelWorkflow_StampsTheHostResolvedActor()
     {
         await using var server = await McpTestServer.StartAsync(mcp =>

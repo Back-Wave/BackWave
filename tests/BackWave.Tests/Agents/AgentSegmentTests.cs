@@ -1,5 +1,6 @@
 using System.Text.Json;
 using BackWave.Operations;
+using BackWave.Pro;
 using BackWave.Pro.Agents;
 using BackWave.Storage;
 
@@ -305,6 +306,24 @@ public sealed class AgentSegmentTests
         Assert.IsType<SlotOutput.RolledOver>(JsonSerializer.Deserialize(rollOver.Output.Span, AgentJson.Default.SlotOutput));
 
         Assert.Equal(new AgentDrainStatus(1), await host.Operator.DrainStatusAsync(AgentControlScope.Attribute("tenant", "acme")));
+    }
+
+    [Fact]
+    public async Task AWorkflowCancelOfALaterSegment_IsRefused_AndTheRunCompletes()
+    {
+        var host = new AgentTestHost(agentOptions: Segments<CounterAgent>(1));
+        var runId = await host.Agents.StartAsync<CounterAgent, CountState>(new CountState(1, 3));
+        await RunDueSlotAsync(host);
+        await RunDueSlotAsync(host);
+        var later = RunSegments.Next(runId);
+        Assert.NotNull(await host.Harness.Store.GetWorkflowAsync(later));
+
+        var result = await new BackWaveOperator(host.Harness.Store, host.Harness.Client.Clock).CancelWorkflowAsync(later, "mallory");
+
+        Assert.Equal((0, 0), (result.CancelledImmediately, result.CancellationRequested));
+        Assert.Contains($"AgentControlScope.Run({runId:D})", result.Refusal);
+        await host.DrainAsync();
+        Assert.Equal(AgentRunStatus.Completed, (await host.Agents.GetRunAsync(runId))!.Status);
     }
 
     [Fact]

@@ -17,9 +17,10 @@ namespace BackWave.Operations;
 /// that need to override it.
 /// </param>
 /// <param name="registry">
-/// The job registry, or null. A requeue refuses a job whose registration sets
-/// <see cref="Jobs.JobRegistration.RequeueRefusal"/>. With or without a registry, a requeue refuses a job of a
-/// run that the store indexes, so a host that never registered the run's job types refuses it too.
+/// The job registry, or null. A requeue, a cancel, and a reschedule refuse a job whose registration sets
+/// <see cref="Jobs.JobRegistration.RequeueRefusal"/>, <see cref="Jobs.JobRegistration.CancelRefusal"/>, or
+/// <see cref="Jobs.JobRegistration.RescheduleRefusal"/>. With or without a registry, they refuse a job of a run that
+/// the store indexes, so a host that never registered the run's job types refuses it too.
 /// </param>
 public sealed class BackWaveOperator(IJobStore store, TimeProvider? clock = null, Jobs.JobRegistry? registry = null)
 {
@@ -34,16 +35,48 @@ public sealed class BackWaveOperator(IJobStore store, TimeProvider? clock = null
     /// <summary>
     /// Cancels a job. A job that has not started yet cancels immediately; a job that is currently
     /// running is asked to stop cooperatively and transitions to cancelled when its handler next
-    /// checks for the request. The action is recorded against the acting operator.
+    /// checks for the request. The action is recorded against the acting operator. A job whose workflow is a run
+    /// the store indexes under <see cref="RunAttribute.RunKey"/>, or whose registration sets
+    /// <see cref="Jobs.JobRegistration.CancelRefusal"/>, is refused unchanged, and nothing is recorded: only a Cancel
+    /// control of BackWave Agents, which its gate allows and its governance audit trail records, ends a run or a node
+    /// execution of it.
     /// </summary>
     /// <param name="jobId">The id of the job to cancel.</param>
     /// <param name="actor">The acting operator's identity, recorded in the audit log.</param>
     /// <param name="now">The instant to stamp the action with. Defaults to the current instant.</param>
     /// <param name="cancellationToken">Cancels the request.</param>
-    /// <returns>Whether the job was cancelled immediately, asked to stop cooperatively, or was not in a cancellable state.</returns>
-    public ValueTask<CancelResult> CancelJobAsync(
+    /// <returns>Whether the job was cancelled immediately, asked to stop cooperatively, was not in a cancellable state, or is a job of a run or of a type that is never cancelled.</returns>
+    public async ValueTask<CancelResult> CancelJobAsync(
         Guid jobId, string actor, DateTimeOffset? now = null, CancellationToken cancellationToken = default)
-        => store.CancelJobAsync(jobId, actor, now ?? _clock.GetUtcNow(), cancellationToken);
+    {
+        if (store is IRunIndexStore || registry is { RefusesSomeCancel: true })
+        {
+            // A run publishes the ids of slots it has not created yet, so a job read as absent is not cancelled even
+            // when it commits before the cancel would run.
+            if (await store.GetJobAsync(jobId, cancellationToken).ConfigureAwait(false) is not { } job)
+            {
+                return CancelResult.NotCancellable;
+            }
+            if (await CancelRefusalAsync(job.WireName, job.WorkflowId, cancellationToken).ConfigureAwait(false) is not null)
+            {
+                return CancelResult.Refused;
+            }
+        }
+        return await store.CancelJobAsync(jobId, actor, now ?? _clock.GetUtcNow(), cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Why a cancel of a job of <paramref name="wireName"/> in <paramref name="workflowId"/> is refused, or null when
+    /// it is not: the registration's text first, then <see cref="RunCancelRefusal"/> for a job of a run.
+    /// </summary>
+    internal async ValueTask<string?> CancelRefusalAsync(string wireName, Guid? workflowId, CancellationToken cancellationToken)
+        => registry?.CancelRefusalOf(wireName)
+           ?? (await IsOfRunAsync(workflowId, cancellationToken).ConfigureAwait(false) ? RunCancelRefusal : null);
+
+    private const string RunCancelRefusal =
+        "A job of a BackWave Agents run is never cancelled on its own: only a Cancel control ends a run or a node " +
+        "execution of it. Apply one with AgentOperator.ApplyControlAsync, which asks the Cancel gate and records the " +
+        "change in the governance audit trail.";
 
     /// <summary>
     /// Requeues a dead-lettered or quarantined job: it returns to scheduled with its attempt count
@@ -80,10 +113,12 @@ public sealed class BackWaveOperator(IJobStore store, TimeProvider? clock = null
     /// </summary>
     internal async ValueTask<string?> RequeueRefusalAsync(string wireName, Guid? workflowId, CancellationToken cancellationToken)
         => registry?.RequeueRefusalOf(wireName)
-           ?? (workflowId is { } id && store is IRunIndexStore runs
-               && (await runs.GetRunAttributesAsync(id, cancellationToken).ConfigureAwait(false)).Any(row => row.Key == RunAttribute.RunKey)
-                   ? RunRequeueRefusal
-                   : null);
+           ?? (await IsOfRunAsync(workflowId, cancellationToken).ConfigureAwait(false) ? RunRequeueRefusal : null);
+
+    /// <summary>Whether the store indexes <paramref name="workflowId"/> as a segment of a run, the first or a later one.</summary>
+    private async ValueTask<bool> IsOfRunAsync(Guid? workflowId, CancellationToken cancellationToken)
+        => workflowId is { } id && store is IRunIndexStore runs
+           && (await runs.GetRunAttributesAsync(id, cancellationToken).ConfigureAwait(false)).Any(row => row.Key == RunAttribute.RunKey);
 
     /// <summary>
     /// Moves a waiting job's due time: a job that is scheduled, or waiting on its parents, gets
@@ -93,6 +128,10 @@ public sealed class BackWaveOperator(IJobStore store, TimeProvider? clock = null
     /// finished, or unknown job is rejected unchanged, so a rejection means it is too late to move the
     /// job. Pass <paramref name="transaction"/> to move the job atomically with your own database
     /// writes: both commit or roll back together. The action is recorded against the acting operator.
+    /// A job whose workflow is a run the store indexes under <see cref="RunAttribute.RunKey"/>, or whose
+    /// registration sets <see cref="Jobs.JobRegistration.RescheduleRefusal"/>, is refused unchanged, and nothing is
+    /// recorded: the due times of a BackWave Agents run follow its delays and its controls, and a Drain control
+    /// applied through AgentOperator ends a waiting delay now.
     /// </summary>
     /// <remarks>
     /// Keep a <paramref name="transaction"/> short. The job row stays locked until you commit. When the
@@ -111,15 +150,15 @@ public sealed class BackWaveOperator(IJobStore store, TimeProvider? clock = null
     /// </param>
     /// <param name="now">The instant to stamp the action with. Defaults to the current instant.</param>
     /// <param name="cancellationToken">Cancels the request.</param>
-    /// <returns>Whether the job was rescheduled, or was not in a state whose due time can move.</returns>
+    /// <returns>Whether the job was rescheduled, was not in a state whose due time can move, or is a job of a run or of a type that is never moved.</returns>
     /// <exception cref="NotSupportedException">A <paramref name="transaction"/> was supplied but the storage adapter does not support transactional writes, or the storage adapter does not implement reschedule.</exception>
     /// <exception cref="ArgumentException">The <paramref name="transaction"/> is not a transaction of the storage adapter's database provider, or, for the in-memory store, was not created by that store.</exception>
     /// <example>
     /// <code>
     /// var result = await backWaveOperator.RescheduleAsync(campaign.SendJobId, newSendAt, actor: userId);
-    /// if (result == RescheduleResult.NotReschedulable)
+    /// if (result != RescheduleResult.Rescheduled)
     /// {
-    ///     // The campaign is already sending or sent.
+    ///     // The campaign is already sending or sent, or its job is never moved by an operator.
     /// }
     /// </code>
     /// </example>
@@ -137,7 +176,29 @@ public sealed class BackWaveOperator(IJobStore store, TimeProvider? clock = null
                 "This storage adapter does not support transactional writes " +
                 "(SupportsTransactionalEnqueue is false); reschedule without a transaction instead.");
         }
-        return store.RescheduleAsync(jobId, dueTime, actor, now ?? _clock.GetUtcNow(), transaction, cancellationToken);
+        return RescheduleUnlessRefusedAsync(jobId, dueTime, actor, transaction, now, cancellationToken);
+    }
+
+    private async ValueTask<RescheduleResult> RescheduleUnlessRefusedAsync(
+        Guid jobId, DateTimeOffset dueTime, string actor, DbTransaction? transaction, DateTimeOffset? now, CancellationToken cancellationToken)
+    {
+        if (store is IRunIndexStore || registry is { RefusesSomeReschedule: true })
+        {
+            // As for a cancel, a job read as absent is not moved, except in the caller's transaction: no outside read
+            // sees a job that the transaction itself enqueued.
+            var job = await store.GetJobAsync(jobId, cancellationToken).ConfigureAwait(false);
+            if (job is null && transaction is null)
+            {
+                return RescheduleResult.NotReschedulable;
+            }
+            if (job is not null
+                && (registry?.RescheduleRefusalOf(job.WireName) is not null
+                    || await IsOfRunAsync(job.WorkflowId, cancellationToken).ConfigureAwait(false)))
+            {
+                return RescheduleResult.Refused;
+            }
+        }
+        return await store.RescheduleAsync(jobId, dueTime, actor, now ?? _clock.GetUtcNow(), transaction, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>

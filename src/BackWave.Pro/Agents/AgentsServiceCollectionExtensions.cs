@@ -66,6 +66,8 @@ public static class AgentsServiceCollectionExtensions
             Serialize = job => JsonSerializer.SerializeToUtf8Bytes((AgentSlot)job, AgentJson.Default.AgentSlot),
             Execute = (sp, job, context, ct) => sp.GetRequiredService<AgentSlotRunner>().RunAsync(sp, (AgentSlot)job, context, ct),
             RequeueRefusal = AgentSlot.RequeueRefusal,
+            CancelRefusal = AgentSlot.OperatorRefusal,
+            RescheduleRefusal = AgentSlot.OperatorRefusal,
         });
         services.AddSingleton(new JobRegistration
         {
@@ -76,6 +78,8 @@ public static class AgentsServiceCollectionExtensions
             Serialize = job => AgentControlSweep.Payload((AgentControlSweep)job),
             Execute = (sp, job, context, ct) => ((AgentControlSweep)job).RunAsync(
                 context, catalog, sp.GetService<ILogger<AgentControlSweep>>() ?? NullLogger<AgentControlSweep>.Instance, ct),
+            CancelRefusal = AgentControlSweep.OperatorRefusal,
+            RescheduleRefusal = AgentControlSweep.OperatorRefusal,
         });
         services.AddSingleton(new JobRegistration
         {
@@ -85,6 +89,8 @@ public static class AgentsServiceCollectionExtensions
             Deserialize = payload => JsonSerializer.Deserialize(payload.Span, AgentJson.Default.AgentChildWatch)!,
             Serialize = job => AgentChildWatch.Payload((AgentChildWatch)job),
             Execute = (_, job, context, ct) => ((AgentChildWatch)job).RunAsync(context, catalog, ct),
+            CancelRefusal = AgentChildWatch.OperatorRefusal,
+            RescheduleRefusal = AgentChildWatch.OperatorRefusal,
         });
         services.AddSingleton(new ContributedJobsSuffice());
         services.AddSingleton<IAgentClient>(sp => sp.GetRequiredService<BackWaveClient>().Agents(sp));

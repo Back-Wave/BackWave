@@ -120,13 +120,19 @@ internal sealed class PostgresAgentHost : TimeProvider
     {
         Now = start;
         _store = store;
-        var services = new ServiceCollection().AddSingleton<NapLog>();
+        var services = new ServiceCollection().AddSingleton<NapLog>().AddSingleton<RefundLedger>();
         services.UseAgents(agents =>
         {
             agents.Controls.AuthorizeCancel = agents.Controls.AuthorizeDisable = agents.Controls.AuthorizeDrain = agents.Controls.AuthorizeView =
-                (_, _) => ValueTask.FromResult(true);
+                agents.Controls.AuthorizeQuarantine = agents.Controls.AuthorizeRelease = (_, _) => ValueTask.FromResult(true);
             agents.Add<PostgresSleeperAgent>(o => o.Json(PostgresAgentJson.Default));
             agents.Add<PostgresSurveyAgent>(o => o.Json(PostgresAgentJson.Default));
+            agents.Add<PostgresRefundAgent>(o => o.Json(PostgresAgentJson.Default));
+            agents.UseGovernance(governance => governance
+                .Effect<PostgresRefund, PostgresRefundReceipt, PostgresRefundHandler>()
+                .Policy<PostgresRefund>(
+                    "refund-approval",
+                    r => r.Approver is null ? PolicyDecision.RequireApproval("every refund needs an approval") : PolicyDecision.Allow));
         });
         var provider = services.BuildServiceProvider();
         var registry = new JobRegistry(provider.GetServices<JobRegistration>());
@@ -150,6 +156,8 @@ internal sealed class PostgresAgentHost : TimeProvider
     public AgentOperator Operator { get; }
 
     public NapLog Log { get; }
+
+    public RefundLedger Refunds => _services.GetRequiredService<RefundLedger>();
 
     public IJobStore Store => _store;
 
@@ -288,4 +296,7 @@ public partial class PostgresSurveyAgent(NapLog log)
 }
 
 [JsonSerializable(typeof(NapState))]
+[JsonSerializable(typeof(RefundTicket))]
+[JsonSerializable(typeof(PostgresRefund))]
+[JsonSerializable(typeof(PostgresRefundReceipt))]
 public partial class PostgresAgentJson : JsonSerializerContext;

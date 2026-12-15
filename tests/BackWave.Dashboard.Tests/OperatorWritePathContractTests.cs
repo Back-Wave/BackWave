@@ -345,6 +345,75 @@ public sealed class OperatorWritePathContractTests
     }
 
     [Fact]
+    public async Task Cancel_OfAJobOfAnAgentRun_OffersNoControl_AndAPostIsRefused_LeavingItUnchanged()
+    {
+        var (app, store, http) = await StartAsync(new BackWaveDashboardOptions { AuthorizeCancel = _ => ValueTask.FromResult(true) });
+        await using (app)
+        {
+            var runId = Guid.NewGuid();
+            var slot = Job("agent-slot");
+            Assert.Equal(WorkflowEnqueueResult.Ok, await store.StartRunAsync(
+                new WorkflowDefinition { WorkflowId = runId, Members = [slot] }, T0, new byte[32], "{}"u8.ToArray(),
+                [new RunAttribute(RunAttribute.RunKey, runId.ToString("D"))]));
+
+            var page = await http.GetStringAsync($"/backwave/jobs/{slot.JobId}");
+            Assert.DoesNotContain($"/backwave/jobs/{slot.JobId}/cancel", page);
+            Assert.Contains("Cancel refused.", page);
+            Assert.Contains("AgentOperator", page);
+
+            var (cookie, token) = await AntiforgeryAsync(http, "/backwave/jobs");
+            var resp = await PostActionAsync(http, $"/backwave/jobs/{slot.JobId}/cancel", cookie, token);
+
+            Assert.Equal(HttpStatusCode.SeeOther, resp.StatusCode);
+            Assert.Equal($"/backwave/jobs/{slot.JobId}", resp.Headers.Location?.ToString());
+            Assert.Equal(JobState.Scheduled, (await new BackWaveMonitor(store).GetJobAsync(slot.JobId))!.State);
+            Assert.Empty(await store.ListAuditRecordsAsync(slot.JobId.ToString()));
+        }
+    }
+
+    [Fact]
+    public async Task Cancel_OfAJobWhoseTypeRefusesIt_OffersNoControl_AndAPostShowsWhy_LeavingItUnchanged()
+    {
+        const string Refusal = "Lift the control instead.";
+        var registry = new JobRegistry(
+        [
+            new JobRegistration
+            {
+                WireName = "agent-control-sweep",
+                JobType = typeof(object),
+                Queue = "default",
+                Deserialize = _ => new object(),
+                Serialize = _ => [],
+                Execute = (_, _, _, _) => Task.CompletedTask,
+                CancelRefusal = Refusal,
+            },
+        ]);
+        var (app, store, http) = await StartAsync(new BackWaveDashboardOptions { AuthorizeCancel = _ => ValueTask.FromResult(true) }, registry);
+        await using (app)
+        {
+            var cancellable = Job("send-email");
+            var sweep = Job("agent-control-sweep");
+            await store.EnqueueAsync(cancellable, T0);
+            await store.EnqueueAsync(sweep, T0);
+
+            var list = await http.GetStringAsync("/backwave/jobs");
+            Assert.Contains($"/backwave/jobs/{cancellable.JobId}/cancel", list);
+            Assert.DoesNotContain($"/backwave/jobs/{sweep.JobId}/cancel", list);
+            var page = await http.GetStringAsync($"/backwave/jobs/{sweep.JobId}");
+            Assert.DoesNotContain($"/backwave/jobs/{sweep.JobId}/cancel", page);
+            Assert.Contains("Cancel refused.", page);
+            Assert.Contains(Refusal, page);
+
+            var (cookie, token) = await AntiforgeryAsync(http, "/backwave/jobs");
+            var resp = await PostActionAsync(http, $"/backwave/jobs/{sweep.JobId}/cancel", cookie, token);
+
+            Assert.Equal(HttpStatusCode.SeeOther, resp.StatusCode);
+            Assert.Equal(JobState.Scheduled, (await new BackWaveMonitor(store).GetJobAsync(sweep.JobId))!.State);
+            Assert.Empty(await store.ListAuditRecordsAsync(sweep.JobId.ToString()));
+        }
+    }
+
+    [Fact]
     public async Task Requeue_OnMissingOrIneligibleJob_Is303NoOp_NeverA500()
     {
         var (app, store, http) = await StartAsync(new BackWaveDashboardOptions

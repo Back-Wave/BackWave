@@ -287,7 +287,8 @@ public sealed class AgentHoldTests
         Assert.Equal(["ann"], host.Log.Notes);
         Assert.IsType<InvalidOperationException>(stale);
         await host.DrainAsync();
-        Assert.Equal(new AgentWait(AgentWaitReason.Paused, null), (await host.Agents.GetRunAsync(runId))!.Wait);
+        var held = (await host.Agents.GetRunAsync(runId))!.Wait!;
+        Assert.Equal((AgentWaitReason.Paused, (DateTimeOffset?)null), (held.Reason, held.Until));
 
         await host.Operator.LiftControlAsync(disable!.ControlId, "bob");
         Assert.Equal(AgentSignalResult.Posted, await host.Agents.SignalAsync(runId, new Approve(true, "ben"), "ben"));
@@ -338,7 +339,7 @@ public sealed class AgentHoldTests
         var before = await host.SlotsAsync(runId);
         var held = before.Single(s => !s.State.IsTerminal());
 
-        await new BackWaveOperator(host.Harness.Store, host.Harness.Client.Clock).RescheduleAsync(held.JobId, host.Harness.Now, "someone");
+        await host.Harness.Store.RescheduleAsync(held.JobId, host.Harness.Now, "someone", host.Harness.Now);
         await host.DrainAsync();
 
         var after = await host.SlotsAsync(runId);
@@ -546,11 +547,10 @@ public sealed class AgentHoldTests
         await host.DrainAsync();
         Assert.Equal(["tick 0"], host.Log.Notes);
 
-        var @operator = new BackWaveOperator(host.Harness.Store, host.Harness.Client.Clock);
         for (var wake = 0; wake < 2; wake++)
         {
             var held = (await host.SlotsAsync(runId)).Single(s => !s.State.IsTerminal());
-            await @operator.RescheduleAsync(held.JobId, host.Harness.Now, "someone");
+            await host.Harness.Store.RescheduleAsync(held.JobId, host.Harness.Now, "someone", host.Harness.Now);
             await host.DrainAsync();
         }
 
@@ -627,13 +627,14 @@ public sealed class AgentHoldTests
         var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
         var runId = await host.Agents.StartAsync<ApproverAgent, ApprovalState>(Forever);
         await host.DrainAsync();
-        Assert.Equal(AgentWaitReason.Signal, (await host.Agents.GetRunAsync(runId))!.Wait!.Reason);
+        var signal = (await host.Agents.GetRunAsync(runId))!.Wait!;
+        Assert.Equal(AgentWaitReason.Signal, signal.Reason);
 
         await host.Operator.ApplyControlAsync(Control(verb, AgentControlScope.Run(runId)));
 
         var run = (await host.Agents.GetRunAsync(runId))!;
         Assert.Equal(AgentRunStatus.Waiting, run.Status);
-        Assert.Equal(new AgentWait(reason, null), run.Wait);
+        Assert.Equal(signal with { Reason = reason, Until = null }, run.Wait);
     }
 
     [Fact]

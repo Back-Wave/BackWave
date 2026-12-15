@@ -41,6 +41,13 @@ public sealed record DashboardActions
     // The Wire Names whose registration refuses every requeue: their rows offer no Requeue control.
     internal IReadOnlySet<string> NotRequeueable { get; init; } = new HashSet<string>();
 
+    // The Wire Names whose registration refuses every cancel: their rows offer no Cancel control.
+    internal IReadOnlySet<string> NotCancellable { get; init; } = new HashSet<string>();
+
+    // Whether a job's row offers Cancel: the caller may cancel, the job is not terminal, and its type takes a cancel.
+    internal bool OffersCancel(JobSnapshot job)
+        => CanCancel && !DashboardGlossary.IsTerminal(job.State) && !NotCancellable.Contains(job.WireName);
+
     // Whether a job's row offers Requeue: the caller may requeue, the job is dead-lettered or
     // quarantined, and its type takes a requeue.
     internal bool OffersRequeue(JobSnapshot job)

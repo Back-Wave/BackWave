@@ -239,7 +239,7 @@ public sealed class AgentControlTests
         var runId = await host.Agents.StartAsync<TickerAgent, TickState>(new TickState(0, 5));
 
         var attempt = await host.RunAttemptWithoutOutcomeAsync("w1", afterClaim: async _ =>
-            await new BackWaveOperator(host.Harness.Store, host.Harness.Client.Clock).CancelWorkflowAsync(runId, "operator"));
+            await new BackWaveOperator(host.Harness.Store, host.Harness.Client.Clock).CancelWorkflowMembersAsync(runId, "operator", null, default));
         await host.Harness.Store.ReportOutcomeAsync(
             attempt.Job.JobId, "w1", attempt.Job.Attempt, new JobOutcome.Success(), host.Harness.Now, output: attempt.Output);
 
@@ -256,7 +256,7 @@ public sealed class AgentControlTests
         await host.Agents.SignalAsync(runId, new Approve(true, "alice"), "alice");
 
         var attempt = await host.RunAttemptWithoutOutcomeAsync("w1", afterClaim: async _ =>
-            await new BackWaveOperator(host.Harness.Store, host.Harness.Client.Clock).CancelWorkflowAsync(runId, "operator"));
+            await new BackWaveOperator(host.Harness.Store, host.Harness.Client.Clock).CancelWorkflowMembersAsync(runId, "operator", null, default));
         await host.Harness.Store.ReportOutcomeAsync(
             attempt.Job.JobId, "w1", attempt.Job.Attempt, new JobOutcome.Success(), host.Harness.Now, output: attempt.Output);
 
@@ -615,6 +615,41 @@ public sealed class AgentControlTests
         Assert.Empty((await slowRead).Active);
 
         Assert.Single((await snapshot.ReadAsync(clock, fresh: false, CancellationToken.None)).Active);
+    }
+
+    [Fact]
+    public async Task AJobCancelOfASlot_IsRefused_AndTheRunCompletes()
+    {
+        var host = new AgentTestHost();
+        var runId = await host.Agents.StartAsync<TickerAgent, TickState>(new TickState(0, 2));
+        var slot = Assert.Single(await host.SlotsAsync(runId), s => !s.State.IsTerminal());
+
+        Assert.Equal(
+            CancelResult.Refused,
+            await new BackWaveOperator(host.Harness.Store, host.Harness.Client.Clock).CancelJobAsync(slot.JobId, "mallory"));
+
+        Assert.Equal(JobState.Scheduled, (await host.Harness.Store.GetJobAsync(slot.JobId))!.State);
+        Assert.Empty(await host.Harness.Store.ListAuditRecordsAsync(slot.JobId.ToString()));
+        await host.DrainAsync();
+        Assert.Equal(AgentRunStatus.Completed, (await host.Agents.GetRunAsync(runId))!.Status);
+    }
+
+    [Fact]
+    public async Task AJobRescheduleOfADelayedSlot_IsRefused_AndTheSlotKeepsItsDueTime()
+    {
+        var host = new AgentTestHost();
+        var runId = await host.Agents.StartAsync<TickerAgent, TickState>(new TickState(0, 2));
+        await host.Harness.RunDueAsync();
+        var delayed = Assert.Single(await host.SlotsAsync(runId), s => !s.State.IsTerminal());
+
+        Assert.Equal(
+            RescheduleResult.Refused,
+            await new BackWaveOperator(host.Harness.Store, host.Harness.Client.Clock).RescheduleAsync(delayed.JobId, host.Harness.Now.AddDays(1), "mallory"));
+
+        Assert.Equal(delayed.DueTime, (await host.Harness.Store.GetJobAsync(delayed.JobId))!.DueTime);
+        Assert.Empty(await host.Harness.Store.ListAuditRecordsAsync(delayed.JobId.ToString()));
+        await host.DrainAsync();
+        Assert.Equal(AgentRunStatus.Completed, (await host.Agents.GetRunAsync(runId))!.Status);
     }
 
     [Fact]

@@ -233,6 +233,12 @@ internal sealed record AgentChildWatch(Guid Child, Guid Parent, int Check, bool 
 {
     public const string WireName = "agent-child-watch";
 
+    /// <summary>Why an operator never cancels or moves a child watch, as the cancel refusal shows it.</summary>
+    public const string OperatorRefusal =
+        "An agent child watch is never cancelled or moved on its own: it wakes a parent run when its child run ends. " +
+        "To end either run, apply a Cancel control with AgentOperator.ApplyControlAsync, which asks the Cancel gate " +
+        "and records the change in the governance audit trail.";
+
     private static readonly TimeSpan FirstInterval = TimeSpan.FromSeconds(30);
 
     private static readonly TimeSpan MaxInterval = TimeSpan.FromMinutes(5);

@@ -33,7 +33,8 @@ public sealed record AgentControlScope
     /// slots started or waits on, and every run below it. Once the execution ended, a drain, a disable, or a quarantine also reaches the slots that go
     /// on past a delay, a signal wait, or a child wait after it; a cancel or a revoke does not, so the run goes on past
     /// that wait. An execution inside a wait, such as the one <see cref="AgentWait.ExecutionId"/> names, reaches each
-    /// later slot of that wait too, so every verb reaches the wait until it ends.
+    /// later slot of that wait too, so every verb reaches the wait until it ends. A cancel of a fan-out's join also
+    /// cancels each branch of that fan-out that has not ended.
     /// </summary>
     /// <param name="executionId">The execution's id, as <see cref="AgentNodeExecution.ExecutionId"/> reports it.</param>
     /// <returns>The scope.</returns>

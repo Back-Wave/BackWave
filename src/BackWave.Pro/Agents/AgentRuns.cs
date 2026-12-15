@@ -525,7 +525,7 @@ internal static class AgentRuns
                 active)
                 is { } hold)
         {
-            wait = HeldBy(hold.Reason);
+            wait = wait with { Reason = HeldBy(hold.Reason).Reason, Until = null };
         }
         return new RunProjection(status, reason, wait, state, history, pending, current.Output?.Nodes ?? parentOutput?.Nodes ?? 0);
 
