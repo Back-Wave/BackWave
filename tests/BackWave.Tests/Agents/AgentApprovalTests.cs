@@ -1,5 +1,7 @@
 using System.Text;
 using System.Text.Json;
+using BackWave.Operations;
+using BackWave.Pro;
 using BackWave.Pro.Agents;
 using BackWave.Storage;
 using Microsoft.Extensions.Logging;
@@ -89,6 +91,58 @@ public sealed class AgentApprovalTests
 
     private static async Task<IReadOnlyList<InboxSignal>> SignalsAsync(AgentTestHost host, Guid runId)
         => await ((ISignalInboxStore)host.Harness.Store).ListSignalsAsync(runId);
+
+    [Fact]
+    public async Task AWorkflowCancelOfARunThatWaitsForAnApproval_IsRefused_AndTheRunStillTakesTheApproval()
+    {
+        var host = new AgentTestHost(governance: g => Approvals(g));
+        var (runId, approval) = await WaitingAsync(host, Refund500);
+        var slots = await host.SlotsAsync(runId);
+
+        var result = await new BackWaveOperator(host.Harness.Store, host.Harness.Client.Clock).CancelWorkflowAsync(runId, "mallory");
+
+        Assert.Equal((true, 0, 0), (result.Found, result.CancelledImmediately, result.CancellationRequested));
+        Assert.Equal(slots.Select(s => s.State), (await host.SlotsAsync(runId)).Select(s => s.State));
+        foreach (var slot in slots)
+        {
+            Assert.Empty(await host.Harness.Store.ListAuditRecordsAsync(slot.JobId.ToString()));
+        }
+        AssertSamePending(approval, await PendingAsync(host, runId));
+        Assert.Equal(AgentApprovalResult.Posted, await host.Agents.ApproveAsync(runId, approval.ActionHash, "bob"));
+        Assert.Equal(AgentRunStatus.Completed, (await FinishAsync(host, runId)).Status);
+        Assert.Single(host.Ledger.Refunds);
+    }
+
+    public static TheoryData<ControlVerb, bool> HoldsAndScopes => new()
+    {
+        { ControlVerb.Disable, false }, { ControlVerb.Disable, true }, { ControlVerb.Quarantine, false }, { ControlVerb.Quarantine, true },
+    };
+
+    [Theory]
+    [MemberData(nameof(HoldsAndScopes))]
+    public async Task ARunHeldWhileItWaitsForAnApproval_StillShowsTheApprovalAndItsExecution_SoAnApproverCanAnswerIt(ControlVerb verb, bool byTenant)
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything, governance: g => Approvals(g));
+        var (runId, approval) = await WaitingAsync(host, Refund500, new AgentStartOptions { Attributes = ScopeAttributes.Empty.With("tenant", "globex") });
+        var execution = (await host.Agents.GetRunAsync(runId))!.Wait!.ExecutionId;
+        var hold = await host.Operator.ApplyControlAsync(
+            Control(verb, byTenant ? AgentControlScope.Attribute("tenant", "globex") : AgentControlScope.Run(runId)));
+        await host.DrainAsync();
+
+        var held = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(
+            (AgentRunStatus.Waiting, verb == ControlVerb.Quarantine ? AgentWaitReason.Quarantined : AgentWaitReason.Paused, execution),
+            (held.Status, held.Wait!.Reason, held.Wait.ExecutionId));
+        AssertSamePending(approval, held.Wait.Approval!);
+
+        Assert.Equal(AgentApprovalResult.Posted, await host.Agents.ApproveAsync(runId, held.Wait.Approval!.ActionHash, "bob"));
+        await host.DrainAsync();
+        Assert.Empty(host.Ledger.Refunds);
+        await host.Operator.EndControlAsync(hold.ControlId, "alice");
+        var run = await FinishAsync(host, runId);
+        Assert.Equal((AgentRunStatus.Completed, "succeeded refund-1"), (run.Status, OutcomeOf(run)));
+        Assert.Single(host.Ledger.Refunds);
+    }
 
     [Fact]
     public async Task AnEffectThatNeedsAnApproval_WaitsOnItsHash_AndTheApprovalDispatchesItOnce()

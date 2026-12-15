@@ -327,6 +327,34 @@ public sealed class WorkflowDashboardTests
     }
 
     [Fact]
+    public async Task WorkflowCancel_OfARun_IsRefused_AndTheControlIsHidden_EvenWhenAuthorized()
+    {
+        var (app, store, http) = await StartAsync(new BackWaveDashboardOptions
+        {
+            AuthorizeCancel = _ => ValueTask.FromResult(true),
+        });
+        await using (app)
+        {
+            var (plain, _, _) = await EnqueueLinearWorkflowAsync(store);
+            var (runId, slotId) = (Guid.NewGuid(), Guid.NewGuid());
+            Assert.Equal(WorkflowEnqueueResult.Ok, await store.StartRunAsync(
+                new WorkflowDefinition { WorkflowId = runId, Name = "order-follow-up", Members = [Member(slotId, "agent-slot")] },
+                T0, new byte[32], "{}"u8.ToArray(), [new RunAttribute(RunAttribute.RunKey, runId.ToString("D"))]));
+
+            var html = await http.GetStringAsync($"/backwave/workflows/{runId}");
+            Assert.DoesNotContain($"/backwave/workflows/{runId}/cancel", html);
+            Assert.Contains("AgentOperator", html);
+
+            var (cookie, token) = await AntiforgeryAsync(http, $"/backwave/workflows/{plain}");
+            var resp = await PostActionAsync(http, $"/backwave/workflows/{runId}/cancel", cookie, token);
+            Assert.Equal(HttpStatusCode.SeeOther, resp.StatusCode);
+            Assert.Equal($"/backwave/workflows/{runId}", resp.Headers.Location?.ToString());
+            Assert.NotEqual(JobState.Cancelled, (await new BackWaveMonitor(store).GetJobAsync(slotId))!.State);
+            Assert.Empty(await store.ListAuditRecordsAsync(slotId.ToString()));
+        }
+    }
+
+    [Fact]
     public async Task WorkflowCancel_IsDenied_AndControlHidden_ForAViewOnlyIdentity()
     {
         var (app, store, http) = await StartAsync(); // all actions default-deny, including Cancel
