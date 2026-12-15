@@ -179,6 +179,27 @@ public sealed class AgentFanOutControlTests
     }
 
     [Fact]
+    public async Task AnExecutionCancelOfAJoinListedBeforeItsForkCommits_EndsTheRunCancelled_AndNoBranchRuns()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<SurveyAgent, SurveyState>(new SurveyState("", []));
+        var plan = await host.RunAttemptWithoutOutcomeAsync("w1");
+        await host.Harness.Store.ReportOutcomeAsync(plan.Job.JobId, plan.WorkerId, plan.Job.Attempt, new JobOutcome.Success(), host.Harness.Now, output: plan.Output);
+        Assert.Single(await host.Harness.Store.ClaimAsync(new ClaimRequest("dies", ["default"], 1, AgentTestHost.LeaseDuration, host.Harness.Now)));
+        var join = (await host.Agents.GetRunAsync(runId))!.Pending.Single(p => p.Branch is null);
+        Assert.Null(await host.Harness.Store.GetJobAsync(join.ExecutionId));
+
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Cancel, AgentControlScope.Execution(join.ExecutionId)));
+        await host.DrainAsync();
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Cancelled, run.Status);
+        Assert.Empty(run.Pending);
+        Assert.Empty(host.Log.Runs);
+        Assert.All(await host.SlotsAsync(runId), slot => Assert.True(slot.State.IsTerminal(), $"{slot.JobId} is {slot.State}"));
+    }
+
+    [Fact]
     public async Task AnExecutionCancelOfOneBranch_SkipsOnlyThatBranch_AndTheJoinRuns()
     {
         var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);

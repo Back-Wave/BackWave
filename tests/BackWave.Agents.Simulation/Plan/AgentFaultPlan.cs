@@ -79,6 +79,7 @@ internal enum SimAgentKind
 [JsonDerivedType(typeof(CallFault), "call")]
 [JsonDerivedType(typeof(SignalFault), "signal")]
 [JsonDerivedType(typeof(ControlFault), "control")]
+[JsonDerivedType(typeof(JoinCancelFault), "join-cancel")]
 [JsonDerivedType(typeof(RestartFault), "restart")]
 internal abstract record FaultEntry
 {
@@ -143,6 +144,16 @@ internal enum SimControlScope
 
     /// <summary>Every run that starts with the run's team attribute.</summary>
     Attribute,
+}
+
+/// <summary>
+/// An operator applies an Execution Cancel to the pending join of fan-out run <paramref name="Run"/> at
+/// <paramref name="At"/> after the start. It is vetoed when the run has no pending join then.
+/// </summary>
+internal sealed record JoinCancelFault(TimeSpan At, int Run) : FaultEntry
+{
+    [JsonIgnore]
+    public override string Key => $"join-cancel r{Run} @{At.Ticks}";
 }
 
 /// <summary>Node <paramref name="Node"/> starts again as a new process at <paramref name="At"/> after the start, if it is dead.</summary>

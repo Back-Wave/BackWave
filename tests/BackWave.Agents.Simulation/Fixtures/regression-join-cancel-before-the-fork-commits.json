@@ -1,0 +1,41 @@
+{
+  "Scenario": {
+    "Seed": 72,
+    "Nodes": 3,
+    "PoolSize": 1,
+    "Horizon": "00:04:00",
+    "Runs": [
+      {
+        "Agent": "Loop",
+        "Size": 3
+      },
+      {
+        "Agent": "FanOut",
+        "Size": 3
+      },
+      {
+        "Agent": "CollectWithDeadline",
+        "Size": 2
+      },
+      {
+        "Agent": "CollectWithoutDeadline",
+        "Size": 2
+      }
+    ]
+  },
+  "FaultMap": [
+    {
+      "fault": "join-cancel",
+      "At": "00:00:18.4170000",
+      "Run": 1
+    },
+    {
+      "fault": "crash",
+      "Path": "r1/next",
+      "Attempt": 1,
+      "Point": "AfterParentRead",
+      "Crash": "Kill",
+      "ResumeAfter": "00:00:53.4210000"
+    }
+  ]
+}
