@@ -74,6 +74,12 @@ internal sealed record AgentSlot(
         "could pass the live check of a governed effect. Rerun the node instead, which runs it as a new execution " +
         "with a fresh attempt history.";
 
+    /// <summary>Why an operator never cancels or moves a slot by its id, as the cancel and reschedule refusals show it.</summary>
+    public const string OperatorRefusal =
+        "An agent slot is never cancelled or moved on its own: only a control acts on a run or a node execution of it. " +
+        "Apply one with AgentOperator.ApplyControlAsync, which asks the control's gate and records the change in the " +
+        "governance audit trail.";
+
     private static readonly byte[] SeedKeyUtf8 = Encoding.UTF8.GetBytes(WorkflowInputEnvelope.InputKey);
 
     /// <summary>

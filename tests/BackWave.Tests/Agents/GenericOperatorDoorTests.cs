@@ -136,11 +136,11 @@ public sealed class GenericOperatorDoorTests
     }
 
     [Fact]
-    public void EveryAgentsJobWithoutARun_RefusesAnOperatorCancelAndReschedule()
+    public void EveryAgentsJobType_RefusesAnOperatorCancelAndReschedule_SoTheJobsListOffersNoCancel()
     {
         var host = new AgentTestHost();
 
-        foreach (var wireName in new[] { AgentControlSweep.WireName, AgentChildWatch.WireName })
+        foreach (var wireName in new[] { AgentSlot.WireName, AgentControlSweep.WireName, AgentChildWatch.WireName })
         {
             var registration = host.Registry.Registrations.Single(r => r.WireName == wireName);
             Assert.Contains(nameof(AgentOperator), registration.CancelRefusal);
