@@ -93,7 +93,7 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
                 ?? throw new InvalidOperationException($"Agent run {seed.RunId}: the execution {of} that rerun slot {rerun.Id} reruns does not exist.");
         }
 
-        var work = AgentRuns.Resolve(context.JobId, slot, seed, agent.Definition.StartNode, parentOutput, rerunOf?.State);
+        var work = AgentRuns.At(AgentRuns.Resolve(context.JobId, slot, seed, agent.Definition.StartNode, parentOutput, rerunOf?.State), clock.GetUtcNow());
         if (work is SlotWork.Report)
         {
             await ChildReports.PostAsync(store, catalog, seed.RunId, clock, cancellationToken).ConfigureAwait(false);

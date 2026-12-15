@@ -16,8 +16,10 @@ internal abstract record SlotWork
     /// <param name="JoinOf">For a join, the pass-through slot that appended the branches.</param>
     /// <param name="Branches">For a join, the names of the branches it joins.</param>
     /// <param name="After">For the node after a governed effect, how the effect ended.</param>
+    /// <param name="Due">For a delayed node, the time its delay ends.</param>
     public sealed record RunNode(
-        string Node, StateAddress State, Guid? JoinOf = null, IReadOnlyList<string>? Branches = null, SlotOutput.Governed? After = null) : SlotWork;
+        string Node, StateAddress State, Guid? JoinOf = null, IReadOnlyList<string>? Branches = null, SlotOutput.Governed? After = null,
+        DateTimeOffset? Due = null) : SlotWork;
 
     /// <summary>Runs the one node of fan-out branch <paramref name="Branch"/>.</summary>
     public sealed record RunBranch(string Branch, string Node, StateAddress State) : SlotWork;
@@ -91,6 +93,13 @@ internal static class AgentRuns
             _ => Resolve(slot, seed, startNode, parentOutput),
         };
 
+    /// <summary>
+    /// The work of a slot that starts at <paramref name="now"/>: a delayed node that a wake reached before its delay
+    /// ends releases the delay again, so the node runs at its due time.
+    /// </summary>
+    public static SlotWork At(SlotWork work, DateTimeOffset now)
+        => work is SlotWork.RunNode { Due: { } due } early && due > now ? new SlotWork.Release(due, new Route(early.Node, early.State)) : work;
+
     /// <summary>The slot that <paramref name="output"/> of slot <paramref name="slotId"/> carries the run on to: its join after a fork, else its successor.</summary>
     public static Guid NextOf(Guid slotId, SlotOutput? output)
         => LineageIds.Derive(slotId, output is SlotOutput.Forked ? LineageIds.Join : LineageIds.Next);
@@ -102,7 +111,7 @@ internal static class AgentRuns
             (_, null, var resume) when slot.RollOver && RollsOver(resume) => new SlotWork.RollOver(resume!),
             (_, null, SlotOutput.RolledOver r) => Resolve(new AgentSlot(r.From), seed, startNode, r.Resume),
             (_, null, SlotOutput.Continued c) => new SlotWork.RunNode(c.Next, c.State),
-            (_, null, SlotOutput.Released r) => new SlotWork.RunNode(r.Then.Node, r.Then.State),
+            (_, null, SlotOutput.Released r) => new SlotWork.RunNode(r.Then.Node, r.Then.State, Due: r.Until),
             (_, null, SlotOutput.FannedOut f) => new SlotWork.Fork(f.Branches, f.Then),
             (_, null, SlotOutput.Delayed d) => new SlotWork.Release(d.Until, d.Then),
             (_, null, SlotOutput.Suspended w) => new SlotWork.Wait(w.WaitKey, w.Deadline, w.Then),
@@ -378,6 +387,10 @@ internal static class AgentRuns
             if (work is SlotWork.StartChild start)
             {
                 work = WaitFor(LineageOf(current.Job.JobId, current.Payload, current.Job.State, slots), start);
+            }
+            if (work is SlotWork.RunNode { Due: { } due } early && current.Output is SlotOutput.Released)
+            {
+                work = new SlotWork.Release(due, new Route(early.Node, early.State));
             }
             if (work is SlotWork.RunNode run)
             {
