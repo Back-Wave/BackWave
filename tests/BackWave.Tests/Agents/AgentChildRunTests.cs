@@ -614,6 +614,27 @@ public sealed class AgentChildRunTests
     }
 
     [Fact]
+    public async Task ACancelOfAStartSlotHeldTwice_CancelsTheChildItsFailedAttemptStarted()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var (guardian, ward) = await FailTheStartSlotAfterItStartedTheChildAsync(host);
+        var first = await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Run(guardian)));
+        await host.DrainAsync();
+        await host.Operator.LiftControlAsync(first.ControlId, "alice");
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Run(guardian)));
+        await host.DrainAsync();
+        Assert.Equal(AgentWaitReason.Paused, (await RunAsync(host, guardian)).Wait?.Reason);
+        Assert.Equal(4, (await host.SlotsAsync(guardian)).Count);
+        var pending = Assert.Single((await RunAsync(host, guardian)).Pending);
+
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Cancel, AgentControlScope.Execution(pending.ExecutionId)));
+        await host.DrainAsync();
+
+        Assert.Equal(AgentRunStatus.Cancelled, (await RunAsync(host, guardian)).Status);
+        Assert.Equal(AgentRunStatus.Cancelled, (await RunAsync(host, ward)).Status);
+    }
+
+    [Fact]
     public async Task ARerun_NeverReachesTheStartSlot_OrTheSlotThatTookTheChildsReport()
     {
         var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
