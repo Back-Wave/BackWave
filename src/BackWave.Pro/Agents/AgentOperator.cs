@@ -209,8 +209,8 @@ public sealed class AgentOperator
     /// proposed is denied with reason code <c>rerun-requested</c>. That denial is permanent: a later approval or a
     /// lifted hold never sends the effect. Every execution control on the execution applies to its rerun too, as
     /// <see cref="AgentControlScope.Execution"/> says: a cancel or a revoke of an ended execution does not reach a
-    /// rerun that the run reaches only past a delay or a signal wait after it, and a drain, a disable, or a
-    /// quarantine does. An execution in a segment the run rolled over from is refused, as
+    /// rerun that the run reaches only past a delay, a signal wait, or a child wait after it, and a drain, a disable,
+    /// or a quarantine does. Every verb on an execution inside a wait reaches each later slot of that wait. An execution in a segment the run rolled over from is refused, as
     /// <see cref="AgentRerunOutcome.SegmentClosed"/>. A cancel, a quarantine, or a drain that covers the node
     /// refuses the request and changes nothing; under a disable the rerun holds, and under a revoke it runs as any node start does. Each operator's request and the
     /// resolution each write a governance record. Asking again returns the same result and appends nothing.
