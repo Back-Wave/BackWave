@@ -105,6 +105,39 @@ public abstract partial class ConformanceSuite
     }
 
     /// <summary>
+    /// Certifies that a control on an execution keeps the child run the caller names for it, in the row and in the
+    /// active read, that another child run under the same id is a Conflict, and that a control at any other scope
+    /// that names a child run is rejected and writes nothing.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_18_AgentControls_AnExecutionControl_KeepsItsChildRun_AndNoOtherScopeNamesOne()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesAgentControls(store, out var controls))
+        {
+            return;
+        }
+        var child = Guid.NewGuid();
+        var control = Control(ControlVerb.Disable, "execution", Guid.NewGuid().ToString("D"), ControlScopeKind.Level) with { ChildRunId = child };
+
+        Assert.Equal(ControlApplyResult.Applied, await controls.ApplyControlAsync(control, null, T0));
+        Assert.Equal(ControlApplyResult.Conflict, await controls.ApplyControlAsync(control with { ChildRunId = Guid.NewGuid() }, null, T0));
+
+        Assert.Equal(child, (await controls.GetControlAsync(control.ControlId))!.ChildRunId);
+        Assert.Equal(child, Assert.Single((await controls.ReadControlsAsync()).Active).ChildRunId);
+        foreach (var stray in new[]
+        {
+            Control(ControlVerb.Disable, "execution", Guid.NewGuid().ToString("D")) with { ChildRunId = child },
+            Control(ControlVerb.Disable, "run", Guid.NewGuid().ToString("D"), ControlScopeKind.Level) with { ChildRunId = child },
+        })
+        {
+            await Assert.ThrowsAnyAsync<ArgumentException>(async () => await controls.ApplyControlAsync(stray, null, T0));
+            Assert.Null(await controls.GetControlAsync(stray.ControlId));
+        }
+        Assert.Equal(1, await controls.ReadControlEpochAsync());
+    }
+
+    /// <summary>
     /// Certifies that a lift marks the row lifted with who and when, moves the epoch, enqueues its job, and
     /// drops the row from the active read. A second lift is AlreadyLifted and an unknown id NotFound; neither
     /// moves the epoch or enqueues its job.

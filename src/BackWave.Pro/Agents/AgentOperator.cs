@@ -49,7 +49,8 @@ public sealed class AgentOperator
     /// as drained. A quarantine also holds governance records from the purge until one full retention window
     /// after its release: those of every run in its scope, of the run of an execution, or, at capability scope,
     /// every record of the capability. A control on an execution names the execution's run in its
-    /// <see cref="GovernanceRecordKind.ControlChange"/> records. Applying the same request again changes nothing,
+    /// <see cref="GovernanceRecordKind.ControlChange"/> records, and keeps the child run that the execution's slot
+    /// starts or waits on, so it reaches that child however often a control held the slot. Applying the same request again changes nothing,
     /// also after the execution's job is purged.
     /// </summary>
     /// <param name="request">The control.</param>
@@ -73,9 +74,9 @@ public sealed class AgentOperator
         await AuthorizeAsync(request.Verb, new AgentOperatorRequest.Apply(request), cancellationToken).ConfigureAwait(false);
 
         var now = _clock.GetUtcNow();
-        var (runId, auditHold) = await _controls.GetControlAsync(request.ControlId, cancellationToken).ConfigureAwait(false) is { } stored
-            ? (stored.RunId, stored.AuditHold)
-            : await AuditScopeOfAsync(request, cancellationToken).ConfigureAwait(false);
+        var stored = await _controls.GetControlAsync(request.ControlId, cancellationToken).ConfigureAwait(false);
+        var (runId, auditHold) = stored is not null ? (stored.RunId, stored.AuditHold) : await AuditScopeOfAsync(request, cancellationToken).ConfigureAwait(false);
+        var childRunId = stored is not null ? stored.ChildRunId : await ChildOfAsync(request.Scope, cancellationToken).ConfigureAwait(false);
         var control = new NewControl
         {
             ControlId = request.ControlId,
@@ -88,6 +89,7 @@ public sealed class AgentOperator
             Reason = request.Reason,
             AuditHold = auditHold,
             RunId = request.Scope is { Kind: ControlScopeKind.Level, Key: ControlLevels.Execution } ? runId : null,
+            ChildRunId = childRunId,
         };
         var sweep = AgentControlSweep.First(request, _catalog.Queue, now);
         var applied = await _controls.ApplyControlAsync(control, sweep, now, cancellationToken: cancellationToken).ConfigureAwait(false);
@@ -266,17 +268,7 @@ public sealed class AgentOperator
         }
 
         var slot = JsonSerializer.Deserialize(target.Payload.Span, AgentJson.Default.AgentSlot)!;
-        SlotOutput? parentOutput = null;
-        if (slot.Continues is { } continues)
-        {
-            parentOutput = await AgentSlotRunner.ReadOutputAtAsync((IStateBlobStore)_store, seed, workflowId, continues, cancellationToken).ConfigureAwait(false);
-        }
-        else if (slot.Parent is { } parent && await _store.GetJobAsync(parent, cancellationToken).ConfigureAwait(false) is { } parentJob)
-        {
-            parentOutput = await AgentSlotRunner.ReadOutputAsync(_store, parentJob, cancellationToken).ConfigureAwait(false);
-        }
-        var rerunOf = slot.Reruns is [.., var of] ? (await _store.GetJobAsync(of, cancellationToken).ConfigureAwait(false))?.State : null;
-        var work = AgentRuns.Resolve(executionId, slot, seed, startNode, parentOutput, rerunOf);
+        var work = await WorkOfAsync(executionId, slot, seed, workflowId, startNode, cancellationToken).ConfigureAwait(false);
         var controls = await _controls.ReadControlsAsync(cancellationToken).ConfigureAwait(false);
         var lineage = await AgentSlotRunner.LineageAsync(_store, executionId, slot, target.State, cancellationToken).ConfigureAwait(false);
         var atRequest = AgentControlRules.Decide(
@@ -610,6 +602,44 @@ public sealed class AgentOperator
         }
         var attribute = scope.IndexRow ?? (runId is { } run ? new RunAttribute(ReservedKeys.Run, run.ToString("D")) : null);
         return (runId, attribute is null ? null : new GovernanceHoldScope.Runs(attribute));
+    }
+
+    /// <summary>
+    /// For a control on an execution, the child run the execution's slot starts or waits on, from the run's
+    /// committed slots; null for any other scope, or for a slot that does neither. A run's first slot runs its
+    /// start node and starts no child, so the agent's start node is never read, and the agent need not be
+    /// registered in this host.
+    /// </summary>
+    private async ValueTask<Guid?> ChildOfAsync(AgentControlScope scope, CancellationToken cancellationToken)
+    {
+        if (scope is not { Kind: ControlScopeKind.Level, Key: ControlLevels.Execution }
+            || await _store.GetJobAsync(Guid.Parse(scope.Value), cancellationToken).ConfigureAwait(false) is not
+                { WireName: AgentSlot.WireName, WorkflowId: { } workflowId } job
+            || JsonSerializer.Deserialize(job.Payload.Span, AgentJson.Default.AgentSlot) is not { Parent: not null } slot)
+        {
+            return null;
+        }
+        var seed = JsonSerializer.Deserialize(AgentSlot.RawSeed(job.Payload), AgentJson.Default.AgentSeed)!;
+        var work = await WorkOfAsync(job.JobId, slot, seed, workflowId, startNode: "", cancellationToken).ConfigureAwait(false);
+        return ChildReports.StartedOrAwaited(
+            work, await AgentSlotRunner.LineageAsync(_store, job.JobId, slot, job.State, cancellationToken).ConfigureAwait(false));
+    }
+
+    /// <summary>What slot <paramref name="slotId"/> of <paramref name="seed"/>'s run does, from its parent's committed output.</summary>
+    private async ValueTask<SlotWork> WorkOfAsync(
+        Guid slotId, AgentSlot slot, AgentSeed seed, Guid workflowId, string startNode, CancellationToken cancellationToken)
+    {
+        SlotOutput? parentOutput = null;
+        if (slot.Continues is { } continues)
+        {
+            parentOutput = await AgentSlotRunner.ReadOutputAtAsync((IStateBlobStore)_store, seed, workflowId, continues, cancellationToken).ConfigureAwait(false);
+        }
+        else if (slot.Parent is { } parent && await _store.GetJobAsync(parent, cancellationToken).ConfigureAwait(false) is { } parentJob)
+        {
+            parentOutput = await AgentSlotRunner.ReadOutputAsync(_store, parentJob, cancellationToken).ConfigureAwait(false);
+        }
+        var rerunOf = slot.Reruns is [.., var of] ? (await _store.GetJobAsync(of, cancellationToken).ConfigureAwait(false))?.State : null;
+        return AgentRuns.Resolve(slotId, slot, seed, startNode, parentOutput, rerunOf);
     }
 
     private async ValueTask<bool> IsLiveAsync(Guid runId, CancellationToken cancellationToken)

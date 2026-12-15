@@ -13,7 +13,7 @@ public sealed partial class InMemoryJobStore : IAgentControlStore
         NewControl control, NewJob? job, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(control);
-        if (control.RunId is not null && control is not { ScopeKind: ControlScopeKind.Level, ScopeKey: "execution" })
+        if ((control.RunId ?? control.ChildRunId) is not null && control is not { ScopeKind: ControlScopeKind.Level, ScopeKey: "execution" })
         {
             throw new ArgumentException(
                 $"Control {control.ControlId} names a run, and only a control at the execution level may: its scope is {control.ScopeKey}.",
@@ -263,6 +263,7 @@ public sealed partial class InMemoryJobStore : IAgentControlStore
         Epoch = epoch,
         AuditHold = control.AuditHold,
         RunId = control.RunId,
+        ChildRunId = control.ChildRunId,
     };
 
     private static NewControl Unapplied(ControlRow row) => new()
@@ -277,5 +278,6 @@ public sealed partial class InMemoryJobStore : IAgentControlStore
         Reason = row.Reason,
         AuditHold = row.AuditHold,
         RunId = row.RunId,
+        ChildRunId = row.ChildRunId,
     };
 }

@@ -97,8 +97,9 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
                     {
                         await @operator.CancelJobAsync(slot.JobId, control.Actor, cancellationToken: cancellationToken).ConfigureAwait(false);
                     }
-                    var waitedOn = slots.Where(s => ChildReports.WaitingSlot(s.Member.JobId) == execution);
-                    foreach (var child in await ExistingChildrenAsync(store, standing.Concat(waitedOn).Select(s => s.Lineage), cancellationToken).ConfigureAwait(false))
+                    var started = standing.Select(s => ChildReports.ChildRunId(s.Lineage.Original));
+                    foreach (var child in await ExistingChildrenAsync(store, control.ChildRunId is { } awaited ? started.Append(awaited) : started, cancellationToken)
+                                 .ConfigureAwait(false))
                     {
                         await CancelWithDescendantsAsync(@operator, catalog, logger, child, control.Actor, cancellationToken).ConfigureAwait(false);
                     }
@@ -176,12 +177,11 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
         }
     }
 
-    /// <summary>The child runs that a start slot of one of <paramref name="lineages"/> started and that have a segment the run index finds.</summary>
-    private static async ValueTask<IReadOnlyList<Guid>> ExistingChildrenAsync(
-        IJobStore store, IEnumerable<SlotLineage> lineages, CancellationToken cancellationToken)
+    /// <summary>The runs of <paramref name="candidates"/> that have a segment the run index finds.</summary>
+    private static async ValueTask<IReadOnlyList<Guid>> ExistingChildrenAsync(IJobStore store, IEnumerable<Guid> candidates, CancellationToken cancellationToken)
     {
         var children = new List<Guid>();
-        foreach (var child in lineages.Select(l => ChildReports.ChildRunId(l.Original)).Distinct())
+        foreach (var child in candidates.Distinct())
         {
             if (await RunSegments.ExistsAsync(store, child, cancellationToken).ConfigureAwait(false))
             {
