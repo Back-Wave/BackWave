@@ -106,8 +106,9 @@ public abstract partial class ConformanceSuite
 
     /// <summary>
     /// Certifies that a control on an execution keeps the child run the caller names for it, in the row and in the
-    /// active read, that another child run under the same id is a Conflict, and that a control at any other scope
-    /// that names a child run is rejected and writes nothing.
+    /// active read, that a repeat with the same child run is AlreadyPresent, that another child run or none under
+    /// the same id is a Conflict, and that a control at any other scope that names a child run is rejected and
+    /// writes nothing.
     /// </summary>
     [Fact]
     public async Task Clause_5_18_AgentControls_AnExecutionControl_KeepsItsChildRun_AndNoOtherScopeNamesOne()
@@ -120,11 +121,18 @@ public abstract partial class ConformanceSuite
         var child = Guid.NewGuid();
         var control = Control(ControlVerb.Disable, "execution", Guid.NewGuid().ToString("D"), ControlScopeKind.Level) with { ChildRunId = child };
 
+        var withoutChild = Control(ControlVerb.Disable, "execution", Guid.NewGuid().ToString("D"), ControlScopeKind.Level);
+
         Assert.Equal(ControlApplyResult.Applied, await controls.ApplyControlAsync(control, null, T0));
+        Assert.Equal(ControlApplyResult.Applied, await controls.ApplyControlAsync(withoutChild, null, T0));
+        Assert.Equal(ControlApplyResult.AlreadyPresent, await controls.ApplyControlAsync(control, null, T0));
         Assert.Equal(ControlApplyResult.Conflict, await controls.ApplyControlAsync(control with { ChildRunId = Guid.NewGuid() }, null, T0));
+        Assert.Equal(ControlApplyResult.Conflict, await controls.ApplyControlAsync(control with { ChildRunId = null }, null, T0));
+        Assert.Equal(ControlApplyResult.Conflict, await controls.ApplyControlAsync(withoutChild with { ChildRunId = child }, null, T0));
 
         Assert.Equal(child, (await controls.GetControlAsync(control.ControlId))!.ChildRunId);
-        Assert.Equal(child, Assert.Single((await controls.ReadControlsAsync()).Active).ChildRunId);
+        Assert.Null((await controls.GetControlAsync(withoutChild.ControlId))!.ChildRunId);
+        Assert.Equal(child, Assert.Single((await controls.ReadControlsAsync()).Active, c => c.ControlId == control.ControlId).ChildRunId);
         foreach (var stray in new[]
         {
             Control(ControlVerb.Disable, "execution", Guid.NewGuid().ToString("D")) with { ChildRunId = child },
@@ -134,7 +142,7 @@ public abstract partial class ConformanceSuite
             await Assert.ThrowsAnyAsync<ArgumentException>(async () => await controls.ApplyControlAsync(stray, null, T0));
             Assert.Null(await controls.GetControlAsync(stray.ControlId));
         }
-        Assert.Equal(1, await controls.ReadControlEpochAsync());
+        Assert.Equal(2, await controls.ReadControlEpochAsync());
     }
 
     /// <summary>

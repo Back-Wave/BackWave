@@ -608,7 +608,7 @@ public sealed partial class InMemoryJobStore(
         {
             throw new ArgumentException("A run's attributes hold a null.", nameof(attributes));
         }
-        var owned = RequireRunBudgets(workflow.WorkflowId, budgets);
+        var owned = NewBudget.RunBudgets(workflow.WorkflowId, budgets);
         workflow = workflow.WithDistinctParents();
         var address = Convert.ToHexString(stateAddress.Span);
 

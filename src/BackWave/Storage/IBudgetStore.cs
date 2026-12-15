@@ -199,6 +199,30 @@ public sealed record NewBudget
         }
     }
 
+    /// <summary>Checks a run's own budgets before its start writes anything. Every store checks them the same way.</summary>
+    /// <param name="workflowId">The run's workflow, which each budget must name.</param>
+    /// <param name="budgets">The run's own budgets, or null for none.</param>
+    /// <returns>The budgets.</returns>
+    /// <exception cref="ArgumentException">A budget is null or not valid, names another workflow, or shares its key with another.</exception>
+    internal static NewBudget[] RunBudgets(Guid workflowId, IReadOnlyCollection<NewBudget>? budgets)
+    {
+        NewBudget[] owned = [.. budgets ?? []];
+        foreach (var budget in owned)
+        {
+            ArgumentNullException.ThrowIfNull(budget, nameof(budgets));
+            budget.Validate(nameof(budgets));
+            if (budget.WorkflowId != workflowId)
+            {
+                throw new ArgumentException($"Budget {budget.BudgetKey} of run {workflowId} names workflow {budget.WorkflowId}; a run's own budget names the run.", nameof(budgets));
+            }
+        }
+        if (owned.Select(b => b.BudgetKey).Distinct(StringComparer.Ordinal).Count() != owned.Length)
+        {
+            throw new ArgumentException($"Two budgets of run {workflowId} have one key.", nameof(budgets));
+        }
+        return owned;
+    }
+
     private static bool IsText(string? text, int maxLength)
         => text is { Length: > 0 } && text.Length <= maxLength && text.All(c => c is >= '!' and <= '~');
 }
@@ -229,6 +253,47 @@ public sealed record BudgetReservation
     /// transaction, or null. It names <see cref="JobId"/> as its execution and <see cref="Attempt"/> as its attempt.
     /// </summary>
     public GovernanceRecord? Decision { get; init; }
+
+    /// <summary>
+    /// Throws when the reservation is not valid. Every store checks it the same way, and then checks the decision
+    /// against its own bounds.
+    /// </summary>
+    /// <param name="paramName">The parameter the reservation came in.</param>
+    /// <exception cref="ArgumentException">
+    /// It has no line, a line that is not valid, two lines with one key, lines of two units, or a negative bound,
+    /// or its decision is not an Allow effect decision of the reserving job and attempt with its control epoch.
+    /// </exception>
+    internal void Validate(string paramName)
+    {
+        if (Lines is not { Count: > 0 } lines)
+        {
+            throw new ArgumentException("A reservation draws on at least one budget.", paramName);
+        }
+        foreach (var line in lines)
+        {
+            ArgumentNullException.ThrowIfNull(line, paramName);
+            line.Validate(paramName);
+        }
+        if (lines.Select(l => l.BudgetKey).Distinct(StringComparer.Ordinal).Count() != lines.Count)
+        {
+            throw new ArgumentException("A reservation draws on each budget once; two of its lines have one key.", paramName);
+        }
+        if (lines.Select(l => l.Unit).Distinct(StringComparer.Ordinal).Count() != 1)
+        {
+            throw new ArgumentException("A reservation draws one unit; its lines count more than one.", paramName);
+        }
+        if (Bound < 0)
+        {
+            throw new ArgumentException($"A reservation's bound is 0 or more; got {Bound}.", paramName);
+        }
+        if (Decision is { } decision
+            && (decision is not { Kind: GovernanceRecordKind.EffectDecision, Decision: GovernanceDecision.Allow, ControlEpoch: not null }
+                || decision.ExecutionId != JobId || decision.Attempt != Attempt))
+        {
+            throw new ArgumentException(
+                "A reservation's decision is an Allow effect decision of the reserving job and attempt, with its control epoch.", paramName);
+        }
+    }
 }
 
 /// <summary>What <see cref="IBudgetStore.ReserveAsync"/> did.</summary>

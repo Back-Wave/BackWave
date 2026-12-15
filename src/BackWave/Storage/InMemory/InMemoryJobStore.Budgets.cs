@@ -215,26 +215,6 @@ public sealed partial class InMemoryJobStore : IBudgetStore
 
     private void RemoveBudgetsLocked(Guid workflowId) => _ledger.RemoveWorkflow(workflowId);
 
-    /// <summary>Checks a run's own budgets before its start writes anything.</summary>
-    private static NewBudget[] RequireRunBudgets(Guid workflowId, IReadOnlyCollection<NewBudget>? budgets)
-    {
-        NewBudget[] owned = [.. budgets ?? []];
-        foreach (var budget in owned)
-        {
-            ArgumentNullException.ThrowIfNull(budget, nameof(budgets));
-            budget.Validate(nameof(budgets));
-            if (budget.WorkflowId != workflowId)
-            {
-                throw new ArgumentException($"Budget {budget.BudgetKey} of run {workflowId} names workflow {budget.WorkflowId}; a run's own budget names the run.", nameof(budgets));
-            }
-        }
-        if (owned.Select(b => b.BudgetKey).Distinct(StringComparer.Ordinal).Count() != owned.Length)
-        {
-            throw new ArgumentException($"Two budgets of run {workflowId} have one key.", nameof(budgets));
-        }
-        return owned;
-    }
-
     /// <summary>Creates a started run's own budgets. The caller must hold the gate.</summary>
     private void CreateRunBudgetsLocked(IEnumerable<NewBudget> budgets)
     {
@@ -246,35 +226,9 @@ public sealed partial class InMemoryJobStore : IBudgetStore
 
     private void RequireValid(BudgetReservation reservation)
     {
-        if (reservation.Lines is not { Count: > 0 } lines)
-        {
-            throw new ArgumentException("A reservation draws on at least one budget.", nameof(reservation));
-        }
-        foreach (var line in lines)
-        {
-            ArgumentNullException.ThrowIfNull(line, nameof(reservation));
-            line.Validate(nameof(reservation));
-        }
-        if (lines.Select(l => l.BudgetKey).Distinct(StringComparer.Ordinal).Count() != lines.Count)
-        {
-            throw new ArgumentException("A reservation draws on each budget once; two of its lines have one key.", nameof(reservation));
-        }
-        if (lines.Select(l => l.Unit).Distinct(StringComparer.Ordinal).Count() != 1)
-        {
-            throw new ArgumentException("A reservation draws one unit; its lines count more than one.", nameof(reservation));
-        }
-        if (reservation.Bound < 0)
-        {
-            throw new ArgumentException($"A reservation's bound is 0 or more; got {reservation.Bound}.", nameof(reservation));
-        }
+        reservation.Validate(nameof(reservation));
         if (reservation.Decision is { } decision)
         {
-            if (decision is not { Kind: GovernanceRecordKind.EffectDecision, Decision: GovernanceDecision.Allow, ControlEpoch: not null }
-                || decision.ExecutionId != reservation.JobId || decision.Attempt != reservation.Attempt)
-            {
-                throw new ArgumentException(
-                    "A reservation's decision is an Allow effect decision of the reserving job and attempt, with its control epoch.", nameof(reservation));
-            }
             RequireWritable(decision);
         }
     }

@@ -20,7 +20,7 @@ namespace BackWave.Postgres;
 // lock (pg_advisory_xact_lock) taken by the claim's config-read path and the operator config setters:
 // a row lock on a not-yet-existent queue_limits row locks nothing, so it cannot serialize a claim
 // against the FIRST pause/limit — the advisory key exists before the row does (issue 0193).
-public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDisposable
+public sealed partial class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDisposable
 {
     private readonly NpgsqlDataSource _dataSource;
     private readonly PostgresStoreOptions _options;
@@ -3314,19 +3314,58 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
     // the lock, so its snapshot sees every append that committed before it. In one DELETE, the check uses
     // the snapshot from before the lock wait and deletes a row an append just committed a job into. Each
     // sweep takes at most MaxPurgeBatch rows, and later sweeps take the rest of a backlog.
+    //
+    // An agent run's inbox row comes first, as in every inbox op. It takes the inbox rows of the runs that have an
+    // empty workflow or no workflow at all, skips a workflow whose run's inbox row another transaction holds, and
+    // deletes the inbox rows it took whose run has no workflow left. A run's taken dedupe keys go with the last
+    // workflow that holds its $run row or one of its signals.
+    //
+    // A node on an older schema version deletes an empty segment without its run budgets, its reservations, or its
+    // run's taken keys. So the sweep also purges the budgets and reservations of segments whose workflows row is gone
+    // and that hold a run budget or a closed reservation, as it does for the segments it deletes, and deletes the taken
+    // keys with the inbox row of a run that has nothing left.
     private async Task PruneEmptyWorkflowsAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
     {
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-        var candidates = new List<Guid>();
-        await using (var lockEmpty = Cmd(
-            """
-            SELECT w.workflow_id FROM backwave.workflows w
-            WHERE NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id)
+        var inboxes = new List<Guid>();
+        await using (var lockInboxes = Cmd(
+            $"""
+            SELECT i.run_id FROM backwave.agent_inboxes i
+            WHERE EXISTS (SELECT 1 FROM backwave.workflows w
+                          WHERE w.workflow_id = i.run_id
+                            AND NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id))
+               OR EXISTS (SELECT 1 FROM backwave.agent_run_attributes a
+                          WHERE a.key = '{RunAttribute.RunKey}' AND a.value = i.run_id::text
+                            AND NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = a.workflow_id))
+               OR NOT EXISTS (SELECT 1 FROM backwave.workflows w WHERE w.workflow_id = i.run_id)
+                  AND NOT EXISTS (SELECT 1 FROM backwave.agent_run_attributes a
+                                  WHERE a.key = '{RunAttribute.RunKey}' AND a.value = i.run_id::text)
             LIMIT @max
-            FOR UPDATE SKIP LOCKED
+            FOR NO KEY UPDATE SKIP LOCKED
             """,
             connection, transaction))
         {
+            lockInboxes.Parameters.AddWithValue("max", _options.Bounds.MaxPurgeBatch);
+            await using var reader = await lockInboxes.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                inboxes.Add(reader.GetGuid(0));
+            }
+        }
+        var candidates = new List<Guid>();
+        await using (var lockEmpty = Cmd(
+            $"""
+            SELECT w.workflow_id FROM backwave.workflows w
+            CROSS JOIN LATERAL (SELECT {RunOf("w.workflow_id")} AS run_id) r
+            WHERE NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id)
+              AND (r.run_id = ANY(@inboxes)
+                   OR NOT EXISTS (SELECT 1 FROM backwave.agent_inboxes i WHERE i.run_id = r.run_id))
+            LIMIT @max
+            FOR UPDATE OF w SKIP LOCKED
+            """,
+            connection, transaction))
+        {
+            lockEmpty.Parameters.AddWithValue("inboxes", inboxes.ToArray());
             lockEmpty.Parameters.AddWithValue("max", _options.Bounds.MaxPurgeBatch);
             await using var reader = await lockEmpty.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
@@ -3334,17 +3373,86 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
                 candidates.Add(reader.GetGuid(0));
             }
         }
+        var empty = new List<Guid>();
         if (candidates.Count > 0)
         {
-            await using var prune = Cmd(
+            await using var check = Cmd(
                 """
-                DELETE FROM backwave.workflows w
-                WHERE w.workflow_id = ANY(@ids)
-                  AND NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id)
+                SELECT c.workflow_id FROM unnest(@ids::uuid[]) AS c(workflow_id)
+                WHERE NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = c.workflow_id)
                 """,
                 connection, transaction);
-            prune.Parameters.AddWithValue("ids", candidates.ToArray());
+            check.Parameters.AddWithValue("ids", candidates.ToArray());
+            await using var reader = await check.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                empty.Add(reader.GetGuid(0));
+            }
+        }
+        var orphaned = new List<Guid>();
+        await using (var findOrphaned = Cmd(
+            """
+            SELECT b.workflow_id FROM backwave.agent_budgets b
+            WHERE b.workflow_id IS NOT NULL
+              AND NOT EXISTS (SELECT 1 FROM backwave.workflows w WHERE w.workflow_id = b.workflow_id)
+            UNION
+            SELECT r.workflow_id FROM backwave.agent_budget_reservations r
+            WHERE r.reservation_state <> 0
+              AND NOT EXISTS (SELECT 1 FROM backwave.workflows w WHERE w.workflow_id = r.workflow_id)
+            LIMIT @max
+            """,
+            connection, transaction))
+        {
+            findOrphaned.Parameters.AddWithValue("max", _options.Bounds.MaxPurgeBatch);
+            await using var reader = await findOrphaned.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                orphaned.Add(reader.GetGuid(0));
+            }
+        }
+        if (empty.Count + orphaned.Count > 0)
+        {
+            await PurgeSegmentBudgetsAsync(connection, transaction, [.. empty, .. orphaned], cancellationToken).ConfigureAwait(false);
+        }
+        if (empty.Count > 0)
+        {
+            // The taken keys are checked before the workflows rows go, against the rows of every other workflow.
+            await using var prune = Cmd(
+                $"""
+                DELETE FROM backwave.agent_taken_keys t
+                WHERE t.run_id IN (
+                        SELECT a.value::uuid FROM backwave.agent_run_attributes a
+                        WHERE a.workflow_id = ANY(@ids) AND a.key = '{RunAttribute.RunKey}' AND a.value ~ '{RunIdPattern}'
+                        UNION
+                        SELECT s.run_id FROM backwave.agent_signals s WHERE s.workflow_id = ANY(@ids))
+                  AND NOT EXISTS (SELECT 1 FROM backwave.agent_run_attributes a
+                                  WHERE a.key = '{RunAttribute.RunKey}' AND a.value = t.run_id::text AND a.workflow_id <> ALL(@ids))
+                  AND NOT EXISTS (SELECT 1 FROM backwave.agent_signals s WHERE s.run_id = t.run_id AND s.workflow_id <> ALL(@ids));
+                DELETE FROM backwave.workflows WHERE workflow_id = ANY(@ids)
+                """,
+                connection, transaction);
+            prune.Parameters.AddWithValue("ids", empty.ToArray());
             await prune.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
+        }
+        if (inboxes.Count > 0)
+        {
+            await using var dropInboxes = Cmd(
+                $"""
+                DELETE FROM backwave.agent_taken_keys t
+                WHERE t.run_id = ANY(@inboxes)
+                  AND NOT EXISTS (SELECT 1 FROM backwave.workflows w WHERE w.workflow_id = t.run_id)
+                  AND NOT EXISTS (SELECT 1 FROM backwave.agent_run_attributes a
+                                  WHERE a.key = '{RunAttribute.RunKey}' AND a.value = t.run_id::text)
+                  AND NOT EXISTS (SELECT 1 FROM backwave.agent_signals s WHERE s.run_id = t.run_id);
+                DELETE FROM backwave.agent_inboxes i
+                WHERE i.run_id = ANY(@inboxes)
+                  AND NOT EXISTS (SELECT 1 FROM backwave.workflows w WHERE w.workflow_id = i.run_id)
+                  AND NOT EXISTS (SELECT 1 FROM backwave.agent_run_attributes a
+                                  WHERE a.key = '{RunAttribute.RunKey}' AND a.value = i.run_id::text)
+                """,
+                connection, transaction);
+            dropInboxes.Parameters.AddWithValue("inboxes", inboxes.ToArray());
+            await dropInboxes.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
         }
         await FailpointAsync("workflow-prune", cancellationToken).ConfigureAwait(false);
         await transaction.CommitCountedAsync(cancellationToken).ConfigureAwait(false);
@@ -3634,7 +3742,7 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
         NpgsqlConnection connection, NpgsqlTransaction transaction, string observerId, long cursor,
         int[] states, string? wireName, string? queue, DateTimeOffset now, CancellationToken cancellationToken)
     {
-        if (await AdvanceCommitHorizonAsync(connection, transaction, cancellationToken).ConfigureAwait(false)
+        if (await AdvanceCommitHorizonAsync(connection, transaction, ObserverLogHorizon, cancellationToken).ConfigureAwait(false)
             is not { } horizon)
         {
             return;
@@ -3743,37 +3851,49 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
         }
     }
 
-    private async Task<long?> AdvanceCommitHorizonAsync(
-        NpgsqlConnection connection, NpgsqlTransaction transaction, CancellationToken cancellationToken)
+    private static readonly CommitHorizonLog ObserverLogHorizon = new(
+        "observer_log_horizon", "SELECT COALESCE(MAX(position), 0) FROM backwave.job_transitions", "observer_log_epoch_free");
+
+    // A commit horizon: its one row, the statement that reads the highest visible position of the log it
+    // covers, and the function that probes an epoch's registration locks.
+    private sealed record CommitHorizonLog(string Row, string MaxPosition, string EpochFree)
     {
         // Every part of one statement reads the snapshot taken when it starts, so P is fixed before a probe
         // runs. The probes sit above the locked row, so they run on its epoch, after the lock.
+        public string Step { get; } =
+            $"""
+            WITH locked AS (
+                SELECT epoch, candidate_pos, horizon_pos FROM backwave.{Row}
+                WHERE id = 1
+                FOR UPDATE SKIP LOCKED)
+            SELECT h.horizon_pos, l.epoch, l.candidate_pos, l.horizon_pos,
+                   ({MaxPosition}),
+                   CASE WHEN l.epoch IS NOT NULL THEN backwave.{EpochFree}(1 - l.epoch) END,
+                   CASE WHEN l.epoch IS NOT NULL THEN backwave.{EpochFree}(l.epoch) END
+            FROM backwave.{Row} h
+            LEFT JOIN locked l ON true
+            WHERE h.id = 1
+            """;
+
+        public string Write { get; } =
+            $"UPDATE backwave.{Row} SET epoch = @epoch, candidate_pos = @candidate, horizon_pos = @horizon WHERE id = 1";
+    }
+
+    private async Task<long?> AdvanceCommitHorizonAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, CommitHorizonLog log, CancellationToken cancellationToken)
+    {
         CommitHorizon state;
         long maxPosition;
         bool previousFree;
         bool currentFree;
-        await using (var step = Cmd(
-            """
-            WITH locked AS (
-                SELECT epoch, candidate_pos, horizon_pos FROM backwave.observer_log_horizon
-                WHERE id = 1
-                FOR UPDATE SKIP LOCKED)
-            SELECT h.horizon_pos, l.epoch, l.candidate_pos, l.horizon_pos,
-                   (SELECT COALESCE(MAX(position), 0) FROM backwave.job_transitions),
-                   CASE WHEN l.epoch IS NOT NULL THEN backwave.observer_log_epoch_free(1 - l.epoch) END,
-                   CASE WHEN l.epoch IS NOT NULL THEN backwave.observer_log_epoch_free(l.epoch) END
-            FROM backwave.observer_log_horizon h
-            LEFT JOIN locked l ON true
-            WHERE h.id = 1
-            """,
-            connection, transaction))
+        await using (var step = Cmd(log.Step, connection, transaction))
         {
             await using var reader = await step.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
             if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
                 Invariant.Degrade(
                     _logger, InvariantTrigger.GuaranteedRowAbsent,
-                    "The Commit Horizon row is missing; the schema migration seeds it and nothing deletes it.");
+                    $"The commit horizon row of {log.Row} is missing; the schema migration seeds it and nothing deletes it.");
                 return null;
             }
             if (reader.IsDBNull(1))
@@ -3790,10 +3910,7 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
         var next = state.Advance(maxPosition, previousFree, currentFree);
         if (next != state)
         {
-            await using var write = Cmd(
-                "UPDATE backwave.observer_log_horizon " +
-                "SET epoch = @epoch, candidate_pos = @candidate, horizon_pos = @horizon WHERE id = 1",
-                connection, transaction);
+            await using var write = Cmd(log.Write, connection, transaction);
             write.Parameters.AddWithValue("epoch", (short)next.Epoch);
             write.Parameters.AddWithValue("candidate", (object?)next.Candidate ?? DBNull.Value);
             write.Parameters.AddWithValue("horizon", next.Horizon);
