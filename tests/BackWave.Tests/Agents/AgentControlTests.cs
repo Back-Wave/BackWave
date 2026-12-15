@@ -624,7 +624,9 @@ public sealed class AgentControlTests
         var runId = await host.Agents.StartAsync<TickerAgent, TickState>(new TickState(0, 2));
         var slot = Assert.Single(await host.SlotsAsync(runId), s => !s.State.IsTerminal());
 
-        await new BackWaveOperator(host.Harness.Store, host.Harness.Client.Clock).CancelJobAsync(slot.JobId, "mallory");
+        Assert.Equal(
+            CancelResult.Refused,
+            await new BackWaveOperator(host.Harness.Store, host.Harness.Client.Clock).CancelJobAsync(slot.JobId, "mallory"));
 
         Assert.Equal(JobState.Scheduled, (await host.Harness.Store.GetJobAsync(slot.JobId))!.State);
         Assert.Empty(await host.Harness.Store.ListAuditRecordsAsync(slot.JobId.ToString()));
@@ -640,7 +642,9 @@ public sealed class AgentControlTests
         await host.Harness.RunDueAsync();
         var delayed = Assert.Single(await host.SlotsAsync(runId), s => !s.State.IsTerminal());
 
-        await new BackWaveOperator(host.Harness.Store, host.Harness.Client.Clock).RescheduleAsync(delayed.JobId, host.Harness.Now.AddDays(1), "mallory");
+        Assert.Equal(
+            RescheduleResult.Refused,
+            await new BackWaveOperator(host.Harness.Store, host.Harness.Client.Clock).RescheduleAsync(delayed.JobId, host.Harness.Now.AddDays(1), "mallory"));
 
         Assert.Equal(delayed.DueTime, (await host.Harness.Store.GetJobAsync(delayed.JobId))!.DueTime);
         Assert.Empty(await host.Harness.Store.ListAuditRecordsAsync(delayed.JobId.ToString()));

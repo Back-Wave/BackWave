@@ -73,8 +73,8 @@ public sealed class PostgresAgentApprovalTests
         var waiting = (await host.Agents.GetRunAsync(runId))!.Wait!;
         var @operator = new BackWaveOperator(host.Store, host);
 
-        await @operator.CancelJobAsync(waiting.ExecutionId!.Value, "mallory");
-        await @operator.RescheduleAsync(waiting.ExecutionId.Value, host.GetUtcNow(), "mallory");
+        Assert.Equal(CancelResult.Refused, await @operator.CancelJobAsync(waiting.ExecutionId!.Value, "mallory"));
+        Assert.Equal(RescheduleResult.Refused, await @operator.RescheduleAsync(waiting.ExecutionId.Value, host.GetUtcNow(), "mallory"));
         await host.AdvanceAsync(TimeSpan.FromSeconds(10));
 
         var run = (await host.Agents.GetRunAsync(runId))!;

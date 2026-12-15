@@ -1205,6 +1205,12 @@ public enum CancelResult
 
     /// <summary>The job was absent or already terminal, so it could not be cancelled; nothing changed.</summary>
     NotCancellable,
+
+    /// <summary>
+    /// The job belongs to a run that the store indexes, such as a BackWave Agents run, which only a Cancel control
+    /// ends; nothing changed and nothing was recorded.
+    /// </summary>
+    Refused,
 }
 
 /// <summary>The outcome of an operator requeue.</summary>
@@ -1231,6 +1237,12 @@ public enum RescheduleResult
 
     /// <summary>The job was absent, running, or terminal, so its due time cannot move; nothing changed.</summary>
     NotReschedulable,
+
+    /// <summary>
+    /// The job belongs to a run that the store indexes, such as a BackWave Agents run, whose due times follow its
+    /// delays and controls; nothing changed and nothing was recorded.
+    /// </summary>
+    Refused,
 }
 
 /// <summary>The outcome of triggering a recurring schedule immediately.</summary>

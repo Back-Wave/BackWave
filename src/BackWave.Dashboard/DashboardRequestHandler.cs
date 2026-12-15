@@ -732,12 +732,18 @@ internal static class DashboardRequestHandler
         var requeueRefusal = context.Request.Query.ContainsKey(RequeueRefusedKey)
             ? await Operator(context).RequeueRefusalAsync(job.WireName, job.WorkflowId, context.RequestAborted).ConfigureAwait(false)
             : null;
+        // A job of a run offers no Cancel: the page says why, and a POST is refused the same way.
+        var cancelRefusal = actions.CanCancel && !DashboardGlossary.IsTerminal(job.State)
+                            && await Operator(context).IsOfRunAsync(job.WorkflowId, context.RequestAborted).ConfigureAwait(false)
+            ? BackWaveOperator.RunCancelRefusal
+            : null;
         var html = await DashboardRenderer.RenderDocumentAsync<JobDetail>(context, new Dictionary<string, object?>
         {
             ["BasePath"] = basePath,
             ["Job"] = job,
             ["Actions"] = actions,
             ["RequeueRefusal"] = requeueRefusal,
+            ["CancelRefusal"] = cancelRefusal,
             ["GatingParents"] = gatingParents,
             ["History"] = history,
             ["HistoryDisabled"] = historyDisabled,

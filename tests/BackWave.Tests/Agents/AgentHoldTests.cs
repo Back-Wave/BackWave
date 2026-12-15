@@ -339,7 +339,7 @@ public sealed class AgentHoldTests
         var before = await host.SlotsAsync(runId);
         var held = before.Single(s => !s.State.IsTerminal());
 
-        await new BackWaveOperator(host.Harness.Store, host.Harness.Client.Clock).RescheduleAsync(held.JobId, host.Harness.Now, "someone");
+        await host.Harness.Store.RescheduleAsync(held.JobId, host.Harness.Now, "someone", host.Harness.Now);
         await host.DrainAsync();
 
         var after = await host.SlotsAsync(runId);
@@ -547,11 +547,10 @@ public sealed class AgentHoldTests
         await host.DrainAsync();
         Assert.Equal(["tick 0"], host.Log.Notes);
 
-        var @operator = new BackWaveOperator(host.Harness.Store, host.Harness.Client.Clock);
         for (var wake = 0; wake < 2; wake++)
         {
             var held = (await host.SlotsAsync(runId)).Single(s => !s.State.IsTerminal());
-            await @operator.RescheduleAsync(held.JobId, host.Harness.Now, "someone");
+            await host.Harness.Store.RescheduleAsync(held.JobId, host.Harness.Now, "someone", host.Harness.Now);
             await host.DrainAsync();
         }
 

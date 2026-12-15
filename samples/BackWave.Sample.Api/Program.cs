@@ -817,7 +817,7 @@ app.MapPost("/tx/reschedule", async (IServiceProvider sp, BackWaveOperator op, G
     // The new due time rides on the EF transaction: it commits or rolls back atomically with the row.
     var result = await op.RescheduleAsync(jobId, dueTime, actor, db);
 
-    if (fail || result == RescheduleResult.NotReschedulable)
+    if (fail || result != RescheduleResult.Rescheduled)
     {
         await transaction.RollbackAsync();
         return Results.Ok(new

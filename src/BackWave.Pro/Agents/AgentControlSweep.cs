@@ -102,7 +102,7 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
                         .ToList();
                     foreach (var (slot, _) in standing.Where(s => !s.Member.State.IsTerminal()))
                     {
-                        await @operator.CancelJobAsync(slot.JobId, control.Actor, cancellationToken: cancellationToken).ConfigureAwait(false);
+                        await store.CancelJobAsync(slot.JobId, control.Actor, clock.GetUtcNow(), cancellationToken).ConfigureAwait(false);
                     }
                     var started = standing.Select(s => ChildReports.ChildRunId(s.Lineage.Original));
                     foreach (var child in await ExistingChildrenAsync(store, control.ChildRunId is { } awaited ? started.Append(awaited) : started, cancellationToken)
@@ -210,7 +210,7 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
             foreach (var hold in page)
             {
                 var now = @operator.Clock.GetUtcNow();
-                await @operator.RescheduleAsync(hold.SuccessorJobId, now, actor, now: now, cancellationToken: cancellationToken).ConfigureAwait(false);
+                await @operator.Store.RescheduleAsync(hold.SuccessorJobId, now, actor, now, cancellationToken: cancellationToken).ConfigureAwait(false);
             }
             after = page[^1].DecidingSlotId;
         }
