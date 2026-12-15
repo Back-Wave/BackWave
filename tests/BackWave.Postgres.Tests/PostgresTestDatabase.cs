@@ -10,9 +10,15 @@ namespace BackWave.Postgres.Tests;
 /// </summary>
 public static class PostgresTestDatabase
 {
-    public static readonly string ConnectionString =
+    // Tests construct stores and never dispose them, so every pool closes its idle connections after a second.
+    // Otherwise each lingers for Npgsql's default five minutes, and a long suite trips max_connections (53300).
+    public static readonly string ConnectionString = new NpgsqlConnectionStringBuilder(
         Environment.GetEnvironmentVariable("BACKWAVE_POSTGRES_DSN")
-        ?? "Host=localhost;Port=5499;Username=backwave;Password=backwave;Database=backwave_test";
+        ?? "Host=localhost;Port=5499;Username=backwave;Password=backwave;Database=backwave_test")
+    {
+        ConnectionIdleLifetime = 1,
+        ConnectionPruningInterval = 1,
+    }.ConnectionString;
 
     private static readonly SemaphoreSlim Gate = new(1, 1);
     private static bool _migrated;
@@ -55,14 +61,9 @@ public static class PostgresTestDatabase
             Gate.Release();
         }
 
-        // Each test constructs a store but never disposes it, so its NpgsqlDataSource pool lingers.
-        // Bound the pool and prune idle connections quickly so a long suite never trips Postgres's
-        // max_connections (53300: too many clients) — purely a test-harness concern.
         var bounded = new NpgsqlConnectionStringBuilder(ConnectionString)
         {
             MaxPoolSize = 4,
-            ConnectionIdleLifetime = 1,
-            ConnectionPruningInterval = 1,
             ApplicationName = applicationName,
         }.ConnectionString;
 
