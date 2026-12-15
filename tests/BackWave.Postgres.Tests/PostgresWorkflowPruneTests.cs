@@ -50,4 +50,25 @@ public sealed class PostgresWorkflowPruneTests
         }
         Assert.Equal([3, 1, 0], remaining);
     }
+
+    [Fact]
+    public async Task A_purge_pass_that_deletes_some_members_keeps_the_edges_of_the_deleted_ones()
+    {
+        var store = await PostgresTestDatabase.CreateFreshStoreAsync();
+        var workflowId = Guid.NewGuid();
+        var root = new NewJob(Guid.NewGuid(), "prune-test", "{}"u8.ToArray(), "prune-edges", T0);
+        var leaf = new NewJob(Guid.NewGuid(), "prune-test", "{}"u8.ToArray(), "prune-edges", T0) { Parents = [root.JobId] };
+        await store.EnqueueWorkflowAsync(new WorkflowDefinition { WorkflowId = workflowId, Members = [root, leaf] }, T0);
+        foreach (var _ in new[] { root, leaf })
+        {
+            var claimed = Assert.Single(await store.ClaimAsync(new ClaimRequest("w1", ["prune-edges"], 1, TimeSpan.FromMinutes(5), T0)));
+            await store.ReportOutcomeAsync(claimed.JobId, "w1", claimed.Attempt, new JobOutcome.Success(), T0);
+        }
+
+        Assert.Equal(1, await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0, maxJobs: 1));
+
+        var graph = await store.GetWorkflowAsync(workflowId);
+        Assert.Equal([leaf.JobId], graph!.Members.Select(m => m.JobId));
+        Assert.Equal([new WorkflowEdge(root.JobId, leaf.JobId)], graph.Edges);
+    }
 }
