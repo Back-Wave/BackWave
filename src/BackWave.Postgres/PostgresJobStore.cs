@@ -3321,8 +3321,9 @@ public sealed partial class PostgresJobStore : IJobStore, IWakeUpHintSource, IAs
     // workflow that holds its $run row or one of its signals.
     //
     // A node on an older schema version deletes an empty segment without its run budgets, its reservations, or its
-    // run's taken keys. So the sweep also purges the budgets of segments whose workflows row is gone, as it does for
-    // the segments it deletes, and deletes the taken keys with the inbox row of a run that has nothing left.
+    // run's taken keys. So the sweep also purges the budgets and reservations of segments whose workflows row is gone
+    // and that hold a run budget or a closed reservation, as it does for the segments it deletes, and deletes the taken
+    // keys with the inbox row of a run that has nothing left.
     private async Task PruneEmptyWorkflowsAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
     {
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
@@ -3391,9 +3392,13 @@ public sealed partial class PostgresJobStore : IJobStore, IWakeUpHintSource, IAs
         var orphaned = new List<Guid>();
         await using (var findOrphaned = Cmd(
             """
-            SELECT DISTINCT b.workflow_id FROM backwave.agent_budgets b
+            SELECT b.workflow_id FROM backwave.agent_budgets b
             WHERE b.workflow_id IS NOT NULL
               AND NOT EXISTS (SELECT 1 FROM backwave.workflows w WHERE w.workflow_id = b.workflow_id)
+            UNION
+            SELECT r.workflow_id FROM backwave.agent_budget_reservations r
+            WHERE r.reservation_state <> 0
+              AND NOT EXISTS (SELECT 1 FROM backwave.workflows w WHERE w.workflow_id = r.workflow_id)
             LIMIT @max
             """,
             connection, transaction))
