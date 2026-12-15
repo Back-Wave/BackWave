@@ -11,7 +11,7 @@ namespace BackWave.Pro.Agents;
 /// execution or every in-flight execution of a run, list the active controls, explain what holds a run, ask
 /// whether a drained scope is empty, read the governance audit trail, and list and remove its exporters. Every
 /// apply and lift writes a <see cref="GovernanceRecordKind.ControlChange"/> record. Get it with
-/// <c>operator.Agents(services)</c>. Every call first asks the gate that <see cref="AgentsBuilder.Controls"/> sets for it, and a call whose gate is not
+/// <c>operator.Agents(services)</c> or from DI. Every call first asks the gate that <see cref="AgentsBuilder.Controls"/> sets for it, and a call whose gate is not
 /// set is denied.
 /// <para>
 /// What each verb does to a run in its scope: a cancel ends it. A quarantine freezes it and a disable pauses
