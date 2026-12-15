@@ -59,7 +59,7 @@ public sealed class AgentWaitingExecutionTests
         var rows = new TheoryData<WaitPath, ControlVerb>();
         foreach (var path in Enum.GetValues<WaitPath>())
         {
-            foreach (var verb in new[] { ControlVerb.Cancel, ControlVerb.Disable, ControlVerb.Quarantine, ControlVerb.Revoke })
+            foreach (var verb in new[] { ControlVerb.Cancel, ControlVerb.Disable, ControlVerb.Drain, ControlVerb.Quarantine, ControlVerb.Revoke })
             {
                 rows.Add(path, verb);
             }
@@ -99,6 +99,9 @@ public sealed class AgentWaitingExecutionTests
                 break;
             case ControlVerb.Disable:
                 Assert.Equal((AgentRunStatus.Waiting, AgentWaitReason.Paused), (run.Status, run.Wait?.Reason));
+                break;
+            case ControlVerb.Drain:
+                Assert.Equal(AgentRunStatus.Drained, run.Status);
                 break;
             case ControlVerb.Quarantine:
                 Assert.Equal((AgentRunStatus.Waiting, AgentWaitReason.Quarantined), (run.Status, run.Wait?.Reason));
@@ -285,13 +288,12 @@ public sealed class AgentWaitingExecutionTests
         await host.Harness.RunDueAsync();
         var disable = await ApplyAsync(host, ControlVerb.Disable, runId);
         host.Gate.Release.SetResult();
-        for (var tries = 0; (await host.SlotsAsync(runId)).Count < 2; tries++)
+        for (var tries = 0; (await RunAsync(host, runId)).Wait?.Reason != AgentWaitReason.Paused; tries++)
         {
-            Assert.True(tries < 500, "The delaying node never appended its successor.");
+            Assert.True(tries < 500, "The run never paused before the delay's release.");
+            await host.Harness.RunDueAsync();
             await Task.Delay(10);
         }
-        await host.Harness.RunDueAsync();
-        Assert.Equal(AgentWaitReason.Paused, (await RunAsync(host, runId)).Wait?.Reason);
         await host.Operator.EndControlAsync(disable, "alice");
         await host.Harness.RunDueAsync();
         var delayed = await RunAsync(host, runId);
