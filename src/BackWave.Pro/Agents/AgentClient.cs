@@ -112,7 +112,9 @@ public interface IAgentClient
     /// <summary>
     /// Approves the governed effect that a run waits on, by the action hash that <see cref="AgentRun.Wait"/> shows
     /// in <see cref="AgentWait.Approval"/>. The hash binds the approval to that one action: its effect, its exact
-    /// parameters, and the node execution that proposed it. The approver is checked first by
+    /// parameters, and the node execution that proposed it. Read the hash with <see cref="GetRunAsync"/> before you
+    /// approve: there is no approval without it by design, so an approver never approves an action they did not
+    /// see. The approver is checked first by
     /// <see cref="GovernanceBuilder.CheckApprover"/>, or, when none is set, by <see cref="AgentsBuilder.CheckSignal"/>.
     /// With neither set, every approver is accepted, and the decision that uses the approval records that no
     /// check vetted the approver. The run takes the answers in the order they come, at once. The policies run
@@ -311,7 +313,7 @@ public enum AgentWaitReason
 
     /// <summary>
     /// A quarantine control froze the run before its next node. Only <see cref="AgentOperator.ReleaseQuarantineAsync"/>
-    /// resumes it. Signals posted meanwhile wait in its inbox, in order.
+    /// or <see cref="AgentOperator.EndControlAsync"/> resumes it. Signals posted meanwhile wait in its inbox, in order.
     /// </summary>
     Quarantined,
 

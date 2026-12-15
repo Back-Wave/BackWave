@@ -142,7 +142,8 @@ public sealed class AgentOperator
     /// every run it froze to now, so each run resumes once, also when this process stops after the release.
     /// Each run then takes the signals posted meanwhile, in order, while they have not expired
     /// (<see cref="AgentsBuilder.SignalRetention"/>). A run that froze while the release committed resumes
-    /// itself. Releasing a quarantine that is already released changes nothing. Only this call ends a quarantine.
+    /// itself. Releasing a quarantine that is already released changes nothing. Only this call, or
+    /// <see cref="EndControlAsync"/>, ends a quarantine.
     /// If the resume sweep, an <c>agent-control-sweep</c> job, dead-letters, requeue it with
     /// <see cref="BackWaveOperator.RequeueAsync"/>.
     /// </summary>
@@ -176,6 +177,26 @@ public sealed class AgentOperator
         AgentControlSnapshot.For(_controls).Invalidate(await _controls.ReadControlEpochAsync(cancellationToken).ConfigureAwait(false));
         return released;
     }
+
+    /// <summary>
+    /// Ends a control by the verb it has, so the caller need not know it: releases a quarantine as
+    /// <see cref="ReleaseQuarantineAsync"/> does, and lifts a disable, a drain, or a cancel as
+    /// <see cref="LiftControlAsync"/> does. Each asks the gate its own call asks, so ending a quarantine still
+    /// needs <see cref="AgentControlGates.AuthorizeRelease"/>.
+    /// </summary>
+    /// <param name="controlId">The control to end.</param>
+    /// <param name="actor">Who ends it.</param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>Whether the control was ended, had already ended, or does not exist.</returns>
+    /// <exception cref="UnauthorizedAccessException">
+    /// The gate for the control's verb, or <see cref="AgentControlGates.AuthorizeRelease"/> for a quarantine, denied
+    /// the request or is not set. For an unknown id, the view gate decides.
+    /// </exception>
+    /// <exception cref="InvalidOperationException">The control is a revoke, which never ends.</exception>
+    public async ValueTask<ControlLiftResult> EndControlAsync(Guid controlId, string actor, CancellationToken cancellationToken = default)
+        => (await _controls.GetControlAsync(controlId, cancellationToken).ConfigureAwait(false))?.Verb == ControlVerb.Quarantine
+            ? await ReleaseQuarantineAsync(controlId, actor, cancellationToken).ConfigureAwait(false)
+            : await LiftControlAsync(controlId, actor, cancellationToken).ConfigureAwait(false);
 
     /// <summary>
     /// Reruns one node execution: records the request, appends the execution's rerun slot, which waits for it to

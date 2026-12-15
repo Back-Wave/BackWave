@@ -353,6 +353,42 @@ public sealed class AgentHoldTests
         Assert.Equal(ThreeTicks, host.Log.Notes);
     }
 
+    [Theory]
+    [InlineData(ControlVerb.Disable)]
+    [InlineData(ControlVerb.Quarantine)]
+    public async Task EndControl_EndsADisableOrAQuarantine_WithoutTheCallerNamingTheVerb_AndTheRunResumes(ControlVerb verb)
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<TickerAgent, TickState>(new TickState(0, 2));
+        await host.Harness.RunDueAsync();
+        var control = await host.Operator.ApplyControlAsync(Control(verb, AgentControlScope.Run(runId)));
+        await host.DrainAsync();
+        Assert.Equal(AgentRunStatus.Waiting, (await host.Agents.GetRunAsync(runId))!.Status);
+
+        Assert.Equal(ControlLiftResult.Lifted, await host.Operator.EndControlAsync(control.ControlId, "carol"));
+        Assert.Equal(ControlLiftResult.AlreadyLifted, await host.Operator.EndControlAsync(control.ControlId, "carol"));
+        Assert.Equal(ControlLiftResult.NotFound, await host.Operator.EndControlAsync(Guid.NewGuid(), "carol"));
+        await host.DrainAsync();
+
+        Assert.Equal(AgentRunStatus.Completed, (await host.Agents.GetRunAsync(runId))!.Status);
+    }
+
+    [Fact]
+    public async Task EndControl_OfAQuarantine_AsksTheReleaseGate_AndOfARevoke_Throws()
+    {
+        var host = new AgentTestHost(gates: g =>
+        {
+            AgentTestHost.AllowEverything(g);
+            g.AuthorizeRelease = (_, _) => ValueTask.FromResult(false);
+        });
+        var runId = await host.Agents.StartAsync<TickerAgent, TickState>(new TickState(0, 2));
+        var quarantine = await host.Operator.ApplyControlAsync(Control(ControlVerb.Quarantine, AgentControlScope.Run(runId)));
+        var revoke = await host.Operator.ApplyControlAsync(Control(ControlVerb.Revoke, AgentControlScope.Run(runId)));
+
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => host.Operator.EndControlAsync(quarantine.ControlId, "carol").AsTask());
+        await Assert.ThrowsAsync<InvalidOperationException>(() => host.Operator.EndControlAsync(revoke.ControlId, "carol").AsTask());
+    }
+
     [Fact]
     public async Task AQuarantinedWaitingRun_HoldsAPostedSignal_AndTakesItAfterTheRelease()
     {
