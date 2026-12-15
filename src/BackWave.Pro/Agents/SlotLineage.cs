@@ -7,9 +7,10 @@ namespace BackWave.Pro.Agents;
 /// The slot, the slot it continues from, and each slot before that one that only passed the run through
 /// (<see cref="AgentRuns.PassesThrough"/>) or appended a fan-out's branches and join; for each of them, every execution it reruns and every held slot whose
 /// work it resumes. A governed step continues from the slot that proposed its effect. A delay or a signal wait
-/// ends it: what the slot continues past one is in <paramref name="AfterAWait"/>.
+/// ends it: what the slot continues past one is in <paramref name="AfterAWait"/>. A signal wait that holds again on the
+/// same key is still the one wait, so each slot that held it again is in the set.
 /// </param>
-/// <param name="AfterAWait">The executions the walk reaches only past a slot that released a delay or held a signal wait.</param>
+/// <param name="AfterAWait">The executions the walk reaches only past a slot that released a delay or first held a signal wait.</param>
 /// <param name="Resumes">The slot itself and, while its parent held the run before doing its work, that parent, nearest first.</param>
 internal sealed record SlotLineage(IReadOnlySet<Guid> Executions, IReadOnlySet<Guid> AfterAWait, IReadOnlyList<(Guid Id, AgentSlot Slot)> Resumes)
 {
@@ -68,7 +69,7 @@ internal sealed record SlotLineage(IReadOnlySet<Guid> Executions, IReadOnlySet<G
             {
                 break;
             }
-            if (reach == Reach.Continued && output is SlotOutput.Released or SlotOutput.Held)
+            if (reach == Reach.Continued && (output is SlotOutput.Released || (output is SlotOutput.Held h && !(parent.Output is SlotOutput.Held p && p.WaitKey == h.WaitKey))))
             {
                 reached = afterAWait;
             }
