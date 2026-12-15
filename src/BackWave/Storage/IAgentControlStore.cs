@@ -79,9 +79,10 @@ public interface IAgentControlStore
     /// <summary>
     /// Moves job <paramref name="jobId"/> to <paramref name="now"/>, as <see cref="IJobStore.RescheduleAsync"/> does,
     /// with the audit record naming <paramref name="actor"/>, but only while control <paramref name="controlId"/> is
-    /// active, in one transaction. The check and the move are one write against the lift: a lift that commits first,
-    /// or is in flight when the wake checks, leaves the job as it is, and a lift that starts after the check commits
-    /// after the move. The sweep of a drain wakes the waiting slots of the runs it covers through this call, so a
+    /// active, in one transaction. The check and the move are one write against the lift: a lift that commits first
+    /// leaves the job as it is, and a lift that commits after the check takes effect after the move. A store can make
+    /// a lift in flight wait for the check, or order the check first. The call takes no caller transaction, because
+    /// the check and the move must commit as one write of their own. The sweep of a drain wakes the waiting slots of the runs it covers through this call, so a
     /// sweep that pauses past the drain's lift wakes no slot that holds or waits after it.
     /// </summary>
     /// <param name="controlId">The control the wake serves.</param>
