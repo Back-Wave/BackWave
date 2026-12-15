@@ -150,6 +150,33 @@ public sealed class WriteToolsTests
     }
 
     [Fact]
+    public async Task CancelJob_OfAJobWhoseTypeRefusesIt_IsRefused_AndChangesNothing()
+    {
+        var registry = new JobRegistry(
+        [
+            new JobRegistration
+            {
+                WireName = "test-job",
+                JobType = typeof(object),
+                Queue = "critical",
+                Deserialize = _ => new object(),
+                Serialize = _ => [],
+                Execute = (_, _, _, _) => Task.CompletedTask,
+                CancelRefusal = "Lift the control instead.",
+            },
+        ]);
+        await using var server = await McpTestServer.StartAsync(GrantAllWrites, registry: registry);
+        var jobId = await server.SeedJobAsync("critical");
+
+        var result = await server.Client.CallToolAsync("cancel_job", new { job_id = jobId.ToString() });
+
+        Assert.False(result.IsError);
+        Assert.Equal("Refused", result.StructuredContent!.Value.GetProperty("status").GetString());
+        Assert.Equal(JobState.Scheduled, (await server.Store.GetJobAsync(jobId))!.State);
+        Assert.Empty(await server.Store.ListAuditRecordsAsync(jobId.ToString()));
+    }
+
+    [Fact]
     public async Task RequeueJob_SaysOnlyARequeueThatHappensIsRecorded()
     {
         await using var server = await McpTestServer.StartAsync(GrantAllWrites);

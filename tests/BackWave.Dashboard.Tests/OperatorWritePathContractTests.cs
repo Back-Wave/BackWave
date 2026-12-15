@@ -372,6 +372,48 @@ public sealed class OperatorWritePathContractTests
     }
 
     [Fact]
+    public async Task Cancel_OfAJobWhoseTypeRefusesIt_OffersNoControl_AndAPostShowsWhy_LeavingItUnchanged()
+    {
+        const string Refusal = "Lift the control instead.";
+        var registry = new JobRegistry(
+        [
+            new JobRegistration
+            {
+                WireName = "agent-control-sweep",
+                JobType = typeof(object),
+                Queue = "default",
+                Deserialize = _ => new object(),
+                Serialize = _ => [],
+                Execute = (_, _, _, _) => Task.CompletedTask,
+                CancelRefusal = Refusal,
+            },
+        ]);
+        var (app, store, http) = await StartAsync(new BackWaveDashboardOptions { AuthorizeCancel = _ => ValueTask.FromResult(true) }, registry);
+        await using (app)
+        {
+            var cancellable = Job("send-email");
+            var sweep = Job("agent-control-sweep");
+            await store.EnqueueAsync(cancellable, T0);
+            await store.EnqueueAsync(sweep, T0);
+
+            var list = await http.GetStringAsync("/backwave/jobs");
+            Assert.Contains($"/backwave/jobs/{cancellable.JobId}/cancel", list);
+            Assert.DoesNotContain($"/backwave/jobs/{sweep.JobId}/cancel", list);
+            var page = await http.GetStringAsync($"/backwave/jobs/{sweep.JobId}");
+            Assert.DoesNotContain($"/backwave/jobs/{sweep.JobId}/cancel", page);
+            Assert.Contains("Cancel refused.", page);
+            Assert.Contains(Refusal, page);
+
+            var (cookie, token) = await AntiforgeryAsync(http, "/backwave/jobs");
+            var resp = await PostActionAsync(http, $"/backwave/jobs/{sweep.JobId}/cancel", cookie, token);
+
+            Assert.Equal(HttpStatusCode.SeeOther, resp.StatusCode);
+            Assert.Equal(JobState.Scheduled, (await new BackWaveMonitor(store).GetJobAsync(sweep.JobId))!.State);
+            Assert.Empty(await store.ListAuditRecordsAsync(sweep.JobId.ToString()));
+        }
+    }
+
+    [Fact]
     public async Task Requeue_OnMissingOrIneligibleJob_Is303NoOp_NeverA500()
     {
         var (app, store, http) = await StartAsync(new BackWaveDashboardOptions
