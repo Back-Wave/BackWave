@@ -356,12 +356,12 @@ internal sealed class AgentsStartupCheck(IJobStore store, AgentCatalog catalog) 
                 $"The store keeps each audit exporter's cursor under its id, and '{tooLongId}' is longer than the " +
                 $"{maxText} characters {store.GetType().Name} allows. Shorten it, or raise the store's MaxGovernanceTextLength.");
         }
-        const int maxBranches = NodeResult<object>.FanOut.MaxBranches;
-        return store.Bounds.MaxParentsPerJob >= maxBranches
+        const int joinParents = NodeResult<object>.FanOut.MaxBranches + 1;
+        return store.Bounds.MaxParentsPerJob >= joinParents
             ? Task.CompletedTask
             : throw new InvalidOperationException(
-                $"BackWave Agents gates a fan-out's join on up to {maxBranches} branches, and {store.GetType().Name} allows " +
-                $"{store.Bounds.MaxParentsPerJob} parents per job. Set its MaxParentsPerJob to {maxBranches} or more.");
+                $"BackWave Agents gates a fan-out's join on its fork and up to {NodeResult<object>.FanOut.MaxBranches} branches, and " +
+                $"{store.GetType().Name} allows {store.Bounds.MaxParentsPerJob} parents per job. Set its MaxParentsPerJob to {joinParents} or more.");
     }
 
     public Task StartAsync(CancellationToken cancellationToken) => Task.CompletedTask;

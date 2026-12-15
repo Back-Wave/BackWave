@@ -102,7 +102,7 @@ internal sealed class SabotageStore(InMemoryJobStore inner, Sabotage sabotage) :
         if (sabotage == Sabotage.ForkBranchDropped && workflow.IsAppend && workflow.Members is [var dropped, .., var join]
             && workflow.Members.Count >= 3 && join.Parents.Contains(dropped.JobId))
         {
-            workflow = workflow with { Members = [.. workflow.Members.Skip(1).SkipLast(1), join with { Parents = [.. join.Parents.Skip(1)] }] };
+            workflow = workflow with { Members = [.. workflow.Members.Skip(1).SkipLast(1), join with { Parents = [.. join.Parents.Where(p => p != dropped.JobId)] }] };
         }
         return await base.EnqueueWorkflowAsync(workflow, now, transaction, cancellationToken);
     }
