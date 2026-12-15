@@ -1,0 +1,85 @@
+using System.Text.Json;
+using BackWave.Pro.Agents;
+using BackWave.Storage;
+
+namespace BackWave.Tests.Agents;
+
+public sealed class AgentFanOutControlTests
+{
+    private static readonly string[] EveryBranch = ["broken", "docs", "web"];
+
+    private static AgentControlRequest Control(ControlVerb verb, AgentControlScope scope)
+        => new() { Verb = verb, Scope = scope, Actor = "alice", Reason = "incident" };
+
+    [Theory]
+    [InlineData(ControlVerb.Disable)]
+    [InlineData(ControlVerb.Quarantine)]
+    public async Task AHoldAppliedAfterAFanOutCommits_StartsNoBranchNode_AndItsEndRunsEveryBranchAndTheJoin(ControlVerb verb)
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await ForkAsync(host);
+
+        var hold = await host.Operator.ApplyControlAsync(Control(verb, AgentControlScope.Run(runId)));
+        await host.DrainAsync();
+
+        Assert.Empty(host.Log.Runs);
+        Assert.Equal(WaitOf(verb), (await host.Agents.GetRunAsync(runId))!.Wait);
+
+        await EndAsync(host, verb, hold.ControlId);
+        await host.DrainAsync();
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Completed, run.Status);
+        var found = run.State.Deserialize(AgentTestJson.Default.SurveyState)!.Found;
+        Assert.StartsWith("broken: failed (The branch ended DeadLettered", found[0]);
+        Assert.Equal(["docs: completed with docs result", "web: completed with web result"], found[1..]);
+        Assert.Equal(2, host.Log.Runs.Count(r => r.Node == "Search"));
+        Assert.Single(host.Log.Runs, r => r.Node == "Merge");
+    }
+
+    [Theory]
+    [InlineData(ControlVerb.Disable)]
+    [InlineData(ControlVerb.Quarantine)]
+    public async Task ARunDrainWithAHoldAppliedAfterAFanOutCommits_StartsNoBranchNode_AndEndsTheRunDrainedOnceTheHoldEnds(ControlVerb verb)
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await ForkAsync(host);
+
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Drain, AgentControlScope.Run(runId)));
+        var hold = await host.Operator.ApplyControlAsync(Control(verb, AgentControlScope.Run(runId)));
+        await host.DrainAsync();
+
+        Assert.Empty(host.Log.Runs);
+        Assert.Equal(WaitOf(verb), (await host.Agents.GetRunAsync(runId))!.Wait);
+
+        await EndAsync(host, verb, hold.ControlId);
+        await host.DrainAsync();
+
+        Assert.Equal(AgentRunStatus.Drained, (await host.Agents.GetRunAsync(runId))!.Status);
+        Assert.Empty(host.Log.Runs);
+    }
+
+    /// <summary>Starts a survey run and runs its start node and the slot that appends its branches.</summary>
+    private static async Task<Guid> ForkAsync(AgentTestHost host)
+    {
+        var runId = await host.Agents.StartAsync<SurveyAgent, SurveyState>(new SurveyState("", []));
+        foreach (var _ in new[] { "Plan", "fork" })
+        {
+            var attempt = await host.RunAttemptWithoutOutcomeAsync("w1");
+            await host.Harness.Store.ReportOutcomeAsync(
+                attempt.Job.JobId, attempt.WorkerId, attempt.Job.Attempt, new JobOutcome.Success(), host.Harness.Now, output: attempt.Output);
+        }
+        Assert.Equal(EveryBranch, (await host.Agents.GetRunAsync(runId))!.Pending.Select(p => p.Branch).OfType<string>().Order(StringComparer.Ordinal));
+        return runId;
+    }
+
+    private static AgentWait WaitOf(ControlVerb verb)
+        => new(verb == ControlVerb.Quarantine ? AgentWaitReason.Quarantined : AgentWaitReason.Paused, null);
+
+    private static async Task EndAsync(AgentTestHost host, ControlVerb verb, Guid controlId)
+        => Assert.Equal(
+            ControlLiftResult.Lifted,
+            verb == ControlVerb.Quarantine
+                ? await host.Operator.ReleaseQuarantineAsync(controlId, "bob")
+                : await host.Operator.LiftControlAsync(controlId, "bob"));
+}
