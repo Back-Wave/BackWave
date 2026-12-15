@@ -857,6 +857,39 @@ public sealed class AgentHoldTests
         Assert.Equal(["Sleep"], host.Log.Runs.Select(r => r.Node));
     }
 
+    [Fact]
+    public async Task ARerunOfADelayedSlotThatAWakeReachedEarly_RunsTheNodeAtItsDueTime_AsTheRerun()
+    {
+        var (host, runId, delay, disable, drain) = await DelayWokenUnderADisableAsync(disableFirst: true);
+        await host.Operator.LiftControlAsync(drain.ControlId, "bob");
+        await host.Operator.LiftControlAsync(disable.ControlId, "bob");
+        Assert.Equal(AgentControlSweep.WireName, (await host.RunAttemptWithoutOutcomeAsync("sweeper")).Job.WireName);
+        var woken = Assert.Single(await host.Harness.Store.ClaimAsync(
+            new ClaimRequest("killed-worker", ["default"], 1, AgentTestHost.LeaseDuration, host.Harness.Now)));
+        var rerun = await host.Operator.RerunAsync(woken.JobId, "alice", "stuck");
+        Assert.Equal(AgentRerunOutcome.Requested, rerun.Outcome);
+
+        await host.DrainAsync();
+
+        var waiting = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal((AgentRunStatus.Waiting, delay), (waiting.Status, waiting.Wait));
+        Assert.Empty(await RerunsResolvedAsync(host, runId));
+
+        await host.Harness.AdvanceAsync(delay.Until!.Value - host.Harness.Now);
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Completed, run.Status);
+        Assert.Equal(["Sleep", "Wake"], host.Log.Runs.Select(r => r.Node));
+        Assert.Equal(("Wake", woken.JobId), (run.History[^1].Node, run.History[^1].RerunOf));
+        Assert.Equal(3, run.Totals.NodeExecutions);
+        var resolved = Assert.Single(await RerunsResolvedAsync(host, runId));
+        Assert.Equal((rerun.RerunId, "ran"), (resolved.Record.ExecutionId, resolved.Record.ReasonCode));
+        Assert.Equal(delay.Until, resolved.RecordedAt);
+    }
+
+    private static async Task<IReadOnlyList<GovernanceRecordRow>> RerunsResolvedAsync(AgentTestHost host, Guid runId)
+        => await host.Harness.Store.ListGovernanceRecordsAsync(new GovernanceRecordQuery { RunId = runId, Kind = GovernanceRecordKind.RerunResolved, Limit = 10 });
+
     /// <summary>
     /// A run that waits on its delay, with a run Disable and a run Drain applied in the order
     /// <paramref name="disableFirst"/> names, after the Drain's sweep woke the delay into the Disable's hold.
