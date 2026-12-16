@@ -130,7 +130,9 @@ public sealed record AgentControlRequest
     /// creates later with the execution's id, a quarantine holds the run's governance records, and the control is
     /// kept until the run is purged. A control acts only on the slots of the run it names, so one that names a run
     /// other than the run that lists the execution acts on nothing. When the execution's job exists, null takes the
-    /// run from the job, and a value must be that run. Must be null at every other scope.
+    /// run from the job, and a value must be that run. Must be null at every other scope. A gate that limits an
+    /// operator to some runs must authorize this run when it is set, since an execution with no job has no other
+    /// run to check.
     /// </summary>
     public Guid? RunId { get; init; }
 
