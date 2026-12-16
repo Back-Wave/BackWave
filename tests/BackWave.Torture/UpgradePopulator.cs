@@ -6,10 +6,12 @@ namespace BackWave.Torture;
 /// The GOLDEN-FIXTURE INVENTORY for the in-place upgrade harness (issue 0202 / ADR 0038), materialized
 /// as version-aware direct SQL rather than checked-in binary dumps. Given a throwaway database migrated
 /// to a prior version N-1, this writes one populated database that covers every interesting shape the
-/// upgrade contract must carry across a migration — using ONLY the tables and columns that exist at N-1
-/// (workflows since v7, tags since v6, observers since v5, the transition log since v4, operator audit
-/// and queue pause since v3). The current-build store cannot help here: it speaks only the current
-/// schema and fail-stops on any older one, so every fixture row is written with raw parameterized SQL.
+/// upgrade contract must carry across a migration, using ONLY the tables and columns that exist at N-1.
+/// The store names the first prior version that gets each gated fixture (IUpgradeStore.FirstVersionWith).
+/// The vN+ marks below are the default gates, which the Postgres and SQL Server runs use. SQLite's
+/// consolidated v1 has every fixture table, so it gets them all from v1. The current-build store cannot
+/// help here: it speaks only the current schema and fail-stops on any older one, so every fixture row is
+/// written with raw parameterized SQL.
 ///
 /// Population inventory (each shape recorded in the journal as an accepted enqueue so the post-upgrade
 /// conservation oracle proves it survived the migration — accounted for, none lost, no phantom rows):
@@ -49,7 +51,7 @@ internal sealed class UpgradePopulator(IUpgradeStore store, KeySpace keys)
     // first transition at ordinal 0 (MAX(ordinal)+1 over an empty log), which would read as an illegal
     // "born Leased/Scheduled-mid-life" to the transition-log oracle. SeedLiveBirthHistoryAsync gives
     // each a minimal legal birth once the log table exists (post-migration), modelling the pre-upgrade
-    // history a real job carried — sound for every prior version, including v1..v3 that predate the log.
+    // history a real job carried. Sound for every prior version, including those the transition fixture skips.
     private readonly List<LiveFixture> _liveFixtures = [];
 
     private sealed record LiveFixture(Guid JobId, int State, int Attempt);
@@ -61,9 +63,9 @@ internal sealed class UpgradePopulator(IUpgradeStore store, KeySpace keys)
         var g1 = keys.GeneralQueues[1 % keys.GeneralQueues.Count];
 
         // --- Live jobs (drain must carry these to a clean terminal state after the upgrade) ---------
-        // The scheduled job carries the fixture tags (v6+); its enqueue is journaled once, with those
-        // tags, so the tag-durability oracle expects exactly them and never sees a duplicate enqueue.
-        var scheduledTags = priorVersion >= 6 ? new[] { "hot", "tenant=1" } : null;
+        // The scheduled job carries the fixture tags when the prior gets them; its enqueue is journaled once,
+        // with those tags, so the tag-durability oracle expects exactly them and never sees a duplicate enqueue.
+        var scheduledTags = Has(priorVersion, FixtureFeature.Tags) ? new[] { "hot", "tenant=1" } : null;
         var scheduled = FixtureGuid(1);
         await InsertJobAsync(scheduled, keys.RoutableWires[0], g0, state: 0, dueTime: now.AddSeconds(-5),
             cancellationToken: cancellationToken);
@@ -142,7 +144,7 @@ internal sealed class UpgradePopulator(IUpgradeStore store, KeySpace keys)
         await store.ExecuteAsync(
             "INSERT INTO backwave.queue_limits (queue, max_concurrent) VALUES (@p0, @p1)",
             [keys.ConfigQueues[0], 2], cancellationToken);
-        if (priorVersion >= 3)
+        if (Has(priorVersion, FixtureFeature.QueuePauseAndAudit))
         {
             await store.ExecuteAsync(
                 "INSERT INTO backwave.queue_limits (queue, max_concurrent, paused) VALUES (@p0, @p1, @p2)",
@@ -152,16 +154,16 @@ internal sealed class UpgradePopulator(IUpgradeStore store, KeySpace keys)
                 ["fixture-operator", 3, keys.ConfigQueues[1], now.AddMinutes(-2)], cancellationToken);
         }
 
-        // --- Observer cursor (v5+) ------------------------------------------------------------------
-        if (priorVersion >= 5)
+        // --- Observer cursor ------------------------------------------------------------------------
+        if (Has(priorVersion, FixtureFeature.Observers))
         {
             await store.ExecuteAsync(
                 "INSERT INTO backwave.observers (observer_id, cursor_pos, sub_states) VALUES (@p0, @p1, @p2)",
                 ["fixture-observer", 3L, ""], cancellationToken);
         }
 
-        // --- Tags (v6+): recorded in the journal so tag-durability proves they survive the migration -
-        if (priorVersion >= 6)
+        // --- Tags: recorded in the journal so tag-durability proves they survive the migration -------
+        if (Has(priorVersion, FixtureFeature.Tags))
         {
             await store.ExecuteAsync(
                 $"INSERT INTO backwave.job_tags (job_id, {store.Quote("key")}, {store.Quote("value")}) VALUES (@p0, @p1, @p2)",
@@ -171,8 +173,8 @@ internal sealed class UpgradePopulator(IUpgradeStore store, KeySpace keys)
                 [scheduled, "tenant", "1"], cancellationToken);
         }
 
-        // --- Workflow graph (v7+) -------------------------------------------------------------------
-        if (priorVersion >= 7)
+        // --- Workflow graph -------------------------------------------------------------------------
+        if (Has(priorVersion, FixtureFeature.Workflows))
         {
             var workflowId = FixtureGuid(20);
             var m1 = FixtureGuid(21);
@@ -196,7 +198,7 @@ internal sealed class UpgradePopulator(IUpgradeStore store, KeySpace keys)
         }
     }
 
-    // Inserts one job row using only the v1 columns, plus workflow_id when the schema carries it (v7+).
+    // Inserts one job row using only the v1 columns, plus workflow_id for a workflow member.
     private async Task InsertJobAsync(
         Guid jobId, string wire, string queue, int state, DateTimeOffset dueTime, int attempt = 0,
         string? leaseOwner = null, DateTimeOffset? leaseExpiry = null, DateTimeOffset? terminalAt = null,
@@ -222,12 +224,12 @@ internal sealed class UpgradePopulator(IUpgradeStore store, KeySpace keys)
     }
 
     // A self-consistent terminal transition history: Scheduled(0) → Leased(1) → <final>. Only when the
-    // transition log exists (v4+). Ordinals
-    // are consecutive from 0 and the tail state matches the row, so the transition-log oracle passes.
+    // prior gets the transition log. Ordinals are consecutive from 0 and the tail state matches the row,
+    // so the transition-log oracle passes.
     private async Task InsertTerminalHistoryAsync(
         int priorVersion, Guid jobId, int finalState, int attempts, DateTimeOffset now, CancellationToken cancellationToken)
     {
-        if (priorVersion < 4)
+        if (!Has(priorVersion, FixtureFeature.TransitionLog))
         {
             return;
         }
@@ -280,6 +282,8 @@ internal sealed class UpgradePopulator(IUpgradeStore store, KeySpace keys)
         Guid jobId, int ordinal, int state, int attempt, DateTimeOffset recordedAt, CancellationToken cancellationToken)
         => store.InsertTransitionAsync(jobId, ordinal, state, attempt, recordedAt, cancellationToken).AsTask();
 
+    private bool Has(int priorVersion, FixtureFeature feature) => priorVersion >= store.FirstVersionWith(feature);
+
     private static void RecordEnqueue(
         Journal journal, Guid jobId, string queue, string wire, DateTimeOffset now,
         Guid[]? parents = null, DependencyMode? mode = null, Guid? workflowId = null)
@@ -300,4 +304,14 @@ internal sealed class UpgradePopulator(IUpgradeStore store, KeySpace keys)
         BitConverter.TryWriteBytes(bytes.AsSpan(8, 8), b);
         return new Guid(bytes);
     }
+}
+
+/// <summary>A fixture the populator writes only from the prior version the store names for it.</summary>
+internal enum FixtureFeature
+{
+    QueuePauseAndAudit,
+    TransitionLog,
+    Observers,
+    Tags,
+    Workflows,
 }
