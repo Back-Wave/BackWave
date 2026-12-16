@@ -168,6 +168,65 @@ public sealed class OracleCustomSchemaTests : IAsyncLifetime
             (await store.GetRunAttributesAsync(workflowId)).Select(row => (row.Key, row.Value)));
     }
 
+    [Fact]
+    public async Task SignalInboxOperations_RunUnderTheConfiguredSchema()
+    {
+        var store = await FreshCustomSchemaStoreAsync();
+        var workflowId = Guid.NewGuid();
+        var slot = Job();
+        Assert.Equal(WorkflowEnqueueResult.Ok, await store.EnqueueWorkflowAsync(
+            new WorkflowDefinition { WorkflowId = workflowId, Members = [slot] }, T0));
+        var leased = Assert.Single(await store.ClaimAsync(new ClaimRequest("w1", ["default"], 1, TimeSpan.FromMinutes(5), T0)));
+        var signal = new SignalPost
+        {
+            RunId = workflowId,
+            WorkflowId = workflowId,
+            SignalId = Guid.NewGuid(),
+            WaitKey = "approve",
+            DedupeKey = "first",
+            Payload = "yes"u8.ToArray(),
+        };
+
+        Assert.Equal(SignalPostResult.Posted, await store.PostSignalAsync(signal, T0));
+        var claimed = Assert.IsType<WaitDecision.Claimed>(await store.DecideAsync(new WaitRequest
+        {
+            WorkflowId = workflowId,
+            SlotId = slot.JobId,
+            WaitKey = "approve",
+            Successor = Successor(slot.JobId),
+        }, T0));
+        Assert.Equal(signal.SignalId, claimed.Signal.SignalId);
+        Assert.Equal(SignalDenyResult.Denied, await store.DenySignalAsync(workflowId, slot.JobId, signal.SignalId, T0));
+        var hold = new ControlHoldRequest
+        {
+            WorkflowId = workflowId,
+            SlotId = slot.JobId,
+            Attempt = leased.Attempt,
+            Successor = Successor(slot.JobId),
+            Reason = HoldReason.Paused,
+            ControlId = Guid.NewGuid(),
+        };
+        Assert.IsType<WaitDecision.Held>(await store.HoldAsync(hold, T0));
+
+        Assert.Equal(SignalDisposition.Denied, Assert.Single(await store.ListSignalsAsync(workflowId)).Disposition);
+        Assert.Equal(hold.Successor.JobId, Assert.Single(await store.ListHoldsAsync(workflowId)).SuccessorJobId);
+        Assert.Equal(slot.JobId, Assert.Single(await store.FindControlHoldsAsync(hold.ControlId, T0, after: null, limit: 10)).DecidingSlotId);
+        Assert.Equal(SignalPostResult.Posted, await store.PostSignalAsync(signal with { SignalId = Guid.NewGuid(), DedupeKey = "second" }, T0));
+        Assert.Equal(1, await store.ExpireSignalsAsync(workflowId, "approve", long.MaxValue, T0));
+        Assert.Equal(2, (await store.ListRunSignalsAsync(workflowId, "approve")).Count);
+
+        var later = T0.AddDays(1);
+        Assert.Equal(OutcomeResult.Applied, await store.ReportOutcomeAsync(slot.JobId, "w1", leased.Attempt, new JobOutcome.Success(), T0));
+        var successor = Assert.Single(await store.ClaimAsync(new ClaimRequest("w1", ["default"], 1, TimeSpan.FromMinutes(5), later)));
+        Assert.Equal(OutcomeResult.Applied, await store.ReportOutcomeAsync(successor.JobId, "w1", successor.Attempt, new JobOutcome.Success(), later));
+        Assert.Equal(2, await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, later, 10));
+        Assert.Empty(await store.ListSignalsAsync(workflowId));
+        Assert.Empty(await store.ListHoldsAsync(workflowId));
+    }
+
+    private static NewJob Successor(Guid slotId)
+        => new(Guid.NewGuid(), "custom-schema-job", "{}"u8.ToArray(), "default", T0.AddDays(1)) { Parents = [slotId] };
+
     // Each object the connected user owns, as its type, its name, and its status. The names Oracle generates
     // (the constraint and LOB indexes, the LOB segments, the identity sequences) differ from schema to schema,
     // so they are left out.
