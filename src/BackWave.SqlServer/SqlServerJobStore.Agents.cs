@@ -27,6 +27,12 @@ public sealed partial class SqlServerJobStore
     // whose only constraints are its foreign keys.
     private static bool IsMissingParent(SqlException exception) => exception.Number == 547;
 
+    private int ClampPage(int limit, string name)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1, name);
+        return Math.Min(limit, options.Bounds.MaxMonitorPageSize);
+    }
+
     // An exact text match. A SQL Server string comparison ignores trailing spaces, also under a BIN2 collation, so
     // 'a' = 'a ' holds; the lengths in bytes tell them apart.
     private static string SameText(string column, string parameter)

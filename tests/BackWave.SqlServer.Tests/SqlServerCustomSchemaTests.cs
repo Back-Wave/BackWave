@@ -164,6 +164,30 @@ public sealed class SqlServerCustomSchemaTests
         Assert.Equal(delivery.Position, await store.GetObserverCursorAsync("obs"));
     }
 
+    [Fact]
+    public async Task AgentsOperations_RunUnderTheConfiguredSchema()
+    {
+        var store = await FreshCustomSchemaStoreAsync();
+        var workflowId = Guid.NewGuid();
+        var address = new byte[StateBlobAddress.Length];
+        Assert.Equal(WorkflowEnqueueResult.Ok, await store.StartRunAsync(
+            new WorkflowDefinition { WorkflowId = workflowId, Members = [Job()] },
+            T0, address, "state"u8.ToArray(), [new RunAttribute("tenant", "acme"), new RunAttribute(RunAttribute.RunKey, workflowId.ToString("D"))]));
+
+        Assert.Equal(StateBlobPutResult.AlreadyPresent, await store.PutStateBlobAsync(workflowId, address, "other"u8.ToArray()));
+        Assert.Equal("state"u8.ToArray(), (await store.GetStateBlobAsync(workflowId, address))!.Value.ToArray());
+        Assert.Equal([workflowId], await store.FindRunsAsync("tenant", "acme", after: null, limit: 10));
+        Assert.Equal(
+            [(RunAttribute.RunKey, workflowId.ToString("D")), ("tenant", "acme")],
+            (await store.GetRunAttributesAsync(workflowId)).Select(row => (row.Key, row.Value)));
+
+        await using var connection = new SqlConnection(SqlServerTestDatabase.ConnectionString);
+        await connection.OpenAsync();
+        await using var rows = new SqlCommand(
+            $"SELECT (SELECT count(*) FROM {Schema}.state_blobs) + (SELECT count(*) FROM {Schema}.agent_run_attributes)", connection);
+        Assert.Equal(3, (int)(await rows.ExecuteScalarAsync())!);
+    }
+
     [Theory]
     [InlineData("has space")]
     [InlineData("has-dash")]
