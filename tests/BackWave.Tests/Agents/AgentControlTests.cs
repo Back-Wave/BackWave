@@ -583,7 +583,7 @@ public sealed class AgentControlTests
     public async Task AStoreErrorAfterTheRunCommits_DoesNotFailTheStart_AndTheRunGoesOn()
     {
         var host = new AgentTestHost();
-        var store = new PostCommitFailingStore(host.Harness.Store);
+        var store = new AfterStartStore(host.Harness.Store) { EpochFails = true };
         var client = new AgentClient(
             store, host.Harness.Client.Clock, host.Services.GetRequiredService<AgentCatalog>(), host.Services.GetRequiredService<IAgentEntropy>(),
             NullLogger<AgentClient>.Instance);
@@ -591,6 +591,38 @@ public sealed class AgentControlTests
         var runId = await client.StartAsync<TickerAgent, TickState>(new TickState(0, 2));
 
         Assert.True(store.Started);
+        await host.DrainAsync();
+        Assert.Equal(AgentRunStatus.Completed, (await host.Agents.GetRunAsync(runId))!.Status);
+    }
+
+    [Fact]
+    public async Task ARunWhoseStartMeetsACancelThatIsLiftedBeforeTheStartCancelsIt_GoesOn()
+    {
+        var entropy = new RacingEntropy();
+        var host = new AgentTestHost(entropy);
+        var cancelId = Guid.NewGuid();
+        entropy.BeforeRootSlot = () => host.Harness.Store.ApplyControlAsync(
+            new NewControl
+            {
+                ControlId = cancelId,
+                ScopeKind = ControlScopeKind.Attribute,
+                ScopeKey = "tenant",
+                ScopeValue = "acme",
+                Verb = ControlVerb.Cancel,
+                Actor = "another process",
+                Reason = "incident",
+            },
+            null, host.Harness.Now).AsTask();
+        var store = new AfterStartStore(host.Harness.Store)
+        {
+            AfterControlsRead = () => host.Harness.Store.LiftControlAsync(cancelId, "bob", null, host.Harness.Now).AsTask(),
+        };
+        var client = new AgentClient(
+            store, host.Harness.Client.Clock, host.Services.GetRequiredService<AgentCatalog>(), entropy, NullLogger<AgentClient>.Instance);
+
+        var runId = await client.StartAsync<TickerAgent, TickState>(new TickState(0, 2), Tenant("acme"));
+
+        Assert.NotNull((await host.Harness.Store.GetControlAsync(cancelId))!.LiftedAt);
         await host.DrainAsync();
         Assert.Equal(AgentRunStatus.Completed, (await host.Agents.GetRunAsync(runId))!.Status);
     }
@@ -792,8 +824,7 @@ public sealed class AgentControlTests
             => inner.DeleteOrphanedControlsAsync(cancellationToken);
     }
 
-    /// <summary>A store whose every read of the control epoch fails once a run has started, as a database that went down would.</summary>
-    private sealed class PostCommitFailingStore(InMemoryJobStore inner)
+    private sealed class AfterStartStore(InMemoryJobStore inner)
         : DelegatingJobStore(inner), IStateBlobStore, IRunIndexStore, ISignalInboxStore, IAgentControlStore, IGovernanceAuditStore, IBudgetStore, IRunContinuationStore
     {
         public ValueTask<BudgetReserveResult> ReserveAsync(
@@ -861,6 +892,10 @@ public sealed class AgentControlTests
 
         public bool Started { get; private set; }
 
+        public bool EpochFails { get; init; }
+
+        public Func<Task>? AfterControlsRead { get; set; }
+
         public async ValueTask<WorkflowEnqueueResult> StartRunAsync(
             WorkflowDefinition workflow, DateTimeOffset now, ReadOnlyMemory<byte> stateAddress, ReadOnlyMemory<byte> state,
             IReadOnlyCollection<RunAttribute> attributes, IReadOnlyCollection<NewBudget>? budgets = null, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
@@ -871,7 +906,7 @@ public sealed class AgentControlTests
         }
 
         public ValueTask<long> ReadControlEpochAsync(CancellationToken cancellationToken = default)
-            => Started ? throw new TimeoutException("The database did not answer.") : inner.ReadControlEpochAsync(cancellationToken);
+            => Started && EpochFails ? throw new TimeoutException("The database did not answer.") : inner.ReadControlEpochAsync(cancellationToken);
 
         public ValueTask<IReadOnlyList<Guid>> FindRunsAsync(string key, string value, Guid? after, int limit, CancellationToken cancellationToken = default)
             => inner.FindRunsAsync(key, value, after, limit, cancellationToken);
@@ -933,7 +968,16 @@ public sealed class AgentControlTests
             Guid controlId, string actor, NewJob? job, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
             => inner.LiftControlAsync(controlId, actor, job, now, transaction, cancellationToken);
 
-        public ValueTask<ControlSet> ReadControlsAsync(CancellationToken cancellationToken = default) => inner.ReadControlsAsync(cancellationToken);
+        public async ValueTask<ControlSet> ReadControlsAsync(CancellationToken cancellationToken = default)
+        {
+            var read = await inner.ReadControlsAsync(cancellationToken);
+            if (Started && AfterControlsRead is { } after)
+            {
+                AfterControlsRead = null;
+                await after();
+            }
+            return read;
+        }
 
         public ValueTask<ControlRow?> GetControlAsync(Guid controlId, CancellationToken cancellationToken = default)
             => inner.GetControlAsync(controlId, cancellationToken);
