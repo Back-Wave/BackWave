@@ -38,14 +38,7 @@ public sealed class SqlServerCustomSchemaTests
         await using (var connection = new SqlConnection(SqlServerTestDatabase.ConnectionString))
         {
             await connection.OpenAsync();
-            await using var wipe = new SqlCommand(
-                $"DELETE FROM {Schema}.workflow_edges; DELETE FROM {Schema}.job_parents; " +
-                $"DELETE FROM {Schema}.job_tags; DELETE FROM {Schema}.jobs; DELETE FROM {Schema}.workflows; " +
-                $"DELETE FROM {Schema}.schedules; DELETE FROM {Schema}.queue_limits; " +
-                $"DELETE FROM {Schema}.operator_audit; DELETE FROM {Schema}.observers; " +
-                $"DELETE FROM {Schema}.observer_deliveries; DELETE FROM {Schema}.observer_dead_letters; " +
-                $"DELETE FROM {Schema}.pumps;",
-                connection);
+            await using var wipe = new SqlCommand(SqlServerTestDatabase.Wipe(Schema), connection);
             await wipe.ExecuteNonQueryAsync();
         }
 

@@ -49,15 +49,7 @@ public static class SqlServerTestDatabase
 
             await using var connection = new SqlConnection(ConnectionString);
             await connection.OpenAsync();
-            await using var wipe = new SqlCommand(
-                // FK order: child rows first. DELETE, not TRUNCATE — job_parents/job_tags reference jobs.
-                "DELETE FROM backwave.workflow_edges; DELETE FROM backwave.job_parents; " +
-                "DELETE FROM backwave.job_tags; DELETE FROM backwave.jobs; DELETE FROM backwave.workflows; " +
-                "DELETE FROM backwave.schedules; DELETE FROM backwave.queue_limits; " +
-                "DELETE FROM backwave.operator_audit; DELETE FROM backwave.observers; " +
-                "DELETE FROM backwave.observer_deliveries; DELETE FROM backwave.observer_dead_letters; " +
-                "DELETE FROM backwave.pumps;",
-                connection);
+            await using var wipe = new SqlCommand(Wipe("backwave"), connection);
             await wipe.ExecuteNonQueryAsync();
         }
         finally
@@ -71,7 +63,61 @@ public static class SqlServerTestDatabase
             HistoryPolicy = historyPolicy,
         });
     }
+
+    // Deletes every row of a migrated schema and puts its one-row tables back to their seed. FK order: child
+    // rows first. DELETE, not TRUNCATE: job_parents, job_tags and the Agents tables reference other tables.
+    public static string Wipe(string schema) =>
+        $"""
+         DELETE FROM {schema}.state_blobs; DELETE FROM {schema}.agent_run_attributes;
+         DELETE FROM {schema}.agent_run_continuations; DELETE FROM {schema}.agent_signals;
+         DELETE FROM {schema}.agent_holds; DELETE FROM {schema}.agent_timeouts; DELETE FROM {schema}.agent_inboxes;
+         DELETE FROM {schema}.agent_taken_keys; DELETE FROM {schema}.agent_controls; DELETE FROM {schema}.agent_audit;
+         DELETE FROM {schema}.agent_audit_run_attributes; DELETE FROM {schema}.agent_audit_approvals;
+         DELETE FROM {schema}.agent_audit_holds; DELETE FROM {schema}.agent_audit_exporters;
+         DELETE FROM {schema}.agent_budget_reservation_lines; DELETE FROM {schema}.agent_budget_reservations;
+         DELETE FROM {schema}.agent_budgets;
+         UPDATE {schema}.agent_control_epoch SET epoch = 0;
+         UPDATE {schema}.agent_audit_horizon SET epoch = 0, candidate_pos = NULL, horizon_pos = 0;
+         DELETE FROM {schema}.workflow_edges; DELETE FROM {schema}.job_parents; DELETE FROM {schema}.job_tags;
+         DELETE FROM {schema}.jobs; DELETE FROM {schema}.workflows; DELETE FROM {schema}.schedules;
+         DELETE FROM {schema}.queue_limits; DELETE FROM {schema}.operator_audit; DELETE FROM {schema}.observers;
+         DELETE FROM {schema}.observer_deliveries; DELETE FROM {schema}.observer_dead_letters;
+         DELETE FROM {schema}.pumps;
+         """;
+
+    // SQL Server won't DROP a schema that still owns objects, so drop the schema's tables (FKs first)
+    // and sequences, then the schema itself. Guarded on SCHEMA_ID so a first run against a never-created
+    // schema is a no-op.
+    public static async Task DropSchemaAsync(string schema)
+    {
+        await using var connection = new SqlConnection(ConnectionString);
+        await connection.OpenAsync();
+        await using var drop = new SqlCommand(
+            $"""
+            IF SCHEMA_ID('{schema}') IS NOT NULL
+            BEGIN
+                DECLARE @sql nvarchar(max) = N'';
+                SELECT @sql += 'ALTER TABLE ' + QUOTENAME(s.name) + '.' + QUOTENAME(t.name)
+                             + ' DROP CONSTRAINT ' + QUOTENAME(f.name) + ';'
+                  FROM sys.foreign_keys f
+                  JOIN sys.tables t ON f.parent_object_id = t.object_id
+                  JOIN sys.schemas s ON t.schema_id = s.schema_id
+                  WHERE s.name = '{schema}';
+                SELECT @sql += 'DROP TABLE ' + QUOTENAME(s.name) + '.' + QUOTENAME(t.name) + ';'
+                  FROM sys.tables t JOIN sys.schemas s ON t.schema_id = s.schema_id
+                  WHERE s.name = '{schema}';
+                SELECT @sql += 'DROP SEQUENCE ' + QUOTENAME(s.name) + '.' + QUOTENAME(sq.name) + ';'
+                  FROM sys.sequences sq JOIN sys.schemas s ON sq.schema_id = s.schema_id
+                  WHERE s.name = '{schema}';
+                IF LEN(@sql) > 0 EXEC sp_executesql @sql;
+                EXEC('DROP SCHEMA {schema}');
+            END
+            """,
+            connection);
+        await drop.ExecuteNonQueryAsync();
+    }
 }
+
 
 /// <summary>Serializes every SQL Server test class — they share one database.</summary>
 [CollectionDefinition("sqlserver")]
