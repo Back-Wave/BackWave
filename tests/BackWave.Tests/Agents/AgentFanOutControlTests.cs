@@ -358,12 +358,25 @@ public sealed class AgentFanOutControlTests
         Assert.Single(host.Log.Runs, r => r.Node == "Merge");
     }
 
-    [Fact]
-    public async Task AnExecutionDrainOfOneBranch_RunsEveryBranch_AndEndsTheRunDrainedAtTheJoin()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AnExecutionDrainOfOneBranch_RunsEveryBranch_AndEndsTheRunDrainedAtTheJoin(bool listedBeforeTheForkCommits)
     {
         var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
-        var runId = await ForkAsync(host);
+        Guid runId;
+        if (listedBeforeTheForkCommits)
+        {
+            runId = await host.Agents.StartAsync<SurveyAgent, SurveyState>(new SurveyState("", []));
+            var plan = await host.RunAttemptWithoutOutcomeAsync("w1");
+            await host.Harness.Store.ReportOutcomeAsync(plan.Job.JobId, plan.WorkerId, plan.Job.Attempt, new JobOutcome.Success(), host.Harness.Now, output: plan.Output);
+        }
+        else
+        {
+            runId = await ForkAsync(host);
+        }
         var web = (await host.Agents.GetRunAsync(runId))!.Pending.Single(p => p.Branch == "web").ExecutionId;
+        Assert.Equal(listedBeforeTheForkCommits, await host.Harness.Store.GetJobAsync(web) is null);
 
         await host.Operator.ApplyControlAsync(Control(ControlVerb.Drain, AgentControlScope.Execution(web)));
         await host.DrainAsync();
