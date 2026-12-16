@@ -35,8 +35,11 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
     /// <list type="bullet">
     /// <item>NoSilentStuck: every run has ended, or waits for a signal with no deadline and no unconsumed signal on
     /// its key. A run still running, or waiting for anything else, is stuck.</item>
-    /// <item>MarkedRunKeepsNoLiveSlot: a run whose segment a cancel marked refuses every signal and append, so it keeps
-    /// no live slot and does not read Waiting or Running, also when the cancel was lifted after the mark.</item>
+    /// <item>MarkedRunKeepsNoLiveSlot: a segment that a cancel marked refuses every signal and append, so it keeps no
+    /// live slot, also when the cancel was lifted after the mark. A run whose current segment is marked, or that has a
+    /// mark and a cancel still open, does not read Waiting or Running. A marked segment refuses the roll-over too, so a
+    /// mark on an earlier segment, once the cancel is lifted, leaves the run going on. A run with a mark that reads
+    /// ended keeps no live slot in any segment.</item>
     /// </list>
     /// </summary>
     public Finding? Quiescent(Snapshot snapshot, IReadOnlyList<AgentRun?> runs, SimRecord record)
@@ -52,11 +55,17 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
                 return new(InvariantId.NoSilentStuck, $"r{view.Index}", $"r{view.Index} is {run?.Status.ToString() ?? "gone"} {run?.Wait} with nothing left to run");
             }
         }
-        foreach (var view in snapshot.Runs.Where(view => runs[view.Index]!.Segments.Any(record.CancelledWorkflows.Contains)))
+        foreach (var view in snapshot.Runs)
         {
+            var marked = view.Segments.Where(record.CancelledWorkflows.Contains).ToHashSet();
+            var openCancel = record.Controls.Any(c => c.Run == view.Index
+                && c is { Verb: ControlVerb.Cancel, Action: ControlAction.Applied, Execution: null } && EndedAt(c.ControlId, record) is null);
+            var mustEnd = marked.Contains(view.Segments[^1]) || (marked.Count > 0 && openCancel);
             var status = runs[view.Index]!.Status;
-            var live = view.Slots.Values.FirstOrDefault(slot => !slot.Job.State.IsTerminal());
-            if (live is not null || status is AgentRunStatus.Waiting or AgentRunStatus.Running)
+            var goesOn = status is AgentRunStatus.Waiting or AgentRunStatus.Running;
+            var live = view.Slots.Values.FirstOrDefault(slot
+                => (marked.Contains(slot.Job.WorkflowId!.Value) || (marked.Count > 0 && !goesOn)) && !slot.Job.State.IsTerminal());
+            if (live is not null || (mustEnd && goesOn))
             {
                 var slot = live is null ? "" : $", and {pathOf(live.Job.JobId)} is {live.Job.State}";
                 return new(InvariantId.MarkedRunKeepsNoLiveSlot, $"r{view.Index}",
