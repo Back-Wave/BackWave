@@ -132,6 +132,7 @@ internal sealed class PostgresAgentHost : TimeProvider
             agents.Add<PostgresSurveyAgent>(Options);
             agents.Add<PostgresRefundAgent>(Options);
             agents.Add<PostgresCounterAgent>(Options);
+            agents.Add<PostgresCollectorAgent>(Options);
             agents.UseGovernance(governance => governance
                 .Effect<PostgresRefund, PostgresRefundReceipt, PostgresRefundHandler>()
                 .Policy<PostgresRefund>(
@@ -249,6 +250,11 @@ public sealed record NapState(string Path);
 
 public sealed record CountState(int Count, int Limit);
 
+public sealed record CollectState(List<string> Answers, int Wanted);
+
+[AgentSignal("answer")]
+public sealed partial record Answer(string By);
+
 /// <summary>The nodes the sleeper ran, in order.</summary>
 public sealed class NapLog
 {
@@ -332,7 +338,25 @@ public partial class PostgresCounterAgent(NapLog log)
     }
 }
 
+/// <summary>Waits for one answer after another, noting who sent each, until it has the number it wants.</summary>
+[Agent("postgres-collector")]
+public partial class PostgresCollectorAgent(NapLog log)
+{
+    [AgentNode(Start = true)]
+    public NodeResult<CollectState> Collect(CollectState state, AgentContext context)
+    {
+        log.Ran(context);
+        if (context.Signal<Answer>() is { } answer)
+        {
+            state = state with { Answers = [.. state.Answers, answer.By] };
+        }
+        return state.Answers.Count < state.Wanted ? Suspend.For<Answer>(state) : Complete(state);
+    }
+}
+
 [JsonSerializable(typeof(NapState))]
+[JsonSerializable(typeof(CollectState))]
+[JsonSerializable(typeof(Answer))]
 [JsonSerializable(typeof(CountState))]
 [JsonSerializable(typeof(RefundTicket))]
 [JsonSerializable(typeof(PostgresRefund))]

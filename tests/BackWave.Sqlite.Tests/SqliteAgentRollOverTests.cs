@@ -83,6 +83,29 @@ public sealed class SqliteAgentRollOverTests
         }
     }
 
+    [Fact]
+    public async Task AWaitHeldAfterAKilledAttemptClaimedItsSignalAndAppendedTheRollOver_HandsTheSignalToTheNodeAfterTheLift()
+    {
+        await using var host = SqliteAgentHost.Start(nodesPerSegment: 2);
+        var runId = await host.Agents.StartAsync<SqliteCollectorAgent, CollectState>(new CollectState([], 2));
+        await host.RunOneAsync();
+        Assert.Equal(AgentSignalResult.Posted, await host.Agents.SignalAsync(runId, new Answer("alice"), "first"));
+        await host.RunOneWithoutOutcomeAsync();
+        var disable = await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Run(runId)));
+        await host.AdvanceAsync(LeaseLapse);
+        var held = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal((AgentRunStatus.Waiting, AgentWaitReason.Paused), (held.Status, held.Wait?.Reason));
+
+        await host.Operator.LiftControlAsync(disable.ControlId, "bob");
+        await host.AdvanceAsync(LeaseLapse);
+        Assert.Equal(AgentSignalResult.Posted, await host.Agents.SignalAsync(runId, new Answer("bob"), "second"));
+        await host.AdvanceAsync(LeaseLapse);
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Completed, run.Status);
+        Assert.Equal(["alice", "bob"], run.State.Deserialize(SqliteAgentJson.Default.CollectState)!.Answers);
+    }
+
     private static AgentControlRequest Control(ControlVerb verb, AgentControlScope scope)
         => new() { Verb = verb, Scope = scope, Actor = "alice", Reason = "incident" };
 

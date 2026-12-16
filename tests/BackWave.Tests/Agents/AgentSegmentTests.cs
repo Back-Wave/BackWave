@@ -384,6 +384,29 @@ public sealed class AgentSegmentTests
     }
 
     [Fact]
+    public async Task AWaitHeldAfterAKilledAttemptClaimedItsSignalAndAppendedTheRollOver_HandsTheSignalToTheNodeAfterTheLift()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything, agentOptions: Segments<CollectorAgent>(2));
+        var runId = await host.Agents.StartAsync<CollectorAgent, CollectState>(new CollectState([], 2));
+        await RunDueSlotAsync(host);
+        Assert.Equal(AgentSignalResult.Posted, await host.Agents.SignalAsync(runId, new Approve(true, "alice"), "first"));
+        await host.RunAttemptWithoutOutcomeAsync("killed-worker");
+        var disable = await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Run(runId)));
+        await host.DrainAsync();
+        var held = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal((AgentRunStatus.Waiting, AgentWaitReason.Paused), (held.Status, held.Wait?.Reason));
+
+        await host.Operator.LiftControlAsync(disable.ControlId, "bob");
+        await host.DrainAsync();
+        Assert.Equal(AgentSignalResult.Posted, await host.Agents.SignalAsync(runId, new Approve(true, "bob"), "second"));
+        await host.DrainAsync();
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Completed, run.Status);
+        Assert.Equal(["alice", "bob"], run.State.Deserialize(AgentTestJson.Default.CollectState)!.Answers);
+    }
+
+    [Fact]
     public async Task AFanOut_KeepsItsBranchesAndItsJoinInOneSegment_AndRollsOverOnlyAfterTheJoin()
     {
         var host = new AgentTestHost(agentOptions: Segments<SurveyAgent>(1));
