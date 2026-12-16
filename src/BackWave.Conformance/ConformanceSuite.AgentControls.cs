@@ -374,8 +374,9 @@ public abstract partial class ConformanceSuite
     /// <summary>
     /// Certifies that control rows outlive the runs they name: a purge never deletes one. The cleanup then
     /// deletes exactly the run rows whose run has no <see cref="RunAttribute.RunKey"/> index row left and the
-    /// execution rows whose job is gone, and keeps the rows of live runs and every row at a wider scope. A run
-    /// is found by its index row, never by a workflow id, so a run whose workflow has another id keeps its rows.
+    /// execution rows that name no run and whose job is gone, and keeps the rows of live runs and every row at a
+    /// wider scope. A run is found by its index row, never by a workflow id, so a run whose workflow has another id
+    /// keeps its rows.
     /// </summary>
     [Fact]
     public async Task Clause_5_18_AgentControls_RowsOutliveTheirRun_UntilTheCleanupDeletesTheOrphans()
@@ -421,6 +422,41 @@ public abstract partial class ConformanceSuite
             (await controls.ReadControlsAsync()).Active.Select(c => c.ControlId).Order());
         Assert.Equal(0, await controls.DeleteOrphanedControlsAsync());
         Assert.Equal(6, await controls.ReadControlEpochAsync());
+    }
+
+    /// <summary>
+    /// Certifies that the cleanup keeps an execution row whose job does not exist yet while the run it names is
+    /// indexed, since a run can name an execution before it creates the job, and deletes it once that run's index
+    /// row is gone. A jobless execution row that names a run with no index row, or names no run, is an orphan.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_18_AgentControls_TheCleanup_KeepsAnExecutionRowOfAnIndexedRun_BeforeItsJobExists()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesAgentControls(store, out var controls))
+        {
+            return;
+        }
+        var index = Assert.IsAssignableFrom<IRunIndexStore>(store);
+        var run = Guid.NewGuid();
+        Assert.Equal(WorkflowEnqueueResult.Ok, await index.StartRunAsync(
+            Workflow(Guid.NewGuid(), [WorkflowMember()]), T0, BlobAddress(32), BlobContent(4), [new(RunAttribute.RunKey, run.ToString("D"))]));
+        NewControl Jobless(Guid? runId) => Control(ControlVerb.Cancel, "execution", Guid.NewGuid().ToString("D"), ControlScopeKind.Level) with { RunId = runId };
+        var kept = Jobless(run);
+        foreach (var control in new[] { kept, Jobless(Guid.NewGuid()), Jobless(null) })
+        {
+            await controls.ApplyControlAsync(control, null, T0);
+        }
+
+        Assert.Equal(2, await controls.DeleteOrphanedControlsAsync());
+        Assert.Equal(kept.ControlId, Assert.Single((await controls.ReadControlsAsync()).Active).ControlId);
+
+        var leased = Assert.Single(await ClaimAsync(store, T0));
+        await SucceedAsync(store, leased, T0);
+        Assert.Equal(1, await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0.AddDays(1), maxJobs: 32));
+        Assert.Equal(1, await controls.DeleteOrphanedControlsAsync());
+        Assert.Empty((await controls.ReadControlsAsync()).Active);
+        Assert.Equal(3, await controls.ReadControlEpochAsync());
     }
 
     /// <summary>Certifies that concurrent applies each move the epoch by one: every row gets its own epoch, and none is lost.</summary>

@@ -11,7 +11,8 @@ namespace BackWave.Storage;
 /// one, in the same transaction, and the row it applies records the epoch it moved to. A process can then
 /// read the epoch alone to learn whether its copy of the active controls is current. Control rows are
 /// operator configuration: deleting a workflow never deletes them. <see cref="DeleteOrphanedControlsAsync"/>
-/// deletes the run and execution rows whose run is gone. A store that implements this interface also
+/// deletes the run rows whose run is gone, and the execution rows whose job is gone and whose run, when they
+/// name one, is gone too. A store that implements this interface also
 /// implements <see cref="IRunIndexStore"/> and <see cref="IGovernanceAuditStore"/>.
 /// </para>
 /// <para>
@@ -182,11 +183,17 @@ public interface IAgentControlStore
     ValueTask<ControlRow?> GetControlAsync(Guid controlId, CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Deletes every run-level row whose run has no <see cref="RunAttribute.RunKey"/> index row left, and every
-    /// execution-level row whose job no longer exists, active or lifted. A run is found by its index row, never
-    /// by a workflow id. Rows at any other scope are kept, and so is a row whose audit hold is still open, so its
-    /// lift still finds it and releases the hold. It does not move the epoch: a deleted row matched nothing that
-    /// still runs.
+    /// Deletes the orphaned run-level and execution-level rows, active or lifted. A run-level row is an orphan
+    /// when its run has no <see cref="RunAttribute.RunKey"/> index row left. An execution-level row is an orphan
+    /// when no job has its execution id and either it names no <see cref="ControlRow.RunId"/> or that run has no
+    /// <see cref="RunAttribute.RunKey"/> index row left. A run is found by its index row, never by a workflow id.
+    /// <para>
+    /// An execution-level row that names a run outlives its job while the run is indexed, because a run can name
+    /// an execution before it creates the execution's job, and a control applied to such an id must still match
+    /// the job the run creates later. Rows at any other scope are kept, and so is a row whose audit hold is still
+    /// open, so its lift still finds it and releases the hold. It does not move the epoch: a deleted row matched
+    /// nothing that still runs.
+    /// </para>
     /// </summary>
     /// <param name="cancellationToken">Cancels the request.</param>
     /// <returns>How many rows were deleted.</returns>
@@ -257,7 +264,8 @@ public sealed record NewControl
     /// <summary>
     /// For an execution-level control, the run the execution belongs to, or null. The control's
     /// <see cref="GovernanceRecordKind.ControlChange"/> records name it, so a reader of the run's records sees them.
-    /// A store rejects it on a control at any other scope.
+    /// <see cref="IAgentControlStore.DeleteOrphanedControlsAsync"/> keeps the row while this run is indexed, even
+    /// when no job has the execution id yet. A store rejects it on a control at any other scope.
     /// </summary>
     public Guid? RunId { get; init; }
 
@@ -310,7 +318,11 @@ public sealed record ControlRow
     /// <summary>The governance records the control holds until its lift, or null.</summary>
     public GovernanceHoldScope? AuditHold { get; init; }
 
-    /// <summary>For an execution-level control, the run the execution belongs to, or null.</summary>
+    /// <summary>
+    /// For an execution-level control, the run the execution belongs to, or null. While this run is indexed,
+    /// <see cref="IAgentControlStore.DeleteOrphanedControlsAsync"/> keeps the row even when no job has the
+    /// execution id.
+    /// </summary>
     public Guid? RunId { get; init; }
 
     /// <summary>For an execution-level control on a slot that starts or waits on a child run, that child run, or null.</summary>
