@@ -178,6 +178,37 @@ public sealed class AgentFanOutControlTests
         }
     }
 
+    [Fact]
+    public async Task AnExecutionCancelOfThePendingJoin_LiftedBetweenTheSweepsCancels_CancelsOnlyTheHeldBranch_AndTheJoinRuns()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await ForkAsync(host);
+        var pending = (await host.Agents.GetRunAsync(runId))!.Pending;
+        var (web, join) = (pending.Single(p => p.Branch == "web").ExecutionId, pending.Single(p => p.Branch is null).ExecutionId);
+        var disable = await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Execution(web)));
+        await host.DrainAsync();
+        var cancel = await host.Operator.ApplyControlAsync(Control(ControlVerb.Cancel, AgentControlScope.Execution(join)));
+        var cancels = 0;
+        var liftedBeforeTheSecondCancel = StoreSpy.Wrap(host.Harness.Store, method =>
+        {
+            if (method == nameof(IJobStore.CancelJobAsync) && ++cancels == 2)
+            {
+                Assert.Equal(ControlLiftResult.Lifted, host.Operator.LiftControlAsync(cancel.ControlId, "bob").AsTask().GetAwaiter().GetResult());
+            }
+        });
+
+        await host.RunAttemptWithoutOutcomeAsync("sweeper", store: liftedBeforeTheSecondCancel);
+        await EndAsync(host, ControlVerb.Disable, disable.ControlId);
+        await host.DrainAsync();
+
+        Assert.Equal(2, cancels);
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Completed, run.Status);
+        Assert.Equal(["docs: completed with docs result", "web: skipped"], run.State.Deserialize(AgentTestJson.Default.SurveyState)!.Found[1..]);
+        Assert.Single(host.Log.Runs, r => r.Node == "Search");
+        Assert.Single(host.Log.Runs, r => r.Node == "Merge");
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
