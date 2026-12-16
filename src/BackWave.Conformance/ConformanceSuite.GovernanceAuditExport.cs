@@ -74,9 +74,12 @@ public abstract partial class ConformanceSuite
         var append = Task.Run(async () => await audit.AppendGovernanceRecordsAsync([record], T0));
         if (await Task.WhenAny(append, Task.Delay(TimeSpan.FromSeconds(1))) == append)
         {
+            var ended = append.IsCompletedSuccessfully ? "committed"
+                : append.Exception is { } fault ? $"threw ({fault.GetBaseException().Message})"
+                : "was cancelled";
             Assert.Fail(
                 $"The store declares {ConformanceCapabilities.SerializedWriters}, but an append outside a caller transaction "
-                + $"{(append.IsCompletedSuccessfully ? "committed" : "returned")} within 1 s while that transaction held an earlier record open.");
+                + $"{ended} within 1 s while that transaction held an earlier record open.");
         }
         return append;
     }
