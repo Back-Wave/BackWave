@@ -72,6 +72,21 @@ public sealed partial class SqliteAgentsSchemaTests
     }
 
     [Fact]
+    public async Task TheSweep_PurgesTheRunBudgetsOfASegmentThatAnOlderNodePrunedWithoutThem()
+    {
+        await using var temp = TempSqliteStore.Create(tablePrefix: Prefix);
+        var (runId, _) = await StartRunAsync(temp.Store);
+        await using var connection = await OpenAsync(temp.Path);
+        await ExecuteAsync(connection, $"DELETE FROM {Prefix}_jobs WHERE workflow_id = '{runId}'");
+        await ExecuteAsync(connection, $"DELETE FROM {Prefix}_workflows WHERE workflow_id = '{runId}'");
+        Assert.Equal(1, await ScalarAsync(connection, $"SELECT COUNT(*) FROM {Prefix}_agent_budgets"));
+
+        await temp.Store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0, maxJobs: 32);
+
+        Assert.Equal(0, await ScalarAsync(connection, $"SELECT COUNT(*) FROM {Prefix}_agent_budgets"));
+    }
+
+    [Fact]
     public async Task StateBlobAndRunIndexOps_RunUnderTheCustomPrefix()
     {
         await using var temp = TempSqliteStore.Create(tablePrefix: Prefix);
