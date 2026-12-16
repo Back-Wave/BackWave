@@ -49,6 +49,22 @@ public sealed class SqliteCallerTransactionTests
         Assert.Equal("order-1", await ScalarAsync(caller, "SELECT order_id FROM caller_orders"));
     }
 
+    [Fact]
+    public async Task A_fault_that_ends_the_callers_whole_transaction_surfaces_as_itself()
+    {
+        await using var temp = TempSqliteStore.Create();
+        await SqliteMigrator.MigrateAsync($"Data Source={temp.Path}");
+        var op = await StartRunAsync(temp.Store);
+        await using var caller = new SqliteConnection($"Data Source={temp.Path}");
+        await caller.OpenAsync();
+        await FailBefore("INSERT", "backwave_agent_budgets", raise: "ROLLBACK")(caller);
+        await using var transaction = caller.BeginTransaction();
+
+        var fault = await Assert.ThrowsAsync<SqliteException>(() => op.Run(transaction));
+
+        Assert.Contains("injected", fault.Message);
+    }
+
     private static async Task<Op> PutStateBlobAsync(SqliteJobStore store)
     {
         var workflowId = await WorkflowAsync(store);
@@ -107,8 +123,8 @@ public sealed class SqliteCallerTransactionTests
 
     // A TEMP trigger lives on the caller's connection, so the arrange writes and the store's own connections
     // never see it.
-    private static Func<SqliteConnection, Task> FailBefore(string statement, string table)
-        => caller => ExecuteAsync(caller, $"CREATE TEMP TRIGGER injected_fault BEFORE {statement} ON {table} BEGIN SELECT RAISE(ABORT, 'injected'); END");
+    private static Func<SqliteConnection, Task> FailBefore(string statement, string table, string raise = "ABORT")
+        => caller => ExecuteAsync(caller, $"CREATE TEMP TRIGGER injected_fault BEFORE {statement} ON {table} BEGIN SELECT RAISE({raise}, 'injected'); END");
 
     private static Func<SqliteConnection, Task> FailCallOf(string function)
         => caller =>

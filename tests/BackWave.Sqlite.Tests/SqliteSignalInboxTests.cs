@@ -11,7 +11,7 @@ public sealed class SqliteSignalInboxTests
     private static readonly DateTimeOffset T0 = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
 
     [Fact]
-    public async Task APostThatWakesAWaitingSuccessor_PublishesItsQueueOnce_AfterItsOwnCommit()
+    public async Task APostThatWakesAWaitingSuccessor_PublishesItsQueueOnce()
     {
         await using var temp = TempSqliteStore.Create();
         var (workflowId, successorId) = await WaitingSuccessorAsync(temp.Store);

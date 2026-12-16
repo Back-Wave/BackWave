@@ -3,6 +3,7 @@ using System.Text.Json;
 using BackWave.Sqlite.Internal;
 using BackWave.Storage;
 using Microsoft.Data.Sqlite;
+using SQLitePCL;
 
 namespace BackWave.Sqlite;
 
@@ -68,6 +69,10 @@ public sealed partial class SqliteJobStore
         {
             written = await write(connection, callerTransaction).ConfigureAwait(false);
         }
+        catch when (EngineEndedTheTransaction(connection))
+        {
+            throw;
+        }
         catch
         {
             await callerTransaction.RollbackAsync(Savepoint, CancellationToken.None).ConfigureAwait(false);
@@ -81,6 +86,8 @@ public sealed partial class SqliteJobStore
         await callerTransaction.ReleaseAsync(Savepoint, CancellationToken.None).ConfigureAwait(false);
         return written.Result;
     }
+
+    private static bool EngineEndedTheTransaction(SqliteConnection connection) => raw.sqlite3_get_autocommit(connection.Handle) != 0;
 
     private async ValueTask<T> InWriteTransactionAsync<T>(
         DbTransaction? transaction,
@@ -128,6 +135,7 @@ public sealed partial class SqliteJobStore
 
     private async Task PruneEmptyWorkflowsAsync(SqliteConnection connection, CancellationToken cancellationToken)
     {
+        var orphaned = await ReadSegmentsPrunedWithoutTheirBudgetsAsync(connection, cancellationToken).ConfigureAwait(false);
         await using var transaction = connection.BeginWriteCancellable(cancellationToken);
         var empty = await ReadIdsAsync(
             """
@@ -136,7 +144,6 @@ public sealed partial class SqliteJobStore
             LIMIT $max
             """,
             connection, transaction, cancellationToken).ConfigureAwait(false);
-        var orphaned = await ReadSegmentsPrunedWithoutTheirBudgetsAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
         if (empty.Count + orphaned.Count > 0)
         {
             var segments = JsonIds([.. empty, .. orphaned]);
@@ -173,8 +180,7 @@ public sealed partial class SqliteJobStore
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    private Task<List<Guid>> ReadSegmentsPrunedWithoutTheirBudgetsAsync(
-        SqliteConnection connection, SqliteTransaction transaction, CancellationToken cancellationToken)
+    private Task<List<Guid>> ReadSegmentsPrunedWithoutTheirBudgetsAsync(SqliteConnection connection, CancellationToken cancellationToken)
         => ReadIdsAsync(
             """
             SELECT b.workflow_id FROM backwave_agent_budgets b
@@ -186,10 +192,10 @@ public sealed partial class SqliteJobStore
               AND NOT EXISTS (SELECT 1 FROM backwave_workflows w WHERE w.workflow_id = r.workflow_id)
             LIMIT $max
             """,
-            connection, transaction, cancellationToken);
+            connection, transaction: null, cancellationToken);
 
     private async Task<List<Guid>> ReadIdsAsync(
-        string sql, SqliteConnection connection, SqliteTransaction transaction, CancellationToken cancellationToken)
+        string sql, SqliteConnection connection, SqliteTransaction? transaction, CancellationToken cancellationToken)
     {
         var ids = new List<Guid>();
         await using var command = Cmd(sql, connection, transaction);
