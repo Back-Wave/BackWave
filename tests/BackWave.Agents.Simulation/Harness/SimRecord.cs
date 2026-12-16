@@ -59,6 +59,9 @@ internal sealed class SimRecord
             case (nameof(IJobStore.MarkWorkflowCancelledAsync), true):
                 CancelledWorkflows.Add((Guid)arguments[0]!);
                 break;
+            case (nameof(IAgentControlStore.MarkWorkflowCancelledWhileActiveAsync), ControlCancelResult.Cancelled):
+                CancelledWorkflows.Add((Guid)arguments[1]!);
+                break;
             case (nameof(IJobStore.EnqueueWorkflowAsync), WorkflowEnqueueResult.WorkflowCancelled):
                 CancelledWorkflows.Add(((WorkflowDefinition)arguments[0]!).WorkflowId);
                 break;

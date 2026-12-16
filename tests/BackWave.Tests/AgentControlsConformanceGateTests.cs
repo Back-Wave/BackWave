@@ -33,6 +33,8 @@ public sealed class AgentControlsConformanceGateTests
         MatchesTheChildRunWithPlainEquality,
         ConflictsOnTheChildRunWithPlainInequality,
         WakesAfterTheLift,
+        CancelsAfterTheLift,
+        MarksAfterTheLift,
     }
 
     private static readonly Dictionary<string, Func<ConformanceSuite, Task>> Clauses = new()
@@ -45,6 +47,7 @@ public sealed class AgentControlsConformanceGateTests
         ["concurrent"] = s => s.Clause_5_18_AgentControls_ConcurrentApplies_EachGetTheirOwnEpoch(),
         ["child run"] = s => s.Clause_5_18_AgentControls_AnExecutionControl_KeepsItsChildRun_AndNoOtherScopeNamesOne(),
         ["wake"] = s => s.Clause_5_18_AgentControls_AWake_MovesAWaitingJob_OnlyWhileItsControlIsActive(),
+        ["cancel"] = s => s.Clause_5_18_AgentControls_ACancel_MarksAndCancels_OnlyWhileItsControlIsActive(),
     };
 
     public static TheoryData<Fault, string> PlantedFaults => new()
@@ -66,6 +69,8 @@ public sealed class AgentControlsConformanceGateTests
         { Fault.MatchesTheChildRunWithPlainEquality, "repeat" },
         { Fault.ConflictsOnTheChildRunWithPlainInequality, "child run" },
         { Fault.WakesAfterTheLift, "wake" },
+        { Fault.CancelsAfterTheLift, "cancel" },
+        { Fault.MarksAfterTheLift, "cancel" },
     };
 
     public static TheoryData<string> EveryClause => [.. Clauses.Keys];
@@ -257,6 +262,20 @@ public sealed class AgentControlsConformanceGateTests
                     ? ControlWakeResult.Woken
                     : ControlWakeResult.NotWaiting
                 : await memory.WakeWhileActiveAsync(controlId, jobId, actor, now, cancellationToken);
+
+        public async ValueTask<ControlCancelResult> MarkWorkflowCancelledWhileActiveAsync(
+            Guid controlId, Guid workflowId, DateTimeOffset now, CancellationToken cancellationToken = default)
+            => fault == Fault.MarksAfterTheLift
+                ? await memory.MarkWorkflowCancelledAsync(workflowId, now, cancellationToken) ? ControlCancelResult.Cancelled : ControlCancelResult.NotCancellable
+                : await memory.MarkWorkflowCancelledWhileActiveAsync(controlId, workflowId, now, cancellationToken);
+
+        public async ValueTask<ControlCancelResult> CancelJobWhileActiveAsync(
+            Guid controlId, Guid jobId, string actor, DateTimeOffset now, CancellationToken cancellationToken = default)
+            => fault == Fault.CancelsAfterTheLift
+                ? await memory.CancelJobAsync(jobId, actor, now, cancellationToken) == CancelResult.NotCancellable
+                    ? ControlCancelResult.NotCancellable
+                    : ControlCancelResult.Cancelled
+                : await memory.CancelJobWhileActiveAsync(controlId, jobId, actor, now, cancellationToken);
 
         public async ValueTask<int> DeleteOrphanedControlsAsync(CancellationToken cancellationToken = default)
         {

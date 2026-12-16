@@ -135,6 +135,40 @@ public sealed partial class InMemoryJobStore : IAgentControlStore
     }
 
     /// <inheritdoc/>
+    public ValueTask<ControlCancelResult> MarkWorkflowCancelledWhileActiveAsync(
+        Guid controlId, Guid workflowId, DateTimeOffset now, CancellationToken cancellationToken = default)
+    {
+        lock (_gate)
+        {
+            if (_controls.GetValueOrDefault(controlId) is not { LiftedAt: null })
+            {
+                return ValueTask.FromResult(ControlCancelResult.ControlEnded);
+            }
+            if (!_workflows.ContainsKey(workflowId))
+            {
+                return ValueTask.FromResult(ControlCancelResult.NotCancellable);
+            }
+            _cancelledWorkflows.Add(workflowId);
+            return ValueTask.FromResult(ControlCancelResult.Cancelled);
+        }
+    }
+
+    /// <inheritdoc/>
+    public ValueTask<ControlCancelResult> CancelJobWhileActiveAsync(
+        Guid controlId, Guid jobId, string actor, DateTimeOffset now, CancellationToken cancellationToken = default)
+    {
+        lock (_gate)
+        {
+            if (_controls.GetValueOrDefault(controlId) is not { LiftedAt: null })
+            {
+                return ValueTask.FromResult(ControlCancelResult.ControlEnded);
+            }
+            return ValueTask.FromResult(
+                CancelJobLocked(jobId, actor, now) == CancelResult.NotCancellable ? ControlCancelResult.NotCancellable : ControlCancelResult.Cancelled);
+        }
+    }
+
+    /// <inheritdoc/>
     public ValueTask<ControlSet> ReadControlsAsync(CancellationToken cancellationToken = default)
     {
         lock (_gate)

@@ -1457,33 +1457,38 @@ public sealed partial class InMemoryJobStore(
     {
         lock (_gate)
         {
-            if (!_jobs.TryGetValue(jobId, out var job))
-            {
-                return ValueTask.FromResult(CancelResult.NotCancellable);
-            }
+            return ValueTask.FromResult(CancelJobLocked(jobId, actor, now));
+        }
+    }
 
-            switch (job.State)
-            {
-                case JobState.Scheduled or JobState.AwaitingParent:
-                    _jobs[jobId] = job with
-                    {
-                        State = JobState.Cancelled,
-                        TerminalAt = now,
-                        TerminalCause = actor,
-                    };
-                    RecordTransition(jobId, JobState.Cancelled, job.Attempt, now);
-                    ResolveChildLatches(jobId, JobState.Cancelled, now);
-                    AppendAudit(actor, OperatorAction.Cancel, jobId.ToString(), now);
-                    return ValueTask.FromResult(CancelResult.CancelledImmediately);
+    private CancelResult CancelJobLocked(Guid jobId, string actor, DateTimeOffset now)
+    {
+        if (!_jobs.TryGetValue(jobId, out var job))
+        {
+            return CancelResult.NotCancellable;
+        }
 
-                case JobState.Leased:
-                    _jobs[jobId] = job with { CancelRequested = true };
-                    AppendAudit(actor, OperatorAction.Cancel, jobId.ToString(), now);
-                    return ValueTask.FromResult(CancelResult.CancellationRequested);
+        switch (job.State)
+        {
+            case JobState.Scheduled or JobState.AwaitingParent:
+                _jobs[jobId] = job with
+                {
+                    State = JobState.Cancelled,
+                    TerminalAt = now,
+                    TerminalCause = actor,
+                };
+                RecordTransition(jobId, JobState.Cancelled, job.Attempt, now);
+                ResolveChildLatches(jobId, JobState.Cancelled, now);
+                AppendAudit(actor, OperatorAction.Cancel, jobId.ToString(), now);
+                return CancelResult.CancelledImmediately;
 
-                default:
-                    return ValueTask.FromResult(CancelResult.NotCancellable);
-            }
+            case JobState.Leased:
+                _jobs[jobId] = job with { CancelRequested = true };
+                AppendAudit(actor, OperatorAction.Cancel, jobId.ToString(), now);
+                return CancelResult.CancellationRequested;
+
+            default:
+                return CancelResult.NotCancellable;
         }
     }
 

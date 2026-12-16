@@ -218,6 +218,64 @@ public abstract partial class ConformanceSuite
     }
 
     /// <summary>
+    /// Certifies that a cancel ends a waiting job and flags a leased one, with the audit record of a cancel by its
+    /// actor, and marks a workflow so it takes no append, only while its control is active. An absent or terminal job,
+    /// or an unknown workflow, is NotCancellable. After the lift, or for an id with no row, both are ControlEnded and
+    /// change nothing.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_18_AgentControls_ACancel_MarksAndCancels_OnlyWhileItsControlIsActive()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesAgentControls(store, out var controls))
+        {
+            return;
+        }
+        var cancel = Control(ControlVerb.Cancel, "run", Guid.NewGuid().ToString("D"), ControlScopeKind.Level);
+        Assert.Equal(ControlApplyResult.Applied, await controls.ApplyControlAsync(cancel, null, T0));
+        var leased = Job();
+        var waiting = Job(dueTime: T0.AddDays(30));
+        var ended = Job(dueTime: T0.AddDays(30));
+        var later = Job(dueTime: T0.AddDays(30));
+        foreach (var job in new[] { leased, waiting, ended, later })
+        {
+            await store.EnqueueAsync(job, T0);
+        }
+        Assert.Equal(leased.JobId, Assert.Single(await ClaimAsync(store, T0)).JobId);
+        Assert.Equal(CancelResult.CancelledImmediately, await store.CancelJobAsync(ended.JobId, "bob", T0));
+        var marked = Guid.NewGuid();
+        var other = Guid.NewGuid();
+        Assert.Equal(WorkflowEnqueueResult.Ok, await store.EnqueueWorkflowAsync(Workflow(marked, [WorkflowMember()]), T0));
+        Assert.Equal(WorkflowEnqueueResult.Ok, await store.EnqueueWorkflowAsync(Workflow(other, [WorkflowMember()]), T0));
+
+        Assert.Equal(ControlCancelResult.Cancelled, await controls.CancelJobWhileActiveAsync(cancel.ControlId, waiting.JobId, "sweeper", T0.AddSeconds(5)));
+        Assert.Equal(ControlCancelResult.Cancelled, await controls.CancelJobWhileActiveAsync(cancel.ControlId, leased.JobId, "sweeper", T0.AddSeconds(5)));
+        Assert.Equal(ControlCancelResult.NotCancellable, await controls.CancelJobWhileActiveAsync(cancel.ControlId, ended.JobId, "sweeper", T0.AddSeconds(5)));
+        Assert.Equal(ControlCancelResult.NotCancellable, await controls.CancelJobWhileActiveAsync(cancel.ControlId, Guid.NewGuid(), "sweeper", T0.AddSeconds(5)));
+        Assert.Equal(ControlCancelResult.Cancelled, await controls.MarkWorkflowCancelledWhileActiveAsync(cancel.ControlId, marked, T0.AddSeconds(5)));
+        Assert.Equal(ControlCancelResult.NotCancellable, await controls.MarkWorkflowCancelledWhileActiveAsync(cancel.ControlId, Guid.NewGuid(), T0.AddSeconds(5)));
+        Assert.Equal(ControlLiftResult.Lifted, await controls.LiftControlAsync(cancel.ControlId, "bob", null, T0.AddSeconds(6)));
+        foreach (var controlId in new[] { cancel.ControlId, Guid.NewGuid() })
+        {
+            Assert.Equal(ControlCancelResult.ControlEnded, await controls.CancelJobWhileActiveAsync(controlId, later.JobId, "sweeper", T0.AddSeconds(7)));
+            Assert.Equal(ControlCancelResult.ControlEnded, await controls.MarkWorkflowCancelledWhileActiveAsync(controlId, other, T0.AddSeconds(7)));
+        }
+
+        Assert.Equal(JobState.Cancelled, (await store.GetJobAsync(waiting.JobId))!.State);
+        Assert.Equal(
+            [(OperatorAction.Cancel, "sweeper", T0.AddSeconds(5))],
+            (await store.ListAuditRecordsAsync(waiting.JobId.ToString())).Select(a => (a.Action, a.Actor, a.RecordedAt)).ToList());
+        var flagged = (await store.GetJobAsync(leased.JobId))!;
+        Assert.Equal((JobState.Leased, true), (flagged.State, flagged.CancelRequested));
+        Assert.Equal(
+            WorkflowEnqueueResult.WorkflowCancelled,
+            await store.EnqueueWorkflowAsync(Workflow(marked, [WorkflowMember()], isAppend: true), T0.AddSeconds(8)));
+        Assert.Equal(JobState.Scheduled, (await store.GetJobAsync(later.JobId))!.State);
+        Assert.Empty(await store.ListAuditRecordsAsync(later.JobId.ToString()));
+        Assert.Equal(WorkflowEnqueueResult.Ok, await store.EnqueueWorkflowAsync(Workflow(other, [WorkflowMember()], isAppend: true), T0.AddSeconds(8)));
+    }
+
+    /// <summary>
     /// Certifies that the job an apply or a lift carries is enqueued in its transaction: present after an
     /// apply, and with a caller transaction, the row, the epoch, and the jobs all commit or all roll back.
     /// </summary>

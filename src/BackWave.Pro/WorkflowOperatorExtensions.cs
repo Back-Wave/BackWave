@@ -88,7 +88,7 @@ public static class WorkflowOperatorExtensions
               + "in the governance audit trail."
             : null;
 
-    /// <summary>The cancel without the refusal of a run: a Cancel control of BackWave Agents ends each workflow of a run with it.</summary>
+    /// <summary>The cancel without the refusal of a run.</summary>
     internal static async ValueTask<WorkflowCancelResult> CancelWorkflowMembersAsync(
         this BackWaveOperator @operator, Guid workflowId, string actor, DateTimeOffset? now, CancellationToken cancellationToken)
     {
@@ -97,7 +97,25 @@ public static class WorkflowOperatorExtensions
         {
             return WorkflowCancelResult.NotFound;
         }
+        return await @operator.CancelLiveMembersAsync(workflowId, actor, instant, cancellationToken).ConfigureAwait(false);
+    }
 
+    internal static async ValueTask<ControlCancelResult> MarkWhileActiveThenCancelAsync(
+        this BackWaveOperator @operator, Guid controlId, Guid workflowId, string actor, CancellationToken cancellationToken)
+    {
+        var now = @operator.Clock.GetUtcNow();
+        var marked = await ((IAgentControlStore)@operator.Store).MarkWorkflowCancelledWhileActiveAsync(controlId, workflowId, now, cancellationToken)
+            .ConfigureAwait(false);
+        if (marked == ControlCancelResult.Cancelled)
+        {
+            await @operator.CancelLiveMembersAsync(workflowId, actor, now, cancellationToken).ConfigureAwait(false);
+        }
+        return marked;
+    }
+
+    private static async ValueTask<WorkflowCancelResult> CancelLiveMembersAsync(
+        this BackWaveOperator @operator, Guid workflowId, string actor, DateTimeOffset instant, CancellationToken cancellationToken)
+    {
         // A member that terminates between the read and its cancel comes back NotCancellable and is
         // counted as neither.
         var graph = await @operator.Store.GetWorkflowAsync(workflowId, cancellationToken).ConfigureAwait(false);

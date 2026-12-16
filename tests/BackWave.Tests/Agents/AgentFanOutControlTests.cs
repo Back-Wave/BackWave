@@ -191,7 +191,7 @@ public sealed class AgentFanOutControlTests
         var cancels = 0;
         var liftedBeforeTheSecondCancel = StoreSpy.Wrap(host.Harness.Store, method =>
         {
-            if (method == nameof(IJobStore.CancelJobAsync) && ++cancels == 2)
+            if (method == nameof(IAgentControlStore.CancelJobWhileActiveAsync) && ++cancels == 2)
             {
                 Assert.Equal(ControlLiftResult.Lifted, host.Operator.LiftControlAsync(cancel.ControlId, "bob").AsTask().GetAwaiter().GetResult());
             }

@@ -975,6 +975,14 @@ public sealed class AgentHoldTests
             Guid controlId, Guid jobId, string actor, DateTimeOffset now, CancellationToken cancellationToken = default)
             => inner.WakeWhileActiveAsync(controlId, jobId, actor, now, cancellationToken);
 
+        public ValueTask<ControlCancelResult> MarkWorkflowCancelledWhileActiveAsync(
+            Guid controlId, Guid workflowId, DateTimeOffset now, CancellationToken cancellationToken = default)
+            => inner.MarkWorkflowCancelledWhileActiveAsync(controlId, workflowId, now, cancellationToken);
+
+        public ValueTask<ControlCancelResult> CancelJobWhileActiveAsync(
+            Guid controlId, Guid jobId, string actor, DateTimeOffset now, CancellationToken cancellationToken = default)
+            => inner.CancelJobWhileActiveAsync(controlId, jobId, actor, now, cancellationToken);
+
         public ValueTask<int> DeleteOrphanedControlsAsync(CancellationToken cancellationToken = default)
             => inner.DeleteOrphanedControlsAsync(cancellationToken);
     }
@@ -1167,6 +1175,14 @@ public sealed class AgentHoldTests
         public ValueTask<ControlWakeResult> WakeWhileActiveAsync(
             Guid controlId, Guid jobId, string actor, DateTimeOffset now, CancellationToken cancellationToken = default)
             => inner.WakeWhileActiveAsync(controlId, jobId, actor, now, cancellationToken);
+
+        public ValueTask<ControlCancelResult> MarkWorkflowCancelledWhileActiveAsync(
+            Guid controlId, Guid workflowId, DateTimeOffset now, CancellationToken cancellationToken = default)
+            => inner.MarkWorkflowCancelledWhileActiveAsync(controlId, workflowId, now, cancellationToken);
+
+        public ValueTask<ControlCancelResult> CancelJobWhileActiveAsync(
+            Guid controlId, Guid jobId, string actor, DateTimeOffset now, CancellationToken cancellationToken = default)
+            => inner.CancelJobWhileActiveAsync(controlId, jobId, actor, now, cancellationToken);
 
         public ValueTask<int> DeleteOrphanedControlsAsync(CancellationToken cancellationToken = default)
             => inner.DeleteOrphanedControlsAsync(cancellationToken);
