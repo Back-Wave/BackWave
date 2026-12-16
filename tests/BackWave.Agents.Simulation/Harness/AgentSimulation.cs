@@ -210,9 +210,17 @@ internal sealed class AgentSimulation : IDisposable
 
         var observer = new BackWaveClient(_store, _registry, _clock).Agents(_services);
         var runs = new List<AgentRun?>();
-        foreach (var runId in _entropy.Runs)
+        foreach (var (runId, index) in _entropy.Runs.Select((runId, index) => (runId, index)))
         {
-            runs.Add(await observer.GetRunAsync(runId));
+            try
+            {
+                runs.Add(await observer.GetRunAsync(runId));
+            }
+            catch (Exception exception)
+            {
+                runs.Add(null);
+                Violate(new Finding(InvariantId.UnexpectedException, $"r{index}", $"the observer's read of r{index} threw {exception}"));
+            }
         }
         if (_violation is null && _invariants.Quiescent(await ObserveAsync(), runs, Record) is { } stuck)
         {
