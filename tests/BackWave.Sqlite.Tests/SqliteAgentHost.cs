@@ -22,6 +22,8 @@ internal sealed class SqliteAgentHost : TimeProvider, IAsyncDisposable
 
     private readonly ServiceProvider _services;
 
+    private readonly JobRegistry _registry;
+
     private SqliteAgentHost(TempSqliteStore temp, int? nodesPerSegment)
     {
         Now = T0;
@@ -29,7 +31,7 @@ internal sealed class SqliteAgentHost : TimeProvider, IAsyncDisposable
         var services = new ServiceCollection().AddSingleton<AgentLog>().AddSingleton<RefundLedger>();
         services.UseAgents(agents =>
         {
-            agents.Controls.AuthorizeCancel = agents.Controls.AuthorizeDisable = agents.Controls.AuthorizeView =
+            agents.Controls.AuthorizeCancel = agents.Controls.AuthorizeDisable = agents.Controls.AuthorizeDrain = agents.Controls.AuthorizeView =
                 agents.Controls.AuthorizeBudget = (_, _) => ValueTask.FromResult(true);
             agents.Controls.AuthorizeViewGovernance = (_, _) => ValueTask.FromResult<GovernanceAccess?>(GovernanceAccess.Everything);
             agents.Add<SqliteSleeperAgent>(Options);
@@ -53,7 +55,7 @@ internal sealed class SqliteAgentHost : TimeProvider, IAsyncDisposable
             }
         });
         _services = services.BuildServiceProvider();
-        var registry = new JobRegistry(_services.GetServices<JobRegistration>());
+        var registry = _registry = new JobRegistry(_services.GetServices<JobRegistration>());
         Log = _services.GetRequiredService<AgentLog>();
         Refunds = _services.GetRequiredService<RefundLedger>();
         Agents = new BackWaveClient(temp.Store, registry, this).Agents(_services);
@@ -101,6 +103,30 @@ internal sealed class SqliteAgentHost : TimeProvider, IAsyncDisposable
     {
         Now = at;
         await RunDueAsync();
+    }
+
+    public async Task RunOneAsync()
+    {
+        var job = Assert.Single(await Store.ClaimAsync(
+            new ClaimRequest("sqlite-agents-step", [.. _registry.Registrations.Select(r => r.Queue).Distinct()], 1, TimeSpan.FromSeconds(30), Now)));
+        var registration = _registry.Registrations.Single(r => r.WireName == job.WireName);
+        var context = new JobContext
+        {
+            JobId = job.JobId,
+            Attempt = job.Attempt,
+            DependencyResolver = new StoreDependencyResolver(Store),
+            Payload = job.Payload,
+            Registry = _registry,
+            RunningWireName = job.WireName,
+            Store = Store,
+            Clock = this,
+            WorkflowId = job.WorkflowId,
+        };
+        using (var scope = _services.CreateScope())
+        {
+            await registration.Execute(scope.ServiceProvider, registration.Deserialize(job.Payload), context, CancellationToken.None);
+        }
+        await Store.ReportOutcomeAsync(job.JobId, "sqlite-agents-step", job.Attempt, new JobOutcome.Success(), Now, output: context.BufferedOutput);
     }
 
     public async Task<IReadOnlyList<IReadOnlyList<JobRecord>>> MembersAsync(AgentRun run)
