@@ -186,6 +186,26 @@ public sealed class InvariantTests
         Assert.Equal((InvariantId.SignalNotLost, $"r{run.Index}:{signal.DedupeKey}"), Check(snapshot, result.Record) is { } finding ? (finding.Invariant, finding.Subject) : default);
     }
 
+    /// <summary>
+    /// A run waits for a signal with no deadline and ends quiet, which is green. A cancel mark on a later segment
+    /// of that run, with its first segment unmarked, is red.
+    /// </summary>
+    [Fact]
+    public async Task AWaitingRunWithAMarkOnALaterSegment_IsRed()
+    {
+        var waits = new AgentScenario(1, Nodes: 1, PoolSize: 1, TimeSpan.FromMinutes(4), [new RunStart(SimAgentKind.CollectWithoutDeadline, 1)]);
+        var result = await AgentSimulation.ReplayAsync(new AgentFaultPlan(waits, []));
+        var run = result.Runs[0]!;
+        var later = RunSegments.Next(run.RunId);
+        var record = Copy(result.Record, row => row);
+        record.CancelledWorkflows.Add(later);
+
+        Assert.True(result.Violation is null, result.ToString());
+        Assert.Equal(AgentRunStatus.Waiting, run.Status);
+        var finding = AgentSimulation.NewInvariants(id => id.ToString("N")).Quiescent(result.Final!, [run with { Segments = [run.RunId, later] }], record);
+        Assert.Equal((InvariantId.MarkedRunKeepsNoLiveSlot, "r0"), finding is { } found ? (found.Invariant, found.Subject) : default);
+    }
+
     private static Finding? Check(Snapshot snapshot, SimRecord record) => AgentSimulation.NewInvariants(id => id.ToString("N")).After(snapshot, record);
 
     private static SimRecord Copy(SimRecord record, Func<LedgerRow, LedgerRow> ledger)
