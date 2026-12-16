@@ -3462,47 +3462,160 @@ public sealed partial class SqlServerJobStore(SqlServerStoreOptions options) : I
             async () => await command.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false),
             cancellationToken).ConfigureAwait(false);
 
-        // When a Workflow's last member is purged, drop its now-orphaned identity row (structural edges
-        // cascade via FK) so the tables never leak rows for Workflows with no surviving jobs. An append
-        // holds a shared lock on its workflow row until it commits. XLOCK conflicts with that lock, where
-        // UPDLOCK would not, so READPAST skips a row an append is filling, and a later append waits for
-        // this batch and then finds no row. The job check runs as its own statement after the lock, so its
-        // snapshot sees every append that committed before it. In one DELETE, the check reads the version
-        // from before the lock wait and deletes a row an append just committed a job into. The candidates
-        // are read without a lock and then locked by key seek: an XLOCK on the scan that filters them is
-        // held to commit on every row it reads, so it would block appends and cancels on every live
-        // workflow for the whole batch. Each sweep takes at most MaxPurgeBatch rows, and later sweeps take
-        // the rest of a backlog. A replay opens a new transaction and picks its candidates again.
-        await RetryOnDeadlockAsync(
+        await PruneEmptyWorkflowsAsync(connection, cancellationToken).ConfigureAwait(false);
+        return purged;
+    }
+
+    // When a Workflow's last member is purged, drop its now-orphaned identity row (structural edges
+    // cascade via FK) so the tables never leak rows for Workflows with no surviving jobs. An append
+    // holds a shared lock on its workflow row until it commits. XLOCK conflicts with that lock, where
+    // UPDLOCK would not, so READPAST skips a row an append is filling, and a later append waits for
+    // this batch and then finds no row. The job check runs as its own statement after the lock, so its
+    // snapshot sees every append that committed before it. In one DELETE, the check reads the version
+    // from before the lock wait and deletes a row an append just committed a job into. The candidates
+    // are read without a lock and then locked by key seek: an XLOCK on the scan that filters them is
+    // held to commit on every row it reads, so it would block appends and cancels on every live
+    // workflow for the whole batch. Each sweep takes at most MaxPurgeBatch rows, and later sweeps take
+    // the rest of a backlog. A replay opens a new transaction and picks its candidates again.
+    //
+    // An agent run's inbox row comes first, as in every inbox op. The sweep takes, UPDLOCK and READPAST,
+    // the inbox rows of the runs that have an empty workflow or no workflow at all, and then XLOCKs only
+    // a workflows row whose run's inbox row it took or whose run has no inbox row. A post holds its run's
+    // inbox row and nothing on the workflows row, so this is what keeps the sweep from deleting a segment
+    // under an open post and waiting on the post's signal insert, which deadlocks once the post's
+    // transaction appends to the segment. A run's first take inserts its inbox row in the post's own
+    // transaction, so the test for a run with no inbox row reads agent_inboxes WITH (READUNCOMMITTED): a
+    // row that an open inbox op inserted keeps the segment too. The check after the locks repeats that
+    // test, so a row inserted after the candidates were read keeps the segment as well, and once the
+    // sweep holds the segment a post's signal insert waits for it. A run's taken dedupe keys go with the
+    // last workflow that holds its $run row or one of its signals, and the inbox rows the sweep took
+    // whose run has no workflow left go last.
+    private async Task PruneEmptyWorkflowsAsync(SqlConnection connection, CancellationToken cancellationToken)
+        => await RetryOnDeadlockAsync(
             async () =>
             {
                 await using var transaction = (SqlTransaction)await connection
                     .BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-                await using var prune = Cmd(
-                    """
-                    SET DEADLOCK_PRIORITY LOW;
-                    DECLARE @candidates TABLE (workflow_id uniqueidentifier PRIMARY KEY);
-                    INSERT INTO @candidates (workflow_id)
-                    SELECT TOP (@max) w.workflow_id FROM backwave.workflows w
-                    WHERE NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id);
-                    DECLARE @empty TABLE (workflow_id uniqueidentifier PRIMARY KEY);
-                    INSERT INTO @empty (workflow_id)
-                    SELECT w.workflow_id FROM @candidates c
-                    JOIN backwave.workflows w WITH (XLOCK, ROWLOCK, READPAST, FORCESEEK) ON w.workflow_id = c.workflow_id;
-                    DELETE w FROM backwave.workflows w WITH (FORCESEEK)
-                    JOIN @empty e ON e.workflow_id = w.workflow_id
-                    WHERE NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id);
-                    """,
-                    connection, transaction);
-                prune.Parameters.AddWithValue("max", options.Bounds.MaxPurgeBatch);
-                await prune.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
+                var (inboxes, empty) = await LockEmptyWorkflowsAsync(connection, transaction, cancellationToken)
+                    .ConfigureAwait(false);
+                // The Budgets capability settles and deletes here the budgets and reservations of the empty
+                // segments, and of segments an older node deleted, before their workflows rows go.
+                await DeleteEmptyWorkflowsAsync(connection, transaction, inboxes, empty, cancellationToken)
+                    .ConfigureAwait(false);
                 await FailpointAsync("workflow-prune", cancellationToken).ConfigureAwait(false);
                 await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
                 return true;
             },
             cancellationToken).ConfigureAwait(false);
 
-        return purged;
+    // A run whose inbox row the sweep took, or that has none, not even one an open inbox op inserted.
+    private const string TakenOrNoInbox =
+        "e.run_id IN (SELECT run_id FROM @inboxes) " +
+        "OR NOT EXISTS (SELECT 1 FROM backwave.agent_inboxes i WITH (READUNCOMMITTED) WHERE i.run_id = e.run_id)";
+
+    // The sweep's locks in the order of a run: the inbox rows, then the workflows rows. It returns the inbox rows it
+    // took and the workflows rows that pass the check after the locks, a new statement, whose read sees every append
+    // and every inbox row committed before it.
+    private async ValueTask<(List<Guid> Inboxes, List<Guid> Empty)> LockEmptyWorkflowsAsync(
+        SqlConnection connection, SqlTransaction transaction, CancellationToken cancellationToken)
+    {
+        await using var command = Cmd(
+            $"""
+            SET DEADLOCK_PRIORITY LOW;
+            DECLARE @runs TABLE (run_id uniqueidentifier PRIMARY KEY);
+            INSERT INTO @runs (run_id)
+            SELECT TOP (@maxRuns) c.run_id FROM backwave.agent_inboxes c
+            WHERE EXISTS (SELECT 1 FROM backwave.workflows w
+                          WHERE w.workflow_id = c.run_id
+                            AND NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id))
+               OR EXISTS (SELECT 1 FROM backwave.agent_run_attributes a
+                          WHERE a.run_id = c.run_id
+                            AND NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = a.workflow_id))
+               OR (NOT EXISTS (SELECT 1 FROM backwave.workflows w WHERE w.workflow_id = c.run_id)
+                   AND NOT EXISTS (SELECT 1 FROM backwave.agent_run_attributes a WHERE a.run_id = c.run_id));
+            DECLARE @inboxes TABLE (run_id uniqueidentifier PRIMARY KEY);
+            INSERT INTO @inboxes (run_id)
+            SELECT i.run_id FROM @runs r
+            JOIN backwave.agent_inboxes i WITH (UPDLOCK, ROWLOCK, READPAST, FORCESEEK) ON i.run_id = r.run_id;
+            DECLARE @candidates TABLE (workflow_id uniqueidentifier PRIMARY KEY);
+            INSERT INTO @candidates (workflow_id)
+            SELECT TOP (@max) e.workflow_id FROM (
+                SELECT w.workflow_id, {RunOf("w.workflow_id")} AS run_id FROM backwave.workflows w
+                WHERE NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id)) e
+            WHERE {TakenOrNoInbox};
+            DECLARE @locked TABLE (workflow_id uniqueidentifier PRIMARY KEY);
+            INSERT INTO @locked (workflow_id)
+            SELECT w.workflow_id FROM @candidates c
+            JOIN backwave.workflows w WITH (XLOCK, ROWLOCK, READPAST, FORCESEEK) ON w.workflow_id = c.workflow_id;
+            SELECT run_id FROM @inboxes;
+            SELECT e.workflow_id FROM (
+                SELECT l.workflow_id, {RunOf("l.workflow_id")} AS run_id FROM @locked l
+                WHERE NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = l.workflow_id)) e
+            WHERE {TakenOrNoInbox};
+            """,
+            connection, transaction);
+        command.Parameters.AddWithValue("maxRuns", Math.Min(options.Bounds.MaxPurgeBatch, MaxIdsPerCommand));
+        command.Parameters.AddWithValue("max", options.Bounds.MaxPurgeBatch);
+        var (inboxes, empty) = (new List<Guid>(), new List<Guid>());
+        await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
+        {
+            inboxes.Add(reader.GetGuid(0));
+        }
+        await reader.NextResultCancellableAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
+        {
+            empty.Add(reader.GetGuid(0));
+        }
+        return (inboxes, empty);
+    }
+
+    // Each slice deletes the taken keys of the runs whose last workflow it holds, checked against the rows of every
+    // other workflow before the workflows rows go, and then the workflows rows, whose delete cascades to their
+    // signals, holds, timeouts, blobs, and index rows. Then go the inbox rows the sweep took whose run has no
+    // workflow and no index row left, with the taken keys such a run still has.
+    private async ValueTask DeleteEmptyWorkflowsAsync(
+        SqlConnection connection, SqlTransaction transaction, List<Guid> inboxes, List<Guid> empty,
+        CancellationToken cancellationToken)
+    {
+        foreach (var slice in empty.Chunk(MaxIdsPerCommand))
+        {
+            var ids = ParameterList("w", slice.Length);
+            await using var prune = Cmd(
+                $"""
+                DELETE t FROM backwave.agent_taken_keys t WITH (FORCESEEK)
+                JOIN (SELECT a.run_id FROM backwave.agent_run_attributes a WHERE a.workflow_id IN ({ids}) AND a.run_id IS NOT NULL
+                      UNION
+                      SELECT s.run_id FROM backwave.agent_signals s WHERE s.workflow_id IN ({ids})) r ON r.run_id = t.run_id
+                WHERE NOT EXISTS (SELECT 1 FROM backwave.agent_run_attributes a
+                                  WHERE a.run_id = t.run_id AND a.workflow_id NOT IN ({ids}))
+                  AND NOT EXISTS (SELECT 1 FROM backwave.agent_signals s WHERE s.run_id = t.run_id AND s.workflow_id NOT IN ({ids}));
+                DELETE w FROM backwave.workflows w WITH (FORCESEEK) WHERE w.workflow_id IN ({ids});
+                """,
+                connection, transaction);
+            AddIdList(prune, "w", slice);
+            await prune.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        if (inboxes.Count > 0)
+        {
+            var runs = ParameterList("run", inboxes.Count);
+            await using var dropInboxes = Cmd(
+                $"""
+                DELETE t FROM backwave.agent_taken_keys t WITH (FORCESEEK)
+                WHERE t.run_id IN ({runs})
+                  AND NOT EXISTS (SELECT 1 FROM backwave.workflows w WHERE w.workflow_id = t.run_id)
+                  AND NOT EXISTS (SELECT 1 FROM backwave.agent_run_attributes a WHERE a.run_id = t.run_id)
+                  AND NOT EXISTS (SELECT 1 FROM backwave.agent_signals s WHERE s.run_id = t.run_id);
+                DELETE i FROM backwave.agent_inboxes i WITH (FORCESEEK)
+                WHERE i.run_id IN ({runs})
+                  AND NOT EXISTS (SELECT 1 FROM backwave.workflows w WHERE w.workflow_id = i.run_id)
+                  AND NOT EXISTS (SELECT 1 FROM backwave.agent_run_attributes a WHERE a.run_id = i.run_id);
+                """,
+                connection, transaction);
+            AddIdList(dropInboxes, "run", inboxes);
+            await dropInboxes.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
+        }
     }
 
     // ── §5.13 Observer-delivery capability (ADR 0017) ────────────────────────────

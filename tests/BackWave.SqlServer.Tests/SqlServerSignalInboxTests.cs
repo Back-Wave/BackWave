@@ -6,8 +6,8 @@ namespace BackWave.SqlServer.Tests;
 /// <summary>
 /// The SQL Server signal inbox beyond the Conformance clauses: an open post holds its run's inbox row and nothing on
 /// the workflows row, so a second post of the run waits for it and another session can lock the workflows row at
-/// once. A post whose segment a purge deleted after the post read it ends the run instead of failing on the foreign
-/// key.
+/// once. A post whose segment a purge deleted ends the run instead of failing on the foreign key. The retention sweep
+/// never waits on an open post, never deadlocks with the post's transaction, and leaves no inbox row behind.
 /// </summary>
 [Collection("sqlserver")]
 public sealed class SqlServerSignalInboxTests
@@ -62,6 +62,117 @@ public sealed class SqlServerSignalInboxTests
 
         Assert.Null(await store.GetWorkflowAsync(workflowId));
         Assert.Empty(await store.ListRunSignalsAsync(workflowId, WaitKey));
+    }
+
+    // The sweep holds the run's inbox row from its first statement to its commit, so a post that comes after it waits
+    // for the commit, then reads the segment gone and ends the run, with no foreign-key error.
+    [Fact]
+    public async Task APostThatLosesToTheSweep_WaitsForItsCommit_AndIsRunEnded()
+    {
+        var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
+        var (workflowId, slot) = await LeaseSlotAsync(store);
+        Assert.Equal(SignalPostResult.Posted, await store.PostSignalAsync(Signal(workflowId, "first"), T0));
+        Assert.Equal(OutcomeResult.Applied, await store.ReportOutcomeAsync(slot.JobId, "w1", slot.Attempt, new JobOutcome.Success(), T0));
+        var pruned = new TaskCompletionSource();
+        var commit = new TaskCompletionSource();
+        var sweeping = new SqlServerJobStore(new SqlServerStoreOptions
+        {
+            ConnectionString = SqlServerTestDatabase.ConnectionString,
+            FaultHook = async (name, _) =>
+            {
+                if (name == "workflow-prune")
+                {
+                    pruned.SetResult();
+                    await commit.Task;
+                }
+            },
+        });
+        var sweep = sweeping.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0, 10).AsTask();
+        await pruned.Task.WaitAsync(NoWait);
+
+        var post = store.PostSignalAsync(Signal(workflowId, "late"), T0).AsTask();
+        await SqlServerLockWaits.UntilWaitingOnALockAsync(post);
+        commit.SetResult();
+
+        Assert.Equal(1, await sweep.WaitAsync(NoWait));
+        Assert.Equal(SignalPostResult.RunEnded, await post.WaitAsync(NoWait));
+        Assert.Null(await store.GetWorkflowAsync(workflowId));
+        Assert.Empty(await store.ListRunSignalsAsync(workflowId, WaitKey));
+    }
+
+    [Fact]
+    public async Task TheSweep_SkipsARunUnderAnOpenPostWithoutWaiting_AndClearsItAndItsInboxRowAfterTheCommit()
+    {
+        var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
+        var (workflowId, slot) = await LeaseSlotAsync(store);
+        Assert.Equal(SignalPostResult.Posted, await store.PostSignalAsync(Signal(workflowId, "committed"), T0));
+        await using var connection = await SqlServerTestDatabase.OpenAsync();
+        await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
+        Assert.Equal(SignalPostResult.Posted, await store.PostSignalAsync(Signal(workflowId, "open"), T0, transaction));
+        Assert.Equal(OutcomeResult.Applied, await store.ReportOutcomeAsync(slot.JobId, "w1", slot.Attempt, new JobOutcome.Success(), T0));
+
+        Assert.Equal(1, await SqlServerLockWaits.WithoutWaitingOnAsync(
+            connection, store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0, 10).AsTask()));
+        Assert.Single(await store.ListSignalsAsync(workflowId));
+        await transaction.CommitAsync();
+        Assert.Equal(2, (await store.ListSignalsAsync(workflowId)).Count);
+
+        Assert.Equal(0, await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0, 10));
+        Assert.Empty(await store.ListSignalsAsync(workflowId));
+        Assert.Equal(0, await SqlServerTestDatabase.InboxRowsAsync(workflowId));
+    }
+
+    // The run's first post inserts its inbox row in the caller's open transaction, and the sweep must see that row to
+    // skip the run. Had the sweep taken the segment, its delete would wait for the open post's signal insert, and the
+    // append below would wait for the sweep's lock on the segment: a deadlock. The caller's session volunteers as the
+    // deadlock victim, so a deadlock fails the append with 1205 instead of replaying the sweep without a trace.
+    [Fact]
+    public async Task TheSweep_SkipsARunWhoseFirstPostIsOpen_SoThePostsTransactionCanStillAppend()
+    {
+        var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
+        var (workflowId, slot) = await LeaseSlotAsync(store);
+        Assert.Equal(0, await SqlServerTestDatabase.InboxRowsAsync(workflowId));
+        await using var connection = await SqlServerTestDatabase.OpenAsync();
+        await VolunteerAsDeadlockVictimAsync(connection);
+        await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
+        Assert.Equal(SignalPostResult.Posted, await store.PostSignalAsync(Signal(workflowId, "first"), T0, transaction));
+        Assert.Equal(OutcomeResult.Applied, await store.ReportOutcomeAsync(slot.JobId, "w1", slot.Attempt, new JobOutcome.Success(), T0));
+
+        var sweep = store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0, 10).AsTask();
+        await SqlServerLockWaits.UntilDoneOrBlockedByAsync(connection, sweep);
+        var member = Member(UniqueQueue(), T0.AddDays(1));
+        Assert.Equal(WorkflowEnqueueResult.Ok, await store.EnqueueWorkflowAsync(
+            new WorkflowDefinition { WorkflowId = workflowId, Members = [member], IsAppend = true }, T0, transaction).AsTask().WaitAsync(NoWait));
+        await transaction.CommitAsync();
+
+        Assert.Equal(1, await sweep.WaitAsync(NoWait));
+        Assert.Single(await store.ListSignalsAsync(workflowId));
+        Assert.NotNull(await store.GetJobAsync(member.JobId));
+    }
+
+    [Fact]
+    public async Task AnInboxRowWithNoWorkflow_IsDeletedByTheNextSweep()
+    {
+        var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
+        var unknown = Guid.NewGuid();
+        await using (var connection = await SqlServerTestDatabase.OpenAsync())
+        {
+            await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
+            Assert.Equal(SignalPostResult.RunEnded, await store.PostSignalAsync(Signal(unknown, "late"), T0, transaction));
+            await transaction.CommitAsync();
+        }
+        Assert.Equal(1, await SqlServerTestDatabase.InboxRowsAsync(unknown));
+
+        await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0, 10);
+
+        Assert.Equal(0, await SqlServerTestDatabase.InboxRowsAsync(unknown));
+    }
+
+    // The lowest deadlock priority, below the sweep's LOW, so of a deadlock with the sweep this session is the victim.
+    internal static async Task VolunteerAsDeadlockVictimAsync(SqlConnection connection)
+    {
+        await using var command = new SqlCommand("SET DEADLOCK_PRIORITY -10", connection);
+        await command.ExecuteNonQueryAsync();
     }
 
     internal static async Task<(Guid WorkflowId, JobRecord Slot)> LeaseSlotAsync(SqlServerJobStore store)
