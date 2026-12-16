@@ -3907,7 +3907,7 @@ public sealed partial class SqlServerJobStore(SqlServerStoreOptions options) : I
         SqlConnection connection, SqlTransaction transaction, string observerId, long cursor,
         int[] states, string? wireName, string? queue, DateTimeOffset now, CancellationToken cancellationToken)
     {
-        if (await AdvanceCommitHorizonAsync(connection, transaction, cancellationToken).ConfigureAwait(false)
+        if (await AdvanceCommitHorizonAsync(connection, transaction, ObserverLogHorizon, cancellationToken).ConfigureAwait(false)
             is not { } horizon)
         {
             return;
@@ -4016,41 +4016,57 @@ public sealed partial class SqlServerJobStore(SqlServerStoreOptions options) : I
         }
     }
 
-    private async Task<long?> AdvanceCommitHorizonAsync(
-        SqlConnection connection, SqlTransaction transaction, CancellationToken cancellationToken)
+    // A commit horizon: the log it covers and that log's position column, its one row, the application lock
+    // resources a writer of the log registers on (one per epoch, with the epoch as the suffix), and the prefix
+    // that registers a writer. Every insert batch of the log starts with Register, which the guard test checks.
+    internal sealed record CommitHorizonLog(string Log, string Position, string Row, string Resource, string Register)
     {
         // Under RCSI each statement reads its own snapshot, so P is fixed before a probe runs. APPLOCK_TEST
         // takes no lock.
+        public string Step { get; } =
+            $"""
+            DECLARE @epoch smallint, @candidate bigint, @horizon bigint, @max bigint;
+            SELECT @epoch = epoch, @candidate = candidate_pos, @horizon = horizon_pos
+            FROM backwave.{Row} WITH (UPDLOCK, READPAST, ROWLOCK)
+            WHERE id = 1;
+            IF @epoch IS NULL
+                SELECT NULL, NULL, horizon_pos FROM backwave.{Row} WHERE id = 1;
+            ELSE
+            BEGIN
+                SELECT @max = COALESCE(MAX({Position}), 0) FROM {Log};
+                SELECT @epoch, @candidate, @horizon, @max,
+                       APPLOCK_TEST(N'public', CASE @epoch WHEN 0 THEN N'{Resource}.1' ELSE N'{Resource}.0' END,
+                                    N'Exclusive', N'Transaction'),
+                       APPLOCK_TEST(N'public', CASE @epoch WHEN 0 THEN N'{Resource}.0' ELSE N'{Resource}.1' END,
+                                    N'Exclusive', N'Transaction');
+            END
+            """;
+
+        public string Write { get; } =
+            $"UPDATE backwave.{Row} SET epoch = @epoch, candidate_pos = @candidate, horizon_pos = @horizon WHERE id = 1";
+    }
+
+    internal static readonly CommitHorizonLog ObserverLogHorizon = new(
+        "backwave.job_transitions", "position", "observer_log_horizon", "backwave.observer_log", RegisterTransitionWriter);
+
+    // Every log a commit horizon covers.
+    internal static readonly CommitHorizonLog[] CommitHorizonLogs = [ObserverLogHorizon];
+
+    private async Task<long?> AdvanceCommitHorizonAsync(
+        SqlConnection connection, SqlTransaction transaction, CommitHorizonLog log, CancellationToken cancellationToken)
+    {
         CommitHorizon state;
         long maxPosition;
         bool previousFree;
         bool currentFree;
-        await using (var step = Cmd(
-            """
-            DECLARE @epoch smallint, @candidate bigint, @horizon bigint, @max bigint;
-            SELECT @epoch = epoch, @candidate = candidate_pos, @horizon = horizon_pos
-            FROM backwave.observer_log_horizon WITH (UPDLOCK, READPAST, ROWLOCK)
-            WHERE id = 1;
-            IF @epoch IS NULL
-                SELECT NULL, NULL, horizon_pos FROM backwave.observer_log_horizon WHERE id = 1;
-            ELSE
-            BEGIN
-                SELECT @max = COALESCE(MAX(position), 0) FROM backwave.job_transitions;
-                SELECT @epoch, @candidate, @horizon, @max,
-                       APPLOCK_TEST(N'public', CASE @epoch WHEN 0 THEN N'backwave.observer_log.1' ELSE N'backwave.observer_log.0' END,
-                                    N'Exclusive', N'Transaction'),
-                       APPLOCK_TEST(N'public', CASE @epoch WHEN 0 THEN N'backwave.observer_log.0' ELSE N'backwave.observer_log.1' END,
-                                    N'Exclusive', N'Transaction');
-            END
-            """,
-            connection, transaction))
+        await using (var step = Cmd(log.Step, connection, transaction))
         {
             await using var reader = await step.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
             if (!await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 Invariant.Degrade(
                     _logger, InvariantTrigger.GuaranteedRowAbsent,
-                    "The Commit Horizon row is missing; the schema migration seeds it and nothing deletes it.");
+                    $"The commit horizon row {log.Row} is missing; the schema migration seeds it and nothing deletes it.");
                 return null;
             }
             if (reader.IsDBNull(0))
@@ -4067,10 +4083,7 @@ public sealed partial class SqlServerJobStore(SqlServerStoreOptions options) : I
         var next = state.Advance(maxPosition, previousFree, currentFree);
         if (next != state)
         {
-            await using var write = Cmd(
-                "UPDATE backwave.observer_log_horizon " +
-                "SET epoch = @epoch, candidate_pos = @candidate, horizon_pos = @horizon WHERE id = 1",
-                connection, transaction);
+            await using var write = Cmd(log.Write, connection, transaction);
             write.Parameters.Add("epoch", SqlDbType.SmallInt).Value = (short)next.Epoch;
             write.Parameters.Add("candidate", SqlDbType.BigInt).Value = (object?)next.Candidate ?? DBNull.Value;
             write.Parameters.Add("horizon", SqlDbType.BigInt).Value = next.Horizon;

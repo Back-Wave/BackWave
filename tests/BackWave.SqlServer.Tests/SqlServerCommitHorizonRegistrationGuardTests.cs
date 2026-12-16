@@ -6,28 +6,30 @@ using System.Text.RegularExpressions;
 
 namespace BackWave.SqlServer.Tests;
 
-public sealed class SqlServerTransitionRegistrationGuardTests
+public sealed class SqlServerCommitHorizonRegistrationGuardTests
 {
-    private static readonly Regex TransitionInsert = new(
-        @"\b(INSERT|MERGE)\s+(INTO\s+)?backwave\.job_transitions\b", RegexOptions.IgnoreCase);
+    public static TheoryData<string> Logs => [.. SqlServerJobStore.CommitHorizonLogs.Select(log => log.Log)];
 
-    [Fact]
-    public void EveryTransitionLogInsert_StartsWithTheCommitHorizonRegistration()
+    [Theory]
+    [MemberData(nameof(Logs))]
+    public void EveryInsertIntoALogUnderACommitHorizon_StartsWithItsRegistration(string log)
     {
-        var registration = SqlServerJobStore.RegisterTransitionWriter.Trim();
+        var horizon = Assert.Single(SqlServerJobStore.CommitHorizonLogs, h => h.Log == log);
+        var registration = horizon.Register.Trim();
+        var insert = new Regex($@"\b(INSERT|MERGE)\s+(INTO\s+)?{Regex.Escape(log)}\b", RegexOptions.IgnoreCase);
         var inserts = 0;
         foreach (var literal in StringLiterals(typeof(SqlServerJobStore).Assembly))
         {
-            foreach (Match insert in TransitionInsert.Matches(literal))
+            foreach (Match match in insert.Matches(literal))
             {
                 inserts++;
                 Assert.True(
-                    literal[..insert.Index].TrimEnd().EndsWith(registration, StringComparison.Ordinal),
-                    $"This Transition Log insert does not start with RegisterTransitionWriter:{Environment.NewLine}{literal}");
+                    literal[..match.Index].TrimEnd().EndsWith(registration, StringComparison.Ordinal),
+                    $"This insert into {log} does not start with the registration on its commit horizon:{Environment.NewLine}{literal}");
             }
         }
 
-        Assert.True(inserts >= 3, $"The scan found {inserts} Transition Log insert texts, so it read the wrong assembly.");
+        Assert.True(inserts >= 1, $"The scan found no insert text for {log}, so it read the wrong assembly.");
     }
 
     // The #US heap holds every string literal the compiled code loads, with constants already folded in.
