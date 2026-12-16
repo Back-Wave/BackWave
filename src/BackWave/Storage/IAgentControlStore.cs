@@ -111,16 +111,24 @@ public interface IAgentControlStore
     /// first instant. The check and the mark are one write against the lift: a lift that commits first leaves the
     /// workflow as it is, and a lift that commits after the check takes effect after the mark. A store can make a
     /// lift in flight wait for the check, or order the check first.
+    /// <para>
+    /// A workflow that is already marked, by any earlier mark, reads as <see cref="ControlCancelResult.Cancelled"/>
+    /// whatever the control's state, and the call writes nothing. The caller cancels the workflow's live jobs after
+    /// each <see cref="ControlCancelResult.Cancelled"/>, so when an attempt marks the workflow and fails before those
+    /// cancels, its retry ends them, also after the lift. Only the purge of a workflow removes its mark, so after the
+    /// check finds the control ended, a store can read the mark with no lock.
+    /// </para>
     /// </summary>
     /// <param name="controlId">The control the cancel serves.</param>
     /// <param name="workflowId">The workflow to mark.</param>
     /// <param name="now">The current instant, recorded as the cancel instant.</param>
     /// <param name="cancellationToken">Cancels the request.</param>
     /// <returns>
-    /// <see cref="ControlCancelResult.Cancelled"/> when the workflow exists and is now marked;
-    /// <see cref="ControlCancelResult.NotCancellable"/> when no workflow has the id; or
-    /// <see cref="ControlCancelResult.ControlEnded"/> when the control is lifted or has no row. Only
-    /// <see cref="ControlCancelResult.Cancelled"/> writes anything.
+    /// <see cref="ControlCancelResult.Cancelled"/> when the workflow is marked after the call: by this call while the
+    /// control is active, or by an earlier mark whatever the control's state;
+    /// <see cref="ControlCancelResult.NotCancellable"/> when the control is active and no workflow has the id; or
+    /// <see cref="ControlCancelResult.ControlEnded"/> when the control is lifted or has no row and the workflow is not
+    /// marked. Only the first mark of a workflow writes anything.
     /// </returns>
     ValueTask<ControlCancelResult> MarkWorkflowCancelledWhileActiveAsync(
         Guid controlId, Guid workflowId, DateTimeOffset now, CancellationToken cancellationToken = default);
@@ -349,13 +357,16 @@ public enum ControlWakeResult
 /// </summary>
 public enum ControlCancelResult
 {
-    /// <summary>The control was active, and the workflow is now marked, or the job is now Cancelled or asked to stop.</summary>
+    /// <summary>
+    /// The workflow is marked, by this call while the control was active or by an earlier mark; or the control was
+    /// active, and the job is now Cancelled or asked to stop.
+    /// </summary>
     Cancelled,
 
     /// <summary>The control was active, but the workflow is absent, or the job is absent or terminal. Nothing changed.</summary>
     NotCancellable,
 
-    /// <summary>The control is lifted or has no row. Nothing changed.</summary>
+    /// <summary>The control is lifted or has no row, and a workflow to mark was not marked before. Nothing changed.</summary>
     ControlEnded,
 }
 

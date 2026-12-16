@@ -162,7 +162,12 @@ public sealed partial class PostgresJobStore : IAgentControlStore
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
         if (!await LockActiveControlAsync(connection, transaction, controlId, cancellationToken).ConfigureAwait(false))
         {
-            return ControlCancelResult.ControlEnded;
+            await using var alreadyMarked = Cmd(
+                "SELECT 1 FROM backwave.workflows WHERE workflow_id = @id AND cancelled_at IS NOT NULL", connection, transaction);
+            alreadyMarked.Parameters.AddWithValue("id", workflowId);
+            return await alreadyMarked.ExecuteScalarCountedAsync(cancellationToken).ConfigureAwait(false) is null
+                ? ControlCancelResult.ControlEnded
+                : ControlCancelResult.Cancelled;
         }
         int marked;
         await using (var command = Cmd(

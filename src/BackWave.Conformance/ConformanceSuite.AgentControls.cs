@@ -276,6 +276,40 @@ public abstract partial class ConformanceSuite
     }
 
     /// <summary>
+    /// Certifies that a workflow marked while its control was active still reads as Cancelled after the lift, and for
+    /// an id with no row, so a caller that fails after the mark and retries after the lift still cancels the
+    /// workflow's live jobs. A workflow left unmarked at the lift is ControlEnded and still takes an append.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_18_AgentControls_AMarkBeforeTheLift_StillReadsAsCancelledAfterIt()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesAgentControls(store, out var controls))
+        {
+            return;
+        }
+        var cancel = Control(ControlVerb.Cancel, "run", Guid.NewGuid().ToString("D"), ControlScopeKind.Level);
+        Assert.Equal(ControlApplyResult.Applied, await controls.ApplyControlAsync(cancel, null, T0));
+        var marked = Guid.NewGuid();
+        var unmarked = Guid.NewGuid();
+        Assert.Equal(WorkflowEnqueueResult.Ok, await store.EnqueueWorkflowAsync(Workflow(marked, [WorkflowMember()]), T0));
+        Assert.Equal(WorkflowEnqueueResult.Ok, await store.EnqueueWorkflowAsync(Workflow(unmarked, [WorkflowMember()]), T0));
+        Assert.Equal(ControlCancelResult.Cancelled, await controls.MarkWorkflowCancelledWhileActiveAsync(cancel.ControlId, marked, T0.AddSeconds(5)));
+        Assert.Equal(ControlLiftResult.Lifted, await controls.LiftControlAsync(cancel.ControlId, "bob", null, T0.AddSeconds(6)));
+
+        foreach (var controlId in new[] { cancel.ControlId, Guid.NewGuid() })
+        {
+            Assert.Equal(ControlCancelResult.Cancelled, await controls.MarkWorkflowCancelledWhileActiveAsync(controlId, marked, T0.AddSeconds(7)));
+            Assert.Equal(ControlCancelResult.ControlEnded, await controls.MarkWorkflowCancelledWhileActiveAsync(controlId, unmarked, T0.AddSeconds(7)));
+        }
+
+        Assert.Equal(
+            WorkflowEnqueueResult.WorkflowCancelled,
+            await store.EnqueueWorkflowAsync(Workflow(marked, [WorkflowMember()], isAppend: true), T0.AddSeconds(8)));
+        Assert.Equal(WorkflowEnqueueResult.Ok, await store.EnqueueWorkflowAsync(Workflow(unmarked, [WorkflowMember()], isAppend: true), T0.AddSeconds(8)));
+    }
+
+    /// <summary>
     /// Certifies that the job an apply or a lift carries is enqueued in its transaction: present after an
     /// apply, and with a caller transaction, the row, the epoch, and the jobs all commit or all roll back.
     /// </summary>

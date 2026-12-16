@@ -103,10 +103,12 @@ public sealed class AgentOperator
     /// Lifts a disable, a drain, or a cancel. The lift of a disable enqueues, in its own transaction, the sweep
     /// that moves the held slot of every run the disable paused to now, so each run resumes once, also when
     /// this process stops after the lift; a run that paused while the lift committed resumes itself. A lifted
-    /// scope cancel stops refusing new starts; runs it cancelled stay cancelled. Its sweep starts no new cancel
-    /// after the lift, but a run it was cancelling as the lift committed can still end cancelled, and a child run
-    /// of that run that the sweep had not reached goes on. Lifting a control that is already lifted changes
-    /// nothing. If the resume sweep, an <c>agent-control-sweep</c> job, dead-letters, requeue it with
+    /// scope cancel stops refusing new starts, and runs it cancelled stay cancelled. After the lift, its sweep marks
+    /// no new run cancelled. A run that it marked before the lift ends cancelled, also when a sweep attempt fails and
+    /// its retry runs after the lift. A child run that the sweep had not reached goes on. In a scope that holds a
+    /// child run and its parent, such as an attribute, the sweep can cancel the child first: the parent then goes on
+    /// and reads the child's end as cancelled. Lifting a control that is already lifted changes nothing. If the
+    /// resume sweep, an <c>agent-control-sweep</c> job, dead-letters, requeue it with
     /// <see cref="BackWaveOperator.RequeueAsync"/>.
     /// </summary>
     /// <param name="controlId">The control to lift.</param>

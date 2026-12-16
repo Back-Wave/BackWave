@@ -140,6 +140,10 @@ public sealed partial class InMemoryJobStore : IAgentControlStore
     {
         lock (_gate)
         {
+            if (_cancelledWorkflows.Contains(workflowId))
+            {
+                return ValueTask.FromResult(ControlCancelResult.Cancelled);
+            }
             if (_controls.GetValueOrDefault(controlId) is not { LiftedAt: null })
             {
                 return ValueTask.FromResult(ControlCancelResult.ControlEnded);
