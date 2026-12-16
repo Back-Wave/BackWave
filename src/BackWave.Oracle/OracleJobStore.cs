@@ -302,18 +302,9 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         {
             written = await write(connection, callerTransaction).ConfigureAwait(false);
         }
-        catch (Exception failure)
+        catch
         {
-            try
-            {
-                callerTransaction.Rollback(savepoint);
-            }
-            // A write that lost its session cannot roll back either (ORA-01012). The transaction ended with the
-            // session, so the fault that ended it is the one the caller needs.
-            catch (OracleException) when (
-                failure is OracleException { Number: var number } && OracleFaultCodes.IsConnectivityFault(number))
-            {
-            }
+            RollBackIgnoringItsOwnFault(callerTransaction, savepoint);
             throw;
         }
         if (!written.Keep)
@@ -321,6 +312,17 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
             callerTransaction.Rollback(savepoint);
         }
         return written.Result;
+    }
+
+    private static void RollBackIgnoringItsOwnFault(OracleTransaction transaction, string savepoint)
+    {
+        try
+        {
+            transaction.Rollback(savepoint);
+        }
+        catch (Exception)
+        {
+        }
     }
 
     // Test-only failpoint: a no-op in production (hook null), but a test arms OracleStoreOptions.FaultHook
@@ -403,20 +405,12 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
             return EnqueueResult.TooManyParents;
         }
 
-        if (transaction is not null)
-        {
-            // Transactional Enqueue: enlist in the caller's ADO.NET transaction. Their rollback means
-            // the job never existed; their commit publishes it atomically.
-            var (callerConnection, oracleTransaction) = Enlist(transaction);
-            return await EnqueueCoreAsync(callerConnection, oracleTransaction, job, now, cancellationToken)
-                .ConfigureAwait(false);
-        }
-
-        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        await using var ownTransaction = await BeginAsync(connection, cancellationToken).ConfigureAwait(false);
-        var result = await EnqueueCoreAsync(connection, ownTransaction, job, now, cancellationToken).ConfigureAwait(false);
-        await ownTransaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-        return result;
+        return await InWriteTransactionAsync(
+                transaction, "enqueue_write",
+                async (connection, writing) =>
+                    (await EnqueueCoreAsync(connection, writing, job, now, cancellationToken).ConfigureAwait(false), true),
+                cancellationToken)
+            .ConfigureAwait(false);
     }
 
     private async ValueTask<EnqueueResult> EnqueueCoreAsync(
@@ -2063,22 +2057,12 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         Guid jobId, DateTimeOffset dueTime, string actor, DateTimeOffset now,
         System.Data.Common.DbTransaction? transaction = null, CancellationToken cancellationToken = default)
     {
-        await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
-
-        if (transaction is not null)
-        {
-            // Enlist in the caller's transaction: their rollback means the move never happened.
-            var (callerConnection, oracleTransaction) = Enlist(transaction);
-            return await RescheduleCoreAsync(callerConnection, oracleTransaction, jobId, dueTime, actor, now, cancellationToken)
-                .ConfigureAwait(false);
-        }
-
-        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        await using var ownTransaction = await BeginAsync(connection, cancellationToken).ConfigureAwait(false);
-        var result = await RescheduleCoreAsync(connection, ownTransaction, jobId, dueTime, actor, now, cancellationToken)
+        return await InWriteTransactionAsync(
+                transaction, "reschedule_write",
+                async (connection, writing) =>
+                    (await RescheduleCoreAsync(connection, writing, jobId, dueTime, actor, now, cancellationToken).ConfigureAwait(false), true),
+                cancellationToken)
             .ConfigureAwait(false);
-        await ownTransaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-        return result;
     }
 
     private async ValueTask<RescheduleResult> RescheduleCoreAsync(
@@ -3089,31 +3073,18 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         WorkflowDefinition workflow, DateTimeOffset now, System.Data.Common.DbTransaction? transaction = null,
         CancellationToken cancellationToken = default)
     {
-        await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
-
         workflow = workflow.WithDistinctParents();
 
-        if (transaction is not null)
-        {
-            var (callerConnection, oracleTransaction) = Enlist(transaction);
-            return await EnqueueWorkflowCoreAsync(callerConnection, oracleTransaction, workflow, now, cancellationToken)
-                .ConfigureAwait(false);
-        }
-
-        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        await using var ownTransaction = await BeginAsync(connection, cancellationToken).ConfigureAwait(false);
-        var result = await EnqueueWorkflowCoreAsync(connection, ownTransaction, workflow, now, cancellationToken)
+        return await InWriteTransactionAsync(
+                transaction, "workflow_write",
+                async (connection, writing) =>
+                {
+                    var result = await EnqueueWorkflowCoreAsync(connection, writing, workflow, now, cancellationToken)
+                        .ConfigureAwait(false);
+                    return (result, result == WorkflowEnqueueResult.Ok);
+                },
+                cancellationToken)
             .ConfigureAwait(false);
-        // All-or-nothing: a non-Ok validation leaves nothing inserted, so only Ok commits.
-        if (result == WorkflowEnqueueResult.Ok)
-        {
-            await ownTransaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-        }
-        else
-        {
-            await ownTransaction.RollbackAsync(cancellationToken).ConfigureAwait(false);
-        }
-        return result;
     }
 
     private async ValueTask<WorkflowEnqueueResult> EnqueueWorkflowCoreAsync(

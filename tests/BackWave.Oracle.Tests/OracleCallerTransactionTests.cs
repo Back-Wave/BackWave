@@ -1,4 +1,5 @@
 using System.Globalization;
+using BackWave.Conformance;
 using BackWave.Storage;
 using Oracle.ManagedDataAccess.Client;
 
@@ -21,6 +22,9 @@ public sealed class OracleCallerTransactionTests
     [InlineData("continue a run")]
     [InlineData("record a decision")]
     [InlineData("append governance records")]
+    [InlineData("enqueue a job")]
+    [InlineData("enqueue a workflow")]
+    [InlineData("reschedule a job")]
     public async Task AWriteThatFailsAfterItsFirstStatement_LeavesNoneOfItsWrites_AndTheCallersEarlierWriteCommits(string write)
     {
         var store = await OracleTestDatabase.CreateFreshStoreAsync();
@@ -44,6 +48,64 @@ public sealed class OracleCallerTransactionTests
         var callersRow = Assert.Single(after.Except(before));
         Assert.StartsWith("STATE_BLOBS: ", callersRow);
         Assert.Equal(before, after.Where(row => row != callersRow));
+    }
+
+    [Fact]
+    public async Task AWorkflowEnqueueThatFindsADuplicateMemberPartway_LeavesNoneOfItsWrites()
+    {
+        var store = await OracleTestDatabase.CreateFreshStoreAsync();
+        var first = Job("members");
+        var second = Job("members") with { Parents = [first.JobId] };
+        var racing = new OracleJobStore(new OracleStoreOptions
+        {
+            ConnectionString = OracleTestDatabase.ConnectionString,
+            FaultHook = async (name, _) =>
+            {
+                if (name == "workflow-apply")
+                {
+                    Assert.Equal(EnqueueResult.Ok, await store.EnqueueAsync(second with { Parents = [] }, T0));
+                }
+            },
+        });
+        var before = await RowsAsync();
+
+        await using (var connection = await OracleTestDatabase.OpenAsync())
+        await using (var transaction = (OracleTransaction)await connection.BeginTransactionAsync())
+        {
+            Assert.Equal(WorkflowEnqueueResult.DuplicateMember, await racing.EnqueueWorkflowAsync(
+                new WorkflowDefinition { WorkflowId = Guid.NewGuid(), Members = [first, second] }, T0, transaction));
+            await transaction.CommitAsync();
+        }
+
+        var after = await RowsAsync();
+        Assert.All(after.Except(before), row => Assert.Contains(Convert.ToHexString(second.JobId.ToByteArray()), row));
+        Assert.DoesNotContain(after, row => row.Contains(Convert.ToHexString(first.JobId.ToByteArray()), StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task AWriteWhoseRollbackFailsWithANonOracleError_ThrowsTheWritesOwnFault()
+    {
+        await OracleTestDatabase.CreateFreshStoreAsync();
+        OracleConnection? callers = null;
+        var store = new OracleJobStore(new OracleStoreOptions
+        {
+            ConnectionString = OracleTestDatabase.ConnectionString,
+            FaultHook = async (name, _) =>
+            {
+                if (name == "signal-post")
+                {
+                    await callers!.CloseAsync();
+                    throw new FaultInjectedException(name);
+                }
+            },
+        });
+        var workflowId = await WaitingSuccessorAsync(store);
+        await using var connection = await OracleTestDatabase.OpenAsync();
+        callers = connection;
+        await using var transaction = (OracleTransaction)await connection.BeginTransactionAsync();
+
+        await Assert.ThrowsAsync<FaultInjectedException>(
+            async () => await store.PostSignalAsync(Signal(workflowId), T0.AddMinutes(1), transaction));
     }
 
     // The run's inbox row is the first lock of every inbox write. A caller that goes on to write the run's other rows
@@ -278,6 +340,17 @@ public sealed class OracleCallerTransactionTests
                     Actor = "alice",
                 };
                 return ("agent_audit_run_attributes", async transaction => await store.AppendGovernanceRecordsAsync([record], T0, transaction));
+            }
+            case "enqueue a job":
+                return ("job_transitions", async transaction => await store.EnqueueAsync(Job("enqueued"), T0, transaction));
+            case "enqueue a workflow":
+                return ("job_transitions", async transaction => await store.EnqueueWorkflowAsync(
+                    new WorkflowDefinition { WorkflowId = Guid.NewGuid(), Members = [Job("member")] }, T0, transaction));
+            case "reschedule a job":
+            {
+                var job = Job("rescheduled") with { DueTime = T0.AddDays(1) };
+                Assert.Equal(EnqueueResult.Ok, await store.EnqueueAsync(job, T0));
+                return ("operator_audit", async transaction => await store.RescheduleAsync(job.JobId, T0.AddDays(2), "alice", T0, transaction));
             }
             default:
                 throw new ArgumentOutOfRangeException(nameof(write), write, null);
