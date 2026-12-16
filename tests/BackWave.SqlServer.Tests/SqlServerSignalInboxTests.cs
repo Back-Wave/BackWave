@@ -7,7 +7,8 @@ namespace BackWave.SqlServer.Tests;
 /// The SQL Server signal inbox beyond the Conformance clauses: an open post holds its run's inbox row and nothing on
 /// the workflows row, so a second post of the run waits for it and another session can lock the workflows row at
 /// once. A post whose segment a purge deleted ends the run instead of failing on the foreign key. The retention sweep
-/// never waits on an open post, never deadlocks with the post's transaction, and leaves no inbox row behind.
+/// skips a run under an open post of the run without waiting on it or deadlocking with the post's transaction, and
+/// leaves no inbox row behind.
 /// </summary>
 [Collection("sqlserver")]
 public sealed class SqlServerSignalInboxTests

@@ -1,0 +1,311 @@
+using System.Data;
+using System.Diagnostics;
+using BackWave.Conformance;
+using BackWave.Storage;
+using Microsoft.Data.SqlClient;
+using Xunit.Abstractions;
+using static BackWave.SqlServer.Tests.SqlServerSignalInboxTests;
+
+namespace BackWave.SqlServer.Tests;
+
+/// <summary>
+/// The lock facts of the SQL Server signal inbox under a caller's open transaction: what an open post blocks and what
+/// it does not, how long a delete of its segment waits for it, which caller isolation levels a post works in, and that
+/// a run's inbox row stays held to the caller's commit whatever the write did. Keys compare by their exact text.
+/// </summary>
+[Collection("sqlserver")]
+public sealed class SqlServerSignalInboxRaceTests(ITestOutputHelper output)
+{
+    private const int LockTimeout = 1222;
+    private const int SnapshotUpdateConflict = 3960;
+    private static readonly DateTimeOffset T0 = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+    private static readonly TimeSpan NoWait = TimeSpan.FromSeconds(60);
+
+    // The post holds its run's inbox row and its uncommitted signal row. The append reads the segment's cancel marker
+    // under a shared lock held to its commit, and the foreign key of its member's workflow_edges row checks the
+    // segment. The release of a control hold moves its successor's job row. None of them touches a row the post holds.
+    [Fact]
+    public async Task AnOpenPost_BlocksNeitherAnAppendToItsSegment_NorTheReleaseOfAControlHold()
+    {
+        var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
+        var (workflowId, slot) = await LeaseSlotAsync(store);
+        var successor = Member(slot.Queue, T0.AddDays(1));
+        Assert.IsType<WaitDecision.Held>(await store.HoldAsync(
+            new ControlHoldRequest
+            {
+                WorkflowId = workflowId,
+                SlotId = slot.JobId,
+                Attempt = slot.Attempt,
+                Successor = successor with { Parents = [slot.JobId] },
+                Reason = HoldReason.Paused,
+                ControlId = Guid.NewGuid(),
+            },
+            T0));
+        await using var connection = await SqlServerTestDatabase.OpenAsync();
+        await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
+        Assert.Equal(SignalPostResult.Posted, await store.PostSignalAsync(Signal(workflowId, "open"), T0, transaction));
+
+        var appended = Member(UniqueQueue(), T0) with { Parents = [slot.JobId] };
+        Assert.Equal(WorkflowEnqueueResult.Ok, await SqlServerLockWaits.WithoutWaitingOnAsync(connection, store.EnqueueWorkflowAsync(
+            new WorkflowDefinition { WorkflowId = workflowId, Members = [appended], IsAppend = true }, T0).AsTask()));
+        Assert.Equal(RescheduleResult.Rescheduled, await SqlServerLockWaits.WithoutWaitingOnAsync(
+            connection, store.RescheduleAsync(successor.JobId, T0, "operator", T0).AsTask()));
+
+        await transaction.CommitAsync();
+        Assert.Equal(T0, (await store.GetJobAsync(successor.JobId))!.DueTime);
+        Assert.NotNull(await store.GetJobAsync(appended.JobId));
+    }
+
+    // The post holds nothing on the segment's workflows row, so the delete takes it at once. Its cascade then waits,
+    // with a key-range lock on agent_signals, for the signal row that the post inserted and has not committed. The
+    // wait ends at the post's commit.
+    [Fact]
+    public async Task ASegmentDelete_WaitsForAnOpenPostsSignalInsert_AndItsCascadeThenRemovesTheSignal()
+    {
+        var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
+        var (workflowId, _) = await LeaseSlotAsync(store);
+        await using var connection = await SqlServerTestDatabase.OpenAsync();
+        await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
+        Assert.Equal(SignalPostResult.Posted, await store.PostSignalAsync(Signal(workflowId, "open"), T0, transaction));
+
+        await using var deleting = await SqlServerTestDatabase.OpenAsync();
+        var clock = Stopwatch.StartNew();
+        var delete = Task.Run(async () =>
+        {
+            await using var command = new SqlCommand(
+                "DELETE FROM backwave.jobs WHERE workflow_id = @id; DELETE FROM backwave.workflows WHERE workflow_id = @id", deleting);
+            command.Parameters.AddWithValue("id", workflowId);
+            await command.ExecuteNonQueryAsync();
+            return clock.Elapsed;
+        });
+        await SqlServerLockWaits.UntilBlockedByAsync(connection, delete);
+        var blockedAt = clock.Elapsed;
+        var wait = await LockWaitOfAsync(deleting.ServerProcessId);
+        Assert.StartsWith("agent_signals ", wait);
+        await Task.Delay(TimeSpan.FromSeconds(1));
+        var commitAt = clock.Elapsed;
+        await transaction.CommitAsync();
+        var doneAt = await delete.WaitAsync(NoWait);
+
+        Assert.Null(await store.GetWorkflowAsync(workflowId));
+        Assert.Empty(await store.ListSignalsAsync(workflowId));
+        output.WriteLine(
+            $"The segment delete waited on {wait}. It was blocked {blockedAt.TotalMilliseconds:F0} ms after it started, " +
+            $"the post committed at {commitAt.TotalMilliseconds:F0} ms, and the delete finished at {doneAt.TotalMilliseconds:F0} ms, " +
+            $"{(doneAt - commitAt).TotalMilliseconds:F0} ms after the commit: a wait of {(doneAt - blockedAt).TotalMilliseconds:F0} ms.");
+    }
+
+    [Theory]
+    [InlineData("post a signal to an ended run")]
+    [InlineData("hold a slot of an ended run")]
+    [InlineData("deny a signal of an ended run")]
+    [InlineData("expire no signal")]
+    public async Task AnInboxWriteThatKeepsNothing_HoldsTheRunsInboxRow_UntilTheCallerCommits(string write)
+    {
+        var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
+        var runId = Guid.NewGuid();
+        await using var connection = await SqlServerTestDatabase.OpenAsync();
+        await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
+
+        await WriteNothingAsync(store, write, runId, transaction);
+
+        await AssertTheInboxRowIsHeldUntilTheCommitAsync(runId, transaction);
+    }
+
+    [Fact]
+    public async Task AnInboxWriteThatFails_HoldsTheRunsInboxRow_UntilTheCallerCommits()
+    {
+        var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
+        var (workflowId, _) = await LeaseSlotAsync(store);
+        var failing = new SqlServerJobStore(new SqlServerStoreOptions
+        {
+            ConnectionString = SqlServerTestDatabase.ConnectionString,
+            FaultHook = (name, _) => name == "signal-post" ? throw new FaultInjectedException(name) : Task.CompletedTask,
+        });
+        await using var connection = await SqlServerTestDatabase.OpenAsync();
+        await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
+
+        await Assert.ThrowsAsync<FaultInjectedException>(
+            async () => await failing.PostSignalAsync(Signal(workflowId, "failing"), T0, transaction));
+
+        await AssertTheInboxRowIsHeldUntilTheCommitAsync(workflowId, transaction);
+        Assert.Empty(await store.ListSignalsAsync(workflowId));
+    }
+
+    // Another post of the run commits between the caller's first read and the caller's post. The take of the run's
+    // inbox row writes a row that changed after a SNAPSHOT transaction began, so SQL Server ends that transaction with
+    // an update conflict before the post reads anything. The other isolation levels read the latest committed rows.
+    [Theory]
+    [InlineData(IsolationLevel.Snapshot)]
+    [InlineData(IsolationLevel.ReadCommitted)]
+    [InlineData(IsolationLevel.RepeatableRead)]
+    [InlineData(IsolationLevel.Serializable)]
+    public async Task APostInACallersTransaction_FailsOnlyUnderSnapshot_WhenAnotherPostOfTheRunCommittedAfterItBegan(IsolationLevel level)
+    {
+        var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
+        await AllowSnapshotIsolationAsync();
+        var (workflowId, _) = await LeaseSlotAsync(store);
+        Assert.Equal(SignalPostResult.Posted, await store.PostSignalAsync(Signal(workflowId, "first"), T0));
+        await using var connection = await SqlServerTestDatabase.OpenAsync();
+        await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(level);
+        await using (var firstRead = new SqlCommand("SELECT count(*) FROM backwave.workflows WHERE workflow_id = @id", connection, transaction))
+        {
+            firstRead.Parameters.AddWithValue("id", workflowId);
+            Assert.Equal(1, (int)(await firstRead.ExecuteScalarAsync())!);
+        }
+        Assert.Equal(SignalPostResult.Posted, await store.PostSignalAsync(Signal(workflowId, "second"), T0));
+
+        if (level == IsolationLevel.Snapshot)
+        {
+            var conflict = await Assert.ThrowsAsync<SqlException>(
+                async () => await store.PostSignalAsync(Signal(workflowId, "third"), T0, transaction));
+            Assert.Equal(SnapshotUpdateConflict, conflict.Number);
+            Assert.Null(transaction.Connection);
+            Assert.Equal(["first", "second"], (await store.ListSignalsAsync(workflowId)).Select(s => s.DedupeKey));
+        }
+        else
+        {
+            Assert.Equal(SignalPostResult.Posted, await store.PostSignalAsync(Signal(workflowId, "third"), T0, transaction));
+            await transaction.CommitAsync();
+            Assert.Equal(["first", "second", "third"], (await store.ListSignalsAsync(workflowId)).Select(s => s.DedupeKey));
+        }
+    }
+
+    // SQL Server ignores trailing spaces in every string comparison, also under the binary collation that tells the
+    // cases apart.
+    private static readonly string[] Tenants = ["tenant=Acme", "tenant=acme", "tenant=acme "];
+
+    [Fact]
+    public async Task WaitKeysThatDifferInCaseOrByATrailingSpace_AreDifferentKeys_ToTheListTheClaimAndTheExpiry()
+    {
+        var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
+        var (workflowId, slots) = await LeaseSlotsAsync(store, 1);
+        foreach (var (tenant, i) in Tenants.Select((tenant, i) => (tenant, i)))
+        {
+            Assert.Equal(SignalPostResult.Posted, await store.PostSignalAsync(Signal(workflowId, $"signal {i}", tenant), T0));
+        }
+
+        foreach (var tenant in Tenants)
+        {
+            Assert.Equal([tenant], (await store.ListRunSignalsAsync(workflowId, tenant)).Select(s => s.WaitKey));
+        }
+        var claimed = Assert.IsType<WaitDecision.Claimed>(await store.DecideAsync(Wait(workflowId, slots[0], Tenants[1]), T0));
+        Assert.Equal(Tenants[1], claimed.Signal.WaitKey);
+        Assert.Equal(1, await store.ExpireSignalsAsync(workflowId, Tenants[2], long.MaxValue, T0));
+        Assert.Equal(
+            [(Tenants[0], null, null), (Tenants[1], SignalDisposition.Consumed, null), (Tenants[2], null, T0)],
+            (await store.ListSignalsAsync(workflowId)).Select(s => (s.WaitKey, s.Disposition, s.ExpiresAt)));
+    }
+
+    [Fact]
+    public async Task DedupeKeysThatDifferInCaseOrByATrailingSpace_AreDifferentKeys_PendingAndTaken()
+    {
+        var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
+        var (workflowId, slots) = await LeaseSlotsAsync(store, Tenants.Length);
+        foreach (var tenant in Tenants)
+        {
+            Assert.Equal(SignalPostResult.Posted, await store.PostSignalAsync(Signal(workflowId, tenant), T0));
+        }
+
+        foreach (var slot in slots)
+        {
+            Assert.IsType<WaitDecision.Claimed>(await store.DecideAsync(Wait(workflowId, slot, "approve"), T0));
+        }
+        foreach (var tenant in Tenants)
+        {
+            Assert.Equal(SignalPostResult.AlreadyPresent, await store.PostSignalAsync(Signal(workflowId, tenant), T0));
+        }
+        Assert.Equal(Tenants, (await store.ListSignalsAsync(workflowId)).Select(s => s.DedupeKey));
+    }
+
+    private static async Task WriteNothingAsync(SqlServerJobStore store, string write, Guid runId, SqlTransaction transaction)
+    {
+        switch (write)
+        {
+            case "post a signal to an ended run":
+                Assert.Equal(SignalPostResult.RunEnded, await store.PostSignalAsync(Signal(runId, "late"), T0, transaction));
+                break;
+            case "hold a slot of an ended run":
+                Assert.IsType<WaitDecision.RunEnded>(await store.HoldAsync(
+                    new ControlHoldRequest
+                    {
+                        WorkflowId = runId,
+                        SlotId = Guid.NewGuid(),
+                        Attempt = 1,
+                        Successor = Member(UniqueQueue(), T0),
+                        Reason = HoldReason.Paused,
+                        ControlId = Guid.NewGuid(),
+                    },
+                    T0, transaction));
+                break;
+            case "deny a signal of an ended run":
+                Assert.Equal(SignalDenyResult.NotLive, await store.DenySignalAsync(runId, Guid.NewGuid(), Guid.NewGuid(), T0, transaction));
+                break;
+            case "expire no signal":
+                Assert.Equal(0, await store.ExpireSignalsAsync(runId, "approve", long.MaxValue, T0, transaction));
+                break;
+            default:
+                throw new ArgumentOutOfRangeException(nameof(write), write, null);
+        }
+    }
+
+    private static async Task AssertTheInboxRowIsHeldUntilTheCommitAsync(Guid runId, SqlTransaction transaction)
+    {
+        const string LockInbox = "SELECT run_id FROM backwave.agent_inboxes WITH (UPDLOCK, ROWLOCK) WHERE run_id = @id";
+        await using var other = await SqlServerTestDatabase.OpenAsync();
+        await using var probe = (SqlTransaction)await other.BeginTransactionAsync();
+        var busy = await Assert.ThrowsAsync<SqlException>(() => LockNowaitAsync(other, probe, LockInbox, runId));
+        Assert.Equal(LockTimeout, busy.Number);
+
+        await transaction.CommitAsync();
+
+        Assert.Equal(1, await LockNowaitAsync(other, probe, LockInbox, runId));
+    }
+
+    // The table, mode, and resource of the lock that a session waits for.
+    private static async Task<string> LockWaitOfAsync(int session)
+    {
+        await using var connection = await SqlServerTestDatabase.OpenAsync();
+        await using var command = new SqlCommand(
+            """
+            SELECT TOP (1) OBJECT_NAME(p.object_id) + N' ' + l.request_mode + N' on ' + l.resource_type + N' ' + RTRIM(l.resource_description)
+            FROM sys.dm_tran_locks l
+            JOIN sys.partitions p ON p.hobt_id = l.resource_associated_entity_id
+            WHERE l.request_session_id = @session AND l.request_status = N'WAIT'
+            """,
+            connection);
+        command.Parameters.AddWithValue("session", session);
+        return (string)(await command.ExecuteScalarAsync())!;
+    }
+
+    private static async Task AllowSnapshotIsolationAsync()
+    {
+        await using var connection = await SqlServerTestDatabase.OpenAsync();
+        await using var command = new SqlCommand(
+            """
+            IF (SELECT snapshot_isolation_state FROM sys.databases WHERE database_id = DB_ID()) = 0
+                ALTER DATABASE CURRENT SET ALLOW_SNAPSHOT_ISOLATION ON;
+            """,
+            connection);
+        await command.ExecuteNonQueryAsync();
+    }
+
+    private static async Task<(Guid WorkflowId, List<JobRecord> Slots)> LeaseSlotsAsync(SqlServerJobStore store, int count)
+    {
+        var workflowId = Guid.NewGuid();
+        var queue = UniqueQueue();
+        Assert.Equal(WorkflowEnqueueResult.Ok, await store.EnqueueWorkflowAsync(
+            new WorkflowDefinition { WorkflowId = workflowId, Members = [.. Enumerable.Range(0, count).Select(_ => Member(queue, T0))] }, T0));
+        var slots = await store.ClaimAsync(new ClaimRequest("w1", [queue], count, TimeSpan.FromMinutes(5), T0));
+        Assert.Equal(count, slots.Count);
+        return (workflowId, [.. slots]);
+    }
+
+    private static WaitRequest Wait(Guid workflowId, JobRecord slot, string waitKey) => new()
+    {
+        WorkflowId = workflowId,
+        SlotId = slot.JobId,
+        WaitKey = waitKey,
+        Successor = Member(slot.Queue, T0.AddDays(1)) with { Parents = [slot.JobId] },
+    };
+}
