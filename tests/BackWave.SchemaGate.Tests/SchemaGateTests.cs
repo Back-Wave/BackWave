@@ -1,4 +1,5 @@
 using System.Reflection;
+using BackWave.Oracle;
 using BackWave.Postgres;
 using BackWave.Sqlite;
 using BackWave.SqlServer;
@@ -21,6 +22,7 @@ public sealed class SchemaGateTests
         { "Postgres", typeof(PostgresMigrator).Assembly },
         { "SqlServer", typeof(SqlServerMigrator).Assembly },
         { "Sqlite", typeof(SqliteMigrator).Assembly },
+        { "Oracle", typeof(OracleMigrator).Assembly },
     };
 
     [Theory]
