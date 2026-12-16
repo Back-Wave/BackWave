@@ -83,7 +83,7 @@ ASSUME Mutants \subseteq {"PostReversed", "DecideNoRunLock", "ContinueNoMarkerCh
                           "ContinueFreshId", "ReserveBudgetFirst", "RunLockOnWorkflows",
                           "PostAfterCallerAppend", "PurgeAsIs", "PurgeByCascade",
                           "PostNoSegmentRecheck", "DecideNoClaimCheck", "DecideNoMarkerLock",
-                          "PurgeUpdLock", "PurgeNoInboxLock"}
+                          "PurgeUpdLock", "PurgeNoInboxLock", "ReclaimLocksJob"}
 ASSUME MaxAttempts \in 1..3
 ASSUME Cardinality(Operators) = 2
 
@@ -406,12 +406,23 @@ DecideHold2(s) ==
    reaches the segment row. That order deadlocks with purge, whose delete of
    the segment row cascades into the run-scoped budget row. *)
 T1SegLock == CASE Adapter = "Postgres" -> "KS" [] Adapter = "SqlServer" -> "S" [] OTHER -> "X"
+\* On Oracle, T1 then locks the slot's job row FOR UPDATE and reads the attempt
+\* under that lock, held to commit (OracleJobStore.Budgets.cs): Oracle has no
+\* shared row lock to hold the attempt-live read. The job row comes before the
+\* budget rows, as the lock order ranks them.
+T1JobLocked == Adapter = "Oracle" /\ ~Has("ReserveBudgetFirst")
 
 T1Begin(s) ==
     /\ S(s).pc = "t1"
-    /\ IF Has("ReserveBudgetFirst")
-       THEN Go(s, [S(s) EXCEPT !.pc = "t1_budget"])
-       ELSE Ask(s, [S(s) EXCEPT !.pc = "t1_budget"], job[Jb(s)].seg, T1SegLock, TRUE)
+    /\ LET next == IF T1JobLocked THEN "t1_job" ELSE "t1_budget" IN
+         IF Has("ReserveBudgetFirst")
+         THEN Go(s, [S(s) EXCEPT !.pc = next])
+         ELSE Ask(s, [S(s) EXCEPT !.pc = next], job[Jb(s)].seg, T1SegLock, TRUE)
+    /\ UNCHANGED <<dbv, opsLeft>>
+
+T1Job(s) ==
+    /\ S(s).pc = "t1_job"
+    /\ Ask(s, [S(s) EXCEPT !.pc = "t1_budget"], Jb(s), RowWrite, TRUE)
     /\ UNCHANGED <<dbv, opsLeft>>
 
 T1Budget(s) ==
@@ -839,7 +850,15 @@ ExpireKids(s) ==
    the same two rows in the same order, so they are not modeled apart. *)
 ReclaimBudget(s) ==
     /\ S(s).pc = "v_budget"
-    /\ Ask(s, [S(s) EXCEPT !.pc = "v_line"], "B", BudgetLock, TRUE)
+    /\ Ask(s, [S(s) EXCEPT !.pc = IF Has("ReclaimLocksJob") THEN "v_job" ELSE "v_line"], "B", BudgetLock, TRUE)
+    /\ UNCHANGED <<dbv, opsLeft>>
+
+\* Mutant ReclaimLocksJob: the sweeper locks the reservation's job row after the
+\* budget row to read the attempt, against the rank order. On Oracle T1 holds that
+\* job row while it waits for the budget row.
+ReclaimJob(s) ==
+    /\ S(s).pc = "v_job"
+    /\ Ask(s, [S(s) EXCEPT !.pc = "v_line"], resv.j, RowWrite, TRUE)
     /\ UNCHANGED <<dbv, opsLeft>>
 
 ReclaimLine(s) ==
@@ -948,7 +967,7 @@ Step(s) ==
     \/ Acquire(s)
     \/ DecideBegin(s) \/ DecideCheck(s) \/ DecideMark(s) \/ DecideClaim(s) \/ DecideHold1(s)
     \/ DecideHold2(s)
-    \/ T1Begin(s) \/ T1Budget(s) \/ T1Live(s) \/ T1Fk(s) \/ T1Fk2(s) \/ T1Commit(s)
+    \/ T1Begin(s) \/ T1Job(s) \/ T1Budget(s) \/ T1Live(s) \/ T1Fk(s) \/ T1Fk2(s) \/ T1Commit(s)
     \/ AppendBegin(s) \/ AppendCheck(s) \/ AppendIns(s) \/ AppendFk(s) \/ AppendCommit(s)
     \/ OutBegin(s) \/ OutFence(s) \/ OutKids(s)
     \/ ContBegin(s) \/ ContMark(s) \/ ContCheck(s) \/ ContRoot(s) \/ ContMove(s) \/ ContCommit(s)
@@ -958,7 +977,7 @@ Step(s) ==
     \/ CancelLock(s) \/ CancelMark(s) \/ CancelRead(s) \/ CancelJob0(s) \/ CancelJob1(s)
     \/ CancelJob2(s) \/ CancelOne(s)
     \/ ExpireCheck(s) \/ ExpireKids(s)
-    \/ ReclaimBudget(s) \/ ReclaimLine(s) \/ ReclaimCommit(s)
+    \/ ReclaimBudget(s) \/ ReclaimJob(s) \/ ReclaimLine(s) \/ ReclaimCommit(s)
     \/ PurgeJobs(s) \/ PurgeWf(s) \/ PurgeInbox(s) \/ PurgeLock(s) \/ PurgeCheck(s) \/ PurgeOwn(s) \/ PurgeCasc0(s)
     \/ PurgeCasc(s)
     \/ Crash(s)

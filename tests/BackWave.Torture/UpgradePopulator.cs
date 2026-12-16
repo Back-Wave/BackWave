@@ -167,7 +167,7 @@ internal sealed class UpgradePopulator(IUpgradeStore store, KeySpace keys)
         {
             await store.ExecuteAsync(
                 $"INSERT INTO backwave.job_tags (job_id, {store.Quote("key")}, {store.Quote("value")}) VALUES (@p0, @p1, @p2)",
-                [scheduled, "", "hot"], cancellationToken);
+                [scheduled, store.StoredTagText(""), "hot"], cancellationToken);
             await store.ExecuteAsync(
                 $"INSERT INTO backwave.job_tags (job_id, {store.Quote("key")}, {store.Quote("value")}) VALUES (@p0, @p1, @p2)",
                 [scheduled, "tenant", "1"], cancellationToken);
@@ -207,7 +207,7 @@ internal sealed class UpgradePopulator(IUpgradeStore store, KeySpace keys)
     {
         var columns =
             "job_id, wire_name, payload, queue, state, due_time, attempt, lease_owner, lease_expiry, " +
-            "cancel_requested, terminal_at, terminal_cause, schedule_id, parents_remaining, mode";
+            $"cancel_requested, terminal_at, terminal_cause, schedule_id, parents_remaining, {store.JobModeColumn}";
         var values = new List<object?>
         {
             jobId, wire, Payload, queue, state, dueTime, attempt, leaseOwner, leaseExpiry,

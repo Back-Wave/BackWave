@@ -41,6 +41,7 @@
     <InternalsVisibleTo Include="BackWave.Agents.Simulation" />
     <InternalsVisibleTo Include="BackWave.Postgres.Tests" />
     <InternalsVisibleTo Include="BackWave.Sqlite.Tests" />
+    <InternalsVisibleTo Include="BackWave.Oracle.Tests" />
   </ItemGroup>
 
   <!-- The optional ILoggerFactory the Core takes for the logs pillar: the [LoggerMessage] catalog and
