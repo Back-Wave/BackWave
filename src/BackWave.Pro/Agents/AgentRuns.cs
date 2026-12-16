@@ -118,6 +118,16 @@ internal static class AgentRuns
     public static Guid? JoinOf(SlotLineage lineage)
         => lineage.Resumes[^1].Slot is { Branch: not null, Parent: { } fork } ? LineageIds.Derive(fork, LineageIds.Join) : null;
 
+    /// <summary>
+    /// The join whose work the slot with <paramref name="lineage"/> does: the join itself, a slot that resumes it after a
+    /// hold, or a rerun of it. Null for any other slot, such as the slot after the join.
+    /// </summary>
+    public static Guid? JoinWorkOf(SlotLineage lineage)
+        => lineage.Resumes[^1].Slot is { Branch: null, Parent: { } fork } && LineageIds.Derive(fork, LineageIds.Join) is var join
+            && (lineage.Original == join || lineage.Reran.Contains(join))
+            ? join
+            : null;
+
     /// <summary>The slot that <paramref name="output"/> of slot <paramref name="slotId"/> carries the run on to: its join after a fork, else its successor.</summary>
     public static Guid NextOf(Guid slotId, SlotOutput? output)
         => LineageIds.Derive(slotId, output is SlotOutput.Forked ? LineageIds.Join : LineageIds.Next);

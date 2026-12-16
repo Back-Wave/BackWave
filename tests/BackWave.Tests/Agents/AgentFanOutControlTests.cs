@@ -455,6 +455,21 @@ public sealed class AgentFanOutControlTests
         Assert.False((await host.Harness.Store.GetJobAsync(join))!.CancelRequested);
     }
 
+    [Fact]
+    public async Task ARerunOfARunningBranch_UnderAnExecutionCancelOfItsJoin_IsRefusedAsCancelled()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<WideSurveyAgent, SurveyState>(new SurveyState("", []));
+        await RunToTheFanOutAsync(host);
+        var join = (await host.Agents.GetRunAsync(runId))!.Pending.Single(p => p.Branch is null).ExecutionId;
+        var branch = (await host.RunAttemptWithoutOutcomeAsync("w1")).Job.JobId;
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Cancel, AgentControlScope.Execution(join)));
+
+        var rerun = await host.Operator.RerunAsync(branch, "alice", "stuck");
+
+        Assert.Equal(AgentRerunOutcome.Cancelled, rerun.Outcome);
+    }
+
     /// <summary>Starts a survey run and runs its start node and the slot that appends its branches.</summary>
     private static async Task<Guid> ForkAsync(AgentTestHost host)
     {

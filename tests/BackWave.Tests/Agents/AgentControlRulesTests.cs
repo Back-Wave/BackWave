@@ -100,6 +100,34 @@ public sealed class AgentControlRulesTests
     }
 
     [Fact]
+    public void AnExecutionDrainOfAFanOutBranch_AppliesToEachSlotThatDoesTheJoinsWork_AndNotToTheSlotAfterTheJoin()
+    {
+        var node = Guid.NewGuid();
+        var fork = LineageIds.Derive(node, LineageIds.Next);
+        var (web, docs, join) = (LineageIds.Branch(fork, "web"), LineageIds.Branch(fork, "docs"), LineageIds.Derive(fork, LineageIds.Join));
+        var (webResumer, joinSuccessor, joinRerun) = (LineageIds.Derive(web, LineageIds.Next), LineageIds.Derive(join, LineageIds.Next), LineageIds.Rerun(join));
+        var branch = Lineage([web, fork, node], [(web, new AgentSlot(fork, "web"))]);
+        var resumedBranch = Lineage([webResumer, web, fork, node], [(webResumer, new AgentSlot(web, "web")), (web, new AgentSlot(fork, "web"))]);
+        var joinSlot = Lineage([join, fork, node], [(join, new AgentSlot(fork))]);
+        var resumedJoin = Lineage([joinSuccessor, join, fork, node], [(joinSuccessor, new AgentSlot(join)), (join, new AgentSlot(fork))]);
+        var rerunJoin = Lineage([joinRerun, join, fork, node], [(joinRerun, new AgentSlot(fork, Reruns: [join]))], reran: [join]);
+        var afterJoin = Lineage([joinSuccessor, join, fork, node], [(joinSuccessor, new AgentSlot(join))]);
+        var sibling = Lineage([docs, fork, node], [(docs, new AgentSlot(fork, "docs"))]);
+
+        foreach (var named in new[] { branch, resumedBranch })
+        {
+            Assert.All(new[] { joinSlot, resumedJoin, rerunJoin }, slot => Assert.True(AgentControlRules.DrainsAtJoin(named, slot)));
+            Assert.All(new[] { afterJoin, sibling }, slot => Assert.False(AgentControlRules.DrainsAtJoin(named, slot)));
+        }
+        var atJoin = Subject with { Execution = join, Executions = joinSlot.Executions, Branches = new HashSet<Guid> { web } };
+        Assert.Equal(AgentControlMode.Drain, AgentControlRules.Decide(ControlPoint.NodeStart, atJoin, [Row(ControlVerb.Drain, AgentControlScope.Execution(web))]).Mode);
+        Assert.Equal(AgentControlMode.Proceed, AgentControlRules.Decide(ControlPoint.NodeStart, atJoin, [Row(ControlVerb.Cancel, AgentControlScope.Execution(web))]).Mode);
+
+        static SlotLineage Lineage(Guid[] executions, (Guid, AgentSlot)[] resumes, Guid[]? reran = null)
+            => new(executions.ToHashSet(), new HashSet<Guid>(), resumes, (reran ?? []).ToHashSet());
+    }
+
+    [Fact]
     public void ACapabilityDrain_TakesTheCapabilityOnlyFromRunsStartedAtOrAfterIt()
     {
         var drain = Row(ControlVerb.Drain, AgentControlScope.Capability("payments"), epoch: 5);

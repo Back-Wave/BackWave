@@ -300,7 +300,11 @@ public sealed class AgentOperator
         var controls = await _controls.ReadControlsAsync(cancellationToken).ConfigureAwait(false);
         var lineage = await AgentSlotRunner.LineageAsync(_store, executionId, slot, target.State, cancellationToken).ConfigureAwait(false);
         var atRequest = AgentControlRules.Decide(
-            ControlPoint.NodeStart, AgentRuns.Subject(seed, rerunId, lineage with { Executions = new HashSet<Guid>(lineage.Executions) { rerunId } }), controls.Active);
+            ControlPoint.NodeStart,
+            await AgentSlotRunner.SubjectAsync(
+                _store, seed, rerunId, lineage with { Executions = new HashSet<Guid>(lineage.Executions) { rerunId } }, controls.Active, cancellationToken)
+                .ConfigureAwait(false),
+            controls.Active);
         var now = _clock.GetUtcNow();
         var inClosedSegment = workflowId != await RunSegments.CurrentAsync(_store, seed.RunId, cancellationToken).ConfigureAwait(false);
         switch (RerunRules.Decide(target, inClosedSegment, work, atRequest, lineage.Reruns, _catalog.MaxReruns))
