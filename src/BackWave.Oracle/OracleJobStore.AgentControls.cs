@@ -283,7 +283,8 @@ public sealed partial class OracleJobStore : IAgentControlStore
               AND NOT EXISTS (SELECT 1 FROM backwave.agent_audit_holds h WHERE h.hold_id = c.control_id AND h.released_at IS NULL)
               AND ((c.scope_key = 'run' AND NOT EXISTS (
                         SELECT 1 FROM backwave.agent_run_attributes a WHERE a.key = :runKey AND a.value = c.scope_value))
-                   OR (c.scope_key = 'execution' AND NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.job_id = c.scope_id)))
+                   OR (c.scope_key = 'execution' AND NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.job_id = c.scope_id)
+                       AND (c.run_id IS NULL OR NOT EXISTS (SELECT 1 FROM backwave.agent_run_attributes a WHERE a.run_id = c.run_id))))
             """,
             connection, transaction);
         command.Parameters.Add(Str("runKey", RunAttribute.RunKey));
