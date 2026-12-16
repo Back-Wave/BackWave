@@ -88,6 +88,40 @@ public sealed class PostgresCoordinatedMigrationTests
         Assert.Equal(PostgresMigrator.ExpectedSchemaVersion, await DeployedVersionAsync());
     }
 
+    [Fact]
+    public async Task NodeQueuedBehindANewerMigration_NoOps_AndKeepsTheNewerVersion()
+    {
+        await DropSchemaAsync();
+        var newer = PostgresMigrator.ExpectedSchemaVersion + 1;
+
+        await using var dataSource = NpgsqlDataSource.Create(PostgresTestDatabase.ConnectionString);
+        await using var holder = await dataSource.OpenConnectionAsync();
+        await using var migration = await holder.BeginTransactionAsync();
+        await using (var take = new NpgsqlCommand(
+            $"SELECT pg_advisory_xact_lock({PostgresMigrator.MigrationLockClassId}, hashtext('{Schema}'))", holder, migration))
+        {
+            await take.ExecuteNonQueryAsync();
+        }
+
+        const string queuedApp = "bw-queued-migrator";
+        await using var queuedSource = NpgsqlDataSource.Create(
+            new NpgsqlConnectionStringBuilder(PostgresTestDatabase.ConnectionString) { ApplicationName = queuedApp }
+                .ConnectionString);
+        var queued = PostgresMigrator.MigrateAsync(queuedSource, Schema);
+        await PostgresTestDatabase.WaitForLockWaitAsync(queuedApp, "advisory");
+
+        await using (var stamp = new NpgsqlCommand(
+            $"CREATE SCHEMA {Schema}; CREATE TABLE {Schema}.schema_version (version int NOT NULL); " +
+            $"INSERT INTO {Schema}.schema_version (version) VALUES ({newer})", holder, migration))
+        {
+            await stamp.ExecuteNonQueryAsync();
+        }
+        await migration.CommitAsync();
+        await queued;
+
+        Assert.Equal(newer, await DeployedVersionAsync());
+    }
+
     // Concurrent `CREATE OR REPLACE FUNCTION` on one function raises XX000 "tuple concurrently updated".
     // XX000 is the generic internal-error code, so only the message identifies this race.
     private static readonly (string SqlState, string? MessageText)[] DdlRaceErrors =

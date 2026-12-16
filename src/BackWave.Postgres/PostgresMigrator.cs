@@ -26,7 +26,7 @@ public static class PostgresMigrator
     // under different keys, defeating the coordination. objid = hashtext(folded schema name) keeps
     // independent schemas sharing one database from false-contending. Value is ASCII "BWM1" (BackWave
     // Migration v1).
-    private const int MigrationLockClassId = 0x42574D31;
+    internal const int MigrationLockClassId = 0x42574D31;
 
     /// <summary>
     /// Applies every schema script in version order, creating or upgrading the job-store tables.
