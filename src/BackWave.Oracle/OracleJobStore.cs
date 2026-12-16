@@ -34,7 +34,7 @@ namespace BackWave.Oracle;
 /// });
 /// </code>
 /// </example>
-public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, IStoreFaultClassifier, IWakeUpHintSource
+public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobStore, IStoreFaultClassifier, IWakeUpHintSource
 {
     // The EFFECTIVE Job History Policy: the configured rung with the top one downgraded by the
     // Failure Detail env kill-switch. Resolved once - env is an input to the run.
