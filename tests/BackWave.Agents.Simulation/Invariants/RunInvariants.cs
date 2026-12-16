@@ -18,7 +18,7 @@ internal sealed record Finding(InvariantId Invariant, string Subject, string Det
 internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pathOf)
 {
     private readonly Dictionary<Guid, byte[]> _outputs = [];
-    private readonly Dictionary<string, byte[]> _states = [];
+    private readonly Dictionary<(Guid Segment, string Address), byte[]> _states = [];
     private int _ledgerChecked;
     private int _reportsChecked;
 
@@ -69,8 +69,9 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
     /// <summary>
     /// SingleCommit: a slot commits at most one success, and every node run, of any attempt, runs the node and
     /// state that its parent's committed output routes it to, and a node after a delay runs no earlier than the
-    /// delay's end. A join sees each branch as the branch committed it. The route is read here from the output
-    /// itself, not through the code the slots run.
+    /// delay's end. A join sees each branch as the branch committed it. A segment's root reads it in its own
+    /// segment, so it may run before the roll-over slot commits. The route is read here from the output itself, not
+    /// through the code the slots run.
     /// </summary>
     private Finding? SingleCommit(Snapshot snapshot, SimRecord record)
     {
@@ -83,8 +84,8 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
             var row = record.Ledger[_ledgerChecked];
             var run = snapshot.RunOf(row.SlotId)!;
             var slot = run.Slots[row.SlotId].Payload;
-            SlotOutput? parentOutput = null;
-            if (slot.Parent is { } parent)
+            var parentOutput = run.Slots[row.SlotId].Continued;
+            if (slot is { Continues: null, Parent: { } parent })
             {
                 if (record.Committed(parent) is not { } committed || committed.Line > row.Line)
                 {
@@ -160,6 +161,7 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
         SlotOutput.Suspended suspended => (suspended.Then.Node, suspended.Then.State, null),
         SlotOutput.Held held => (held.Then.Node, held.Then.State, null),
         SlotOutput.Forked forked => (forked.Then.Node, forked.Then.State, from),
+        SlotOutput.RolledOver rolled => Continuation(rolled.From, rolled.Resume),
         _ => null,
     };
 
@@ -188,7 +190,8 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
 
     /// <summary>
     /// ContinuationNotLost: a committed output that carries the run on has its successor in the run, and a fork
-    /// has every branch and its join, unless the run was cancelled.
+    /// has every branch and its join, unless a cancel marked the segment of the slot that committed it, which then
+    /// refuses the append. A roll-over's successor is the root of the segment it rolled over into.
     /// </summary>
     private Finding? ContinuationNotLost(Snapshot snapshot, SimRecord record)
     {
@@ -203,7 +206,8 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
             IEnumerable<(string Label, Guid Id)> successors = output is SlotOutput.Forked forked
                 ? [.. forked.Branches.Select(b => ("branch:" + b.Name, LineageIds.Branch(report.JobId, b.Name))), (LineageIds.Join, LineageIds.Derive(report.JobId, LineageIds.Join))]
                 : [(LineageIds.Next, LineageIds.Derive(report.JobId, LineageIds.Next))];
-            if (successors.FirstOrDefault(s => !run.Slots.ContainsKey(s.Id)) is { Label: { } missing } && !record.CancelledWorkflows.Contains(run.RunId))
+            if (successors.FirstOrDefault(s => !run.Slots.ContainsKey(s.Id)) is { Label: { } missing }
+                && !record.CancelledWorkflows.Contains(run.Slots[report.JobId].Job.WorkflowId!.Value))
             {
                 return new(InvariantId.ContinuationNotLost, pathOf(report.JobId),
                     $"{pathOf(report.JobId)} attempt {report.Attempt} committed {output.GetType().Name} and the run has no {missing} slot after it");
@@ -423,9 +427,9 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
         => record.Controls.FirstOrDefault(c => c.ControlId == controlId && c.Action == ControlAction.Ended)?.At;
 
     /// <summary>
-    /// SignalNotLost: a posted signal stays in its run's inbox, consumed or pending. A consumed signal reaches
-    /// the node of the attempt that committed its consuming slot, unless a control ended the run there or the
-    /// run was cancelled, and no two committed slots consume it.
+    /// SignalNotLost: a posted signal stays in the inbox of a segment of its run, consumed or pending. A consumed
+    /// signal reaches the node of the attempt that committed its consuming slot, unless a control ended the run
+    /// there, or the run was cancelled or a cancel marked any of its segments, and no two committed slots consume it.
     /// </summary>
     private Finding? SignalNotLost(Snapshot snapshot, SimRecord record)
     {
@@ -436,7 +440,7 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
             {
                 return new(InvariantId.SignalNotLost, $"r{run.Index}:{lost.DedupeKey}", $"signal {lost.DedupeKey} was posted to r{run.Index} and is not in its inbox");
             }
-            var cancelled = record.CancelledWorkflows.Contains(run.RunId)
+            var cancelled = run.Segments.Any(record.CancelledWorkflows.Contains)
                 || record.Controls.Any(c => c.Run == run.Index && c is { Verb: ControlVerb.Cancel, Action: ControlAction.Applied });
             foreach (var signal in run.Signals)
             {
@@ -487,7 +491,8 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
 
     /// <summary>
     /// NoOverwrite: a succeeded slot's output, and the state each output names, never change once seen, every
-    /// named state resolves, and its content hashes to its address under the run's key.
+    /// named state resolves, and its content hashes to its address under the run's key. Each segment holds its own
+    /// copy of a state, so each copy is checked in its segment.
     /// </summary>
     private Finding? NoOverwrite(Snapshot snapshot)
     {
@@ -500,19 +505,19 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
                     return new(InvariantId.NoOverwrite, pathOf(slotId), $"the committed output of {pathOf(slotId)} changed");
                 }
             }
-            foreach (var (address, state) in run.States)
+            foreach (var ((segment, address), state) in run.States)
             {
                 if (state is not { } content)
                 {
-                    return new(InvariantId.NoOverwrite, $"r{run.Index}", $"state {address[..12]} that an output of r{run.Index} names does not resolve");
+                    return new(InvariantId.NoOverwrite, $"r{run.Index}", $"state {address[..12]} that an output of r{run.Index} names does not resolve in segment {segment:N}");
                 }
-                if (!_states.ContainsKey(address) && Hex(StateAddress.Of(run.Seed.RunKey, content.Span)) != address)
+                if (!_states.ContainsKey((segment, address)) && Hex(StateAddress.Of(run.Seed.RunKey, content.Span)) != address)
                 {
-                    return new(InvariantId.NoOverwrite, $"r{run.Index}", $"state {address[..12]} of r{run.Index} holds content of another address");
+                    return new(InvariantId.NoOverwrite, $"r{run.Index}", $"state {address[..12]} of r{run.Index} in segment {segment:N} holds content of another address");
                 }
-                if (Changed(_states, address, content))
+                if (Changed(_states, (segment, address), content))
                 {
-                    return new(InvariantId.NoOverwrite, $"r{run.Index}", $"state {address[..12]} of r{run.Index} changed");
+                    return new(InvariantId.NoOverwrite, $"r{run.Index}", $"state {address[..12]} of r{run.Index} in segment {segment:N} changed");
                 }
             }
         }

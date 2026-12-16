@@ -226,28 +226,37 @@ internal sealed class AgentSimulation : IDisposable
         var runs = new List<RunView>();
         foreach (var (runId, index) in _entropy.Runs.Select((runId, index) => (runId, index)))
         {
-            var graph = (await _store.GetWorkflowAsync(runId))!;
-            var (_, seed) = AgentRuns.Root(graph)!.Value;
+            var (_, seed) = AgentRuns.Root((await _store.GetWorkflowAsync(runId))!)!.Value;
+            var segments = new List<Guid>();
             var slots = new Dictionary<Guid, RunSlot>();
             var outputs = new Dictionary<Guid, ReadOnlyMemory<byte>>();
-            var states = new Dictionary<string, ReadOnlyMemory<byte>?>();
-            foreach (var member in graph.Members.Where(m => m.WireName == AgentSlot.WireName))
+            var states = new Dictionary<(Guid, string), ReadOnlyMemory<byte>?>();
+            var holds = new List<RunHold>();
+            var signals = new List<InboxSignal>();
+            for (var segment = runId; await _store.GetWorkflowAsync(segment) is { } graph; segment = RunSegments.Next(segment))
             {
-                var raw = member.State == JobState.Succeeded ? await _store.GetJobOutputAsync(member.JobId) : null;
-                var output = RunInvariants.Decode(raw);
-                slots[member.JobId] = new RunSlot(member, JsonSerializer.Deserialize(member.Payload.Span, AgentJson.Default.AgentSlot)!, output);
-                if (raw is { } bytes)
+                segments.Add(segment);
+                foreach (var member in graph.Members.Where(m => m.WireName == AgentSlot.WireName))
                 {
-                    outputs[member.JobId] = bytes;
+                    var payload = JsonSerializer.Deserialize(member.Payload.Span, AgentJson.Default.AgentSlot)!;
+                    var raw = member.State == JobState.Succeeded ? await _store.GetJobOutputAsync(member.JobId) : null;
+                    var output = RunInvariants.Decode(raw);
+                    var continued = payload.Continues is { } continues ? RunInvariants.Decode(await _store.GetStateBlobAsync(segment, continues.Bytes)) : null;
+                    slots[member.JobId] = new RunSlot(member, payload, output, continued);
+                    if (raw is { } bytes)
+                    {
+                        outputs[member.JobId] = bytes;
+                    }
+                    var statesAt = output is SlotOutput.RolledOver rolled ? rolled.Segment : segment;
+                    foreach (var address in RunView.StatesOf(output))
+                    {
+                        states[(statesAt, RunInvariants.Hex(address))] = await _store.GetStateBlobAsync(statesAt, address.Bytes);
+                    }
                 }
-                foreach (var address in RunView.StatesOf(output))
-                {
-                    states[RunInvariants.Hex(address)] = await _store.GetStateBlobAsync(runId, address.Bytes);
-                }
+                holds.AddRange(await _store.ListHoldsAsync(segment));
+                signals.AddRange(await _store.ListSignalsAsync(segment));
             }
-            runs.Add(new RunView(
-                index, runId, seed, catalog.Find(seed.Definition).Definition.StartNode, slots, outputs, states,
-                await _store.ListHoldsAsync(runId), await _store.ListSignalsAsync(runId)));
+            runs.Add(new RunView(index, runId, segments, seed, catalog.Find(seed.Definition).Definition.StartNode, slots, outputs, states, holds, signals));
         }
         return new Snapshot(Now, runs);
     }
