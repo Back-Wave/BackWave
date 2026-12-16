@@ -302,9 +302,18 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         {
             written = await write(connection, callerTransaction).ConfigureAwait(false);
         }
-        catch
+        catch (Exception failure)
         {
-            callerTransaction.Rollback(savepoint);
+            try
+            {
+                callerTransaction.Rollback(savepoint);
+            }
+            // A write that lost its session cannot roll back either (ORA-01012). The transaction ended with the
+            // session, so the fault that ended it is the one the caller needs.
+            catch (OracleException) when (
+                failure is OracleException { Number: var number } && OracleFaultCodes.IsConnectivityFault(number))
+            {
+            }
             throw;
         }
         if (!written.Keep)
