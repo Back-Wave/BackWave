@@ -390,6 +390,63 @@ public sealed class OracleCustomSchemaTests : IAsyncLifetime
         Assert.Equal(BudgetCloseResult.NotFound, await store.SettleAsync(open.ReservationId, 1));
     }
 
+    [Fact]
+    public async Task RunContinuationOperations_RunUnderTheConfiguredSchema()
+    {
+        var store = await FreshCustomSchemaStoreAsync();
+        var run = Guid.NewGuid();
+        var address = new byte[StateBlobAddress.Length];
+        var budget = new NewBudget { BudgetKey = $"run:{run:N}", Mode = BudgetMode.Hard, Unit = "tokens", Limit = 100, WorkflowId = run };
+        Assert.Equal(WorkflowEnqueueResult.Ok, await store.StartRunAsync(
+            new WorkflowDefinition { WorkflowId = run, Members = [Job()] },
+            T0, address, "state"u8.ToArray(), [new RunAttribute(RunAttribute.RunKey, run.ToString("D"))], [budget]));
+        var slot = Assert.Single(await store.ClaimAsync(new ClaimRequest("w1", ["default"], 1, TimeSpan.FromMinutes(5), T0)));
+        SignalPost Signal(string dedupeKey) => new()
+        {
+            RunId = run,
+            WorkflowId = run,
+            SignalId = Guid.NewGuid(),
+            WaitKey = "approve",
+            DedupeKey = dedupeKey,
+            Payload = "yes"u8.ToArray(),
+        };
+        WaitRequest Wait(Guid workflowId, Guid slotId) => new() { WorkflowId = workflowId, SlotId = slotId, WaitKey = "approve", Successor = Successor(slotId) };
+        var taken = Signal("taken");
+        Assert.Equal(SignalPostResult.Posted, await store.PostSignalAsync(taken, T0));
+        Assert.IsType<WaitDecision.Claimed>(await store.DecideAsync(Wait(run, slot.JobId), T0));
+        var segment = Guid.NewGuid();
+        var continuation = new RunContinuation
+        {
+            RunId = run,
+            From = run,
+            Segment = new WorkflowDefinition { WorkflowId = segment, Members = [Job()] },
+            Attributes = [new RunAttribute("tenant", "acme")],
+            States = [address],
+            OutputAddress = Enumerable.Repeat((byte)1, StateBlobAddress.Length).ToArray(),
+            Output = "output"u8.ToArray(),
+        };
+
+        Assert.Equal(WorkflowEnqueueResult.Ok, await store.ContinueRunAsync(continuation, T0));
+        Assert.Equal(WorkflowEnqueueResult.DuplicateWorkflow, await store.ContinueRunAsync(continuation, T0));
+        var late = Signal("late");
+        Assert.Equal(SignalPostResult.Posted, await store.PostSignalAsync(late, T0));
+        Assert.Equal(BudgetSetResult.Changed, await store.SetBudgetAsync(budget with { Limit = 50 }, null, T0));
+        Assert.Equal(segment, Assert.Single(await store.GetBudgetsAsync([budget.BudgetKey])).WorkflowId);
+        Assert.Equal(new HashSet<Guid> { run, segment }, (await store.FindRunsAsync(RunAttribute.RunKey, run.ToString("D"), null, 10)).ToHashSet());
+        var leased = Assert.Single(await store.ClaimAsync(new ClaimRequest("w1", ["default"], 1, TimeSpan.FromMinutes(5), T0)));
+        Assert.Equal(late.SignalId, Assert.IsType<WaitDecision.Claimed>(await store.DecideAsync(Wait(segment, leased.JobId), T0)).Signal.SignalId);
+
+        Assert.Equal(OutcomeResult.Applied, await store.ReportOutcomeAsync(slot.JobId, "w1", slot.Attempt, new JobOutcome.Success(), T0));
+        Assert.Equal(1, await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0.AddDays(1), 10));
+        Assert.Null(await store.GetWorkflowAsync(run));
+        Assert.Equal(SignalPostResult.AlreadyPresent, await store.PostSignalAsync(taken with { WorkflowId = segment, SignalId = Guid.NewGuid() }, T0));
+        Assert.Equal(segment, Assert.Single(await store.GetBudgetsAsync([budget.BudgetKey])).WorkflowId);
+        Assert.Equal(OutcomeResult.Applied, await store.ReportOutcomeAsync(leased.JobId, "w1", leased.Attempt, new JobOutcome.Success(), T0));
+        Assert.Equal(1, await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0.AddDays(1), 10));
+        Assert.Null(await store.GetWorkflowAsync(segment));
+        Assert.Empty(await store.GetBudgetsAsync([budget.BudgetKey]));
+    }
+
     // Each object the connected user owns, as its type, its name, and its status. The names Oracle generates
     // (the constraint and LOB indexes, the LOB segments, the identity sequences) differ from schema to schema,
     // so they are left out.

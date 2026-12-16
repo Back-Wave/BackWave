@@ -75,31 +75,39 @@ public sealed partial class OracleJobStore : IRunIndexStore
         }
         await PutStateBlobCoreAsync(connection, transaction, workflow.WorkflowId, stateAddress, state, cancellationToken)
             .ConfigureAwait(false);
-        var distinct = rows.DistinctBy(row => (row.Key, row.Value)).ToArray();
-        if (distinct.Length > 0)
-        {
-            await using var index = Cmd(
-                """
-                INSERT INTO backwave.agent_run_attributes (key, value, workflow_id, run_id)
-                VALUES (:key, :value, :workflowId, :runId)
-                """,
-                connection, transaction);
-            index.ArrayBindCount = distinct.Length;
-            index.Parameters.Add(new OracleParameter("key", OracleDbType.Varchar2) { Value = distinct.Select(r => r.Key).ToArray() });
-            index.Parameters.Add(new OracleParameter("value", OracleDbType.Varchar2) { Value = distinct.Select(r => r.Value).ToArray() });
-            index.Parameters.Add(RawArray("workflowId", [.. distinct.Select(_ => workflow.WorkflowId)]));
-            index.Parameters.Add(new OracleParameter("runId", OracleDbType.Raw)
-            {
-                Size = 16,
-                Value = distinct.Select(r => RunIdOf(r)?.ToByteArray()).ToArray(),
-            });
-            await index.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
-        }
+        await IndexRunAsync(connection, transaction, workflow.WorkflowId, rows, cancellationToken).ConfigureAwait(false);
         if (owned.Length > 0)
         {
             await CreateRunBudgetsAsync(connection, transaction, workflow.WorkflowId, owned, cancellationToken).ConfigureAwait(false);
         }
         return result;
+    }
+
+    // The index rows of a new workflow, each distinct row once.
+    private async Task IndexRunAsync(
+        OracleConnection connection, OracleTransaction transaction, Guid workflowId, RunAttribute[] rows, CancellationToken cancellationToken)
+    {
+        var distinct = rows.DistinctBy(row => (row.Key, row.Value)).ToArray();
+        if (distinct.Length == 0)
+        {
+            return;
+        }
+        await using var index = Cmd(
+            """
+            INSERT INTO backwave.agent_run_attributes (key, value, workflow_id, run_id)
+            VALUES (:key, :value, :workflowId, :runId)
+            """,
+            connection, transaction);
+        index.ArrayBindCount = distinct.Length;
+        index.Parameters.Add(new OracleParameter("key", OracleDbType.Varchar2) { Value = distinct.Select(r => r.Key).ToArray() });
+        index.Parameters.Add(new OracleParameter("value", OracleDbType.Varchar2) { Value = distinct.Select(r => r.Value).ToArray() });
+        index.Parameters.Add(RawArray("workflowId", [.. distinct.Select(_ => workflowId)]));
+        index.Parameters.Add(new OracleParameter("runId", OracleDbType.Raw)
+        {
+            Size = 16,
+            Value = distinct.Select(r => RunIdOf(r)?.ToByteArray()).ToArray(),
+        });
+        await index.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
     }
 
     // The run id a $run row names, so a query finds a workflow's run without converting text to RAW. Only the
