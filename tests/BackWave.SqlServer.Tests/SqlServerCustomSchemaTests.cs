@@ -188,6 +188,76 @@ public sealed class SqlServerCustomSchemaTests
         Assert.Equal(3, (int)(await rows.ExecuteScalarAsync())!);
     }
 
+    [Fact]
+    public async Task TheAuditExport_UnderTheConfiguredSchema_IsNotHeldByAnOpenAuditWriteInAnotherSchema()
+    {
+        var defaultStore = await SqlServerTestDatabase.CreateFreshStoreAsync();
+        var store = await FreshCustomSchemaStoreAsync();
+        var claim = new GovernanceExportClaimRequest("siem", "w1", 10, TimeSpan.FromMinutes(1), T0);
+        Assert.Empty((await store.ClaimGovernanceExportAsync(claim)).Records);
+
+        await using var connection = new SqlConnection(SqlServerTestDatabase.ConnectionString);
+        await connection.OpenAsync();
+        await using var transaction = await connection.BeginTransactionAsync();
+        Assert.Equal([GovernanceWriteResult.Recorded], await defaultStore.AppendGovernanceRecordsAsync([AuditRecord()], T0, transaction));
+
+        var record = AuditRecord();
+        Assert.Equal([GovernanceWriteResult.Recorded], await store.AppendGovernanceRecordsAsync([record], T0));
+        Assert.Equal([record.RecordId], (await store.ClaimGovernanceExportAsync(claim)).Records.Select(r => r.Record.RecordId));
+    }
+
+    [Fact]
+    public async Task AgentControlsAndDecisions_RunUnderTheConfiguredSchema()
+    {
+        var store = await FreshCustomSchemaStoreAsync();
+        var control = new NewControl
+        {
+            ControlId = Guid.NewGuid(),
+            ScopeKind = ControlScopeKind.Attribute,
+            ScopeKey = "tenant",
+            ScopeValue = "acme",
+            Verb = ControlVerb.Disable,
+            Actor = "alice",
+            Reason = "incident",
+        };
+        Assert.Equal(ControlApplyResult.Applied, await store.ApplyControlAsync(control, null, T0));
+        var applied = (await store.ReadControlsAsync()).Epoch;
+        Assert.Equal(ControlLiftResult.Lifted, await store.LiftControlAsync(control.ControlId, "alice", null, T0));
+        var job = Job();
+        Assert.Equal(EnqueueResult.Ok, await store.EnqueueAsync(job, now: T0));
+        var slot = Assert.Single(await store.ClaimAsync(new ClaimRequest("w1", ["default"], 1, TimeSpan.FromMinutes(5), T0)));
+        var decision = new GovernanceRecord
+        {
+            RecordId = GovernanceRecordIds.Derive(slot.JobId, GovernanceRecordKind.EffectDecision, slot.Attempt),
+            Kind = GovernanceRecordKind.EffectDecision,
+            ExecutionId = slot.JobId,
+            Attempt = slot.Attempt,
+            ActionId = slot.JobId,
+            ActorKind = GovernanceActorKind.Agent,
+            Decision = GovernanceDecision.Allow,
+            ControlEpoch = applied,
+        };
+
+        Assert.Equal(GovernanceWriteResult.EpochMoved, await store.RecordDecisionAsync(decision, T0));
+        Assert.Equal(
+            GovernanceWriteResult.Recorded,
+            await store.RecordDecisionAsync(decision with { ControlEpoch = (await store.ReadControlsAsync()).Epoch }, T0));
+
+        await using var connection = new SqlConnection(SqlServerTestDatabase.ConnectionString);
+        await connection.OpenAsync();
+        await using var rows = new SqlCommand(
+            $"SELECT (SELECT count(*) FROM {Schema}.agent_controls) * 100 + (SELECT count(*) FROM {Schema}.agent_audit)", connection);
+        Assert.Equal(103, (int)(await rows.ExecuteScalarAsync())!);
+    }
+
+    private static GovernanceRecord AuditRecord() => new()
+    {
+        RecordId = Guid.NewGuid(),
+        Kind = GovernanceRecordKind.GrantChange,
+        ActorKind = GovernanceActorKind.Application,
+        Actor = "alice",
+    };
+
     [Theory]
     [InlineData("has space")]
     [InlineData("has-dash")]

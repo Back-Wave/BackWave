@@ -12,12 +12,37 @@ internal static class SqlServerLockWaits
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(60);
 
     /// <summary>Returns once each of <paramref name="calls"/> waits on a lock that the session of <paramref name="holder"/> holds.</summary>
-    public static async Task UntilBlockedByAsync(SqlConnection holder, params Task[] calls)
+    public static Task UntilBlockedByAsync(SqlConnection holder, params Task[] calls)
+        => UntilWaitingAsync(holder, "SELECT count(*) FROM sys.dm_exec_requests WHERE blocking_session_id = @holder", calls);
+
+    /// <summary>
+    /// Returns once each of <paramref name="calls"/> waits on a lock that the session of <paramref name="holder"/>
+    /// holds, or on a lock of a session that waits on it, at any depth.
+    /// </summary>
+    public static Task UntilQueuedBehindAsync(SqlConnection holder, params Task[] calls)
+        => UntilWaitingAsync(
+            holder,
+            """
+            WITH waiting (session_id, depth) AS (
+                SELECT session_id, 1 FROM sys.dm_exec_requests WHERE blocking_session_id = @holder
+                UNION ALL
+                SELECT r.session_id, waiting.depth + 1
+                FROM sys.dm_exec_requests r JOIN waiting ON r.blocking_session_id = waiting.session_id
+                WHERE waiting.depth < 8)
+            SELECT count(DISTINCT session_id) FROM waiting
+            """,
+            calls);
+
+    /// <summary>Returns once <paramref name="call"/>, which runs on the session of <paramref name="waiter"/>, waits on a lock of another session.</summary>
+    public static Task UntilWaitsAsync(SqlConnection waiter, Task call)
+        => UntilWaitingAsync(
+            waiter, "SELECT count(*) FROM sys.dm_exec_requests WHERE session_id = @holder AND blocking_session_id > 0", [call]);
+
+    private static async Task UntilWaitingAsync(SqlConnection holder, string waiting, Task[] calls)
     {
         await using var probe = new SqlConnection(SqlServerTestDatabase.ConnectionString);
         await probe.OpenAsync();
-        await using var blocked = new SqlCommand(
-            "SELECT count(*) FROM sys.dm_exec_requests WHERE blocking_session_id = @holder", probe);
+        await using var blocked = new SqlCommand(waiting, probe);
         blocked.Parameters.AddWithValue("holder", holder.ServerProcessId);
         var deadline = DateTime.UtcNow + Timeout;
         while ((int)(await blocked.ExecuteScalarAsync())! < calls.Length)

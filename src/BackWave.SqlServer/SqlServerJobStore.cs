@@ -120,7 +120,7 @@ public sealed partial class SqlServerJobStore(SqlServerStoreOptions options) : I
     public JobHistoryPolicy HistoryPolicy => _historyPolicy;
 
     /// <inheritdoc/>
-    public StoreBounds Bounds { get; } = RejectTagBoundsWiderThanColumn(options.Bounds);
+    public StoreBounds Bounds { get; } = RejectGovernanceTextWiderThanColumn(RejectTagBoundsWiderThanColumn(options.Bounds));
 
     // The job_tags key/value columns are nvarchar(200) and the schema is BackWave's to version, so on
     // this adapter the tag bounds can only be tightened. A wider bound would pass the enqueue guard
@@ -135,6 +135,23 @@ public sealed partial class SqlServerJobStore(SqlServerStoreOptions options) : I
             throw new ArgumentException(
                 $"MaxTagKeyLength and MaxTagValueLength cannot exceed {TagColumnLength} on SQL Server: the job_tags " +
                 $"key and value columns are nvarchar({TagColumnLength}). These bounds can only be tightened on this adapter.",
+                nameof(options));
+        }
+        return bounds;
+    }
+
+    // The governance text columns that a query compares are nvarchar(450), so a record's capability, a control's
+    // scope, a hold's scope, and an exporter id fit them only up to that bound. A sized bind would clip a longer
+    // one, so a wider bound is rejected when the store is created, as the tag bounds are.
+    private const int GovernanceTextColumnLength = 450;
+
+    private static StoreBounds RejectGovernanceTextWiderThanColumn(StoreBounds bounds)
+    {
+        if (bounds.MaxGovernanceTextLength > GovernanceTextColumnLength)
+        {
+            throw new ArgumentException(
+                $"MaxGovernanceTextLength cannot exceed {GovernanceTextColumnLength} on SQL Server: the governance audit " +
+                $"columns it bounds are nvarchar({GovernanceTextColumnLength}). This bound can only be tightened on this adapter.",
                 nameof(options));
         }
         return bounds;
@@ -4054,8 +4071,9 @@ public sealed partial class SqlServerJobStore(SqlServerStoreOptions options) : I
     internal static readonly CommitHorizonLog ObserverLogHorizon = new(
         "backwave.job_transitions", "position", "observer_log_horizon", "backwave.observer_log", RegisterTransitionWriter);
 
-    // Every log a commit horizon covers.
-    internal static readonly CommitHorizonLog[] CommitHorizonLogs = [ObserverLogHorizon];
+    // Every log a commit horizon covers. A property, so it never reads a horizon that another part of the class
+    // has not initialized yet.
+    internal static CommitHorizonLog[] CommitHorizonLogs => [ObserverLogHorizon, AuditHorizon];
 
     private async Task<long?> AdvanceCommitHorizonAsync(
         SqlConnection connection, SqlTransaction transaction, CommitHorizonLog log, CancellationToken cancellationToken)
