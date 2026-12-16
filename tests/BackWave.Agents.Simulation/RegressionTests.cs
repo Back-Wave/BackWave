@@ -144,11 +144,15 @@ public sealed class RegressionTests
     /// <item><c>failed-after-its-mark</c>: a cancel of team odd commits at 129.4 s; attempt 1 of its sweep pauses at its
     /// start past its lease; attempt 2 marks r3 at 161.4 s and fails; the lift commits at 164 s, and the retry policy
     /// starts attempt 3 at 165.4 s. The sweep never reaches r1, which goes on.</item>
+    /// <item><c>killed-after-a-later-segment-mark</c>: each node rolls its run over, so r3 waits in its second segment; a
+    /// cancel of r3 commits at 30.2 s, and its sweep marks both segments and is killed after the second mark; the lift
+    /// commits at 55.7 s, and attempt 2 at 62.2 s must cancel the waiting slot of the second segment.</item>
     /// </list>
     /// </summary>
     [Theory]
     [InlineData("regression-a-cancel-lifted-before-the-retry-of-a-sweep-killed-after-its-mark")]
     [InlineData("regression-a-cancel-lifted-before-the-retry-of-a-sweep-failed-after-its-mark")]
+    [InlineData("regression-a-cancel-lifted-before-the-retry-of-a-sweep-killed-after-a-later-segment-mark")]
     public async Task ACancelSweepThatStopsAfterAMark_AndRetriesAfterTheLift_EndsTheMarkedRunCancelled(string fixture)
         => Assert.Equal(AgentRunStatus.Cancelled, (await ReplayGreenAsync(fixture)).Runs[3]!.Status);
 
