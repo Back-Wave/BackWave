@@ -16,6 +16,8 @@ internal sealed class SqliteAgentHost : TimeProvider, IAsyncDisposable
 {
     public static readonly DateTimeOffset T0 = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
 
+    public static readonly TimeSpan Lease = TimeSpan.FromSeconds(30);
+
     private readonly TempSqliteStore _temp;
 
     private readonly DeterministicPump _pump;
@@ -32,12 +34,13 @@ internal sealed class SqliteAgentHost : TimeProvider, IAsyncDisposable
         services.UseAgents(agents =>
         {
             agents.Controls.AuthorizeCancel = agents.Controls.AuthorizeDisable = agents.Controls.AuthorizeDrain = agents.Controls.AuthorizeView =
-                agents.Controls.AuthorizeBudget = (_, _) => ValueTask.FromResult(true);
+                agents.Controls.AuthorizeBudget = agents.Controls.AuthorizeQuarantine = (_, _) => ValueTask.FromResult(true);
             agents.Controls.AuthorizeViewGovernance = (_, _) => ValueTask.FromResult<GovernanceAccess?>(GovernanceAccess.Everything);
             agents.Add<SqliteSleeperAgent>(Options);
             agents.Add<SqliteSurveyAgent>(Options);
             agents.Add<SqliteCollectorAgent>(Options);
             agents.Add<SqliteTallyAgent>(Options);
+            agents.Add<SqliteCounterAgent>(Options);
             agents.Add<SqliteRefundAgent>(Options);
             agents.UseGovernance(governance => governance
                 .Effect<SqliteRefund, SqliteRefundReceipt, SqliteRefundHandler>()
@@ -107,8 +110,14 @@ internal sealed class SqliteAgentHost : TimeProvider, IAsyncDisposable
 
     public async Task RunOneAsync()
     {
+        var (job, output) = await RunOneWithoutOutcomeAsync();
+        await Store.ReportOutcomeAsync(job.JobId, "sqlite-agents-step", job.Attempt, new JobOutcome.Success(), Now, output: output);
+    }
+
+    public async Task<(JobRecord Job, ReadOnlyMemory<byte>? Output)> RunOneWithoutOutcomeAsync()
+    {
         var job = Assert.Single(await Store.ClaimAsync(
-            new ClaimRequest("sqlite-agents-step", [.. _registry.Registrations.Select(r => r.Queue).Distinct()], 1, TimeSpan.FromSeconds(30), Now)));
+            new ClaimRequest("sqlite-agents-step", [.. _registry.Registrations.Select(r => r.Queue).Distinct()], 1, Lease, Now)));
         var registration = _registry.Registrations.Single(r => r.WireName == job.WireName);
         var context = new JobContext
         {
@@ -126,7 +135,7 @@ internal sealed class SqliteAgentHost : TimeProvider, IAsyncDisposable
         {
             await registration.Execute(scope.ServiceProvider, registration.Deserialize(job.Payload), context, CancellationToken.None);
         }
-        await Store.ReportOutcomeAsync(job.JobId, "sqlite-agents-step", job.Attempt, new JobOutcome.Success(), Now, output: context.BufferedOutput);
+        return (job, context.BufferedOutput);
     }
 
     public async Task<IReadOnlyList<IReadOnlyList<JobRecord>>> MembersAsync(AgentRun run)
@@ -168,6 +177,8 @@ public sealed record NapState(string Path);
 public sealed record CollectState(List<string> Answers, int Wanted);
 
 public sealed record TallyState(int Count, int Limit, string? Answer = null);
+
+public sealed record CountState(int Count, int Limit);
 
 public sealed record RefundTicket(string OrderId, decimal Amount, string? Outcome = null);
 
@@ -285,6 +296,17 @@ public partial class SqliteTallyAgent(AgentLog log)
     }
 }
 
+[Agent("sqlite-counter")]
+public partial class SqliteCounterAgent(AgentLog log)
+{
+    [AgentNode(Start = true)]
+    public NodeResult<CountState> Count(CountState state, AgentContext context)
+    {
+        log.Ran(context);
+        return state.Count < state.Limit ? Next.Count(state with { Count = state.Count + 1 }) : Complete(state);
+    }
+}
+
 [Effect("payments.refund", Requires = ["payments.refund"])]
 public sealed partial record SqliteRefund(string OrderId, decimal Amount) : IEffect<SqliteRefundReceipt>;
 
@@ -336,6 +358,7 @@ public partial class SqliteRefundAgent
 [JsonSerializable(typeof(NapState))]
 [JsonSerializable(typeof(CollectState))]
 [JsonSerializable(typeof(TallyState))]
+[JsonSerializable(typeof(CountState))]
 [JsonSerializable(typeof(Answer))]
 [JsonSerializable(typeof(RefundTicket))]
 [JsonSerializable(typeof(SqliteRefund))]

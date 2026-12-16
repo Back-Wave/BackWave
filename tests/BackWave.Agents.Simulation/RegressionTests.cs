@@ -183,22 +183,22 @@ public sealed class RegressionTests
 
     /// <summary>
     /// A roll-over slot creates the next segment and dies before its outcome write, so the segment's root runs while
-    /// the roll-over has no output. A read of the run walks only past committed slots. Once the run rolls over again,
-    /// it reads the state from before the roll-over in the current segment, which holds no copy of it, and throws. Once a
-    /// cancel ends the roll-over slot, the run reads Cancelled while its next segment goes on.
+    /// the roll-over has no output. A read of the run goes on past that slot to the segment's root, so it reads the state
+    /// the current segment holds after the run rolls over again, and a cancel that ends the roll-over slot does not end
+    /// the run while its next segment goes on.
     /// <list type="bullet">
     /// <item><c>uncommitted-roll-over</c>: each node rolls its run over; r3/next is killed after it creates the next segment;
-    /// a signal at 17.5 s rolls r3 over again, and a cancel of r3 at 24.4 s cancels r3/next before its retry, so every
-    /// later read of r3 throws.</item>
+    /// a signal at 17.5 s rolls r3 over again, and a cancel of r3 at 24.4 s cancels r3/next before its retry; no later
+    /// read of r3 may throw.</item>
     /// <item><c>by-a-control-apply</c>: r2/next creates the next segment, and the kill of r3/next before its outcome write
     /// takes the outcomes of both down; a signal at 7 s rolls r2 over again, and the run read that applies an Execution
-    /// Cancel of r2 at 7.3 s throws.</item>
+    /// Cancel of r2 at 7.3 s may not throw.</item>
     /// <item><c>reads-cancelled</c>: r3/next creates the next segment and is killed; a cancel of r3 at 24.4 s marks the
     /// first segment, and its sweep pauses; the cancel is lifted at 26.4 s, and the resumed sweep cancels r3/next and
-    /// marks nothing more, so r3 reads Cancelled while its next segment still waits.</item>
+    /// marks nothing more, so r3 goes on waiting in its next segment and may not read Cancelled.</item>
     /// </list>
     /// </summary>
-    [Theory(Skip = "Known red: a run read stops at a roll-over slot that has not committed, so it throws or reads an ended run.")]
+    [Theory]
     [InlineData("regression-run-read-past-an-uncommitted-roll-over")]
     [InlineData("regression-run-read-past-an-uncommitted-roll-over-by-a-control-apply")]
     [InlineData("regression-run-read-past-an-uncommitted-roll-over-reads-cancelled")]
@@ -206,30 +206,32 @@ public sealed class RegressionTests
         => await ReplayGreenAsync(fixture);
 
     /// <summary>
-    /// An Execution control covers the slots that go on from its execution's output, in a later segment too.
-    /// When the segment's root starts before the roll-over slot that created its segment commits, the root's lineage stops
-    /// at that slot, so the root reads no control and runs its node.
+    /// An Execution control covers the slots that go on from its execution's output, in a later segment too, also
+    /// when the segment's root starts before the roll-over slot that created its segment commits.
     /// <list type="bullet">
     /// <item><c>killed</c>: each node rolls its run over; a Disable of execution r0 commits at 11 s while r0 waits 19.5 s on
-    /// its call; r0/next creates the next segment and is killed before its outcome write, and r0/next/next runs Think
-    /// at 19.5 s inside the Disable.</item>
+    /// its call; r0/next creates the next segment and is killed before its outcome write, and r0/next/next may not run
+    /// Think at 19.5 s inside the Disable.</item>
     /// <item><c>race</c>: a Quarantine of execution r0/next/next/next commits at 151.4 s; with no crash on r0, another node
-    /// claims the next segment's root before the roll-over's outcome write and runs Think at 160 s inside it.</item>
+    /// claims the next segment's root before the roll-over's outcome write, and may not run Think at 160 s inside it.</item>
+    /// <item><c>cancel</c>: the <c>killed</c> plan with an Execution Cancel of r0 in place of the Disable; r0/next/next may not
+    /// run Think inside it.</item>
     /// </list>
     /// </summary>
-    [Theory(Skip = "Known red: a segment's root reads no Execution control of the node before the roll-over while the roll-over slot has not committed.")]
+    [Theory]
     [InlineData("regression-execution-control-past-an-uncommitted-roll-over-killed")]
     [InlineData("regression-execution-control-past-an-uncommitted-roll-over-race")]
+    [InlineData("regression-execution-control-past-an-uncommitted-roll-over-cancel")]
     public async Task AnExecutionControlOfTheNodeBeforeARollOver_HoldsTheSegmentsRoot_BeforeTheRollOverCommits(string fixture)
         => await ReplayGreenAsync(fixture);
 
     /// <summary>
     /// Every second node rolls the run over. Attempt 1 of r2/next takes r2-k0, posted at 9.1 s, runs Collect,
     /// appends the roll-over slot under its successor's id, and is killed. A quarantine of r2 commits at 87.9 s, and
-    /// attempt 2 holds on it, which hands the claim of r2-k0 to that slot. After the release the slot rolls over r2's
-    /// wait from before the signal, so the next segment's root times out and no node ever gets r2-k0.
+    /// attempt 2 holds on it, which hands the claim of r2-k0 to that slot. After the release the slot does the wait's
+    /// work in place and takes r2-k0, so Collect gets it.
     /// </summary>
-    [Fact(Skip = "Known red: a held wait hands its claimed signal to a roll-over slot, which rolls the wait over without it.")]
+    [Fact]
     public async Task AHeldWaitWhoseSuccessorIsARollOverSlot_DeliversItsClaimedSignal()
         => await ReplayGreenAsync("regression-held-wait-hands-its-signal-to-a-roll-over");
 
