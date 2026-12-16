@@ -16,8 +16,7 @@ public sealed class OracleAgentHostedTests
     [Fact]
     public async Task ARunOnTheHostedRuntime_FansOutJoinsTakesASignalAndAnApproval_AndCompletesWithItsEffectRunOnce()
     {
-        await OracleTestDatabase.CreateFreshStoreAsync();
-        var store = new OracleJobStore(new OracleStoreOptions { ConnectionString = OracleTestDatabase.ConnectionString, EnableWakeUpHints = true });
+        var store = await OracleTestDatabase.CreateFreshHintedStoreAsync();
         using var host = new HostBuilder()
             .ConfigureServices(services => services
                 .AddSingleton<NapLog>()
@@ -62,10 +61,14 @@ public sealed class OracleAgentHostedTests
     {
         while (true)
         {
-            if ((await agents.GetRunAsync(runId, cancellationToken))?.Wait is { } wait && wait.Reason == reason)
+            var run = await agents.GetRunAsync(runId, cancellationToken);
+            if (run?.Wait is { } wait && wait.Reason == reason)
             {
                 return wait;
             }
+            Assert.False(
+                run?.Status is AgentRunStatus.Completed or AgentRunStatus.Failed or AgentRunStatus.Cancelled or AgentRunStatus.Drained,
+                $"The run ended {run?.Status} before it waited for {reason}.");
             await Task.Delay(50, cancellationToken);
         }
     }

@@ -52,7 +52,7 @@ public sealed record OracleStoreOptions
     /// <summary>
     /// The size and batch limits the store enforces - maximum payload size, claim batch size, and the
     /// like. Defaults to <see cref="StoreBounds.Default"/>. Tighten or loosen these to match your
-    /// database's capacity and your jobs' payload sizes. Two bounds have a ceiling set by their columns. The
+    /// database's capacity and your jobs' payload sizes. Three bounds have a ceiling set by their columns. The
     /// job_tags key and value columns are VARCHAR2(256 CHAR), so <see cref="StoreBounds.MaxTagKeyLength"/> and
     /// <see cref="StoreBounds.MaxTagValueLength"/> can only be tightened here, and a value above 256 is
     /// rejected when the store is created. The Agents governance text columns are VARCHAR2(1000 CHAR), so a

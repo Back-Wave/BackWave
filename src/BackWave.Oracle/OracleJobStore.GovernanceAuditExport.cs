@@ -297,9 +297,9 @@ public sealed partial class OracleJobStore
         var expiry = OutLong("expiry");
         var registered = OutLong("registered");
         await using (var take = Cmd(
-            """
+            $"""
             BEGIN
-                LOOP
+                FOR try_no IN 1 .. {InsertOrLockTries} LOOP
                     BEGIN
                         SELECT cursor_pos, lease_owner, lease_expiry INTO :cursorPos, :owner, :expiry
                         FROM backwave.agent_audit_exporters WHERE exporter_id = :exporterId
@@ -316,7 +316,7 @@ public sealed partial class OracleJobStore
                                 EXIT;
                             EXCEPTION
                                 WHEN DUP_VAL_ON_INDEX THEN
-                                    NULL;
+                                    IF try_no = {InsertOrLockTries} THEN {InsertOrLockExhausted} END IF;
                             END;
                     END;
                 END LOOP;

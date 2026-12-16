@@ -190,14 +190,12 @@ public sealed class OracleSignalInboxTests(ITestOutputHelper output)
         Assert.Equal(SignalPostResult.Posted, await store.PostSignalAsync(Signal(workflowId, "first"), T0, transaction));
         Assert.Equal(OutcomeResult.Applied, await store.ReportOutcomeAsync(slot.JobId, "w1", slot.Attempt, new JobOutcome.Success(), T0));
 
-        var sweep = Task.Run(async () => await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0, 10));
-        await Task.WhenAny(sweep, Task.Delay(TimeSpan.FromMilliseconds(500)));
+        Assert.Equal(1, await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0, 10).AsTask().WaitAsync(NoWait));
         var member = Member(UniqueQueue(), T0.AddDays(1));
         Assert.Equal(WorkflowEnqueueResult.Ok, await store.EnqueueWorkflowAsync(
             new WorkflowDefinition { WorkflowId = workflowId, Members = [member], IsAppend = true }, T0, transaction).AsTask().WaitAsync(NoWait));
         await transaction.CommitAsync();
 
-        Assert.Equal(1, await sweep.WaitAsync(NoWait));
         Assert.Single(await store.ListSignalsAsync(workflowId));
         Assert.NotNull(await store.GetJobAsync(member.JobId));
     }

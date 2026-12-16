@@ -1,3 +1,4 @@
+using System.Data;
 using BackWave.Storage;
 using Oracle.ManagedDataAccess.Client;
 
@@ -217,33 +218,9 @@ public sealed class OracleBudgetTests
                 }
             },
         });
-        var control = new NewControl
-        {
-            ControlId = Guid.NewGuid(),
-            ScopeKind = ControlScopeKind.Attribute,
-            ScopeKey = "tenant",
-            ScopeValue = "acme",
-            Verb = ControlVerb.Cancel,
-            Actor = "alice",
-            Reason = "incident",
-        };
-        Assert.Equal(ControlApplyResult.Applied, await store.ApplyControlAsync(control, null, T0));
+        var control = await ApplyCancelControlAsync(store);
         var segment = Guid.NewGuid();
-        var slot = await LeaseRunSlotAsync(store, segment);
-        var funded = Reservation(slot, 10, Hard("funded", limit: 100)) with
-        {
-            Decision = new GovernanceRecord
-            {
-                RecordId = GovernanceRecordIds.Derive(slot.JobId, GovernanceRecordKind.EffectDecision, slot.Attempt),
-                Kind = GovernanceRecordKind.EffectDecision,
-                RunId = segment,
-                ExecutionId = slot.JobId,
-                Attempt = slot.Attempt,
-                ActionId = slot.JobId,
-                Decision = GovernanceDecision.Allow,
-                ControlEpoch = await store.ReadControlEpochAsync(),
-            },
-        };
+        var funded = await FundedReservationAsync(store, segment);
         await using var connection = await OracleTestDatabase.OpenAsync();
         await using var transaction = (OracleTransaction)await connection.BeginTransactionAsync();
 
@@ -296,6 +273,149 @@ public sealed class OracleBudgetTests
         Assert.Equal((BudgetMode.Soft, (long?)20, 3L), rows[owned.BudgetKey]);
         Assert.Equal((BudgetMode.Hard, (long?)10, 3L), rows[otherOwner.BudgetKey]);
         Assert.Equal((BudgetMode.Hard, (long?)10, 3L), rows[otherUnit.BudgetKey]);
+    }
+
+    // AFundedReserve_TakesTheEpochBeforeTheSegmentRow_SoAMarkAndALiftInFlightDoNotDeadlockWithIt can only catch an
+    // epoch lock that comes after its pause. While a lift holds the epoch, a funded reserve waits for it before it
+    // locks the segment row, so the segment row stays free.
+    [Fact]
+    public async Task AFundedReserve_ThatWaitsForTheEpoch_HoldsNoSegmentRow()
+    {
+        var store = await OracleTestDatabase.CreateFreshStoreAsync();
+        var control = await ApplyCancelControlAsync(store);
+        var segment = Guid.NewGuid();
+        var funded = await FundedReservationAsync(store, segment);
+        await using var lifting = await OracleTestDatabase.OpenAsync();
+        await using var lift = (OracleTransaction)await lifting.BeginTransactionAsync();
+        Assert.Equal(ControlLiftResult.Lifted, await store.LiftControlAsync(control.ControlId, "bob", null, T0, lift));
+
+        var reserve = Task.Run(async () => await store.ReserveAsync(funded, T0));
+        await OracleLockWaits.UntilBlockedByAsync(lifting, reserve);
+        await using (var probe = await OracleTestDatabase.OpenAsync())
+        {
+            await using var probing = (OracleTransaction)await probe.BeginTransactionAsync();
+            await using var lockSegment = new OracleCommand(
+                "SELECT 1 FROM backwave.workflows WHERE workflow_id = :id FOR UPDATE NOWAIT", probe) { Transaction = probing };
+            lockSegment.Parameters.Add(new OracleParameter("id", OracleDbType.Raw) { Value = segment.ToByteArray() });
+            Assert.NotNull(await lockSegment.ExecuteScalarAsync());
+            await probing.RollbackAsync();
+        }
+        await lift.CommitAsync();
+
+        Assert.IsType<BudgetReserveResult.EpochMoved>(await reserve.WaitAsync(NoWait));
+    }
+
+    // Under SERIALIZABLE a budget row that another transaction commits after the snapshot is invisible to the set's
+    // lock and still fails its insert. The set fails instead of trying again forever: with ORA-08177 when Oracle
+    // refuses the insert as not serializable, or with ORA-20017 when its tries run out.
+    [Fact]
+    public async Task ABudgetSet_InASerializableTransaction_FailsOnARowCommittedAfterItsSnapshot_InsteadOfSpinning()
+    {
+        var store = await OracleTestDatabase.CreateFreshStoreAsync();
+        var budget = Hard("late", limit: 10);
+        await using var connection = await OracleTestDatabase.OpenAsync();
+        await using var transaction = (OracleTransaction)await connection.BeginTransactionAsync(IsolationLevel.Serializable);
+        await using (var snapshot = new OracleCommand("SELECT COUNT(*) FROM backwave.agent_budgets", connection) { Transaction = transaction })
+        {
+            await snapshot.ExecuteScalarAsync();
+        }
+        Assert.Equal(BudgetSetResult.Created, await store.SetBudgetAsync(budget, null, T0));
+
+        var error = await Assert.ThrowsAsync<OracleException>(
+            async () => await store.SetBudgetAsync(budget with { Limit = 20 }, null, T0, transaction).AsTask().WaitAsync(NoWait));
+        Assert.Contains(error.Number, new[] { 8177, 20017 });
+    }
+
+    // A reserve holds its slot's job row while it waits for a budget row. A budget set whose job waits on that slot
+    // locks the slot's row before the budget row, so it waits for the reserve and never deadlocks with it.
+    [Fact]
+    public async Task ABudgetSetWithAJobThatWaitsOnASlot_WaitsForTheSlotsReserve_WithoutADeadlock()
+    {
+        await OracleTestDatabase.CreateFreshStoreAsync();
+        var (paused, resume) = (NewSignal(), NewSignal());
+        var store = new OracleJobStore(new OracleStoreOptions
+        {
+            ConnectionString = OracleTestDatabase.ConnectionString,
+            FaultHook = async (name, _) =>
+            {
+                if (name == "budget-reserve" && paused.TrySetResult())
+                {
+                    await resume.Task;
+                }
+            },
+        });
+        var budget = Hard("parented", limit: 100);
+        Assert.Equal(BudgetSetResult.Created, await store.SetBudgetAsync(budget, null, T0));
+        var slot = await LeaseSlotAsync(store);
+        await using var connection = await OracleTestDatabase.OpenAsync();
+        await using var transaction = (OracleTransaction)await connection.BeginTransactionAsync();
+
+        var reserve = Task.Run(async () => await store.ReserveAsync(Reservation(slot, 10, budget), T0, transaction));
+        await paused.Task.WaitAsync(NoWait);
+        var child = Job($"budget-{Guid.NewGuid():N}") with { Parents = [slot.JobId] };
+        var set = Task.Run(async () => await store.SetBudgetAsync(budget with { Limit = 200 }, child, T0));
+        await OracleLockWaits.UntilBlockedByAsync(connection, set);
+        resume.SetResult();
+
+        Assert.IsType<BudgetReserveResult.Reserved>(await reserve.WaitAsync(NoWait));
+        await transaction.CommitAsync();
+        Assert.Equal(BudgetSetResult.Changed, await set.WaitAsync(NoWait));
+    }
+
+    // A job outside any workflow reserves under its own id, which names no workflows row, so the sweep must not take
+    // its reservations for those of a purged segment while the job lives.
+    [Fact]
+    public async Task TheSweep_KeepsTheReservationsOfALiveJobOutsideAnyWorkflow()
+    {
+        var store = await OracleTestDatabase.CreateFreshStoreAsync();
+        var budget = Hard("standalone", limit: 100);
+        var slot = await LeaseSlotAsync(store);
+        var (settled, open) = (Reservation(slot, 10, budget), Reservation(slot, 10, budget));
+        Assert.IsType<BudgetReserveResult.Reserved>(await store.ReserveAsync(settled, T0));
+        Assert.Equal(BudgetCloseResult.Closed, await store.SettleAsync(settled.ReservationId, 3));
+        Assert.IsType<BudgetReserveResult.Reserved>(await store.ReserveAsync(open, T0));
+
+        await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0.AddDays(1), 10);
+
+        Assert.Equal(BudgetCloseResult.Closed, await store.SettleAsync(open.ReservationId, 4));
+        Assert.IsType<BudgetReserveResult.AlreadyReserved>(await store.ReserveAsync(settled, T0));
+        Assert.Equal(7L, Assert.Single(await store.GetBudgetsAsync([budget.BudgetKey])).Consumed);
+    }
+
+    private static async Task<NewControl> ApplyCancelControlAsync(OracleJobStore store)
+    {
+        var control = new NewControl
+        {
+            ControlId = Guid.NewGuid(),
+            ScopeKind = ControlScopeKind.Attribute,
+            ScopeKey = "tenant",
+            ScopeValue = "acme",
+            Verb = ControlVerb.Cancel,
+            Actor = "alice",
+            Reason = "incident",
+        };
+        Assert.Equal(ControlApplyResult.Applied, await store.ApplyControlAsync(control, null, T0));
+        return control;
+    }
+
+    // A reservation of a leased member of the segment that funds its Allow decision at the current control epoch.
+    private static async Task<BudgetReservation> FundedReservationAsync(OracleJobStore store, Guid segment)
+    {
+        var slot = await LeaseRunSlotAsync(store, segment);
+        return Reservation(slot, 10, Hard("funded", limit: 100)) with
+        {
+            Decision = new GovernanceRecord
+            {
+                RecordId = GovernanceRecordIds.Derive(slot.JobId, GovernanceRecordKind.EffectDecision, slot.Attempt),
+                Kind = GovernanceRecordKind.EffectDecision,
+                RunId = segment,
+                ExecutionId = slot.JobId,
+                Attempt = slot.Attempt,
+                ActionId = slot.JobId,
+                Decision = GovernanceDecision.Allow,
+                ControlEpoch = await store.ReadControlEpochAsync(),
+            },
+        };
     }
 
     private static NewBudget Hard(string key, long limit, Guid? workflowId = null)

@@ -67,7 +67,7 @@ public sealed partial class OracleJobStore : ISignalInboxStore
             END;
         BEGIN
             SELECT {run} INTO target FROM dual;
-            FOR attempt IN 1 .. 5 LOOP
+            FOR attempt IN 1 .. {InsertOrLockTries} LOOP
                 BEGIN
                     SELECT run_id INTO held FROM backwave.agent_inboxes WHERE run_id = target FOR UPDATE;
                     :taken := target;
@@ -122,11 +122,10 @@ public sealed partial class OracleJobStore : ISignalInboxStore
         await TakeInboxAsync(connection, transaction, ":runId", Raw("runId", signal.RunId), cancellationToken).ConfigureAwait(false);
         var facts = await ReadPostAsync(connection, transaction, signal, now, cancellationToken).ConfigureAwait(false);
         var (result, wake) = DecidePost(facts, signal.WaitKey, hash, options.Bounds.MaxPendingSignalsPerRun);
-        if (wake)
-        {
-            await WakeWaitingSuccessorsAsync(connection, transaction, facts!.Segment, signal.WaitKey, now, cancellationToken)
-                .ConfigureAwait(false);
-        }
+        var hintQueues = wake
+            ? await WakeWaitingSuccessorsAsync(connection, transaction, facts!.Segment, signal.WaitKey, now, cancellationToken)
+                .ConfigureAwait(false)
+            : [];
         if (result == SignalPostResult.Posted)
         {
             await FailpointAsync("signal-post", cancellationToken).ConfigureAwait(false);
@@ -136,6 +135,11 @@ public sealed partial class OracleJobStore : ISignalInboxStore
             {
                 return (SignalPostResult.RunEnded, false);
             }
+        }
+        // DBMS_ALERT holds the hint's lock to the commit, so the post asks for it after its last row lock.
+        foreach (var hintQueue in hintQueues)
+        {
+            await PublishHintAsync(connection, transaction, hintQueue, cancellationToken).ConfigureAwait(false);
         }
         return (result, result is SignalPostResult.Posted or SignalPostResult.AlreadyPresent);
     }
@@ -202,9 +206,9 @@ public sealed partial class OracleJobStore : ISignalInboxStore
     }
 
     // Moves the delayed successor of every wait hold of the workflow on the wait key to now, one job row per
-    // statement in job id order. A Scheduled successor is due now, so its queue gets a wake-up hint, which
-    // DBMS_ALERT sends with the commit.
-    private async ValueTask WakeWaitingSuccessorsAsync(
+    // statement in job id order, and returns the queues of the Scheduled ones, which are due now and get a wake-up
+    // hint.
+    private async ValueTask<IReadOnlyCollection<string>> WakeWaitingSuccessorsAsync(
         OracleConnection connection, OracleTransaction transaction, Guid workflowId, string waitKey, DateTimeOffset now,
         CancellationToken cancellationToken)
     {
@@ -256,10 +260,7 @@ public sealed partial class OracleJobStore : ISignalInboxStore
                 hintQueues.Add(queue.Value.ToString()!);
             }
         }
-        foreach (var hintQueue in hintQueues)
-        {
-            await PublishHintAsync(connection, transaction, hintQueue, cancellationToken).ConfigureAwait(false);
-        }
+        return hintQueues;
     }
 
     // A replaced signal expired before any slot took it, and the new one takes its dedupe key. False when an older

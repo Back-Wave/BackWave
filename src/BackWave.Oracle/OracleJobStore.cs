@@ -3626,7 +3626,9 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
     //
     // A node on an older schema version deletes an empty segment and leaves its run budgets and reservations. So the
     // sweep also purges them for each segment whose workflows row is gone and that still holds a run budget or a
-    // closed reservation; a Reserved one waits for the reclaim to close it.
+    // closed reservation, and charges a Reserved one of it at its bound as the reclaim would. A segment with only
+    // Reserved ones waits for the reclaim. A job outside any workflow reserves under its own id, which has no
+    // workflows row, so its reservations stay while the job does.
     private async Task PruneEmptyWorkflowsAsync(OracleConnection connection, CancellationToken cancellationToken)
     {
         await using var transaction = await BeginAsync(connection, cancellationToken).ConfigureAwait(false);
@@ -3715,7 +3717,8 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
                 UNION
                 SELECT r.workflow_id FROM backwave.agent_budget_reservations r
                 WHERE r.reservation_state <> 0
-                  AND NOT EXISTS (SELECT 1 FROM backwave.workflows w WHERE w.workflow_id = r.workflow_id))
+                  AND NOT EXISTS (SELECT 1 FROM backwave.workflows w WHERE w.workflow_id = r.workflow_id)
+                  AND NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.job_id = r.workflow_id))
             WHERE ROWNUM <= :max
             """,
             connection, transaction))
@@ -4678,6 +4681,13 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
     private static string? EncodeText(string? value) => value is null ? null : EncodeTag(value);
 
     private const int MaxInListIds = 1_000; // ORA-01795: maximum number of expressions in a list.
+
+    // An insert-or-lock loop goes round again when another transaction inserts the row first. Under SERIALIZABLE a
+    // row that committed after the snapshot is invisible to the SELECT and still fails the INSERT, so each loop gives
+    // up after a few tries instead of spinning while it holds its locks.
+    private const int InsertOrLockTries = 5;
+    private const string InsertOrLockExhausted =
+        "RAISE_APPLICATION_ERROR(-20017, 'A row that this call creates or locks cannot be locked. The call needs a READ COMMITTED transaction.');";
 
     // ":p0, :p1, ..." - ODP.NET has no array parameters; AddIdList rejects a list past MaxInListIds.
     private static string ParameterList(string prefix, int count)

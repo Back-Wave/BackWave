@@ -8,10 +8,10 @@ namespace BackWave.Oracle;
 
 // Every write of a budget locks the budget rows it touches one statement per row, in ascending ordinal key order,
 // and then the reservation row: Oracle locks the rows of one FOR UPDATE in no defined order. A budget key is visible
-// ASCII, so the ordinal sort in C# is the binary compare of the database. No holder of a budget row locks a job row
-// after it: the dispatch transaction holds the slot's job row while it waits for the budget rows. So the settle, the
-// release, the reclaim, and the sweep read an attempt without a lock, which is safe because a dead attempt never
-// becomes live again.
+// ASCII, so the ordinal sort in C# is the binary compare of the database. The dispatch transaction holds the slot's
+// job row while it waits for the budget rows, so a holder of a budget row must not lock a job row after it. The
+// reclaim reads the attempt without a lock, which is safe because a dead attempt never becomes live again. So a
+// budget set locks the parents of its job, which its enqueue locks again, before the budget row.
 public sealed partial class OracleJobStore : IBudgetStore
 {
     // The segment's workflows row, FOR UPDATE: Oracle has no shared row lock, so dispatch runs one transaction at a
@@ -124,12 +124,12 @@ public sealed partial class OracleJobStore : IBudgetStore
         NewBudget[] lines = [.. reservation.Lines.OrderBy(l => l.BudgetKey, StringComparer.Ordinal)];
         var exists = OutLong("exists");
         await using var command = Cmd(
-            """
+            $"""
             DECLARE
                 present NUMBER;
             BEGIN
                 FOR i IN 1 .. :keyCount LOOP
-                    LOOP
+                    FOR try_no IN 1 .. {InsertOrLockTries} LOOP
                         BEGIN
                             SELECT 1 INTO present FROM backwave.agent_budgets WHERE budget_key = :keys(i) FOR UPDATE;
                             EXIT;
@@ -142,7 +142,7 @@ public sealed partial class OracleJobStore : IBudgetStore
                                     EXIT;
                                 EXCEPTION
                                     WHEN DUP_VAL_ON_INDEX THEN
-                                        NULL;
+                                        IF try_no = {InsertOrLockTries} THEN {InsertOrLockExhausted} END IF;
                                 END;
                         END;
                     END LOOP;
@@ -421,16 +421,18 @@ public sealed partial class OracleJobStore : IBudgetStore
         budget.Validate(nameof(budget));
         return await InControlTransactionAsync(
             transaction, job, now, $"budget {budget.BudgetKey}",
-            (connection, ownOrCaller) => SetBudgetCoreAsync(connection, ownOrCaller, budget, cancellationToken),
+            (connection, ownOrCaller) => SetBudgetCoreAsync(connection, ownOrCaller, budget, job?.Parents ?? [], cancellationToken),
             cancellationToken).ConfigureAwait(false);
     }
 
     // A run-scoped budget takes the inbox row of its workflow's run first and lands on the run's current segment,
     // read under that lock, so a continuation either moves it or commits before it. It locks the segment's
     // workflows row FOR UPDATE to the commit, as a reserve does, so the sweep cannot delete the segment under it.
-    // The budget row is inserted, or locked when it is there, and read in a new statement under the lock.
+    // The parents of the job that comes with the set are locked next, in the order the enqueue locks them. The
+    // budget row is inserted, or locked when it is there, and read in a new statement under the lock.
     private async ValueTask<(BudgetSetResult Result, bool Wrote)> SetBudgetCoreAsync(
-        OracleConnection connection, OracleTransaction transaction, NewBudget budget, CancellationToken cancellationToken)
+        OracleConnection connection, OracleTransaction transaction, NewBudget budget, IReadOnlyList<Guid> parents,
+        CancellationToken cancellationToken)
     {
         if (budget.WorkflowId is { } workflowId)
         {
@@ -446,6 +448,12 @@ public sealed partial class OracleJobStore : IBudgetStore
             }
             budget = budget with { WorkflowId = new Guid(segment) };
         }
+        foreach (var parentId in parents.Order())
+        {
+            await using var parent = Cmd("SELECT 1 FROM backwave.jobs WHERE job_id = :id FOR UPDATE", connection, transaction);
+            parent.Parameters.Add(Raw("id", parentId));
+            await parent.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
+        }
 
         var created = OutLong("created");
         var mode = OutLong("storedMode");
@@ -453,12 +461,12 @@ public sealed partial class OracleJobStore : IBudgetStore
         var limit = OutLong("storedLimit");
         var owner = new OracleParameter("storedOwner", OracleDbType.Raw, 16) { Direction = ParameterDirection.Output };
         await using (var upsert = Cmd(
-            """
+            $"""
             DECLARE
                 present NUMBER;
             BEGIN
                 :created := 0;
-                LOOP
+                FOR try_no IN 1 .. {InsertOrLockTries} LOOP
                     BEGIN
                         SELECT 1 INTO present FROM backwave.agent_budgets WHERE budget_key = :key FOR UPDATE;
                         EXIT;
@@ -471,7 +479,7 @@ public sealed partial class OracleJobStore : IBudgetStore
                                 EXIT;
                             EXCEPTION
                                 WHEN DUP_VAL_ON_INDEX THEN
-                                    NULL;
+                                    IF try_no = {InsertOrLockTries} THEN {InsertOrLockExhausted} END IF;
                             END;
                     END;
                 END LOOP;

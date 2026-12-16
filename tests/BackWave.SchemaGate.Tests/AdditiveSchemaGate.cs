@@ -78,7 +78,10 @@ internal static class AdditiveSchemaGate
             {
                 changes.Add(new SchemaChange(SchemaChangeKind.DropTable, statement.Trim()));
             }
-            if (Regex.IsMatch(upper, @"\bDROP\s+COLUMN\b"))
+            // Oracle drops a column with DROP (col) or retires it with SET UNUSED.
+            if (Regex.IsMatch(upper, @"\bDROP\s+COLUMN\b")
+                || Regex.IsMatch(upper, @"\bALTER\s+TABLE\b.*\bDROP\s*\(")
+                || Regex.IsMatch(upper, @"\bSET\s+UNUSED\b"))
             {
                 changes.Add(new SchemaChange(SchemaChangeKind.DropColumn, statement.Trim()));
             }
@@ -90,7 +93,8 @@ internal static class AdditiveSchemaGate
             {
                 changes.Add(new SchemaChange(SchemaChangeKind.Rename, statement.Trim()));
             }
-            if (Regex.IsMatch(upper, @"\bALTER\s+COLUMN\b"))
+            // Oracle changes a column's type or nullability with MODIFY.
+            if (Regex.IsMatch(upper, @"\bALTER\s+COLUMN\b") || Regex.IsMatch(upper, @"\bALTER\s+TABLE\b.*\bMODIFY\b"))
             {
                 changes.Add(new SchemaChange(SchemaChangeKind.AlterColumn, statement.Trim()));
             }
@@ -99,7 +103,7 @@ internal static class AdditiveSchemaGate
             // objects and never checked here; this only fires for additions to a pre-existing table.
             if (Regex.IsMatch(upper, @"\bALTER\s+TABLE\b.*\bADD\b"))
             {
-                if (Regex.IsMatch(upper, @"\bADD\s+CONSTRAINT\b"))
+                if (Regex.IsMatch(upper, @"\bADD\s*\(?\s*CONSTRAINT\b"))
                 {
                     changes.Add(new SchemaChange(SchemaChangeKind.AddConstraint, statement.Trim()));
                 }

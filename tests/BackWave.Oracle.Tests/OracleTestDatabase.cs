@@ -146,8 +146,8 @@ public static class OracleTestDatabase
     }
 
     /// <summary>
-    /// Deletes a workflow's jobs and then its workflows row, as the retention sweep of a node on the previous schema
-    /// version does: it knows nothing of the Agents tables.
+    /// Deletes a workflow's jobs and then its workflows row and touches no Agents table, as a node on the previous
+    /// schema version would. Unlike that node's sweep, it ignores the job states and does not skip a locked row.
     /// </summary>
     public static async Task OlderNodePurgeAsync(Guid workflowId)
     {

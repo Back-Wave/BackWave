@@ -135,7 +135,7 @@ public sealed partial class OracleJobStore : IGovernanceAuditStore
         var epochMoved = OutLong("epochMoved");
         var approvalUsed = OutLong("approvalUsed");
         await using (var facts = Cmd(
-            """
+            $"""
             DECLARE
                 is_stored     NUMBER;
                 current_epoch NUMBER;
@@ -147,7 +147,7 @@ public sealed partial class OracleJobStore : IGovernanceAuditStore
                 :epochMoved := CASE WHEN current_epoch = :controlEpoch THEN 0 ELSE 1 END;
                 :approvalUsed := 0;
                 IF :approvalId IS NOT NULL AND is_stored = 0 AND current_epoch = :controlEpoch THEN
-                    LOOP
+                    FOR try_no IN 1 .. {InsertOrLockTries} LOOP
                         BEGIN
                             SELECT action_id INTO held FROM backwave.agent_audit_approvals
                             WHERE approval_id = :approvalId
@@ -162,7 +162,7 @@ public sealed partial class OracleJobStore : IGovernanceAuditStore
                                     EXIT;
                                 EXCEPTION
                                     WHEN DUP_VAL_ON_INDEX THEN
-                                        NULL;
+                                        IF try_no = {InsertOrLockTries} THEN {InsertOrLockExhausted} END IF;
                                 END;
                         END;
                     END LOOP;
@@ -332,12 +332,12 @@ public sealed partial class OracleJobStore : IGovernanceAuditStore
         }
         rows.Sort(AuditAttributeOrder);
         await using var command = Cmd(
-            """
+            $"""
             DECLARE
                 present NUMBER;
             BEGIN
                 FOR i IN 1 .. :count LOOP
-                    LOOP
+                    FOR try_no IN 1 .. {InsertOrLockTries} LOOP
                         BEGIN
                             SELECT 1 INTO present FROM backwave.agent_audit_run_attributes
                             WHERE run_id = :runIds(i) AND key = :keys(i) AND value = :vals(i)
@@ -351,7 +351,7 @@ public sealed partial class OracleJobStore : IGovernanceAuditStore
                                     EXIT;
                                 EXCEPTION
                                     WHEN DUP_VAL_ON_INDEX THEN
-                                        NULL;
+                                        IF try_no = {InsertOrLockTries} THEN {InsertOrLockExhausted} END IF;
                                 END;
                         END;
                     END LOOP;

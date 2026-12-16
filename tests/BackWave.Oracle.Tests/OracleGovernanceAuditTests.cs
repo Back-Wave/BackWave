@@ -28,7 +28,7 @@ public sealed class OracleGovernanceAuditTests
             Assert.Equal([GovernanceWriteResult.Recorded], await store.AppendGovernanceRecordsAsync([held], T0, transaction));
             Assert.Equal([GovernanceWriteResult.Recorded], await store.AppendGovernanceRecordsAsync([later], T0).AsTask().WaitAsync(NoWait));
 
-            Assert.Empty((await ClaimAsync(store)).Records);
+            Assert.Empty((await ClaimAsync(store).AsTask().WaitAsync(NoWait)).Records);
             await transaction.CommitAsync();
         }
 
@@ -196,6 +196,78 @@ public sealed class OracleGovernanceAuditTests
         Assert.Equal([tenant], Assert.Single(await store.ListGovernanceRecordsAsync(new GovernanceRecordQuery { RunId = runId })).Record.RunAttributes);
     }
 
+    // A decision that names an approval again holds the approval row to its commit, so the purge of the old record
+    // that names it waits for the row, and then keeps it for the new record.
+    [Fact]
+    public async Task ThePurge_KeepsAnApproval_ThatAnOpenDecisionNamesAgain()
+    {
+        var store = await OracleTestDatabase.CreateFreshStoreAsync();
+        var (first, second, third) = (await LeaseSlotAsync(store), await LeaseSlotAsync(store), await LeaseSlotAsync(store));
+        var (approval, action) = (Guid.NewGuid(), Guid.NewGuid());
+        Assert.Equal(
+            GovernanceWriteResult.Recorded,
+            await store.RecordDecisionAsync(Decision(first) with { ApprovalId = approval, ActionId = action }, T0));
+        Assert.Equal(OutcomeResult.Applied, await store.ReportOutcomeAsync(first.JobId, "w1", first.Attempt, new JobOutcome.Success(), T0));
+        await using var connection = await OracleTestDatabase.OpenAsync();
+        await using var transaction = (OracleTransaction)await connection.BeginTransactionAsync();
+        Assert.Equal(
+            GovernanceWriteResult.Recorded,
+            await store.RecordDecisionAsync(Decision(second) with { ApprovalId = approval, ActionId = action }, T0, transaction));
+
+        var purge = Task.Run(async () => await store.PurgeGovernanceRecordsAsync(T0 + Window, 500));
+        await OracleLockWaits.UntilBlockedByAsync(connection, purge);
+        await transaction.CommitAsync();
+
+        Assert.Equal(1, await purge.WaitAsync(NoWait));
+        Assert.Equal(GovernanceWriteResult.ApprovalUsed, await store.RecordDecisionAsync(Decision(third) with { ApprovalId = approval }, T0));
+    }
+
+    // The purge fences a decision of an indexed run by every segment of the run, so an open append to a later
+    // segment keeps the decision until it ends, without a wait.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ThePurge_LeavesTheDecisionOfARunUnderAnOpenAppendToALaterSegment_WithoutWaiting(bool commit)
+    {
+        var store = await OracleTestDatabase.CreateFreshStoreAsync();
+        var runId = Guid.NewGuid();
+        var queue = $"audit-{runId:N}";
+        Assert.Equal(WorkflowEnqueueResult.Ok, await store.StartRunAsync(
+            new WorkflowDefinition { WorkflowId = runId, Members = [Job(queue)] },
+            T0, Address(1), "state"u8.ToArray(), [new RunAttribute(RunAttribute.RunKey, runId.ToString("D"))]));
+        var root = Assert.Single(await store.ClaimAsync(new ClaimRequest("w1", [queue], 1, TimeSpan.FromMinutes(5), T0)));
+        var allow = Decision(root);
+        Assert.Equal(GovernanceWriteResult.Recorded, await store.RecordDecisionAsync(allow, T0));
+        var segment = Guid.NewGuid();
+        Assert.Equal(WorkflowEnqueueResult.Ok, await store.ContinueRunAsync(
+            new RunContinuation
+            {
+                RunId = runId,
+                From = runId,
+                Segment = new WorkflowDefinition { WorkflowId = segment, Members = [Job(queue)] },
+                Attributes = [],
+                States = [Address(1)],
+                OutputAddress = Address(2),
+                Output = "output"u8.ToArray(),
+            },
+            T0));
+        var next = Assert.Single(await store.ClaimAsync(new ClaimRequest("w1", [queue], 1, TimeSpan.FromMinutes(5), T0)));
+        foreach (var member in new[] { root, next })
+        {
+            Assert.Equal(OutcomeResult.Applied, await store.ReportOutcomeAsync(member.JobId, "w1", member.Attempt, new JobOutcome.Success(), T0));
+        }
+        await using var connection = await OracleTestDatabase.OpenAsync();
+        await using var transaction = (OracleTransaction)await connection.BeginTransactionAsync();
+        Assert.Equal(WorkflowEnqueueResult.Ok, await store.EnqueueWorkflowAsync(
+            new WorkflowDefinition { WorkflowId = segment, Members = [Job(queue)], IsAppend = true }, T0, transaction));
+
+        Assert.Equal(0, await store.PurgeGovernanceRecordsAsync(T0 + Window, 500).AsTask().WaitAsync(NoWait));
+        await (commit ? transaction.CommitAsync() : transaction.RollbackAsync());
+
+        Assert.Equal(commit ? 0 : 1, await store.PurgeGovernanceRecordsAsync(T0 + Window, 500));
+        Assert.Equal(commit ? 1 : 0, (await store.ListGovernanceRecordsAsync(new GovernanceRecordQuery { RecordId = allow.RecordId })).Count);
+    }
+
     [Fact]
     public void AGovernanceTextBoundWiderThanTheColumns_IsRejectedWhenTheStoreIsCreated()
     {
@@ -277,6 +349,8 @@ public sealed class OracleGovernanceAuditTests
         Actor = "alice",
         Reason = "incident",
     };
+
+    private static byte[] Address(byte seed) => Enumerable.Repeat(seed, StateBlobAddress.Length).ToArray();
 
     private static NewJob Job(string queue) => new(Guid.NewGuid(), "audit-probe", "{}"u8.ToArray(), queue, T0);
 }
