@@ -1,6 +1,7 @@
+# Images come from registries without Docker Hub's anonymous pull limit, which fails CI with a 429.
 services:
   postgres:
-    image: postgres:17-alpine
+    image: public.ecr.aws/docker/library/postgres:17-alpine
     environment:
       POSTGRES_USER: backwave
       POSTGRES_PASSWORD: backwave
@@ -29,7 +30,7 @@ services:
       retries: 60
 
   oracle:
-    image: gvenzl/oracle-free:23-slim
+    image: ghcr.io/gvenzl/oracle-free:23-slim
     # Oracle needs far more shared memory than Docker's 64 MB default. Without this the instance
     # dies on first boot with ORA-00600 [ksipc: no private ips avail] + ORA-29701.
     shm_size: 2gb
