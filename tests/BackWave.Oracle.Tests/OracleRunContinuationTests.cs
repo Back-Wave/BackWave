@@ -124,7 +124,6 @@ public sealed class OracleRunContinuationTests
 
     private sealed record Run(Guid RunId, string Queue, JobRecord Slot);
 
-    // A run with its $run row and one state, whose one member is leased.
     private static async Task<Run> StartRunAsync(OracleJobStore store)
     {
         var runId = Guid.NewGuid();
@@ -135,7 +134,6 @@ public sealed class OracleRunContinuationTests
         return new Run(runId, queue, await ClaimAsync(store, queue));
     }
 
-    // Continues the run from segment from into a new segment, and leases the new segment's root.
     private static async Task<(Guid Segment, JobRecord Root)> ContinueAsync(OracleJobStore store, Run run, Guid from)
     {
         var segment = Guid.NewGuid();

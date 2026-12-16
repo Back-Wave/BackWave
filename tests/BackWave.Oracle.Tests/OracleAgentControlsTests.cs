@@ -49,7 +49,6 @@ public sealed class OracleAgentControlsTests
         Assert.Equal(1, await store.ReadControlEpochAsync());
     }
 
-    // DBMS_ALERT signals on the commit, so the lift's hint waits for the caller's commit.
     [Fact]
     public async Task TheJobOfAnApplyAndALift_SendsItsQueueAHint_WithTheCommit()
     {

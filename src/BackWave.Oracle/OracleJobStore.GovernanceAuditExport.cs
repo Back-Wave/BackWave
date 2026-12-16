@@ -16,9 +16,10 @@ public sealed partial class OracleJobStore
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         await using var transaction = await BeginAsync(connection, cancellationToken).ConfigureAwait(false);
 
-        // The candidates, locked so a concurrent purge takes others. Oracle forbids ROWNUM and FOR UPDATE at one
-        // query level, so the batch is capped in an inner query. A record never changes, so the outer level
-        // repeats no predicate: whether a hold or an open run keeps it is decided again by the delete.
+        // The candidates, locked so a concurrent purge takes others. ROWNUM counts rows before ORDER BY sorts them,
+        // so the oldest batch is capped in an inner query over the sorted rows, and the outer level locks it. A
+        // record never changes, so the outer level repeats no predicate: whether a hold or an open run keeps it is
+        // decided again by the delete.
         var window = new List<long>();
         var runs = new HashSet<Guid>();
         var approvals = new HashSet<Guid>();

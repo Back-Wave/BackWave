@@ -567,9 +567,6 @@ internal sealed class SqliteUpgradeStore : IUpgradeStore
 
 internal sealed partial class OracleUpgradeStore : IUpgradeStore
 {
-    // A schema is a user on Oracle, so the harness isolates into its own user and never touches the
-    // backwave user the conformance suite owns or the backwave_torture user of the torture target.
-    // Resetting drops and recreates that user through SYSTEM.
     private const string Schema = "backwave_upgrade";
 
     private static readonly string BaseConnectionString =
@@ -613,7 +610,7 @@ internal sealed partial class OracleUpgradeStore : IUpgradeStore
     }
 
     // The server reaps a closed session asynchronously, so the drop can still see one for a moment
-    // (ORA-01940). A user that does not exist yet (ORA-01918) is already reset.
+    // (ORA-01940).
     private static async Task DropUserAsync(OracleConnection admin, CancellationToken cancellationToken)
     {
         for (var attempt = 1; ; attempt++)
@@ -643,8 +640,6 @@ internal sealed partial class OracleUpgradeStore : IUpgradeStore
 
     public async ValueTask PrefixMigrateAsync(int throughVersion, CancellationToken cancellationToken)
     {
-        // Each script is one PL/SQL block authored against the backwave schema; the real migrator points
-        // it at a custom schema by replacing every "backwave", and so does this prefix.
         var assembly = typeof(OracleMigrator).Assembly;
         var scripts = UpgradeScripts.Ordered(assembly).Take(throughVersion).ToList();
         await using var connection = new OracleConnection(ConnectionString);
@@ -684,8 +679,6 @@ internal sealed partial class OracleUpgradeStore : IUpgradeStore
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    // The binds the adapter itself uses: a Guid is RAW(16) in ToByteArray order, a bool is NUMBER(1), and
-    // an instant is TIMESTAMP WITH TIME ZONE normalized to UTC.
     private static OracleParameter Bind(string name, object? value) => value switch
     {
         null => new OracleParameter(name, DBNull.Value),

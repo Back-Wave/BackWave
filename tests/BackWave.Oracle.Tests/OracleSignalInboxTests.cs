@@ -249,7 +249,6 @@ public sealed class OracleSignalInboxTests(ITestOutputHelper output)
         return (workflowId, slot);
     }
 
-    // Locks the row the query names with NOWAIT in the probe's transaction, and returns how many rows it locked.
     private static async Task<int> LockNowaitAsync(OracleConnection connection, OracleTransaction transaction, string query, Guid id)
     {
         await using var command = new OracleCommand($"{query} FOR UPDATE NOWAIT", connection) { BindByName = true, Transaction = transaction };

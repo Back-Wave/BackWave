@@ -115,7 +115,6 @@ public sealed class OracleGovernanceAuditTests
         Assert.Single(await store.ListGovernanceRecordsAsync(new GovernanceRecordQuery { ExecutionId = slot.JobId }));
     }
 
-    // Two decisions share the epoch table's SHARE lock, so neither waits for the other.
     [Fact]
     public async Task AnOpenDecision_DoesNotHoldBackADecisionOfAnotherSlot()
     {

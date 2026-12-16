@@ -127,8 +127,7 @@ public sealed class OracleCustomSchemaTests : IAsyncLifetime
     }
 
     // The Postgres twin also migrates under a schema name of the longest allowed length, because Postgres cuts
-    // an index name at 63 bytes. Oracle names an index in the schema of its table and allows 128-byte names,
-    // so that case does not apply here.
+    // an index name at 63 bytes. Oracle allows 128-byte names, so that case does not apply here.
     [Fact]
     public async Task EveryObject_OfTheDefaultSchema_IsCreatedInTheConfiguredSchema()
     {
@@ -447,9 +446,8 @@ public sealed class OracleCustomSchemaTests : IAsyncLifetime
         Assert.Empty(await store.GetBudgetsAsync([budget.BudgetKey]));
     }
 
-    // Each object the connected user owns, as its type, its name, and its status. The names Oracle generates
-    // (the constraint and LOB indexes, the LOB segments, the identity sequences) differ from schema to schema,
-    // so they are left out.
+    // The names Oracle generates (the constraint and LOB indexes, the LOB segments, the identity sequences) differ
+    // from schema to schema, so they are left out.
     private static async Task<SortedSet<string>> ObjectsAsync(string connectionString)
     {
         await using var connection = new OracleConnection(connectionString);

@@ -58,8 +58,6 @@ public sealed class OracleAgentsMigrationTests : IAsyncLifetime
         Assert.Equal(1, await ScalarAsync($"SELECT count(*) FROM {Schema}.agent_audit_horizon"));
     }
 
-    // Runs the shipped scripts up to and including the one for the given version, rewritten to the schema the
-    // same way the migrator rewrites them.
     private static async Task ApplyScriptsThroughAsync(int version)
     {
         var rewriter = new SchemaRewriter(Schema);
@@ -76,8 +74,6 @@ public sealed class OracleAgentsMigrationTests : IAsyncLifetime
         }
     }
 
-    // Every object of the schema with the instant of its last DDL, so a re-run that recreated or altered one
-    // shows.
     private static async Task<SortedSet<string>> DdlTimesAsync()
     {
         await using var connection = new OracleConnection(ConnectionString);

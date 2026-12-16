@@ -165,7 +165,6 @@ public sealed class OracleWorkflowPruneTests
         Lines = lines,
     };
 
-    // A workflow of the run, with its $run row, and its one member leased.
     private static async Task<(Guid WorkflowId, JobRecord Slot)> StartSegmentAsync(
         OracleJobStore store, Guid run, Guid? workflowId = null, params NewBudget[] budgets)
     {
