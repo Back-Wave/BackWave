@@ -67,6 +67,7 @@ The 0311 cancel commits the marker in its own transaction, a plain `UPDATE` of t
 | 0311 marker read (`LockAppendTargetAsync`) of an append, of the hold successor's append in `DecideAsync`, and of `ContinueRunAsync`, held to commit | `FOR SHARE`. It conflicts with the `FOR NO KEY UPDATE` of the plain `UPDATE`. `FOR KEY SHARE` would not (mutant `AppendKeyShare`). | `WITH (REPEATABLEREAD, ROWLOCK)` shared read. READ_COMMITTED_SNAPSHOT takes no lock on a plain read. | `FOR UPDATE` |
 | Signal insert's foreign-key lock on the segment row, held to commit | `FOR KEY SHARE` | the uncommitted child row: only a delete of the segment row waits for it | the uncommitted child row: only a delete of the segment row waits for it |
 | T1, first lock: the segment row | `FOR KEY SHARE` | `WITH (HOLDLOCK)` shared read | `FOR UPDATE` (no shared row lock) |
+| T1, second lock: the slot's job row, with the attempt-live read under it, held to commit | a plain read in the model | a plain read in the model | `FOR UPDATE`, before the budget rows |
 | Budget anchors, then reservation lines | `FOR UPDATE`, sorted | `UPDLOCK, ROWLOCK`, sorted | `FOR UPDATE`, sorted |
 | Purge statement 2, first lock: the run's inbox row | `FOR NO KEY UPDATE` | `UPDLOCK, ROWLOCK` | `FOR UPDATE` |
 | Purge statement 2, second lock: the candidate segment row | `FOR UPDATE` | `XLOCK, ROWLOCK` (not `UPDLOCK`: see the finding below) | `FOR UPDATE` |
@@ -87,16 +88,18 @@ TLC 1.7.4 through `tlc.sh` (5 workers on 10 cores, 4 GB heap, Temurin 21), `-dea
 |---|---|---|---|---|---|---|
 | `postgres-wait.cfg` | Postgres | Wait | pass | pass | 2,777,532 | 64 |
 | `sqlserver-wait.cfg` | SQL Server | Wait | pass | pass | 2,954,634 | 181 |
-| `oracle-wait.cfg` | Oracle | Wait | pass | pass | 2,469,966 | 56 |
+| `oracle-wait.cfg` | Oracle | Wait | pass | pass | 2,505,282 | 214 |
 | `postgres-drain.cfg` | Postgres | Drain | pass | pass | 892,313 | 21 |
 | `sqlserver-drain.cfg` | SQL Server | Drain | pass | pass | 946,752 | 24 |
-| `oracle-drain.cfg` | Oracle | Drain | pass | pass | 856,159 | 19 |
+| `oracle-drain.cfg` | Oracle | Drain | pass | pass | 888,109 | 55 |
 | `postgres-rollover.cfg` | Postgres | RollOver | pass | pass | 6,751,095 | 158 |
 | `sqlserver-rollover.cfg` | SQL Server | RollOver | pass | pass | 7,277,727 | 312 |
-| `oracle-rollover.cfg` | Oracle | RollOver | pass | pass | 6,882,672 | 162 |
+| `oracle-rollover.cfg` | Oracle | RollOver | pass | pass | 6,876,710 | 229 |
 | `postgres-claim.cfg` | Postgres | Claim | pass | pass | 4,871,092 | 115 |
 | `sqlserver-claim.cfg` | SQL Server | Claim | pass | pass | 5,140,637 | 194 |
-| `oracle-claim.cfg` | Oracle | Claim | pass | pass | 4,498,248 | 107 |
+| `oracle-claim.cfg` | Oracle | Claim | pass | pass | 4,476,016 | 195 |
+
+The Oracle rows were measured again on 2026-12-16, with T1's job row lock (see the finding below), on the same Mac under load from parallel test runs, so their seconds are slower than the rest.
 
 Every rule, `PostDoesNotBlockAppend` and `RowsHaveSegment` included, holds on every adapter. A plain `UPDATE` marker write is safe on Postgres because the append reads the marker `FOR SHARE`.
 
@@ -165,6 +168,19 @@ A purge with no inbox row to wait on, such as the purge of a plain Core workflow
 
 So `UPDLOCK` both deadlocks with T1 and, without the inbox row, leaves an append without its workflow. The configs take `XLOCK, ROWLOCK` instead, which conflicts with T1's shared lock and with the append's marker read, so purge and T1 take `W1` one at a time. Postgres `FOR UPDATE` and Oracle `FOR UPDATE` already conflict with T1's lock. The other fix, `UPDLOCK` in T1, would serialize the dispatch transactions of a segment on SQL Server, as on Oracle.
 
+### Finding: on Oracle, T1 holds the slot's job row, so no budget holder may lock a job row
+
+Oracle has no shared row lock, so T1 cannot hold its attempt-live read the way Postgres does (`FOR SHARE` on the job row). It locks the slot's job row `FOR UPDATE` after the segment row and before the budget rows, the rank order, and reads the attempt under that lock. All four Oracle configs pass with that lock. It adds a rule for every transaction that holds a budget row: it must not lock a job row after it. `mutants/reclaim-locks-job-oracle.cfg` (mutant `ReclaimLocksJob`) fails `NoDeadlock`:
+
+1. Attempt 1 of `N` claims `g1`, and its T1 inserts the reservation line `V`. Its lease lapses, and expiry retries `N`.
+2. The reclaim sweeper sees `V`'s attempt as dead and locks `B`.
+3. A worker claims attempt 2 of `N`, which decides again. Its T1 locks `W1` and `N`, then asks for `B`, which the sweeper holds.
+4. The sweeper asks for `N` to read the attempt. Deadlock.
+
+The store's reclaim, settle, release, and purge read the attempt with a plain read. That is safe because a dead attempt never becomes live again.
+
+The model has no control rows and no control epoch, so it does not check the epoch lock of a T1 that carries a governance decision. On Oracle that lock is a `SHARE` table lock on `agent_control_epoch`, and T1 takes it before the segment row (inferred, and proved by an Oracle test, not by the model). If T1 asked for it while it held the segment row `FOR UPDATE`, a lift (holds the epoch row, waits for the control row), a cancel mark while the control is active (holds the control row, waits for the segment row), and T1 would form a cycle.
+
 ### A post that loses to purge returns RunEnded
 
 With purge holding the run's inbox row, a post that comes after purge sees the segment gone under the inbox row and returns `RunEnded`, and a post that comes first makes purge wait for its commit. Purge then deletes the segment, and the cascade removes the new signal with it. The run has ended, so no slot is left to consume it.
@@ -209,6 +225,7 @@ Each mutant plants one break, and TLC shows that its rule fails. All run on the 
 | `purge-no-inbox-lock-postgres.cfg` | purge statement 2 starts at the segment row, without the run's inbox row (also checks `RowsHaveSegment`) | none (pass, expected) | 900,535 | 28 |
 | `purge-no-inbox-lock-sqlserver.cfg` | the same, SQL Server modes | `NoDeadlock` | 80,756 | 3 |
 | `purge-no-inbox-lock-oracle.cfg` | the same, Oracle modes | `NoDeadlock` | 76,344 | 3 |
+| `reclaim-locks-job-oracle.cfg` | scenario Drain, Oracle modes: the reclaim sweeper locks the reservation's job row after the budget row | `NoDeadlock` | 279,739 | 15 |
 
 A failing config stops at the first violation that a TLC worker finds, so its distinct-state count changes from run to run.
 
