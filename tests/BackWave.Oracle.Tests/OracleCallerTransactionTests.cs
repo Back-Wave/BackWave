@@ -21,22 +21,29 @@ public sealed class OracleCallerTransactionTests
     [InlineData("continue a run")]
     [InlineData("record a decision")]
     [InlineData("append governance records")]
-    public async Task AWriteThatFailsAfterItsFirstStatement_LeavesNoneOfItsWrites_WhenTheCallerCommits(string write)
+    public async Task AWriteThatFailsAfterItsFirstStatement_LeavesNoneOfItsWrites_AndTheCallersEarlierWriteCommits(string write)
     {
         var store = await OracleTestDatabase.CreateFreshStoreAsync();
         var (failingTable, act) = await ArrangeAsync(store, write);
+        var callersWorkflow = Guid.NewGuid();
+        Assert.Equal(WorkflowEnqueueResult.Ok, await store.EnqueueWorkflowAsync(
+            new WorkflowDefinition { WorkflowId = callersWorkflow, Members = [Job("caller")] }, T0));
         var before = await RowsAsync();
 
         await using (await FailWritesToAsync(failingTable))
         {
             await using var connection = await OracleTestDatabase.OpenAsync();
             await using var transaction = (OracleTransaction)await connection.BeginTransactionAsync();
+            Assert.Equal(StateBlobPutResult.Stored, await store.PutStateBlobAsync(callersWorkflow, Address(7), "caller"u8.ToArray(), transaction));
             var error = await Assert.ThrowsAsync<OracleException>(() => act(transaction));
             Assert.Equal(Deadlock, error.Number);
             await transaction.CommitAsync();
         }
 
-        Assert.Equal(before, await RowsAsync());
+        var after = await RowsAsync();
+        var callersRow = Assert.Single(after.Except(before));
+        Assert.StartsWith("STATE_BLOBS: ", callersRow);
+        Assert.Equal(before, after.Where(row => row != callersRow));
     }
 
     // The run's inbox row is the first lock of every inbox write. A caller that goes on to write the run's other rows
