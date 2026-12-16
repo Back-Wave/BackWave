@@ -183,22 +183,22 @@ public sealed class RegressionTests
 
     /// <summary>
     /// A roll-over slot creates the next segment and dies before its outcome write, so the segment's root runs while
-    /// the roll-over has no output. A read of the run walks only past committed slots. Once the run rolls over again,
-    /// it reads the state from before the roll-over in the current segment, which holds no copy of it, and throws. Once a
-    /// cancel ends the roll-over slot, the run reads Cancelled while its next segment goes on.
+    /// the roll-over has no output. A read of the run goes on past that slot to the segment's root, so it reads the state
+    /// the current segment holds after the run rolls over again, and a cancel that ends the roll-over slot does not end
+    /// the run while its next segment goes on.
     /// <list type="bullet">
     /// <item><c>uncommitted-roll-over</c>: each node rolls its run over; r3/next is killed after it creates the next segment;
-    /// a signal at 17.5 s rolls r3 over again, and a cancel of r3 at 24.4 s cancels r3/next before its retry, so every
-    /// later read of r3 throws.</item>
+    /// a signal at 17.5 s rolls r3 over again, and a cancel of r3 at 24.4 s cancels r3/next before its retry; no later
+    /// read of r3 may throw.</item>
     /// <item><c>by-a-control-apply</c>: r2/next creates the next segment, and the kill of r3/next before its outcome write
     /// takes the outcomes of both down; a signal at 7 s rolls r2 over again, and the run read that applies an Execution
-    /// Cancel of r2 at 7.3 s throws.</item>
+    /// Cancel of r2 at 7.3 s may not throw.</item>
     /// <item><c>reads-cancelled</c>: r3/next creates the next segment and is killed; a cancel of r3 at 24.4 s marks the
     /// first segment, and its sweep pauses; the cancel is lifted at 26.4 s, and the resumed sweep cancels r3/next and
-    /// marks nothing more, so r3 reads Cancelled while its next segment still waits.</item>
+    /// marks nothing more, so r3 goes on waiting in its next segment and may not read Cancelled.</item>
     /// </list>
     /// </summary>
-    [Theory(Skip = "Known red: a run read stops at a roll-over slot that has not committed, so it throws or reads an ended run.")]
+    [Theory]
     [InlineData("regression-run-read-past-an-uncommitted-roll-over")]
     [InlineData("regression-run-read-past-an-uncommitted-roll-over-by-a-control-apply")]
     [InlineData("regression-run-read-past-an-uncommitted-roll-over-reads-cancelled")]

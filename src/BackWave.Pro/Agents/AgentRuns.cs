@@ -255,6 +255,13 @@ internal static class AgentRuns
             or SlotOutput.AwaitingApproval or SlotOutput.Spawning or SlotOutput.RolledOver;
 
     /// <summary>
+    /// True when the run goes on from a slot whose committed output is <paramref name="output"/>, null when it committed
+    /// none, to its successor <paramref name="successor"/>: the output carries the run on, or the successor is the root
+    /// of the segment the slot rolled the run over into.
+    /// </summary>
+    private static bool GoesOn(SlotOutput? output, AgentSlot successor) => CarriesTheRunOn(output) || successor.Continues is not null;
+
+    /// <summary>
     /// True when the run may roll over into a new segment after a node committed <paramref name="output"/>: the
     /// node carried the run on along its main line, and the work that comes next reads only the states the
     /// output names (<see cref="StatesOf"/>).
@@ -421,8 +428,9 @@ internal static class AgentRuns
     /// The run's status, history, and latest state from its slots by id, each with its payload and committed
     /// output. The walk follows the run's chain from the root: a fork's branches come after it, by their
     /// committed order, and the chain goes on at its join. It goes on only from a slot whose committed output
-    /// carries the run on, so a successor that a stale attempt appended is ignored. A slot that ended other
-    /// than in success goes on at its rerun slot when one was appended. The Core workflow status is never read.
+    /// carries the run on, so a successor that a stale attempt appended is ignored. It also goes on from a roll-over
+    /// slot to the root of the segment it created, committed or not. A slot that ended other than in success goes on
+    /// at its rerun slot when one was appended. The Core workflow status is never read.
     /// A run that waits for a signal while one of the <paramref name="active"/> controls holds it at its waiting
     /// slot waits for the lift or the release instead.
     /// </summary>
@@ -495,7 +503,7 @@ internal static class AgentRuns
                 continue;
             }
             var next = NextOf(current.Job.JobId, current.Output);
-            if (!CarriesTheRunOn(current.Output) || !slots.TryGetValue(next, out var successor))
+            if (!slots.TryGetValue(next, out var successor) || !GoesOn(current.Output, successor.Payload))
             {
                 break;
             }
