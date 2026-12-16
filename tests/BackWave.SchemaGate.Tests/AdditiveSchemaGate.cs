@@ -60,8 +60,10 @@ internal sealed record SchemaChange(SchemaChangeKind Kind, string Statement);
 /// </summary>
 internal static class AdditiveSchemaGate
 {
-    // A bracketed or quoted identifier, or a nonquoted one, which on Oracle may also hold $ and #.
-    private const string ConstraintName = @"(?:\[[^\]]+\]|""[^""]+""|[\w$#]+)";
+    // A constraint name and the gap after it, matched whole so the DEFAULT check cannot backtrack into either. A
+    // bracketed or quoted name, in which ]] and "" stand for ] and ", needs no space after it. A nonquoted name may
+    // also hold $ and # on Oracle.
+    private const string ConstraintName = @"(?>\[(?:[^\]]|\]\])+\]\s*|""(?:[^""]|"""")+""\s*|[\w$#]+\s+)";
 
     /// <summary>Classifies one migration script, returning every non-additive change it contains (empty = additive).</summary>
     public static IReadOnlyList<SchemaChange> Inspect(string scriptSql)
@@ -108,7 +110,7 @@ internal static class AdditiveSchemaGate
             {
                 // A table constraint, named or not, alone or as one item of Oracle's ADD (...) list. A named
                 // CONSTRAINT … DEFAULT on a new column is a default, not a check.
-                if (Regex.IsMatch(upper, $@"(\bADD\s*\(?|,)\s*(CONSTRAINT\s+{ConstraintName}\s+(?!DEFAULT\b)|CHECK\b|UNIQUE\b|PRIMARY\s+KEY\b|FOREIGN\s+KEY\b)"))
+                if (Regex.IsMatch(upper, $@"(\bADD\s*\(?|,)\s*(CONSTRAINT\s+{ConstraintName}(?!DEFAULT\b)|CHECK\b|UNIQUE\b|PRIMARY\s+KEY\b|FOREIGN\s+KEY\b)"))
                 {
                     changes.Add(new SchemaChange(SchemaChangeKind.AddConstraint, statement.Trim()));
                 }
