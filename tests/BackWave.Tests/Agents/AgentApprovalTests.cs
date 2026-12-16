@@ -794,7 +794,7 @@ public sealed class AgentApprovalTests
                 {
                     drained = true;
                     var waiting = LineageIds.Derive(r.ExecutionId, LineageIds.Next);
-                    host.Operator.ApplyControlAsync(Control(ControlVerb.Drain, AgentControlScope.Execution(waiting))).AsTask().GetAwaiter().GetResult();
+                    host.Operator.ApplyControlAsync(Control(ControlVerb.Drain, AgentControlScope.Execution(waiting)) with { RunId = r.RunId }).AsTask().GetAwaiter().GetResult();
                 }
                 return r.Approver is null ? PolicyDecision.RequireApproval("over 100") : PolicyDecision.Allow;
             }));

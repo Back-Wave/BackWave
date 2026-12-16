@@ -259,6 +259,9 @@ public sealed partial class SqliteJobStore : IAgentControlStore
                       WHERE a.key = $runKey AND a.value = backwave_agent_controls.scope_value)
                   WHEN 'execution' THEN NOT EXISTS (
                       SELECT 1 FROM backwave_jobs j WHERE j.job_id = backwave_agent_controls.scope_id)
+                      AND (backwave_agent_controls.run_id IS NULL OR NOT EXISTS (
+                          SELECT 1 FROM backwave_agent_run_attributes a
+                          WHERE a.key = $runKey AND a.value = backwave_agent_controls.run_id))
                   ELSE 0
               END
             """,

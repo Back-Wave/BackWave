@@ -99,9 +99,11 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
         if (scope.IndexRow is not { } index)
         {
             var execution = Guid.Parse(scope.Value);
-            if (await store.GetJobAsync(execution, cancellationToken).ConfigureAwait(false) is { WorkflowId: { } workflowId })
+            if (await store.GetJobAsync(execution, cancellationToken).ConfigureAwait(false) is { WorkflowId: { } workflowId }
+                && (await RunSegments.RunOfAsync(store, workflowId, cancellationToken).ConfigureAwait(false) ?? workflowId) is var run
+                && AgentControlRules.ActsOnRun(control, run))
             {
-                var slots = await LineagesAsync(store, workflowId, execution, cancellationToken).ConfigureAwait(false);
+                var slots = await LineagesAsync(store, run, workflowId, execution, cancellationToken).ConfigureAwait(false);
                 if (control.Verb == ControlVerb.Drain)
                 {
                     if (!await WakeAsync(
@@ -269,13 +271,13 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
 
     /// <summary>
     /// Every agent slot, ended ones too, with its <see cref="SlotLineage"/>, of segment <paramref name="workflowId"/>
-    /// and of each segment its run rolled over into after it, up to the first that has no slot whose lineage holds
-    /// <paramref name="execution"/>: a lineage reaches an earlier segment only through its roll-over slot.
+    /// of <paramref name="run"/> and of each segment the run rolled over into after it, up to the first that has no
+    /// slot whose lineage holds <paramref name="execution"/>: a lineage reaches an earlier segment only through its
+    /// roll-over slot.
     /// </summary>
     private static async ValueTask<IReadOnlyList<(JobRecord Member, SlotLineage Lineage)>> LineagesAsync(
-        IJobStore store, Guid workflowId, Guid execution, CancellationToken cancellationToken)
+        IJobStore store, Guid run, Guid workflowId, Guid execution, CancellationToken cancellationToken)
     {
-        var run = await RunSegments.RunOfAsync(store, workflowId, cancellationToken).ConfigureAwait(false) ?? workflowId;
         var segments = await RunSegments.OfAsync(store, run, cancellationToken).ConfigureAwait(false);
         var slots = new List<(JobRecord, SlotLineage)>();
         foreach (var segment in segments.Contains(workflowId) ? segments.SkipWhile(s => s != workflowId) : [workflowId])

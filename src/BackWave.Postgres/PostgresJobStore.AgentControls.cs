@@ -274,6 +274,8 @@ public sealed partial class PostgresJobStore : IAgentControlStore
                   WHEN 'run' THEN NOT EXISTS (
                       SELECT 1 FROM backwave.agent_run_attributes a WHERE a.key = @runKey AND a.value = c.scope_value)
                   WHEN 'execution' THEN NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.job_id = c.scope_id)
+                      AND (c.run_id IS NULL OR NOT EXISTS (
+                          SELECT 1 FROM backwave.agent_run_attributes a WHERE a.key = @runKey AND a.value = c.run_id::text))
                   ELSE false
               END
             """,

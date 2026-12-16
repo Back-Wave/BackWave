@@ -542,7 +542,7 @@ public sealed class AgentHoldTests
         var host = new AgentTestHost(entropy, gates: AgentTestHost.AllowEverything);
         var runId = await host.Agents.StartAsync<TickerAgent, TickState>(new TickState(0, 2));
         var secondTick = LineageIds.Derive(LineageIds.Derive(entropy.RootSlotId, LineageIds.Next), LineageIds.Next);
-        var disable = await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Execution(secondTick)));
+        var disable = await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Execution(secondTick)) with { RunId = runId });
         await host.DrainAsync();
         Assert.Equal(["tick 0"], host.Log.Notes);
 

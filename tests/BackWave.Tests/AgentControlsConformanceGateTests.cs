@@ -36,6 +36,7 @@ public sealed class AgentControlsConformanceGateTests
         CancelsAfterTheLift,
         MarksAfterTheLift,
         ForgetsAMarkAfterTheLift,
+        DeletesAnExecutionRowByItsJobAlone,
     }
 
     private static readonly Dictionary<string, Func<ConformanceSuite, Task>> Clauses = new()
@@ -45,6 +46,7 @@ public sealed class AgentControlsConformanceGateTests
         ["lift"] = s => s.Clause_5_18_AgentControls_ALift_MovesTheEpoch_AndOnlyOnce(),
         ["job and transaction"] = s => s.Clause_5_18_AgentControls_TheApplysJob_AndTheCallersTransaction_CommitWithTheRow(),
         ["orphans"] = s => s.Clause_5_18_AgentControls_RowsOutliveTheirRun_UntilTheCleanupDeletesTheOrphans(),
+        ["indexed run"] = s => s.Clause_5_18_AgentControls_TheCleanup_KeepsAnExecutionRowOfAnIndexedRun_BeforeItsJobExists(),
         ["concurrent"] = s => s.Clause_5_18_AgentControls_ConcurrentApplies_EachGetTheirOwnEpoch(),
         ["child run"] = s => s.Clause_5_18_AgentControls_AnExecutionControl_KeepsItsChildRun_AndNoOtherScopeNamesOne(),
         ["wake"] = s => s.Clause_5_18_AgentControls_AWake_MovesAWaitingJob_OnlyWhileItsControlIsActive(),
@@ -62,6 +64,7 @@ public sealed class AgentControlsConformanceGateTests
         { Fault.CascadesWithThePurge, "orphans" },
         { Fault.IgnoresTheScopeKind, "orphans" },
         { Fault.KeysARunControlOnTheWorkflow, "orphans" },
+        { Fault.DeletesAnExecutionRowByItsJobAlone, "indexed run" },
         { Fault.RacesTheEpoch, "concurrent" },
         { Fault.DropsTheJob, "lift" },
         { Fault.EnqueuesTheJobOfARepeatLift, "lift" },
@@ -288,15 +291,18 @@ public sealed class AgentControlsConformanceGateTests
         public async ValueTask<int> DeleteOrphanedControlsAsync(CancellationToken cancellationToken = default)
         {
             var deleted = await memory.DeleteOrphanedControlsAsync(cancellationToken);
-            if (fault is not (Fault.IgnoresTheScopeKind or Fault.KeysARunControlOnTheWorkflow))
+            if (fault is not (Fault.IgnoresTheScopeKind or Fault.KeysARunControlOnTheWorkflow or Fault.DeletesAnExecutionRowByItsJobAlone))
             {
                 return deleted;
             }
             var kind = fault == Fault.IgnoresTheScopeKind ? ControlScopeKind.Attribute : ControlScopeKind.Level;
             foreach (var control in (await memory.ReadControlsAsync(cancellationToken)).Active)
             {
-                var gone = control.ScopeKind == kind && control.ScopeKey == "run" && Guid.TryParse(control.ScopeValue, out var id)
-                    && await memory.GetWorkflowAsync(id, cancellationToken) is null;
+                var gone = fault == Fault.DeletesAnExecutionRowByItsJobAlone
+                    ? control is { ScopeKind: ControlScopeKind.Level, ScopeKey: "execution" } && Guid.TryParse(control.ScopeValue, out var jobId)
+                        && await memory.GetJobAsync(jobId, cancellationToken) is null
+                    : control.ScopeKind == kind && control.ScopeKey == "run" && Guid.TryParse(control.ScopeValue, out var id)
+                        && await memory.GetWorkflowAsync(id, cancellationToken) is null;
                 if (gone && HideOnce(control.ControlId))
                 {
                     deleted++;

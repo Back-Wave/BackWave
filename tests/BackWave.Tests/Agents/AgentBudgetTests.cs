@@ -422,11 +422,11 @@ public sealed class AgentBudgetTests
         var entropy = new FixedEntropy();
         var host = new AgentTestHost(entropy: entropy, gates: AgentTestHost.AllowEverything, agentOptions: ForAgent<SurveyAgent>(o => o.Limits(l => l.MaxNodeExecutions = 6)));
         var join = LineageIds.Derive(LineageIds.Derive(entropy.RootSlotId, LineageIds.Next), LineageIds.Join);
+        var runId = await host.Agents.StartAsync<SurveyAgent, SurveyState>(new SurveyState("", []));
         var disable = await host.Operator.ApplyControlAsync(new AgentControlRequest
         {
-            Verb = ControlVerb.Disable, Scope = AgentControlScope.Execution(join), Actor = "alice", Reason = "incident",
+            Verb = ControlVerb.Disable, Scope = AgentControlScope.Execution(join), RunId = runId, Actor = "alice", Reason = "incident",
         });
-        var runId = await host.Agents.StartAsync<SurveyAgent, SurveyState>(new SurveyState("", []));
         await host.DrainAsync();
         Assert.Equal(AgentWaitReason.Paused, (await host.Agents.GetRunAsync(runId))!.Wait!.Reason);
 

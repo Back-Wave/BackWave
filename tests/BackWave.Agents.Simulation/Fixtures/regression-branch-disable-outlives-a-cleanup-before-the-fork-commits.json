@@ -1,0 +1,49 @@
+{
+  "Scenario": {
+    "Seed": 1975,
+    "Nodes": 3,
+    "PoolSize": 1,
+    "Horizon": "00:04:00",
+    "Runs": [
+      {
+        "Agent": "Loop",
+        "Size": 4
+      },
+      {
+        "Agent": "FanOut",
+        "Size": 3
+      },
+      {
+        "Agent": "CollectWithDeadline",
+        "Size": 2
+      },
+      {
+        "Agent": "CollectWithoutDeadline",
+        "Size": 2
+      }
+    ]
+  },
+  "FaultMap": [
+    {
+      "fault": "cleanup",
+      "At": "00:00:08.3920000"
+    },
+    {
+      "fault": "control",
+      "At": "00:00:00.5700000",
+      "Run": 1,
+      "Verb": "Disable",
+      "EndAfter": "00:01:09.8450000",
+      "Scope": "Branch",
+      "Target": 0
+    },
+    {
+      "fault": "call",
+      "Path": "r1",
+      "Attempt": 1,
+      "Index": 0,
+      "Value": 2,
+      "Latency": "00:00:14.2270000"
+    }
+  ]
+}

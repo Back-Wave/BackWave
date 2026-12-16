@@ -170,6 +170,9 @@ internal sealed class AgentSimulation : IDisposable
                 case RestartFault restart:
                     Schedule(Start + restart.At, new SimEvent.Restart(restart.Node, restart));
                     break;
+                case CleanupFault cleanup:
+                    Schedule(Start + cleanup.At, new SimEvent.Inject(cleanup));
+                    break;
             }
         }
         Schedule(Start + _scenario.Horizon, new SimEvent.Settle());
@@ -342,6 +345,9 @@ internal sealed class AgentSimulation : IDisposable
             case SimEvent.Inject { Entry: JoinCancelFault cancel }:
                 await CancelJoinAsync(cancel);
                 break;
+            case SimEvent.Inject { Entry: CleanupFault }:
+                Trace.Line(Now, $"cleanup deleted {await ((IAgentControlStore)_store).DeleteOrphanedControlsAsync()} control(s)");
+                break;
             case SimEvent.EndControl end:
                 await EndAsync(end.Control);
                 break;
@@ -408,6 +414,7 @@ internal sealed class AgentSimulation : IDisposable
             ControlId = controlId,
             Verb = control.Verb,
             Scope = scope,
+            RunId = execution is null ? null : runId,
             Actor = "sim",
             Reason = control.Key,
         });
@@ -445,6 +452,7 @@ internal sealed class AgentSimulation : IDisposable
             ControlId = controlId,
             Verb = ControlVerb.Cancel,
             Scope = AgentControlScope.Execution(join.ExecutionId),
+            RunId = runId,
             Actor = "sim",
             Reason = cancel.Key,
         });

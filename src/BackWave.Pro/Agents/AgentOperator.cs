@@ -50,17 +50,25 @@ public sealed class AgentOperator
     /// after its release: those of every run in its scope, of the run of an execution, or, at capability scope,
     /// every record of the capability. A control on an execution names the execution's run in its
     /// <see cref="GovernanceRecordKind.ControlChange"/> records, and keeps the child run that the execution's slot
-    /// starts or waits on, so it reaches that child however often a control held the slot. Applying the same request again changes nothing,
-    /// also after the execution's job is purged.
+    /// starts or waits on, so it reaches that child however often a control held the slot. The run comes from the
+    /// execution's job, or from <see cref="AgentControlRequest.RunId"/> for an execution that has no job yet, such as
+    /// a fan-out's branch or join that <see cref="AgentRun.Pending"/> lists. Applying the same request again changes
+    /// nothing, also after the execution's job is purged.
     /// </summary>
     /// <param name="request">The control.</param>
     /// <param name="cancellationToken">Cancels the request.</param>
     /// <returns>The control as stored.</returns>
     /// <exception cref="UnauthorizedAccessException">The verb's gate denied the request, or is not set.</exception>
     /// <exception cref="ArgumentException">
-    /// <see cref="AgentControlRequest.Capability"/> is set for a verb other than revoke, or for a capability scope.
+    /// <see cref="AgentControlRequest.Capability"/> is set for a verb other than revoke, or for a capability scope;
+    /// <see cref="AgentControlRequest.RunId"/> is set for a scope other than <see cref="AgentControlScope.Execution"/>;
+    /// or, for a new control on an execution, no job has the execution id and <see cref="AgentControlRequest.RunId"/>
+    /// is null or names a run that does not exist, or the job exists and is not a slot of the run that
+    /// <see cref="AgentControlRequest.RunId"/> names. Nothing is written.
     /// </exception>
-    /// <exception cref="InvalidOperationException">A control with the request's id and other content exists.</exception>
+    /// <exception cref="InvalidOperationException">
+    /// A control with the request's id and other content exists, such as one that names another run.
+    /// </exception>
     public async ValueTask<AgentControl> ApplyControlAsync(AgentControlRequest request, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(request);
@@ -71,11 +79,18 @@ public sealed class AgentOperator
                 "A control names a capability only for a revoke below the capability level. A capability scope names its capability itself.",
                 nameof(request));
         }
+        if (request.RunId is not null && request.Scope is not { Kind: ControlScopeKind.Level, Key: ControlLevels.Execution })
+        {
+            throw new ArgumentException(
+                $"A control names a run only at the execution level; its scope is {request.Scope}. A run scope names its run itself.", nameof(request));
+        }
         await AuthorizeAsync(request.Verb, new AgentOperatorRequest.Apply(request), cancellationToken).ConfigureAwait(false);
 
         var now = _clock.GetUtcNow();
         var stored = await _controls.GetControlAsync(request.ControlId, cancellationToken).ConfigureAwait(false);
-        var (runId, auditHold) = stored is not null ? (stored.RunId, stored.AuditHold) : await AuditScopeOfAsync(request, cancellationToken).ConfigureAwait(false);
+        var (runId, auditHold) = stored is not null
+            ? (request.RunId ?? stored.RunId, stored.AuditHold)
+            : await AuditScopeOfAsync(request, cancellationToken).ConfigureAwait(false);
         var childRunId = stored is not null ? stored.ChildRunId : await ChildOfAsync(request, cancellationToken).ConfigureAwait(false);
         var control = new NewControl
         {
@@ -618,16 +633,14 @@ public sealed class AgentOperator
 
     /// <summary>
     /// For an execution, the run it belongs to; and for a quarantine, the records it holds: those of a capability
-    /// at capability scope, else those of the runs with the scope's index row, or with an execution's run. The
-    /// run and the hold are null for an execution that is not a slot of an agent run.
+    /// at capability scope, else those of the runs with the scope's index row, or with an execution's run. The run
+    /// and the hold are null for an execution whose job is not a slot of an agent run.
     /// </summary>
     private async ValueTask<(Guid? RunId, GovernanceHoldScope? AuditHold)> AuditScopeOfAsync(AgentControlRequest request, CancellationToken cancellationToken)
     {
         var scope = request.Scope;
-        Guid? runId = scope is { Kind: ControlScopeKind.Level, Key: ControlLevels.Execution }
-                      && await _store.GetJobAsync(Guid.Parse(scope.Value), cancellationToken).ConfigureAwait(false) is
-                          { WireName: AgentSlot.WireName, WorkflowId: not null } job
-            ? JsonSerializer.Deserialize(AgentSlot.RawSeed(job.Payload), AgentJson.Default.AgentSeed)!.RunId
+        var runId = scope is { Kind: ControlScopeKind.Level, Key: ControlLevels.Execution }
+            ? await ExecutionRunOfAsync(request, cancellationToken).ConfigureAwait(false)
             : null;
         if (request.Verb != ControlVerb.Quarantine)
         {
@@ -639,6 +652,31 @@ public sealed class AgentOperator
         }
         var attribute = scope.IndexRow ?? (runId is { } run ? new RunAttribute(ReservedKeys.Run, run.ToString("D")) : null);
         return (runId, attribute is null ? null : new GovernanceHoldScope.Runs(attribute));
+    }
+
+    private async ValueTask<Guid?> ExecutionRunOfAsync(AgentControlRequest request, CancellationToken cancellationToken)
+    {
+        if (await _store.GetJobAsync(Guid.Parse(request.Scope.Value), cancellationToken).ConfigureAwait(false) is not { } job)
+        {
+            if (request.RunId is not { } listing)
+            {
+                throw new ArgumentException(
+                    $"No job has execution {request.Scope.Value}. For an execution that a run lists before it creates the job, such as in "
+                    + "AgentRun.Pending, set AgentControlRequest.RunId to that run.", nameof(request));
+            }
+            var indexed = await ((IRunIndexStore)_store).FindRunsAsync(ReservedKeys.Run, listing.ToString("D"), null, 1, cancellationToken).ConfigureAwait(false);
+            return indexed.Count > 0
+                ? listing
+                : throw new ArgumentException($"No job has execution {request.Scope.Value}, and run {listing:D} does not exist.", nameof(request));
+        }
+        Guid? slotRun = job is { WireName: AgentSlot.WireName, WorkflowId: not null }
+            ? JsonSerializer.Deserialize(AgentSlot.RawSeed(job.Payload), AgentJson.Default.AgentSeed)!.RunId
+            : null;
+        return request.RunId is not { } named || named == slotRun
+            ? slotRun
+            : throw new ArgumentException(
+                $"Execution {request.Scope.Value} is {(slotRun is { } run ? $"a slot of run {run:D}" : "not a slot of an agent run")}, not of run {named:D}.",
+                nameof(request));
     }
 
     /// <summary>

@@ -208,7 +208,8 @@ public sealed partial class InMemoryJobStore : IAgentControlStore
                 .Where(c => c.ScopeKind == ControlScopeKind.Level && (c.ScopeKey, Guid.TryParse(c.ScopeValue, out var id)) switch
                 {
                     ("run", true) => !_runIndex.ContainsKey((RunAttribute.RunKey, c.ScopeValue)),
-                    ("execution", true) => !_jobs.ContainsKey(id),
+                    ("execution", true) => !_jobs.ContainsKey(id)
+                        && !(c.RunId is { } run && _runIndex.ContainsKey((RunAttribute.RunKey, run.ToString("D")))),
                     _ => false,
                 } && !(_governanceHolds.TryGetValue(c.ControlId, out var hold) && hold.ReleasedAt is null))
                 .Select(c => c.ControlId)
