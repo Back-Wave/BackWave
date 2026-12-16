@@ -59,8 +59,8 @@ internal interface IUpgradeStore : IAsyncDisposable
 
     /// <summary>
     /// The first prior version whose fixture includes <paramref name="feature"/>. It must not be lower than
-    /// the version that creates the feature's tables. The default is the gate set the Postgres and SQL
-    /// Server runs use.
+    /// the version that creates the feature's tables; <see cref="int.MaxValue"/> leaves it out of every prior
+    /// version. The default is the gate set the Postgres run uses.
     /// </summary>
     int FirstVersionWith(FixtureFeature feature) => feature switch
     {
@@ -69,8 +69,20 @@ internal interface IUpgradeStore : IAsyncDisposable
         FixtureFeature.Observers => 5,
         FixtureFeature.Tags => 6,
         FixtureFeature.Workflows => 7,
+        FixtureFeature.ObserverDeliveries or FixtureFeature.PumpStatus => int.MaxValue,
         _ => throw new ArgumentOutOfRangeException(nameof(feature)),
     };
+
+    /// <summary>
+    /// True when the harness checks this adapter's upgrade table by table: every table of the prior version
+    /// holds a fixture row and keeps its row count across the migration, and the upgraded schema has the
+    /// tables and the seeded rows of a fresh install.
+    /// </summary>
+    bool CountsTableRows => false;
+
+    /// <summary>The row count of every BackWave table, by table name. Called only when <see cref="CountsTableRows"/>.</summary>
+    ValueTask<IReadOnlyDictionary<string, long>> CountTableRowsAsync(CancellationToken cancellationToken)
+        => throw new NotSupportedException();
 
     /// <summary>Brackets an identifier for this dialect (SQL Server reserved words) — bare for Postgres.</summary>
     string Quote(string identifier);
@@ -269,27 +281,29 @@ internal sealed class SqlServerUpgradeStore : IUpgradeStore
     private static readonly string ConnectionString =
         new SqlConnectionStringBuilder(MasterConnectionString) { InitialCatalog = Database }.ConnectionString;
 
-    // Drops every BackWave object, children before parents so foreign keys never block the drop.
+    // Drops every BackWave object the catalog lists, foreign keys first so no table blocks the drop. Read from
+    // the catalog, the reset needs no edit when a schema version adds a table.
     private const string ResetSql = """
-        IF OBJECT_ID('backwave.workflow_edges', 'U') IS NOT NULL DROP TABLE backwave.workflow_edges;
-        IF OBJECT_ID('backwave.job_tags', 'U') IS NOT NULL DROP TABLE backwave.job_tags;
-        IF OBJECT_ID('backwave.job_transitions', 'U') IS NOT NULL DROP TABLE backwave.job_transitions;
-        IF OBJECT_ID('backwave.job_parents', 'U') IS NOT NULL DROP TABLE backwave.job_parents;
-        IF OBJECT_ID('backwave.observer_deliveries', 'U') IS NOT NULL DROP TABLE backwave.observer_deliveries;
-        IF OBJECT_ID('backwave.observer_dead_letters', 'U') IS NOT NULL DROP TABLE backwave.observer_dead_letters;
-        IF OBJECT_ID('backwave.observers', 'U') IS NOT NULL DROP TABLE backwave.observers;
-        IF OBJECT_ID('backwave.workflows', 'U') IS NOT NULL DROP TABLE backwave.workflows;
-        IF OBJECT_ID('backwave.jobs', 'U') IS NOT NULL DROP TABLE backwave.jobs;
-        IF OBJECT_ID('backwave.schedules', 'U') IS NOT NULL DROP TABLE backwave.schedules;
-        IF OBJECT_ID('backwave.queue_limits', 'U') IS NOT NULL DROP TABLE backwave.queue_limits;
-        IF OBJECT_ID('backwave.operator_audit', 'U') IS NOT NULL DROP TABLE backwave.operator_audit;
-        IF OBJECT_ID('backwave.pumps', 'U') IS NOT NULL DROP TABLE backwave.pumps;
-        IF OBJECT_ID('backwave.observer_log_horizon', 'U') IS NOT NULL DROP TABLE backwave.observer_log_horizon;
-        IF OBJECT_ID('backwave.schema_version', 'U') IS NOT NULL DROP TABLE backwave.schema_version;
-        IF EXISTS (SELECT 1 FROM sys.sequences s JOIN sys.schemas c ON s.schema_id = c.schema_id
-                   WHERE c.name = 'backwave' AND s.name = 'observer_log_position')
-            DROP SEQUENCE backwave.observer_log_position;
-        IF EXISTS (SELECT 1 FROM sys.schemas WHERE name = 'backwave') DROP SCHEMA backwave;
+        DECLARE @drop nvarchar(max);
+        SELECT @drop = STRING_AGG(CAST(N'ALTER TABLE backwave.' + QUOTENAME(OBJECT_NAME(parent_object_id))
+                                       + N' DROP CONSTRAINT ' + QUOTENAME(name) AS nvarchar(max)), N'; ')
+        FROM sys.foreign_keys WHERE schema_id = SCHEMA_ID(N'backwave');
+        IF @drop IS NOT NULL EXEC sp_executesql @drop;
+        SELECT @drop = STRING_AGG(CAST(N'DROP TABLE backwave.' + QUOTENAME(name) AS nvarchar(max)), N'; ')
+        FROM sys.tables WHERE schema_id = SCHEMA_ID(N'backwave');
+        IF @drop IS NOT NULL EXEC sp_executesql @drop;
+        SELECT @drop = STRING_AGG(CAST(N'DROP SEQUENCE backwave.' + QUOTENAME(name) AS nvarchar(max)), N'; ')
+        FROM sys.sequences WHERE schema_id = SCHEMA_ID(N'backwave');
+        IF @drop IS NOT NULL EXEC sp_executesql @drop;
+        IF SCHEMA_ID(N'backwave') IS NOT NULL DROP SCHEMA backwave;
+        """;
+
+    private const string CountTableRowsSql = """
+        DECLARE @count nvarchar(max);
+        SELECT @count = STRING_AGG(CAST(N'SELECT ' + QUOTENAME(name, N'''') + N', COUNT_BIG(*) FROM backwave.'
+                                        + QUOTENAME(name) AS nvarchar(max)), N' UNION ALL ')
+        FROM sys.tables WHERE schema_id = SCHEMA_ID(N'backwave');
+        IF @count IS NOT NULL EXEC sp_executesql @count;
         """;
 
     public string Name => "sqlserver";
@@ -354,6 +368,25 @@ internal sealed class SqlServerUpgradeStore : IUpgradeStore
             command.Parameters.AddWithValue($"@p{i}", parameters[i] ?? DBNull.Value);
         }
         await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    // v1 creates every fixture table but pumps, which v5 adds.
+    public int FirstVersionWith(FixtureFeature feature) => feature == FixtureFeature.PumpStatus ? 5 : 1;
+
+    public bool CountsTableRows => true;
+
+    public async ValueTask<IReadOnlyDictionary<string, long>> CountTableRowsAsync(CancellationToken cancellationToken)
+    {
+        await using var connection = new SqlConnection(ConnectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new SqlCommand(CountTableRowsSql, connection);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        var rows = new Dictionary<string, long>(StringComparer.Ordinal);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            rows.Add(reader.GetString(0), reader.GetInt64(1));
+        }
+        return rows;
     }
 
     public string Quote(string identifier) => $"[{identifier}]";
@@ -483,8 +516,9 @@ internal sealed class SqliteUpgradeStore : IUpgradeStore
         await ExecuteAsync(sql, [jobId, (long)ordinal, recordedAt, state, attempt], cancellationToken);
     }
 
-    // The consolidated v1 already has every fixture table.
-    public int FirstVersionWith(FixtureFeature feature) => 1;
+    // The consolidated v1 already has every fixture table. This run leaves out the observer delivery and pump rows.
+    public int FirstVersionWith(FixtureFeature feature)
+        => feature is FixtureFeature.ObserverDeliveries or FixtureFeature.PumpStatus ? int.MaxValue : 1;
 
     public string Quote(string identifier) => $"\"{identifier}\"";
 
@@ -697,8 +731,9 @@ internal sealed partial class OracleUpgradeStore : IUpgradeStore
 
     private static string ToSchema(string sql) => sql.Replace("backwave.", Schema + ".", StringComparison.Ordinal);
 
-    // The consolidated v1 already has every fixture table.
-    public int FirstVersionWith(FixtureFeature feature) => 1;
+    // The consolidated v1 already has every fixture table. This run leaves out the observer delivery and pump rows.
+    public int FirstVersionWith(FixtureFeature feature)
+        => feature is FixtureFeature.ObserverDeliveries or FixtureFeature.PumpStatus ? int.MaxValue : 1;
 
     // Oracle reads KEY, VALUE, and CURSOR as plain column names; quoting one would make it case-sensitive.
     public string Quote(string identifier) => identifier;

@@ -12,7 +12,8 @@ namespace BackWave.Torture;
 /// migrated store (with a redundant idempotent re-migration running concurrently — the "migrate under
 /// load" case), the drain carries every live job to quiescence, and the full Torture oracle set audits
 /// the result: end-state + transition-log + conservation (every fixture job accounted for, none lost,
-/// none illegally transitioned by the migration itself).
+/// none illegally transitioned by the migration itself). Where the store counts table rows, the run also
+/// checks the migration table by table against a fresh install (<see cref="UpgradeTableAudit"/>).
 /// </summary>
 internal static class UpgradeRun
 {
@@ -32,6 +33,7 @@ internal static class UpgradeRun
             return 2;
         }
 
+        var freshInstall = await FreshInstallTableRowsAsync(store);
         var current = store.CurrentVersion;
         var failed = new List<int>();
         var first = options.OnlyPriorVersion ?? 1;
@@ -42,7 +44,7 @@ internal static class UpgradeRun
             IReadOnlyList<TortureViolation> violations;
             try
             {
-                violations = await RunOneAsync(store, options, prior);
+                violations = await RunOneAsync(store, options, prior, freshInstall);
             }
             finally
             {
@@ -80,8 +82,22 @@ internal static class UpgradeRun
         return 1;
     }
 
+    // The tables and seeded rows the migration of an empty database gives, the reference an upgraded schema must
+    // match. Null when the adapter is not checked table by table.
+    private static async Task<IReadOnlyDictionary<string, long>?> FreshInstallTableRowsAsync(IUpgradeStore store)
+    {
+        if (!store.CountsTableRows)
+        {
+            return null;
+        }
+
+        await store.ResetSchemaAsync(CancellationToken.None);
+        await store.MigrateToCurrentAsync(CancellationToken.None);
+        return await store.CountTableRowsAsync(CancellationToken.None);
+    }
+
     private static async Task<IReadOnlyList<TortureViolation>> RunOneAsync(
-        IUpgradeStore store, UpgradeOptions options, int priorVersion)
+        IUpgradeStore store, UpgradeOptions options, int priorVersion, IReadOnlyDictionary<string, long>? freshInstall)
     {
         var keys = new KeySpace(options.Seed);
         var cancellationToken = CancellationToken.None;
@@ -102,9 +118,18 @@ internal static class UpgradeRun
         using var degrades = new DegradeWatch(journal, "upgrade-run");
         var populator = new UpgradePopulator(store, keys);
         await populator.PopulateAsync(priorVersion, journal, cancellationToken);
+        var populated = freshInstall is null ? null : await store.CountTableRowsAsync(cancellationToken);
 
         // 2. THE upgrade: the real production migration, on a populated, in-flight database.
         await store.MigrateToCurrentAsync(cancellationToken);
+        IReadOnlyList<TortureViolation> tableViolations = [];
+        if (freshInstall is { } fresh && populated is { } before)
+        {
+            var migrated = await store.CountTableRowsAsync(cancellationToken);
+            Console.WriteLine($"upgrade: v{priorVersion} rows per table before the migration: {Rows(before)}");
+            Console.WriteLine($"upgrade: v{priorVersion} rows per table after the migration: {Rows(migrated)}");
+            tableViolations = UpgradeTableAudit.Check(priorVersion, before, migrated, fresh);
+        }
 
         // Give the in-flight fixtures a legal birth history now that the transition log exists — so the
         // store's own subsequent transitions read as a legal life to the transition-log oracle.
@@ -175,13 +200,17 @@ internal static class UpgradeRun
                 $"would have fail-stopped: {violation.Message}"));
         }
         Checks.DegradedTriggers(journal.Entries, postDrain);
-        var violations = new List<TortureViolation>(drainViolations.Snapshot());
+        var violations = new List<TortureViolation>(tableViolations);
+        violations.AddRange(drainViolations.Snapshot());
         violations.AddRange(postDrain.Snapshot());
 
         Console.WriteLine($"upgrade: v{priorVersion} audited {auditor?.ScannedJobs.Count ?? 0} jobs " +
             $"({journal.Entries.Count} journal entries).");
         return violations;
     }
+
+    private static string Rows(IReadOnlyDictionary<string, long> rows)
+        => string.Join(" ", rows.OrderBy(entry => entry.Key, StringComparer.Ordinal).Select(entry => $"{entry.Key}={entry.Value}"));
 
     private static IUpgradeStore CreateStore(UpgradeOptions options) => options.Adapter switch
     {
