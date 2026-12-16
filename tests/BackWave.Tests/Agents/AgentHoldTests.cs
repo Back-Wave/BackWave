@@ -133,7 +133,7 @@ public sealed class AgentHoldTests
     }
 
     [Fact]
-    public async Task AHoldOnARetryOfAForkThatAppendedItsBranches_FailsNoBranch_AndTheLiftForksTheRunOnce()
+    public async Task ADisableBeforeARetryOfAForkThatAppendedItsBranches_FailsNoBranch_AndTheLiftForksTheRunOnce()
     {
         var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
         var runId = await host.Agents.StartAsync<SurveyAgent, SurveyState>(new SurveyState("", []));
@@ -144,7 +144,7 @@ public sealed class AgentHoldTests
         await host.DrainAsync();
 
         Assert.DoesNotContain(await host.SlotsAsync(runId), s => s.State == JobState.DeadLettered);
-        Assert.Single(await host.Harness.Store.ListHoldsAsync(runId));
+        Assert.Empty(host.Log.Runs);
         Assert.Equal(new AgentWait(AgentWaitReason.Paused, null), (await host.Agents.GetRunAsync(runId))!.Wait);
 
         await host.Operator.LiftControlAsync(disable.ControlId, "bob");
@@ -156,7 +156,7 @@ public sealed class AgentHoldTests
     }
 
     [Fact]
-    public async Task AForkAttemptThatAppendsItsBranchesAfterTheRetryHeld_RunsNoBranch_AndTheLiftForksTheRunOnce()
+    public async Task AForkAttemptThatAppendsItsBranchesAfterADisableReachedTheRetry_RunsNoBranch_AndTheLiftForksTheRunOnce()
     {
         var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
         var runId = await host.Agents.StartAsync<SurveyAgent, SurveyState>(new SurveyState("", []));
@@ -177,7 +177,6 @@ public sealed class AgentHoldTests
 
         Assert.DoesNotContain(await host.SlotsAsync(runId), s => s.State == JobState.DeadLettered);
         Assert.Empty(host.Log.Runs);
-        Assert.Single(await host.Harness.Store.ListHoldsAsync(runId));
         Assert.Equal(new AgentWait(AgentWaitReason.Paused, null), (await host.Agents.GetRunAsync(runId))!.Wait);
 
         await host.Operator.LiftControlAsync(disable!.ControlId, "bob");

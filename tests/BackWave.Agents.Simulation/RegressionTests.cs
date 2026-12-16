@@ -111,8 +111,8 @@ public sealed class RegressionTests
     /// must not run Search.</item>
     /// <item><c>before-the-fork-commits</c>: the fork dies after its parent read, so the run lists its join before the
     /// join exists; the cancel commits at 18.4 s; the fork's retry appends that join, and no branch may run.</item>
-    /// <item><c>while-a-disable-holds-the-fork</c>: a run disable holds the fork; the cancel of the join the held fork
-    /// lists commits at 30 s; after the lift at 62 s the fork appends its branches, and none may run.</item>
+    /// <item><c>while-a-disable-holds-the-fork</c>: a run disable holds each branch and the join that the fork appends at
+    /// 15 s; the cancel of the join the run lists commits at 30 s; after the lift at 62 s no branch may run.</item>
     /// <item><c>past-a-join-paused-on-a-held-branch</c>: a disable of branch a holds it from its start; the join pauses on
     /// it at 9.9 s, and the cancel names the slot that joins after it at 25.6 s; after the lift at 62 s branch a must not run.</item>
     /// <item><c>listed-before-a-quarantine-reaches-the-fork</c>: the fork dies at its start, so the run lists its join

@@ -124,7 +124,7 @@ public sealed class AgentFanOutAndDelayTests
         await host.DrainAsync();
         var ended = (await host.Agents.GetRunAsync(runId))!;
         Assert.Equal(AgentRunStatus.Completed, ended.Status);
-        Assert.Equal(held.Pending.Select(h => h.ExecutionId), ended.History.Skip(1).Take(SurveyPending.Length).Select(h => h.ExecutionId));
+        Assert.Equal(held.Pending.Where(h => h.Branch is not null).Select(h => h.ExecutionId), ended.History.Where(h => h.Branch is not null).Select(h => h.ExecutionId));
     }
 
     [Fact]
