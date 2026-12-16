@@ -19,7 +19,7 @@ namespace BackWave.Sqlite;
 public static partial class SqliteMigrator
 {
     /// <summary>The schema version this build of the adapter requires the database to be at.</summary>
-    public const int ExpectedSchemaVersion = 6;
+    public const int ExpectedSchemaVersion = 7;
 
     // 3.35 is the floor that ships UPDATE … RETURNING, which the claim path relies on (ADR 0019).
     internal static readonly Version MinimumEngineVersion = new(3, 35, 0);

@@ -27,8 +27,7 @@ namespace BackWave.Torture;
 ///   DEPENDENCY EDGES (backwave.job_parents)      — the AwaitingParent gate.
 ///   TRANSITION HISTORY (backwave.job_transitions, v4+) — a self-consistent terminal history on each
 ///                                                  terminal fixture job, so the transition-log oracle
-///                                                  has teeth across the migration (position auto-fills
-///                                                  from the v5 sequence default).
+///                                                  has teeth across the migration.
 ///   RECURRING SCHEDULE (backwave.schedules)      — a cron template, proving the schedule table migrates.
 ///   QUEUE LIMITS + PAUSE (backwave.queue_limits) — a concurrency-limited queue and (v3+) a paused queue.
 ///   OPERATOR AUDIT (backwave.operator_audit, v3+)— an append-only audit record.
@@ -36,9 +35,6 @@ namespace BackWave.Torture;
 ///   TAGS (backwave.job_tags, v6+)                — tag rows on a fixture job; the tag-durability oracle
 ///                                                  confirms they survive the migration.
 ///   WORKFLOW GRAPH (backwave.workflows/_edges, v7+) — a workflow with members and immutable edges.
-///
-/// SQLite is intentionally excluded: it ships a single consolidated v1 schema with no vN-1 → vN step,
-/// so there is nothing to upgrade in place yet. When SQLite gains its first migration, add it here.
 /// </summary>
 internal sealed class UpgradePopulator(IUpgradeStore store, KeySpace keys)
 {
@@ -226,7 +222,7 @@ internal sealed class UpgradePopulator(IUpgradeStore store, KeySpace keys)
     }
 
     // A self-consistent terminal transition history: Scheduled(0) → Leased(1) → <final>. Only when the
-    // transition log exists (v4+). Position is omitted so the v5 sequence default fills it. Ordinals
+    // transition log exists (v4+). Ordinals
     // are consecutive from 0 and the tail state matches the row, so the transition-log oracle passes.
     private async Task InsertTerminalHistoryAsync(
         int priorVersion, Guid jobId, int finalState, int attempts, DateTimeOffset now, CancellationToken cancellationToken)
@@ -280,14 +276,9 @@ internal sealed class UpgradePopulator(IUpgradeStore store, KeySpace keys)
         }
     }
 
-    // One transition row. Position (v5+) is omitted so the schema default fills it from the sequence.
     private Task InsertTransitionAsync(
         Guid jobId, int ordinal, int state, int attempt, DateTimeOffset recordedAt, CancellationToken cancellationToken)
-        => store.ExecuteAsync(
-            "INSERT INTO backwave.job_transitions (job_id, ordinal, recorded_at, state, attempt, failure_detail) " +
-            "VALUES (@p0, @p1, @p2, @p3, @p4, @p5)",
-            [jobId, (long)ordinal, recordedAt, state, attempt, null],
-            cancellationToken).AsTask();
+        => store.InsertTransitionAsync(jobId, ordinal, state, attempt, recordedAt, cancellationToken).AsTask();
 
     private static void RecordEnqueue(
         Journal journal, Guid jobId, string queue, string wire, DateTimeOffset now,

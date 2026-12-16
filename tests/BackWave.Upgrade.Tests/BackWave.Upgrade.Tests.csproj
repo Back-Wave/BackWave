@@ -20,8 +20,7 @@
 
   <!-- Runs the in-place upgrade harness (issue 0202) in the PR battery by calling straight into the
        Torture Exe's harness types (reached via its InternalsVisibleTo grant) — no process spawning, no
-       duplicated orchestration. The harness needs the dockerized Postgres + SQL Server, exactly like
-       the conformance suite. -->
+       duplicated orchestration. -->
   <ItemGroup>
     <ProjectReference Include="..\..\tests\BackWave.Torture\BackWave.Torture.csproj" />
   </ItemGroup>

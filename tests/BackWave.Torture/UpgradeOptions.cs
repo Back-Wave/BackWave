@@ -1,10 +1,10 @@
 namespace BackWave.Torture;
 
-/// <summary>Which relational adapter the in-place upgrade harness drives. SQLite is out of scope (see UpgradePopulator).</summary>
 internal enum UpgradeAdapter
 {
     Postgres,
     SqlServer,
+    Sqlite,
 }
 
 /// <summary>Everything one in-place upgrade harness run needs (issue 0202, ADR 0038).</summary>

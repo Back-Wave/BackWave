@@ -187,6 +187,7 @@ internal static class UpgradeRun
     {
         UpgradeAdapter.Postgres => new PostgresUpgradeStore(),
         UpgradeAdapter.SqlServer => new SqlServerUpgradeStore(),
+        UpgradeAdapter.Sqlite => new SqliteUpgradeStore(),
         _ => throw new ArgumentOutOfRangeException(nameof(options)),
     };
 }
