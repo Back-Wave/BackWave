@@ -10,6 +10,7 @@ public sealed class OracleCallerTransactionTests
     private const string WaitKey = "approve";
     private const int Deadlock = 60;
     private const int ResourceBusy = 54;
+    private const int SessionKilled = 28;
     private static readonly DateTimeOffset T0 = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
 
     [Theory]
@@ -73,6 +74,46 @@ public sealed class OracleCallerTransactionTests
         Assert.Equal(Deadlock, error.Number);
 
         await AssertTheInboxRowIsHeldUntilTheCommitAsync(workflowId, transaction);
+    }
+
+    // The rollback to the savepoint fails too when the session is gone. The caller must see the fault that ended the
+    // session, which is transient, so a host retries the work.
+    [Fact]
+    public async Task AWriteWhoseSessionIsKilledPartway_ThrowsTheKill_AsATransientFault()
+    {
+        await OracleTestDatabase.CreateFreshStoreAsync();
+        await using var connection = new OracleConnection(
+            new OracleConnectionStringBuilder(OracleTestDatabase.ConnectionString) { Pooling = false }.ConnectionString);
+        await connection.OpenAsync();
+        var session = await SessionAsync(connection);
+        var store = new OracleJobStore(new OracleStoreOptions
+        {
+            ConnectionString = OracleTestDatabase.ConnectionString,
+            FaultHook = (name, _) => name == "signal-post" ? KillAsync(session) : Task.CompletedTask,
+        });
+        var workflowId = await WaitingSuccessorAsync(store);
+        await using var transaction = (OracleTransaction)await connection.BeginTransactionAsync();
+
+        var error = await Assert.ThrowsAsync<OracleException>(
+            async () => await store.PostSignalAsync(Signal(workflowId), T0.AddMinutes(1), transaction));
+
+        Assert.Equal(SessionKilled, error.Number);
+        Assert.True(store.IsTransientFault(error));
+    }
+
+    private static async Task<string> SessionAsync(OracleConnection connection)
+    {
+        await using var command = new OracleCommand(
+            "SELECT sid || ',' || serial# FROM v$session WHERE sid = SYS_CONTEXT('USERENV', 'SID')", connection);
+        return (string)(await command.ExecuteScalarAsync())!;
+    }
+
+    private static async Task KillAsync(string session)
+    {
+        await using var admin = new OracleConnection(OracleTestDatabase.SystemConnectionString);
+        await admin.OpenAsync();
+        await using var kill = new OracleCommand($"ALTER SYSTEM KILL SESSION '{session}'", admin);
+        await kill.ExecuteNonQueryAsync();
     }
 
     private static async Task WriteNothingAsync(OracleJobStore store, string write, Guid runId, OracleTransaction transaction)
