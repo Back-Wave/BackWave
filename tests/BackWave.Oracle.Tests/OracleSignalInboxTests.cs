@@ -6,9 +6,9 @@ namespace BackWave.Oracle.Tests;
 
 /// <summary>
 /// The Oracle signal inbox beyond the Conformance clauses: a post that wakes a waiting successor sends its queue a
-/// DBMS_ALERT wake-up hint with the commit, and a post whose segment a purge deleted after the post read it ends the
-/// run instead of failing on the foreign key. Each test uses its own queue, so a hint from anything else on the alert
-/// cannot pass for its own.
+/// DBMS_ALERT wake-up hint with the commit, a post whose segment a purge deleted after the post read it ends the run
+/// instead of failing on the foreign key, and the retention sweep never waits on an open post and leaves no inbox
+/// row behind. Each test uses its own queue, so a hint from anything else on the alert cannot pass for its own.
 /// </summary>
 [Collection("oracle")]
 public sealed class OracleSignalInboxTests
@@ -18,6 +18,9 @@ public sealed class OracleSignalInboxTests
 
     // How long a "no hint" case waits, the same window the other hint tests give the alert.
     private static readonly TimeSpan QuietWindow = TimeSpan.FromSeconds(2);
+
+    // Longer than any call here takes when it does not wait on a lock.
+    private static readonly TimeSpan NoWait = TimeSpan.FromSeconds(10);
 
     [Fact]
     public async Task APostThatWakesAWaitingSuccessor_SendsItsQueueOneHint_OnItsOwnCommit()
@@ -70,6 +73,71 @@ public sealed class OracleSignalInboxTests
 
         Assert.Null(await store.GetWorkflowAsync(workflowId));
         Assert.Empty(await store.ListRunSignalsAsync(workflowId, WaitKey));
+    }
+
+    [Fact]
+    public async Task TheSweep_SkipsARunUnderAnOpenPostWithoutWaiting_AndClearsItAndItsInboxRowAfterTheCommit()
+    {
+        var store = await OracleTestDatabase.CreateFreshStoreAsync();
+        var (workflowId, slot) = await LeaseSlotAsync(store);
+        Assert.Equal(SignalPostResult.Posted, await store.PostSignalAsync(Signal(workflowId, "committed"), T0));
+        await using var connection = await OpenAsync();
+        await using var transaction = connection.BeginTransaction();
+        Assert.Equal(SignalPostResult.Posted, await store.PostSignalAsync(Signal(workflowId, "open"), T0, transaction));
+        Assert.Equal(OutcomeResult.Applied, await store.ReportOutcomeAsync(slot.JobId, "w1", slot.Attempt, new JobOutcome.Success(), T0));
+
+        Assert.Equal(1, await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0, 10).AsTask().WaitAsync(NoWait));
+        Assert.Single(await store.ListSignalsAsync(workflowId));
+        await transaction.CommitAsync();
+        Assert.Equal(2, (await store.ListSignalsAsync(workflowId)).Count);
+
+        Assert.Equal(0, await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0, 10));
+        Assert.Empty(await store.ListSignalsAsync(workflowId));
+        Assert.Equal(0, await InboxRowsAsync(workflowId));
+    }
+
+    // The run's first post creates its inbox row, and the sweep must see that row to skip the run. Had the sweep
+    // taken the segment, its delete would wait for the open post's signal insert, and the append below would wait
+    // for the sweep's lock on the segment: a deadlock.
+    [Fact]
+    public async Task TheSweep_SkipsARunWhoseFirstPostIsOpen_SoThePostsTransactionCanStillAppend()
+    {
+        var store = await OracleTestDatabase.CreateFreshStoreAsync();
+        var (workflowId, slot) = await LeaseSlotAsync(store);
+        Assert.Equal(0, await InboxRowsAsync(workflowId));
+        await using var connection = await OpenAsync();
+        await using var transaction = connection.BeginTransaction();
+        Assert.Equal(SignalPostResult.Posted, await store.PostSignalAsync(Signal(workflowId, "first"), T0, transaction));
+        Assert.Equal(OutcomeResult.Applied, await store.ReportOutcomeAsync(slot.JobId, "w1", slot.Attempt, new JobOutcome.Success(), T0));
+
+        var sweep = Task.Run(async () => await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0, 10));
+        await Task.WhenAny(sweep, Task.Delay(TimeSpan.FromMilliseconds(500)));
+        var member = Member(UniqueQueue(), T0.AddDays(1));
+        Assert.Equal(WorkflowEnqueueResult.Ok, await store.EnqueueWorkflowAsync(
+            new WorkflowDefinition { WorkflowId = workflowId, Members = [member], IsAppend = true }, T0, transaction).AsTask().WaitAsync(NoWait));
+        await transaction.CommitAsync();
+
+        Assert.Equal(1, await sweep.WaitAsync(NoWait));
+        Assert.Single(await store.ListSignalsAsync(workflowId));
+        Assert.NotNull(await store.GetJobAsync(member.JobId));
+    }
+
+    [Fact]
+    public async Task AnInboxRowWithNoWorkflow_IsDeletedByTheNextSweep()
+    {
+        var store = await OracleTestDatabase.CreateFreshStoreAsync();
+        var unknown = Guid.NewGuid();
+        await using (var connection = await OpenAsync())
+        {
+            await using var transaction = connection.BeginTransaction();
+            Assert.Equal(SignalPostResult.RunEnded, await store.PostSignalAsync(Signal(unknown, "late"), T0, transaction));
+            await transaction.CommitAsync();
+        }
+        Assert.Equal(1, await InboxRowsAsync(unknown));
+
+        await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0, 10);
+
+        Assert.Equal(0, await InboxRowsAsync(unknown));
     }
 
     // A run whose slot held on the wait key and then succeeded, so its successor is Scheduled a day out on a queue of
@@ -125,6 +193,17 @@ public sealed class OracleSignalInboxTests
             connection) { BindByName = true };
         purge.Parameters.Add(Raw("id", workflowId));
         await purge.ExecuteNonQueryAsync();
+    }
+
+    private static async Task<long> InboxRowsAsync(Guid runId)
+    {
+        await using var connection = await OpenAsync();
+        await using var count = new OracleCommand("SELECT COUNT(*) FROM backwave.agent_inboxes WHERE run_id = :runId", connection)
+        {
+            BindByName = true,
+        };
+        count.Parameters.Add(Raw("runId", runId));
+        return Convert.ToInt64(await count.ExecuteScalarAsync());
     }
 
     private static NewJob Member(string queue, DateTimeOffset dueTime)

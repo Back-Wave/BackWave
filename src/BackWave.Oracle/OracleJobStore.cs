@@ -3572,42 +3572,156 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         var purged = await command.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
 
-        // When a Workflow's last member is purged, drop its now-orphaned identity row (structural edges
-        // cascade via FK) so the tables never leak rows for Workflows with no surviving jobs. It runs after
-        // the job delete commits: an append holds its workflow row while it locks parent job rows, so one
-        // transaction that held deleted job rows while it waited on a workflow row could deadlock with it.
-        // An append holds FOR UPDATE on its workflow row until it commits, so SKIP LOCKED passes over a row
-        // an append is filling, and a later append waits for this one and then finds no row. The job check
-        // runs as its own statement after the lock, so its snapshot sees every append that committed before
-        // it. In one DELETE, the check reads as of the statement start and deletes a row an append just
-        // committed a job into. Each sweep takes at most MaxPurgeBatch rows, and later sweeps take the rest
-        // of a backlog.
-        await using var pruneTransaction = await BeginAsync(connection, cancellationToken).ConfigureAwait(false);
-        await using (var prune = Cmd(
+        await PruneEmptyWorkflowsAsync(connection, cancellationToken).ConfigureAwait(false);
+        return purged;
+    }
+
+    // When a Workflow's last member is purged, drop its now-orphaned identity row (structural edges
+    // cascade via FK) so the tables never leak rows for Workflows with no surviving jobs. It runs after
+    // the job delete commits: an append holds its workflow row while it locks parent job rows, so one
+    // transaction that held deleted job rows while it waited on a workflow row could deadlock with it.
+    // An append holds FOR UPDATE on its workflow row until it commits, so SKIP LOCKED passes over a row
+    // an append is filling, and a later append waits for this one and then finds no row. The job check
+    // runs as its own statement after the lock, so its snapshot sees every append that committed before
+    // it. In one DELETE, the check reads as of the statement start and deletes a row an append just
+    // committed a job into. Each sweep takes at most MaxPurgeBatch rows, and later sweeps take the rest
+    // of a backlog.
+    //
+    // An agent run's inbox row comes first, as in every inbox op. The sweep takes the inbox rows of the runs that
+    // have an empty workflow or no workflow at all, SKIP LOCKED, and then only a workflows row whose run's inbox
+    // row it took or whose run has none. A post holds its run's inbox row and never the workflows row, so this is
+    // what keeps the sweep from deleting a segment under an open post and waiting on the post's signal insert,
+    // which deadlocks once the post's transaction appends to the segment. The check under the lock repeats the
+    // inbox test: a run's first take commits its row before it locks it, so a row the lock statement missed is
+    // there by the check, or the post reads the segment after the check and finds no member. A run's taken dedupe
+    // keys go with the last workflow that holds its $run row or one of its signals, and the inbox rows the sweep
+    // took whose run has no workflow left go last.
+    private async Task PruneEmptyWorkflowsAsync(OracleConnection connection, CancellationToken cancellationToken)
+    {
+        await using var transaction = await BeginAsync(connection, cancellationToken).ConfigureAwait(false);
+        var inboxes = new List<Guid>();
+        await using (var lockInboxes = Cmd(
             """
-            DECLARE
-                TYPE workflow_ids IS TABLE OF RAW(16);
-                candidates workflow_ids;
-            BEGIN
-                SELECT w.workflow_id BULK COLLECT INTO candidates FROM backwave.workflows w
-                WHERE NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id)
-                  AND ROWNUM <= :max
-                FOR UPDATE SKIP LOCKED;
-                FORALL i IN 1 .. candidates.COUNT
-                    DELETE FROM backwave.workflows w
-                    WHERE w.workflow_id = candidates(i)
-                      AND NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id);
-            END;
+            SELECT i.run_id FROM backwave.agent_inboxes i
+            WHERE i.run_id IN (
+                SELECT run_id FROM (
+                    SELECT c.run_id FROM backwave.agent_inboxes c
+                    WHERE EXISTS (SELECT 1 FROM backwave.workflows w
+                                  WHERE w.workflow_id = c.run_id
+                                    AND NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id))
+                       OR EXISTS (SELECT 1 FROM backwave.agent_run_attributes a
+                                  WHERE a.run_id = c.run_id
+                                    AND NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = a.workflow_id))
+                       OR NOT EXISTS (SELECT 1 FROM backwave.workflows w WHERE w.workflow_id = c.run_id)
+                          AND NOT EXISTS (SELECT 1 FROM backwave.agent_run_attributes a WHERE a.run_id = c.run_id))
+                WHERE ROWNUM <= :max)
+            FOR UPDATE SKIP LOCKED
             """,
-            connection, pruneTransaction))
+            connection, transaction))
         {
-            prune.Parameters.Add(Int("max", options.Bounds.MaxPurgeBatch));
+            // One IN list holds them all, so every later statement names the taken rows in one list.
+            lockInboxes.Parameters.Add(Int("max", Math.Min(options.Bounds.MaxPurgeBatch, MaxInListIds)));
+            await using var reader = (OracleDataReader)await lockInboxes.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                inboxes.Add(ReadGuid(reader, 0));
+            }
+        }
+        var taken = inboxes.Count == 0 ? "NULL" : ParameterList("run", inboxes.Count);
+
+        var candidates = new List<Guid>();
+        await using (var lockEmpty = Cmd(
+            $"""
+            SELECT w.workflow_id FROM backwave.workflows w
+            WHERE w.workflow_id IN (
+                SELECT workflow_id FROM (
+                    SELECT c.workflow_id, {RunOf("c.workflow_id")} AS run_id FROM backwave.workflows c
+                    WHERE NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = c.workflow_id)) r
+                WHERE (r.run_id IN ({taken}) OR NOT EXISTS (SELECT 1 FROM backwave.agent_inboxes i WHERE i.run_id = r.run_id))
+                  AND ROWNUM <= :max)
+              AND NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id)
+            FOR UPDATE SKIP LOCKED
+            """,
+            connection, transaction))
+        {
+            AddIdList(lockEmpty, "run", inboxes);
+            lockEmpty.Parameters.Add(Int("max", options.Bounds.MaxPurgeBatch));
+            await using var reader = (OracleDataReader)await lockEmpty.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                candidates.Add(ReadGuid(reader, 0));
+            }
+        }
+
+        var empty = new List<Guid>();
+        foreach (var slice in candidates.Chunk(MaxInListIds))
+        {
+            await using var check = Cmd(
+                $"""
+                SELECT r.workflow_id FROM (
+                    SELECT w.workflow_id, {RunOf("w.workflow_id")} AS run_id FROM backwave.workflows w
+                    WHERE w.workflow_id IN ({ParameterList("w", slice.Length)})
+                      AND NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id)) r
+                WHERE r.run_id IN ({taken}) OR NOT EXISTS (SELECT 1 FROM backwave.agent_inboxes i WHERE i.run_id = r.run_id)
+                """,
+                connection, transaction);
+            AddIdList(check, "w", slice);
+            AddIdList(check, "run", inboxes);
+            await using var reader = (OracleDataReader)await check.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                empty.Add(ReadGuid(reader, 0));
+            }
+        }
+
+        // The run-scoped budgets and reservations of each empty segment go here, under the locks above and before
+        // the workflows rows: budget rows in key order, then their reservations.
+
+        foreach (var slice in empty.Chunk(MaxInListIds))
+        {
+            // The taken keys are checked before the workflows rows go, against the rows of every other workflow.
+            var ids = ParameterList("w", slice.Length);
+            await using var prune = Cmd(
+                $"""
+                BEGIN
+                    DELETE FROM backwave.agent_taken_keys t
+                    WHERE t.run_id IN (
+                            SELECT a.run_id FROM backwave.agent_run_attributes a WHERE a.workflow_id IN ({ids}) AND a.run_id IS NOT NULL
+                            UNION
+                            SELECT s.run_id FROM backwave.agent_signals s WHERE s.workflow_id IN ({ids}))
+                      AND NOT EXISTS (SELECT 1 FROM backwave.agent_run_attributes a
+                                      WHERE a.run_id = t.run_id AND a.workflow_id NOT IN ({ids}))
+                      AND NOT EXISTS (SELECT 1 FROM backwave.agent_signals s WHERE s.run_id = t.run_id AND s.workflow_id NOT IN ({ids}));
+                    DELETE FROM backwave.workflows WHERE workflow_id IN ({ids});
+                END;
+                """,
+                connection, transaction);
+            AddIdList(prune, "w", slice);
             await prune.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
         }
-        await FailpointAsync("workflow-prune", cancellationToken).ConfigureAwait(false);
-        await pruneTransaction.CommitAsync(cancellationToken).ConfigureAwait(false);
 
-        return purged;
+        if (inboxes.Count > 0)
+        {
+            await using var dropInboxes = Cmd(
+                $"""
+                BEGIN
+                    DELETE FROM backwave.agent_taken_keys t
+                    WHERE t.run_id IN ({taken})
+                      AND NOT EXISTS (SELECT 1 FROM backwave.workflows w WHERE w.workflow_id = t.run_id)
+                      AND NOT EXISTS (SELECT 1 FROM backwave.agent_run_attributes a WHERE a.run_id = t.run_id)
+                      AND NOT EXISTS (SELECT 1 FROM backwave.agent_signals s WHERE s.run_id = t.run_id);
+                    DELETE FROM backwave.agent_inboxes i
+                    WHERE i.run_id IN ({taken})
+                      AND NOT EXISTS (SELECT 1 FROM backwave.workflows w WHERE w.workflow_id = i.run_id)
+                      AND NOT EXISTS (SELECT 1 FROM backwave.agent_run_attributes a WHERE a.run_id = i.run_id);
+                END;
+                """,
+                connection, transaction);
+            AddIdList(dropInboxes, "run", inboxes);
+            await dropInboxes.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
+        }
+        await FailpointAsync("workflow-prune", cancellationToken).ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
     }
     // ── §5.13 Observer-delivery capability ────────────────────────────────────────
     //
