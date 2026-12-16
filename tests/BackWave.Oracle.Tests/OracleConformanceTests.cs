@@ -25,7 +25,8 @@ public sealed class OracleConformanceTests(ITestOutputHelper output) : Conforman
         | ConformanceCapabilities.ConcurrentEdgeInsert
         | ConformanceCapabilities.OutOfBandStateWrite
         | ConformanceCapabilities.PumpStatuses
-        | ConformanceCapabilities.StateBlobs;
+        | ConformanceCapabilities.StateBlobs
+        | ConformanceCapabilities.RunIndex;
 
     protected override async ValueTask<IJobStore> CreateStoreAsync(JobHistoryPolicy historyPolicy)
         => await OracleTestDatabase.CreateFreshStoreAsync(historyPolicy);

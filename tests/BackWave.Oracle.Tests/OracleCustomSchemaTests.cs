@@ -148,6 +148,26 @@ public sealed class OracleCustomSchemaTests : IAsyncLifetime
         Assert.Equal(expected, await ObjectsAsync(SchemaConnectionString));
     }
 
+    // The bw_alt user has no grant on the backwave schema, so a query that skipped the schema rewrite fails
+    // instead of reaching the default tables.
+    [Fact]
+    public async Task AgentsOperations_RunUnderTheConfiguredSchema()
+    {
+        var store = await FreshCustomSchemaStoreAsync();
+        var workflowId = Guid.NewGuid();
+        var address = new byte[StateBlobAddress.Length];
+        Assert.Equal(WorkflowEnqueueResult.Ok, await store.StartRunAsync(
+            new WorkflowDefinition { WorkflowId = workflowId, Members = [Job()] },
+            T0, address, "state"u8.ToArray(), [new RunAttribute("tenant", "acme"), new RunAttribute(RunAttribute.RunKey, workflowId.ToString("D"))]));
+
+        Assert.Equal(StateBlobPutResult.AlreadyPresent, await store.PutStateBlobAsync(workflowId, address, "other"u8.ToArray()));
+        Assert.Equal("state"u8.ToArray(), (await store.GetStateBlobAsync(workflowId, address))!.Value.ToArray());
+        Assert.Equal([workflowId], await store.FindRunsAsync("tenant", "acme", after: null, limit: 10));
+        Assert.Equal(
+            [(RunAttribute.RunKey, workflowId.ToString("D")), ("tenant", "acme")],
+            (await store.GetRunAttributesAsync(workflowId)).Select(row => (row.Key, row.Value)));
+    }
+
     // Each object the connected user owns, as its type, its name, and its status. The names Oracle generates
     // (the constraint and LOB indexes, the LOB segments, the identity sequences) differ from schema to schema,
     // so they are left out.
