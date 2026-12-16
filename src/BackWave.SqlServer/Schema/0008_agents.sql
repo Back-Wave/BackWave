@@ -11,10 +11,12 @@
 --     text that is never compared is nvarchar(max). A budget key and unit are visible ASCII, so they are
 --     varchar BIN2, whose byte order is the ordinal order the budget locks follow.
 --   * A BIN2 comparison still ignores trailing spaces, as every SQL Server string comparison does, so a
---     query that must tell 'a' from 'a ' also compares DATALENGTH.
---   * The governance text columns that a query compares are nvarchar(450), so the exporter id fits the
---     900-byte key limit of a clustered index. 450 is the widest MaxGovernanceTextLength this adapter can
---     accept.
+--     query that must tell 'a' from 'a ' also compares DATALENGTH. For the same reason every caller-chosen
+--     text column in a primary key or a unique index has its length in bytes, <column>_bytes, persisted
+--     right after it in that key, so 'a' and 'a ' are two keys. A budget key is visible ASCII and needs none.
+--   * The governance text columns that a query compares are nvarchar(450), so the exporter id and its length
+--     fit the 1,700-byte key limit of a nonclustered index. 450 is the widest MaxGovernanceTextLength this
+--     adapter can accept.
 --   * The names of indexes and constraints leave out the schema name, which the schema rewrite would
 --     replace, and every existence check is scoped to its table, so two BackWave schemas in one database
 --     never see each other's objects.
@@ -47,14 +49,16 @@ IF OBJECT_ID(N'backwave.state_blobs', N'U') IS NULL
 IF OBJECT_ID(N'backwave.agent_run_attributes', N'U') IS NULL
     CREATE TABLE backwave.agent_run_attributes (
         [key]       nvarchar(64) COLLATE Latin1_General_100_BIN2 NOT NULL,
+        key_bytes   AS DATALENGTH([key]) PERSISTED NOT NULL,
         [value]     nvarchar(128) COLLATE Latin1_General_100_BIN2 NOT NULL,
+        value_bytes AS DATALENGTH([value]) PERSISTED NOT NULL,
         workflow_id uniqueidentifier NOT NULL REFERENCES backwave.workflows (workflow_id) ON DELETE CASCADE,
         run_id      AS CASE
                         WHEN [key] = N'$run' AND DATALENGTH([key]) = 8
                          AND [value] LIKE N'[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]'
                         THEN TRY_CONVERT(uniqueidentifier, [value])
                     END PERSISTED,
-        PRIMARY KEY ([key], [value], workflow_id)
+        PRIMARY KEY ([key], key_bytes, [value], value_bytes, workflow_id)
     );
 
 -- The cascade from workflows and the read of one workflow's rows seek by the workflow.
@@ -97,27 +101,28 @@ IF OBJECT_ID(N'backwave.agent_inboxes', N'U') IS NULL
 -- is the end of the signal's life: its expiry, or the largest bigint for a signal that never expires.
 IF OBJECT_ID(N'backwave.agent_signals', N'U') IS NULL
     CREATE TABLE backwave.agent_signals (
-        workflow_id  uniqueidentifier NOT NULL REFERENCES backwave.workflows (workflow_id) ON DELETE CASCADE,
-        [sequence]   bigint IDENTITY(1,1) NOT NULL,
-        run_id       uniqueidentifier NOT NULL,
-        signal_id    uniqueidentifier NOT NULL,
-        wait_key     nvarchar(128) COLLATE Latin1_General_100_BIN2 NOT NULL,
-        dedupe_key   nvarchar(128) COLLATE Latin1_General_100_BIN2 NOT NULL,
-        payload_hash binary(32) NOT NULL,
-        payload      varbinary(max) NOT NULL,
-        sender       nvarchar(max) NULL,
-        received_at  bigint NOT NULL,
-        expires_at   bigint NULL,
-        consumed_by  uniqueidentifier NULL,
-        disposition  int NULL,
-        consumed_at  bigint NULL,
-        live_until   AS COALESCE(expires_at, CAST(9223372036854775807 AS bigint)) PERSISTED,
+        workflow_id      uniqueidentifier NOT NULL REFERENCES backwave.workflows (workflow_id) ON DELETE CASCADE,
+        [sequence]       bigint IDENTITY(1,1) NOT NULL,
+        run_id           uniqueidentifier NOT NULL,
+        signal_id        uniqueidentifier NOT NULL,
+        wait_key         nvarchar(128) COLLATE Latin1_General_100_BIN2 NOT NULL,
+        dedupe_key       nvarchar(128) COLLATE Latin1_General_100_BIN2 NOT NULL,
+        dedupe_key_bytes AS DATALENGTH(dedupe_key) PERSISTED NOT NULL,
+        payload_hash     binary(32) NOT NULL,
+        payload          varbinary(max) NOT NULL,
+        sender           nvarchar(max) NULL,
+        received_at      bigint NOT NULL,
+        expires_at       bigint NULL,
+        consumed_by      uniqueidentifier NULL,
+        disposition      int NULL,
+        consumed_at      bigint NULL,
+        live_until       AS COALESCE(expires_at, CAST(9223372036854775807 AS bigint)) PERSISTED,
         PRIMARY KEY (workflow_id, [sequence])
     );
 
 IF NOT EXISTS (SELECT 1 FROM sys.indexes
                WHERE name = N'ux_agent_signals_dedupe' AND object_id = OBJECT_ID(N'backwave.agent_signals'))
-    CREATE UNIQUE INDEX ux_agent_signals_dedupe ON backwave.agent_signals (run_id, dedupe_key);
+    CREATE UNIQUE INDEX ux_agent_signals_dedupe ON backwave.agent_signals (run_id, dedupe_key, dedupe_key_bytes);
 
 -- A post counts the run's pending signals against the cap, and an expiry ends them; a continue moves the
 -- pending signals of its old segment, and a decision claims the lowest of them on its wait key. Each reads
@@ -154,11 +159,12 @@ IF NOT EXISTS (SELECT 1 FROM sys.indexes
 -- its $run row or one of its signals.
 IF OBJECT_ID(N'backwave.agent_taken_keys', N'U') IS NULL
     CREATE TABLE backwave.agent_taken_keys (
-        run_id       uniqueidentifier NOT NULL,
-        dedupe_key   nvarchar(128) COLLATE Latin1_General_100_BIN2 NOT NULL,
-        wait_key     nvarchar(128) COLLATE Latin1_General_100_BIN2 NOT NULL,
-        payload_hash binary(32) NOT NULL,
-        PRIMARY KEY (run_id, dedupe_key)
+        run_id           uniqueidentifier NOT NULL,
+        dedupe_key       nvarchar(128) COLLATE Latin1_General_100_BIN2 NOT NULL,
+        dedupe_key_bytes AS DATALENGTH(dedupe_key) PERSISTED NOT NULL,
+        wait_key         nvarchar(128) COLLATE Latin1_General_100_BIN2 NOT NULL,
+        payload_hash     binary(32) NOT NULL,
+        PRIMARY KEY (run_id, dedupe_key, dedupe_key_bytes)
     );
 
 -- agent_holds: one row per hold decision, keyed by the deciding slot. The reason is 0 Wait, 1 Paused,
@@ -304,10 +310,12 @@ IF NOT EXISTS (SELECT 1 FROM sys.indexes
 -- them with the run's last record. A write locks the rows it names, so the purge waits for it.
 IF OBJECT_ID(N'backwave.agent_audit_run_attributes', N'U') IS NULL
     CREATE TABLE backwave.agent_audit_run_attributes (
-        run_id  uniqueidentifier NOT NULL,
-        [key]   nvarchar(64) COLLATE Latin1_General_100_BIN2 NOT NULL,
-        [value] nvarchar(128) COLLATE Latin1_General_100_BIN2 NOT NULL,
-        PRIMARY KEY (run_id, [key], [value])
+        run_id      uniqueidentifier NOT NULL,
+        [key]       nvarchar(64) COLLATE Latin1_General_100_BIN2 NOT NULL,
+        key_bytes   AS DATALENGTH([key]) PERSISTED NOT NULL,
+        [value]     nvarchar(128) COLLATE Latin1_General_100_BIN2 NOT NULL,
+        value_bytes AS DATALENGTH([value]) PERSISTED NOT NULL,
+        PRIMARY KEY (run_id, [key], key_bytes, [value], value_bytes)
     );
 
 -- agent_audit_approvals: one row per approval a decision used, with the action it allows. A decision inserts
@@ -335,13 +343,16 @@ IF OBJECT_ID(N'backwave.agent_audit_holds', N'U') IS NULL
     );
 
 -- agent_audit_exporters: one row per exporter, with its cursor and its lease. lease_owner is a worker id, as
--- wide as jobs.lease_owner.
+-- wide as jobs.lease_owner. The key is 904 bytes at most, over the 900-byte limit of a clustered index, so the
+-- table is a heap with a nonclustered key; it holds one row per exporter.
 IF OBJECT_ID(N'backwave.agent_audit_exporters', N'U') IS NULL
     CREATE TABLE backwave.agent_audit_exporters (
-        exporter_id  nvarchar(450) COLLATE Latin1_General_100_BIN2 NOT NULL PRIMARY KEY,
-        cursor_pos   bigint NOT NULL,
-        lease_owner  nvarchar(450) COLLATE Latin1_General_100_BIN2 NOT NULL,
-        lease_expiry bigint NOT NULL
+        exporter_id       nvarchar(450) COLLATE Latin1_General_100_BIN2 NOT NULL,
+        exporter_id_bytes AS DATALENGTH(exporter_id) PERSISTED NOT NULL,
+        cursor_pos        bigint NOT NULL,
+        lease_owner       nvarchar(450) COLLATE Latin1_General_100_BIN2 NOT NULL,
+        lease_expiry      bigint NOT NULL,
+        PRIMARY KEY NONCLUSTERED (exporter_id, exporter_id_bytes)
     );
 
 -- agent_audit_horizon: the audit commit horizon, built as observer_log_horizon is (v6), on its own row and

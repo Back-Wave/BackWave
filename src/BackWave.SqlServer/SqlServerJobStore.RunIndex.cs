@@ -115,7 +115,8 @@ public sealed partial class SqlServerJobStore : IRunIndexStore
         }
         await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        // The page is in SQL Server's uniqueidentifier order, a range of the primary key ([key], [value], workflow_id).
+        // The page is in SQL Server's uniqueidentifier order, a range of the primary key
+        // ([key], key_bytes, [value], value_bytes, workflow_id).
         await using var command = Cmd(
             $"""
              SELECT TOP (@take) workflow_id FROM backwave.agent_run_attributes

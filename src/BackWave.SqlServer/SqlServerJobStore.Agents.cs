@@ -34,7 +34,9 @@ public sealed partial class SqlServerJobStore
     }
 
     // An exact text match. A SQL Server string comparison ignores trailing spaces, also under a BIN2 collation, so
-    // 'a' = 'a ' holds; the lengths in bytes tell them apart.
+    // 'a' = 'a ' holds; the lengths in bytes tell them apart. The parameter must be nvarchar for an nvarchar column,
+    // or the lengths never match. On a key column the optimizer reads DATALENGTH(column) as the key's persisted
+    // <column>_bytes, so the match still seeks.
     private static string SameText(string column, string parameter)
         => $"({column} = {parameter} AND DATALENGTH({column}) = DATALENGTH({parameter}))";
 

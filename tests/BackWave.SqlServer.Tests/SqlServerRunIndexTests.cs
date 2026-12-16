@@ -75,6 +75,28 @@ public sealed class SqlServerRunIndexTests
         Assert.Empty(await store.FindRunsAsync("tenant", "rejected", null, 10));
     }
 
+    // The index compares ordinal: tenant=acme and tenant='acme ' are two attributes, which one run can hold both of,
+    // though SQL Server pads trailing spaces in every string comparison.
+    [Fact]
+    public async Task AttributesThatDifferOnlyByATrailingSpace_AreTwoAttributes()
+    {
+        var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
+        var (both, spaced) = (Guid.NewGuid(), Guid.NewGuid());
+        Assert.Equal(WorkflowEnqueueResult.Ok, await store.StartRunAsync(
+            new WorkflowDefinition { WorkflowId = both, Members = [Job()] }, T0, new byte[StateBlobAddress.Length], "s"u8.ToArray(),
+            [new RunAttribute("tenant", "acme"), new RunAttribute("tenant", "acme "), new RunAttribute("tenant ", "acme")]));
+        Assert.Equal(WorkflowEnqueueResult.Ok, await store.StartRunAsync(
+            new WorkflowDefinition { WorkflowId = spaced, Members = [Job()] }, T0, new byte[StateBlobAddress.Length], "s"u8.ToArray(),
+            [new RunAttribute("tenant", "acme ")]));
+
+        Assert.Equal([both], await store.FindRunsAsync("tenant", "acme", null, 10));
+        Assert.Equal(new[] { both, spaced }.Order(), (await store.FindRunsAsync("tenant", "acme ", null, 10)).Order());
+        Assert.Equal([both], await store.FindRunsAsync("tenant ", "acme", null, 10));
+        Assert.Equal(
+            [new RunAttribute("tenant", "acme"), new RunAttribute("tenant", "acme "), new RunAttribute("tenant ", "acme")],
+            await store.GetRunAttributesAsync(both));
+    }
+
     // The store keeps no budgets yet, so a run start that names one is refused before it writes anything.
     [Fact]
     public async Task ARunStartWithBudgets_IsRefused_AndWritesNothing()

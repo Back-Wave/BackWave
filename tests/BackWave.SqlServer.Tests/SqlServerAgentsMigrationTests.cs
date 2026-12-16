@@ -122,6 +122,89 @@ public sealed class SqlServerAgentsMigrationTests : IAsyncLifetime
         Assert.Equal(1, await ScalarAsync("SELECT count(*) FROM backwave.agent_audit_holds WHERE scope_key = N'tenant' AND scope_value = N'acme'"));
     }
 
+    // 'a' and 'a ' are two keys. SQL Server pads trailing spaces in every string comparison, also under BIN2, so a
+    // primary key or a unique index on the text alone would refuse the second row with 2627 or 2601.
+    [Fact]
+    public async Task EveryCallerChosenTextKey_TellsATrailingSpaceApart()
+    {
+        await SqlServerTestDatabase.CreateFreshStoreAsync();
+        var workflowId = Guid.NewGuid();
+        var runId = Guid.NewGuid();
+        await ExecuteAsync($"INSERT INTO backwave.workflows (workflow_id, created_at) VALUES ('{workflowId}', SYSDATETIMEOFFSET())");
+        (string Table, string Insert)[] inserts =
+        [
+            ("agent_run_attributes",
+                "INSERT INTO backwave.agent_run_attributes ([key], [value], workflow_id) VALUES " +
+                $"(N'tenant', N'acme', '{workflowId}'), (N'tenant', N'acme ', '{workflowId}'), (N'tenant ', N'acme', '{workflowId}')"),
+            ("agent_signals",
+                "INSERT INTO backwave.agent_signals (workflow_id, run_id, signal_id, wait_key, dedupe_key, payload_hash, payload, received_at) " +
+                $"VALUES ('{workflowId}', '{runId}', NEWID(), N'w', N'd', 0x00, 0x00, 0), ('{workflowId}', '{runId}', NEWID(), N'w', N'd ', 0x00, 0x00, 0)"),
+            ("agent_taken_keys",
+                "INSERT INTO backwave.agent_taken_keys (run_id, dedupe_key, wait_key, payload_hash) VALUES " +
+                $"('{runId}', N'd', N'w', 0x00), ('{runId}', N'd ', N'w', 0x00)"),
+            ("agent_audit_run_attributes",
+                "INSERT INTO backwave.agent_audit_run_attributes (run_id, [key], [value]) VALUES " +
+                $"('{runId}', N'tenant', N'acme'), ('{runId}', N'tenant', N'acme '), ('{runId}', N'tenant ', N'acme')"),
+            ("agent_audit_exporters",
+                "INSERT INTO backwave.agent_audit_exporters (exporter_id, cursor_pos, lease_owner, lease_expiry) VALUES " +
+                "(N'e', 0, N'w', 0), (N'e ', 0, N'w', 0)"),
+        ];
+
+        var refused = new List<string>();
+        foreach (var (table, insert) in inserts)
+        {
+            try
+            {
+                await ExecuteAsync(insert);
+            }
+            catch (SqlException exception) when (exception.Number is 2627 or 2601)
+            {
+                refused.Add($"{table}: {exception.Message}");
+            }
+        }
+
+        Assert.Empty(refused);
+        Assert.Equal([], await UniqueTextKeysWithoutTheirLengthAsync());
+    }
+
+    // Every text column in a primary key or a unique index of the Agents tables, named with its table and its index,
+    // that the next column of that key does not follow with its length in bytes, <column>_bytes. A budget key is
+    // visible ASCII, so it holds no space and needs none.
+    private static async Task<List<string>> UniqueTextKeysWithoutTheirLengthAsync()
+    {
+        var columns = new List<string>();
+        await using var connection = new SqlConnection(SqlServerTestDatabase.ConnectionString);
+        await connection.OpenAsync();
+        await using var command = new SqlCommand(
+            """
+            SELECT t.name + '.' + c.name + ' in ' + i.name
+            FROM sys.tables t
+            JOIN sys.indexes i ON i.object_id = t.object_id AND i.is_unique = 1
+            JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.key_ordinal > 0
+            JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
+            JOIN sys.types ty ON ty.user_type_id = c.user_type_id
+            WHERE t.schema_id = SCHEMA_ID('backwave')
+              AND (t.name LIKE 'agent[_]%' OR t.name = 'state_blobs')
+              AND ty.name IN ('char', 'varchar', 'nchar', 'nvarchar')
+              AND c.name <> 'budget_key'
+              AND NOT EXISTS (
+                  SELECT 1 FROM sys.index_columns next
+                  JOIN sys.columns nc ON nc.object_id = next.object_id AND nc.column_id = next.column_id
+                  JOIN sys.computed_columns cc ON cc.object_id = nc.object_id AND cc.column_id = nc.column_id
+                  WHERE next.object_id = ic.object_id AND next.index_id = ic.index_id
+                    AND next.key_ordinal = ic.key_ordinal + 1
+                    AND nc.name = c.name + '_bytes' AND cc.is_persisted = 1 AND nc.is_nullable = 0
+                    AND cc.definition = '(datalength([' + c.name + ']))')
+            """,
+            connection);
+        await using var reader = await command.ExecuteReaderAsync();
+        while (await reader.ReadAsync())
+        {
+            columns.Add(reader.GetString(0));
+        }
+        return columns;
+    }
+
     // The text columns of the Agents tables that are bounded, so a key or a compared value, with any collation but
     // the ordinal one.
     private static async Task<List<string>> TextColumnsNotBin2Async()
