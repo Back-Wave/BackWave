@@ -1,0 +1,277 @@
+using BackWave.Storage;
+using Oracle.ManagedDataAccess.Client;
+
+namespace BackWave.Oracle.Tests;
+
+/// <summary>
+/// The Oracle budgets beyond the Conformance clauses, against writers on other connections: a reserve reads what is
+/// reserved under the budget's lock, reservations on many connections keep every Hard limit without a deadlock, and
+/// the reclaim reads a reservation's state again under the locks, so a settle that closed it first is charged once.
+/// Oracle has no shared row lock, so the dispatch transaction holds the slot's job row FOR UPDATE to its commit, and
+/// takes the control epoch before the segment row; the races below fail without each lock.
+/// </summary>
+[Collection("oracle")]
+public sealed class OracleBudgetTests
+{
+    private static readonly DateTimeOffset T0 = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+    private static readonly TimeSpan Lease = TimeSpan.FromMinutes(5);
+
+    // Longer than any call here takes when it does not wait on a lock.
+    private static readonly TimeSpan NoWait = TimeSpan.FromSeconds(10);
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AReserve_WaitsForAnOpenReserveOnItsBudget_AndCountsItsBound(bool commit)
+    {
+        var store = await OracleTestDatabase.CreateFreshStoreAsync();
+        var budget = Hard("held", limit: 10);
+        var (holder, waiter) = (await LeaseSlotAsync(store), await LeaseSlotAsync(store));
+        await using var connection = await OpenAsync();
+        await using var transaction = (OracleTransaction)await connection.BeginTransactionAsync();
+        Assert.IsType<BudgetReserveResult.Reserved>(await store.ReserveAsync(Reservation(holder, 6, budget), T0, transaction));
+
+        var other = Task.Run(async () => await store.ReserveAsync(Reservation(waiter, 6, budget), T0));
+        await OracleLockWaits.UntilBlockedByAsync(connection, other);
+        await (commit ? transaction.CommitAsync() : transaction.RollbackAsync());
+
+        Assert.Equal<BudgetReserveResult>(
+            commit ? new BudgetReserveResult.Denied(budget.BudgetKey, BudgetDenial.Exhausted) : new BudgetReserveResult.Reserved(),
+            await other.WaitAsync(NoWait));
+        Assert.Equal(6L, Assert.Single(await store.GetBudgetsAsync([budget.BudgetKey])).Reserved);
+    }
+
+    [Fact]
+    public async Task ReservationsOnManyConnections_KeepEveryHardLimit_AndNeverDeadlock()
+    {
+        var store = await OracleTestDatabase.CreateFreshStoreAsync();
+        var (narrow, wide) = (Hard("race-narrow", limit: 30), Hard("race-wide", limit: 40));
+        var racers = new List<BudgetReservation>();
+        for (var i = 0; i < 48; i++)
+        {
+            var slot = await LeaseSlotAsync(store);
+            racers.Add(Reservation(slot, 1 + i % 3, i % 2 == 0 ? [narrow, wide] : [wide, narrow]));
+        }
+        var settled = Reservation(await LeaseSlotAsync(store), 4, narrow, wide);
+        Assert.IsType<BudgetReserveResult.Reserved>(await store.ReserveAsync(settled, T0));
+
+        var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reserves = racers.Select(r => Task.Run(async () =>
+        {
+            await start.Task;
+            return await store.ReserveAsync(r, T0);
+        })).ToList();
+        var settle = Task.Run(async () =>
+        {
+            await start.Task;
+            return await store.SettleAsync(settled.ReservationId, 4);
+        });
+        start.SetResult();
+        var results = await Task.WhenAll(reserves);
+        Assert.Equal(BudgetCloseResult.Closed, await settle);
+
+        var reserved = racers.Where((_, i) => results[i] is BudgetReserveResult.Reserved).Sum(r => r.Bound!.Value);
+        var rows = (await store.GetBudgetsAsync([narrow.BudgetKey, wide.BudgetKey])).ToDictionary(r => r.BudgetKey);
+        foreach (var budget in new[] { narrow, wide })
+        {
+            var row = rows[budget.BudgetKey];
+            Assert.Equal((4L, reserved), (row.Consumed, row.Reserved));
+            Assert.True(row.Consumed + row.Reserved <= budget.Limit, $"{budget.BudgetKey}: {row.Consumed} + {row.Reserved} passes {budget.Limit}.");
+        }
+        for (var i = 0; i < racers.Count; i++)
+        {
+            if (results[i] is BudgetReserveResult.Denied denied)
+            {
+                var row = rows[denied.BudgetKey];
+                Assert.True(racers[i].Bound > row.Limit - row.Consumed - row.Reserved, $"A bound of {racers[i].Bound} was denied on {denied.BudgetKey} with room for it.");
+            }
+            else
+            {
+                Assert.IsType<BudgetReserveResult.Reserved>(results[i]);
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task TheReclaim_WaitsForAnOpenSettle_AndChargesTheReservationOnce(bool commit)
+    {
+        var store = await OracleTestDatabase.CreateFreshStoreAsync();
+        var budget = Hard("reclaim-shared", limit: 100);
+        var reservation = Reservation(await LeaseSlotAsync(store), 10, budget);
+        Assert.IsType<BudgetReserveResult.Reserved>(await store.ReserveAsync(reservation, T0));
+        await using var connection = await OpenAsync();
+        await using var transaction = (OracleTransaction)await connection.BeginTransactionAsync();
+        Assert.Equal(BudgetCloseResult.Closed, await store.SettleAsync(reservation.ReservationId, 4, transaction));
+
+        var reclaim = Task.Run(async () => await store.ReclaimAsync(T0 + Lease, 32));
+        await OracleLockWaits.UntilBlockedByAsync(connection, reclaim);
+        await (commit ? transaction.CommitAsync() : transaction.RollbackAsync());
+
+        Assert.Equal(commit ? 0 : 1, await reclaim.WaitAsync(NoWait));
+        var row = Assert.Single(await store.GetBudgetsAsync([budget.BudgetKey]));
+        Assert.Equal((commit ? 4L : 10L, 0L), (row.Consumed, row.Reserved));
+    }
+
+    // The attempt-live read of a reserve holds to its commit, so an attempt that ends while a reserve is open ends
+    // after it, and the reclaim then charges the reservation.
+    [Fact]
+    public async Task AnOpenReserve_HoldsItsSlotsJobRow_SoTheSlotsOutcomeWaitsForItsCommit()
+    {
+        var store = await OracleTestDatabase.CreateFreshStoreAsync();
+        var budget = Hard("live", limit: 100);
+        var slot = await LeaseSlotAsync(store);
+        await using var connection = await OpenAsync();
+        await using var transaction = (OracleTransaction)await connection.BeginTransactionAsync();
+        Assert.IsType<BudgetReserveResult.Reserved>(await store.ReserveAsync(Reservation(slot, 10, budget), T0, transaction));
+
+        var outcome = Task.Run(async () => await store.ReportOutcomeAsync(slot.JobId, "w1", slot.Attempt, new JobOutcome.Success(), T0));
+        await OracleLockWaits.UntilBlockedByAsync(connection, outcome);
+        await transaction.CommitAsync();
+
+        Assert.Equal(OutcomeResult.Applied, await outcome.WaitAsync(NoWait));
+        Assert.Equal(1, await store.ReclaimAsync(T0, 32));
+        var row = Assert.Single(await store.GetBudgetsAsync([budget.BudgetKey]));
+        Assert.Equal((10L, 0L), (row.Consumed, row.Reserved));
+    }
+
+    // A lift holds the epoch row and waits for its control row, and a cancel mark while the control is active holds
+    // the control row and waits for the segment row. A reserve that funds a decision takes the epoch before the
+    // segment row, so it never holds the segment row while it waits for the epoch, and all three finish. The reserve
+    // pauses after its first locks, so the mark and the lift queue behind it before it goes on.
+    [Fact]
+    public async Task AFundedReserve_TakesTheEpochBeforeTheSegmentRow_SoAMarkAndALiftInFlightDoNotDeadlockWithIt()
+    {
+        await OracleTestDatabase.CreateFreshStoreAsync();
+        var (paused, resume) = (NewSignal(), NewSignal());
+        var store = new OracleJobStore(new OracleStoreOptions
+        {
+            ConnectionString = OracleTestDatabase.ConnectionString,
+            FaultHook = async (name, _) =>
+            {
+                if (name == "budget-reserve" && paused.TrySetResult())
+                {
+                    await resume.Task;
+                }
+            },
+        });
+        var control = new NewControl
+        {
+            ControlId = Guid.NewGuid(),
+            ScopeKind = ControlScopeKind.Attribute,
+            ScopeKey = "tenant",
+            ScopeValue = "acme",
+            Verb = ControlVerb.Cancel,
+            Actor = "alice",
+            Reason = "incident",
+        };
+        Assert.Equal(ControlApplyResult.Applied, await store.ApplyControlAsync(control, null, T0));
+        var segment = Guid.NewGuid();
+        var slot = await LeaseRunSlotAsync(store, segment);
+        var funded = Reservation(slot, 10, Hard("funded", limit: 100)) with
+        {
+            Decision = new GovernanceRecord
+            {
+                RecordId = GovernanceRecordIds.Derive(slot.JobId, GovernanceRecordKind.EffectDecision, slot.Attempt),
+                Kind = GovernanceRecordKind.EffectDecision,
+                RunId = segment,
+                ExecutionId = slot.JobId,
+                Attempt = slot.Attempt,
+                ActionId = slot.JobId,
+                Decision = GovernanceDecision.Allow,
+                ControlEpoch = await store.ReadControlEpochAsync(),
+            },
+        };
+        await using var connection = await OpenAsync();
+        await using var transaction = (OracleTransaction)await connection.BeginTransactionAsync();
+
+        var reserve = Task.Run(async () => await store.ReserveAsync(funded, T0, transaction));
+        await paused.Task.WaitAsync(NoWait);
+        var mark = Task.Run(async () => await store.MarkWorkflowCancelledWhileActiveAsync(control.ControlId, segment, T0));
+        await OracleLockWaits.UntilBlockedByAsync(connection, mark);
+        var lift = Task.Run(async () => await store.LiftControlAsync(control.ControlId, "bob", null, T0));
+        await OracleLockWaits.UntilQueuedBehindAsync(connection, mark, lift);
+        resume.SetResult();
+
+        var reserved = await reserve.WaitAsync(NoWait);
+        await transaction.CommitAsync();
+        var (marked, lifted) = (await mark.WaitAsync(NoWait), await lift.WaitAsync(NoWait));
+        Assert.IsType<BudgetReserveResult.Reserved>(reserved);
+        Assert.Equal((ControlCancelResult.Cancelled, ControlLiftResult.Lifted), (marked, lifted));
+    }
+
+    [Fact]
+    public async Task ARunStart_SetsTheTermsOfABudgetItsRunAlreadyOwns_AndLeavesABudgetItDoesNotOwn()
+    {
+        var store = await OracleTestDatabase.CreateFreshStoreAsync();
+        var run = Guid.NewGuid();
+        var (owned, otherOwner, otherUnit) = (Hard($"run:{run:N}", 10, run), Hard("start-other-owner", 10, Guid.NewGuid()), Hard("start-other-unit", 10, run));
+        await using (var connection = await OpenAsync())
+        {
+            await using var seed = new OracleCommand(
+                """
+                INSERT INTO backwave.agent_budgets (budget_key, budget_mode, unit, limit_value, consumed, workflow_id)
+                SELECT :owned, 0, 'tokens', 10, 3, :run FROM dual
+                UNION ALL SELECT :otherOwner, 0, 'tokens', 10, 3, :other FROM dual
+                UNION ALL SELECT :otherUnit, 0, 'calls', 10, 3, :run FROM dual
+                """,
+                connection) { BindByName = true };
+            seed.Parameters.Add(new OracleParameter("owned", owned.BudgetKey));
+            seed.Parameters.Add(new OracleParameter("otherOwner", otherOwner.BudgetKey));
+            seed.Parameters.Add(new OracleParameter("otherUnit", otherUnit.BudgetKey));
+            seed.Parameters.Add(new OracleParameter("run", OracleDbType.Raw) { Value = run.ToByteArray() });
+            seed.Parameters.Add(new OracleParameter("other", OracleDbType.Raw) { Value = otherOwner.WorkflowId!.Value.ToByteArray() });
+            await seed.ExecuteNonQueryAsync();
+        }
+        NewBudget Soft(NewBudget budget) => budget with { Mode = BudgetMode.Soft, Limit = 20, WorkflowId = run };
+
+        Assert.Equal(WorkflowEnqueueResult.Ok, await store.StartRunAsync(
+            new WorkflowDefinition { WorkflowId = run, Members = [Job("budget-start")] },
+            T0, new byte[StateBlobAddress.Length], "state"u8.ToArray(), [], [Soft(owned), Soft(otherOwner), Soft(otherUnit)]));
+
+        var rows = (await store.GetBudgetsAsync([owned.BudgetKey, otherOwner.BudgetKey, otherUnit.BudgetKey]))
+            .ToDictionary(b => b.BudgetKey, b => (b.Mode, b.Limit, b.Consumed));
+        Assert.Equal((BudgetMode.Soft, (long?)20, 3L), rows[owned.BudgetKey]);
+        Assert.Equal((BudgetMode.Hard, (long?)10, 3L), rows[otherOwner.BudgetKey]);
+        Assert.Equal((BudgetMode.Hard, (long?)10, 3L), rows[otherUnit.BudgetKey]);
+    }
+
+    private static NewBudget Hard(string key, long limit, Guid? workflowId = null)
+        => new() { BudgetKey = key, Mode = BudgetMode.Hard, Unit = "tokens", Limit = limit, WorkflowId = workflowId };
+
+    private static BudgetReservation Reservation(JobRecord slot, long bound, params NewBudget[] lines) => new()
+    {
+        ReservationId = Guid.NewGuid(),
+        WorkflowId = slot.WorkflowId ?? slot.JobId,
+        JobId = slot.JobId,
+        Attempt = slot.Attempt,
+        Bound = bound,
+        Lines = lines,
+    };
+
+    private static async Task<JobRecord> LeaseSlotAsync(OracleJobStore store)
+    {
+        var job = Job($"budget-{Guid.NewGuid():N}");
+        Assert.Equal(EnqueueResult.Ok, await store.EnqueueAsync(job, T0));
+        return Assert.Single(await store.ClaimAsync(new ClaimRequest("w1", [job.Queue], 1, Lease, T0)));
+    }
+
+    private static async Task<JobRecord> LeaseRunSlotAsync(OracleJobStore store, Guid run)
+    {
+        var member = Job($"budget-{run:N}");
+        Assert.Equal(WorkflowEnqueueResult.Ok, await store.EnqueueWorkflowAsync(new WorkflowDefinition { WorkflowId = run, Members = [member] }, T0));
+        return Assert.Single(await store.ClaimAsync(new ClaimRequest("w1", [member.Queue], 1, Lease, T0)));
+    }
+
+    private static NewJob Job(string queue) => new(Guid.NewGuid(), "budget-probe", "{}"u8.ToArray(), queue, T0);
+
+    private static TaskCompletionSource NewSignal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    private static async Task<OracleConnection> OpenAsync()
+    {
+        var connection = new OracleConnection(OracleTestDatabase.ConnectionString);
+        await connection.OpenAsync();
+        return connection;
+    }
+}

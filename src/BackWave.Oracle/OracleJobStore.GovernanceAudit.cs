@@ -23,6 +23,9 @@ public sealed partial class OracleJobStore : IGovernanceAuditStore
     // store's guard and fail the insert with ORA-12899.
     private const int GovernanceTextColumnLength = 1000;
 
+    // The control epoch's lock for a decision, held to the commit (see RecordDecisionCoreAsync).
+    private const string EpochShareLock = "LOCK TABLE backwave.agent_control_epoch IN SHARE MODE;";
+
     private static readonly CommitHorizonLog AuditHorizon = new(
         "agent_audit_horizon", "SELECT COALESCE(MAX(sequence), 0) FROM backwave.agent_audit", "agent_audit_epoch_free");
 
@@ -88,45 +91,78 @@ public sealed partial class OracleJobStore : IGovernanceAuditStore
 
     // Every lock here is held to the commit. Oracle has no shared row lock, so the epoch table's SHARE lock stands
     // in for FOR SHARE of its row: decisions share it, the UPDATE of an apply or a lift waits for every open
-    // decision, and a decision waits for an apply or a lift in flight and then reads the epoch it moved to. The
-    // job row is locked FOR UPDATE with the live predicates at the locking level, so a lease change that commits
-    // while this waits makes Oracle re-read the row and find the attempt not live, and none commits after the
-    // check. The approval row is inserted, or locked when another decision has it, so of two transactions that
-    // name one approval for two actions only one can commit.
+    // decision, and a decision waits for an apply or a lift in flight and then reads the epoch it moved to.
     private async ValueTask<GovernanceWriteResult> RecordDecisionCoreAsync(
         OracleConnection connection, OracleTransaction transaction, GovernanceRecord decision, DateTimeOffset now,
         CancellationToken cancellationToken)
     {
+        var live = await LockLiveAttemptAsync(
+            connection, transaction, EpochShareLock, [], decision.ExecutionId!.Value, decision.Attempt!.Value, now, cancellationToken)
+            .ConfigureAwait(false);
+        return live
+            ? await DecideUnderLocksAsync(connection, transaction, decision, now, cancellationToken).ConfigureAwait(false)
+            : GovernanceWriteResult.AttemptNotLive;
+    }
+
+    // Runs `locksFirst`, PL/SQL that takes the locks the caller's order puts before the job row, and then locks the
+    // job row FOR UPDATE with the live predicates at the locking level, so a lease change that commits while this
+    // waits makes Oracle re-read the row and find the attempt not live, and none commits after the check. Both hold
+    // to the commit. Returns whether the attempt is live.
+    private async ValueTask<bool> LockLiveAttemptAsync(
+        OracleConnection connection, OracleTransaction transaction, string locksFirst, OracleParameter[] parameters, Guid jobId,
+        int attempt, DateTimeOffset now, CancellationToken cancellationToken)
+    {
         var live = OutLong("live");
+        await using var command = Cmd(
+            $"""
+            DECLARE
+                present NUMBER;
+            BEGIN
+                {locksFirst}
+                BEGIN
+                    SELECT 1 INTO present FROM backwave.jobs
+                    WHERE job_id = :jobId AND state = 2 AND attempt = :attempt AND lease_expiry > :leaseNow
+                    FOR UPDATE;
+                    :live := 1;
+                EXCEPTION
+                    WHEN NO_DATA_FOUND THEN
+                        :live := 0;
+                END;
+            END;
+            """,
+            connection, transaction);
+        command.Parameters.AddRange(parameters);
+        command.Parameters.Add(Raw("jobId", jobId));
+        command.Parameters.Add(Int("attempt", attempt));
+        command.Parameters.Add(Tstz("leaseNow", now));
+        command.Parameters.Add(live);
+        await command.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
+        return ((OracleDecimal)live.Value).ToInt64() == 1;
+    }
+
+    // The rest of a decision, under the epoch table's SHARE lock and the job row of its live attempt. The approval
+    // row is inserted, or locked when another decision has it, so of two transactions that name one approval for
+    // two actions only one can commit.
+    private async ValueTask<GovernanceWriteResult> DecideUnderLocksAsync(
+        OracleConnection connection, OracleTransaction transaction, GovernanceRecord decision, DateTimeOffset now,
+        CancellationToken cancellationToken)
+    {
         var recorded = OutLong("recorded");
         var epochMoved = OutLong("epochMoved");
         var approvalUsed = OutLong("approvalUsed");
         await using (var facts = Cmd(
             """
             DECLARE
-                present       NUMBER;
-                is_live       NUMBER := 0;
                 is_stored     NUMBER;
                 current_epoch NUMBER;
                 held          RAW(16);
             BEGIN
-                LOCK TABLE backwave.agent_control_epoch IN SHARE MODE;
-                BEGIN
-                    SELECT 1 INTO present FROM backwave.jobs
-                    WHERE job_id = :executionId AND state = 2 AND attempt = :attempt AND lease_expiry > :leaseNow
-                    FOR UPDATE;
-                    is_live := 1;
-                EXCEPTION
-                    WHEN NO_DATA_FOUND THEN
-                        NULL;
-                END;
                 SELECT COUNT(*) INTO is_stored FROM backwave.agent_audit WHERE record_id = :recordId;
                 SELECT epoch INTO current_epoch FROM backwave.agent_control_epoch WHERE id = 1;
-                :live := is_live;
                 :recorded := is_stored;
                 :epochMoved := CASE WHEN current_epoch = :controlEpoch THEN 0 ELSE 1 END;
                 :approvalUsed := 0;
-                IF :approvalId IS NOT NULL AND is_live = 1 AND is_stored = 0 AND current_epoch = :controlEpoch THEN
+                IF :approvalId IS NOT NULL AND is_stored = 0 AND current_epoch = :controlEpoch THEN
                     LOOP
                         BEGIN
                             SELECT action_id INTO held FROM backwave.agent_audit_approvals
@@ -154,32 +190,28 @@ public sealed partial class OracleJobStore : IGovernanceAuditStore
             """,
             connection, transaction))
         {
-            facts.Parameters.Add(Raw("executionId", decision.ExecutionId!.Value));
-            facts.Parameters.Add(Int("attempt", decision.Attempt!.Value));
-            facts.Parameters.Add(Tstz("leaseNow", now));
             facts.Parameters.Add(Raw("recordId", decision.RecordId));
             facts.Parameters.Add(Long("controlEpoch", decision.ControlEpoch!.Value));
             facts.Parameters.Add(RawN("approvalId", decision.ApprovalId));
             facts.Parameters.Add(RawN("actionId", decision.ActionId));
-            facts.Parameters.AddRange(new[] { live, recorded, epochMoved, approvalUsed });
+            facts.Parameters.AddRange(new[] { recorded, epochMoved, approvalUsed });
             await facts.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
         }
-        var (isLive, isRecorded, moved, used) = (Flag(live), Flag(recorded), Flag(epochMoved), Flag(approvalUsed));
-        if (Decided(isLive, isRecorded, moved, used, inserted: true) is var refused and not GovernanceWriteResult.Recorded)
+        var (isRecorded, moved, used) = (Flag(recorded), Flag(epochMoved), Flag(approvalUsed));
+        if (Decided(isRecorded, moved, used, inserted: true) is var refused and not GovernanceWriteResult.Recorded)
         {
             return refused;
         }
         var inserted = await InsertGovernanceRecordsAsync(connection, transaction, [decision], now, cancellationToken).ConfigureAwait(false);
-        return Decided(isLive, isRecorded, moved, used, inserted.Count == 1);
+        return Decided(isRecorded, moved, used, inserted.Count == 1);
 
         static bool Flag(OracleParameter parameter) => ((OracleDecimal)parameter.Value).ToInt64() > 0;
     }
 
-    // The first result that applies, in the order the contract checks them. A record id that a concurrent write
-    // took after the checks read the trail is a repeat too.
-    private static GovernanceWriteResult Decided(bool live, bool recorded, bool epochMoved, bool approvalUsed, bool inserted)
-        => !live ? GovernanceWriteResult.AttemptNotLive
-            : recorded ? GovernanceWriteResult.AlreadyRecorded
+    // The first result that applies to a live attempt, in the order the contract checks them. A record id that a
+    // concurrent write took after the checks read the trail is a repeat too.
+    private static GovernanceWriteResult Decided(bool recorded, bool epochMoved, bool approvalUsed, bool inserted)
+        => recorded ? GovernanceWriteResult.AlreadyRecorded
             : epochMoved ? GovernanceWriteResult.EpochMoved
             : approvalUsed ? GovernanceWriteResult.ApprovalUsed
             : inserted ? GovernanceWriteResult.Recorded
