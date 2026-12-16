@@ -515,6 +515,68 @@ public abstract partial class ConformanceSuite
     }
 
     /// <summary>
+    /// Certifies what goes with a job outside any workflow, which reserves under its own job id. Its budgets and
+    /// reservations stay while the job does, also when the purge of another run deletes that run's budgets. Once
+    /// the job is purged, a sweep charges each of its reservations still reserved at its bound, as the reclaim
+    /// would, and deletes its reservations and the budgets that name the job, which are then NotFound. A purged
+    /// job that left only reserved reservations and no budget of its own waits for the reclaim, and its reclaimed
+    /// reservations go with a later sweep.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_20_Budgets_AJobOutsideAnyWorkflow_KeepsItsBudgetsAndReservationsUntilItsPurge()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesBudgets(store, out var budgets))
+        {
+            return;
+        }
+        var slot = await LeaseSlotAsync(store, T0);
+        var lone = await LeaseSlotAsync(store, T0);
+        Assert.Null(slot.WorkflowId);
+        var own = Budget($"job:{slot.JobId:N}", workflowId: slot.JobId);
+        var shared = Budget("definition:standalone-agent");
+        var spent = Reservation(slot, 10, own, shared);
+        var open = Reservation(slot, 5, own, shared);
+        var loneOpen = Reservation(lone, 3, shared);
+        Assert.IsType<BudgetReserveResult.Reserved>(await budgets.ReserveAsync(spent, T0));
+        Assert.Equal(BudgetCloseResult.Closed, await budgets.SettleAsync(spent.ReservationId, 4));
+        Assert.IsType<BudgetReserveResult.Reserved>(await budgets.ReserveAsync(open, T0));
+        Assert.IsType<BudgetReserveResult.Reserved>(await budgets.ReserveAsync(loneOpen, T0));
+        var run = Guid.NewGuid();
+        var runSlot = await LeaseRunSlotAsync(store, run, T0);
+        await store.ReportOutcomeAsync(runSlot.JobId, "w1", runSlot.Attempt, new JobOutcome.Success(), T0);
+        await PurgeAllAsync(store);
+
+        Assert.Null(await store.GetWorkflowAsync(run));
+        Assert.NotNull(await store.GetJobAsync(slot.JobId));
+        Assert.Equal((4L, 5L), await SpendAsync(budgets, own));
+        Assert.Equal((4L, 8L), await SpendAsync(budgets, shared));
+
+        await store.ReportOutcomeAsync(slot.JobId, "w1", slot.Attempt, new JobOutcome.Success(), T0);
+        await store.ReportOutcomeAsync(lone.JobId, "w1", lone.Attempt, new JobOutcome.Success(), T0);
+        await PurgeAllAsync(store);
+
+        Assert.Null(await store.GetJobAsync(slot.JobId));
+        Assert.Empty(await budgets.GetBudgetsAsync([own.BudgetKey]));
+        Assert.Equal((9L, 3L), await SpendAsync(budgets, shared));
+        Assert.Equal(BudgetCloseResult.NotFound, await budgets.SettleAsync(open.ReservationId, 1));
+        Assert.Equal(BudgetCloseResult.NotFound, await budgets.SettleAsync(spent.ReservationId, 1));
+
+        Assert.Equal(1, await budgets.ReclaimAsync(T0.AddDays(2), 32));
+        Assert.Equal((12L, 0L), await SpendAsync(budgets, shared));
+        await PurgeAllAsync(store);
+        Assert.Equal(BudgetCloseResult.NotFound, await budgets.SettleAsync(loneOpen.ReservationId, 1));
+        Assert.Equal((12L, 0L), await SpendAsync(budgets, shared));
+
+        static async Task PurgeAllAsync(IJobStore store)
+        {
+            while (await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0.AddDays(1), maxJobs: 500) > 0)
+            {
+            }
+        }
+    }
+
+    /// <summary>
     /// Certifies the decision a reservation funds. A Reserved reservation records its Allow effect decision in
     /// the same step, and a second reservation with that decision is AlreadyReserved and reserves nothing. A
     /// reservation that is Denied, or EpochMoved because a control moved the epoch since the decision, writes
