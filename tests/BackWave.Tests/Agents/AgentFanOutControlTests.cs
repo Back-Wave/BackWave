@@ -448,16 +448,41 @@ public sealed class AgentFanOutControlTests
         }
     }
 
-    [Fact]
-    public async Task AnExecutionControlOfAnIdListedBeforeTheForkCommits_ThatNamesNoRun_IsRefused_AndStoresNothing()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AnExecutionControlOfAnIdListedBeforeTheForkCommits_ThatNamesNoRunThatExists_IsRefused_AndStoresNothing(bool namesARun)
     {
         var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
         var (_, join) = await ListBeforeTheForkCommitsAsync(host);
+        var request = Control(ControlVerb.Cancel, AgentControlScope.Execution(join)) with { RunId = namesARun ? Guid.NewGuid() : null };
 
-        await Assert.ThrowsAsync<ArgumentException>(async () => await host.Operator.ApplyControlAsync(Control(ControlVerb.Cancel, AgentControlScope.Execution(join))));
+        await Assert.ThrowsAsync<ArgumentException>(async () => await host.Operator.ApplyControlAsync(request));
 
         Assert.Empty(await host.Operator.ListControlsAsync());
         Assert.Equal(0, await host.Harness.Store.ReadControlEpochAsync());
+    }
+
+    [Theory]
+    [InlineData(ControlVerb.Drain, "web")]
+    [InlineData(ControlVerb.Cancel, null)]
+    [InlineData(ControlVerb.Disable, "web")]
+    [InlineData(ControlVerb.Quarantine, null)]
+    public async Task AnExecutionControlOfAnIdListedBeforeTheForkCommits_ThatNamesAnotherRun_ActsOnNeitherRun(ControlVerb verb, string? branch)
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var listing = await host.Agents.StartAsync<SurveyAgent, SurveyState>(new SurveyState("", []));
+        var plan = await host.RunAttemptWithoutOutcomeAsync("w1");
+        await host.Harness.Store.ReportOutcomeAsync(plan.Job.JobId, plan.WorkerId, plan.Job.Attempt, new JobOutcome.Success(), host.Harness.Now, output: plan.Output);
+        var listed = (await host.Agents.GetRunAsync(listing))!.Pending.Single(p => p.Branch == branch).ExecutionId;
+        var other = await host.Agents.StartAsync<SurveyAgent, SurveyState>(new SurveyState("", []));
+
+        await host.Operator.ApplyControlAsync(Control(verb, AgentControlScope.Execution(listed)) with { RunId = other });
+        await host.DrainAsync();
+
+        Assert.Equal(AgentRunStatus.Completed, (await host.Agents.GetRunAsync(listing))!.Status);
+        Assert.Equal(AgentRunStatus.Completed, (await host.Agents.GetRunAsync(other))!.Status);
+        Assert.Equal(2, host.Log.Runs.Count(r => r.Node == "Merge"));
     }
 
     [Fact]

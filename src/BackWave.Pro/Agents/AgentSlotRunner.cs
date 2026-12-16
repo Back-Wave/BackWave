@@ -177,7 +177,7 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
                 return;
             }
             revoked = decision.Revoked;
-            drainsAfter = AgentControlRules.DrainsAfter(context.JobId, controls.Active);
+            drainsAfter = AgentControlRules.DrainsAfter(context.JobId, seed.RunId, controls.Active);
         }
         if (!releasesAgain)
         {

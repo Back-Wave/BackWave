@@ -126,10 +126,11 @@ public sealed record AgentControlRequest
     /// <summary>
     /// For a control at <see cref="AgentControlScope.Execution"/>, the run the execution belongs to, or null.
     /// Required when the execution has no job yet, such as a fan-out's branch or join that
-    /// <see cref="AgentRun.Pending"/> lists: the control then reaches the slot that the run creates later, a
-    /// quarantine holds the run's governance records, and the control is kept until the run is purged. When the
-    /// execution's job exists, null takes the run from the job, and a value must be that run. Must be null at every
-    /// other scope.
+    /// <see cref="AgentRun.Pending"/> lists. That run must exist. The control then reaches the slot that the run
+    /// creates later with the execution's id, a quarantine holds the run's governance records, and the control is
+    /// kept until the run is purged. A control acts only on the slots of the run it names, so one that names a run
+    /// other than the run that lists the execution acts on nothing. When the execution's job exists, null takes the
+    /// run from the job, and a value must be that run. Must be null at every other scope.
     /// </summary>
     public Guid? RunId { get; init; }
 
@@ -390,9 +391,18 @@ internal static class AgentControlRules
     public static bool DrainsAtJoin(SlotLineage named, SlotLineage slot)
         => AgentRuns.JoinOf(named) is { } join && AgentRuns.JoinWorkOf(slot) == join;
 
-    /// <summary>True when an active drain names <paramref name="execution"/>, so it runs and the run ends at the slot after it.</summary>
-    public static bool DrainsAfter(Guid execution, IEnumerable<ControlRow> active)
-        => active.Any(row => row.Verb == ControlVerb.Drain && IsExecutionOf(execution, row));
+    /// <summary>
+    /// True when an active drain names <paramref name="execution"/> of run <paramref name="runId"/>, so it runs and the
+    /// run ends at the slot after it.
+    /// </summary>
+    public static bool DrainsAfter(Guid execution, Guid runId, IEnumerable<ControlRow> active)
+        => active.Any(row => row.Verb == ControlVerb.Drain && ActsOnRun(row, runId) && IsExecutionOf(execution, row));
+
+    /// <summary>
+    /// False when execution row <paramref name="row"/> names a run other than <paramref name="runId"/>: an execution
+    /// control acts only on the run it names, also on a slot that the run creates after the apply.
+    /// </summary>
+    public static bool ActsOnRun(ControlRow row, Guid runId) => row.RunId is not { } named || named == runId;
 
     /// <summary>
     /// True when <paramref name="row"/> names the deciding slot itself. A drain lets that execution finish,
@@ -407,7 +417,7 @@ internal static class AgentControlRules
         _ => row.ScopeKey switch
         {
             ControlLevels.Execution => (row.ChildRunId is { } child && child == subject.Below)
-                || (Guid.TryParse(row.ScopeValue, out var execution)
+                || (ActsOnRun(row, subject.RunId) && Guid.TryParse(row.ScopeValue, out var execution)
                     && (subject.Executions.Contains(execution)
                         || (row.Verb == ControlVerb.Cancel && subject.Joins.Contains(execution))
                         || (row.Verb == ControlVerb.Drain && subject.Branches.Contains(execution))
