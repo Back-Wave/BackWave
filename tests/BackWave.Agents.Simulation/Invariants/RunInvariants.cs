@@ -52,7 +52,7 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
                 return new(InvariantId.NoSilentStuck, $"r{view.Index}", $"r{view.Index} is {run?.Status.ToString() ?? "gone"} {run?.Wait} with nothing left to run");
             }
         }
-        foreach (var view in snapshot.Runs.Where(view => record.CancelledWorkflows.Contains(view.RunId)))
+        foreach (var view in snapshot.Runs.Where(view => runs[view.Index]!.Segments.Any(record.CancelledWorkflows.Contains)))
         {
             var status = runs[view.Index]?.Status;
             var live = view.Slots.Values.FirstOrDefault(slot => !slot.Job.State.IsTerminal());
