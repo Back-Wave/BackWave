@@ -42,7 +42,8 @@ public sealed class SqliteConformanceTests(ITestOutputHelper output) : Conforman
         | ConformanceCapabilities.AgentControls
         | ConformanceCapabilities.GovernanceAudit
         | ConformanceCapabilities.SerializedWriters
-        | ConformanceCapabilities.Budgets;
+        | ConformanceCapabilities.Budgets
+        | ConformanceCapabilities.RunContinuation;
 
     /// <summary>Migrate the file once up front, so a §5.1 caller transaction never races first-use migration.</summary>
     public async Task InitializeAsync()
