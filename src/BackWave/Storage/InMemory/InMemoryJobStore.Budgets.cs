@@ -215,6 +215,16 @@ public sealed partial class InMemoryJobStore : IBudgetStore
 
     private void RemoveBudgetsLocked(Guid workflowId) => _ledger.RemoveWorkflow(workflowId);
 
+    // A job outside any workflow reserves under its own id, so an owner goes only once no workflow and no job has its
+    // id. An owner with only Reserved reservations waits for the reclaim, as in the SQL stores.
+    private void RemoveOrphanedBudgetsLocked()
+    {
+        foreach (var owner in _ledger.Owners().Where(id => !_workflows.ContainsKey(id) && !_jobs.ContainsKey(id)).ToList())
+        {
+            _ledger.RemoveWorkflow(owner);
+        }
+    }
+
     /// <summary>Creates a started run's own budgets. The caller must hold the gate.</summary>
     private void CreateRunBudgetsLocked(IEnumerable<NewBudget> budgets)
     {
@@ -256,6 +266,12 @@ public sealed partial class InMemoryJobStore : IBudgetStore
         }
 
         public BudgetLedger Clone() => new(new SortedDictionary<string, BudgetEntry>(_budgets, StringComparer.Ordinal), new(_reservations), _sequence);
+
+        /// <summary>The ids that a run-scoped budget or a closed reservation names.</summary>
+        public IEnumerable<Guid> Owners()
+            => _budgets.Values.Select(b => b.Terms.WorkflowId).OfType<Guid>()
+                .Concat(_reservations.Values.Where(r => r.State != ReservationState.Reserved).Select(r => r.Reservation.WorkflowId))
+                .Distinct();
 
         /// <summary>The reserved reservations, oldest first.</summary>
         public IEnumerable<BudgetReservation> Reserved()
