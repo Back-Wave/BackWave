@@ -1,14 +1,9 @@
+using BackWave.Pro.Agents;
 using BackWave.Storage;
 using Npgsql;
 
 namespace BackWave.Postgres.Tests;
 
-/// <summary>
-/// The Postgres agent controls beyond the Conformance clauses: concurrent applies of one id apply it once, a
-/// job the store rejects in a caller's transaction takes back the whole control write and leaves the
-/// transaction usable, the job of an apply or a lift sends its queue a wake-up hint with the commit, and a wake
-/// that meets a lift in flight waits for it.
-/// </summary>
 [Collection("postgres")]
 public sealed class PostgresAgentControlsTests
 {
@@ -87,6 +82,67 @@ public sealed class PostgresAgentControlsTests
         Assert.Equal(T0.AddDays(30), (await store.GetJobAsync(waiting.JobId))!.DueTime);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ACancelThatMeetsALiftInFlight_WaitsForTheLift_AndThenCancelsNothing(bool ofTheWorkflow)
+    {
+        await using var store = await PostgresTestDatabase.CreateFreshStoreAsync();
+        var cancel = Control() with { Verb = ControlVerb.Cancel };
+        Assert.Equal(ControlApplyResult.Applied, await store.ApplyControlAsync(cancel, null, T0));
+        var workflowId = Guid.NewGuid();
+        var waiting = Job("default") with { DueTime = T0.AddDays(30) };
+        Assert.Equal(WorkflowEnqueueResult.Ok, await store.EnqueueWorkflowAsync(new WorkflowDefinition { WorkflowId = workflowId, Members = [waiting] }, T0));
+        await using var connection = await OpenAsync();
+        await using var transaction = await connection.BeginTransactionAsync();
+        Assert.Equal(ControlLiftResult.Lifted, await store.LiftControlAsync(cancel.ControlId, "bob", null, T0.AddSeconds(1), transaction));
+
+        var cancelled = ofTheWorkflow
+            ? store.MarkWorkflowCancelledWhileActiveAsync(cancel.ControlId, workflowId, T0.AddSeconds(2)).AsTask()
+            : store.CancelJobWhileActiveAsync(cancel.ControlId, waiting.JobId, "sweeper", T0.AddSeconds(2)).AsTask();
+        Assert.NotSame(cancelled, await Task.WhenAny(cancelled, Task.Delay(TimeSpan.FromMilliseconds(500))));
+        await transaction.CommitAsync();
+
+        Assert.Equal(ControlCancelResult.ControlEnded, await cancelled);
+        Assert.Equal(JobState.Scheduled, (await store.GetJobAsync(waiting.JobId))!.State);
+        Assert.Empty(await store.ListAuditRecordsAsync(waiting.JobId.ToString()));
+        Assert.Equal(
+            WorkflowEnqueueResult.Ok,
+            await store.EnqueueWorkflowAsync(new WorkflowDefinition { WorkflowId = workflowId, Members = [Job("default")], IsAppend = true }, T0.AddSeconds(3)));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ACancelSweepThatPausesAcrossTheLift_CancelsNothingAfterIt_AndTheRunGoesOn(bool ofTheExecution)
+    {
+        var host = await PostgresAgentHost.StartAsync(applicationName: "cancel-sweep-lift");
+        var runId = await host.Agents.StartAsync<PostgresSleeperAgent, NapState>(new NapState("start"));
+        await host.AdvanceAsync(TimeSpan.Zero);
+        var delay = (await host.Agents.GetRunAsync(runId))!.Wait!;
+        var waiting = Assert.Single((await host.Store.GetWorkflowAsync(runId))!.Members, slot => !slot.State.IsTerminal());
+        var cancel = await host.Operator.ApplyControlAsync(new AgentControlRequest
+        {
+            Verb = ControlVerb.Cancel,
+            Scope = ofTheExecution ? AgentControlScope.Execution(waiting.JobId) : AgentControlScope.Run(runId),
+            Actor = "alice",
+            Reason = "incident",
+        });
+        await using var connection = await OpenAsync();
+        await using var pause = await HoldSweepAtRunIndexAsync(connection);
+
+        var sweep = Task.Run(host.RunOneAsync);
+        await PostgresTestDatabase.WaitForLockWaitAsync("cancel-sweep-lift");
+        Assert.Equal(ControlLiftResult.Lifted, await host.Operator.LiftControlAsync(cancel.ControlId, "bob").AsTask().WaitAsync(TimeSpan.FromSeconds(10)));
+        await pause.RollbackAsync();
+        await sweep.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(AgentRunStatus.Waiting, (await host.Agents.GetRunAsync(runId))!.Status);
+        await host.AdvanceToAsync(delay.Until!.Value);
+        Assert.Equal(AgentRunStatus.Completed, (await host.Agents.GetRunAsync(runId))!.Status);
+        Assert.Equal(["Sleep", "Wake"], host.Log.Nodes);
+    }
+
     private static NewControl Control() => new()
     {
         ControlId = Guid.NewGuid(),
@@ -102,6 +158,14 @@ public sealed class PostgresAgentControlsTests
 
     private static IReadOnlyList<string> For(IReadOnlyList<string> hints, string queue)
         => hints.Where(hint => hint == queue).ToArray();
+
+    private static async Task<NpgsqlTransaction> HoldSweepAtRunIndexAsync(NpgsqlConnection connection)
+    {
+        var hold = await connection.BeginTransactionAsync();
+        await using var command = new NpgsqlCommand("LOCK TABLE backwave.agent_run_attributes IN ACCESS EXCLUSIVE MODE", connection, hold);
+        await command.ExecuteNonQueryAsync();
+        return hold;
+    }
 
     private static async Task<NpgsqlConnection> OpenAsync()
     {

@@ -108,13 +108,21 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
                         .ToList();
                     foreach (var (slot, _) in standing.Where(s => !s.Member.State.IsTerminal()))
                     {
-                        await store.CancelJobAsync(slot.JobId, control.Actor, clock.GetUtcNow(), cancellationToken).ConfigureAwait(false);
+                        if (await ((IAgentControlStore)store).CancelJobWhileActiveAsync(ControlId, slot.JobId, control.Actor, clock.GetUtcNow(), cancellationToken)
+                                .ConfigureAwait(false) == ControlCancelResult.ControlEnded)
+                        {
+                            return;
+                        }
                     }
                     var started = standing.Select(s => ChildReports.ChildRunId(s.Lineage.Original));
                     foreach (var child in await ExistingChildrenAsync(store, control.ChildRunId is { } awaited ? started.Append(awaited) : started, cancellationToken)
                                  .ConfigureAwait(false))
                     {
-                        await CancelWithDescendantsAsync(@operator, catalog, logger, child, control.Actor, cancellationToken).ConfigureAwait(false);
+                        if (await CancelWithDescendantsAsync(@operator, catalog, logger, child, control.Actor, cancellationToken).ConfigureAwait(false)
+                            == ControlCancelResult.ControlEnded)
+                        {
+                            return;
+                        }
                     }
                 }
             }
@@ -139,9 +147,11 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
                     else
                     {
                         var run = await RunSegments.RunOfAsync(store, segment, cancellationToken).ConfigureAwait(false) ?? segment;
-                        if (cancelled.Add(run))
+                        if (cancelled.Add(run)
+                            && await CancelWithDescendantsAsync(@operator, catalog, logger, run, control.Actor, cancellationToken).ConfigureAwait(false)
+                                == ControlCancelResult.ControlEnded)
                         {
-                            await CancelWithDescendantsAsync(@operator, catalog, logger, run, control.Actor, cancellationToken).ConfigureAwait(false);
+                            return;
                         }
                     }
                 }
@@ -161,24 +171,21 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
 
     /// <summary>
     /// Cancels every segment of <paramref name="run"/> and every child run below it, which the run index finds by
-    /// the run's id under <c>$ancestor</c>, then reports the run's end to the run above it, when it is a child run. A
-    /// report that fails is logged and left to the child's watch, so the sweep goes on to the next run.
+    /// the run's id under <c>$ancestor</c>, up to the first that finds the cancel lifted. Then it reports the run's
+    /// end to the run above it, when it is a child run that ended. A report that fails is logged and left to the
+    /// child's watch, so the sweep goes on to the next run.
     /// </summary>
-    private static async ValueTask CancelWithDescendantsAsync(
+    private async ValueTask<ControlCancelResult> CancelWithDescendantsAsync(
         BackWaveOperator @operator, AgentCatalog catalog, ILogger logger, Guid run, string actor, CancellationToken cancellationToken)
     {
-        foreach (var segment in await RunSegments.OfAsync(@operator.Store, run, cancellationToken).ConfigureAwait(false))
-        {
-            await @operator.CancelWorkflowMembersAsync(segment, actor, null, cancellationToken).ConfigureAwait(false);
-        }
+        var segments = await RunSegments.OfAsync(@operator.Store, run, cancellationToken).ConfigureAwait(false);
+        var result = await CancelWhileActiveAsync(@operator, segments, actor, cancellationToken).ConfigureAwait(false);
         Guid? after = null;
-        while (await ((IRunIndexStore)@operator.Store).FindRunsAsync(ReservedKeys.Ancestor, run.ToString("D"), after, PageSize, cancellationToken)
+        while (result != ControlCancelResult.ControlEnded
+               && await ((IRunIndexStore)@operator.Store).FindRunsAsync(ReservedKeys.Ancestor, run.ToString("D"), after, PageSize, cancellationToken)
                    .ConfigureAwait(false) is { Count: > 0 } page)
         {
-            foreach (var descendant in page)
-            {
-                await @operator.CancelWorkflowMembersAsync(descendant, actor, null, cancellationToken).ConfigureAwait(false);
-            }
+            result = await CancelWhileActiveAsync(@operator, page, actor, cancellationToken).ConfigureAwait(false);
             after = page[^1];
         }
         try
@@ -189,6 +196,21 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
         {
             AgentLog.ChildReportFailed(logger, exception, run);
         }
+        return result;
+    }
+
+    private async ValueTask<ControlCancelResult> CancelWhileActiveAsync(
+        BackWaveOperator @operator, IEnumerable<Guid> workflows, string actor, CancellationToken cancellationToken)
+    {
+        foreach (var workflow in workflows)
+        {
+            if (await @operator.MarkWhileActiveThenCancelAsync(ControlId, workflow, actor, cancellationToken).ConfigureAwait(false)
+                == ControlCancelResult.ControlEnded)
+            {
+                return ControlCancelResult.ControlEnded;
+            }
+        }
+        return ControlCancelResult.Cancelled;
     }
 
     /// <summary>The runs of <paramref name="candidates"/> that have a segment the run index finds.</summary>

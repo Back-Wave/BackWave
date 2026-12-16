@@ -542,6 +542,14 @@ public sealed class GovernanceAuditConformanceGateTests
             Guid controlId, Guid jobId, string actor, DateTimeOffset now, CancellationToken cancellationToken = default)
             => memory.WakeWhileActiveAsync(controlId, jobId, actor, now, cancellationToken);
 
+        public ValueTask<ControlCancelResult> MarkWorkflowCancelledWhileActiveAsync(
+            Guid controlId, Guid workflowId, DateTimeOffset now, CancellationToken cancellationToken = default)
+            => memory.MarkWorkflowCancelledWhileActiveAsync(controlId, workflowId, now, cancellationToken);
+
+        public ValueTask<ControlCancelResult> CancelJobWhileActiveAsync(
+            Guid controlId, Guid jobId, string actor, DateTimeOffset now, CancellationToken cancellationToken = default)
+            => memory.CancelJobWhileActiveAsync(controlId, jobId, actor, now, cancellationToken);
+
         public async ValueTask<int> DeleteOrphanedControlsAsync(CancellationToken cancellationToken = default)
         {
             var deleted = await memory.DeleteOrphanedControlsAsync(cancellationToken);

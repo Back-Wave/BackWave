@@ -34,7 +34,10 @@ public interface IAgentControlStore
     /// <param name="transaction">
     /// Optional. When supplied, the row, the epoch, and the job commit or roll back with the caller's
     /// transaction, and the result is provisional. A store whose <see cref="IJobStore.SupportsTransactionalEnqueue"/>
-    /// is <c>false</c> rejects a non-null transaction.
+    /// is <c>false</c> rejects a non-null transaction. Apply the control before the transaction writes to any job or
+    /// workflow. An apply or a lift after such a write can deadlock with a store write that checks the controls
+    /// before it locks that job or workflow, such as <see cref="CancelJobWhileActiveAsync"/>, and the database then
+    /// aborts one of them.
     /// </param>
     /// <param name="cancellationToken">Cancels the request.</param>
     /// <returns>
@@ -63,7 +66,10 @@ public interface IAgentControlStore
     /// <param name="actor">Who lifts it.</param>
     /// <param name="job">A job to enqueue with the lift, or null. Not enqueued when the result is not <see cref="ControlLiftResult.Lifted"/>.</param>
     /// <param name="now">The instant the row records as its lift time.</param>
-    /// <param name="transaction">Optional, as in <see cref="ApplyControlAsync"/>.</param>
+    /// <param name="transaction">
+    /// Optional, as in <see cref="ApplyControlAsync"/>, and in the same order: lift the control before the transaction
+    /// writes to any job or workflow.
+    /// </param>
     /// <param name="cancellationToken">Cancels the request.</param>
     /// <returns>
     /// <see cref="ControlLiftResult.Lifted"/>, or <see cref="ControlLiftResult.AlreadyLifted"/> or
@@ -97,6 +103,48 @@ public interface IAgentControlStore
     /// <see cref="ControlWakeResult.Woken"/> writes anything.
     /// </returns>
     ValueTask<ControlWakeResult> WakeWhileActiveAsync(
+        Guid controlId, Guid jobId, string actor, DateTimeOffset now, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Marks workflow <paramref name="workflowId"/> cancelled, as <see cref="IJobStore.MarkWorkflowCancelledAsync"/>
+    /// does, but only while control <paramref name="controlId"/> is active, in one transaction. A repeat keeps the
+    /// first instant. The check and the mark are one write against the lift: a lift that commits first leaves the
+    /// workflow as it is, and a lift that commits after the check takes effect after the mark. A store can make a
+    /// lift in flight wait for the check, or order the check first.
+    /// </summary>
+    /// <param name="controlId">The control the cancel serves.</param>
+    /// <param name="workflowId">The workflow to mark.</param>
+    /// <param name="now">The current instant, recorded as the cancel instant.</param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>
+    /// <see cref="ControlCancelResult.Cancelled"/> when the workflow exists and is now marked;
+    /// <see cref="ControlCancelResult.NotCancellable"/> when no workflow has the id; or
+    /// <see cref="ControlCancelResult.ControlEnded"/> when the control is lifted or has no row. Only
+    /// <see cref="ControlCancelResult.Cancelled"/> writes anything.
+    /// </returns>
+    ValueTask<ControlCancelResult> MarkWorkflowCancelledWhileActiveAsync(
+        Guid controlId, Guid workflowId, DateTimeOffset now, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Cancels job <paramref name="jobId"/>, as <see cref="IJobStore.CancelJobAsync"/> does, with the audit record
+    /// naming <paramref name="actor"/>, but only while control <paramref name="controlId"/> is active, in one
+    /// transaction. A Scheduled or AwaitingParent job ends Cancelled at once, and a leased job is asked to stop. The
+    /// check and the cancel are one write against the lift: a lift that commits first leaves the job as it is, and a
+    /// lift that commits after the check takes effect after the cancel. A store can make a lift in flight wait for the
+    /// check, or order the check first.
+    /// </summary>
+    /// <param name="controlId">The control the cancel serves.</param>
+    /// <param name="jobId">The job to cancel.</param>
+    /// <param name="actor">Who cancels it; recorded in the audit log.</param>
+    /// <param name="now">The current instant, used for the transition and audit timestamps.</param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>
+    /// <see cref="ControlCancelResult.Cancelled"/> when the job is now Cancelled or asked to stop;
+    /// <see cref="ControlCancelResult.NotCancellable"/> when the job is absent or terminal; or
+    /// <see cref="ControlCancelResult.ControlEnded"/> when the control is lifted or has no row. Only
+    /// <see cref="ControlCancelResult.Cancelled"/> writes anything.
+    /// </returns>
+    ValueTask<ControlCancelResult> CancelJobWhileActiveAsync(
         Guid controlId, Guid jobId, string actor, DateTimeOffset now, CancellationToken cancellationToken = default);
 
     /// <summary>Reads the epoch and every active control in one consistent read.</summary>
@@ -290,6 +338,22 @@ public enum ControlWakeResult
 
     /// <summary>The control was active, but the job is absent, leased, or terminal. Nothing changed.</summary>
     NotWaiting,
+
+    /// <summary>The control is lifted or has no row. Nothing changed.</summary>
+    ControlEnded,
+}
+
+/// <summary>
+/// What <see cref="IAgentControlStore.MarkWorkflowCancelledWhileActiveAsync"/> or
+/// <see cref="IAgentControlStore.CancelJobWhileActiveAsync"/> did.
+/// </summary>
+public enum ControlCancelResult
+{
+    /// <summary>The control was active, and the workflow is now marked, or the job is now Cancelled or asked to stop.</summary>
+    Cancelled,
+
+    /// <summary>The control was active, but the workflow is absent, or the job is absent or terminal. Nothing changed.</summary>
+    NotCancellable,
 
     /// <summary>The control is lifted or has no row. Nothing changed.</summary>
     ControlEnded,

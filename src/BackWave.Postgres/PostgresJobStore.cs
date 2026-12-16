@@ -1774,7 +1774,15 @@ public sealed partial class PostgresJobStore : IJobStore, IWakeUpHintSource, IAs
 
         await using var connection = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        var result = await CancelCoreAsync(connection, transaction, jobId, actor, now, cancellationToken).ConfigureAwait(false);
+        await transaction.CommitCountedAsync(cancellationToken).ConfigureAwait(false);
+        return result;
+    }
 
+    private async ValueTask<CancelResult> CancelCoreAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid jobId, string actor, DateTimeOffset now,
+        CancellationToken cancellationToken)
+    {
         int state, attempt;
         await using (var current = Cmd(
             "SELECT state, attempt FROM backwave.jobs WHERE job_id = @id FOR UPDATE", connection, transaction))
@@ -1807,7 +1815,6 @@ public sealed partial class PostgresJobStore : IJobStore, IWakeUpHintSource, IAs
                     .ConfigureAwait(false);
                 await AppendAuditAsync(connection, transaction, actor, OperatorAction.Cancel, jobId.ToString(), now, cancellationToken)
                     .ConfigureAwait(false);
-                await transaction.CommitCountedAsync(cancellationToken).ConfigureAwait(false);
                 return CancelResult.CancelledImmediately;
 
             case JobState.Leased:
@@ -1819,11 +1826,9 @@ public sealed partial class PostgresJobStore : IJobStore, IWakeUpHintSource, IAs
                 }
                 await AppendAuditAsync(connection, transaction, actor, OperatorAction.Cancel, jobId.ToString(), now, cancellationToken)
                     .ConfigureAwait(false);
-                await transaction.CommitCountedAsync(cancellationToken).ConfigureAwait(false);
                 return CancelResult.CancellationRequested;
 
             default:
-                await transaction.CommitCountedAsync(cancellationToken).ConfigureAwait(false);
                 return CancelResult.NotCancellable;
         }
     }

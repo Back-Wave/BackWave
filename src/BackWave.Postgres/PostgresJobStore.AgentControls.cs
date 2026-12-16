@@ -144,20 +144,66 @@ public sealed partial class PostgresJobStore : IAgentControlStore
         await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
         await using var connection = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-        // FOR SHARE conflicts with the lift's UPDATE of lifted_at: a lift that committed first fails the filter
-        // when the row is re-read, and a lift that starts meanwhile waits for this commit.
-        await using (var active = Cmd(
-            "SELECT 1 FROM backwave.agent_controls WHERE control_id = @controlId AND lifted_at IS NULL FOR SHARE", connection, transaction))
+        if (!await LockActiveControlAsync(connection, transaction, controlId, cancellationToken).ConfigureAwait(false))
         {
-            active.Parameters.AddWithValue("controlId", controlId);
-            if (await active.ExecuteScalarCountedAsync(cancellationToken).ConfigureAwait(false) is null)
-            {
-                return ControlWakeResult.ControlEnded;
-            }
+            return ControlWakeResult.ControlEnded;
         }
         var moved = await RescheduleCoreAsync(connection, transaction, jobId, now, actor, now, cancellationToken).ConfigureAwait(false);
         await transaction.CommitCountedAsync(cancellationToken).ConfigureAwait(false);
         return moved == RescheduleResult.Rescheduled ? ControlWakeResult.Woken : ControlWakeResult.NotWaiting;
+    }
+
+    /// <inheritdoc/>
+    public async ValueTask<ControlCancelResult> MarkWorkflowCancelledWhileActiveAsync(
+        Guid controlId, Guid workflowId, DateTimeOffset now, CancellationToken cancellationToken = default)
+    {
+        await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
+        await using var connection = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        if (!await LockActiveControlAsync(connection, transaction, controlId, cancellationToken).ConfigureAwait(false))
+        {
+            return ControlCancelResult.ControlEnded;
+        }
+        int marked;
+        await using (var command = Cmd(
+            "UPDATE backwave.workflows SET cancelled_at = COALESCE(cancelled_at, @now) WHERE workflow_id = @id",
+            connection, transaction))
+        {
+            command.Parameters.AddWithValue("id", workflowId);
+            command.Parameters.AddWithValue("now", now.ToUniversalTime());
+            marked = await command.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
+        }
+        await transaction.CommitCountedAsync(cancellationToken).ConfigureAwait(false);
+        return marked == 1 ? ControlCancelResult.Cancelled : ControlCancelResult.NotCancellable;
+    }
+
+    /// <inheritdoc/>
+    public async ValueTask<ControlCancelResult> CancelJobWhileActiveAsync(
+        Guid controlId, Guid jobId, string actor, DateTimeOffset now, CancellationToken cancellationToken = default)
+    {
+        await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
+        await using var connection = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        if (!await LockActiveControlAsync(connection, transaction, controlId, cancellationToken).ConfigureAwait(false))
+        {
+            return ControlCancelResult.ControlEnded;
+        }
+        var cancelled = await CancelCoreAsync(connection, transaction, jobId, actor, now, cancellationToken).ConfigureAwait(false);
+        await transaction.CommitCountedAsync(cancellationToken).ConfigureAwait(false);
+        return cancelled == CancelResult.NotCancellable ? ControlCancelResult.NotCancellable : ControlCancelResult.Cancelled;
+    }
+
+    /// <summary>
+    /// FOR SHARE conflicts with the lift's UPDATE of lifted_at: a lift that committed first fails the filter
+    /// when the row is re-read, and a lift that starts meanwhile waits for this commit.
+    /// </summary>
+    private async ValueTask<bool> LockActiveControlAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid controlId, CancellationToken cancellationToken)
+    {
+        await using var active = Cmd(
+            "SELECT 1 FROM backwave.agent_controls WHERE control_id = @controlId AND lifted_at IS NULL FOR SHARE", connection, transaction);
+        active.Parameters.AddWithValue("controlId", controlId);
+        return await active.ExecuteScalarCountedAsync(cancellationToken).ConfigureAwait(false) is not null;
     }
 
     /// <inheritdoc/>
