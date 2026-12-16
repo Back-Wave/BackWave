@@ -35,7 +35,10 @@ public sealed class SqliteConformanceTests(ITestOutputHelper output) : Conforman
         | ConformanceCapabilities.AtomicBatchOutcomes
         | ConformanceCapabilities.FaultInjection
         | ConformanceCapabilities.OutOfBandStateWrite
-        | ConformanceCapabilities.PumpStatuses;
+        | ConformanceCapabilities.PumpStatuses
+        | ConformanceCapabilities.StateBlobs
+        | ConformanceCapabilities.RunIndex
+        | ConformanceCapabilities.SignalInbox;
 
     /// <summary>Migrate the file once up front, so a §5.1 caller transaction never races first-use migration.</summary>
     public async Task InitializeAsync()
