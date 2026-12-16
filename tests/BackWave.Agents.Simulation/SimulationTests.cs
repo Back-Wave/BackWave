@@ -26,11 +26,16 @@ public sealed class SimulationTests
         Assert.Empty(result.Vetoes);
     }
 
+    /// <summary>
+    /// In each seed a node halts again while it resumes, with a release still to run: a pause keeps the release for
+    /// the next resume, and a kill drops it. Seeds 78 and 96 pause and kill, and 2462 and 2776 do the same in seeds
+    /// whose runs roll over.
+    /// </summary>
     [Theory]
-    [InlineData(358UL)]
-    [InlineData(432UL)]
-    [InlineData(1650UL)]
-    [InlineData(1961UL)]
+    [InlineData(78UL)]
+    [InlineData(96UL)]
+    [InlineData(2462UL)]
+    [InlineData(2776UL)]
     public async Task ANodeThatHaltsAgainWhileItResumes_CompletesNoCallOfAHandlerUntilItIsAlive(ulong seed)
     {
         var result = await AgentSimulation.GenerateAsync(AgentScenario.Generate(seed), keepTrace: true);
