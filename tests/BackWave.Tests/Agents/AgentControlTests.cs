@@ -706,6 +706,44 @@ public sealed class AgentControlTests
         Assert.Equal(AgentRunStatus.Completed, (await host.Agents.GetRunAsync(runId))!.Status);
     }
 
+    [Fact]
+    public async Task ARunStartThatStopsBetweenItsCancelMarkAndItsSlotCancels_WithTheLiftBetween_RunsOneNode_AndEndsCancelled()
+    {
+        var entropy = new RacingEntropy();
+        var host = new AgentTestHost(entropy);
+        var cancelId = Guid.NewGuid();
+        entropy.BeforeRootSlot = () => host.Harness.Store.ApplyControlAsync(
+            new NewControl
+            {
+                ControlId = cancelId,
+                ScopeKind = ControlScopeKind.Attribute,
+                ScopeKey = "tenant",
+                ScopeValue = "acme",
+                Verb = ControlVerb.Cancel,
+                Actor = "another process",
+                Reason = "incident",
+            },
+            null, host.Harness.Now).AsTask();
+        var store = new AfterStartStore(host.Harness.Store)
+        {
+            AfterMark = async () =>
+            {
+                await host.Harness.Store.LiftControlAsync(cancelId, "bob", null, host.Harness.Now);
+                throw new TimeoutException("The process stopped.");
+            },
+        };
+        var client = new AgentClient(
+            store, host.Harness.Client.Clock, host.Services.GetRequiredService<AgentCatalog>(), entropy, NullLogger<AgentClient>.Instance);
+
+        var runId = await client.StartAsync<TickerAgent, TickState>(new TickState(0, 2), Tenant("acme"));
+        Assert.NotNull((await host.Harness.Store.GetControlAsync(cancelId))!.LiftedAt);
+        await host.DrainAsync();
+
+        Assert.Equal(["tick 0"], host.Log.Notes);
+        Assert.Equal(AgentRunStatus.Cancelled, (await host.Agents.GetRunAsync(runId))!.Status);
+        Assert.All(await host.SlotsAsync(runId), slot => Assert.True(slot.State.IsTerminal(), $"{slot.JobId} is {slot.State}"));
+    }
+
     [Theory]
     [InlineData(false, "names a child run")]
     [InlineData(true, "names a run")]
@@ -983,6 +1021,8 @@ public sealed class AgentControlTests
 
         public Func<Task>? AfterControlsRead { get; set; }
 
+        public Func<Task>? AfterMark { get; init; }
+
         public async ValueTask<WorkflowEnqueueResult> StartRunAsync(
             WorkflowDefinition workflow, DateTimeOffset now, ReadOnlyMemory<byte> stateAddress, ReadOnlyMemory<byte> state,
             IReadOnlyCollection<RunAttribute> attributes, IReadOnlyCollection<NewBudget>? budgets = null, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
@@ -1073,9 +1113,16 @@ public sealed class AgentControlTests
             Guid controlId, Guid jobId, string actor, DateTimeOffset now, CancellationToken cancellationToken = default)
             => inner.WakeWhileActiveAsync(controlId, jobId, actor, now, cancellationToken);
 
-        public ValueTask<ControlCancelResult> MarkWorkflowCancelledWhileActiveAsync(
+        public async ValueTask<ControlCancelResult> MarkWorkflowCancelledWhileActiveAsync(
             Guid controlId, Guid workflowId, DateTimeOffset now, CancellationToken cancellationToken = default)
-            => inner.MarkWorkflowCancelledWhileActiveAsync(controlId, workflowId, now, cancellationToken);
+        {
+            var marked = await inner.MarkWorkflowCancelledWhileActiveAsync(controlId, workflowId, now, cancellationToken);
+            if (AfterMark is { } after)
+            {
+                await after();
+            }
+            return marked;
+        }
 
         public ValueTask<ControlCancelResult> CancelJobWhileActiveAsync(
             Guid controlId, Guid jobId, string actor, DateTimeOffset now, CancellationToken cancellationToken = default)

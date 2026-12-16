@@ -105,9 +105,12 @@ public sealed class AgentOperator
     /// this process stops after the lift; a run that paused while the lift committed resumes itself. A lifted
     /// scope cancel stops refusing new starts, and runs it cancelled stay cancelled. After the lift, its sweep marks
     /// no new run cancelled. A run that it marked before the lift ends cancelled, also when a sweep attempt fails and
-    /// its retry runs after the lift. A child run that the sweep had not reached goes on. In a scope that holds a
-    /// child run and its parent, such as an attribute, the sweep can cancel the child first: the parent then goes on
-    /// and reads the child's end as cancelled. Lifting a control that is already lifted changes nothing. If the
+    /// its retry runs after the lift. A run that started while the cancel committed marks itself cancelled through
+    /// its start. If the starting process stops after that mark and before it cancels the run's due slot, and the
+    /// lift commits before the cancel's sweep reaches the run, that slot's node runs once, its next step is
+    /// refused, and the run ends cancelled. A child run that the sweep had not reached goes on. In a scope that
+    /// holds a child run and its parent, such as an attribute, the sweep can cancel the child first: the parent then
+    /// goes on and reads the child's end as cancelled. Lifting a control that is already lifted changes nothing. If the
     /// resume sweep, an <c>agent-control-sweep</c> job, dead-letters, requeue it with
     /// <see cref="BackWaveOperator.RequeueAsync"/>.
     /// </summary>
