@@ -369,11 +369,21 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
     /// The slots of <paramref name="run"/> whose node start a <paramref name="verb"/> of <paramref name="execution"/> stops.
     /// The execution's own slots are the execution and each slot that resumes it after a hold. The slots after it continue
     /// from one of those, or from a slot after it that only passed the run through or forked. A drain lets the
-    /// execution finish, so it stops only the slots after it; a disable or a quarantine stops both.
+    /// execution finish, so it stops only the slots after it; a disable or a quarantine stops both. The slot after a
+    /// fan-out branch is the join it feeds, so a drain of a branch stops the join and each slot that resumes the join.
     /// </summary>
     private static HashSet<Guid> StoppedBy(RunView run, Guid execution, ControlVerb verb)
     {
         var (own, after) = (new HashSet<Guid> { execution }, new HashSet<Guid>());
+        var branch = run.Slots.GetValueOrDefault(execution);
+        while (branch?.Payload is { Branch: not null, Parent: { } parentId } && run.Slots.GetValueOrDefault(parentId) is { Output: SlotOutput.Paused } held)
+        {
+            branch = held;
+        }
+        if (verb == ControlVerb.Drain && branch?.Payload is { Branch: not null, Parent: { } fork })
+        {
+            after.Add(LineageIds.Derive(fork, LineageIds.Join));
+        }
         for (var grew = true; grew;)
         {
             grew = false;

@@ -46,7 +46,9 @@ internal sealed class FaultSource
     {
         var random = new DeterministicRandom(scenario.Seed ^ 0xA6E7_5F00_0326_0000UL);
         var marks = new DeterministicRandom(scenario.Seed ^ 0x5E6D_0000_0000_0000UL);
-        return new FaultSource(random, marks, [.. LiftCancels(scenario, DrawTimeline(random, scenario)), .. DrawJoinCancels(scenario)]);
+        FaultEntry[] drawn = [.. LiftCancels(scenario, DrawTimeline(random, scenario)), .. DrawJoinCancels(scenario)];
+        var keys = drawn.Select(entry => entry.Key).ToHashSet();
+        return new FaultSource(random, marks, [.. drawn, .. DrawBranchDrains(scenario).Where(entry => keys.Add(entry.Key))]);
     }
 
     /// <summary>
@@ -308,6 +310,30 @@ internal sealed class FaultSource
             if (scenario.Runs[run].Agent == SimAgentKind.FanOut && random.Next(3) == 0)
             {
                 yield return new JoinCancelFault(Seconds(random, 0, 40), run);
+                if (random.Next(2) == 0)
+                {
+                    var verb = random.Next(2) == 0 ? ControlVerb.Disable : ControlVerb.Quarantine;
+                    TimeSpan? endAfter = random.Next(10) < 7 ? Seconds(random, 5, 90) : null;
+                    yield return new ControlFault(TimeSpan.FromMilliseconds(random.Next(1000)), run, verb, endAfter, SimControlScope.Branch);
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// A drain of the first branch of one fan-out run in three, applied before the fork appends it, and in
+    /// half of those a disable or a quarantine of the same branch, so the join waits on a held branch and reads the drain.
+    /// It draws from a stream of its own, so every other fault of a seed stays as it was.
+    /// </summary>
+    private static IEnumerable<FaultEntry> DrawBranchDrains(AgentScenario scenario)
+    {
+        var random = new DeterministicRandom(scenario.Seed ^ 0x0387_0000_0000_0000UL);
+        for (var run = 0; run < scenario.Runs.Count; run++)
+        {
+            if (scenario.Runs[run].Agent == SimAgentKind.FanOut && random.Next(3) == 0)
+            {
+                TimeSpan? drainEndsAfter = random.Next(10) < 7 ? Seconds(random, 5, 90) : null;
+                yield return new ControlFault(TimeSpan.FromMilliseconds(random.Next(1000)), run, ControlVerb.Drain, drainEndsAfter, SimControlScope.Branch);
                 if (random.Next(2) == 0)
                 {
                     var verb = random.Next(2) == 0 ? ControlVerb.Disable : ControlVerb.Quarantine;

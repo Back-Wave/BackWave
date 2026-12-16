@@ -152,6 +152,26 @@ public sealed class RegressionTests
     public async Task ACancelSweepThatStopsAfterAMark_AndRetriesAfterTheLift_EndsTheMarkedRunCancelled(string fixture)
         => Assert.Equal(AgentRunStatus.Cancelled, (await ReplayGreenAsync(fixture)).Runs[3]!.Status);
 
+    /// <summary>
+    /// An Execution Drain of r1's branch a, which the run lists before the fork commits, ends r1 drained at the join it
+    /// feeds, so no Join node runs once the drain is visible.
+    /// <list type="bullet">
+    /// <item><c>listed-before-the-fork-commits</c>: the drain commits at 0.65 s, before branch a exists; branch a runs
+    /// Search at 5.65 s, and the join at 10 s must end the run.</item>
+    /// <item><c>a-zombie-branch-attempt-runs-again</c>: the drain commits at 0.56 s; attempt 1 of branch a pauses in its
+    /// call, and attempt 2 runs Search at 33 s; the join at 34 s must end the run.</item>
+    /// <item><c>past-a-quarantined-branch</c>: the drain commits at 0.66 s and a quarantine of branch a at 0.93 s; the join
+    /// pauses on the held branch at 35.3 s; after the release at 45.7 s, the slot that resumes branch a ends only that branch, and
+    /// the slot that joins after the pause must end the run.</item>
+    /// </list>
+    /// </summary>
+    [Theory]
+    [InlineData("regression-branch-drain-listed-before-the-fork-commits")]
+    [InlineData("regression-branch-drain-a-zombie-branch-attempt-runs-again")]
+    [InlineData("regression-branch-drain-past-a-quarantined-branch")]
+    public async Task AnExecutionDrainOfABranch_RunsNoJoinNode_AndEndsTheRunDrained(string fixture)
+        => Assert.Equal(AgentRunStatus.Drained, (await ReplayGreenAsync(fixture)).Runs[1]!.Status);
+
     private static async Task<SimResult> ReplayGreenAsync(string fixture)
     {
         var plan = AgentFaultPlan.FromJson(await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory, "Fixtures", fixture + ".json")));
