@@ -331,31 +331,35 @@ public sealed class OracleBudgetTests
     [Fact]
     public async Task ABudgetSetWithAJobThatWaitsOnASlot_WaitsForTheSlotsReserve_WithoutADeadlock()
     {
-        await OracleTestDatabase.CreateFreshStoreAsync();
-        var (paused, resume) = (NewSignal(), NewSignal());
-        var store = new OracleJobStore(new OracleStoreOptions
-        {
-            ConnectionString = OracleTestDatabase.ConnectionString,
-            FaultHook = async (name, _) =>
-            {
-                if (name == "budget-reserve" && paused.TrySetResult())
-                {
-                    await resume.Task;
-                }
-            },
-        });
+        var store = await OracleTestDatabase.CreateFreshStoreAsync();
         var budget = Hard("parented", limit: 100);
         Assert.Equal(BudgetSetResult.Created, await store.SetBudgetAsync(budget, null, T0));
         var slot = await LeaseSlotAsync(store);
+        await using var budgetHolder = await OracleTestDatabase.OpenAsync();
+        await using var heldBudget = (OracleTransaction)await budgetHolder.BeginTransactionAsync();
+        await using (var lockBudget = new OracleCommand(
+            "SELECT 1 FROM backwave.agent_budgets WHERE budget_key = :budgetKey FOR UPDATE", budgetHolder) { Transaction = heldBudget })
+        {
+            lockBudget.Parameters.Add(new OracleParameter("budgetKey", budget.BudgetKey));
+            Assert.Equal(1, Convert.ToInt32(await lockBudget.ExecuteScalarAsync()));
+        }
         await using var connection = await OracleTestDatabase.OpenAsync();
+        var reserving = await OracleLockWaits.SessionOfAsync(connection);
         await using var transaction = (OracleTransaction)await connection.BeginTransactionAsync();
 
         var reserve = Task.Run(async () => await store.ReserveAsync(Reservation(slot, 10, budget), T0, transaction));
-        await paused.Task.WaitAsync(NoWait);
-        var child = Job($"budget-{Guid.NewGuid():N}") with { Parents = [slot.JobId] };
-        var set = Task.Run(async () => await store.SetBudgetAsync(budget with { Limit = 200 }, child, T0));
-        await OracleLockWaits.UntilBlockedByAsync(connection, set);
-        resume.SetResult();
+        Task<BudgetSetResult> set;
+        try
+        {
+            await OracleLockWaits.UntilBlockedByAsync(budgetHolder, reserve);
+            var child = Job($"budget-{Guid.NewGuid():N}") with { Parents = [slot.JobId] };
+            set = Task.Run(async () => await store.SetBudgetAsync(budget with { Limit = 200 }, child, T0));
+            await OracleLockWaits.UntilBlockedByAsync(reserving, set);
+        }
+        finally
+        {
+            await heldBudget.RollbackAsync();
+        }
 
         Assert.IsType<BudgetReserveResult.Reserved>(await reserve.WaitAsync(NoWait));
         await transaction.CommitAsync();
