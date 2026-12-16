@@ -72,6 +72,9 @@ internal sealed class HandlerRecord(SimProcess process, Guid jobId, int attempt,
     /// <summary>The pages a control sweep has asked for.</summary>
     public int Pages { get; set; }
 
+    /// <summary>The run segments a cancel sweep has marked cancelled.</summary>
+    public int Marks { get; set; }
+
     public Waiter? ParkedOn { get; set; }
 
     public bool Done { get; set; }
@@ -96,3 +99,6 @@ internal sealed class Waiter(HandlerRecord handler, string what)
 
 /// <summary>Thrown from a store call the pump makes on a process that is dead or paused. The harness catches it around the pump.</summary>
 internal sealed class ProcessHaltedException(string process) : Exception($"Process {process} is halted.");
+
+/// <summary>Thrown into a handler where the Fault Map fails its attempt. The pump reports the attempt failed, and its retry policy retries it.</summary>
+internal sealed class SimulatedStoreFailureException(string key) : Exception($"The store connection dropped at {key}.");

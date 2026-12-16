@@ -31,10 +31,15 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
            ?? NoOverwrite(snapshot);
 
     /// <summary>
-    /// NoSilentStuck: once nothing is left to run, every run has ended, or waits for a signal with no deadline
-    /// and no unconsumed signal on its key. A run still running, or waiting for anything else, is stuck.
+    /// The checks that hold only once nothing is left to run.
+    /// <list type="bullet">
+    /// <item>NoSilentStuck: every run has ended, or waits for a signal with no deadline and no unconsumed signal on
+    /// its key. A run still running, or waiting for anything else, is stuck.</item>
+    /// <item>MarkedRunKeepsNoLiveSlot: a run whose segment a cancel marked refuses every signal and append, so it keeps
+    /// no live slot and does not read Waiting or Running, also when the cancel was lifted after the mark.</item>
+    /// </list>
     /// </summary>
-    public static Finding? Quiescent(Snapshot snapshot, IReadOnlyList<AgentRun?> runs)
+    public Finding? Quiescent(Snapshot snapshot, IReadOnlyList<AgentRun?> runs, SimRecord record)
     {
         foreach (var view in snapshot.Runs)
         {
@@ -45,6 +50,17 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
             if (!settled)
             {
                 return new(InvariantId.NoSilentStuck, $"r{view.Index}", $"r{view.Index} is {run?.Status.ToString() ?? "gone"} {run?.Wait} with nothing left to run");
+            }
+        }
+        foreach (var view in snapshot.Runs.Where(view => record.CancelledWorkflows.Contains(view.RunId)))
+        {
+            var status = runs[view.Index]?.Status;
+            var live = view.Slots.Values.FirstOrDefault(slot => !slot.Job.State.IsTerminal());
+            if (live is not null || status is AgentRunStatus.Waiting or AgentRunStatus.Running)
+            {
+                var slot = live is null ? "" : $", and {pathOf(live.Job.JobId)} is {live.Job.State}";
+                return new(InvariantId.MarkedRunKeepsNoLiveSlot, $"r{view.Index}",
+                    $"a cancel marked r{view.Index}, so it refuses every signal and append, yet it reads {status}{slot}, with nothing left to run");
             }
         }
         return null;
@@ -197,9 +213,10 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
     }
 
     /// <summary>
-    /// NoWorkAfterTerminalOrCancel: no node runs once the snapshot age has passed since a cancel of the run or of
-    /// its attribute committed, or while a disable, quarantine, or drain that committed that long before is still
-    /// open, and no node runs in an attempt claimed after the run's terminal output committed. A cancel of the join
+    /// NoWorkAfterTerminalOrCancel: no node runs while a cancel of the run or of its attribute, or a disable,
+    /// quarantine, or drain, that committed the snapshot age before is still open, and no node runs in an attempt
+    /// claimed after the run's terminal output committed. A node start may read a lift at once, so a lifted cancel
+    /// stops no node from its lift on. A cancel of the join
     /// a fork slot lists, committed or not, or of a slot that does the join's work after a control held it, stops every
     /// node after the fork as a cancel of the run does, unless an attempt of the join that committed ran before every
     /// node start read the cancel. A drain of an attribute stops only run starts. A control of an execution stops only
@@ -211,23 +228,23 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
     {
         foreach (var run in snapshot.Runs)
         {
-            var cancelled = record.Controls
+            var cancels = record.Controls
                 .Where(c => c.Run == run.Index && c is { Verb: ControlVerb.Cancel, Action: ControlAction.Applied, Execution: null })
-                .Select(c => (DateTimeOffset?)c.At).Min();
+                .Select(c => new HoldWindow(c.Verb, c.At, EndedAt(c.ControlId, record)))
+                .ToList();
             var joinCancels = record.Controls
                 .Where(c => c.Run == run.Index && c is { Verb: ControlVerb.Cancel, Action: ControlAction.Applied, Execution: not null }
                     && !record.Ledger.Any(r => r.RunId == run.RunId && r.Node == nameof(FanAgent.Join) && r.At < c.At + AgentControlSnapshot.MaxAge
                         && record.Reports.Any(p => p.JobId == r.SlotId && p.Attempt == r.Attempt && p is { Applied: true, Outcome: JobOutcome.Success })))
-                .Select(c => (c.At, Fork: ForkOfJoin(run, c.Execution!.Value)))
+                .Select(c => (Window: new HoldWindow(c.Verb, c.At, EndedAt(c.ControlId, record)), Fork: ForkOfJoin(run, c.Execution!.Value)))
                 .Where(c => c.Fork is not null)
-                .Select(c => (c.At, BeforeTheFork: UpTo(run, c.Fork!.Value)))
+                .Select(c => (c.Window, BeforeTheFork: UpTo(run, c.Fork!.Value)))
                 .ToList();
             var holds = record.Controls
                 .Where(c => c.Run == run.Index && c is { Verb: ControlVerb.Disable or ControlVerb.Quarantine or ControlVerb.Drain, Action: ControlAction.Applied }
                     && c is not { Verb: ControlVerb.Drain, Scope: SimControlScope.Attribute })
                 .Select(c => new HoldWindow(
-                    c.Verb, c.At, record.Controls.FirstOrDefault(e => e.ControlId == c.ControlId && e.Action == ControlAction.Ended)?.At,
-                    c.Execution, c.Execution is { } execution ? StoppedBy(run, execution, c.Verb) : null))
+                    c.Verb, c.At, EndedAt(c.ControlId, record), c.Execution, c.Execution is { } execution ? StoppedBy(run, execution, c.Verb) : null))
                 .ToList();
             var terminal = record.Reports
                 .Where(r => r is { Applied: true, Outcome: JobOutcome.Success } && run.Slots.TryGetValue(r.JobId, out var slot) && slot.Payload.Branch is null
@@ -235,13 +252,13 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
                 .Select(r => (long?)r.Line).Min();
             foreach (var row in record.Ledger.Where(row => row.RunId == run.RunId))
             {
-                if (!row.PausedAfterParentRead && row.At >= cancelled + AgentControlSnapshot.MaxAge)
+                if (!row.PausedAfterParentRead && cancels.Where(c => c.Holds(row.At)).Select(c => (DateTimeOffset?)c.Applied).Min() is { } cancelled)
                 {
                     return new(InvariantId.NoWorkAfterTerminalOrCancel, row.Path,
-                        $"{row.Path} attempt {row.Attempt} ran {row.Node} {(row.At - cancelled!.Value).TotalSeconds:0.###} s after r{run.Index}'s cancel committed");
+                        $"{row.Path} attempt {row.Attempt} ran {row.Node} {(row.At - cancelled).TotalSeconds:0.###} s after r{run.Index}'s cancel committed");
                 }
                 if (!row.PausedAfterParentRead
-                    && joinCancels.Where(c => row.At >= c.At + AgentControlSnapshot.MaxAge && !c.BeforeTheFork.Contains(row.SlotId)).Select(c => (DateTimeOffset?)c.At).Min()
+                    && joinCancels.Where(c => c.Window.Holds(row.At) && !c.BeforeTheFork.Contains(row.SlotId)).Select(c => (DateTimeOffset?)c.Window.Applied).Min()
                         is { } joinCancelled)
                 {
                     return new(InvariantId.NoWorkAfterTerminalOrCancel, row.Path,
@@ -302,8 +319,8 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
     /// <summary>
     /// WaitingNeedsNoWorker: once a hold commits, no worker takes its successor before the wait's deadline, or,
     /// with no deadline, before the loop's never, and while it is not taken it is not due before then, unless
-    /// something woke it first: a signal posted since the hold, the end of the control that holds it, a cancel, or a drain
-    /// that a node start could still read at the hold.
+    /// something woke it first: a signal posted since the hold, the end of the control that holds it, or a cancel or a
+    /// drain that a node start could still read at the hold.
     /// </summary>
     private Finding? WaitingNeedsNoWorker(Snapshot snapshot, SimRecord record)
     {
@@ -337,8 +354,8 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
     }
 
     /// <summary>
-    /// A disable, quarantine, or drain of a run, applied at <paramref name="Applied"/> and ended at <paramref name="Ended"/>,
-    /// or still open. A control of execution <paramref name="Execution"/> stops only the <paramref name="Slots"/>.
+    /// A control of a run, applied at <paramref name="Applied"/> and ended at <paramref name="Ended"/>, or still open. A
+    /// control of execution <paramref name="Execution"/> stops only the <paramref name="Slots"/>.
     /// </summary>
     private sealed record HoldWindow(ControlVerb Verb, DateTimeOffset Applied, DateTimeOffset? Ended, Guid? Execution = null, IReadOnlySet<Guid>? Slots = null)
     {
@@ -385,11 +402,15 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
                     && s.At >= hold.DecidedAt && s.At <= by)
                 : record.Controls.Any(c => c.ControlId == hold.ControlId && c.Action == ControlAction.Ended && c.At <= by))
             || record.Controls.Any(c => c.Run == run.Index && c.Action == ControlAction.Applied && c.At <= by
-                && (c.Verb == ControlVerb.Cancel || (c.Verb == ControlVerb.Drain && !EndedBefore(c.ControlId, hold.DecidedAt - AgentControlSnapshot.MaxAge, record))));
+                && c.Verb is ControlVerb.Cancel or ControlVerb.Drain && !EndedBefore(c.ControlId, hold.DecidedAt - AgentControlSnapshot.MaxAge, record));
 
     /// <summary>True when the control <paramref name="controlId"/> ended before <paramref name="at"/>.</summary>
     private static bool EndedBefore(Guid controlId, DateTimeOffset at, SimRecord record)
-        => record.Controls.Any(c => c.ControlId == controlId && c.Action == ControlAction.Ended && c.At < at);
+        => EndedAt(controlId, record) < at;
+
+    /// <summary>When the control <paramref name="controlId"/> ended, or null while it is open.</summary>
+    private static DateTimeOffset? EndedAt(Guid controlId, SimRecord record)
+        => record.Controls.FirstOrDefault(c => c.ControlId == controlId && c.Action == ControlAction.Ended)?.At;
 
     /// <summary>
     /// SignalNotLost: a posted signal stays in its run's inbox, consumed or pending. A consumed signal reaches

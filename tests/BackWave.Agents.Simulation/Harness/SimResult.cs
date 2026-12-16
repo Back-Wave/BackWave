@@ -14,6 +14,7 @@ internal enum InvariantId
     SignalNotLost,
     NoOverwrite,
     NoSilentStuck,
+    MarkedRunKeepsNoLiveSlot,
 
     /// <summary>After a step, a handler was neither done nor parked on a call or gate the harness owns.</summary>
     HandlerNotParked,

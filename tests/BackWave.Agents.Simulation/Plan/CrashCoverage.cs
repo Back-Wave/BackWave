@@ -52,18 +52,28 @@ internal static class CrashCoverage
         [SlotKind.SweepResume] = [FaultPoint.SlotStart, FaultPoint.AfterSweepPage, .. Pump],
     };
 
+    /// <summary>
+    /// The sweep passes that mark run segments. The crash after a mark is drawn from a stream of its own, not aimed
+    /// at one of <see cref="Reached"/>, so adding it left every other crash a seed draws as it was.
+    /// </summary>
+    public static readonly SlotKind[] Marking = [SlotKind.SweepFirstPass, SlotKind.SweepSecondPass];
+
     /// <summary>Every cell the battery must crash at least once.</summary>
     public static IEnumerable<(SlotKind Kind, FaultPoint Point, CrashKind Crash)> Cells
-        => from pair in Reached
-           from point in pair.Value
+        => from kind in Enum.GetValues<SlotKind>()
+           from point in Enum.GetValues<FaultPoint>()
+           where Reaches(kind, point)
            from crash in Enum.GetValues<CrashKind>()
            where FaultLegality.IsLegal(point, crash)
-           select (pair.Key, point, crash);
+           select (kind, point, crash);
+
+    private static bool Reaches(SlotKind kind, FaultPoint point)
+        => (Reached.TryGetValue(kind, out var points) && points.Contains(point)) || (point == FaultPoint.AfterSegmentMark && Marking.Contains(kind));
 
     public static Dictionary<(SlotKind Kind, FaultPoint Point, CrashKind Crash), int> Tally(IEnumerable<RealizedCrash> crashes)
         => crashes.GroupBy(c => (c.Kind, c.Point, c.Crash)).ToDictionary(g => g.Key, g => g.Count());
 
-    /// <summary>One row per kind, one column per point, each cell kills/zombies; a cell the kind must reach and never crashed reads <c>0!</c>.</summary>
+    /// <summary>One row per kind, one column per point, each cell kills/zombies(/failures); a cell the kind must reach and never crashed reads <c>0!</c>.</summary>
     public static string Table(Dictionary<(SlotKind Kind, FaultPoint Point, CrashKind Crash), int> tally)
     {
         var points = Enum.GetValues<FaultPoint>();
@@ -73,7 +83,7 @@ internal static class CrashCoverage
             text.Append($"{kind,-16}");
             foreach (var point in points)
             {
-                var reached = Reached.TryGetValue(kind, out var at) && at.Contains(point);
+                var reached = Reaches(kind, point);
                 var cell = string.Join('/', Enum.GetValues<CrashKind>().Where(crash => FaultLegality.IsLegal(point, crash)).Select(crash =>
                     tally.GetValueOrDefault((kind, point, crash)) is var count && count == 0 && reached ? "0!" : count.ToString(CultureInfo.InvariantCulture)));
                 text.Append($" {cell,7}");

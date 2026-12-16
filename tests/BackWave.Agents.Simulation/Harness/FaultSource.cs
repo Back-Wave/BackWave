@@ -20,12 +20,14 @@ internal sealed class FaultSource
     private static readonly TimeSpan DefaultCallLatency = TimeSpan.FromSeconds(1);
 
     private readonly DeterministicRandom? _random;
+    private readonly DeterministicRandom? _marks;
     private readonly Dictionary<string, FaultEntry> _map;
     private readonly HashSet<string> _consulted = [];
 
-    private FaultSource(DeterministicRandom? random, IReadOnlyList<FaultEntry> map)
+    private FaultSource(DeterministicRandom? random, DeterministicRandom? marks, IReadOnlyList<FaultEntry> map)
     {
         _random = random;
+        _marks = marks;
         _map = map.ToDictionary(entry => entry.Key);
         Timeline = [.. map.Where(entry => entry is SignalFault or ControlFault or JoinCancelFault or RestartFault)];
         Realized.AddRange(Timeline);
@@ -38,12 +40,13 @@ internal sealed class FaultSource
 
     public List<string> Vetoes { get; } = [];
 
-    public static FaultSource Replay(AgentFaultPlan plan) => new(null, plan.FaultMap);
+    public static FaultSource Replay(AgentFaultPlan plan) => new(null, null, plan.FaultMap);
 
     public static FaultSource Generate(AgentScenario scenario)
     {
         var random = new DeterministicRandom(scenario.Seed ^ 0xA6E7_5F00_0326_0000UL);
-        return new FaultSource(random, [.. DrawTimeline(random, scenario), .. DrawJoinCancels(scenario)]);
+        var marks = new DeterministicRandom(scenario.Seed ^ 0x5E6D_0000_0000_0000UL);
+        return new FaultSource(random, marks, [.. LiftCancels(scenario, DrawTimeline(random, scenario)), .. DrawJoinCancels(scenario)]);
     }
 
     /// <summary>
@@ -69,6 +72,11 @@ internal sealed class FaultSource
 
     private const double LateOdds = 0.1;
 
+    /// <summary>The odds that a cancel sweep's attempt crashes after one of its marks, each crash kind alike.</summary>
+    private const double MarkOdds = 0.25;
+
+    private static readonly CrashKind[] MarkCrashes = [CrashKind.Kill, CrashKind.Zombie, CrashKind.Fail];
+
     private readonly Dictionary<(string Path, int Attempt, SlotKind Kind), (FaultPoint Point, CrashKind Crash)?> _targets = [];
 
     /// <summary>
@@ -87,17 +95,7 @@ internal sealed class FaultSource
         }
         if (_random is null)
         {
-            if (!_map.TryGetValue(key, out var entry))
-            {
-                return null;
-            }
-            if (settling)
-            {
-                Vetoes.Add($"{key}: the settle phase takes no faults");
-                return null;
-            }
-            Realized.Add(entry);
-            return (CrashFault)entry;
+            return Replayed(key, settling);
         }
         if (settling)
         {
@@ -121,6 +119,53 @@ internal sealed class FaultSource
         var crash = new CrashFault(path + at, attempt, point, target.Value.Crash, resumeAfter);
         Realized.Add(crash);
         return crash;
+    }
+
+    /// <summary>
+    /// The crash after mark <paramref name="at"/> of a cancel sweep's attempt, or null: the mark committed, and the
+    /// attempt has not cancelled the segment's live slots yet. Generation draws it from a stream of its own, so the
+    /// crashes a seed draws at every other point stay as they were. The settle phase takes none.
+    /// </summary>
+    public CrashFault? MarkCrash(string path, string at, int attempt, bool settling)
+    {
+        var key = CrashFault.KeyOf(path + at, attempt, FaultPoint.AfterSegmentMark);
+        if (!_consulted.Add(key))
+        {
+            return null;
+        }
+        if (_marks is null)
+        {
+            return Replayed(key, settling);
+        }
+        if (settling || _marks.NextDouble() >= MarkOdds)
+        {
+            return null;
+        }
+        var kind = MarkCrashes[_marks.Next(MarkCrashes.Length)];
+        TimeSpan? resumeAfter = kind switch
+        {
+            CrashKind.Kill => _marks.NextDouble() < KillRestartChance ? Seconds(_marks, 5, 60) : null,
+            CrashKind.Zombie => Seconds(_marks, 1, 100),
+            _ => null,
+        };
+        var crash = new CrashFault(path + at, attempt, FaultPoint.AfterSegmentMark, kind, resumeAfter);
+        Realized.Add(crash);
+        return crash;
+    }
+
+    private CrashFault? Replayed(string key, bool settling)
+    {
+        if (!_map.TryGetValue(key, out var entry))
+        {
+            return null;
+        }
+        if (settling)
+        {
+            Vetoes.Add($"{key}: the settle phase takes no faults");
+            return null;
+        }
+        Realized.Add(entry);
+        return (CrashFault)entry;
     }
 
     private static (FaultPoint Point, CrashKind Crash) Aim(DeterministicRandom random, FaultPoint[] points)
@@ -232,6 +277,22 @@ internal sealed class FaultSource
             }
         }
         return timeline;
+    }
+
+    /// <summary>
+    /// Lifts half of the cancels of <paramref name="timeline"/>, 1 to 60 s after each applies, so a lift can land while
+    /// the cancel's sweep runs or before a retry of it. It draws from a stream of its own, so every other fault of a
+    /// seed stays as it was.
+    /// </summary>
+    private static List<FaultEntry> LiftCancels(AgentScenario scenario, List<FaultEntry> timeline)
+    {
+        var random = new DeterministicRandom(scenario.Seed ^ 0x11F7_0000_0000_0000UL);
+        var lifted = new List<FaultEntry>(timeline.Count);
+        foreach (var entry in timeline)
+        {
+            lifted.Add(entry is ControlFault { Verb: ControlVerb.Cancel } cancel && random.Next(2) == 0 ? cancel with { EndAfter = Seconds(random, 1, 60) } : entry);
+        }
+        return lifted;
     }
 
     /// <summary>

@@ -106,6 +106,36 @@ public sealed class InvariantTests
         Assert.Null(Check(result.Final!, Drained(AgentControlSnapshot.MaxAge, TimeSpan.FromMilliseconds(1))));
     }
 
+    /// <summary>
+    /// A node run once a cancel of its run had been open for the snapshot age is red, also when the cancel is lifted
+    /// later. The same node is green when the lift committed before it ran, since a node start may read a lift at once.
+    /// </summary>
+    [Fact]
+    public async Task ANodeRunAfterTheLiftOfACancel_IsGreen_AndTheSameRunBeforeTheLiftIsRed()
+    {
+        var result = await AgentSimulation.GenerateAsync(AgentScenario.Generate(1));
+        var rows = result.Record.Ledger.Where(row => row.RunId == result.Final!.Runs[0].RunId && !row.PausedAfterParentRead).ToList();
+        var late = rows.First(row => row.At == rows[^1].At);
+        var cancelId = Guid.NewGuid();
+        SimRecord Cancelled(TimeSpan? liftedAfter)
+        {
+            var record = Copy(result.Record, row => row);
+            record.Controls.Add(new ControlFact(0, ControlVerb.Cancel, cancelId, ControlAction.Applied, late.At - AgentControlSnapshot.MaxAge, 0));
+            if (liftedAfter is { } after)
+            {
+                record.Controls.Add(new ControlFact(0, ControlVerb.Cancel, cancelId, ControlAction.Ended, late.At + after, 0));
+            }
+            return record;
+        }
+
+        Assert.True(result.Violation is null, result.ToString());
+        Assert.Equal((InvariantId.NoWorkAfterTerminalOrCancel, late.Path), Check(result.Final!, Cancelled(null)) is { } open ? (open.Invariant, open.Subject) : default);
+        Assert.Equal(
+            (InvariantId.NoWorkAfterTerminalOrCancel, late.Path),
+            Check(result.Final!, Cancelled(TimeSpan.FromMilliseconds(1))) is { } lifted ? (lifted.Invariant, lifted.Subject) : default);
+        Assert.Null(Check(result.Final!, Cancelled(TimeSpan.Zero)));
+    }
+
     /// <summary>A node run whose node is not the one its parent's committed output names is red, whatever the slot code decided.</summary>
     [Fact]
     public async Task ANodeRunOffTheRouteOfItsParentsCommittedOutput_IsRed()

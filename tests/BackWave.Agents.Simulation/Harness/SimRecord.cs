@@ -107,6 +107,6 @@ internal enum ControlAction
 {
     Applied,
 
-    /// <summary>The operator lifted a drain or a disable, or released a quarantine.</summary>
+    /// <summary>The operator lifted a drain, a disable, or a cancel, or released a quarantine.</summary>
     Ended,
 }

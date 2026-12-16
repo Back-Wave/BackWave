@@ -19,7 +19,7 @@ internal static class Program
           replay <plan.json> [--sabotage <name>] [--trace]
               Replays a plan and prints its result, or its whole trace.
           coverage <first-seed> <last-seed>
-              Generates each seed and prints the crashes they applied by slot kind, point, and kill/zombie.
+              Generates each seed and prints the crashes they applied by slot kind, point, and kill/zombie/fail.
               A cell a kind must reach that no seed crashed reads 0!. Exits 1 when any does.
         """;
 

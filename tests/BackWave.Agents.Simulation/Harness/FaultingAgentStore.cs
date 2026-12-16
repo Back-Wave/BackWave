@@ -6,8 +6,8 @@ namespace BackWave.Agents.Simulation.Harness;
 /// <summary>
 /// One process's view of the shared store. It traces each call and its answer, records what the process saw,
 /// stops the calls of a halted process, and applies the crashes the Fault Map puts at the store-side points:
-/// around the reads and writes of a slot's handler, after each page a control sweep pages, and at the pump's
-/// outcome write.
+/// around the reads and writes of a slot's handler, after each page a control sweep pages and each run segment a
+/// cancel sweep marks, and at the pump's outcome write.
 /// </summary>
 internal sealed class FaultingAgentStore(SabotageStore inner, SimProcess process, AgentSimulation simulation)
     : ForwardingStore<SabotageStore>(inner)
@@ -42,6 +42,10 @@ internal sealed class FaultingAgentStore(SabotageStore inner, SimProcess process
         if (handler is not null && result is WaitDecision.Held { Hold.Reason: not HoldReason.Wait } && method == nameof(HoldAsync))
         {
             handler.Kind = SlotKind.ControlHeld;
+        }
+        if (handler is { Kind: var kind } && kind.IsSweep() && method == nameof(MarkWorkflowCancelledWhileActiveAsync) && result is ControlCancelResult.Cancelled)
+        {
+            await simulation.ConsultMarkAsync(handler);
         }
         if (handler is not null && points.After is { } after)
         {

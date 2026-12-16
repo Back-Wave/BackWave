@@ -21,6 +21,7 @@ public sealed class SabotageTwinTests
         [Sabotage.ForkBranchDropped] = InvariantId.ContinuationNotLost,
         [Sabotage.StaleBranchRead] = InvariantId.SingleCommit,
         [Sabotage.HoldNotStored] = InvariantId.NoWorkAfterTerminalOrCancel,
+        [Sabotage.ScheduledCancelNotStored] = InvariantId.MarkedRunKeepsNoLiveSlot,
     };
 
     public static TheoryData<string> Sabotages() => [.. Breaks.Keys.Select(sabotage => sabotage.ToString())];

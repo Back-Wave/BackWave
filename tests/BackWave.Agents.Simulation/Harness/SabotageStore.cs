@@ -43,6 +43,9 @@ internal enum Sabotage
 
     /// <summary>A disable or quarantine control answers Applied, and stores nothing.</summary>
     HoldNotStored,
+
+    /// <summary>A cancel of a scheduled job answers CancelledImmediately, and stores nothing.</summary>
+    ScheduledCancelNotStored,
 }
 
 /// <summary>The one store every process shares: the in-memory store, with at most one planted bug.</summary>
@@ -130,6 +133,11 @@ internal sealed class SabotageStore(InMemoryJobStore inner, Sabotage sabotage) :
         }
         return await base.ApplyControlAsync(control, job, now, transaction, cancellationToken);
     }
+
+    public override async ValueTask<CancelResult> CancelJobAsync(Guid jobId, string actor, DateTimeOffset now, CancellationToken cancellationToken = default)
+        => sabotage == Sabotage.ScheduledCancelNotStored && await Inner.GetJobAsync(jobId, cancellationToken) is { State: JobState.Scheduled }
+            ? CancelResult.CancelledImmediately
+            : await base.CancelJobAsync(jobId, actor, now, cancellationToken);
 
     public override async ValueTask<ControlRow?> GetControlAsync(Guid controlId, CancellationToken cancellationToken = default)
         => _phantomControls.TryGetValue(controlId, out var phantom) ? phantom : await base.GetControlAsync(controlId, cancellationToken);
