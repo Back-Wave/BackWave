@@ -1,5 +1,6 @@
 namespace BackWave.Torture;
 
+/// <summary>Which relational adapter the in-place upgrade harness drives.</summary>
 internal enum UpgradeAdapter
 {
     Postgres,
