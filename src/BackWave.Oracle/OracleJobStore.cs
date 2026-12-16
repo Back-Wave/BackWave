@@ -255,16 +255,21 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
 
     private async ValueTask<T> InWriteTransactionAsync<T>(
         System.Data.Common.DbTransaction? transaction, string savepoint,
-        Func<OracleConnection, OracleTransaction, ValueTask<(T Result, bool Keep)>> write, CancellationToken cancellationToken)
+        Func<OracleConnection, OracleTransaction, ValueTask<(T Result, bool Keep)>> write, CancellationToken cancellationToken,
+        Func<OracleConnection, OracleTransaction, ValueTask>? lockFirst = null)
     {
         await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
         if (transaction is not null)
         {
-            return await InSavepointAsync(transaction, savepoint, write).ConfigureAwait(false);
+            return await InSavepointAsync(transaction, savepoint, write, lockFirst).ConfigureAwait(false);
         }
 
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         await using var ownTransaction = await BeginAsync(connection, cancellationToken).ConfigureAwait(false);
+        if (lockFirst is not null)
+        {
+            await lockFirst(connection, ownTransaction).ConfigureAwait(false);
+        }
         var (result, keep) = await write(connection, ownTransaction).ConfigureAwait(false);
         if (keep)
         {
@@ -278,13 +283,19 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
     }
 
     // Oracle rolls back only the statement that failed, the victim of a deadlock (ORA-00060) included, so a caller
-    // that went on to commit would otherwise commit the statements before it. The rollback also releases the locks
-    // the write took.
+    // that went on to commit would otherwise commit the statements before it. A rollback to the savepoint can hand
+    // the rows the write locked after it to another session. The lock that lockFirst takes comes before the
+    // savepoint, so the caller holds it to its commit.
     private static async ValueTask<T> InSavepointAsync<T>(
         System.Data.Common.DbTransaction transaction, string savepoint,
-        Func<OracleConnection, OracleTransaction, ValueTask<(T Result, bool Keep)>> write)
+        Func<OracleConnection, OracleTransaction, ValueTask<(T Result, bool Keep)>> write,
+        Func<OracleConnection, OracleTransaction, ValueTask>? lockFirst = null)
     {
         var (connection, callerTransaction) = Enlist(transaction);
+        if (lockFirst is not null)
+        {
+            await lockFirst(connection, callerTransaction).ConfigureAwait(false);
+        }
         callerTransaction.Save(savepoint);
         (T Result, bool Keep) written;
         try

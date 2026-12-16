@@ -422,7 +422,9 @@ public sealed partial class OracleJobStore : IBudgetStore
         return await InControlTransactionAsync(
             transaction, job, now, $"budget {budget.BudgetKey}",
             (connection, ownOrCaller) => SetBudgetCoreAsync(connection, ownOrCaller, budget, job?.Parents ?? [], cancellationToken),
-            cancellationToken).ConfigureAwait(false);
+            cancellationToken,
+            budget.WorkflowId is { } workflowId ? InboxTake(RunOf(":workflowId"), "workflowId", workflowId, cancellationToken) : null)
+            .ConfigureAwait(false);
     }
 
     // A run-scoped budget takes the inbox row of its workflow's run first and lands on the run's current segment,
@@ -436,8 +438,6 @@ public sealed partial class OracleJobStore : IBudgetStore
     {
         if (budget.WorkflowId is { } workflowId)
         {
-            await TakeInboxAsync(connection, transaction, RunOf(":workflowId"), Raw("workflowId", workflowId), cancellationToken)
-                .ConfigureAwait(false);
             await using var current = Cmd(
                 $"SELECT w.workflow_id FROM backwave.workflows w WHERE w.workflow_id = {CurrentSegment(":workflowId")} FOR UPDATE",
                 connection, transaction);

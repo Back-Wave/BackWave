@@ -38,6 +38,7 @@ public sealed partial class OracleJobStore : IRunContinuationStore
         }
         continuation = continuation with { Segment = continuation.Segment.WithDistinctParents() };
         await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
+        var takeInbox = InboxTake(":runId", "runId", continuation.RunId, cancellationToken);
 
         if (transaction is not null)
         {
@@ -48,11 +49,13 @@ public sealed partial class OracleJobStore : IRunContinuationStore
                     var enlisted = await ContinueRunCoreAsync(connection, callerTransaction, continuation, now, cancellationToken)
                         .ConfigureAwait(false);
                     return (enlisted, enlisted == WorkflowEnqueueResult.Ok);
-                }).ConfigureAwait(false);
+                },
+                takeInbox).ConfigureAwait(false);
         }
 
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         await using var ownTransaction = await BeginAsync(connection, cancellationToken).ConfigureAwait(false);
+        await takeInbox(connection, ownTransaction).ConfigureAwait(false);
         var result = await ContinueRunCoreAsync(connection, ownTransaction, continuation, now, cancellationToken).ConfigureAwait(false);
         if (result != WorkflowEnqueueResult.Ok)
         {
@@ -71,7 +74,6 @@ public sealed partial class OracleJobStore : IRunContinuationStore
         CancellationToken cancellationToken)
     {
         var (from, segment) = (continuation.From, continuation.Segment.WorkflowId);
-        await TakeInboxAsync(connection, transaction, ":runId", Raw("runId", continuation.RunId), cancellationToken).ConfigureAwait(false);
         var target = await LockAppendTargetAsync(connection, transaction, from, cancellationToken).ConfigureAwait(false);
         if (target == WorkflowEnqueueResult.WorkflowNotFound)
         {

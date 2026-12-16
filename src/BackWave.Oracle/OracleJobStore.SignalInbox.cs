@@ -95,6 +95,13 @@ public sealed partial class OracleJobStore : ISignalInboxStore
         return new Guid(((OracleBinary)taken.Value).Value);
     }
 
+    // The take of an inbox write, run before the write's savepoint so that a caller's transaction holds the run's
+    // inbox row to its commit, also when the write keeps nothing or fails.
+    private Func<OracleConnection, OracleTransaction, ValueTask> InboxTake(
+        string run, string parameter, Guid id, CancellationToken cancellationToken)
+        => async (connection, transaction) =>
+            await TakeInboxAsync(connection, transaction, run, Raw(parameter, id), cancellationToken).ConfigureAwait(false);
+
     /// <inheritdoc/>
     public ValueTask<SignalPostResult> PostSignalAsync(
         SignalPost signal, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
@@ -112,14 +119,13 @@ public sealed partial class OracleJobStore : ISignalInboxStore
         return InWriteTransactionAsync(
             transaction, "inbox_write",
             (connection, inbox) => PostSignalCoreAsync(connection, inbox, signal, hash, now, cancellationToken),
-            cancellationToken);
+            cancellationToken, InboxTake(":runId", "runId", signal.RunId, cancellationToken));
     }
 
     private async ValueTask<(SignalPostResult Result, bool Keep)> PostSignalCoreAsync(
         OracleConnection connection, OracleTransaction transaction, SignalPost signal, byte[] hash, DateTimeOffset now,
         CancellationToken cancellationToken)
     {
-        await TakeInboxAsync(connection, transaction, ":runId", Raw("runId", signal.RunId), cancellationToken).ConfigureAwait(false);
         var facts = await ReadPostAsync(connection, transaction, signal, now, cancellationToken).ConfigureAwait(false);
         var (result, wake) = DecidePost(facts, signal.WaitKey, hash, options.Bounds.MaxPendingSignalsPerRun);
         var hintQueues = wake
@@ -309,14 +315,14 @@ public sealed partial class OracleJobStore : ISignalInboxStore
         return InWriteTransactionAsync(
             transaction: null, "inbox_write",
             (connection, inbox) => DecideCoreAsync(connection, inbox, request, now, cancellationToken),
-            cancellationToken);
+            cancellationToken, InboxTake(RunOf(":workflowId"), "workflowId", request.WorkflowId, cancellationToken));
     }
 
     private async ValueTask<(WaitDecision Decision, bool Keep)> DecideCoreAsync(
         OracleConnection connection, OracleTransaction transaction, WaitRequest request, DateTimeOffset now,
         CancellationToken cancellationToken)
     {
-        var slot = await TakeInboxAndReadSlotAsync(connection, transaction, request.WorkflowId, request.SlotId, cancellationToken)
+        var slot = await ReadSlotAsync(connection, transaction, request.WorkflowId, request.SlotId, cancellationToken)
             .ConfigureAwait(false);
         if (EarlierOrEnded(slot, request.WorkflowId) is { } decided)
         {
@@ -424,7 +430,7 @@ public sealed partial class OracleJobStore : ISignalInboxStore
         return InWriteTransactionAsync(
             transaction, "inbox_write",
             (connection, inbox) => HoldCoreAsync(connection, inbox, request, now, cancellationToken),
-            cancellationToken);
+            cancellationToken, InboxTake(RunOf(":workflowId"), "workflowId", request.WorkflowId, cancellationToken));
     }
 
     // A new hold passes the slot's consumed claim and its timeout on to the successor, which does the slot's
@@ -433,7 +439,7 @@ public sealed partial class OracleJobStore : ISignalInboxStore
         OracleConnection connection, OracleTransaction transaction, ControlHoldRequest request, DateTimeOffset now,
         CancellationToken cancellationToken)
     {
-        var slot = await TakeInboxAndReadSlotAsync(connection, transaction, request.WorkflowId, request.SlotId, cancellationToken)
+        var slot = await ReadSlotAsync(connection, transaction, request.WorkflowId, request.SlotId, cancellationToken)
             .ConfigureAwait(false);
         if (EarlierHoldOrEnded(slot, request.WorkflowId, (request.Attempt, now)) is { } decided)
         {
@@ -524,11 +530,9 @@ public sealed partial class OracleJobStore : ISignalInboxStore
 
     // The slot's decision so far and its lease, read after the take of the inbox row of the workflow's run. A slot
     // holds at most one consumed claim, and the lowest sequence reads first.
-    private async ValueTask<SlotFacts> TakeInboxAndReadSlotAsync(
+    private async ValueTask<SlotFacts> ReadSlotAsync(
         OracleConnection connection, OracleTransaction transaction, Guid workflowId, Guid slotId, CancellationToken cancellationToken)
     {
-        await TakeInboxAsync(connection, transaction, RunOf(":workflowId"), Raw("workflowId", workflowId), cancellationToken)
-            .ConfigureAwait(false);
         await using var command = Cmd(
             $"""
             SELECT CASE WHEN EXISTS (SELECT 1 FROM backwave.workflows WHERE workflow_id = :workflowId) THEN 1 ELSE 0 END,
@@ -605,14 +609,12 @@ public sealed partial class OracleJobStore : ISignalInboxStore
         => InWriteTransactionAsync(
             transaction, "inbox_write",
             (connection, inbox) => DenySignalCoreAsync(connection, inbox, workflowId, slotId, signalId, cancellationToken),
-            cancellationToken);
+            cancellationToken, InboxTake(RunOf(":workflowId"), "workflowId", workflowId, cancellationToken));
 
     private async ValueTask<(SignalDenyResult Result, bool Keep)> DenySignalCoreAsync(
         OracleConnection connection, OracleTransaction transaction, Guid workflowId, Guid slotId, Guid signalId,
         CancellationToken cancellationToken)
     {
-        await TakeInboxAsync(connection, transaction, RunOf(":workflowId"), Raw("workflowId", workflowId), cancellationToken)
-            .ConfigureAwait(false);
         DenyFacts facts;
         await using (var read = Cmd(
             """
@@ -676,14 +678,13 @@ public sealed partial class OracleJobStore : ISignalInboxStore
         return InWriteTransactionAsync(
             transaction, "inbox_write",
             (connection, inbox) => ExpireSignalsCoreAsync(connection, inbox, runId, waitKey, throughSequence, now, cancellationToken),
-            cancellationToken);
+            cancellationToken, InboxTake(":runId", "runId", runId, cancellationToken));
     }
 
     private async ValueTask<(int Result, bool Keep)> ExpireSignalsCoreAsync(
         OracleConnection connection, OracleTransaction transaction, Guid runId, string waitKey, long throughSequence,
         DateTimeOffset now, CancellationToken cancellationToken)
     {
-        await TakeInboxAsync(connection, transaction, ":runId", Raw("runId", runId), cancellationToken).ConfigureAwait(false);
         await using var command = Cmd(
             $"""
             UPDATE backwave.agent_signals SET expires_at = :now

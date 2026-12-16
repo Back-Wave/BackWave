@@ -296,7 +296,7 @@ public sealed partial class OracleJobStore : IAgentControlStore
     private ValueTask<T> InControlTransactionAsync<T>(
         DbTransaction? transaction, NewJob? job, DateTimeOffset now, string owner,
         Func<OracleConnection, OracleTransaction, ValueTask<(T Result, bool Keep)>> write,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, Func<OracleConnection, OracleTransaction, ValueTask>? lockFirst = null)
     {
         job = job?.WithDistinctParents();
         return InWriteTransactionAsync(
@@ -313,7 +313,7 @@ public sealed partial class OracleJobStore : IAgentControlStore
                     ? (result, keep)
                     : throw new InvalidOperationException($"The job {job.JobId} of {owner} cannot be enqueued: {enqueued}.");
             },
-            cancellationToken);
+            cancellationToken, lockFirst);
     }
 
     // The UPDATE holds the epoch row to the commit, so every apply and lift takes the next epoch in turn. Its
