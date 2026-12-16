@@ -173,7 +173,10 @@ public sealed record NewBudget
     /// <summary>The most it may spend, 0 or more. A <see cref="BudgetMode.Hard"/> budget needs one; a Soft budget with none only counts.</summary>
     public long? Limit { get; init; }
 
-    /// <summary>The workflow (segment) of a run-scoped budget, which is deleted with it; null for a budget that outlives every run.</summary>
+    /// <summary>
+    /// The workflow (segment) of a run-scoped budget, which is deleted with it, or the job id of a job outside any
+    /// workflow, which is deleted after the job's purge; null for a budget that outlives every run.
+    /// </summary>
     public Guid? WorkflowId { get; init; }
 
     /// <summary>Throws when the terms are not valid. Every store checks them the same way.</summary>
@@ -233,7 +236,10 @@ public sealed record BudgetReservation
     /// <summary>The reservation's id, the caller's.</summary>
     public required Guid ReservationId { get; init; }
 
-    /// <summary>The workflow (segment) of the reserving job. The reservation is deleted with it.</summary>
+    /// <summary>
+    /// The workflow (segment) of the reserving job, or the job's own id when it is outside any workflow. The
+    /// reservation is deleted with that workflow, or after the job's purge.
+    /// </summary>
     public required Guid WorkflowId { get; init; }
 
     /// <summary>The reserving job.</summary>
