@@ -100,6 +100,19 @@ public sealed class UpgradeHarnessTests
     }
 
     [Fact]
+    public async Task SqlServer_Sabotage_LosingAPopulatedJobDuringMigration_TurnsTheHarnessRed()
+    {
+        var exit = await UpgradeRun.RunAsync(new UpgradeOptions
+        {
+            Adapter = UpgradeAdapter.SqlServer,
+            WorkloadDuration = TimeSpan.FromSeconds(2),
+            OnlyPriorVersion = 1,
+            Sabotage = true,
+        });
+        Assert.Equal(1, exit);
+    }
+
+    [Fact]
     public async Task Oracle_Sabotage_LosingAPopulatedJobDuringMigration_TurnsTheHarnessRed()
     {
         var exit = await UpgradeRun.RunAsync(new UpgradeOptions
