@@ -3628,7 +3628,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
     // sweep also purges them for each segment whose workflows row is gone and that still holds a run budget or a
     // closed reservation, and charges a Reserved one of it at its bound as the reclaim would. A segment with only
     // Reserved ones waits for the reclaim. A job outside any workflow reserves under its own id, which has no
-    // workflows row, so its reservations stay while the job does.
+    // workflows row, so its budgets and reservations stay while the job does.
     private async Task PruneEmptyWorkflowsAsync(OracleConnection connection, CancellationToken cancellationToken)
     {
         await using var transaction = await BeginAsync(connection, cancellationToken).ConfigureAwait(false);
@@ -3714,6 +3714,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
                 SELECT b.workflow_id FROM backwave.agent_budgets b
                 WHERE b.workflow_id IS NOT NULL
                   AND NOT EXISTS (SELECT 1 FROM backwave.workflows w WHERE w.workflow_id = b.workflow_id)
+                  AND NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.job_id = b.workflow_id)
                 UNION
                 SELECT r.workflow_id FROM backwave.agent_budget_reservations r
                 WHERE r.reservation_state <> 0

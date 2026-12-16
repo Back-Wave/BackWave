@@ -158,6 +158,12 @@ public sealed class SchemaGateTests
         Assert.Contains(
             Oracle("ALTER TABLE backwave.jobs ADD (CONSTRAINT ck_queue CHECK (queue <> 'x'))"),
             c => c.Kind == SchemaChangeKind.AddConstraint);
+        Assert.Contains(
+            Oracle("ALTER TABLE backwave.jobs ADD (tenant VARCHAR2(200 CHAR) NULL, CONSTRAINT ck_tenant CHECK (tenant <> 'x'))"),
+            c => c.Kind == SchemaChangeKind.AddConstraint);
+        Assert.Contains(Oracle("ALTER TABLE backwave.jobs ADD (CHECK (queue <> 'x'))"), c => c.Kind == SchemaChangeKind.AddConstraint);
+        Assert.Contains(Oracle("ALTER TABLE backwave.jobs ADD UNIQUE (queue)"), c => c.Kind == SchemaChangeKind.AddConstraint);
+        Assert.Contains(Oracle("ALTER TABLE backwave.jobs DROP PRIMARY KEY"), c => c.Kind == SchemaChangeKind.DropConstraint);
         Assert.Contains(Oracle("ALTER TABLE backwave.jobs ADD (tenant VARCHAR2(200 CHAR) NOT NULL)"), c => c.Kind == SchemaChangeKind.NotNullColumnWithoutDefault);
         Assert.Empty(Oracle("ALTER TABLE backwave.jobs ADD (retry_cause NUMBER(10) NULL)"));
     }

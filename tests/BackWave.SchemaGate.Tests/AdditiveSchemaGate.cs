@@ -85,7 +85,7 @@ internal static class AdditiveSchemaGate
             {
                 changes.Add(new SchemaChange(SchemaChangeKind.DropColumn, statement.Trim()));
             }
-            if (Regex.IsMatch(upper, @"\bDROP\s+CONSTRAINT\b"))
+            if (Regex.IsMatch(upper, @"\bDROP\s+(CONSTRAINT|PRIMARY\s+KEY|UNIQUE)\b"))
             {
                 changes.Add(new SchemaChange(SchemaChangeKind.DropConstraint, statement.Trim()));
             }
@@ -103,7 +103,9 @@ internal static class AdditiveSchemaGate
             // objects and never checked here; this only fires for additions to a pre-existing table.
             if (Regex.IsMatch(upper, @"\bALTER\s+TABLE\b.*\bADD\b"))
             {
-                if (Regex.IsMatch(upper, @"\bADD\s*\(?\s*CONSTRAINT\b"))
+                // A table constraint, named or not, alone or as one item of Oracle's ADD (...) list. A named
+                // CONSTRAINT … DEFAULT on a new column is a default, not a check.
+                if (Regex.IsMatch(upper, @"(\bADD\s*\(?|,)\s*(CONSTRAINT\s+\w+\s+(?!DEFAULT\b)|CHECK\b|UNIQUE\b|PRIMARY\s+KEY\b|FOREIGN\s+KEY\b)"))
                 {
                     changes.Add(new SchemaChange(SchemaChangeKind.AddConstraint, statement.Trim()));
                 }

@@ -363,13 +363,15 @@ public sealed class OracleBudgetTests
     }
 
     // A job outside any workflow reserves under its own id, which names no workflows row, so the sweep must not take
-    // its reservations for those of a purged segment while the job lives.
-    [Fact]
-    public async Task TheSweep_KeepsTheReservationsOfALiveJobOutsideAnyWorkflow()
+    // its budgets and reservations for those of a purged segment while the job lives.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TheSweep_KeepsTheBudgetsAndReservationsOfALiveJobOutsideAnyWorkflow(bool ownBudget)
     {
         var store = await OracleTestDatabase.CreateFreshStoreAsync();
-        var budget = Hard("standalone", limit: 100);
         var slot = await LeaseSlotAsync(store);
+        var budget = Hard($"standalone-{ownBudget}", limit: 100, workflowId: ownBudget ? slot.JobId : null);
         var (settled, open) = (Reservation(slot, 10, budget), Reservation(slot, 10, budget));
         Assert.IsType<BudgetReserveResult.Reserved>(await store.ReserveAsync(settled, T0));
         Assert.Equal(BudgetCloseResult.Closed, await store.SettleAsync(settled.ReservationId, 3));
