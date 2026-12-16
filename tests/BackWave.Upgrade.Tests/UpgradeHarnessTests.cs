@@ -6,19 +6,22 @@ namespace BackWave.Upgrade.Tests;
 /// The in-place upgrade contract (ADR 0038, issue 0202) running in the PR battery: every shipped prior
 /// schema version must migrate in place — a populated, in-flight database carried across the real
 /// production migration and then audited by the Torture oracle set (end-state + transition log +
-/// conservation). Needs the dockerized Postgres and SQL Server, like the conformance suite; a run
-/// against unreachable databases reports infrastructure (exit 2) and fails loudly rather than skipping.
+/// conservation).
+///
+/// The Postgres and SQL Server facts, and the Postgres sabotage fact, need the dockerized Postgres and SQL
+/// Server, like the conformance suite. A run against unreachable databases reports infrastructure (exit 2)
+/// and fails loudly rather than skipping. Only the SQLite facts run without Docker: each uses a temp file.
 ///
 /// All facts live in one class so they run serially — Postgres and SQL Server each drive a single
-/// throwaway upgrade database, so the sabotage fact must not run concurrently with the clean one.
+/// throwaway upgrade database, so the Postgres sabotage fact must not run concurrently with the clean one.
 /// </summary>
 [Collection("upgrade")]
 public sealed class UpgradeHarnessTests
 {
     // Short workload per prior version keeps the shipped-prior-version sweep battery-friendly while still
     // running a real concurrent workload across the freshly migrated schema. Each prior version in the
-    // sweep (v1..v(current-1)) populates, migrates to current, works and audits: SQL Server carries v1 to
-    // v3, Postgres carries v1 and v2. The sabotage fact below proves the oracle turns red on a broken upgrade.
+    // sweep (v1..v(current-1)) populates, migrates to current, works and audits. The sabotage fact below
+    // proves the oracle turns red on a broken upgrade.
     private static readonly TimeSpan BatteryWorkload = TimeSpan.FromSeconds(3);
 
     [Fact]
@@ -44,6 +47,17 @@ public sealed class UpgradeHarnessTests
     }
 
     [Fact]
+    public async Task Sqlite_EveryShippedPriorVersion_UpgradesInPlaceCleanly()
+    {
+        var exit = await UpgradeRun.RunAsync(new UpgradeOptions
+        {
+            Adapter = UpgradeAdapter.Sqlite,
+            WorkloadDuration = BatteryWorkload,
+        });
+        AssertClean(exit);
+    }
+
+    [Fact]
     public async Task Sabotage_LosingAPopulatedJobDuringMigration_TurnsTheHarnessRed()
     {
         // Hand-break the migration from the consolidated v1: populate the base v1 fixture inventory, run the real
@@ -52,6 +66,20 @@ public sealed class UpgradeHarnessTests
         var exit = await UpgradeRun.RunAsync(new UpgradeOptions
         {
             Adapter = UpgradeAdapter.Postgres,
+            WorkloadDuration = TimeSpan.FromSeconds(2),
+            OnlyPriorVersion = 1,
+            Sabotage = true,
+        });
+        Assert.Equal(1, exit); // 1 = oracle violations; 2 would be infrastructure
+    }
+
+    [Fact]
+    public async Task Sqlite_Sabotage_LosingAPopulatedJobDuringMigration_TurnsTheHarnessRed()
+    {
+        // The same red proof on SQLite, which needs no Docker, so every battery shows the harness has teeth.
+        var exit = await UpgradeRun.RunAsync(new UpgradeOptions
+        {
+            Adapter = UpgradeAdapter.Sqlite,
             WorkloadDuration = TimeSpan.FromSeconds(2),
             OnlyPriorVersion = 1,
             Sabotage = true,

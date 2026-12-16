@@ -15,9 +15,6 @@ public sealed class SqliteRescheduleWakeUpHintTests
 {
     private static readonly DateTimeOffset T0 = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
 
-    // How long a "no hint" case waits, the same window the adapter-level hint tests use.
-    private static readonly TimeSpan QuietWindow = TimeSpan.FromMilliseconds(300);
-
     private static NewJob Job(DateTimeOffset dueTime, IReadOnlyList<Guid>? parents = null) =>
         new(Guid.NewGuid(), "demo", default, "orders", dueTime)
         {
@@ -43,7 +40,7 @@ public sealed class SqliteRescheduleWakeUpHintTests
         {
             await Task.Delay(10);
         }
-        await Task.Delay(QuietWindow);
+        await Task.Delay(WakeUpHints.QuietWindow);
         Assert.Equal(["orders"], hints.ToArray());
     }
 
@@ -58,7 +55,7 @@ public sealed class SqliteRescheduleWakeUpHintTests
 
         Assert.Equal(RescheduleResult.Rescheduled, await temp.Store.RescheduleAsync(job.JobId, T0.AddHours(2), "alice", T0));
 
-        await Assert.ThrowsAsync<TimeoutException>(async () => await hinted.Task.WaitAsync(QuietWindow));
+        await Assert.ThrowsAsync<TimeoutException>(async () => await hinted.Task.WaitAsync(WakeUpHints.QuietWindow));
     }
 
     [Fact]
@@ -73,7 +70,7 @@ public sealed class SqliteRescheduleWakeUpHintTests
         // Earlier is not due: a pump woken now would find nothing to claim.
         Assert.Equal(RescheduleResult.Rescheduled, await temp.Store.RescheduleAsync(job.JobId, T0.AddMinutes(30), "alice", T0));
 
-        await Assert.ThrowsAsync<TimeoutException>(async () => await hinted.Task.WaitAsync(QuietWindow));
+        await Assert.ThrowsAsync<TimeoutException>(async () => await hinted.Task.WaitAsync(WakeUpHints.QuietWindow));
     }
 
     [Fact]
@@ -91,7 +88,7 @@ public sealed class SqliteRescheduleWakeUpHintTests
         // The child cannot run until its parent resolves, so waking a pump for it would be pointless.
         Assert.Equal(RescheduleResult.Rescheduled, await temp.Store.RescheduleAsync(child.JobId, T0, "alice", T0));
 
-        await Assert.ThrowsAsync<TimeoutException>(async () => await hinted.Task.WaitAsync(QuietWindow));
+        await Assert.ThrowsAsync<TimeoutException>(async () => await hinted.Task.WaitAsync(WakeUpHints.QuietWindow));
     }
 
     [Fact]
@@ -112,7 +109,7 @@ public sealed class SqliteRescheduleWakeUpHintTests
             await transaction.RollbackAsync();
         }
 
-        await Assert.ThrowsAsync<TimeoutException>(async () => await hinted.Task.WaitAsync(QuietWindow));
+        await Assert.ThrowsAsync<TimeoutException>(async () => await hinted.Task.WaitAsync(WakeUpHints.QuietWindow));
         Assert.Equal(T0.AddHours(1), (await temp.Store.GetJobAsync(job.JobId))!.DueTime);
     }
 
@@ -136,7 +133,7 @@ public sealed class SqliteRescheduleWakeUpHintTests
 
         // The caller owns the commit and ADO.NET exposes no commit callback, so the adapter stays
         // silent and polling carries the work. The move itself IS committed.
-        await Assert.ThrowsAsync<TimeoutException>(async () => await hinted.Task.WaitAsync(QuietWindow));
+        await Assert.ThrowsAsync<TimeoutException>(async () => await hinted.Task.WaitAsync(WakeUpHints.QuietWindow));
         Assert.Equal(T0, (await temp.Store.GetJobAsync(job.JobId))!.DueTime);
     }
 }

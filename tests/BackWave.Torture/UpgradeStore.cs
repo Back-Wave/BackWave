@@ -4,6 +4,7 @@ using BackWave.Sqlite;
 using BackWave.SqlServer;
 using BackWave.Storage;
 using Microsoft.Data.SqlClient;
+using Microsoft.Data.Sqlite;
 using Npgsql;
 
 namespace BackWave.Torture;
@@ -13,8 +14,7 @@ namespace BackWave.Torture;
 /// schema to empty, apply a PREFIX of the shipped schema scripts to reach an older version N-1,
 /// run raw parameterized DDL/DML (for direct-SQL fixture population and the reserved-word quoting
 /// each dialect needs), run the REAL production migration to current, and hand out a current-build
-/// store for the live workload / drain / audit. SQLite is deliberately absent — it ships a single
-/// consolidated v1 schema, so no vN-1 → vN in-place step exists to exercise yet.
+/// store for the live workload / drain / audit.
 /// </summary>
 internal interface IUpgradeStore : IAsyncDisposable
 {
@@ -40,6 +40,33 @@ internal interface IUpgradeStore : IAsyncDisposable
 
     /// <summary>Runs one parameterized statement. Placeholders are <c>@p0, @p1, …</c>; null becomes SQL NULL.</summary>
     ValueTask ExecuteAsync(string sql, object?[] parameters, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Appends one Transition Log row with the position a node at the database's current schema version
+    /// would give it. The default leaves <c>position</c> to the schema's sequence default.
+    /// </summary>
+    ValueTask InsertTransitionAsync(
+        Guid jobId, int ordinal, int state, int attempt, DateTimeOffset recordedAt, CancellationToken cancellationToken)
+        => ExecuteAsync(
+            "INSERT INTO backwave.job_transitions (job_id, ordinal, recorded_at, state, attempt, failure_detail) " +
+            "VALUES (@p0, @p1, @p2, @p3, @p4, @p5)",
+            [jobId, (long)ordinal, recordedAt, state, attempt, null],
+            cancellationToken);
+
+    /// <summary>
+    /// The first prior version whose fixture includes <paramref name="feature"/>. It must not be lower than
+    /// the version that creates the feature's tables. The default is the gate set the Postgres and SQL
+    /// Server runs use.
+    /// </summary>
+    int FirstVersionWith(FixtureFeature feature) => feature switch
+    {
+        FixtureFeature.QueuePauseAndAudit => 3,
+        FixtureFeature.TransitionLog => 4,
+        FixtureFeature.Observers => 5,
+        FixtureFeature.Tags => 6,
+        FixtureFeature.Workflows => 7,
+        _ => throw new ArgumentOutOfRangeException(nameof(feature)),
+    };
 
     /// <summary>Brackets an identifier for this dialect (SQL Server reserved words) — bare for Postgres.</summary>
     string Quote(string identifier);
@@ -352,5 +379,163 @@ internal sealed class SqlServerUpgradeStore : IUpgradeStore
     {
         SqlConnection.ClearAllPools();
         return ValueTask.CompletedTask;
+    }
+}
+
+internal sealed class SqliteUpgradeStore : IUpgradeStore
+{
+    private readonly string _directory = Directory.CreateTempSubdirectory("backwave_upgrade_").FullName;
+    private readonly List<SqliteJobStore> _stores = [];
+    private int _fileNumber;
+
+    private string ConnectionString => $"Data Source={Path.Combine(_directory, $"upgrade-{_fileNumber}.db")}";
+
+    public string Name => "sqlite";
+
+    public int CurrentVersion => SqliteMigrator.ExpectedSchemaVersion;
+
+    public ValueTask InitializeAsync(CancellationToken cancellationToken) => ValueTask.CompletedTask;
+
+    public ValueTask ResetSchemaAsync(CancellationToken cancellationToken)
+    {
+        _fileNumber++;
+        return ValueTask.CompletedTask;
+    }
+
+    public async ValueTask PrefixMigrateAsync(int throughVersion, CancellationToken cancellationToken)
+    {
+        var assembly = typeof(SqliteMigrator).Assembly;
+        await using var connection = await OpenAsync(cancellationToken);
+        await using (var wal = new SqliteCommand("PRAGMA journal_mode=WAL", connection))
+        {
+            await wal.ExecuteNonQueryAsync(cancellationToken);
+        }
+        foreach (var script in UpgradeScripts.Ordered(assembly).Take(throughVersion))
+        {
+            await using var command = new SqliteCommand(UpgradeScripts.Read(assembly, script), connection);
+            await command.ExecuteNonQueryAsync(cancellationToken);
+        }
+    }
+
+    public ValueTask MigrateToCurrentAsync(CancellationToken cancellationToken)
+        => new(SqliteMigrator.MigrateAsync(ConnectionString, cancellationToken));
+
+    public async ValueTask<int> ReadSchemaVersionAsync(CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var command = new SqliteCommand("SELECT version FROM backwave_schema_version LIMIT 1", connection);
+        return Convert.ToInt32(await command.ExecuteScalarAsync(cancellationToken));
+    }
+
+    public async ValueTask ExecuteAsync(string sql, object?[] parameters, CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var command = new SqliteCommand(sql.Replace("backwave.", "backwave_", StringComparison.Ordinal), connection);
+        for (var i = 0; i < parameters.Length; i++)
+        {
+            command.Parameters.AddWithValue($"@p{i}", parameters[i] switch
+            {
+                null => DBNull.Value,
+                Guid id => id.ToString("D"),
+                DateTimeOffset instant => instant.UtcTicks,
+                var value => value,
+            });
+        }
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    // A v1 node numbered a transition one past the highest position in the log. From v2 a node bumps the
+    // high-water mark that v2 seeds from that highest position.
+    public async ValueTask InsertTransitionAsync(
+        Guid jobId, int ordinal, int state, int attempt, DateTimeOffset recordedAt, CancellationToken cancellationToken)
+    {
+        var sql = await ReadSchemaVersionAsync(cancellationToken) < 2
+            ? """
+              INSERT INTO backwave_job_transitions (job_id, ordinal, recorded_at, state, attempt, failure_detail, position)
+              VALUES (@p0, @p1, @p2, @p3, @p4, NULL, (SELECT COALESCE(MAX(position), 0) + 1 FROM backwave_job_transitions))
+              """
+            : """
+              UPDATE backwave_transition_position SET position = position + 1;
+              INSERT INTO backwave_job_transitions (job_id, ordinal, recorded_at, state, attempt, failure_detail, position)
+              VALUES (@p0, @p1, @p2, @p3, @p4, NULL, (SELECT position FROM backwave_transition_position))
+              """;
+        await ExecuteAsync(sql, [jobId, (long)ordinal, recordedAt, state, attempt], cancellationToken);
+    }
+
+    // The consolidated v1 already has every fixture table.
+    public int FirstVersionWith(FixtureFeature feature) => 1;
+
+    public string Quote(string identifier) => $"\"{identifier}\"";
+
+    public IJobStore CreateStore()
+    {
+        var store = new SqliteJobStore(new SqliteStoreOptions { ConnectionString = ConnectionString });
+        _stores.Add(store);
+        return store;
+    }
+
+    public async ValueTask ReleaseStoresAsync()
+    {
+        foreach (var store in _stores)
+        {
+            await store.DisposeAsync();
+        }
+
+        _stores.Clear();
+    }
+
+    public bool IsTransientFault(Exception exception)
+    {
+        for (var current = exception; current is not null; current = current.InnerException)
+        {
+            if (current is SqliteException { SqliteErrorCode: 5 or 6 } or TimeoutException)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public async ValueTask<IReadOnlyList<TortureViolation>> RawAuditAsync(CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(cancellationToken);
+        var violations = new List<TortureViolation>();
+        async Task<long> ScalarAsync(string sql)
+        {
+            await using var command = new SqliteCommand(sql.Replace("backwave.", "backwave_", StringComparison.Ordinal), connection);
+            return Convert.ToInt64(await command.ExecuteScalarAsync(cancellationToken) ?? 0L);
+        }
+        await RelationalRawAudit.RunAsync(violations, ScalarAsync);
+
+        // SQLite has no sequence, so the adapter numbers positions from a high-water mark that a migration
+        // carries across. A mark wound back hands out positions the log already holds.
+        var shared = await ScalarAsync("SELECT COUNT(*) - COUNT(DISTINCT position) FROM backwave.job_transitions");
+        if (shared > 0)
+        {
+            violations.Add(new TortureViolation(
+                TortureInvariant.DuplicateTransitionPosition,
+                $"{shared} duplicate transition position(s): an Observer reads positions in order and skips each one."));
+        }
+        return violations;
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        await ReleaseStoresAsync();
+        try
+        {
+            Directory.Delete(_directory, recursive: true);
+        }
+        catch (IOException)
+        {
+        }
+    }
+
+    // Unpooled, so the harness's own connections never hold a file past their use.
+    private async ValueTask<SqliteConnection> OpenAsync(CancellationToken cancellationToken)
+    {
+        var connection = new SqliteConnection(new SqliteConnectionStringBuilder(ConnectionString) { Pooling = false }.ConnectionString);
+        await connection.OpenAsync(cancellationToken);
+        return connection;
     }
 }

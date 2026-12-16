@@ -25,7 +25,9 @@ public sealed class TempSqliteStore : IAsyncDisposable
     public static TempSqliteStore Create(
         JobHistoryPolicy historyPolicy = JobHistoryPolicy.TransitionsAndFailureDetail,
         string tablePrefix = "backwave",
-        ILoggerFactory? loggerFactory = null)
+        ILoggerFactory? loggerFactory = null,
+        StoreBounds? bounds = null,
+        bool enableInProcessHints = true)
     {
         var path = System.IO.Path.Combine(
             System.IO.Path.GetTempPath(), $"backwave_sqlite_{Guid.NewGuid():N}.db");
@@ -36,6 +38,8 @@ public sealed class TempSqliteStore : IAsyncDisposable
             HistoryPolicy = historyPolicy,
             TablePrefix = tablePrefix,
             LoggerFactory = loggerFactory,
+            Bounds = bounds ?? StoreBounds.Default,
+            EnableInProcessHints = enableInProcessHints,
         });
         return new TempSqliteStore(store, path);
     }

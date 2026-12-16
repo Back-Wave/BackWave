@@ -1,0 +1,253 @@
+using System.Data.Common;
+using System.Text.Json;
+using BackWave.Sqlite.Internal;
+using BackWave.Storage;
+using Microsoft.Data.Sqlite;
+using SQLitePCL;
+
+namespace BackWave.Sqlite;
+
+public sealed partial class SqliteJobStore
+{
+    private static readonly string CanonicalLowercaseUuidGlob = string.Join(
+        "-", new[] { 8, 4, 4, 4, 12 }.Select(length => string.Concat(Enumerable.Repeat("[0-9a-f]", length))));
+
+    private const string CurrentSegment =
+        """
+        (WITH RECURSIVE chain (workflow_id, depth) AS (
+            SELECT $workflowId, 0
+            UNION ALL
+            SELECT c.continued_in, chain.depth + 1
+            FROM backwave_agent_run_continuations c
+            JOIN chain ON c.workflow_id = chain.workflow_id
+        )
+        SELECT workflow_id FROM chain ORDER BY depth DESC LIMIT 1)
+        """;
+
+    // An id set as one JSON array parameter, which a statement reads with json_each. No statement binds one
+    // parameter per id, so a set is never bounded by SQLite's limit on bound parameters.
+    private static string JsonIds(IEnumerable<Guid> ids) => JsonSerializer.Serialize(ids.Select(SqliteValueCodec.ToText).ToArray());
+
+    private static object IdOrNull(Guid? id) => id is { } value ? SqliteValueCodec.ToText(value) : DBNull.Value;
+
+    private const string FirstPageCursor = "";
+
+    private static string PageCursor(Guid? after) => after is { } id ? SqliteValueCodec.ToText(id) : FirstPageCursor;
+
+    // SQLite turns an integer that overflows into a real, and its sum() throws on one, so a charge is added here
+    // or in a CASE.
+    private static long SaturatingAdd(long amount, long more) => amount > long.MaxValue - more ? long.MaxValue : amount + more;
+
+    private int ClampPage(int limit, string name)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1, name);
+        return Math.Min(limit, _options.Bounds.MaxMonitorPageSize);
+    }
+
+    // A transaction that committed or rolled back has no connection, so it is refused.
+    private (SqliteConnection Connection, SqliteTransaction Transaction) Enlist(DbTransaction transaction)
+    {
+        if (transaction is not SqliteTransaction { Connection: { } connection } sqliteTransaction)
+        {
+            throw new ArgumentException("The SQLite adapter enlists in SqliteTransaction instances only.", nameof(transaction));
+        }
+        _sameFileGuard.EnsureSameFile(connection);
+        return (connection, sqliteTransaction);
+    }
+
+    // A statement that fails in SQLite leaves the transaction open with the writes made before it, so a throw
+    // rolls back to the savepoint, and the caller's earlier writes stay as they were.
+    private async ValueTask<T> InCallerSavepointAsync<T>(
+        DbTransaction transaction, Func<SqliteConnection, SqliteTransaction, ValueTask<(T Result, bool Wrote)>> write,
+        CancellationToken cancellationToken)
+    {
+        const string Savepoint = "agents_write";
+        var (connection, callerTransaction) = Enlist(transaction);
+        await callerTransaction.SaveAsync(Savepoint, cancellationToken).ConfigureAwait(false);
+        (T Result, bool Wrote) written;
+        try
+        {
+            written = await write(connection, callerTransaction).ConfigureAwait(false);
+        }
+        catch when (EngineEndedTheTransaction(connection))
+        {
+            throw;
+        }
+        catch
+        {
+            await callerTransaction.RollbackAsync(Savepoint, CancellationToken.None).ConfigureAwait(false);
+            await callerTransaction.ReleaseAsync(Savepoint, CancellationToken.None).ConfigureAwait(false);
+            throw;
+        }
+        if (!written.Wrote)
+        {
+            await callerTransaction.RollbackAsync(Savepoint, CancellationToken.None).ConfigureAwait(false);
+        }
+        await callerTransaction.ReleaseAsync(Savepoint, CancellationToken.None).ConfigureAwait(false);
+        return written.Result;
+    }
+
+    private static bool EngineEndedTheTransaction(SqliteConnection connection) => raw.sqlite3_get_autocommit(connection.Handle) != 0;
+
+    private async ValueTask<T> InWriteTransactionAsync<T>(
+        DbTransaction? transaction,
+        Func<SqliteConnection, SqliteTransaction, HashSet<string>, ValueTask<(T Result, bool Wrote)>> write,
+        CancellationToken cancellationToken)
+    {
+        await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
+        if (transaction is not null)
+        {
+            var unpublishedHintQueues = new HashSet<string>(StringComparer.Ordinal);
+            return await InCallerSavepointAsync(
+                transaction,
+                (callerConnection, callerTransaction) => write(callerConnection, callerTransaction, unpublishedHintQueues),
+                cancellationToken).ConfigureAwait(false);
+        }
+
+        var hintQueues = new HashSet<string>(StringComparer.Ordinal);
+        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        await using var ownTransaction = connection.BeginWriteCancellable(cancellationToken);
+        var (result, wrote) = await write(connection, ownTransaction, hintQueues).ConfigureAwait(false);
+        if (!wrote)
+        {
+            await ownTransaction.RollbackAsync(cancellationToken).ConfigureAwait(false);
+            return result;
+        }
+        await ownTransaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        foreach (var queue in hintQueues)
+        {
+            _hintHub?.Publish(queue);
+        }
+        return result;
+    }
+
+    private static async ValueTask<IReadOnlyList<T>> ReadAllAsync<T>(
+        SqliteCommand command, Func<SqliteDataReader, T> read, CancellationToken cancellationToken)
+    {
+        var rows = new List<T>();
+        await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            rows.Add(read(reader));
+        }
+        return rows;
+    }
+
+    private async Task PruneEmptyWorkflowsAsync(SqliteConnection connection, CancellationToken cancellationToken)
+    {
+        var orphaned = await ReadSegmentsPrunedWithoutTheirBudgetsAsync(connection, cancellationToken).ConfigureAwait(false);
+        await using var transaction = connection.BeginWriteCancellable(cancellationToken);
+        var empty = await ReadIdsAsync(
+            """
+            SELECT w.workflow_id FROM backwave_workflows w
+            WHERE NOT EXISTS (SELECT 1 FROM backwave_jobs j WHERE j.workflow_id = w.workflow_id)
+            LIMIT $max
+            """,
+            connection, transaction, cancellationToken).ConfigureAwait(false);
+        if (empty.Count + orphaned.Count > 0)
+        {
+            var segments = JsonIds([.. empty, .. orphaned]);
+            await ChargeReservedBoundsAndPurgeSegmentBudgetsAsync(connection, transaction, segments, cancellationToken).ConfigureAwait(false);
+            await using var prune = Cmd(
+                $"""
+                DELETE FROM backwave_agent_taken_keys
+                WHERE run_id IN (
+                        SELECT a.value FROM backwave_agent_run_attributes a
+                        WHERE a.workflow_id IN (SELECT value FROM json_each($empty))
+                          AND a.key = '{RunAttribute.RunKey}' AND a.value GLOB '{CanonicalLowercaseUuidGlob}'
+                        UNION
+                        SELECT s.run_id FROM backwave_agent_signals s
+                        WHERE s.workflow_id IN (SELECT value FROM json_each($empty))
+                        UNION
+                        SELECT value FROM json_each($segmentsAsRunIds))
+                  AND NOT EXISTS (SELECT 1 FROM backwave_workflows w
+                                  WHERE w.workflow_id = backwave_agent_taken_keys.run_id
+                                    AND w.workflow_id NOT IN (SELECT value FROM json_each($empty)))
+                  AND NOT EXISTS (SELECT 1 FROM backwave_agent_run_attributes a
+                                  WHERE a.key = '{RunAttribute.RunKey}' AND a.value = backwave_agent_taken_keys.run_id
+                                    AND a.workflow_id NOT IN (SELECT value FROM json_each($empty)))
+                  AND NOT EXISTS (SELECT 1 FROM backwave_agent_signals s
+                                  WHERE s.run_id = backwave_agent_taken_keys.run_id
+                                    AND s.workflow_id NOT IN (SELECT value FROM json_each($empty)));
+                DELETE FROM backwave_workflows WHERE workflow_id IN (SELECT value FROM json_each($empty))
+                """,
+                connection, transaction);
+            prune.Parameters.AddWithValue("$empty", JsonIds(empty));
+            prune.Parameters.AddWithValue("$segmentsAsRunIds", segments);
+            await prune.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
+        }
+        await FailpointAsync("workflow-prune", cancellationToken).ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private Task<List<Guid>> ReadSegmentsPrunedWithoutTheirBudgetsAsync(SqliteConnection connection, CancellationToken cancellationToken)
+        => ReadIdsAsync(
+            """
+            SELECT b.workflow_id FROM backwave_agent_budgets b
+            WHERE b.workflow_id IS NOT NULL
+              AND NOT EXISTS (SELECT 1 FROM backwave_workflows w WHERE w.workflow_id = b.workflow_id)
+            UNION
+            SELECT r.workflow_id FROM backwave_agent_budget_reservations r
+            WHERE r.reservation_state <> 0
+              AND NOT EXISTS (SELECT 1 FROM backwave_workflows w WHERE w.workflow_id = r.workflow_id)
+            LIMIT $max
+            """,
+            connection, transaction: null, cancellationToken);
+
+    private async Task<List<Guid>> ReadIdsAsync(
+        string sql, SqliteConnection connection, SqliteTransaction? transaction, CancellationToken cancellationToken)
+    {
+        var ids = new List<Guid>();
+        await using var command = Cmd(sql, connection, transaction);
+        command.Parameters.AddWithValue("$max", _options.Bounds.MaxPurgeBatch);
+        await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            ids.Add(SqliteValueCodec.ToGuid(reader.GetString(0)));
+        }
+        return ids;
+    }
+
+    private async Task ChargeReservedBoundsAndPurgeSegmentBudgetsAsync(
+        SqliteConnection connection, SqliteTransaction transaction, string segments, CancellationToken cancellationToken)
+    {
+        var charges = new Dictionary<string, long>(StringComparer.Ordinal);
+        await using (var reserved = Cmd(
+            """
+            SELECT l.budget_key, r.bound
+            FROM backwave_agent_budget_reservation_lines l
+            JOIN backwave_agent_budget_reservations r ON r.reservation_id = l.reservation_id
+            WHERE r.workflow_id IN (SELECT value FROM json_each($segments))
+              AND r.reservation_state = 0 AND r.bound > 0
+            """,
+            connection, transaction))
+        {
+            reserved.Parameters.AddWithValue("$segments", segments);
+            await using var reader = await reserved.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                var key = reader.GetString(0);
+                charges[key] = SaturatingAdd(charges.GetValueOrDefault(key), reader.GetInt64(1));
+            }
+        }
+        await using var purge = Cmd(
+            """
+            UPDATE backwave_agent_budgets
+            SET consumed = CASE WHEN c.charge > 9223372036854775807 - consumed THEN 9223372036854775807
+                                ELSE consumed + c.charge END
+            FROM (SELECT json_extract(value, '$[0]') AS budget_key, json_extract(value, '$[1]') AS charge
+                  FROM json_each($charges)) c
+            WHERE backwave_agent_budgets.budget_key = c.budget_key;
+            DELETE FROM backwave_agent_budgets WHERE workflow_id IN (SELECT value FROM json_each($segments));
+            DELETE FROM backwave_agent_budget_reservation_lines
+            WHERE reservation_id IN (SELECT reservation_id FROM backwave_agent_budget_reservations
+                                     WHERE workflow_id IN (SELECT value FROM json_each($segments)));
+            DELETE FROM backwave_agent_budget_reservations WHERE workflow_id IN (SELECT value FROM json_each($segments))
+            """,
+            connection, transaction);
+        purge.Parameters.AddWithValue("$segments", segments);
+        purge.Parameters.AddWithValue(
+            "$charges", JsonSerializer.Serialize(charges.Select(charge => new object[] { charge.Key, charge.Value }).ToArray()));
+        await purge.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
+    }
+}

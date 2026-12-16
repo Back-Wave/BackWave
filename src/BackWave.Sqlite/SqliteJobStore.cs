@@ -44,7 +44,7 @@ namespace BackWave.Sqlite;
 /// builder.Services.AddBackWave(b => b.UseStore(store));
 /// </code>
 /// </example>
-public sealed class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultClassifier, IAsyncDisposable
+public sealed partial class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultClassifier, IAsyncDisposable
 {
     // SQLITE_BUSY (5) and SQLITE_LOCKED (6): residual write-lock contention that survived the
     // busy-timeout. Transient, never an invariant violation. ADR 0007 amendment, ADR 0019, issue 0098.
@@ -1312,7 +1312,15 @@ public sealed class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultCl
 
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         await using var transaction = connection.BeginWriteCancellable(cancellationToken);
+        var result = await CancelCoreAsync(connection, transaction, jobId, actor, now, cancellationToken).ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        return result;
+    }
 
+    private async ValueTask<CancelResult> CancelCoreAsync(
+        SqliteConnection connection, SqliteTransaction transaction, Guid jobId, string actor, DateTimeOffset now,
+        CancellationToken cancellationToken)
+    {
         int state, attempt;
         await using (var current = Cmd(
             "SELECT state, attempt FROM backwave_jobs WHERE job_id = $id", connection, transaction))
@@ -1344,7 +1352,6 @@ public sealed class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultCl
                     .ConfigureAwait(false);
                 await AppendAuditAsync(connection, transaction, actor, OperatorAction.Cancel, jobId.ToString(), now, cancellationToken)
                     .ConfigureAwait(false);
-                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
                 return CancelResult.CancelledImmediately;
 
             case JobState.Leased:
@@ -1356,11 +1363,9 @@ public sealed class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultCl
                 }
                 await AppendAuditAsync(connection, transaction, actor, OperatorAction.Cancel, jobId.ToString(), now, cancellationToken)
                     .ConfigureAwait(false);
-                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
                 return CancelResult.CancellationRequested;
 
             default:
-                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
                 return CancelResult.NotCancellable;
         }
     }
@@ -2465,16 +2470,7 @@ public sealed class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultCl
                 command.Parameters.AddWithValue(name, value);
             }
             var purged = await command.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
-
-            // When a Workflow's last member is purged, drop its now-orphaned identity row (structural
-            // edges cascade via FK) so the tables never leak rows for Workflows with no surviving jobs.
-            await using (var prune = Cmd(
-                "DELETE FROM backwave_workflows WHERE workflow_id NOT IN " +
-                "(SELECT workflow_id FROM backwave_jobs WHERE workflow_id IS NOT NULL)",
-                connection))
-            {
-                await prune.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
-            }
+            await PruneEmptyWorkflowsAsync(connection, cancellationToken).ConfigureAwait(false);
             return purged;
         }
     }
@@ -2670,9 +2666,17 @@ public sealed class SqliteJobStore : IJobStore, IWakeUpHintSource, IStoreFaultCl
     {
         await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        return await MarkWorkflowCancelledCoreAsync(connection, transaction: null, workflowId, now, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    private async ValueTask<bool> MarkWorkflowCancelledCoreAsync(
+        SqliteConnection connection, SqliteTransaction? transaction, Guid workflowId, DateTimeOffset now,
+        CancellationToken cancellationToken)
+    {
         await using var command = Cmd(
             "UPDATE backwave_workflows SET cancelled_at = COALESCE(cancelled_at, $now) WHERE workflow_id = $id",
-            connection);
+            connection, transaction);
         command.Parameters.AddWithValue("$id", SqliteValueCodec.ToText(workflowId));
         command.Parameters.AddWithValue("$now", SqliteValueCodec.ToTicks(now));
         return await command.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false) == 1;
