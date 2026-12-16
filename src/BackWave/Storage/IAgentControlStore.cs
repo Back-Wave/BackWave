@@ -117,8 +117,14 @@ public interface IAgentControlStore
     /// each <see cref="ControlCancelResult.Cancelled"/>, so when an attempt marks the workflow and fails before those
     /// cancels, its retry ends them, also after the lift. After the check finds the control ended, a store can read
     /// the mark with no lock: the lift waited for, or was ordered after, every mark of this control that passed the
-    /// check, so a read after the check sees each of them. A read before the check, outside one atomic step with it,
-    /// can miss a mark that commits in between. The call that made that mark returns
+    /// check. A read after the check sees each of those marks when it sees every commit made before the check
+    /// returned. A statement-level read committed read does, as under Postgres, SQL Server, or Oracle READ COMMITTED.
+    /// So does a locking read, and a read in a transaction that holds the database's write lock from its start, as
+    /// under SQLite BEGIN IMMEDIATE. A snapshot fixed before the check read the control can miss a mark, and the call
+    /// then returns <see cref="ControlCancelResult.ControlEnded"/> for a marked workflow. A transaction snapshot under
+    /// SQL Server SNAPSHOT, Postgres REPEATABLE READ or SERIALIZABLE, or Oracle SERIALIZABLE is such a snapshot when
+    /// an earlier statement in the transaction took it. A read before the check, outside one
+    /// atomic step with it, can miss a mark that commits in between. The call that made that mark returns
     /// <see cref="ControlCancelResult.Cancelled"/> and its caller cancels the workflow's live jobs, but a caller that
     /// stops before those cancels and does not retry leaves them to run, so read the mark after the check.
     /// </para>
