@@ -59,6 +59,34 @@ public sealed class AgentFanOutControlTests
         Assert.Empty(host.Log.Runs);
     }
 
+    [Theory]
+    [InlineData(ControlVerb.Cancel, null)]
+    [InlineData(ControlVerb.Drain, null)]
+    [InlineData(ControlVerb.Drain, ControlVerb.Disable)]
+    [InlineData(ControlVerb.Drain, ControlVerb.Quarantine)]
+    public async Task ARunCancelOrDrainAppliedBeforeAFanOutCommits_EndsTheRun_AndNoNodeRunsAfterIt(ControlVerb verb, ControlVerb? hold)
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<SurveyAgent, SurveyState>(new SurveyState("", []));
+        var plan = await host.RunAttemptWithoutOutcomeAsync("w1");
+        await host.Harness.Store.ReportOutcomeAsync(plan.Job.JobId, plan.WorkerId, plan.Job.Attempt, new JobOutcome.Success(), host.Harness.Now, output: plan.Output);
+
+        await host.Operator.ApplyControlAsync(Control(verb, AgentControlScope.Run(runId)));
+        if (hold is { } holding)
+        {
+            var held = await host.Operator.ApplyControlAsync(Control(holding, AgentControlScope.Run(runId)));
+            await host.DrainAsync();
+            Assert.Equal(WaitOf(holding), (await host.Agents.GetRunAsync(runId))!.Wait);
+            await EndAsync(host, holding, held.ControlId);
+        }
+        await host.DrainAsync();
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(verb == ControlVerb.Cancel ? AgentRunStatus.Cancelled : AgentRunStatus.Drained, run.Status);
+        Assert.Empty(run.Pending);
+        Assert.Empty(host.Log.Runs);
+    }
+
     [Fact]
     public async Task ADisableOfOneBranch_HoldsTheJoinUntilTheLiftRunsThatBranch()
     {
