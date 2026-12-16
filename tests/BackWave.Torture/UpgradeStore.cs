@@ -500,13 +500,22 @@ internal sealed class SqliteUpgradeStore : IUpgradeStore
     {
         await using var connection = await OpenAsync(cancellationToken);
         var violations = new List<TortureViolation>();
-        await RelationalRawAudit.RunAsync(
-            violations,
-            async sql =>
-            {
-                await using var command = new SqliteCommand(sql.Replace("backwave.", "backwave_", StringComparison.Ordinal), connection);
-                return Convert.ToInt64(await command.ExecuteScalarAsync(cancellationToken) ?? 0L);
-            });
+        async Task<long> ScalarAsync(string sql)
+        {
+            await using var command = new SqliteCommand(sql.Replace("backwave.", "backwave_", StringComparison.Ordinal), connection);
+            return Convert.ToInt64(await command.ExecuteScalarAsync(cancellationToken) ?? 0L);
+        }
+        await RelationalRawAudit.RunAsync(violations, ScalarAsync);
+
+        // SQLite has no sequence, so the adapter numbers positions from a high-water mark that a migration
+        // carries across. A mark wound back hands out positions the log already holds.
+        var shared = await ScalarAsync("SELECT COUNT(*) - COUNT(DISTINCT position) FROM backwave.job_transitions");
+        if (shared > 0)
+        {
+            violations.Add(new TortureViolation(
+                TortureInvariant.DuplicateTransitionPosition,
+                $"{shared} duplicate transition position(s): an Observer reads positions in order and skips each one."));
+        }
         return violations;
     }
 

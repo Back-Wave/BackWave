@@ -22,6 +22,12 @@ internal static class TortureInvariant
     public const string DuplicateTagRows = "DuplicateTagRows";
     public const string DuplicateEdgeRows = "DuplicateEdgeRows";
 
+    /// <summary>
+    /// Two Transition Log rows share a position. An Observer reads past its cursor in position order, so it
+    /// delivers only one of them. Checked only for an adapter that numbers positions itself (SQLite).
+    /// </summary>
+    public const string DuplicateTransitionPosition = "DuplicateTransitionPosition";
+
     // Client-side observation journal cross-checks.
     public const string NoDoubleExecution = "NoDoubleExecution";
     public const string NoOverlap = "NoOverlap";
