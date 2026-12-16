@@ -81,6 +81,7 @@ internal enum SimAgentKind
 [JsonDerivedType(typeof(ControlFault), "control")]
 [JsonDerivedType(typeof(JoinCancelFault), "join-cancel")]
 [JsonDerivedType(typeof(RestartFault), "restart")]
+[JsonDerivedType(typeof(CleanupFault), "cleanup")]
 internal abstract record FaultEntry
 {
     public abstract string Key { get; }
@@ -160,6 +161,12 @@ internal sealed record JoinCancelFault(TimeSpan At, int Run) : FaultEntry
 {
     [JsonIgnore]
     public override string Key => $"join-cancel r{Run} @{At.Ticks}";
+}
+
+internal sealed record CleanupFault(TimeSpan At) : FaultEntry
+{
+    [JsonIgnore]
+    public override string Key => $"cleanup @{At.Ticks}";
 }
 
 /// <summary>Node <paramref name="Node"/> starts again as a new process at <paramref name="At"/> after the start, if it is dead.</summary>

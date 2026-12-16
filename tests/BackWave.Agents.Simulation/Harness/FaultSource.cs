@@ -29,7 +29,7 @@ internal sealed class FaultSource
         _random = random;
         _marks = marks;
         _map = map.ToDictionary(entry => entry.Key);
-        Timeline = [.. map.Where(entry => entry is SignalFault or ControlFault or JoinCancelFault or RestartFault)];
+        Timeline = [.. map.Where(entry => entry is SignalFault or ControlFault or JoinCancelFault or RestartFault or CleanupFault)];
         Realized.AddRange(Timeline);
     }
 
@@ -46,7 +46,7 @@ internal sealed class FaultSource
     {
         var random = new DeterministicRandom(scenario.Seed ^ 0xA6E7_5F00_0326_0000UL);
         var marks = new DeterministicRandom(scenario.Seed ^ 0x5E6D_0000_0000_0000UL);
-        FaultEntry[] drawn = [.. LiftCancels(scenario, DrawTimeline(random, scenario)), .. DrawJoinCancels(scenario)];
+        FaultEntry[] drawn = [.. LiftCancels(scenario, DrawTimeline(random, scenario)), .. DrawJoinCancels(scenario), .. DrawCleanups(scenario)];
         var keys = drawn.Select(entry => entry.Key).ToHashSet();
         return new FaultSource(random, marks, [.. drawn, .. DrawBranchDrains(scenario).Where(entry => keys.Add(entry.Key))]);
     }
@@ -341,6 +341,15 @@ internal sealed class FaultSource
                     yield return new ControlFault(TimeSpan.FromMilliseconds(random.Next(1000)), run, verb, endAfter, SimControlScope.Branch);
                 }
             }
+        }
+    }
+
+    private static IEnumerable<FaultEntry> DrawCleanups(AgentScenario scenario)
+    {
+        var random = new DeterministicRandom(scenario.Seed ^ 0xC1EA_0000_0000_0000UL);
+        if (random.Next(2) == 0)
+        {
+            yield return new CleanupFault(Seconds(random, 0, 10));
         }
     }
 

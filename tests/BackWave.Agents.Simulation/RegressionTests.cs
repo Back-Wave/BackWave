@@ -169,8 +169,13 @@ public sealed class RegressionTests
     [InlineData("regression-branch-drain-listed-before-the-fork-commits")]
     [InlineData("regression-branch-drain-a-zombie-branch-attempt-runs-again")]
     [InlineData("regression-branch-drain-past-a-quarantined-branch")]
+    [InlineData("regression-branch-drain-outlives-a-cleanup-before-the-fork-commits")]
     public async Task AnExecutionDrainOfABranch_RunsNoJoinNode_AndEndsTheRunDrained(string fixture)
         => Assert.Equal(AgentRunStatus.Drained, (await ReplayGreenAsync(fixture)).Runs[1]!.Status);
+
+    [Fact]
+    public async Task AnExecutionDisableOfABranch_ListedBeforeTheForkCommits_OutlivesACleanup_AndHoldsTheBranchUntilItsLift()
+        => Assert.Equal(AgentRunStatus.Completed, (await ReplayGreenAsync("regression-branch-disable-outlives-a-cleanup-before-the-fork-commits")).Runs[1]!.Status);
 
     private static async Task<SimResult> ReplayGreenAsync(string fixture)
     {
