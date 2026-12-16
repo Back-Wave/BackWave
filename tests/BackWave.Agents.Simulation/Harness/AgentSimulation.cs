@@ -77,17 +77,25 @@ internal sealed class AgentSimulation : IDisposable
             .AddSingleton<IAgentEntropy>(_entropy)
             .AddSingleton<ScriptedCalls>()
             .AddSingleton<RunLedger>();
+        void Options(AgentOptions options)
+        {
+            options.Json(SimJson.Default);
+            if (scenario.NodesPerSegment is { } nodes)
+            {
+                options.Limits(limits => limits.NodesPerSegment = nodes);
+            }
+        }
         services.UseAgents(agents =>
         {
             var gates = agents.Controls;
             gates.AuthorizeCancel = gates.AuthorizeQuarantine = gates.AuthorizeDisable = gates.AuthorizeDrain =
                 gates.AuthorizeRevoke = gates.AuthorizeRelease = gates.AuthorizeView = (_, _) => ValueTask.FromResult(true);
             agents
-                .Add<LoopAgent>(o => o.Json(SimJson.Default))
-                .Add<FanAgent>(o => o.Json(SimJson.Default))
-                .Add<CollectAgent>(o => o.Json(SimJson.Default))
-                .Add<ForeignAwaitAgent>(o => o.Json(SimJson.Default))
-                .Add<RandomStateAgent>(o => o.Json(SimJson.Default));
+                .Add<LoopAgent>(Options)
+                .Add<FanAgent>(Options)
+                .Add<CollectAgent>(Options)
+                .Add<ForeignAwaitAgent>(Options)
+                .Add<RandomStateAgent>(Options);
         });
         _services = services.BuildServiceProvider();
         _registry = new JobRegistry(_services.GetServices<JobRegistration>());
@@ -404,7 +412,10 @@ internal sealed class AgentSimulation : IDisposable
                 _faults.Veto(control, "the run has no pending start node");
                 return;
             }
-            execution = LineageIds.Branch(LineageIds.Derive(plan.ExecutionId, LineageIds.Next), ((char)('a' + control.Target)).ToString());
+            var planSuccessor = LineageIds.Derive(plan.ExecutionId, LineageIds.Next);
+            var rollsOverAfterPlan = _scenario.NodesPerSegment == 1;
+            var fork = rollsOverAfterPlan ? LineageIds.Derive(planSuccessor, LineageIds.Next) : planSuccessor;
+            execution = LineageIds.Branch(fork, ((char)('a' + control.Target)).ToString());
         }
         var (scope, covered, what) = control.Scope switch
         {
@@ -594,7 +605,7 @@ internal sealed class AgentSimulation : IDisposable
         {
             var (path, kind) = payload switch
             {
-                AgentSlot slot => (PathOf(context.JobId, slot), SlotKinds.Of(slot, await ParentOutputAsync(slot))),
+                AgentSlot slot => (PathOf(context.JobId, slot), SlotKinds.Of(slot, await ParentOutputAsync(slot, context.WorkflowId))),
                 AgentControlSweep sweep => (SweepPath(context.JobId, sweep), SlotKinds.Of(sweep)),
                 _ => ((string?)null, SlotKind.NoOp),
             };
@@ -635,9 +646,14 @@ internal sealed class AgentSimulation : IDisposable
         return _paths[jobId] = $"{_paths[parent]}/{label}";
     }
 
-    // The parent's committed output, read past every wrapper, so the read is no step of the run.
-    private async ValueTask<SlotOutput?> ParentOutputAsync(AgentSlot slot)
-        => slot.Parent is { } parent ? RunInvariants.Decode(await _store.Truth.GetJobOutputAsync(parent)) : null;
+    // The parent's committed output, read past every wrapper, so the read is no step of the run. A segment's root
+    // reads it in its own segment, since the roll-over that is its parent may not have committed yet.
+    private async ValueTask<SlotOutput?> ParentOutputAsync(AgentSlot slot, Guid? workflowId) => slot switch
+    {
+        { Continues: { } address } => RunInvariants.Decode(await _store.Truth.GetStateBlobAsync(workflowId!.Value, address.Bytes)),
+        { Parent: { } parent } => RunInvariants.Decode(await _store.Truth.GetJobOutputAsync(parent)),
+        _ => null,
+    };
 
     // A sweep's path names its control and pass, so its faults replay whatever ids the run mints.
     private string SweepPath(Guid jobId, AgentControlSweep sweep)

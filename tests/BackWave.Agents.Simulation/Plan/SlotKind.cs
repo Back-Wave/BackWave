@@ -32,6 +32,9 @@ internal enum SlotKind
     /// <summary>Does the work of a slot that a control held, once the control ended.</summary>
     Resumed,
 
+    /// <summary>A pass-through slot that continues the run in a new segment, whose root does the work that comes next.</summary>
+    RollOver,
+
     /// <summary>Its parent's committed output does not carry the run on to it.</summary>
     NoOp,
 
@@ -47,10 +50,15 @@ internal enum SlotKind
 
 internal static class SlotKinds
 {
-    /// <summary>What a slot does, from its payload and its parent's committed output, before a control holds it.</summary>
+    /// <summary>
+    /// What a slot does, from its payload and its parent's committed output, before a control holds it. A segment's
+    /// root does the work of the output its segment continues from.
+    /// </summary>
     public static SlotKind Of(AgentSlot slot, SlotOutput? parentOutput) => (slot.Parent, slot.Branch, parentOutput) switch
     {
         (null, _, _) => SlotKind.Node,
+        (_, null, var resume) when slot.RollOver && AgentRuns.RollsOver(resume) => SlotKind.RollOver,
+        (_, null, SlotOutput.RolledOver rolled) => Of(new AgentSlot(rolled.From), rolled.Resume),
         (_, not null, SlotOutput.Forked) => SlotKind.Branch,
         (_, null, SlotOutput.Continued) => SlotKind.Node,
         (_, null, SlotOutput.Released) => SlotKind.Delayed,

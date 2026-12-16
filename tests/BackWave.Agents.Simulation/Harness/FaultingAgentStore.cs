@@ -22,6 +22,7 @@ internal sealed class FaultingAgentStore(SabotageStore inner, SimProcess process
         [nameof(GetStateBlobAsync)] = (FaultPoint.BeforeStateRead, null),
         [nameof(PutStateBlobAsync)] = (null, FaultPoint.AfterStatePut),
         [nameof(EnqueueWorkflowAsync)] = (FaultPoint.BeforeAppend, FaultPoint.AfterAppend),
+        [nameof(ContinueRunAsync)] = (FaultPoint.BeforeAppend, FaultPoint.AfterAppend),
     };
 
     protected override async ValueTask<T> Call<T>(string method, object?[] arguments, Func<ValueTask<T>> inner)
@@ -51,7 +52,7 @@ internal sealed class FaultingAgentStore(SabotageStore inner, SimProcess process
         {
             await simulation.ConsultAsync(handler, after);
         }
-        if (handler is not null && method == nameof(GetJobOutputAsync))
+        if (handler is not null && method is nameof(GetJobOutputAsync) or nameof(GetStateBlobAsync))
         {
             handler.PastParentRead = true;
         }
