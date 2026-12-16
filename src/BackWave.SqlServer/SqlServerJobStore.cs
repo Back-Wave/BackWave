@@ -38,8 +38,7 @@ namespace BackWave.SqlServer;
 /// A signal inbox write in your transaction locks the run's inbox row first and holds it until you commit. Use a
 /// READ COMMITTED, REPEATABLE READ, or SERIALIZABLE transaction. In a SNAPSHOT transaction, the write fails with
 /// <see cref="SqlException"/> 3960, which rolls back your whole transaction, when another inbox write of the same
-/// run committed after your snapshot began; the write then stores nothing. In a SERIALIZABLE transaction, two first
-/// writes of one run can end in a deadlock (<see cref="SqlException"/> 1205); retry the transaction.
+/// run committed after your snapshot began; the write then stores nothing.
 /// </para>
 /// </remarks>
 /// <param name="options">
@@ -3489,7 +3488,10 @@ public sealed partial class SqlServerJobStore(SqlServerStoreOptions options) : I
     // test, so a row inserted after the candidates were read keeps the segment as well, and once the
     // sweep holds the segment a post's signal insert waits for it. A run's taken dedupe keys go with the
     // last workflow that holds its $run row or one of its signals, and the inbox rows the sweep took
-    // whose run has no workflow left go last.
+    // whose run has no workflow left go last. The cascade of a workflows row delete takes key-range
+    // locks, so it also locks the next key past the segment's child rows and waits for another run's
+    // uncommitted row there. When that wait closes a deadlock cycle with a session at the default
+    // deadlock priority, the sweep's LOW priority makes it the victim, and it replays.
     private async Task PruneEmptyWorkflowsAsync(SqlConnection connection, CancellationToken cancellationToken)
         => await RetryOnDeadlockAsync(
             async () =>
