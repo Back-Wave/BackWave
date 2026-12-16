@@ -8,20 +8,21 @@ namespace BackWave.Upgrade.Tests;
 /// production migration and then audited by the Torture oracle set (end-state + transition log +
 /// conservation).
 ///
-/// The Postgres and SQL Server facts, and the Postgres sabotage fact, need the dockerized Postgres and SQL
-/// Server, like the conformance suite. A run against unreachable databases reports infrastructure (exit 2)
-/// and fails loudly rather than skipping. Only the SQLite facts run without Docker: each uses a temp file.
+/// The Postgres, SQL Server, and Oracle facts need the dockerized databases, like the conformance suite. A run
+/// against unreachable databases reports infrastructure (exit 2) and fails loudly rather than skipping. Only the
+/// SQLite facts run without Docker: each uses a temp file.
 ///
-/// All facts live in one class so they run serially — Postgres and SQL Server each drive a single
-/// throwaway upgrade database, so the Postgres sabotage fact must not run concurrently with the clean one.
+/// All facts live in one class so they run serially - Postgres, SQL Server, and Oracle each drive a single
+/// throwaway upgrade database (a dedicated user on Oracle), so a sabotage fact must not run concurrently with
+/// the clean one.
 /// </summary>
 [Collection("upgrade")]
 public sealed class UpgradeHarnessTests
 {
     // Short workload per prior version keeps the shipped-prior-version sweep battery-friendly while still
     // running a real concurrent workload across the freshly migrated schema. Each prior version in the
-    // sweep (v1..v(current-1)) populates, migrates to current, works and audits. The sabotage fact below
-    // proves the oracle turns red on a broken upgrade.
+    // sweep (v1..v(current-1)) populates, migrates to current, works and audits. The sabotage facts below
+    // prove the oracle turns red on a broken upgrade.
     private static readonly TimeSpan BatteryWorkload = TimeSpan.FromSeconds(3);
 
     [Fact]
@@ -58,6 +59,17 @@ public sealed class UpgradeHarnessTests
     }
 
     [Fact]
+    public async Task Oracle_EveryShippedPriorVersion_UpgradesInPlaceCleanly()
+    {
+        var exit = await UpgradeRun.RunAsync(new UpgradeOptions
+        {
+            Adapter = UpgradeAdapter.Oracle,
+            WorkloadDuration = BatteryWorkload,
+        });
+        AssertClean(exit);
+    }
+
+    [Fact]
     public async Task Sabotage_LosingAPopulatedJobDuringMigration_TurnsTheHarnessRed()
     {
         // Hand-break the migration from the consolidated v1: populate the base v1 fixture inventory, run the real
@@ -87,9 +99,22 @@ public sealed class UpgradeHarnessTests
         Assert.Equal(1, exit); // 1 = oracle violations; 2 would be infrastructure
     }
 
+    [Fact]
+    public async Task Oracle_Sabotage_LosingAPopulatedJobDuringMigration_TurnsTheHarnessRed()
+    {
+        var exit = await UpgradeRun.RunAsync(new UpgradeOptions
+        {
+            Adapter = UpgradeAdapter.Oracle,
+            WorkloadDuration = TimeSpan.FromSeconds(2),
+            OnlyPriorVersion = 1,
+            Sabotage = true,
+        });
+        Assert.Equal(1, exit);
+    }
+
     private static void AssertClean(int exit)
     {
-        Assert.False(exit == 2, "Databases unreachable — start them with: docker compose up -d postgres sqlserver");
+        Assert.False(exit == 2, "Databases unreachable - start them with: docker compose up -d postgres sqlserver oracle");
         Assert.Equal(0, exit);
     }
 }

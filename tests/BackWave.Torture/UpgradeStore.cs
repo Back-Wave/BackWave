@@ -1,4 +1,6 @@
 using System.Reflection;
+using System.Text.RegularExpressions;
+using BackWave.Oracle;
 using BackWave.Postgres;
 using BackWave.Sqlite;
 using BackWave.SqlServer;
@@ -6,6 +8,8 @@ using BackWave.Storage;
 using Microsoft.Data.SqlClient;
 using Microsoft.Data.Sqlite;
 using Npgsql;
+using Oracle.ManagedDataAccess.Client;
+using Oracle.ManagedDataAccess.Types;
 
 namespace BackWave.Torture;
 
@@ -484,6 +488,10 @@ internal sealed class SqliteUpgradeStore : IUpgradeStore
 
     public string Quote(string identifier) => $"\"{identifier}\"";
 
+    public string JobModeColumn => "mode";
+
+    public string StoredTagText(string text) => text;
+
     public IJobStore CreateStore()
     {
         var store = new SqliteJobStore(new SqliteStoreOptions { ConnectionString = ConnectionString });
@@ -554,5 +562,195 @@ internal sealed class SqliteUpgradeStore : IUpgradeStore
         var connection = new SqliteConnection(new SqliteConnectionStringBuilder(ConnectionString) { Pooling = false }.ConnectionString);
         await connection.OpenAsync(cancellationToken);
         return connection;
+    }
+}
+
+internal sealed partial class OracleUpgradeStore : IUpgradeStore
+{
+    // A schema is a user on Oracle, so the harness isolates into its own user and never touches the
+    // backwave user the conformance suite owns or the backwave_torture user of the torture target.
+    // Resetting drops and recreates that user through SYSTEM.
+    private const string Schema = "backwave_upgrade";
+
+    private static readonly string BaseConnectionString =
+        Environment.GetEnvironmentVariable("BACKWAVE_ORACLE_DSN")
+        ?? "User Id=backwave;Password=backwave;Data Source=localhost:15210/FREEPDB1;";
+
+    private static readonly string SystemConnectionString =
+        Environment.GetEnvironmentVariable("BACKWAVE_ORACLE_SYSTEM_DSN")
+        ?? new OracleConnectionStringBuilder(BaseConnectionString) { UserID = "SYSTEM", Password = "backwave" }.ConnectionString;
+
+    private static readonly string ConnectionString =
+        new OracleConnectionStringBuilder(BaseConnectionString) { UserID = Schema, Password = Schema }.ConnectionString;
+
+    public string Name => "oracle";
+
+    public int CurrentVersion => OracleMigrator.ExpectedSchemaVersion;
+
+    public async ValueTask InitializeAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            await using var admin = new OracleConnection(SystemConnectionString);
+            await admin.OpenAsync(cancellationToken);
+        }
+        catch (OracleException exception)
+        {
+            throw new InvalidOperationException(
+                "Oracle is not reachable. Start it with: docker compose up -d oracle", exception);
+        }
+    }
+
+    public async ValueTask ResetSchemaAsync(CancellationToken cancellationToken)
+    {
+        // A pooled session of the previous iteration would block the drop (ORA-01940).
+        OracleConnection.ClearAllPools();
+        await using var admin = new OracleConnection(SystemConnectionString);
+        await admin.OpenAsync(cancellationToken);
+        await DropUserAsync(admin, cancellationToken);
+        await AdminAsync(admin, $"CREATE USER {Schema} IDENTIFIED BY {Schema}", cancellationToken);
+        await AdminAsync(admin, $"GRANT CONNECT, RESOURCE, UNLIMITED TABLESPACE TO {Schema}", cancellationToken);
+    }
+
+    // The server reaps a closed session asynchronously, so the drop can still see one for a moment
+    // (ORA-01940). A user that does not exist yet (ORA-01918) is already reset.
+    private static async Task DropUserAsync(OracleConnection admin, CancellationToken cancellationToken)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                await AdminAsync(admin, $"DROP USER {Schema} CASCADE", cancellationToken);
+                return;
+            }
+            catch (OracleException exception) when (exception.Number == 1918)
+            {
+                return;
+            }
+            catch (OracleException exception) when (exception.Number == 1940 && attempt < 20)
+            {
+                await Task.Delay(500, cancellationToken);
+            }
+        }
+    }
+
+    private static async Task AdminAsync(OracleConnection admin, string sql, CancellationToken cancellationToken)
+    {
+        await using var command = admin.CreateCommand();
+        command.CommandText = sql;
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    public async ValueTask PrefixMigrateAsync(int throughVersion, CancellationToken cancellationToken)
+    {
+        // Each script is one PL/SQL block authored against the backwave schema; the real migrator points
+        // it at a custom schema by replacing every "backwave", and so does this prefix.
+        var assembly = typeof(OracleMigrator).Assembly;
+        var scripts = UpgradeScripts.Ordered(assembly).Take(throughVersion).ToList();
+        await using var connection = new OracleConnection(ConnectionString);
+        await connection.OpenAsync(cancellationToken);
+        foreach (var script in scripts)
+        {
+            await using var command = connection.CreateCommand();
+            command.CommandText = UpgradeScripts.Read(assembly, script)
+                .Replace("backwave", Schema, StringComparison.Ordinal);
+            await command.ExecuteNonQueryAsync(cancellationToken);
+        }
+    }
+
+    public ValueTask MigrateToCurrentAsync(CancellationToken cancellationToken)
+        => new(OracleMigrator.MigrateAsync(ConnectionString, Schema, cancellationToken: cancellationToken));
+
+    public async ValueTask<int> ReadSchemaVersionAsync(CancellationToken cancellationToken)
+    {
+        await using var connection = new OracleConnection(ConnectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = connection.CreateCommand();
+        command.CommandText = $"SELECT version FROM {Schema}.schema_version FETCH FIRST 1 ROW ONLY";
+        return Convert.ToInt32(await command.ExecuteScalarAsync(cancellationToken));
+    }
+
+    public async ValueTask ExecuteAsync(string sql, object?[] parameters, CancellationToken cancellationToken)
+    {
+        await using var connection = new OracleConnection(ConnectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = connection.CreateCommand();
+        command.BindByName = true;
+        command.CommandText = ToSchema(Placeholder().Replace(sql, ":p$1"));
+        for (var i = 0; i < parameters.Length; i++)
+        {
+            command.Parameters.Add(Bind($"p{i}", parameters[i]));
+        }
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    // The binds the adapter itself uses: a Guid is RAW(16) in ToByteArray order, a bool is NUMBER(1), and
+    // an instant is TIMESTAMP WITH TIME ZONE normalized to UTC.
+    private static OracleParameter Bind(string name, object? value) => value switch
+    {
+        null => new OracleParameter(name, DBNull.Value),
+        Guid id => new OracleParameter(name, OracleDbType.Raw) { Size = 16, Value = id.ToByteArray() },
+        bool flag => new OracleParameter(name, OracleDbType.Int32) { Value = flag ? 1 : 0 },
+        DateTimeOffset instant => new OracleParameter(name, OracleDbType.TimeStampTZ)
+        {
+            Value = new OracleTimeStampTZ(instant.ToUniversalTime().DateTime, "+00:00"),
+        },
+        byte[] bytes => new OracleParameter(name, OracleDbType.Blob) { Value = bytes },
+        _ => new OracleParameter(name, value),
+    };
+
+    [GeneratedRegex(@"@p(\d+)")]
+    private static partial Regex Placeholder();
+
+    private static string ToSchema(string sql) => sql.Replace("backwave.", Schema + ".", StringComparison.Ordinal);
+
+    // Oracle reads KEY, VALUE, and CURSOR as plain column names; quoting one would make it case-sensitive.
+    public string Quote(string identifier) => identifier;
+
+    public string JobModeColumn => "job_mode";
+
+    // The empty string is NULL on Oracle, so the store writes CHR(1) in its place.
+    public string StoredTagText(string text) => text.Length == 0 ? "\u0001" : text;
+
+    public IJobStore CreateStore()
+    {
+        var bounded = new OracleConnectionStringBuilder(ConnectionString) { MaxPoolSize = 3, MinPoolSize = 0 }.ConnectionString;
+        return new OracleJobStore(new OracleStoreOptions { ConnectionString = bounded, SchemaName = Schema });
+    }
+
+    public ValueTask ReleaseStoresAsync()
+    {
+        OracleConnection.ClearAllPools();
+        return ValueTask.CompletedTask;
+    }
+
+    public bool IsTransientFault(Exception exception) => exception switch
+    {
+        OracleException ora => ora.Number is 60 or 54 or 30006
+            or 12170 or 12541 or 12514 or 12518 or 12537 or 12570 or 3113 or 3114 or 28 or 1033 or 12154,
+        TimeoutException => true,
+        _ => false,
+    };
+
+    public async ValueTask<IReadOnlyList<TortureViolation>> RawAuditAsync(CancellationToken cancellationToken)
+    {
+        await using var connection = new OracleConnection(ConnectionString);
+        await connection.OpenAsync(cancellationToken);
+        var violations = new List<TortureViolation>();
+        await RelationalRawAudit.RunAsync(
+            violations,
+            async sql =>
+            {
+                await using var command = connection.CreateCommand();
+                command.CommandText = ToSchema(sql);
+                return Convert.ToInt64(await command.ExecuteScalarAsync(cancellationToken) ?? 0L);
+            });
+        return violations;
+    }
+
+    public ValueTask DisposeAsync()
+    {
+        OracleConnection.ClearAllPools();
+        return ValueTask.CompletedTask;
     }
 }
