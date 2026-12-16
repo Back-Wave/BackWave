@@ -346,6 +346,44 @@ public sealed class AgentSegmentTests
     }
 
     [Fact]
+    public async Task ARunThatRollsOverAgain_PastARollOverSlotKilledAfterItsContinue_ReadsItsCurrentState()
+    {
+        var host = new AgentTestHost(agentOptions: Segments<CounterAgent>(1));
+        var runId = await host.Agents.StartAsync<CounterAgent, CountState>(new CountState(1, 4));
+        await RunDueSlotAsync(host);
+        await host.RunAttemptWithoutOutcomeAsync("killed-worker");
+        await RunDueSlotAsync(host);
+        await RunDueSlotAsync(host);
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+
+        Assert.Equal((AgentRunStatus.Running, 2, 3), (run.Status, run.Totals.NodeExecutions, run.Segments.Count));
+        Assert.Equal(new CountState(3, 4), run.State.Deserialize(SegmentTestJson.Default.CountState));
+        await host.DrainAsync();
+        run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal((AgentRunStatus.Completed, 4), (run.Status, run.Totals.NodeExecutions));
+    }
+
+    [Fact]
+    public async Task ACancelLiftedAfterItMarkedOnlyTheSegmentTheRunLeft_LeavesTheRunGoingOn_AndItReadsItsOwnEnd()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything, agentOptions: Segments<CounterAgent>(1));
+        var runId = await host.Agents.StartAsync<CounterAgent, CountState>(new CountState(1, 2));
+        await RunDueSlotAsync(host);
+        var rollOver = await host.RunAttemptWithoutOutcomeAsync("killed-worker");
+        var cancel = await host.Operator.ApplyControlAsync(Control(ControlVerb.Cancel, AgentControlScope.Run(runId)));
+        var @operator = new BackWaveOperator(host.Harness.Store, host.Harness.Client.Clock);
+        Assert.Equal(ControlCancelResult.Cancelled, await @operator.MarkWhileActiveThenCancelAsync(cancel.ControlId, runId, "alice", CancellationToken.None));
+        await host.Operator.LiftControlAsync(cancel.ControlId, "bob");
+
+        await host.DrainAsync();
+
+        Assert.Equal(JobState.Cancelled, (await host.Harness.Store.GetJobAsync(rollOver.Job.JobId))!.State);
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal((AgentRunStatus.Completed, 2, 2), (run.Status, run.Totals.NodeExecutions, run.Segments.Count));
+    }
+
+    [Fact]
     public async Task AFanOut_KeepsItsBranchesAndItsJoinInOneSegment_AndRollsOverOnlyAfterTheJoin()
     {
         var host = new AgentTestHost(agentOptions: Segments<SurveyAgent>(1));

@@ -116,7 +116,10 @@ internal sealed class PostgresAgentHost : TimeProvider
 
     private readonly IServiceProvider _services;
 
-    private PostgresAgentHost(PostgresJobStore store, DateTimeOffset start)
+    /// <summary>How long a claim by <see cref="RunOneAsync"/> or <see cref="RunOneWithoutOutcomeAsync"/> leases its job.</summary>
+    public static readonly TimeSpan Lease = TimeSpan.FromSeconds(30);
+
+    private PostgresAgentHost(PostgresJobStore store, DateTimeOffset start, int? nodesPerSegment)
     {
         Now = start;
         _store = store;
@@ -125,14 +128,24 @@ internal sealed class PostgresAgentHost : TimeProvider
         {
             agents.Controls.AuthorizeCancel = agents.Controls.AuthorizeDisable = agents.Controls.AuthorizeDrain = agents.Controls.AuthorizeView =
                 agents.Controls.AuthorizeQuarantine = agents.Controls.AuthorizeRelease = (_, _) => ValueTask.FromResult(true);
-            agents.Add<PostgresSleeperAgent>(o => o.Json(PostgresAgentJson.Default));
-            agents.Add<PostgresSurveyAgent>(o => o.Json(PostgresAgentJson.Default));
-            agents.Add<PostgresRefundAgent>(o => o.Json(PostgresAgentJson.Default));
+            agents.Add<PostgresSleeperAgent>(Options);
+            agents.Add<PostgresSurveyAgent>(Options);
+            agents.Add<PostgresRefundAgent>(Options);
+            agents.Add<PostgresCounterAgent>(Options);
             agents.UseGovernance(governance => governance
                 .Effect<PostgresRefund, PostgresRefundReceipt, PostgresRefundHandler>()
                 .Policy<PostgresRefund>(
                     "refund-approval",
                     r => r.Approver is null ? PolicyDecision.RequireApproval("every refund needs an approval") : PolicyDecision.Allow));
+
+            void Options(AgentOptions options)
+            {
+                options.Json(PostgresAgentJson.Default);
+                if (nodesPerSegment is { } nodes)
+                {
+                    options.Limits(l => l.NodesPerSegment = nodes);
+                }
+            }
         });
         var provider = services.BuildServiceProvider();
         var registry = new JobRegistry(provider.GetServices<JobRegistration>());
@@ -161,8 +174,8 @@ internal sealed class PostgresAgentHost : TimeProvider
 
     public IJobStore Store => _store;
 
-    public static async Task<PostgresAgentHost> StartAsync(DateTimeOffset? start = null, string? applicationName = null)
-        => new(await PostgresTestDatabase.CreateFreshStoreAsync(applicationName: applicationName), start ?? T0);
+    public static async Task<PostgresAgentHost> StartAsync(DateTimeOffset? start = null, string? applicationName = null, int? nodesPerSegment = null)
+        => new(await PostgresTestDatabase.CreateFreshStoreAsync(applicationName: applicationName), start ?? T0, nodesPerSegment);
 
     public override DateTimeOffset GetUtcNow() => Now;
 
@@ -188,8 +201,18 @@ internal sealed class PostgresAgentHost : TimeProvider
     /// <summary>Claims one job due at <see cref="Now"/> as another worker, runs its handler, and reports its success with its output.</summary>
     public async Task RunOneAsync()
     {
+        var (job, output) = await RunOneWithoutOutcomeAsync();
+        await _store.ReportOutcomeAsync(job.JobId, "postgres-agents-step", job.Attempt, new JobOutcome.Success(), Now, output: output);
+    }
+
+    /// <summary>
+    /// Claims one job due at <see cref="Now"/> as another worker and runs its handler, without reporting the outcome:
+    /// the worker was killed. The job stays leased until its lease expires.
+    /// </summary>
+    public async Task<(JobRecord Job, ReadOnlyMemory<byte>? Output)> RunOneWithoutOutcomeAsync()
+    {
         var job = Assert.Single(await _store.ClaimAsync(
-            new ClaimRequest("postgres-agents-step", [.. _registry.Registrations.Select(r => r.Queue).Distinct()], 1, TimeSpan.FromSeconds(30), Now)));
+            new ClaimRequest("postgres-agents-step", [.. _registry.Registrations.Select(r => r.Queue).Distinct()], 1, Lease, Now)));
         var registration = _registry.Registrations.Single(r => r.WireName == job.WireName);
         var context = new JobContext
         {
@@ -207,7 +230,7 @@ internal sealed class PostgresAgentHost : TimeProvider
         {
             await registration.Execute(scope.ServiceProvider, registration.Deserialize(job.Payload), context, CancellationToken.None);
         }
-        await _store.ReportOutcomeAsync(job.JobId, "postgres-agents-step", job.Attempt, new JobOutcome.Success(), Now, output: context.BufferedOutput);
+        return (job, context.BufferedOutput);
     }
 
     /// <summary>Runs what is due at <see cref="Now"/>, and waits for each handler's store calls, so the clock never moves under one.</summary>
@@ -223,6 +246,8 @@ internal sealed class PostgresAgentHost : TimeProvider
 }
 
 public sealed record NapState(string Path);
+
+public sealed record CountState(int Count, int Limit);
 
 /// <summary>The nodes the sleeper ran, in order.</summary>
 public sealed class NapLog
@@ -295,7 +320,20 @@ public partial class PostgresSurveyAgent(NapLog log)
     }
 }
 
+/// <summary>Counts from its state's count to its limit, one node execution per number.</summary>
+[Agent("postgres-counter")]
+public partial class PostgresCounterAgent(NapLog log)
+{
+    [AgentNode(Start = true)]
+    public NodeResult<CountState> Count(CountState state, AgentContext context)
+    {
+        log.Ran(context);
+        return state.Count < state.Limit ? Next.Count(state with { Count = state.Count + 1 }) : Complete(state);
+    }
+}
+
 [JsonSerializable(typeof(NapState))]
+[JsonSerializable(typeof(CountState))]
 [JsonSerializable(typeof(RefundTicket))]
 [JsonSerializable(typeof(PostgresRefund))]
 [JsonSerializable(typeof(PostgresRefundReceipt))]
