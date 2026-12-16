@@ -113,7 +113,7 @@ public interface IAgentControlStore
     /// lift in flight wait for the check, or order the check first.
     /// <para>
     /// A workflow that is already marked, by any earlier mark, reads as <see cref="ControlCancelResult.Cancelled"/>
-    /// whatever the control's state, and the call writes nothing. The caller cancels the workflow's live jobs after
+    /// whatever the control's state, and the call changes nothing. The caller cancels the workflow's live jobs after
     /// each <see cref="ControlCancelResult.Cancelled"/>, so when an attempt marks the workflow and fails before those
     /// cancels, its retry ends them, also after the lift. Only the purge of a workflow removes its mark, so after the
     /// check finds the control ended, a store can read the mark with no lock.
@@ -128,7 +128,7 @@ public interface IAgentControlStore
     /// control is active, or by an earlier mark whatever the control's state;
     /// <see cref="ControlCancelResult.NotCancellable"/> when the control is active and no workflow has the id; or
     /// <see cref="ControlCancelResult.ControlEnded"/> when the control is lifted or has no row and the workflow is not
-    /// marked. Only the first mark of a workflow writes anything.
+    /// marked. Only the first mark of a workflow changes anything.
     /// </returns>
     ValueTask<ControlCancelResult> MarkWorkflowCancelledWhileActiveAsync(
         Guid controlId, Guid workflowId, DateTimeOffset now, CancellationToken cancellationToken = default);

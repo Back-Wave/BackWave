@@ -19,7 +19,8 @@ namespace BackWave.Pro.Agents;
 /// A cancel pass checks the cancel in the same write as each mark of a segment and each cancel of a slot, so after
 /// the lift it marks no segment. A marked segment refuses every append and signal, and an attempt can fail between
 /// a mark and the cancels of the segment's live slots. So a pass walks its whole scope also after the lift and
-/// cancels the live slots of each marked segment. A pass that finds the cancel lifted enqueues no second pass.
+/// cancels the live slots of each marked segment. A pass that finds the cancel lifted, at its start or at a mark or a
+/// slot cancel it would make, enqueues no second pass.
 /// </para>
 /// <para>
 /// A resume pass is the one pass of a lifted disable or a released quarantine, which the lift enqueues in its
