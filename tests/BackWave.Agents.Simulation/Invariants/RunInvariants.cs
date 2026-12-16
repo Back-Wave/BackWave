@@ -54,7 +54,7 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
         }
         foreach (var view in snapshot.Runs.Where(view => runs[view.Index]!.Segments.Any(record.CancelledWorkflows.Contains)))
         {
-            var status = runs[view.Index]?.Status;
+            var status = runs[view.Index]!.Status;
             var live = view.Slots.Values.FirstOrDefault(slot => !slot.Job.State.IsTerminal());
             if (live is not null || status is AgentRunStatus.Waiting or AgentRunStatus.Running)
             {

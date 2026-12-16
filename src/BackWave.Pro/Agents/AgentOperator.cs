@@ -107,8 +107,9 @@ public sealed class AgentOperator
     /// no new run cancelled. A run that it marked before the lift ends cancelled, also when a sweep attempt fails and
     /// its retry runs after the lift. A run that started while the cancel committed marks itself cancelled through
     /// its start. If the starting process stops after that mark and before it cancels the run's due slot, and the
-    /// lift commits before the cancel's sweep reaches the run, that slot's node runs once, its next step is
-    /// refused, and the run ends cancelled. A child run that the sweep had not reached goes on. In a scope that
+    /// lift commits before that slot starts and before a pass of the cancel's sweep cancels it, that slot's node
+    /// runs once. If the run goes on, its next step is refused and the run ends cancelled; if that node ends the run,
+    /// the run keeps that end. A child run that the sweep had not reached goes on. In a scope that
     /// holds a child run and its parent, such as an attribute, the sweep can cancel the child first: the parent then
     /// goes on and reads the child's end as cancelled. Lifting a control that is already lifted changes nothing. If the
     /// resume sweep, an <c>agent-control-sweep</c> job, dead-letters, requeue it with

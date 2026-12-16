@@ -117,9 +117,10 @@ public interface IAgentControlStore
     /// each <see cref="ControlCancelResult.Cancelled"/>, so when an attempt marks the workflow and fails before those
     /// cancels, its retry ends them, also after the lift. After the check finds the control ended, a store can read
     /// the mark with no lock: the lift waited for, or was ordered after, every mark of this control that passed the
-    /// check, so the read sees each of them. A read that misses a mark that commits at the same time, such as a read
-    /// that a store orders before the check, is harmless, because the call that makes that mark returns
-    /// <see cref="ControlCancelResult.Cancelled"/> and its caller cancels the workflow's live jobs.
+    /// check, so a read after the check sees each of them. A read before the check, outside one atomic step with it,
+    /// can miss a mark that commits in between. The call that made that mark returns
+    /// <see cref="ControlCancelResult.Cancelled"/> and its caller cancels the workflow's live jobs, but a caller that
+    /// stops before those cancels and does not retry leaves them to run, so read the mark after the check.
     /// </para>
     /// </summary>
     /// <param name="controlId">The control the cancel serves.</param>
