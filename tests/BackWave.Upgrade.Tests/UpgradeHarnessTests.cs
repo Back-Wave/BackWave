@@ -8,8 +8,12 @@ namespace BackWave.Upgrade.Tests;
 /// production migration and then audited by the Torture oracle set (end-state + transition log +
 /// conservation).
 ///
+/// The Postgres and SQL Server facts, and the Postgres sabotage fact, need the dockerized Postgres and SQL
+/// Server, like the conformance suite. A run against unreachable databases reports infrastructure (exit 2)
+/// and fails loudly rather than skipping. Only the SQLite facts run without Docker: each uses a temp file.
+///
 /// All facts live in one class so they run serially — Postgres and SQL Server each drive a single
-/// throwaway upgrade database, so the sabotage fact must not run concurrently with the clean one.
+/// throwaway upgrade database, so the Postgres sabotage fact must not run concurrently with the clean one.
 /// </summary>
 [Collection("upgrade")]
 public sealed class UpgradeHarnessTests
@@ -62,6 +66,20 @@ public sealed class UpgradeHarnessTests
         var exit = await UpgradeRun.RunAsync(new UpgradeOptions
         {
             Adapter = UpgradeAdapter.Postgres,
+            WorkloadDuration = TimeSpan.FromSeconds(2),
+            OnlyPriorVersion = 1,
+            Sabotage = true,
+        });
+        Assert.Equal(1, exit); // 1 = oracle violations; 2 would be infrastructure
+    }
+
+    [Fact]
+    public async Task Sqlite_Sabotage_LosingAPopulatedJobDuringMigration_TurnsTheHarnessRed()
+    {
+        // The same red proof on SQLite, which needs no Docker, so every battery shows the harness has teeth.
+        var exit = await UpgradeRun.RunAsync(new UpgradeOptions
+        {
+            Adapter = UpgradeAdapter.Sqlite,
             WorkloadDuration = TimeSpan.FromSeconds(2),
             OnlyPriorVersion = 1,
             Sabotage = true,
