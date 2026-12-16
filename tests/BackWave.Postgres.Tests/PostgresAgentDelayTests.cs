@@ -161,8 +161,8 @@ internal sealed class PostgresAgentHost : TimeProvider
 
     public IJobStore Store => _store;
 
-    /// <summary>A host whose clock starts at <paramref name="start"/>, or at <see cref="T0"/>.</summary>
-    public static async Task<PostgresAgentHost> StartAsync(DateTimeOffset? start = null) => new(await PostgresTestDatabase.CreateFreshStoreAsync(), start ?? T0);
+    public static async Task<PostgresAgentHost> StartAsync(DateTimeOffset? start = null, string? applicationName = null)
+        => new(await PostgresTestDatabase.CreateFreshStoreAsync(applicationName: applicationName), start ?? T0);
 
     public override DateTimeOffset GetUtcNow() => Now;
 

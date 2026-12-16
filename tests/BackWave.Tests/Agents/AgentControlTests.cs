@@ -467,7 +467,7 @@ public sealed class AgentControlTests
         var waiting = Assert.Single(await host.SlotsAsync(runId), slot => !slot.State.IsTerminal());
         Assert.True(waiting.DueTime > host.Harness.Now + TimeSpan.FromDays(1));
         var drain = await host.Operator.ApplyControlAsync(Control(ControlVerb.Drain, AgentControlScope.Run(runId)));
-        var paused = new PausingWorkflowReadStore(host.Harness.Store, () => host.Operator.LiftControlAsync(drain.ControlId, "bob").AsTask());
+        var paused = new PausingPageReadStore(host.Harness.Store, () => host.Operator.LiftControlAsync(drain.ControlId, "bob").AsTask());
 
         await host.RunAttemptWithoutOutcomeAsync("sweeper", store: paused, claimAt: host.Harness.Now + AgentControlSnapshot.MaxAge);
         await host.DrainAsync();
@@ -475,6 +475,29 @@ public sealed class AgentControlTests
         var after = (await host.Harness.Store.GetJobAsync(waiting.JobId))!;
         Assert.Equal((JobState.Scheduled, 0, waiting.DueTime), (after.State, after.Attempt, after.DueTime));
         Assert.Equal(AgentRunStatus.Waiting, (await host.Agents.GetRunAsync(runId))!.Status);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ACancelSweepThatPausesAcrossTheLift_CancelsNothingAfterIt_AndTheRunGoesOn(bool ofTheExecution)
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<ApproverAgent, ApprovalState>(Forever, Tenant("acme"));
+        await host.DrainAsync();
+        var waiting = Assert.Single(await host.SlotsAsync(runId), slot => !slot.State.IsTerminal());
+        var cancel = await host.Operator.ApplyControlAsync(Control(
+            ControlVerb.Cancel, ofTheExecution ? AgentControlScope.Execution(waiting.JobId) : AgentControlScope.Attribute("tenant", "acme")));
+        var paused = new PausingPageReadStore(host.Harness.Store, () => host.Operator.LiftControlAsync(cancel.ControlId, "bob").AsTask());
+
+        await host.RunAttemptWithoutOutcomeAsync("sweeper", store: paused);
+        await host.DrainAsync();
+
+        Assert.Equal(JobState.Scheduled, (await host.Harness.Store.GetJobAsync(waiting.JobId))!.State);
+        Assert.Equal(AgentRunStatus.Waiting, (await host.Agents.GetRunAsync(runId))!.Status);
+        await host.Agents.SignalAsync(runId, new Approve(true, "alice"), "alice");
+        await host.DrainAsync();
+        Assert.Equal(AgentRunStatus.Completed, (await host.Agents.GetRunAsync(runId))!.Status);
     }
 
     [Fact]
@@ -923,25 +946,10 @@ public sealed class AgentControlTests
             => inner.DeleteOrphanedControlsAsync(cancellationToken);
     }
 
-    /// <summary>
-    /// A store whose first read of a workflow runs <paramref name="pause"/> after it read the workflow and before it
-    /// returns it, as a sweep page that pauses between its read and its writes would.
-    /// </summary>
-    private sealed class PausingWorkflowReadStore(InMemoryJobStore inner, Func<Task> pause)
+    private sealed class PausingPageReadStore(InMemoryJobStore inner, Func<Task> pause)
         : DelegatingJobStore(inner), IJobStore, IAgentControlStore, IRunIndexStore
     {
         private bool _paused;
-
-        async ValueTask<WorkflowGraph?> IJobStore.GetWorkflowAsync(Guid workflowId, CancellationToken cancellationToken)
-        {
-            var graph = await inner.GetWorkflowAsync(workflowId, cancellationToken);
-            if (!_paused)
-            {
-                _paused = true;
-                await pause();
-            }
-            return graph;
-        }
 
         public ValueTask<ControlApplyResult> ApplyControlAsync(
             NewControl control, NewJob? job, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
@@ -971,8 +979,16 @@ public sealed class AgentControlTests
             CancellationToken cancellationToken = default)
             => inner.StartRunAsync(workflow, now, stateAddress, state, attributes, budgets, transaction, cancellationToken);
 
-        public ValueTask<IReadOnlyList<Guid>> FindRunsAsync(string key, string value, Guid? after, int limit, CancellationToken cancellationToken = default)
-            => inner.FindRunsAsync(key, value, after, limit, cancellationToken);
+        public async ValueTask<IReadOnlyList<Guid>> FindRunsAsync(string key, string value, Guid? after, int limit, CancellationToken cancellationToken = default)
+        {
+            var page = await inner.FindRunsAsync(key, value, after, limit, cancellationToken);
+            if (!_paused)
+            {
+                _paused = true;
+                await pause();
+            }
+            return page;
+        }
 
         public ValueTask<IReadOnlyList<RunAttribute>> GetRunAttributesAsync(Guid workflowId, CancellationToken cancellationToken = default)
             => inner.GetRunAttributesAsync(workflowId, cancellationToken);
