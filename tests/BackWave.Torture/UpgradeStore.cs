@@ -697,6 +697,9 @@ internal sealed partial class OracleUpgradeStore : IUpgradeStore
 
     private static string ToSchema(string sql) => sql.Replace("backwave.", Schema + ".", StringComparison.Ordinal);
 
+    // The consolidated v1 already has every fixture table.
+    public int FirstVersionWith(FixtureFeature feature) => 1;
+
     // Oracle reads KEY, VALUE, and CURSOR as plain column names; quoting one would make it case-sensitive.
     public string Quote(string identifier) => identifier;
 
