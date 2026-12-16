@@ -115,8 +115,11 @@ public interface IAgentControlStore
     /// A workflow that is already marked, by any earlier mark, reads as <see cref="ControlCancelResult.Cancelled"/>
     /// whatever the control's state, and the call changes nothing. The caller cancels the workflow's live jobs after
     /// each <see cref="ControlCancelResult.Cancelled"/>, so when an attempt marks the workflow and fails before those
-    /// cancels, its retry ends them, also after the lift. Only the purge of a workflow removes its mark, so after the
-    /// check finds the control ended, a store can read the mark with no lock.
+    /// cancels, its retry ends them, also after the lift. After the check finds the control ended, a store can read
+    /// the mark with no lock: the lift waited for, or was ordered after, every mark of this control that passed the
+    /// check, so the read sees each of them. A read that misses a mark that commits at the same time, such as a read
+    /// that a store orders before the check, is harmless, because the call that makes that mark returns
+    /// <see cref="ControlCancelResult.Cancelled"/> and its caller cancels the workflow's live jobs.
     /// </para>
     /// </summary>
     /// <param name="controlId">The control the cancel serves.</param>
@@ -366,7 +369,10 @@ public enum ControlCancelResult
     /// <summary>The control was active, but the workflow is absent, or the job is absent or terminal. Nothing changed.</summary>
     NotCancellable,
 
-    /// <summary>The control is lifted or has no row, and a workflow to mark was not marked before. Nothing changed.</summary>
+    /// <summary>
+    /// The control is lifted or has no row. Nothing changed. A mark returns this only for a workflow that is not
+    /// marked; a workflow marked earlier reads as <see cref="Cancelled"/>.
+    /// </summary>
     ControlEnded,
 }
 
