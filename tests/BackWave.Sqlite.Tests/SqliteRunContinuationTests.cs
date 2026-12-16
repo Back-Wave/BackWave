@@ -12,7 +12,7 @@ public sealed class SqliteRunContinuationTests
     private static readonly byte[] OutputAddress = Enumerable.Repeat((byte)2, StateBlobAddress.Length).ToArray();
 
     [Fact]
-    public async Task AContinue_PublishesTheQueueOfTheNewRoot_OnceAfterItsOwnCommit()
+    public async Task AContinue_PublishesTheQueueOfTheNewRoot_Once()
     {
         await using var temp = TempSqliteStore.Create();
         var runId = await StartRunAsync(temp.Store);
