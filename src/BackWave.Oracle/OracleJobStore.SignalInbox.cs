@@ -109,13 +109,13 @@ public sealed partial class OracleJobStore : ISignalInboxStore
                 nameof(signal));
         }
         var hash = SHA256.HashData(signal.Payload.Span);
-        return InInboxTransactionAsync(
-            transaction,
+        return InWriteTransactionAsync(
+            transaction, "inbox_write",
             (connection, inbox) => PostSignalCoreAsync(connection, inbox, signal, hash, now, cancellationToken),
             cancellationToken);
     }
 
-    private async ValueTask<(SignalPostResult Result, bool Wrote)> PostSignalCoreAsync(
+    private async ValueTask<(SignalPostResult Result, bool Keep)> PostSignalCoreAsync(
         OracleConnection connection, OracleTransaction transaction, SignalPost signal, byte[] hash, DateTimeOffset now,
         CancellationToken cancellationToken)
     {
@@ -306,13 +306,13 @@ public sealed partial class OracleJobStore : ISignalInboxStore
     {
         ArgumentNullException.ThrowIfNull(request);
         RequireSignalKey(request.WaitKey, nameof(WaitRequest.WaitKey));
-        return InInboxTransactionAsync(
-            transaction: null,
+        return InWriteTransactionAsync(
+            transaction: null, "inbox_write",
             (connection, inbox) => DecideCoreAsync(connection, inbox, request, now, cancellationToken),
             cancellationToken);
     }
 
-    private async ValueTask<(WaitDecision Decision, bool Wrote)> DecideCoreAsync(
+    private async ValueTask<(WaitDecision Decision, bool Keep)> DecideCoreAsync(
         OracleConnection connection, OracleTransaction transaction, WaitRequest request, DateTimeOffset now,
         CancellationToken cancellationToken)
     {
@@ -421,15 +421,15 @@ public sealed partial class OracleJobStore : ISignalInboxStore
         {
             throw new ArgumentException("A control or a budget holds a run as Paused, Quarantined, or BudgetExhausted, not Wait.", nameof(request));
         }
-        return InInboxTransactionAsync(
-            transaction,
+        return InWriteTransactionAsync(
+            transaction, "inbox_write",
             (connection, inbox) => HoldCoreAsync(connection, inbox, request, now, cancellationToken),
             cancellationToken);
     }
 
     // A new hold passes the slot's consumed claim and its timeout on to the successor, which does the slot's
     // work after the hold. A denied claim stays with the slot.
-    private async ValueTask<(WaitDecision Decision, bool Wrote)> HoldCoreAsync(
+    private async ValueTask<(WaitDecision Decision, bool Keep)> HoldCoreAsync(
         OracleConnection connection, OracleTransaction transaction, ControlHoldRequest request, DateTimeOffset now,
         CancellationToken cancellationToken)
     {
@@ -602,12 +602,12 @@ public sealed partial class OracleJobStore : ISignalInboxStore
     public ValueTask<SignalDenyResult> DenySignalAsync(
         Guid workflowId, Guid slotId, Guid signalId, DateTimeOffset now, DbTransaction? transaction = null,
         CancellationToken cancellationToken = default)
-        => InInboxTransactionAsync(
-            transaction,
+        => InWriteTransactionAsync(
+            transaction, "inbox_write",
             (connection, inbox) => DenySignalCoreAsync(connection, inbox, workflowId, slotId, signalId, cancellationToken),
             cancellationToken);
 
-    private async ValueTask<(SignalDenyResult Result, bool Wrote)> DenySignalCoreAsync(
+    private async ValueTask<(SignalDenyResult Result, bool Keep)> DenySignalCoreAsync(
         OracleConnection connection, OracleTransaction transaction, Guid workflowId, Guid slotId, Guid signalId,
         CancellationToken cancellationToken)
     {
@@ -673,13 +673,13 @@ public sealed partial class OracleJobStore : ISignalInboxStore
         CancellationToken cancellationToken = default)
     {
         RequireSignalKey(waitKey, nameof(waitKey));
-        return InInboxTransactionAsync(
-            transaction,
+        return InWriteTransactionAsync(
+            transaction, "inbox_write",
             (connection, inbox) => ExpireSignalsCoreAsync(connection, inbox, runId, waitKey, throughSequence, now, cancellationToken),
             cancellationToken);
     }
 
-    private async ValueTask<(int Result, bool Wrote)> ExpireSignalsCoreAsync(
+    private async ValueTask<(int Result, bool Keep)> ExpireSignalsCoreAsync(
         OracleConnection connection, OracleTransaction transaction, Guid runId, string waitKey, long throughSequence,
         DateTimeOffset now, CancellationToken cancellationToken)
     {
@@ -775,34 +775,6 @@ public sealed partial class OracleJobStore : ISignalInboxStore
             holds.Add(ReadHold(reader));
         }
         return holds;
-    }
-
-    // Runs one inbox op in the caller's transaction, or in one of its own that commits only when the op wrote.
-    // A wake-up hint goes out with the commit, since DBMS_ALERT.SIGNAL is transactional.
-    private async ValueTask<T> InInboxTransactionAsync<T>(
-        DbTransaction? transaction,
-        Func<OracleConnection, OracleTransaction, ValueTask<(T Result, bool Wrote)>> op,
-        CancellationToken cancellationToken)
-    {
-        await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
-        if (transaction is not null)
-        {
-            var (callerConnection, callerTransaction) = Enlist(transaction);
-            return (await op(callerConnection, callerTransaction).ConfigureAwait(false)).Result;
-        }
-
-        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        await using var ownTransaction = await BeginAsync(connection, cancellationToken).ConfigureAwait(false);
-        var (result, wrote) = await op(connection, ownTransaction).ConfigureAwait(false);
-        if (wrote)
-        {
-            await ownTransaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-        }
-        else
-        {
-            await ownTransaction.RollbackAsync(cancellationToken).ConfigureAwait(false);
-        }
-        return result;
     }
 
     private async ValueTask<IReadOnlyList<InboxSignal>> ReadSignalsAsync(OracleCommand command, CancellationToken cancellationToken)

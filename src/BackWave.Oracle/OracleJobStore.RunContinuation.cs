@@ -41,26 +41,14 @@ public sealed partial class OracleJobStore : IRunContinuationStore
 
         if (transaction is not null)
         {
-            var (callerConnection, callerTransaction) = Enlist(transaction);
-            // A refusal or a missing state can come after the segment's first insert, so a savepoint takes the
-            // caller's transaction back to where the continuation began.
-            callerTransaction.Save("run_continue");
-            WorkflowEnqueueResult enlisted;
-            try
-            {
-                enlisted = await ContinueRunCoreAsync(callerConnection, callerTransaction, continuation, now, cancellationToken)
-                    .ConfigureAwait(false);
-            }
-            catch (ArgumentException)
-            {
-                callerTransaction.Rollback("run_continue");
-                throw;
-            }
-            if (enlisted != WorkflowEnqueueResult.Ok)
-            {
-                callerTransaction.Rollback("run_continue");
-            }
-            return enlisted;
+            return await InSavepointAsync(
+                transaction, "run_continue",
+                async (connection, callerTransaction) =>
+                {
+                    var enlisted = await ContinueRunCoreAsync(connection, callerTransaction, continuation, now, cancellationToken)
+                        .ConfigureAwait(false);
+                    return (enlisted, enlisted == WorkflowEnqueueResult.Ok);
+                }).ConfigureAwait(false);
         }
 
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);

@@ -253,6 +253,56 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
             ? (connection, oracleTransaction)
             : throw new ArgumentException("The Oracle adapter enlists in OracleTransaction instances only.", nameof(transaction));
 
+    private async ValueTask<T> InWriteTransactionAsync<T>(
+        System.Data.Common.DbTransaction? transaction, string savepoint,
+        Func<OracleConnection, OracleTransaction, ValueTask<(T Result, bool Keep)>> write, CancellationToken cancellationToken)
+    {
+        await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
+        if (transaction is not null)
+        {
+            return await InSavepointAsync(transaction, savepoint, write).ConfigureAwait(false);
+        }
+
+        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        await using var ownTransaction = await BeginAsync(connection, cancellationToken).ConfigureAwait(false);
+        var (result, keep) = await write(connection, ownTransaction).ConfigureAwait(false);
+        if (keep)
+        {
+            await ownTransaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            await ownTransaction.RollbackAsync(cancellationToken).ConfigureAwait(false);
+        }
+        return result;
+    }
+
+    // Oracle rolls back only the statement that failed, the victim of a deadlock (ORA-00060) included, so a caller
+    // that went on to commit would otherwise commit the statements before it. The rollback also releases the locks
+    // the write took.
+    private static async ValueTask<T> InSavepointAsync<T>(
+        System.Data.Common.DbTransaction transaction, string savepoint,
+        Func<OracleConnection, OracleTransaction, ValueTask<(T Result, bool Keep)>> write)
+    {
+        var (connection, callerTransaction) = Enlist(transaction);
+        callerTransaction.Save(savepoint);
+        (T Result, bool Keep) written;
+        try
+        {
+            written = await write(connection, callerTransaction).ConfigureAwait(false);
+        }
+        catch
+        {
+            callerTransaction.Rollback(savepoint);
+            throw;
+        }
+        if (!written.Keep)
+        {
+            callerTransaction.Rollback(savepoint);
+        }
+        return written.Result;
+    }
+
     // Test-only failpoint: a no-op in production (hook null), but a test arms OracleStoreOptions.FaultHook
     // to throw at a named point between the effects of a multi-effect operation, proving the surrounding
     // transaction makes them all-or-nothing.

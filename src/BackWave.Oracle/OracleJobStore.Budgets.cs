@@ -71,8 +71,8 @@ public sealed partial class OracleJobStore : IBudgetStore
         {
             RequireWritable(decision);
         }
-        return await InBudgetTransactionAsync(
-            transaction,
+        return await InWriteTransactionAsync(
+            transaction, "budget_write",
             async (connection, ownOrCaller) =>
             {
                 var result = await ReserveCoreAsync(connection, ownOrCaller, reservation, now, cancellationToken).ConfigureAwait(false);
@@ -309,8 +309,8 @@ public sealed partial class OracleJobStore : IBudgetStore
 
     private ValueTask<BudgetCloseResult> CloseAsync(
         Guid reservationId, ReservationClose close, long? actual, DbTransaction? transaction, CancellationToken cancellationToken)
-        => InBudgetTransactionAsync(
-            transaction,
+        => InWriteTransactionAsync(
+            transaction, "budget_write",
             async (connection, ownOrCaller) =>
             {
                 var result = await CloseCoreAsync(connection, ownOrCaller, reservationId, close, actual, cancellationToken).ConfigureAwait(false);
@@ -430,7 +430,7 @@ public sealed partial class OracleJobStore : IBudgetStore
     // workflows row FOR UPDATE to the commit, as a reserve does, so the sweep cannot delete the segment under it.
     // The parents of the job that comes with the set are locked next, in the order the enqueue locks them. The
     // budget row is inserted, or locked when it is there, and read in a new statement under the lock.
-    private async ValueTask<(BudgetSetResult Result, bool Wrote)> SetBudgetCoreAsync(
+    private async ValueTask<(BudgetSetResult Result, bool Keep)> SetBudgetCoreAsync(
         OracleConnection connection, OracleTransaction transaction, NewBudget budget, IReadOnlyList<Guid> parents,
         CancellationToken cancellationToken)
     {
@@ -673,49 +673,6 @@ public sealed partial class OracleJobStore : IBudgetStore
             AddIdList(purge, "w", slice);
             await purge.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
         }
-    }
-
-    // Runs one budget write in the caller's transaction or in one of its own. A refusal or an argument error can come
-    // after a write, such as a budget a reserve created or the decision it recorded, so it takes the write back: a
-    // rollback of its own transaction, or of a savepoint in the caller's, which also releases the locks it took.
-    private async ValueTask<T> InBudgetTransactionAsync<T>(
-        DbTransaction? transaction, Func<OracleConnection, OracleTransaction, ValueTask<(T Result, bool Wrote)>> write,
-        CancellationToken cancellationToken)
-    {
-        await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
-        if (transaction is not null)
-        {
-            var (callerConnection, callerTransaction) = Enlist(transaction);
-            callerTransaction.Save("budget_write");
-            (T Result, bool Wrote) enlisted;
-            try
-            {
-                enlisted = await write(callerConnection, callerTransaction).ConfigureAwait(false);
-            }
-            catch (ArgumentException)
-            {
-                callerTransaction.Rollback("budget_write");
-                throw;
-            }
-            if (!enlisted.Wrote)
-            {
-                callerTransaction.Rollback("budget_write");
-            }
-            return enlisted.Result;
-        }
-
-        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        await using var ownTransaction = await BeginAsync(connection, cancellationToken).ConfigureAwait(false);
-        var (result, wrote) = await write(connection, ownTransaction).ConfigureAwait(false);
-        if (wrote)
-        {
-            await ownTransaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-        }
-        else
-        {
-            await ownTransaction.RollbackAsync(cancellationToken).ConfigureAwait(false);
-        }
-        return result;
     }
 
     private static void AddBudgetKeys(OracleCommand command, IReadOnlyList<string> keys)

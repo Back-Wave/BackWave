@@ -46,17 +46,14 @@ public sealed partial class OracleJobStore : IGovernanceAuditStore
         await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
         if (transaction is not null)
         {
-            var (callerConnection, callerTransaction) = Enlist(transaction);
-            // A refused decision may hold the epoch table, the job row, and an approval row, so a savepoint takes
-            // the caller's transaction back to where the decision began, and releases them.
-            callerTransaction.Save("governance_decision");
-            var enlisted = await RecordDecisionCoreAsync(callerConnection, callerTransaction, decision, now, cancellationToken)
-                .ConfigureAwait(false);
-            if (enlisted != GovernanceWriteResult.Recorded)
-            {
-                callerTransaction.Rollback("governance_decision");
-            }
-            return enlisted;
+            return await InSavepointAsync(
+                transaction, "governance_decision",
+                async (connection, callerTransaction) =>
+                {
+                    var enlisted = await RecordDecisionCoreAsync(connection, callerTransaction, decision, now, cancellationToken)
+                        .ConfigureAwait(false);
+                    return (enlisted, enlisted == GovernanceWriteResult.Recorded);
+                }).ConfigureAwait(false);
         }
 
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
@@ -219,9 +216,14 @@ public sealed partial class OracleJobStore : IGovernanceAuditStore
         HashSet<Guid> inserted;
         if (transaction is not null)
         {
-            var (callerConnection, callerTransaction) = Enlist(transaction);
-            inserted = await InsertGovernanceRecordsAsync(callerConnection, callerTransaction, distinct, now, cancellationToken)
-                .ConfigureAwait(false);
+            inserted = await InSavepointAsync(
+                transaction, "governance_append",
+                async (connection, callerTransaction) =>
+                {
+                    var written = await InsertGovernanceRecordsAsync(connection, callerTransaction, distinct, now, cancellationToken)
+                        .ConfigureAwait(false);
+                    return (written, true);
+                }).ConfigureAwait(false);
         }
         else
         {

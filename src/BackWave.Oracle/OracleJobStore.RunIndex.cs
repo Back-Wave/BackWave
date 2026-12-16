@@ -34,18 +34,15 @@ public sealed partial class OracleJobStore : IRunIndexStore
 
         if (transaction is not null)
         {
-            var (callerConnection, callerTransaction) = Enlist(transaction);
-            // A rejection can come after the first member insert, so a savepoint takes the caller's
-            // transaction back to where the start began.
-            callerTransaction.Save("run_start");
-            var enlisted = await StartRunCoreAsync(
-                callerConnection, callerTransaction, workflow, now, stateAddress, state, rows, owned, cancellationToken)
-                .ConfigureAwait(false);
-            if (enlisted != WorkflowEnqueueResult.Ok)
-            {
-                callerTransaction.Rollback("run_start");
-            }
-            return enlisted;
+            return await InSavepointAsync(
+                transaction, "run_start",
+                async (connection, callerTransaction) =>
+                {
+                    var enlisted = await StartRunCoreAsync(
+                        connection, callerTransaction, workflow, now, stateAddress, state, rows, owned, cancellationToken)
+                        .ConfigureAwait(false);
+                    return (enlisted, enlisted == WorkflowEnqueueResult.Ok);
+                }).ConfigureAwait(false);
         }
 
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);

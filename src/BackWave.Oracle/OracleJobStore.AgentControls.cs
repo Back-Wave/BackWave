@@ -33,7 +33,7 @@ public sealed partial class OracleJobStore : IAgentControlStore
             cancellationToken).ConfigureAwait(false);
     }
 
-    private async ValueTask<(ControlApplyResult Result, bool Wrote)> ApplyControlCoreAsync(
+    private async ValueTask<(ControlApplyResult Result, bool Keep)> ApplyControlCoreAsync(
         OracleConnection connection, OracleTransaction transaction, NewControl control, DateTimeOffset now,
         CancellationToken cancellationToken)
     {
@@ -105,7 +105,7 @@ public sealed partial class OracleJobStore : IAgentControlStore
 
     // The UPDATE locks the control row after the epoch row, so a lift waits for a wake or a cancel that holds the
     // control row, and a wake or a cancel that comes later waits for the lift and then finds the row lifted.
-    private async ValueTask<(ControlLiftResult Result, bool Wrote)> LiftControlCoreAsync(
+    private async ValueTask<(ControlLiftResult Result, bool Keep)> LiftControlCoreAsync(
         OracleConnection connection, OracleTransaction transaction, Guid controlId, string actor, DateTimeOffset now,
         CancellationToken cancellationToken)
     {
@@ -293,67 +293,28 @@ public sealed partial class OracleJobStore : IAgentControlStore
         return deleted;
     }
 
-    // Runs one control write in the caller's transaction or in one of its own, and enqueues its job only when it
-    // wrote. The write moves the epoch before it knows its outcome, so a no-op or a rejected job takes the write
-    // back: a rollback of its own transaction, or of a savepoint in the caller's. The job's wake-up hint is a
-    // DBMS_ALERT signal in the transaction, so it fires on the commit or never.
-    private async ValueTask<T> InControlTransactionAsync<T>(
+    private ValueTask<T> InControlTransactionAsync<T>(
         DbTransaction? transaction, NewJob? job, DateTimeOffset now, string owner,
-        Func<OracleConnection, OracleTransaction, ValueTask<(T Result, bool Wrote)>> write,
+        Func<OracleConnection, OracleTransaction, ValueTask<(T Result, bool Keep)>> write,
         CancellationToken cancellationToken)
     {
-        await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
         job = job?.WithDistinctParents();
-        if (transaction is not null)
-        {
-            var (callerConnection, callerTransaction) = Enlist(transaction);
-            callerTransaction.Save("control_write");
-            var (enlisted, enlistedWrote, enlistedJob) = await WriteControlAsync(
-                callerConnection, callerTransaction, write, job, now, cancellationToken).ConfigureAwait(false);
-            if (!enlistedWrote || enlistedJob != EnqueueResult.Ok)
+        return InWriteTransactionAsync(
+            transaction, "control_write",
+            async (connection, ownOrCaller) =>
             {
-                callerTransaction.Rollback("control_write");
-                if (enlistedJob != EnqueueResult.Ok)
+                var (result, keep) = await write(connection, ownOrCaller).ConfigureAwait(false);
+                if (!keep || job is null)
                 {
-                    throw RejectedJob(job!, owner, enlistedJob);
+                    return (result, keep);
                 }
-            }
-            return enlisted;
-        }
-
-        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        await using var ownTransaction = await BeginAsync(connection, cancellationToken).ConfigureAwait(false);
-        var (result, wrote, enqueued) = await WriteControlAsync(connection, ownTransaction, write, job, now, cancellationToken)
-            .ConfigureAwait(false);
-        if (!wrote || enqueued != EnqueueResult.Ok)
-        {
-            await ownTransaction.RollbackAsync(cancellationToken).ConfigureAwait(false);
-            if (enqueued != EnqueueResult.Ok)
-            {
-                throw RejectedJob(job!, owner, enqueued);
-            }
-            return result;
-        }
-        await ownTransaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-        return result;
+                var enqueued = await EnqueueCoreAsync(connection, ownOrCaller, job, now, cancellationToken).ConfigureAwait(false);
+                return enqueued == EnqueueResult.Ok
+                    ? (result, keep)
+                    : throw new InvalidOperationException($"The job {job.JobId} of {owner} cannot be enqueued: {enqueued}.");
+            },
+            cancellationToken);
     }
-
-    private async ValueTask<(T Result, bool Wrote, EnqueueResult Job)> WriteControlAsync<T>(
-        OracleConnection connection, OracleTransaction transaction,
-        Func<OracleConnection, OracleTransaction, ValueTask<(T Result, bool Wrote)>> write, NewJob? job, DateTimeOffset now,
-        CancellationToken cancellationToken)
-    {
-        var (result, wrote) = await write(connection, transaction).ConfigureAwait(false);
-        if (!wrote || job is null)
-        {
-            return (result, wrote, EnqueueResult.Ok);
-        }
-        var enqueued = await EnqueueCoreAsync(connection, transaction, job, now, cancellationToken).ConfigureAwait(false);
-        return (result, wrote, enqueued);
-    }
-
-    private static InvalidOperationException RejectedJob(NewJob job, string owner, EnqueueResult result)
-        => new($"The job {job.JobId} of {owner} cannot be enqueued: {result}.");
 
     // The UPDATE holds the epoch row to the commit, so every apply and lift takes the next epoch in turn. Its
     // row-exclusive lock on the table also waits for the SHARE lock of every open decision.
