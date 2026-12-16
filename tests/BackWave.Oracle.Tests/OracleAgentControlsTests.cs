@@ -1,3 +1,4 @@
+using BackWave.Pro.Agents;
 using BackWave.Storage;
 using Oracle.ManagedDataAccess.Client;
 
@@ -151,6 +152,76 @@ public sealed class OracleAgentControlsTests
             await store.EnqueueWorkflowAsync(new WorkflowDefinition { WorkflowId = unmarked, Members = [Job("default")], IsAppend = true }, T0.AddSeconds(4)));
     }
 
+    // An Oracle read never waits on a lock, so the sweep pauses where it first locks: the control row, which the
+    // lift holds in a transaction the test keeps open.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ACancelSweepThatPausesAcrossTheLift_CancelsNothingAfterIt_AndTheRunGoesOn(bool ofTheExecution)
+    {
+        var host = await OracleAgentHost.StartAsync();
+        var runId = await host.Agents.StartAsync<OracleSleeperAgent, NapState>(new NapState("start"));
+        await host.AdvanceAsync(TimeSpan.Zero);
+        var delay = (await host.Agents.GetRunAsync(runId))!.Wait!;
+        var waiting = Assert.Single((await host.Store.GetWorkflowAsync(runId))!.Members, slot => !slot.State.IsTerminal());
+        var cancel = await host.Operator.ApplyControlAsync(new AgentControlRequest
+        {
+            Verb = ControlVerb.Cancel,
+            Scope = ofTheExecution ? AgentControlScope.Execution(waiting.JobId) : AgentControlScope.Run(runId),
+            Actor = "alice",
+            Reason = "incident",
+        });
+        await using var connection = await OracleTestDatabase.OpenAsync();
+        await using var lift = (OracleTransaction)await connection.BeginTransactionAsync();
+        Assert.Equal(
+            ControlLiftResult.Lifted,
+            await ((IAgentControlStore)host.Store).LiftControlAsync(cancel.ControlId, "bob", null, host.GetUtcNow(), lift));
+
+        var sweep = Task.Run(host.RunOneAsync);
+        await OracleLockWaits.UntilBlockedByAsync(connection, sweep);
+        await lift.CommitAsync();
+        await sweep.WaitAsync(NoWait);
+
+        Assert.Equal(AgentRunStatus.Waiting, (await host.Agents.GetRunAsync(runId))!.Status);
+        await host.AdvanceToAsync(delay.Until!.Value);
+        Assert.Equal(AgentRunStatus.Completed, (await host.Agents.GetRunAsync(runId))!.Status);
+        Assert.Equal(["Sleep", "Wake"], host.Log.Nodes);
+    }
+
+    [Fact]
+    public async Task ACancelSweepAttemptThatFailsAfterItMarksTheRun_ThenTheLift_TheRetryStillEndsTheRunCancelled()
+    {
+        var host = await OracleAgentHost.StartAsync();
+        var runId = await host.Agents.StartAsync<OracleSleeperAgent, NapState>(new NapState("start"));
+        await host.AdvanceAsync(TimeSpan.Zero);
+        var waiting = Assert.Single((await host.Store.GetWorkflowAsync(runId))!.Members, slot => !slot.State.IsTerminal());
+        var cancel = await host.Operator.ApplyControlAsync(new AgentControlRequest
+        {
+            Verb = ControlVerb.Cancel,
+            Scope = AgentControlScope.Run(runId),
+            Actor = "alice",
+            Reason = "incident",
+        });
+        await using var connection = await OracleTestDatabase.OpenAsync();
+        await ExecuteAsync(connection, FailUpdatesOf(waiting.JobId));
+        try
+        {
+            await host.AdvanceAsync(TimeSpan.Zero);
+        }
+        finally
+        {
+            await ExecuteAsync(connection, "DROP TRIGGER backwave.fail_updates");
+        }
+        Assert.Equal(JobState.Scheduled, (await host.Store.GetJobAsync(waiting.JobId))!.State);
+        Assert.True(await IsMarkedAsync(connection, runId));
+
+        Assert.Equal(ControlLiftResult.Lifted, await host.Operator.LiftControlAsync(cancel.ControlId, "bob"));
+        await host.AdvanceAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(JobState.Cancelled, (await host.Store.GetJobAsync(waiting.JobId))!.State);
+        Assert.Equal(AgentRunStatus.Cancelled, (await host.Agents.GetRunAsync(runId))!.Status);
+    }
+
     private static NewControl Control() => new()
     {
         ControlId = Guid.NewGuid(),
@@ -163,4 +234,28 @@ public sealed class OracleAgentControlsTests
     };
 
     private static NewJob Job(string queue) => new(Guid.NewGuid(), "controls-probe", "{}"u8.ToArray(), queue, T0);
+
+    /// <summary>A trigger that fails every update of job <paramref name="jobId"/>, as a database that stops answering would.</summary>
+    private static string FailUpdatesOf(Guid jobId) =>
+        $"""
+        CREATE OR REPLACE TRIGGER backwave.fail_updates BEFORE UPDATE ON backwave.jobs FOR EACH ROW
+        WHEN (OLD.job_id = HEXTORAW('{Convert.ToHexString(jobId.ToByteArray())}'))
+        BEGIN
+            RAISE_APPLICATION_ERROR(-20001, 'the database did not answer');
+        END;
+        """;
+
+    private static async Task ExecuteAsync(OracleConnection connection, string sql)
+    {
+        await using var command = new OracleCommand(sql, connection);
+        await command.ExecuteNonQueryAsync();
+    }
+
+    private static async Task<bool> IsMarkedAsync(OracleConnection connection, Guid workflowId)
+    {
+        await using var command = new OracleCommand(
+            "SELECT COUNT(*) FROM backwave.workflows WHERE workflow_id = :id AND cancelled_at IS NOT NULL", connection);
+        command.Parameters.Add("id", OracleDbType.Raw).Value = workflowId.ToByteArray();
+        return Convert.ToInt32(await command.ExecuteScalarAsync()) == 1;
+    }
 }

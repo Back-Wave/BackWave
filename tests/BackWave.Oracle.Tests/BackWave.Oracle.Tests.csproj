@@ -30,6 +30,10 @@
     <ProjectReference Include="..\..\src\BackWave.Hosting\BackWave.Hosting.csproj" />
     <ProjectReference Include="..\..\src\BackWave.Conformance\BackWave.Conformance.csproj" />
     <ProjectReference Include="..\..\src\BackWave.OpenTelemetry\BackWave.OpenTelemetry.csproj" />
+    <ProjectReference Include="..\..\src\BackWave.Pro\BackWave.Pro.csproj" />
+    <ProjectReference Include="..\..\src\BackWave.Testing\BackWave.Testing.csproj" />
+    <ProjectReference Include="..\..\src\BackWave.SourceGenerators\BackWave.SourceGenerators.csproj"
+                      OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
   </ItemGroup>
 
 </Project>
