@@ -847,8 +847,6 @@ public sealed partial class OracleJobStore : ISignalInboxStore
         DecidedAt = Instant(reader.GetInt64(at + 7)),
     };
 
-    private static DateTimeOffset Instant(long utcTicks) => new(utcTicks, TimeSpan.Zero);
-
     private static void RequireSignalKey(string key, string name)
     {
         if (string.IsNullOrEmpty(key) || key.Length > InboxSignal.MaxKeyLength)

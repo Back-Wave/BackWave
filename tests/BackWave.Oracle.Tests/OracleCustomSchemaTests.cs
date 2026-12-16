@@ -227,6 +227,108 @@ public sealed class OracleCustomSchemaTests : IAsyncLifetime
     private static NewJob Successor(Guid slotId)
         => new(Guid.NewGuid(), "custom-schema-job", "{}"u8.ToArray(), "default", T0.AddDays(1)) { Parents = [slotId] };
 
+    [Fact]
+    public async Task AgentControlOperations_RunUnderTheConfiguredSchema()
+    {
+        var store = await FreshCustomSchemaStoreAsync();
+        var goneRun = new NewControl
+        {
+            ControlId = Guid.NewGuid(),
+            ScopeKind = ControlScopeKind.Level,
+            ScopeKey = "run",
+            ScopeValue = Guid.NewGuid().ToString("D"),
+            Verb = ControlVerb.Quarantine,
+            Actor = "alice",
+            Reason = "incident",
+            AuditHold = new GovernanceHoldScope.Runs(new RunAttribute("tenant", "acme")),
+        };
+        var heldExecution = new NewControl
+        {
+            ControlId = Guid.NewGuid(),
+            ScopeKind = ControlScopeKind.Level,
+            ScopeKey = "execution",
+            ScopeValue = Guid.NewGuid().ToString("D"),
+            Verb = ControlVerb.Revoke,
+            Capability = "payments",
+            Actor = "alice",
+            Reason = "incident",
+            AuditHold = new GovernanceHoldScope.Capability("payments"),
+            RunId = Guid.NewGuid(),
+        };
+        var job = Job();
+
+        Assert.Equal(ControlApplyResult.Applied, await store.ApplyControlAsync(goneRun, job, T0));
+        Assert.Equal(ControlApplyResult.Applied, await store.ApplyControlAsync(heldExecution, null, T0));
+        Assert.Equal(ControlApplyResult.AlreadyPresent, await store.ApplyControlAsync(goneRun, null, T0));
+        Assert.NotNull(await store.GetJobAsync(job.JobId));
+        var held = (await store.GetControlAsync(heldExecution.ControlId))!;
+        Assert.Equal((heldExecution.AuditHold, heldExecution.RunId), (held.AuditHold, held.RunId));
+        Assert.Equal(ControlWakeResult.Woken, await store.WakeWhileActiveAsync(goneRun.ControlId, job.JobId, "sweeper", T0));
+        Assert.Equal(ControlLiftResult.Lifted, await store.LiftControlAsync(goneRun.ControlId, "bob", null, T0));
+        Assert.Equal(ControlWakeResult.ControlEnded, await store.WakeWhileActiveAsync(goneRun.ControlId, job.JobId, "sweeper", T0));
+
+        var read = await store.ReadControlsAsync();
+        Assert.Equal((3L, heldExecution.ControlId), (read.Epoch, Assert.Single(read.Active).ControlId));
+        Assert.Equal(1, await store.DeleteOrphanedControlsAsync());
+        Assert.Null(await store.GetControlAsync(goneRun.ControlId));
+        Assert.Equal(3, await store.ReadControlEpochAsync());
+    }
+
+    // The export claim runs the audit commit horizon, whose trigger and probe function live in the schema too.
+    [Fact]
+    public async Task GovernanceAuditOperations_RunUnderTheConfiguredSchema()
+    {
+        var store = await FreshCustomSchemaStoreAsync();
+        var queue = "agents-schema";
+        Assert.Equal(EnqueueResult.Ok, await store.EnqueueAsync(new NewJob(Guid.NewGuid(), "agents-schema", "{}"u8.ToArray(), queue, T0), T0));
+        var slot = Assert.Single(await store.ClaimAsync(new ClaimRequest("w1", [queue], 1, TimeSpan.FromMinutes(5), T0)));
+        var runId = Guid.NewGuid();
+        var tenant = new RunAttribute("tenant", "acme");
+        var allow = new GovernanceRecord
+        {
+            RecordId = GovernanceRecordIds.Derive(slot.JobId, GovernanceRecordKind.EffectDecision, slot.Attempt),
+            Kind = GovernanceRecordKind.EffectDecision,
+            RunId = runId,
+            ExecutionId = slot.JobId,
+            Attempt = slot.Attempt,
+            ActionId = slot.JobId,
+            Decision = GovernanceDecision.Allow,
+            ApprovalId = Guid.NewGuid(),
+            ControlEpoch = 0,
+            RunAttributes = [tenant],
+        };
+        var quarantine = new NewControl
+        {
+            ControlId = Guid.NewGuid(),
+            ScopeKind = ControlScopeKind.Level,
+            ScopeKey = "run",
+            ScopeValue = runId.ToString("D"),
+            Verb = ControlVerb.Quarantine,
+            Actor = "alice",
+            Reason = "incident",
+            AuditHold = new GovernanceHoldScope.Runs(tenant),
+        };
+
+        Assert.Equal(GovernanceWriteResult.Recorded, await store.RecordDecisionAsync(allow, T0));
+        Assert.Equal(allow.RecordId, Assert.Single(await store.ListOpenDispatchesAsync(slot.JobId, 0, 10)).Record.RecordId);
+        Assert.Equal(ControlApplyResult.Applied, await store.ApplyControlAsync(quarantine, null, T0));
+        Assert.Equal(ControlLiftResult.Lifted, await store.LiftControlAsync(quarantine.ControlId, "bob", null, T0));
+        Assert.Equal(T0, (await store.GetGovernanceHoldAsync(quarantine.ControlId))!.ReleasedAt);
+        var hold = new GovernanceHold { HoldId = Guid.NewGuid(), Scope = new GovernanceHoldScope.Capability("refund"), Actor = "alice", Reason = "audit" };
+        Assert.Equal(GovernanceHoldPlaceResult.Placed, await store.PlaceGovernanceHoldAsync(hold, T0));
+        Assert.Equal(GovernanceHoldReleaseResult.Released, await store.ReleaseGovernanceHoldAsync(hold.HoldId, "bob", T0));
+
+        var claim = await store.ClaimGovernanceExportAsync(new GovernanceExportClaimRequest("siem", "w1", 10, TimeSpan.FromSeconds(30), T0));
+        Assert.Equal(3, claim.Records.Count);
+        Assert.Equal(GovernanceExportReportResult.Applied, await store.ReportGovernanceExportAsync("siem", "w1", claim.Records[^1].Sequence, T0));
+        Assert.Equal(claim.Records[^1].Sequence, Assert.Single(await store.ListGovernanceExportersAsync()).Cursor);
+        Assert.Equal(3, (await store.ListGovernanceRecordsAsync(new GovernanceRecordQuery { Attributes = [tenant] })).Count);
+        Assert.Equal(OutcomeResult.Applied, await store.ReportOutcomeAsync(slot.JobId, "w1", slot.Attempt, new JobOutcome.Success(), T0));
+        Assert.Equal(3, await store.PurgeGovernanceRecordsAsync(T0.AddDays(1), 10));
+        Assert.True(await store.RemoveGovernanceExporterAsync("siem"));
+        Assert.Empty(await store.ListGovernanceRecordsAsync(new GovernanceRecordQuery()));
+    }
+
     // Each object the connected user owns, as its type, its name, and its status. The names Oracle generates
     // (the constraint and LOB indexes, the LOB segments, the identity sequences) differ from schema to schema,
     // so they are left out.

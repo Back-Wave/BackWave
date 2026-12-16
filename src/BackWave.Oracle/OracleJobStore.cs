@@ -152,7 +152,8 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
     public JobHistoryPolicy HistoryPolicy => _historyPolicy;
 
     /// <inheritdoc/>
-    public StoreBounds Bounds { get; } = RejectClaimBatchPastInListLimit(RejectTagBoundsWiderThanColumn(options.Bounds));
+    public StoreBounds Bounds { get; } =
+        RejectClaimBatchPastInListLimit(RejectTagBoundsWiderThanColumn(RejectGovernanceTextWiderThanColumn(options.Bounds)));
 
     // The job_tags key/value columns are VARCHAR2(256 CHAR) and the schema is BackWave's to version,
     // so on this adapter the tag bounds can only be tightened. A wider bound would pass the enqueue
@@ -4875,6 +4876,9 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
     // constructor rejects a UTC-kind DateTime, and DateTimeOffset.DateTime is always Unspecified.
     private static OracleTimeStampTZ ToTstz(DateTimeOffset value)
         => new(value.ToUniversalTime().DateTime, "+00:00");
+
+    // An Agents instant, stored as UTC ticks.
+    private static DateTimeOffset Instant(long utcTicks) => new(utcTicks, TimeSpan.Zero);
 
     private static Guid ReadGuid(OracleDataReader reader, int ordinal)
         => new(reader.GetOracleBinary(ordinal).Value);
