@@ -123,7 +123,7 @@ public sealed partial class OracleJobStore : IRunIndexStore
     {
         ArgumentNullException.ThrowIfNull(key);
         ArgumentNullException.ThrowIfNull(value);
-        ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
+        var take = ClampPage(limit, nameof(limit));
         await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         // The page is in the byte order of the RAW id, a range of the primary key (key, value, workflow_id).
@@ -141,7 +141,7 @@ public sealed partial class OracleJobStore : IRunIndexStore
         {
             command.Parameters.Add(Raw("after", afterId));
         }
-        command.Parameters.Add(Int("take", Math.Min(limit, options.Bounds.MaxMonitorPageSize)));
+        command.Parameters.Add(Int("take", take));
         var runs = new List<Guid>();
         await using var reader = (OracleDataReader)await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))

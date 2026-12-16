@@ -173,6 +173,22 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         return bounds;
     }
 
+    // The governance text columns are VARCHAR2(1000 CHAR), so a wider MaxGovernanceTextLength would pass the
+    // store's guard and fail the insert with ORA-12899.
+    private const int GovernanceTextColumnLength = 1000;
+
+    private static StoreBounds RejectGovernanceTextWiderThanColumn(StoreBounds bounds)
+    {
+        if (bounds.MaxGovernanceTextLength > GovernanceTextColumnLength)
+        {
+            throw new ArgumentException(
+                $"MaxGovernanceTextLength cannot exceed {GovernanceTextColumnLength} on Oracle: the governance text columns " +
+                $"are VARCHAR2({GovernanceTextColumnLength} CHAR). This bound can only be tightened on this adapter.",
+                nameof(options));
+        }
+        return bounds;
+    }
+
     // The claim leases its rows with one UPDATE ... WHERE job_id IN (...) list, and Oracle accepts at most
     // MaxInListIds expressions in one list (ORA-01795). A larger claim ceiling would fail every full claim, so
     // reject it when the store is created.
@@ -229,11 +245,25 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         OracleConnection connection, CancellationToken cancellationToken)
         => (OracleTransaction)await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
 
+    // The caller's connection and transaction, when the transaction is one this adapter can enlist in. An
+    // OracleTransaction that committed or rolled back has no connection, so this refuses it too.
+    private static (OracleConnection Connection, OracleTransaction Transaction) Enlist(
+        System.Data.Common.DbTransaction transaction)
+        => transaction is OracleTransaction { Connection: { } connection } oracleTransaction
+            ? (connection, oracleTransaction)
+            : throw new ArgumentException("The Oracle adapter enlists in OracleTransaction instances only.", nameof(transaction));
+
     // Test-only failpoint: a no-op in production (hook null), but a test arms OracleStoreOptions.FaultHook
     // to throw at a named point between the effects of a multi-effect operation, proving the surrounding
     // transaction makes them all-or-nothing.
     private Task FailpointAsync(string name, CancellationToken cancellationToken)
         => options.FaultHook?.Invoke(name, cancellationToken) ?? Task.CompletedTask;
+
+    private int ClampPage(int limit, string name)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1, name);
+        return Math.Min(limit, options.Bounds.MaxMonitorPageSize);
+    }
 
     // The effective jobs-table name for the db.collection.name span attribute, honoring a custom
     // SchemaName through the same rewrite choke point every query goes through (identity by default).
@@ -254,6 +284,9 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
     // ODP.NET raises ORA-00001 for a unique/primary-key violation - the dialect's duplicate arbiter,
     // used wherever an unlocked NOT EXISTS guard races a concurrent insert of the same key.
     private static bool IsDuplicate(OracleException exception) => exception.Number == 1;
+
+    // ORA-02291: the parent key of a foreign key is not there.
+    private static bool IsMissingParent(OracleException exception) => exception.Number == 2291;
 
     // ── §5.1 Enqueue ────────────────────────────────────────────────────────────
 
@@ -304,11 +337,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         {
             // Transactional Enqueue: enlist in the caller's ADO.NET transaction. Their rollback means
             // the job never existed; their commit publishes it atomically.
-            if (transaction is not OracleTransaction { Connection: { } callerConnection } oracleTransaction)
-            {
-                throw new ArgumentException(
-                    "The Oracle adapter enlists in OracleTransaction instances only.", nameof(transaction));
-            }
+            var (callerConnection, oracleTransaction) = Enlist(transaction);
             return await EnqueueCoreAsync(callerConnection, oracleTransaction, job, now, cancellationToken)
                 .ConfigureAwait(false);
         }
@@ -1969,11 +1998,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         if (transaction is not null)
         {
             // Enlist in the caller's transaction: their rollback means the move never happened.
-            if (transaction is not OracleTransaction { Connection: { } callerConnection } oracleTransaction)
-            {
-                throw new ArgumentException(
-                    "The Oracle adapter enlists in OracleTransaction instances only.", nameof(transaction));
-            }
+            var (callerConnection, oracleTransaction) = Enlist(transaction);
             return await RescheduleCoreAsync(callerConnection, oracleTransaction, jobId, dueTime, actor, now, cancellationToken)
                 .ConfigureAwait(false);
         }
@@ -3000,11 +3025,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
 
         if (transaction is not null)
         {
-            if (transaction is not OracleTransaction { Connection: { } callerConnection } oracleTransaction)
-            {
-                throw new ArgumentException(
-                    "The Oracle adapter enlists in OracleTransaction instances only.", nameof(transaction));
-            }
+            var (callerConnection, oracleTransaction) = Enlist(transaction);
             return await EnqueueWorkflowCoreAsync(callerConnection, oracleTransaction, workflow, now, cancellationToken)
                 .ConfigureAwait(false);
         }
@@ -4237,9 +4258,6 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
             await write.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
         }
         return next.Horizon;
-
-        static long? OutValue(OracleParameter parameter)
-            => parameter.Value is OracleDecimal { IsNull: false } value ? value.ToInt64() : null;
     }
 
     /// <summary>Renders a JobState int list as a SQL IN body; an empty subscription matches nothing.</summary>
@@ -4655,6 +4673,10 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
 
     private static string DecodeTag(string value) => value == "\u0001" ? string.Empty : value;
 
+    // A nullable text: null stays null, and "" takes the CHR(1) encoding of a tag, so the two stay apart on
+    // read-back.
+    private static string? EncodeText(string? value) => value is null ? null : EncodeTag(value);
+
     private const int MaxInListIds = 1_000; // ORA-01795: maximum number of expressions in a list.
 
     // ":p0, :p1, ..." - ODP.NET has no array parameters; AddIdList rejects a list past MaxInListIds.
@@ -4878,6 +4900,48 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
     private static OracleParameter BlobArray(string name, IReadOnlyList<ReadOnlyMemory<byte>> values)
         => new(name, OracleDbType.Blob) { Value = values.Select(value => value.ToArray()).ToArray() };
 
+    // PL/SQL index-by tables, so one block can lock rows one statement at a time in the order of the array.
+    private static OracleParameter RawTable(string name, IReadOnlyList<Guid> values) => new(name, OracleDbType.Raw)
+    {
+        CollectionType = OracleCollectionType.PLSQLAssociativeArray,
+        Value = values.Select(value => value.ToByteArray()).ToArray(),
+        Size = values.Count,
+        ArrayBindSize = [.. values.Select(_ => 16)],
+    };
+
+    private static OracleParameter StrTable(string name, IReadOnlyList<string> values, int maxLength) => new(name, OracleDbType.Varchar2)
+    {
+        CollectionType = OracleCollectionType.PLSQLAssociativeArray,
+        Value = values.ToArray(),
+        Size = values.Count,
+        ArrayBindSize = [.. values.Select(_ => maxLength)],
+    };
+
+    private static OracleParameter IntTable(string name, IReadOnlyList<int> values) => new(name, OracleDbType.Int32)
+    {
+        CollectionType = OracleCollectionType.PLSQLAssociativeArray,
+        Value = values.ToArray(),
+        Size = values.Count,
+    };
+
+    // Index-by tables whose elements may be null: a null element is bound as NULL.
+    private static OracleParameter LongNTable(string name, IReadOnlyList<long?> values) => new(name, OracleDbType.Int64)
+    {
+        CollectionType = OracleCollectionType.PLSQLAssociativeArray,
+        Value = values.Select(value => (object?)value ?? DBNull.Value).ToArray(),
+        Size = values.Count,
+        ArrayBindStatus = [.. values.Select(value => value is null ? OracleParameterStatus.NullInsert : OracleParameterStatus.Success)],
+    };
+
+    private static OracleParameter RawNTable(string name, IReadOnlyList<Guid?> values) => new(name, OracleDbType.Raw)
+    {
+        CollectionType = OracleCollectionType.PLSQLAssociativeArray,
+        Value = values.Select(value => (object?)value?.ToByteArray() ?? DBNull.Value).ToArray(),
+        Size = values.Count,
+        ArrayBindSize = [.. values.Select(_ => 16)],
+        ArrayBindStatus = [.. values.Select(value => value is null ? OracleParameterStatus.NullInsert : OracleParameterStatus.Success)],
+    };
+
     private static OracleParameter Int(string name, int value)
         => new(name, OracleDbType.Int32) { Value = value };
 
@@ -4893,6 +4957,10 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
     // An OUT bind for a RETURNING clause. ODP.NET hands the value back as an OracleDecimal.
     private static OracleParameter OutLong(string name)
         => new(name, OracleDbType.Int64) { Direction = ParameterDirection.Output };
+
+    // The value an OUT bind came back with, or null when the statement left it NULL.
+    private static long? OutValue(OracleParameter parameter)
+        => parameter.Value is OracleDecimal { IsNull: false } value ? value.ToInt64() : null;
 
     private static OracleParameter Tstz(string name, DateTimeOffset value)
         => new(name, OracleDbType.TimeStampTZ) { Value = ToTstz(value) };

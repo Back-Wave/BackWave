@@ -370,7 +370,7 @@ public sealed partial class OracleJobStore : IBudgetStore
             await lockRows.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
         }
         var (result, charge, to) = Closing(
-            close, actual, NullableLong(state) is { } from ? (ReservationState)from : null, NullableLong(bound));
+            close, actual, OutValue(state) is { } from ? (ReservationState)from : null, OutValue(bound));
         if (result != BudgetCloseResult.Closed)
         {
             return result;
@@ -492,12 +492,12 @@ public sealed partial class OracleJobStore : IBudgetStore
         var existing = new NewBudget
         {
             BudgetKey = budget.BudgetKey,
-            Mode = (BudgetMode)NullableLong(mode)!.Value,
+            Mode = (BudgetMode)OutValue(mode)!.Value,
             Unit = unit.Value.ToString()!,
-            Limit = NullableLong(limit),
+            Limit = OutValue(limit),
             WorkflowId = owner.Value is OracleBinary { IsNull: false } stored ? new Guid(stored.Value) : null,
         };
-        var result = NullableLong(created) == 1 ? BudgetSetResult.Created : Setting(budget, existing);
+        var result = OutValue(created) == 1 ? BudgetSetResult.Created : Setting(budget, existing);
         if (result == BudgetSetResult.Changed)
         {
             await using var change = Cmd(
@@ -715,32 +715,4 @@ public sealed partial class OracleJobStore : IBudgetStore
         command.Parameters.Add(Int("keyCount", keys.Count));
         command.Parameters.Add(StrTable("keys", keys, NewBudget.MaxKeyLength));
     }
-
-    private static long? NullableLong(OracleParameter parameter)
-        => parameter.Value is OracleDecimal { IsNull: false } value ? value.ToInt64() : null;
-
-    private static OracleParameter IntTable(string name, IReadOnlyList<int> values) => new(name, OracleDbType.Int32)
-    {
-        CollectionType = OracleCollectionType.PLSQLAssociativeArray,
-        Value = values.ToArray(),
-        Size = values.Count,
-    };
-
-    // Index-by tables whose elements may be null: a null element is bound as NULL.
-    private static OracleParameter LongNTable(string name, IReadOnlyList<long?> values) => new(name, OracleDbType.Int64)
-    {
-        CollectionType = OracleCollectionType.PLSQLAssociativeArray,
-        Value = values.Select(value => (object?)value ?? DBNull.Value).ToArray(),
-        Size = values.Count,
-        ArrayBindStatus = [.. values.Select(value => value is null ? OracleParameterStatus.NullInsert : OracleParameterStatus.Success)],
-    };
-
-    private static OracleParameter RawNTable(string name, IReadOnlyList<Guid?> values) => new(name, OracleDbType.Raw)
-    {
-        CollectionType = OracleCollectionType.PLSQLAssociativeArray,
-        Value = values.Select(value => (object?)value?.ToByteArray() ?? DBNull.Value).ToArray(),
-        Size = values.Count,
-        ArrayBindSize = [.. values.Select(_ => 16)],
-        ArrayBindStatus = [.. values.Select(value => value is null ? OracleParameterStatus.NullInsert : OracleParameterStatus.Success)],
-    };
 }

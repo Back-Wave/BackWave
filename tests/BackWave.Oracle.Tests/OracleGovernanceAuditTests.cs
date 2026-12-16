@@ -22,7 +22,7 @@ public sealed class OracleGovernanceAuditTests
         var store = await OracleTestDatabase.CreateFreshStoreAsync();
         Assert.Empty((await ClaimAsync(store)).Records);
         var (held, later) = (Record(), Record());
-        await using var connection = await OpenAsync();
+        await using var connection = await OracleTestDatabase.OpenAsync();
         await using (var transaction = (OracleTransaction)await connection.BeginTransactionAsync())
         {
             Assert.Equal([GovernanceWriteResult.Recorded], await store.AppendGovernanceRecordsAsync([held], T0, transaction));
@@ -41,8 +41,8 @@ public sealed class OracleGovernanceAuditTests
     {
         var store = await OracleTestDatabase.CreateFreshStoreAsync();
         var slot = await LeaseSlotAsync(store);
-        await using var first = await OpenAsync();
-        await using var second = await OpenAsync();
+        await using var first = await OracleTestDatabase.OpenAsync();
+        await using var second = await OracleTestDatabase.OpenAsync();
         var committed = (OracleTransaction)await first.BeginTransactionAsync();
         await committed.CommitAsync();
         var rolledBack = (OracleTransaction)await second.BeginTransactionAsync();
@@ -68,7 +68,7 @@ public sealed class OracleGovernanceAuditTests
         var store = await OracleTestDatabase.CreateFreshStoreAsync();
         var (holder, waiter) = (await LeaseSlotAsync(store), await LeaseSlotAsync(store));
         var approval = Guid.NewGuid();
-        await using var connection = await OpenAsync();
+        await using var connection = await OracleTestDatabase.OpenAsync();
         await using var transaction = (OracleTransaction)await connection.BeginTransactionAsync();
         Assert.Equal(
             GovernanceWriteResult.Recorded,
@@ -86,7 +86,7 @@ public sealed class OracleGovernanceAuditTests
     {
         var store = await OracleTestDatabase.CreateFreshStoreAsync();
         var slot = await LeaseSlotAsync(store);
-        await using var connection = await OpenAsync();
+        await using var connection = await OracleTestDatabase.OpenAsync();
         await using var transaction = (OracleTransaction)await connection.BeginTransactionAsync();
         Assert.Equal(ControlApplyResult.Applied, await store.ApplyControlAsync(Control(), null, T0, transaction));
 
@@ -103,7 +103,7 @@ public sealed class OracleGovernanceAuditTests
     {
         var store = await OracleTestDatabase.CreateFreshStoreAsync();
         var slot = await LeaseSlotAsync(store);
-        await using var connection = await OpenAsync();
+        await using var connection = await OracleTestDatabase.OpenAsync();
         await using var transaction = (OracleTransaction)await connection.BeginTransactionAsync();
         Assert.Equal(GovernanceWriteResult.Recorded, await store.RecordDecisionAsync(Decision(slot), T0, transaction));
 
@@ -121,7 +121,7 @@ public sealed class OracleGovernanceAuditTests
     {
         var store = await OracleTestDatabase.CreateFreshStoreAsync();
         var (first, second) = (await LeaseSlotAsync(store), await LeaseSlotAsync(store));
-        await using var connection = await OpenAsync();
+        await using var connection = await OracleTestDatabase.OpenAsync();
         await using var transaction = (OracleTransaction)await connection.BeginTransactionAsync();
         Assert.Equal(GovernanceWriteResult.Recorded, await store.RecordDecisionAsync(Decision(first), T0, transaction));
 
@@ -134,7 +134,7 @@ public sealed class OracleGovernanceAuditTests
     {
         var store = await OracleTestDatabase.CreateFreshStoreAsync();
         var slot = await LeaseSlotAsync(store);
-        await using var connection = await OpenAsync();
+        await using var connection = await OracleTestDatabase.OpenAsync();
         await using var transaction = (OracleTransaction)await connection.BeginTransactionAsync();
         await using (var expire = new OracleCommand(
             "UPDATE backwave.jobs SET state = 0, lease_owner = NULL, lease_expiry = NULL WHERE job_id = :jobId", connection))
@@ -165,7 +165,7 @@ public sealed class OracleGovernanceAuditTests
         var allow = Decision(member);
         Assert.Equal(GovernanceWriteResult.Recorded, await store.RecordDecisionAsync(allow, T0));
         Assert.Equal(OutcomeResult.Applied, await store.ReportOutcomeAsync(member.JobId, "w1", member.Attempt, new JobOutcome.Success(), T0));
-        await using var connection = await OpenAsync();
+        await using var connection = await OracleTestDatabase.OpenAsync();
         await using var transaction = (OracleTransaction)await connection.BeginTransactionAsync();
         Assert.Equal(WorkflowEnqueueResult.Ok, await store.EnqueueWorkflowAsync(
             new WorkflowDefinition { WorkflowId = workflowId, Members = [Job(queue)], IsAppend = true }, T0, transaction));
@@ -185,7 +185,7 @@ public sealed class OracleGovernanceAuditTests
         var tenant = new RunAttribute("tenant", $"t-{runId:N}");
         await store.AppendGovernanceRecordsAsync([Record(runId) with { RunAttributes = [tenant] }], T0);
         var again = Record(runId) with { RunAttributes = [tenant] };
-        await using var connection = await OpenAsync();
+        await using var connection = await OracleTestDatabase.OpenAsync();
         await using var transaction = (OracleTransaction)await connection.BeginTransactionAsync();
         Assert.Equal([GovernanceWriteResult.Recorded], await store.AppendGovernanceRecordsAsync([again], T0 + 2 * Window, transaction));
 
@@ -280,11 +280,4 @@ public sealed class OracleGovernanceAuditTests
     };
 
     private static NewJob Job(string queue) => new(Guid.NewGuid(), "audit-probe", "{}"u8.ToArray(), queue, T0);
-
-    private static async Task<OracleConnection> OpenAsync()
-    {
-        var connection = new OracleConnection(OracleTestDatabase.ConnectionString);
-        await connection.OpenAsync();
-        return connection;
-    }
 }

@@ -23,7 +23,7 @@ public sealed class OracleRunContinuationTests
         var store = await OracleTestDatabase.CreateFreshStoreAsync();
         var run = await StartRunAsync(store);
         var (segment, root) = await ContinueAsync(store, run, run.RunId);
-        await using var connection = await OpenAsync();
+        await using var connection = await OracleTestDatabase.OpenAsync();
         await using var transaction = (OracleTransaction)await connection.BeginTransactionAsync();
         var signal = Signal(run.RunId, "open");
         Assert.Equal(SignalPostResult.Posted, await store.PostSignalAsync(signal, T0, transaction));
@@ -41,7 +41,7 @@ public sealed class OracleRunContinuationTests
         var store = await OracleTestDatabase.CreateFreshStoreAsync();
         var run = await StartRunAsync(store);
         var budget = RunBudget(run);
-        await using var connection = await OpenAsync();
+        await using var connection = await OracleTestDatabase.OpenAsync();
         await using var transaction = (OracleTransaction)await connection.BeginTransactionAsync();
         Assert.Equal(BudgetSetResult.Created, await store.SetBudgetAsync(budget, null, T0, transaction));
 
@@ -59,7 +59,7 @@ public sealed class OracleRunContinuationTests
     {
         var store = await OracleTestDatabase.CreateFreshStoreAsync();
         var run = await StartRunAsync(store);
-        await using var connection = await OpenAsync();
+        await using var connection = await OracleTestDatabase.OpenAsync();
         await using var transaction = (OracleTransaction)await connection.BeginTransactionAsync();
         var signal = Signal(run.RunId, "open");
         Assert.Equal(SignalPostResult.Posted, await store.PostSignalAsync(signal, T0, transaction));
@@ -83,7 +83,7 @@ public sealed class OracleRunContinuationTests
         var run = await StartRunAsync(store);
         var budget = RunBudget(run);
         var segment = Guid.NewGuid();
-        await using var connection = await OpenAsync();
+        await using var connection = await OracleTestDatabase.OpenAsync();
         await using var transaction = (OracleTransaction)await connection.BeginTransactionAsync();
         Assert.Equal(WorkflowEnqueueResult.Ok, await store.ContinueRunAsync(Continuation(run, run.RunId, segment), T0, transaction));
 
@@ -103,7 +103,7 @@ public sealed class OracleRunContinuationTests
         var (second, rollOver) = await ContinueAsync(store, run, run.RunId);
         var (third, root) = await ContinueAsync(store, run, second);
         await SucceedAsync(store, rollOver);
-        await using var connection = await OpenAsync();
+        await using var connection = await OracleTestDatabase.OpenAsync();
         await using var transaction = (OracleTransaction)await connection.BeginTransactionAsync();
         Assert.Equal(SignalPostResult.Posted, await store.PostSignalAsync(Signal(run.RunId, "open"), T0, transaction));
 
@@ -119,7 +119,7 @@ public sealed class OracleRunContinuationTests
         Assert.Equal(2, await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0, 10));
         Assert.Null(await store.GetWorkflowAsync(run.RunId));
         Assert.Null(await store.GetWorkflowAsync(third));
-        Assert.Equal(0, await InboxRowsAsync(run.RunId));
+        Assert.Equal(0, await OracleTestDatabase.InboxRowsAsync(run.RunId));
     }
 
     private sealed record Run(Guid RunId, string Queue, JobRecord Slot);
@@ -184,19 +184,4 @@ public sealed class OracleRunContinuationTests
         WaitKey = WaitKey,
         Successor = new NewJob(Guid.NewGuid(), "continue-probe", "{}"u8.ToArray(), "continue-held", T0.AddDays(1)) { Parents = [slotId] },
     };
-
-    private static async Task<OracleConnection> OpenAsync()
-    {
-        var connection = new OracleConnection(OracleTestDatabase.ConnectionString);
-        await connection.OpenAsync();
-        return connection;
-    }
-
-    private static async Task<int> InboxRowsAsync(Guid runId)
-    {
-        await using var connection = await OpenAsync();
-        await using var count = new OracleCommand("SELECT COUNT(*) FROM backwave.agent_inboxes WHERE run_id = :runId", connection);
-        count.Parameters.Add(new OracleParameter("runId", OracleDbType.Raw) { Size = 16, Value = runId.ToByteArray() });
-        return Convert.ToInt32(await count.ExecuteScalarAsync());
-    }
 }

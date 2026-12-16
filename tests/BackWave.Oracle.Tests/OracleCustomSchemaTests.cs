@@ -36,6 +36,9 @@ public sealed class OracleCustomSchemaTests : IAsyncLifetime
             Tags = tags ?? JobTags.Empty,
         };
 
+    private static NewJob Successor(Guid slotId)
+        => new(Guid.NewGuid(), "custom-schema-job", "{}"u8.ToArray(), "default", T0.AddDays(1)) { Parents = [slotId] };
+
     // A fresh, empty custom-schema user with an auto-migrating store pointed at it. The store migrates the
     // schema lazily on its first operation.
     private static async Task<OracleJobStore> FreshCustomSchemaStoreAsync()
@@ -223,9 +226,6 @@ public sealed class OracleCustomSchemaTests : IAsyncLifetime
         Assert.Empty(await store.ListSignalsAsync(workflowId));
         Assert.Empty(await store.ListHoldsAsync(workflowId));
     }
-
-    private static NewJob Successor(Guid slotId)
-        => new(Guid.NewGuid(), "custom-schema-job", "{}"u8.ToArray(), "default", T0.AddDays(1)) { Parents = [slotId] };
 
     [Fact]
     public async Task AgentControlOperations_RunUnderTheConfiguredSchema()

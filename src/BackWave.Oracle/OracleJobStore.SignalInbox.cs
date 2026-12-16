@@ -286,7 +286,7 @@ public sealed partial class OracleJobStore : ISignalInboxStore
         command.Parameters.Add(Str("dedupeKey", signal.DedupeKey));
         command.Parameters.Add(new OracleParameter("hash", OracleDbType.Raw) { Size = hash.Length, Value = hash });
         command.Parameters.Add(Blob("payload", signal.Payload));
-        command.Parameters.Add(Clob("sender", signal.Sender is { } sender ? EncodeTag(sender) : null));
+        command.Parameters.Add(Clob("sender", EncodeText(signal.Sender)));
         command.Parameters.Add(Long("receivedAt", now.UtcTicks));
         command.Parameters.Add(LongN("expiresAt", signal.ExpiresAt?.UtcTicks));
         try
@@ -716,7 +716,7 @@ public sealed partial class OracleJobStore : ISignalInboxStore
     public async ValueTask<IReadOnlyList<RunHold>> FindControlHoldsAsync(
         Guid controlId, DateTimeOffset now, Guid? after, int limit, CancellationToken cancellationToken = default)
     {
-        ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
+        var take = ClampPage(limit, nameof(limit));
         await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         // The page is in the byte order of the RAW slot id.
@@ -736,7 +736,7 @@ public sealed partial class OracleJobStore : ISignalInboxStore
             command.Parameters.Add(Raw("after", afterId));
         }
         command.Parameters.Add(Tstz("now", now));
-        command.Parameters.Add(Int("take", Math.Min(limit, options.Bounds.MaxMonitorPageSize)));
+        command.Parameters.Add(Int("take", take));
         var holds = new List<RunHold>();
         await using var reader = (OracleDataReader)await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))

@@ -19,10 +19,6 @@ public sealed partial class OracleJobStore : IGovernanceAuditStore
 
     private const string ExporterColumns = "exporter_id, cursor_pos, lease_owner, lease_expiry";
 
-    // The governance text columns are VARCHAR2(1000 CHAR), so a wider MaxGovernanceTextLength would pass the
-    // store's guard and fail the insert with ORA-12899.
-    private const int GovernanceTextColumnLength = 1000;
-
     // The control epoch's lock for a decision, held to the commit (see RecordDecisionCoreAsync).
     private const string EpochShareLock = "LOCK TABLE backwave.agent_control_epoch IN SHARE MODE;";
 
@@ -36,18 +32,6 @@ public sealed partial class OracleJobStore : IGovernanceAuditStore
         => a.RunId.CompareTo(b.RunId) is var byRun and not 0 ? byRun
             : string.CompareOrdinal(a.Key, b.Key) is var byKey and not 0 ? byKey
             : string.CompareOrdinal(a.Value, b.Value);
-
-    private static StoreBounds RejectGovernanceTextWiderThanColumn(StoreBounds bounds)
-    {
-        if (bounds.MaxGovernanceTextLength > GovernanceTextColumnLength)
-        {
-            throw new ArgumentException(
-                $"MaxGovernanceTextLength cannot exceed {GovernanceTextColumnLength} on Oracle: the governance text columns " +
-                $"are VARCHAR2({GovernanceTextColumnLength} CHAR). This bound can only be tightened on this adapter.",
-                nameof(options));
-        }
-        return bounds;
-    }
 
     /// <inheritdoc/>
     public async ValueTask<GovernanceWriteResult> RecordDecisionAsync(
@@ -610,8 +594,25 @@ public sealed partial class OracleJobStore : IGovernanceAuditStore
                 rows.Add(ReadRecordRow(reader));
             }
         }
-        var attributes = new Dictionary<Guid, List<RunAttribute>>();
-        foreach (var slice in rows.Select(r => r.Record.RunId).OfType<Guid>().Distinct().Chunk(MaxInListIds))
+        var attributes = (await ReadAuditRunAttributesAsync(
+                connection, transaction, [.. rows.Select(r => r.Record.RunId).OfType<Guid>().Distinct()], cancellationToken)
+            .ConfigureAwait(false))
+            .GroupBy(a => a.RunId)
+            .ToDictionary(g => g.Key, g => g.Select(a => new RunAttribute(a.Key, a.Value)).ToList());
+        return
+        [
+            .. rows.Select(row => row.Record.RunId is { } runId && attributes.TryGetValue(runId, out var list)
+                ? row with { Record = row.Record with { RunAttributes = list } }
+                : row),
+        ];
+    }
+
+    // The audit attributes of these runs, in one read per thousand runs.
+    private async ValueTask<List<(Guid RunId, string Key, string Value)>> ReadAuditRunAttributesAsync(
+        OracleConnection connection, OracleTransaction? transaction, IReadOnlyCollection<Guid> runs, CancellationToken cancellationToken)
+    {
+        var attributes = new List<(Guid RunId, string Key, string Value)>();
+        foreach (var slice in runs.Chunk(MaxInListIds))
         {
             await using var read = Cmd(
                 $"SELECT run_id, key, value FROM backwave.agent_audit_run_attributes WHERE run_id IN ({ParameterList("r", slice.Length)})",
@@ -620,20 +621,10 @@ public sealed partial class OracleJobStore : IGovernanceAuditStore
             await using var reader = await read.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
-                var runId = ReadGuid(reader, 0);
-                if (!attributes.TryGetValue(runId, out var list))
-                {
-                    attributes[runId] = list = [];
-                }
-                list.Add(new RunAttribute(reader.GetString(1), reader.GetString(2)));
+                attributes.Add((ReadGuid(reader, 0), reader.GetString(1), reader.GetString(2)));
             }
         }
-        return
-        [
-            .. rows.Select(row => row.Record.RunId is { } runId && attributes.TryGetValue(runId, out var list)
-                ? row with { Record = row.Record with { RunAttributes = list } }
-                : row),
-        ];
+        return attributes;
     }
 
     private static GovernanceRecordRow ReadRecordRow(OracleDataReader reader)
@@ -690,33 +681,6 @@ public sealed partial class OracleJobStore : IGovernanceAuditStore
         command.Parameters.Add(RawTable("runIds", [.. rows.Select(r => r.RunId)]));
         command.Parameters.Add(StrTable("keys", [.. rows.Select(r => r.Key)], RunAttribute.MaxKeyLength));
         command.Parameters.Add(StrTable("vals", [.. rows.Select(r => r.Value)], RunAttribute.MaxValueLength));
-    }
-
-    // PL/SQL index-by tables, so one block can lock rows one statement at a time in the order of the array.
-    private static OracleParameter RawTable(string name, IReadOnlyList<Guid> values) => new(name, OracleDbType.Raw)
-    {
-        CollectionType = OracleCollectionType.PLSQLAssociativeArray,
-        Value = values.Select(value => value.ToByteArray()).ToArray(),
-        Size = values.Count,
-        ArrayBindSize = [.. values.Select(_ => 16)],
-    };
-
-    private static OracleParameter StrTable(string name, IReadOnlyList<string> values, int maxLength) => new(name, OracleDbType.Varchar2)
-    {
-        CollectionType = OracleCollectionType.PLSQLAssociativeArray,
-        Value = values.ToArray(),
-        Size = values.Count,
-        ArrayBindSize = [.. values.Select(_ => maxLength)],
-    };
-
-    // Oracle stores "" as NULL, so a governance text keeps the CHR(1) encoding of a tag, and "" and null stay
-    // apart on read-back.
-    private static string? EncodeText(string? value) => value is null ? null : EncodeTag(value);
-
-    private int ClampPage(int limit, string name)
-    {
-        ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1, name);
-        return Math.Min(limit, options.Bounds.MaxMonitorPageSize);
     }
 
     private void RequireExporterId(string exporterId)

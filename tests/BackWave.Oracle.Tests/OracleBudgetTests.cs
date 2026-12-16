@@ -27,7 +27,7 @@ public sealed class OracleBudgetTests
         var store = await OracleTestDatabase.CreateFreshStoreAsync();
         var budget = Hard("held", limit: 10);
         var (holder, waiter) = (await LeaseSlotAsync(store), await LeaseSlotAsync(store));
-        await using var connection = await OpenAsync();
+        await using var connection = await OracleTestDatabase.OpenAsync();
         await using var transaction = (OracleTransaction)await connection.BeginTransactionAsync();
         Assert.IsType<BudgetReserveResult.Reserved>(await store.ReserveAsync(Reservation(holder, 6, budget), T0, transaction));
 
@@ -101,7 +101,7 @@ public sealed class OracleBudgetTests
         var budget = Hard("reclaim-shared", limit: 100);
         var reservation = Reservation(await LeaseSlotAsync(store), 10, budget);
         Assert.IsType<BudgetReserveResult.Reserved>(await store.ReserveAsync(reservation, T0));
-        await using var connection = await OpenAsync();
+        await using var connection = await OracleTestDatabase.OpenAsync();
         await using var transaction = (OracleTransaction)await connection.BeginTransactionAsync();
         Assert.Equal(BudgetCloseResult.Closed, await store.SettleAsync(reservation.ReservationId, 4, transaction));
 
@@ -126,7 +126,7 @@ public sealed class OracleBudgetTests
         var reservation = Reservation(slot, 10, runBudget, shared);
         Assert.IsType<BudgetReserveResult.Reserved>(await store.ReserveAsync(reservation, T0));
         Assert.Equal(OutcomeResult.Applied, await store.ReportOutcomeAsync(slot.JobId, "w1", slot.Attempt, new JobOutcome.Success(), T0));
-        await using var connection = await OpenAsync();
+        await using var connection = await OracleTestDatabase.OpenAsync();
         await using var transaction = (OracleTransaction)await connection.BeginTransactionAsync();
         Assert.Equal(BudgetCloseResult.Closed, await store.SettleAsync(reservation.ReservationId, 4, transaction));
 
@@ -158,7 +158,7 @@ public sealed class OracleBudgetTests
         }
         Assert.Equal(OutcomeResult.Applied, await store.ReportOutcomeAsync(member.JobId, "w1", member.Attempt, new JobOutcome.Success(), T0));
         var reservation = Reservation(await LeaseSlotAsync(store), 10, runBudget, shared) with { WorkflowId = segment };
-        await using var connection = await OpenAsync();
+        await using var connection = await OracleTestDatabase.OpenAsync();
         await using var transaction = (OracleTransaction)await connection.BeginTransactionAsync();
         Assert.IsType<BudgetReserveResult.Reserved>(await store.ReserveAsync(reservation, T0, transaction));
 
@@ -183,7 +183,7 @@ public sealed class OracleBudgetTests
         var store = await OracleTestDatabase.CreateFreshStoreAsync();
         var budget = Hard("live", limit: 100);
         var slot = await LeaseSlotAsync(store);
-        await using var connection = await OpenAsync();
+        await using var connection = await OracleTestDatabase.OpenAsync();
         await using var transaction = (OracleTransaction)await connection.BeginTransactionAsync();
         Assert.IsType<BudgetReserveResult.Reserved>(await store.ReserveAsync(Reservation(slot, 10, budget), T0, transaction));
 
@@ -244,7 +244,7 @@ public sealed class OracleBudgetTests
                 ControlEpoch = await store.ReadControlEpochAsync(),
             },
         };
-        await using var connection = await OpenAsync();
+        await using var connection = await OracleTestDatabase.OpenAsync();
         await using var transaction = (OracleTransaction)await connection.BeginTransactionAsync();
 
         var reserve = Task.Run(async () => await store.ReserveAsync(funded, T0, transaction));
@@ -268,7 +268,7 @@ public sealed class OracleBudgetTests
         var store = await OracleTestDatabase.CreateFreshStoreAsync();
         var run = Guid.NewGuid();
         var (owned, otherOwner, otherUnit) = (Hard($"run:{run:N}", 10, run), Hard("start-other-owner", 10, Guid.NewGuid()), Hard("start-other-unit", 10, run));
-        await using (var connection = await OpenAsync())
+        await using (var connection = await OracleTestDatabase.OpenAsync())
         {
             await using var seed = new OracleCommand(
                 """
@@ -328,11 +328,4 @@ public sealed class OracleBudgetTests
     private static NewJob Job(string queue) => new(Guid.NewGuid(), "budget-probe", "{}"u8.ToArray(), queue, T0);
 
     private static TaskCompletionSource NewSignal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
-
-    private static async Task<OracleConnection> OpenAsync()
-    {
-        var connection = new OracleConnection(OracleTestDatabase.ConnectionString);
-        await connection.OpenAsync();
-        return connection;
-    }
 }

@@ -86,16 +86,6 @@ public sealed partial class OracleJobStore : IStateBlobStore
             : null;
     }
 
-    // ORA-02291: the parent key of a foreign key is not there.
-    private static bool IsMissingParent(OracleException exception) => exception.Number == 2291;
-
     private static OracleParameter Address(string name, ReadOnlyMemory<byte> address)
         => new(name, OracleDbType.Raw) { Size = StateBlobAddress.Length, Value = address.ToArray() };
-
-    // The caller's connection and transaction, when the transaction is one this adapter can enlist in. An
-    // OracleTransaction that committed or rolled back has no connection, so this refuses it too.
-    private static (OracleConnection Connection, OracleTransaction Transaction) Enlist(DbTransaction transaction)
-        => transaction is OracleTransaction { Connection: { } connection } oracleTransaction
-            ? (connection, oracleTransaction)
-            : throw new ArgumentException("The Oracle adapter enlists in OracleTransaction instances only.", nameof(transaction));
 }

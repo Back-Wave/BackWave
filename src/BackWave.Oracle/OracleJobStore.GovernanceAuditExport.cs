@@ -156,19 +156,7 @@ public sealed partial class OracleJobStore
         OracleConnection connection, OracleTransaction transaction, IReadOnlyCollection<Guid> approvals, IReadOnlyCollection<Guid> runs,
         CancellationToken cancellationToken)
     {
-        var attributes = new List<(Guid RunId, string Key, string Value)>();
-        foreach (var slice in runs.Chunk(MaxInListIds))
-        {
-            await using var read = Cmd(
-                $"SELECT run_id, key, value FROM backwave.agent_audit_run_attributes WHERE run_id IN ({ParameterList("r", slice.Length)})",
-                connection, transaction);
-            AddIdList(read, "r", slice);
-            await using var reader = await read.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-            {
-                attributes.Add((ReadGuid(reader, 0), reader.GetString(1), reader.GetString(2)));
-            }
-        }
+        var attributes = await ReadAuditRunAttributesAsync(connection, transaction, runs, cancellationToken).ConfigureAwait(false);
         if (approvals.Count == 0 && attributes.Count == 0)
         {
             return;

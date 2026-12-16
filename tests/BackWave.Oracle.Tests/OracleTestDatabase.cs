@@ -123,6 +123,57 @@ public static class OracleTestDatabase
     }
 
     /// <summary>
+    /// A fresh store that sends wake-up hints. The alert grant is renewed first, because OracleWakeUpHintTests
+    /// revokes it.
+    /// </summary>
+    public static async Task<OracleJobStore> CreateFreshHintedStoreAsync()
+    {
+        await CreateFreshStoreAsync();
+        await EnsureAlertAccessAsync();
+        return new OracleJobStore(new OracleStoreOptions
+        {
+            ConnectionString = ConnectionString,
+            EnableWakeUpHints = true,
+        });
+    }
+
+    /// <summary>Opens a connection as the store's user, for a test that holds a transaction or a lock of its own.</summary>
+    public static async Task<OracleConnection> OpenAsync()
+    {
+        var connection = new OracleConnection(ConnectionString);
+        await connection.OpenAsync();
+        return connection;
+    }
+
+    /// <summary>
+    /// Deletes a workflow's jobs and then its workflows row, as the retention sweep of a node on the previous schema
+    /// version does: it knows nothing of the Agents tables.
+    /// </summary>
+    public static async Task OlderNodePurgeAsync(Guid workflowId)
+    {
+        await using var connection = await OpenAsync();
+        await using var purge = new OracleCommand(
+            """
+            BEGIN
+                DELETE FROM backwave.jobs WHERE workflow_id = :id;
+                DELETE FROM backwave.workflows WHERE workflow_id = :id;
+            END;
+            """,
+            connection) { BindByName = true };
+        purge.Parameters.Add(new OracleParameter("id", OracleDbType.Raw) { Size = 16, Value = workflowId.ToByteArray() });
+        await purge.ExecuteNonQueryAsync();
+    }
+
+    /// <summary>How many inbox rows the run has: 1 from its first signal inbox call until the sweep deletes it.</summary>
+    public static async Task<int> InboxRowsAsync(Guid runId)
+    {
+        await using var connection = await OpenAsync();
+        await using var count = new OracleCommand("SELECT COUNT(*) FROM backwave.agent_inboxes WHERE run_id = :runId", connection);
+        count.Parameters.Add(new OracleParameter("runId", OracleDbType.Raw) { Size = 16, Value = runId.ToByteArray() });
+        return Convert.ToInt32(await count.ExecuteScalarAsync());
+    }
+
+    /// <summary>
     /// Grants EXECUTE ON SYS.DBMS_ALERT to the test user, once per run. The image does not grant it, and
     /// OracleWakeUpHintTests revokes it to model a broken alert channel - a revoke of a privilege that was
     /// never granted raises ORA-01927, so the first of those tests to run failed on whichever ran first.

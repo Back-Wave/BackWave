@@ -92,7 +92,7 @@ public sealed class OracleWorkflowPruneTests
             Assert.IsType<WaitDecision.Claimed>(await store.DecideAsync(WaitFor(segment), T0));
         }
 
-        await OlderNodeDeletesAsync(gone);
+        await OracleTestDatabase.OlderNodePurgeAsync(gone);
         Assert.Equal(new[] { gone, live }.Order(), (await TakenKeyRunsAsync()).Order());
 
         await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0, 32);
@@ -120,7 +120,7 @@ public sealed class OracleWorkflowPruneTests
         }
         await SucceedAsync(store, reservations[gone].Slot);
 
-        await OlderNodeDeletesAsync(gone);
+        await OracleTestDatabase.OlderNodePurgeAsync(gone);
         await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0, 32);
 
         var budgets = (await store.GetBudgetsAsync([$"run:{gone:N}", $"run:{live:N}", shared.BudgetKey])).ToDictionary(b => b.BudgetKey);
@@ -145,7 +145,7 @@ public sealed class OracleWorkflowPruneTests
             reservations[run] = reservation.ReservationId;
         }
 
-        await OlderNodeDeletesAsync(gone);
+        await OracleTestDatabase.OlderNodePurgeAsync(gone);
         await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0, 32);
 
         Assert.Equal([live], await RunIdsAsync("SELECT DISTINCT workflow_id FROM backwave.agent_budget_reservations"));
@@ -153,24 +153,6 @@ public sealed class OracleWorkflowPruneTests
         Assert.Equal(BudgetCloseResult.AlreadyClosed, await store.SettleAsync(reservations[live], 1));
         var budget = Assert.Single(await store.GetBudgetsAsync([shared.BudgetKey]));
         Assert.Equal((6L, 0L), (budget.Consumed, budget.Reserved));
-    }
-
-    // A node on the previous schema version deletes the segment's jobs and then its empty workflow row, and knows
-    // nothing of the Agents tables.
-    private static async Task OlderNodeDeletesAsync(Guid workflowId)
-    {
-        await using var connection = new OracleConnection(OracleTestDatabase.ConnectionString);
-        await connection.OpenAsync();
-        await using var oldSweep = new OracleCommand(
-            """
-            BEGIN
-                DELETE FROM backwave.jobs WHERE workflow_id = :gone;
-                DELETE FROM backwave.workflows WHERE workflow_id = :gone;
-            END;
-            """,
-            connection) { BindByName = true };
-        oldSweep.Parameters.Add(new OracleParameter("gone", OracleDbType.Raw) { Size = 16, Value = workflowId.ToByteArray() });
-        await oldSweep.ExecuteNonQueryAsync();
     }
 
     private static BudgetReservation Reservation((Guid WorkflowId, JobRecord Slot) segment, params NewBudget[] lines) => new()
@@ -223,8 +205,7 @@ public sealed class OracleWorkflowPruneTests
 
     private static async Task<List<Guid>> RunIdsAsync(string query)
     {
-        await using var connection = new OracleConnection(OracleTestDatabase.ConnectionString);
-        await connection.OpenAsync();
+        await using var connection = await OracleTestDatabase.OpenAsync();
         await using var read = new OracleCommand(query, connection);
         var runs = new List<Guid>();
         await using var reader = await read.ExecuteReaderAsync();

@@ -27,8 +27,7 @@ public sealed class OracleRunIndexTests
             new WorkflowDefinition { WorkflowId = upper, Members = [Job()] }, T0, new byte[StateBlobAddress.Length], "s"u8.ToArray(),
             [new RunAttribute(RunAttribute.RunKey, upper.ToString("D").ToUpperInvariant())]));
 
-        await using var connection = new OracleConnection(OracleTestDatabase.ConnectionString);
-        await connection.OpenAsync();
+        await using var connection = await OracleTestDatabase.OpenAsync();
         await using var command = connection.CreateCommand();
         command.CommandText = "SELECT workflow_id, key, run_id FROM backwave.agent_run_attributes";
         var rows = new List<(Guid Workflow, string Key, Guid? RunId)>();
@@ -53,19 +52,17 @@ public sealed class OracleRunIndexTests
         var (member, earlier, runId) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
         var address = new byte[StateBlobAddress.Length];
 
-        await using var other = new OracleConnection(OracleTestDatabase.ConnectionString);
-        await other.OpenAsync();
+        await using var other = await OracleTestDatabase.OpenAsync();
         await using var otherTransaction = (OracleTransaction)await other.BeginTransactionAsync();
         Assert.Equal(EnqueueResult.Ok, await store.EnqueueAsync(Job(member), T0, otherTransaction));
 
-        await using var caller = new OracleConnection(OracleTestDatabase.ConnectionString);
-        await caller.OpenAsync();
+        await using var caller = await OracleTestDatabase.OpenAsync();
         await using var callerTransaction = (OracleTransaction)await caller.BeginTransactionAsync();
         Assert.Equal(EnqueueResult.Ok, await store.EnqueueAsync(Job(earlier), T0, callerTransaction));
         var start = store.StartRunAsync(
             new WorkflowDefinition { WorkflowId = runId, Members = [Job(member)] }, T0, address, "s"u8.ToArray(),
             [new RunAttribute("tenant", "rejected")], transaction: callerTransaction).AsTask();
-        await WaitUntilASessionWaitsOnARowLockAsync();
+        await OracleLockWaits.UntilBlockedByAsync(other, start);
         await otherTransaction.CommitAsync();
 
         Assert.Equal(WorkflowEnqueueResult.DuplicateMember, await start);
@@ -74,25 +71,5 @@ public sealed class OracleRunIndexTests
         Assert.Null(await store.GetWorkflowAsync(runId));
         Assert.Null(await store.GetStateBlobAsync(runId, address));
         Assert.Empty(await store.FindRunsAsync("tenant", "rejected", null, 10));
-    }
-
-    // Polls until a session of the test user waits on another transaction's row lock. Fails the test after 30
-    // seconds.
-    private static async Task WaitUntilASessionWaitsOnARowLockAsync()
-    {
-        await using var connection = new OracleConnection(OracleTestDatabase.ConnectionString);
-        await connection.OpenAsync();
-        await using var waiting = connection.CreateCommand();
-        waiting.CommandText =
-            "SELECT count(*) FROM v$session WHERE username = USER AND state = 'WAITING' AND event LIKE 'enq: TX%'";
-        var deadline = DateTime.UtcNow.AddSeconds(30);
-        while (Convert.ToInt32(await waiting.ExecuteScalarAsync()) == 0)
-        {
-            if (DateTime.UtcNow >= deadline)
-            {
-                Assert.Fail("No session waited on a row lock within 30 seconds.");
-            }
-            await Task.Delay(50);
-        }
     }
 }
