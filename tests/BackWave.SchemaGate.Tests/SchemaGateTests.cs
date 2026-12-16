@@ -145,6 +145,21 @@ public sealed class SchemaGateTests
             c => c.Kind == SchemaChangeKind.AddConstraint);
     }
 
+    [Theory]
+    [InlineData("ALTER TABLE [backwave].[jobs] ADD CONSTRAINT [ck_queue] CHECK (queue <> '');")]
+    [InlineData("ALTER TABLE backwave.jobs ADD CONSTRAINT \"ck_queue\" CHECK (queue <> '');")]
+    [InlineData("ALTER TABLE backwave.jobs ADD CONSTRAINT ck$queue CHECK (queue <> '');")]
+    [InlineData("ALTER TABLE backwave.jobs ADD CONSTRAINT ck#queue CHECK (queue <> '');")]
+    public void Sabotage_TightenedConstraint_WithAQuotedOrSpecialName_IsFlagged(string migration)
+        => Assert.Contains(AdditiveSchemaGate.Inspect(migration), c => c.Kind == SchemaChangeKind.AddConstraint);
+
+    [Theory]
+    [InlineData("ALTER TABLE [backwave].[jobs] ADD CONSTRAINT [df_paused] DEFAULT 0 FOR paused;")]
+    [InlineData("ALTER TABLE backwave.jobs ADD CONSTRAINT \"df_paused\" DEFAULT 0 FOR paused;")]
+    [InlineData("ALTER TABLE backwave.jobs ADD CONSTRAINT df$paused DEFAULT 0 FOR paused;")]
+    public void Additive_NamedDefault_WithAQuotedOrSpecialName_Passes(string migration)
+        => Assert.Empty(AdditiveSchemaGate.Inspect(migration));
+
     [Fact]
     public void Sabotage_OracleColumnChanges_AreFlagged()
     {
