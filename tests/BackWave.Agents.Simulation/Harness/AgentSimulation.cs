@@ -408,6 +408,7 @@ internal sealed class AgentSimulation : IDisposable
             ControlId = controlId,
             Verb = control.Verb,
             Scope = scope,
+            RunId = execution is null ? null : runId,
             Actor = "sim",
             Reason = control.Key,
         });
@@ -445,6 +446,7 @@ internal sealed class AgentSimulation : IDisposable
             ControlId = controlId,
             Verb = ControlVerb.Cancel,
             Scope = AgentControlScope.Execution(join.ExecutionId),
+            RunId = runId,
             Actor = "sim",
             Reason = cancel.Key,
         });

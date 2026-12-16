@@ -184,6 +184,26 @@ public sealed class AgentGovernanceTests
     }
 
     [Fact]
+    public async Task AQuarantineOfAJoinListedBeforeTheForkCommits_HoldsTheRunsRecords_AndItsRecordNamesTheRun()
+    {
+        var host = new AgentTestHost(gates: Gates(GovernanceAccess.Everything));
+        var held = await host.Agents.StartAsync<SurveyAgent, SurveyState>(new SurveyState("", []));
+        var plan = await host.RunAttemptWithoutOutcomeAsync("w1");
+        await host.Harness.Store.ReportOutcomeAsync(plan.Job.JobId, plan.WorkerId, plan.Job.Attempt, new JobOutcome.Success(), host.Harness.Now, output: plan.Output);
+        var join = (await host.Agents.GetRunAsync(held))!.Pending.Single(p => p.Branch is null).ExecutionId;
+        Assert.Null(await host.Harness.Store.GetJobAsync(join));
+        var free = await host.Agents.StartAsync<TickerAgent, TickState>(new TickState(0, 0));
+
+        var quarantine = await host.Operator.ApplyControlAsync(Control(ControlVerb.Quarantine, AgentControlScope.Execution(join)) with { RunId = held });
+        await AgentGovernance.PurgeAsync(host.Harness.Store, host.Harness.Now + Retention + TimeSpan.FromDays(30), Retention, CancellationToken.None);
+
+        var change = Assert.Single(await ReadAllAsync(host.Operator, new() { Kind = GovernanceRecordKind.ControlChange }));
+        Assert.Equal((quarantine.ControlId, (Guid?)held, (Guid?)join), (change.Record.RelatedId!.Value, change.Record.RunId, change.Record.ExecutionId));
+        Assert.Single(await ReadAllAsync(host.Operator, new() { RunId = held, Kind = GovernanceRecordKind.RunStarted }));
+        Assert.Empty(await ReadAllAsync(host.Operator, new() { RunId = free }));
+    }
+
+    [Fact]
     public async Task ARetriedQuarantineOfAnExecution_WhoseJobWasPurgedMeanwhile_IsTheSameControl()
     {
         var host = new AgentTestHost(gates: Gates(GovernanceAccess.Everything));

@@ -35,7 +35,9 @@ public sealed record AgentControlScope
     /// that wait. An execution inside a wait, such as the one <see cref="AgentWait.ExecutionId"/> names, reaches each
     /// later slot of that wait too, so every verb reaches the wait until it ends. A cancel of a fan-out's join also
     /// cancels each branch of that fan-out that has not ended. A drain of a slot of a fan-out branch also reaches the
-    /// join that branch feeds: once every branch has ended, the join's node start ends the run.
+    /// join that branch feeds: once every branch has ended, the join's node start ends the run. An id that
+    /// <see cref="AgentRun.Pending"/> lists may have no job yet, such as a fan-out's branch or join: set
+    /// <see cref="AgentControlRequest.RunId"/> to the run when you apply a control to such an id.
     /// </summary>
     /// <param name="executionId">The execution's id, as <see cref="AgentNodeExecution.ExecutionId"/> reports it.</param>
     /// <returns>The scope.</returns>
@@ -120,6 +122,16 @@ public sealed record AgentControlRequest
     /// verbs, and for any verb at <see cref="AgentControlScope.Capability"/>, which names the capability itself.
     /// </summary>
     public string? Capability { get; init; }
+
+    /// <summary>
+    /// For a control at <see cref="AgentControlScope.Execution"/>, the run the execution belongs to, or null.
+    /// Required when the execution has no job yet, such as a fan-out's branch or join that
+    /// <see cref="AgentRun.Pending"/> lists: the control then reaches the slot that the run creates later, a
+    /// quarantine holds the run's governance records, and the control is kept until the run is purged. When the
+    /// execution's job exists, null takes the run from the job, and a value must be that run. Must be null at every
+    /// other scope.
+    /// </summary>
+    public Guid? RunId { get; init; }
 
     /// <summary>Who applies it.</summary>
     public required string Actor { get; init; }

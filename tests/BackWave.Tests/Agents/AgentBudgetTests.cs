@@ -424,7 +424,7 @@ public sealed class AgentBudgetTests
         var join = LineageIds.Derive(LineageIds.Derive(entropy.RootSlotId, LineageIds.Next), LineageIds.Join);
         var disable = await host.Operator.ApplyControlAsync(new AgentControlRequest
         {
-            Verb = ControlVerb.Disable, Scope = AgentControlScope.Execution(join), Actor = "alice", Reason = "incident",
+            Verb = ControlVerb.Disable, Scope = AgentControlScope.Execution(join), RunId = entropy.RunId, Actor = "alice", Reason = "incident",
         });
         var runId = await host.Agents.StartAsync<SurveyAgent, SurveyState>(new SurveyState("", []));
         await host.DrainAsync();

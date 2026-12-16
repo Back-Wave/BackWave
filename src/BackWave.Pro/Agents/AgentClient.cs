@@ -403,10 +403,11 @@ public sealed record AgentRun
     /// The node executions that have not ended: the run's next node, due, running, or waiting on a delay,
     /// a signal, or a hold. While a fan-out runs, its unfinished branches and then its join node, listed before any
     /// of them starts. Apply an execution control to an id from this list with
-    /// <see cref="AgentControlScope.Execution"/> to act on that execution until it ends. While a disable or a
-    /// quarantine holds an execution, or a branch that a join waits for, this list can show that execution under the
-    /// id of the slot that resumes it. A cancel, a disable, or a quarantine of any id this list showed for it reaches
-    /// it. Empty when the run has ended.
+    /// <see cref="AgentControlScope.Execution"/> to act on that execution until it ends, and set
+    /// <see cref="AgentControlRequest.RunId"/> to this run, since an id listed here may have no job yet. While a
+    /// disable or a quarantine holds an execution, or a branch that a join waits for, this list can show that
+    /// execution under the id of the slot that resumes it. A cancel, a disable, or a quarantine of any id this list
+    /// showed for it reaches it. Empty when the run has ended.
     /// </summary>
     public required IReadOnlyList<AgentNodeExecution> Pending { get; init; }
 

@@ -270,7 +270,7 @@ public sealed class AgentFanOutControlTests
         var join = (await host.Agents.GetRunAsync(runId))!.Pending.Single(p => p.Branch is null);
         Assert.Null(await host.Harness.Store.GetJobAsync(join.ExecutionId));
 
-        await host.Operator.ApplyControlAsync(Control(ControlVerb.Cancel, AgentControlScope.Execution(join.ExecutionId)));
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Cancel, AgentControlScope.Execution(join.ExecutionId)) with { RunId = runId });
         await host.DrainAsync();
 
         var run = (await host.Agents.GetRunAsync(runId))!;
@@ -378,7 +378,7 @@ public sealed class AgentFanOutControlTests
         var web = (await host.Agents.GetRunAsync(runId))!.Pending.Single(p => p.Branch == "web").ExecutionId;
         Assert.Equal(listedBeforeTheForkCommits, await host.Harness.Store.GetJobAsync(web) is null);
 
-        await host.Operator.ApplyControlAsync(Control(ControlVerb.Drain, AgentControlScope.Execution(web)));
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Drain, AgentControlScope.Execution(web)) with { RunId = runId });
         await host.DrainAsync();
 
         var run = (await host.Agents.GetRunAsync(runId))!;
@@ -429,7 +429,7 @@ public sealed class AgentFanOutControlTests
         await host.Harness.Store.ReportOutcomeAsync(plan.Job.JobId, plan.WorkerId, plan.Job.Attempt, new JobOutcome.Success(), host.Harness.Now, output: plan.Output);
         var listed = (await host.Agents.GetRunAsync(runId))!.Pending.Single(p => p.Branch == branch).ExecutionId;
         Assert.Null(await host.Harness.Store.GetJobAsync(listed));
-        var control = await host.Operator.ApplyControlAsync(Control(verb, AgentControlScope.Execution(listed)));
+        var control = await host.Operator.ApplyControlAsync(Control(verb, AgentControlScope.Execution(listed)) with { RunId = runId });
 
         await host.Harness.Store.DeleteOrphanedControlsAsync();
         await host.DrainAsync();
@@ -446,6 +446,88 @@ public sealed class AgentFanOutControlTests
             Assert.Empty(run.Pending);
             Assert.DoesNotContain(host.Log.Runs, r => r.Node == "Merge");
         }
+    }
+
+    [Fact]
+    public async Task AnExecutionControlOfAnIdListedBeforeTheForkCommits_ThatNamesNoRun_IsRefused_AndStoresNothing()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var (_, join) = await ListBeforeTheForkCommitsAsync(host);
+
+        await Assert.ThrowsAsync<ArgumentException>(async () => await host.Operator.ApplyControlAsync(Control(ControlVerb.Cancel, AgentControlScope.Execution(join))));
+
+        Assert.Empty(await host.Operator.ListControlsAsync());
+        Assert.Equal(0, await host.Harness.Store.ReadControlEpochAsync());
+    }
+
+    [Fact]
+    public async Task AnExecutionControl_ThatNamesARunOtherThanItsJobs_IsRefused_AndStoresNothing()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await ForkAsync(host);
+        var other = await host.Agents.StartAsync<SurveyAgent, SurveyState>(new SurveyState("", []));
+        var execution = (await host.Agents.GetRunAsync(runId))!.Pending[0].ExecutionId;
+        Assert.NotNull(await host.Harness.Store.GetJobAsync(execution));
+
+        await Assert.ThrowsAsync<ArgumentException>(async () => await host.Operator.ApplyControlAsync(
+            Control(ControlVerb.Cancel, AgentControlScope.Execution(execution)) with { RunId = other }));
+
+        Assert.Empty(await host.Operator.ListControlsAsync());
+        var applied = await host.Operator.ApplyControlAsync(Control(ControlVerb.Cancel, AgentControlScope.Execution(execution)) with { RunId = runId });
+        Assert.Contains(applied.ControlId, (await host.Operator.ListControlsAsync()).Select(c => c.ControlId));
+    }
+
+    [Fact]
+    public async Task ARepeatApply_ThatNamesAnotherRun_Conflicts()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var (runId, join) = await ListBeforeTheForkCommitsAsync(host);
+        var request = Control(ControlVerb.Cancel, AgentControlScope.Execution(join)) with { RunId = runId };
+        var applied = await host.Operator.ApplyControlAsync(request);
+
+        Assert.Equal(applied, await host.Operator.ApplyControlAsync(request));
+        Assert.Equal(applied, await host.Operator.ApplyControlAsync(request with { RunId = null }));
+        await Assert.ThrowsAsync<InvalidOperationException>(async () => await host.Operator.ApplyControlAsync(request with { RunId = Guid.NewGuid() }));
+    }
+
+    public static TheoryData<string> ScopesThatNameNoRun => ["run", "tenant", "global"];
+
+    [Theory]
+    [MemberData(nameof(ScopesThatNameNoRun))]
+    public async Task AControlThatNamesARun_AtAScopeOtherThanAnExecution_IsRefusedBeforeTheGateIsAsked(string level)
+    {
+        var host = new AgentTestHost();
+        var runId = await host.Agents.StartAsync<SurveyAgent, SurveyState>(new SurveyState("", []));
+        var scope = level switch
+        {
+            "run" => AgentControlScope.Run(runId),
+            "tenant" => AgentControlScope.Attribute("tenant", "acme"),
+            _ => AgentControlScope.Global,
+        };
+
+        await Assert.ThrowsAsync<ArgumentException>(async () => await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, scope) with { RunId = runId }));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(async () => await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, scope)));
+    }
+
+    [Fact]
+    public async Task TheCleanup_KeepsAControlOfAnIdListedBeforeTheForkCommits_UntilItsEndedRunIsPurged()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var (runId, join) = await ListBeforeTheForkCommitsAsync(host);
+        var cancel = await host.Operator.ApplyControlAsync(Control(ControlVerb.Cancel, AgentControlScope.Execution(join)) with { RunId = runId });
+        await host.DrainAsync();
+        Assert.Equal(AgentRunStatus.Cancelled, (await host.Agents.GetRunAsync(runId))!.Status);
+
+        Assert.Equal(0, await host.Harness.Store.DeleteOrphanedControlsAsync());
+        Assert.Equal([cancel.ControlId], (await host.Operator.ListControlsAsync()).Select(c => c.ControlId));
+
+        while (await host.Harness.Store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, host.Harness.Now.AddDays(1), 100) > 0)
+        {
+        }
+        Assert.Null(await host.Agents.GetRunAsync(runId));
+
+        Assert.Equal(1, await host.Harness.Store.DeleteOrphanedControlsAsync());
+        Assert.Empty(await host.Operator.ListControlsAsync());
     }
 
     [Fact]
@@ -509,6 +591,16 @@ public sealed class AgentFanOutControlTests
         await RunToTheFanOutAsync(host);
         Assert.Equal(EveryBranch, (await host.Agents.GetRunAsync(runId))!.Pending.Select(p => p.Branch).OfType<string>().Order(StringComparer.Ordinal));
         return runId;
+    }
+
+    private static async Task<(Guid RunId, Guid Join)> ListBeforeTheForkCommitsAsync(AgentTestHost host)
+    {
+        var runId = await host.Agents.StartAsync<SurveyAgent, SurveyState>(new SurveyState("", []));
+        var plan = await host.RunAttemptWithoutOutcomeAsync("w1");
+        await host.Harness.Store.ReportOutcomeAsync(plan.Job.JobId, plan.WorkerId, plan.Job.Attempt, new JobOutcome.Success(), host.Harness.Now, output: plan.Output);
+        var join = (await host.Agents.GetRunAsync(runId))!.Pending.Single(p => p.Branch is null).ExecutionId;
+        Assert.Null(await host.Harness.Store.GetJobAsync(join));
+        return (runId, join);
     }
 
     /// <summary>Runs the start node of the run just started and the slot that appends its branches.</summary>

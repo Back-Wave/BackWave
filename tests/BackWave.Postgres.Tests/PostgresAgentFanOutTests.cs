@@ -105,7 +105,7 @@ public sealed class PostgresAgentFanOutTests
         await host.RunOneAsync();
         var listed = (await host.Agents.GetRunAsync(runId))!.Pending.Single(p => p.Branch == branch).ExecutionId;
         Assert.Null(await host.Store.GetJobAsync(listed));
-        await host.Operator.ApplyControlAsync(Control(verb, AgentControlScope.Execution(listed)));
+        await host.Operator.ApplyControlAsync(Control(verb, AgentControlScope.Execution(listed)) with { RunId = runId });
 
         await ((IAgentControlStore)host.Store).DeleteOrphanedControlsAsync();
         await host.AdvanceAsync(TimeSpan.FromSeconds(10));
