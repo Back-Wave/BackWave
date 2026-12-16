@@ -416,6 +416,38 @@ public sealed class AgentFanOutControlTests
         Assert.All(await host.SlotsAsync(runId), slot => Assert.True(slot.State.IsTerminal(), $"{slot.JobId} is {slot.State}"));
     }
 
+    [Theory]
+    [InlineData(ControlVerb.Drain, "web", AgentRunStatus.Drained)]
+    [InlineData(ControlVerb.Cancel, null, AgentRunStatus.Cancelled)]
+    [InlineData(ControlVerb.Disable, "web", AgentRunStatus.Waiting)]
+    public async Task AnExecutionControlOfAnIdListedBeforeTheForkCommits_OutlivesTheCleanup_AndReachesTheForkedSlot(
+        ControlVerb verb, string? branch, AgentRunStatus status)
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<SurveyAgent, SurveyState>(new SurveyState("", []));
+        var plan = await host.RunAttemptWithoutOutcomeAsync("w1");
+        await host.Harness.Store.ReportOutcomeAsync(plan.Job.JobId, plan.WorkerId, plan.Job.Attempt, new JobOutcome.Success(), host.Harness.Now, output: plan.Output);
+        var listed = (await host.Agents.GetRunAsync(runId))!.Pending.Single(p => p.Branch == branch).ExecutionId;
+        Assert.Null(await host.Harness.Store.GetJobAsync(listed));
+        var control = await host.Operator.ApplyControlAsync(Control(verb, AgentControlScope.Execution(listed)));
+
+        await host.Harness.Store.DeleteOrphanedControlsAsync();
+        await host.DrainAsync();
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(status, run.Status);
+        Assert.Contains(control.ControlId, (await host.Operator.ListControlsAsync()).Select(c => c.ControlId));
+        if (verb == ControlVerb.Disable)
+        {
+            Assert.Equal(new AgentWait(AgentWaitReason.Paused, null), run.Wait);
+        }
+        else
+        {
+            Assert.Empty(run.Pending);
+            Assert.DoesNotContain(host.Log.Runs, r => r.Node == "Merge");
+        }
+    }
+
     [Fact]
     public async Task AnExecutionDrainOfThePendingJoin_RunsEveryBranchAndTheJoin_AndEndsTheRunDrainedAfterIt()
     {

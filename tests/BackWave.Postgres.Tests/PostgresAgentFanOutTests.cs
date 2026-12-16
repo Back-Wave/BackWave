@@ -94,6 +94,28 @@ public sealed class PostgresAgentFanOutTests
         Assert.All((await host.Store.GetWorkflowAsync(runId))!.Members, slot => Assert.True(slot.State.IsTerminal(), $"{slot.JobId} is {slot.State}"));
     }
 
+    [Theory]
+    [InlineData(ControlVerb.Drain, "web", AgentRunStatus.Drained)]
+    [InlineData(ControlVerb.Cancel, null, AgentRunStatus.Cancelled)]
+    public async Task AnExecutionControlOfAnIdListedBeforeTheForkCommits_OutlivesTheCleanup_AndEndsTheRun(
+        ControlVerb verb, string? branch, AgentRunStatus status)
+    {
+        var host = await PostgresAgentHost.StartAsync();
+        var runId = await host.Agents.StartAsync<PostgresSurveyAgent, NapState>(new NapState("start"));
+        await host.RunOneAsync();
+        var listed = (await host.Agents.GetRunAsync(runId))!.Pending.Single(p => p.Branch == branch).ExecutionId;
+        Assert.Null(await host.Store.GetJobAsync(listed));
+        await host.Operator.ApplyControlAsync(Control(verb, AgentControlScope.Execution(listed)));
+
+        await ((IAgentControlStore)host.Store).DeleteOrphanedControlsAsync();
+        await host.AdvanceAsync(TimeSpan.FromSeconds(10));
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(status, run.Status);
+        Assert.Empty(run.Pending);
+        Assert.DoesNotContain("Merge", host.Log.Nodes);
+    }
+
     private static AgentControlRequest Control(ControlVerb verb, AgentControlScope scope)
         => new() { Verb = verb, Scope = scope, Actor = "alice", Reason = "incident" };
 }
