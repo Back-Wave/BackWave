@@ -39,6 +39,7 @@ Preconditions:
 - Workflows are a Pro feature. The Pro banner shows on every page. It does not block the feature.
 - A member's job page has no link back to its workflow. Go back with `bwv browser open /backwave/workflows/<workflowId>`.
 - A member that a failure cancelled has `ATTEMPT 0`, and its `TERMINAL CAUSE` names the state of its parent. In the failed workflow, `pack-shipment` has `parent-failure:DeadLettered` and `order-notification` has `parent-failure:Cancelled`.
+- An Agents run also shows on the Workflows list, with the agent's name (for example `research`) and its own row in `backwave_workflows`. Its page shows a "Cancel refused." status banner in place of `Cancel Workflow`, also while it is `Running`. The sample has Agents only on In-Memory and Postgres.
 - `Cancel Workflow` shows only while the workflow is `Running`. A Succeeded, Failed, or Cancelled workflow has no cancel button. The button cancels only the members that did not finish, and it writes one audit row for each member that it cancels.
 - A paused `critical` queue stalls `validate-order`, `charge-payment`, and `pack-shipment`. Then the workflow stays in progress.
 - `order-notification` also makes the sample's Slack observer write a `slack-observer:` line to `app.log`.

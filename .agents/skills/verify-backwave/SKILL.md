@@ -16,6 +16,7 @@ bwv() { "$(git rev-parse --show-toplevel)/.agents/skills/verify-backwave/scripts
 **Secondary surfaces:** these surfaces have no drive recipe in the feature map. `bwv api` reaches the first two on the same run.
 
 - The Sample HTTP API: `/jobs/*`, `/workflows/*`, `/schedules/*`, `/ops/*`, `/monitor/*`, `/tx`, and Swagger at `/swagger`.
+- The Pro Agents endpoints at `/agents/*`: start the sample's two agents, answer them, and apply controls. They run only on `--store inmemory` and `--store postgres`. On SQLite and Oracle, every `/agents/*` route answers 409 with the reason. The dashboard has no Agents page, but agent jobs show on the Jobs list (queue `agents`) and each run shows on the Workflows list.
 - The Pro MCP server at `/backwave-mcp` on the same host.
 - `samples/BackWave.Demo`: a SQLite host with the dashboard at `/`, deployed to demo.backwave.app.
 - The library API itself (`BackWaveClient`, `BackWaveOperator`, `BackWaveMonitor`) and the test projects under `tests/`.
