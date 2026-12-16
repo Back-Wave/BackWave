@@ -14,8 +14,9 @@ internal static class CrashCoverage
 
     /// <summary>
     /// The points every attempt of a kind reaches. A node that makes no scripted call (a join, a delayed
-    /// report, a collector) has no call points, and only a node with a successor appends. A control-held
-    /// attempt counts as one from the hold on, so its earlier points count under the work it started as.
+    /// report, a collector) has no call points, and only a node with a successor appends. A roll-over reads no
+    /// control. A control-held attempt counts as one from the hold on, so its earlier points count under the work it
+    /// started as.
     /// </summary>
     public static readonly IReadOnlyDictionary<SlotKind, FaultPoint[]> Reached = new Dictionary<SlotKind, FaultPoint[]>
     {
@@ -47,6 +48,7 @@ internal static class CrashCoverage
         ],
         [SlotKind.ControlHeld] = [FaultPoint.AfterInboxDecision, .. Pump],
         [SlotKind.Resumed] = [FaultPoint.SlotStart, FaultPoint.AfterParentRead, FaultPoint.AfterControlRead, .. Pump],
+        [SlotKind.RollOver] = [FaultPoint.SlotStart, FaultPoint.AfterParentRead, FaultPoint.BeforeAppend, FaultPoint.AfterAppend, .. Pump],
         [SlotKind.SweepFirstPass] = [FaultPoint.SlotStart, FaultPoint.AfterSweepPage, .. Pump],
         [SlotKind.SweepSecondPass] = [FaultPoint.SlotStart, FaultPoint.AfterSweepPage, .. Pump],
         [SlotKind.SweepResume] = [FaultPoint.SlotStart, FaultPoint.AfterSweepPage, .. Pump],

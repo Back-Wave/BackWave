@@ -67,6 +67,7 @@ internal sealed class FaultSource
         [SlotKind.Delayed] = 0.8,
         [SlotKind.ControlHeld] = 0.8,
         [SlotKind.Resumed] = 1,
+        [SlotKind.RollOver] = 0.7,
         [SlotKind.SweepFirstPass] = 0.8,
         [SlotKind.SweepSecondPass] = 0.8,
         [SlotKind.SweepResume] = 0.8,

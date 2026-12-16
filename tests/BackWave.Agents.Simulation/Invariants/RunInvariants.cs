@@ -18,7 +18,7 @@ internal sealed record Finding(InvariantId Invariant, string Subject, string Det
 internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pathOf)
 {
     private readonly Dictionary<Guid, byte[]> _outputs = [];
-    private readonly Dictionary<string, byte[]> _states = [];
+    private readonly Dictionary<(Guid Segment, string Address), byte[]> _states = [];
     private int _ledgerChecked;
     private int _reportsChecked;
 
@@ -35,8 +35,11 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
     /// <list type="bullet">
     /// <item>NoSilentStuck: every run has ended, or waits for a signal with no deadline and no unconsumed signal on
     /// its key. A run still running, or waiting for anything else, is stuck.</item>
-    /// <item>MarkedRunKeepsNoLiveSlot: a run whose segment a cancel marked refuses every signal and append, so it keeps
-    /// no live slot and does not read Waiting or Running, also when the cancel was lifted after the mark.</item>
+    /// <item>MarkedRunKeepsNoLiveSlot: a segment that a cancel marked refuses every signal and append, so it keeps no
+    /// live slot, also when the cancel was lifted after the mark. A run whose current segment is marked, or that has a
+    /// mark and a cancel still open, does not read Waiting or Running. A marked segment refuses the roll-over too, so a
+    /// mark on an earlier segment, once the cancel is lifted, leaves the run going on. A run with a mark that reads
+    /// ended keeps no live slot in any segment.</item>
     /// </list>
     /// </summary>
     public Finding? Quiescent(Snapshot snapshot, IReadOnlyList<AgentRun?> runs, SimRecord record)
@@ -52,11 +55,17 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
                 return new(InvariantId.NoSilentStuck, $"r{view.Index}", $"r{view.Index} is {run?.Status.ToString() ?? "gone"} {run?.Wait} with nothing left to run");
             }
         }
-        foreach (var view in snapshot.Runs.Where(view => runs[view.Index]!.Segments.Any(record.CancelledWorkflows.Contains)))
+        foreach (var view in snapshot.Runs)
         {
+            var marked = view.Segments.Where(record.CancelledWorkflows.Contains).ToHashSet();
+            var openCancel = record.Controls.Any(c => c.Run == view.Index
+                && c is { Verb: ControlVerb.Cancel, Action: ControlAction.Applied, Execution: null } && EndedAt(c.ControlId, record) is null);
+            var mustEnd = marked.Contains(view.Segments[^1]) || (marked.Count > 0 && openCancel);
             var status = runs[view.Index]!.Status;
-            var live = view.Slots.Values.FirstOrDefault(slot => !slot.Job.State.IsTerminal());
-            if (live is not null || status is AgentRunStatus.Waiting or AgentRunStatus.Running)
+            var goesOn = status is AgentRunStatus.Waiting or AgentRunStatus.Running;
+            var live = view.Slots.Values.FirstOrDefault(slot
+                => (marked.Contains(slot.Job.WorkflowId!.Value) || (marked.Count > 0 && !goesOn)) && !slot.Job.State.IsTerminal());
+            if (live is not null || (mustEnd && goesOn))
             {
                 var slot = live is null ? "" : $", and {pathOf(live.Job.JobId)} is {live.Job.State}";
                 return new(InvariantId.MarkedRunKeepsNoLiveSlot, $"r{view.Index}",
@@ -69,8 +78,9 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
     /// <summary>
     /// SingleCommit: a slot commits at most one success, and every node run, of any attempt, runs the node and
     /// state that its parent's committed output routes it to, and a node after a delay runs no earlier than the
-    /// delay's end. A join sees each branch as the branch committed it. The route is read here from the output
-    /// itself, not through the code the slots run.
+    /// delay's end. A join sees each branch as the branch committed it. A segment's root reads it in its own
+    /// segment, so it may run before the roll-over slot commits. The route is read here from the output itself, not
+    /// through the code the slots run.
     /// </summary>
     private Finding? SingleCommit(Snapshot snapshot, SimRecord record)
     {
@@ -83,8 +93,8 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
             var row = record.Ledger[_ledgerChecked];
             var run = snapshot.RunOf(row.SlotId)!;
             var slot = run.Slots[row.SlotId].Payload;
-            SlotOutput? parentOutput = null;
-            if (slot.Parent is { } parent)
+            var parentOutput = run.Slots[row.SlotId].Continued;
+            if (slot is { Continues: null, Parent: { } parent })
             {
                 if (record.Committed(parent) is not { } committed || committed.Line > row.Line)
                 {
@@ -160,6 +170,7 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
         SlotOutput.Suspended suspended => (suspended.Then.Node, suspended.Then.State, null),
         SlotOutput.Held held => (held.Then.Node, held.Then.State, null),
         SlotOutput.Forked forked => (forked.Then.Node, forked.Then.State, from),
+        SlotOutput.RolledOver rolled => Continuation(rolled.From, rolled.Resume),
         _ => null,
     };
 
@@ -188,7 +199,8 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
 
     /// <summary>
     /// ContinuationNotLost: a committed output that carries the run on has its successor in the run, and a fork
-    /// has every branch and its join, unless the run was cancelled.
+    /// has every branch and its join, unless a cancel marked the segment of the slot that committed it, which then
+    /// refuses the append. A roll-over's successor is the root of the segment it rolled over into.
     /// </summary>
     private Finding? ContinuationNotLost(Snapshot snapshot, SimRecord record)
     {
@@ -203,7 +215,8 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
             IEnumerable<(string Label, Guid Id)> successors = output is SlotOutput.Forked forked
                 ? [.. forked.Branches.Select(b => ("branch:" + b.Name, LineageIds.Branch(report.JobId, b.Name))), (LineageIds.Join, LineageIds.Derive(report.JobId, LineageIds.Join))]
                 : [(LineageIds.Next, LineageIds.Derive(report.JobId, LineageIds.Next))];
-            if (successors.FirstOrDefault(s => !run.Slots.ContainsKey(s.Id)) is { Label: { } missing } && !record.CancelledWorkflows.Contains(run.RunId))
+            if (successors.FirstOrDefault(s => !run.Slots.ContainsKey(s.Id)) is { Label: { } missing }
+                && !record.CancelledWorkflows.Contains(run.Slots[report.JobId].Job.WorkflowId!.Value))
             {
                 return new(InvariantId.ContinuationNotLost, pathOf(report.JobId),
                     $"{pathOf(report.JobId)} attempt {report.Attempt} committed {output.GetType().Name} and the run has no {missing} slot after it");
@@ -241,8 +254,13 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
                 .Select(c => (c.Window, BeforeTheFork: UpTo(run, c.Fork!.Value)))
                 .ToList();
             var holds = record.Controls
-                .Where(c => c.Run == run.Index && c is { Verb: ControlVerb.Disable or ControlVerb.Quarantine or ControlVerb.Drain, Action: ControlAction.Applied }
-                    && c is not { Verb: ControlVerb.Drain, Scope: SimControlScope.Attribute })
+                .Where(c => c.Run == run.Index && c.Action == ControlAction.Applied && c switch
+                {
+                    { Verb: ControlVerb.Drain, Scope: SimControlScope.Attribute } => false,
+                    { Verb: ControlVerb.Disable or ControlVerb.Quarantine or ControlVerb.Drain } => true,
+                    { Verb: ControlVerb.Cancel, Execution: { } cancelled } => ForkOfJoin(run, cancelled) is null,
+                    _ => false,
+                })
                 .Select(c => new HoldWindow(
                     c.Verb, c.At, EndedAt(c.ControlId, record), c.Execution, c.Execution is { } execution ? StoppedBy(run, execution, c.Verb) : null))
                 .ToList();
@@ -368,13 +386,16 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
     /// <summary>
     /// The slots of <paramref name="run"/> whose node start a <paramref name="verb"/> of <paramref name="execution"/> stops.
     /// The execution's own slots are the execution and each slot that resumes it after a hold. The slots after it continue
-    /// from one of those, or from a slot after it that only passed the run through or forked. A drain lets the
+    /// from one of those, or from a slot after it that only passed the run through or forked. A segment's root continues
+    /// from the roll-over slot that created its segment, whether or not that slot committed. A drain lets the
     /// execution finish, so it stops only the slots after it; a disable or a quarantine stops both. The slot after a
     /// fan-out branch is the join it feeds, so a drain of a branch stops the join and each slot that resumes the join.
+    /// A cancel stops both too, but not past a hold or a release of a delay, a signal wait, or a child wait that one of
+    /// its own slots started.
     /// </summary>
     private static HashSet<Guid> StoppedBy(RunView run, Guid execution, ControlVerb verb)
     {
-        var (own, after) = (new HashSet<Guid> { execution }, new HashSet<Guid>());
+        var (own, after, inAWait) = (new HashSet<Guid> { execution }, new HashSet<Guid>(), new HashSet<Guid>());
         var branch = run.Slots.GetValueOrDefault(execution);
         while (branch?.Payload is { Branch: not null, Parent: { } parentId } && run.Slots.GetValueOrDefault(parentId) is { Output: SlotOutput.Paused } held)
         {
@@ -394,9 +415,16 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
                     continue;
                 }
                 var parentOutput = run.Slots.GetValueOrDefault(parent)?.Output;
-                grew |= own.Contains(parent)
+                var waitEnds = verb == ControlVerb.Cancel && inAWait.Contains(parent) && parentOutput is SlotOutput.Held or SlotOutput.Released;
+                var added = own.Contains(parent)
                     ? (parentOutput is SlotOutput.Paused ? own : after).Add(id)
-                    : after.Contains(parent) && (AgentRuns.PassesThrough(parentOutput) || parentOutput is SlotOutput.Forked) && after.Add(id);
+                    : after.Contains(parent) && !waitEnds
+                      && (AgentRuns.PassesThrough(parentOutput) || parentOutput is SlotOutput.Forked || slot.Payload.Continues is not null) && after.Add(id);
+                if (added && (inAWait.Contains(parent) || own.Contains(parent) && parentOutput is SlotOutput.Suspended or SlotOutput.Delayed or SlotOutput.Spawning))
+                {
+                    inAWait.Add(id);
+                }
+                grew |= added;
             }
         }
         if (verb != ControlVerb.Drain)
@@ -423,9 +451,9 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
         => record.Controls.FirstOrDefault(c => c.ControlId == controlId && c.Action == ControlAction.Ended)?.At;
 
     /// <summary>
-    /// SignalNotLost: a posted signal stays in its run's inbox, consumed or pending. A consumed signal reaches
-    /// the node of the attempt that committed its consuming slot, unless a control ended the run there or the
-    /// run was cancelled, and no two committed slots consume it.
+    /// SignalNotLost: a posted signal stays in the inbox of a segment of its run, consumed or pending. A consumed
+    /// signal reaches the node of the attempt that committed its consuming slot, unless a control ended the run
+    /// there, or the run was cancelled or a cancel marked any of its segments, and no two committed slots consume it.
     /// </summary>
     private Finding? SignalNotLost(Snapshot snapshot, SimRecord record)
     {
@@ -436,7 +464,7 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
             {
                 return new(InvariantId.SignalNotLost, $"r{run.Index}:{lost.DedupeKey}", $"signal {lost.DedupeKey} was posted to r{run.Index} and is not in its inbox");
             }
-            var cancelled = record.CancelledWorkflows.Contains(run.RunId)
+            var cancelled = run.Segments.Any(record.CancelledWorkflows.Contains)
                 || record.Controls.Any(c => c.Run == run.Index && c is { Verb: ControlVerb.Cancel, Action: ControlAction.Applied });
             foreach (var signal in run.Signals)
             {
@@ -487,7 +515,8 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
 
     /// <summary>
     /// NoOverwrite: a succeeded slot's output, and the state each output names, never change once seen, every
-    /// named state resolves, and its content hashes to its address under the run's key.
+    /// named state resolves, and its content hashes to its address under the run's key. Each segment holds its own
+    /// copy of a state, so each copy is checked in its segment.
     /// </summary>
     private Finding? NoOverwrite(Snapshot snapshot)
     {
@@ -500,19 +529,19 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
                     return new(InvariantId.NoOverwrite, pathOf(slotId), $"the committed output of {pathOf(slotId)} changed");
                 }
             }
-            foreach (var (address, state) in run.States)
+            foreach (var ((segment, address), state) in run.States)
             {
                 if (state is not { } content)
                 {
-                    return new(InvariantId.NoOverwrite, $"r{run.Index}", $"state {address[..12]} that an output of r{run.Index} names does not resolve");
+                    return new(InvariantId.NoOverwrite, $"r{run.Index}", $"state {address[..12]} that an output of r{run.Index} names does not resolve in segment {segment:N}");
                 }
-                if (!_states.ContainsKey(address) && Hex(StateAddress.Of(run.Seed.RunKey, content.Span)) != address)
+                if (!_states.ContainsKey((segment, address)) && Hex(StateAddress.Of(run.Seed.RunKey, content.Span)) != address)
                 {
-                    return new(InvariantId.NoOverwrite, $"r{run.Index}", $"state {address[..12]} of r{run.Index} holds content of another address");
+                    return new(InvariantId.NoOverwrite, $"r{run.Index}", $"state {address[..12]} of r{run.Index} in segment {segment:N} holds content of another address");
                 }
-                if (Changed(_states, address, content))
+                if (Changed(_states, (segment, address), content))
                 {
-                    return new(InvariantId.NoOverwrite, $"r{run.Index}", $"state {address[..12]} of r{run.Index} changed");
+                    return new(InvariantId.NoOverwrite, $"r{run.Index}", $"state {address[..12]} of r{run.Index} in segment {segment:N} changed");
                 }
             }
         }

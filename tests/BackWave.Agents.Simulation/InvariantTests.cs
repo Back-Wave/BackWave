@@ -187,23 +187,41 @@ public sealed class InvariantTests
     }
 
     /// <summary>
-    /// A run waits for a signal with no deadline and ends quiet, which is green. A cancel mark on a later segment
-    /// of that run, with its first segment unmarked, is red.
+    /// A run rolls over after its one node and waits in its second segment for a signal with no deadline, which is
+    /// green. A cancel mark on that segment is red, also after the lift, and also with every slot ended, since the run
+    /// still reads Waiting. A mark on the first segment alone is red while the cancel is open, and red when the run
+    /// reads Cancelled while its second segment waits. It is green once the cancel is lifted and the run goes on: the
+    /// run rolled over from that segment, so it refuses nothing the run still does.
     /// </summary>
     [Fact]
-    public async Task AWaitingRunWithAMarkOnALaterSegment_IsRed()
+    public async Task ARolledOverRunWithACancelMark_IsGreenOnlyWhenTheMarkIsOnASegmentItLeft_TheCancelIsLifted_AndTheRunGoesOn()
     {
-        var waits = new AgentScenario(1, Nodes: 1, PoolSize: 1, TimeSpan.FromMinutes(4), [new RunStart(SimAgentKind.CollectWithoutDeadline, 1)]);
+        var waits = new AgentScenario(1, Nodes: 1, PoolSize: 1, TimeSpan.FromMinutes(4), [new RunStart(SimAgentKind.CollectWithoutDeadline, 1)], NodesPerSegment: 1);
         var result = await AgentSimulation.ReplayAsync(new AgentFaultPlan(waits, []));
         var run = result.Runs[0]!;
-        var later = RunSegments.Next(run.RunId);
-        var record = Copy(result.Record, row => row);
-        record.CancelledWorkflows.Add(later);
+        var view = result.Final!.Runs[0];
+        var ended = result.Final with { Runs = [view with { Slots = view.Slots.ToDictionary(s => s.Key, s => s.Value with { Job = s.Value.Job with { State = JobState.Succeeded } }) }] };
+        var cancelId = Guid.NewGuid();
+        InvariantId? Marked(Guid segment, bool lifted, Snapshot? snapshot = null, AgentRunStatus? reads = null)
+        {
+            var record = Copy(result.Record, row => row);
+            record.Controls.Add(new ControlFact(0, ControlVerb.Cancel, cancelId, ControlAction.Applied, result.Final.Now, 0));
+            if (lifted)
+            {
+                record.Controls.Add(new ControlFact(0, ControlVerb.Cancel, cancelId, ControlAction.Ended, result.Final.Now, 0));
+            }
+            record.CancelledWorkflows.Add(segment);
+            var finding = AgentSimulation.NewInvariants(id => id.ToString("N")).Quiescent(snapshot ?? result.Final, [run with { Status = reads ?? run.Status }], record);
+            return finding is { Subject: "r0" } ? finding.Invariant : null;
+        }
 
         Assert.True(result.Violation is null, result.ToString());
-        Assert.Equal(AgentRunStatus.Waiting, run.Status);
-        var finding = AgentSimulation.NewInvariants(id => id.ToString("N")).Quiescent(result.Final!, [run with { Segments = [run.RunId, later] }], record);
-        Assert.Equal((InvariantId.MarkedRunKeepsNoLiveSlot, "r0"), finding is { } found ? (found.Invariant, found.Subject) : default);
+        Assert.Equal((AgentRunStatus.Waiting, 2), (run.Status, view.Segments.Count));
+        Assert.Equal(InvariantId.MarkedRunKeepsNoLiveSlot, Marked(view.Segments[^1], lifted: true));
+        Assert.Equal(InvariantId.MarkedRunKeepsNoLiveSlot, Marked(view.Segments[^1], lifted: true, ended));
+        Assert.Equal(InvariantId.MarkedRunKeepsNoLiveSlot, Marked(run.RunId, lifted: false));
+        Assert.Equal(InvariantId.MarkedRunKeepsNoLiveSlot, Marked(run.RunId, lifted: true, reads: AgentRunStatus.Cancelled));
+        Assert.Null(Marked(run.RunId, lifted: true));
     }
 
     private static Finding? Check(Snapshot snapshot, SimRecord record) => AgentSimulation.NewInvariants(id => id.ToString("N")).After(snapshot, record);

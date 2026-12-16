@@ -1,0 +1,46 @@
+{
+  "Scenario": {
+    "Seed": 5689,
+    "Nodes": 2,
+    "PoolSize": 1,
+    "Horizon": "00:04:00",
+    "Runs": [
+      {
+        "Agent": "Loop",
+        "Size": 5
+      },
+      {
+        "Agent": "FanOut",
+        "Size": 3
+      },
+      {
+        "Agent": "CollectWithDeadline",
+        "Size": 2
+      },
+      {
+        "Agent": "CollectWithoutDeadline",
+        "Size": 2
+      }
+    ],
+    "NodesPerSegment": 1
+  },
+  "FaultMap": [
+    {
+      "fault": "control",
+      "At": "00:00:30.1640000",
+      "Run": 3,
+      "Verb": "Cancel",
+      "EndAfter": "00:00:25.5300000",
+      "Scope": "Run",
+      "Target": 0
+    },
+    {
+      "fault": "crash",
+      "Path": "sweep:r3-Cancel@30.164:1/mark1",
+      "Attempt": 1,
+      "Point": "AfterSegmentMark",
+      "Crash": "Kill",
+      "ResumeAfter": "00:00:57.4890000"
+    }
+  ]
+}

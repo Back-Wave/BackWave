@@ -24,8 +24,12 @@ internal sealed record AgentFaultPlan(AgentScenario Scenario, IReadOnlyList<Faul
         => JsonSerializer.Deserialize<AgentFaultPlan>(json, Json) ?? throw new InvalidDataException("The plan JSON is empty.");
 }
 
-/// <summary>What a seed simulates: how many nodes, how many slots each runs at once, how long, and which runs.</summary>
-internal sealed record AgentScenario(ulong Seed, int Nodes, int PoolSize, TimeSpan Horizon, IReadOnlyList<RunStart> Runs)
+/// <summary>
+/// What a seed simulates: how many nodes, how many slots each runs at once, how long, and which runs.
+/// <paramref name="NodesPerSegment"/> is how many node executions a run makes in one segment, or null for the agent
+/// default.
+/// </summary>
+internal sealed record AgentScenario(ulong Seed, int Nodes, int PoolSize, TimeSpan Horizon, IReadOnlyList<RunStart> Runs, int? NodesPerSegment = null)
 {
     public static AgentScenario Generate(ulong seed)
     {
@@ -41,7 +45,18 @@ internal sealed record AgentScenario(ulong Seed, int Nodes, int PoolSize, TimeSp
                 new RunStart(SimAgentKind.FanOut, FanOutWidth(random)),
                 new RunStart(SimAgentKind.CollectWithDeadline, 2),
                 new RunStart(SimAgentKind.CollectWithoutDeadline, 2),
-            ]);
+            ],
+            DrawNodesPerSegment(seed));
+    }
+
+    /// <summary>
+    /// 1 to 8 in half the seeds, so their runs can roll over, and null in the rest. It draws from a stream of its own,
+    /// so it moves no other draw of the seed.
+    /// </summary>
+    private static int? DrawNodesPerSegment(ulong seed)
+    {
+        var random = new DeterministicRandom(seed ^ 0x5E67_0000_0000_0000UL);
+        return random.Next(2) == 0 ? 1 + random.Next(8) : null;
     }
 
     /// <summary>Two or three branches, or, one time in four, four up to as many as a fan-out allows.</summary>

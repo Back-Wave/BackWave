@@ -148,7 +148,7 @@ internal static class AgentRuns
             (_, null, SlotOutput.Governed g) => new SlotWork.RunNode(g.Then.Node, g.Then.State, After: g),
             (_, null, SlotOutput.AwaitingApproval a) => new SlotWork.Govern(
                 a.ActionId, a.Effect, a.Parameters, a.Then, new ApprovalWait(a.ActionHash, a.Deadline, a.Required)),
-            (_, _, SlotOutput.Paused p) => Resolve(slot with { Parent = p.From }, seed, startNode, p.Resume),
+            (_, _, SlotOutput.Paused p) => Resolve(new AgentSlot(p.From, slot.Branch), seed, startNode, p.Resume),
             (_, null, SlotOutput.Spawning s) => new SlotWork.StartChild(s.Child, s.Then),
             (_, null, SlotOutput.Completed or SlotOutput.Failed or SlotOutput.Ended) when seed.Chain.Count > 0 => new SlotWork.Report(),
             (_, null, SlotOutput.Completed or SlotOutput.Failed or SlotOutput.Ended or null) => new SlotWork.NoOp(),
@@ -253,6 +253,13 @@ internal static class AgentRuns
         => output is SlotOutput.Continued or SlotOutput.FannedOut or SlotOutput.Delayed or SlotOutput.Forked or SlotOutput.Released
             or SlotOutput.Suspended or SlotOutput.Held or SlotOutput.Paused or SlotOutput.Proposed or SlotOutput.Governed
             or SlotOutput.AwaitingApproval or SlotOutput.Spawning or SlotOutput.RolledOver;
+
+    /// <summary>
+    /// True when the run goes on from a slot whose committed output is <paramref name="output"/>, null when it committed
+    /// none, to its successor <paramref name="successor"/>: the output carries the run on, or the successor is the root
+    /// of the segment the slot rolled the run over into.
+    /// </summary>
+    private static bool GoesOn(SlotOutput? output, AgentSlot successor) => CarriesTheRunOn(output) || successor.Continues is not null;
 
     /// <summary>
     /// True when the run may roll over into a new segment after a node committed <paramref name="output"/>: the
@@ -421,8 +428,9 @@ internal static class AgentRuns
     /// The run's status, history, and latest state from its slots by id, each with its payload and committed
     /// output. The walk follows the run's chain from the root: a fork's branches come after it, by their
     /// committed order, and the chain goes on at its join. It goes on only from a slot whose committed output
-    /// carries the run on, so a successor that a stale attempt appended is ignored. A slot that ended other
-    /// than in success goes on at its rerun slot when one was appended. The Core workflow status is never read.
+    /// carries the run on, so a successor that a stale attempt appended is ignored. It also goes on from a roll-over
+    /// slot to the root of the segment it created, committed or not. A slot that ended other than in success goes on
+    /// at its rerun slot when one was appended. The Core workflow status is never read.
     /// A run that waits for a signal while one of the <paramref name="active"/> controls holds it at its waiting
     /// slot waits for the lift or the release instead.
     /// </summary>
@@ -495,7 +503,7 @@ internal static class AgentRuns
                 continue;
             }
             var next = NextOf(current.Job.JobId, current.Output);
-            if (!CarriesTheRunOn(current.Output) || !slots.TryGetValue(next, out var successor))
+            if (!slots.TryGetValue(next, out var successor) || !GoesOn(current.Output, successor.Payload))
             {
                 break;
             }

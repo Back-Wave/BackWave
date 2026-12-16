@@ -77,17 +77,25 @@ internal sealed class AgentSimulation : IDisposable
             .AddSingleton<IAgentEntropy>(_entropy)
             .AddSingleton<ScriptedCalls>()
             .AddSingleton<RunLedger>();
+        void Options(AgentOptions options)
+        {
+            options.Json(SimJson.Default);
+            if (scenario.NodesPerSegment is { } nodes)
+            {
+                options.Limits(limits => limits.NodesPerSegment = nodes);
+            }
+        }
         services.UseAgents(agents =>
         {
             var gates = agents.Controls;
             gates.AuthorizeCancel = gates.AuthorizeQuarantine = gates.AuthorizeDisable = gates.AuthorizeDrain =
                 gates.AuthorizeRevoke = gates.AuthorizeRelease = gates.AuthorizeView = (_, _) => ValueTask.FromResult(true);
             agents
-                .Add<LoopAgent>(o => o.Json(SimJson.Default))
-                .Add<FanAgent>(o => o.Json(SimJson.Default))
-                .Add<CollectAgent>(o => o.Json(SimJson.Default))
-                .Add<ForeignAwaitAgent>(o => o.Json(SimJson.Default))
-                .Add<RandomStateAgent>(o => o.Json(SimJson.Default));
+                .Add<LoopAgent>(Options)
+                .Add<FanAgent>(Options)
+                .Add<CollectAgent>(Options)
+                .Add<ForeignAwaitAgent>(Options)
+                .Add<RandomStateAgent>(Options);
         });
         _services = services.BuildServiceProvider();
         _registry = new JobRegistry(_services.GetServices<JobRegistration>());
@@ -202,9 +210,17 @@ internal sealed class AgentSimulation : IDisposable
 
         var observer = new BackWaveClient(_store, _registry, _clock).Agents(_services);
         var runs = new List<AgentRun?>();
-        foreach (var runId in _entropy.Runs)
+        foreach (var (runId, index) in _entropy.Runs.Select((runId, index) => (runId, index)))
         {
-            runs.Add(await observer.GetRunAsync(runId));
+            try
+            {
+                runs.Add(await observer.GetRunAsync(runId));
+            }
+            catch (Exception exception)
+            {
+                runs.Add(null);
+                Violate(new Finding(InvariantId.UnexpectedException, $"r{index}", $"the observer's read of r{index} threw {exception}"));
+            }
         }
         if (_violation is null && _invariants.Quiescent(await ObserveAsync(), runs, Record) is { } stuck)
         {
@@ -226,28 +242,37 @@ internal sealed class AgentSimulation : IDisposable
         var runs = new List<RunView>();
         foreach (var (runId, index) in _entropy.Runs.Select((runId, index) => (runId, index)))
         {
-            var graph = (await _store.GetWorkflowAsync(runId))!;
-            var (_, seed) = AgentRuns.Root(graph)!.Value;
+            var (_, seed) = AgentRuns.Root((await _store.GetWorkflowAsync(runId))!)!.Value;
+            var segments = new List<Guid>();
             var slots = new Dictionary<Guid, RunSlot>();
             var outputs = new Dictionary<Guid, ReadOnlyMemory<byte>>();
-            var states = new Dictionary<string, ReadOnlyMemory<byte>?>();
-            foreach (var member in graph.Members.Where(m => m.WireName == AgentSlot.WireName))
+            var states = new Dictionary<(Guid, string), ReadOnlyMemory<byte>?>();
+            var holds = new List<RunHold>();
+            var signals = new List<InboxSignal>();
+            for (var segment = runId; await _store.GetWorkflowAsync(segment) is { } graph; segment = RunSegments.Next(segment))
             {
-                var raw = member.State == JobState.Succeeded ? await _store.GetJobOutputAsync(member.JobId) : null;
-                var output = RunInvariants.Decode(raw);
-                slots[member.JobId] = new RunSlot(member, JsonSerializer.Deserialize(member.Payload.Span, AgentJson.Default.AgentSlot)!, output);
-                if (raw is { } bytes)
+                segments.Add(segment);
+                foreach (var member in graph.Members.Where(m => m.WireName == AgentSlot.WireName))
                 {
-                    outputs[member.JobId] = bytes;
+                    var payload = JsonSerializer.Deserialize(member.Payload.Span, AgentJson.Default.AgentSlot)!;
+                    var raw = member.State == JobState.Succeeded ? await _store.GetJobOutputAsync(member.JobId) : null;
+                    var output = RunInvariants.Decode(raw);
+                    var continued = payload.Continues is { } continues ? RunInvariants.Decode(await _store.GetStateBlobAsync(segment, continues.Bytes)) : null;
+                    slots[member.JobId] = new RunSlot(member, payload, output, continued);
+                    if (raw is { } bytes)
+                    {
+                        outputs[member.JobId] = bytes;
+                    }
+                    var statesAt = output is SlotOutput.RolledOver rolled ? rolled.Segment : segment;
+                    foreach (var address in RunView.StatesOf(output))
+                    {
+                        states[(statesAt, RunInvariants.Hex(address))] = await _store.GetStateBlobAsync(statesAt, address.Bytes);
+                    }
                 }
-                foreach (var address in RunView.StatesOf(output))
-                {
-                    states[RunInvariants.Hex(address)] = await _store.GetStateBlobAsync(runId, address.Bytes);
-                }
+                holds.AddRange(await _store.ListHoldsAsync(segment));
+                signals.AddRange(await _store.ListSignalsAsync(segment));
             }
-            runs.Add(new RunView(
-                index, runId, seed, catalog.Find(seed.Definition).Definition.StartNode, slots, outputs, states,
-                await _store.ListHoldsAsync(runId), await _store.ListSignalsAsync(runId)));
+            runs.Add(new RunView(index, runId, segments, seed, catalog.Find(seed.Definition).Definition.StartNode, slots, outputs, states, holds, signals));
         }
         return new Snapshot(Now, runs);
     }
@@ -395,7 +420,10 @@ internal sealed class AgentSimulation : IDisposable
                 _faults.Veto(control, "the run has no pending start node");
                 return;
             }
-            execution = LineageIds.Branch(LineageIds.Derive(plan.ExecutionId, LineageIds.Next), ((char)('a' + control.Target)).ToString());
+            var planSuccessor = LineageIds.Derive(plan.ExecutionId, LineageIds.Next);
+            var rollsOverAfterPlan = _scenario.NodesPerSegment == 1;
+            var fork = rollsOverAfterPlan ? LineageIds.Derive(planSuccessor, LineageIds.Next) : planSuccessor;
+            execution = LineageIds.Branch(fork, ((char)('a' + control.Target)).ToString());
         }
         var (scope, covered, what) = control.Scope switch
         {
@@ -585,7 +613,7 @@ internal sealed class AgentSimulation : IDisposable
         {
             var (path, kind) = payload switch
             {
-                AgentSlot slot => (PathOf(context.JobId, slot), SlotKinds.Of(slot, await ParentOutputAsync(slot))),
+                AgentSlot slot => (PathOf(context.JobId, slot), SlotKinds.Of(slot, await ParentOutputAsync(slot, context.WorkflowId))),
                 AgentControlSweep sweep => (SweepPath(context.JobId, sweep), SlotKinds.Of(sweep)),
                 _ => ((string?)null, SlotKind.NoOp),
             };
@@ -626,9 +654,14 @@ internal sealed class AgentSimulation : IDisposable
         return _paths[jobId] = $"{_paths[parent]}/{label}";
     }
 
-    // The parent's committed output, read past every wrapper, so the read is no step of the run.
-    private async ValueTask<SlotOutput?> ParentOutputAsync(AgentSlot slot)
-        => slot.Parent is { } parent ? RunInvariants.Decode(await _store.Truth.GetJobOutputAsync(parent)) : null;
+    // The parent's committed output, read past every wrapper, so the read is no step of the run. A segment's root
+    // reads it in its own segment, since the roll-over that is its parent may not have committed yet.
+    private async ValueTask<SlotOutput?> ParentOutputAsync(AgentSlot slot, Guid? workflowId) => slot switch
+    {
+        { Continues: { } address } => RunInvariants.Decode(await _store.Truth.GetStateBlobAsync(workflowId!.Value, address.Bytes)),
+        { Parent: { } parent } => RunInvariants.Decode(await _store.Truth.GetJobOutputAsync(parent)),
+        _ => null,
+    };
 
     // A sweep's path names its control and pass, so its faults replay whatever ids the run mints.
     private string SweepPath(Guid jobId, AgentControlSweep sweep)
