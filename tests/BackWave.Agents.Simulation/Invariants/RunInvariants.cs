@@ -200,10 +200,10 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
     /// NoWorkAfterTerminalOrCancel: no node runs once the snapshot age has passed since a cancel of the run or of
     /// its attribute committed, or while a disable, quarantine, or drain that committed that long before is still
     /// open, and no node runs in an attempt claimed after the run's terminal output committed. A cancel of the join
-    /// that a committed fork appended, or of a slot that does the join's work after a control held it, stops every node
-    /// after the fork as a cancel of the run does, unless an attempt of the join that committed ran before every node
-    /// start read the cancel. A drain of an attribute stops only run starts. A control of an execution stops only the slots <see cref="StoppedBy"/>
-    /// names. A fan-out branch is a node start like any other. An attempt whose process paused after its parent
+    /// a fork slot lists, committed or not, or of a slot that does the join's work after a control held it, stops every
+    /// node after the fork as a cancel of the run does, unless an attempt of the join that committed ran before every
+    /// node start read the cancel. A drain of an attribute stops only run starts. A control of an execution stops only
+    /// the slots <see cref="StoppedBy"/> names. A fan-out branch is a node start like any other. An attempt whose process paused after its parent
     /// read may still run a node on the controls it read before the pause: that is the stated limit, from the
     /// control read to the node, not a violation.
     /// </summary>
@@ -265,11 +265,16 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
     }
 
     /// <summary>
-    /// The fork whose join slot <paramref name="execution"/> stands for, or null: the join a committed fork appended, or a
-    /// slot that does its work after a control held it, by parents that each committed as paused.
+    /// The fork whose join slot <paramref name="execution"/> stands for, or null: the join a fork slot lists, which the
+    /// run shows before that slot commits, however the slot went on and whoever appended the join; or a slot that does
+    /// the join's work after a control held it, by parents that each committed as paused.
     /// </summary>
     private static Guid? ForkOfJoin(RunView run, Guid execution)
     {
+        if (run.Slots.Keys.Where(id => LineageIds.Derive(id, LineageIds.Join) == execution).Select(id => (Guid?)id).FirstOrDefault() is { } listedBy)
+        {
+            return listedBy;
+        }
         var at = run.Slots.GetValueOrDefault(execution);
         while (at?.Payload is { Branch: null, Parent: { } parentId } && run.Slots.GetValueOrDefault(parentId) is { } parent)
         {
