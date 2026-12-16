@@ -168,18 +168,24 @@ public sealed partial class SqlServerJobStore(SqlServerStoreOptions options) : I
             ? (connection, sqlTransaction)
             : throw new ArgumentException("The SQL Server adapter enlists in SqlTransaction instances only.", nameof(transaction));
 
+    // lockFirst runs before the write and holds its locks to the commit.
     private async ValueTask<T> InWriteTransactionAsync<T>(
         DbTransaction? transaction, string savepoint,
-        Func<SqlConnection, SqlTransaction, ValueTask<(T Result, bool Keep)>> write, CancellationToken cancellationToken)
+        Func<SqlConnection, SqlTransaction, ValueTask<(T Result, bool Keep)>> write, CancellationToken cancellationToken,
+        Func<SqlConnection, SqlTransaction, ValueTask>? lockFirst = null)
     {
         await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
         if (transaction is not null)
         {
-            return await InSavepointAsync(transaction, savepoint, write).ConfigureAwait(false);
+            return await InSavepointAsync(transaction, savepoint, write, lockFirst).ConfigureAwait(false);
         }
 
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         await using var ownTransaction = (SqlTransaction)await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        if (lockFirst is not null)
+        {
+            await lockFirst(connection, ownTransaction).ConfigureAwait(false);
+        }
         var (result, keep) = await write(connection, ownTransaction).ConfigureAwait(false);
         if (keep)
         {
@@ -194,12 +200,19 @@ public sealed partial class SqlServerJobStore(SqlServerStoreOptions options) : I
 
     // With XACT_ABORT off, SQL Server rolls back only the statement that failed, so a caller that catches the error
     // and commits would commit the statements before it. A deadlock victim or a killed session has lost the whole
-    // transaction, so the rollback to the savepoint fails as well. The savepoint name is at most 32 characters.
+    // transaction, so the rollback to the savepoint fails as well. A rollback to a savepoint releases the locks taken
+    // after it, so lockFirst runs before the savepoint and the caller holds its locks to the commit. The savepoint
+    // name is at most 32 characters.
     private static async ValueTask<T> InSavepointAsync<T>(
         DbTransaction transaction, string savepoint,
-        Func<SqlConnection, SqlTransaction, ValueTask<(T Result, bool Keep)>> write)
+        Func<SqlConnection, SqlTransaction, ValueTask<(T Result, bool Keep)>> write,
+        Func<SqlConnection, SqlTransaction, ValueTask>? lockFirst = null)
     {
         var (connection, callerTransaction) = Enlist(transaction);
+        if (lockFirst is not null)
+        {
+            await lockFirst(connection, callerTransaction).ConfigureAwait(false);
+        }
         callerTransaction.Save(savepoint);
         (T Result, bool Keep) written;
         try
