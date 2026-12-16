@@ -254,8 +254,13 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
                 .Select(c => (c.Window, BeforeTheFork: UpTo(run, c.Fork!.Value)))
                 .ToList();
             var holds = record.Controls
-                .Where(c => c.Run == run.Index && c is { Verb: ControlVerb.Disable or ControlVerb.Quarantine or ControlVerb.Drain, Action: ControlAction.Applied }
-                    && c is not { Verb: ControlVerb.Drain, Scope: SimControlScope.Attribute })
+                .Where(c => c.Run == run.Index && c.Action == ControlAction.Applied && c switch
+                {
+                    { Verb: ControlVerb.Drain, Scope: SimControlScope.Attribute } => false,
+                    { Verb: ControlVerb.Disable or ControlVerb.Quarantine or ControlVerb.Drain } => true,
+                    { Verb: ControlVerb.Cancel, Execution: { } cancelled } => ForkOfJoin(run, cancelled) is null,
+                    _ => false,
+                })
                 .Select(c => new HoldWindow(
                     c.Verb, c.At, EndedAt(c.ControlId, record), c.Execution, c.Execution is { } execution ? StoppedBy(run, execution, c.Verb) : null))
                 .ToList();
@@ -381,13 +386,16 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
     /// <summary>
     /// The slots of <paramref name="run"/> whose node start a <paramref name="verb"/> of <paramref name="execution"/> stops.
     /// The execution's own slots are the execution and each slot that resumes it after a hold. The slots after it continue
-    /// from one of those, or from a slot after it that only passed the run through or forked. A drain lets the
+    /// from one of those, or from a slot after it that only passed the run through or forked. A segment's root continues
+    /// from the roll-over slot that created its segment, whether or not that slot committed. A drain lets the
     /// execution finish, so it stops only the slots after it; a disable or a quarantine stops both. The slot after a
     /// fan-out branch is the join it feeds, so a drain of a branch stops the join and each slot that resumes the join.
+    /// A cancel stops both too, but not past a hold or a release of a delay, a signal wait, or a child wait that one of
+    /// its own slots started.
     /// </summary>
     private static HashSet<Guid> StoppedBy(RunView run, Guid execution, ControlVerb verb)
     {
-        var (own, after) = (new HashSet<Guid> { execution }, new HashSet<Guid>());
+        var (own, after, inAWait) = (new HashSet<Guid> { execution }, new HashSet<Guid>(), new HashSet<Guid>());
         var branch = run.Slots.GetValueOrDefault(execution);
         while (branch?.Payload is { Branch: not null, Parent: { } parentId } && run.Slots.GetValueOrDefault(parentId) is { Output: SlotOutput.Paused } held)
         {
@@ -407,9 +415,16 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
                     continue;
                 }
                 var parentOutput = run.Slots.GetValueOrDefault(parent)?.Output;
-                grew |= own.Contains(parent)
+                var waitEnds = verb == ControlVerb.Cancel && inAWait.Contains(parent) && parentOutput is SlotOutput.Held or SlotOutput.Released;
+                var added = own.Contains(parent)
                     ? (parentOutput is SlotOutput.Paused ? own : after).Add(id)
-                    : after.Contains(parent) && (AgentRuns.PassesThrough(parentOutput) || parentOutput is SlotOutput.Forked) && after.Add(id);
+                    : after.Contains(parent) && !waitEnds
+                      && (AgentRuns.PassesThrough(parentOutput) || parentOutput is SlotOutput.Forked || slot.Payload.Continues is not null) && after.Add(id);
+                if (added && (inAWait.Contains(parent) || own.Contains(parent) && parentOutput is SlotOutput.Suspended or SlotOutput.Delayed or SlotOutput.Spawning))
+                {
+                    inAWait.Add(id);
+                }
+                grew |= added;
             }
         }
         if (verb != ControlVerb.Drain)

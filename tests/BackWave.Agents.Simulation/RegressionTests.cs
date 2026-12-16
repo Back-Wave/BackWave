@@ -220,6 +220,7 @@ public sealed class RegressionTests
     [Theory(Skip = "Known red: a segment's root reads no Execution control of the node before the roll-over while the roll-over slot has not committed.")]
     [InlineData("regression-execution-control-past-an-uncommitted-roll-over-killed")]
     [InlineData("regression-execution-control-past-an-uncommitted-roll-over-race")]
+    [InlineData("regression-execution-control-past-an-uncommitted-roll-over-cancel")]
     public async Task AnExecutionControlOfTheNodeBeforeARollOver_HoldsTheSegmentsRoot_BeforeTheRollOverCommits(string fixture)
         => await ReplayGreenAsync(fixture);
 

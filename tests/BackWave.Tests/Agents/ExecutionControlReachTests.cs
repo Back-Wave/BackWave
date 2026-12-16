@@ -20,6 +20,7 @@ public enum Relation
     ChildOfARerunsStartSlot,
     SlotAfterARollOver,
     SlotAfterARollOverAndASignalWait,
+    SegmentRootBeforeItsRollOverCommits,
 }
 
 public sealed class ExecutionControlReachTests
@@ -48,7 +49,9 @@ public sealed class ExecutionControlReachTests
     {
         var host = new AgentTestHost(
             gates: AgentTestHost.AllowEverything,
-            agentOptions: relation is Relation.SlotAfterARollOver or Relation.SlotAfterARollOverAndASignalWait ? RollOverAfterEveryNode : null);
+            agentOptions: relation is Relation.SlotAfterARollOver or Relation.SlotAfterARollOverAndASignalWait or Relation.SegmentRootBeforeItsRollOverCommits
+                ? RollOverAfterEveryNode
+                : null);
         var apply = (Guid execution) => host.Operator.ApplyControlAsync(new AgentControlRequest
         {
             Verb = verb,
@@ -61,6 +64,10 @@ public sealed class ExecutionControlReachTests
         await host.DrainAsync();
 
         var run = (await host.Agents.GetRunAsync(runId))!;
+        if (relation == Relation.SegmentRootBeforeItsRollOverCommits && verb != ControlVerb.Revoke)
+        {
+            Assert.DoesNotContain(host.Log.Runs, r => r.Node == nameof(RerunAgent.Finish));
+        }
         switch (verb)
         {
             case ControlVerb.Cancel:
@@ -316,6 +323,17 @@ public sealed class ExecutionControlReachTests
                 var (runId, root) = await StartAsync(host, new RerunState(0, Wait: true));
                 var waiting = (await host.Agents.GetRunAsync(runId))!;
                 Assert.Equal((AgentWaitReason.Signal, 2), (waiting.Wait?.Reason, waiting.Segments.Count));
+                await apply(root);
+                return (runId, Next(Next(root)));
+            }
+            case Relation.SegmentRootBeforeItsRollOverCommits:
+            {
+                var (runId, root) = await StartAsync(host, new RerunState(0), run: false);
+                var first = await host.RunAttemptWithoutOutcomeAsync("worker");
+                await host.Harness.Store.ReportOutcomeAsync(
+                    first.Job.JobId, first.WorkerId, first.Job.Attempt, new JobOutcome.Success(), host.Harness.Now, output: first.Output);
+                await host.RunAttemptWithoutOutcomeAsync("killed-worker");
+                Assert.Equal(JobState.Scheduled, (await JobAsync(host, Next(Next(root)))).State);
                 await apply(root);
                 return (runId, Next(Next(root)));
             }

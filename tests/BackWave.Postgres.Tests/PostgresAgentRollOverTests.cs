@@ -50,6 +50,44 @@ public sealed class PostgresAgentRollOverTests
         Assert.Equal((AgentRunStatus.Completed, 2, 2), (run.Status, run.Totals.NodeExecutions, run.Segments.Count));
     }
 
+    [Theory]
+    [InlineData(ControlVerb.Cancel)]
+    [InlineData(ControlVerb.Disable)]
+    [InlineData(ControlVerb.Drain)]
+    [InlineData(ControlVerb.Quarantine)]
+    public async Task AnExecutionControlOnTheNodeBeforeARollOver_ReachesTheNextSegmentsRoot_BeforeItsRollOverSlotCommits(ControlVerb verb)
+    {
+        var host = await PostgresAgentHost.StartAsync(nodesPerSegment: 1);
+        var runId = await host.Agents.StartAsync<PostgresCounterAgent, CountState>(new CountState(1, 3));
+        var root = Assert.Single((await host.Store.GetWorkflowAsync(runId))!.Members).JobId;
+        await host.RunOneAsync();
+        await host.RunOneWithoutOutcomeAsync();
+        var segments = await ((IRunIndexStore)host.Store).FindRunsAsync(RunAttribute.RunKey, runId.ToString("D"), null, 10);
+        var next = Assert.Single(segments, s => s != runId);
+        Assert.Equal(JobState.Scheduled, Assert.Single((await host.Store.GetWorkflowAsync(next))!.Members).State);
+        await host.Operator.ApplyControlAsync(Control(verb, AgentControlScope.Execution(root)));
+
+        await host.AdvanceAsync(LeaseLapse);
+
+        Assert.Equal(["Count"], host.Log.Nodes);
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        switch (verb)
+        {
+            case ControlVerb.Cancel:
+                Assert.Equal(AgentRunStatus.Cancelled, run.Status);
+                break;
+            case ControlVerb.Disable:
+                Assert.Equal((AgentRunStatus.Waiting, AgentWaitReason.Paused), (run.Status, run.Wait?.Reason));
+                break;
+            case ControlVerb.Drain:
+                Assert.Equal(AgentRunStatus.Drained, run.Status);
+                break;
+            case ControlVerb.Quarantine:
+                Assert.Equal((AgentRunStatus.Waiting, AgentWaitReason.Quarantined), (run.Status, run.Wait?.Reason));
+                break;
+        }
+    }
+
     private static AgentControlRequest Control(ControlVerb verb, AgentControlScope scope)
         => new() { Verb = verb, Scope = scope, Actor = "alice", Reason = "incident" };
 
