@@ -148,7 +148,8 @@ public enum ConformanceCapabilities
     /// commit horizon clauses start the later write while the caller transaction is open, fail if it returns
     /// within 1 s, then end the caller transaction and say so. Without the declaration they write the later
     /// record while the caller transaction is open, and a store whose write waits for it, or throws because it
-    /// cannot wait, fails them.
+    /// cannot wait, fails them. A store that declares it must wait well past the 1 s probe before it gives up: 5 s,
+    /// the SQLite adapter's default busy timeout, is safe, and 1 s to 2 s can fail the clauses at random.
     /// </summary>
     SerializedWriters = 1 << 16,
 

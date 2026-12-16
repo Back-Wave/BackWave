@@ -17,6 +17,14 @@ public sealed class SqliteCallerTransactionTests
         [nameof(IRunIndexStore.StartRunAsync)] = StartRunAsync,
         [nameof(ISignalInboxStore.PostSignalAsync)] = PostSignalAsync,
         [nameof(ISignalInboxStore.HoldAsync)] = HoldAsync,
+        [nameof(IAgentControlStore.ApplyControlAsync)] = ApplyControlAsync,
+        [nameof(IAgentControlStore.LiftControlAsync)] = LiftControlAsync,
+        [nameof(IGovernanceAuditStore.RecordDecisionAsync)] = RecordDecisionAsync,
+        [nameof(IGovernanceAuditStore.AppendGovernanceRecordsAsync)] = AppendGovernanceRecordsAsync,
+        [nameof(IBudgetStore.ReserveAsync)] = ReserveAsync,
+        [nameof(IBudgetStore.SettleAsync)] = SettleAsync,
+        [nameof(IBudgetStore.ReleaseAsync)] = ReleaseAsync,
+        [nameof(IBudgetStore.SetBudgetAsync)] = SetBudgetAsync,
     };
 
     public static TheoryData<string> OpNames => new(Ops.Keys);
@@ -121,6 +129,75 @@ public sealed class SqliteCallerTransactionTests
             Run: transaction => store.HoldAsync(hold, T0, transaction).AsTask());
     }
 
+    private static Task<Op> ApplyControlAsync(SqliteJobStore store)
+    {
+        var control = Control();
+        return Task.FromResult<Op>(new(
+            FailLastStatement: FailBefore("INSERT", "backwave_job_transitions"),
+            Run: transaction => store.ApplyControlAsync(control, Job(), T0, transaction).AsTask()));
+    }
+
+    private static async Task<Op> LiftControlAsync(SqliteJobStore store)
+    {
+        var control = Control();
+        Assert.Equal(ControlApplyResult.Applied, await store.ApplyControlAsync(control, null, T0));
+        return new(
+            FailLastStatement: FailBefore("INSERT", "backwave_job_transitions"),
+            Run: transaction => store.LiftControlAsync(control.ControlId, "bob", Job(), T0.AddSeconds(1), transaction).AsTask());
+    }
+
+    private static async Task<Op> RecordDecisionAsync(SqliteJobStore store)
+    {
+        var slot = await LeasedSlotAsync(store);
+        var decision = Decision(slot, await store.ReadControlEpochAsync()) with
+        {
+            ApprovalId = Guid.NewGuid(),
+            RunAttributes = [new("tenant", "acme")],
+        };
+        return new(
+            FailLastStatement: FailBefore("INSERT", "backwave_agent_audit_run_attributes"),
+            Run: transaction => store.RecordDecisionAsync(decision, T0, transaction).AsTask());
+    }
+
+    private static Task<Op> AppendGovernanceRecordsAsync(SqliteJobStore store)
+    {
+        var runId = Guid.NewGuid();
+        GovernanceRecord[] records = [Grant(runId), Grant(runId)];
+        return Task.FromResult<Op>(new(
+            FailLastStatement: FailBefore("INSERT", "backwave_agent_audit_run_attributes"),
+            Run: transaction => store.AppendGovernanceRecordsAsync(records, T0, transaction).AsTask()));
+    }
+
+    private static async Task<Op> ReserveAsync(SqliteJobStore store)
+    {
+        var slot = await LeasedSlotAsync(store);
+        var reservation = Reservation(slot) with { Decision = Decision(slot, await store.ReadControlEpochAsync()) };
+        return new(
+            FailLastStatement: FailBefore("INSERT", "backwave_agent_budget_reservation_lines"),
+            Run: transaction => store.ReserveAsync(reservation, T0, transaction).AsTask());
+    }
+
+    private static async Task<Op> SettleAsync(SqliteJobStore store)
+    {
+        var reservation = await ReservedAsync(store);
+        return new(
+            FailLastStatement: FailBefore("UPDATE", "backwave_agent_budget_reservation_lines"),
+            Run: transaction => store.SettleAsync(reservation.ReservationId, 4, transaction).AsTask());
+    }
+
+    private static async Task<Op> ReleaseAsync(SqliteJobStore store)
+    {
+        var reservation = await ReservedAsync(store);
+        return new(
+            FailLastStatement: FailBefore("UPDATE", "backwave_agent_budget_reservation_lines"),
+            Run: transaction => store.ReleaseAsync(reservation.ReservationId, transaction).AsTask());
+    }
+
+    private static Task<Op> SetBudgetAsync(SqliteJobStore store)
+        => Task.FromResult<Op>(new(
+            FailLastStatement: FailBefore("INSERT", "backwave_job_transitions"),
+            Run: transaction => store.SetBudgetAsync(Counting, Job(), T0, transaction).AsTask()));
+
     // A TEMP trigger lives on the caller's connection, so the arrange writes and the store's own connections
     // never see it.
     private static Func<SqliteConnection, Task> FailBefore(string statement, string table, string raise = "ABORT")
@@ -149,6 +226,13 @@ public sealed class SqliteCallerTransactionTests
         return Assert.Single(await store.ClaimAsync(new ClaimRequest("w1", [slot.Queue], 1, TimeSpan.FromMinutes(5), T0)));
     }
 
+    private static async Task<BudgetReservation> ReservedAsync(SqliteJobStore store)
+    {
+        var reservation = Reservation(await LeasedSlotAsync(store));
+        Assert.IsType<BudgetReserveResult.Reserved>(await store.ReserveAsync(reservation, T0));
+        return reservation;
+    }
+
     private static NewJob Job(DateTimeOffset? dueTime = null) => new(Guid.NewGuid(), "demo", default, "orders", dueTime ?? T0);
 
     private static byte[] Address() => new byte[StateBlobAddress.Length];
@@ -160,6 +244,52 @@ public sealed class SqliteCallerTransactionTests
         WaitKey = "approve",
         Successor = Job(T0.AddDays(1)) with { Parents = [slot.JobId] },
         Deadline = deadline,
+    };
+
+    private static NewControl Control() => new()
+    {
+        ControlId = Guid.NewGuid(),
+        ScopeKind = ControlScopeKind.Attribute,
+        ScopeKey = "tenant",
+        ScopeValue = "acme",
+        Verb = ControlVerb.Disable,
+        Actor = "alice",
+        Reason = "incident",
+        AuditHold = new GovernanceHoldScope.Capability("refund"),
+    };
+
+    private static GovernanceRecord Grant(Guid runId) => new()
+    {
+        RecordId = Guid.NewGuid(),
+        Kind = GovernanceRecordKind.GrantChange,
+        RunId = runId,
+        ActorKind = GovernanceActorKind.Application,
+        Actor = "alice",
+        RunAttributes = [new("tenant", "acme")],
+    };
+
+    private static GovernanceRecord Decision(JobRecord slot, long epoch) => new()
+    {
+        RecordId = GovernanceRecordIds.Derive(slot.JobId, GovernanceRecordKind.EffectDecision, slot.Attempt),
+        Kind = GovernanceRecordKind.EffectDecision,
+        RunId = slot.WorkflowId,
+        ExecutionId = slot.JobId,
+        Attempt = slot.Attempt,
+        ActionId = slot.JobId,
+        ActorKind = GovernanceActorKind.Agent,
+        Effect = "refund",
+        Decision = GovernanceDecision.Allow,
+        ControlEpoch = epoch,
+    };
+
+    private static BudgetReservation Reservation(JobRecord slot) => new()
+    {
+        ReservationId = Guid.NewGuid(),
+        WorkflowId = slot.WorkflowId!.Value,
+        JobId = slot.JobId,
+        Attempt = slot.Attempt,
+        Bound = 10,
+        Lines = [Counting],
     };
 
     private static async Task<List<string>> StoreRowsAsync(SqliteConnection connection)
