@@ -123,6 +123,53 @@ public sealed class OracleCustomSchemaTests : IAsyncLifetime
         }
     }
 
+    // The Postgres twin also migrates under a schema name of the longest allowed length, because Postgres cuts
+    // an index name at 63 bytes. Oracle names an index in the schema of its table and allows 128-byte names,
+    // so that case does not apply here.
+    [Fact]
+    public async Task EveryObject_OfTheDefaultSchema_IsCreatedInTheConfiguredSchema()
+    {
+        await OracleTestDatabase.ResetUserAsync(Schema);
+        await OracleMigrator.MigrateAsync(BaseConnectionString);
+        await OracleMigrator.MigrateAsync(SchemaConnectionString, Schema);
+
+        var expected = await ObjectsAsync(BaseConnectionString);
+        string[] agents =
+        [
+            "TABLE STATE_BLOBS", "TABLE AGENT_RUN_ATTRIBUTES", "TABLE AGENT_RUN_CONTINUATIONS", "TABLE AGENT_INBOXES",
+            "TABLE AGENT_SIGNALS", "TABLE AGENT_HOLDS", "TABLE AGENT_TIMEOUTS", "TABLE AGENT_TAKEN_KEYS",
+            "TABLE AGENT_CONTROLS", "TABLE AGENT_CONTROL_EPOCH", "TABLE AGENT_AUDIT", "TABLE AGENT_AUDIT_RUN_ATTRIBUTES",
+            "TABLE AGENT_AUDIT_APPROVALS", "TABLE AGENT_AUDIT_HOLDS", "TABLE AGENT_AUDIT_EXPORTERS",
+            "TABLE AGENT_AUDIT_HORIZON", "TABLE AGENT_AUDIT_EPOCH_0", "TABLE AGENT_AUDIT_EPOCH_1", "TABLE AGENT_BUDGETS",
+            "TABLE AGENT_BUDGET_RESERVATIONS", "TABLE AGENT_BUDGET_RESERVATION_LINES",
+            "FUNCTION AGENT_AUDIT_EPOCH_FREE VALID", "TRIGGER AGENT_AUDIT_REGISTER VALID",
+        ];
+        Assert.All(agents, agent => Assert.Contains(expected, o => o.StartsWith(agent, StringComparison.Ordinal)));
+        Assert.Equal(expected, await ObjectsAsync(SchemaConnectionString));
+    }
+
+    // Each object the connected user owns, as its type, its name, and its status. The names Oracle generates
+    // (the constraint and LOB indexes, the LOB segments, the identity sequences) differ from schema to schema,
+    // so they are left out.
+    private static async Task<SortedSet<string>> ObjectsAsync(string connectionString)
+    {
+        await using var connection = new OracleConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = connection.CreateCommand();
+        command.CommandText =
+            """
+            SELECT object_type || ' ' || object_name || ' ' || status FROM user_objects
+            WHERE object_name NOT LIKE 'SYS\_%' ESCAPE '\' AND object_name NOT LIKE 'ISEQ$$\_%' ESCAPE '\'
+            """;
+        var objects = new SortedSet<string>(StringComparer.Ordinal);
+        await using var reader = await command.ExecuteReaderAsync();
+        while (await reader.ReadAsync())
+        {
+            objects.Add(reader.GetString(0));
+        }
+        return objects;
+    }
+
     [Fact]
     public async Task OutOfBandMigrator_ProvisionsAndVerifiesTheCustomSchema()
     {

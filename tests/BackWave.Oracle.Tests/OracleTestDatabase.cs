@@ -40,11 +40,31 @@ public static class OracleTestDatabase
     private static readonly SemaphoreSlim Gate = new(1, 1);
     private static bool _migrated;
 
-    // FK-safe order: job_parents references jobs without ON DELETE CASCADE, so children go first. Every
-    // other child either cascades or is deleted here explicitly, so a plain DELETE per table is enough.
+    // FK-safe order: job_parents references jobs and the reservation lines reference the reservations without
+    // ON DELETE CASCADE, so children go first. Every other child either cascades or is deleted here
+    // explicitly, so a plain DELETE per table is enough. The two one-row tables go back to their seed.
     private const string WipeBlock =
         """
         BEGIN
+            DELETE FROM backwave.state_blobs;
+            DELETE FROM backwave.agent_run_attributes;
+            DELETE FROM backwave.agent_run_continuations;
+            DELETE FROM backwave.agent_signals;
+            DELETE FROM backwave.agent_holds;
+            DELETE FROM backwave.agent_timeouts;
+            DELETE FROM backwave.agent_inboxes;
+            DELETE FROM backwave.agent_taken_keys;
+            DELETE FROM backwave.agent_controls;
+            DELETE FROM backwave.agent_audit;
+            DELETE FROM backwave.agent_audit_run_attributes;
+            DELETE FROM backwave.agent_audit_approvals;
+            DELETE FROM backwave.agent_audit_holds;
+            DELETE FROM backwave.agent_audit_exporters;
+            DELETE FROM backwave.agent_budget_reservation_lines;
+            DELETE FROM backwave.agent_budget_reservations;
+            DELETE FROM backwave.agent_budgets;
+            UPDATE backwave.agent_control_epoch SET epoch = 0;
+            UPDATE backwave.agent_audit_horizon SET epoch = 0, candidate_pos = NULL, horizon_pos = 0;
             DELETE FROM backwave.workflow_edges;
             DELETE FROM backwave.job_parents;
             DELETE FROM backwave.job_tags;
