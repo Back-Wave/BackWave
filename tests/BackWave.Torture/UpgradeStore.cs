@@ -71,6 +71,15 @@ internal interface IUpgradeStore : IAsyncDisposable
     /// <summary>Brackets an identifier for this dialect (SQL Server reserved words) — bare for Postgres.</summary>
     string Quote(string identifier);
 
+    /// <summary>The jobs column the dependency mode lives in: <c>mode</c>, or <c>job_mode</c> where MODE is a reserved word.</summary>
+    string JobModeColumn { get; }
+
+    /// <summary>
+    /// A tag key or value in the form this dialect stores it. A dialect that reads an empty string back as
+    /// NULL stores a sentinel instead, the same one its store decodes; elsewhere the text is unchanged.
+    /// </summary>
+    string StoredTagText(string text);
+
     IJobStore CreateStore();
 
     /// <summary>
@@ -183,6 +192,10 @@ internal sealed class PostgresUpgradeStore : IUpgradeStore
     }
 
     public string Quote(string identifier) => identifier;
+
+    public string JobModeColumn => "mode";
+
+    public string StoredTagText(string text) => text;
 
     public IJobStore CreateStore()
     {
@@ -340,6 +353,10 @@ internal sealed class SqlServerUpgradeStore : IUpgradeStore
     }
 
     public string Quote(string identifier) => $"[{identifier}]";
+
+    public string JobModeColumn => "mode";
+
+    public string StoredTagText(string text) => text;
 
     public IJobStore CreateStore() => new SqlServerJobStore(new SqlServerStoreOptions { ConnectionString = ConnectionString });
 
