@@ -64,7 +64,7 @@ builder.Services.UseAgents(agents => agents
 
 Limits of the prerelease:
 
-- It runs on the **In-Memory** and **Postgres** stores only. SQL Server, Oracle, and SQLite do not support
+- It runs on the **In-Memory**, **Postgres**, and **SQLite** stores only. SQL Server and Oracle do not support
   Agents yet, and the host refuses to start when `UseAgents` meets a store that lacks a capability.
 - Agent state, signals, and audit detail are stored **without encryption at rest**, the same as job payloads.
 - The operator controls deny every request until you set their gates.
