@@ -225,6 +225,12 @@ internal static class AgentRuns
     }
 
     /// <summary>
+    /// True when a Disable or a Quarantine can hold a slot that does <paramref name="work"/> and keep every id the run
+    /// listed past that slot.
+    /// </summary>
+    public static bool HoldKeepsListedIds(SlotWork work) => work is not SlotWork.Fork;
+
+    /// <summary>
     /// True when a slot that committed <paramref name="output"/> only passed the run through: it held a wait,
     /// released a delay, held for a control, or waits for an approval. The controls that name such a slot apply
     /// at the slot after it too.

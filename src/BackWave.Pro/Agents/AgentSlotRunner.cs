@@ -162,7 +162,7 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
                     cancellationToken).ConfigureAwait(false);
                 return;
             }
-            if (AgentControlRules.HoldOf(ControlPoint.NodeStart, subject, controls.Active) is { } holding)
+            if (AgentRuns.HoldKeepsListedIds(work) && AgentControlRules.HoldOf(ControlPoint.NodeStart, subject, controls.Active) is { } holding)
             {
                 decided = await ((ISignalInboxStore)store).HoldAsync(HoldFor(holding.Reason, holding.ControlId), clock.GetUtcNow(), cancellationToken: cancellationToken)
                     .ConfigureAwait(false);

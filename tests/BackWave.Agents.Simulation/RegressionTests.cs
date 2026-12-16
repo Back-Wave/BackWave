@@ -111,10 +111,16 @@ public sealed class RegressionTests
     /// must not run Search.</item>
     /// <item><c>before-the-fork-commits</c>: the fork dies after its parent read, so the run lists its join before the
     /// join exists; the cancel commits at 18.4 s; the fork's retry appends that join, and no branch may run.</item>
-    /// <item><c>while-a-disable-holds-the-fork</c>: a run disable holds the fork; the cancel of the join the held fork
-    /// lists commits at 30 s; after the lift at 62 s the fork appends its branches, and none may run.</item>
+    /// <item><c>while-a-disable-holds-the-fork</c>: a run disable holds each branch and the join that the fork appends at
+    /// 15 s; the cancel of the join the run lists commits at 30 s; after the lift at 62 s no branch may run.</item>
     /// <item><c>past-a-join-paused-on-a-held-branch</c>: a disable of branch a holds it from its start; the join pauses on
     /// it at 9.9 s, and the cancel names the slot that joins after it at 25.6 s; after the lift at 62 s branch a must not run.</item>
+    /// <item><c>listed-before-a-quarantine-reaches-the-fork</c>: the fork dies at its start, so the run lists its join
+    /// before the join exists; a quarantine of r1's team commits at 23.2 s and the cancel at 25.8 s; the fork's retry
+    /// meets the quarantine at 33 s and appends that join, and no node of r1 may run after it.</item>
+    /// <item><c>appended-by-a-dead-fork-attempt</c>: the fork appends its branches and join and dies, so the join the run
+    /// lists exists before the fork commits; a quarantine of r1's team commits at 23.2 s and the cancel at 25.8 s; the
+    /// fork's retry meets the quarantine at 33 s, and no node of r1 may run after it.</item>
     /// </list>
     /// </summary>
     [Theory]
@@ -122,6 +128,8 @@ public sealed class RegressionTests
     [InlineData("regression-join-cancel-before-the-fork-commits")]
     [InlineData("regression-join-cancel-while-a-disable-holds-the-fork")]
     [InlineData("regression-join-cancel-past-a-join-paused-on-a-held-branch")]
+    [InlineData("regression-join-cancel-listed-before-a-quarantine-reaches-the-fork")]
+    [InlineData("regression-join-cancel-appended-by-a-dead-fork-attempt")]
     public async Task AnExecutionCancelOfAPendingJoin_RunsNoNodeOfTheRunAfterIt_AndEndsItCancelled(string fixture)
         => Assert.Equal(AgentRunStatus.Cancelled, (await ReplayGreenAsync(fixture)).Runs[1]!.Status);
 

@@ -59,6 +59,34 @@ public sealed class AgentFanOutControlTests
         Assert.Empty(host.Log.Runs);
     }
 
+    [Theory]
+    [InlineData(ControlVerb.Cancel, null)]
+    [InlineData(ControlVerb.Drain, null)]
+    [InlineData(ControlVerb.Drain, ControlVerb.Disable)]
+    [InlineData(ControlVerb.Drain, ControlVerb.Quarantine)]
+    public async Task ARunCancelOrDrainAppliedBeforeAFanOutCommits_EndsTheRun_AndNoNodeRunsAfterIt(ControlVerb verb, ControlVerb? hold)
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<SurveyAgent, SurveyState>(new SurveyState("", []));
+        var plan = await host.RunAttemptWithoutOutcomeAsync("w1");
+        await host.Harness.Store.ReportOutcomeAsync(plan.Job.JobId, plan.WorkerId, plan.Job.Attempt, new JobOutcome.Success(), host.Harness.Now, output: plan.Output);
+
+        await host.Operator.ApplyControlAsync(Control(verb, AgentControlScope.Run(runId)));
+        if (hold is { } holding)
+        {
+            var held = await host.Operator.ApplyControlAsync(Control(holding, AgentControlScope.Run(runId)));
+            await host.DrainAsync();
+            Assert.Equal(WaitOf(holding), (await host.Agents.GetRunAsync(runId))!.Wait);
+            await EndAsync(host, holding, held.ControlId);
+        }
+        await host.DrainAsync();
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(verb == ControlVerb.Cancel ? AgentRunStatus.Cancelled : AgentRunStatus.Drained, run.Status);
+        Assert.Empty(run.Pending);
+        Assert.Empty(host.Log.Runs);
+    }
+
     [Fact]
     public async Task ADisableOfOneBranch_HoldsTheJoinUntilTheLiftRunsThatBranch()
     {
@@ -221,6 +249,46 @@ public sealed class AgentFanOutControlTests
         Assert.All(await host.SlotsAsync(runId), slot => Assert.True(slot.State.IsTerminal(), $"{slot.JobId} is {slot.State}"));
     }
 
+    [Theory]
+    [InlineData(ControlVerb.Disable, false)]
+    [InlineData(ControlVerb.Disable, true)]
+    [InlineData(ControlVerb.Quarantine, false)]
+    [InlineData(ControlVerb.Quarantine, true)]
+    public async Task AnExecutionCancelOfAJoinListedBeforeOrWhileAHoldReachesItsFork_EndsTheRunCancelled_AndNoNodeRunsAfterTheHoldEnds(ControlVerb verb, bool whileHeld)
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var (runId, listed) = await ReadPendingAroundARunHoldAsync(host, verb, whileHeld);
+
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Cancel, AgentControlScope.Execution(listed.Single(p => p.Branch is null).ExecutionId)));
+        await host.DrainAsync();
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Cancelled, run.Status);
+        Assert.Empty(run.Pending);
+        Assert.Empty(host.Log.Runs);
+        Assert.All(await host.SlotsAsync(runId), slot => Assert.True(slot.State.IsTerminal(), $"{slot.JobId} is {slot.State}"));
+    }
+
+    [Theory]
+    [InlineData(ControlVerb.Disable, false)]
+    [InlineData(ControlVerb.Disable, true)]
+    [InlineData(ControlVerb.Quarantine, false)]
+    [InlineData(ControlVerb.Quarantine, true)]
+    public async Task AnExecutionCancelOfABranchListedBeforeOrWhileAHoldReachesItsFork_SkipsThatBranch_AndTheJoinRunsAfterTheHoldEnds(ControlVerb verb, bool whileHeld)
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var (runId, listed) = await ReadPendingAroundARunHoldAsync(host, verb, whileHeld);
+
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Cancel, AgentControlScope.Execution(listed.Single(p => p.Branch == "web").ExecutionId)));
+        await host.DrainAsync();
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Completed, run.Status);
+        Assert.Equal(["docs: completed with docs result", "web: skipped"], run.State.Deserialize(AgentTestJson.Default.SurveyState)!.Found[1..]);
+        Assert.Single(host.Log.Runs, r => r.Node == "Search");
+        Assert.Single(host.Log.Runs, r => r.Node == "Merge");
+    }
+
     [Fact]
     public async Task AnExecutionCancelOfOneBranch_SkipsOnlyThatBranch_AndTheJoinRuns()
     {
@@ -277,6 +345,31 @@ public sealed class AgentFanOutControlTests
             await host.Harness.Store.ReportOutcomeAsync(
                 attempt.Job.JobId, attempt.WorkerId, attempt.Job.Attempt, new JobOutcome.Success(), host.Harness.Now, output: attempt.Output);
         }
+    }
+
+    /// <summary>
+    /// Starts a survey run and runs its start node. Then it applies <paramref name="verb"/> to the run, runs the run until
+    /// the hold stops it, and ends the hold. It returns what the run listed as pending before the slot that appends the
+    /// branches ran, or, when <paramref name="whileHeld"/>, while the hold held the run.
+    /// </summary>
+    private static async Task<(Guid RunId, IReadOnlyList<AgentNodeExecution> Listed)> ReadPendingAroundARunHoldAsync(
+        AgentTestHost host, ControlVerb verb, bool whileHeld)
+    {
+        var runId = await host.Agents.StartAsync<SurveyAgent, SurveyState>(new SurveyState("", []));
+        var plan = await host.RunAttemptWithoutOutcomeAsync("w1");
+        await host.Harness.Store.ReportOutcomeAsync(plan.Job.JobId, plan.WorkerId, plan.Job.Attempt, new JobOutcome.Success(), host.Harness.Now, output: plan.Output);
+        var hold = await host.Operator.ApplyControlAsync(Control(verb, AgentControlScope.Run(runId)));
+        var listed = (await host.Agents.GetRunAsync(runId))!.Pending;
+
+        await host.DrainAsync();
+        Assert.Empty(host.Log.Runs);
+        var held = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(WaitOf(verb), held.Wait);
+        listed = whileHeld ? held.Pending : listed;
+        Assert.Equal(EveryBranch, listed.Select(p => p.Branch).OfType<string>().Order(StringComparer.Ordinal));
+        Assert.Single(listed, p => p.Branch is null);
+        await EndAsync(host, verb, hold.ControlId);
+        return (runId, listed);
     }
 
     private static AgentWait WaitOf(ControlVerb verb)

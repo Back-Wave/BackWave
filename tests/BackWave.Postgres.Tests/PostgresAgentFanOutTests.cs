@@ -5,7 +5,8 @@ namespace BackWave.Postgres.Tests;
 
 /// <summary>
 /// A fan-out on Postgres: an Execution Cancel of the pending join ends the run cancelled, runs no branch, and
-/// leaves no slot live, with or without a branch that a Disable holds.
+/// leaves no slot live, with or without a branch that a Disable holds, and also when the run listed the join before a
+/// Disable reached the slot that appends it.
 /// </summary>
 [Collection("postgres")]
 public sealed class PostgresAgentFanOutTests
@@ -48,6 +49,29 @@ public sealed class PostgresAgentFanOutTests
             Assert.Equal(ranBefore, host.Log.Nodes);
             Assert.All((await host.Store.GetWorkflowAsync(runId))!.Members, slot => Assert.True(slot.State.IsTerminal(), $"{slot.JobId} is {slot.State}"));
         }
+    }
+
+    [Fact]
+    public async Task AnExecutionCancelOfAJoinListedBeforeADisableReachedItsFork_EndsTheRunCancelled_AndNoNodeRunsAfterTheLift()
+    {
+        var host = await PostgresAgentHost.StartAsync();
+        var runId = await host.Agents.StartAsync<PostgresSurveyAgent, NapState>(new NapState("start"));
+        await host.RunOneAsync();
+        var disable = await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Run(runId)));
+        var join = (await host.Agents.GetRunAsync(runId))!.Pending.Single(p => p.Branch is null).ExecutionId;
+        await host.AdvanceAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(new AgentWait(AgentWaitReason.Paused, null), (await host.Agents.GetRunAsync(runId))!.Wait);
+        Assert.Empty(host.Log.Nodes);
+
+        await host.Operator.LiftControlAsync(disable.ControlId, "bob");
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Cancel, AgentControlScope.Execution(join)));
+        await host.AdvanceAsync(TimeSpan.FromSeconds(10));
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Cancelled, run.Status);
+        Assert.Empty(run.Pending);
+        Assert.Empty(host.Log.Nodes);
+        Assert.All((await host.Store.GetWorkflowAsync(runId))!.Members, slot => Assert.True(slot.State.IsTerminal(), $"{slot.JobId} is {slot.State}"));
     }
 
     private static AgentControlRequest Control(ControlVerb verb, AgentControlScope scope)
