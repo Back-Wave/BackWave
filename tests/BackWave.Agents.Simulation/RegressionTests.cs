@@ -228,10 +228,10 @@ public sealed class RegressionTests
     /// <summary>
     /// Every second node rolls the run over. Attempt 1 of r2/next takes r2-k0, posted at 9.1 s, runs Collect,
     /// appends the roll-over slot under its successor's id, and is killed. A quarantine of r2 commits at 87.9 s, and
-    /// attempt 2 holds on it, which hands the claim of r2-k0 to that slot. After the release the slot rolls over r2's
-    /// wait from before the signal, so the next segment's root times out and no node ever gets r2-k0.
+    /// attempt 2 holds on it, which hands the claim of r2-k0 to that slot. After the release the slot does the wait's
+    /// work in place and takes r2-k0, so Collect gets it.
     /// </summary>
-    [Fact(Skip = "Known red: a held wait hands its claimed signal to a roll-over slot, which rolls the wait over without it.")]
+    [Fact]
     public async Task AHeldWaitWhoseSuccessorIsARollOverSlot_DeliversItsClaimedSignal()
         => await ReplayGreenAsync("regression-held-wait-hands-its-signal-to-a-roll-over");
 

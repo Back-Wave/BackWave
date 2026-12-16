@@ -148,7 +148,7 @@ internal static class AgentRuns
             (_, null, SlotOutput.Governed g) => new SlotWork.RunNode(g.Then.Node, g.Then.State, After: g),
             (_, null, SlotOutput.AwaitingApproval a) => new SlotWork.Govern(
                 a.ActionId, a.Effect, a.Parameters, a.Then, new ApprovalWait(a.ActionHash, a.Deadline, a.Required)),
-            (_, _, SlotOutput.Paused p) => Resolve(slot with { Parent = p.From }, seed, startNode, p.Resume),
+            (_, _, SlotOutput.Paused p) => Resolve(new AgentSlot(p.From, slot.Branch), seed, startNode, p.Resume),
             (_, null, SlotOutput.Spawning s) => new SlotWork.StartChild(s.Child, s.Then),
             (_, null, SlotOutput.Completed or SlotOutput.Failed or SlotOutput.Ended) when seed.Chain.Count > 0 => new SlotWork.Report(),
             (_, null, SlotOutput.Completed or SlotOutput.Failed or SlotOutput.Ended or null) => new SlotWork.NoOp(),
