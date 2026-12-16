@@ -6,6 +6,7 @@ internal enum UpgradeAdapter
     Postgres,
     SqlServer,
     Sqlite,
+    Oracle,
 }
 
 /// <summary>Everything one in-place upgrade harness run needs (issue 0202, ADR 0038).</summary>

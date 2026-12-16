@@ -143,6 +143,7 @@ static async Task<int> RunUpgradeVerbAsync(string[] args)
                     "postgres" or "pg" => UpgradeAdapter.Postgres,
                     "sqlserver" or "mssql" => UpgradeAdapter.SqlServer,
                     "sqlite" => UpgradeAdapter.Sqlite,
+                    "oracle" or "ora" => UpgradeAdapter.Oracle,
                     var other => Fail<UpgradeAdapter?>($"unknown adapter '{other}'"),
                 };
                 break;
@@ -185,7 +186,7 @@ static async Task<int> RunUpgradeVerbAsync(string[] args)
 static int UpgradeUsage()
 {
     Console.Error.WriteLine("""
-        usage: BackWave.Torture upgrade --adapter <postgres|sqlserver|sqlite> [options]
+        usage: BackWave.Torture upgrade --adapter <postgres|sqlserver|sqlite|oracle> [options]
 
         options:
           --seed <n|0xHEX>       workload + fixture seed (default: fixed, so runs are reproducible)
@@ -195,6 +196,7 @@ static int UpgradeUsage()
           --sabotage             hand-break the migration (delete a populated job) to prove the harness goes RED
 
         Postgres/SQL Server need: docker compose up -d postgres sqlserver (SQLite uses a temp file)
+        Oracle needs: docker compose up -d oracle
         Migrates every shipped prior version (v1..v(current-1)) to current, audits with the Torture oracle set.
         """);
     return 3;

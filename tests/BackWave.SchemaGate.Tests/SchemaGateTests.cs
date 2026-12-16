@@ -1,4 +1,5 @@
 using System.Reflection;
+using BackWave.Oracle;
 using BackWave.Postgres;
 using BackWave.Sqlite;
 using BackWave.SqlServer;
@@ -21,6 +22,7 @@ public sealed class SchemaGateTests
         { "Postgres", typeof(PostgresMigrator).Assembly },
         { "SqlServer", typeof(SqlServerMigrator).Assembly },
         { "Sqlite", typeof(SqliteMigrator).Assembly },
+        { "Oracle", typeof(OracleMigrator).Assembly },
     };
 
     [Theory]
@@ -141,6 +143,50 @@ public sealed class SchemaGateTests
         Assert.Contains(
             AdditiveSchemaGate.Inspect("ALTER TABLE backwave.jobs ADD CONSTRAINT ck_queue CHECK (queue <> '');"),
             c => c.Kind == SchemaChangeKind.AddConstraint);
+    }
+
+    [Theory]
+    [InlineData("ALTER TABLE [backwave].[jobs] ADD CONSTRAINT [ck_queue] CHECK (queue <> '');")]
+    [InlineData("ALTER TABLE backwave.jobs ADD CONSTRAINT \"ck_queue\" CHECK (queue <> '');")]
+    [InlineData("ALTER TABLE backwave.jobs ADD CONSTRAINT ck$queue CHECK (queue <> '');")]
+    [InlineData("ALTER TABLE backwave.jobs ADD CONSTRAINT ck#queue CHECK (queue <> '');")]
+    [InlineData("ALTER TABLE [backwave].[jobs] ADD CONSTRAINT [ck_queue]CHECK (queue <> '');")]
+    [InlineData("ALTER TABLE backwave.jobs ADD CONSTRAINT \"ck_queue\"CHECK (queue <> '');")]
+    [InlineData("ALTER TABLE [backwave].[jobs] ADD CONSTRAINT [ck]]queue] CHECK (queue <> '');")]
+    [InlineData("ALTER TABLE backwave.jobs ADD CONSTRAINT \"ck\"\"queue\" CHECK (queue <> '');")]
+    public void Sabotage_TightenedConstraint_WithAQuotedOrSpecialName_IsFlagged(string migration)
+        => Assert.Contains(AdditiveSchemaGate.Inspect(migration), c => c.Kind == SchemaChangeKind.AddConstraint);
+
+    [Theory]
+    [InlineData("ALTER TABLE [backwave].[jobs] ADD CONSTRAINT [df_paused] DEFAULT 0 FOR paused;")]
+    [InlineData("ALTER TABLE backwave.jobs ADD CONSTRAINT \"df_paused\" DEFAULT 0 FOR paused;")]
+    [InlineData("ALTER TABLE backwave.jobs ADD CONSTRAINT df$paused DEFAULT 0 FOR paused;")]
+    [InlineData("ALTER TABLE [backwave].[jobs] ADD CONSTRAINT [df_paused]DEFAULT 0 FOR paused;")]
+    [InlineData("ALTER TABLE [backwave].[jobs] ADD CONSTRAINT [df]]paused] DEFAULT 0 FOR paused;")]
+    public void Additive_NamedDefault_WithAQuotedOrSpecialName_Passes(string migration)
+        => Assert.Empty(AdditiveSchemaGate.Inspect(migration));
+
+    [Fact]
+    public void Sabotage_OracleColumnChanges_AreFlagged()
+    {
+        // The Oracle scripts run each DDL statement through ddl(q'{...}').
+        static IReadOnlyList<SchemaChange> Oracle(string ddl) => AdditiveSchemaGate.Inspect($"ddl(q'{{{ddl}}}');");
+
+        Assert.Contains(Oracle("ALTER TABLE backwave.jobs MODIFY (queue NOT NULL)"), c => c.Kind == SchemaChangeKind.AlterColumn);
+        Assert.Contains(Oracle("ALTER TABLE backwave.jobs MODIFY (queue VARCHAR2(10 CHAR))"), c => c.Kind == SchemaChangeKind.AlterColumn);
+        Assert.Contains(Oracle("ALTER TABLE backwave.jobs DROP (payload)"), c => c.Kind == SchemaChangeKind.DropColumn);
+        Assert.Contains(Oracle("ALTER TABLE backwave.jobs SET UNUSED (payload)"), c => c.Kind == SchemaChangeKind.DropColumn);
+        Assert.Contains(
+            Oracle("ALTER TABLE backwave.jobs ADD (CONSTRAINT ck_queue CHECK (queue <> 'x'))"),
+            c => c.Kind == SchemaChangeKind.AddConstraint);
+        Assert.Contains(
+            Oracle("ALTER TABLE backwave.jobs ADD (tenant VARCHAR2(200 CHAR) NULL, CONSTRAINT ck_tenant CHECK (tenant <> 'x'))"),
+            c => c.Kind == SchemaChangeKind.AddConstraint);
+        Assert.Contains(Oracle("ALTER TABLE backwave.jobs ADD (CHECK (queue <> 'x'))"), c => c.Kind == SchemaChangeKind.AddConstraint);
+        Assert.Contains(Oracle("ALTER TABLE backwave.jobs ADD UNIQUE (queue)"), c => c.Kind == SchemaChangeKind.AddConstraint);
+        Assert.Contains(Oracle("ALTER TABLE backwave.jobs DROP PRIMARY KEY"), c => c.Kind == SchemaChangeKind.DropConstraint);
+        Assert.Contains(Oracle("ALTER TABLE backwave.jobs ADD (tenant VARCHAR2(200 CHAR) NOT NULL)"), c => c.Kind == SchemaChangeKind.NotNullColumnWithoutDefault);
+        Assert.Empty(Oracle("ALTER TABLE backwave.jobs ADD (retry_cause NUMBER(10) NULL)"));
     }
 
     [Fact]

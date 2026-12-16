@@ -40,11 +40,31 @@ public static class OracleTestDatabase
     private static readonly SemaphoreSlim Gate = new(1, 1);
     private static bool _migrated;
 
-    // FK-safe order: job_parents references jobs without ON DELETE CASCADE, so children go first. Every
-    // other child either cascades or is deleted here explicitly, so a plain DELETE per table is enough.
+    // FK-safe order: job_parents references jobs and the reservation lines reference the reservations without
+    // ON DELETE CASCADE, so children go first. Every other child either cascades or is deleted here
+    // explicitly, so a plain DELETE per table is enough. The two one-row tables go back to their seed.
     private const string WipeBlock =
         """
         BEGIN
+            DELETE FROM backwave.state_blobs;
+            DELETE FROM backwave.agent_run_attributes;
+            DELETE FROM backwave.agent_run_continuations;
+            DELETE FROM backwave.agent_signals;
+            DELETE FROM backwave.agent_holds;
+            DELETE FROM backwave.agent_timeouts;
+            DELETE FROM backwave.agent_inboxes;
+            DELETE FROM backwave.agent_taken_keys;
+            DELETE FROM backwave.agent_controls;
+            DELETE FROM backwave.agent_audit;
+            DELETE FROM backwave.agent_audit_run_attributes;
+            DELETE FROM backwave.agent_audit_approvals;
+            DELETE FROM backwave.agent_audit_holds;
+            DELETE FROM backwave.agent_audit_exporters;
+            DELETE FROM backwave.agent_budget_reservation_lines;
+            DELETE FROM backwave.agent_budget_reservations;
+            DELETE FROM backwave.agent_budgets;
+            UPDATE backwave.agent_control_epoch SET epoch = 0;
+            UPDATE backwave.agent_audit_horizon SET epoch = 0, candidate_pos = NULL, horizon_pos = 0;
             DELETE FROM backwave.workflow_edges;
             DELETE FROM backwave.job_parents;
             DELETE FROM backwave.job_tags;
@@ -100,6 +120,57 @@ public static class OracleTestDatabase
             ConnectionString = ConnectionString,
             HistoryPolicy = historyPolicy,
         });
+    }
+
+    /// <summary>
+    /// A fresh store that sends wake-up hints. The alert grant is renewed first, because OracleWakeUpHintTests
+    /// revokes it.
+    /// </summary>
+    public static async Task<OracleJobStore> CreateFreshHintedStoreAsync()
+    {
+        await CreateFreshStoreAsync();
+        await EnsureAlertAccessAsync();
+        return new OracleJobStore(new OracleStoreOptions
+        {
+            ConnectionString = ConnectionString,
+            EnableWakeUpHints = true,
+        });
+    }
+
+    /// <summary>Opens a connection as the store's user, for a test that holds a transaction or a lock of its own.</summary>
+    public static async Task<OracleConnection> OpenAsync()
+    {
+        var connection = new OracleConnection(ConnectionString);
+        await connection.OpenAsync();
+        return connection;
+    }
+
+    /// <summary>
+    /// Deletes a workflow's jobs and then its workflows row and touches no Agents table, as a node on the previous
+    /// schema version would. Unlike that node's sweep, it ignores the job states and does not skip a locked row.
+    /// </summary>
+    public static async Task OlderNodePurgeAsync(Guid workflowId)
+    {
+        await using var connection = await OpenAsync();
+        await using var purge = new OracleCommand(
+            """
+            BEGIN
+                DELETE FROM backwave.jobs WHERE workflow_id = :id;
+                DELETE FROM backwave.workflows WHERE workflow_id = :id;
+            END;
+            """,
+            connection) { BindByName = true };
+        purge.Parameters.Add(new OracleParameter("id", OracleDbType.Raw) { Size = 16, Value = workflowId.ToByteArray() });
+        await purge.ExecuteNonQueryAsync();
+    }
+
+    /// <summary>How many inbox rows the run has: 1 from its first signal inbox call until the sweep deletes it.</summary>
+    public static async Task<int> InboxRowsAsync(Guid runId)
+    {
+        await using var connection = await OpenAsync();
+        await using var count = new OracleCommand("SELECT COUNT(*) FROM backwave.agent_inboxes WHERE run_id = :runId", connection);
+        count.Parameters.Add(new OracleParameter("runId", OracleDbType.Raw) { Size = 16, Value = runId.ToByteArray() });
+        return Convert.ToInt32(await count.ExecuteScalarAsync());
     }
 
     /// <summary>

@@ -34,7 +34,7 @@ namespace BackWave.Oracle;
 /// });
 /// </code>
 /// </example>
-public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, IStoreFaultClassifier, IWakeUpHintSource
+public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobStore, IStoreFaultClassifier, IWakeUpHintSource
 {
     // The EFFECTIVE Job History Policy: the configured rung with the top one downgraded by the
     // Failure Detail env kill-switch. Resolved once - env is an input to the run.
@@ -152,7 +152,8 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
     public JobHistoryPolicy HistoryPolicy => _historyPolicy;
 
     /// <inheritdoc/>
-    public StoreBounds Bounds { get; } = RejectClaimBatchPastInListLimit(RejectTagBoundsWiderThanColumn(options.Bounds));
+    public StoreBounds Bounds { get; } =
+        RejectClaimBatchPastInListLimit(RejectTagBoundsWiderThanColumn(RejectGovernanceTextWiderThanColumn(options.Bounds)));
 
     // The job_tags key/value columns are VARCHAR2(256 CHAR) and the schema is BackWave's to version,
     // so on this adapter the tag bounds can only be tightened. A wider bound would pass the enqueue
@@ -167,6 +168,22 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
             throw new ArgumentException(
                 $"MaxTagKeyLength and MaxTagValueLength cannot exceed {TagColumnLength} on Oracle: the job_tags " +
                 $"key and value columns are VARCHAR2({TagColumnLength} CHAR). These bounds can only be tightened on this adapter.",
+                nameof(options));
+        }
+        return bounds;
+    }
+
+    // The governance text columns are VARCHAR2(1000 CHAR), so a wider MaxGovernanceTextLength would pass the
+    // store's guard and fail the insert with ORA-12899.
+    private const int GovernanceTextColumnLength = 1000;
+
+    private static StoreBounds RejectGovernanceTextWiderThanColumn(StoreBounds bounds)
+    {
+        if (bounds.MaxGovernanceTextLength > GovernanceTextColumnLength)
+        {
+            throw new ArgumentException(
+                $"MaxGovernanceTextLength cannot exceed {GovernanceTextColumnLength} on Oracle: the governance text columns " +
+                $"are VARCHAR2({GovernanceTextColumnLength} CHAR). This bound can only be tightened on this adapter.",
                 nameof(options));
         }
         return bounds;
@@ -228,11 +245,95 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
         OracleConnection connection, CancellationToken cancellationToken)
         => (OracleTransaction)await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
 
+    // The caller's connection and transaction, when the transaction is one this adapter can enlist in. An
+    // OracleTransaction that committed or rolled back has no connection, so this refuses it too.
+    private static (OracleConnection Connection, OracleTransaction Transaction) Enlist(
+        System.Data.Common.DbTransaction transaction)
+        => transaction is OracleTransaction { Connection: { } connection } oracleTransaction
+            ? (connection, oracleTransaction)
+            : throw new ArgumentException("The Oracle adapter enlists in OracleTransaction instances only.", nameof(transaction));
+
+    private async ValueTask<T> InWriteTransactionAsync<T>(
+        System.Data.Common.DbTransaction? transaction, string savepoint,
+        Func<OracleConnection, OracleTransaction, ValueTask<(T Result, bool Keep)>> write, CancellationToken cancellationToken,
+        Func<OracleConnection, OracleTransaction, ValueTask>? lockFirst = null)
+    {
+        await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
+        if (transaction is not null)
+        {
+            return await InSavepointAsync(transaction, savepoint, write, lockFirst).ConfigureAwait(false);
+        }
+
+        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        await using var ownTransaction = await BeginAsync(connection, cancellationToken).ConfigureAwait(false);
+        if (lockFirst is not null)
+        {
+            await lockFirst(connection, ownTransaction).ConfigureAwait(false);
+        }
+        var (result, keep) = await write(connection, ownTransaction).ConfigureAwait(false);
+        if (keep)
+        {
+            await ownTransaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            await ownTransaction.RollbackAsync(cancellationToken).ConfigureAwait(false);
+        }
+        return result;
+    }
+
+    // Oracle rolls back only the statement that failed, the victim of a deadlock (ORA-00060) included, so a caller
+    // that went on to commit would otherwise commit the statements before it. A rollback to the savepoint can hand
+    // the rows the write locked after it to another session. The lock that lockFirst takes comes before the
+    // savepoint, so the caller holds it to its commit.
+    private static async ValueTask<T> InSavepointAsync<T>(
+        System.Data.Common.DbTransaction transaction, string savepoint,
+        Func<OracleConnection, OracleTransaction, ValueTask<(T Result, bool Keep)>> write,
+        Func<OracleConnection, OracleTransaction, ValueTask>? lockFirst = null)
+    {
+        var (connection, callerTransaction) = Enlist(transaction);
+        if (lockFirst is not null)
+        {
+            await lockFirst(connection, callerTransaction).ConfigureAwait(false);
+        }
+        callerTransaction.Save(savepoint);
+        (T Result, bool Keep) written;
+        try
+        {
+            written = await write(connection, callerTransaction).ConfigureAwait(false);
+        }
+        catch (Exception failure)
+        {
+            try
+            {
+                callerTransaction.Rollback(savepoint);
+            }
+            // A write that lost its session cannot roll back either (ORA-01012). The transaction ended with the
+            // session, so the fault that ended it is the one the caller needs.
+            catch (OracleException) when (
+                failure is OracleException { Number: var number } && OracleFaultCodes.IsConnectivityFault(number))
+            {
+            }
+            throw;
+        }
+        if (!written.Keep)
+        {
+            callerTransaction.Rollback(savepoint);
+        }
+        return written.Result;
+    }
+
     // Test-only failpoint: a no-op in production (hook null), but a test arms OracleStoreOptions.FaultHook
     // to throw at a named point between the effects of a multi-effect operation, proving the surrounding
     // transaction makes them all-or-nothing.
     private Task FailpointAsync(string name, CancellationToken cancellationToken)
         => options.FaultHook?.Invoke(name, cancellationToken) ?? Task.CompletedTask;
+
+    private int ClampPage(int limit, string name)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1, name);
+        return Math.Min(limit, options.Bounds.MaxMonitorPageSize);
+    }
 
     // The effective jobs-table name for the db.collection.name span attribute, honoring a custom
     // SchemaName through the same rewrite choke point every query goes through (identity by default).
@@ -253,6 +354,9 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
     // ODP.NET raises ORA-00001 for a unique/primary-key violation - the dialect's duplicate arbiter,
     // used wherever an unlocked NOT EXISTS guard races a concurrent insert of the same key.
     private static bool IsDuplicate(OracleException exception) => exception.Number == 1;
+
+    // ORA-02291: the parent key of a foreign key is not there.
+    private static bool IsMissingParent(OracleException exception) => exception.Number == 2291;
 
     // ── §5.1 Enqueue ────────────────────────────────────────────────────────────
 
@@ -303,11 +407,7 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
         {
             // Transactional Enqueue: enlist in the caller's ADO.NET transaction. Their rollback means
             // the job never existed; their commit publishes it atomically.
-            if (transaction is not OracleTransaction { Connection: { } callerConnection } oracleTransaction)
-            {
-                throw new ArgumentException(
-                    "The Oracle adapter enlists in OracleTransaction instances only.", nameof(transaction));
-            }
+            var (callerConnection, oracleTransaction) = Enlist(transaction);
             return await EnqueueCoreAsync(callerConnection, oracleTransaction, job, now, cancellationToken)
                 .ConfigureAwait(false);
         }
@@ -1862,7 +1962,15 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
 
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         await using var transaction = await BeginAsync(connection, cancellationToken).ConfigureAwait(false);
+        var result = await CancelCoreAsync(connection, transaction, jobId, actor, now, cancellationToken).ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        return result;
+    }
 
+    private async ValueTask<CancelResult> CancelCoreAsync(
+        OracleConnection connection, OracleTransaction transaction, Guid jobId, string actor, DateTimeOffset now,
+        CancellationToken cancellationToken)
+    {
         int state, attempt;
         await using (var current = Cmd(
             "SELECT state, attempt FROM backwave.jobs WHERE job_id = :id FOR UPDATE", connection, transaction))
@@ -1895,7 +2003,6 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
                     .ConfigureAwait(false);
                 await AppendAuditAsync(connection, transaction, actor, OperatorAction.Cancel, jobId.ToString(), now, cancellationToken)
                     .ConfigureAwait(false);
-                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
                 return CancelResult.CancelledImmediately;
 
             case JobState.Leased:
@@ -1907,11 +2014,9 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
                 }
                 await AppendAuditAsync(connection, transaction, actor, OperatorAction.Cancel, jobId.ToString(), now, cancellationToken)
                     .ConfigureAwait(false);
-                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
                 return CancelResult.CancellationRequested;
 
             default:
-                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
                 return CancelResult.NotCancellable;
         }
     }
@@ -1963,11 +2068,7 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
         if (transaction is not null)
         {
             // Enlist in the caller's transaction: their rollback means the move never happened.
-            if (transaction is not OracleTransaction { Connection: { } callerConnection } oracleTransaction)
-            {
-                throw new ArgumentException(
-                    "The Oracle adapter enlists in OracleTransaction instances only.", nameof(transaction));
-            }
+            var (callerConnection, oracleTransaction) = Enlist(transaction);
             return await RescheduleCoreAsync(callerConnection, oracleTransaction, jobId, dueTime, actor, now, cancellationToken)
                 .ConfigureAwait(false);
         }
@@ -2994,11 +3095,7 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
 
         if (transaction is not null)
         {
-            if (transaction is not OracleTransaction { Connection: { } callerConnection } oracleTransaction)
-            {
-                throw new ArgumentException(
-                    "The Oracle adapter enlists in OracleTransaction instances only.", nameof(transaction));
-            }
+            var (callerConnection, oracleTransaction) = Enlist(transaction);
             return await EnqueueWorkflowCoreAsync(callerConnection, oracleTransaction, workflow, now, cancellationToken)
                 .ConfigureAwait(false);
         }
@@ -3572,42 +3669,188 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
         var purged = await command.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
 
-        // When a Workflow's last member is purged, drop its now-orphaned identity row (structural edges
-        // cascade via FK) so the tables never leak rows for Workflows with no surviving jobs. It runs after
-        // the job delete commits: an append holds its workflow row while it locks parent job rows, so one
-        // transaction that held deleted job rows while it waited on a workflow row could deadlock with it.
-        // An append holds FOR UPDATE on its workflow row until it commits, so SKIP LOCKED passes over a row
-        // an append is filling, and a later append waits for this one and then finds no row. The job check
-        // runs as its own statement after the lock, so its snapshot sees every append that committed before
-        // it. In one DELETE, the check reads as of the statement start and deletes a row an append just
-        // committed a job into. Each sweep takes at most MaxPurgeBatch rows, and later sweeps take the rest
-        // of a backlog.
-        await using var pruneTransaction = await BeginAsync(connection, cancellationToken).ConfigureAwait(false);
-        await using (var prune = Cmd(
+        await PruneEmptyWorkflowsAsync(connection, cancellationToken).ConfigureAwait(false);
+        return purged;
+    }
+
+    // When a Workflow's last member is purged, drop its now-orphaned identity row (structural edges
+    // cascade via FK) so the tables never leak rows for Workflows with no surviving jobs. It runs after
+    // the job delete commits: an append holds its workflow row while it locks parent job rows, so one
+    // transaction that held deleted job rows while it waited on a workflow row could deadlock with it.
+    // An append holds FOR UPDATE on its workflow row until it commits, so SKIP LOCKED passes over a row
+    // an append is filling, and a later append waits for this one and then finds no row. The job check
+    // runs as its own statement after the lock, so its snapshot sees every append that committed before
+    // it. In one DELETE, the check reads as of the statement start and deletes a row an append just
+    // committed a job into. Each sweep takes at most MaxPurgeBatch rows, and later sweeps take the rest
+    // of a backlog.
+    //
+    // An agent run's inbox row comes first, as in every inbox op. The sweep takes the inbox rows of the runs that
+    // have an empty workflow or no workflow at all, SKIP LOCKED, and then only a workflows row whose run's inbox
+    // row it took or whose run has none. A post holds its run's inbox row and never the workflows row, so this is
+    // what keeps the sweep from deleting a segment under an open post and waiting on the post's signal insert,
+    // which deadlocks once the post's transaction appends to the segment. The check under the lock repeats the
+    // inbox test: a run's first take commits its row before it locks it, so a row the lock statement missed is
+    // there by the check, or the post reads the segment after the check and finds no member. A run's taken dedupe
+    // keys go with the last workflow that holds its $run row or one of its signals, and the inbox rows the sweep
+    // took whose run has no workflow left go last.
+    //
+    // A node on an older schema version deletes an empty segment and leaves its run budgets and reservations. So the
+    // sweep also purges them for each segment whose workflows row is gone and that still holds a run budget or a
+    // closed reservation, and charges a Reserved one of it at its bound as the reclaim would. A segment with only
+    // Reserved ones waits for the reclaim. A job outside any workflow reserves under its own id, which has no
+    // workflows row, so its budgets and reservations stay while the job does.
+    private async Task PruneEmptyWorkflowsAsync(OracleConnection connection, CancellationToken cancellationToken)
+    {
+        await using var transaction = await BeginAsync(connection, cancellationToken).ConfigureAwait(false);
+        var inboxes = new List<Guid>();
+        await using (var lockInboxes = Cmd(
             """
-            DECLARE
-                TYPE workflow_ids IS TABLE OF RAW(16);
-                candidates workflow_ids;
-            BEGIN
-                SELECT w.workflow_id BULK COLLECT INTO candidates FROM backwave.workflows w
-                WHERE NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id)
-                  AND ROWNUM <= :max
-                FOR UPDATE SKIP LOCKED;
-                FORALL i IN 1 .. candidates.COUNT
-                    DELETE FROM backwave.workflows w
-                    WHERE w.workflow_id = candidates(i)
-                      AND NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id);
-            END;
+            SELECT i.run_id FROM backwave.agent_inboxes i
+            WHERE i.run_id IN (
+                SELECT run_id FROM (
+                    SELECT c.run_id FROM backwave.agent_inboxes c
+                    WHERE EXISTS (SELECT 1 FROM backwave.workflows w
+                                  WHERE w.workflow_id = c.run_id
+                                    AND NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id))
+                       OR EXISTS (SELECT 1 FROM backwave.agent_run_attributes a
+                                  WHERE a.run_id = c.run_id
+                                    AND NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = a.workflow_id))
+                       OR NOT EXISTS (SELECT 1 FROM backwave.workflows w WHERE w.workflow_id = c.run_id)
+                          AND NOT EXISTS (SELECT 1 FROM backwave.agent_run_attributes a WHERE a.run_id = c.run_id))
+                WHERE ROWNUM <= :max)
+            FOR UPDATE SKIP LOCKED
             """,
-            connection, pruneTransaction))
+            connection, transaction))
         {
-            prune.Parameters.Add(Int("max", options.Bounds.MaxPurgeBatch));
+            // One IN list holds them all, so every later statement names the taken rows in one list.
+            lockInboxes.Parameters.Add(Int("max", Math.Min(options.Bounds.MaxPurgeBatch, MaxInListIds)));
+            await using var reader = (OracleDataReader)await lockInboxes.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                inboxes.Add(ReadGuid(reader, 0));
+            }
+        }
+        var taken = inboxes.Count == 0 ? "NULL" : ParameterList("run", inboxes.Count);
+
+        var candidates = new List<Guid>();
+        await using (var lockEmpty = Cmd(
+            $"""
+            SELECT w.workflow_id FROM backwave.workflows w
+            WHERE w.workflow_id IN (
+                SELECT workflow_id FROM (
+                    SELECT c.workflow_id, {RunOf("c.workflow_id")} AS run_id FROM backwave.workflows c
+                    WHERE NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = c.workflow_id)) r
+                WHERE (r.run_id IN ({taken}) OR NOT EXISTS (SELECT 1 FROM backwave.agent_inboxes i WHERE i.run_id = r.run_id))
+                  AND ROWNUM <= :max)
+              AND NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id)
+            FOR UPDATE SKIP LOCKED
+            """,
+            connection, transaction))
+        {
+            AddIdList(lockEmpty, "run", inboxes);
+            lockEmpty.Parameters.Add(Int("max", options.Bounds.MaxPurgeBatch));
+            await using var reader = (OracleDataReader)await lockEmpty.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                candidates.Add(ReadGuid(reader, 0));
+            }
+        }
+
+        var empty = new List<Guid>();
+        foreach (var slice in candidates.Chunk(MaxInListIds))
+        {
+            await using var check = Cmd(
+                $"""
+                SELECT r.workflow_id FROM (
+                    SELECT w.workflow_id, {RunOf("w.workflow_id")} AS run_id FROM backwave.workflows w
+                    WHERE w.workflow_id IN ({ParameterList("w", slice.Length)})
+                      AND NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id)) r
+                WHERE r.run_id IN ({taken}) OR NOT EXISTS (SELECT 1 FROM backwave.agent_inboxes i WHERE i.run_id = r.run_id)
+                """,
+                connection, transaction);
+            AddIdList(check, "w", slice);
+            AddIdList(check, "run", inboxes);
+            await using var reader = (OracleDataReader)await check.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                empty.Add(ReadGuid(reader, 0));
+            }
+        }
+
+        var orphaned = new List<Guid>();
+        await using (var findOrphaned = Cmd(
+            """
+            SELECT workflow_id FROM (
+                SELECT b.workflow_id FROM backwave.agent_budgets b
+                WHERE b.workflow_id IS NOT NULL
+                  AND NOT EXISTS (SELECT 1 FROM backwave.workflows w WHERE w.workflow_id = b.workflow_id)
+                  AND NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.job_id = b.workflow_id)
+                UNION
+                SELECT r.workflow_id FROM backwave.agent_budget_reservations r
+                WHERE r.reservation_state <> 0
+                  AND NOT EXISTS (SELECT 1 FROM backwave.workflows w WHERE w.workflow_id = r.workflow_id)
+                  AND NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.job_id = r.workflow_id))
+            WHERE ROWNUM <= :max
+            """,
+            connection, transaction))
+        {
+            findOrphaned.Parameters.Add(Int("max", options.Bounds.MaxPurgeBatch));
+            await using var reader = (OracleDataReader)await findOrphaned.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                orphaned.Add(ReadGuid(reader, 0));
+            }
+        }
+        if (empty.Count + orphaned.Count > 0)
+        {
+            await PurgeSegmentBudgetsAsync(connection, transaction, [.. empty, .. orphaned], cancellationToken).ConfigureAwait(false);
+        }
+
+        foreach (var slice in empty.Chunk(MaxInListIds))
+        {
+            // The taken keys are checked before the workflows rows go, against the rows of every other workflow.
+            var ids = ParameterList("w", slice.Length);
+            await using var prune = Cmd(
+                $"""
+                BEGIN
+                    DELETE FROM backwave.agent_taken_keys t
+                    WHERE t.run_id IN (
+                            SELECT a.run_id FROM backwave.agent_run_attributes a WHERE a.workflow_id IN ({ids}) AND a.run_id IS NOT NULL
+                            UNION
+                            SELECT s.run_id FROM backwave.agent_signals s WHERE s.workflow_id IN ({ids}))
+                      AND NOT EXISTS (SELECT 1 FROM backwave.agent_run_attributes a
+                                      WHERE a.run_id = t.run_id AND a.workflow_id NOT IN ({ids}))
+                      AND NOT EXISTS (SELECT 1 FROM backwave.agent_signals s WHERE s.run_id = t.run_id AND s.workflow_id NOT IN ({ids}));
+                    DELETE FROM backwave.workflows WHERE workflow_id IN ({ids});
+                END;
+                """,
+                connection, transaction);
+            AddIdList(prune, "w", slice);
             await prune.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
         }
-        await FailpointAsync("workflow-prune", cancellationToken).ConfigureAwait(false);
-        await pruneTransaction.CommitAsync(cancellationToken).ConfigureAwait(false);
 
-        return purged;
+        if (inboxes.Count > 0)
+        {
+            await using var dropInboxes = Cmd(
+                $"""
+                BEGIN
+                    DELETE FROM backwave.agent_taken_keys t
+                    WHERE t.run_id IN ({taken})
+                      AND NOT EXISTS (SELECT 1 FROM backwave.workflows w WHERE w.workflow_id = t.run_id)
+                      AND NOT EXISTS (SELECT 1 FROM backwave.agent_run_attributes a WHERE a.run_id = t.run_id)
+                      AND NOT EXISTS (SELECT 1 FROM backwave.agent_signals s WHERE s.run_id = t.run_id);
+                    DELETE FROM backwave.agent_inboxes i
+                    WHERE i.run_id IN ({taken})
+                      AND NOT EXISTS (SELECT 1 FROM backwave.workflows w WHERE w.workflow_id = i.run_id)
+                      AND NOT EXISTS (SELECT 1 FROM backwave.agent_run_attributes a WHERE a.run_id = i.run_id);
+                END;
+                """,
+                connection, transaction);
+            AddIdList(dropInboxes, "run", inboxes);
+            await dropInboxes.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
+        }
+        await FailpointAsync("workflow-prune", cancellationToken).ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
     }
     // ── §5.13 Observer-delivery capability ────────────────────────────────────────
     //
@@ -3901,7 +4144,7 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
         OracleConnection connection, OracleTransaction transaction, string observerId, long cursor,
         int[] states, string? wireName, string? queue, DateTimeOffset now, CancellationToken cancellationToken)
     {
-        if (await AdvanceCommitHorizonAsync(connection, transaction, cancellationToken).ConfigureAwait(false)
+        if (await AdvanceCommitHorizonAsync(connection, transaction, ObserverLogHorizon, cancellationToken).ConfigureAwait(false)
             is not { } horizon)
         {
             return;
@@ -4010,18 +4253,16 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
         }
     }
 
-    private async Task<long?> AdvanceCommitHorizonAsync(
-        OracleConnection connection, OracleTransaction transaction, CancellationToken cancellationToken)
+    private static readonly CommitHorizonLog ObserverLogHorizon = new(
+        "observer_log_horizon", "SELECT COALESCE(MAX(position), 0) FROM backwave.job_transitions", "observer_log_epoch_free");
+
+    // A commit horizon: its one row, the query that reads the highest visible position of the log it covers,
+    // and the function that probes an epoch's registration locks.
+    private sealed record CommitHorizonLog(string Row, string MaxPosition, string EpochFree)
     {
         // Each statement reads its own snapshot, so P is fixed before a probe runs.
-        var epoch = OutLong("epoch");
-        var candidate = OutLong("candidate");
-        var horizon = OutLong("horizon");
-        var maxPosition = OutLong("max_position");
-        var previousFree = OutLong("previous_free");
-        var currentFree = OutLong("current_free");
-        await using (var step = Cmd(
-            """
+        public string Step { get; } =
+            $"""
             DECLARE
                 locked_epoch     NUMBER;
                 locked_candidate NUMBER;
@@ -4029,7 +4270,7 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
             BEGIN
                 BEGIN
                     SELECT epoch, candidate_pos, horizon_pos INTO locked_epoch, locked_candidate, locked_horizon
-                    FROM backwave.observer_log_horizon
+                    FROM backwave.{Row}
                     WHERE id = 1
                     FOR UPDATE SKIP LOCKED;
                 EXCEPTION
@@ -4038,17 +4279,31 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
                 END;
                 :epoch := locked_epoch;
                 IF locked_epoch IS NULL THEN
-                    SELECT MAX(horizon_pos) INTO :horizon FROM backwave.observer_log_horizon WHERE id = 1;
+                    SELECT MAX(horizon_pos) INTO :horizon FROM backwave.{Row} WHERE id = 1;
                 ELSE
                     :candidate := locked_candidate;
                     :horizon := locked_horizon;
-                    SELECT COALESCE(MAX(position), 0) INTO :max_position FROM backwave.job_transitions;
-                    :previous_free := backwave.observer_log_epoch_free(1 - locked_epoch);
-                    :current_free := backwave.observer_log_epoch_free(locked_epoch);
+                    SELECT ({MaxPosition}) INTO :max_position FROM dual;
+                    :previous_free := backwave.{EpochFree}(1 - locked_epoch);
+                    :current_free := backwave.{EpochFree}(locked_epoch);
                 END IF;
             END;
-            """,
-            connection, transaction))
+            """;
+
+        public string Write { get; } =
+            $"UPDATE backwave.{Row} SET epoch = :epoch, candidate_pos = :candidate, horizon_pos = :horizon WHERE id = 1";
+    }
+
+    private async Task<long?> AdvanceCommitHorizonAsync(
+        OracleConnection connection, OracleTransaction transaction, CommitHorizonLog log, CancellationToken cancellationToken)
+    {
+        var epoch = OutLong("epoch");
+        var candidate = OutLong("candidate");
+        var horizon = OutLong("horizon");
+        var maxPosition = OutLong("max_position");
+        var previousFree = OutLong("previous_free");
+        var currentFree = OutLong("current_free");
+        await using (var step = Cmd(log.Step, connection, transaction))
         {
             step.Parameters.AddRange(new[] { epoch, candidate, horizon, maxPosition, previousFree, currentFree });
             await step.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
@@ -4062,7 +4317,7 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
             }
             Invariant.Degrade(
                 _logger, InvariantTrigger.GuaranteedRowAbsent,
-                "The Commit Horizon row is missing; the schema migration seeds it and nothing deletes it.");
+                $"The commit horizon row of {log.Row} is missing; the schema migration seeds it and nothing deletes it.");
             return null;
         }
 
@@ -4070,19 +4325,13 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
         var next = state.Advance(OutValue(maxPosition)!.Value, OutValue(previousFree) == 1, OutValue(currentFree) == 1);
         if (next != state)
         {
-            await using var write = Cmd(
-                "UPDATE backwave.observer_log_horizon " +
-                "SET epoch = :epoch, candidate_pos = :candidate, horizon_pos = :horizon WHERE id = 1",
-                connection, transaction);
+            await using var write = Cmd(log.Write, connection, transaction);
             write.Parameters.Add(Int("epoch", next.Epoch));
             write.Parameters.Add(LongN("candidate", next.Candidate));
             write.Parameters.Add(Long("horizon", next.Horizon));
             await write.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
         }
         return next.Horizon;
-
-        static long? OutValue(OracleParameter parameter)
-            => parameter.Value is OracleDecimal { IsNull: false } value ? value.ToInt64() : null;
     }
 
     /// <summary>Renders a JobState int list as a SQL IN body; an empty subscription matches nothing.</summary>
@@ -4498,7 +4747,18 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
 
     private static string DecodeTag(string value) => value == "\u0001" ? string.Empty : value;
 
+    // A nullable text: null stays null, and "" takes the CHR(1) encoding of a tag, so the two stay apart on
+    // read-back.
+    private static string? EncodeText(string? value) => value is null ? null : EncodeTag(value);
+
     private const int MaxInListIds = 1_000; // ORA-01795: maximum number of expressions in a list.
+
+    // An insert-or-lock loop goes round again when another transaction inserts the row first. Under SERIALIZABLE a
+    // row that committed after the snapshot is invisible to the SELECT and still fails the INSERT, so each loop gives
+    // up after a few tries instead of spinning while it holds its locks.
+    private const int InsertOrLockTries = 5;
+    private const string InsertOrLockExhausted =
+        "RAISE_APPLICATION_ERROR(-20017, 'A row that this call creates or locks cannot be locked. The call needs a READ COMMITTED transaction.');";
 
     // ":p0, :p1, ..." - ODP.NET has no array parameters; AddIdList rejects a list past MaxInListIds.
     private static string ParameterList(string prefix, int count)
@@ -4721,6 +4981,48 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
     private static OracleParameter BlobArray(string name, IReadOnlyList<ReadOnlyMemory<byte>> values)
         => new(name, OracleDbType.Blob) { Value = values.Select(value => value.ToArray()).ToArray() };
 
+    // PL/SQL index-by tables, so one block can lock rows one statement at a time in the order of the array.
+    private static OracleParameter RawTable(string name, IReadOnlyList<Guid> values) => new(name, OracleDbType.Raw)
+    {
+        CollectionType = OracleCollectionType.PLSQLAssociativeArray,
+        Value = values.Select(value => value.ToByteArray()).ToArray(),
+        Size = values.Count,
+        ArrayBindSize = [.. values.Select(_ => 16)],
+    };
+
+    private static OracleParameter StrTable(string name, IReadOnlyList<string> values, int maxLength) => new(name, OracleDbType.Varchar2)
+    {
+        CollectionType = OracleCollectionType.PLSQLAssociativeArray,
+        Value = values.ToArray(),
+        Size = values.Count,
+        ArrayBindSize = [.. values.Select(_ => maxLength)],
+    };
+
+    private static OracleParameter IntTable(string name, IReadOnlyList<int> values) => new(name, OracleDbType.Int32)
+    {
+        CollectionType = OracleCollectionType.PLSQLAssociativeArray,
+        Value = values.ToArray(),
+        Size = values.Count,
+    };
+
+    // Index-by tables whose elements may be null: a null element is bound as NULL.
+    private static OracleParameter LongNTable(string name, IReadOnlyList<long?> values) => new(name, OracleDbType.Int64)
+    {
+        CollectionType = OracleCollectionType.PLSQLAssociativeArray,
+        Value = values.Select(value => (object?)value ?? DBNull.Value).ToArray(),
+        Size = values.Count,
+        ArrayBindStatus = [.. values.Select(value => value is null ? OracleParameterStatus.NullInsert : OracleParameterStatus.Success)],
+    };
+
+    private static OracleParameter RawNTable(string name, IReadOnlyList<Guid?> values) => new(name, OracleDbType.Raw)
+    {
+        CollectionType = OracleCollectionType.PLSQLAssociativeArray,
+        Value = values.Select(value => (object?)value?.ToByteArray() ?? DBNull.Value).ToArray(),
+        Size = values.Count,
+        ArrayBindSize = [.. values.Select(_ => 16)],
+        ArrayBindStatus = [.. values.Select(value => value is null ? OracleParameterStatus.NullInsert : OracleParameterStatus.Success)],
+    };
+
     private static OracleParameter Int(string name, int value)
         => new(name, OracleDbType.Int32) { Value = value };
 
@@ -4737,6 +5039,10 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
     private static OracleParameter OutLong(string name)
         => new(name, OracleDbType.Int64) { Direction = ParameterDirection.Output };
 
+    // The value an OUT bind came back with, or null when the statement left it NULL.
+    private static long? OutValue(OracleParameter parameter)
+        => parameter.Value is OracleDecimal { IsNull: false } value ? value.ToInt64() : null;
+
     private static OracleParameter Tstz(string name, DateTimeOffset value)
         => new(name, OracleDbType.TimeStampTZ) { Value = ToTstz(value) };
 
@@ -4747,6 +5053,9 @@ public sealed class OracleJobStore(OracleStoreOptions options) : IJobStore, ISto
     // constructor rejects a UTC-kind DateTime, and DateTimeOffset.DateTime is always Unspecified.
     private static OracleTimeStampTZ ToTstz(DateTimeOffset value)
         => new(value.ToUniversalTime().DateTime, "+00:00");
+
+    // An Agents instant, stored as UTC ticks.
+    private static DateTimeOffset Instant(long utcTicks) => new(utcTicks, TimeSpan.Zero);
 
     private static Guid ReadGuid(OracleDataReader reader, int ordinal)
         => new(reader.GetOracleBinary(ordinal).Value);

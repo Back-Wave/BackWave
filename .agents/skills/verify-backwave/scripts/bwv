@@ -32,8 +32,8 @@ EVIDENCE_ROOT="$ROOT/.verify-evidence"
 PROJECT="$ROOT/samples/BackWave.Sample.Api/BackWave.Sample.Api.csproj"
 BUILD_OUT="$ROOT/samples/BackWave.Sample.Api/bin/Debug/net10.0"
 DLL="BackWave.Sample.Api.dll"
-PG_IMAGE="postgres:17-alpine"
-ORA_IMAGE="gvenzl/oracle-free:23-slim"
+PG_IMAGE="public.ecr.aws/docker/library/postgres:17-alpine"
+ORA_IMAGE="ghcr.io/gvenzl/oracle-free:23-slim"
 STATES=(Scheduled AwaitingParent Leased Succeeded Cancelled DeadLettered Quarantined)
 
 log()  { printf "\033[1;34mbwv:\033[0m %s\n" "$*" >&2; }
