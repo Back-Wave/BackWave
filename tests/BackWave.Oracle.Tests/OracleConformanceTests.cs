@@ -29,7 +29,8 @@ public sealed class OracleConformanceTests(ITestOutputHelper output) : Conforman
         | ConformanceCapabilities.RunIndex
         | ConformanceCapabilities.SignalInbox
         | ConformanceCapabilities.GovernanceAudit
-        | ConformanceCapabilities.AgentControls;
+        | ConformanceCapabilities.AgentControls
+        | ConformanceCapabilities.Budgets;
 
     protected override async ValueTask<IJobStore> CreateStoreAsync(JobHistoryPolicy historyPolicy)
         => await OracleTestDatabase.CreateFreshStoreAsync(historyPolicy);

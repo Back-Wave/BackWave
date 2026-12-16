@@ -598,6 +598,75 @@ public sealed partial class OracleJobStore : IBudgetStore
         return rows;
     }
 
+    // The sweep's part of the segments it locked and found empty, before their workflows rows go. It locks, in
+    // ascending key order, their run-scoped budget rows and the budget rows of their Reserved reservations, then
+    // their reservation rows, and charges each reservation still Reserved at its bound, as the reclaim does, so a
+    // shared budget keeps what a dead attempt may have spent. Then it deletes the run-scoped budget rows, the lines,
+    // and the reservations. Every key of every segment is locked before any reservation row, so a batch larger than
+    // one IN list keeps the one key order.
+    private async Task PurgeSegmentBudgetsAsync(
+        OracleConnection connection, OracleTransaction transaction, IReadOnlyList<Guid> segments, CancellationToken cancellationToken)
+    {
+        var keys = new SortedSet<string>(StringComparer.Ordinal);
+        foreach (var slice in segments.Chunk(MaxInListIds))
+        {
+            var ids = ParameterList("w", slice.Length);
+            await using var read = Cmd(
+                $"""
+                SELECT budget_key FROM backwave.agent_budgets WHERE workflow_id IN ({ids})
+                UNION
+                SELECT l.budget_key FROM backwave.agent_budget_reservation_lines l
+                JOIN backwave.agent_budget_reservations r ON r.reservation_id = l.reservation_id
+                WHERE r.workflow_id IN ({ids}) AND r.reservation_state = 0
+                """,
+                connection, transaction);
+            AddIdList(read, "w", slice);
+            await using var reader = (OracleDataReader)await read.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                keys.Add(reader.GetString(0));
+            }
+        }
+        if (keys.Count > 0)
+        {
+            await using var lockKeys = Cmd($"BEGIN {LockBudgetRows} END;", connection, transaction);
+            AddBudgetKeys(lockKeys, [.. keys]);
+            await lockKeys.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
+        }
+        foreach (var slice in segments.Chunk(MaxInListIds))
+        {
+            var ids = ParameterList("w", slice.Length);
+            await using var purge = Cmd(
+                $"""
+                BEGIN
+                    FOR reservation IN (
+                        SELECT 1 FROM backwave.agent_budget_reservations WHERE workflow_id IN ({ids}) FOR UPDATE) LOOP
+                        NULL;
+                    END LOOP;
+                    UPDATE backwave.agent_budgets b
+                    SET consumed = LEAST(
+                        b.consumed + (SELECT NVL(SUM(r.bound), 0)
+                                      FROM backwave.agent_budget_reservation_lines l
+                                      JOIN backwave.agent_budget_reservations r ON r.reservation_id = l.reservation_id
+                                      WHERE l.budget_key = b.budget_key AND r.workflow_id IN ({ids}) AND r.reservation_state = 0),
+                        9223372036854775807)
+                    WHERE b.consumed <> 9223372036854775807
+                      AND b.budget_key IN (
+                          SELECT l.budget_key FROM backwave.agent_budget_reservation_lines l
+                          JOIN backwave.agent_budget_reservations r ON r.reservation_id = l.reservation_id
+                          WHERE r.workflow_id IN ({ids}) AND r.reservation_state = 0 AND r.bound > 0);
+                    DELETE FROM backwave.agent_budgets WHERE workflow_id IN ({ids});
+                    DELETE FROM backwave.agent_budget_reservation_lines
+                    WHERE reservation_id IN (SELECT reservation_id FROM backwave.agent_budget_reservations WHERE workflow_id IN ({ids}));
+                    DELETE FROM backwave.agent_budget_reservations WHERE workflow_id IN ({ids});
+                END;
+                """,
+                connection, transaction);
+            AddIdList(purge, "w", slice);
+            await purge.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
+        }
+    }
+
     // Runs one budget write in the caller's transaction or in one of its own. A refusal or an argument error can come
     // after a write, such as a budget a reserve created or the decision it recorded, so it takes the write back: a
     // rollback of its own transaction, or of a savepoint in the caller's, which also releases the locks it took.

@@ -6,9 +6,9 @@ namespace BackWave.Oracle.Tests;
 /// <summary>
 /// The Oracle budgets beyond the Conformance clauses, against writers on other connections: a reserve reads what is
 /// reserved under the budget's lock, reservations on many connections keep every Hard limit without a deadlock, and
-/// the reclaim reads a reservation's state again under the locks, so a settle that closed it first is charged once.
-/// Oracle has no shared row lock, so the dispatch transaction holds the slot's job row FOR UPDATE to its commit, and
-/// takes the control epoch before the segment row; the races below fail without each lock.
+/// the sweep and the reclaim read a reservation's state again under the locks, so a settle that closed it first is
+/// charged once. Oracle has no shared row lock, so the dispatch transaction holds its segment row and the slot's job
+/// row FOR UPDATE to its commit, and takes the control epoch before the segment row.
 /// </summary>
 [Collection("oracle")]
 public sealed class OracleBudgetTests
@@ -112,6 +112,67 @@ public sealed class OracleBudgetTests
         Assert.Equal(commit ? 0 : 1, await reclaim.WaitAsync(NoWait));
         var row = Assert.Single(await store.GetBudgetsAsync([budget.BudgetKey]));
         Assert.Equal((commit ? 4L : 10L, 0L), (row.Consumed, row.Reserved));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task TheSweep_WaitsForAnOpenSettleOfItsSegment_AndChargesTheReservationOnce(bool commit)
+    {
+        var store = await OracleTestDatabase.CreateFreshStoreAsync();
+        var run = Guid.NewGuid();
+        var slot = await LeaseRunSlotAsync(store, run);
+        var (runBudget, shared) = (Hard($"run:{run:N}", limit: 50, workflowId: run), Hard("sweep-shared", limit: 100));
+        var reservation = Reservation(slot, 10, runBudget, shared);
+        Assert.IsType<BudgetReserveResult.Reserved>(await store.ReserveAsync(reservation, T0));
+        Assert.Equal(OutcomeResult.Applied, await store.ReportOutcomeAsync(slot.JobId, "w1", slot.Attempt, new JobOutcome.Success(), T0));
+        await using var connection = await OpenAsync();
+        await using var transaction = (OracleTransaction)await connection.BeginTransactionAsync();
+        Assert.Equal(BudgetCloseResult.Closed, await store.SettleAsync(reservation.ReservationId, 4, transaction));
+
+        var purge = Task.Run(async () => await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0.AddDays(1), 500));
+        await OracleLockWaits.UntilBlockedByAsync(connection, purge);
+        await (commit ? transaction.CommitAsync() : transaction.RollbackAsync());
+
+        Assert.Equal(1, await purge.WaitAsync(NoWait));
+        Assert.Null(await store.GetWorkflowAsync(run));
+        var row = Assert.Single(await store.GetBudgetsAsync([runBudget.BudgetKey, shared.BudgetKey]));
+        Assert.Equal((shared.BudgetKey, commit ? 4L : 10L, 0L), (row.BudgetKey, row.Consumed, row.Reserved));
+        Assert.Equal(BudgetCloseResult.NotFound, await store.SettleAsync(reservation.ReservationId, 1));
+    }
+
+    // An open reserve holds its segment's workflows row, so the sweep skips the segment and never reaches the
+    // budget rows the reserve holds. The slot here is a job outside the segment, so the segment drains while the
+    // reserve is open. After the commit the next sweep deletes the segment and charges the reservation at its bound,
+    // once.
+    [Fact]
+    public async Task TheSweep_SkipsASegmentUnderAnOpenReserve_WithoutWaiting_AndChargesItsReservationOnceAfterTheCommit()
+    {
+        var store = await OracleTestDatabase.CreateFreshStoreAsync();
+        var segment = Guid.NewGuid();
+        var member = await LeaseRunSlotAsync(store, segment);
+        var (runBudget, shared) = (Hard($"run:{segment:N}", limit: 50, workflowId: segment), Hard("open-shared", limit: 100));
+        foreach (var budget in new[] { runBudget, shared })
+        {
+            Assert.Equal(BudgetSetResult.Created, await store.SetBudgetAsync(budget, null, T0));
+        }
+        Assert.Equal(OutcomeResult.Applied, await store.ReportOutcomeAsync(member.JobId, "w1", member.Attempt, new JobOutcome.Success(), T0));
+        var reservation = Reservation(await LeaseSlotAsync(store), 10, runBudget, shared) with { WorkflowId = segment };
+        await using var connection = await OpenAsync();
+        await using var transaction = (OracleTransaction)await connection.BeginTransactionAsync();
+        Assert.IsType<BudgetReserveResult.Reserved>(await store.ReserveAsync(reservation, T0, transaction));
+
+        Assert.Equal(1, await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0.AddDays(1), 10).AsTask().WaitAsync(NoWait));
+        Assert.NotNull(await store.GetWorkflowAsync(segment));
+        await transaction.CommitAsync();
+
+        Assert.Equal(0, await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0.AddDays(1), 10));
+        Assert.Null(await store.GetWorkflowAsync(segment));
+        Assert.Equal(0, await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0.AddDays(1), 10));
+        Assert.Equal(0, await store.ReclaimAsync(T0 + Lease, 32));
+        var row = Assert.Single(await store.GetBudgetsAsync([runBudget.BudgetKey, shared.BudgetKey]));
+        Assert.Equal((shared.BudgetKey, 10L, 0L), (row.BudgetKey, row.Consumed, row.Reserved));
+        Assert.Equal(BudgetCloseResult.NotFound, await store.SettleAsync(reservation.ReservationId, 1));
     }
 
     // The attempt-live read of a reserve holds to its commit, so an attempt that ends while a reserve is open ends

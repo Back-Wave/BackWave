@@ -3602,6 +3602,10 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
     // there by the check, or the post reads the segment after the check and finds no member. A run's taken dedupe
     // keys go with the last workflow that holds its $run row or one of its signals, and the inbox rows the sweep
     // took whose run has no workflow left go last.
+    //
+    // A node on an older schema version deletes an empty segment and leaves its run budgets and reservations. So the
+    // sweep also purges them for each segment whose workflows row is gone and that still holds a run budget or a
+    // closed reservation; a Reserved one waits for the reclaim to close it.
     private async Task PruneEmptyWorkflowsAsync(OracleConnection connection, CancellationToken cancellationToken)
     {
         await using var transaction = await BeginAsync(connection, cancellationToken).ConfigureAwait(false);
@@ -3680,8 +3684,32 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
             }
         }
 
-        // The run-scoped budgets and reservations of each empty segment go here, under the locks above and before
-        // the workflows rows: budget rows in key order, then their reservations.
+        var orphaned = new List<Guid>();
+        await using (var findOrphaned = Cmd(
+            """
+            SELECT workflow_id FROM (
+                SELECT b.workflow_id FROM backwave.agent_budgets b
+                WHERE b.workflow_id IS NOT NULL
+                  AND NOT EXISTS (SELECT 1 FROM backwave.workflows w WHERE w.workflow_id = b.workflow_id)
+                UNION
+                SELECT r.workflow_id FROM backwave.agent_budget_reservations r
+                WHERE r.reservation_state <> 0
+                  AND NOT EXISTS (SELECT 1 FROM backwave.workflows w WHERE w.workflow_id = r.workflow_id))
+            WHERE ROWNUM <= :max
+            """,
+            connection, transaction))
+        {
+            findOrphaned.Parameters.Add(Int("max", options.Bounds.MaxPurgeBatch));
+            await using var reader = (OracleDataReader)await findOrphaned.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                orphaned.Add(ReadGuid(reader, 0));
+            }
+        }
+        if (empty.Count + orphaned.Count > 0)
+        {
+            await PurgeSegmentBudgetsAsync(connection, transaction, [.. empty, .. orphaned], cancellationToken).ConfigureAwait(false);
+        }
 
         foreach (var slice in empty.Chunk(MaxInListIds))
         {
