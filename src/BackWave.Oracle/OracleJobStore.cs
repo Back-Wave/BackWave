@@ -4015,7 +4015,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         OracleConnection connection, OracleTransaction transaction, string observerId, long cursor,
         int[] states, string? wireName, string? queue, DateTimeOffset now, CancellationToken cancellationToken)
     {
-        if (await AdvanceCommitHorizonAsync(connection, transaction, cancellationToken).ConfigureAwait(false)
+        if (await AdvanceCommitHorizonAsync(connection, transaction, ObserverLogHorizon, cancellationToken).ConfigureAwait(false)
             is not { } horizon)
         {
             return;
@@ -4124,18 +4124,16 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         }
     }
 
-    private async Task<long?> AdvanceCommitHorizonAsync(
-        OracleConnection connection, OracleTransaction transaction, CancellationToken cancellationToken)
+    private static readonly CommitHorizonLog ObserverLogHorizon = new(
+        "observer_log_horizon", "SELECT COALESCE(MAX(position), 0) FROM backwave.job_transitions", "observer_log_epoch_free");
+
+    // A commit horizon: its one row, the query that reads the highest visible position of the log it covers,
+    // and the function that probes an epoch's registration locks.
+    private sealed record CommitHorizonLog(string Row, string MaxPosition, string EpochFree)
     {
         // Each statement reads its own snapshot, so P is fixed before a probe runs.
-        var epoch = OutLong("epoch");
-        var candidate = OutLong("candidate");
-        var horizon = OutLong("horizon");
-        var maxPosition = OutLong("max_position");
-        var previousFree = OutLong("previous_free");
-        var currentFree = OutLong("current_free");
-        await using (var step = Cmd(
-            """
+        public string Step { get; } =
+            $"""
             DECLARE
                 locked_epoch     NUMBER;
                 locked_candidate NUMBER;
@@ -4143,7 +4141,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
             BEGIN
                 BEGIN
                     SELECT epoch, candidate_pos, horizon_pos INTO locked_epoch, locked_candidate, locked_horizon
-                    FROM backwave.observer_log_horizon
+                    FROM backwave.{Row}
                     WHERE id = 1
                     FOR UPDATE SKIP LOCKED;
                 EXCEPTION
@@ -4152,17 +4150,31 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
                 END;
                 :epoch := locked_epoch;
                 IF locked_epoch IS NULL THEN
-                    SELECT MAX(horizon_pos) INTO :horizon FROM backwave.observer_log_horizon WHERE id = 1;
+                    SELECT MAX(horizon_pos) INTO :horizon FROM backwave.{Row} WHERE id = 1;
                 ELSE
                     :candidate := locked_candidate;
                     :horizon := locked_horizon;
-                    SELECT COALESCE(MAX(position), 0) INTO :max_position FROM backwave.job_transitions;
-                    :previous_free := backwave.observer_log_epoch_free(1 - locked_epoch);
-                    :current_free := backwave.observer_log_epoch_free(locked_epoch);
+                    SELECT ({MaxPosition}) INTO :max_position FROM dual;
+                    :previous_free := backwave.{EpochFree}(1 - locked_epoch);
+                    :current_free := backwave.{EpochFree}(locked_epoch);
                 END IF;
             END;
-            """,
-            connection, transaction))
+            """;
+
+        public string Write { get; } =
+            $"UPDATE backwave.{Row} SET epoch = :epoch, candidate_pos = :candidate, horizon_pos = :horizon WHERE id = 1";
+    }
+
+    private async Task<long?> AdvanceCommitHorizonAsync(
+        OracleConnection connection, OracleTransaction transaction, CommitHorizonLog log, CancellationToken cancellationToken)
+    {
+        var epoch = OutLong("epoch");
+        var candidate = OutLong("candidate");
+        var horizon = OutLong("horizon");
+        var maxPosition = OutLong("max_position");
+        var previousFree = OutLong("previous_free");
+        var currentFree = OutLong("current_free");
+        await using (var step = Cmd(log.Step, connection, transaction))
         {
             step.Parameters.AddRange(new[] { epoch, candidate, horizon, maxPosition, previousFree, currentFree });
             await step.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
@@ -4176,7 +4188,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
             }
             Invariant.Degrade(
                 _logger, InvariantTrigger.GuaranteedRowAbsent,
-                "The Commit Horizon row is missing; the schema migration seeds it and nothing deletes it.");
+                $"The commit horizon row of {log.Row} is missing; the schema migration seeds it and nothing deletes it.");
             return null;
         }
 
@@ -4184,10 +4196,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         var next = state.Advance(OutValue(maxPosition)!.Value, OutValue(previousFree) == 1, OutValue(currentFree) == 1);
         if (next != state)
         {
-            await using var write = Cmd(
-                "UPDATE backwave.observer_log_horizon " +
-                "SET epoch = :epoch, candidate_pos = :candidate, horizon_pos = :horizon WHERE id = 1",
-                connection, transaction);
+            await using var write = Cmd(log.Write, connection, transaction);
             write.Parameters.Add(Int("epoch", next.Epoch));
             write.Parameters.Add(LongN("candidate", next.Candidate));
             write.Parameters.Add(Long("horizon", next.Horizon));
