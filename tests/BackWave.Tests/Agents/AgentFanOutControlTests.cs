@@ -433,6 +433,28 @@ public sealed class AgentFanOutControlTests
         Assert.Single(host.Log.Runs, r => r.Node == "Merge");
     }
 
+    [Fact]
+    public async Task ARerunOfARunningJoin_UnderAnExecutionDrainOfOneOfItsBranches_IsRefusedAsDraining_AndCancelsNothing()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<WideSurveyAgent, SurveyState>(new SurveyState("", []));
+        await RunToTheFanOutAsync(host);
+        var pending = (await host.Agents.GetRunAsync(runId))!.Pending;
+        var (branch, join) = (pending.First(p => p.Branch is not null).ExecutionId, pending.Single(p => p.Branch is null).ExecutionId);
+        OrphanAttempt attempt;
+        while ((attempt = await host.RunAttemptWithoutOutcomeAsync("w1")).Job.JobId != join)
+        {
+            await host.Harness.Store.ReportOutcomeAsync(
+                attempt.Job.JobId, attempt.WorkerId, attempt.Job.Attempt, new JobOutcome.Success(), host.Harness.Now, output: attempt.Output);
+        }
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Drain, AgentControlScope.Execution(branch)));
+
+        var rerun = await host.Operator.RerunAsync(join, "alice", "stuck");
+
+        Assert.Equal(AgentRerunOutcome.Draining, rerun.Outcome);
+        Assert.False((await host.Harness.Store.GetJobAsync(join))!.CancelRequested);
+    }
+
     /// <summary>Starts a survey run and runs its start node and the slot that appends its branches.</summary>
     private static async Task<Guid> ForkAsync(AgentTestHost host)
     {
