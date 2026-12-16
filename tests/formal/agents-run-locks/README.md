@@ -66,7 +66,7 @@ The 0311 cancel commits the marker in its own transaction, a plain `UPDATE` of t
 | 0311 marker write (`MarkWorkflowCancelledAsync`), its own transaction | plain `UPDATE`, which takes `FOR NO KEY UPDATE` | plain `UPDATE` (X) | plain `UPDATE` (X) |
 | 0311 marker read (`LockAppendTargetAsync`) of an append, of the hold successor's append in `DecideAsync`, and of `ContinueRunAsync`, held to commit | `FOR SHARE`. It conflicts with the `FOR NO KEY UPDATE` of the plain `UPDATE`. `FOR KEY SHARE` would not (mutant `AppendKeyShare`). | `WITH (REPEATABLEREAD, ROWLOCK)` shared read. READ_COMMITTED_SNAPSHOT takes no lock on a plain read. | `FOR UPDATE` |
 | Signal insert's foreign-key lock on the segment row, held to commit | `FOR KEY SHARE` | the uncommitted child row: only a delete of the segment row waits for it | the uncommitted child row: only a delete of the segment row waits for it |
-| T1, first lock: the segment row | `FOR KEY SHARE` | `WITH (HOLDLOCK)` shared read | `FOR UPDATE` (no shared row lock) |
+| T1, first lock: the segment row | `FOR KEY SHARE` | `WITH (HOLDLOCK)` shared read | `FOR UPDATE` (no shared row lock). A T1 that funds a governance decision takes `LOCK TABLE agent_control_epoch IN SHARE MODE` before it (see the finding below) |
 | T1, second lock: the slot's job row, with the attempt-live read under it, held to commit | a plain read in the model | a plain read in the model | `FOR UPDATE`, before the budget rows |
 | Budget anchors, then reservation lines | `FOR UPDATE`, sorted | `UPDLOCK, ROWLOCK`, sorted | `FOR UPDATE`, sorted |
 | Purge statement 2, first lock: the run's inbox row | `FOR NO KEY UPDATE` | `UPDLOCK, ROWLOCK` | `FOR UPDATE` |
@@ -179,7 +179,7 @@ Oracle has no shared row lock, so T1 cannot hold its attempt-live read the way P
 
 The store's reclaim, settle, release, and purge read the attempt with a plain read. That is safe because a dead attempt never becomes live again.
 
-The model has no control rows and no control epoch, so it does not check the epoch lock of a T1 that carries a governance decision. On Oracle that lock is a `SHARE` table lock on `agent_control_epoch`, and T1 takes it before the segment row (inferred, and proved by an Oracle test, not by the model). If T1 asked for it while it held the segment row `FOR UPDATE`, a lift (holds the epoch row, waits for the control row), a cancel mark while the control is active (holds the control row, waits for the segment row), and T1 would form a cycle.
+The model has no control rows and no control epoch, so it does not check the epoch lock of a T1 that carries a governance decision. On Oracle that lock is a `SHARE` table lock on `agent_control_epoch`, and T1 takes it before the segment row. The model does not prove this; the Oracle test `AFundedReserve_TakesTheEpochBeforeTheSegmentRow_SoAMarkAndALiftInFlightDoNotDeadlockWithIt` does, and with the epoch lock after the segment row it fails with ORA-00060. If T1 asked for it while it held the segment row `FOR UPDATE`, a lift (holds the epoch row, waits for the control row), a cancel mark while the control is active (holds the control row, waits for the segment row), and T1 would form a cycle.
 
 ### A post that loses to purge returns RunEnded
 
