@@ -133,6 +133,25 @@ public sealed class RegressionTests
     public async Task AnExecutionCancelOfAPendingJoin_RunsNoNodeOfTheRunAfterIt_AndEndsItCancelled(string fixture)
         => Assert.Equal(AgentRunStatus.Cancelled, (await ReplayGreenAsync(fixture)).Runs[1]!.Status);
 
+    /// <summary>
+    /// A cancel's sweep marks the segment of r3, which waits for a signal with no deadline, and stops before it cancels
+    /// the segment's slots. The cancel is lifted before the sweep's retry, which reads the lift. The marked segment
+    /// refuses every signal and append, so the retry must still cancel the waiting slot: r3 ends Cancelled and keeps no
+    /// live slot.
+    /// <list type="bullet">
+    /// <item><c>killed-after-its-mark</c>: a cancel of r3 commits at 30.2 s, and its sweep is killed after the mark; the
+    /// lift commits at 55.7 s, and the lease expiry starts attempt 2 at 62.2 s.</item>
+    /// <item><c>failed-after-its-mark</c>: a cancel of team odd commits at 129.4 s; attempt 1 of its sweep pauses at its
+    /// start past its lease; attempt 2 marks r3 at 161.4 s and fails; the lift commits at 164 s, and the retry policy
+    /// starts attempt 3 at 165.4 s. The sweep never reaches r1, which goes on.</item>
+    /// </list>
+    /// </summary>
+    [Theory]
+    [InlineData("regression-a-cancel-lifted-before-the-retry-of-a-sweep-killed-after-its-mark")]
+    [InlineData("regression-a-cancel-lifted-before-the-retry-of-a-sweep-failed-after-its-mark")]
+    public async Task ACancelSweepThatStopsAfterAMark_AndRetriesAfterTheLift_EndsTheMarkedRunCancelled(string fixture)
+        => Assert.Equal(AgentRunStatus.Cancelled, (await ReplayGreenAsync(fixture)).Runs[3]!.Status);
+
     private static async Task<SimResult> ReplayGreenAsync(string fixture)
     {
         var plan = AgentFaultPlan.FromJson(await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory, "Fixtures", fixture + ".json")));

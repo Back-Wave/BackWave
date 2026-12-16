@@ -203,7 +203,7 @@ internal sealed class AgentSimulation : IDisposable
         {
             runs.Add(await observer.GetRunAsync(runId));
         }
-        if (_violation is null && RunInvariants.Quiescent(await ObserveAsync(), runs) is { } stuck)
+        if (_violation is null && _invariants.Quiescent(await ObserveAsync(), runs, Record) is { } stuck)
         {
             Violate(stuck);
         }
@@ -416,7 +416,7 @@ internal sealed class AgentSimulation : IDisposable
             Record.Controls.Add(new ControlFact(run, control.Verb, controlId, ControlAction.Applied, Now, Trace.Count, control.Scope, execution));
         }
         Trace.Line(Now, $"operator {control.Verb} r{control.Run}{what} epoch {applied.Epoch}");
-        if (control.Verb != ControlVerb.Cancel)
+        if (control.Verb != ControlVerb.Cancel || control.EndAfter is not null)
         {
             _openControls[control] = controlId;
             if (control.EndAfter is { } after)
@@ -637,6 +637,29 @@ internal sealed class AgentSimulation : IDisposable
             Crash(handler.Process, crash);
             await GateAsync(handler.Process, handler);
         }
+    }
+
+    /// <summary>
+    /// Consults the Fault Map after a cancel sweep's mark of a run segment committed, before the sweep cancels the
+    /// segment's live slots. A kill or a pause parks the handler; a failure throws, so the pump reports the attempt failed.
+    /// </summary>
+    public async ValueTask ConsultMarkAsync(HandlerRecord handler)
+    {
+        if (handler.Path is not { } path || handler.Cancelled)
+        {
+            return;
+        }
+        if (_faults.MarkCrash(path, $"/mark{handler.Marks++}", handler.Attempt, _settling) is not { } crash || !Allowed(crash, handler.Kind))
+        {
+            return;
+        }
+        if (crash.Crash == CrashKind.Fail)
+        {
+            Trace.Line(Now, $"{handler} Fail at {crash.Key}");
+            throw new SimulatedStoreFailureException(crash.Key);
+        }
+        Crash(handler.Process, crash);
+        await GateAsync(handler.Process, handler);
     }
 
     /// <summary>The crash at a pump-side point of an outcome write for an attempt, or null. The caller applies it.</summary>

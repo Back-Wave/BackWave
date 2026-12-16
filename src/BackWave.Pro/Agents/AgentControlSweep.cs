@@ -16,6 +16,13 @@ namespace BackWave.Pro.Agents;
 /// <see cref="AgentControlSnapshot.MaxAge"/> after it, so a run that started or held while the first pass
 /// paged is caught by the second.
 /// <para>
+/// A cancel pass checks the cancel in the same write as each mark of a segment and each cancel of a slot, so after
+/// the lift it marks no segment. A marked segment refuses every append and signal, and an attempt can fail between
+/// a mark and the cancels of the segment's live slots. So a pass walks its whole scope also after the lift and
+/// cancels the live slots of each marked segment. A pass that finds the cancel lifted, at its start or at a mark or a
+/// slot cancel it would make, enqueues no second pass.
+/// </para>
+/// <para>
 /// A resume pass is the one pass of a lifted disable or a released quarantine, which the lift enqueues in its
 /// own transaction, due at once. It moves the held slot of every run the control holds to now, so each run
 /// resumes once. A run that holds after the lift commits reads the lift itself and resumes, so one pass is enough.
@@ -66,7 +73,10 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
 
     public static byte[] Payload(AgentControlSweep sweep) => JsonSerializer.SerializeToUtf8Bytes(sweep, AgentJson.Default.AgentControlSweep);
 
-    /// <summary>Sweeps the control's scope, unless the control was lifted.</summary>
+    /// <summary>
+    /// Sweeps the control's scope. After the lift of a drain it wakes no slot, and after the lift of a cancel it only
+    /// cancels the live slots of the segments already marked.
+    /// </summary>
     public async Task RunAsync(JobContext context, AgentCatalog catalog, ILogger logger, CancellationToken cancellationToken)
     {
         var queue = catalog.Queue;
@@ -79,11 +89,12 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
             await ResumeAsync(@operator, row?.LiftedBy ?? WireName, cancellationToken).ConfigureAwait(false);
             return;
         }
-        if (row is not { LiftedAt: null } control)
+        if (row is not { } control || control is { LiftedAt: not null, Verb: not ControlVerb.Cancel })
         {
             return;
         }
 
+        var ended = control.LiftedAt is not null;
         var scope = AgentControlScope.Of(control);
         if (scope.IndexRow is not { } index)
         {
@@ -108,21 +119,14 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
                         .ToList();
                     foreach (var (slot, _) in standing.Where(s => !s.Member.State.IsTerminal()))
                     {
-                        if (await ((IAgentControlStore)store).CancelJobWhileActiveAsync(ControlId, slot.JobId, control.Actor, clock.GetUtcNow(), cancellationToken)
-                                .ConfigureAwait(false) == ControlCancelResult.ControlEnded)
-                        {
-                            return;
-                        }
+                        ended |= await ((IAgentControlStore)store).CancelJobWhileActiveAsync(ControlId, slot.JobId, control.Actor, clock.GetUtcNow(), cancellationToken)
+                            .ConfigureAwait(false) == ControlCancelResult.ControlEnded;
                     }
                     var started = standing.Select(s => ChildReports.ChildRunId(s.Lineage.Original));
                     foreach (var child in await ExistingChildrenAsync(store, control.ChildRunId is { } awaited ? started.Append(awaited) : started, cancellationToken)
                                  .ConfigureAwait(false))
                     {
-                        if (await CancelWithDescendantsAsync(@operator, catalog, logger, child, control.Actor, cancellationToken).ConfigureAwait(false)
-                            == ControlCancelResult.ControlEnded)
-                        {
-                            return;
-                        }
+                        ended |= await CancelWithDescendantsAsync(@operator, catalog, logger, child, control.Actor, cancellationToken).ConfigureAwait(false);
                     }
                 }
             }
@@ -147,11 +151,9 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
                     else
                     {
                         var run = await RunSegments.RunOfAsync(store, segment, cancellationToken).ConfigureAwait(false) ?? segment;
-                        if (cancelled.Add(run)
-                            && await CancelWithDescendantsAsync(@operator, catalog, logger, run, control.Actor, cancellationToken).ConfigureAwait(false)
-                                == ControlCancelResult.ControlEnded)
+                        if (cancelled.Add(run))
                         {
-                            return;
+                            ended |= await CancelWithDescendantsAsync(@operator, catalog, logger, run, control.Actor, cancellationToken).ConfigureAwait(false);
                         }
                     }
                 }
@@ -159,7 +161,7 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
             }
         }
 
-        if (Pass == 1)
+        if (Pass == 1 && !ended)
         {
             var now = clock.GetUtcNow();
             var due = (now > control.CreatedAt ? now : control.CreatedAt) + AgentControlSnapshot.MaxAge;
@@ -171,21 +173,20 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
 
     /// <summary>
     /// Cancels every segment of <paramref name="run"/> and every child run below it, which the run index finds by
-    /// the run's id under <c>$ancestor</c>, up to the first that finds the cancel lifted. Then it reports the run's
-    /// end to the run above it, when it is a child run that ended. A report that fails is logged and left to the
-    /// child's watch, so the sweep goes on to the next run.
+    /// the run's id under <c>$ancestor</c>. Then it reports the run's end to the run above it, when it is a child run
+    /// that ended. A report that fails is logged and left to the child's watch, so the sweep goes on to the next run.
+    /// True when a mark found the cancel lifted.
     /// </summary>
-    private async ValueTask<ControlCancelResult> CancelWithDescendantsAsync(
+    private async ValueTask<bool> CancelWithDescendantsAsync(
         BackWaveOperator @operator, AgentCatalog catalog, ILogger logger, Guid run, string actor, CancellationToken cancellationToken)
     {
         var segments = await RunSegments.OfAsync(@operator.Store, run, cancellationToken).ConfigureAwait(false);
-        var result = await CancelWhileActiveAsync(@operator, segments, actor, cancellationToken).ConfigureAwait(false);
+        var ended = await CancelWhileActiveAsync(@operator, segments, actor, cancellationToken).ConfigureAwait(false);
         Guid? after = null;
-        while (result != ControlCancelResult.ControlEnded
-               && await ((IRunIndexStore)@operator.Store).FindRunsAsync(ReservedKeys.Ancestor, run.ToString("D"), after, PageSize, cancellationToken)
+        while (await ((IRunIndexStore)@operator.Store).FindRunsAsync(ReservedKeys.Ancestor, run.ToString("D"), after, PageSize, cancellationToken)
                    .ConfigureAwait(false) is { Count: > 0 } page)
         {
-            result = await CancelWhileActiveAsync(@operator, page, actor, cancellationToken).ConfigureAwait(false);
+            ended |= await CancelWhileActiveAsync(@operator, page, actor, cancellationToken).ConfigureAwait(false);
             after = page[^1];
         }
         try
@@ -196,21 +197,23 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
         {
             AgentLog.ChildReportFailed(logger, exception, run);
         }
-        return result;
+        return ended;
     }
 
-    private async ValueTask<ControlCancelResult> CancelWhileActiveAsync(
+    /// <summary>
+    /// Marks each of <paramref name="workflows"/> while the cancel is active and cancels the live slots of each one
+    /// that is marked, also by a mark before the lift. True when a mark found the cancel lifted.
+    /// </summary>
+    private async ValueTask<bool> CancelWhileActiveAsync(
         BackWaveOperator @operator, IEnumerable<Guid> workflows, string actor, CancellationToken cancellationToken)
     {
+        var ended = false;
         foreach (var workflow in workflows)
         {
-            if (await @operator.MarkWhileActiveThenCancelAsync(ControlId, workflow, actor, cancellationToken).ConfigureAwait(false)
-                == ControlCancelResult.ControlEnded)
-            {
-                return ControlCancelResult.ControlEnded;
-            }
+            ended |= await @operator.MarkWhileActiveThenCancelAsync(ControlId, workflow, actor, cancellationToken).ConfigureAwait(false)
+                == ControlCancelResult.ControlEnded;
         }
-        return ControlCancelResult.Cancelled;
+        return ended;
     }
 
     /// <summary>The runs of <paramref name="candidates"/> that have a segment the run index finds.</summary>

@@ -143,6 +143,40 @@ public sealed class PostgresAgentControlsTests
         Assert.Equal(["Sleep", "Wake"], host.Log.Nodes);
     }
 
+    [Fact]
+    public async Task ACancelSweepAttemptThatFailsAfterItMarksTheRun_ThenTheLift_TheRetryStillEndsTheRunCancelled()
+    {
+        var host = await PostgresAgentHost.StartAsync();
+        var runId = await host.Agents.StartAsync<PostgresSleeperAgent, NapState>(new NapState("start"));
+        await host.AdvanceAsync(TimeSpan.Zero);
+        var waiting = Assert.Single((await host.Store.GetWorkflowAsync(runId))!.Members, slot => !slot.State.IsTerminal());
+        var cancel = await host.Operator.ApplyControlAsync(new AgentControlRequest
+        {
+            Verb = ControlVerb.Cancel,
+            Scope = AgentControlScope.Run(runId),
+            Actor = "alice",
+            Reason = "incident",
+        });
+        await using var connection = await OpenAsync();
+        await ExecuteAsync(connection, FailUpdatesOf(waiting.JobId));
+        try
+        {
+            await host.AdvanceAsync(TimeSpan.Zero);
+        }
+        finally
+        {
+            await ExecuteAsync(connection, "DROP TRIGGER fail_updates ON backwave.jobs; DROP FUNCTION backwave.fail_updates()");
+        }
+        Assert.Equal(JobState.Scheduled, (await host.Store.GetJobAsync(waiting.JobId))!.State);
+        Assert.True(await IsMarkedAsync(connection, runId));
+
+        Assert.Equal(ControlLiftResult.Lifted, await host.Operator.LiftControlAsync(cancel.ControlId, "bob"));
+        await host.AdvanceAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(JobState.Cancelled, (await host.Store.GetJobAsync(waiting.JobId))!.State);
+        Assert.Equal(AgentRunStatus.Cancelled, (await host.Agents.GetRunAsync(runId))!.Status);
+    }
+
     private static NewControl Control() => new()
     {
         ControlId = Guid.NewGuid(),
@@ -165,6 +199,26 @@ public sealed class PostgresAgentControlsTests
         await using var command = new NpgsqlCommand("LOCK TABLE backwave.agent_run_attributes IN ACCESS EXCLUSIVE MODE", connection, hold);
         await command.ExecuteNonQueryAsync();
         return hold;
+    }
+
+    /// <summary>A trigger that fails every update of job <paramref name="jobId"/>, as a database that stops answering would.</summary>
+    private static string FailUpdatesOf(Guid jobId) =>
+        $"""
+        CREATE FUNCTION backwave.fail_updates() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'the database did not answer'; END $$;
+        CREATE TRIGGER fail_updates BEFORE UPDATE ON backwave.jobs FOR EACH ROW WHEN (OLD.job_id = '{jobId}') EXECUTE FUNCTION backwave.fail_updates();
+        """;
+
+    private static async Task ExecuteAsync(NpgsqlConnection connection, string sql)
+    {
+        await using var command = new NpgsqlCommand(sql, connection);
+        await command.ExecuteNonQueryAsync();
+    }
+
+    private static async Task<bool> IsMarkedAsync(NpgsqlConnection connection, Guid workflowId)
+    {
+        await using var command = new NpgsqlCommand("SELECT cancelled_at IS NOT NULL FROM backwave.workflows WHERE workflow_id = @id", connection);
+        command.Parameters.AddWithValue("id", workflowId);
+        return (bool)(await command.ExecuteScalarAsync())!;
     }
 
     private static async Task<NpgsqlConnection> OpenAsync()
