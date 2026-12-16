@@ -9,6 +9,7 @@ public sealed class OracleCallerTransactionTests
 {
     private const string WaitKey = "approve";
     private const int Deadlock = 60;
+    private const int ResourceBusy = 54;
     private static readonly DateTimeOffset T0 = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
 
     [Theory]
@@ -35,6 +36,119 @@ public sealed class OracleCallerTransactionTests
         }
 
         Assert.Equal(before, await RowsAsync());
+    }
+
+    // The run's inbox row is the first lock of every inbox write. A caller that goes on to write the run's other rows
+    // takes them after it, in the order every other inbox write takes them, also when the write kept nothing.
+    [Theory]
+    [InlineData("post a signal to an ended run")]
+    [InlineData("hold a slot of an ended run")]
+    [InlineData("deny a signal of an ended run")]
+    [InlineData("expire no signal")]
+    [InlineData("set a budget of an ended run")]
+    [InlineData("continue an ended run")]
+    public async Task AnInboxWriteThatKeepsNothing_HoldsTheRunsInboxRow_UntilTheCallerCommits(string write)
+    {
+        var store = await OracleTestDatabase.CreateFreshStoreAsync();
+        var runId = Guid.NewGuid();
+        await using var connection = await OracleTestDatabase.OpenAsync();
+        await using var transaction = (OracleTransaction)await connection.BeginTransactionAsync();
+
+        await WriteNothingAsync(store, write, runId, transaction);
+
+        await AssertTheInboxRowIsHeldUntilTheCommitAsync(runId, transaction);
+    }
+
+    [Fact]
+    public async Task AnInboxWriteThatFails_HoldsTheRunsInboxRow_UntilTheCallerCommits()
+    {
+        var store = await OracleTestDatabase.CreateFreshStoreAsync();
+        var workflowId = await WaitingSuccessorAsync(store);
+        await using var failing = await FailWritesToAsync("agent_signals");
+        await using var connection = await OracleTestDatabase.OpenAsync();
+        await using var transaction = (OracleTransaction)await connection.BeginTransactionAsync();
+
+        var error = await Assert.ThrowsAsync<OracleException>(
+            async () => await store.PostSignalAsync(Signal(workflowId), T0.AddMinutes(1), transaction));
+        Assert.Equal(Deadlock, error.Number);
+
+        await AssertTheInboxRowIsHeldUntilTheCommitAsync(workflowId, transaction);
+    }
+
+    private static async Task WriteNothingAsync(OracleJobStore store, string write, Guid runId, OracleTransaction transaction)
+    {
+        switch (write)
+        {
+            case "post a signal to an ended run":
+                Assert.Equal(SignalPostResult.RunEnded, await store.PostSignalAsync(Signal(runId), T0, transaction));
+                break;
+            case "hold a slot of an ended run":
+                Assert.IsType<WaitDecision.RunEnded>(await store.HoldAsync(
+                    new ControlHoldRequest
+                    {
+                        WorkflowId = runId,
+                        SlotId = Guid.NewGuid(),
+                        Attempt = 1,
+                        Successor = Job("held"),
+                        Reason = HoldReason.Paused,
+                        ControlId = Guid.NewGuid(),
+                    },
+                    T0, transaction));
+                break;
+            case "deny a signal of an ended run":
+                Assert.Equal(SignalDenyResult.NotLive, await store.DenySignalAsync(runId, Guid.NewGuid(), Guid.NewGuid(), T0, transaction));
+                break;
+            case "expire no signal":
+                Assert.Equal(0, await store.ExpireSignalsAsync(runId, WaitKey, long.MaxValue, T0, transaction));
+                break;
+            case "set a budget of an ended run":
+                Assert.Equal(BudgetSetResult.NotFound, await store.SetBudgetAsync(
+                    new NewBudget { BudgetKey = "run", Mode = BudgetMode.Hard, Unit = "tokens", Limit = 10, WorkflowId = runId },
+                    null, T0, transaction));
+                break;
+            case "continue an ended run":
+                Assert.Equal(WorkflowEnqueueResult.WorkflowNotFound, await store.ContinueRunAsync(
+                    new RunContinuation
+                    {
+                        RunId = runId,
+                        From = runId,
+                        Segment = new WorkflowDefinition { WorkflowId = Guid.NewGuid(), Members = [Job("next")] },
+                        Attributes = [],
+                        States = [],
+                        OutputAddress = Address(2),
+                        Output = "output"u8.ToArray(),
+                    },
+                    T0, transaction));
+                break;
+            default:
+                throw new ArgumentOutOfRangeException(nameof(write), write, null);
+        }
+    }
+
+    private static async Task AssertTheInboxRowIsHeldUntilTheCommitAsync(Guid runId, OracleTransaction transaction)
+    {
+        await using var other = await OracleTestDatabase.OpenAsync();
+        await using var probe = (OracleTransaction)await other.BeginTransactionAsync();
+        var busy = await Assert.ThrowsAsync<OracleException>(() => LockInboxNowaitAsync(other, probe, runId));
+        Assert.Equal(ResourceBusy, busy.Number);
+
+        await transaction.CommitAsync();
+
+        Assert.Equal(1, await LockInboxNowaitAsync(other, probe, runId));
+    }
+
+    private static async Task<int> LockInboxNowaitAsync(OracleConnection connection, OracleTransaction transaction, Guid runId)
+    {
+        await using var command = new OracleCommand(
+            "SELECT run_id FROM backwave.agent_inboxes WHERE run_id = :id FOR UPDATE NOWAIT", connection) { Transaction = transaction };
+        command.Parameters.Add(new OracleParameter("id", OracleDbType.Raw) { Value = runId.ToByteArray() });
+        var locked = 0;
+        await using var reader = await command.ExecuteReaderAsync();
+        while (await reader.ReadAsync())
+        {
+            locked++;
+        }
+        return locked;
     }
 
     private static async Task<(string FailingTable, Func<OracleTransaction, Task> Act)> ArrangeAsync(OracleJobStore store, string write)
