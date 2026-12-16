@@ -25,7 +25,8 @@ public sealed class SqlServerConformanceTests(ITestOutputHelper output) : Confor
         | ConformanceCapabilities.ConcurrentTagInsert
         | ConformanceCapabilities.ConcurrentEdgeInsert
         | ConformanceCapabilities.OutOfBandStateWrite
-        | ConformanceCapabilities.PumpStatuses;
+        | ConformanceCapabilities.PumpStatuses
+        | ConformanceCapabilities.StateBlobs;
 
     protected override async ValueTask<IJobStore> CreateStoreAsync(JobHistoryPolicy historyPolicy)
         => await SqlServerTestDatabase.CreateFreshStoreAsync(historyPolicy);
