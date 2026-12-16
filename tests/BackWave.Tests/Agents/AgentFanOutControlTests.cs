@@ -358,6 +358,118 @@ public sealed class AgentFanOutControlTests
         Assert.Single(host.Log.Runs, r => r.Node == "Merge");
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AnExecutionDrainOfOneBranch_RunsEveryBranch_AndEndsTheRunDrainedAtTheJoin(bool listedBeforeTheForkCommits)
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        Guid runId;
+        if (listedBeforeTheForkCommits)
+        {
+            runId = await host.Agents.StartAsync<SurveyAgent, SurveyState>(new SurveyState("", []));
+            var plan = await host.RunAttemptWithoutOutcomeAsync("w1");
+            await host.Harness.Store.ReportOutcomeAsync(plan.Job.JobId, plan.WorkerId, plan.Job.Attempt, new JobOutcome.Success(), host.Harness.Now, output: plan.Output);
+        }
+        else
+        {
+            runId = await ForkAsync(host);
+        }
+        var web = (await host.Agents.GetRunAsync(runId))!.Pending.Single(p => p.Branch == "web").ExecutionId;
+        Assert.Equal(listedBeforeTheForkCommits, await host.Harness.Store.GetJobAsync(web) is null);
+
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Drain, AgentControlScope.Execution(web)));
+        await host.DrainAsync();
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Drained, run.Status);
+        Assert.Empty(run.Pending);
+        Assert.Equal(2, host.Log.Runs.Count(r => r.Node == "Search"));
+        Assert.DoesNotContain(host.Log.Runs, r => r.Node == "Merge");
+        Assert.All(await host.SlotsAsync(runId), slot => Assert.True(slot.State.IsTerminal(), $"{slot.JobId} is {slot.State}"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AnExecutionDrainOfABranchThatADisableHolds_EndsTheRunDrainedAtTheJoinOnceTheLiftEndsThatBranch(bool listedWhileHeld)
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await ForkAsync(host);
+        var listed = (await host.Agents.GetRunAsync(runId))!.Pending.Single(p => p.Branch == "web").ExecutionId;
+        var disable = await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Execution(listed)));
+        await host.DrainAsync();
+        var held = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(new AgentWait(AgentWaitReason.Paused, null), held.Wait);
+        var resumer = held.Pending.Single(p => p.Branch == "web").ExecutionId;
+        Assert.NotEqual(listed, resumer);
+
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Drain, AgentControlScope.Execution(listedWhileHeld ? resumer : listed)));
+        await EndAsync(host, ControlVerb.Disable, disable.ControlId);
+        await host.DrainAsync();
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Drained, run.Status);
+        Assert.Empty(run.Pending);
+        Assert.Equal(listedWhileHeld ? 2 : 1, host.Log.Runs.Count(r => r.Node == "Search"));
+        Assert.DoesNotContain(host.Log.Runs, r => r.Node == "Merge");
+        Assert.All(await host.SlotsAsync(runId), slot => Assert.True(slot.State.IsTerminal(), $"{slot.JobId} is {slot.State}"));
+    }
+
+    [Fact]
+    public async Task AnExecutionDrainOfThePendingJoin_RunsEveryBranchAndTheJoin_AndEndsTheRunDrainedAfterIt()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await ForkAsync(host);
+        var join = (await host.Agents.GetRunAsync(runId))!.Pending.Single(p => p.Branch is null).ExecutionId;
+
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Drain, AgentControlScope.Execution(join)));
+        await host.DrainAsync();
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Drained, run.Status);
+        Assert.Equal(["docs: completed with docs result", "web: completed with web result"], run.State.Deserialize(AgentTestJson.Default.SurveyState)!.Found[1..]);
+        Assert.Equal(2, host.Log.Runs.Count(r => r.Node == "Search"));
+        Assert.Single(host.Log.Runs, r => r.Node == "Merge");
+    }
+
+    [Fact]
+    public async Task ARerunOfARunningJoin_UnderAnExecutionDrainOfOneOfItsBranches_IsRefusedAsDraining_AndCancelsNothing()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<WideSurveyAgent, SurveyState>(new SurveyState("", []));
+        await RunToTheFanOutAsync(host);
+        var pending = (await host.Agents.GetRunAsync(runId))!.Pending;
+        var (branch, join) = (pending.First(p => p.Branch is not null).ExecutionId, pending.Single(p => p.Branch is null).ExecutionId);
+        OrphanAttempt attempt;
+        while ((attempt = await host.RunAttemptWithoutOutcomeAsync("w1")).Job.JobId != join)
+        {
+            await host.Harness.Store.ReportOutcomeAsync(
+                attempt.Job.JobId, attempt.WorkerId, attempt.Job.Attempt, new JobOutcome.Success(), host.Harness.Now, output: attempt.Output);
+        }
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Drain, AgentControlScope.Execution(branch)));
+
+        var rerun = await host.Operator.RerunAsync(join, "alice", "stuck");
+
+        Assert.Equal(AgentRerunOutcome.Draining, rerun.Outcome);
+        Assert.False((await host.Harness.Store.GetJobAsync(join))!.CancelRequested);
+    }
+
+    [Fact]
+    public async Task ARerunOfARunningBranch_UnderAnExecutionCancelOfItsJoin_IsRefusedAsCancelled()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<WideSurveyAgent, SurveyState>(new SurveyState("", []));
+        await RunToTheFanOutAsync(host);
+        var join = (await host.Agents.GetRunAsync(runId))!.Pending.Single(p => p.Branch is null).ExecutionId;
+        var branch = (await host.RunAttemptWithoutOutcomeAsync("w1")).Job.JobId;
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Cancel, AgentControlScope.Execution(join)));
+
+        var rerun = await host.Operator.RerunAsync(branch, "alice", "stuck");
+
+        Assert.Equal(AgentRerunOutcome.Cancelled, rerun.Outcome);
+    }
+
     /// <summary>Starts a survey run and runs its start node and the slot that appends its branches.</summary>
     private static async Task<Guid> ForkAsync(AgentTestHost host)
     {

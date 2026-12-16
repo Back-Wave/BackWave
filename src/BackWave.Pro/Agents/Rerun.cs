@@ -43,8 +43,8 @@ public enum AgentRerunOutcome
     Quarantined,
 
     /// <summary>
-    /// A drain covers the node, so its rerun would only end the run drained. Nothing is cancelled; the execution
-    /// runs on, and the drain ends the run after it.
+    /// A drain covers the node, so its rerun would only end the run drained. Nothing is cancelled, and the execution
+    /// runs on.
     /// </summary>
     Draining,
 

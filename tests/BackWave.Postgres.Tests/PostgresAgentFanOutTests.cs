@@ -6,7 +6,8 @@ namespace BackWave.Postgres.Tests;
 /// <summary>
 /// A fan-out on Postgres: an Execution Cancel of the pending join ends the run cancelled, runs no branch, and
 /// leaves no slot live, with or without a branch that a Disable holds, and also when the run listed the join before a
-/// Disable reached the slot that appends it.
+/// Disable reached the slot that appends it. An Execution Drain of a branch runs every branch and ends the run drained
+/// at the join.
 /// </summary>
 [Collection("postgres")]
 public sealed class PostgresAgentFanOutTests
@@ -71,6 +72,25 @@ public sealed class PostgresAgentFanOutTests
         Assert.Equal(AgentRunStatus.Cancelled, run.Status);
         Assert.Empty(run.Pending);
         Assert.Empty(host.Log.Nodes);
+        Assert.All((await host.Store.GetWorkflowAsync(runId))!.Members, slot => Assert.True(slot.State.IsTerminal(), $"{slot.JobId} is {slot.State}"));
+    }
+
+    [Fact]
+    public async Task AnExecutionDrainOfOneBranch_RunsEveryBranch_AndEndsTheRunDrainedAtTheJoin()
+    {
+        var host = await PostgresAgentHost.StartAsync();
+        var runId = await host.Agents.StartAsync<PostgresSurveyAgent, NapState>(new NapState("start"));
+        await host.RunOneAsync();
+        await host.RunOneAsync();
+        var web = (await host.Agents.GetRunAsync(runId))!.Pending.Single(p => p.Branch == "web").ExecutionId;
+
+        await host.Operator.ApplyControlAsync(Control(ControlVerb.Drain, AgentControlScope.Execution(web)));
+        await host.AdvanceAsync(TimeSpan.FromSeconds(10));
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Drained, run.Status);
+        Assert.Empty(run.Pending);
+        Assert.Equal(["Search", "Search"], host.Log.Nodes);
         Assert.All((await host.Store.GetWorkflowAsync(runId))!.Members, slot => Assert.True(slot.State.IsTerminal(), $"{slot.JobId} is {slot.State}"));
     }
 

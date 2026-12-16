@@ -595,6 +595,7 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
         => AgentRuns.Subject(seed, slotId, lineage) with
         {
             Joins = lineage is null ? new HashSet<Guid>() : await CancelledJoinsAsync(store, seed, lineage, active, cancellationToken).ConfigureAwait(false),
+            Branches = lineage is null ? new HashSet<Guid>() : await DrainedBranchesAsync(store, seed, lineage, active, cancellationToken).ConfigureAwait(false),
         };
 
     /// <summary>
@@ -619,18 +620,71 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
                 continue;
             }
             if (execution == join
-                || (row.RunId == seed.RunId
-                    && await store.GetJobAsync(execution, cancellationToken).ConfigureAwait(false) is { WireName: AgentSlot.WireName } named
-                    && AgentControlRules.CancelsBranch(
-                        await LineageAsync(store, execution, JsonSerializer.Deserialize(named.Payload.Span, AgentJson.Default.AgentSlot)!, named.State, cancellationToken)
-                            .ConfigureAwait(false),
-                        lineage)))
+                || (await NamedLineageAsync(store, seed, row, execution, cancellationToken).ConfigureAwait(false) is { } named
+                    && AgentControlRules.CancelsBranch(named, lineage)))
             {
                 joins.Add(execution);
             }
         }
         return joins;
     }
+
+    /// <summary>
+    /// The executions that the <paramref name="active"/> execution drains name and that drain the slot with
+    /// <paramref name="lineage"/> at the join whose work it does; empty for a slot that does no join's work. A drain of a
+    /// branch the run lists before its fork commits was applied before the branch existed, so its row names no run, and
+    /// it matches by the branch ids the fork committed.
+    /// </summary>
+    private static async ValueTask<IReadOnlySet<Guid>> DrainedBranchesAsync(
+        IJobStore store, AgentSeed seed, SlotLineage lineage, IReadOnlyList<ControlRow> active, CancellationToken cancellationToken)
+    {
+        var branches = new HashSet<Guid>();
+        if (AgentRuns.JoinWorkOf(lineage) is null || lineage.Resumes[^1].Slot.Parent is not { } fork)
+        {
+            return branches;
+        }
+        IReadOnlySet<Guid>? forked = null;
+        foreach (var row in active)
+        {
+            if (row is not { Verb: ControlVerb.Drain, ScopeKind: ControlScopeKind.Level, ScopeKey: ControlLevels.Execution }
+                || !Guid.TryParse(row.ScopeValue, out var execution))
+            {
+                continue;
+            }
+            if (row.RunId is null)
+            {
+                forked ??= await BranchIdsAsync(store, fork, cancellationToken).ConfigureAwait(false);
+                if (forked.Contains(execution))
+                {
+                    branches.Add(execution);
+                }
+            }
+            else if (await NamedLineageAsync(store, seed, row, execution, cancellationToken).ConfigureAwait(false) is { } named
+                && AgentControlRules.DrainsAtJoin(named, lineage))
+            {
+                branches.Add(execution);
+            }
+        }
+        return branches;
+    }
+
+    /// <summary>The id of each branch slot that fork <paramref name="fork"/> appended, from its committed output.</summary>
+    private static async ValueTask<IReadOnlySet<Guid>> BranchIdsAsync(IJobStore store, Guid fork, CancellationToken cancellationToken)
+        => await store.GetJobAsync(fork, cancellationToken).ConfigureAwait(false) is { } slot
+           && await ReadOutputAsync(store, slot, cancellationToken).ConfigureAwait(false) is SlotOutput.Forked forked
+            ? forked.Branches.Select(branch => LineageIds.Branch(fork, branch.Name)).ToHashSet()
+            : new HashSet<Guid>();
+
+    /// <summary>
+    /// The lineage of slot <paramref name="execution"/>, which <paramref name="row"/> names, when it is a slot of
+    /// <paramref name="seed"/>'s run; null otherwise.
+    /// </summary>
+    private static async ValueTask<SlotLineage?> NamedLineageAsync(
+        IJobStore store, AgentSeed seed, ControlRow row, Guid execution, CancellationToken cancellationToken)
+        => row.RunId == seed.RunId && await store.GetJobAsync(execution, cancellationToken).ConfigureAwait(false) is { WireName: AgentSlot.WireName } named
+            ? await LineageAsync(store, execution, JsonSerializer.Deserialize(named.Payload.Span, AgentJson.Default.AgentSlot)!, named.State, cancellationToken)
+                .ConfigureAwait(false)
+            : null;
 
     /// <summary>The lineage of slot <paramref name="id"/>, whose payload is <paramref name="slot"/> and whose job is in <paramref name="state"/>, from the store.</summary>
     internal static async ValueTask<SlotLineage> LineageAsync(

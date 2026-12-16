@@ -1,0 +1,78 @@
+{
+  "Scenario": {
+    "Seed": 47,
+    "Nodes": 3,
+    "PoolSize": 1,
+    "Horizon": "00:04:00",
+    "Runs": [
+      {
+        "Agent": "Loop",
+        "Size": 3
+      },
+      {
+        "Agent": "FanOut",
+        "Size": 2
+      },
+      {
+        "Agent": "CollectWithDeadline",
+        "Size": 2
+      },
+      {
+        "Agent": "CollectWithoutDeadline",
+        "Size": 2
+      }
+    ]
+  },
+  "FaultMap": [
+    {
+      "fault": "control",
+      "At": "00:00:00.6640000",
+      "Run": 1,
+      "Verb": "Drain",
+      "EndAfter": null,
+      "Scope": "Branch",
+      "Target": 0
+    },
+    {
+      "fault": "control",
+      "At": "00:00:00.9250000",
+      "Run": 1,
+      "Verb": "Quarantine",
+      "EndAfter": "00:00:44.7570000",
+      "Scope": "Branch",
+      "Target": 0
+    },
+    {
+      "fault": "crash",
+      "Path": "r1",
+      "Attempt": 1,
+      "Point": "OutcomeAckLost",
+      "Crash": "Kill",
+      "ResumeAfter": "00:00:44.3760000"
+    },
+    {
+      "fault": "crash",
+      "Path": "r1/next",
+      "Attempt": 1,
+      "Point": "AfterAppend",
+      "Crash": "Zombie",
+      "ResumeAfter": "00:00:19.8670000"
+    },
+    {
+      "fault": "crash",
+      "Path": "r0/next/next",
+      "Attempt": 1,
+      "Point": "AfterParentRead",
+      "Crash": "Zombie",
+      "ResumeAfter": "00:00:51.8790000"
+    },
+    {
+      "fault": "crash",
+      "Path": "sweep:r1-Drain of eb5b1ffd6b5e87df8ae39884d10fec20@0.664:1",
+      "Attempt": 1,
+      "Point": "SlotStart",
+      "Crash": "Kill",
+      "ResumeAfter": "00:00:14.4250000"
+    }
+  ]
+}

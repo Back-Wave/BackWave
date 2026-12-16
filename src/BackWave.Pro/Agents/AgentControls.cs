@@ -34,7 +34,8 @@ public sealed record AgentControlScope
     /// on past a delay, a signal wait, or a child wait after it; a cancel or a revoke does not, so the run goes on past
     /// that wait. An execution inside a wait, such as the one <see cref="AgentWait.ExecutionId"/> names, reaches each
     /// later slot of that wait too, so every verb reaches the wait until it ends. A cancel of a fan-out's join also
-    /// cancels each branch of that fan-out that has not ended.
+    /// cancels each branch of that fan-out that has not ended. A drain of a slot of a fan-out branch also reaches the
+    /// join that branch feeds: once every branch has ended, the join's node start ends the run.
     /// </summary>
     /// <param name="executionId">The execution's id, as <see cref="AgentNodeExecution.ExecutionId"/> reports it.</param>
     /// <returns>The scope.</returns>
@@ -214,6 +215,13 @@ internal sealed record ControlSubject(
     /// them applies to the branch.
     /// </summary>
     public IReadOnlySet<Guid> Joins { get; init; } = new HashSet<Guid>();
+
+    /// <summary>
+    /// For a slot that does the work of a fan-out's join, the executions that active execution drains name and that run a
+    /// branch that feeds the join (<see cref="AgentControlRules.DrainsAtJoin"/>); empty otherwise. An execution drain of
+    /// one of them applies to the join.
+    /// </summary>
+    public IReadOnlySet<Guid> Branches { get; init; } = new HashSet<Guid>();
 }
 
 /// <summary>The level names a <see cref="ControlScopeKind.Level"/> control row stores.</summary>
@@ -247,7 +255,9 @@ internal static class AgentControlRules
     /// cancel of a slot that stands for a fan-out's join applies to the branches of that fan-out too
     /// (<see cref="ControlSubject.Joins"/>), so a run that reads cancelled runs no branch. A drain
     /// refuses a start but never a child start, and ends a running run only at the run or execution level. An execution control applies to every slot that stands for the execution it names
-    /// (<see cref="SlotLineage.Executions"/>), except that an execution drain lets the slot it names run. A drain,
+    /// (<see cref="SlotLineage.Executions"/>), except that an execution drain lets the slot it names run. An execution
+    /// drain of a slot of a fan-out branch applies to the join that branch feeds too (<see cref="ControlSubject.Branches"/>),
+    /// so the run ends at the join. A drain,
     /// a disable, or a quarantine applies past a delay, a signal wait, or a child wait too (<see cref="SlotLineage.AfterAWait"/>);
     /// a cancel or a revoke does not, so an execution cancel or revoke of a node that ended leaves the run going on
     /// once it waited after that node. A capability is revoked by a revoke, by a disable or quarantine of the
@@ -361,6 +371,13 @@ internal static class AgentControlRules
     public static bool CancelsBranch(SlotLineage named, SlotLineage branch)
         => AgentRuns.JoinOf(branch) is { } join && named.Executions.Contains(join);
 
+    /// <summary>
+    /// True when an execution drain of the slot with lineage <paramref name="named"/> applies to the slot with lineage
+    /// <paramref name="slot"/>: the named slot runs a fan-out branch, and the slot does the work of the join it feeds.
+    /// </summary>
+    public static bool DrainsAtJoin(SlotLineage named, SlotLineage slot)
+        => AgentRuns.JoinOf(named) is { } join && AgentRuns.JoinWorkOf(slot) == join;
+
     /// <summary>True when an active drain names <paramref name="execution"/>, so it runs and the run ends at the slot after it.</summary>
     public static bool DrainsAfter(Guid execution, IEnumerable<ControlRow> active)
         => active.Any(row => row.Verb == ControlVerb.Drain && IsExecutionOf(execution, row));
@@ -381,6 +398,7 @@ internal static class AgentControlRules
                 || (Guid.TryParse(row.ScopeValue, out var execution)
                     && (subject.Executions.Contains(execution)
                         || (row.Verb == ControlVerb.Cancel && subject.Joins.Contains(execution))
+                        || (row.Verb == ControlVerb.Drain && subject.Branches.Contains(execution))
                         || (row.Verb is ControlVerb.Drain or ControlVerb.Disable or ControlVerb.Quarantine && subject.AfterAWait.Contains(execution)))),
             ControlLevels.Run => row.ScopeValue == subject.RunId.ToString("D"),
             ControlLevels.Deployment => row.ScopeValue == subject.Deployment,

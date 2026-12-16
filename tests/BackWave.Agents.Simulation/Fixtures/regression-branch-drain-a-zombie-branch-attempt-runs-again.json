@@ -1,0 +1,45 @@
+{
+  "Scenario": {
+    "Seed": 21,
+    "Nodes": 3,
+    "PoolSize": 1,
+    "Horizon": "00:04:00",
+    "Runs": [
+      {
+        "Agent": "Loop",
+        "Size": 3
+      },
+      {
+        "Agent": "FanOut",
+        "Size": 2
+      },
+      {
+        "Agent": "CollectWithDeadline",
+        "Size": 2
+      },
+      {
+        "Agent": "CollectWithoutDeadline",
+        "Size": 2
+      }
+    ]
+  },
+  "FaultMap": [
+    {
+      "fault": "control",
+      "At": "00:00:00.5620000",
+      "Run": 1,
+      "Verb": "Drain",
+      "EndAfter": null,
+      "Scope": "Branch",
+      "Target": 0
+    },
+    {
+      "fault": "crash",
+      "Path": "r1/next/branch:a",
+      "Attempt": 1,
+      "Point": "InCall",
+      "Crash": "Zombie",
+      "ResumeAfter": "00:01:23.3540000"
+    }
+  ]
+}
