@@ -29,11 +29,11 @@ internal sealed record SlotLineage(
     /// <summary>
     /// The lineage of slot <paramref name="id"/> from the committed <paramref name="slots"/> of its run, or the first
     /// ancestor slot that <paramref name="slots"/> lacks. A roll-over passes the run through into a later segment,
-    /// so the walk goes on into the segment before. It stops at a slot whose parent is <paramref name="purged"/>: a
-    /// segment's root after the purge of the segment before, or an ended slot of a segment the purge has deleted
-    /// in part, as it does across passes of a bounded batch. The purge deletes only ended segments, so a parent
-    /// missing under any other slot is a gap in the store, and the walk throws. <paramref name="state"/> is the
-    /// state of slot <paramref name="id"/>'s job.
+    /// so the walk goes on into the segment before, also while the roll-over slot has not committed. It stops at a
+    /// slot whose parent is <paramref name="purged"/>: a segment's root after the purge of the segment before, or an
+    /// ended slot of a segment the purge has deleted in part, as it does across passes of a bounded batch. The purge
+    /// deletes only ended segments, so a parent missing under any other slot is a gap in the store, and the walk
+    /// throws. <paramref name="state"/> is the state of slot <paramref name="id"/>'s job.
     /// </summary>
     public static LineageWalk Walk(
         Guid id, AgentSlot slot, JobState state, IReadOnlyDictionary<Guid, RunSlot> slots, Func<Guid, bool>? purged = null)
@@ -41,7 +41,7 @@ internal sealed record SlotLineage(
         var (executions, afterAWait, reran) = (new HashSet<Guid>(), new HashSet<Guid>(), new HashSet<Guid>());
         var reached = executions;
         var resumes = new List<(Guid, AgentSlot)> { (id, slot) };
-        var (at, payload, atState, output, reach) = (id, slot, state, (SlotOutput?)null, Reach.Start);
+        var (at, payload, atState, output, rolledOver, reach) = (id, slot, state, (SlotOutput?)null, false, Reach.Start);
         var (resuming, rerunning, waited) = (true, true, false);
         while (true)
         {
@@ -71,7 +71,7 @@ internal sealed record SlotLineage(
             reach = reach switch
             {
                 Reach.Start => Reach.Continued,
-                Reach.Continued when AgentRuns.PassesThrough(output) || output is SlotOutput.Forked => Reach.Continued,
+                Reach.Continued when rolledOver || AgentRuns.PassesThrough(output) || output is SlotOutput.Forked => Reach.Continued,
                 _ when held => Reach.Resumed,
                 _ => Reach.None,
             };
@@ -90,7 +90,7 @@ internal sealed record SlotLineage(
             {
                 resumes.Add((parentId, parent.Payload));
             }
-            (at, payload, atState, output) = (parentId, parent.Payload, parent.Job.State, parent.Output);
+            (at, payload, atState, output, rolledOver) = (parentId, parent.Payload, parent.Job.State, parent.Output, payload.Continues is not null);
         }
         return new LineageWalk.Known(new SlotLineage(executions, afterAWait, resumes, reran));
     }

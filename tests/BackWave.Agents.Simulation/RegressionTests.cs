@@ -206,18 +206,19 @@ public sealed class RegressionTests
         => await ReplayGreenAsync(fixture);
 
     /// <summary>
-    /// An Execution control covers the slots that go on from its execution's output, in a later segment too.
-    /// When the segment's root starts before the roll-over slot that created its segment commits, the root's lineage stops
-    /// at that slot, so the root reads no control and runs its node.
+    /// An Execution control covers the slots that go on from its execution's output, in a later segment too, also
+    /// when the segment's root starts before the roll-over slot that created its segment commits.
     /// <list type="bullet">
     /// <item><c>killed</c>: each node rolls its run over; a Disable of execution r0 commits at 11 s while r0 waits 19.5 s on
-    /// its call; r0/next creates the next segment and is killed before its outcome write, and r0/next/next runs Think
-    /// at 19.5 s inside the Disable.</item>
+    /// its call; r0/next creates the next segment and is killed before its outcome write, and r0/next/next may not run
+    /// Think at 19.5 s inside the Disable.</item>
     /// <item><c>race</c>: a Quarantine of execution r0/next/next/next commits at 151.4 s; with no crash on r0, another node
-    /// claims the next segment's root before the roll-over's outcome write and runs Think at 160 s inside it.</item>
+    /// claims the next segment's root before the roll-over's outcome write, and may not run Think at 160 s inside it.</item>
+    /// <item><c>cancel</c>: the <c>killed</c> plan with an Execution Cancel of r0 in place of the Disable; r0/next/next may not
+    /// run Think inside it.</item>
     /// </list>
     /// </summary>
-    [Theory(Skip = "Known red: a segment's root reads no Execution control of the node before the roll-over while the roll-over slot has not committed.")]
+    [Theory]
     [InlineData("regression-execution-control-past-an-uncommitted-roll-over-killed")]
     [InlineData("regression-execution-control-past-an-uncommitted-roll-over-race")]
     [InlineData("regression-execution-control-past-an-uncommitted-roll-over-cancel")]
