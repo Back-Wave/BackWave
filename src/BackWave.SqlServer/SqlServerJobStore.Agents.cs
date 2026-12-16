@@ -33,6 +33,9 @@ public sealed partial class SqlServerJobStore
         return Math.Min(limit, options.Bounds.MaxMonitorPageSize);
     }
 
+    // The Agents tables store their instants as UTC ticks.
+    private static DateTimeOffset Instant(long utcTicks) => new(utcTicks, TimeSpan.Zero);
+
     // An exact text match. A SQL Server string comparison ignores trailing spaces, also under a BIN2 collation, so
     // 'a' = 'a ' holds; the lengths in bytes tell them apart. The parameter must be nvarchar for an nvarchar column,
     // or the lengths never match. On a key column the optimizer reads DATALENGTH(column) as the key's persisted

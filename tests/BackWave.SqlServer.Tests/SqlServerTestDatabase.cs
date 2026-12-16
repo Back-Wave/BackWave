@@ -85,6 +85,37 @@ public static class SqlServerTestDatabase
          DELETE FROM {schema}.pumps;
          """;
 
+    /// <summary>Opens a connection as the store's user, for a test that holds a transaction or a lock of its own.</summary>
+    public static async Task<SqlConnection> OpenAsync()
+    {
+        var connection = new SqlConnection(ConnectionString);
+        await connection.OpenAsync();
+        return connection;
+    }
+
+    /// <summary>
+    /// Deletes a workflow's jobs and then its workflows row and touches no Agents table, as a node on the previous
+    /// schema version would. Unlike that node's sweep, it ignores the job states and does not skip a locked row.
+    /// </summary>
+    public static async Task OlderNodePurgeAsync(Guid workflowId)
+    {
+        await using var connection = await OpenAsync();
+        await using var purge = new SqlCommand(
+            "DELETE FROM backwave.jobs WHERE workflow_id = @id; DELETE FROM backwave.workflows WHERE workflow_id = @id;",
+            connection);
+        purge.Parameters.AddWithValue("id", workflowId);
+        await purge.ExecuteNonQueryAsync();
+    }
+
+    /// <summary>How many inbox rows the run has: 1 from its first signal inbox call until the sweep deletes it.</summary>
+    public static async Task<int> InboxRowsAsync(Guid runId)
+    {
+        await using var connection = await OpenAsync();
+        await using var count = new SqlCommand("SELECT COUNT(*) FROM backwave.agent_inboxes WHERE run_id = @runId", connection);
+        count.Parameters.AddWithValue("runId", runId);
+        return (int)(await count.ExecuteScalarAsync())!;
+    }
+
     // SQL Server won't DROP a schema that still owns objects, so drop the schema's tables (FKs first)
     // and sequences, then the schema itself. Guarded on SCHEMA_ID so a first run against a never-created
     // schema is a no-op.

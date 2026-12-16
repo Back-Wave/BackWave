@@ -20,6 +20,7 @@ namespace BackWave.SqlServer;
 /// or set the options to create it on first use.
 /// </summary>
 /// <remarks>
+/// <para>
 /// An enqueue, a workflow enqueue, or a reschedule in your transaction takes a savepoint first. When it throws, or
 /// returns a result that writes nothing, it rolls back to the savepoint, so your transaction keeps none of its rows and
 /// you can still commit your own writes. Keep XACT_ABORT OFF, the SqlClient default. Under XACT_ABORT ON, an error
@@ -27,6 +28,19 @@ namespace BackWave.SqlServer;
 /// enqueue that loses a race for a member's job id returns <see cref="WorkflowEnqueueResult.DuplicateMember"/>, and
 /// your commit then throws <see cref="InvalidOperationException"/>. A transaction that cannot take a savepoint, such as
 /// one that accessed a memory-optimized table, fails the call with <see cref="SqlException"/> 12326.
+/// </para>
+/// <para>
+/// SQL Server sends no wake-up hint. A signal post that wakes a waiting agent slot makes the slot's successor due
+/// at once, and a worker claims it at its next poll, so the wait after the post is at most the worker's poll
+/// interval.
+/// </para>
+/// <para>
+/// A signal inbox write in your transaction locks the run's inbox row first and holds it until you commit. Use a
+/// READ COMMITTED, REPEATABLE READ, or SERIALIZABLE transaction. In a SNAPSHOT transaction, the write fails with
+/// <see cref="SqlException"/> 3960, which rolls back your whole transaction, when another inbox write of the same
+/// run committed after your snapshot began; the write then stores nothing. In a SERIALIZABLE transaction, two first
+/// writes of one run can end in a deadlock (<see cref="SqlException"/> 1205); retry the transaction.
+/// </para>
 /// </remarks>
 /// <param name="options">
 /// Connection string and behavior settings for the store. The connection string is required; the
