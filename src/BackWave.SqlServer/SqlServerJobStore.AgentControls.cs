@@ -308,7 +308,8 @@ public sealed partial class SqlServerJobStore : IAgentControlStore
                 {
                     return (result, keep);
                 }
-                var enqueued = await EnqueueCoreAsync(connection, ownOrCaller, job, now, cancellationToken).ConfigureAwait(false);
+                var enqueued = BoundsRejection(job)
+                    ?? await EnqueueCoreAsync(connection, ownOrCaller, job, now, cancellationToken).ConfigureAwait(false);
                 return enqueued == EnqueueResult.Ok
                     ? (result, keep)
                     : throw new InvalidOperationException($"The job {job.JobId} of {owner} cannot be enqueued: {enqueued}.");

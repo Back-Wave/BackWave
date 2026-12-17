@@ -49,6 +49,22 @@ public sealed class SqlServerAgentControlsTests
         Assert.Equal(1, await store.ReadControlEpochAsync());
     }
 
+    // The job of a control write takes the store's enqueue bounds, so a tag longer than its column is refused, not
+    // cut down to the column by the sized bind.
+    [Fact]
+    public async Task AControlsJobWithATagLongerThanItsColumn_IsRefused_AndNothingIsWritten()
+    {
+        var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
+        var control = Control();
+        var job = Job("default") with { Tags = JobTags.Empty.WithTag("tenant", new string('a', 201)) };
+
+        await Assert.ThrowsAsync<InvalidOperationException>(async () => await store.ApplyControlAsync(control, job, T0));
+
+        Assert.Null(await store.GetControlAsync(control.ControlId));
+        Assert.Null(await store.GetJobAsync(job.JobId));
+        Assert.Equal(0, await store.ReadControlEpochAsync());
+    }
+
     [Fact]
     public async Task AWakeThatMeetsALiftInFlight_WaitsForTheLift_AndThenWakesNothing()
     {
