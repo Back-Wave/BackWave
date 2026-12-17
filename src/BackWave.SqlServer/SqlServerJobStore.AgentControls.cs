@@ -296,7 +296,7 @@ public sealed partial class SqlServerJobStore : IAgentControlStore
     private ValueTask<T> InControlTransactionAsync<T>(
         DbTransaction? transaction, NewJob? job, DateTimeOffset now, string owner,
         Func<SqlConnection, SqlTransaction, ValueTask<(T Result, bool Keep)>> write,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, Func<SqlConnection, SqlTransaction, ValueTask>? lockFirst = null)
     {
         job = job?.WithDistinctParents();
         return InWriteTransactionAsync(
@@ -314,7 +314,7 @@ public sealed partial class SqlServerJobStore : IAgentControlStore
                     ? (result, keep)
                     : throw new InvalidOperationException($"The job {job.JobId} of {owner} cannot be enqueued: {enqueued}.");
             },
-            cancellationToken);
+            cancellationToken, lockFirst);
     }
 
     // The UPDATE holds the epoch row's exclusive lock to the commit, so every apply and lift takes the next epoch in

@@ -96,20 +96,4 @@ public sealed class SqlServerRunIndexTests
             [new RunAttribute("tenant", "acme"), new RunAttribute("tenant", "acme "), new RunAttribute("tenant ", "acme")],
             await store.GetRunAttributesAsync(both));
     }
-
-    // The store keeps no budgets yet, so a run start that names one is refused before it writes anything.
-    [Fact]
-    public async Task ARunStartWithBudgets_IsRefused_AndWritesNothing()
-    {
-        var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
-        var runId = Guid.NewGuid();
-        var budget = new NewBudget { BudgetKey = $"run:{runId:N}", Mode = BudgetMode.Hard, Unit = "tokens", Limit = 10, WorkflowId = runId };
-
-        await Assert.ThrowsAsync<NotSupportedException>(async () => await store.StartRunAsync(
-            new WorkflowDefinition { WorkflowId = runId, Members = [Job()] }, T0, new byte[StateBlobAddress.Length], "s"u8.ToArray(),
-            [new RunAttribute("tenant", "budgeted")], [budget]));
-
-        Assert.Null(await store.GetWorkflowAsync(runId));
-        Assert.Empty(await store.FindRunsAsync("tenant", "budgeted", null, 10));
-    }
 }

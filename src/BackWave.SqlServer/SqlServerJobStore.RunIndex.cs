@@ -33,10 +33,7 @@ public sealed partial class SqlServerJobStore : IRunIndexStore
         {
             throw new ArgumentException("A run's attributes hold a null.", nameof(attributes));
         }
-        if (budgets is { Count: > 0 })
-        {
-            throw new NotSupportedException("The SQL Server store keeps no budgets, so a run start cannot create them.");
-        }
+        var owned = NewBudget.RunBudgets(workflow.WorkflowId, budgets);
         workflow = workflow.WithDistinctParents();
         await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
 
@@ -47,7 +44,8 @@ public sealed partial class SqlServerJobStore : IRunIndexStore
                 async (connection, callerTransaction) =>
                 {
                     var enlisted = await StartRunCoreAsync(
-                        connection, callerTransaction, workflow, now, stateAddress, state, rows, cancellationToken).ConfigureAwait(false);
+                        connection, callerTransaction, workflow, now, stateAddress, state, rows, owned, cancellationToken)
+                        .ConfigureAwait(false);
                     return (enlisted, enlisted == WorkflowEnqueueResult.Ok);
                 }).ConfigureAwait(false);
         }
@@ -55,7 +53,7 @@ public sealed partial class SqlServerJobStore : IRunIndexStore
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         await using var ownTransaction = (SqlTransaction)await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
         var result = await StartRunCoreAsync(
-            connection, ownTransaction, workflow, now, stateAddress, state, rows, cancellationToken).ConfigureAwait(false);
+            connection, ownTransaction, workflow, now, stateAddress, state, rows, owned, cancellationToken).ConfigureAwait(false);
         if (result != WorkflowEnqueueResult.Ok)
         {
             await ownTransaction.RollbackAsync(cancellationToken).ConfigureAwait(false);
@@ -68,7 +66,8 @@ public sealed partial class SqlServerJobStore : IRunIndexStore
 
     private async ValueTask<WorkflowEnqueueResult> StartRunCoreAsync(
         SqlConnection connection, SqlTransaction transaction, WorkflowDefinition workflow, DateTimeOffset now,
-        ReadOnlyMemory<byte> stateAddress, ReadOnlyMemory<byte> state, RunAttribute[] rows, CancellationToken cancellationToken)
+        ReadOnlyMemory<byte> stateAddress, ReadOnlyMemory<byte> state, RunAttribute[] rows, NewBudget[] owned,
+        CancellationToken cancellationToken)
     {
         var result = await EnqueueWorkflowCoreAsync(connection, transaction, workflow, now, cancellationToken).ConfigureAwait(false);
         if (result != WorkflowEnqueueResult.Ok)
@@ -78,6 +77,10 @@ public sealed partial class SqlServerJobStore : IRunIndexStore
         await PutStateBlobCoreAsync(connection, transaction, workflow.WorkflowId, stateAddress, state, cancellationToken)
             .ConfigureAwait(false);
         await IndexRunAsync(connection, transaction, workflow.WorkflowId, rows, cancellationToken).ConfigureAwait(false);
+        if (owned.Length > 0)
+        {
+            await CreateRunBudgetsAsync(connection, transaction, workflow.WorkflowId, owned, cancellationToken).ConfigureAwait(false);
+        }
         return result;
     }
 
