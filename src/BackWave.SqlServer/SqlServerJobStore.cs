@@ -364,23 +364,9 @@ public sealed partial class SqlServerJobStore(SqlServerStoreOptions options) : I
         // The parent set is a set (§5.1): duplicate ids collapse before any rule applies.
         job = job.WithDistinctParents();
 
-        if (job.Payload.Length > options.Bounds.MaxPayloadBytes)
+        if (BoundsRejection(job) is { } rejected)
         {
-            return EnqueueResult.PayloadTooLarge;
-        }
-        if (job.WireName.Length > options.Bounds.MaxWireNameLength)
-        {
-            return EnqueueResult.WireNameTooLong;
-        }
-        // Rejected here, ahead of the sized nvarchar bind in InsertTagsAsync, which would otherwise
-        // clip an over-long tag to the column width without an error.
-        if (options.Bounds.FindOverLengthTag(job.Tags) is not null)
-        {
-            return EnqueueResult.TagTooLong;
-        }
-        if (job.Parents.Count > options.Bounds.MaxParentsPerJob)
-        {
-            return EnqueueResult.TooManyParents;
+            return rejected;
         }
 
         return await InWriteTransactionAsync(
@@ -389,6 +375,29 @@ public sealed partial class SqlServerJobStore(SqlServerStoreOptions options) : I
                     (await EnqueueCoreAsync(connection, writing, job, now, cancellationToken).ConfigureAwait(false), true),
                 cancellationToken)
             .ConfigureAwait(false);
+    }
+
+    // The bound a job breaks, or null. A tag is rejected here, ahead of the sized nvarchar bind in InsertTagsAsync,
+    // which would otherwise clip an over-long tag to the column width without an error.
+    private EnqueueResult? BoundsRejection(NewJob job)
+    {
+        if (job.Payload.Length > options.Bounds.MaxPayloadBytes)
+        {
+            return EnqueueResult.PayloadTooLarge;
+        }
+        if (job.WireName.Length > options.Bounds.MaxWireNameLength)
+        {
+            return EnqueueResult.WireNameTooLong;
+        }
+        if (options.Bounds.FindOverLengthTag(job.Tags) is not null)
+        {
+            return EnqueueResult.TagTooLong;
+        }
+        if (job.Parents.Count > options.Bounds.MaxParentsPerJob)
+        {
+            return EnqueueResult.TooManyParents;
+        }
+        return null;
     }
 
     private async ValueTask<EnqueueResult> EnqueueCoreAsync(
