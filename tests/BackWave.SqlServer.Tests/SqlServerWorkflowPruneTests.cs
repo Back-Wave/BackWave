@@ -100,13 +100,78 @@ public sealed class SqlServerWorkflowPruneTests
         Assert.Equal([live], await InboxRunsAsync());
     }
 
-    private static async Task<(Guid WorkflowId, JobRecord Slot)> StartSegmentAsync(SqlServerJobStore store, Guid run, Guid? workflowId = null)
+    [Fact]
+    public async Task A_run_segment_an_older_node_deleted_loses_its_run_budgets_and_taken_keys_at_the_next_sweep()
+    {
+        var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
+        var (gone, live) = (Guid.NewGuid(), Guid.NewGuid());
+        var shared = new NewBudget { BudgetKey = "prune-shared", Mode = BudgetMode.Hard, Unit = "tokens", Limit = 100 };
+        var reservations = new Dictionary<Guid, (JobRecord Slot, Guid ReservationId)>();
+        foreach (var run in new[] { gone, live })
+        {
+            var budget = new NewBudget { BudgetKey = $"run:{run:N}", Mode = BudgetMode.Hard, Unit = "tokens", Limit = 50, WorkflowId = run };
+            var segment = await StartSegmentAsync(store, run, workflowId: run, budget);
+            Assert.Equal(SignalPostResult.Posted, await store.PostSignalAsync(Once(run, run), T0));
+            Assert.IsType<WaitDecision.Claimed>(await store.DecideAsync(WaitFor(segment), T0));
+            var reservation = Reservation(segment, budget, shared);
+            Assert.IsType<BudgetReserveResult.Reserved>(await store.ReserveAsync(reservation, T0));
+            reservations[run] = (segment.Slot, reservation.ReservationId);
+        }
+        await SucceedAsync(store, reservations[gone].Slot);
+
+        await SqlServerTestDatabase.OlderNodePurgeAsync(gone);
+        await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0, 32);
+
+        var budgets = (await store.GetBudgetsAsync([$"run:{gone:N}", $"run:{live:N}", shared.BudgetKey])).ToDictionary(b => b.BudgetKey);
+        Assert.Equal([shared.BudgetKey, $"run:{live:N}"], budgets.Keys.Order(StringComparer.Ordinal));
+        Assert.Equal((10L, 10L), (budgets[shared.BudgetKey].Consumed, budgets[shared.BudgetKey].Reserved));
+        Assert.Equal(BudgetCloseResult.NotFound, await store.SettleAsync(reservations[gone].ReservationId, 1));
+        Assert.Equal([live], await TakenKeyRunsAsync());
+    }
+
+    [Fact]
+    public async Task A_run_segment_an_older_node_deleted_with_no_run_budget_loses_its_closed_reservations_at_the_next_sweep()
+    {
+        var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
+        var (gone, live) = (Guid.NewGuid(), Guid.NewGuid());
+        var shared = new NewBudget { BudgetKey = "prune-closed-shared", Mode = BudgetMode.Hard, Unit = "tokens", Limit = 100 };
+        var reservations = new Dictionary<Guid, Guid>();
+        foreach (var run in new[] { gone, live })
+        {
+            var reservation = Reservation(await StartSegmentAsync(store, run, workflowId: run), shared);
+            Assert.IsType<BudgetReserveResult.Reserved>(await store.ReserveAsync(reservation, T0));
+            Assert.Equal(BudgetCloseResult.Closed, await store.SettleAsync(reservation.ReservationId, 3));
+            reservations[run] = reservation.ReservationId;
+        }
+
+        await SqlServerTestDatabase.OlderNodePurgeAsync(gone);
+        await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0, 32);
+
+        Assert.Equal([live], await RunIdsAsync("SELECT DISTINCT workflow_id FROM backwave.agent_budget_reservations"));
+        Assert.Equal(BudgetCloseResult.NotFound, await store.SettleAsync(reservations[gone], 1));
+        Assert.Equal(BudgetCloseResult.AlreadyClosed, await store.SettleAsync(reservations[live], 1));
+        var budget = Assert.Single(await store.GetBudgetsAsync([shared.BudgetKey]));
+        Assert.Equal((6L, 0L), (budget.Consumed, budget.Reserved));
+    }
+
+    private static BudgetReservation Reservation((Guid WorkflowId, JobRecord Slot) segment, params NewBudget[] lines) => new()
+    {
+        ReservationId = Guid.NewGuid(),
+        WorkflowId = segment.WorkflowId,
+        JobId = segment.Slot.JobId,
+        Attempt = segment.Slot.Attempt,
+        Bound = 10,
+        Lines = lines,
+    };
+
+    private static async Task<(Guid WorkflowId, JobRecord Slot)> StartSegmentAsync(
+        SqlServerJobStore store, Guid run, Guid? workflowId = null, params NewBudget[] budgets)
     {
         var segment = workflowId ?? Guid.NewGuid();
         var member = new NewJob(Guid.NewGuid(), "prune-test", "{}"u8.ToArray(), $"prune-{segment:N}", T0);
         Assert.Equal(WorkflowEnqueueResult.Ok, await store.StartRunAsync(
             new WorkflowDefinition { WorkflowId = segment, Members = [member] },
-            T0, new byte[StateBlobAddress.Length], "state"u8.ToArray(), [new RunAttribute(RunAttribute.RunKey, run.ToString("D"))]));
+            T0, new byte[StateBlobAddress.Length], "state"u8.ToArray(), [new RunAttribute(RunAttribute.RunKey, run.ToString("D"))], budgets));
         var slot = Assert.Single(await store.ClaimAsync(new ClaimRequest("w1", [member.Queue], 1, TimeSpan.FromMinutes(5), T0)));
         return (segment, slot);
     }

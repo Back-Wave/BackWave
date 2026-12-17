@@ -3523,6 +3523,9 @@ public sealed partial class SqlServerJobStore(SqlServerStoreOptions options) : I
     // locks, so it also locks the next key past the segment's child rows and waits for another run's
     // uncommitted row there. When that wait closes a deadlock cycle with a session at the default
     // deadlock priority, the sweep's LOW priority makes it the victim, and it replays.
+    //
+    // Before the workflows rows go, the sweep charges and deletes the run budgets and reservations of the
+    // segments it holds, and of the ids that an older node or a purged job left without a workflows row.
     private async Task PruneEmptyWorkflowsAsync(SqlConnection connection, CancellationToken cancellationToken)
         => await RetryOnDeadlockAsync(
             async () =>
@@ -3531,8 +3534,12 @@ public sealed partial class SqlServerJobStore(SqlServerStoreOptions options) : I
                     .BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
                 var (inboxes, empty) = await LockEmptyWorkflowsAsync(connection, transaction, cancellationToken)
                     .ConfigureAwait(false);
-                // The Budgets capability settles and deletes here the budgets and reservations of the empty
-                // segments, and of segments an older node deleted, before their workflows rows go.
+                var orphaned = await FindOrphanedBudgetOwnersAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
+                if (empty.Count + orphaned.Count > 0)
+                {
+                    await PurgeSegmentBudgetsAsync(connection, transaction, [.. empty, .. orphaned], cancellationToken)
+                        .ConfigureAwait(false);
+                }
                 await DeleteEmptyWorkflowsAsync(connection, transaction, inboxes, empty, cancellationToken)
                     .ConfigureAwait(false);
                 await FailpointAsync("workflow-prune", cancellationToken).ConfigureAwait(false);

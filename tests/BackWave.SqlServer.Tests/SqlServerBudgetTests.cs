@@ -117,6 +117,90 @@ public sealed class SqlServerBudgetTests
         Assert.Equal((commit ? 4L : 10L, 0L), (row.Consumed, row.Reserved));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task TheSweep_WaitsForAnOpenSettleOfItsSegment_AndChargesTheReservationOnce(bool commit)
+    {
+        var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
+        var run = Guid.NewGuid();
+        var slot = await LeaseRunSlotAsync(store, run);
+        var (runBudget, shared) = (Hard($"run:{run:N}", limit: 50, workflowId: run), Hard("sweep-shared", limit: 100));
+        var reservation = Reservation(slot, 10, runBudget, shared);
+        Assert.IsType<BudgetReserveResult.Reserved>(await store.ReserveAsync(reservation, T0));
+        Assert.Equal(OutcomeResult.Applied, await store.ReportOutcomeAsync(slot.JobId, "w1", slot.Attempt, new JobOutcome.Success(), T0));
+        await using var connection = await SqlServerTestDatabase.OpenAsync();
+        await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
+        Assert.Equal(BudgetCloseResult.Closed, await store.SettleAsync(reservation.ReservationId, 4, transaction));
+
+        var purge = Task.Run(async () => await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0.AddDays(1), 500));
+        await SqlServerLockWaits.UntilBlockedByAsync(connection, purge);
+        await (commit ? transaction.CommitAsync() : transaction.RollbackAsync());
+
+        Assert.Equal(1, await purge.WaitAsync(NoWait));
+        Assert.Null(await store.GetWorkflowAsync(run));
+        var row = Assert.Single(await store.GetBudgetsAsync([runBudget.BudgetKey, shared.BudgetKey]));
+        Assert.Equal((shared.BudgetKey, commit ? 4L : 10L, 0L), (row.BudgetKey, row.Consumed, row.Reserved));
+        Assert.Equal(BudgetCloseResult.NotFound, await store.SettleAsync(reservation.ReservationId, 1));
+    }
+
+    // An open reserve holds its segment's workflows row in a shared lock, so the sweep's XLOCK skips the segment and
+    // never reaches the budget rows the reserve holds. The slot here is a job outside the segment, so the segment
+    // drains while the reserve is open. After the commit the next sweep deletes the segment and charges the
+    // reservation at its bound, once.
+    [Fact]
+    public async Task TheSweep_SkipsASegmentUnderAnOpenReserve_WithoutWaiting_AndChargesItsReservationOnceAfterTheCommit()
+    {
+        var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
+        var segment = Guid.NewGuid();
+        var member = await LeaseRunSlotAsync(store, segment);
+        var (runBudget, shared) = (Hard($"run:{segment:N}", limit: 50, workflowId: segment), Hard("open-shared", limit: 100));
+        foreach (var budget in new[] { runBudget, shared })
+        {
+            Assert.Equal(BudgetSetResult.Created, await store.SetBudgetAsync(budget, null, T0));
+        }
+        Assert.Equal(OutcomeResult.Applied, await store.ReportOutcomeAsync(member.JobId, "w1", member.Attempt, new JobOutcome.Success(), T0));
+        var reservation = Reservation(await LeaseSlotAsync(store), 10, runBudget, shared) with { WorkflowId = segment };
+        await using var connection = await SqlServerTestDatabase.OpenAsync();
+        await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
+        Assert.IsType<BudgetReserveResult.Reserved>(await store.ReserveAsync(reservation, T0, transaction));
+
+        Assert.Equal(1, await SqlServerLockWaits.WithoutWaitingOnAsync(
+            connection, store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0.AddDays(1), 10).AsTask()));
+        Assert.NotNull(await store.GetWorkflowAsync(segment));
+        await transaction.CommitAsync();
+
+        Assert.Equal(0, await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0.AddDays(1), 10));
+        Assert.Null(await store.GetWorkflowAsync(segment));
+        Assert.Equal(0, await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0.AddDays(1), 10));
+        Assert.Equal(0, await store.ReclaimAsync(T0 + Lease, 32));
+        var row = Assert.Single(await store.GetBudgetsAsync([runBudget.BudgetKey, shared.BudgetKey]));
+        Assert.Equal((shared.BudgetKey, 10L, 0L), (row.BudgetKey, row.Consumed, row.Reserved));
+        Assert.Equal(BudgetCloseResult.NotFound, await store.SettleAsync(reservation.ReservationId, 1));
+    }
+
+    // A job outside any workflow reserves under its own id, which names no workflows row, so the sweep must not take
+    // its budgets and reservations for those of a purged segment while the job lives.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TheSweep_KeepsTheBudgetsAndReservationsOfALiveJobOutsideAnyWorkflow(bool ownBudget)
+    {
+        var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
+        var slot = await LeaseSlotAsync(store);
+        var budget = Hard($"standalone-{ownBudget}", limit: 100, workflowId: ownBudget ? slot.JobId : null);
+        var (settled, open) = (Reservation(slot, 10, budget), Reservation(slot, 10, budget));
+        Assert.IsType<BudgetReserveResult.Reserved>(await store.ReserveAsync(settled, T0));
+        Assert.Equal(BudgetCloseResult.Closed, await store.SettleAsync(settled.ReservationId, 3));
+        Assert.IsType<BudgetReserveResult.Reserved>(await store.ReserveAsync(open, T0));
+
+        await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0.AddDays(1), 10);
+
+        Assert.Equal(BudgetCloseResult.Closed, await store.SettleAsync(open.ReservationId, 4));
+        Assert.IsType<BudgetReserveResult.AlreadyReserved>(await store.ReserveAsync(settled, T0));
+        Assert.Equal(7L, Assert.Single(await store.GetBudgetsAsync([budget.BudgetKey])).Consumed);
+    }
+
     // The attempt-live read of a reserve holds to its commit, so an attempt that ends while a reserve is open ends
     // after it, and the reclaim then charges the reservation.
     [Fact]

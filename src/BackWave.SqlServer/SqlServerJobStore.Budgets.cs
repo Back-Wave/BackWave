@@ -628,6 +628,101 @@ public sealed partial class SqlServerJobStore : IBudgetStore
         return rows;
     }
 
+    // The ids with no workflows row and no job that still own a run budget or a closed reservation: segments an older
+    // node deleted, and jobs outside any workflow that are gone. Such an id with only Reserved reservations waits for
+    // the reclaim, which closes them.
+    private async ValueTask<List<Guid>> FindOrphanedBudgetOwnersAsync(
+        SqlConnection connection, SqlTransaction transaction, CancellationToken cancellationToken)
+    {
+        await using var find = Cmd(
+            """
+            SELECT TOP (@max) o.workflow_id FROM (
+                SELECT b.workflow_id FROM backwave.agent_budgets b
+                WHERE b.workflow_id IS NOT NULL
+                  AND NOT EXISTS (SELECT 1 FROM backwave.workflows w WHERE w.workflow_id = b.workflow_id)
+                  AND NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.job_id = b.workflow_id)
+                UNION
+                SELECT r.workflow_id FROM backwave.agent_budget_reservations r
+                WHERE r.reservation_state <> 0
+                  AND NOT EXISTS (SELECT 1 FROM backwave.workflows w WHERE w.workflow_id = r.workflow_id)
+                  AND NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.job_id = r.workflow_id)) o
+            """,
+            connection, transaction);
+        find.Parameters.Add("max", SqlDbType.Int).Value = options.Bounds.MaxPurgeBatch;
+        var orphaned = new List<Guid>();
+        await using var reader = await find.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
+        {
+            orphaned.Add(reader.GetGuid(0));
+        }
+        return orphaned;
+    }
+
+    // The sweep's part of the segments it locked and found empty, and of the orphaned ids, before the workflows rows
+    // go. It locks, in ascending key order, their run-scoped budget rows and the budget rows of their Reserved
+    // reservations, then their reservation rows, and charges each reservation still Reserved at its bound, as the
+    // reclaim does, so a shared budget keeps what a dead attempt may have spent. Then it deletes the run-scoped budget
+    // rows, the lines, and the reservations, in the order of a settle, since a cascade would take the lines before
+    // the budget rows. Every key of every segment is locked before any reservation row, so a batch of several slices
+    // keeps the one key order.
+    private async Task PurgeSegmentBudgetsAsync(
+        SqlConnection connection, SqlTransaction transaction, IReadOnlyList<Guid> segments, CancellationToken cancellationToken)
+    {
+        var keys = new SortedSet<string>(StringComparer.Ordinal);
+        foreach (var slice in segments.Chunk(MaxIdsPerCommand))
+        {
+            var ids = ParameterList("w", slice.Length);
+            await using var read = Cmd(
+                $"""
+                SELECT budget_key FROM backwave.agent_budgets WHERE workflow_id IN ({ids})
+                UNION
+                SELECT l.budget_key FROM backwave.agent_budget_reservations r
+                JOIN backwave.agent_budget_reservation_lines l ON l.reservation_id = r.reservation_id
+                WHERE r.workflow_id IN ({ids}) AND r.reservation_state = 0
+                """,
+                connection, transaction);
+            AddIdList(read, "w", slice);
+            await using var reader = await read.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
+            {
+                keys.Add(reader.GetString(0));
+            }
+        }
+        if (keys.Count > 0)
+        {
+            await using var lockKeys = Cmd(LockBudgetRows, connection, transaction);
+            lockKeys.Parameters.Add(BudgetKeys(keys));
+            await lockKeys.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
+        }
+        foreach (var slice in segments.Chunk(MaxIdsPerCommand))
+        {
+            var ids = ParameterList("w", slice.Length);
+            await using var purge = Cmd(
+                $"""
+                DECLARE @locked int;
+                SELECT @locked = COUNT(r.reservation_state)
+                FROM backwave.agent_budget_reservations r WITH (UPDLOCK, ROWLOCK, FORCESEEK) WHERE r.workflow_id IN ({ids});
+                UPDATE b SET consumed = CAST(CASE WHEN CAST(b.consumed AS decimal(38, 0)) + c.charge > {LargestBigint} THEN {LargestBigint}
+                                                  ELSE CAST(b.consumed AS decimal(38, 0)) + c.charge END AS bigint)
+                FROM (SELECT l.budget_key, SUM(CAST(r.bound AS decimal(38, 0))) AS charge
+                      FROM backwave.agent_budget_reservations r
+                      JOIN backwave.agent_budget_reservation_lines l ON l.reservation_id = r.reservation_id
+                      WHERE r.workflow_id IN ({ids}) AND r.reservation_state = 0 AND r.bound > 0
+                      GROUP BY l.budget_key) c
+                JOIN backwave.agent_budgets b WITH (FORCESEEK) ON b.budget_key = c.budget_key
+                WHERE b.consumed <> {LargestBigint};
+                DELETE b FROM backwave.agent_budgets b WITH (FORCESEEK) WHERE b.workflow_id IN ({ids});
+                DELETE l FROM backwave.agent_budget_reservations r
+                JOIN backwave.agent_budget_reservation_lines l WITH (FORCESEEK) ON l.reservation_id = r.reservation_id
+                WHERE r.workflow_id IN ({ids});
+                DELETE r FROM backwave.agent_budget_reservations r WITH (FORCESEEK) WHERE r.workflow_id IN ({ids});
+                """,
+                connection, transaction);
+            AddIdList(purge, "w", slice);
+            await purge.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
+        }
+    }
+
     // A key is bound as varchar, the column's type: an nvarchar parameter would convert the column and scan.
     private static SqlParameter BudgetKey(string key) => new("key", SqlDbType.VarChar, NewBudget.MaxKeyLength) { Value = key };
 
