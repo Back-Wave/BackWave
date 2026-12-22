@@ -1,3 +1,4 @@
+using BackWave.Pro.Agents;
 using BackWave.Storage;
 using Microsoft.Data.SqlClient;
 
@@ -7,7 +8,8 @@ namespace BackWave.SqlServer.Tests;
 /// The SQL Server agent controls beyond the Conformance clauses. A wake, a mark, or a cancel while active reads the
 /// control row with the active filter under a shared lock held to its commit, and a lift updates the row. So a lift in
 /// flight makes the check wait and then find the control lifted, and a lift that comes later waits for the write that
-/// passed the check. The races below fail without the lock.
+/// passed the check. The races below fail without the lock. A cancel sweep of an agent run that pauses across a lift
+/// cancels nothing after it, and a sweep that failed after its mark still ends the run cancelled on its retry.
 /// </summary>
 [Collection("sqlserver")]
 public sealed class SqlServerAgentControlsTests
@@ -182,6 +184,94 @@ public sealed class SqlServerAgentControlsTests
         Assert.Equal(ControlCancelResult.Cancelled, await mark.WaitAsync(NoWait));
         Assert.Equal(ControlLiftResult.Lifted, await lift.WaitAsync(NoWait));
         Assert.Equal(ControlCancelResult.ControlEnded, await late.WaitAsync(NoWait));
+    }
+
+    // Under RCSI a plain read takes no lock, so the sweep pauses where it first locks: the control row, which the lift
+    // holds in a transaction the test keeps open.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ACancelSweepThatPausesAcrossTheLift_CancelsNothingAfterIt_AndTheRunGoesOn(bool ofTheExecution)
+    {
+        var host = await SqlServerAgentHost.StartAsync();
+        var runId = await host.Agents.StartAsync<SqlServerSleeperAgent, NapState>(new NapState("start"));
+        await host.AdvanceAsync(TimeSpan.Zero);
+        var delay = (await host.Agents.GetRunAsync(runId))!.Wait!;
+        var waiting = Assert.Single((await host.Store.GetWorkflowAsync(runId))!.Members, slot => !slot.State.IsTerminal());
+        var cancel = await host.Operator.ApplyControlAsync(new AgentControlRequest
+        {
+            Verb = ControlVerb.Cancel,
+            Scope = ofTheExecution ? AgentControlScope.Execution(waiting.JobId) : AgentControlScope.Run(runId),
+            Actor = "alice",
+            Reason = "incident",
+        });
+        await using var connection = await OpenAsync();
+        await using var lift = (SqlTransaction)await connection.BeginTransactionAsync();
+        Assert.Equal(ControlLiftResult.Lifted, await host.Store.LiftControlAsync(cancel.ControlId, "bob", null, host.GetUtcNow(), lift));
+
+        var sweep = Task.Run(host.RunOneAsync);
+        await SqlServerLockWaits.UntilBlockedByAsync(connection, sweep);
+        await lift.CommitAsync();
+        await sweep.WaitAsync(NoWait);
+
+        Assert.Equal(AgentRunStatus.Waiting, (await host.Agents.GetRunAsync(runId))!.Status);
+        await host.AdvanceToAsync(delay.Until!.Value);
+        Assert.Equal(AgentRunStatus.Completed, (await host.Agents.GetRunAsync(runId))!.Status);
+        Assert.Equal(["Sleep", "Wake"], host.Log.Nodes);
+    }
+
+    [Fact]
+    public async Task ACancelSweepAttemptThatFailsAfterItMarksTheRun_ThenTheLift_TheRetryStillEndsTheRunCancelled()
+    {
+        var host = await SqlServerAgentHost.StartAsync();
+        var runId = await host.Agents.StartAsync<SqlServerSleeperAgent, NapState>(new NapState("start"));
+        await host.AdvanceAsync(TimeSpan.Zero);
+        var waiting = Assert.Single((await host.Store.GetWorkflowAsync(runId))!.Members, slot => !slot.State.IsTerminal());
+        var cancel = await host.Operator.ApplyControlAsync(new AgentControlRequest
+        {
+            Verb = ControlVerb.Cancel,
+            Scope = AgentControlScope.Run(runId),
+            Actor = "alice",
+            Reason = "incident",
+        });
+        await using var connection = await OpenAsync();
+        await ExecuteAsync(connection, FailUpdatesOf(waiting.JobId));
+        try
+        {
+            await host.AdvanceAsync(TimeSpan.Zero);
+        }
+        finally
+        {
+            await ExecuteAsync(connection, "ALTER TABLE backwave.jobs DROP CONSTRAINT bw_test_fail_updates");
+        }
+        Assert.Equal(JobState.Scheduled, (await host.Store.GetJobAsync(waiting.JobId))!.State);
+        Assert.True(await IsMarkedAsync(connection, runId));
+
+        Assert.Equal(ControlLiftResult.Lifted, await host.Operator.LiftControlAsync(cancel.ControlId, "bob"));
+        await host.AdvanceAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(JobState.Cancelled, (await host.Store.GetJobAsync(waiting.JobId))!.State);
+        Assert.Equal(AgentRunStatus.Cancelled, (await host.Agents.GetRunAsync(runId))!.Status);
+    }
+
+    // A constraint that refuses, with 547, any update that moves job jobId to a terminal state, as a database that
+    // stops answering would. SQL Server checks a constraint only on an update of a column it names, so it names state.
+    // NOCHECK leaves the row in place. The trigger Postgres and Oracle use would refuse every OUTPUT update of jobs.
+    private static string FailUpdatesOf(Guid jobId) =>
+        $"ALTER TABLE backwave.jobs WITH NOCHECK ADD CONSTRAINT bw_test_fail_updates CHECK (job_id <> '{jobId:D}' OR state IN (0, 1))";
+
+    private static async Task ExecuteAsync(SqlConnection connection, string sql)
+    {
+        await using var command = new SqlCommand(sql, connection);
+        await command.ExecuteNonQueryAsync();
+    }
+
+    private static async Task<bool> IsMarkedAsync(SqlConnection connection, Guid workflowId)
+    {
+        await using var command = new SqlCommand(
+            "SELECT COUNT(*) FROM backwave.workflows WHERE workflow_id = @id AND cancelled_at IS NOT NULL", connection);
+        command.Parameters.AddWithValue("id", workflowId);
+        return (int)(await command.ExecuteScalarAsync())! == 1;
     }
 
     private static async Task<SqlConnection> OpenAsync()

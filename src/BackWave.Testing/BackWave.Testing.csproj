@@ -12,6 +12,7 @@
     <InternalsVisibleTo Include="BackWave.Postgres.Tests" />
     <InternalsVisibleTo Include="BackWave.Sqlite.Tests" />
     <InternalsVisibleTo Include="BackWave.Oracle.Tests" />
+    <InternalsVisibleTo Include="BackWave.SqlServer.Tests" />
   </ItemGroup>
 
   <PropertyGroup>
