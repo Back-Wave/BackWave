@@ -303,7 +303,7 @@ public sealed partial class SqlServerJobStore : IGovernanceAuditStore
 
     // Each row is inserted, or locked when it is there already, so a purge that would delete it waits for this
     // write and then sees its record. A row another transaction inserts meanwhile fails the insert, and the next
-    // pass locks it. The lock read compares with =, as the primary key does, so a row the key refuses is found.
+    // pass locks it. The lock read compares the text and its length, as the primary key does, so a row the key refuses is found.
     private async ValueTask AddAuditRunAttributesAsync(
         SqlConnection connection, SqlTransaction transaction, IReadOnlyList<GovernanceRecord> written,
         CancellationToken cancellationToken)
@@ -329,7 +329,7 @@ public sealed partial class SqlServerJobStore : IGovernanceAuditStore
                  BEGIN
                      SET @present = NULL;
                      SELECT @present = 1 FROM backwave.agent_audit_run_attributes WITH (UPDLOCK, ROWLOCK)
-                     WHERE run_id = @run AND [key] = @k AND [value] = @v;
+                     WHERE run_id = @run AND {SameText("[key]", "@k")} AND {SameText("[value]", "@v")};
                      IF @present = 1 BREAK;
                      BEGIN TRY
                          INSERT INTO backwave.agent_audit_run_attributes (run_id, [key], [value]) VALUES (@run, @k, @v);

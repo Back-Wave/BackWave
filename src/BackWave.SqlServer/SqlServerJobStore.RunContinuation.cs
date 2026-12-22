@@ -149,7 +149,7 @@ public sealed partial class SqlServerJobStore : IRunContinuationStore
         await using var read = Cmd(
             $"""
             SELECT (SELECT COUNT(*) FROM backwave.agent_run_attributes a
-                    WHERE a.workflow_id = @fromId AND a.[key] = N'{RunAttribute.RunKey}' AND {SameText("a.[value]", "@run")}),
+                    WHERE a.workflow_id = @fromId AND {SameText("a.[key]", $"N'{RunAttribute.RunKey}'")} AND {SameText("a.[value]", "@run")}),
                    (SELECT COUNT(*) FROM backwave.agent_run_continuations c WHERE c.workflow_id = @fromId)
             """,
             connection, transaction);

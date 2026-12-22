@@ -221,7 +221,7 @@ public sealed partial class SqlServerJobStore
              BEGIN
                  SELECT @run = run_id, @k = [key], @v = [value] FROM @rows WHERE ordinal = @i;
                  SELECT @present = 1 FROM backwave.agent_audit_run_attributes WITH (UPDLOCK, ROWLOCK)
-                 WHERE run_id = @run AND [key] = @k AND [value] = @v;
+                 WHERE run_id = @run AND {SameText("[key]", "@k")} AND {SameText("[value]", "@v")};
                  SET @i += 1;
              END;
              """,
@@ -318,7 +318,7 @@ public sealed partial class SqlServerJobStore
              WHILE 1 = 1
              BEGIN
                  SELECT @cursor = cursor_pos, @owner = lease_owner, @expiry = lease_expiry
-                 FROM backwave.agent_audit_exporters WITH (UPDLOCK, ROWLOCK) WHERE exporter_id = @exporterId;
+                 FROM backwave.agent_audit_exporters WITH (UPDLOCK, ROWLOCK) WHERE {SameText("exporter_id", "@exporterId")};
                  IF @@ROWCOUNT = 1 BREAK;
                  BEGIN TRY
                      INSERT INTO backwave.agent_audit_exporters (exporter_id, cursor_pos, lease_owner, lease_expiry)
@@ -362,7 +362,7 @@ public sealed partial class SqlServerJobStore
                 return new GovernanceExportClaim(false, exporter.Cursor, []);
             }
             await using var renew = Cmd(
-                "UPDATE backwave.agent_audit_exporters SET lease_owner = @workerId, lease_expiry = @leaseExpiry WHERE exporter_id = @exporterId",
+                $"UPDATE backwave.agent_audit_exporters SET lease_owner = @workerId, lease_expiry = @leaseExpiry WHERE {SameText("exporter_id", "@exporterId")}",
                 connection, transaction);
             renew.Parameters.Add("workerId", SqlDbType.NVarChar, -1).Value = request.WorkerId;
             renew.Parameters.Add("leaseExpiry", SqlDbType.BigInt).Value = (request.Now + request.Lease).UtcTicks;
@@ -406,7 +406,7 @@ public sealed partial class SqlServerJobStore
         await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
         GovernanceExporterRow? exporter = null;
         await using (var read = Cmd(
-            $"SELECT {ExporterColumns} FROM backwave.agent_audit_exporters WITH (UPDLOCK, ROWLOCK) WHERE exporter_id = @exporterId",
+            $"SELECT {ExporterColumns} FROM backwave.agent_audit_exporters WITH (UPDLOCK, ROWLOCK) WHERE {SameText("exporter_id", "@exporterId")}",
             connection, transaction))
         {
             read.Parameters.Add("exporterId", SqlDbType.NVarChar, GovernanceTextColumnLength).Value = exporterId;
@@ -420,7 +420,7 @@ public sealed partial class SqlServerJobStore
         if (result == GovernanceExportReportResult.Applied && exportedThrough > exporter!.Cursor)
         {
             await using var move = Cmd(
-                "UPDATE backwave.agent_audit_exporters SET cursor_pos = @cursorPos WHERE exporter_id = @exporterId", connection, transaction);
+                $"UPDATE backwave.agent_audit_exporters SET cursor_pos = @cursorPos WHERE {SameText("exporter_id", "@exporterId")}", connection, transaction);
             move.Parameters.Add("cursorPos", SqlDbType.BigInt).Value = exportedThrough;
             move.Parameters.Add("exporterId", SqlDbType.NVarChar, GovernanceTextColumnLength).Value = exporterId;
             await move.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
@@ -457,7 +457,7 @@ public sealed partial class SqlServerJobStore
         }
         await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        await using var command = Cmd("DELETE FROM backwave.agent_audit_exporters WHERE exporter_id = @exporterId", connection);
+        await using var command = Cmd($"DELETE FROM backwave.agent_audit_exporters WHERE {SameText("exporter_id", "@exporterId")}", connection);
         command.Parameters.Add("exporterId", SqlDbType.NVarChar, GovernanceTextColumnLength).Value = exporterId;
         return await command.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false) == 1;
     }
