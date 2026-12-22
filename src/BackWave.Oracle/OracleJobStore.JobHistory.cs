@@ -31,18 +31,17 @@ public sealed partial class OracleJobStore : IJobHistoryBatchStore
                 connection);
             AddIdList(command, "j", slice);
 
-            List<JobTransition>? rows = null;
             await using var reader = await ExecuteLobReaderAsync(command, Bounds.MaxFailureDetailBytes, LobFetchWindowRows, cancellationToken).ConfigureAwait(false);
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
                 var jobId = ReadGuid(reader, 0);
-                if (!histories.ContainsKey(jobId))
+                if (!histories.TryGetValue(jobId, out var history))
                 {
-                    histories[jobId] = rows = [];
+                    histories[jobId] = history = new List<JobTransition>();
                 }
                 if (!reader.IsDBNull(1))
                 {
-                    rows!.Add(new JobTransition(
+                    ((List<JobTransition>)history).Add(new JobTransition(
                         reader.GetInt64(1),
                         ReadTstz(reader, 2),
                         ReadState(reader, 3),

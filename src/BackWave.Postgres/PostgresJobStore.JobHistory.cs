@@ -28,18 +28,17 @@ public sealed partial class PostgresJobStore : IJobHistoryBatchStore
             connection);
         command.Parameters.AddWithValue("ids", ids);
 
-        List<JobTransition>? rows = null;
         await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
             var jobId = reader.GetGuid(0);
-            if (!histories.ContainsKey(jobId))
+            if (!histories.TryGetValue(jobId, out var history))
             {
-                histories[jobId] = rows = [];
+                histories[jobId] = history = new List<JobTransition>();
             }
             if (!reader.IsDBNull(1))
             {
-                rows!.Add(new JobTransition(
+                ((List<JobTransition>)history).Add(new JobTransition(
                     reader.GetInt64(1),
                     reader.GetFieldValue<DateTimeOffset>(2),
                     ReadState(reader, 3),
