@@ -1990,8 +1990,27 @@ public sealed class RoutePurityAnalyzerTests
             diagnostics);
     }
 
+#if NET10_0_OR_GREATER
     [Fact]
-    public void ShuffleSeededHashesAReadIntoTheStateAndTheLocalTimeZone_AreReported_AndPureFormattingTypeTestsClonesAndComparers_AreAllowed()
+    public void EnumerableShuffle_IsARandomSource()
+    {
+        var diagnostics = Run("""
+            public sealed record Sample(int[] Arr);
+
+            public static class Routes
+            {
+                public static void Build(Graph<Sample> g) => g.Until(x => x.Arr.Shuffle().First() > 1);
+            }
+            """);
+
+        Assert.Equal(
+            ["BW0028 'x.Arr.Shuffle()': The route reads a random source (Enumerable.Shuffle). A rerun would route differently. Draw the value in a node and store it in the state."],
+            diagnostics);
+    }
+#endif
+
+    [Fact]
+    public void SeededHashesAReadIntoTheStateAndTheLocalTimeZone_AreReported_AndPureFormattingTypeTestsClonesAndComparers_AreAllowed()
     {
         var diagnostics = Run("""
             public sealed record Sample(int? Maybe, Int128 Big, char[] Buffer, int[] Arr, DateTime At, object Current);
@@ -2006,8 +2025,7 @@ public sealed class RoutePurityAnalyzerTests
             public static class Routes
             {
                 public static void Build(Graph<Sample> g) =>
-                    g.Until(x => x.Arr.Shuffle().First() > 1)
-                     .Until(x => x.Big.GetHashCode() > 0)
+                    g.Until(x => x.Big.GetHashCode() > 0)
                      .Until(x => (1..3).GetHashCode() > 0)
                      .Until(x => new StringReader("ab").Read(x.Buffer, 0, 2) > 0)
                      .Until(x => new DateTimeOffset(x.At).Offset == TimeSpan.Zero)
@@ -2024,7 +2042,6 @@ public sealed class RoutePurityAnalyzerTests
 
         Assert.Equal(
             [
-                "BW0028 'x.Arr.Shuffle()': The route reads a random source (Enumerable.Shuffle). A rerun would route differently. Draw the value in a node and store it in the state.",
                 "BW0028 'x.Big.GetHashCode()': The route reads a hash seeded per process (Int128.GetHashCode). A rerun would route differently. Compare the values instead, or compute a stable key in a node and store it in the state.",
                 "BW0028 '(1..3).GetHashCode()': The route reads a hash seeded per process (Range.GetHashCode). A rerun would route differently. Compare the values instead, or compute a stable key in a node and store it in the state.",
                 "BW0029 'new StringReader(\"ab\").Read(x.Buffer, 0, 2)': The route changes state (StringReader.Read). Return a new value with 'with' in a node.",
