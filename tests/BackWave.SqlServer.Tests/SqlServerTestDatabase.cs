@@ -149,7 +149,6 @@ public static class SqlServerTestDatabase
     }
 }
 
-
 /// <summary>Serializes every SQL Server test class — they share one database.</summary>
 [CollectionDefinition("sqlserver")]
 public sealed class SqlServerCollection;

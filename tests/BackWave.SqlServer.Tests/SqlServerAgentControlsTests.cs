@@ -38,7 +38,7 @@ public sealed class SqlServerAgentControlsTests
         var existing = Job("default");
         Assert.Equal(EnqueueResult.Ok, await store.EnqueueAsync(existing, T0));
         var (rejected, kept) = (Control(), Control());
-        await using var connection = await OpenAsync();
+        await using var connection = await SqlServerTestDatabase.OpenAsync();
         await using (var transaction = (SqlTransaction)await connection.BeginTransactionAsync())
         {
             await Assert.ThrowsAsync<InvalidOperationException>(async () => await store.ApplyControlAsync(rejected, existing, T0, transaction));
@@ -75,7 +75,7 @@ public sealed class SqlServerAgentControlsTests
         Assert.Equal(ControlApplyResult.Applied, await store.ApplyControlAsync(drain, null, T0));
         var waiting = Job("default") with { DueTime = T0.AddDays(30) };
         Assert.Equal(EnqueueResult.Ok, await store.EnqueueAsync(waiting, T0));
-        await using var connection = await OpenAsync();
+        await using var connection = await SqlServerTestDatabase.OpenAsync();
         await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
         Assert.Equal(ControlLiftResult.Lifted, await store.LiftControlAsync(drain.ControlId, "bob", null, T0.AddSeconds(1), transaction));
 
@@ -98,7 +98,7 @@ public sealed class SqlServerAgentControlsTests
         var workflowId = Guid.NewGuid();
         var waiting = Job("default") with { DueTime = T0.AddDays(30) };
         Assert.Equal(WorkflowEnqueueResult.Ok, await store.EnqueueWorkflowAsync(new WorkflowDefinition { WorkflowId = workflowId, Members = [waiting] }, T0));
-        await using var connection = await OpenAsync();
+        await using var connection = await SqlServerTestDatabase.OpenAsync();
         await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
         Assert.Equal(ControlLiftResult.Lifted, await store.LiftControlAsync(cancel.ControlId, "bob", null, T0.AddSeconds(1), transaction));
 
@@ -130,7 +130,7 @@ public sealed class SqlServerAgentControlsTests
             Assert.Equal(WorkflowEnqueueResult.Ok, await store.EnqueueWorkflowAsync(new WorkflowDefinition { WorkflowId = workflowId, Members = [Job("default")] }, T0));
         }
         Assert.Equal(ControlCancelResult.Cancelled, await store.MarkWorkflowCancelledWhileActiveAsync(cancel.ControlId, marked, T0.AddSeconds(1)));
-        await using var connection = await OpenAsync();
+        await using var connection = await SqlServerTestDatabase.OpenAsync();
         await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
         Assert.Equal(ControlLiftResult.Lifted, await store.LiftControlAsync(cancel.ControlId, "bob", null, T0.AddSeconds(2), transaction));
 
@@ -164,7 +164,7 @@ public sealed class SqlServerAgentControlsTests
         {
             Assert.Equal(WorkflowEnqueueResult.Ok, await store.EnqueueWorkflowAsync(new WorkflowDefinition { WorkflowId = workflowId, Members = [Job("default")] }, T0));
         }
-        await using var connection = await OpenAsync();
+        await using var connection = await SqlServerTestDatabase.OpenAsync();
         await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
         await using (var holdWorkflow = new SqlCommand(
             "UPDATE backwave.workflows SET name = name WHERE workflow_id = @id", connection, transaction))
@@ -205,7 +205,7 @@ public sealed class SqlServerAgentControlsTests
             Actor = "alice",
             Reason = "incident",
         });
-        await using var connection = await OpenAsync();
+        await using var connection = await SqlServerTestDatabase.OpenAsync();
         await using var lift = (SqlTransaction)await connection.BeginTransactionAsync();
         Assert.Equal(ControlLiftResult.Lifted, await host.Store.LiftControlAsync(cancel.ControlId, "bob", null, host.GetUtcNow(), lift));
 
@@ -234,7 +234,7 @@ public sealed class SqlServerAgentControlsTests
             Actor = "alice",
             Reason = "incident",
         });
-        await using var connection = await OpenAsync();
+        await using var connection = await SqlServerTestDatabase.OpenAsync();
         await ExecuteAsync(connection, FailUpdatesOf(waiting.JobId));
         try
         {
@@ -272,13 +272,6 @@ public sealed class SqlServerAgentControlsTests
             "SELECT COUNT(*) FROM backwave.workflows WHERE workflow_id = @id AND cancelled_at IS NOT NULL", connection);
         command.Parameters.AddWithValue("id", workflowId);
         return (int)(await command.ExecuteScalarAsync())! == 1;
-    }
-
-    private static async Task<SqlConnection> OpenAsync()
-    {
-        var connection = new SqlConnection(SqlServerTestDatabase.ConnectionString);
-        await connection.OpenAsync();
-        return connection;
     }
 
     private static NewControl Control() => new()

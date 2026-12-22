@@ -24,7 +24,7 @@ public sealed class SqlServerGovernanceAuditTests
         var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
         Assert.Empty((await ClaimAsync(store)).Records);
         var (held, later) = (Record(), Record());
-        await using var connection = await OpenAsync();
+        await using var connection = await SqlServerTestDatabase.OpenAsync();
         await using (var transaction = (SqlTransaction)await connection.BeginTransactionAsync())
         {
             Assert.Equal([GovernanceWriteResult.Recorded], await store.AppendGovernanceRecordsAsync([held], T0, transaction));
@@ -44,7 +44,7 @@ public sealed class SqlServerGovernanceAuditTests
         var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
         Assert.Empty((await ClaimObserverAsync(store)).Deliveries);
         var job = Job("default");
-        await using var connection = await OpenAsync();
+        await using var connection = await SqlServerTestDatabase.OpenAsync();
         await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
         Assert.Equal([GovernanceWriteResult.Recorded], await store.AppendGovernanceRecordsAsync([Record()], T0, transaction));
 
@@ -64,7 +64,7 @@ public sealed class SqlServerGovernanceAuditTests
         var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
         Assert.Empty((await ClaimAsync(store)).Records);
         var record = Record();
-        await using var connection = await OpenAsync();
+        await using var connection = await SqlServerTestDatabase.OpenAsync();
         await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
         Assert.Equal(EnqueueResult.Ok, await store.EnqueueAsync(Job("default"), T0, transaction));
 
@@ -79,8 +79,8 @@ public sealed class SqlServerGovernanceAuditTests
     {
         var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
         var slot = await LeaseSlotAsync(store);
-        await using var first = await OpenAsync();
-        await using var second = await OpenAsync();
+        await using var first = await SqlServerTestDatabase.OpenAsync();
+        await using var second = await SqlServerTestDatabase.OpenAsync();
         var committed = (SqlTransaction)await first.BeginTransactionAsync();
         await committed.CommitAsync();
         var rolledBack = (SqlTransaction)await second.BeginTransactionAsync();
@@ -106,7 +106,7 @@ public sealed class SqlServerGovernanceAuditTests
         var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
         var (holder, waiter) = (await LeaseSlotAsync(store), await LeaseSlotAsync(store));
         var approval = Guid.NewGuid();
-        await using var connection = await OpenAsync();
+        await using var connection = await SqlServerTestDatabase.OpenAsync();
         await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
         Assert.Equal(
             GovernanceWriteResult.Recorded,
@@ -124,7 +124,7 @@ public sealed class SqlServerGovernanceAuditTests
     {
         var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
         var slot = await LeaseSlotAsync(store);
-        await using var connection = await OpenAsync();
+        await using var connection = await SqlServerTestDatabase.OpenAsync();
         await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
         Assert.Equal(ControlApplyResult.Applied, await store.ApplyControlAsync(Control(), null, T0, transaction));
 
@@ -141,7 +141,7 @@ public sealed class SqlServerGovernanceAuditTests
     {
         var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
         var slot = await LeaseSlotAsync(store);
-        await using var connection = await OpenAsync();
+        await using var connection = await SqlServerTestDatabase.OpenAsync();
         await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
         Assert.Equal(GovernanceWriteResult.Recorded, await store.RecordDecisionAsync(Decision(slot), T0, transaction));
 
@@ -158,7 +158,7 @@ public sealed class SqlServerGovernanceAuditTests
     {
         var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
         var (first, second) = (await LeaseSlotAsync(store), await LeaseSlotAsync(store));
-        await using var connection = await OpenAsync();
+        await using var connection = await SqlServerTestDatabase.OpenAsync();
         await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
         Assert.Equal(GovernanceWriteResult.Recorded, await store.RecordDecisionAsync(Decision(first), T0, transaction));
 
@@ -171,7 +171,7 @@ public sealed class SqlServerGovernanceAuditTests
     {
         var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
         var slot = await LeaseSlotAsync(store);
-        await using var connection = await OpenAsync();
+        await using var connection = await SqlServerTestDatabase.OpenAsync();
         await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
         await using (var expire = new SqlCommand(
             "UPDATE backwave.jobs SET state = 0, lease_owner = NULL, lease_expiry = NULL WHERE job_id = @jobId", connection, transaction))
@@ -194,7 +194,7 @@ public sealed class SqlServerGovernanceAuditTests
     {
         var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
         var slot = await LeaseSlotAsync(store);
-        await using var connection = await OpenAsync();
+        await using var connection = await SqlServerTestDatabase.OpenAsync();
         await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
         Assert.Equal(ControlApplyResult.Applied, await store.ApplyControlAsync(Control(), null, T0, transaction));
 
@@ -238,7 +238,7 @@ public sealed class SqlServerGovernanceAuditTests
         var control = Control() with { Verb = ControlVerb.Cancel };
         Assert.Equal(ControlApplyResult.Applied, await store.ApplyControlAsync(control, null, T0));
         var slot = await LeaseSlotAsync(store);
-        await using var connection = await OpenAsync();
+        await using var connection = await SqlServerTestDatabase.OpenAsync();
         await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
 
         var decision = Task.Run(async () => await store.RecordDecisionAsync(Decision(slot, epoch: 1), T0, transaction));
@@ -266,7 +266,7 @@ public sealed class SqlServerGovernanceAuditTests
         var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
         await AllowSnapshotIsolationAsync();
         var slot = await LeaseSlotAsync(store);
-        await using var connection = await OpenAsync();
+        await using var connection = await SqlServerTestDatabase.OpenAsync();
         await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(IsolationLevel.Snapshot);
         await StartSnapshotAsync(connection, transaction);
         Assert.Equal(ControlApplyResult.Applied, await store.ApplyControlAsync(Control(), null, T0));
@@ -287,7 +287,7 @@ public sealed class SqlServerGovernanceAuditTests
         var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
         await AllowSnapshotIsolationAsync();
         var slot = await LeaseSlotAsync(store);
-        await using var connection = await OpenAsync();
+        await using var connection = await SqlServerTestDatabase.OpenAsync();
         await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(IsolationLevel.Snapshot);
         await StartSnapshotAsync(connection, transaction);
         Assert.Equal(ControlApplyResult.Applied, await store.ApplyControlAsync(Control(), null, T0));
@@ -307,7 +307,7 @@ public sealed class SqlServerGovernanceAuditTests
         var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
         var slot = await LeaseSlotAsync(store);
         var control = Control();
-        await using var connection = await OpenAsync();
+        await using var connection = await SqlServerTestDatabase.OpenAsync();
         await using (var transaction = (SqlTransaction)await connection.BeginTransactionAsync(isolation))
         {
             Assert.Equal(GovernanceWriteResult.Recorded, await store.RecordDecisionAsync(Decision(slot, epoch: 0), T0, transaction));
@@ -333,7 +333,7 @@ public sealed class SqlServerGovernanceAuditTests
         var allow = Decision(member);
         Assert.Equal(GovernanceWriteResult.Recorded, await store.RecordDecisionAsync(allow, T0));
         Assert.Equal(OutcomeResult.Applied, await store.ReportOutcomeAsync(member.JobId, "w1", member.Attempt, new JobOutcome.Success(), T0));
-        await using var connection = await OpenAsync();
+        await using var connection = await SqlServerTestDatabase.OpenAsync();
         await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
         Assert.Equal(WorkflowEnqueueResult.Ok, await store.EnqueueWorkflowAsync(
             new WorkflowDefinition { WorkflowId = workflowId, Members = [Job(queue)], IsAppend = true }, T0, transaction));
@@ -369,7 +369,7 @@ public sealed class SqlServerGovernanceAuditTests
         {
             Assert.Equal(OutcomeResult.Applied, await store.ReportOutcomeAsync(member.JobId, "w1", member.Attempt, new JobOutcome.Success(), T0));
         }
-        await using var connection = await OpenAsync();
+        await using var connection = await SqlServerTestDatabase.OpenAsync();
         await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
         Assert.Equal(WorkflowEnqueueResult.Ok, await store.EnqueueWorkflowAsync(
             new WorkflowDefinition { WorkflowId = segment, Members = [Job(queue)], IsAppend = true }, T0, transaction));
@@ -392,7 +392,7 @@ public sealed class SqlServerGovernanceAuditTests
         var (early, tenant) = (new RunAttribute("a-early", "x"), new RunAttribute("tenant", $"t-{runId:N}"));
         await store.AppendGovernanceRecordsAsync([Record(runId) with { RunAttributes = [early, tenant] }], T0);
         var again = Record(runId) with { RunAttributes = [tenant] };
-        await using var connection = await OpenAsync();
+        await using var connection = await SqlServerTestDatabase.OpenAsync();
         await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
         Assert.Equal([GovernanceWriteResult.Recorded], await store.AppendGovernanceRecordsAsync([again], T0 + 2 * Window, transaction));
 
@@ -431,7 +431,7 @@ public sealed class SqlServerGovernanceAuditTests
         await store.AppendGovernanceRecordsAsync([Record(runId) with { RunAttributes = [tenant] }], T0);
         var purge = Task.Run(async () => await store.PurgeGovernanceRecordsAsync(T0 + Window, 500));
         await paused.Task.WaitAsync(NoWait);
-        await using var connection = await OpenAsync();
+        await using var connection = await SqlServerTestDatabase.OpenAsync();
         await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
 
         var append = Task.Run(async () =>
@@ -465,7 +465,7 @@ public sealed class SqlServerGovernanceAuditTests
             Assert.Equal(GovernanceWriteResult.Recorded, await store.RecordDecisionAsync(decision, T0));
             Assert.Equal(OutcomeResult.Applied, await store.ReportOutcomeAsync(slot.JobId, "w1", slot.Attempt, new JobOutcome.Success(), T0));
         }
-        await using var connection = await OpenAsync();
+        await using var connection = await SqlServerTestDatabase.OpenAsync();
         await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
         Assert.Equal(
             GovernanceWriteResult.Recorded,
@@ -560,13 +560,6 @@ public sealed class SqlServerGovernanceAuditTests
         => store.ClaimObserverDeliveriesAsync(
             new ObserverClaimRequest("obs", [JobState.Scheduled], null, null, "w1", 16, TimeSpan.FromSeconds(30), T0));
 
-    private static async Task<SqlConnection> OpenAsync()
-    {
-        var connection = new SqlConnection(SqlServerTestDatabase.ConnectionString);
-        await connection.OpenAsync();
-        return connection;
-    }
-
     // A SNAPSHOT transaction takes its snapshot at its first read.
     private static async Task StartSnapshotAsync(SqlConnection connection, SqlTransaction transaction)
     {
@@ -576,7 +569,7 @@ public sealed class SqlServerGovernanceAuditTests
 
     private static async Task AllowSnapshotIsolationAsync()
     {
-        await using var connection = await OpenAsync();
+        await using var connection = await SqlServerTestDatabase.OpenAsync();
         await using var allow = new SqlCommand(
             """
             IF (SELECT snapshot_isolation_state FROM sys.databases WHERE database_id = DB_ID()) <> 1

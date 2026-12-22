@@ -175,7 +175,7 @@ public sealed partial class SqlServerJobStore : IRunContinuationStore
             await using var reader = await read.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
             while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
-                held.Add(Convert.ToHexString((byte[])reader.GetValue(0)));
+                held.Add(Convert.ToHexString(reader.GetFieldValue<byte[]>(0)));
             }
         }
         return held;
