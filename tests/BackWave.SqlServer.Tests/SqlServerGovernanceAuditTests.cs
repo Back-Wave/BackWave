@@ -387,6 +387,32 @@ public sealed class SqlServerGovernanceAuditTests
             Assert.Single(await store.ListGovernanceRecordsAsync(new GovernanceRecordQuery { RunId = runId })).Record.RunAttributes);
     }
 
+    // The purge deletes a run's attribute rows by exact text, so a value that an open append adds with a trailing
+    // space is another row, which the purge neither waits for nor deletes.
+    [Fact]
+    public async Task ThePurge_KeepsARunAttributeThatDiffersByATrailingSpace_ThatAnOpenWriteAdds()
+    {
+        var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
+        var runId = Guid.NewGuid();
+        var tenant = new RunAttribute("tenant", $"t-{runId:N}");
+        var spaced = new RunAttribute("tenant", $"t-{runId:N} ");
+        await store.AppendGovernanceRecordsAsync([Record(runId) with { RunAttributes = [tenant] }], T0);
+        await using var connection = await SqlServerTestDatabase.OpenAsync();
+        await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
+        Assert.Equal(
+            [GovernanceWriteResult.Recorded],
+            await store.AppendGovernanceRecordsAsync([Record(runId) with { RunAttributes = [spaced] }], T0 + 2 * Window, transaction));
+
+        var purge = Task.Run(async () => await store.PurgeGovernanceRecordsAsync(T0 + Window, 500));
+        await SqlServerLockWaits.UntilDoneOrBlockedByAsync(connection, purge);
+        await transaction.CommitAsync();
+
+        Assert.Equal(1, await purge.WaitAsync(NoWait));
+        Assert.Equal(
+            [spaced],
+            Assert.Single(await store.ListGovernanceRecordsAsync(new GovernanceRecordQuery { RunId = runId })).Record.RunAttributes);
+    }
+
     [Fact]
     public async Task ThePurge_HoldingARunsAttributes_DoesNotWaitForTheOpenRecordOfAnAppendThatWaitsForThem()
     {
