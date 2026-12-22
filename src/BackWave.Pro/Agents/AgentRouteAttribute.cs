@@ -23,7 +23,8 @@ namespace BackWave.Pro.Agents;
 /// <c>Stopwatch</c>, <see cref="Environment.TickCount"/>), a random source (<see cref="Random"/>,
 /// <c>RandomNumberGenerator</c>, <see cref="Guid.NewGuid"/>, <c>Guid.CreateVersion7</c>,
 /// <c>Enumerable.Shuffle</c>, <c>Path.GetRandomFileName</c>), a hash seeded per process
-/// (<see cref="HashCode"/>, and <c>GetHashCode</c> of a type whose hash changes from process to process), I/O (<c>File</c>,
+/// (<see cref="HashCode"/>, and <c>GetHashCode</c> of a type whose hash changes from process to process), I/O
+/// (<c>File</c>,
 /// <c>Directory</c>, <c>FileInfo</c>, <c>DriveInfo</c>, <c>Stream</c>, <c>TextReader</c>, <c>TextWriter</c>,
 /// <c>Path.Exists</c>, <see cref="Console"/>, <c>HttpClient</c>, <c>Socket</c>, <c>Dns</c>, <c>WebSocket</c>),
 /// and the environment (<see cref="Environment"/>, <see cref="AppContext"/>, <see cref="AppDomain"/>,
@@ -36,11 +37,13 @@ namespace BackWave.Pro.Agents;
 /// <c>Encoding.RegisterProvider</c>). Some types are listed whole, such as <c>Stream</c>. A type that derives
 /// from one is covered too, such as <c>FileStream</c> and <c>StreamReader</c>, unless the analyzer lists the
 /// derived type as pure, as it lists the members that <c>StringReader</c> declares itself. A member that
-/// <c>StringReader</c> inherits, such as <c>Dispose</c> or <c>ReadBlock</c>, is <c>BW0028</c>. A listed member is <c>BW0028</c> also when the rest of
+/// <c>StringReader</c> inherits, such as <c>Dispose</c> or <c>ReadBlock(char[], int, int)</c>, is <c>BW0028</c>. A
+/// listed member is <c>BW0028</c> also when the rest of
 /// its type is known pure, as <see cref="DateTime.Now"/> and <c>Path.Exists</c> are.</description></item>
 /// <item><description><c>BW0029</c>: the route writes. This is an assignment, <c>++</c>, or <c>+=</c> to a
 /// <c>ref</c> local, or to a field, a property, or an array element of an object that the route did not make,
-/// one of these passed as an <c>out</c> or <c>ref</c> argument, any event subscription, or a call that the
+/// one of these passed as an <c>out</c> or <c>ref</c> argument, any <c>+=</c> or <c>-=</c> on an event, or a call that
+/// the
 /// analyzer lists as a write, such as <c>List&lt;T&gt;.Add</c>,
 /// <c>StringBuilder.Append</c>, <c>Array.Sort</c>, <c>MemoryExtensions.Sort</c>, or
 /// <c>ImmutableArray&lt;T&gt;.Builder.Add</c>, on an object that the route did not make. A call that writes into
@@ -58,7 +61,8 @@ namespace BackWave.Pro.Agents;
 /// <c>dynamic</c>, a function pointer, and a delegate value passed in place of a lambda or method group. A
 /// member with no body includes an abstract or interface method or property declared in the same project that
 /// nothing in the project overrides or implements. So
-/// <c>static RepeatBuilder&lt;T&gt; Retry&lt;T&gt;(RepeatBuilder&lt;T&gt; r) where T : IHasRound =&gt; r.Until(s =&gt; s.Round &gt; 3)</c>
+/// <c>static RepeatBuilder&lt;T&gt; Retry&lt;T&gt;(RepeatBuilder&lt;T&gt; r) where T : IHasRound =&gt; r.Until(s =&gt;
+/// s.Round &gt; 3)</c>
 /// is <c>BW0031</c> when <c>IHasRound</c> is declared in the project and the state types that implement it are
 /// in another assembly. Mark the getter, as in <c>int Round { [AgentPure] get; }</c>, which trusts every
 /// implementation of it.</description></item>
@@ -82,7 +86,8 @@ namespace BackWave.Pro.Agents;
 /// project is immutable when its fields and properties, computed ones included, are all of immutable types. A
 /// record or sealed class in the same project is immutable when its fields and properties, computed ones
 /// included, are all read-only (<c>get</c> or <c>init</c>) and of immutable types, and when each of its base
-/// classes is in the same project too. A field in the same project typed as an interface or a base type is checked by the type of its
+/// classes is in the same project too. A field in the same project typed as an interface or a base type is checked by
+/// the type of its
 /// initializer's value, so
 /// <c>static readonly IEqualityComparer&lt;string&gt; Names = StringComparer.Ordinal</c> is allowed. In the same
 /// project, no static constructor may assign the field, and its initializer, if it has one, must obey the same
@@ -119,7 +124,8 @@ namespace BackWave.Pro.Agents;
 /// <see cref="int"/>, <see cref="double"/>, <see cref="decimal"/>, and the other built-in number types,
 /// <see cref="DateTime"/>, <see cref="TimeSpan"/>, <see cref="Guid"/>, <see cref="FormattableString"/>,
 /// <c>JsonElement</c>, <c>Path</c>, <c>WebUtility</c>, <c>IPAddress</c>, the members that
-/// <c>StringReader</c> declares, <see cref="System.Text.Encoding"/>, <see cref="IEquatable{T}"/>, and <see cref="IComparable{T}"/>, and single
+/// <c>StringReader</c> declares, <see cref="System.Text.Encoding"/>, <see cref="IEquatable{T}"/>, and <see
+/// cref="IComparable{T}"/>, and single
 /// members such as <c>Debug.Assert</c> and <c>ArgumentNullException.ThrowIfNull</c>. The members of the
 /// immutable and frozen collections, such as <c>ImmutableArray&lt;T&gt;</c> and
 /// <c>FrozenDictionary&lt;TKey, TValue&gt;</c>, are pure, and their builders follow the collection rule below. A
@@ -148,7 +154,8 @@ namespace BackWave.Pro.Agents;
 /// A <c>new</c> of a compiled type and a call of a delegate are allowed, unless another rule names them, as
 /// <c>BW0028</c> names <c>new Random()</c>. <c>Equals</c>, <c>==</c>, <c>!=</c>, <c>ToString</c>, and
 /// <c>CompareTo</c> of a compiled record or struct are allowed, and so are <c>Equals</c>,
-/// <c>ReferenceEquals</c>, <c>ToString</c>, and <c>GetType</c> of <see cref="object"/>. <c>GetHashCode</c> is allowed only on a type whose hash is the same
+/// <c>ReferenceEquals</c>, <c>ToString</c>, and <c>GetType</c> of <see cref="object"/>. <c>GetHashCode</c> is allowed
+/// only on a type whose hash is the same
 /// in each process, such as <see cref="int"/>, <see cref="decimal"/>, <see cref="DateTime"/>,
 /// <see cref="Guid"/>, an enum, or a nullable of one. On any other type, such as <see cref="string"/>,
 /// <see cref="object"/>, <see cref="Int128"/>, or a type in the same project, it is <c>BW0028</c>, unless the
@@ -176,7 +183,9 @@ namespace BackWave.Pro.Agents;
 /// The analyzer rejects some pure code, because it cannot prove that the code is pure. A mutating call on the
 /// result of a factory method in the same project, such as <c>var list = Make(); list.Add(x);</c>, is
 /// <c>BW0029</c>. A mutating call on a local that the route assigns again, such as after
-/// <c>best ??= new()</c>, is <c>BW0029</c>. An overload of <c>Encoding.GetBytes</c> or <c>Encoding.GetChars</c>
+/// <c>best ??= new()</c>, is <c>BW0029</c>, and so is a mutating call on a local declared in a <c>for</c>
+/// initializer, such as <c>for (var sb = new StringBuilder(); ...)</c>. An overload of <c>Encoding.GetBytes</c> or
+/// <c>Encoding.GetChars</c>
 /// that writes into a buffer is <c>BW0031</c>, even when the buffer is new. A constructor chain in the same
 /// project deeper than four calls is <c>BW0031</c>. A <c>static readonly</c> field whose type is a record,
 /// struct, or sealed class from a compiled library, and that the analyzer does not list as immutable, is
@@ -200,7 +209,8 @@ namespace BackWave.Pro.Agents;
 /// <c>static abstract int Max { get; }</c>, or <c>T.Zero</c> where <c>T : INumber&lt;T&gt;</c>. A static abstract
 /// method or operator is checked, so <c>a + b</c> or <c>T.CreateChecked(x)</c> over <c>T : INumber&lt;T&gt;</c> is
 /// <c>BW0031</c>. It cannot see a property of a compiled type that its lists do not name, such as
-/// <c>Lazy&lt;T&gt;.Value</c>, which runs its factory, the initializer of a <c>static readonly</c> field that a compiled library declares, a derived record with mutable
+/// <c>Lazy&lt;T&gt;.Value</c>, which runs its factory, the initializer of a <c>static readonly</c> field that a
+/// compiled library declares, a derived record with mutable
 /// state in a <c>static readonly</c> field whose type is a record that is not sealed, or an item that a
 /// collection initializer adds to a compiled collection that keeps the list it is made with
 /// (<c>new Collection&lt;T&gt;(list) { x }</c>) or to a member of an object made with arguments. It treats an array
@@ -210,7 +220,8 @@ namespace BackWave.Pro.Agents;
 /// record declares breaks a rule.
 /// </para>
 /// <para>
-/// It does not flag these sources of change, among others: formatting or comparison that reads the current culture, such as <c>string.ToUpper</c>,
+/// It does not flag these sources of change, among others: formatting or comparison that reads the current culture,
+/// such as <c>string.ToUpper</c>,
 /// <c>int.ToString</c>, or <c>string.Compare</c>, a <c>Path</c> result that depends on the directory separator of
 /// the operating system, such as <c>Path.Combine</c> or <c>Path.DirectorySeparatorChar</c>, the order of an
 /// immutable hashed set or dictionary of strings, which changes from process to process, and a result that can
