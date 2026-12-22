@@ -90,6 +90,9 @@ public abstract class AgentDefinition
 
     internal IReadOnlyList<string> NodeNames { get; }
 
+    /// <summary>Every node name, in the order the <c>Nodes</c> dictionary enumerates its keys.</summary>
+    internal abstract IEnumerable<string> DeclaredNodeNames { get; }
+
     /// <summary>The node that <paramref name="node"/> names in this definition: the node itself, or the node a move maps it to. Null for neither.</summary>
     internal abstract string? Locate(string node);
 
@@ -144,6 +147,8 @@ public sealed class AgentDefinition<TState> : AgentDefinition
 
     /// <inheritdoc/>
     public override Type StateType => typeof(TState);
+
+    internal override IEnumerable<string> DeclaredNodeNames => Nodes.Keys;
 
     internal override string? Locate(string node) => Nodes.ContainsKey(node) ? node : Moved.GetValueOrDefault(node);
 

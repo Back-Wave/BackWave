@@ -25,10 +25,11 @@ namespace BackWave.Pro.Agents;
 /// child run its parent's node asked for, unless an earlier attempt did or the controls refuse it, and then waits
 /// for the child's end as a waiting slot does, with no sender check. The slot after the one that ended a child run
 /// reports the child's end to the run above it. Once the controls and the limits let a slot do its work, it locates
-/// each node the work names in the deployed agent, through its moves; a slot whose work names a node the agent lacks
-/// fails the run there, and does none of the work, unless a later version of the agent routed the run there, when the
-/// attempt throws so that a host of that version takes the retry. The fenced outcome write that follows decides which attempt's
-/// output counts.
+/// each node the work names in the deployed agent, through its moves. A slot whose work names a node the agent lacks
+/// does none of the work: when an earlier version of the agent routed the run there, it fails the run at once; when a
+/// later version did, the attempt throws so that a host of that version takes the retry; and when the same version
+/// did, or the route records none, the attempt throws so that a host with the node can take the retry, and the
+/// slot's last attempt fails the run. The fenced outcome write that follows decides which attempt's output counts.
 /// </summary>
 internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<AgentSlotRunner> logger)
 {
@@ -183,7 +184,7 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
             revoked = decision.Revoked;
             drainsAfter = AgentControlRules.DrainsAfter(context.JobId, seed.RunId, controls.Active);
         }
-        work = AgentRuns.Place(work, agent.Definition, AgentRuns.RoutedBy(parentOutput));
+        work = AgentRuns.Place(work, agent.Definition, AgentRuns.RoutedBy(parentOutput), context.Attempt, context.MaxAttempts);
         if (!releasesAgain || work is SlotWork.Refuse)
         {
             await ResolveRerunAsync(store, seed, workflowId, rerun, rerunOf, ran: work is not (SlotWork.NoOp or SlotWork.Refuse), clock, cancellationToken)

@@ -22,7 +22,7 @@ public sealed class AgentUnknownNodeTests
     private static string Refusal(string node, string nodes)
         => $"Its next position '{node}' is not in agent 'shift' (version 1), and the step has used its {MaxAttempts} attempts. "
             + $"The agent has: {nodes}. "
-            + $"If a deploy added '{node}', raise [Agent(Version)] in that deploy, so a host of the older code leaves the step for a newer host. "
+            + $"If a deploy added '{node}', raise [Agent(Version)] in that deploy. "
             + $"If a deploy renamed or removed it, add [AgentNode(MovedFrom = [\"{node}\"])] to the node that replaces it. "
             + $"In an AgentDefinition built by hand, raise its version, or map '{node}' to that node in its moved parameter.";
 

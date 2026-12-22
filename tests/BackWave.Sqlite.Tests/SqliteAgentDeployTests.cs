@@ -123,7 +123,7 @@ public sealed class SqliteAgentDeployTests
             (AgentRunStatus.Failed,
                 "Its next position 'Legal' is not in agent 'press-release' (version 1), and the step has used its 10 attempts. "
                 + "The agent has: Write, Review, Publish. "
-                + "If a deploy added 'Legal', raise [Agent(Version)] in that deploy, so a host of the older code leaves the step for a newer host. "
+                + "If a deploy added 'Legal', raise [Agent(Version)] in that deploy. "
                 + "If a deploy renamed or removed it, add [AgentNode(MovedFrom = [\"Legal\"])] to the node that replaces it. "
                 + "In an AgentDefinition built by hand, raise its version, or map 'Legal' to that node in its moved parameter."),
             (run.Status, run.FailureReason));

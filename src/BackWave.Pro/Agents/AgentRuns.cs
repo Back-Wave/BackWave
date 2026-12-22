@@ -114,13 +114,19 @@ internal static class AgentRuns
     /// <summary>
     /// <paramref name="work"/> with every node it names located in <paramref name="definition"/>, the agent this host
     /// deployed: a node of the agent stays, and a name a move maps becomes the node it maps to, so the slot's output
-    /// records the current name. When a name locates no node, the slot refuses the run at the first such name, since
-    /// a retry on a host of this version or a later one reads the same committed route. When a later version than this
-    /// host's committed the route (<paramref name="routedBy"/>), as during a rolling deploy, it throws instead, so the
-    /// slot retries, and a host of that version takes the retry.
+    /// records the current name. A name that locates no node is judged by <paramref name="routedBy"/>, the version
+    /// whose host committed the route. When a later version committed it, as during a rolling deploy, a host of that
+    /// version has the node, so the attempt throws and the slot retries. When an earlier version committed it, that
+    /// version's node was renamed or removed, and a retry reads the same route, so the slot refuses the run at the
+    /// first such name. At the same version, or for a route that records no version, the host cannot tell older code
+    /// from newer: the attempt throws so that a host with the node can take the retry, and attempt
+    /// <paramref name="attempt"/> refuses the run instead once it reaches <paramref name="maxAttempts"/>.
     /// </summary>
-    /// <exception cref="InvalidOperationException">A name locates no node, and a later version of the agent committed the route.</exception>
-    public static SlotWork Place(SlotWork work, AgentDefinition definition, int? routedBy)
+    /// <exception cref="InvalidOperationException">
+    /// A name locates no node, and a later version committed the route, or the same version or an unknown one did and
+    /// <paramref name="attempt"/> is below <paramref name="maxAttempts"/> or <paramref name="maxAttempts"/> is null.
+    /// </exception>
+    public static SlotWork Place(SlotWork work, AgentDefinition definition, int? routedBy, int attempt, int? maxAttempts)
     {
         SlotWork.Refuse? refused = null;
         var placed = work switch
@@ -149,16 +155,30 @@ internal static class AgentRuns
             {
                 return current;
             }
+            var missing = $"Its next position '{node}' is not in agent '{definition.Name}' (version {definition.Version})";
+            var nodes = $"The agent has: {string.Join(", ", definition.DeclaredNodeNames)}.";
+            var move = $"[AgentNode(MovedFrom = [\"{node}\"])] to the node that replaces it";
+            var mapByHand = $"map '{node}' to that node in its moved parameter";
             if (routedBy > definition.Version)
             {
                 throw new InvalidOperationException(
-                    $"Its next position '{node}' is not in agent '{definition.Name}' (version {definition.Version}), and version {routedBy} of the agent "
-                    + $"routed the run there. A host that runs version {routedBy} or later takes the retry.");
+                    $"{missing}, and version {routedBy} of the agent routed the run there. A host that runs version {routedBy} or later takes the retry.");
+            }
+            if (routedBy < definition.Version)
+            {
+                refused ??= new SlotWork.Refuse(node, state, $"{missing}. {nodes} Add {move}. In an AgentDefinition built by hand, {mapByHand}.");
+                return node;
+            }
+            if (maxAttempts is not { } ceiling || attempt < ceiling)
+            {
+                throw new InvalidOperationException(
+                    $"{missing}. A host of the same version may have it, so the step retries, and its last attempt fails the run.");
             }
             refused ??= new SlotWork.Refuse(
                 node, state,
-                $"Its next position '{node}' is not in agent '{definition.Name}' (version {definition.Version}). "
-                + $"The agent has: {string.Join(", ", definition.NodeNames)}. Add [AgentNode(MovedFrom = [\"{node}\"])] to the node that replaces it.");
+                $"{missing}, and the step has used its {attempt} attempts. {nodes} "
+                + $"If a deploy added '{node}', raise [Agent(Version)] in that deploy. "
+                + $"If a deploy renamed or removed it, add {move}. In an AgentDefinition built by hand, raise its version, or {mapByHand}.");
             return node;
         }
     }
