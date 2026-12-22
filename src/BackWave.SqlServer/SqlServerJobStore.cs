@@ -21,13 +21,14 @@ namespace BackWave.SqlServer;
 /// </summary>
 /// <remarks>
 /// <para>
-/// An enqueue, a workflow enqueue, or a reschedule in your transaction takes a savepoint first. When it throws, or
-/// returns a result that writes nothing, it rolls back to the savepoint, so your transaction keeps none of its rows and
-/// you can still commit your own writes. Keep XACT_ABORT OFF, the SqlClient default. Under XACT_ABORT ON, an error
-/// inside the write ends your whole transaction, also a duplicate key that the write reports as a result: a workflow
-/// enqueue that loses a race for a member's job id returns <see cref="WorkflowEnqueueResult.DuplicateMember"/>, and
-/// your commit then throws <see cref="InvalidOperationException"/>. A transaction that cannot take a savepoint, such as
-/// one that accessed a memory-optimized table, fails the call with <see cref="SqlException"/> 12326.
+/// A write in your transaction takes a savepoint first. When it throws, or returns a result that writes nothing, it
+/// rolls back to the savepoint, so your transaction keeps none of its rows other than the inbox row that a signal inbox
+/// write takes before its savepoint, and you can still commit your own writes. Keep XACT_ABORT OFF, the SqlClient
+/// default. Under XACT_ABORT ON, an error inside the write ends your whole transaction, also a duplicate key that the
+/// write reports as a result: a workflow enqueue that loses a race for a member's job id returns
+/// <see cref="WorkflowEnqueueResult.DuplicateMember"/>, and your commit then throws
+/// <see cref="InvalidOperationException"/>. A transaction that cannot take a savepoint, such as one that accessed a
+/// memory-optimized table, fails the call with <see cref="SqlException"/> 12326.
 /// </para>
 /// <para>
 /// SQL Server sends no wake-up hint. A signal post that wakes a waiting agent slot makes the slot's successor due
