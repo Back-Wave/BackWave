@@ -11,8 +11,8 @@ using Microsoft.Extensions.DependencyInjection;
 namespace BackWave.Sqlite.Tests;
 
 /// <summary>
-/// A deploy on one SQLite file: host v1 parks a run at a wait, then host v2, whose agent renamed the parked node,
-/// takes the signal that wakes it.
+/// A deploy on one SQLite file: a host of one build of an agent parks a run at a wait, and a host of another build,
+/// which renamed or lacks the parked node, takes the signal that wakes it.
 /// </summary>
 public sealed class SqliteAgentDeployTests
 {
@@ -32,8 +32,9 @@ public sealed class SqliteAgentDeployTests
         var run = (await v2.Agents.GetRunAsync(runId))!;
         Assert.Equal(
             (AgentRunStatus.Failed,
-                "Its next position 'Review' is not in agent 'press-release' (version 2). The agent has: Approve, Publish, Write. "
-                + "Add [AgentNode(MovedFrom = [\"Review\"])] to the node that replaces it."),
+                "Its next position 'Review' is not in agent 'press-release' (version 2). The agent has: Write, Approve, Publish. "
+                + "Add [AgentNode(MovedFrom = [\"Review\"])] to the node that replaces it. "
+                + "In an AgentDefinition built by hand, map 'Review' to that node in its moved parameter."),
             (run.Status, run.FailureReason));
     }
 
@@ -75,6 +76,73 @@ public sealed class SqliteAgentDeployTests
         var run = (await v2.Agents.GetRunAsync(runId))!;
         Assert.Equal((AgentRunStatus.Completed, "bob"), (run.Status, run.State.GetProperty("ApprovedBy").GetString()));
         Assert.Equal(["Write", "Approve", "Approve", "Publish"], run.History.Select(h => h.Node));
+    }
+
+    [Fact]
+    public async Task DuringARollingDeployThatAddsANodeAtTheSameVersion_AnOlderHostLeavesTheStepAtTheNewNode_AndANewerHostRunsIt()
+    {
+        await using var file = TempSqliteStore.Create();
+        var clock = new DeployClock();
+        await using var newer = new DeployHost(file.Store, clock, agents => agents.Add<PressReleaseWithLegal>(o => o.Json(DeployJson.Default)));
+        var runId = await ParkAtLegalAsync(newer);
+
+        await using (var older = new DeployHost(file.Path, clock, agents => agents.Add<PressReleaseV1>(o => o.Json(DeployJson.Default))))
+        {
+            Assert.Equal(AgentSignalResult.Posted, await older.Agents.SignalAsync(runId, new PressApproval("carol"), "legal-1", sender: "carol"));
+            await older.AdvanceAsync(TimeSpan.Zero);
+        }
+        var waiting = Assert.Single((await newer.Store.GetWorkflowAsync(runId))!.Members, slot => !slot.State.IsTerminal());
+        Assert.Equal((JobState.Scheduled, 1), (waiting.State, waiting.Attempt));
+        await newer.AdvanceAsync(TimeSpan.FromMinutes(1));
+
+        var run = (await newer.Agents.GetRunAsync(runId))!;
+        Assert.Equal((AgentRunStatus.Completed, "launch draft cleared by carol"), (run.Status, run.State.GetProperty("Text").GetString()));
+        Assert.Equal(["Write", "Review", "Review", "Legal", "Legal", "Publish"], run.History.Select(h => h.Node));
+    }
+
+    [Fact]
+    public async Task WhenADeployThatAddedANodeAtTheSameVersionRollsBack_ARunParkedAtTheNewNodeFailsWithTheFix_WhenItsAttemptsRunOut()
+    {
+        await using var file = TempSqliteStore.Create();
+        var clock = new DeployClock();
+        Guid runId;
+        await using (var newer = new DeployHost(file.Path, clock, agents => agents.Add<PressReleaseWithLegal>(o => o.Json(DeployJson.Default))))
+        {
+            runId = await ParkAtLegalAsync(newer);
+        }
+
+        await using var older = new DeployHost(file.Path, clock, agents => agents.Add<PressReleaseV1>(o => o.Json(DeployJson.Default)));
+        Assert.Equal(AgentSignalResult.Posted, await older.Agents.SignalAsync(runId, new PressApproval("carol"), "legal-1", sender: "carol"));
+        await older.AdvanceAsync(TimeSpan.FromMinutes(20));
+
+        var slots = (await older.Store.GetWorkflowAsync(runId))!.Members;
+        Assert.All(slots, slot => Assert.Equal(JobState.Succeeded, slot.State));
+        Assert.Equal(RetryPolicy.Default.MaxAttempts, slots.Max(slot => slot.Attempt));
+        var run = (await older.Agents.GetRunAsync(runId))!;
+        Assert.Equal(
+            (AgentRunStatus.Failed,
+                "Its next position 'Legal' is not in agent 'press-release' (version 1), and the step has used its 10 attempts. "
+                + "The agent has: Write, Review, Publish. "
+                + "If a deploy added 'Legal', raise [Agent(Version)] in that deploy, so a host of the older code leaves the step for a newer host. "
+                + "If a deploy renamed or removed it, add [AgentNode(MovedFrom = [\"Legal\"])] to the node that replaces it. "
+                + "In an AgentDefinition built by hand, raise its version, or map 'Legal' to that node in its moved parameter."),
+            (run.Status, run.FailureReason));
+    }
+
+    /// <summary>
+    /// Starts a press release on a host of <see cref="PressReleaseWithLegal"/>, which writes it, parks at Review until
+    /// an approval comes, and then parks at Legal, the node it added, until a sign-off comes.
+    /// </summary>
+    private static async Task<Guid> ParkAtLegalAsync(DeployHost host)
+    {
+        var runId = await host.Agents.StartAsync<PressReleaseWithLegal, PressRelease>(new PressRelease("launch"));
+        await host.AdvanceAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(AgentSignalResult.Posted, await host.Agents.SignalAsync(runId, new PressApproval("bob"), "approve-1", sender: "bob"));
+        await host.AdvanceAsync(TimeSpan.FromSeconds(5));
+        var parked = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal((AgentRunStatus.Waiting, AgentWaitReason.Signal), (parked.Status, parked.Wait?.Reason));
+        Assert.Equal(["Write", "Review", "Review", "Legal"], parked.History.Select(h => h.Node));
+        return runId;
     }
 
     /// <summary>Starts a press release on host v1, which writes it and parks at Review for an approval, then stops host v1.</summary>
@@ -186,6 +254,27 @@ public partial class PressReleaseV1
     [AgentNode]
     public NodeResult<PressRelease> Review(PressRelease state, AgentContext context)
         => context.Signal<PressApproval>() is { } approval ? Next.Publish(state with { ApprovedBy = approval.By }) : Suspend.For<PressApproval>(state);
+
+    [AgentNode]
+    public NodeResult<PressRelease> Publish(PressRelease state) => Complete(state);
+}
+
+/// <summary>
+/// Version 1 still: added Legal, which parks the run after Review until a sign-off comes, and did not raise the version.
+/// </summary>
+[Agent("press-release")]
+public partial class PressReleaseWithLegal
+{
+    [AgentNode(Start = true)]
+    public NodeResult<PressRelease> Write(PressRelease state) => Next.Review(state with { Text = state.Text + " draft" });
+
+    [AgentNode]
+    public NodeResult<PressRelease> Review(PressRelease state, AgentContext context)
+        => context.Signal<PressApproval>() is { } approval ? Next.Legal(state with { ApprovedBy = approval.By }) : Suspend.For<PressApproval>(state);
+
+    [AgentNode]
+    public NodeResult<PressRelease> Legal(PressRelease state, AgentContext context)
+        => context.Signal<PressApproval>() is { } signoff ? Next.Publish(state with { Text = $"{state.Text} cleared by {signoff.By}" }) : Suspend.For<PressApproval>(state);
 
     [AgentNode]
     public NodeResult<PressRelease> Publish(PressRelease state) => Complete(state);
