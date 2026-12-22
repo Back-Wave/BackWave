@@ -503,14 +503,19 @@ public sealed partial class SqlServerJobStore : IGovernanceAuditStore
         release.Parameters.Add("now", SqlDbType.BigInt).Value = now.UtcTicks;
         release.Parameters.Add("actor", SqlDbType.NVarChar, -1).Value = actor;
         release.Parameters.Add("holdId", SqlDbType.UniqueIdentifier).Value = holdId;
-        await using var reader = await release.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-        await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false);
-        return (reader.GetInt32(0), reader.GetInt32(1)) switch
+        GovernanceHoldReleaseResult result;
+        await using (var reader = await release.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false))
         {
-            (1, _) => GovernanceHoldReleaseResult.Released,
-            (_, 1) => GovernanceHoldReleaseResult.AlreadyReleased,
-            _ => GovernanceHoldReleaseResult.NotFound,
-        };
+            await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false);
+            result = (reader.GetInt32(0), reader.GetInt32(1)) switch
+            {
+                (1, _) => GovernanceHoldReleaseResult.Released,
+                (_, 1) => GovernanceHoldReleaseResult.AlreadyReleased,
+                _ => GovernanceHoldReleaseResult.NotFound,
+            };
+        }
+        await FailpointAsync("governance-hold-release", cancellationToken).ConfigureAwait(false);
+        return result;
     }
 
     /// <inheritdoc/>

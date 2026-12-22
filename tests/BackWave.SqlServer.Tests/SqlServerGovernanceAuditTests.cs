@@ -568,6 +568,45 @@ public sealed class SqlServerGovernanceAuditTests
             (await store.ListGovernanceRecordsAsync(new GovernanceRecordQuery { Attributes = [spaced] })).Select(r => r.Record.RecordId));
     }
 
+    // A fault after the release's update, such as a cancel before its result is read, rolls the release back to its
+    // savepoint, so a caller that catches it and commits keeps the hold placed.
+    [Fact]
+    public async Task AHoldReleaseInACallersTransactionThatFailsAfterItsUpdate_LeavesTheHoldPlaced()
+    {
+        await SqlServerTestDatabase.CreateFreshStoreAsync();
+        var store = new SqlServerJobStore(new SqlServerStoreOptions
+        {
+            ConnectionString = SqlServerTestDatabase.ConnectionString,
+            FaultHook = (name, _) => name == "governance-hold-release" ? throw new InvalidOperationException("planted") : Task.CompletedTask,
+        });
+        var hold = Hold();
+        Assert.Equal(GovernanceHoldPlaceResult.Placed, await store.PlaceGovernanceHoldAsync(hold, T0));
+        await using var connection = await SqlServerTestDatabase.OpenAsync();
+        await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
+
+        await Assert.ThrowsAsync<InvalidOperationException>(async () => await store.ReleaseGovernanceHoldAsync(hold.HoldId, "bob", T0, transaction));
+        await transaction.CommitAsync();
+
+        Assert.Null((await store.GetGovernanceHoldAsync(hold.HoldId))!.ReleasedAt);
+    }
+
+    // In a SNAPSHOT transaction a place of a hold id that another transaction placed after the snapshot fails its insert
+    // on the key, and the read of the stored hold must see that hold, not the snapshot.
+    [Fact]
+    public async Task AHoldPlaceInASnapshotTransaction_ThatLosesItsKeyToAHoldPlacedAfterTheSnapshot_IsAlreadyPresent()
+    {
+        var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
+        await AllowSnapshotIsolationAsync();
+        var hold = Hold();
+        await using var connection = await SqlServerTestDatabase.OpenAsync();
+        await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(IsolationLevel.Snapshot);
+        await StartSnapshotAsync(connection, transaction);
+        Assert.Equal(GovernanceHoldPlaceResult.Placed, await store.PlaceGovernanceHoldAsync(hold, T0));
+
+        Assert.Equal(GovernanceHoldPlaceResult.AlreadyPresent, await store.PlaceGovernanceHoldAsync(hold, T0, transaction));
+        await transaction.CommitAsync();
+    }
+
     private static ValueTask<GovernanceExportClaim> ClaimAsync(SqlServerJobStore store)
         => store.ClaimGovernanceExportAsync(new GovernanceExportClaimRequest("siem", "w1", 10, TimeSpan.FromSeconds(30), T0));
 
