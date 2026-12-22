@@ -19,6 +19,14 @@ public sealed class JobContext
     /// <summary>The current Attempt number, starting at 1 for the first execution try.</summary>
     public required int Attempt { get; init; }
 
+    // Wired by the pump from the Node Driver's ExecuteJob, so the Pro agent layer can tell an Attempt that may retry
+    // from the last one.
+    /// <summary>
+    /// The attempt ceiling of the node running this Attempt: an Attempt at or past it that fails dead-letters the job
+    /// instead of retrying it. Null on a context not built for handler execution.
+    /// </summary>
+    internal int? MaxAttempts { get; init; }
+
     // Wired by the Shell from the storage layer. Injected as an abstraction so the accessor stays
     // testable and a handler never touches edges.
     /// <summary>

@@ -1031,7 +1031,7 @@ internal sealed class WorkerGroupService(
                 break;
 
             case Command.ExecuteJob execute:
-                StartExecution(execute.Job, events, stoppingToken);
+                StartExecution(execute.Job, execute.MaxAttempts, events, stoppingToken);
                 break;
 
             case Command.ReportOutcomeBatch batch:
@@ -1390,7 +1390,7 @@ internal sealed class WorkerGroupService(
         }
     }
 
-    private void StartExecution(JobRecord job, ChannelWriter<NodeEvent> events, CancellationToken stoppingToken)
+    private void StartExecution(JobRecord job, int maxAttempts, ChannelWriter<NodeEvent> events, CancellationToken stoppingToken)
     {
         switch (registry.Route(job))
         {
@@ -1429,6 +1429,7 @@ internal sealed class WorkerGroupService(
                     {
                         JobId = job.JobId,
                         Attempt = job.Attempt,
+                        MaxAttempts = maxAttempts,
                         // The read side of Job Output (ADR 0026): the handler may pull a transitive
                         // ancestor's output, resolved through the Storage Contract above the boundary.
                         DependencyResolver = new StoreDependencyResolver(store),
