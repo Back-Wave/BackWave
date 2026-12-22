@@ -42,7 +42,7 @@ else
                     <td data-label="Job">
                         <a class="mono" href="@($"{BasePath}/jobs/{job.JobId}")">@(job.JobId.ToString()[..8])…</a>
                     </td>
-                    <td data-label="Wire Name">@job.WireName</td>
+                    <td class="nowrap" data-label="Wire Name">@job.WireName</td>
                     <td class="mono" data-label="Queue">@job.Queue</td>
                     <td data-label="State">
                         <span class="bw-badge bw-badge--@DashboardGlossary.Tone(job.State)">
