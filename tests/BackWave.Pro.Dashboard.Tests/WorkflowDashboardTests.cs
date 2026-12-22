@@ -234,6 +234,39 @@ public sealed class WorkflowDashboardTests
     }
 
     [Fact]
+    public async Task WorkflowDetail_SelectingAMember_MarksExactlyThatNodeSelected()
+    {
+        var (app, store, http) = await StartAsync();
+        await using (app)
+        {
+            var (workflowId, _, receipt) = await EnqueueLinearWorkflowAsync(store);
+
+            var html = await http.GetStringAsync($"/backwave/workflows/{workflowId}?member={receipt}");
+
+            var selected = Regex.Matches(html, "<div class=\"bw-gnode [^\"]*\\bis-selected\\b[^\"]*\"[^>]*>\\s*<a class=\"bw-gnode__hit\" href=\"([^\"]*)\" aria-label=\"([^\"]*)\"");
+            var node = Assert.Single(selected);
+            Assert.Equal($"/backwave/workflows/{workflowId}", node.Groups[1].Value);
+            Assert.Equal("Inspect receipt", node.Groups[2].Value);
+        }
+    }
+
+    [Fact]
+    public async Task WorkflowDetail_InteractiveGraphPane_ScrollsInsteadOfClipping()
+    {
+        var (app, store, http) = await StartAsync();
+        await using (app)
+        {
+            var (workflowId, _, _) = await EnqueueLinearWorkflowAsync(store);
+
+            var html = await http.GetStringAsync($"/backwave/workflows/{workflowId}");
+
+            Assert.Contains(".bw-graph__pane", html);
+            Assert.DoesNotMatch(
+                new Regex(@"\.bw-graph\.is-interactive\s+\.bw-graph__pane\s*\{[^}]*overflow\s*:\s*hidden"), html);
+        }
+    }
+
+    [Fact]
     public async Task WorkflowDetail_MemberNotInThisWorkflow_SelectsNothing()
     {
         var (app, store, http) = await StartAsync();

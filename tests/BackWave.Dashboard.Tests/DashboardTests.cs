@@ -2326,6 +2326,56 @@ public class DashboardTests
         }
     }
 
+    private static void AssertWireNameCellsNeverWrap(string html)
+    {
+        var cells = Regex.Matches(html, "<td\\b[^>]*data-label=\"Wire Name\"[^>]*>");
+        Assert.NotEmpty(cells);
+        foreach (Match cell in cells)
+        {
+            Assert.True(
+                Regex.IsMatch(cell.Value, "class=\"[^\"]*\\bnowrap\\b[^\"]*\""),
+                $"A Wire Name cell can wrap at a hyphen: {cell.Value}");
+        }
+    }
+
+    [Fact]
+    public async Task WireNameCells_NeverWrapAtHyphens_OnEveryTableThatShowsThem()
+    {
+        var (app, store, http) = await StartAsync(metrics: true);
+        await using (app)
+        {
+            using var meter = new Meter(BackWaveDiagnostics.SourceName);
+            var processed = meter.CreateCounter<long>("messaging.client.consumed.messages");
+            var failed = meter.CreateCounter<long>("backwave.jobs.failed");
+            var attempts = meter.CreateCounter<long>("backwave.job.attempts");
+            KeyValuePair<string, object?> wire = new("messaging.destination.template", "order-notification");
+            processed.Add(5, wire);
+            attempts.Add(8, wire);
+            failed.Add(3, wire);
+
+            await store.EnqueueAsync(Job(wireName: "order-notification", queue: "billing"), now: T0);
+            await store.ClaimAsync(new ClaimRequest("worker-7", ["billing"], 32, Lease, T0));
+            await store.UpsertScheduleAsync(new ScheduleRecord
+            {
+                ScheduleId = "nightly-sync",
+                Cron = CronExpression.Parse("0 3 * * *").Canonical,
+                WireName = "sync-inventory",
+                Payload = "{}"u8.ToArray(),
+                Queue = "default",
+                Cursor = T0,
+            });
+
+            var overview = await http.GetStringAsync("/backwave/");
+            Assert.Contains("Top endpoints", overview);
+            Assert.Contains("Faulting endpoints", overview);
+            AssertWireNameCellsNeverWrap(overview);
+            foreach (var path in (string[])["/backwave/jobs", "/backwave/executing", "/backwave/schedules"])
+            {
+                AssertWireNameCellsNeverWrap(await http.GetStringAsync(path));
+            }
+        }
+    }
+
     [Fact]
     public async Task JobTable_EveryDataCell_CarriesANonEmptyDataLabel_IncludingTagsAndActions()
     {
