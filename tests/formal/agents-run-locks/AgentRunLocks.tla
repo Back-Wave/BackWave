@@ -14,8 +14,8 @@
 (* The Core actions cite the Postgres adapter at main 2612754, the 0311    *)
 (* marker read and write cite all three adapters there, and expiry cites   *)
 (* main 0b3c06d, which has the 0313 fix. The SQL Server branches state the *)
-(* locks of SqlServerJobStore at 4cbbec94, and each action's comment cites *)
-(* the lines.                                                              *)
+(* locks of SqlServerJobStore at the merge of #122, and each action's      *)
+(* comment cites the lines.                                                *)
 (*                                                                         *)
 (* The run's rendezvous is its inbox row "I" (ADR 0063 as amended on       *)
 (* 2026-12-13): a row of its own, keyed by the run, not a workflows row.   *)
@@ -129,21 +129,21 @@ SigOrder == <<"g1", "g2">>
 \* the run's inbox row, or the segment's workflows row in the earlier design.
 RunRow(w) == IF Has("RunLockOnWorkflows") THEN w ELSE "I"
 \* SQL Server takes the inbox row with UPDATE agent_inboxes WITH (ROWLOCK) SET takes =
-\* takes + 1, held to commit (TakeInbox, SqlServerJobStore.Agents.cs:156-174 at 4cbbec94),
+\* takes + 1, held to commit (TakeInbox, SqlServerJobStore.Agents.cs:63-81 at #122),
 \* run as the write's lockFirst before its savepoint. The model's inbox row always
 \* exists, so the take's first insert and its retry on 2627 or 2601 are not modeled.
 RunLock == CASE Adapter = "Postgres" -> "NKU" [] Adapter = "SqlServer" -> "X" [] OTHER -> "X"
 \* Purge's lock of the run's inbox row. SQL Server: UPDLOCK, ROWLOCK, READPAST
-\* (LockEmptyWorkflowsAsync, SqlServerJobStore.cs:3490). U conflicts with the take's X.
+\* (LockEmptyWorkflowsAsync, SqlServerJobStore.cs:3579). U conflicts with the take's X.
 PurgeInboxLock == IF Adapter = "SqlServer" THEN "U" ELSE RunLock
 \* The 0311 marker write, MarkWorkflowCancelledAsync in its own transaction: a plain
 \* UPDATE ... SET cancelled_at = COALESCE(...) on every adapter (PostgresJobStore.cs:2886,
-\* SqlServerJobStore.cs:2974, OracleJobStore.cs:3160; SQL Server :3011 at 4cbbec94). On
+\* SqlServerJobStore.cs:2974, OracleJobStore.cs:3160; SQL Server :3112 at #122). On
 \* Postgres it takes NKU.
 MarkWrite == IF Adapter = "Postgres" THEN "NKU" ELSE "X"
 \* The 0311 marker read of an append, LockAppendTargetAsync, held to commit: Postgres
 \* FOR SHARE (PostgresJobStore.cs:2869), SQL Server WITH (REPEATABLEREAD, ROWLOCK)
-\* (SqlServerJobStore.cs:2956; :2993 at 4cbbec94), Oracle FOR UPDATE
+\* (SqlServerJobStore.cs:2956; :3094 at #122), Oracle FOR UPDATE
 \* (OracleJobStore.cs:3143; Oracle has no shared row lock). FOR SHARE conflicts with
 \* the NKU of the plain UPDATE. FOR KEY SHARE does not (mutant AppendKeyShare).
 MarkRead == CASE Adapter = "Postgres" -> (IF Has("AppendKeyShare") THEN "KS" ELSE "SH")
@@ -156,11 +156,11 @@ MarkRead == CASE Adapter = "Postgres" -> (IF Has("AppendKeyShare") THEN "KS" ELS
 \* same queue order, as one X request.
 RowWrite == IF Adapter = "Postgres" THEN "UPD" ELSE "X"
 \* The parent row lock of a Core enqueue or append (EnqueueCoreAsync): SQL Server reads
-\* each parent WITH (UPDLOCK, ROWLOCK) and never writes it (SqlServerJobStore.cs:332 at
-\* 4cbbec94), so it holds U, which T1's shared lock on the job row lets through.
+\* each parent WITH (UPDLOCK, ROWLOCK) and never writes it (SqlServerJobStore.cs:434 at
+\* #122), so it holds U, which T1's shared lock on the job row lets through.
 ParentLock == IF Adapter = "SqlServer" THEN "U" ELSE RowWrite
 \* SQL Server: UPDLOCK, ROWLOCK, one key per statement in ordinal order (LockBudgetRows,
-\* SqlServerJobStore.Budgets.cs:31-42, and LockReserveBudgetsAsync :159 at 4cbbec94).
+\* SqlServerJobStore.Budgets.cs:29-40, and LockReserveBudgetsAsync :154 at #122).
 BudgetLock == CASE Adapter = "Postgres" -> "UPD" [] Adapter = "SqlServer" -> "U" [] OTHER -> "X"
 Ins == RowWrite
 Del == CASE Adapter = "Postgres" -> "UPD" [] Adapter = "SqlServer" -> "XD" [] OTHER -> "D"
@@ -172,7 +172,7 @@ FKHeld == Adapter = "Postgres"
 PostFK == CASE Adapter = "Postgres" -> "KS" [] Adapter = "SqlServer" -> "FKC" [] OTHER -> "FK"
 \* Purge statement 2 with the issue 0350 fix locks the candidate workflows row
 \* first: FOR UPDATE on Postgres and Oracle, XLOCK, ROWLOCK, READPAST on SQL Server
-\* (SqlServerJobStore.cs:3500 at 4cbbec94).
+\* (SqlServerJobStore.cs:3589 at #122).
 \* Mutant PurgeUpdLock takes the U lock that the earlier text of 0350 named.
 PurgeLockMode == CASE Adapter = "Postgres" -> "UPD"
                    [] Adapter = "SqlServer" -> (IF Has("PurgeUpdLock") THEN "U" ELSE "X")
@@ -291,8 +291,8 @@ Acquire(s) ==
 S(s) == sess[s]
 Jb(s) == sess[s].j
 
-\* SQL Server: an UPDLOCK, READPAST read (the claim, SqlServerJobStore.cs:597, and
-\* expiry, :1396 at 4cbbec94) can lock row r now. It skips a row whose granted lock
+\* SQL Server: an UPDLOCK, READPAST read (the claim, SqlServerJobStore.cs:699, and
+\* expiry, :1498 at #122) can lock row r now. It skips a row whose granted lock
 \* or earlier request conflicts with U, so it does not skip a job row that T1 holds
 \* in S. SKIP LOCKED on Postgres and Oracle skips a row that any lock conflicts
 \* with the FOR UPDATE.
@@ -362,7 +362,7 @@ Lapse(j) ==
     /\ UNCHANGED <<seg, sig, hold, bud, resv, claims, flagCancel, locks, queue, sess, lifted, opsLeft>>
 
 \* Core claim: one statement, FOR UPDATE SKIP LOCKED (PostgresJobStore.cs:633-661).
-\* On SQL Server (SqlServerJobStore.cs:596-613 at 4cbbec94) UPDLOCK, READPAST passes a
+\* On SQL Server (SqlServerJobStore.cs:698-715 at #122) UPDLOCK, READPAST passes a
 \* row that another session holds only in S (T1 of a zombie attempt), and the claim's
 \* UPDATE then waits for that session's commit (ClaimWait).
 ClaimAttempt(j) == [Idle EXCEPT !.op = "attempt", !.j = j, !.a = job[j].att + 1,
@@ -494,15 +494,15 @@ DecideHold2(s) ==
    reaches the segment row. That order deadlocks with purge, whose delete of
    the segment row cascades into the run-scoped budget row. *)
 \* SQL Server: WITH (REPEATABLEREAD, ROWLOCK), a shared lock held to commit (LockSegment,
-\* SqlServerJobStore.Budgets.cs:23-27 at 4cbbec94), not HOLDLOCK: HOLDLOCK would also
+\* SqlServerJobStore.Budgets.cs:21-25 at #122), not HOLDLOCK: HOLDLOCK would also
 \* lock the key range when the row is absent, which the model has no rows for.
 T1SegLock == CASE Adapter = "Postgres" -> "KS" [] Adapter = "SqlServer" -> "S" [] OTHER -> "X"
 \* On Oracle, T1 then locks the slot's job row FOR UPDATE and reads the attempt
 \* under that lock, held to commit (OracleJobStore.Budgets.cs): Oracle has no
 \* shared row lock to hold the attempt-live read. On SQL Server T1 reads the job
 \* row WITH (REPEATABLEREAD, ROWLOCK) with the live predicates, a shared lock held
-\* to commit (LockLiveAttemptAsync, SqlServerJobStore.GovernanceAudit.cs:121-138,
-\* in the same batch as LockSegment, from ReserveCoreAsync, Budgets.cs:105-130).
+\* to commit (LockLiveAttemptAsync, SqlServerJobStore.GovernanceAudit.cs:113-130,
+\* in the same batch as LockSegment, from ReserveCoreAsync, Budgets.cs:101-126).
 \* The job row comes before the budget rows, as the lock order ranks them. The
 \* model reads the attempt after the budget rows (T1Live): the job row's lock
 \* keeps every write of it out until the commit, so only the lapse of the lease
@@ -514,7 +514,7 @@ T1JobLock == IF Adapter = "SqlServer" THEN "S" ELSE RowWrite
    WITH (REPEATABLEREAD, ROWLOCK), a shared lock held to commit, as the first
    statement of the batch that then locks the segment row and the job row
    (EpochShareLock, SqlServerJobStore.GovernanceAudit.cs:24-25, put before
-   LockSegment by ReserveCoreAsync, Budgets.cs:109-112 at 4cbbec94). Mutant
+   LockSegment by ReserveCoreAsync, Budgets.cs:105-108 at #122). Mutant
    EpochAfterSegment puts it after the segment row. The decision's approval
    row and its audit record are new keys under these locks, so the model
    leaves them out. *)
@@ -653,10 +653,10 @@ OutKids(s) ==
    refuse on it, create the next segment and its root (a repeat gets
    DuplicateWorkflow), move unconsumed signals in order, repoint the
    run-scoped budget row. SQL Server (SqlServerJobStore.RunContinuation.cs at
-   4cbbec94): the inbox take as lockFirst (:41-48), LockAppendTargetAsync
-   (:58), the Core create of the new segment (:79), and one batch that moves
+   #122): the inbox take as lockFirst (:36-43), LockAppendTargetAsync
+   (:53), the Core create of the new segment (:74), and one batch that moves
    the signals in one UPDATE, locks the budget rows with LockBudgetRows and
-   repoints them, and inserts the continuation row (:123-129). *)
+   repoints them, and inserts the continuation row (:118-124). *)
 \* Mutant ContinueNoRunLock leaves out the inbox take.
 ContBegin(s) ==
     /\ S(s).pc = "continue"
@@ -943,7 +943,7 @@ CancelOne(s) ==
    retry, or dead-letter at MaxAttempts (ExpireLeasesUntracedAsync,
    PostgresJobStore.cs:1412-1556, at main 0b3c06d; the retry, cancel, and
    dead-letter rule is LeaseEnd.Expire in src/BackWave/Storage/LeaseEnd.cs). *)
-\* On SQL Server (SqlServerJobStore.cs:1393-1400 and 1460-1485 at 4cbbec94) the UPDLOCK,
+\* On SQL Server (SqlServerJobStore.cs:1495-1502 and 1562-1587 at #122) the UPDLOCK,
 \* READPAST read passes a job row that T1 holds in S, and the UPDATE then waits for T1.
 StartExpire(s, j) ==
     /\ s \in Operators /\ S(s).op = "idle"
@@ -993,9 +993,9 @@ ExpireKids(s) ==
 (* The reclaim sweeper (agents-0008): lock the budget row, then the
    reservation row, then CAS Reserved to Reclaimed. Settle and release lock
    the same two rows in the same order, so they are not modeled apart.
-   SQL Server (SqlServerJobStore.Budgets.cs at 4cbbec94): a plain scan for
-   Reserved reservations whose attempt is not live (:303-310), then per
-   reservation CloseCoreAsync (:354-412): a plain read of its keys, the budget
+   SQL Server (SqlServerJobStore.Budgets.cs at #122): a READCOMMITTED scan for
+   Reserved reservations whose attempt is not live (:299-306), then per
+   reservation CloseCoreAsync (:346-408): a READCOMMITTEDLOCK read of its keys, the budget
    rows with LockBudgetRows, the reservation row WITH (UPDLOCK, ROWLOCK), then
    the UPDATEs of the budget rows, the reservation, and its lines. The lines
    come after the reservation row in every transaction that writes them (T1,
@@ -1027,12 +1027,12 @@ ReclaimCommit(s) ==
     /\ UNCHANGED <<job, seg, sig, hold, bud, claims, flagCancel, lifted, opsLeft>>
 
 (* Scenario Govern, SQL Server (SqlServerJobStore.AgentControls.cs at
-   4cbbec94). A lift UPDATEs the epoch row (MoveControlEpochAsync, :323-329)
-   and then the control row (:115-123), both X to commit. A wake, a mark, or a
+   #122). A lift UPDATEs the epoch row (MoveControlEpochAsync, :318-324)
+   and then the control row (:112-120), both X to commit. A wake, a mark, or a
    cancel while the control is active first reads the control row
    WITH (REPEATABLEREAD, ROWLOCK) with lifted_at IS NULL, a shared lock held to
-   commit (LockActiveControlAsync, :213-221), and ends ControlEnded when it is
-   lifted. The mark then UPDATEs the workflows row's cancel marker (:181-188).
+   commit (LockActiveControlAsync, :206-214), and ends ControlEnded when it is
+   lifted. The mark then UPDATEs the workflows row's cancel marker (:178-185).
    The wake and the cancel then write job rows as RescheduleAsync and
    CancelJobAsync do, which the model leaves out: their first lock is the
    control row too, and no T1 waits for a session that holds only a control
@@ -1073,7 +1073,7 @@ MarkActiveCommit(s) ==
     /\ UNCHANGED <<job, sig, hold, bud, resv, claims, flagCancel, lifted, opsLeft>>
 
 (* A run-scoped budget set with a job whose parent is N (SetBudgetAsync,
-   SqlServerJobStore.Budgets.cs:433-542 at 4cbbec94): the inbox take as
+   SqlServerJobStore.Budgets.cs:426-532 at #122): the inbox take as
    lockFirst, then the run's current segment, read through the continuations
    and locked WITH (REPEATABLEREAD, ROWLOCK) to commit, then the job's parents
    WITH (UPDLOCK, ROWLOCK) in id order, then the budget row WITH (UPDLOCK,
