@@ -294,9 +294,7 @@ internal static class RouteApis
     private static readonly ImmutableHashSet<string> ObjectMembers = ImmutableHashSet.Create(
         "Equals", "ReferenceEquals", "ToString", "GetType");
 
-    /// <param name="member">The member's definition.</param>
-    /// <param name="constructed">The type that the call names, when it has type arguments that the definition does not.</param>
-    public static RouteApi Classify(ISymbol member, INamedTypeSymbol? constructed = null)
+    public static RouteApi Classify(ISymbol member, INamedTypeSymbol? calledType = null)
     {
         var type = member.ContainingType?.OriginalDefinition;
         if (type is null)
@@ -321,7 +319,7 @@ internal static class RouteApis
                 return new RouteApi(RouteApiKind.SourceOfChange, change.Source);
             }
         }
-        if (name == "GetHashCode" && !HasStableHash(constructed ?? type))
+        if (name == "GetHashCode" && !HasStableHash(calledType ?? type))
         {
             return new RouteApi(RouteApiKind.SourceOfChange, ChangeSource.HashSeed);
         }
@@ -495,9 +493,8 @@ internal static class RouteApis
         {
             return false;
         }
-        if (declared.Name == "buffer" && method.Name.StartsWith("Read"))
+        if (MetadataName(method.ContainingType.OriginalDefinition) == "System.IO.StringReader")
         {
-            // StringReader.Read and ReadBlock fill the buffer that they take.
             return IsBuffer(declared.Type);
         }
         return declared.Type is IArrayTypeSymbol

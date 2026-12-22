@@ -25,16 +25,18 @@ namespace BackWave.Pro.Agents;
 /// struct, or class from a compiled library is not immutable to the analyzer, because a library shows only
 /// its public and protected members. Read such a field from a method marked
 /// <see cref="AgentPureAttribute"/>, or write the value into the state. In the same project, no static
-/// constructor may assign the field, and its initializer, if it has one, must obey the same rules. A parameter of the enclosing method that carries
-/// <see cref="AgentRouteAttribute"/> is not a capture, so a wrapper may call its own route parameter, as in
+/// constructor may assign the field, and its initializer, if it has one, must obey the same rules. A parameter
+/// of the enclosing method that carries <see cref="AgentRouteAttribute"/> is not a capture, so a wrapper may
+/// call its own route parameter, as in
 /// <c>g.Until(s =&gt; done(s) &amp;&amp; s.Round &lt; 9)</c>, because the analyzer checks the route that each
 /// caller passes. If the wrapper assigns that parameter, a lambda that reads it is <c>BW0027</c>, and passing it
 /// on is <c>BW0031</c>.</description></item>
 /// <item><description><c>BW0028</c>: the route reads a source of change: the clock
 /// (<see cref="DateTime.UtcNow"/>, <see cref="TimeProvider"/>, <c>Stopwatch</c>, <see cref="Environment.TickCount"/>),
 /// <see cref="Random"/>, <see cref="Guid.NewGuid"/>, <c>Enumerable.Shuffle</c>, a hash seeded per process
-/// (<see cref="HashCode"/>, and <c>GetHashCode</c> except on a number other than <see cref="Int128"/> and
-/// <see cref="UInt128"/>, an enum, a date, time, or <see cref="Guid"/> value, or a nullable of one), I/O (files,
+/// (<see cref="HashCode"/>, and <c>GetHashCode</c> except on a primitive, <see cref="decimal"/>,
+/// <see cref="Half"/>, an enum, a date, time, <see cref="Guid"/>, <see cref="Index"/>, or <see cref="Version"/>
+/// value, or a nullable of one), I/O (files,
 /// directories, streams, readers and writers, sockets, <c>HttpClient</c>,
 /// <c>Dns</c>, <see cref="Console"/>), or the environment (<see cref="Environment"/>, <see cref="AppContext"/>,
 /// <see cref="OperatingSystem"/>, <c>CultureInfo.CurrentCulture</c>, <see cref="TimeZoneInfo.Local"/>,
@@ -58,9 +60,9 @@ namespace BackWave.Pro.Agents;
 /// <c>ToArray</c>, <c>ToBuilder</c>, <c>CreateBuilder</c>, or <c>Split</c>, the <c>Clone</c> of an array, or a
 /// span over one of these. A method or local function in the same project that the route calls on such an
 /// object, or passes it to, may change it. It may also change a <c>readonly</c> field, or a get-only
-/// auto-property that is not virtual, of such an object, when the member's initializer makes a new object and
-/// no constructor or <c>init</c> accessor assigns the member. A write through a local that holds the state, such as
-/// <c>var items = s.Items; items.Add(x);</c>, is an error.</description></item>
+/// auto-property that is not virtual or an override, of such an object, when the member's initializer makes a
+/// new object and no constructor or <c>init</c> accessor assigns the member. A write through a local that holds
+/// the state, such as <c>var items = s.Items; items.Add(x);</c>, is an error.</description></item>
 /// <item><description><c>BW0030</c>: the route blocks: <c>Task.Result</c>, <c>Task.Wait</c>,
 /// <c>GetAwaiter().GetResult()</c>, <c>Thread</c>, <c>lock</c>, <c>Interlocked</c>, or another
 /// synchronization primitive.</description></item>
@@ -107,16 +109,19 @@ namespace BackWave.Pro.Agents;
 /// route passes to LINQ), a static abstract member called through a type parameter, a static property of a
 /// compiled type that the lists above do not name, the initializer of a <c>static readonly</c> field that a
 /// compiled library declares, a derived record with mutable state in a <c>static readonly</c> field whose
-/// type is a record that is not sealed, or an item that an object initializer adds to a member of an object
+/// type is a record that is not sealed, or an item that a collection initializer adds to a compiled collection
+/// that keeps the list it is made with (<c>new Collection&lt;T&gt;(list) { x }</c>) or to a member of an object
 /// made with arguments. It does not flag formatting or comparison that reads the current culture
 /// (<c>ToUpper()</c>, <c>ToString()</c> of a number, ordering strings), a <c>Path</c> result that depends on
 /// the directory separator of the operating system (<c>Path.Combine</c>, <c>Path.DirectorySeparatorChar</c>),
-/// or the order of an immutable hashed set or dictionary of strings, which changes from process to process; use the invariant overloads, <c>/</c> as the separator, and an ordered collection.
+/// or the order of an immutable hashed set or dictionary of strings, which changes from process to process;
+/// use the invariant overloads, <c>/</c> as the separator, and an ordered collection.
 /// It does not read a <c>with</c> clone, a <c>foreach</c> enumerator, or a <c>Deconstruct</c> method, and it does
 /// not check a route in generated code. The attribute marks only the parameter that carries it, so a builder
 /// that implements or overrides a method with a route parameter must mark its own parameter too. Work around a
 /// false positive with <see cref="AgentPureAttribute"/> on a pure helper rather than with
-/// <c>#pragma warning disable</c>: a suppressed <c>BW0031</c> does not hide the errors around the call, but a
+/// <c>#pragma warning disable</c>. Of nested calls that the analyzer cannot see, it reports only the innermost,
+/// so a suppressed <c>BW0031</c> also hides the unknown calls around it, though not the other errors there. A
 /// suppressed <c>BW0027</c> to <c>BW0030</c> hides the errors of the expression around it. Each message names
 /// its fix; most move the impure part into a node that writes its result into the state.
 /// </para>

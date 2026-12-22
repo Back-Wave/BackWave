@@ -59,6 +59,9 @@ internal sealed record RouteFinding(
     public RouteFinding Through(string helper, Location site) =>
         this with { ReportAt = site, Via = Via.Insert(0, helper) };
 
+    /// <summary>Whether this is a BW0031 on the checked operation itself, not on a call inside a body that it reaches.</summary>
+    public bool IsDirectUnknownCall => Rule == AgentDiagnostics.RouteCallsUnknown && Via.IsEmpty;
+
     public Diagnostic ToDiagnostic() => Diagnostic.Create(
         Rule,
         ReportAt,
@@ -66,7 +69,6 @@ internal sealed record RouteFinding(
         messageArgs: [Via.IsEmpty ? "" : " through " + string.Join(" > ", Via), .. Args]);
 }
 
-/// <summary>The parameters of the walked methods whose arguments are objects that the route made.</summary>
 internal readonly struct OwnedParameters : System.IEquatable<OwnedParameters>
 {
     private static readonly ImmutableHashSet<IParameterSymbol> Empty = ImmutableHashSet.Create<IParameterSymbol>(SymbolEqualityComparer.Default);
@@ -199,10 +201,9 @@ internal sealed class RouteChecker
             || a.Modules.Any(m => m.ReferencedAssemblySymbols.Contains(routeAttribute.ContainingAssembly, SymbolEqualityComparer.Default)));
     }
 
-    private bool IsReassigned(IOperation use, IParameterSymbol parameter) => LastWrite(use, parameter) is not null;
+    private bool IsReassigned(IOperation use, IParameterSymbol parameter) => LastWriteStart(use, parameter) is not null;
 
-    /// <returns>Where the last write to <paramref name="variable"/> in the body around <paramref name="use"/> starts, or null.</returns>
-    private int? LastWrite(IOperation use, ISymbol variable)
+    private int? LastWriteStart(IOperation use, ISymbol variable)
     {
         var root = use;
         while (root.Parent is not null)
@@ -330,14 +331,11 @@ internal sealed class RouteChecker
         return true;
     }
 
-    // An expression around a call that the analyzer cannot see is still checked, so that a suppressed BW0031 does
-    // not hide a write or a source of change around it. Its own BW0031 is left out: moving the call into a node
-    // takes the expression around it too.
     private void CheckAroundAnUnknownCall(IOperation operation, RouteFrame frame, List<RouteFinding> findings)
     {
         var own = new List<RouteFinding>();
         Check(operation, frame, own);
-        findings.AddRange(own.Where(finding => finding.Rule != AgentDiagnostics.RouteCallsUnknown || !finding.Via.IsEmpty));
+        findings.AddRange(own.Where(finding => !finding.IsDirectUnknownCall));
     }
 
     private bool Check(IOperation operation, RouteFrame frame, List<RouteFinding> findings)
@@ -374,10 +372,7 @@ internal sealed class RouteChecker
                 return Add(findings, RouteFinding.At(AgentDiagnostics.RouteWrites, operation, written));
 
             case IInvocationOperation invocation:
-                // The Add of a compiled collection in a collection initializer changes only the new collection.
-                if (invocation.TargetMethod.MethodKind == MethodKind.DelegateInvoke
-                    || (invocation.Instance is IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ImplicitReceiver }
-                        && !InSource(invocation.TargetMethod.OriginalDefinition)))
+                if (invocation.TargetMethod.MethodKind == MethodKind.DelegateInvoke || IsACompiledCollectionInitializerAdd(invocation))
                 {
                     return false;
                 }
@@ -473,8 +468,10 @@ internal sealed class RouteChecker
 
     private bool HidesItsState(ITypeSymbol type) => RouteApis.HidesItsState(type, compilation.Assembly);
 
-    // A member typed as an interface or a base type holds the value that its initializer makes, as in
-    // `static readonly IEqualityComparer<string> Names = StringComparer.Ordinal;`.
+    private bool IsACompiledCollectionInitializerAdd(IInvocationOperation invocation) =>
+        invocation.Instance is IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ImplicitReceiver }
+        && !InSource(invocation.TargetMethod.OriginalDefinition);
+
     private bool HoldsAnImmutableValue(ISymbol member, ITypeSymbol declared) =>
         RouteApis.IsImmutable(declared, compilation.Assembly)
         || (InSource(member)
@@ -595,7 +592,7 @@ internal sealed class RouteChecker
         return anyBroke;
     }
 
-    private bool CheckBody(IMethodSymbol method, IOperation site, RouteFrame frame, List<RouteFinding> findings)
+    private bool CheckBody(IMethodSymbol method, IOperation site, RouteFrame frame, List<RouteFinding> findings, OwnedParameters? ownedArguments = null)
     {
         if (IsMarkedPure(method) || IsCompilerWritten(method))
         {
@@ -631,7 +628,7 @@ internal sealed class RouteChecker
         };
         var ownsReceiver = receiver is not null
             && (Owned(receiver, frame) || (receiver.Type?.IsValueType == true && HoldsACopy(receiver, frame)));
-        var callee = CalleeFrame(method, frame, ownsReceiver, OwnedArguments(site, method, frame));
+        var callee = CalleeFrame(method, frame, ownsReceiver, ownedArguments ?? OwnedArguments(site, method, frame));
         var found = method.MethodKind == MethodKind.LocalFunction
             ? WalkAll(body, callee, frame).Findings
             : Cached(method, callee, () => WalkAll(body, callee, frame, baseConstructor is null ? null : (baseConstructor, site)));
@@ -747,18 +744,11 @@ internal sealed class RouteChecker
         return !found.IsEmpty;
     }
 
-    /// <returns>The parameters of <paramref name="callee"/> whose arguments at <paramref name="site"/> the route made.</returns>
-    private OwnedParameters OwnedArguments(IOperation site, IMethodSymbol callee, RouteFrame frame)
+    private OwnedParameters OwnedArguments(IOperation site, IMethodSymbol walked, RouteFrame frame)
     {
-        if (site is IObjectCreationOperation { Constructor: { } called }
-            && !SymbolEqualityComparer.Default.Equals(called.OriginalDefinition, callee.OriginalDefinition))
-        {
-            // The walk of a base constructor that the called constructor runs without arguments.
-            return OwnedParameters.None;
-        }
         if (site is IMethodReferenceOperation { Method.IsExtensionMethod: true, Instance: { } instance })
         {
-            return callee.Parameters.Length > 0 && Owned(instance, frame) ? OwnedParameters.None.With(callee.Parameters[0]) : OwnedParameters.None;
+            return walked.Parameters.Length > 0 && Owned(instance, frame) ? OwnedParameters.None.With(walked.Parameters[0]) : OwnedParameters.None;
         }
         var arguments = site switch
         {
@@ -769,13 +759,12 @@ internal sealed class RouteChecker
         var owned = OwnedParameters.None;
         foreach (var argument in arguments)
         {
-            // A virtual call runs an override whose parameters are not the called method's, so match by position.
             if (argument.Parameter is { RefKind: RefKind.None } parameter
-                && parameter.Ordinal < callee.Parameters.Length
+                && parameter.Ordinal < walked.Parameters.Length
                 && (!parameter.Type.IsValueType || RouteApis.IsBuffer(parameter.Type))
                 && Owned(argument.Value, frame))
             {
-                owned = owned.With(callee.Parameters[parameter.Ordinal]);
+                owned = owned.With(walked.Parameters[parameter.Ordinal]);
             }
         }
         return owned;
@@ -808,7 +797,7 @@ internal sealed class RouteChecker
         }
         if (baseCall is var (constructor, site))
         {
-            CheckCall(constructor, site, frame, findings);
+            CheckBody(constructor, site, frame, findings, OwnedParameters.None);
         }
         if (frame.Walk.DependsOnCallPath)
         {
@@ -825,7 +814,6 @@ internal sealed class RouteChecker
         }
         if (initializer is null)
         {
-            // Nothing can assign it, so it holds its default value.
             return false;
         }
         if (frame.Depth >= MaxDepth)
@@ -862,7 +850,8 @@ internal sealed class RouteChecker
                 AccessorDeclarationSyntax accessor => accessor.Body is not null || accessor.ExpressionBody is not null,
                 LocalFunctionStatementSyntax local => local.Body is not null || local.ExpressionBody is not null,
                 ArrowExpressionClauseSyntax => true,
-                // The operation of a primary constructor holds its base call, when the base type takes arguments.
+                // Roslyn gives a primary constructor an operation, which holds the base call, only when the base type
+                // has an argument list, as in `: Step(Name)`.
                 TypeDeclarationSyntax { ParameterList: not null } => method.MethodKind == MethodKind.Constructor,
                 _ => false,
             };
@@ -885,10 +874,6 @@ internal sealed class RouteChecker
         return body.ToImmutable();
     }
 
-    /// <returns>
-    /// The base constructor that <paramref name="constructor"/> runs without a call in any body: the one without
-    /// arguments, for an implicit constructor or a primary constructor whose base type takes no arguments.
-    /// </returns>
     private IMethodSymbol? ImplicitBaseConstructor(IMethodSymbol constructor)
     {
         if (constructor.MethodKind != MethodKind.Constructor
@@ -947,6 +932,10 @@ internal sealed class RouteChecker
             ExpressionBody: null,
             AccessorList: { } accessors,
         } && accessors.Accessors.All(a => a.Body is null && a.ExpressionBody is null));
+
+    private static bool ActsAsAReadonlyField(IPropertySymbol property) =>
+        property is { IsStatic: false, SetMethod: null, IsVirtual: false, IsAbstract: false, IsOverride: false }
+        && IsAutoProperty(property.OriginalDefinition);
 
     private static bool IsAccessor(IMethodSymbol method) =>
         method.MethodKind is MethodKind.PropertyGet or MethodKind.PropertySet;
@@ -1041,9 +1030,6 @@ internal sealed class RouteChecker
     private bool Owned(IOperation? receiver, RouteFrame frame, ImmutableHashSet<ISymbol> resolving) =>
         IsBuilding(receiver, frame) || IsNew(receiver, frame, resolving);
 
-    /// <param name="operation">The value to check.</param>
-    /// <param name="frame">The walk that reads the value.</param>
-    /// <param name="resolving">The locals and members whose initializers the check is inside, since broken or recursive code can name itself.</param>
     private bool IsNew(IOperation? operation, RouteFrame frame, ImmutableHashSet<ISymbol> resolving)
     {
         while (true)
@@ -1076,15 +1062,12 @@ internal sealed class RouteChecker
             IParameterReferenceOperation { Parameter: var parameter } reference => frame.OwnsArgumentOf(parameter) && !IsReassigned(reference, parameter),
             IFieldReferenceOperation { Field: { IsReadOnly: true, IsStatic: false } field, Instance: { } instance } =>
                 Owned(instance, frame, resolving) && HoldsOnlyItsNewInitializer(field.OriginalDefinition, resolving),
-            // A get-only auto-property that no override can replace is a readonly field.
-            IPropertyReferenceOperation { Property: { IsStatic: false, SetMethod: null, IsVirtual: false, IsAbstract: false, IsOverride: false } property, Instance: { } instance }
-                when IsAutoProperty(property.OriginalDefinition) =>
+            IPropertyReferenceOperation { Property: var property, Instance: { } instance } when ActsAsAReadonlyField(property) =>
                 Owned(instance, frame, resolving) && HoldsOnlyItsNewInitializer(property.OriginalDefinition, resolving),
             _ => false,
         };
     }
 
-    /// <returns>The receiver of the <c>?.</c> whose result <paramref name="instance"/> stands for.</returns>
     private static IOperation? ConditionalReceiver(IConditionalAccessInstanceOperation instance)
     {
         IOperation child = instance;
@@ -1130,7 +1113,7 @@ internal sealed class RouteChecker
         {
             return false;
         }
-        return LastWrite(use, local) is not { } last || last < statement.Span.End;
+        return LastWriteStart(use, local) is not { } last || last < statement.Span.End;
     }
 
     private static bool HoldsACopy(IOperation instance, RouteFrame frame) => instance switch
