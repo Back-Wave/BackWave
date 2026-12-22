@@ -68,7 +68,8 @@ public sealed partial class SqlServerJobStore
              WHERE NOT EXISTS (SELECT 1 FROM backwave.agent_audit a WHERE a.approval_id = p.approval_id);
              {DeclareAuditAttributeRows}
              DELETE t FROM @rows r
-             INNER LOOP JOIN backwave.agent_audit_run_attributes t ON t.run_id = r.run_id AND t.[key] = r.[key] AND t.[value] = r.[value]
+             INNER LOOP JOIN backwave.agent_audit_run_attributes t
+                 ON t.run_id = r.run_id AND {SameText("t.[key]", "r.[key]")} AND {SameText("t.[value]", "r.[value]")}
              WHERE NOT EXISTS (SELECT 1 FROM backwave.agent_audit a WHERE a.run_id = t.run_id);
              SELECT @purged;
              """,
