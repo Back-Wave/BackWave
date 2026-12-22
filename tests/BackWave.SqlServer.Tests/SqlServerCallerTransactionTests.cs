@@ -23,6 +23,7 @@ public sealed class SqlServerCallerTransactionTests
     [InlineData("settle a reservation")]
     [InlineData("release a reservation")]
     [InlineData("set a budget with its job")]
+    [InlineData("set a run's budget with its job")]
     [InlineData("post a signal that wakes a successor")]
     [InlineData("hold a slot")]
     [InlineData("start a run")]
@@ -59,7 +60,8 @@ public sealed class SqlServerCallerTransactionTests
         Assert.Equal(keptBefore, kept.Where(row => row != callersRow));
     }
 
-    private static readonly HashSet<string> InboxWrites = ["post a signal that wakes a successor", "hold a slot", "continue a run"];
+    private static readonly HashSet<string> InboxWrites =
+        ["set a run's budget with its job", "post a signal that wakes a successor", "hold a slot", "continue a run"];
 
     private static IEnumerable<string> InboxRows(List<string> rows) => rows.Where(row => row.StartsWith("agent_inboxes: ", StringComparison.Ordinal));
 
@@ -258,6 +260,17 @@ public sealed class SqlServerCallerTransactionTests
             case "set a budget with its job":
             {
                 var budget = new NewBudget { BudgetKey = "set", Mode = BudgetMode.Hard, Unit = "tokens", Limit = 10 };
+                return ("job_transitions", async transaction => await store.SetBudgetAsync(budget, Job("budget-job"), T0, transaction));
+            }
+            case "set a run's budget with its job":
+            {
+                var runId = Guid.NewGuid();
+                Assert.Equal(WorkflowEnqueueResult.Ok, await store.EnqueueWorkflowAsync(
+                    new WorkflowDefinition { WorkflowId = runId, Members = [Job($"run-budget-{runId:N}")] }, T0));
+                var budget = new NewBudget
+                {
+                    BudgetKey = $"run-{runId:N}/set", Mode = BudgetMode.Hard, Unit = "tokens", Limit = 10, WorkflowId = runId,
+                };
                 return ("job_transitions", async transaction => await store.SetBudgetAsync(budget, Job("budget-job"), T0, transaction));
             }
             case "post a signal that wakes a successor":
