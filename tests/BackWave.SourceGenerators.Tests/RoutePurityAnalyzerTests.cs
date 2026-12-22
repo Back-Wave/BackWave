@@ -92,7 +92,7 @@ public sealed class RoutePurityAnalyzerTests
     }
 
     [Fact]
-    public void TheAllowedForms_GiveNoDiagnostic()
+    public void TheAllowedForms_AreAllowed_AndTheSameFormsOverASourceOfChangeAreBW0028()
     {
         var diagnostics = Run("""
             public static class Limits
@@ -105,6 +105,8 @@ public sealed class RoutePurityAnalyzerTests
             public static class Routes
             {
                 public static bool IsDone(ResearchState s) => s.Round >= Limits.MaxRounds;
+
+                public static bool IsLate(ResearchState s) => DateTime.Now > s.Deadline;
 
                 public static Graph<ResearchState> RetryUntil(this Graph<ResearchState> g, [AgentRoute] Func<ResearchState, bool> done) =>
                     g.Until(done);
@@ -147,12 +149,20 @@ public sealed class RoutePurityAnalyzerTests
                     counts.Until(n => n > Limits.MaxRounds).OnSignal<string>((n, text) => n + text.Length);
 
                     g.RetryUntil(s => DateTime.UtcNow > s.Deadline)
-                     .Until(delegate (ResearchState s) { return DateTime.UtcNow > s.Deadline; })
-                     .Until(static s => DateTime.UtcNow > s.Deadline)
-                     .OnSignal<Go>((s, go) => s with { LastFoundAt = DateTime.UtcNow });
-                    counts.Until(n => DateTime.UtcNow.Second > n);
+                     .Until(delegate (ResearchState s) { return Environment.TickCount > s.Round; })
+                     .Until(static s => Random.Shared.Next() > s.Round)
+                     .OnSignal<Go>((s, go) => s with { Round = Guid.NewGuid().GetHashCode() })
+                     .Until(IsLate)
+                     .Until(static s => LocalLate(s))
+                     .Until(s =>
+                     {
+                         bool Late(int round) => DateTimeOffset.UtcNow.Second > round;
+                         return Late(3);
+                     });
+                    counts.Until(n => System.Diagnostics.Stopwatch.GetTimestamp() > n);
 
                     static bool Local(ResearchState s) => s.Findings.Any();
+                    static bool LocalLate(ResearchState s) => TimeProvider.System.GetUtcNow().Second > s.Round;
                 }
             }
             """);
@@ -160,10 +170,13 @@ public sealed class RoutePurityAnalyzerTests
         Assert.Equal(
             [
                 "BW0028 'DateTime.UtcNow': The route reads the clock (DateTime.UtcNow). A rerun would route differently. Compare the time in a node and store the result, or use WaitFor with a timeout.",
-                "BW0028 'DateTime.UtcNow': The route reads the clock (DateTime.UtcNow). A rerun would route differently. Compare the time in a node and store the result, or use WaitFor with a timeout.",
-                "BW0028 'DateTime.UtcNow': The route reads the clock (DateTime.UtcNow). A rerun would route differently. Compare the time in a node and store the result, or use WaitFor with a timeout.",
-                "BW0028 'DateTime.UtcNow': The route reads the clock (DateTime.UtcNow). A rerun would route differently. Compare the time in a node and store the result, or use WaitFor with a timeout.",
-                "BW0028 'DateTime.UtcNow': The route reads the clock (DateTime.UtcNow). A rerun would route differently. Compare the time in a node and store the result, or use WaitFor with a timeout.",
+                "BW0028 'Environment.TickCount': The route reads the clock (Environment.TickCount). A rerun would route differently. Compare the time in a node and store the result, or use WaitFor with a timeout.",
+                "BW0028 'Random.Shared': The route reads a random source (Random.Shared). A rerun would route differently. Draw the value in a node and store it in the state.",
+                "BW0028 'Guid.NewGuid()': The route reads a random source (Guid.NewGuid). A rerun would route differently. Draw the value in a node and store it in the state.",
+                "BW0028 'IsLate' at 'DateTime.Now': The route reads the clock (DateTime.Now) through Routes.IsLate. A rerun would route differently. Compare the time in a node and store the result, or use WaitFor with a timeout.",
+                "BW0028 'LocalLate(s)' at 'TimeProvider.System': The route reads the clock (TimeProvider.System) through LocalLate. A rerun would route differently. Compare the time in a node and store the result, or use WaitFor with a timeout.",
+                "BW0028 'Late(3)' at 'DateTimeOffset.UtcNow': The route reads the clock (DateTimeOffset.UtcNow) through Late. A rerun would route differently. Compare the time in a node and store the result, or use WaitFor with a timeout.",
+                "BW0028 'System.Diagnostics.Stopwatch.GetTimestamp()': The route reads the clock (Stopwatch.GetTimestamp). A rerun would route differently. Compare the time in a node and store the result, or use WaitFor with a timeout.",
             ],
             diagnostics);
     }
@@ -191,6 +204,7 @@ public sealed class RoutePurityAnalyzerTests
                 public static int Seen;
                 public static readonly List<string> Blocked = ["spam"];
                 public static readonly TimeSpan Window;
+                public static readonly int Zero;
 
                 static Counters() { Window = TimeSpan.FromMinutes(1); }
             }
@@ -205,6 +219,7 @@ public sealed class RoutePurityAnalyzerTests
                      .Until(s => s.Round > Counters.Seen)
                      .Until(s => Counters.Blocked.Contains(s.Findings[0].Source))
                      .Until(s => s.Deadline - s.LastFoundAt > Counters.Window)
+                     .Until(s => s.Round > Counters.Zero)
                      .Until(Done)
                      .Until(IsOver);
 
@@ -219,7 +234,7 @@ public sealed class RoutePurityAnalyzerTests
                 "BW0027 'Counters.Seen': The route captures 'Counters.Seen'. A route can read only its state. Make it a const or a static readonly field of an immutable type, or write the value into the state in a node.",
                 "BW0027 'Counters.Blocked': The route captures 'Counters.Blocked'. A route can read only its state. Make it a const or a static readonly field of an immutable type, or write the value into the state in a node.",
                 "BW0027 'Counters.Window': The route captures 'Counters.Window'. A route can read only its state. Set it only in an initializer where it is declared, because the analyzer does not read a static constructor.",
-                "BW0027 'Done': The route captures 'this'. A route can read only its state. Write the value into the state in a node, then read it here.",
+                "BW0027 'Done': The route captures 'this'. A route can read only its state. Make the method static if it does not read the instance, or write the value into the state in a node, then read it here.",
                 "BW0027 'IsOver' at 'limit': The route captures 'limit' through IsOver. A route can read only its state. Write the value into the state in a node, then read it here.",
             ],
             diagnostics);
@@ -619,6 +634,8 @@ public sealed class RoutePurityAnalyzerTests
 
             public sealed class EveryOther : IGate { public bool Open(int round) => round % 2 == 0; }
 
+            public sealed class Clocked : IGate { public bool Open(int round) => DateTime.UtcNow.Second > round; }
+
             public static class Routes
             {
                 public static void Build(Graph<Flow> g)
@@ -634,12 +651,13 @@ public sealed class RoutePurityAnalyzerTests
             [
                 "BW0028 'f.Current.Done' at 'DateTime.UtcNow': The route reads the clock (DateTime.UtcNow) through Wait.Done. A rerun would route differently. Compare the time in a node and store the result, or use WaitFor with a timeout.",
                 "BW0028 'f.Current.Ready()' at 'Environment.ProcessorCount': The route reads the environment (Environment.ProcessorCount) through Wait.Ready. A rerun would route differently. Read the value in a node and store it in the state.",
+                "BW0028 'f.Gate.Open(3)' at 'DateTime.UtcNow': The route reads the clock (DateTime.UtcNow) through Clocked.Open. A rerun would route differently. Compare the time in a node and store the result, or use WaitFor with a timeout.",
             ],
             diagnostics);
     }
 
     [Fact]
-    public void PureOverridesBaseCallsAndCompilerWrittenRecordMembers_GiveNoDiagnostic()
+    public void PureOverridesBaseCallsAndCompilerWrittenRecordMembers_AreAllowed()
     {
         var diagnostics = Run("""
             public abstract record Step(string Name)
@@ -830,7 +848,7 @@ public sealed class RoutePurityAnalyzerTests
     }
 
     [Fact]
-    public void TypicalRoutesOverStatusCodesEnumsStringsDatesCollectionsAndRecords_GiveNoDiagnostic()
+    public void TypicalRoutesOverStatusCodesEnumsStringsDatesCollectionsAndRecords_AreAllowed()
     {
         var diagnostics = Run("""
             public enum Tier { Free, Pro, Enterprise }
@@ -1170,7 +1188,7 @@ public sealed class RoutePurityAnalyzerTests
     [Fact]
     public void AStaticReadonlyFieldOfACompiledTypeThatIsNotAKnownImmutableType_IsBW0027_InTheBuildAndInTheIde()
     {
-        var library = AnalyzerHarness.Library("CounterLibrary", """
+        const string declared = """
             namespace Lib;
 
             public sealed class Counter
@@ -1181,8 +1199,7 @@ public sealed class RoutePurityAnalyzerTests
             }
 
             public sealed record Limit(int Max);
-            """);
-
+            """;
         const string routes = """
             public static class Shared
             {
@@ -1196,25 +1213,13 @@ public sealed class RoutePurityAnalyzerTests
                     g.Until(s => Shared.Hits.Count > s.Round).Until(s => Shared.Cap.Max > s.Round);
             }
             """;
-        const string declared = """
-            namespace Lib;
-
-            public sealed class Counter
-            {
-                private int _n;
-                public int Count => _n;
-                public void Bump() => _n++;
-            }
-
-            public sealed record Limit(int Max);
-            """;
 
         string[] expected =
         [
             "BW0027 'Shared.Hits': The route captures 'Shared.Hits'. A route can read only its state. Read it from a method marked [AgentPure] if its type is immutable, because the analyzer cannot see the private fields of a compiled type, or write the value into the state in a node.",
             "BW0027 'Shared.Cap': The route captures 'Shared.Cap'. A route can read only its state. Read it from a method marked [AgentPure] if its type is immutable, because the analyzer cannot see the private fields of a compiled type, or write the value into the state in a node.",
         ];
-        Assert.Equal(expected, Run(routes, library));
+        Assert.Equal(expected, Run(routes, AnalyzerHarness.Library("CounterLibrary", declared)));
         Assert.Equal(expected, Run(routes, AnalyzerHarness.ProjectInTheIde("CounterProject", declared)));
     }
 
@@ -1787,12 +1792,268 @@ public sealed class RoutePurityAnalyzerTests
         Assert.Equal(
             [
                 "BW0028 'c.Time.GetUtcNow()': The route reads the clock (TimeProvider.GetUtcNow). A rerun would route differently. Compare the time in a node and store the result, or use WaitFor with a timeout.",
+                "BW0028 'c.At': The route reads the environment (DateTimeOffset.implicit operator DateTimeOffset). A rerun would route differently. Read the value in a node and store it in the state.",
                 "BW0028 'Console.KeyAvailable': The route reads I/O (Console.KeyAvailable). A rerun would route differently. Do the I/O in a node and store the result in the state.",
                 "BW0028 'TimeZoneInfo.Local': The route reads the environment (TimeZoneInfo.Local). A rerun would route differently. Read the value in a node and store it in the state.",
                 "BW0028 'CultureInfo.CurrentCulture': The route reads the environment (CultureInfo.CurrentCulture). A rerun would route differently. Read the value in a node and store it in the state.",
                 "BW0028 'new Money(1m) + new Money(2m)' at 'DateTime.UtcNow': The route reads the clock (DateTime.UtcNow) through Money.operator +. A rerun would route differently. Compare the time in a node and store the result, or use WaitFor with a timeout.",
                 "BW0030 'Monitor.IsEntered(c)': The route blocks (Monitor.IsEntered). A route must return at once. Await the work in a node and store the result in the state.",
                 "BW0030 'new SemaphoreSlim(1)': The route blocks (new SemaphoreSlim). A route must return at once. Await the work in a node and store the result in the state.",
+            ],
+            diagnostics);
+    }
+
+    [Fact]
+    public void ANewObject_StaysOwnedThroughALocalFunctionAnExtensionMethodGroupAGetOnlyPropertyACollectionInitializerAStructCopyAndANullCheck()
+    {
+        var diagnostics = Run("""
+            public sealed class Histogram
+            {
+                public Dictionary<string, int> Counts { get; } = new();
+                public void Add(string key) => Counts[key] = Counts.GetValueOrDefault(key) + 1;
+            }
+
+            public sealed class Bag { public List<string> Items { get; } = []; }
+
+            public sealed class Given
+            {
+                public Given(List<Finding> items) { Items = items; }
+                public List<Finding> Items { get; } = [];
+            }
+
+            public class Holder { public virtual List<Finding> Items { get; } = []; }
+
+            public sealed class Swapped(List<Finding> items) : Holder { public override List<Finding> Items => items; }
+
+            public struct Counter
+            {
+                public Counter(int n) { N = n; }
+                public int N;
+                public void Bump() => N++;
+            }
+
+            public sealed class Tally : IEnumerable<int>
+            {
+                public int Total;
+                public void Add(int n) => Total += n;
+                public IEnumerator<int> GetEnumerator() { yield return Total; }
+                System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+            }
+
+            public sealed class Shared : IEnumerable<int>
+            {
+                public static readonly List<int> All = [];
+                public void Add(int n) => All.Add(n);
+                public IEnumerator<int> GetEnumerator() => All.GetEnumerator();
+                System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+            }
+
+            public sealed class Box
+            {
+                public Counter C;
+                public HashSet<string> Seen { get; } = [];
+                public List<Finding> Findings { get; } = [];
+            }
+
+            public static class Sets
+            {
+                public static bool AddTo(this HashSet<string> set, string item) => set.Add(item);
+                public static bool Bumped(Counter c) { c.Bump(); return c.N > 0; }
+            }
+
+            public static class Routes
+            {
+                public static void Build(Graph<ResearchState> g, Graph<Box> boxes)
+                {
+                    g.Until(s =>
+                     {
+                         var acc = new List<int>();
+                         Fill(acc);
+                         return acc.Count > 2;
+                         void Fill(List<int> a) { foreach (var f in s.Findings) { a.Add(f.Source.Length); } }
+                     })
+                     .Until(s => { var seen = new HashSet<string>(); return s.Findings.Select(f => f.Source).All(seen.AddTo); })
+                     .Until(s => { var h = new Histogram(); foreach (var f in s.Findings) { h.Add(f.Source); } return h.Counts.Count > 2; })
+                     .Until(s => { var bag = new Bag(); bag.Items.Add(s.Findings[0].Source); return bag.Items.Count > 1; })
+                     .Until(s => { List<int>? l = new(); l?.Add(s.Round); return l?.Count > 1; })
+                     .Until(s => new Tally { s.Round, 2 }.Total > 3)
+                     .Until(s => { var c = new Counter(s.Round); c.Bump(); return c.N > 2; })
+                     .Until(s => { Counter c = default; c.Bump(); return c.N > s.Round; })
+                     .Until(s => { Push(s.Findings); return true; void Push(List<Finding> a) => a.Add(new(1m)); })
+                     .Until(s => { var given = new Given(s.Findings); given.Items.Clear(); return given.Items.Count == 0; })
+                     .Until(s => { Holder h = new Swapped(s.Findings); h.Items.Clear(); return true; })
+                     .Until(s => new Shared { s.Round }.Any());
+
+                    boxes.Until(b => Sets.Bumped(b.C))
+                         .Until(b => b.Findings.Select(f => f.Source).All(b.Seen.AddTo))
+                         .Until(b => { b.C.Bump(); return b.C.N > 1; });
+                }
+            }
+            """);
+
+        Assert.Equal(
+            [
+                "BW0029 'Push(s.Findings)' at 'a.Add(new(1m))': The route changes state (List.Add) through Push. Return a new value with 'with' in a node.",
+                "BW0029 'given.Items.Clear()': The route changes state (List.Clear). Return a new value with 'with' in a node.",
+                "BW0029 'h.Items.Clear()': The route changes state (List.Clear). Return a new value with 'with' in a node.",
+                "BW0027 's.Round' at 'All': The route captures 'Shared.All' through Shared.Add. A route can read only its state. Make it a const or a static readonly field of an immutable type, or write the value into the state in a node.",
+                "BW0029 'b.Seen.AddTo' at 'set.Add(item)': The route changes state (HashSet.Add) through Sets.AddTo. Return a new value with 'with' in a node.",
+                "BW0029 'b.C.Bump()' at 'N++': The route changes state (Counter.N) through Counter.Bump. Return a new value with 'with' in a node.",
+            ],
+            diagnostics);
+    }
+
+    [Fact]
+    public void AFieldOrPropertyWhoseInitializerReadsItself_IsNotANewObject()
+    {
+        var diagnostics = Run("""
+            public sealed class Loop
+            {
+                public readonly List<int> Items = new Loop().Items;
+                public List<int> Names { get; } = new Loop().Names;
+            }
+
+            public static class Routes
+            {
+                public static void Build(Graph<ResearchState> g) =>
+                    g.Until(s => { var l = new Loop(); l.Items.Add(s.Round); l.Names.Add(1); return true; });
+            }
+            """);
+
+        Assert.Equal(
+            [
+                "BW0029 'l.Items.Add(s.Round)': The route changes state (List.Add). Return a new value with 'with' in a node.",
+                "BW0029 'l.Names.Add(1)': The route changes state (List.Add). Return a new value with 'with' in a node.",
+            ],
+            diagnostics);
+    }
+
+    [Fact]
+    public void ASuppressedError_DoesNotHideTheErrorsOfTheExpressionAroundIt()
+    {
+        var diagnostics = Run("""
+            public static class Routes
+            {
+                public static void Build(Graph<ResearchState> g)
+                {
+            #pragma warning disable BW0031
+                    g.Until(s => s.Findings.Remove(new Finding(System.Text.RegularExpressions.Regex.Escape(s.Findings[0].Source).Length)))
+                     .Until(s => new HashSet<string>().Add(System.Text.RegularExpressions.Regex.Escape(s.Findings[0].Source)));
+            #pragma warning restore BW0031
+                    g.Until(s => s.Findings.Remove(new Finding(System.Text.RegularExpressions.Regex.Escape(s.Findings[0].Source).Length)));
+                }
+            }
+            """);
+
+        Assert.Equal(
+            [
+                "BW0029 's.Findings.Remove(new Finding(System.Text.RegularExpressions.Regex.Escape(s.Findings[0].Source).Length))': The route changes state (List.Remove). Return a new value with 'with' in a node.",
+                "BW0029 's.Findings.Remove(new Finding(System.Text.RegularExpressions.Regex.Escape(s.Findings[0].Source).Length))': The route changes state (List.Remove). Return a new value with 'with' in a node.",
+                "BW0031 'System.Text.RegularExpressions.Regex.Escape(s.Findings[0].Source)': The route calls 'Regex.Escape', which has no source in this compilation and is not a known pure API. Call it in a node and store the result in the state, or call it from a method marked [AgentPure] if it is pure.",
+            ],
+            diagnostics);
+    }
+
+    [Fact]
+    public void TheBaseConstructorAndInheritedInitializers_OfAnImplicitOrPrimaryConstructor_AreChecked()
+    {
+        var diagnostics = Run("""
+            public abstract record Effect { public Guid Key { get; init; } = Guid.NewGuid(); }
+            public sealed record SendEmail : Effect { public required string To { get; init; } }
+            public record Step(string Name) { public DateTime At { get; } = DateTime.UtcNow; }
+            public sealed record Approve(string Name) : Step(Name);
+            public class Clocked { public Clocked() { Seen = DateTime.UtcNow; } public DateTime Seen; }
+            public sealed class Plain : Clocked { }
+            public sealed class Primary(int n) : Clocked { public int N = n; }
+            public abstract record Quiet { public int Id { get; init; } = 1; }
+            public sealed record Hush : Quiet;
+            public sealed record Named(string Name) : Quiet;
+
+            public static class Routes
+            {
+                public static void Build(Graph<ResearchState> g) =>
+                    g.Until(s => new SendEmail { To = s.Findings[0].Source }.To.Length > 0)
+                     .Until(s => new Approve(s.Findings[0].Source).Name == "a")
+                     .Until(s => new Plain().Seen > s.Deadline)
+                     .Until(s => new Primary(s.Round).N > 1)
+                     .Until(s => new Hush().Id == s.Round && new Named("a").Id == 1);
+            }
+            """);
+
+        Assert.Equal(
+            [
+                "BW0028 'new SendEmail { To = s.Findings[0].Source }' at 'Guid.NewGuid()': The route reads a random source (Guid.NewGuid) through new SendEmail > new Effect. A rerun would route differently. Draw the value in a node and store it in the state.",
+                "BW0028 'new Approve(s.Findings[0].Source)' at 'DateTime.UtcNow': The route reads the clock (DateTime.UtcNow) through new Approve > new Step. A rerun would route differently. Compare the time in a node and store the result, or use WaitFor with a timeout.",
+                "BW0028 'new Plain()' at 'DateTime.UtcNow': The route reads the clock (DateTime.UtcNow) through new Plain > new Clocked. A rerun would route differently. Compare the time in a node and store the result, or use WaitFor with a timeout.",
+                "BW0028 'new Primary(s.Round)' at 'DateTime.UtcNow': The route reads the clock (DateTime.UtcNow) through new Primary > new Clocked. A rerun would route differently. Compare the time in a node and store the result, or use WaitFor with a timeout.",
+            ],
+            diagnostics);
+    }
+
+    [Fact]
+    public void ShuffleSeededHashesAReadIntoTheStateAndTheLocalTimeZone_AreReported_AndPureFormattingTypeTestsClonesAndComparers_AreAllowed()
+    {
+        var diagnostics = Run("""
+            public sealed record Sample(int? Maybe, Int128 Big, char[] Buffer, int[] Arr, DateTime At, object Current);
+
+            public static class Names
+            {
+                public static readonly IEqualityComparer<string> Comparer = StringComparer.OrdinalIgnoreCase;
+                public static IReadOnlyList<int> Ids { get; } = ImmutableArray.Create(1, 2);
+                public static readonly IList<int> Open = new List<int> { 1 };
+            }
+
+            public static class Routes
+            {
+                public static void Build(Graph<Sample> g) =>
+                    g.Until(x => x.Arr.Shuffle().First() > 1)
+                     .Until(x => x.Big.GetHashCode() > 0)
+                     .Until(x => (1..3).GetHashCode() > 0)
+                     .Until(x => new StringReader("ab").Read(x.Buffer, 0, 2) > 0)
+                     .Until(x => new DateTimeOffset(x.At).Offset == TimeSpan.Zero)
+                     .Until(x => { DateTimeOffset local = x.At; return local.Year > 2000; })
+                     .Until(x => Names.Open.Count > 0)
+                     .Until(x => x.Maybe.GetHashCode() > 0 && x.Maybe.Equals(3))
+                     .Until(x => FormattableString.Invariant($"{x.Big:D2}") == "01")
+                     .Until(x => x.Current.GetType() == typeof(string) || x.Current.GetType() != typeof(int))
+                     .Until(x => { var copy = (int[])x.Arr.Clone(); Array.Sort(copy); return copy[0] > 1; })
+                     .Until(x => Names.Comparer.Equals("a", "A") && Names.Ids.Count > 1)
+                     .Until(x => { var buffer = new char[2]; return new StringReader("ab").Read(buffer, 0, 2) > 0; });
+            }
+            """);
+
+        Assert.Equal(
+            [
+                "BW0028 'x.Arr.Shuffle()': The route reads a random source (Enumerable.Shuffle). A rerun would route differently. Draw the value in a node and store it in the state.",
+                "BW0028 'x.Big.GetHashCode()': The route reads a hash seeded per process (Int128.GetHashCode). A rerun would route differently. Compare the values instead, or compute a stable key in a node and store it in the state.",
+                "BW0028 '(1..3).GetHashCode()': The route reads a hash seeded per process (Range.GetHashCode). A rerun would route differently. Compare the values instead, or compute a stable key in a node and store it in the state.",
+                "BW0029 'new StringReader(\"ab\").Read(x.Buffer, 0, 2)': The route changes state (StringReader.Read). Return a new value with 'with' in a node.",
+                "BW0028 'new DateTimeOffset(x.At)': The route reads the environment (new DateTimeOffset). A rerun would route differently. Read the value in a node and store it in the state.",
+                "BW0028 'x.At': The route reads the environment (DateTimeOffset.implicit operator DateTimeOffset). A rerun would route differently. Read the value in a node and store it in the state.",
+                "BW0027 'Names.Open': The route captures 'Names.Open'. A route can read only its state. Make it a const or a static readonly field of an immutable type, or write the value into the state in a node.",
+            ],
+            diagnostics);
+    }
+
+    [Fact]
+    public void AnInstanceMethodThatARouteCalls_IsACaptureOfThis_WithAFixThatNamesStatic()
+    {
+        var diagnostics = Run("""
+            public sealed class Agent
+            {
+                private readonly int limit = 3;
+
+                private bool IsDone(ResearchState s) => s.Round > 3;
+
+                public void Build(Graph<ResearchState> g) =>
+                    g.Until(s => IsDone(s)).Until(s => s.Round > limit);
+            }
+            """);
+
+        Assert.Equal(
+            [
+                "BW0027 'IsDone': The route captures 'this'. A route can read only its state. Make the method static if it does not read the instance, or write the value into the state in a node, then read it here.",
+                "BW0027 'limit': The route captures 'this'. A route can read only its state. Write the value into the state in a node, then read it here.",
             ],
             diagnostics);
     }
@@ -1804,6 +2065,10 @@ public sealed class RoutePurityAnalyzerTests
 
     private static string Describe(Diagnostic diagnostic)
     {
+        if (diagnostic.Location.SourceTree is null)
+        {
+            return diagnostic.ToString();
+        }
         var span = diagnostic.Location.SourceTree!.ToString().Substring(diagnostic.Location.SourceSpan.Start, diagnostic.Location.SourceSpan.Length);
         var origin = diagnostic.AdditionalLocations.Count == 0
             ? ""

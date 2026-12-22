@@ -165,15 +165,20 @@ public sealed class RoutePurityVerifierTests
         "public static class R { public static void B(Graph<int> g) => g.Until(n => new Missing<int>().Go(n)); }",
         "public interface I : IMissing { bool R(); } public sealed class D : I { public bool R() => true; } public static class R { public static void B(Graph<I> g) => g.Until(i => i.R()); }",
         "public partial class P { public partial bool R(); } public static class R { public static void B(Graph<P> g) => g.Until(p => p.R()); }",
+        "public static class R { public static void B(Graph<int> g) => g.Until(n => { List<int> l = l; l.Add(1); return l.Count > n; }); }",
+        "public static class R { public static void B(Graph<int> g) => g.Until(n => { Span<char> b = b.Slice(1); return b.Length > n; }); }",
+        "public static class R { public static void B(Graph<int> g) => g.Until(n => { System.Text.StringBuilder sb = sb.Append('x'); return sb.Length > n; }); }",
+        "public static class R { public static void B(Graph<int> g) => g.Until(n => { List<int> a = b; List<int> b = a; a.Add(1); return n > 0; }); }",
     };
 
     [Theory]
     [MemberData(nameof(Broken))]
-    public async Task Guard_BrokenCode_DoesNotCrashTheAnalyzer(string body)
+    public async Task BrokenCode_DoesNotCrashTheAnalyzer(string body)
     {
+        const string control = "\npublic static class Control { public static void B(Graph<int> g) => g.Until(n => DateTime.UtcNow.Year > n); }";
         var compilation = CSharpCompilation.Create(
             "Broken",
-            [CSharpSyntaxTree.ParseText(Prelude + body)],
+            [CSharpSyntaxTree.ParseText(Prelude + body + control)],
             GeneratorHarness.MetadataReferences,
             new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, nullableContextOptions: NullableContextOptions.Enable));
         var options = new CompilationWithAnalyzersOptions(new AnalyzerOptions([]), null, true, false, false);
@@ -181,6 +186,7 @@ public sealed class RoutePurityVerifierTests
         var diagnostics = await compilation.WithAnalyzers([new RoutePurityAnalyzer()], options).GetAnalyzerDiagnosticsAsync();
 
         Assert.DoesNotContain(diagnostics, d => d.Id == "AD0001");
+        Assert.Contains(diagnostics, d => d.Id == "BW0028" && d.GetMessage(System.Globalization.CultureInfo.InvariantCulture).Contains("DateTime.UtcNow"));
     }
 
     private static string[] Run(string body, string types = "") =>
