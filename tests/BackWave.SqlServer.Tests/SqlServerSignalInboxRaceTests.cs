@@ -100,6 +100,8 @@ public sealed class SqlServerSignalInboxRaceTests(ITestOutputHelper output)
     [InlineData("hold a slot of an ended run")]
     [InlineData("deny a signal of an ended run")]
     [InlineData("expire no signal")]
+    [InlineData("set a budget of an ended run")]
+    [InlineData("continue an ended run")]
     public async Task AnInboxWriteThatKeepsNothing_HoldsTheRunsInboxRow_UntilTheCallerCommits(string write)
     {
         var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
@@ -243,6 +245,25 @@ public sealed class SqlServerSignalInboxRaceTests(ITestOutputHelper output)
                 break;
             case "expire no signal":
                 Assert.Equal(0, await store.ExpireSignalsAsync(runId, "approve", long.MaxValue, T0, transaction));
+                break;
+            case "set a budget of an ended run":
+                Assert.Equal(BudgetSetResult.NotFound, await store.SetBudgetAsync(
+                    new NewBudget { BudgetKey = "run", Mode = BudgetMode.Hard, Unit = "tokens", Limit = 10, WorkflowId = runId },
+                    null, T0, transaction));
+                break;
+            case "continue an ended run":
+                Assert.Equal(WorkflowEnqueueResult.WorkflowNotFound, await store.ContinueRunAsync(
+                    new RunContinuation
+                    {
+                        RunId = runId,
+                        From = runId,
+                        Segment = new WorkflowDefinition { WorkflowId = Guid.NewGuid(), Members = [Member(UniqueQueue(), T0)] },
+                        Attributes = [],
+                        States = [],
+                        OutputAddress = new byte[StateBlobAddress.Length],
+                        Output = "output"u8.ToArray(),
+                    },
+                    T0, transaction));
                 break;
             default:
                 throw new ArgumentOutOfRangeException(nameof(write), write, null);
