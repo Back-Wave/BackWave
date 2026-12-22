@@ -79,6 +79,18 @@ public sealed record AgentSlotView
     /// </summary>
     public required DateTimeOffset DueAt { get; init; }
 
+    /// <summary>
+    /// When the run appended the slot, from its job's history; null when the store records no job history or cannot
+    /// read a page of histories in one call.
+    /// </summary>
+    public DateTimeOffset? QueuedAt { get; init; }
+
+    /// <summary>
+    /// When its first attempt started, from its job's history; null before the first attempt, and when the store
+    /// records no job history or cannot read a page of histories in one call.
+    /// </summary>
+    public DateTimeOffset? StartedAt { get; init; }
+
     /// <summary>When its job ended, or null while it has not.</summary>
     public DateTimeOffset? EndedAt { get; init; }
 
@@ -283,14 +295,8 @@ public abstract record AgentSlotDecision
     public sealed record RollOver(Guid Segment) : AgentSlotDecision;
 }
 
-/// <summary>The slots of one segment of a run as the monitor lists them, as pure functions of committed data.</summary>
 internal static class AgentSlots
 {
-    /// <summary>
-    /// The slots of <paramref name="segment"/> that something decides, from its <paramref name="slots"/> in the order the
-    /// store inserted them, each with its payload and committed output, and the segment's root with the output it
-    /// continues from.
-    /// </summary>
     public static IReadOnlyList<AgentSlotView> List(Guid segment, IReadOnlyList<RunSlot> slots, AgentSeed seed, string startNode)
     {
         var byId = slots.ToDictionary(slot => slot.Job.JobId);
@@ -307,11 +313,6 @@ internal static class AgentSlots
         return views;
     }
 
-    /// <summary>
-    /// What <paramref name="slot"/> does, from its <paramref name="parent"/> in the same segment and the state
-    /// <paramref name="rerunOf"/> of the execution a rerun slot waits for; null while nothing decides it yet: that parent,
-    /// or that execution, has not ended.
-    /// </summary>
     public static SlotWork? WorkOf(RunSlot slot, RunSlot? parent, JobState? rerunOf, AgentSeed seed, string startNode)
     {
         if ((slot.Continued is null && parent is { Job.State: var parentState } && !parentState.IsTerminal())
@@ -322,7 +323,6 @@ internal static class AgentSlots
         return AgentRuns.Resolve(slot.Job.JobId, slot.Payload, seed, startNode, slot.Continued ?? parent?.Output, rerunOf);
     }
 
-    /// <summary>The address of the state a slot that does <paramref name="work"/> and committed <paramref name="output"/> received, or null for a slot that runs no node.</summary>
     public static StateAddress? InputOf(SlotWork work, SlotOutput? output) => KindOf(work, output).Kind == AgentSlotKind.Node
         ? work switch
         {
@@ -334,7 +334,6 @@ internal static class AgentSlots
         }
         : null;
 
-    /// <summary>The address of the state that committed <paramref name="output"/> carries the run on with, or null.</summary>
     public static StateAddress? OutputOf(SlotOutput? output) => output switch
     {
         SlotOutput.Continued continued => continued.State,
@@ -368,10 +367,6 @@ internal static class AgentSlots
         };
     }
 
-    /// <summary>
-    /// What a slot that does <paramref name="work"/> was appended to do, and the node it runs. A delayed node whose slot
-    /// committed a release started before its delay ended, so it only released the delay again.
-    /// </summary>
     private static (AgentSlotKind Kind, string? Node) KindOf(SlotWork work, SlotOutput? output) => work switch
     {
         SlotWork.RunNode { Due: not null } when output is SlotOutput.Released => (AgentSlotKind.PassThrough, null),

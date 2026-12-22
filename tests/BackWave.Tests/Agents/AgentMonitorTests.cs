@@ -33,7 +33,6 @@ public sealed class AgentMonitorTests
             }
         };
 
-    /// <summary>A refund over 100 needs an approval.</summary>
     private static void Approvals(GovernanceBuilder governance) => governance
         .Effect<IssueRefund, RefundReceipt, RefundHandler>()
         .Policy<IssueRefund>(
@@ -42,7 +41,6 @@ public sealed class AgentMonitorTests
                 ? PolicyDecision.Allow
                 : PolicyDecision.RequireApproval($"a refund of {r.Effect.Amount} is over 100"));
 
-    /// <summary>The default governance, with every refund spending its amount in cents, as its bound and its actual.</summary>
     private static Action<GovernanceBuilder> Spending(Action<GovernanceBuilder>? budgets = null) => governance =>
     {
         AgentTestHost.DefaultGovernance(governance);
@@ -53,7 +51,6 @@ public sealed class AgentMonitorTests
     private static async Task<IReadOnlyList<Guid>> InsertedAsync(AgentTestHost host, Guid segment)
         => [.. (await host.Harness.Store.GetWorkflowAsync(segment))!.Members.OrderBy(m => m.Sequence).Select(m => m.JobId)];
 
-    /// <summary>Every slot of <paramref name="segment"/>, or of the segment the run goes on in now, read <paramref name="limit"/> at a time.</summary>
     private static async Task<IReadOnlyList<AgentSlotView>> ReadAllAsync(AgentTestHost host, Guid runId, Guid? segment = null, int limit = 100)
     {
         var page = (await host.Monitor.ListSlotsAsync(runId, new AgentSlotQuery { Segment = segment, Limit = limit }))!;
@@ -285,6 +282,28 @@ public sealed class AgentMonitorTests
 
         Assert.Equal(2, page.Slots.Count);
         Assert.Equal(page.Slots[1].ExecutionId, page.Next);
+    }
+
+    [Fact]
+    public async Task EachSlot_ShowsWhenItWasQueuedAndStarted_AsItsJobsHistoryRecords_AlsoWhenThePageIsTheStoresLargest()
+    {
+        var host = new AgentTestHost(gates: ViewRuns, bounds: new StoreBounds { MaxMonitorPageSize = 2 });
+        var queued = await host.Agents.StartAsync<CounterAgent, CountState>(new CountState(1, 3));
+        var waiting = Assert.Single((await host.Monitor.ListSlotsAsync(queued))!.Slots);
+        Assert.Equal((AgentSlotStatus.Queued, (DateTimeOffset?)null), (waiting.Status, waiting.StartedAt));
+        Assert.NotNull(waiting.QueuedAt);
+        await host.DrainAsync();
+
+        var slots = (await host.Monitor.ListSlotsAsync(queued))!.Slots;
+
+        Assert.Equal(2, slots.Count);
+        foreach (var slot in slots)
+        {
+            var history = await host.Harness.Store.GetJobHistoryAsync(slot.ExecutionId);
+            Assert.Equal(
+                ((DateTimeOffset?)history[0].Timestamp, (DateTimeOffset?)history.First(t => t.State == JobState.Leased).Timestamp),
+                (slot.QueuedAt, slot.StartedAt));
+        }
     }
 
     [Fact]

@@ -117,8 +117,10 @@ public sealed class AgentMonitor
 
     /// <summary>
     /// Reads one page of the slots of one segment of a run, in the order the run appended them: each slot's kind,
-    /// node, status, timing, and what it committed. A slot is listed once something decides what it does: a slot
-    /// whose parent has not ended, or a rerun whose execution has not ended, is left out until then, as the run's
+    /// node, status, timing, and what it committed. A store that reads a page of job histories in one call also fills
+    /// when each slot was queued and started, with one more read per page. A slot is listed once something decides
+    /// what it does: a slot whose parent has not ended, or a rerun whose execution has not ended, is left out until
+    /// then, as the run's
     /// <see cref="AgentRun.Pending"/> list shows it.
     /// </summary>
     /// <param name="runId">The run.</param>
@@ -170,6 +172,20 @@ public sealed class AgentMonitor
             }
         }
         var slots = views.Skip(from).Take(Math.Min(query.Limit, _store.Bounds.MaxMonitorPageSize)).ToList();
+        if (_store is IJobHistoryBatchStore batch)
+        {
+            var histories = new Dictionary<Guid, IReadOnlyList<JobTransition>>();
+            foreach (var ids in slots.Select(slot => slot.ExecutionId).Chunk(_store.Bounds.MaxMonitorPageSize))
+            {
+                foreach (var (id, history) in await batch.GetJobHistoriesAsync(ids, cancellationToken).ConfigureAwait(false))
+                {
+                    histories[id] = history;
+                }
+            }
+            slots = [.. slots.Select(slot => histories.GetValueOrDefault(slot.ExecutionId) is [var first, ..] history
+                ? slot with { QueuedAt = first.Timestamp, StartedAt = history.FirstOrDefault(t => t.State == JobState.Leased)?.Timestamp }
+                : slot)];
+        }
         return new AgentSlotPage
         {
             Segment = segment,
