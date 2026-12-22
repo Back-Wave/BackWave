@@ -61,18 +61,22 @@ public sealed partial class SqlServerJobStore : IBudgetStore
 
     // A budget with what its Reserved lines hold. Under the budget rows' locks the reserve reads the lines with
     // READCOMMITTEDLOCK: in a SNAPSHOT transaction a plain read would miss the lines of a reserve that committed after
-    // the snapshot, while the UPDLOCK of a budget row that only those lines changed does not fail.
-    private static string BudgetRows(string hint) =>
+    // the snapshot, while the UPDLOCK of a budget row that only those lines changed does not fail. Every table is
+    // read by a seek: OPENJSON carries no cardinality, and left to itself the optimizer scans the reservations, so a
+    // locking read would wait for the uncommitted reservation of a reserve on any other budget.
+    private static string BudgetRows(bool locking) =>
         $"""
         SELECT b.budget_key, b.mode, b.unit, b.limit_value, b.consumed, b.workflow_id,
                CAST(CASE WHEN x.reserved > {LargestBigint} THEN {LargestBigint} ELSE x.reserved END AS bigint)
         FROM OPENJSON(@keys) WITH (budget_key varchar(512) '$') k
-        JOIN backwave.agent_budgets b {hint} ON b.budget_key = k.budget_key COLLATE Latin1_General_100_BIN2
+        JOIN backwave.agent_budgets b {Seek(locking)} ON b.budget_key = k.budget_key COLLATE Latin1_General_100_BIN2
         CROSS APPLY (SELECT COALESCE(SUM(CAST(r.bound AS decimal(38, 0))), 0) AS reserved
-                     FROM backwave.agent_budget_reservation_lines l {hint}
-                     JOIN backwave.agent_budget_reservations r {hint} ON r.reservation_id = l.reservation_id
+                     FROM backwave.agent_budget_reservation_lines l {Seek(locking)}
+                     JOIN backwave.agent_budget_reservations r {Seek(locking)} ON r.reservation_id = l.reservation_id
                      WHERE l.budget_key = b.budget_key AND l.reservation_state = 0) x
         """;
+
+    private static string Seek(bool locking) => locking ? "WITH (READCOMMITTEDLOCK, FORCESEEK)" : "WITH (FORCESEEK)";
 
     /// <inheritdoc/>
     public async ValueTask<BudgetReserveResult> ReserveAsync(
@@ -113,7 +117,7 @@ public sealed partial class SqlServerJobStore : IBudgetStore
         await FailpointAsync("budget-reserve", cancellationToken).ConfigureAwait(false);
         var exists = await LockReserveBudgetsAsync(connection, transaction, reservation, cancellationToken).ConfigureAwait(false);
         var budgets = (await ReadBudgetsAsync(
-                connection, transaction, [.. reservation.Lines.Select(l => l.BudgetKey)], "WITH (READCOMMITTEDLOCK)", cancellationToken)
+                connection, transaction, [.. reservation.Lines.Select(l => l.BudgetKey)], locking: true, cancellationToken)
             .ConfigureAwait(false)).ToDictionary(b => b.BudgetKey, StringComparer.Ordinal);
         GovernanceWriteResult? decided = live && !exists && reservation.Decision is { } decision
             ? await DecideUnderLocksAsync(connection, transaction, decision, now, cancellationToken).ConfigureAwait(false)
@@ -237,7 +241,9 @@ public sealed partial class SqlServerJobStore : IBudgetStore
     }
 
     // A reserve of the same id that committed since the read under the locks fails the insert with 2627 and leaves
-    // this one nothing to write.
+    // this one nothing to write. The foreign key of the lines is checked with locks also under READ_COMMITTED_SNAPSHOT,
+    // and for rows from OPENJSON the optimizer checks it with a scan of the reservations, which waits for every
+    // uncommitted reservation, so LOOP JOIN pins a seek of this reservation's row.
     private async ValueTask<bool> InsertReservationAsync(
         SqlConnection connection, SqlTransaction transaction, BudgetReservation reservation, string[] drawn,
         CancellationToken cancellationToken)
@@ -269,6 +275,7 @@ public sealed partial class SqlServerJobStore : IBudgetStore
                 """
                 INSERT INTO backwave.agent_budget_reservation_lines (reservation_id, budget_key, reservation_state)
                 SELECT @reservationId, budget_key, 0 FROM OPENJSON(@keys) WITH (budget_key varchar(512) '$')
+                OPTION (LOOP JOIN)
                 """,
                 connection, transaction);
             lines.Parameters.Add("reservationId", SqlDbType.UniqueIdentifier).Value = reservation.ReservationId;
@@ -598,17 +605,17 @@ public sealed partial class SqlServerJobStore : IBudgetStore
             return [];
         }
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        return await ReadBudgetsAsync(connection, null, keys, "", cancellationToken).ConfigureAwait(false);
+        return await ReadBudgetsAsync(connection, null, keys, locking: false, cancellationToken).ConfigureAwait(false);
     }
 
     // The budgets with these keys, in ascending ordinal key order, read by one statement, so they come from one
     // snapshot however many keys there are.
     private async ValueTask<List<BudgetRow>> ReadBudgetsAsync(
-        SqlConnection connection, SqlTransaction? transaction, IReadOnlyList<string> keys, string hint,
+        SqlConnection connection, SqlTransaction? transaction, IReadOnlyList<string> keys, bool locking,
         CancellationToken cancellationToken)
     {
         var rows = new List<BudgetRow>();
-        await using var command = Cmd(BudgetRows(hint), connection, transaction);
+        await using var command = Cmd(BudgetRows(locking), connection, transaction);
         command.Parameters.Add(BudgetKeys(keys));
         await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
         while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))

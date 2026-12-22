@@ -50,6 +50,8 @@ public sealed partial class SqlServerJobStore : IRunContinuationStore
 
     // The new segment is written through the Core create. The pending signals, unconsumed and not expired, and the
     // run-scoped budget rows move to it; the other signals, the holds, and the reservations stay with the old segment.
+    // The move of the budget rows seeks them in the workflow index: a scan would ask for an update lock on every
+    // budget row and wait for a reserve on any other budget.
     private async ValueTask<WorkflowEnqueueResult> ContinueRunCoreAsync(
         SqlConnection connection, SqlTransaction transaction, RunContinuation continuation, DateTimeOffset now,
         CancellationToken cancellationToken)
@@ -124,7 +126,7 @@ public sealed partial class SqlServerJobStore : IRunContinuationStore
             $"""
             UPDATE backwave.agent_signals SET workflow_id = @segment
             WHERE workflow_id = @fromId AND consumed_by IS NULL AND live_until > @now;
-            {(budgets.Count == 0 ? "" : LockBudgetRows + "UPDATE backwave.agent_budgets SET workflow_id = @segment WHERE workflow_id = @fromId;")}
+            {(budgets.Count == 0 ? "" : LockBudgetRows + "UPDATE b SET workflow_id = @segment FROM backwave.agent_budgets b WITH (FORCESEEK) WHERE b.workflow_id = @fromId;")}
             INSERT INTO backwave.agent_run_continuations (workflow_id, continued_in) VALUES (@fromId, @segment);
             """,
             connection, transaction);
