@@ -6,6 +6,7 @@ using BackWave.Agents.Simulation.Plan;
 using BackWave.Core;
 using BackWave.Driver;
 using BackWave.Jobs;
+using BackWave.Monitor;
 using BackWave.Operations;
 using BackWave.Pro.Agents;
 using BackWave.Storage;
@@ -89,7 +90,7 @@ internal sealed class AgentSimulation : IDisposable
         {
             var gates = agents.Controls;
             gates.AuthorizeCancel = gates.AuthorizeQuarantine = gates.AuthorizeDisable = gates.AuthorizeDrain =
-                gates.AuthorizeRevoke = gates.AuthorizeRelease = gates.AuthorizeView = (_, _) => ValueTask.FromResult(true);
+                gates.AuthorizeRevoke = gates.AuthorizeRelease = gates.AuthorizeView = gates.AuthorizeViewRuns = (_, _) => ValueTask.FromResult(true);
             agents
                 .Add<LoopAgent>(Options)
                 .Add<FanAgent>(Options)
@@ -226,6 +227,10 @@ internal sealed class AgentSimulation : IDisposable
         {
             Violate(stuck);
         }
+        if (_violation is null && await SlotsAgreeAsync(runs) is { } disagreement)
+        {
+            Violate(disagreement);
+        }
         return new SimResult(
             new AgentFaultPlan(_scenario, [.. _faults.Realized]), Trace.Hash(), steps, _violation, _faults.Vetoes, runs, [.. Trace.Tail], Trace.All)
         {
@@ -233,6 +238,30 @@ internal sealed class AgentSimulation : IDisposable
             Final = await ObserveAsync(),
             Record = Record,
         };
+    }
+
+    private async Task<Finding?> SlotsAgreeAsync(IReadOnlyList<AgentRun?> runs)
+    {
+        var monitor = new BackWaveMonitor(_store).Agents(_services);
+        foreach (var view in (await ObserveAsync()).Runs)
+        {
+            var listed = new List<AgentSlotView>();
+            foreach (var segment in runs[view.Index]!.Segments)
+            {
+                for (var page = await monitor.ListSlotsAsync(view.RunId, new AgentSlotQuery { Segment = segment, Limit = 7 }); page is not null;)
+                {
+                    listed.AddRange(page.Slots);
+                    page = page.Next is { } next
+                        ? await monitor.ListSlotsAsync(view.RunId, new AgentSlotQuery { Segment = segment, After = next, Limit = 7 })
+                        : null;
+                }
+            }
+            if (SlotAgreement.Check(view, runs[view.Index]!, listed) is { } finding)
+            {
+                return finding;
+            }
+        }
+        return null;
     }
 
     // What an observer reads from the shared store, past every process's wrapper.

@@ -16,6 +16,8 @@ internal enum InvariantId
     NoSilentStuck,
     MarkedRunKeepsNoLiveSlot,
 
+    SlotsAgreeWithRun,
+
     /// <summary>After a step, a handler was neither done nor parked on a call or gate the harness owns.</summary>
     HandlerNotParked,
 
