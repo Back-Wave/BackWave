@@ -17,6 +17,7 @@ public sealed class SqlServerConformanceTests(ITestOutputHelper output) : Confor
         => ConformanceCapabilities.NextDue
         | ConformanceCapabilities.LeaseRelinquish
         | ConformanceCapabilities.ObserverReportOutcomes
+        | ConformanceCapabilities.JobHistoryBatch
         | ConformanceCapabilities.AtomicBatchOutcomes
         | ConformanceCapabilities.FaultInjection
         | ConformanceCapabilities.ForcedInterleaving
