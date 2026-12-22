@@ -1,0 +1,322 @@
+using System.Text.Json;
+using BackWave.Jobs;
+using BackWave.Monitor;
+using BackWave.Storage;
+using Microsoft.Extensions.DependencyInjection;
+
+namespace BackWave.Pro.Agents;
+
+/// <summary>
+/// The reads of BackWave Agents for an operator's console: an agent's definition, the budgets a run draws on, the
+/// slots of a run with what each one decided, and the states a slot received and committed. It only reads. Every
+/// read first asks its gate in <see cref="AgentsBuilder.Controls"/>, before it reads the store:
+/// <see cref="AgentControlGates.AuthorizeViewRuns"/> for a definition, budgets, and slots, and
+/// <see cref="AgentControlGates.AuthorizeViewRunState"/> for states. A read whose gate is not set is denied. Get it
+/// with <c>monitor.Agents(services)</c>, or from DI after <c>UseAgents</c>.
+/// </summary>
+public sealed class AgentMonitor
+{
+    private readonly IJobStore _store;
+    private readonly AgentCatalog _catalog;
+
+    internal AgentMonitor(IJobStore store, AgentCatalog catalog)
+    {
+        _store = AgentCatalog.HasCapabilities(store) ? store : throw AgentCatalog.MissingCapability(store);
+        _catalog = catalog;
+    }
+
+    /// <summary>Reads the definition of an agent as this host registers it: its version, its nodes, its capabilities, and its limits.</summary>
+    /// <param name="agent">The agent's name, as <see cref="AgentRun.Agent"/> shows it.</param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>The definition, or null when this host registers no agent with that name.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="agent"/> is null.</exception>
+    /// <exception cref="UnauthorizedAccessException">The <see cref="AgentControlGates.AuthorizeViewRuns"/> gate denied the request, or is not set.</exception>
+    /// <example>
+    /// <code>
+    /// var monitor = services.GetRequiredService&lt;AgentMonitor&gt;();
+    /// var definition = await monitor.GetDefinitionAsync(run.Agent);
+    /// </code>
+    /// </example>
+    public async ValueTask<AgentDefinitionView?> GetDefinitionAsync(string agent, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(agent);
+        await _catalog.Controls.AuthorizeAsync(new AgentOperatorRequest.ViewDefinition(agent), cancellationToken).ConfigureAwait(false);
+        if (_catalog.FindOrDefault(agent) is not { Definition: var definition, Limits: var limits })
+        {
+            return null;
+        }
+        return new AgentDefinitionView
+        {
+            Name = definition.Name,
+            Version = definition.Version,
+            StartNode = definition.StartNode,
+            Nodes = definition.NodeNames,
+            Capabilities = definition.Capabilities,
+            MaxNodeExecutions = limits.MaxNodeExecutions,
+            MaxDuration = limits.MaxDuration,
+            NodesPerSegment = limits.NodesPerSegment,
+        };
+    }
+
+    /// <summary>
+    /// Reads every budget that a spend of the run draws on: the run's own, that of each run above a child run, and
+    /// each budget the host sets whose scope matches the run, in each unit the host's effects spend or a budget
+    /// counts. A budget that no spend has created yet is left out.
+    /// </summary>
+    /// <param name="runId">The run.</param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>
+    /// The budgets, by unit, then the run's own, the runs above it from its parent up, the agent's, the scope
+    /// attributes' by key, and the global one; empty when none exists. Null when no agent run has this id.
+    /// </returns>
+    /// <exception cref="UnauthorizedAccessException">The <see cref="AgentControlGates.AuthorizeViewRuns"/> gate denied the request, or is not set.</exception>
+    /// <exception cref="InvalidOperationException">This host does not register the run's agent with <c>UseAgents</c>.</exception>
+    /// <example>
+    /// <code>
+    /// foreach (var budget in await monitor.GetRunBudgetsAsync(runId) ?? [])
+    /// {
+    ///     Console.WriteLine($"{budget.Scope.Key}={budget.Scope.Value} {budget.Consumed}/{budget.Limit} {budget.Unit}");
+    /// }
+    /// </code>
+    /// </example>
+    public async ValueTask<IReadOnlyList<AgentBudgetView>?> GetRunBudgetsAsync(Guid runId, CancellationToken cancellationToken = default)
+    {
+        await _catalog.Controls.AuthorizeAsync(new AgentOperatorRequest.ViewBudgets(runId), cancellationToken).ConfigureAwait(false);
+        var segment = await RunSegments.CurrentAsync(_store, runId, cancellationToken).ConfigureAwait(false);
+        if (await _store.GetWorkflowAsync(segment, cancellationToken).ConfigureAwait(false) is not { } graph
+            || AgentRuns.Root(graph) is not (_, { } seed)
+            || seed.RunId != runId)
+        {
+            return null;
+        }
+        var agent = _catalog.Find(seed.Definition);
+        var governance = _catalog.Governance;
+        var ancestors = seed.Chain.Select(above => above.RunId).ToList();
+        var lines = governance.Units
+            .Concat(agent.RunBudgets.Select(b => b.Unit))
+            .Concat(governance.Budgets.Select(b => b.Unit))
+            .Distinct(StringComparer.Ordinal)
+            .Order(StringComparer.Ordinal)
+            .SelectMany(unit => BudgetRules.Draws(seed, segment, unit, agent.RunBudgets, governance.Budgets, ancestors))
+            .ToList();
+        var rows = (await ((IBudgetStore)_store).GetBudgetsAsync([.. lines.Select(l => l.Terms.BudgetKey)], cancellationToken).ConfigureAwait(false))
+            .ToDictionary(row => row.BudgetKey, StringComparer.Ordinal);
+        var budgets = new List<AgentBudgetView>(rows.Count);
+        foreach (var line in lines)
+        {
+            if (rows.TryGetValue(line.Terms.BudgetKey, out var row))
+            {
+                budgets.Add(new AgentBudgetView
+                {
+                    Scope = line.Scope, Unit = row.Unit, Mode = row.Mode, Limit = row.Limit, Consumed = row.Consumed, Reserved = row.Reserved,
+                });
+            }
+        }
+        return budgets;
+    }
+
+    /// <summary>
+    /// Reads one page of the slots of one segment of a run, in the order the run appended them: each slot's kind,
+    /// node, status, timing, and what it committed. A slot is listed once something decides what it does: a slot
+    /// whose parent has not ended, or a rerun whose execution has not ended, is left out until then, as the run's
+    /// <see cref="AgentRun.Pending"/> list shows it.
+    /// </summary>
+    /// <param name="runId">The run.</param>
+    /// <param name="query">The segment and the page, or null for the first page of the segment the run goes on in now.</param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>The page, or null when no agent run has this id, or when the store keeps no such segment of the run.</returns>
+    /// <exception cref="UnauthorizedAccessException">The <see cref="AgentControlGates.AuthorizeViewRuns"/> gate denied the request, or is not set.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><see cref="AgentSlotQuery.Limit"/> is less than 1.</exception>
+    /// <exception cref="ArgumentException"><see cref="AgentSlotQuery.After"/> names no slot that the segment lists.</exception>
+    /// <exception cref="InvalidOperationException">This host does not register the run's agent with <c>UseAgents</c>.</exception>
+    /// <example>
+    /// <code>
+    /// var page = await monitor.ListSlotsAsync(runId);
+    /// while (page is not null)
+    /// {
+    ///     foreach (var slot in page.Slots)
+    ///     {
+    ///         Console.WriteLine($"{slot.Kind} {slot.Node ?? slot.Effect} {slot.Status} {slot.Decision}");
+    ///     }
+    ///     page = page.Next is { } next ? await monitor.ListSlotsAsync(runId, new AgentSlotQuery { Segment = page.Segment, After = next }) : null;
+    /// }
+    /// </code>
+    /// </example>
+    public async ValueTask<AgentSlotPage?> ListSlotsAsync(Guid runId, AgentSlotQuery? query = null, CancellationToken cancellationToken = default)
+    {
+        query ??= new AgentSlotQuery();
+        if (query.Limit < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(query), query.Limit, "The page limit is at least 1.");
+        }
+        await _catalog.Controls.AuthorizeAsync(new AgentOperatorRequest.ViewSlots(runId), cancellationToken).ConfigureAwait(false);
+        var segments = await RunSegments.OfAsync(_store, runId, cancellationToken).ConfigureAwait(false);
+        var segment = query.Segment ?? segments[^1];
+        if (!segments.Contains(segment)
+            || await RunSegments.ReadSegmentAsync(_store, segment, cancellationToken).ConfigureAwait(false) is not { } read
+            || read.Seed.RunId != runId)
+        {
+            return null;
+        }
+        var startNode = _catalog.Find(read.Seed.Definition).Definition.StartNode;
+        var views = AgentSlots.List(segment, read.Slots, read.Seed, startNode);
+        var from = 0;
+        if (query.After is { } after)
+        {
+            from = 1 + views.Select(v => v.ExecutionId).ToList().IndexOf(after);
+            if (from == 0)
+            {
+                throw new ArgumentException($"Segment {segment} of run {runId} lists no slot {after} to read after.", nameof(query));
+            }
+        }
+        var slots = views.Skip(from).Take(Math.Min(query.Limit, _store.Bounds.MaxMonitorPageSize)).ToList();
+        return new AgentSlotPage
+        {
+            Segment = segment,
+            Slots = slots,
+            Next = from + slots.Count < views.Count ? slots[^1].ExecutionId : null,
+        };
+    }
+
+    /// <summary>
+    /// Reads the states one slot of a run received and committed, as JSON. A state holds whatever the agent's nodes
+    /// keep in it, so this read has its own gate.
+    /// </summary>
+    /// <param name="runId">The run.</param>
+    /// <param name="executionId">The slot, as <see cref="AgentSlotView.ExecutionId"/> shows it.</param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>The states, or null when no slot of this run has the id.</returns>
+    /// <exception cref="UnauthorizedAccessException">The <see cref="AgentControlGates.AuthorizeViewRunState"/> gate denied the request, or is not set.</exception>
+    /// <exception cref="AgentStateIntegrityException">A stored state does not match its address: the store returned other bytes than the run wrote.</exception>
+    /// <exception cref="InvalidOperationException">
+    /// This host does not register the run's agent with <c>UseAgents</c>, or the store keeps no state at an address the slot names.
+    /// </exception>
+    /// <example>
+    /// <code>
+    /// if (await monitor.GetSlotStatesAsync(runId, slot.ExecutionId) is { Input: { } input, Output: { } output })
+    /// {
+    ///     Console.WriteLine($"{input} -> {output}");
+    /// }
+    /// </code>
+    /// </example>
+    public async ValueTask<AgentSlotStates?> GetSlotStatesAsync(Guid runId, Guid executionId, CancellationToken cancellationToken = default)
+    {
+        await _catalog.Controls.AuthorizeAsync(new AgentOperatorRequest.ViewSlotStates(runId, executionId), cancellationToken).ConfigureAwait(false);
+        if (await _store.GetJobAsync(executionId, cancellationToken).ConfigureAwait(false) is not { WireName: AgentSlot.WireName, WorkflowId: { } segment } job
+            || JsonSerializer.Deserialize(AgentSlot.RawSeed(job.Payload), AgentJson.Default.AgentSeed) is not { } seed
+            || seed.RunId != runId)
+        {
+            return null;
+        }
+        var startNode = _catalog.Find(seed.Definition).Definition.StartNode;
+        var blobs = (IStateBlobStore)_store;
+        var slot = await SlotAsync(job, cancellationToken).ConfigureAwait(false);
+        var continued = slot.Payload.Continues is { } address
+            ? await AgentSlotRunner.ReadOutputAtAsync(blobs, seed, segment, address, cancellationToken).ConfigureAwait(false)
+            : null;
+        var parent = slot.Payload.Parent is { } parentId && await _store.GetJobAsync(parentId, cancellationToken).ConfigureAwait(false) is { } parentJob
+            ? await SlotAsync(parentJob, cancellationToken).ConfigureAwait(false)
+            : null;
+        var rerunOf = slot.Payload.Reruns is [.., var of] ? (await _store.GetJobAsync(of, cancellationToken).ConfigureAwait(false))?.State : null;
+        if (AgentSlots.WorkOf(slot with { Continued = continued }, parent, rerunOf, seed, startNode) is not { } work)
+        {
+            return new AgentSlotStates(null, null);
+        }
+        return new AgentSlotStates(
+            await StateAsync(AgentSlots.InputOf(work, slot.Output)).ConfigureAwait(false),
+            await StateAsync(AgentSlots.OutputOf(slot.Output)).ConfigureAwait(false));
+
+        async ValueTask<JsonElement?> StateAsync(StateAddress? at)
+        {
+            if (at is not { } address)
+            {
+                return null;
+            }
+            using var document = JsonDocument.Parse(await AgentSlotRunner.ReadStateAsync(blobs, seed, segment, address, cancellationToken).ConfigureAwait(false));
+            return document.RootElement.Clone();
+        }
+    }
+
+    private async ValueTask<RunSlot> SlotAsync(JobRecord job, CancellationToken cancellationToken)
+        => new(
+            job,
+            JsonSerializer.Deserialize(job.Payload.Span, AgentJson.Default.AgentSlot)!,
+            await AgentSlotRunner.ReadOutputAsync(_store, job, cancellationToken).ConfigureAwait(false));
+}
+
+/// <summary>An agent as this host registers it, as <see cref="AgentMonitor.GetDefinitionAsync"/> reads it.</summary>
+public sealed record AgentDefinitionView
+{
+    /// <summary>The agent's stable name.</summary>
+    public required string Name { get; init; }
+
+    /// <summary>The definition version every new run records.</summary>
+    public required int Version { get; init; }
+
+    /// <summary>The node a new run starts at.</summary>
+    public required string StartNode { get; init; }
+
+    /// <summary>Every node's name, sorted ordinally.</summary>
+    public required IReadOnlyList<string> Nodes { get; init; }
+
+    /// <summary>The capabilities the agent declares, sorted: the most its runs may use.</summary>
+    public required IReadOnlyList<string> Capabilities { get; init; }
+
+    /// <summary>The most node executions a run may start, or null for no limit.</summary>
+    public int? MaxNodeExecutions { get; init; }
+
+    /// <summary>How long a run may go on from its start, or null for no limit.</summary>
+    public TimeSpan? MaxDuration { get; init; }
+
+    /// <summary>How many node executions a run makes in one segment before it rolls over into a new one.</summary>
+    public required int NodesPerSegment { get; init; }
+}
+
+/// <summary>One budget a run draws on, as <see cref="AgentMonitor.GetRunBudgetsAsync"/> reads it.</summary>
+public sealed record AgentBudgetView
+{
+    /// <summary>
+    /// Where the budget applies: <see cref="AgentBudgetScope.Run"/> for the run's own or a run above it,
+    /// <see cref="AgentBudgetScope.Definition"/>, <see cref="AgentBudgetScope.Attribute"/>, or
+    /// <see cref="AgentBudgetScope.Global"/>. A budget the host sets for each value of a key shows as the attribute
+    /// with the run's value.
+    /// </summary>
+    public required AgentBudgetScope Scope { get; init; }
+
+    /// <summary>What it counts.</summary>
+    public required string Unit { get; init; }
+
+    /// <summary>Hard, which denies a spend past its limit, or Soft, which only counts.</summary>
+    public required BudgetMode Mode { get; init; }
+
+    /// <summary>The most it may spend, or null for a Soft budget that only counts.</summary>
+    public long? Limit { get; init; }
+
+    /// <summary>What settled spends charged it.</summary>
+    public required long Consumed { get; init; }
+
+    /// <summary>The bounds that effects in flight hold on it.</summary>
+    public required long Reserved { get; init; }
+}
+
+/// <summary>Gets the <see cref="AgentMonitor"/> of a monitor.</summary>
+public static class AgentMonitorExtensions
+{
+    /// <summary>The agent reads over this monitor's store, with the gates <c>UseAgents</c> set.</summary>
+    /// <param name="monitor">The monitor.</param>
+    /// <param name="services">The service provider that <c>UseAgents</c> registered into.</param>
+    /// <returns>The agent monitor.</returns>
+    /// <exception cref="InvalidOperationException">
+    /// <c>UseAgents</c> did not register into <paramref name="services"/>, or the monitor's store lacks a capability BackWave
+    /// Agents needs: state blobs, the run index, the signal inbox, controls, the governance audit trail, budgets, or run
+    /// continuation.
+    /// </exception>
+    /// <example>
+    /// <code>
+    /// var agents = app.Services.GetRequiredService&lt;BackWaveMonitor&gt;().Agents(app.Services);
+    /// var page = await agents.ListSlotsAsync(runId);
+    /// </code>
+    /// </example>
+    public static AgentMonitor Agents(this BackWaveMonitor monitor, IServiceProvider services)
+        => new(monitor.Store, services.GetRequiredService<AgentCatalog>());
+}

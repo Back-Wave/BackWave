@@ -361,6 +361,10 @@ public sealed class AgentControlTests
         ["drain-status"] = ((g, f) => g.AuthorizeView = f, new AgentOperatorRequest.DrainStatus(AgentControlScope.Global)),
         ["list-exporters"] = ((g, f) => g.AuthorizeView = f, new AgentOperatorRequest.ListExporters()),
         ["lift-of-no-control"] = ((g, f) => g.AuthorizeView = f, new AgentOperatorRequest.Lift(Someone, null, "bob")),
+        ["view-definition"] = ((g, f) => g.AuthorizeViewRuns = f, new AgentOperatorRequest.ViewDefinition("ticker")),
+        ["view-budgets"] = ((g, f) => g.AuthorizeViewRuns = f, new AgentOperatorRequest.ViewBudgets(Someone)),
+        ["view-slots"] = ((g, f) => g.AuthorizeViewRuns = f, new AgentOperatorRequest.ViewSlots(Someone)),
+        ["view-slot-states"] = ((g, f) => g.AuthorizeViewRunState = f, new AgentOperatorRequest.ViewSlotStates(Someone, Someone)),
     };
 
     public static TheoryData<string> GateFamilyNames => [.. GateFamilies.Keys];
@@ -368,7 +372,7 @@ public sealed class AgentControlTests
     private static void OpenEveryGate(AgentControlGates gates)
     {
         AgentTestHost.AllowEverything(gates);
-        gates.AuthorizeBudget = gates.AuthorizeRemoveExporter = (_, _) => ValueTask.FromResult(true);
+        gates.AuthorizeBudget = gates.AuthorizeRemoveExporter = gates.AuthorizeViewRuns = gates.AuthorizeViewRunState = (_, _) => ValueTask.FromResult(true);
     }
 
     /// <summary>Applies a global control of <paramref name="verb"/> straight to the store, past every gate.</summary>

@@ -589,14 +589,15 @@ internal static class AgentRuns
     private static SlotOutput? ParentOutputOf(IReadOnlyDictionary<Guid, RunSlot> slots, RunSlot slot)
         => slot.Continued ?? (slot.Payload.Parent is { } parent && slots.TryGetValue(parent, out var from) ? from.Output : null);
 
-    private static AgentWait HeldBy(HoldReason reason) => new(
-        reason switch
-        {
-            HoldReason.Quarantined => AgentWaitReason.Quarantined,
-            HoldReason.BudgetExhausted => AgentWaitReason.BudgetExhausted,
-            _ => AgentWaitReason.Paused,
-        },
-        null);
+    private static AgentWait HeldBy(HoldReason reason) => new(WaitReasonOf(reason), null);
+
+    /// <summary>Why a run that a hold for <paramref name="reason"/> holds waits.</summary>
+    public static AgentWaitReason WaitReasonOf(HoldReason reason) => reason switch
+    {
+        HoldReason.Quarantined => AgentWaitReason.Quarantined,
+        HoldReason.BudgetExhausted => AgentWaitReason.BudgetExhausted,
+        _ => AgentWaitReason.Paused,
+    };
 
     /// <summary>The lineage of slot <paramref name="id"/> from every committed slot of its kept segments: a slot they lack was purged.</summary>
     private static SlotLineage LineageOf(Guid id, AgentSlot slot, JobState state, IReadOnlyDictionary<Guid, RunSlot> slots)

@@ -86,30 +86,49 @@ internal static class RunSegments
     public static async ValueTask<RunGraph?> ReadAsync(IJobStore store, Guid runId, CancellationToken cancellationToken)
     {
         var segments = await OfAsync(store, runId, cancellationToken).ConfigureAwait(false);
-        var blobs = store as IStateBlobStore ?? throw AgentCatalog.MissingCapability(store);
         var slots = new Dictionary<Guid, RunSlot>();
-        (JobRecord Job, AgentSeed Seed)? root = null;
+        (Guid RootId, AgentSeed Seed)? first = null;
         var kept = new List<Guid>(segments.Count);
         foreach (var segment in segments)
         {
-            if (await store.GetWorkflowAsync(segment, cancellationToken).ConfigureAwait(false) is not { } graph
-                || AgentRuns.Root(graph) is not { } segmentRoot)
+            if (await ReadSegmentAsync(store, segment, cancellationToken).ConfigureAwait(false) is not { } read)
             {
                 continue;
             }
-            root ??= segmentRoot;
+            first ??= (read.RootId, read.Seed);
             kept.Add(segment);
-            foreach (var member in graph.Members.Where(m => m.WireName == AgentSlot.WireName))
+            foreach (var slot in read.Slots)
             {
-                var payload = JsonSerializer.Deserialize(member.Payload.Span, AgentJson.Default.AgentSlot)!;
-                var output = await AgentSlotRunner.ReadOutputAsync(store, member, cancellationToken).ConfigureAwait(false);
-                var continued = payload.Continues is { } address
-                    ? await AgentSlotRunner.ReadOutputAtAsync(blobs, segmentRoot.Seed, segment, address, cancellationToken).ConfigureAwait(false)
-                    : null;
-                slots.Add(member.JobId, new RunSlot(member, payload, output, continued));
+                slots.Add(slot.Job.JobId, slot);
             }
         }
-        return root is var (rootJob, seed) ? new RunGraph(seed, rootJob.JobId, kept, slots) : null;
+        return first is var (rootId, seed) ? new RunGraph(seed, rootId, kept, slots) : null;
+    }
+
+    /// <summary>
+    /// The slots of segment <paramref name="segment"/>, in the order the store inserted them, each with its payload, its
+    /// committed output, and, for the segment's root, the output it continues from; null when the store holds no agent
+    /// run's workflow with this id.
+    /// </summary>
+    public static async ValueTask<SegmentSlots?> ReadSegmentAsync(IJobStore store, Guid segment, CancellationToken cancellationToken)
+    {
+        var blobs = store as IStateBlobStore ?? throw AgentCatalog.MissingCapability(store);
+        if (await store.GetWorkflowAsync(segment, cancellationToken).ConfigureAwait(false) is not { } graph
+            || AgentRuns.Root(graph) is not var (root, seed))
+        {
+            return null;
+        }
+        var slots = new List<RunSlot>(graph.Members.Count);
+        foreach (var member in graph.Members.Where(m => m.WireName == AgentSlot.WireName).OrderBy(m => m.Sequence))
+        {
+            var payload = JsonSerializer.Deserialize(member.Payload.Span, AgentJson.Default.AgentSlot)!;
+            var output = await AgentSlotRunner.ReadOutputAsync(store, member, cancellationToken).ConfigureAwait(false);
+            var continued = payload.Continues is { } address
+                ? await AgentSlotRunner.ReadOutputAtAsync(blobs, seed, segment, address, cancellationToken).ConfigureAwait(false)
+                : null;
+            slots.Add(new RunSlot(member, payload, output, continued));
+        }
+        return new SegmentSlots(root.JobId, seed, slots);
     }
 }
 
@@ -119,3 +138,6 @@ internal sealed record RunGraph(AgentSeed Seed, Guid RootId, IReadOnlyList<Guid>
     /// <summary>The segment the run goes on in now.</summary>
     public Guid Current => Segments[^1];
 }
+
+/// <summary>One segment of a run as the store holds it now: its root slot, the run's seed, and its slots in insertion order.</summary>
+internal sealed record SegmentSlots(Guid RootId, AgentSeed Seed, IReadOnlyList<RunSlot> Slots);

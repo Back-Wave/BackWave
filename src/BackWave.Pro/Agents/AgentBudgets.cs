@@ -165,6 +165,9 @@ internal sealed record RunBudget(string Unit, BudgetMode Mode, long Limit);
 /// <summary>A budget a host sets at a scope above the run.</summary>
 internal sealed record ScopedBudget(AgentBudgetScope Scope, string Unit, BudgetMode Mode, long Limit);
 
+/// <summary>A budget a spend draws on: the scope it counts for, and the terms a reservation creates it with.</summary>
+internal sealed record BudgetLine(AgentBudgetScope Scope, NewBudget Terms);
+
 /// <summary>What one dispatch of an effect may spend, and what it did, in one unit.</summary>
 internal sealed record EffectSpend(string Unit, Func<object, long?> Bound, Func<object, long?> Actual)
 {
@@ -251,44 +254,56 @@ internal static class BudgetRules
         WorkflowId = segment,
     };
 
-    /// <summary>
-    /// The terms of every budget a spend of <paramref name="unit"/> by <paramref name="seed"/>'s run draws on: the
-    /// run's own budget, which its start created, or a budget that only counts when the agent sets none; that of
-    /// each run in <paramref name="ancestors"/>, which the store skips when it is absent, as that run has no
-    /// budget; and each host budget whose scope matches the run. An attribute budget takes the place of a
-    /// per-value one with the same key.
-    /// </summary>
+    /// <summary>The terms of every budget a spend of <paramref name="unit"/> by <paramref name="seed"/>'s run draws on, as <see cref="Draws"/> finds them, by key.</summary>
     public static IReadOnlyList<NewBudget> Lines(
         AgentSeed seed, Guid segment, string unit, IReadOnlyList<RunBudget> runBudgets, IReadOnlyList<ScopedBudget> scoped,
         IReadOnlyList<Guid> ancestors)
+        => [.. Draws(seed, segment, unit, runBudgets, scoped, ancestors).Select(line => line.Terms).OrderBy(terms => terms.BudgetKey, StringComparer.Ordinal)];
+
+    /// <summary>
+    /// Every budget a spend of <paramref name="unit"/> by <paramref name="seed"/>'s run draws on, with the scope each
+    /// counts for: the run's own budget, which its start created, or a budget that only counts when the agent sets
+    /// none; that of each run in <paramref name="ancestors"/>, from the run's parent up, which the store skips when it
+    /// is absent, as that run has no budget; and each host budget whose scope matches the run, the agent's, then the
+    /// attributes' by key, then the global one. An attribute budget takes the place of a per-value one with the same
+    /// key, and a per-value budget counts for the run's value of its key.
+    /// </summary>
+    public static IReadOnlyList<BudgetLine> Draws(
+        AgentSeed seed, Guid segment, string unit, IReadOnlyList<RunBudget> runBudgets, IReadOnlyList<ScopedBudget> scoped,
+        IReadOnlyList<Guid> ancestors)
     {
-        var lines = new Dictionary<string, NewBudget>(StringComparer.Ordinal)
+        var own = new BudgetLine(
+            AgentBudgetScope.Run(seed.RunId),
+            runBudgets.FirstOrDefault(b => b.Unit == unit) is { } budget
+                ? Own(seed.RunId, segment, budget)
+                : new() { BudgetKey = RunKey(seed.RunId, unit), Mode = BudgetMode.Soft, Unit = unit, WorkflowId = segment });
+        var above = ancestors.Reverse().Distinct().Select(ancestor => new BudgetLine(
+            AgentBudgetScope.Run(ancestor),
+            new() { BudgetKey = RunKey(ancestor, unit), Mode = BudgetMode.Soft, Unit = unit, WorkflowId = ancestor }));
+        var matching = new Dictionary<string, BudgetLine>(StringComparer.Ordinal);
+        foreach (var host in scoped.Where(b => b.Unit == unit).OrderBy(b => b.Scope.Value is null))
         {
-            [RunKey(seed.RunId, unit)] = runBudgets.FirstOrDefault(b => b.Unit == unit) is { } own
-                ? Own(seed.RunId, segment, own)
-                : new() { BudgetKey = RunKey(seed.RunId, unit), Mode = BudgetMode.Soft, Unit = unit, WorkflowId = segment },
-        };
-        foreach (var ancestor in ancestors)
-        {
-            var key = RunKey(ancestor, unit);
-            lines[key] = new() { BudgetKey = key, Mode = BudgetMode.Soft, Unit = unit, WorkflowId = ancestor };
-        }
-        foreach (var budget in scoped.Where(b => b.Unit == unit).OrderBy(b => b.Scope.Value is null))
-        {
-            var value = budget.Scope switch
+            var scope = host.Scope switch
             {
-                { Key: ReservedKeys.All } => "*",
-                { Key: ReservedKeys.Definition, Value: var name } => name == seed.Definition ? name : null,
-                { Value: null, Key: var key } => seed.Attributes.GetValueOrDefault(key),
-                { Key: var key, Value: var exact } => seed.Attributes.GetValueOrDefault(key) == exact ? exact : null,
+                { Key: ReservedKeys.All } => host.Scope,
+                { Key: ReservedKeys.Definition, Value: var name } => name == seed.Definition ? host.Scope : null,
+                { Value: null, Key: var key } => seed.Attributes.GetValueOrDefault(key) is { } value ? AgentBudgetScope.Attribute(key, value) : null,
+                { Key: var key, Value: var exact } => seed.Attributes.GetValueOrDefault(key) == exact ? host.Scope : null,
             };
-            if (value is not null)
+            if (scope is not null)
             {
-                var key = Key(budget.Scope.Key, value, unit);
-                lines.TryAdd(key, new() { BudgetKey = key, Mode = budget.Mode, Unit = unit, Limit = budget.Limit });
+                var key = Key(scope.Key, scope.Value!, unit);
+                matching.TryAdd(key, new BudgetLine(scope, new() { BudgetKey = key, Mode = host.Mode, Unit = unit, Limit = host.Limit }));
             }
         }
-        return [.. lines.Values.OrderBy(l => l.BudgetKey, StringComparer.Ordinal)];
+        return
+        [
+            own,
+            .. above,
+            .. matching.Values
+                .OrderBy(line => line.Scope.Key switch { ReservedKeys.Definition => 0, ReservedKeys.All => 2, _ => 1 })
+                .ThenBy(line => line.Scope.Key, StringComparer.Ordinal),
+        ];
     }
 
     /// <summary>

@@ -766,9 +766,9 @@ public sealed class AgentOperator
 }
 
 /// <summary>
-/// The gates of the <see cref="AgentOperator"/> calls, one per verb and one for the reads. Each receives the
-/// request, so an app can let a tenant admin control only the runs of its own tenant. A gate that is not set
-/// denies every request.
+/// The gates of the <see cref="AgentOperator"/> calls and the <see cref="AgentMonitor"/> reads: one per verb, one
+/// for the operator reads, and one for each kind of monitor read. Each receives the request, so an app can let a
+/// tenant admin control only the runs of its own tenant. A gate that is not set denies every request.
 /// </summary>
 public sealed class AgentControlGates
 {
@@ -810,6 +810,20 @@ public sealed class AgentControlGates
     public Func<AgentOperatorRequest, CancellationToken, ValueTask<bool>>? AuthorizeView { get; set; }
 
     /// <summary>
+    /// Decides whether <see cref="AgentMonitor"/> may read an agent's definition, the budgets a run draws on, or
+    /// the slots of a run with what each one decided. It never opens the states a slot received and committed;
+    /// <see cref="AuthorizeViewRunState"/> decides those.
+    /// </summary>
+    public Func<AgentOperatorRequest, CancellationToken, ValueTask<bool>>? AuthorizeViewRuns { get; set; }
+
+    /// <summary>
+    /// Decides whether <see cref="AgentMonitor"/> may read the states a slot received and committed. A state holds
+    /// whatever the agent's nodes keep in it, which can be sensitive, so allow it only to an operator who may see
+    /// that data.
+    /// </summary>
+    public Func<AgentOperatorRequest, CancellationToken, ValueTask<bool>>? AuthorizeViewRunState { get; set; }
+
+    /// <summary>
     /// Decides what a read of the governance audit trail may see. Return <see cref="GovernanceAccess.Everything"/>,
     /// or <see cref="GovernanceAccess.Only"/> with a tenant's attributes so a tenant admin sees only the records of
     /// its tenant's runs, and set <see cref="GovernanceAccess.ViewSensitiveData"/> to show the protected detail.
@@ -817,7 +831,7 @@ public sealed class AgentControlGates
     /// </summary>
     public Func<AgentGovernanceQuery, CancellationToken, ValueTask<GovernanceAccess?>>? AuthorizeViewGovernance { get; set; }
 
-    /// <summary>The gate that decides <paramref name="request"/>, and its name: the one table every call and every question asks.</summary>
+    /// <summary>The gate that decides <paramref name="request"/>, and its name: the one table every call, every read, and every question asks.</summary>
     internal (Func<AgentOperatorRequest, CancellationToken, ValueTask<bool>>? Gate, string Name) For(AgentOperatorRequest request) => request switch
     {
         AgentOperatorRequest.Apply apply => ForVerb(apply.Control.Verb),
@@ -828,6 +842,9 @@ public sealed class AgentControlGates
         AgentOperatorRequest.RemoveExporter => (AuthorizeRemoveExporter, nameof(AuthorizeRemoveExporter)),
         AgentOperatorRequest.Lift or AgentOperatorRequest.List or AgentOperatorRequest.Explain or AgentOperatorRequest.DrainStatus
             or AgentOperatorRequest.ListExporters => (AuthorizeView, nameof(AuthorizeView)),
+        AgentOperatorRequest.ViewDefinition or AgentOperatorRequest.ViewBudgets or AgentOperatorRequest.ViewSlots
+            => (AuthorizeViewRuns, nameof(AuthorizeViewRuns)),
+        AgentOperatorRequest.ViewSlotStates => (AuthorizeViewRunState, nameof(AuthorizeViewRunState)),
         _ => throw new UnreachableException($"No gate decides a {request.GetType().Name} request."),
     };
 
@@ -861,8 +878,8 @@ public sealed class AgentControlGates
 }
 
 /// <summary>
-/// An <see cref="AgentOperator"/> call, as its gate sees it. Pass one to <see cref="AgentOperator.CanAsync"/> to ask
-/// whether its gate allows it.
+/// An <see cref="AgentOperator"/> call or an <see cref="AgentMonitor"/> read, as its gate sees it. Pass one to
+/// <see cref="AgentOperator.CanAsync"/> to ask whether its gate allows it.
 /// </summary>
 public abstract record AgentOperatorRequest
 {
@@ -903,6 +920,25 @@ public abstract record AgentOperatorRequest
     /// <summary>A removal of governance audit exporter <paramref name="ExporterId"/> by <paramref name="Actor"/>.</summary>
     public sealed record RemoveExporter(string ExporterId, string Actor) : AgentOperatorRequest;
 
+    /// <summary>A read of the definition of agent <paramref name="Agent"/> through <see cref="AgentMonitor.GetDefinitionAsync"/>.</summary>
+    /// <param name="Agent">The agent's name.</param>
+    public sealed record ViewDefinition(string Agent) : AgentOperatorRequest;
+
+    /// <summary>A read of the budgets run <paramref name="RunId"/> draws on, through <see cref="AgentMonitor.GetRunBudgetsAsync"/>.</summary>
+    /// <param name="RunId">The run.</param>
+    public sealed record ViewBudgets(Guid RunId) : AgentOperatorRequest;
+
+    /// <summary>A read of the slots of run <paramref name="RunId"/>, through <see cref="AgentMonitor.ListSlotsAsync"/>.</summary>
+    /// <param name="RunId">The run.</param>
+    public sealed record ViewSlots(Guid RunId) : AgentOperatorRequest;
+
+    /// <summary>
+    /// A read of the states that slot <paramref name="ExecutionId"/> of run <paramref name="RunId"/> received and
+    /// committed, through <see cref="AgentMonitor.GetSlotStatesAsync"/>.
+    /// </summary>
+    /// <param name="RunId">The run.</param>
+    /// <param name="ExecutionId">The slot.</param>
+    public sealed record ViewSlotStates(Guid RunId, Guid ExecutionId) : AgentOperatorRequest;
 }
 
 /// <summary>How many runs of a scope have not ended.</summary>

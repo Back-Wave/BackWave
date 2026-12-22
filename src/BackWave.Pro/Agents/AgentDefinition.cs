@@ -43,6 +43,7 @@ public abstract class AgentDefinition
         Version = version;
         StartNode = startNode;
         Capabilities = [.. capabilities.Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)];
+        NodeNames = [.. nodes.Order(StringComparer.Ordinal)];
     }
 
     /// <summary>The agent's stable identity in storage.</summary>
@@ -62,6 +63,9 @@ public abstract class AgentDefinition
 
     /// <summary>The type of the state every node takes.</summary>
     public abstract Type StateType { get; }
+
+    /// <summary>Every node's name, sorted ordinally.</summary>
+    internal IReadOnlyList<string> NodeNames { get; }
 
     internal abstract RegisteredAgent Bind(JsonSerializerContext json);
 }

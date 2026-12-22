@@ -20,9 +20,10 @@ public static class AgentsServiceCollectionExtensions
     /// that tells a run how a child run it waits on ended, an hourly cleanup of the
     /// controls of runs that are gone, of the governance records past their retention, and of the budget
     /// reservations of attempts that ended without settling, which it charges at their bound, the pump that sends
-    /// governance records to each audit exporter, <see cref="IAgentClient"/>, and <see cref="AgentOperator"/>, whose
-    /// calls each gate of <see cref="AgentsBuilder.Controls"/> denies until you set it. Call it once, next to
-    /// <c>AddBackWave</c>, which needs no <c>UseJobs</c> or <c>UseRegistry</c> when the host runs only agents. A
+    /// governance records to each audit exporter, <see cref="IAgentClient"/>, <see cref="AgentOperator"/>, and
+    /// <see cref="AgentMonitor"/>, whose calls and reads each gate of <see cref="AgentsBuilder.Controls"/> denies
+    /// until you set it. Call it once, next to <c>AddBackWave</c>, which needs no <c>UseJobs</c> or
+    /// <c>UseRegistry</c> when the host runs only agents. A
     /// host that runs only agents and shares a store with another app must put the agents on their own queue
     /// (<c>Queue = "agents"</c>) and serve only that queue: a worker group that claims another app's job types
     /// quarantines them as Unroutable. The host fails to start when the configured store does not keep state
@@ -95,6 +96,7 @@ public static class AgentsServiceCollectionExtensions
         services.AddSingleton(new ContributedJobsSuffice());
         services.AddSingleton<IAgentClient>(sp => sp.GetRequiredService<BackWaveClient>().Agents(sp));
         services.AddSingleton(sp => sp.GetRequiredService<Operations.BackWaveOperator>().Agents(sp));
+        services.AddSingleton(sp => sp.GetRequiredService<Monitor.BackWaveMonitor>().Agents(sp));
         services.AddSingleton<IHostedService, AgentsStartupCheck>();
         services.AddSingleton<IHostedService>(sp => new AgentCleanup(
             sp.GetRequiredService<IJobStore>(), catalog.GovernanceAuditRetention, sp.GetService<TimeProvider>() ?? TimeProvider.System,

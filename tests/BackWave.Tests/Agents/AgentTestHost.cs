@@ -111,6 +111,9 @@ internal sealed class AgentTestHost
     /// <summary>The agent controls of this host, through an operator on its store and clock.</summary>
     public AgentOperator Operator => new BackWaveOperator(Harness.Store, Harness.Client.Clock).Agents(Services);
 
+    /// <summary>The agent reads of this host, through a monitor on its store.</summary>
+    public AgentMonitor Monitor => Harness.Monitor.Agents(Services);
+
     /// <summary>Every gate of the agent controls allows every request.</summary>
     public static void AllowEverything(AgentControlGates gates)
     {
