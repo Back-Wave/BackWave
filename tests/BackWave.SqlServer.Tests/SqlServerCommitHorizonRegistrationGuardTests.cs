@@ -8,11 +8,18 @@ namespace BackWave.SqlServer.Tests;
 
 public sealed class SqlServerCommitHorizonRegistrationGuardTests
 {
-    public static TheoryData<string> Logs => [.. SqlServerJobStore.CommitHorizonLogs.Select(log => log.Log)];
+    // Each log with the fewest insert texts the store has for it, so a scan of the wrong assembly fails.
+    public static TheoryData<string, int> Logs => new() { { "backwave.job_transitions", 3 }, { "backwave.agent_audit", 1 } };
+
+    [Fact]
+    public void TheLogsUnderTest_AreEveryLogUnderACommitHorizon()
+        => Assert.Equal(
+            SqlServerJobStore.CommitHorizonLogs.Select(h => h.Log).Order(StringComparer.Ordinal),
+            Logs.Select(row => (string)row[0]).Order(StringComparer.Ordinal));
 
     [Theory]
     [MemberData(nameof(Logs))]
-    public void EveryInsertIntoALogUnderACommitHorizon_StartsWithItsRegistration(string log)
+    public void EveryInsertIntoALogUnderACommitHorizon_StartsWithItsRegistration(string log, int fewestInserts)
     {
         var horizon = Assert.Single(SqlServerJobStore.CommitHorizonLogs, h => h.Log == log);
         var registration = horizon.Register.Trim();
@@ -29,7 +36,7 @@ public sealed class SqlServerCommitHorizonRegistrationGuardTests
             }
         }
 
-        Assert.True(inserts >= 1, $"The scan found no insert text for {log}, so it read the wrong assembly.");
+        Assert.True(inserts >= fewestInserts, $"The scan found {inserts} insert texts for {log}, so it read the wrong assembly.");
     }
 
     // The #US heap holds every string literal the compiled code loads, with constants already folded in.
