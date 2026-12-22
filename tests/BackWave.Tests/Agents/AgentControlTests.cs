@@ -340,6 +340,131 @@ public sealed class AgentControlTests
         Assert.Single((await host.Harness.Store.ReadControlsAsync()).Active);
     }
 
+    private static readonly Guid Someone = Guid.Parse("0193a1b2-0000-7000-8000-0000000000aa");
+
+    /// <summary>One request of each gate's family, with how a test sets that gate.</summary>
+    private static readonly Dictionary<string, (Action<AgentControlGates, Func<AgentOperatorRequest, CancellationToken, ValueTask<bool>>> Set, AgentOperatorRequest Request)> GateFamilies = new()
+    {
+        ["cancel"] = ((g, f) => g.AuthorizeCancel = f, new AgentOperatorRequest.Apply(Control(ControlVerb.Cancel, AgentControlScope.Global))),
+        ["quarantine"] = ((g, f) => g.AuthorizeQuarantine = f, new AgentOperatorRequest.Apply(Control(ControlVerb.Quarantine, AgentControlScope.Global))),
+        ["disable"] = ((g, f) => g.AuthorizeDisable = f, new AgentOperatorRequest.Apply(Control(ControlVerb.Disable, AgentControlScope.Global))),
+        ["drain"] = ((g, f) => g.AuthorizeDrain = f, new AgentOperatorRequest.Apply(Control(ControlVerb.Drain, AgentControlScope.Global))),
+        ["revoke"] = ((g, f) => g.AuthorizeRevoke = f, new AgentOperatorRequest.Apply(Control(ControlVerb.Revoke, AgentControlScope.Global, "payments"))),
+        ["release"] = ((g, f) => g.AuthorizeRelease = f, new AgentOperatorRequest.Release(Someone, null, "bob")),
+        ["rerun"] = ((g, f) => g.AuthorizeRerun = f, new AgentOperatorRequest.Rerun(Someone, "bob", "stuck")),
+        ["rerun-run"] = ((g, f) => g.AuthorizeRerun = f, new AgentOperatorRequest.RerunRun(Someone, "bob", "stuck")),
+        ["budget"] = ((g, f) => g.AuthorizeBudget = f, new AgentOperatorRequest.SetBudget(
+            new AgentBudgetRequest { Scope = AgentBudgetScope.Global, Unit = "cents", Mode = BudgetMode.Hard, Limit = 5_000, Actor = "alice" })),
+        ["remove-exporter"] = ((g, f) => g.AuthorizeRemoveExporter = f, new AgentOperatorRequest.RemoveExporter("siem", "bob")),
+        ["list"] = ((g, f) => g.AuthorizeView = f, new AgentOperatorRequest.List()),
+        ["explain"] = ((g, f) => g.AuthorizeView = f, new AgentOperatorRequest.Explain(Someone)),
+        ["drain-status"] = ((g, f) => g.AuthorizeView = f, new AgentOperatorRequest.DrainStatus(AgentControlScope.Global)),
+        ["list-exporters"] = ((g, f) => g.AuthorizeView = f, new AgentOperatorRequest.ListExporters()),
+        ["lift-of-no-control"] = ((g, f) => g.AuthorizeView = f, new AgentOperatorRequest.Lift(Someone, null, "bob")),
+    };
+
+    public static TheoryData<string> GateFamilyNames => [.. GateFamilies.Keys];
+
+    private static void OpenEveryGate(AgentControlGates gates)
+    {
+        AgentTestHost.AllowEverything(gates);
+        gates.AuthorizeBudget = gates.AuthorizeRemoveExporter = (_, _) => ValueTask.FromResult(true);
+    }
+
+    /// <summary>Applies a global control of <paramref name="verb"/> straight to the store, past every gate.</summary>
+    private static async Task<AgentControl> StoredControlAsync(AgentTestHost host, ControlVerb verb)
+    {
+        var controlId = Guid.NewGuid();
+        await host.Harness.Store.ApplyControlAsync(
+            new NewControl
+            {
+                ControlId = controlId, ScopeKind = ControlScopeKind.Level, ScopeKey = "global", ScopeValue = "*", Verb = verb, Actor = "alice", Reason = "maintenance",
+            },
+            null, host.Harness.Now);
+        return AgentControl.Of((await host.Harness.Store.GetControlAsync(controlId))!);
+    }
+
+    [Theory]
+    [MemberData(nameof(GateFamilyNames))]
+    public async Task CanAsync_IsTrueOnlyWhenTheGateOfTheRequestAllowsIt(string family)
+    {
+        var (set, request) = GateFamilies[family];
+        var unset = new AgentTestHost();
+        var allowing = new AgentTestHost(gates: g => set(g, (_, _) => ValueTask.FromResult(true)));
+        var denying = new AgentTestHost(gates: g =>
+        {
+            OpenEveryGate(g);
+            set(g, (_, _) => ValueTask.FromResult(false));
+        });
+
+        Assert.Equal(
+            (false, true, false),
+            (await unset.Operator.CanAsync(request), await allowing.Operator.CanAsync(request), await denying.Operator.CanAsync(request)));
+    }
+
+    [Fact]
+    public async Task CanAsync_OfALiftOrARelease_AsksAboutTheStoredControl_WhateverControlTheRequestCarries()
+    {
+        var asked = new List<AgentOperatorRequest>();
+        var host = new AgentTestHost(gates: g =>
+        {
+            g.AuthorizeDisable = (request, _) =>
+            {
+                asked.Add(request);
+                return ValueTask.FromResult(true);
+            };
+            g.AuthorizeRelease = (request, _) =>
+            {
+                asked.Add(request);
+                return ValueTask.FromResult(request is AgentOperatorRequest.Release { Control.Verb: ControlVerb.Quarantine });
+            };
+        });
+        var disable = await StoredControlAsync(host, ControlVerb.Disable);
+        var quarantine = await StoredControlAsync(host, ControlVerb.Quarantine);
+
+        Assert.True(await host.Operator.CanAsync(new AgentOperatorRequest.Lift(disable.ControlId, null, "bob")));
+        Assert.True(await host.Operator.CanAsync(new AgentOperatorRequest.Lift(disable.ControlId, quarantine, "bob")));
+        Assert.False(await host.Operator.CanAsync(new AgentOperatorRequest.Lift(quarantine.ControlId, disable, "bob")));
+        Assert.True(await host.Operator.CanAsync(new AgentOperatorRequest.Release(quarantine.ControlId, null, "bob")));
+        Assert.False(await host.Operator.CanAsync(new AgentOperatorRequest.Release(disable.ControlId, quarantine, "bob")));
+
+        Assert.Equal(
+            [
+                new AgentOperatorRequest.Lift(disable.ControlId, disable, "bob"),
+                new AgentOperatorRequest.Lift(disable.ControlId, disable, "bob"),
+                new AgentOperatorRequest.Release(quarantine.ControlId, quarantine, "bob"),
+                new AgentOperatorRequest.Release(disable.ControlId, disable, "bob"),
+            ],
+            asked);
+    }
+
+    [Fact]
+    public async Task CanAsync_WritesNothing_EvenWhenEveryGateAllows()
+    {
+        var host = new AgentTestHost(gates: OpenEveryGate);
+        var runId = await host.Agents.StartAsync<TickerAgent, TickState>(new TickState(0, 1_000));
+        var root = Assert.Single(await host.SlotsAsync(runId)).JobId;
+        var stored = await StoredControlAsync(host, ControlVerb.Disable);
+        var epoch = await host.Harness.Store.ReadControlEpochAsync();
+        var records = (await host.Harness.Store.ListGovernanceRecordsAsync(new GovernanceRecordQuery { Limit = 500 })).Count;
+
+        foreach (var request in GateFamilies.Values.Select(f => f.Request).Concat(
+            [
+                new AgentOperatorRequest.Lift(stored.ControlId, null, "bob"),
+                new AgentOperatorRequest.Rerun(root, "bob", "stuck"),
+                new AgentOperatorRequest.RerunRun(runId, "bob", "stuck"),
+            ]))
+        {
+            Assert.True(await host.Operator.CanAsync(request), $"{request}");
+        }
+
+        Assert.Equal(epoch, await host.Harness.Store.ReadControlEpochAsync());
+        Assert.Equal([stored.ControlId], (await host.Harness.Store.ReadControlsAsync()).Active.Select(c => c.ControlId));
+        Assert.Equal(records, (await host.Harness.Store.ListGovernanceRecordsAsync(new GovernanceRecordQuery { Limit = 500 })).Count);
+        Assert.Equal([root], (await host.SlotsAsync(runId)).Select(s => s.JobId));
+        await Assert.ThrowsAsync<ArgumentNullException>(async () => await host.Operator.CanAsync(null!));
+    }
+
     [Fact]
     public async Task AnExplain_ListsOneMatchPerReason_InItsOrder_WithTheModeAndTheCapabilityEachControlSets()
     {

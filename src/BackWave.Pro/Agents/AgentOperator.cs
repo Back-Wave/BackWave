@@ -416,6 +416,38 @@ public sealed class AgentOperator
         }
     }
 
+    /// <summary>
+    /// Asks the gate that the call of <paramref name="request"/> asks, with the request that call passes it, and does
+    /// nothing else: it writes nothing, and it does not check that the call would succeed, so a lift of a revoke can
+    /// read true and the lift still refuses it. A lift or a release first reads the control by its id, as the call
+    /// does, so its gate sees the stored control and the request's own <c>Control</c> is ignored. Use it to show an
+    /// operator only the actions their gates allow.
+    /// </summary>
+    /// <param name="request">The call or read to ask about, as its gate sees it.</param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>True when the gate allows the request; false when it denies it or is not set.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="request"/> is null.</exception>
+    /// <example>
+    /// <code>
+    /// var agentOperator = services.GetRequiredService&lt;AgentOperator&gt;();
+    /// var mayRelease = await agentOperator.CanAsync(new AgentOperatorRequest.Release(controlId, null, "alice"));
+    /// </code>
+    /// </example>
+    public async ValueTask<bool> CanAsync(AgentOperatorRequest request, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        var asked = request switch
+        {
+            AgentOperatorRequest.Lift lift => lift with { Control = await StoredAsync(lift.ControlId, cancellationToken).ConfigureAwait(false) },
+            AgentOperatorRequest.Release release => release with { Control = await StoredAsync(release.ControlId, cancellationToken).ConfigureAwait(false) },
+            _ => request,
+        };
+        return await _catalog.Controls.AllowsAsync(asked, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async ValueTask<AgentControl?> StoredAsync(Guid controlId, CancellationToken cancellationToken)
+        => await _controls.GetControlAsync(controlId, cancellationToken).ConfigureAwait(false) is { } row ? AgentControl.Of(row) : null;
+
     /// <summary>Reads every active control.</summary>
     /// <param name="cancellationToken">Cancels the request.</param>
     /// <returns>The active controls, oldest first.</returns>
@@ -785,7 +817,7 @@ public sealed class AgentControlGates
     /// </summary>
     public Func<AgentGovernanceQuery, CancellationToken, ValueTask<GovernanceAccess?>>? AuthorizeViewGovernance { get; set; }
 
-    /// <summary>The gate that decides <paramref name="request"/>, and its name: the one table every call asks.</summary>
+    /// <summary>The gate that decides <paramref name="request"/>, and its name: the one table every call and every question asks.</summary>
     internal (Func<AgentOperatorRequest, CancellationToken, ValueTask<bool>>? Gate, string Name) For(AgentOperatorRequest request) => request switch
     {
         AgentOperatorRequest.Apply apply => ForVerb(apply.Control.Verb),
@@ -798,6 +830,10 @@ public sealed class AgentControlGates
             or AgentOperatorRequest.ListExporters => (AuthorizeView, nameof(AuthorizeView)),
         _ => throw new UnreachableException($"No gate decides a {request.GetType().Name} request."),
     };
+
+    /// <summary>True when the gate of <paramref name="request"/> allows it; false when it denies it or is not set.</summary>
+    internal async ValueTask<bool> AllowsAsync(AgentOperatorRequest request, CancellationToken cancellationToken)
+        => For(request).Gate is { } gate && await gate(request, cancellationToken).ConfigureAwait(false);
 
     /// <summary>Throws <see cref="UnauthorizedAccessException"/> unless the gate of <paramref name="request"/> allows it.</summary>
     internal async ValueTask AuthorizeAsync(AgentOperatorRequest request, CancellationToken cancellationToken)
@@ -824,7 +860,10 @@ public sealed class AgentControlGates
     };
 }
 
-/// <summary>An <see cref="AgentOperator"/> call, as its gate sees it.</summary>
+/// <summary>
+/// An <see cref="AgentOperator"/> call, as its gate sees it. Pass one to <see cref="AgentOperator.CanAsync"/> to ask
+/// whether its gate allows it.
+/// </summary>
 public abstract record AgentOperatorRequest
 {
     private AgentOperatorRequest()
