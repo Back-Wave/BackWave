@@ -1,0 +1,222 @@
+namespace BackWave.Pro.Agents;
+
+/// <summary>
+/// Writes an agent as a graph: a chain of steps and decisions over reusable <see cref="IAgentStep{TState}"/>
+/// classes. <see cref="Build"/> returns the same kind of <see cref="AgentDefinition{TState}"/> that an
+/// <see cref="AgentAttribute"/> class gets, so a graph agent registers, starts, takes controls,
+/// and runs on <c>BackWaveHarness</c> exactly like any other agent.
+/// </summary>
+/// <remarks>
+/// <para>
+/// Each <see cref="AgentChain{TState, TChain}.Then{TStep}"/> adds a position: one node of the agent, which runs
+/// its step in a slot of its own. After the step returns, the graph's route decides what runs next. The route
+/// runs inside the same slot, over a fresh copy deserialized from the bytes the slot commits, and the slot
+/// commits the state and the route together. A step never names what runs after it, so one step can serve many
+/// graphs. A <see cref="AgentChain{TState, TChain}.Branch"/> after a step is part of that step's route and costs
+/// no slot, so such a graph runs the same number of slots as the same agent written as a class. A graph that
+/// starts with a Branch spends one slot at a routing position named <c>start</c>.
+/// </para>
+/// <para>
+/// A run stores the id of the position it waits at. A deploy can add positions and change any decision, and
+/// parked runs take the new decisions. Rename or remove a position only when no live run can be at it.
+/// </para>
+/// </remarks>
+/// <typeparam name="TState">The agent's state type, which every step takes and returns.</typeparam>
+/// <example>
+/// <code>
+/// public sealed class SupportIntakeAgent : IAgent&lt;SupportState&gt;
+/// {
+///     public static AgentDefinition Definition { get; } = AgentGraph&lt;SupportState&gt;
+///         .Create("support-intake")
+///         .Requires("tickets.update")
+///         .Then&lt;AnalyzeTicketNode&gt;()
+///         .Branch(branch =&gt; branch
+///             .When(s =&gt; s.Severity == Severity.Outage)
+///                 .Then&lt;PageOnCallNode&gt;())
+///         .Then&lt;FinalizeNode&gt;()
+///         .Build();
+/// }
+///
+/// // Registration, start, controls, and the run's status are those of any agent.
+/// builder.Services.UseAgents(agents =&gt; agents.Add&lt;SupportIntakeAgent&gt;(o =&gt; o.Json(AppJsonContext.Default)));
+/// var runId = await agentClient.StartAsync&lt;SupportIntakeAgent, SupportState&gt;(new SupportState(ticket));
+/// </code>
+/// </example>
+public sealed class AgentGraph<TState> : AgentChain<TState, AgentGraph<TState>>
+{
+    private readonly string _name;
+    private readonly List<string> _capabilities = [];
+    private int _version = 1;
+
+    private AgentGraph(string name) => _name = name;
+
+    /// <summary>Starts the graph of the agent named <paramref name="name"/>.</summary>
+    /// <param name="name">
+    /// The agent's stable identity in storage, 1 to 128 visible ASCII characters with no space. Every run
+    /// records it, so renaming the class that holds the graph never changes it.
+    /// </param>
+    /// <returns>An empty graph, to add steps to.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="name"/> is null.</exception>
+    /// <example>
+    /// <code>
+    /// public static AgentDefinition Definition { get; } = AgentGraph&lt;ResearchState&gt;
+    ///     .Create("research")
+    ///     .Then&lt;PlanNode&gt;()
+    ///     .Then&lt;SearchNode&gt;()
+    ///     .Build();
+    /// </code>
+    /// </example>
+    public static AgentGraph<TState> Create(string name)
+    {
+        ArgumentNullException.ThrowIfNull(name);
+        return new AgentGraph<TState>(name);
+    }
+
+    /// <summary>
+    /// Sets the definition version every new run records. Defaults to 1. A run does not pin to it: after a
+    /// deploy, every run takes the graph the host has.
+    /// </summary>
+    /// <param name="version">The version, 1 or more.</param>
+    /// <returns>This graph.</returns>
+    public AgentGraph<TState> Version(int version)
+    {
+        _version = version;
+        return this;
+    }
+
+    /// <summary>
+    /// Declares capabilities the agent may use: its ceiling. A governed effect that requires a capability
+    /// outside this set is denied. Every run records them at its start, so a control at one capability finds the
+    /// runs that may use it. Each call adds to the set.
+    /// </summary>
+    /// <param name="capabilities">Each 1 to 128 visible ASCII characters with no space, such as <c>payments.refund</c>.</param>
+    /// <returns>This graph.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="capabilities"/> is null.</exception>
+    public AgentGraph<TState> Requires(params string[] capabilities)
+    {
+        ArgumentNullException.ThrowIfNull(capabilities);
+        _capabilities.AddRange(capabilities);
+        return this;
+    }
+
+    /// <summary>
+    /// Checks the whole graph and returns its definition: one node per position, the position a run starts
+    /// at, the agent's name, version, and capabilities, and the steps that <c>UseAgents</c> registers. A graph
+    /// that starts with a step starts at that step. A graph that starts with a branch starts at a routing
+    /// position named <c>start</c>, which runs no step and takes the branch over the run's initial state.
+    /// </summary>
+    /// <returns>The definition, for the agent class's static <c>Definition</c>.</returns>
+    /// <exception cref="InvalidAgentGraphException">
+    /// The graph has problems, all listed: an invalid name, version, or capability; no steps; a position id
+    /// that breaks the id rule, or one that two positions share; a branch with no arms, an empty arm, an arm
+    /// after <c>Otherwise()</c> or a second <c>Otherwise()</c>, or a step after an arm's end; or a position that
+    /// no route reaches.
+    /// </exception>
+    /// <example>
+    /// <code>
+    /// public sealed class ResearchAgent : IAgent&lt;ResearchState&gt;
+    /// {
+    ///     public static AgentDefinition Definition { get; } = AgentGraph&lt;ResearchState&gt;
+    ///         .Create("research")
+    ///         .Then&lt;PlanNode&gt;()
+    ///         .Then&lt;SearchNode&gt;()
+    ///         .Build();
+    /// }
+    /// </code>
+    /// </example>
+    public AgentDefinition<TState> Build()
+    {
+        var graph = Compile();
+        if (graph.Problems.Count > 0)
+        {
+            throw new InvalidAgentGraphException(_name, graph.Problems);
+        }
+        return new AgentDefinition<TState>(
+            _name, _version, graph.Start, graph.Positions.ToDictionary(p => p.Id, p => p.Run, StringComparer.Ordinal), _capabilities)
+        {
+            Registrations = graph.Registrations,
+        };
+    }
+
+    /// <summary>Compiles the graph into its positions and routes, and finds every problem.</summary>
+    internal GraphModel<TState> Compile()
+    {
+        var problems = new List<string>();
+        if (!ScopeAttributes.IsValue(_name))
+        {
+            problems.Add($"The agent name '{_name}' is not 1 to {ScopeAttributes.MaxValueLength} visible ASCII characters with no space.");
+        }
+        if (_version < 1)
+        {
+            problems.Add($"Version is {_version}. A version is 1 or more.");
+        }
+        problems.AddRange(_capabilities.Where(c => !ScopeAttributes.IsValue(c)).Select(c =>
+            $"Capability '{c}' is not 1 to {ScopeAttributes.MaxValueLength} visible ASCII characters with no space."));
+        if (Constructs.Count == 0)
+        {
+            problems.Add("The graph has no steps. Add one with Then<TStep>().");
+        }
+
+        foreach (var construct in Constructs)
+        {
+            construct.Check(problems);
+        }
+
+        var compilation = new GraphCompilation<TState>();
+        var entry = compilation.Sequence(Constructs, GraphRoute<TState>.End);
+        string start;
+        if (entry is GraphRoute<TState>.To first)
+        {
+            start = first.Position;
+        }
+        else
+        {
+            start = PositionIds.Start;
+            compilation.Positions.Add(new GraphPosition<TState>(
+                start, null, "the routing position before the first Branch", entry,
+                (_, state, _) => ValueTask.FromResult(GraphRoutes.Route(PositionIds.Start, entry, new Committed<TState>(state, null)))));
+        }
+
+        var (positions, unreached) = InRunOrder(start, compilation.Positions);
+        foreach (var shared in positions.GroupBy(p => p.Id, StringComparer.Ordinal))
+        {
+            var step = shared.LastOrDefault(p => p.Step is not null)?.Step?.Name ?? "TStep";
+            if (!PositionIds.IsValid(shared.Key))
+            {
+                problems.Add($"Position id '{shared.Key}' of {shared.First().Construct} is not valid. {PositionIds.Rule} Give it a name: .Then<{step}>(name: \"...\").");
+            }
+            if (shared.Count() > 1)
+            {
+                problems.Add($"{shared.Count()} positions have the id '{shared.Key}': {string.Join(", ", shared.Select(p => p.Construct))}. " +
+                    $"Give one a name: .Then<{step}>(name: \"...\").");
+            }
+        }
+        problems.AddRange(unreached.Select(lost =>
+            $"No route reaches position '{lost.Id}' of {lost.Construct}, because every arm of a Branch before it ends the run. Remove it, or let an arm go on."));
+        return new GraphModel<TState>(start, positions, compilation.Registrations, problems);
+    }
+
+    /// <summary>
+    /// The positions in the order a run first reaches them from <paramref name="start"/>, breadth first along
+    /// the edges, which reads like the chain, then those no edge reaches.
+    /// </summary>
+    private static (List<GraphPosition<TState>> Ordered, List<GraphPosition<TState>> Unreached) InRunOrder(
+        string start, List<GraphPosition<TState>> positions)
+    {
+        var byId = positions.ToLookup(p => p.Id, StringComparer.Ordinal);
+        var edges = positions.SelectMany(p => GraphRoutes.Edges(p.Id, p.Exit)).ToLookup(e => e.From, StringComparer.Ordinal);
+        var ordered = new List<GraphPosition<TState>>(positions.Count);
+        var seen = new HashSet<string>(StringComparer.Ordinal) { start };
+        var queue = new Queue<string>([start]);
+        while (queue.TryDequeue(out var at))
+        {
+            ordered.AddRange(byId[at]);
+            foreach (var edge in edges[at].Where(e => seen.Add(e.To)))
+            {
+                queue.Enqueue(edge.To);
+            }
+        }
+        var unreached = positions.Where(p => !seen.Contains(p.Id)).ToList();
+        return ([.. ordered, .. unreached], unreached);
+    }
+}

@@ -1,15 +1,29 @@
 using System.Text.Json.Serialization;
 using System.Text.Json.Serialization.Metadata;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace BackWave.Pro.Agents;
 
 /// <summary>
-/// An agent class whose definition the source generator emitted. The generator adds this interface to
-/// every <see cref="AgentAttribute"/> class; you never implement it by hand.
+/// An agent class: a class with a static <see cref="Definition"/>. The source generator adds this interface,
+/// and the definition, to every <see cref="AgentAttribute"/> class. A graph agent implements
+/// <see cref="IAgent{TState}"/> by hand, with a <see cref="Definition"/> that <see cref="AgentGraph{TState}.Build"/> returns.
 /// </summary>
+/// <example>
+/// <code>
+/// public sealed class ResearchAgent : IAgent&lt;ResearchState&gt;
+/// {
+///     public static AgentDefinition Definition { get; } = AgentGraph&lt;ResearchState&gt;
+///         .Create("research")
+///         .Then&lt;PlanNode&gt;()
+///         .Then&lt;SearchNode&gt;()
+///         .Build();
+/// }
+/// </code>
+/// </example>
 public interface IAgent
 {
-    /// <summary>The agent's generated definition: its name, version, start node, and nodes.</summary>
+    /// <summary>The agent's definition: its name, version, start node, and nodes.</summary>
     static abstract AgentDefinition Definition { get; }
 }
 
@@ -27,7 +41,8 @@ public delegate ValueTask<NodeResult<TState>> AgentNode<TState>(IServiceProvider
 
 /// <summary>
 /// An agent's definition: its stable name and version, the node a run starts at, and its nodes. The source
-/// generator emits one for every <see cref="AgentAttribute"/> class as its static <c>Definition</c>.
+/// generator emits one for every <see cref="AgentAttribute"/> class as its static <c>Definition</c>, and
+/// <see cref="AgentGraph{TState}.Build"/> returns one for a graph agent.
 /// </summary>
 public abstract class AgentDefinition
 {
@@ -66,6 +81,9 @@ public abstract class AgentDefinition
 
     internal IReadOnlyList<string> NodeNames { get; }
 
+    /// <summary>The DI registrations of the steps of a graph agent, which <c>UseAgents</c> adds. Empty for an agent class.</summary>
+    internal IReadOnlyList<Action<IServiceCollection>> Registrations { get; init; } = [];
+
     internal abstract RegisteredAgent Bind(JsonSerializerContext json);
 }
 
@@ -73,7 +91,7 @@ public abstract class AgentDefinition
 /// <typeparam name="TState">The agent's state type.</typeparam>
 public sealed class AgentDefinition<TState> : AgentDefinition
 {
-    /// <summary>Creates a definition. The source generator calls this; you do not.</summary>
+    /// <summary>Creates a definition. The source generator and <see cref="AgentGraph{TState}.Build"/> call this; you do not.</summary>
     /// <param name="name">The agent's stable identity in storage.</param>
     /// <param name="version">The definition version, 1 or more.</param>
     /// <param name="startNode">The name of the node a new run starts at; one of <paramref name="nodes"/>.</param>

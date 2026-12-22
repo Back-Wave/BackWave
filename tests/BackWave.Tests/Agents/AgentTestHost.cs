@@ -64,6 +64,14 @@ internal sealed class AgentTestHost
                 .Add<RerunSpawnerAgent>(o => Configure<RerunSpawnerAgent>(o.Json(AgentTestJson.Default)))
                 .Add<CounterAgent>(o => Configure<CounterAgent>(o.Json(SegmentTestJson.Default)))
                 .Add<FanCounterAgent>(o => Configure<FanCounterAgent>(o.Json(SegmentTestJson.Default)))
+                .Add<SupportIntakeGraph>(o => Configure<SupportIntakeGraph>(o.Json(GraphTestJson.Default)))
+                .Add<SupportIntakeClass>(o => Configure<SupportIntakeClass>(o.Json(GraphTestJson.Default)))
+                .Add<TriageFirstGraph>(o => Configure<TriageFirstGraph>(o.Json(GraphTestJson.Default)))
+                .Add<DraftTwiceGraph>(o => Configure<DraftTwiceGraph>(o.Json(GraphTestJson.Default)))
+                .Add<ThrowingRouteGraph>(o => Configure<ThrowingRouteGraph>(o.Json(GraphTestJson.Default)))
+                .Add<IgnoredFlagGraph>(o => Configure<IgnoredFlagGraph>(o.Json(GraphTestJson.Default)))
+                .Add<NullStepGraph>(o => Configure<NullStepGraph>(o.Json(GraphTestJson.Default)))
+                .Add<FlakyGraph>(o => Configure<FlakyGraph>(o.Json(GraphTestJson.Default)))
                 .UseGovernance(governance ?? DefaultGovernance);
 
             void Configure<TAgent>(AgentOptions options) => agentOptions?.Invoke(typeof(TAgent), options);

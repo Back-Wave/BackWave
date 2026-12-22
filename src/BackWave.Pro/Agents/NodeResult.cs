@@ -27,19 +27,33 @@ public abstract class NodeResult<TState>
         /// <summary>The name of the node to run next.</summary>
         public string Node { get; } = node;
 
+        /// <summary>Continues with a graph's committed state, whose bytes the slot commits as they are.</summary>
+        internal Continue(string node, Committed<TState> committed)
+            : this(node, committed.State) => Serialized = committed.Bytes;
+
         /// <summary>The state the next node receives.</summary>
         public TState State { get; } = state;
 
         /// <summary>The loop passes the next node reads from <see cref="AgentContext.Cursor"/>.</summary>
         internal RouteCursor Cursor { get; init; }
+
+        /// <summary>The bytes of <see cref="State"/>, when a graph routed over a copy of them.</summary>
+        internal byte[]? Serialized { get; }
     }
 
     /// <summary>End the run as completed, with <see cref="State"/> as its final state.</summary>
     /// <param name="state">The run's final state.</param>
     public sealed class Complete(TState state) : NodeResult<TState>
     {
+        /// <summary>Completes with a graph's committed state, whose bytes the slot commits as they are.</summary>
+        internal Complete(Committed<TState> committed)
+            : this(committed.State) => Serialized = committed.Bytes;
+
         /// <summary>The run's final state.</summary>
         public TState State { get; } = state;
+
+        /// <summary>The bytes of <see cref="State"/>, when a graph routed over a copy of them.</summary>
+        internal byte[]? Serialized { get; }
     }
 
     /// <summary>End the run as failed, for <see cref="Reason"/>.</summary>
