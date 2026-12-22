@@ -813,7 +813,9 @@ public sealed class AgentControlGates
     /// <summary>
     /// Decides whether <see cref="AgentMonitor"/> may read an agent's definition, the budgets a run draws on, or
     /// the slots of a run with what each one decided. It never opens the states a slot received and committed;
-    /// <see cref="AuthorizeViewRunState"/> decides those.
+    /// <see cref="AuthorizeViewRunState"/> decides those. A run's budgets include those of the runs above it and the
+    /// budgets the host sets for the agent, an attribute, or every run, which count the spend of other runs too, so a
+    /// gate that allows one tenant's runs also shows that tenant those totals.
     /// </summary>
     public Func<AgentOperatorRequest, CancellationToken, ValueTask<bool>>? AuthorizeViewRuns { get; set; }
 

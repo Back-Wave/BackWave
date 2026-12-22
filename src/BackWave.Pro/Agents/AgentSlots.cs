@@ -80,14 +80,14 @@ public sealed record AgentSlotView
     public required DateTimeOffset DueAt { get; init; }
 
     /// <summary>
-    /// When the run appended the slot, from its job's history; null when the store records no job history or cannot
-    /// read a page of histories in one call.
+    /// When the run appended the slot, from its job's history; null when the store records no job history, cannot
+    /// read a page of histories in one call, or no longer keeps the slot's oldest transitions.
     /// </summary>
     public DateTimeOffset? QueuedAt { get; init; }
 
     /// <summary>
-    /// When its first attempt started, from its job's history; null before the first attempt, and when the store
-    /// records no job history or cannot read a page of histories in one call.
+    /// When its first attempt started, from its job's history; null before the first attempt, and when
+    /// <see cref="QueuedAt"/> is null.
     /// </summary>
     public DateTimeOffset? StartedAt { get; init; }
 
@@ -305,10 +305,11 @@ internal static class AgentSlots
         {
             var parent = slot.Payload.Parent is { } id ? byId.GetValueOrDefault(id) : null;
             var rerunOf = slot.Payload.Reruns is [.., var of] ? byId.GetValueOrDefault(of)?.Job.State : null;
-            if (WorkOf(slot, parent, rerunOf, seed, startNode) is { } work)
+            if (WorkOf(slot, parent, rerunOf, seed, startNode) is not { } work)
             {
-                views.Add(View(segment, slot, work, slot.Continued ?? parent?.Output));
+                break;
             }
+            views.Add(View(segment, slot, work, slot.Continued ?? parent?.Output));
         }
         return views;
     }

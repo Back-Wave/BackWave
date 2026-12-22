@@ -119,9 +119,10 @@ public sealed class AgentMonitor
     /// Reads one page of the slots of one segment of a run, in the order the run appended them: each slot's kind,
     /// node, status, timing, and what it committed. A store that reads a page of job histories in one call also fills
     /// when each slot was queued and started, with one more read per page. A slot is listed once something decides
-    /// what it does: a slot whose parent has not ended, or a rerun whose execution has not ended, is left out until
-    /// then, as the run's
-    /// <see cref="AgentRun.Pending"/> list shows it.
+    /// what it does: a slot whose parent has not ended, or a rerun whose execution has not ended, is not listed yet.
+    /// The list ends before the first such slot, also when the run appended slots after it, so a later read that
+    /// starts after the last slot it saw never skips one. A page that ends there has no <see cref="AgentSlotPage.Next"/>:
+    /// read again after its last slot later to see what comes next.
     /// </summary>
     /// <param name="runId">The run.</param>
     /// <param name="query">The segment and the page, or null for the first page of the segment the run goes on in now.</param>
@@ -129,7 +130,7 @@ public sealed class AgentMonitor
     /// <returns>The page, or null when no agent run has this id, or when the store keeps no such segment of the run.</returns>
     /// <exception cref="UnauthorizedAccessException">The <see cref="AgentControlGates.AuthorizeViewRuns"/> gate denied the request, or is not set.</exception>
     /// <exception cref="ArgumentOutOfRangeException"><see cref="AgentSlotQuery.Limit"/> is less than 1.</exception>
-    /// <exception cref="ArgumentException"><see cref="AgentSlotQuery.After"/> names no slot that the segment lists.</exception>
+    /// <exception cref="ArgumentException"><see cref="AgentSlotQuery.After"/> names no slot of the segment.</exception>
     /// <exception cref="InvalidOperationException">This host does not register the run's agent with <c>UseAgents</c>.</exception>
     /// <example>
     /// <code>
@@ -166,7 +167,11 @@ public sealed class AgentMonitor
         if (query.After is { } after)
         {
             from = 1 + views.Select(v => v.ExecutionId).ToList().IndexOf(after);
-            if (from == 0)
+            if (from == 0 && read.Slots.Any(slot => slot.Job.JobId == after))
+            {
+                from = views.Count;
+            }
+            else if (from == 0)
             {
                 throw new ArgumentException($"Segment {segment} of run {runId} lists no slot {after} to read after.", nameof(query));
             }
@@ -174,15 +179,8 @@ public sealed class AgentMonitor
         var slots = views.Skip(from).Take(Math.Min(query.Limit, _store.Bounds.MaxMonitorPageSize)).ToList();
         if (_store is IJobHistoryBatchStore batch)
         {
-            var histories = new Dictionary<Guid, IReadOnlyList<JobTransition>>();
-            foreach (var ids in slots.Select(slot => slot.ExecutionId).Chunk(_store.Bounds.MaxMonitorPageSize))
-            {
-                foreach (var (id, history) in await batch.GetJobHistoriesAsync(ids, cancellationToken).ConfigureAwait(false))
-                {
-                    histories[id] = history;
-                }
-            }
-            slots = [.. slots.Select(slot => histories.GetValueOrDefault(slot.ExecutionId) is [var first, ..] history
+            var histories = await batch.GetJobHistoriesAsync([.. slots.Select(slot => slot.ExecutionId)], cancellationToken).ConfigureAwait(false);
+            slots = [.. slots.Select(slot => histories.GetValueOrDefault(slot.ExecutionId) is [{ Ordinal: 0 } first, ..] history
                 ? slot with { QueuedAt = first.Timestamp, StartedAt = history.FirstOrDefault(t => t.State == JobState.Leased)?.Timestamp }
                 : slot)];
         }

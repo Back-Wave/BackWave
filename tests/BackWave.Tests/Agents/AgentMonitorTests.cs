@@ -324,6 +324,26 @@ public sealed class AgentMonitorTests
     }
 
     [Fact]
+    public async Task TheList_EndsBeforeTheFirstSlotNothingDecidesYet_SoAReadAfterItsLastSlotNeverSkipsOne()
+    {
+        var host = new AgentTestHost(gates: ViewRuns);
+        var runId = await host.Agents.StartAsync<CounterAgent, CountState>(new CountState(1, 3));
+        var root = await host.RunAttemptWithoutOutcomeAsync("w1");
+        var read = (await RunSegments.ReadSegmentAsync(host.Harness.Store, runId, CancellationToken.None))!;
+        var undecided = Assert.Single(read.Slots, s => s.Job.JobId != root.Job.JobId);
+        var later = read.Slots[0] with { Job = read.Slots[0].Job with { JobId = Guid.NewGuid(), Sequence = undecided.Job.Sequence + 1 } };
+
+        var listed = AgentSlots.List(runId, [.. read.Slots, later], read.Seed, nameof(CounterAgent.Count));
+
+        Assert.Equal([root.Job.JobId], listed.Select(slot => slot.ExecutionId));
+        foreach (var after in new[] { root.Job.JobId, undecided.Job.JobId })
+        {
+            var page = (await host.Monitor.ListSlotsAsync(runId, new AgentSlotQuery { After = after }))!;
+            Assert.Equal((0, (Guid?)null), (page.Slots.Count, page.Next));
+        }
+    }
+
+    [Fact]
     public async Task TheStatesOfANodesSlot_AreTheStateTheNodeReceived_AndTheStateItReturned()
     {
         var host = new AgentTestHost(gates: ViewEverything);
