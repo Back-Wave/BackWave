@@ -218,11 +218,13 @@ public sealed partial class SqlServerJobStore : IAgentControlStore
     {
         await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        // One statement, so the epoch and the rows come from one snapshot.
+        // One statement, so the epoch and the rows come from one snapshot. The pool keeps a session's isolation level
+        // from its last user, so READCOMMITTED keeps a session left at READ UNCOMMITTED from reading uncommitted rows.
         await using var command = Cmd(
             $"""
              SELECT e.epoch, {ControlColumns}
-             FROM backwave.agent_control_epoch e LEFT JOIN backwave.agent_controls c ON c.lifted_at IS NULL
+             FROM backwave.agent_control_epoch e WITH (READCOMMITTED)
+             LEFT JOIN backwave.agent_controls c WITH (READCOMMITTED) ON c.lifted_at IS NULL
              WHERE e.id = 1
              """,
             connection);
@@ -245,7 +247,7 @@ public sealed partial class SqlServerJobStore : IAgentControlStore
     {
         await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        await using var command = Cmd("SELECT epoch FROM backwave.agent_control_epoch WHERE id = 1", connection);
+        await using var command = Cmd("SELECT epoch FROM backwave.agent_control_epoch WITH (READCOMMITTED) WHERE id = 1", connection);
         return (long)(await command.ExecuteScalarCountedAsync(cancellationToken).ConfigureAwait(false))!;
     }
 
@@ -322,7 +324,8 @@ public sealed partial class SqlServerJobStore : IAgentControlStore
         SqlConnection connection, SqlTransaction? transaction, Guid controlId, CancellationToken cancellationToken)
     {
         await using var command = Cmd(
-            $"SELECT {ControlColumns} FROM backwave.agent_controls c WHERE c.control_id = @controlId", connection, transaction);
+            $"SELECT {ControlColumns} FROM backwave.agent_controls c WITH (READCOMMITTED) WHERE c.control_id = @controlId",
+            connection, transaction);
         command.Parameters.Add("controlId", SqlDbType.UniqueIdentifier).Value = controlId;
         await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
         return await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false) ? ReadControl(reader, first: 0) : null;
