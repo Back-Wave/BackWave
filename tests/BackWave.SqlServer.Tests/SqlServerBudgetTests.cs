@@ -603,6 +603,71 @@ public sealed class SqlServerBudgetTests
         await closing.CommitAsync();
     }
 
+    // A close's write reads and updates its reservation's lines. Under SERIALIZABLE a plain read or update of them
+    // would lock the key range up to the next reservation's lines, which an open reserve of another budget holds, and
+    // that reserve's holder could then not close the same reservation.
+    [Fact]
+    public async Task ASerializableClose_LocksNoKeyRangePastItsLines_SoTheHolderOfTheNextReservationClosesTheSame()
+    {
+        var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
+        var (closed, other) = (Hard("range-closed", limit: 100), Hard("range-other", limit: 100));
+        var reservation = Reservation(await LeaseSlotAsync(store), 10, closed) with
+        {
+            ReservationId = Guid.Parse("00000000-0000-0000-0000-000000000001"),
+        };
+        Assert.IsType<BudgetReserveResult.Reserved>(await store.ReserveAsync(reservation, T0));
+        var next = Reservation(await LeaseSlotAsync(store), 10, other) with
+        {
+            ReservationId = Guid.Parse("00000000-0000-0000-0000-000000000002"),
+        };
+        await using var holder = await SqlServerTestDatabase.OpenAsync();
+        await using var holding = (SqlTransaction)await holder.BeginTransactionAsync();
+        Assert.IsType<BudgetReserveResult.Reserved>(await store.ReserveAsync(next, T0, holding));
+        await using var closer = await SqlServerTestDatabase.OpenAsync();
+        await using var closing = (SqlTransaction)await closer.BeginTransactionAsync(IsolationLevel.Serializable);
+
+        var settle = Task.Run(async () => await store.SettleAsync(reservation.ReservationId, 4, closing));
+        await SqlServerLockWaits.UntilDoneOrBlockedByAsync(holder, settle);
+        var release = Task.Run(async () => await store.ReleaseAsync(reservation.ReservationId, holding));
+
+        Assert.Equal(BudgetCloseResult.Closed, await settle.WaitAsync(NoWait));
+        await closing.CommitAsync();
+        Assert.Equal(BudgetCloseResult.AlreadyClosed, await release.WaitAsync(NoWait));
+        await holding.CommitAsync();
+        Assert.Equal(4, Assert.Single(await store.GetBudgetsAsync([closed.BudgetKey])).Consumed);
+    }
+
+    // SqlClient's pool keeps a session's isolation level from its previous user, and the budget read runs outside a
+    // transaction. On a session left at READ UNCOMMITTED, a plain read would count the lines of a reserve that has not
+    // committed, and a held run could stay held on them.
+    [Fact]
+    public async Task GetBudgets_OnAPooledSessionLeftAtReadUncommitted_CountsOnlyCommittedReservations()
+    {
+        var setup = await SqlServerTestDatabase.CreateFreshStoreAsync();
+        var budget = Hard("pooled-read", limit: 100);
+        Assert.Equal(BudgetSetResult.Created, await setup.SetBudgetAsync(budget, null, T0));
+        var pooled = new SqlConnectionStringBuilder(SqlServerTestDatabase.ConnectionString)
+        {
+            ApplicationName = $"read-uncommitted-{Guid.NewGuid():N}",
+            MaxPoolSize = 1,
+        }.ConnectionString;
+        var store = new SqlServerJobStore(new SqlServerStoreOptions { ConnectionString = pooled });
+        Assert.Equal(0, Assert.Single(await store.GetBudgetsAsync([budget.BudgetKey])).Reserved);
+        await using (var earlier = new SqlConnection(pooled))
+        {
+            await earlier.OpenAsync();
+            await using var level = new SqlCommand("SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED", earlier);
+            await level.ExecuteNonQueryAsync();
+        }
+        await using var reserving = await SqlServerTestDatabase.OpenAsync();
+        await using var transaction = (SqlTransaction)await reserving.BeginTransactionAsync();
+        Assert.IsType<BudgetReserveResult.Reserved>(
+            await setup.ReserveAsync(Reservation(await LeaseSlotAsync(setup), 40, budget), T0, transaction));
+
+        Assert.Equal(0, Assert.Single(await store.GetBudgetsAsync([budget.BudgetKey])).Reserved);
+        await transaction.RollbackAsync();
+    }
+
     // Two funded reserves on two existing budgets in SERIALIZABLE transactions, each paused before its audit record
     // while the test holds the audit horizon's writer lock. A plain existence check of a reservation or a record would
     // hold a key-range lock on the gap the other one inserts into, and the two inserts would deadlock.
