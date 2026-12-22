@@ -343,10 +343,10 @@ public sealed class AgentOptions
     /// Adds a policy of one effect that decides it only for the runs of this agent. For a run of any other agent it
     /// abstains: it does not run, it does not deny, and it does not cover the effect, so that run's effect is
     /// decided by its own policies and by those of <see cref="GovernanceBuilder.Policy{TEffect}"/>, which decide for
-    /// every agent. A child run that this agent starts is a run of the child's agent, so this policy abstains for
-    /// it too. Otherwise it acts as a policy of <see cref="GovernanceBuilder.Policy{TEffect}"/> does: it must be
-    /// pure, one allowing policy with nothing denying allows the effect for this agent, and any policy that denies
-    /// or throws denies it. The effect and its handler, and the constraints of every effect, are registered in
+    /// every agent. A child run is decided by the policies of its own agent, not of the run that started it, so
+    /// this policy decides a child run only when the child is a run of this agent too. Otherwise it acts as a
+    /// policy of <see cref="GovernanceBuilder.Policy{TEffect}"/> does: it must be pure, one allowing policy with
+    /// nothing denying allows the effect for this agent, and any policy that denies or throws denies it. The effect and its handler, and the constraints of every effect, are registered in
     /// <see cref="AgentsBuilder.UseGovernance"/>.
     /// </summary>
     /// <typeparam name="TEffect">
