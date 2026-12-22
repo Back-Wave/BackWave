@@ -5,14 +5,14 @@ using BackWave.Storage;
 
 namespace BackWave.Sample.Api;
 
-/// <summary>Registers the sample's two agents, the refund effect and its policy, and the operator controls.</summary>
+/// <summary>Registers the sample's agents, the refund effect and its policy, and the operator controls.</summary>
 internal static class SampleAgents
 {
     /// <summary>The queue the agents run on, which the sample's "agents" Worker Group serves.</summary>
     public const string Queue = "agents";
 
     public static string OffReason(StoreKind store)
-        => $"Agents are off on the {store} store: the Agents prerelease runs on In-Memory and Postgres only.";
+        => $"Agents are off on the {store} store: the sample turns Agents on only for In-Memory, Postgres, and SQLite.";
 
     public static IServiceCollection AddSampleAgents(this IServiceCollection services)
     {
@@ -29,6 +29,7 @@ internal static class SampleAgents
                 .Add<OrderFollowUpAgent>(o => o
                     .Json(SampleAgentsJson.Default)
                     .Budget(RefundPolicy.Unit, BudgetMode.Hard, RefundPolicy.RunBudgetCents))
+                .Add<SupportIntakeAgent>(o => o.Json(SampleAgentsJson.Default))
                 .UseGovernance(governance => governance
                     .Effect<IssueRefund, RefundReceipt, RefundHandler>()
                     .Policy<IssueRefund>(RefundPolicy.Name, RefundPolicy.Decide)
@@ -58,4 +59,5 @@ internal static class SampleAgents
 [JsonSerializable(typeof(FollowUpState))]
 [JsonSerializable(typeof(IssueRefund))]
 [JsonSerializable(typeof(RefundReceipt))]
+[JsonSerializable(typeof(SupportTicket))]
 internal sealed partial class SampleAgentsJson : JsonSerializerContext;

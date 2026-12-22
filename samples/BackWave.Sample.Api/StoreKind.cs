@@ -199,7 +199,7 @@ internal abstract class StoreKind
     /// </summary>
     private abstract class SqliteStore : RelationalStore
     {
-        public override bool SupportsAgents => false;
+        public override bool SupportsAgents => true;
 
         /// <summary>Where the BackWave <c>backwave_*</c> tables live.</summary>
         protected abstract string BackWaveDataSource(IConfiguration configuration);

@@ -135,9 +135,9 @@ builder.Services.AddBackWave(backwave =>
 // warning and everything runs in full. Set it (e.g. BackWave__ProLicense=<key>) to run licensed.
 builder.Services.AddBackWavePro(builder.Configuration["BackWave:ProLicense"]);
 
-// BackWave Agents (Pro): a research agent with a scripted search and a non-AI order follow-up whose refund
-// waits for an approval. The Agents prerelease runs on In-Memory and Postgres only, and UseAgents refuses
-// to start on a store without the Agents capabilities, so the other stores skip it.
+// BackWave Agents (Pro): a research agent with a scripted search, a non-AI order follow-up whose refund
+// waits for an approval, and a support-intake agent written as a graph. The sample turns Agents on only for
+// the stores whose SupportsAgents is true.
 if (store.SupportsAgents)
 {
     builder.Services.AddSampleAgents();
@@ -752,7 +752,6 @@ monitor.MapGet("/facet", async (BackWaveMonitor m, string key = "") =>
     .WithSummary("Facet jobs by one tag dimension: ?key=tenant for per-tenant counts (or amount-band), or ?key= (empty) to facet Labels.");
 
 // ── Agents (Pro) ─────────────────────────────────────────────────────────────
-// Start both agents, answer them, apply and lift each control, and read the audit trail (AgentEndpoints.cs).
 // On a store without Agents, every /agents route answers 409 with the reason.
 app.MapAgents(store, actor);
 

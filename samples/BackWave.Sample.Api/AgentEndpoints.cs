@@ -6,7 +6,7 @@ using BackWave.Storage;
 namespace BackWave.Sample.Api;
 
 /// <summary>
-/// The /agents endpoints: start both agents, answer them, apply and lift each control, and read the audit trail.
+/// The /agents endpoints: start each sample agent, answer it, apply and lift each control, and read the audit trail.
 /// SAMPLE ONLY: who starts a run (<c>principal</c>), who answers it (<c>approver</c>, <c>by</c>), and the operator
 /// actor come from the request or the config. A real host takes each of them from the signed-in user.
 /// </summary>
@@ -56,6 +56,11 @@ internal static class AgentEndpoints
             Started(await client.StartAsync<OrderFollowUpAgent, FollowUpState>(
                 new FollowUpState(orderId, amount, Outcome: null), StartOptions(tenant, principal))))
             .WithSummary($"Start the order follow-up agent. A refund over {RefundPolicy.AutoApproveLimit} waits for POST /agents/runs/{{runId}}/approve.");
+
+        agents.MapPost("/support-intake", async (IAgentClient client, string text = "the checkout page is down", string ticketId = "T-1001", string tenant = "acme", string principal = "carol") =>
+            Started(await client.StartAsync<SupportIntakeAgent, SupportTicket>(
+                new SupportTicket(ticketId, text, TicketSeverity.Question, Log: []), StartOptions(tenant, principal))))
+            .WithSummary("Start the support-intake graph agent. Text with \"down\" or \"outage\" pages on-call, \"free money\" fails as spam, and anything else gets a drafted reply.");
 
         agents.MapGet("/runs/{runId:guid}", async (IAgentClient client, Guid runId) =>
             await client.GetRunAsync(runId) is { } run ? Results.Json(run, Json) : Results.NotFound())
