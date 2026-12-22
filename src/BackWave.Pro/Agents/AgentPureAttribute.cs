@@ -7,10 +7,24 @@ namespace BackWave.Pro.Agents;
 /// trusts the mark without reading the method's body.
 /// </summary>
 /// <remarks>
+/// <para>
 /// Use it on a method in a compiled library that a route calls, or on a method whose body the analyzer cannot
 /// check, such as one that calls a compiled helper that it knows nothing about. The analyzer does not verify
 /// the claim, so a reviewer must. A method marked by mistake makes a rerun from a checkpoint route
 /// differently from the first run.
+/// </para>
+/// <para>
+/// Put the mark on the member that the route calls, or on a method that the route reaches through other
+/// calls. For a property, mark its getter: <c>public bool Ready { [AgentPure] get =&gt; ...; }</c>, also on a
+/// static auto-property. The analyzer trusts the mark before it applies its lists, so a marked
+/// <c>GetHashCode</c> override is trusted too. A mark on a virtual, abstract, or interface member trusts every
+/// override and implementation of it, whichever type the call names. A mark on one override or implementation
+/// trusts only that one and the overrides of it, and the analyzer still reads each other override and
+/// implementation in the project.
+/// A call through an unmarked member that a compiled library declares is not trusted, even when the project's
+/// implementation of it is marked, because the library can have implementations that the analyzer cannot
+/// see; call it from a method marked <see cref="AgentPureAttribute"/> instead.
+/// </para>
 /// </remarks>
 /// <example>
 /// <code>
@@ -20,7 +34,8 @@ namespace BackWave.Pro.Agents;
 ///     [AgentPure]
 ///     public static bool LooksLikeOrderId(string text) =&gt; OrderId.IsMatch(text);
 ///
-///     private static readonly Regex OrderId = new("^ord-[0-9]+$");
+///     // Without a timeout argument, Regex reads its default match timeout from the AppContext.
+///     private static readonly Regex OrderId = new("^ord-[0-9]+$", RegexOptions.None, Regex.InfiniteMatchTimeout);
 /// }
 ///
 /// branch.When(s =&gt; Scoring.LooksLikeOrderId(s.Reference));   // OK: the analyzer trusts [AgentPure]

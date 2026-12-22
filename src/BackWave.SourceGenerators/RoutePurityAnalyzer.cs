@@ -65,10 +65,29 @@ internal sealed record RouteFinding(
         messageArgs: [Via.IsEmpty ? "" : " through " + string.Join(" > ", Via), .. Args]);
 }
 
-internal sealed record RouteFrame(IMethodSymbol? Root, bool IsClosure, bool OwnsThis, int Depth, ImmutableStack<ISymbol> Stack, BodyWalk Walk)
+/// <summary>The parameters of a called method whose arguments are objects that the route made.</summary>
+internal readonly record struct OwnedParameters(int Ordinals)
+{
+    // One bit per ordinal; a parameter past the last bit is never owned.
+    private const int Count = 31;
+
+    public static readonly OwnedParameters None = new(0);
+
+    public OwnedParameters With(IParameterSymbol parameter) =>
+        parameter.Ordinal < Count ? new(Ordinals | (1 << parameter.Ordinal)) : this;
+
+    public bool Contains(IParameterSymbol parameter) => parameter.Ordinal < Count && (Ordinals & (1 << parameter.Ordinal)) != 0;
+}
+
+internal sealed record RouteFrame(
+    IMethodSymbol? Root, bool IsClosure, bool OwnsThis, int Depth, ImmutableStack<ISymbol> Stack, BodyWalk Walk,
+    OwnedParameters OwnedParameters = default)
 {
     public static RouteFrame ForRoute(IMethodSymbol? root) =>
         new(root, IsClosure: true, OwnsThis: false, Depth: 0, ImmutableStack<ISymbol>.Empty, new BodyWalk());
+
+    public bool OwnsArgumentOf(IParameterSymbol parameter) =>
+        OwnedParameters.Contains(parameter) && SymbolEqualityComparer.Default.Equals(parameter.ContainingSymbol, Root);
 
     public bool Owns(ISymbol local)
     {
@@ -99,7 +118,8 @@ internal sealed class RouteChecker
     private const string CaptureFix = "Write the value into the state in a node, then read it here";
     private const string StaticFix = "Make it a const or a static readonly field of an immutable type, or write the value into the state in a node";
     private const string CompiledFix = "Call it in a node and store the result in the state, or call it from a method marked [AgentPure] if it is pure";
-    private const string StaticConstructorFix = "Give it an initializer where it is declared, because the analyzer does not read a static constructor";
+    private const string CompiledTypeFix = "Read it from a method marked [AgentPure] if its type is immutable, because the analyzer cannot see the private fields of a compiled type, or write the value into the state in a node";
+    private const string StaticConstructorFix = "Set it only in an initializer where it is declared, because the analyzer does not read a static constructor";
     private const string DepthFix = "Mark a method on the path [AgentPure] if it is pure, or call it in a node and store the result in the state";
 
     private static readonly SymbolDisplayFormat Short = new(
@@ -123,7 +143,13 @@ internal sealed class RouteChecker
 
     private readonly ConcurrentDictionary<IAssemblySymbol, bool> canDeclareRoutes = new(SymbolEqualityComparer.Default);
 
-    private readonly ConcurrentDictionary<(ISymbol Member, int Depth), ImmutableArray<RouteFinding>> findingsByBody = new(BodyKeyComparer.Instance);
+    private readonly ConcurrentDictionary<(ISymbol Member, int Depth, bool OwnsThis, OwnedParameters Owned), ImmutableArray<RouteFinding>> findingsByBody = new(BodyKeyComparer.Instance);
+
+    private readonly ConcurrentDictionary<IMethodSymbol, bool> markedPure = new(SymbolEqualityComparer.Default);
+
+    private readonly ConcurrentDictionary<ILocalSymbol, bool> assignedAfterDeclaration = new(SymbolEqualityComparer.Default);
+
+    private readonly ConcurrentDictionary<IFieldSymbol, bool> holdsOnlyItsNewInitializer = new(SymbolEqualityComparer.Default);
 
     public void AnalyzeCall(OperationAnalysisContext context)
     {
@@ -165,13 +191,26 @@ internal sealed class RouteChecker
         {
             root = root.Parent;
         }
-        return root.Descendants().Any(operation => operation switch
+        return root.Descendants().Any(operation => operation is IParameterReferenceOperation reference
+            && SymbolEqualityComparer.Default.Equals(reference.Parameter, parameter)
+            && IsWriteTarget(reference));
+    }
+
+    private static bool IsWriteTarget(IOperation reference)
+    {
+        var target = reference;
+        while (target.Parent is ITupleOperation tuple)
         {
-            IAssignmentOperation { Target: IParameterReferenceOperation target } => SymbolEqualityComparer.Default.Equals(target.Parameter, parameter),
-            IArgumentOperation { Parameter.RefKind: RefKind.Ref or RefKind.Out, Value: IParameterReferenceOperation passed } =>
-                SymbolEqualityComparer.Default.Equals(passed.Parameter, parameter),
+            target = tuple;
+        }
+        return target.Parent switch
+        {
+            IAssignmentOperation assignment => assignment.Target == target || assignment is ISimpleAssignmentOperation { IsRef: true },
+            IIncrementOrDecrementOperation increment => increment.Target == target,
+            IArgumentOperation { Parameter.RefKind: RefKind.Ref or RefKind.Out } => true,
+            IVariableInitializerOperation { Parent: IVariableDeclaratorOperation { Symbol.IsRef: true } } => true,
             _ => false,
-        });
+        };
     }
 
     private static bool HasDelegateParameter(IMethodSymbol method)
@@ -213,8 +252,7 @@ internal sealed class RouteChecker
                 break;
             case ILiteralOperation or IDefaultValueOperation when value.ConstantValue is { HasValue: true, Value: null }:
                 break;
-            case IParameterReferenceOperation { Parameter: var parameter } when IsRoute(parameter) && !IsReassigned(value, parameter):
-                // A wrapper that passes on its own route parameter: the analyzer checks the wrapper's callers.
+            case IParameterReferenceOperation passed when IsCheckedAtTheCaller(passed):
                 break;
             default:
                 findings.Add(RouteFinding.At(
@@ -227,7 +265,7 @@ internal sealed class RouteChecker
 
     private bool Walk(IOperation operation, RouteFrame frame, List<RouteFinding> findings)
     {
-        if (operation is ILocalFunctionOperation)
+        if (operation is ILocalFunctionOperation || operation.ConstantValue.HasValue)
         {
             return false;
         }
@@ -249,7 +287,7 @@ internal sealed class RouteChecker
             case ILocalReferenceOperation { Local: var local } when !local.IsConst && !frame.Owns(local):
                 return Add(findings, RouteFinding.At(AgentDiagnostics.RouteCaptures, operation, local.Name, CaptureFix));
 
-            case IParameterReferenceOperation { Parameter: var parameter } when !frame.Owns(parameter):
+            case IParameterReferenceOperation { Parameter: var parameter } reference when !frame.Owns(parameter) && !IsCheckedAtTheCaller(reference):
                 return Add(findings, RouteFinding.At(AgentDiagnostics.RouteCaptures, operation, parameter.Name, CaptureFix));
 
             case IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance } when frame.IsClosure:
@@ -314,49 +352,72 @@ internal sealed class RouteChecker
 
     private bool CheckField(IFieldReferenceOperation reference, RouteFrame frame, List<RouteFinding> findings)
     {
-        var field = reference.Field.OriginalDefinition;
-        if (CheckTables(RouteApis.Classify(field), field, reference, findings) is { } broke)
-        {
-            return broke;
-        }
-        if (!field.IsStatic || field.IsConst)
+        var definition = reference.Field.OriginalDefinition;
+        if (definition.IsConst)
         {
             return false;
         }
-        if (!field.IsReadOnly || !RouteApis.IsImmutable(field.Type))
+        if (CheckTables(RouteApis.Classify(definition), definition, reference, findings) is { } broke)
         {
-            return Add(findings, RouteFinding.At(AgentDiagnostics.RouteCaptures, reference, Label(field), StaticFix));
+            return broke;
         }
-        return InSource(field) && CheckInitializer(field, Initializer(field), reference, frame, findings);
+        if (!definition.IsStatic || (definition.IsReadOnly && RouteApis.IsImmutableCollection(definition.ContainingType)))
+        {
+            return false;
+        }
+        if (!definition.IsReadOnly || !RouteApis.IsImmutable(reference.Field.Type, compilation.Assembly))
+        {
+            return Add(findings, RouteFinding.At(
+                AgentDiagnostics.RouteCaptures, reference, Label(definition),
+                definition.IsReadOnly && HidesItsState(reference.Field.Type) ? CompiledTypeFix : StaticFix));
+        }
+        return InSource(definition) && CheckInitializer(definition, Initializer(definition), reference, frame, findings);
     }
 
     private bool CheckProperty(IPropertyReferenceOperation reference, RouteFrame frame, List<RouteFinding> findings)
     {
-        var property = reference.Property.OriginalDefinition;
-        if (CheckTables(RouteApis.Classify(property), property, reference, findings) is { } broke)
-        {
-            return broke;
-        }
-        if (!InSource(property) || property.ContainingType.IsAnonymousType)
+        var definition = reference.Property.OriginalDefinition;
+        definition = definition.PartialImplementationPart ?? definition;
+        var writes = reference.Parent is ISimpleAssignmentOperation assignment && assignment.Target == reference;
+        if (!writes && definition.GetMethod is { } getter && IsMarkedPure(getter))
         {
             return false;
         }
-        if (property.IsStatic && IsAutoProperty(property))
+        if (CheckTables(RouteApis.Classify(definition), definition, reference, findings) is { } broke)
         {
-            if (property.SetMethod is not null || !RouteApis.IsImmutable(property.Type))
-            {
-                return Add(findings, RouteFinding.At(AgentDiagnostics.RouteCaptures, reference, Label(property), StaticFix));
-            }
-            return CheckInitializer(property, Initializer(property), reference, frame, findings);
+            return broke;
         }
-        var accessor = reference.Parent is ISimpleAssignmentOperation assignment && assignment.Target == reference
-            ? (IsBuilding(reference.Instance, frame) ? property.SetMethod : null)
-            : property.GetMethod;
+        if (!InSource(definition) || definition.ContainingType.IsAnonymousType)
+        {
+            return false;
+        }
+        if (definition.IsStatic && IsAutoProperty(definition))
+        {
+            if (definition.SetMethod is not null || !RouteApis.IsImmutable(reference.Property.Type, compilation.Assembly))
+            {
+                return Add(findings, RouteFinding.At(
+                    AgentDiagnostics.RouteCaptures, reference, Label(definition),
+                    definition.SetMethod is null && HidesItsState(reference.Property.Type) ? CompiledTypeFix : StaticFix));
+            }
+            return CheckInitializer(definition, Initializer(definition), reference, frame, findings);
+        }
+        var accessor = writes
+            ? (Owned(reference.Instance, frame) || WritesACopy(reference, frame) ? definition.SetMethod : null)
+            : definition.GetMethod;
         return accessor is not null && CheckCall(accessor, reference, frame, findings);
     }
 
+    private bool HidesItsState(ITypeSymbol type) => RouteApis.HidesItsState(type, compilation.Assembly);
+
+    private static bool WritesACopy(IPropertyReferenceOperation reference, RouteFrame frame) =>
+        !reference.Property.ReturnsByRef && reference.Instance is { } instance && HoldsACopy(instance, frame);
+
     private bool CheckWrite(IOperation operation, RouteFrame frame, List<RouteFinding> findings)
     {
+        if (operation is ISimpleAssignmentOperation { IsRef: true })
+        {
+            return false;
+        }
         var target = operation is IAssignmentOperation assignment
             ? assignment.Target
             : ((IIncrementOrDecrementOperation)operation).Target;
@@ -378,27 +439,58 @@ internal sealed class RouteChecker
     }
 
     /// <returns>What a write to <paramref name="target"/> changes, or null when it changes only the route's own locals or a new object.</returns>
-    private static string? Written(IOperation target, RouteFrame frame) => target switch
+    private string? Written(IOperation target, RouteFrame frame) => OutermostStorage(target) switch
     {
-        IMemberReferenceOperation member when !IsBuilding(member.Instance, frame) => Label(member.Member),
-        IArrayElementReferenceOperation => "an array element",
+        ILocalReferenceOperation { Local: { IsRef: true } local } => local.Name,
+        IFieldReferenceOperation { Instance: { } instance } when HoldsACopy(instance, frame) => null,
+        IPropertyReferenceOperation reference when WritesACopy(reference, frame) => null,
+        IMemberReferenceOperation member when !Owned(member.Instance, frame) => Label(member.Member),
+        IArrayElementReferenceOperation element when !Owned(element.ArrayReference, frame) => "an array element",
         IInlineArrayAccessOperation => "an inline array element",
-        IDynamicMemberReferenceOperation or IDynamicIndexerAccessOperation => target.Syntax.ToString(),
-        IImplicitIndexerReferenceOperation { IndexerSymbol: var indexer } => Label(indexer),
+        IDynamicMemberReferenceOperation dynamicMember => dynamicMember.Syntax.ToString(),
+        IDynamicIndexerAccessOperation dynamicIndexer => dynamicIndexer.Syntax.ToString(),
+        IImplicitIndexerReferenceOperation { Instance: var instance, IndexerSymbol: var indexer } when !Owned(instance, frame) => Label(indexer),
         _ => null,
     };
+
+    /// <summary>The storage that a write to <paramref name="target"/> changes: a field of a struct is part of the field or array element that holds the struct.</summary>
+    private static IOperation OutermostStorage(IOperation target)
+    {
+        while (target is IFieldReferenceOperation { Instance: IFieldReferenceOperation or IArrayElementReferenceOperation } nested
+            && nested.Instance.Type?.IsValueType == true)
+        {
+            target = nested.Instance;
+        }
+        return target;
+    }
 
     private bool CheckCall(IMethodSymbol method, IOperation site, RouteFrame frame, List<RouteFinding> findings)
     {
         var definition = method.ReducedFrom ?? method.OriginalDefinition;
         definition = definition.PartialImplementationPart ?? definition;
+        if (IsMarkedPure(definition))
+        {
+            return false;
+        }
         var api = RouteApis.Classify(definition);
+        if (site is IInvocationOperation or IMethodReferenceOperation
+            && (api.Kind == RouteApiKind.Mutates || (api.Kind == RouteApiKind.Pure && !InSource(definition))))
+        {
+            var written = WrittenBy(site, definition, api.Kind);
+            if ((api.Kind == RouteApiKind.Mutates && written.IsEmpty) || written.LaterArgument || written.Objects.Any(each => !Owned(each, frame)))
+            {
+                return Add(findings, RouteFinding.At(AgentDiagnostics.RouteWrites, site, Label(definition)));
+            }
+            if (api.Kind == RouteApiKind.Mutates)
+            {
+                return false;
+            }
+        }
         if (CheckTables(api, definition, site, findings) is { } broke)
         {
             return broke;
         }
-        if (pureAttribute is not null
-            && definition.GetAttributes().Any(a => SymbolEqualityComparer.Default.Equals(a.AttributeClass, pureAttribute)))
+        if (IsCompilerWritten(definition))
         {
             return false;
         }
@@ -417,11 +509,6 @@ internal sealed class RouteChecker
             frame.Walk.DependsOnCallPath = true;
             return false;
         }
-        if (definition.ContainingType?.IsAnonymousType == true
-            || (definition.IsImplicitlyDeclared && definition.MethodKind != MethodKind.Constructor))
-        {
-            return false;
-        }
         var targets = DispatchesVirtually(site) ? Dispatch(definition) : [definition];
         if (targets.IsEmpty)
         {
@@ -438,6 +525,10 @@ internal sealed class RouteChecker
 
     private bool CheckBody(IMethodSymbol method, IOperation site, RouteFrame frame, List<RouteFinding> findings)
     {
+        if (IsMarkedPure(method) || IsCompilerWritten(method))
+        {
+            return false;
+        }
         if (frame.Stack.Any(walking => SymbolEqualityComparer.Default.Equals(walking, method)))
         {
             frame.Walk.DependsOnCallPath = true;
@@ -459,9 +550,16 @@ internal sealed class RouteChecker
             return Add(findings, RouteFinding.At(
                 AgentDiagnostics.RouteCallsUnknown, site, Label(method), "is more than four calls deep", DepthFix));
         }
+        var receiver = site switch
+        {
+            IInvocationOperation invocation => invocation.Instance,
+            IMethodReferenceOperation reference => reference.Instance,
+            _ => null,
+        };
+        var callee = CalleeFrame(method, frame, receiver is not null && Owned(receiver, frame), OwnedArguments(site, frame));
         var found = method.MethodKind == MethodKind.LocalFunction
-            ? WalkAll(body, CalleeFrame(method, frame), frame).Findings
-            : Cached(method, frame, () => WalkAll(body, CalleeFrame(method, frame), frame));
+            ? WalkAll(body, callee, frame).Findings
+            : Cached(method, callee, () => WalkAll(body, callee, frame));
         return Through(found, Label(method), site, findings);
     }
 
@@ -494,8 +592,7 @@ internal sealed class RouteChecker
             {
                 continue;
             }
-            // A record's compiler-written override has no body to read, and is pure.
-            if (!next.IsAbstract && !next.IsImplicitlyDeclared)
+            if (!next.IsAbstract)
             {
                 targets.Add(next);
             }
@@ -525,7 +622,7 @@ internal sealed class RouteChecker
                 foreach (var member in contract.GetMembers().OfType<IMethodSymbol>())
                 {
                     if (type.FindImplementationForInterfaceMember(member) is IMethodSymbol implementation
-                        && InSource(implementation))
+                        && SymbolEqualityComparer.Default.Equals(implementation.ContainingAssembly, compilation.Assembly))
                     {
                         pairs.Add((member.OriginalDefinition, implementation.OriginalDefinition));
                     }
@@ -553,9 +650,9 @@ internal sealed class RouteChecker
         }
     }
 
-    private ImmutableArray<RouteFinding> Cached(ISymbol member, RouteFrame caller, System.Func<(ImmutableArray<RouteFinding> Findings, bool Complete)> walk)
+    private ImmutableArray<RouteFinding> Cached(ISymbol member, RouteFrame callee, System.Func<(ImmutableArray<RouteFinding> Findings, bool Complete)> walk)
     {
-        var key = (member, caller.Depth + 1);
+        var key = (member, callee.Depth, callee.OwnsThis, callee.OwnedParameters);
         if (findingsByBody.TryGetValue(key, out var cached))
         {
             return cached;
@@ -575,7 +672,28 @@ internal sealed class RouteChecker
         return !found.IsEmpty;
     }
 
-    private static RouteFrame CalleeFrame(IMethodSymbol callee, RouteFrame caller)
+    private OwnedParameters OwnedArguments(IOperation site, RouteFrame frame)
+    {
+        var arguments = site switch
+        {
+            IInvocationOperation invocation => invocation.Arguments,
+            IObjectCreationOperation creation => creation.Arguments,
+            _ => ImmutableArray<IArgumentOperation>.Empty,
+        };
+        var owned = OwnedParameters.None;
+        foreach (var argument in arguments)
+        {
+            if (argument.Parameter is { RefKind: RefKind.None } parameter
+                && (!parameter.Type.IsValueType || RouteApis.IsBuffer(parameter.Type))
+                && Owned(argument.Value, frame))
+            {
+                owned = owned.With(parameter);
+            }
+        }
+        return owned;
+    }
+
+    private static RouteFrame CalleeFrame(IMethodSymbol callee, RouteFrame caller, bool ownsReceiver, OwnedParameters ownedParameters)
     {
         var stack = caller.Stack.Push(callee);
         var depth = caller.Depth + 1;
@@ -588,8 +706,8 @@ internal sealed class RouteChecker
         {
             return new RouteFrame(callee, IsClosure: true, OwnsThis: false, depth, stack, walk);
         }
-        var builds = callee.MethodKind is MethodKind.Constructor or MethodKind.PropertySet;
-        return new RouteFrame(callee, IsClosure: false, OwnsThis: builds, depth, stack, walk);
+        var builds = ownsReceiver || callee.MethodKind is MethodKind.Constructor or MethodKind.PropertySet;
+        return new RouteFrame(callee, IsClosure: false, OwnsThis: builds, depth, stack, walk, ownedParameters);
     }
 
     private (ImmutableArray<RouteFinding> Findings, bool Complete) WalkAll(ImmutableArray<IOperation> body, RouteFrame frame, RouteFrame caller)
@@ -608,7 +726,7 @@ internal sealed class RouteChecker
 
     private bool CheckInitializer(ISymbol member, IOperation? initializer, IOperation site, RouteFrame frame, List<RouteFinding> findings)
     {
-        if (initializer is null)
+        if (initializer is null || IsSetInAStaticConstructor(member))
         {
             return Add(findings, RouteFinding.At(AgentDiagnostics.RouteCaptures, site, Label(member), StaticConstructorFix));
         }
@@ -618,10 +736,8 @@ internal sealed class RouteChecker
             return Add(findings, RouteFinding.At(
                 AgentDiagnostics.RouteCallsUnknown, site, Label(member), "is more than four calls deep", DepthFix));
         }
-        var found = Cached(member, frame, () => WalkAll(
-            [initializer],
-            new RouteFrame(null, IsClosure: false, OwnsThis: false, frame.Depth + 1, frame.Stack, new BodyWalk()),
-            frame));
+        var initializing = new RouteFrame(null, IsClosure: false, OwnsThis: false, frame.Depth + 1, frame.Stack, new BodyWalk());
+        var found = Cached(member, initializing, () => WalkAll([initializer], initializing, frame));
         return Through(found, Label(member), site, findings);
     }
 
@@ -699,7 +815,8 @@ internal sealed class RouteChecker
         && (!symbol.DeclaringSyntaxReferences.IsEmpty || symbol is IMethodSymbol { MethodKind: MethodKind.Constructor });
 
     private static bool IsAutoProperty(IPropertySymbol property) =>
-        property.DeclaringSyntaxReferences.All(r => r.GetSyntax() is PropertyDeclarationSyntax
+        property.ContainingType.GetMembers().OfType<IFieldSymbol>().Any(f => SymbolEqualityComparer.Default.Equals(f.AssociatedSymbol, property))
+        && property.DeclaringSyntaxReferences.All(r => r.GetSyntax() is PropertyDeclarationSyntax
         {
             ExpressionBody: null,
             AccessorList: { } accessors,
@@ -707,6 +824,165 @@ internal sealed class RouteChecker
 
     private static bool IsAccessor(IMethodSymbol method) =>
         method.MethodKind is MethodKind.PropertyGet or MethodKind.PropertySet;
+
+    private bool IsMarkedPure(IMethodSymbol method) =>
+        pureAttribute is not null && markedPure.GetOrAdd(method, m => MembersThatItImplements(m).Any(member =>
+            member.GetAttributes().Any(a => SymbolEqualityComparer.Default.Equals(a.AttributeClass, pureAttribute))));
+
+    private static IEnumerable<IMethodSymbol> MembersThatItImplements(IMethodSymbol method)
+    {
+        for (var self = method.OriginalDefinition; self is not null; self = self.OverriddenMethod?.OriginalDefinition)
+        {
+            yield return self;
+            foreach (var member in self.ExplicitInterfaceImplementations)
+            {
+                yield return member;
+            }
+            var type = self.ContainingType;
+            foreach (var contract in type.AllInterfaces)
+            {
+                foreach (var member in contract.GetMembers(self.Name).OfType<IMethodSymbol>())
+                {
+                    if (SymbolEqualityComparer.Default.Equals(type.FindImplementationForInterfaceMember(member)?.OriginalDefinition, self))
+                    {
+                        yield return member;
+                    }
+                }
+            }
+        }
+    }
+
+    private static bool IsCompilerWritten(IMethodSymbol method) =>
+        method.ContainingType?.IsAnonymousType == true
+        || (method.IsImplicitlyDeclared && method.MethodKind != MethodKind.Constructor);
+
+    private bool IsCheckedAtTheCaller(IParameterReferenceOperation reference) =>
+        IsRoute(reference.Parameter) && !IsReassigned(reference, reference.Parameter);
+
+    private bool IsSetInAStaticConstructor(ISymbol member) => IsWrittenIn(member.ContainingType.StaticConstructors, member);
+
+    private bool IsWrittenIn(IEnumerable<IMethodSymbol> methods, ISymbol member) =>
+        methods.Any(method => Body(method).Any(body => body.Descendants().Any(operation => operation is IMemberReferenceOperation reference
+            && SymbolEqualityComparer.Default.Equals(reference.Member.OriginalDefinition, member)
+            && IsWriteTarget(reference))));
+
+    private bool HoldsOnlyItsNewInitializer(IFieldSymbol field) => holdsOnlyItsNewInitializer.GetOrAdd(field, f =>
+        InSource(f)
+        && Initializer(f) is ISymbolInitializerOperation { Value: var value }
+        && IsNew(value, new RouteFrame(null, IsClosure: false, OwnsThis: false, 0, ImmutableStack<ISymbol>.Empty, new BodyWalk()))
+        && !IsWrittenIn(
+            f.ContainingType.InstanceConstructors.Concat(f.ContainingType.GetMembers().OfType<IPropertySymbol>()
+                .Select(p => p.SetMethod).OfType<IMethodSymbol>().Where(setter => setter.IsInitOnly)),
+            f));
+
+    /// <param name="Objects">The receiver and arguments that the call writes.</param>
+    /// <param name="LaterArgument">Whether a method group writes an argument that its caller passes later, out of the route's sight.</param>
+    private readonly record struct CallWrites(ImmutableArray<IOperation> Objects, bool LaterArgument)
+    {
+        public bool IsEmpty => Objects.IsEmpty && !LaterArgument;
+    }
+
+    private static CallWrites WrittenBy(IOperation site, IMethodSymbol definition, RouteApiKind kind)
+    {
+        var written = ImmutableArray.CreateBuilder<IOperation>();
+        var instance = site switch
+        {
+            IInvocationOperation invocation => invocation.Instance,
+            IMethodReferenceOperation reference => reference.Instance,
+            _ => null,
+        };
+        if (instance is not null && RouteApis.WritesItsReceiver(definition, kind))
+        {
+            written.Add(instance);
+        }
+        if (site is not IInvocationOperation call)
+        {
+            return new(written.ToImmutable(), definition.Parameters.Any(p => RouteApis.WritesTo(definition, p, kind)));
+        }
+        foreach (var argument in call.Arguments)
+        {
+            if (argument.Parameter is { } parameter && RouteApis.WritesTo(definition, parameter, kind))
+            {
+                written.Add(argument.Value);
+            }
+        }
+        return new(written.ToImmutable(), LaterArgument: false);
+    }
+
+    private bool Owned(IOperation? receiver, RouteFrame frame) => IsBuilding(receiver, frame) || IsNew(receiver, frame);
+
+    private bool IsNew(IOperation? operation, RouteFrame frame)
+    {
+        while (operation is IConversionOperation conversion
+            && (conversion.OperatorMethod is null || RouteApis.IsViewConversion(conversion.OperatorMethod)))
+        {
+            operation = conversion.Operand;
+        }
+        return operation switch
+        {
+            IObjectCreationOperation creation => creation.Arguments.IsEmpty || RouteApis.CopiesItsArguments(creation.Type) || IsBuiltOnlyByThisProject(creation),
+            IArrayCreationOperation or ICollectionExpressionOperation or IAnonymousObjectCreationOperation => true,
+            { Syntax: StackAllocArrayCreationExpressionSyntax or ImplicitStackAllocArrayCreationExpressionSyntax } => true,
+            IInvocationOperation invocation => RouteApis.MakesNewCollection(invocation.TargetMethod)
+                || (invocation.TargetMethod.ReturnType is IArrayTypeSymbol && !InSource(invocation.TargetMethod)
+                    && RouteApis.Classify(invocation.TargetMethod).Kind == RouteApiKind.Pure)
+                || (RouteApis.ReturnsItsReceiver(invocation.TargetMethod) && IsNew(invocation.Instance, frame))
+                || (RouteApis.ViewedBuffer(invocation) is { } viewed && IsNew(viewed, frame)),
+            ILocalReferenceOperation { Local: var local } reference => frame.Owns(local) && HoldsOnlyANewObject(local, reference, frame),
+            IParameterReferenceOperation { Parameter: var parameter } reference => frame.OwnsArgumentOf(parameter) && !IsReassigned(reference, parameter),
+            IFieldReferenceOperation { Field: { IsReadOnly: true, IsStatic: false } field, Instance: { } instance } =>
+                Owned(instance, frame) && HoldsOnlyItsNewInitializer(field.OriginalDefinition),
+            _ => false,
+        };
+    }
+
+    private bool IsBuiltOnlyByThisProject(IObjectCreationOperation creation)
+    {
+        if (creation.Constructor is not { } constructor || !InSource(constructor.OriginalDefinition))
+        {
+            return false;
+        }
+        for (var type = constructor.ContainingType.BaseType; type is not null && type.SpecialType != SpecialType.System_Object; type = type.BaseType)
+        {
+            if (!SymbolEqualityComparer.Default.Equals(type.ContainingAssembly, compilation.Assembly))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private bool HoldsOnlyANewObject(ILocalSymbol local, IOperation use, RouteFrame frame)
+    {
+        if (local.IsRef
+            || local.DeclaringSyntaxReferences.Length != 1
+            || local.DeclaringSyntaxReferences[0].GetSyntax() is not VariableDeclaratorSyntax
+            {
+                Initializer.Value: var value,
+                Parent.Parent: LocalDeclarationStatementSyntax statement,
+            }
+            || statement.Parent is not (BlockSyntax or SwitchSectionSyntax)
+            || use.SemanticModel is not { } model
+            || !IsNew(model.GetOperation(value), frame))
+        {
+            return false;
+        }
+        // A local declared in a switch section is in scope in every section of the switch.
+        var scope = statement.Parent is SwitchSectionSyntax { Parent: { } switchStatement } ? switchStatement : statement.Parent;
+        return !assignedAfterDeclaration.GetOrAdd(local, _ => model.GetOperation(scope) is not { } operation
+            || operation.Descendants().Any(o => o.Syntax.SpanStart >= statement.Span.End
+                && o is ILocalReferenceOperation { Local: var written }
+                && SymbolEqualityComparer.Default.Equals(written, local)
+                && IsWriteTarget(o)));
+    }
+
+    private static bool HoldsACopy(IOperation instance, RouteFrame frame) => instance switch
+    {
+        ILocalReferenceOperation { Local: { IsRef: false, Type.IsValueType: true } local } => frame.Owns(local),
+        IParameterReferenceOperation { Parameter: { RefKind: RefKind.None, Type.IsValueType: true } parameter } => frame.Owns(parameter),
+        IFieldReferenceOperation { Field.Type.IsValueType: true, Instance: { } inner } => HoldsACopy(inner, frame),
+        _ => false,
+    };
 
     private static bool IsBuilding(IOperation? receiver, RouteFrame frame) => receiver is IInstanceReferenceOperation reference
         && (reference.ReferenceKind == InstanceReferenceKind.ImplicitReceiver
@@ -746,14 +1022,15 @@ internal sealed class RouteChecker
         public int GetHashCode(IMethodSymbol method) => SymbolEqualityComparer.Default.GetHashCode(method);
     }
 
-    private sealed class BodyKeyComparer : IEqualityComparer<(ISymbol Member, int Depth)>
+    private sealed class BodyKeyComparer : IEqualityComparer<(ISymbol Member, int Depth, bool OwnsThis, OwnedParameters Owned)>
     {
         public static readonly BodyKeyComparer Instance = new();
 
-        public bool Equals((ISymbol Member, int Depth) x, (ISymbol Member, int Depth) y) =>
-            x.Depth == y.Depth && SymbolEqualityComparer.Default.Equals(x.Member, y.Member);
+        public bool Equals((ISymbol Member, int Depth, bool OwnsThis, OwnedParameters Owned) x, (ISymbol Member, int Depth, bool OwnsThis, OwnedParameters Owned) y) =>
+            x.Depth == y.Depth && x.OwnsThis == y.OwnsThis && x.Owned == y.Owned
+            && SymbolEqualityComparer.Default.Equals(x.Member, y.Member);
 
-        public int GetHashCode((ISymbol Member, int Depth) key) =>
-            (SymbolEqualityComparer.Default.GetHashCode(key.Member) * 31) + key.Depth;
+        public int GetHashCode((ISymbol Member, int Depth, bool OwnsThis, OwnedParameters Owned) key) =>
+            (((((SymbolEqualityComparer.Default.GetHashCode(key.Member) * 31) + key.Depth) * 31) + key.Owned.Ordinals) * 2) + (key.OwnsThis ? 1 : 0);
     }
 }
