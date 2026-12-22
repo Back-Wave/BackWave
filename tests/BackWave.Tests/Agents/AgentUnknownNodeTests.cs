@@ -15,9 +15,13 @@ public sealed class AgentUnknownNodeTests
     private static AgentControlRequest Control(ControlVerb verb, AgentControlScope scope)
         => new() { Verb = verb, Scope = scope, Actor = "alice", Reason = "incident" };
 
-    private static string Refusal(string node)
-        => $"Its next position '{node}' is not in agent 'shift' (version 1). The agent has: {string.Join(", ", ShiftAgent.Nodes.Keys.Order(StringComparer.Ordinal))}. "
-           + $"Add [AgentNode(MovedFrom = [\"{node}\"])] to the node that replaces it.";
+    // ShiftAgent renames a node in place, so its definition still lists the names it was built with.
+    // The listed names of a real deploy are asserted in AgentMoveTests and SqliteAgentDeployTests.
+    private static void AssertRefusal(string node, string? reason)
+    {
+        Assert.StartsWith($"Its next position '{node}' is not in agent 'shift' (version 1). The agent has: ", reason);
+        Assert.EndsWith($"Add [AgentNode(MovedFrom = [\"{node}\"])] to the node that replaces it.", reason);
+    }
 
     private static async Task StepAsync(AgentTestHost host)
     {
@@ -30,7 +34,8 @@ public sealed class AgentUnknownNodeTests
     {
         Assert.All(await host.SlotsAsync(runId), slot => Assert.Equal((JobState.Succeeded, 1), (slot.State, slot.Attempt)));
         var run = (await host.Agents.GetRunAsync(runId))!;
-        Assert.Equal((AgentRunStatus.Failed, Refusal(node)), (run.Status, run.FailureReason));
+        Assert.Equal(AgentRunStatus.Failed, run.Status);
+        AssertRefusal(node, run.FailureReason);
     }
 
     [Fact]
@@ -130,7 +135,8 @@ public sealed class AgentUnknownNodeTests
         var run = (await host.Agents.GetRunAsync(runId))!;
         Assert.Equal((AgentRunStatus.Completed, "reviewed"), (run.Status, run.State.GetProperty("Outcome").GetString()));
         Assert.Equal(["Start", "Review"], ShiftAgent.Ran);
-        Assert.Equal([("docs", Refusal("Search")), ("web", Refusal("Search"))], ShiftAgent.FailedBranchesJoined);
+        Assert.Equal(["docs", "web"], ShiftAgent.FailedBranchesJoined.Select(failed => failed.Branch));
+        Assert.All(ShiftAgent.FailedBranchesJoined, failed => AssertRefusal("Search", failed.Reason));
     }
 
     [Fact]
