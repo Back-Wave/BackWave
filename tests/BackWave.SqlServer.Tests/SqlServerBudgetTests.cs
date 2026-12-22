@@ -662,6 +662,21 @@ public sealed class SqlServerBudgetTests
         await tb.CommitAsync();
     }
 
+    // A budget key is visible ASCII, stored as varchar. A key no budget can have must match none, not the budget its
+    // conversion to varchar happens to name.
+    [Fact]
+    public async Task GetBudgets_ForAKeyNoBudgetCanHave_ReturnsNoOtherBudget()
+    {
+        var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
+        var longest = new string('k', NewBudget.MaxKeyLength);
+        Assert.Equal(BudgetSetResult.Created, await store.SetBudgetAsync(Hard("cafe", limit: 10), null, T0));
+        Assert.Equal(BudgetSetResult.Created, await store.SetBudgetAsync(Hard(longest, limit: 10), null, T0));
+
+        var rows = await store.GetBudgetsAsync(["cafe", "caf\u0113", longest + "x"]);
+
+        Assert.Equal(["cafe"], rows.Select(r => r.BudgetKey));
+    }
+
     private static SqlServerJobStore PausingAt(string failpoint, TaskCompletionSource paused, TaskCompletionSource resume) => new(new SqlServerStoreOptions
     {
         ConnectionString = SqlServerTestDatabase.ConnectionString,
