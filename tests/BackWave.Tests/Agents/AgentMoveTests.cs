@@ -54,7 +54,7 @@ public sealed class AgentMoveTests
 
         Assert.Equal(
             "Its next position 'Edit' is not in agent 'press-release' (version 2), and version 3 of the agent routed the run there. "
-            + "A host that runs version 3 or later takes the retry.",
+            + "Only a host that runs version 3 or later can run the step.",
             thrown.Message);
     }
 

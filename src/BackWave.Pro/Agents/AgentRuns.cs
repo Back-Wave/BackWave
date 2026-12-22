@@ -162,7 +162,7 @@ internal static class AgentRuns
             if (routedBy > definition.Version)
             {
                 throw new InvalidOperationException(
-                    $"{missing}, and version {routedBy} of the agent routed the run there. A host that runs version {routedBy} or later takes the retry.");
+                    $"{missing}, and version {routedBy} of the agent routed the run there. Only a host that runs version {routedBy} or later can run the step.");
             }
             if (routedBy < definition.Version)
             {
