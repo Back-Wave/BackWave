@@ -136,7 +136,6 @@ public sealed class InvariantTests
         Assert.Null(Check(result.Final!, Cancelled(TimeSpan.Zero)));
     }
 
-    /// <summary>A node run whose node is not the one its parent's committed output names is red, whatever the slot code decided.</summary>
     [Fact]
     public async Task AListingThatDropsANodeSlot_IsRed()
     {
@@ -155,6 +154,7 @@ public sealed class InvariantTests
         Assert.Equal(InvariantId.SlotsAgreeWithRun, SlotAgreement.Check(view, run, [.. listed.Where(slot => slot != dropped)])?.Invariant);
     }
 
+    /// <summary>A node run whose node is not the one its parent's committed output names is red, whatever the slot code decided.</summary>
     [Fact]
     public async Task ANodeRunOffTheRouteOfItsParentsCommittedOutput_IsRed()
     {
