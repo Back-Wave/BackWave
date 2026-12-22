@@ -33,6 +33,18 @@ public sealed class AgentChildRunTests
     }
 
     [Fact]
+    public async Task AChildRun_NamesTheRunThatStartedIt_AndARunAnAppStarted_NamesNone()
+    {
+        var host = new AgentTestHost();
+        var (guardian, ward) = await StartAsync(host, "wait", depth: 1);
+        var below = (await RunAsync(host, ward)).Wait!.ChildRunId!.Value;
+
+        Assert.Equal(
+            ((Guid?)null, (Guid?)guardian, (Guid?)ward),
+            ((await RunAsync(host, guardian)).ParentRunId, (await RunAsync(host, ward)).ParentRunId, (await RunAsync(host, below)).ParentRunId));
+    }
+
+    [Fact]
     public async Task AParentWaitsForItsChild_AndItsThenNodeReadsTheChildsFinalState()
     {
         var host = new AgentTestHost();

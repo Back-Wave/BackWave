@@ -49,6 +49,22 @@ public sealed class AgentGovernanceTests
     }
 
     [Fact]
+    public async Task AQueryForOneExecution_ReturnsOnlyThatExecutionsRecords()
+    {
+        var host = new AgentTestHost(gates: Gates(GovernanceAccess.Everything));
+        var runId = await host.Agents.StartAsync<RefundAgent, RefundState>(new RefundState("order-7", 40m));
+        await host.DrainAsync();
+        var all = await ReadAllAsync(host.Operator, new() { RunId = runId });
+        var governed = Assert.Single(all, r => r.Record.Kind == GovernanceRecordKind.EffectDecision).Record.ExecutionId!.Value;
+
+        var one = await ReadAllAsync(host.Operator, new() { ExecutionId = governed });
+
+        Assert.NotEmpty(one);
+        Assert.True(one.Count < all.Count);
+        Assert.Equal(all.Where(r => r.Record.ExecutionId == governed).Select(r => r.Sequence), one.Select(r => r.Sequence));
+    }
+
+    [Fact]
     public async Task AStart_WithAPrincipalOrSubjectOverTheTextBound_IsRejected_AndStartsNoRun()
     {
         var host = new AgentTestHost(gates: Gates(GovernanceAccess.Everything));

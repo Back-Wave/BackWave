@@ -6973,6 +6973,48 @@ public abstract partial class ConformanceSuite
     }
 
     /// <summary>
+    /// Certifies that a workflow read shows each member as a job read of it does: the same sequence, state, attempt,
+    /// due time, and terminal time, for a member that succeeded, one that waits to retry, one that is leased, one
+    /// that an append gates on a live parent, and one that an append gates on a parent that ended. A member appended
+    /// later has a greater sequence than every member stored before it. A monitor reads a workflow's members in one
+    /// read and lists them in sequence order.
+    /// </summary>
+    [Fact]
+    public async Task Clause_Workflow_MembersReadAsTheirJobs_AndAnAppendedMemberSortsAfterEveryEarlierOne()
+    {
+        var store = await CreateStoreAsync();
+        var workflowId = Guid.NewGuid();
+        var (succeeds, retries, leased) = (WorkflowMember(), WorkflowMember(), WorkflowMember());
+        await store.EnqueueWorkflowAsync(Workflow(workflowId, [succeeds, retries, leased]), T0);
+        var claimed = (await ClaimAsync(store, T0)).ToDictionary(job => job.JobId);
+        Assert.Equal(3, claimed.Count);
+        await store.ReportOutcomeAsync(succeeds.JobId, "w1", claimed[succeeds.JobId].Attempt, new JobOutcome.Success(), T0.AddSeconds(1));
+        await store.ReportOutcomeAsync(
+            retries.JobId, "w1", claimed[retries.JobId].Attempt, new JobOutcome.Failure(T0.AddMinutes(5), "transient"), T0.AddSeconds(2));
+        var gated = WorkflowMember() with { Parents = [retries.JobId] };
+        Assert.Equal(WorkflowEnqueueResult.Ok, await store.EnqueueWorkflowAsync(Workflow(workflowId, [gated], isAppend: true), T0.AddSeconds(3)));
+        var released = WorkflowMember(dueTime: T0.AddMinutes(1)) with { Parents = [succeeds.JobId] };
+        Assert.Equal(WorkflowEnqueueResult.Ok, await store.EnqueueWorkflowAsync(Workflow(workflowId, [released], isAppend: true), T0.AddSeconds(4)));
+
+        var members = (await store.GetWorkflowAsync(workflowId))!.Members.ToDictionary(member => member.JobId);
+
+        NewJob[] stored = [succeeds, retries, leased, gated, released];
+        Assert.Equal(stored.Select(m => m.JobId).Order(), members.Keys.Order());
+        Assert.Equal(
+            [JobState.Succeeded, JobState.Scheduled, JobState.Leased, JobState.AwaitingParent, JobState.Scheduled],
+            stored.Select(m => members[m.JobId].State));
+        foreach (var member in members.Values)
+        {
+            var job = (await store.GetJobAsync(member.JobId))!;
+            Assert.Equal(
+                (job.Sequence, job.State, job.Attempt, job.DueTime, job.TerminalAt),
+                (member.Sequence, member.State, member.Attempt, member.DueTime, member.TerminalAt));
+        }
+        Assert.True(new[] { succeeds, retries, leased }.Max(m => members[m.JobId].Sequence) < members[gated.JobId].Sequence);
+        Assert.True(members[gated.JobId].Sequence < members[released.JobId].Sequence);
+    }
+
+    /// <summary>
     /// Certifies that appending to a workflow that does not exist is rejected.
     /// </summary>
     [Fact]

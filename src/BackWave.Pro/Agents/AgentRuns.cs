@@ -533,7 +533,7 @@ internal static class AgentRuns
             (JobState.Scheduled, null) when parentOutput is SlotOutput.AwaitingApproval asked && last.Attempt == 0 && last.DueTime > now
                 => (AgentRunStatus.Waiting, null, new AgentWait(AgentWaitReason.Approval, asked.Deadline, Approvals.WaitKey(asked.ActionHash))
                 {
-                    Approval = new AgentPendingApproval(asked.ActionId, asked.Effect, asked.ActionHash, asked.Parameters),
+                    Approval = new AgentPendingApproval(asked.ActionId, asked.Effect, asked.ActionHash, asked.Parameters) { RequiredCapabilities = asked.Required },
                     ExecutionId = last.JobId,
                 }),
             _ => (AgentRunStatus.Running, null, null),
@@ -551,7 +551,8 @@ internal static class AgentRuns
         {
             wait = wait with { Reason = HeldBy(hold.Reason).Reason, Until = null };
         }
-        return new RunProjection(status, reason, wait, state, history, pending, current.Output?.Nodes ?? parentOutput?.Nodes ?? 0);
+        var endedAt = status is AgentRunStatus.Completed or AgentRunStatus.Failed or AgentRunStatus.Cancelled or AgentRunStatus.Drained ? last.TerminalAt : null;
+        return new RunProjection(status, reason, wait, state, history, pending, current.Output?.Nodes ?? parentOutput?.Nodes ?? 0, endedAt);
 
         void Record(RunSlot slot, AgentNodeExecution execution)
         {
@@ -588,14 +589,14 @@ internal static class AgentRuns
     private static SlotOutput? ParentOutputOf(IReadOnlyDictionary<Guid, RunSlot> slots, RunSlot slot)
         => slot.Continued ?? (slot.Payload.Parent is { } parent && slots.TryGetValue(parent, out var from) ? from.Output : null);
 
-    private static AgentWait HeldBy(HoldReason reason) => new(
-        reason switch
-        {
-            HoldReason.Quarantined => AgentWaitReason.Quarantined,
-            HoldReason.BudgetExhausted => AgentWaitReason.BudgetExhausted,
-            _ => AgentWaitReason.Paused,
-        },
-        null);
+    private static AgentWait HeldBy(HoldReason reason) => new(WaitReasonOf(reason), null);
+
+    public static AgentWaitReason WaitReasonOf(HoldReason reason) => reason switch
+    {
+        HoldReason.Quarantined => AgentWaitReason.Quarantined,
+        HoldReason.BudgetExhausted => AgentWaitReason.BudgetExhausted,
+        _ => AgentWaitReason.Paused,
+    };
 
     /// <summary>The lineage of slot <paramref name="id"/> from every committed slot of its kept segments: a slot they lack was purged.</summary>
     private static SlotLineage LineageOf(Guid id, AgentSlot slot, JobState state, IReadOnlyDictionary<Guid, RunSlot> slots)
@@ -632,4 +633,4 @@ internal static class ReservedKeys
 
 internal sealed record RunProjection(
     AgentRunStatus Status, string? FailureReason, AgentWait? Wait, StateAddress State, IReadOnlyList<AgentNodeExecution> History,
-    IReadOnlyList<AgentNodeExecution> Pending, int Nodes);
+    IReadOnlyList<AgentNodeExecution> Pending, int Nodes, DateTimeOffset? EndedAt);

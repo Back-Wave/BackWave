@@ -38,6 +38,16 @@ public sealed class AgentWaitingExecutionTests
     }
 
     [Fact]
+    public async Task APendingApproval_ListsTheCapabilitiesItsEffectRequires()
+    {
+        var host = new AgentTestHost(governance: g => Approvals(g));
+        var runId = await host.Agents.StartAsync<RefundAgent, RefundState>(new RefundState("order-7", 500m));
+        await host.DrainAsync();
+
+        Assert.Equal(["payments.refund"], (await RunAsync(host, runId)).Wait!.Approval!.RequiredCapabilities);
+    }
+
+    [Fact]
     public async Task ARunThatWaitsForASignal_NamesTheExecutionThatWaits_AsPendingListsIt()
     {
         var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);

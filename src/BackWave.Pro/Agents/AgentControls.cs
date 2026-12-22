@@ -185,11 +185,38 @@ public enum AgentControlMode
 /// <summary>What the active controls decide for a run at one point.</summary>
 /// <param name="Mode">The most restrictive mode of every matching control.</param>
 /// <param name="Revoked">The capabilities the run may not use, sorted. <c>*</c> stands for every capability.</param>
-/// <param name="Reasons">One line per control that set the mode or took a capability away, sorted.</param>
+/// <param name="Reasons">
+/// One line per control that set the mode or took a capability away, sorted. Each line ends with the control's id
+/// in brackets; read the id from <see cref="Matches"/> instead of the line.
+/// </param>
 public sealed record AgentControlDecision(AgentControlMode Mode, IReadOnlyList<string> Revoked, IReadOnlyList<string> Reasons)
 {
     internal static readonly AgentControlDecision Proceed = new(AgentControlMode.Proceed, [], []);
+
+    /// <summary>
+    /// One match per line of <see cref="Reasons"/>, in the same order: the control that line names and what it does
+    /// to the run. Pick the control that holds a run as the match whose <see cref="AgentControlMatch.Mode"/> equals
+    /// <see cref="Mode"/>. Empty when no control applies.
+    /// </summary>
+    public IReadOnlyList<AgentControlMatch> Matches { get; init; } = [];
 }
+
+/// <summary>One active control that applies to a run, and what it alone makes the run do, as <see cref="AgentControlDecision.Matches"/> lists it.</summary>
+/// <param name="ControlId">The control's id: pass it to <see cref="AgentOperator.EndControlAsync"/> to end it.</param>
+/// <param name="Verb">The control's verb.</param>
+/// <param name="Scope">What the control applies to.</param>
+/// <param name="Mode">
+/// What this control alone makes the run do at this point, also when it applies to a run above a child run:
+/// <see cref="AgentControlMode.Proceed"/> for a control that only takes a capability away.
+/// </param>
+/// <param name="Revokes">
+/// The capability this control takes from the run, <c>*</c> for every capability, or null when it takes none. For a
+/// disable or a quarantine at capability scope it is the scope's capability.
+/// </param>
+/// <param name="Actor">Who applied the control.</param>
+/// <param name="Reason">Why it was applied.</param>
+public sealed record AgentControlMatch(
+    Guid ControlId, ControlVerb Verb, AgentControlScope Scope, AgentControlMode Mode, string? Revokes, string Actor, string Reason);
 
 /// <summary>Where a control decision is made.</summary>
 internal enum ControlPoint
@@ -287,7 +314,7 @@ internal static class AgentControlRules
     {
         var mode = AgentControlMode.Proceed;
         var revoked = new SortedSet<string>(StringComparer.Ordinal);
-        var reasons = new SortedSet<string>(StringComparer.Ordinal);
+        var matches = new SortedDictionary<string, AgentControlMatch>(StringComparer.Ordinal);
         foreach (var row in active)
         {
             var (rowMode, rowRevokes) = Effect(point, subject, row);
@@ -309,11 +336,13 @@ internal static class AgentControlRules
             {
                 revoked.Add(rowRevokes);
             }
-            reasons.Add($"{row.Verb} {AgentControlScope.Of(row)}{(rowRevokes is null ? "" : $" ({rowRevokes})")} by {row.Actor}: {row.Reason} [{row.ControlId:D}]");
+            var scope = AgentControlScope.Of(row);
+            matches[$"{row.Verb} {scope}{(rowRevokes is null ? "" : $" ({rowRevokes})")} by {row.Actor}: {row.Reason} [{row.ControlId:D}]"]
+                = new AgentControlMatch(row.ControlId, row.Verb, scope, rowMode, rowRevokes, row.Actor, row.Reason);
         }
         return mode == AgentControlMode.Proceed && revoked.Count == 0
             ? AgentControlDecision.Proceed
-            : new AgentControlDecision(mode, [.. revoked], [.. reasons]);
+            : new AgentControlDecision(mode, [.. revoked], [.. matches.Keys]) { Matches = [.. matches.Values] };
     }
 
     /// <summary>

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using BackWave.Operations;
@@ -84,7 +85,7 @@ public sealed class AgentOperator
             throw new ArgumentException(
                 $"A control names a run only at the execution level; its scope is {request.Scope}. A run scope names its run itself.", nameof(request));
         }
-        await AuthorizeAsync(request.Verb, new AgentOperatorRequest.Apply(request), cancellationToken).ConfigureAwait(false);
+        await _catalog.Controls.AuthorizeAsync(new AgentOperatorRequest.Apply(request), cancellationToken).ConfigureAwait(false);
 
         var now = _clock.GetUtcNow();
         var stored = await _controls.GetControlAsync(request.ControlId, cancellationToken).ConfigureAwait(false);
@@ -146,11 +147,11 @@ public sealed class AgentOperator
         ArgumentException.ThrowIfNullOrEmpty(actor);
         if (await _controls.GetControlAsync(controlId, cancellationToken).ConfigureAwait(false) is not { } row)
         {
-            await AuthorizeAsync(null, new AgentOperatorRequest.Lift(controlId, null, actor), cancellationToken).ConfigureAwait(false);
+            await _catalog.Controls.AuthorizeAsync(new AgentOperatorRequest.Lift(controlId, null, actor), cancellationToken).ConfigureAwait(false);
             return ControlLiftResult.NotFound;
         }
         var control = AgentControl.Of(row);
-        await AuthorizeAsync(row.Verb, new AgentOperatorRequest.Lift(controlId, control, actor), cancellationToken).ConfigureAwait(false);
+        await _catalog.Controls.AuthorizeAsync(new AgentOperatorRequest.Lift(controlId, control, actor), cancellationToken).ConfigureAwait(false);
         if (row.Verb is ControlVerb.Revoke or ControlVerb.Quarantine)
         {
             throw new InvalidOperationException(
@@ -186,8 +187,7 @@ public sealed class AgentOperator
     {
         ArgumentException.ThrowIfNullOrEmpty(actor);
         var row = await _controls.GetControlAsync(controlId, cancellationToken).ConfigureAwait(false);
-        await AuthorizeAsync(
-            _catalog.Controls.AuthorizeRelease, nameof(AgentControlGates.AuthorizeRelease),
+        await _catalog.Controls.AuthorizeAsync(
             new AgentOperatorRequest.Release(controlId, row is null ? null : AgentControl.Of(row), actor), cancellationToken).ConfigureAwait(false);
         if (row is null)
         {
@@ -255,9 +255,7 @@ public sealed class AgentOperator
     public async ValueTask<AgentRerunResult> RerunAsync(Guid executionId, string actor, string reason, CancellationToken cancellationToken = default)
     {
         RequireRerunText(actor, reason);
-        await AuthorizeAsync(
-            _catalog.Controls.AuthorizeRerun, nameof(AgentControlGates.AuthorizeRerun), new AgentOperatorRequest.Rerun(executionId, actor, reason),
-            cancellationToken).ConfigureAwait(false);
+        await _catalog.Controls.AuthorizeAsync(new AgentOperatorRequest.Rerun(executionId, actor, reason), cancellationToken).ConfigureAwait(false);
         return await RerunOneAsync(executionId, actor, reason, cancellationToken).ConfigureAwait(false);
     }
 
@@ -276,9 +274,7 @@ public sealed class AgentOperator
     public async ValueTask<IReadOnlyList<AgentRerunResult>> RerunRunAsync(Guid runId, string actor, string reason, CancellationToken cancellationToken = default)
     {
         RequireRerunText(actor, reason);
-        await AuthorizeAsync(
-            _catalog.Controls.AuthorizeRerun, nameof(AgentControlGates.AuthorizeRerun), new AgentOperatorRequest.RerunRun(runId, actor, reason),
-            cancellationToken).ConfigureAwait(false);
+        await _catalog.Controls.AuthorizeAsync(new AgentOperatorRequest.RerunRun(runId, actor, reason), cancellationToken).ConfigureAwait(false);
         if (await _store.GetWorkflowAsync(await RunSegments.CurrentAsync(_store, runId, cancellationToken).ConfigureAwait(false), cancellationToken)
                 .ConfigureAwait(false) is not { } graph)
         {
@@ -420,13 +416,45 @@ public sealed class AgentOperator
         }
     }
 
+    /// <summary>
+    /// Asks the gate that the call of <paramref name="request"/> asks, with the request that call passes it, and does
+    /// nothing else: it writes nothing, and it does not check that the call would succeed, so a lift of a revoke can
+    /// read true and the lift still refuses it. A lift or a release first reads the control by its id, as the call
+    /// does, so its gate sees the stored control and the request's own <c>Control</c> is ignored. Use it to show an
+    /// operator only the actions their gates allow.
+    /// </summary>
+    /// <param name="request">The call or read to ask about, as its gate sees it.</param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>True when the gate allows the request; false when it denies it or is not set.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="request"/> is null.</exception>
+    /// <example>
+    /// <code>
+    /// var agentOperator = services.GetRequiredService&lt;AgentOperator&gt;();
+    /// var mayRelease = await agentOperator.CanAsync(new AgentOperatorRequest.Release(controlId, null, "alice"));
+    /// </code>
+    /// </example>
+    public async ValueTask<bool> CanAsync(AgentOperatorRequest request, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        var asked = request switch
+        {
+            AgentOperatorRequest.Lift lift => lift with { Control = await StoredAsync(lift.ControlId, cancellationToken).ConfigureAwait(false) },
+            AgentOperatorRequest.Release release => release with { Control = await StoredAsync(release.ControlId, cancellationToken).ConfigureAwait(false) },
+            _ => request,
+        };
+        return await _catalog.Controls.AllowsAsync(asked, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async ValueTask<AgentControl?> StoredAsync(Guid controlId, CancellationToken cancellationToken)
+        => await _controls.GetControlAsync(controlId, cancellationToken).ConfigureAwait(false) is { } row ? AgentControl.Of(row) : null;
+
     /// <summary>Reads every active control.</summary>
     /// <param name="cancellationToken">Cancels the request.</param>
     /// <returns>The active controls, oldest first.</returns>
     /// <exception cref="UnauthorizedAccessException">The view gate denied the request, or is not set.</exception>
     public async ValueTask<IReadOnlyList<AgentControl>> ListControlsAsync(CancellationToken cancellationToken = default)
     {
-        await AuthorizeAsync(null, new AgentOperatorRequest.List(), cancellationToken).ConfigureAwait(false);
+        await _catalog.Controls.AuthorizeAsync(new AgentOperatorRequest.List(), cancellationToken).ConfigureAwait(false);
         var controls = await _controls.ReadControlsAsync(cancellationToken).ConfigureAwait(false);
         return [.. controls.Active.OrderBy(c => c.Epoch).Select(AgentControl.Of)];
     }
@@ -441,7 +469,7 @@ public sealed class AgentOperator
     /// <exception cref="UnauthorizedAccessException">The view gate denied the request, or is not set.</exception>
     public async ValueTask<AgentControlDecision?> ExplainAsync(Guid runId, CancellationToken cancellationToken = default)
     {
-        await AuthorizeAsync(null, new AgentOperatorRequest.Explain(runId), cancellationToken).ConfigureAwait(false);
+        await _catalog.Controls.AuthorizeAsync(new AgentOperatorRequest.Explain(runId), cancellationToken).ConfigureAwait(false);
         if (await _store.GetWorkflowAsync(await RunSegments.CurrentAsync(_store, runId, cancellationToken).ConfigureAwait(false), cancellationToken)
                 .ConfigureAwait(false) is not { } graph
             || AgentRuns.Root(graph) is not (_, var seed))
@@ -466,7 +494,7 @@ public sealed class AgentOperator
     public async ValueTask<AgentDrainStatus> DrainStatusAsync(AgentControlScope scope, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(scope);
-        await AuthorizeAsync(null, new AgentOperatorRequest.DrainStatus(scope), cancellationToken).ConfigureAwait(false);
+        await _catalog.Controls.AuthorizeAsync(new AgentOperatorRequest.DrainStatus(scope), cancellationToken).ConfigureAwait(false);
         var live = 0;
         if (scope.IndexRow is not { } index)
         {
@@ -518,7 +546,7 @@ public sealed class AgentOperator
         var access = gate is null ? null : await gate(query, cancellationToken).ConfigureAwait(false);
         if (access is null)
         {
-            throw Denied(nameof(AgentControlGates.AuthorizeViewGovernance), gate is null);
+            throw AgentControlGates.Denied(nameof(AgentControlGates.AuthorizeViewGovernance), gate is null);
         }
         var rows = await _audit.ListGovernanceRecordsAsync(
             new GovernanceRecordQuery
@@ -526,6 +554,7 @@ public sealed class AgentOperator
                 After = query.After,
                 Limit = query.Limit,
                 RunId = query.RunId,
+                ExecutionId = query.ExecutionId,
                 Kind = query.Kind,
                 Attributes = [.. query.Attributes.Concat(access.Filter).Select(pair => new RunAttribute(pair.Key, pair.Value))],
             },
@@ -542,7 +571,7 @@ public sealed class AgentOperator
     /// <exception cref="UnauthorizedAccessException">The view gate denied the request, or is not set.</exception>
     public async ValueTask<IReadOnlyList<GovernanceExporterRow>> ListGovernanceExportersAsync(CancellationToken cancellationToken = default)
     {
-        await AuthorizeAsync(null, new AgentOperatorRequest.ListExporters(), cancellationToken).ConfigureAwait(false);
+        await _catalog.Controls.AuthorizeAsync(new AgentOperatorRequest.ListExporters(), cancellationToken).ConfigureAwait(false);
         return await _audit.ListGovernanceExportersAsync(cancellationToken).ConfigureAwait(false);
     }
 
@@ -577,8 +606,7 @@ public sealed class AgentOperator
         }
         GovernanceBuilder.RequireUnit(request.Unit);
         ArgumentOutOfRangeException.ThrowIfNegative(request.Limit);
-        await AuthorizeAsync(_catalog.Controls.AuthorizeBudget, nameof(AgentControlGates.AuthorizeBudget), new AgentOperatorRequest.SetBudget(request), cancellationToken)
-            .ConfigureAwait(false);
+        await _catalog.Controls.AuthorizeAsync(new AgentOperatorRequest.SetBudget(request), cancellationToken).ConfigureAwait(false);
 
         var key = BudgetRules.Key(request.Scope.Key, value, request.Unit);
         var run = request.Scope.Key == ReservedKeys.Run ? Guid.Parse(value) : (Guid?)null;
@@ -625,9 +653,7 @@ public sealed class AgentOperator
     {
         ArgumentException.ThrowIfNullOrEmpty(exporterId);
         ArgumentException.ThrowIfNullOrEmpty(actor);
-        await AuthorizeAsync(
-            _catalog.Controls.AuthorizeRemoveExporter, nameof(AgentControlGates.AuthorizeRemoveExporter),
-            new AgentOperatorRequest.RemoveExporter(exporterId, actor), cancellationToken).ConfigureAwait(false);
+        await _catalog.Controls.AuthorizeAsync(new AgentOperatorRequest.RemoveExporter(exporterId, actor), cancellationToken).ConfigureAwait(false);
         return await _audit.RemoveGovernanceExporterAsync(exporterId, cancellationToken).ConfigureAwait(false);
     }
 
@@ -738,40 +764,12 @@ public sealed class AgentOperator
     private async ValueTask<bool> IsLiveAsync(Guid runId, CancellationToken cancellationToken)
         => await _store.GetWorkflowAsync(runId, cancellationToken).ConfigureAwait(false) is { } graph
            && graph.Members.Any(m => !m.State.IsTerminal());
-
-    private ValueTask AuthorizeAsync(ControlVerb? verb, AgentOperatorRequest request, CancellationToken cancellationToken)
-    {
-        var gates = _catalog.Controls;
-        var (gate, name) = verb switch
-        {
-            ControlVerb.Cancel => (gates.AuthorizeCancel, nameof(AgentControlGates.AuthorizeCancel)),
-            ControlVerb.Quarantine => (gates.AuthorizeQuarantine, nameof(AgentControlGates.AuthorizeQuarantine)),
-            ControlVerb.Disable => (gates.AuthorizeDisable, nameof(AgentControlGates.AuthorizeDisable)),
-            ControlVerb.Drain => (gates.AuthorizeDrain, nameof(AgentControlGates.AuthorizeDrain)),
-            ControlVerb.Revoke => (gates.AuthorizeRevoke, nameof(AgentControlGates.AuthorizeRevoke)),
-            _ => (gates.AuthorizeView, nameof(AgentControlGates.AuthorizeView)),
-        };
-        return AuthorizeAsync(gate, name, request, cancellationToken);
-    }
-
-    private static async ValueTask AuthorizeAsync(
-        Func<AgentOperatorRequest, CancellationToken, ValueTask<bool>>? gate, string name, AgentOperatorRequest request, CancellationToken cancellationToken)
-    {
-        if (gate is null || !await gate(request, cancellationToken).ConfigureAwait(false))
-        {
-            throw Denied(name, gate is null);
-        }
-    }
-
-    private static UnauthorizedAccessException Denied(string name, bool unset)
-        => new($"The {name} gate {(unset ? "is not set, so it denies every request" : "denied this request")}. " +
-               $"Set AgentsBuilder.Controls.{name} in UseAgents to allow it.");
 }
 
 /// <summary>
-/// The gates of the <see cref="AgentOperator"/> calls, one per verb and one for the reads. Each receives the
-/// request, so an app can let a tenant admin control only the runs of its own tenant. A gate that is not set
-/// denies every request.
+/// The gates of the <see cref="AgentOperator"/> calls and the <see cref="AgentMonitor"/> reads: one per verb, one
+/// for the operator reads, and one for each kind of monitor read. Each receives the request, so an app can let a
+/// tenant admin control only the runs of its own tenant. A gate that is not set denies every request.
 /// </summary>
 public sealed class AgentControlGates
 {
@@ -813,15 +811,76 @@ public sealed class AgentControlGates
     public Func<AgentOperatorRequest, CancellationToken, ValueTask<bool>>? AuthorizeView { get; set; }
 
     /// <summary>
+    /// Decides whether <see cref="AgentMonitor"/> may read an agent's definition, the budgets a run draws on, or
+    /// the slots of a run with what each one decided. It never opens the states a slot received and committed;
+    /// <see cref="AuthorizeViewRunState"/> decides those. A run's budgets include those of the runs above it and the
+    /// budgets the host sets for the agent, an attribute, or every run, which count the spend of other runs too, so a
+    /// gate that allows one tenant's runs also shows that tenant those totals.
+    /// </summary>
+    public Func<AgentOperatorRequest, CancellationToken, ValueTask<bool>>? AuthorizeViewRuns { get; set; }
+
+    /// <summary>
+    /// Decides whether <see cref="AgentMonitor"/> may read the states a slot received and committed. A state holds
+    /// whatever the agent's nodes keep in it, which can be sensitive, so allow it only to an operator who may see
+    /// that data.
+    /// </summary>
+    public Func<AgentOperatorRequest, CancellationToken, ValueTask<bool>>? AuthorizeViewRunState { get; set; }
+
+    /// <summary>
     /// Decides what a read of the governance audit trail may see. Return <see cref="GovernanceAccess.Everything"/>,
     /// or <see cref="GovernanceAccess.Only"/> with a tenant's attributes so a tenant admin sees only the records of
     /// its tenant's runs, and set <see cref="GovernanceAccess.ViewSensitiveData"/> to show the protected detail.
     /// Return null to deny. Not set, it denies every read.
     /// </summary>
     public Func<AgentGovernanceQuery, CancellationToken, ValueTask<GovernanceAccess?>>? AuthorizeViewGovernance { get; set; }
+
+    internal (Func<AgentOperatorRequest, CancellationToken, ValueTask<bool>>? Gate, string Name) For(AgentOperatorRequest request) => request switch
+    {
+        AgentOperatorRequest.Apply apply => ForVerb(apply.Control.Verb),
+        AgentOperatorRequest.Lift { Control: { } control } => ForVerb(control.Verb),
+        AgentOperatorRequest.Release => (AuthorizeRelease, nameof(AuthorizeRelease)),
+        AgentOperatorRequest.Rerun or AgentOperatorRequest.RerunRun => (AuthorizeRerun, nameof(AuthorizeRerun)),
+        AgentOperatorRequest.SetBudget => (AuthorizeBudget, nameof(AuthorizeBudget)),
+        AgentOperatorRequest.RemoveExporter => (AuthorizeRemoveExporter, nameof(AuthorizeRemoveExporter)),
+        AgentOperatorRequest.Lift or AgentOperatorRequest.List or AgentOperatorRequest.Explain or AgentOperatorRequest.DrainStatus
+            or AgentOperatorRequest.ListExporters => (AuthorizeView, nameof(AuthorizeView)),
+        AgentOperatorRequest.ViewDefinition or AgentOperatorRequest.ViewBudgets or AgentOperatorRequest.ViewSlots
+            => (AuthorizeViewRuns, nameof(AuthorizeViewRuns)),
+        AgentOperatorRequest.ViewSlotStates => (AuthorizeViewRunState, nameof(AuthorizeViewRunState)),
+        _ => throw new UnreachableException($"No gate decides a {request.GetType().Name} request."),
+    };
+
+    internal async ValueTask<bool> AllowsAsync(AgentOperatorRequest request, CancellationToken cancellationToken)
+        => For(request).Gate is { } gate && await gate(request, cancellationToken).ConfigureAwait(false);
+
+    internal async ValueTask AuthorizeAsync(AgentOperatorRequest request, CancellationToken cancellationToken)
+    {
+        var (gate, name) = For(request);
+        if (gate is null || !await gate(request, cancellationToken).ConfigureAwait(false))
+        {
+            throw Denied(name, gate is null);
+        }
+    }
+
+    internal static UnauthorizedAccessException Denied(string name, bool unset)
+        => new($"The {name} gate {(unset ? "is not set, so it denies every request" : "denied this request")}. " +
+               $"Set AgentsBuilder.Controls.{name} in UseAgents to allow it.");
+
+    private (Func<AgentOperatorRequest, CancellationToken, ValueTask<bool>>? Gate, string Name) ForVerb(ControlVerb verb) => verb switch
+    {
+        ControlVerb.Cancel => (AuthorizeCancel, nameof(AuthorizeCancel)),
+        ControlVerb.Quarantine => (AuthorizeQuarantine, nameof(AuthorizeQuarantine)),
+        ControlVerb.Disable => (AuthorizeDisable, nameof(AuthorizeDisable)),
+        ControlVerb.Drain => (AuthorizeDrain, nameof(AuthorizeDrain)),
+        ControlVerb.Revoke => (AuthorizeRevoke, nameof(AuthorizeRevoke)),
+        _ => (AuthorizeView, nameof(AuthorizeView)),
+    };
 }
 
-/// <summary>An <see cref="AgentOperator"/> call, as its gate sees it.</summary>
+/// <summary>
+/// An <see cref="AgentOperator"/> call or an <see cref="AgentMonitor"/> read, as its gate sees it. Pass one to
+/// <see cref="AgentOperator.CanAsync"/> to ask whether its gate allows it.
+/// </summary>
 public abstract record AgentOperatorRequest
 {
     private AgentOperatorRequest()
@@ -860,6 +919,26 @@ public abstract record AgentOperatorRequest
 
     /// <summary>A removal of governance audit exporter <paramref name="ExporterId"/> by <paramref name="Actor"/>.</summary>
     public sealed record RemoveExporter(string ExporterId, string Actor) : AgentOperatorRequest;
+
+    /// <summary>A read of the definition of agent <paramref name="Agent"/> through <see cref="AgentMonitor.GetDefinitionAsync"/>.</summary>
+    /// <param name="Agent">The agent's name.</param>
+    public sealed record ViewDefinition(string Agent) : AgentOperatorRequest;
+
+    /// <summary>A read of the budgets run <paramref name="RunId"/> draws on, through <see cref="AgentMonitor.GetRunBudgetsAsync"/>.</summary>
+    /// <param name="RunId">The run.</param>
+    public sealed record ViewBudgets(Guid RunId) : AgentOperatorRequest;
+
+    /// <summary>A read of the slots of run <paramref name="RunId"/>, through <see cref="AgentMonitor.ListSlotsAsync"/>.</summary>
+    /// <param name="RunId">The run.</param>
+    public sealed record ViewSlots(Guid RunId) : AgentOperatorRequest;
+
+    /// <summary>
+    /// A read of the states that slot <paramref name="ExecutionId"/> of run <paramref name="RunId"/> received and
+    /// committed, through <see cref="AgentMonitor.GetSlotStatesAsync"/>.
+    /// </summary>
+    /// <param name="RunId">The run.</param>
+    /// <param name="ExecutionId">The slot.</param>
+    public sealed record ViewSlotStates(Guid RunId, Guid ExecutionId) : AgentOperatorRequest;
 }
 
 /// <summary>How many runs of a scope have not ended.</summary>

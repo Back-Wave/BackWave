@@ -230,7 +230,14 @@ public sealed record AgentApproverRequest(
 /// <param name="Effect">The effect's name.</param>
 /// <param name="ActionHash">The hash to pass to <see cref="IAgentClient.ApproveAsync"/>.</param>
 /// <param name="Parameters">The effect's members, as the governed step parsed them, in camel case.</param>
-public sealed record AgentPendingApproval(Guid ActionId, string Effect, string ActionHash, JsonElement Parameters);
+public sealed record AgentPendingApproval(Guid ActionId, string Effect, string ActionHash, JsonElement Parameters)
+{
+    /// <summary>
+    /// The capabilities the effect requires, so an approver can see what the action may do. The approval expires at
+    /// <see cref="AgentWait.Until"/>.
+    /// </summary>
+    public IReadOnlyList<string> RequiredCapabilities { get; init; } = [];
+}
 
 /// <summary>What <see cref="IAgentClient.SignalAsync{TSignal}"/> did with a signal.</summary>
 public enum AgentSignalResult
@@ -423,6 +430,34 @@ public sealed record AgentRun
     /// <see cref="AgentLimits.NodesPerSegment"/> node executions.
     /// </summary>
     public IReadOnlyList<Guid> Segments { get; init; } = [];
+
+    /// <summary>When the run started.</summary>
+    public DateTimeOffset StartedAt { get; init; }
+
+    /// <summary>
+    /// When the run ended: when the slot that completed, failed, cancelled, or drained it ended. Null while the run
+    /// goes on or waits.
+    /// </summary>
+    public DateTimeOffset? EndedAt { get; init; }
+
+    /// <summary>Who started the run, as <see cref="AgentStartOptions.Principal"/> named them, or null.</summary>
+    public string? Principal { get; init; }
+
+    /// <summary>What the run is about, as <see cref="AgentStartOptions.Subject"/> named it, or null.</summary>
+    public string? Subject { get; init; }
+
+    /// <summary>The deployment the run started in, as <see cref="AgentsBuilder.DeploymentId"/> set it there.</summary>
+    public string Deployment { get; init; } = "";
+
+    /// <summary>For a child run, the run whose node started it; null for a run an app started.</summary>
+    public Guid? ParentRunId { get; init; }
+
+    /// <summary>
+    /// The most node executions the run may start, as this host registers the run's agent with
+    /// <see cref="AgentLimits.MaxNodeExecutions"/>; null for no limit. The run does not store its limit, so each host
+    /// reads its own registration.
+    /// </summary>
+    public int? MaxNodeExecutions { get; init; }
 }
 
 internal sealed class AgentClient(
@@ -565,6 +600,13 @@ internal sealed class AgentClient(
             State = document.RootElement.Clone(),
             Totals = new AgentRunTotals(projection.Nodes, spent.ToDictionary(row => row.Unit, row => row.Consumed, StringComparer.Ordinal)),
             Segments = run.Segments,
+            StartedAt = seed.StartedAt,
+            EndedAt = projection.EndedAt,
+            Principal = seed.Principal,
+            Subject = seed.Subject,
+            Deployment = seed.Deployment,
+            ParentRunId = seed.Chain is [.., var parent] ? parent.RunId : null,
+            MaxNodeExecutions = agent.Limits.MaxNodeExecutions,
         };
     }
 

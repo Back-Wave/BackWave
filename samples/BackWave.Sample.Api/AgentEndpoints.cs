@@ -61,6 +61,24 @@ internal static class AgentEndpoints
             await client.GetRunAsync(runId) is { } run ? Results.Json(run, Json) : Results.NotFound())
             .WithSummary("Read a run: its status, what it waits for, the nodes it ran, and its latest state.");
 
+        agents.MapGet("/definitions/{agent}", async (AgentMonitor monitor, string agent) =>
+            await monitor.GetDefinitionAsync(agent) is { } definition ? Results.Json(definition, Json) : Results.NotFound())
+            .WithSummary("Read an agent's definition: its version, its start node, its nodes, the capabilities it declares, and its limits.");
+
+        agents.MapGet("/runs/{runId:guid}/budgets", async (AgentMonitor monitor, Guid runId) =>
+            await monitor.GetRunBudgetsAsync(runId) is { } budgets ? Results.Json(budgets, Json) : Results.NotFound())
+            .WithSummary("Read every budget a run draws on: its own, its parent runs', and the scoped ones, with what each has consumed and reserved.");
+
+        agents.MapGet("/runs/{runId:guid}/slots", async (AgentMonitor monitor, Guid runId, Guid? segment, Guid? after, int limit = 100) =>
+            await monitor.ListSlotsAsync(runId, new AgentSlotQuery { Segment = segment, After = after, Limit = limit }) is { } page
+                ? Results.Json(page, Json)
+                : Results.NotFound())
+            .WithSummary("List the slots of one segment of a run, the current one unless ?segment= names another, each with what it decided. Page with ?after=<next>.");
+
+        agents.MapGet("/runs/{runId:guid}/slots/{executionId:guid}/states", async (AgentMonitor monitor, Guid runId, Guid executionId) =>
+            await monitor.GetSlotStatesAsync(runId, executionId) is { } states ? Results.Json(states, Json) : Results.NotFound())
+            .WithSummary("Read the state a slot received and the state it committed.");
+
         agents.MapPost("/runs/{runId:guid}/scope", async (IAgentClient client, Guid runId, bool approved = true, string by = "alice") =>
             Results.Json(new { result = await client.SignalAsync(runId, new ApproveScope(approved, by), dedupeKey: $"scope-{by}", sender: by) }, Json))
             .WithSummary("Send the research agent the approve-scope signal: approved=true widens the scope, false ends the run with what it has.");

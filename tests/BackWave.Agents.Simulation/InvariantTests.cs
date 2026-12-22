@@ -136,6 +136,24 @@ public sealed class InvariantTests
         Assert.Null(Check(result.Final!, Cancelled(TimeSpan.Zero)));
     }
 
+    [Fact]
+    public async Task AListingThatDropsANodeSlot_IsRed()
+    {
+        var result = await AgentSimulation.GenerateAsync(AgentScenario.Generate(1));
+        var view = result.Final!.Runs[0];
+        var run = result.Runs[0]!;
+        List<AgentSlotView> listed =
+        [
+            .. view.Segments.SelectMany(segment => AgentSlots.List(
+                segment, [.. view.Slots.Values.Where(s => s.Job.WorkflowId == segment).OrderBy(s => s.Job.Sequence)], view.Seed, view.StartNode)),
+        ];
+        var dropped = listed.First(slot => run.History.Any(e => e.ExecutionId == slot.ExecutionId));
+
+        Assert.True(result.Violation is null, result.ToString());
+        Assert.Null(SlotAgreement.Check(view, run, listed));
+        Assert.Equal(InvariantId.SlotsAgreeWithRun, SlotAgreement.Check(view, run, [.. listed.Where(slot => slot != dropped)])?.Invariant);
+    }
+
     /// <summary>A node run whose node is not the one its parent's committed output names is red, whatever the slot code decided.</summary>
     [Fact]
     public async Task ANodeRunOffTheRouteOfItsParentsCommittedOutput_IsRed()
