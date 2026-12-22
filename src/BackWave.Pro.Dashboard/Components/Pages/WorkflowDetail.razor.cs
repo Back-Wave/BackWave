@@ -78,11 +78,6 @@ public partial class WorkflowDetail
             """<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7.5V12l3 2"/></svg>""",
     });
 
-    // The dashboard's one graph script: pan (drag), zoom (wheel + buttons), fit-to-view, and a live
-    // minimap viewport rectangle. Progressive enhancement — without JS the .bw-graph__pane scrolls
-    // natively and the controls/minimap stay hidden (they only show under .is-interactive). The whole
-    // canvas (edges + nodes) is one transformed element, so a node link still navigates on a plain
-    // click; a real drag suppresses the trailing click so panning never selects.
     private const string GraphScript =
         """
         <script>
@@ -96,68 +91,115 @@ public partial class WorkflowDetail
             var miniView = root.querySelector('[data-graph-view]');
             var cw = parseFloat(canvas.getAttribute('data-w')) || canvas.offsetWidth;
             var ch = parseFloat(canvas.getAttribute('data-h')) || canvas.offsetHeight;
-            var scale = 1, tx = 0, ty = 0, minS = 0.2, maxS = 2.5;
+            var scale = 1, minS = 0.2, maxS = 2.5;
 
             function clamp(s) { return Math.min(maxS, Math.max(minS, s)); }
-            function size() { return { w: pane.clientWidth, h: pane.clientHeight }; }
-            function apply() {
-                canvas.style.transform = 'translate(' + tx + 'px,' + ty + 'px) scale(' + scale + ')';
+            function paneClientBox() {
+                var r = pane.getBoundingClientRect();
+                var left = r.left + pane.clientLeft, top = r.top + pane.clientTop;
+                return { left: left, top: top, right: left + pane.clientWidth, bottom: top + pane.clientHeight };
+            }
+            function syncMini() {
                 if (!miniView) return;
-                // The visible region in canvas coords, clamped to the canvas so the indicator reads
-                // cleanly: it fills the whole minimap at fit-zoom and shrinks to the sub-region in.
-                var vx = Math.max(0, -tx / scale), vy = Math.max(0, -ty / scale);
+                var vx = pane.scrollLeft / scale, vy = pane.scrollTop / scale;
                 miniView.setAttribute('x', vx);
                 miniView.setAttribute('y', vy);
                 miniView.setAttribute('width', Math.min(cw - vx, pane.clientWidth / scale));
                 miniView.setAttribute('height', Math.min(ch - vy, pane.clientHeight / scale));
             }
-            // The initial framing. We never zoom out below a readable floor: a graph wider than the
-            // pane is pinned to the top-left and panned, rather than shrunk until the node text is
-            // illegible. (River does the same — fit frames, it doesn't cram.)
-            var fitFloor = 0.85;
-            function fit() {
-                var v = size();
-                scale = Math.max(fitFloor, clamp(Math.min(v.w / cw, v.h / ch) * 0.92));
-                tx = cw * scale <= v.w ? (v.w - cw * scale) / 2 : 16;
-                ty = ch * scale <= v.h ? (v.h - ch * scale) / 2 : 16;
-                apply();
+            function onScrollbar(e) {
+                var v = paneClientBox();
+                return e.clientX >= v.right || e.clientY >= v.bottom;
             }
-            function zoomAt(factor, cx, cy) {
+            // Client positions of canvas points come from the layout, never from the rects of the
+            // zoomed canvas: older WebKit and Chrome before 128 report those rects unzoomed.
+            function canvasOrigin() {
+                return { x: Math.max(0, (pane.clientWidth - cw * scale) / 2), y: Math.max(0, (pane.clientHeight - ch * scale) / 2) };
+            }
+            function toClient(cx, cy) {
+                var v = paneClientBox(), o = canvasOrigin();
+                return { x: v.left + o.x + cx * scale - pane.scrollLeft, y: v.top + o.y + cy * scale - pane.scrollTop };
+            }
+            function toCanvas(x, y) {
+                var v = paneClientBox(), o = canvasOrigin();
+                return { x: (x - v.left - o.x + pane.scrollLeft) / scale, y: (y - v.top - o.y + pane.scrollTop) / scale };
+            }
+            function setScale(s) {
+                scale = s;
+                canvas.style.zoom = s;
+            }
+            function centerOn(x, y, horizontal, vertical) {
+                var v = paneClientBox();
+                if (horizontal) pane.scrollLeft += x - (v.left + v.right) / 2;
+                if (vertical) pane.scrollTop += y - (v.top + v.bottom) / 2;
+            }
+            function zoomAt(factor, x, y) {
                 var ns = clamp(scale * factor);
                 if (ns === scale) return;
-                tx = cx - (cx - tx) * (ns / scale);
-                ty = cy - (cy - ty) * (ns / scale);
-                scale = ns;
-                apply();
+                var p = toCanvas(x, y);
+                setScale(ns);
+                var v = paneClientBox(), o = canvasOrigin();
+                pane.scrollLeft = v.left + o.x + p.x * ns - x;
+                pane.scrollTop = v.top + o.y + p.y * ns - y;
+                syncMini();
+            }
+            var minReadableScale = 0.85;
+            function fit() {
+                setScale(Math.max(minReadableScale, clamp(Math.min(pane.clientWidth / cw, pane.clientHeight / ch) * 0.92)));
+                pane.scrollLeft = 0;
+                pane.scrollTop = 0;
+                syncMini();
+            }
+            function revealSelected() {
+                var node = canvas.querySelector('.bw-gnode.is-selected');
+                if (!node) return;
+                function nodeBox() {
+                    var l = parseFloat(node.style.left), t = parseFloat(node.style.top);
+                    var a = toClient(l, t), b = toClient(l + parseFloat(node.style.width), t + parseFloat(node.style.height));
+                    return { left: a.x, top: a.y, right: b.x, bottom: b.y };
+                }
+                var n = nodeBox(), v = paneClientBox();
+                var outX = n.left < v.left || n.right > v.right, outY = n.top < v.top || n.bottom > v.bottom;
+                var m = mini ? mini.getBoundingClientRect() : null;
+                var underMini = !!m && m.width > 0 && n.right > m.left && n.left < m.right && n.bottom > m.top && n.top < m.bottom;
+                if (outX || outY || underMini) {
+                    centerOn((n.left + n.right) / 2, (n.top + n.bottom) / 2, outX || underMini, outY || underMini);
+                    n = nodeBox();
+                }
+                if (n.top < 0) window.scrollBy(0, n.top);
+                else if (n.bottom > window.innerHeight) window.scrollBy(0, n.bottom - window.innerHeight);
             }
 
             root.classList.add('is-interactive');
 
             pane.addEventListener('wheel', function (e) {
+                // Pinch on a trackpad arrives as a wheel with ctrlKey.
+                if (!e.ctrlKey && !e.metaKey) return;
                 e.preventDefault();
-                var r = pane.getBoundingClientRect();
-                zoomAt(e.deltaY < 0 ? 1.1 : 0.9, e.clientX - r.left, e.clientY - r.top);
+                zoomAt(Math.exp(-e.deltaY * 0.002), e.clientX, e.clientY);
             }, { passive: false });
+            pane.addEventListener('scroll', syncMini, { passive: true });
 
-            var dragging = false, moved = false, sx = 0, sy = 0, otx = 0, oty = 0;
+            var dragging = false, moved = false, sx = 0, sy = 0, sl = 0, st = 0;
             pane.addEventListener('pointerdown', function (e) {
-                if (e.button !== 0) return;
+                moved = false;
+                if (e.button !== 0 || e.pointerType === 'touch') return;
+                if (onScrollbar(e)) return;
                 dragging = true; moved = false;
-                sx = e.clientX; sy = e.clientY; otx = tx; oty = ty;
+                sx = e.clientX; sy = e.clientY; sl = pane.scrollLeft; st = pane.scrollTop;
             });
             pane.addEventListener('pointermove', function (e) {
                 if (!dragging) return;
                 var dx = e.clientX - sx, dy = e.clientY - sy;
-                // Only treat this as a pan once it crosses the slop threshold — and only THEN
-                // capture the pointer. Capturing on pointerdown would retarget the trailing click
-                // to the pane, so a plain click on a node never reached its link (it just panned 0px).
+                // Capturing on pointerdown would retarget the trailing click to the pane,
+                // so a plain click on a node would never reach its link.
                 if (!moved && Math.abs(dx) + Math.abs(dy) > 4) {
                     moved = true;
                     try { pane.setPointerCapture(e.pointerId); } catch (_) {}
                 }
                 if (!moved) return;
-                tx = otx + dx; ty = oty + dy;
-                apply();
+                pane.scrollLeft = sl - dx;
+                pane.scrollTop = st - dy;
             });
             function end(e) {
                 if (!dragging) return;
@@ -165,16 +207,16 @@ public partial class WorkflowDetail
                 try { pane.releasePointerCapture(e.pointerId); } catch (_) {}
             }
             pane.addEventListener('pointerup', end);
-            pane.addEventListener('pointercancel', end);
+            pane.addEventListener('pointercancel', function (e) { end(e); moved = false; });
             pane.addEventListener('click', function (e) {
                 if (moved) { e.preventDefault(); e.stopPropagation(); moved = false; }
             }, true);
 
             root.querySelectorAll('[data-graph-zoom]').forEach(function (btn) {
                 btn.addEventListener('click', function () {
-                    var v = size(), kind = btn.getAttribute('data-graph-zoom');
+                    var v = paneClientBox(), kind = btn.getAttribute('data-graph-zoom');
                     if (kind === 'fit') fit();
-                    else zoomAt(kind === 'in' ? 1.2 : 0.8, v.w / 2, v.h / 2);
+                    else zoomAt(kind === 'in' ? 1.2 : 0.8, (v.left + v.right) / 2, (v.top + v.bottom) / 2);
                 });
             });
 
@@ -186,44 +228,40 @@ public partial class WorkflowDetail
                     var s = Math.min(r.width / cw, r.height / ch);
                     var ox = (r.width - cw * s) / 2, oy = (r.height - ch * s) / 2;
                     var canX = (e.clientX - r.left - ox) / s, canY = (e.clientY - r.top - oy) / s;
-                    var v = size();
-                    tx = v.w / 2 - canX * scale;
-                    ty = v.h / 2 - canY * scale;
-                    apply();
+                    var target = toClient(canX, canY);
+                    centerOn(target.x, target.y, true, true);
                 });
             }
 
-            // Selecting a member is a full navigation (?member=) — the page reloads, so without help the
-            // viewer would snap back to the top at fit-zoom every time they inspect a different node.
-            // Persist the scroll + the graph transform per Workflow (keyed by pathname, which is stable
-            // across ?member= changes) and restore them on the next load, so picking another node feels
-            // in place. sessionStorage = this tab only; cleared when the tab closes.
-            var stateKey = 'bw-graph:' + location.pathname;
+            var stateKey = 'bw-graph-scroll:' + location.pathname;
             function saveState() {
-                try { sessionStorage.setItem(stateKey, JSON.stringify({ s: scale, x: tx, y: ty, sc: window.scrollY })); } catch (_) {}
+                try {
+                    sessionStorage.setItem(stateKey, JSON.stringify({ s: scale, x: pane.scrollLeft, y: pane.scrollTop, sc: window.scrollY }));
+                } catch (_) {}
             }
+            var restoredScrollY = null;
             function restoreState() {
                 try {
-                    var st = JSON.parse(sessionStorage.getItem(stateKey) || 'null');
-                    if (!st || typeof st.s !== 'number') return false;
-                    scale = clamp(st.s); tx = st.x; ty = st.y;
-                    apply();
-                    if (typeof st.sc === 'number') {
-                        window.scrollTo(0, st.sc);
-                        // Re-assert after load in case late layout (web fonts, the inline panel) shifted things.
-                        window.addEventListener('load', function () { window.scrollTo(0, st.sc); });
-                    }
+                    var saved = JSON.parse(sessionStorage.getItem(stateKey) || 'null');
+                    if (!saved || typeof saved.s !== 'number') return false;
+                    setScale(clamp(saved.s));
+                    pane.scrollLeft = saved.x;
+                    pane.scrollTop = saved.y;
+                    syncMini();
+                    if (typeof saved.sc === 'number') restoredScrollY = saved.sc;
                     return true;
                 } catch (_) { return false; }
             }
+            function settle() {
+                if (restoredScrollY !== null) window.scrollTo(0, restoredScrollY);
+                revealSelected();
+            }
 
             if (!restoreState()) fit();
-            // Capture the latest view right before we leave (a node click, the back/forward button, …).
+            settle();
+            window.addEventListener('load', settle);
             window.addEventListener('pagehide', saveState);
-            // On resize (window reflow, the inspector docking open, etc.) keep the current zoom — only
-            // re-sync the minimap viewport. Re-fitting here was what shrank the node text to unreadable
-            // whenever the pane got narrower; the zoom the viewer chose (or the initial fit) is preserved.
-            window.addEventListener('resize', apply);
+            window.addEventListener('resize', syncMini);
         })();
         </script>
         """;

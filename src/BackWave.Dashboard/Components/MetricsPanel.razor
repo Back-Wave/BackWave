@@ -63,7 +63,7 @@
                         @foreach (var endpoint in Snapshot.TopEndpoints)
                         {
                             <tr>
-                                <td class="mono" data-label="Wire Name">@endpoint.WireName</td>
+                                <td class="mono nowrap" data-label="Wire Name">@endpoint.WireName</td>
                                 <td class="num" data-label="Processed /s">@Rate(endpoint.ProcessedPerSecond)</td>
                                 <td class="num" data-label="p95 approx">@Millis(endpoint.ApproxP95Ms)</td>
                                 <td class="num" data-label="p99 approx">@Millis(endpoint.ApproxP99Ms)</td>
@@ -99,7 +99,7 @@
                         @foreach (var endpoint in Snapshot.FaultingEndpoints)
                         {
                             <tr>
-                                <td class="mono" data-label="Wire Name">@endpoint.WireName</td>
+                                <td class="mono nowrap" data-label="Wire Name">@endpoint.WireName</td>
                                 <td class="num" data-label="Fault rate">@Percent(endpoint.Rate)</td>
                                 <td class="num" data-label="Failed / attempts">@endpoint.Failed / @endpoint.Attempts</td>
                                 <td class="num" data-label="p95 approx">@Millis(endpoint.ApproxP95Ms)</td>
