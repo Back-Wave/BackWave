@@ -65,6 +65,7 @@ public sealed record ForgedChildEnd(string Status) : IAgentSignal
 
 [JsonSerializable(typeof(ResearchState))]
 [JsonSerializable(typeof(RouteState))]
+[JsonSerializable(typeof(LoopState))]
 [JsonSerializable(typeof(BigState))]
 [JsonSerializable(typeof(SurveyState))]
 [JsonSerializable(typeof(ApprovalState))]

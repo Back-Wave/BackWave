@@ -55,7 +55,7 @@ public sealed class DelayDueTimeTests
     }
 
     private static DateTimeOffset DelayEnd(DateTimeOffset until)
-        => Assert.IsType<SlotOutput.Delayed>(AgentRuns.Output("sleep", StateAddress.Of(RunKey, [1]), new NodeStep.Delay(until, "wake", [2]), RunKey)).Until;
+        => Assert.IsType<SlotOutput.Delayed>(AgentRuns.Output("sleep", StateAddress.Of(RunKey, [1]), new NodeStep.Delay(until, "wake", [2], RouteCursor.Empty), RunKey)).Until;
 
     /// <summary>The due time the coarsest store keeps for <paramref name="due"/>: Postgres keeps whole microseconds and drops the rest.</summary>
     private static DateTimeOffset Kept(DateTimeOffset due) => due.AddTicks(-(due.UtcTicks % TimeSpan.TicksPerMicrosecond));

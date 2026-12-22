@@ -31,7 +31,7 @@ public sealed class GovernanceBuilder
 
     private readonly IServiceCollection _services;
     private readonly Dictionary<string, EffectRegistration> _effects = new(StringComparer.Ordinal);
-    private readonly List<(string Effect, string Name, Func<EffectRequest, object, PolicyDecision> Check)> _policies = [];
+    private readonly List<EffectPolicy> _policies = [];
     private readonly List<NamedConstraint> _constraints = [];
     private readonly List<(string Effect, EffectSpend Spend)> _spends = [];
     private readonly List<ScopedBudget> _budgets = [];
@@ -65,20 +65,24 @@ public sealed class GovernanceBuilder
 
     /// <summary>
     /// Adds a policy of one effect. It must be pure: it reads only the request, and it never does I/O. One
-    /// allowing policy of an effect, with nothing denying, allows the effect.
+    /// allowing policy of an effect, with nothing denying, allows the effect. It decides for the runs of every
+    /// agent; <see cref="AgentOptions.Policy{TEffect}"/> adds one that decides for the runs of one agent.
     /// </summary>
     /// <typeparam name="TEffect">The effect it decides, registered with <see cref="Effect{TEffect, TResult, THandler}"/>.</typeparam>
     /// <param name="name">The policy's name, as decision records show it.</param>
     /// <param name="policy">Decides one request.</param>
     /// <returns>This builder.</returns>
+    /// <exception cref="ArgumentException"><paramref name="name"/> is null, empty, or white space.</exception>
+    /// <exception cref="ArgumentNullException"><paramref name="policy"/> is null.</exception>
     public GovernanceBuilder Policy<TEffect>(string name, Func<EffectRequest<TEffect>, PolicyDecision> policy)
         where TEffect : class, IEffectContract
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(name);
-        ArgumentNullException.ThrowIfNull(policy);
-        _policies.Add((TEffect.EffectName, name, (request, effect) => policy(new EffectRequest<TEffect>(request, (TEffect)effect))));
+        _policies.Add(EffectPolicy.Of(name, policy));
         return this;
     }
+
+    internal void AddScoped(string definition, IEnumerable<EffectPolicy> policies)
+        => _policies.AddRange(policies.Select(policy => policy with { ScopedTo = definition }));
 
     /// <summary>
     /// Adds a constraint that every effect must pass. It must be pure. It can deny an effect, but it never
@@ -230,14 +234,14 @@ public sealed class GovernanceBuilder
             }
             spending.Spend = spend;
         }
-        foreach (var (effect, name, check) in _policies)
+        foreach (var policy in _policies)
         {
-            if (!_effects.TryGetValue(effect, out var registration))
+            if (!_effects.TryGetValue(policy.Effect, out var registration))
             {
                 throw new InvalidOperationException(
-                    $"Policy '{name}' decides effect '{effect}', which is not registered. Register it with Effect<TEffect, TResult, THandler>().");
+                    $"Policy '{policy.Name}' decides effect '{policy.Effect}', which is not registered. Register it with Effect<TEffect, TResult, THandler>().");
             }
-            registration.AddPolicy(name, check);
+            registration.AddPolicy(policy);
         }
         foreach (var registration in _effects.Values)
         {

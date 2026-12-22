@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using BackWave.Storage;
@@ -56,8 +57,13 @@ internal abstract record SlotOutput
         _ => null,
     };
 
-    /// <summary><paramref name="Node"/> continued the run at <paramref name="Next"/> with the state at <paramref name="State"/>.</summary>
-    public sealed record Continued(string Node, string Next, StateAddress State) : SlotOutput;
+    /// <summary>
+    /// <paramref name="Node"/> continued the run at <paramref name="Next"/> with the state at <paramref name="State"/> and
+    /// <paramref name="Cursor"/>, the loop passes <paramref name="Next"/> reads.
+    /// </summary>
+    public sealed record Continued(
+        string Node, string Next, StateAddress State, [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] RouteCursor Cursor = default)
+        : SlotOutput;
 
     /// <summary><paramref name="Node"/> ended the run, or its branch, with the state at <paramref name="State"/>.</summary>
     public sealed record Completed(string Node, StateAddress State) : SlotOutput;
@@ -158,8 +164,77 @@ internal enum RunEnd
     LimitExceeded,
 }
 
-/// <summary>A node to run and the address of the state it receives.</summary>
-internal sealed record Route(string Node, StateAddress State);
+/// <summary>
+/// A node to run, the address of the state it receives, and <paramref name="Cursor"/>, the loop passes it reads.
+/// </summary>
+internal sealed record Route(string Node, StateAddress State, [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] RouteCursor Cursor = default);
+
+/// <summary>The loop passes a route commits with it: a pass number by loop name.</summary>
+[JsonConverter(typeof(RouteCursorJsonConverter))]
+internal readonly record struct RouteCursor
+{
+    private static readonly ImmutableSortedDictionary<string, int> None = ImmutableSortedDictionary.Create<string, int>(StringComparer.Ordinal);
+
+    private readonly ImmutableSortedDictionary<string, int>? _passes;
+
+    private RouteCursor(ImmutableSortedDictionary<string, int> passes) => _passes = passes.IsEmpty ? null : passes;
+
+    /// <summary>The cursor of a route outside every loop.</summary>
+    public static RouteCursor Empty => default;
+
+    /// <summary>The pass number of each loop, by loop name in ordinal order.</summary>
+    public IReadOnlyDictionary<string, int> Passes => _passes ?? None;
+
+    /// <summary>The pass number of <paramref name="loop"/>, or 0 when the route is not inside it.</summary>
+    public int PassOf(string loop) => _passes?.GetValueOrDefault(loop) ?? 0;
+
+    /// <summary>This cursor with <paramref name="loop"/> at pass <paramref name="pass"/>; pass 0 leaves the loop.</summary>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="pass"/> is negative.</exception>
+    public RouteCursor With(string loop, int pass) => pass switch
+    {
+        < 0 => throw new ArgumentOutOfRangeException(nameof(pass), pass, "A loop pass is 0 or more."),
+        0 => Without(loop),
+        _ => new((_passes ?? None).SetItem(loop, pass)),
+    };
+
+    /// <summary>This cursor with <paramref name="loop"/> left.</summary>
+    public RouteCursor Without(string loop) => _passes is null ? this : new(_passes.Remove(loop));
+
+    public bool Equals(RouteCursor other) => Passes.Count == other.Passes.Count && Passes.All(p => other.Passes.TryGetValue(p.Key, out var pass) && pass == p.Value);
+
+    public override int GetHashCode() => Passes.Aggregate(0, (hash, p) => HashCode.Combine(hash, p.Key, p.Value));
+
+    public override string ToString() => string.Join(",", Passes.Select(p => $"{p.Key}={p.Value}"));
+}
+
+internal sealed class RouteCursorJsonConverter : JsonConverter<RouteCursor>
+{
+    public override RouteCursor Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        if (reader.TokenType != JsonTokenType.StartObject)
+        {
+            throw new JsonException("A route cursor is an object of loop names to pass numbers.");
+        }
+        var cursor = RouteCursor.Empty;
+        while (reader.Read() && reader.TokenType == JsonTokenType.PropertyName)
+        {
+            var loop = reader.GetString()!;
+            reader.Read();
+            cursor = cursor.With(loop, reader.GetInt32());
+        }
+        return cursor;
+    }
+
+    public override void Write(Utf8JsonWriter writer, RouteCursor value, JsonSerializerOptions options)
+    {
+        writer.WriteStartObject();
+        foreach (var (loop, pass) in value.Passes)
+        {
+            writer.WriteNumber(loop, pass);
+        }
+        writer.WriteEndObject();
+    }
+}
 
 /// <summary>A child run to start: its agent, the address of its initial state in the run above it, and its scope attributes in full.</summary>
 internal sealed record ChildRoute(string Definition, StateAddress State, IReadOnlyDictionary<string, string> Attributes);

@@ -207,7 +207,7 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
                         ChildReports.ChildRunId(lineage.Original), ChildEndKind.Cancelled, refused.Reason, ReadOnlyMemory<byte>.Empty, null,
                         catalog.Find(start.Child.Definition).StateType.FullName);
                     var afterRefusal = await RunNodeAsync(
-                        services, agent, blobs, seed, workflowId, context, start.Then.Node, start.Then.State, null, revoked, clock, cancellationToken, child: child)
+                        services, agent, blobs, seed, workflowId, context, start.Then, null, revoked, clock, cancellationToken, child: child)
                         .ConfigureAwait(false);
                     await CommitAndContinueAsync(
                         store, blobs, seed, rawSeed, tags, workflowId, context, start.Then.Node, start.Then.State, afterRefusal, nodesBefore + 1, segmentStart, clock,
@@ -311,7 +311,7 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
                         return;
                 }
                 var woken = await RunNodeAsync(
-                    services, agent, blobs, seed, workflowId, context, wait.Then.Node, wait.Then.State, null, revoked, clock, cancellationToken, wake, child: childEnd)
+                    services, agent, blobs, seed, workflowId, context, wait.Then, null, revoked, clock, cancellationToken, wake, child: childEnd)
                     .ConfigureAwait(false);
                 await CommitAndContinueAsync(
                     store, blobs, seed, rawSeed, tags, workflowId, context, wait.Then.Node, wait.Then.State, woken, nodesBefore + 1, segmentStart, clock, cancellationToken)
@@ -339,7 +339,8 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
                     subject!, cancellationToken).ConfigureAwait(false);
                 return;
             case SlotWork.RunBranch branch:
-                var branchStep = await RunNodeAsync(services, agent, blobs, seed, workflowId, context, branch.Node, branch.State, null, revoked, clock, cancellationToken)
+                var branchStep = await RunNodeAsync(
+                    services, agent, blobs, seed, workflowId, context, new Route(branch.Node, branch.State), null, revoked, clock, cancellationToken)
                     .ConfigureAwait(false);
                 await CommitAsync(
                     blobs, seed, workflowId, context, branch.Node, branch.State, AgentRuns.InBranch(branch.Node, branchStep), nodesBefore + 1, segmentStart, version,
@@ -349,7 +350,7 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
             case SlotWork.RunNode run:
                 var joined = branches is null ? null : await ReadBranchesAsync(blobs, seed, workflowId, branches, cancellationToken).ConfigureAwait(false);
                 var step = await RunNodeAsync(
-                    services, agent, blobs, seed, workflowId, context, run.Node, run.State, joined, revoked, clock, cancellationToken, after: run.After)
+                    services, agent, blobs, seed, workflowId, context, run.Route, joined, revoked, clock, cancellationToken, after: run.After)
                     .ConfigureAwait(false);
                 await CommitAndContinueAsync(store, blobs, seed, rawSeed, tags, workflowId, context, run.Node, run.State, step, nodesBefore + 1, segmentStart, clock, cancellationToken)
                     .ConfigureAwait(false);
@@ -482,11 +483,17 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
 
     private static async ValueTask<NodeStep> RunNodeAsync(
         IServiceProvider services, RegisteredAgent agent, IStateBlobStore blobs, AgentSeed seed, Guid workflowId, JobContext context,
-        string node, StateAddress input, IReadOnlyDictionary<string, (BranchResult, ReadOnlyMemory<byte>)>? joined, IReadOnlyList<string> revoked,
+        Route route, IReadOnlyDictionary<string, (BranchResult, ReadOnlyMemory<byte>)>? joined, IReadOnlyList<string> revoked,
         TimeProvider clock, CancellationToken cancellationToken, AgentWake? wake = null, SlotOutput.Governed? after = null, ChildEnd? child = null)
     {
+        var (node, input, cursor) = route;
         var state = await ReadStateAsync(blobs, seed, workflowId, input, cancellationToken).ConfigureAwait(false);
-        var agentContext = new AgentContext(seed.RunId, context.JobId, context.Attempt, node, cancellationToken) { Revoked = revoked, ChildEnded = child };
+        var agentContext = new AgentContext(seed.RunId, context.JobId, context.Attempt, node, cancellationToken)
+        {
+            Revoked = revoked,
+            ChildEnded = child,
+            Cursor = cursor,
+        };
         if (after is not null)
         {
             var result = after.Result is { } address
