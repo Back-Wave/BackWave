@@ -274,6 +274,11 @@ All `/agents` endpoints:
   refuses the start answers 409.
 - `GET /agents/runs/{runId}` reads a run. `GET /agents/runs/{runId}/explain` shows what the controls
   decide for it.
+- `GET /agents/definitions/{agent}` reads an agent's definition, and `GET /agents/runs/{runId}/budgets`
+  reads every budget a run draws on.
+- `GET /agents/runs/{runId}/slots?segment=&after=&limit=` lists the slots of one segment of a run,
+  each with what it decided, and `GET /agents/runs/{runId}/slots/{executionId}/states` reads the
+  state a slot received and the state it committed.
 - `POST /agents/runs/{runId}/scope?approved=&by=` sends the research agent its signal.
 - `POST /agents/runs/{runId}/approve?actionHash=&approver=` and
   `POST /agents/runs/{runId}/reject?actionHash=&approver=&reason=` answer the refund the run waits
