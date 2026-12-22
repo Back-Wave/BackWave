@@ -65,6 +65,7 @@ public sealed class BudgetsConformanceGateTests
         WrapsTheConsumed,
         LowersAStoppedConsumed,
         WrapsTheReserved,
+        SweepsTheBudgetsOfALiveJob,
     }
 
     private static readonly Dictionary<string, Func<ConformanceSuite, Task>> Clauses = new()
@@ -84,6 +85,7 @@ public sealed class BudgetsConformanceGateTests
         ["terms"] = s => s.Clause_5_20_Budgets_ALineCreatesAnAbsentBudgetFromItsTerms_AndInvalidTermsWriteNothing(),
         ["start"] = s => s.Clause_5_20_Budgets_ARunsOwnBudgets_AreCreatedWithItsStart(),
         ["overflow"] = s => s.Clause_5_20_Budgets_ConsumedAndReservedStopAtTheLargestValue_SoNoSumWrapsOpen(),
+        ["standalone"] = s => s.Clause_5_20_Budgets_AJobOutsideAnyWorkflow_KeepsItsBudgetsAndReservationsUntilItsPurge(),
     };
 
     public static TheoryData<Fault, string> PlantedFaults => new()
@@ -137,6 +139,10 @@ public sealed class BudgetsConformanceGateTests
         { Fault.WrapsTheConsumed, "overflow" },
         { Fault.LowersAStoppedConsumed, "overflow" },
         { Fault.WrapsTheReserved, "overflow" },
+        { Fault.SweepsTheBudgetsOfALiveJob, "standalone" },
+        { Fault.KeepsRunBudgetsAfterThePurge, "standalone" },
+        { Fault.KeepsTheReservationsOfAPurgedRun, "standalone" },
+        { Fault.PurgeDropsTheReservedBounds, "standalone" },
     };
 
     public static TheoryData<string> EveryClause => [.. Clauses.Keys];
@@ -519,8 +525,20 @@ public sealed class BudgetsConformanceGateTests
             var before = await memory.GetBudgetsAsync(keys, cancellationToken);
             var purged = await memory.PurgeTerminalAsync(stateClass, terminalBefore, maxJobs, cancellationToken);
             var after = await memory.GetBudgetsAsync(keys, cancellationToken);
+            var swept = new List<string>();
+            if (fault == Fault.SweepsTheBudgetsOfALiveJob)
+            {
+                foreach (var row in after)
+                {
+                    if (row.WorkflowId is { } id && await memory.GetWorkflowAsync(id, cancellationToken) is null)
+                    {
+                        swept.Add(row.BudgetKey);
+                    }
+                }
+            }
             lock (_gate)
             {
+                _hidden.UnionWith(swept);
                 foreach (var row in before)
                 {
                     var left = after.FirstOrDefault(r => r.BudgetKey == row.BudgetKey);

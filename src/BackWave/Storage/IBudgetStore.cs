@@ -15,9 +15,10 @@ namespace BackWave.Storage;
 /// </para>
 /// <para>
 /// A budget row that names a workflow is run-scoped. It is deleted with that workflow, and so is every
-/// reservation of the workflow. A budget row that names none, at definition, scope attribute, or global scope,
-/// is operator configuration and outlives every run. Every write locks the budget rows it touches in ascending
-/// ordinal budget key order, and then the reservation lines.
+/// reservation of the workflow. A job outside any workflow reserves under its own job id. Its budgets and
+/// reservations stay while the job exists and are deleted after its purge. A budget row that names none, at
+/// definition, scope attribute, or global scope, is operator configuration and outlives every run. Every write
+/// locks the budget rows it touches in ascending ordinal budget key order, and then the reservation lines.
 /// </para>
 /// </summary>
 public interface IBudgetStore
@@ -173,7 +174,12 @@ public sealed record NewBudget
     /// <summary>The most it may spend, 0 or more. A <see cref="BudgetMode.Hard"/> budget needs one; a Soft budget with none only counts.</summary>
     public long? Limit { get; init; }
 
-    /// <summary>The workflow (segment) of a run-scoped budget, which is deleted with it; null for a budget that outlives every run.</summary>
+    /// <summary>
+    /// The workflow (segment) of a run-scoped budget, which is deleted with it; null for a budget that outlives every
+    /// run. <see cref="IBudgetStore.SetBudgetAsync"/> returns <see cref="BudgetSetResult.NotFound"/> for an id that
+    /// names no workflow. A job outside any workflow gets a budget under its own job id only from a line of its
+    /// reservation, and that budget is deleted after the job's purge.
+    /// </summary>
     public Guid? WorkflowId { get; init; }
 
     /// <summary>Throws when the terms are not valid. Every store checks them the same way.</summary>
@@ -233,7 +239,10 @@ public sealed record BudgetReservation
     /// <summary>The reservation's id, the caller's.</summary>
     public required Guid ReservationId { get; init; }
 
-    /// <summary>The workflow (segment) of the reserving job. The reservation is deleted with it.</summary>
+    /// <summary>
+    /// The workflow (segment) of the reserving job, or the job's own id when it is outside any workflow. The
+    /// reservation is deleted with that workflow, or after the job's purge.
+    /// </summary>
     public required Guid WorkflowId { get; init; }
 
     /// <summary>The reserving job.</summary>
@@ -405,7 +414,10 @@ public sealed record BudgetRow
     /// </summary>
     public required long Reserved { get; init; }
 
-    /// <summary>The workflow of a run-scoped budget, or null.</summary>
+    /// <summary>
+    /// The workflow of a run-scoped budget, the job's own id for a budget that a job outside any workflow created
+    /// from a reservation line, or null.
+    /// </summary>
     public Guid? WorkflowId { get; init; }
 
     /// <summary>

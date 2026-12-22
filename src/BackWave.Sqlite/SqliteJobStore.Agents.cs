@@ -186,10 +186,12 @@ public sealed partial class SqliteJobStore
             SELECT b.workflow_id FROM backwave_agent_budgets b
             WHERE b.workflow_id IS NOT NULL
               AND NOT EXISTS (SELECT 1 FROM backwave_workflows w WHERE w.workflow_id = b.workflow_id)
+              AND NOT EXISTS (SELECT 1 FROM backwave_jobs j WHERE j.job_id = b.workflow_id)
             UNION
             SELECT r.workflow_id FROM backwave_agent_budget_reservations r
             WHERE r.reservation_state <> 0
               AND NOT EXISTS (SELECT 1 FROM backwave_workflows w WHERE w.workflow_id = r.workflow_id)
+              AND NOT EXISTS (SELECT 1 FROM backwave_jobs j WHERE j.job_id = r.workflow_id)
             LIMIT $max
             """,
             connection, transaction: null, cancellationToken);
