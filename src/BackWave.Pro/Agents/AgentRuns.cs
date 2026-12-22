@@ -17,9 +17,14 @@ internal abstract record SlotWork
     /// <param name="Branches">For a join, the names of the branches it joins.</param>
     /// <param name="After">For the node after a governed effect, how the effect ended.</param>
     /// <param name="Due">For a delayed node, the time its delay ends.</param>
+    /// <param name="Cursor">The loop passes the route to the node committed.</param>
     public sealed record RunNode(
         string Node, StateAddress State, Guid? JoinOf = null, IReadOnlyList<string>? Branches = null, SlotOutput.Governed? After = null,
-        DateTimeOffset? Due = null) : SlotWork;
+        DateTimeOffset? Due = null, RouteCursor Cursor = default) : SlotWork
+    {
+        /// <summary>The route the node runs on: its node, its state, and its cursor.</summary>
+        public Route Route => new(Node, State, Cursor);
+    }
 
     /// <summary>Runs the one node of fan-out branch <paramref name="Branch"/>.</summary>
     public sealed record RunBranch(string Branch, string Node, StateAddress State) : SlotWork;
@@ -98,7 +103,7 @@ internal static class AgentRuns
     /// ends releases the delay again, so the node runs at its due time.
     /// </summary>
     public static SlotWork At(SlotWork work, DateTimeOffset now)
-        => work is SlotWork.RunNode { Due: { } due } early && due > now ? new SlotWork.Release(due, new Route(early.Node, early.State)) : work;
+        => work is SlotWork.RunNode { Due: { } due } early && due > now ? new SlotWork.Release(due, early.Route) : work;
 
     /// <summary>
     /// The time a delay to <paramref name="until"/> ends: <paramref name="until"/> rounded up to a whole microsecond,
@@ -138,21 +143,21 @@ internal static class AgentRuns
             (null, _, _) => new SlotWork.RunNode(startNode, seed.Input),
             (_, null, var resume) when slot.RollOver && RollsOver(resume) => new SlotWork.RollOver(resume!),
             (_, null, SlotOutput.RolledOver r) => Resolve(new AgentSlot(r.From), seed, startNode, r.Resume),
-            (_, null, SlotOutput.Continued c) => new SlotWork.RunNode(c.Next, c.State),
-            (_, null, SlotOutput.Released r) => new SlotWork.RunNode(r.Then.Node, r.Then.State, Due: r.Until),
+            (_, null, SlotOutput.Continued c) => new SlotWork.RunNode(c.Next, c.State, Cursor: c.Cursor),
+            (_, null, SlotOutput.Released r) => new SlotWork.RunNode(r.Then.Node, r.Then.State, Due: r.Until, Cursor: r.Then.Cursor),
             (_, null, SlotOutput.FannedOut f) => new SlotWork.Fork(f.Branches, f.Then),
             (_, null, SlotOutput.Delayed d) => new SlotWork.Release(d.Until, d.Then),
             (_, null, SlotOutput.Suspended w) => new SlotWork.Wait(w.WaitKey, w.Deadline, w.Then),
             (_, null, SlotOutput.Held h) => new SlotWork.Wait(h.WaitKey, h.Deadline, h.Then),
             (var proposer, null, SlotOutput.Proposed p) => new SlotWork.Govern(proposer.Value, p.Effect, p.Parameters, p.Then),
-            (_, null, SlotOutput.Governed g) => new SlotWork.RunNode(g.Then.Node, g.Then.State, After: g),
+            (_, null, SlotOutput.Governed g) => new SlotWork.RunNode(g.Then.Node, g.Then.State, After: g, Cursor: g.Then.Cursor),
             (_, null, SlotOutput.AwaitingApproval a) => new SlotWork.Govern(
                 a.ActionId, a.Effect, a.Parameters, a.Then, new ApprovalWait(a.ActionHash, a.Deadline, a.Required)),
             (_, _, SlotOutput.Paused p) => Resolve(new AgentSlot(p.From, slot.Branch), seed, startNode, p.Resume),
             (_, null, SlotOutput.Spawning s) => new SlotWork.StartChild(s.Child, s.Then),
             (_, null, SlotOutput.Completed or SlotOutput.Failed or SlotOutput.Ended) when seed.Chain.Count > 0 => new SlotWork.Report(),
             (_, null, SlotOutput.Completed or SlotOutput.Failed or SlotOutput.Ended or null) => new SlotWork.NoOp(),
-            (var fork, null, SlotOutput.Forked f) => new SlotWork.RunNode(f.Then.Node, f.Then.State, fork, [.. f.Branches.Select(b => b.Name)]),
+            (var fork, null, SlotOutput.Forked f) => new SlotWork.RunNode(f.Then.Node, f.Then.State, fork, [.. f.Branches.Select(b => b.Name)], Cursor: f.Then.Cursor),
             (_, { } name, SlotOutput.Forked f) when f.Branches.FirstOrDefault(b => b.Name == name) is { } branch
                 => new SlotWork.RunBranch(name, branch.Node, branch.State),
             (_, not null, not SlotOutput.Forked) => new SlotWork.NoOp(),
@@ -168,19 +173,22 @@ internal static class AgentRuns
         ? step
         : new NodeStep.Fail($"Node '{node}' ran as a fan-out branch and returned {step.GetType().Name}. A branch node must complete or fail.");
 
-    /// <summary>The output a node's slot commits for <paramref name="step"/>, with every state addressed under <paramref name="runKey"/>.</summary>
+    /// <summary>
+    /// The output a node's slot commits for <paramref name="step"/>, with every state addressed under <paramref name="runKey"/>
+    /// and each route's cursor beside it.
+    /// </summary>
     public static SlotOutput Output(string node, StateAddress input, NodeStep step, byte[] runKey) => step switch
     {
-        NodeStep.Continue c => new SlotOutput.Continued(node, c.Next, StateAddress.Of(runKey, c.State)),
+        NodeStep.Continue c => new SlotOutput.Continued(node, c.Next, StateAddress.Of(runKey, c.State), c.Cursor),
         NodeStep.FanOut f => new SlotOutput.FannedOut(
             node,
             [.. f.Branches.Select(b => new BranchRoute(b.Name, b.Node, StateAddress.Of(runKey, b.State)))],
-            new Route(f.Then, StateAddress.Of(runKey, f.ThenState))),
-        NodeStep.Delay d => new SlotOutput.Delayed(node, DueTime(d.Until), new Route(d.Next, StateAddress.Of(runKey, d.State))),
-        NodeStep.Suspend w => new SlotOutput.Suspended(node, w.WaitKey, w.Deadline, new Route(node, StateAddress.Of(runKey, w.State))),
-        NodeStep.Effect e => new SlotOutput.Proposed(node, e.Name, e.Parameters, new Route(e.Then, StateAddress.Of(runKey, e.State))),
+            new Route(f.Then, StateAddress.Of(runKey, f.ThenState), f.ThenCursor)),
+        NodeStep.Delay d => new SlotOutput.Delayed(node, DueTime(d.Until), new Route(d.Next, StateAddress.Of(runKey, d.State), d.Cursor)),
+        NodeStep.Suspend w => new SlotOutput.Suspended(node, w.WaitKey, w.Deadline, new Route(node, StateAddress.Of(runKey, w.State), w.Cursor)),
+        NodeStep.Effect e => new SlotOutput.Proposed(node, e.Name, e.Parameters, new Route(e.Then, StateAddress.Of(runKey, e.State), e.Cursor)),
         NodeStep.StartChild c => new SlotOutput.Spawning(
-            node, new ChildRoute(c.Definition, StateAddress.Of(runKey, c.ChildState), c.Attributes), new Route(c.Then, StateAddress.Of(runKey, c.State))),
+            node, new ChildRoute(c.Definition, StateAddress.Of(runKey, c.ChildState), c.Attributes), new Route(c.Then, StateAddress.Of(runKey, c.State), c.Cursor)),
         NodeStep.Complete c => new SlotOutput.Completed(node, StateAddress.Of(runKey, c.State)),
         NodeStep.Fail f => new SlotOutput.Failed(node, input, f.Reason),
         _ => throw new InvalidOperationException($"Unknown node step {step.GetType().Name}."),
@@ -455,7 +463,7 @@ internal static class AgentRuns
             }
             if (work is SlotWork.RunNode { Due: { } due } early && current.Output is SlotOutput.Released)
             {
-                work = new SlotWork.Release(due, new Route(early.Node, early.State));
+                work = new SlotWork.Release(due, early.Route);
             }
             if (work is SlotWork.RunNode run)
             {

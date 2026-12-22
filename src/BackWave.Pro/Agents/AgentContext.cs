@@ -42,6 +42,9 @@ public sealed class AgentContext(Guid runId, Guid executionId, int attempt, stri
 
     internal ChildEnd? ChildEnded { get; set; }
 
+    /// <summary>The loop passes the route to this node committed.</summary>
+    internal RouteCursor Cursor { get; init; }
+
     /// <summary>
     /// True when the node runs again after a <see cref="NodeResult{TState}.Suspend"/> whose timeout passed
     /// before its signal came.

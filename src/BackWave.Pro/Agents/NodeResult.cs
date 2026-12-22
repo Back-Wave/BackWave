@@ -29,6 +29,9 @@ public abstract class NodeResult<TState>
 
         /// <summary>The state the next node receives.</summary>
         public TState State { get; } = state;
+
+        /// <summary>The loop passes the next node reads from <see cref="AgentContext.Cursor"/>.</summary>
+        internal RouteCursor Cursor { get; init; }
     }
 
     /// <summary>End the run as completed, with <see cref="State"/> as its final state.</summary>
@@ -90,6 +93,10 @@ public abstract class NodeResult<TState>
                 if (start is null)
                 {
                     throw new InvalidNodeResultException($"Branch '{name}' starts with no node. Start each branch with Next.<Node>(state).", nameof(branches));
+                }
+                if (start.Cursor != RouteCursor.Empty)
+                {
+                    throw new InvalidNodeResultException($"Branch '{name}' carries the loop cursor {start.Cursor}, but a branch runs one node and ends.", nameof(branches));
                 }
                 if (!byName.TryAdd(name, start))
                 {

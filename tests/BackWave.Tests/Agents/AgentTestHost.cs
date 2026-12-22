@@ -39,6 +39,8 @@ internal sealed class AgentTestHost
                 .Add<CamelAgent>(o => Configure<CamelAgent>(o.Json(CamelTestJson.Default)))
                 .Add<ResearchAgent>(o => Configure<ResearchAgent>(o.Json(AgentTestJson.Default)))
                 .Add<RouteAgent>(o => Configure<RouteAgent>(o.Json(AgentTestJson.Default)))
+                .Add<LoopAgent>(o => Configure<LoopAgent>(o.Json(AgentTestJson.Default)))
+                .Add<LoopChildAgent>(o => Configure<LoopChildAgent>(o.Json(AgentTestJson.Default)))
                 .Add<BigAgent>(o => Configure<BigAgent>(o.Json(AgentTestJson.Default)))
                 .Add<RefuseAgent>(o => Configure<RefuseAgent>(o.Json(AgentTestJson.Default)))
                 .Add<FlipAgent>(o => Configure<FlipAgent>(o.Json(AgentTestJson.Default)))
