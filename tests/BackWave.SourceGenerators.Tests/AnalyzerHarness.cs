@@ -31,6 +31,9 @@ internal static class AnalyzerHarness
         return MetadataReference.CreateFromImage(image.ToArray());
     }
 
+    /// <summary>A reference to another project as the IDE sees it: a compilation with source, not an image.</summary>
+    public static MetadataReference ProjectInTheIde(string name, string source) => Compile(name, [source], []).ToMetadataReference();
+
     private static CSharpCompilation Compile(string name, string[] sources, MetadataReference[] references) =>
         CSharpCompilation.Create(
             name,
