@@ -325,6 +325,22 @@ _Avoid_: Step (a Workflows v2 term), task
 One Slot that runs a node, the same across all of its Attempts.
 _Avoid_: Step (a Workflows v2 term), Attempt (one try of a Node Execution)
 
+**Agent Graph**:
+An agent written with `AgentGraph<TState>`: a chain of Agent Steps and decisions that runs in the order it is written. Its `Build()` returns the same definition an `[Agent]` class gets, so it registers, starts, and runs like any other agent.
+_Avoid_: Workflow (the job graph of one Segment), flow
+
+**Position**:
+One node of an agent, by its id: a key of the definition's nodes. A Position of an Agent Graph runs an Agent Step, or only a Route. Its id comes from the step type (`SearchNode` is `search`) or from a name the author gives. A parked run stores the id of its next Position, so the id is a wire identity, like an agent name.
+_Avoid_: State (the agent's data), Agent Step (the code a Position runs)
+
+**Agent Step**:
+Reusable node code of an Agent Graph (`IAgentStep<TState>`): it takes state, returns state, and never names what runs next.
+_Avoid_: Step (a Workflows v2 term), Node Execution (one run of a Position)
+
+**Route**:
+The decision an Agent Graph makes after a Position, a pure function of the committed state. It runs in the Slot of the Position that just ran, over a fresh copy of the state that Slot commits, and commits with it.
+_Avoid_: Edge (one target a Route can take), transition
+
 **Rerun**:
 An Operator Action that cancels a Node Execution and runs the same node again from its last committed state, as a new Node Execution linked to the old one.
 _Avoid_: Restart (Workflow Restart makes a brand-new Workflow), Retry (a new Attempt of the same Node Execution)
