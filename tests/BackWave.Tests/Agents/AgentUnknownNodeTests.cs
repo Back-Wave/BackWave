@@ -10,16 +10,15 @@ namespace BackWave.Tests.Agents;
 /// </summary>
 public sealed class AgentUnknownNodeTests
 {
-    public AgentUnknownNodeTests() => ShiftAgent.Deploy();
+    public AgentUnknownNodeTests() => ShiftAgent.Reset();
 
     private static AgentControlRequest Control(ControlVerb verb, AgentControlScope scope)
         => new() { Verb = verb, Scope = scope, Actor = "alice", Reason = "incident" };
 
     private static string Refusal(string node)
-        => $"Its next position '{node}' is not in agent 'shift' (version 1). The agent has: {string.Join(", ", ShiftAgent.Nodes.Keys)}. "
+        => $"Its next position '{node}' is not in agent 'shift' (version 1). The agent has: {string.Join(", ", ShiftAgent.Nodes.Keys.Order(StringComparer.Ordinal))}. "
            + $"Add [AgentNode(MovedFrom = [\"{node}\"])] to the node that replaces it.";
 
-    /// <summary>Runs the one due slot of the run as a worker would, and commits its outcome.</summary>
     private static async Task StepAsync(AgentTestHost host)
     {
         var attempt = await host.RunAttemptWithoutOutcomeAsync("step-worker");
@@ -27,7 +26,6 @@ public sealed class AgentUnknownNodeTests
             attempt.Job.JobId, attempt.WorkerId, attempt.Job.Attempt, new JobOutcome.Success(), host.Harness.Now, output: attempt.Output));
     }
 
-    /// <summary>Asserts the run failed with the refusal of <paramref name="node"/>, and that every slot ran once and succeeded.</summary>
     private static async Task AssertRefusedAsync(AgentTestHost host, Guid runId, string node)
     {
         Assert.All(await host.SlotsAsync(runId), slot => Assert.Equal((JobState.Succeeded, 1), (slot.State, slot.Attempt)));
@@ -39,7 +37,7 @@ public sealed class AgentUnknownNodeTests
     public async Task ARunParkedAtAWait_WhoseNodeADeployRenamed_FailsWhenItsSignalComes_WithoutARetry()
     {
         var host = new AgentTestHost(maxAttempts: 3);
-        var runId = await host.Agents.StartAsync<ShiftAgent, ShiftState>(new ShiftState("wait"));
+        var runId = await host.Agents.StartAsync<ShiftAgent, ShiftState>(new ShiftState(ShiftScenario.Wait));
         await host.DrainAsync();
         Assert.Equal(AgentWaitReason.Signal, (await host.Agents.GetRunAsync(runId))!.Wait?.Reason);
 
@@ -55,7 +53,7 @@ public sealed class AgentUnknownNodeTests
     public async Task ARunParkedAtADelay_WhoseNextNodeADeployRenamed_FailsWhenTheDelayEnds_WithoutARetry()
     {
         var host = new AgentTestHost(maxAttempts: 3);
-        var runId = await host.Agents.StartAsync<ShiftAgent, ShiftState>(new ShiftState("delay"));
+        var runId = await host.Agents.StartAsync<ShiftAgent, ShiftState>(new ShiftState(ShiftScenario.Delay));
         await host.DrainAsync();
         Assert.Equal(AgentWaitReason.Delay, (await host.Agents.GetRunAsync(runId))!.Wait?.Reason);
 
@@ -72,7 +70,7 @@ public sealed class AgentUnknownNodeTests
         var host = new AgentTestHost(maxAttempts: 3, governance: governance => governance
             .Effect<IssueRefund, RefundReceipt, RefundHandler>()
             .Policy<IssueRefund>("refund-limit", r => r.Approver is null ? PolicyDecision.RequireApproval("every refund needs an approval") : PolicyDecision.Allow));
-        var runId = await host.Agents.StartAsync<ShiftAgent, ShiftState>(new ShiftState("approval"));
+        var runId = await host.Agents.StartAsync<ShiftAgent, ShiftState>(new ShiftState(ShiftScenario.Approval));
         await host.DrainAsync();
         var approval = (await host.Agents.GetRunAsync(runId))!.Wait?.Approval;
         Assert.NotNull(approval);
@@ -90,7 +88,7 @@ public sealed class AgentUnknownNodeTests
     public async Task AChildStart_WhoseNextNodeADeployRenamed_StartsNoChild_AndFailsTheRun()
     {
         var host = new AgentTestHost(maxAttempts: 3);
-        var runId = await host.Agents.StartAsync<ShiftAgent, ShiftState>(new ShiftState("child"));
+        var runId = await host.Agents.StartAsync<ShiftAgent, ShiftState>(new ShiftState(ShiftScenario.Child));
         await StepAsync(host);
 
         ShiftAgent.Rename("Review", "Approve");
@@ -105,7 +103,7 @@ public sealed class AgentUnknownNodeTests
     public async Task AFanOut_WhoseBranchNodeADeployRenamed_StartsNoBranch_AndFailsTheRun()
     {
         var host = new AgentTestHost(maxAttempts: 3);
-        var runId = await host.Agents.StartAsync<ShiftAgent, ShiftState>(new ShiftState("fork"));
+        var runId = await host.Agents.StartAsync<ShiftAgent, ShiftState>(new ShiftState(ShiftScenario.Fork));
         await StepAsync(host);
 
         ShiftAgent.Rename("Search", "Find");
@@ -120,7 +118,7 @@ public sealed class AgentUnknownNodeTests
     public async Task ABranch_WhoseNodeADeployRenamedAfterTheForkStartedIt_FailsThatBranchOnce_AndTheJoinRuns()
     {
         var host = new AgentTestHost(maxAttempts: 3);
-        var runId = await host.Agents.StartAsync<ShiftAgent, ShiftState>(new ShiftState("fork"));
+        var runId = await host.Agents.StartAsync<ShiftAgent, ShiftState>(new ShiftState(ShiftScenario.Fork));
         await StepAsync(host);
         await StepAsync(host);
         Assert.Equal(5, (await host.SlotsAsync(runId)).Count);
@@ -132,14 +130,14 @@ public sealed class AgentUnknownNodeTests
         var run = (await host.Agents.GetRunAsync(runId))!;
         Assert.Equal((AgentRunStatus.Completed, "reviewed"), (run.Status, run.State.GetProperty("Outcome").GetString()));
         Assert.Equal(["Start", "Review"], ShiftAgent.Ran);
-        Assert.Equal([("docs", Refusal("Search")), ("web", Refusal("Search"))], ShiftAgent.Joined);
+        Assert.Equal([("docs", Refusal("Search")), ("web", Refusal("Search"))], ShiftAgent.FailedBranchesJoined);
     }
 
     [Fact]
     public async Task ACancelledRun_ParkedAtANodeADeployRenamed_EndsCancelled()
     {
         var host = new AgentTestHost(maxAttempts: 3, gates: AgentTestHost.AllowEverything);
-        var runId = await host.Agents.StartAsync<ShiftAgent, ShiftState>(new ShiftState("delay"));
+        var runId = await host.Agents.StartAsync<ShiftAgent, ShiftState>(new ShiftState(ShiftScenario.Delay));
         await host.DrainAsync();
 
         ShiftAgent.Rename("Review", "Approve");
@@ -151,7 +149,16 @@ public sealed class AgentUnknownNodeTests
     }
 }
 
-public sealed record ShiftState(string Scenario, string? Outcome = null);
+public enum ShiftScenario
+{
+    Wait,
+    Delay,
+    Approval,
+    Child,
+    Fork,
+}
+
+public sealed record ShiftState(ShiftScenario Scenario, string? Outcome = null);
 
 /// <summary>
 /// A hand-built agent whose node map a test changes between slots, as a deploy changes the code a parked run
@@ -171,7 +178,6 @@ public sealed class ShiftAgent : IAgent<ShiftState>
 
     public static AgentDefinition Definition { get; } = Define();
 
-    /// <summary>The nodes that ran since the last <see cref="Deploy"/>, in order.</summary>
     public static IReadOnlyList<string> Ran
     {
         get
@@ -183,8 +189,7 @@ public sealed class ShiftAgent : IAgent<ShiftState>
         }
     }
 
-    /// <summary>The branches that a join saw fail since the last <see cref="Deploy"/>, by name, with their reasons.</summary>
-    public static IReadOnlyList<(string Branch, string Reason)> Joined
+    public static IReadOnlyList<(string Branch, string Reason)> FailedBranchesJoined
     {
         get
         {
@@ -195,8 +200,7 @@ public sealed class ShiftAgent : IAgent<ShiftState>
         }
     }
 
-    /// <summary>Puts back the first version's nodes, and forgets which ran.</summary>
-    public static void Deploy()
+    public static void Reset()
     {
         lock (RanNodes)
         {
@@ -209,7 +213,6 @@ public sealed class ShiftAgent : IAgent<ShiftState>
         Nodes["Search"] = Node("Search", state => new NodeResult<ShiftState>.Complete(state));
     }
 
-    /// <summary>Renames node <paramref name="from"/> to <paramref name="to"/>, as a deploy of a new version does.</summary>
     public static void Rename(string from, string to)
     {
         Nodes[to] = Nodes[from];
@@ -218,7 +221,7 @@ public sealed class ShiftAgent : IAgent<ShiftState>
 
     private static AgentDefinition Define()
     {
-        Deploy();
+        Reset();
         return new AgentDefinition<ShiftState>("shift", 1, "Start", Nodes, ["payments.refund"]);
     }
 
@@ -227,11 +230,11 @@ public sealed class ShiftAgent : IAgent<ShiftState>
         var review = new NodeResult<ShiftState>.Continue("Review", state);
         return state.Scenario switch
         {
-            "wait" => review,
-            "delay" => new NodeResult<ShiftState>.Delay(Nap, review),
-            "approval" => NodeResult<ShiftState>.Effect.Propose(new IssueRefund("order-7", 500m), review),
-            "child" => NodeResult<ShiftState>.StartChild.Of<WardAgent, WardState>(new WardState("complete"), review),
-            "fork" => new NodeResult<ShiftState>.FanOut(
+            ShiftScenario.Wait => review,
+            ShiftScenario.Delay => new NodeResult<ShiftState>.Delay(Nap, review),
+            ShiftScenario.Approval => NodeResult<ShiftState>.Effect.Propose(new IssueRefund("order-7", 500m), review),
+            ShiftScenario.Child => NodeResult<ShiftState>.StartChild.Of<WardAgent, WardState>(new WardState("complete"), review),
+            ShiftScenario.Fork => new NodeResult<ShiftState>.FanOut(
                 [("docs", new NodeResult<ShiftState>.Continue("Search", state)), ("web", new NodeResult<ShiftState>.Continue("Search", state))], review),
             _ => new NodeResult<ShiftState>.Fail($"unknown scenario {state.Scenario}"),
         };
@@ -249,7 +252,7 @@ public sealed class ShiftAgent : IAgent<ShiftState>
                 }
             }
         }
-        return context.Signal<Approve>() is null && state.Scenario == "wait"
+        return context.Signal<Approve>() is null && state.Scenario == ShiftScenario.Wait
             ? NodeResult<ShiftState>.Suspend.For<Approve>(state)
             : new NodeResult<ShiftState>.Complete(state with { Outcome = "reviewed" });
     }

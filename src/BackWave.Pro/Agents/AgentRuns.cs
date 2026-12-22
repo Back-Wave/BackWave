@@ -66,6 +66,12 @@ internal abstract record SlotWork
     /// without committing. It succeeds with no output and appends nothing.
     /// </summary>
     public sealed record NoOp : SlotWork;
+
+    /// <summary>
+    /// A slot whose work names <paramref name="Node"/>, which the deployed agent does not have: it fails the run
+    /// there with <paramref name="Reason"/>, and does none of the work.
+    /// </summary>
+    public sealed record Refuse(string Node, StateAddress State, string Reason) : SlotWork;
 }
 
 /// <summary>
@@ -99,6 +105,49 @@ internal static class AgentRuns
     /// </summary>
     public static SlotWork At(SlotWork work, DateTimeOffset now)
         => work is SlotWork.RunNode { Due: { } due } early && due > now ? new SlotWork.Release(due, new Route(early.Node, early.State)) : work;
+
+    /// <summary>
+    /// <paramref name="work"/> with every node it names located in <paramref name="definition"/>, the agent this host
+    /// deployed: a node of the agent stays, and a name a move maps becomes the node it maps to, so the slot's output
+    /// records the current name. When a name locates no node, the slot refuses the run at the first such name, since
+    /// a retry reads the same committed route.
+    /// </summary>
+    public static SlotWork Place(SlotWork work, AgentDefinition definition)
+    {
+        SlotWork.Refuse? refused = null;
+        var placed = work switch
+        {
+            SlotWork.RunNode run => run with { Node = Locate(run.Node, run.State) },
+            SlotWork.RunBranch branch => branch with { Node = Locate(branch.Node, branch.State) },
+            SlotWork.Fork fork => fork with
+            {
+                Branches = [.. fork.Branches.Select(b => b with { Node = Locate(b.Node, b.State) })],
+                Then = Then(fork.Then),
+            },
+            SlotWork.Govern govern => govern with { Then = Then(govern.Then) },
+            SlotWork.Release release => release with { Then = Then(release.Then) },
+            SlotWork.Wait wait => wait with { Then = Then(wait.Then) },
+            SlotWork.StartChild start => start with { Then = Then(start.Then) },
+            SlotWork.Report or SlotWork.RollOver or SlotWork.NoOp or SlotWork.Refuse => work,
+            _ => throw new InvalidOperationException($"Unknown slot work {work.GetType().Name}."),
+        };
+        return refused ?? placed;
+
+        Route Then(Route route) => route with { Node = Locate(route.Node, route.State) };
+
+        string Locate(string node, StateAddress state)
+        {
+            if (definition.Locate(node) is { } current)
+            {
+                return current;
+            }
+            refused ??= new SlotWork.Refuse(
+                node, state,
+                $"Its next position '{node}' is not in agent '{definition.Name}' (version {definition.Version}). "
+                + $"The agent has: {string.Join(", ", definition.NodeNames)}. Add [AgentNode(MovedFrom = [\"{node}\"])] to the node that replaces it.");
+            return node;
+        }
+    }
 
     /// <summary>
     /// The time a delay to <paramref name="until"/> ends: <paramref name="until"/> rounded up to a whole microsecond,
@@ -562,10 +611,27 @@ internal static class AgentRuns
             }
             else if (slot.Job.Attempt > 0 && slot.Output is not (SlotOutput.Ended or SlotOutput.Paused))
             {
-                history.Add(execution);
+                history.Add(execution with { Node = NodeOf(slot.Output) ?? execution.Node });
             }
         }
     }
+
+    /// <summary>
+    /// The node that a slot which committed <paramref name="output"/> ran, or null for an output that records none. A
+    /// slot that a move placed ran the node the move maps to, not the name its parent's route committed.
+    /// </summary>
+    private static string? NodeOf(SlotOutput? output) => output switch
+    {
+        SlotOutput.Continued c => c.Node,
+        SlotOutput.Completed c => c.Node,
+        SlotOutput.Failed f => f.Node,
+        SlotOutput.FannedOut f => f.Node,
+        SlotOutput.Delayed d => d.Node,
+        SlotOutput.Suspended w => w.Node,
+        SlotOutput.Proposed p => p.Node,
+        SlotOutput.Spawning s => s.Node,
+        _ => null,
+    };
 
     /// <summary>The state the run holds after a slot committed <paramref name="output"/>, which was <paramref name="state"/> before it.</summary>
     private static StateAddress StateAfter(SlotOutput? output, StateAddress state) => output switch

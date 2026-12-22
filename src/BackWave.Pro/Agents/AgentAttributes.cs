@@ -55,4 +55,27 @@ public sealed class AgentNodeAttribute : Attribute
 {
     /// <summary>True for the node a new run starts at.</summary>
     public bool Start { get; set; }
+
+    /// <summary>
+    /// The names this node had in earlier versions of the agent. A run that an earlier version left at one of
+    /// them, such as a run waiting on a signal at a node a deploy renamed, goes on at this node. Without the move,
+    /// that run fails at its next step, because the deployed agent has no node of that name. Each name is not
+    /// empty and is not the name of a node the agent has, and two nodes cannot move from the same name.
+    /// </summary>
+    /// <example>
+    /// <code>
+    /// [Agent("press-release", Version = 2)]
+    /// public partial class PressReleaseAgent
+    /// {
+    ///     [AgentNode(Start = true)]
+    ///     public NodeResult&lt;Release&gt; Write(Release state) =&gt; Next.Approve(state);
+    ///
+    ///     // Version 1 called this node Review. Runs parked at Review go on here.
+    ///     [AgentNode(MovedFrom = ["Review"])]
+    ///     public NodeResult&lt;Release&gt; Approve(Release state, AgentContext context)
+    ///         =&gt; context.Signal&lt;Approval&gt;() is null ? Suspend.For&lt;Approval&gt;(state) : Complete(state);
+    /// }
+    /// </code>
+    /// </example>
+    public string[] MovedFrom { get; set; } = [];
 }

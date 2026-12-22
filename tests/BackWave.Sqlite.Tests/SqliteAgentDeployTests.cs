@@ -32,9 +32,25 @@ public sealed class SqliteAgentDeployTests
         var run = (await v2.Agents.GetRunAsync(runId))!;
         Assert.Equal(
             (AgentRunStatus.Failed,
-                "Its next position 'Review' is not in agent 'press-release' (version 2). The agent has: Write, Approve, Publish. "
+                "Its next position 'Review' is not in agent 'press-release' (version 2). The agent has: Approve, Publish, Write. "
                 + "Add [AgentNode(MovedFrom = [\"Review\"])] to the node that replaces it."),
             (run.Status, run.FailureReason));
+    }
+
+    [Fact]
+    public async Task ARunParkedAtANodeTheDeployMoved_GoesOnAtTheNodeItMovedTo_AndCompletes()
+    {
+        await using var file = TempSqliteStore.Create();
+        var clock = new DeployClock();
+        var runId = await ParkAtReviewAsync(file.Store, clock);
+
+        await using var v2 = new DeployHost(file.Path, clock, agents => agents.Add<PressReleaseV2Moved>(o => o.Json(DeployJson.Default)));
+        Assert.Equal(AgentSignalResult.Posted, await v2.Agents.SignalAsync(runId, new PressApproval("bob"), "approve-1", sender: "bob"));
+        await v2.AdvanceAsync(TimeSpan.FromSeconds(10));
+
+        var run = (await v2.Agents.GetRunAsync(runId))!;
+        Assert.Equal((AgentRunStatus.Completed, "bob"), (run.Status, run.State.GetProperty("ApprovedBy").GetString()));
+        Assert.Equal(["Write", "Review", "Approve", "Publish"], run.History.Select(h => h.Node));
     }
 
     /// <summary>Starts a press release on host v1, which writes it and parks at Review for an approval, then stops host v1.</summary>
@@ -50,7 +66,6 @@ public sealed class SqliteAgentDeployTests
     }
 }
 
-/// <summary>The one clock that both hosts of a deploy read.</summary>
 internal sealed class DeployClock : TimeProvider
 {
     public DateTimeOffset Now { get; set; } = SqliteAgentHost.T0;
@@ -97,7 +112,6 @@ internal sealed class DeployHost : IAsyncDisposable
 
     public IAgentClient Agents { get; }
 
-    /// <summary>Runs everything due, a second at a time, until <paramref name="duration"/> has passed.</summary>
     public async Task AdvanceAsync(TimeSpan duration)
     {
         var target = _clock.Now + duration;
@@ -168,3 +182,17 @@ public partial class PressReleaseV2
     public NodeResult<PressRelease> Publish(PressRelease state) => Complete(state);
 }
 
+/// <summary>Version 2: renamed Review to Approve, with the move that maps runs parked at Review there.</summary>
+[Agent("press-release", Version = 2)]
+public partial class PressReleaseV2Moved
+{
+    [AgentNode(Start = true)]
+    public NodeResult<PressRelease> Write(PressRelease state) => Next.Approve(state with { Text = state.Text + " draft" });
+
+    [AgentNode(MovedFrom = ["Review"])]
+    public NodeResult<PressRelease> Approve(PressRelease state, AgentContext context)
+        => context.Signal<PressApproval>() is { } approval ? Next.Publish(state with { ApprovedBy = approval.By }) : Suspend.For<PressApproval>(state);
+
+    [AgentNode]
+    public NodeResult<PressRelease> Publish(PressRelease state) => Complete(state);
+}

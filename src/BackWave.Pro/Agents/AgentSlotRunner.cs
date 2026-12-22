@@ -24,7 +24,9 @@ namespace BackWave.Pro.Agents;
 /// committed output ended the run, or does not carry it on to this slot, does nothing. A start slot starts the
 /// child run its parent's node asked for, unless an earlier attempt did or the controls refuse it, and then waits
 /// for the child's end as a waiting slot does, with no sender check. The slot after the one that ended a child run
-/// reports the child's end to the run above it. The fenced outcome write that follows decides which attempt's
+/// reports the child's end to the run above it. Once the controls and the limits let a slot do its work, it locates
+/// each node the work names in the deployed agent, through its moves; a slot whose work names a node the agent lacks
+/// fails the run there, and does none of the work. The fenced outcome write that follows decides which attempt's
 /// output counts.
 /// </summary>
 internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<AgentSlotRunner> logger)
@@ -179,9 +181,11 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
             revoked = decision.Revoked;
             drainsAfter = AgentControlRules.DrainsAfter(context.JobId, seed.RunId, controls.Active);
         }
+        work = AgentRuns.Place(work, agent.Definition);
         if (!releasesAgain)
         {
-            await ResolveRerunAsync(store, seed, workflowId, rerun, rerunOf, ran: work is not SlotWork.NoOp, clock, cancellationToken).ConfigureAwait(false);
+            await ResolveRerunAsync(store, seed, workflowId, rerun, rerunOf, ran: work is not (SlotWork.NoOp or SlotWork.Refuse), clock, cancellationToken)
+                .ConfigureAwait(false);
         }
 
         if (work is SlotWork.StartChild start)
@@ -214,6 +218,15 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
         switch (work)
         {
             case SlotWork.NoOp:
+                return;
+            case SlotWork.Refuse refuse when slot.Branch is not null:
+                await CommitAsync(blobs, seed, workflowId, context, refuse.Node, refuse.State, new NodeStep.Fail(refuse.Reason), nodesBefore, segmentStart, cancellationToken)
+                    .ConfigureAwait(false);
+                return;
+            case SlotWork.Refuse refuse:
+                await CommitAndContinueAsync(
+                    store, blobs, seed, rawSeed, tags, workflowId, context, refuse.Node, refuse.State, new NodeStep.Fail(refuse.Reason), nodesBefore, segmentStart, clock,
+                    cancellationToken).ConfigureAwait(false);
                 return;
             case SlotWork.Fork fork:
                 context.SetOutput(new SlotOutput.Forked(fork.Branches, fork.Then) { Nodes = nodesBefore, SegmentStart = segmentStart }, AgentJson.Default.SlotOutput);

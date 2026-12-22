@@ -293,6 +293,7 @@ public sealed class AgentGenerator : IIncrementalGenerator
         string? stateFqn = null;
         string? returnedState = null;
         var starts = new List<string>();
+        var moves = new List<(string From, string Node, LocationInfo? Location)>();
         foreach (var member in type.GetMembers())
         {
             var location = LocationInfo.CreateFrom(member.Locations.FirstOrDefault() ?? Location.None);
@@ -329,10 +330,25 @@ public sealed class AgentGenerator : IIncrementalGenerator
                 continue;
             }
             stateFqn = node!.StateFqn;
-            nodes.Add(node);
+            var movedFrom = Strings(nodeAttribute, "MovedFrom").Distinct().ToImmutableArray();
+            nodes.Add(node with { MovedFrom = new EquatableArray<string>(movedFrom) });
+            moves.AddRange(movedFrom.Select(from => (from, node.Name, location)));
             if (nodeAttribute.NamedArguments.Any(a => a.Key == "Start" && a.Value.Value is true))
             {
                 starts.Add(method.Name);
+            }
+        }
+
+        for (var i = 0; i < moves.Count; i++)
+        {
+            var (from, node, location) = moves[i];
+            var problem = string.IsNullOrWhiteSpace(from) ? "moves from an empty name. Each MovedFrom name is a node name an earlier version had"
+                : nodes.Any(n => n.Name == from) ? $"moves from '{from}', which is a node of the agent. A node moves only from a name the agent no longer has"
+                : moves.Take(i).FirstOrDefault(m => m.From == from) is { Node: { } other } ? $"moves from '{from}', which node '{other}' also moves from"
+                : null;
+            if (problem is not null)
+            {
+                diagnostics.Add(DiagnosticInfo.Create(AgentDiagnostics.InvalidAgentMember, location, "[AgentNode] method", node, problem));
             }
         }
 
@@ -447,7 +463,22 @@ public sealed class AgentGenerator : IIncrementalGenerator
                 sb.AppendLine($"                [{Literal(node.Name)}] = static (services, state, context) => {body},");
             }
             sb.AppendLine("            },");
-            sb.AppendLine($"            {StringArray(definition.Capabilities)});");
+            var moved = definition.Nodes.SelectMany(n => n.MovedFrom.Select(from => $"[{Literal(from)}] = {Literal(n.Name)}")).ToList();
+            if (moved.Count == 0)
+            {
+                sb.AppendLine($"            {StringArray(definition.Capabilities)});");
+            }
+            else
+            {
+                sb.AppendLine($"            {StringArray(definition.Capabilities)},");
+                sb.AppendLine("            new global::System.Collections.Generic.Dictionary<string, string>");
+                sb.AppendLine("            {");
+                foreach (var move in moved)
+                {
+                    sb.AppendLine($"                {move},");
+                }
+                sb.AppendLine("            });");
+            }
             sb.AppendLine();
             sb.AppendLine($"    private static {self} Resolve(global::System.IServiceProvider services)");
             sb.AppendLine($"        => ({self}?)services.GetService(typeof({self}))");
@@ -537,7 +568,7 @@ internal enum NodeReturn
     ValueTask,
 }
 
-internal sealed record AgentNodeModel(string Name, string StateFqn, bool TakesContext, NodeReturn Return);
+internal sealed record AgentNodeModel(string Name, string StateFqn, bool TakesContext, NodeReturn Return, EquatableArray<string> MovedFrom = default);
 
 internal sealed record AgentDefinitionModel(
     string Name, int Version, string StartNode, EquatableArray<AgentNodeModel> Nodes, EquatableArray<string> Capabilities);
