@@ -127,6 +127,8 @@ public sealed class SqlServerSignalInboxRaceTests(ITestOutputHelper output)
 
     // The take of the run's inbox row writes a row that changed after a SNAPSHOT transaction began, so SQL Server ends
     // that transaction with an update conflict. The other isolation levels read the latest committed rows.
+    // A SNAPSHOT transaction's snapshot begins at its first read, not at BEGIN TRAN, so the caller reads once before the
+    // other post commits.
     [Theory]
     [InlineData(IsolationLevel.Snapshot)]
     [InlineData(IsolationLevel.ReadCommitted)]

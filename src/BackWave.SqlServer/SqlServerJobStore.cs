@@ -32,23 +32,27 @@ namespace BackWave.SqlServer;
 /// memory-optimized table, fails such a write with <see cref="SqlException"/> 12326.
 /// </para>
 /// <para>
-/// This store sends no wake-up hint. A signal post that wakes a waiting agent slot makes the slot's successor due
-/// at once, and a worker claims it at its next poll, so the wait after the post is at most the worker's poll
-/// interval.
-/// </para>
-/// <para>
-/// A write that names a run locks the run's inbox row first and holds it until you commit. Use a READ COMMITTED,
-/// REPEATABLE READ, or SERIALIZABLE transaction. In a SNAPSHOT transaction, a write fails with
-/// <see cref="SqlException"/> 3960, which rolls back your whole transaction, when a row it must change was changed by
-/// another transaction after your snapshot began; the write then stores nothing. Such rows include the run's inbox
-/// row for a write that names a run, the one control epoch row for an apply or a lift of an agent control, and the
-/// budget and reservation rows of a reserve, a close, or a budget set.
+/// Each of those writes locks the run's inbox row first and holds it until you commit. Use a READ COMMITTED,
+/// REPEATABLE READ, or SERIALIZABLE transaction. In a SERIALIZABLE transaction SQL Server also holds a lock on each key
+/// range that a read in it covers until you commit, so two SERIALIZABLE transactions that each make several writes can
+/// deadlock, and SQL Server then rolls one of them back with <see cref="SqlException"/> 1205, which you can retry. In a
+/// SNAPSHOT transaction, a write fails with
+/// <see cref="SqlException"/> 3960, which rolls back your whole transaction, when a row it must change or lock was
+/// changed or inserted by another transaction after your snapshot began; the write then stores nothing. Such rows
+/// include the run's inbox row for each of those writes, the one control epoch row for an apply or a lift of an agent
+/// control, the budget rows of a reserve, a close, or a budget set, the reservation row of a close, and the approval
+/// and audit run attribute rows of a governance decision or record.
 /// </para>
 /// <para>
 /// An append to a workflow, a control hold of an agent slot, and a run continuation in your transaction read the
 /// workflow's cancel mark with a shared lock that they hold until you commit. A locking read sees the latest committed
 /// row, so a workflow cancel that committed before the read refuses the write at every isolation level, also in a
 /// SNAPSHOT transaction whose snapshot began before the cancel.
+/// </para>
+/// <para>
+/// This store sends no wake-up hint. A signal post that wakes a waiting agent slot makes the slot's successor due
+/// at once, and a worker claims it at its next poll, so the wait after the post is at most the worker's poll
+/// interval.
 /// </para>
 /// </remarks>
 /// <param name="options">
@@ -3548,8 +3552,10 @@ public sealed partial class SqlServerJobStore(SqlServerStoreOptions options) : I
         "e.run_id IN (SELECT run_id FROM @inboxes) " +
         "OR NOT EXISTS (SELECT 1 FROM backwave.agent_inboxes i WITH (READUNCOMMITTED) WHERE i.run_id = e.run_id)";
 
-    // The check after the locks is a new statement, whose read sees every append and every inbox row committed
-    // before it.
+    // The sweep's locks in the order of a run: the inbox rows, then the workflows rows. A post holds its run's inbox
+    // row and nothing on the workflows row, so this keeps the sweep from deleting a segment under an open post and
+    // waiting on its signal insert, which deadlocks once the post's transaction appends to the segment. The check
+    // after the locks is a new statement, whose read sees every append and every inbox row committed before it.
     private async ValueTask<(List<Guid> Inboxes, List<Guid> Empty)> LockEmptyWorkflowsAsync(
         SqlConnection connection, SqlTransaction transaction, CancellationToken cancellationToken)
     {

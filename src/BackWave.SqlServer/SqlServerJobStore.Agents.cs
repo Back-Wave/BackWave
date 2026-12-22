@@ -19,7 +19,8 @@ public sealed partial class SqlServerJobStore
     // rolls back, so the transaction goes on and can read or lock the row that won.
     private static bool IsDuplicate(SqlException exception) => exception.Number is 2627 or 2601;
 
-    // 547: a statement conflicted with a constraint.
+    // 547: a statement conflicted with a constraint. It reads as a missing parent only on an insert into a table
+    // whose only constraints are its foreign keys.
     private static bool IsMissingParent(SqlException exception) => exception.Number == 547;
 
     private int ClampPage(int limit, string name)

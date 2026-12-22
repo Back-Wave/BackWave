@@ -239,8 +239,6 @@ public sealed class SqlServerAgentControlsTests
         Assert.Equal(AgentRunStatus.Cancelled, (await host.Agents.GetRunAsync(runId))!.Status);
     }
 
-    // SQL Server checks a constraint only on an update of a column it names, so it names state. NOCHECK leaves the
-    // row in place. The trigger Postgres and Oracle use would refuse every OUTPUT update of jobs.
     // SqlClient's pool keeps a session's isolation level from its previous user, and the control reads run outside a
     // transaction. On a session that application code left at READ UNCOMMITTED, a plain read would see an apply that
     // has not committed, and a cache would keep its epoch.
@@ -272,6 +270,8 @@ public sealed class SqlServerAgentControlsTests
         await transaction.RollbackAsync();
     }
 
+    // SQL Server checks a constraint only on an update of a column it names, so it names state. NOCHECK leaves the
+    // row in place. The trigger Postgres and Oracle use would refuse every OUTPUT update of jobs.
     private static string FailUpdatesOf(Guid jobId) =>
         $"ALTER TABLE backwave.jobs WITH NOCHECK ADD CONSTRAINT bw_test_fail_updates CHECK (job_id <> '{jobId:D}' OR state IN (0, 1))";
 

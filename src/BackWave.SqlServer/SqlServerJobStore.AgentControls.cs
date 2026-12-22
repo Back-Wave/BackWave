@@ -265,7 +265,8 @@ public sealed partial class SqlServerJobStore : IAgentControlStore
         await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-        // An update lock leaves the shared lock of a decision alone.
+        // Every write of a control row holds the epoch row first, so no apply or lift sees a row this deletes. An
+        // update lock leaves the shared lock of a decision alone.
         await using var command = Cmd(
             $"""
              DECLARE @epoch bigint;
@@ -311,7 +312,9 @@ public sealed partial class SqlServerJobStore : IAgentControlStore
             cancellationToken, lockFirst);
     }
 
-    // In a SNAPSHOT transaction the UPDATE fails with 3960 when the epoch moved after the snapshot.
+    // The UPDATE holds the epoch row's exclusive lock to the commit, so every apply and lift takes the next epoch in
+    // turn, and it waits for the shared lock of every open decision. In a SNAPSHOT transaction it fails with 3960 when
+    // the epoch moved after the snapshot.
     private async ValueTask<long> MoveControlEpochAsync(
         SqlConnection connection, SqlTransaction transaction, CancellationToken cancellationToken)
     {

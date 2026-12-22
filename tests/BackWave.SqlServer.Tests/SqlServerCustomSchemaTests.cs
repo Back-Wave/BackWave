@@ -607,7 +607,9 @@ public sealed class SqlServerCustomSchemaTests
         }
     }
 
-    // The names SQL Server generates for unnamed constraints differ between schemas, so they are left out.
+    // The index names of the jobs tables carry the schema name, which the rewrite replaces, so names are compared with
+    // the schema name taken out. The names SQL Server generates for unnamed constraints differ between schemas, so
+    // they are left out.
     [Fact]
     public async Task EveryObject_OfTheDefaultSchema_IsCreatedInTheConfiguredSchema()
     {

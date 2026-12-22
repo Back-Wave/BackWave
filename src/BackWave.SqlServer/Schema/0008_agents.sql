@@ -1,3 +1,7 @@
+-- BackWave schema v8 (SQL Server dialect). Idempotent: safe to run on every deploy.
+-- v7 -> v8: the tables of BackWave Agents. Only new objects, so an N-1 node that neither reads nor writes
+-- them keeps working.
+
 -- Every text column that is a key or that a query compares is bounded and COLLATE
 -- Latin1_General_100_BIN2, so it compares by code point (tenant=Acme and tenant=acme are two scopes), and
 -- every one of them has the same collation, so two of them compare without a collation conflict. Free
@@ -53,6 +57,8 @@ IF OBJECT_ID(N'backwave.agent_run_continuations', N'U') IS NULL
         continued_in uniqueidentifier NOT NULL
     );
 
+-- Every post, decision, hold, denial, continuation, and run-scoped budget set of a run takes its inbox row first
+-- and holds it to the commit, so none of them locks the workflows row that an append locks.
 -- A take counts in takes, so it writes the row: an exclusive lock to the commit, and under SNAPSHOT an update
 -- conflict when another take committed after the snapshot.
 IF OBJECT_ID(N'backwave.agent_inboxes', N'U') IS NULL
@@ -61,6 +67,7 @@ IF OBJECT_ID(N'backwave.agent_inboxes', N'U') IS NULL
         takes  bigint NOT NULL DEFAULT 0
     );
 
+-- agent_signals.disposition: 0 Consumed, 1 Denied.
 IF OBJECT_ID(N'backwave.agent_signals', N'U') IS NULL
     CREATE TABLE backwave.agent_signals (
         workflow_id      uniqueidentifier NOT NULL REFERENCES backwave.workflows (workflow_id) ON DELETE CASCADE,
@@ -118,6 +125,7 @@ IF OBJECT_ID(N'backwave.agent_taken_keys', N'U') IS NULL
         PRIMARY KEY (run_id, dedupe_key, dedupe_key_bytes)
     );
 
+-- agent_holds.reason: 0 Wait, 1 Paused, 2 Quarantined, 3 BudgetExhausted.
 IF OBJECT_ID(N'backwave.agent_holds', N'U') IS NULL
     CREATE TABLE backwave.agent_holds (
         workflow_id      uniqueidentifier NOT NULL REFERENCES backwave.workflows (workflow_id) ON DELETE CASCADE,
@@ -144,6 +152,8 @@ IF OBJECT_ID(N'backwave.agent_timeouts', N'U') IS NULL
         PRIMARY KEY (workflow_id, slot_id)
     );
 
+-- agent_controls.scope_kind: 0 Level, 1 Attribute. verb: 0 Cancel, 1 Quarantine, 2 Disable, 3 Drain, 4 Revoke.
+-- audit_hold_kind: 0 Runs, 1 Capability.
 IF OBJECT_ID(N'backwave.agent_controls', N'U') IS NULL
     CREATE TABLE backwave.agent_controls (
         control_id       uniqueidentifier NOT NULL PRIMARY KEY,
@@ -178,6 +188,11 @@ INSERT INTO backwave.agent_control_epoch (id, epoch)
 SELECT 1, 0
 WHERE NOT EXISTS (SELECT 1 FROM backwave.agent_control_epoch WITH (UPDLOCK, HOLDLOCK));
 
+-- No table of the governance audit trail has a foreign key to workflows, so deleting a workflow never deletes
+-- a record.
+-- agent_audit.kind: 0 RunStarted, 1 EffectDecision, 2 Outcome, 3 OutcomeUnknown, 4 SignalDecision,
+-- 5 ControlChange, 6 BudgetEvent, 7 RerunRequested, 8 RerunResolved, 9 GrantChange. actor_kind: 0 Operator,
+-- 1 Agent, 2 Application, 3 System. decision: 0 Allow, 1 Deny, 2 RequireApproval, 3 Held.
 IF OBJECT_ID(N'backwave.agent_audit', N'U') IS NULL
     CREATE TABLE backwave.agent_audit (
         record_id          uniqueidentifier NOT NULL PRIMARY KEY NONCLUSTERED,
@@ -250,6 +265,7 @@ IF OBJECT_ID(N'backwave.agent_audit_approvals', N'U') IS NULL
         action_id   uniqueidentifier NULL
     );
 
+-- agent_audit_holds.scope_kind: 0 Runs, 1 Capability.
 IF OBJECT_ID(N'backwave.agent_audit_holds', N'U') IS NULL
     CREATE TABLE backwave.agent_audit_holds (
         hold_id     uniqueidentifier NOT NULL PRIMARY KEY,
@@ -287,6 +303,10 @@ INSERT INTO backwave.agent_audit_horizon (id, epoch, candidate_pos, horizon_pos)
 SELECT 1, 0, NULL, 0
 WHERE NOT EXISTS (SELECT 1 FROM backwave.agent_audit_horizon WITH (UPDLOCK, HOLDLOCK));
 
+-- No budget table has a foreign key to workflows: a reservation names its job's workflow, which may have no
+-- workflows row, and the retention sweep deletes a segment's run-scoped budgets and reservations itself, in the
+-- lock order of a settle, since a cascade would take them in the opposite order.
+-- agent_budgets.mode: 0 Hard, 1 Soft.
 IF OBJECT_ID(N'backwave.agent_budgets', N'U') IS NULL
     CREATE TABLE backwave.agent_budgets (
         budget_key  varchar(512) COLLATE Latin1_General_100_BIN2 NOT NULL PRIMARY KEY,
@@ -301,6 +321,7 @@ IF NOT EXISTS (SELECT 1 FROM sys.indexes
                WHERE name = N'ix_agent_budgets_workflow' AND object_id = OBJECT_ID(N'backwave.agent_budgets'))
     CREATE INDEX ix_agent_budgets_workflow ON backwave.agent_budgets (workflow_id) WHERE workflow_id IS NOT NULL;
 
+-- agent_budget_reservations.reservation_state: 0 Reserved, 1 Settled, 2 Released, 3 Reclaimed.
 IF OBJECT_ID(N'backwave.agent_budget_reservations', N'U') IS NULL
     CREATE TABLE backwave.agent_budget_reservations (
         reservation_id    uniqueidentifier NOT NULL PRIMARY KEY,

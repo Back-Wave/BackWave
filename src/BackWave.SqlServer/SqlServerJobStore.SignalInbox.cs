@@ -158,6 +158,8 @@ public sealed partial class SqlServerJobStore : ISignalInboxStore
         }
     }
 
+    // False when the segment is gone by the insert (547): a node on an older schema version purged it after the post
+    // read it. The post then keeps nothing, so its rollback takes the delete of a replaced signal back too.
     private async ValueTask<bool> StoreSignalAsync(
         SqlConnection connection, SqlTransaction transaction, SignalPost signal, byte[] hash, DateTimeOffset now,
         bool replace, CancellationToken cancellationToken)
@@ -248,6 +250,8 @@ public sealed partial class SqlServerJobStore : ISignalInboxStore
         return (held, held is WaitDecision.Held);
     }
 
+    // Only a claim writes a taken key, and every claim of the run holds its inbox row, so the update-then-insert of
+    // the taken key has no racing insert.
     private async ValueTask<InboxSignal?> ClaimSignalAsync(
         SqlConnection connection, SqlTransaction transaction, WaitRequest request, DateTimeOffset now,
         CancellationToken cancellationToken)

@@ -75,6 +75,8 @@ internal static class SqlServerLockWaits
         return await call;
     }
 
+    // The tests of this database run one at a time, so every lock wait in it is the test's own. This and
+    // UntilDoneOrWaitingOnALockAsync rely on it.
     public static async Task UntilWaitingOnALockAsync(params Task[] calls)
     {
         await using var probe = new SqlConnection(SqlServerTestDatabase.ConnectionString);

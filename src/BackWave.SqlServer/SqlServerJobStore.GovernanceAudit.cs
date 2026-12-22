@@ -18,6 +18,9 @@ public sealed partial class SqlServerJobStore : IGovernanceAuditStore
     private const string GovernanceHoldColumns =
         "h.hold_id, h.scope_kind, h.scope_key, h.scope_value, h.actor, h.reason, h.placed_at, h.released_at, h.released_by";
 
+    // The control epoch's lock for a decision: a shared lock held to the commit, so an apply or a lift waits for every
+    // open decision, and a decision waits for an apply or a lift in flight and then reads the epoch it moved to. It is
+    // the first lock a decision takes, so a decision that waits for it holds no job row.
     private const string EpochShareLock =
         "SELECT @bw_epoch = epoch FROM backwave.agent_control_epoch WITH (REPEATABLEREAD, ROWLOCK) WHERE id = 1;";
 

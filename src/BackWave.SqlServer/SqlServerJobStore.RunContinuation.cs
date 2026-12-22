@@ -96,6 +96,7 @@ public sealed partial class SqlServerJobStore : IRunContinuationStore
             AddAddresses(copy, slice);
             await copy.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
         }
+        // The output at the address of a copied state keeps the copy.
         await PutStateBlobCoreAsync(connection, transaction, segment, continuation.OutputAddress, continuation.Output, cancellationToken)
             .ConfigureAwait(false);
         await IndexRunAsync(

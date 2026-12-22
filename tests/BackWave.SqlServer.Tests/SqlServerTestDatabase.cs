@@ -64,7 +64,8 @@ public static class SqlServerTestDatabase
         });
     }
 
-    // FK order: child rows first.
+    // FK order: child rows first. DELETE, not TRUNCATE: job_parents, job_tags and the Agents tables reference other
+    // tables.
     public static string Wipe(string schema) =>
         $"""
          DELETE FROM {schema}.state_blobs; DELETE FROM {schema}.agent_run_attributes;

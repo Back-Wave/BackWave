@@ -10,6 +10,7 @@ public sealed class SqlServerSignalInboxTests
     private const int LockTimeout = 1222;
     private static readonly DateTimeOffset T0 = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
 
+    // Longer than any call here takes when it does not wait on a lock. The server may run under emulation.
     private static readonly TimeSpan NoWait = TimeSpan.FromSeconds(60);
 
     [Fact]
