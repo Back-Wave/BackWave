@@ -150,7 +150,8 @@ public sealed partial class SqlServerJobStore : IGovernanceAuditStore
             $"""
              DECLARE @epoch bigint, @stored int, @used int = 0, @held uniqueidentifier, @found int, @try int = 1;
              SELECT @epoch = epoch FROM backwave.agent_control_epoch WITH (REPEATABLEREAD, ROWLOCK) WHERE id = 1;
-             SET @stored = CASE WHEN EXISTS (SELECT 1 FROM backwave.agent_audit WHERE record_id = @recordId) THEN 1 ELSE 0 END;
+             -- READCOMMITTED takes no key-range lock under SERIALIZABLE; a record inserted first fails this one's insert.
+             SET @stored = CASE WHEN EXISTS (SELECT 1 FROM backwave.agent_audit WITH (READCOMMITTED) WHERE record_id = @recordId) THEN 1 ELSE 0 END;
              IF @approvalId IS NOT NULL AND @stored = 0 AND @epoch = @controlEpoch
              BEGIN
                  WHILE 1 = 1

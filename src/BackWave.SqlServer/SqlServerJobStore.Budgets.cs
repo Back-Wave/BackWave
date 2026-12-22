@@ -175,8 +175,10 @@ public sealed partial class SqlServerJobStore : IBudgetStore
                 END;
                 SET @i += 1;
             END;
+            -- No key-range lock under SERIALIZABLE, which another reserve's insert would wait for; a reserve of the
+            -- same id that commits first fails the insert with 2627.
             SELECT CASE WHEN EXISTS (
-                SELECT 1 FROM backwave.agent_budget_reservations WHERE reservation_id = @reservationId) THEN 1 ELSE 0 END;
+                SELECT 1 FROM backwave.agent_budget_reservations WITH (READCOMMITTED) WHERE reservation_id = @reservationId) THEN 1 ELSE 0 END;
             """,
             connection, transaction);
         // A line whose terms name another run's budget never creates it: that run has no budget.
@@ -363,8 +365,10 @@ public sealed partial class SqlServerJobStore : IBudgetStore
         CancellationToken cancellationToken)
     {
         var keys = new List<string>();
+        // Under REPEATABLE READ or SERIALIZABLE a plain read holds its shared locks to the commit, and the holder of a
+        // budget row this close waits for may itself close the reservation and update these lines.
         await using (var read = Cmd(
-            "SELECT budget_key FROM backwave.agent_budget_reservation_lines WHERE reservation_id = @reservationId",
+            "SELECT budget_key FROM backwave.agent_budget_reservation_lines WITH (READCOMMITTEDLOCK) WHERE reservation_id = @reservationId",
             connection, transaction))
         {
             read.Parameters.Add("reservationId", SqlDbType.UniqueIdentifier).Value = reservationId;
