@@ -35,7 +35,10 @@ public sealed class AgentAttribute(string name) : Attribute
     /// <summary>
     /// The definition version every new run records. Defaults to 1. Raise it when a deploy adds, renames, or removes
     /// a node. During a rolling deploy, a host of an older version then leaves a step that a newer version routed to
-    /// a node the older one lacks for a newer host to retry. Without the raise, the older host fails the run.
+    /// a node the older one lacks for a newer host to retry. Without the raise, the older host fails the run. The raise
+    /// does not cover the other direction: a host of the older version can still route a run to a node the newer one
+    /// removed, so give a renamed or removed node a move with <see cref="AgentNodeAttribute.MovedFrom"/>, or remove it
+    /// in a second deploy after no version routes to it.
     /// </summary>
     public int Version { get; set; } = 1;
 
@@ -63,7 +66,9 @@ public sealed class AgentNodeAttribute : Attribute
     /// <summary>
     /// The names this node had in earlier versions of the agent. A run that an earlier version left at one of
     /// them, such as a run waiting on a signal at a node a deploy renamed, goes on at this node. Without the move,
-    /// that run fails at its next step, because the deployed agent has no node of that name. Each name is not
+    /// that run fails at its next step, because the deployed agent has no node of that name. During a rolling deploy, a
+    /// host of the earlier version can still route runs to the old name, so a node that a deploy renames or removes
+    /// needs a move even when no run waits at it. Each name is not
     /// empty and is not the name of a node the agent has, and two nodes cannot move from the same name.
     /// </summary>
     /// <example>

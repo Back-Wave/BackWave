@@ -36,7 +36,8 @@ internal abstract record SlotOutput
 
     /// <summary>
     /// The version of the agent that the host which committed this output runs, so a version that has every node the
-    /// output's routes name. Null for an output with no routes of its own, and for one that a host before this field committed.
+    /// output's routes name. Null for an output that ended the run, held it for a control, or rolled it over, and for
+    /// one that a host before this field committed.
     /// </summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public int? RoutedBy { get; init; }
