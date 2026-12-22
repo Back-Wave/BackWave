@@ -625,6 +625,93 @@ public sealed class SqlServerBudgetTests
         Assert.Equal(10L, Assert.Single(await store.GetBudgetsAsync([budget.BudgetKey])).Reserved);
     }
 
+    // A close reads its reservation's lines and then waits for a budget row. In a REPEATABLE READ or SERIALIZABLE
+    // transaction a plain read would hold the lines' shared locks while it waits, and the budget row's holder could
+    // then not close the same reservation, whose last write updates those lines.
+    [Theory]
+    [InlineData(IsolationLevel.RepeatableRead)]
+    [InlineData(IsolationLevel.Serializable)]
+    public async Task ACloseThatWaitsForABudgetRow_HoldsNoLockOnItsLines_SoTheHolderClosesTheSameReservation(IsolationLevel level)
+    {
+        var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
+        var budget = Hard("close-lines", limit: 100);
+        var reservation = Reservation(await LeaseSlotAsync(store), 10, budget);
+        Assert.IsType<BudgetReserveResult.Reserved>(await store.ReserveAsync(reservation, T0));
+        var other = Reservation(await LeaseSlotAsync(store), 10, budget);
+        await using var holder = await SqlServerTestDatabase.OpenAsync();
+        await using var holding = (SqlTransaction)await holder.BeginTransactionAsync();
+        Assert.IsType<BudgetReserveResult.Reserved>(await store.ReserveAsync(other, T0, holding));
+        await using var closer = await SqlServerTestDatabase.OpenAsync();
+        await using var closing = (SqlTransaction)await closer.BeginTransactionAsync(level);
+
+        var settle = Task.Run(async () => await store.SettleAsync(reservation.ReservationId, 4, closing));
+        await SqlServerLockWaits.UntilBlockedByAsync(holder, settle);
+        Assert.Equal(BudgetCloseResult.Closed, await store.ReleaseAsync(reservation.ReservationId, holding).AsTask().WaitAsync(NoWait));
+        await holding.CommitAsync();
+
+        Assert.Equal(BudgetCloseResult.AlreadyClosed, await settle.WaitAsync(NoWait));
+        await closing.CommitAsync();
+    }
+
+    // Two funded reserves on two existing budgets in SERIALIZABLE transactions, each paused before its audit record
+    // while the test holds the audit horizon's writer lock. A plain existence check of a reservation or a record would
+    // hold a key-range lock on the gap the other one inserts into, and the two inserts would deadlock.
+    [Fact]
+    public async Task TwoFundedReservesOnTwoBudgetsInSerializableTransactions_LockNoKeyRangeTheOtherInsertsInto()
+    {
+        var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
+        var (budgetA, budgetB) = (Hard("serializable-a", limit: 100), Hard("serializable-b", limit: 100));
+        Assert.Equal(BudgetSetResult.Created, await store.SetBudgetAsync(budgetA, null, T0));
+        Assert.Equal(BudgetSetResult.Created, await store.SetBudgetAsync(budgetB, null, T0));
+        var first = await FundedReservationAsync(store, Guid.NewGuid()) with { Lines = [budgetA] };
+        var second = await FundedReservationAsync(store, Guid.NewGuid()) with { Lines = [budgetB] };
+        await using var gate = await SqlServerTestDatabase.OpenAsync();
+        await using var gating = (SqlTransaction)await gate.BeginTransactionAsync();
+        await using (var hold = new SqlCommand(
+            """
+            DECLARE @lock int;
+            EXEC @lock = sp_getapplock @Resource = N'backwave.agent_audit.0', @LockMode = 'Exclusive', @LockOwner = 'Transaction';
+            EXEC @lock = sp_getapplock @Resource = N'backwave.agent_audit.1', @LockMode = 'Exclusive', @LockOwner = 'Transaction';
+            """,
+            gate, gating))
+        {
+            await hold.ExecuteNonQueryAsync();
+        }
+        await using var a = await SqlServerTestDatabase.OpenAsync();
+        await using var b = await SqlServerTestDatabase.OpenAsync();
+        await using var ta = (SqlTransaction)await a.BeginTransactionAsync(IsolationLevel.Serializable);
+        await using var tb = (SqlTransaction)await b.BeginTransactionAsync(IsolationLevel.Serializable);
+
+        var reserves = new[]
+        {
+            Task.Run(async () => await store.ReserveAsync(first, T0, ta)),
+            Task.Run(async () => await store.ReserveAsync(second, T0, tb)),
+        };
+        var outcomes = Task.WhenAll(reserves.Select(async reserve =>
+        {
+            try
+            {
+                return (object)await reserve;
+            }
+            catch (SqlException exception)
+            {
+                return exception;
+            }
+        }));
+        try
+        {
+            await SqlServerLockWaits.UntilQueuedBehindAsync(gate, reserves);
+        }
+        finally
+        {
+            await gating.CommitAsync();
+        }
+
+        Assert.All(await outcomes.WaitAsync(NoWait), outcome => Assert.IsType<BudgetReserveResult.Reserved>(outcome));
+        await ta.CommitAsync();
+        await tb.CommitAsync();
+    }
+
     // A store on the test database that pauses at the failpoint the first time a call reaches it, until resumed.
     private static SqlServerJobStore PausingAt(string failpoint, TaskCompletionSource paused, TaskCompletionSource resume) => new(new SqlServerStoreOptions
     {
