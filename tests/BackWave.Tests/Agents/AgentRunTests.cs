@@ -358,7 +358,7 @@ public sealed class AgentRunTests
     {
         var agent = (RegisteredAgent<RouteState>)RouteAgent.Definition.Bind(AgentTestJson.Default);
 
-        Assert.Throws<InvalidNodeResultException>(() => agent.Lower(new NodeResult<RouteState>.Continue("Nowhere", new RouteState("x")), DateTimeOffset.UnixEpoch));
+        Assert.Throws<InvalidNodeResultException>(() => agent.Lower(new NodeResult<RouteState>.Continue("Nowhere", new RouteState("x")), DateTimeOffset.UnixEpoch, RouteCursor.Empty));
     }
 
     [Fact]

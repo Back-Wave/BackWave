@@ -210,7 +210,8 @@ public sealed class AgentFanOutAndDelayTests
 
         var step = agent.Lower(
             new NodeResult<RouteState>.Delay(TimeSpan.MaxValue, new NodeResult<RouteState>.Continue("B", new RouteState("x"))),
-            DateTimeOffset.UtcNow);
+            DateTimeOffset.UtcNow,
+            RouteCursor.Empty);
 
         Assert.Equal(DateTimeOffset.MaxValue, Assert.IsType<NodeStep.Delay>(step).Until);
     }
@@ -343,9 +344,9 @@ public sealed class AgentFanOutAndDelayTests
 
         var agent = (RegisteredAgent<SurveyState>)SurveyAgent.Definition.Bind(AgentTestJson.Default);
         var nowhere = new NodeResult<SurveyState>.Continue("Nowhere", Survey);
-        Assert.Throws<InvalidNodeResultException>(() => agent.Lower(new NodeResult<SurveyState>.FanOut(Named(nowhere, "a"), join), DateTimeOffset.UnixEpoch));
-        Assert.Throws<InvalidNodeResultException>(() => agent.Lower(new NodeResult<SurveyState>.FanOut(Named(start, "a"), nowhere), DateTimeOffset.UnixEpoch));
-        Assert.Throws<InvalidNodeResultException>(() => agent.Lower(new NodeResult<SurveyState>.Delay(TimeSpan.Zero, nowhere), DateTimeOffset.UnixEpoch));
+        Assert.Throws<InvalidNodeResultException>(() => agent.Lower(new NodeResult<SurveyState>.FanOut(Named(nowhere, "a"), join), DateTimeOffset.UnixEpoch, RouteCursor.Empty));
+        Assert.Throws<InvalidNodeResultException>(() => agent.Lower(new NodeResult<SurveyState>.FanOut(Named(start, "a"), nowhere), DateTimeOffset.UnixEpoch, RouteCursor.Empty));
+        Assert.Throws<InvalidNodeResultException>(() => agent.Lower(new NodeResult<SurveyState>.Delay(TimeSpan.Zero, nowhere), DateTimeOffset.UnixEpoch, RouteCursor.Empty));
         Assert.ThrowsAny<ArgumentException>(() => new NodeResult<SurveyState>.Delay(TimeSpan.FromSeconds(-1), join));
     }
 

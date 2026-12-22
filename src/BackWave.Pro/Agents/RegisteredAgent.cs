@@ -3,7 +3,7 @@ using System.Text.Json.Serialization.Metadata;
 
 namespace BackWave.Pro.Agents;
 
-/// <summary>What a node decided, with every new state already serialized.</summary>
+/// <summary>What a node decided, with every new state already serialized, and the cursor of each route it commits.</summary>
 internal abstract record NodeStep
 {
     private NodeStep()
@@ -13,22 +13,23 @@ internal abstract record NodeStep
     /// <summary>The serialized states this step carries, each to be stored before the slot's output.</summary>
     public abstract IEnumerable<byte[]> States { get; }
 
-    public sealed record Continue(string Next, byte[] State) : NodeStep
+    public sealed record Continue(string Next, byte[] State, RouteCursor Cursor) : NodeStep
     {
         public override IEnumerable<byte[]> States => [State];
     }
 
-    public sealed record FanOut(IReadOnlyList<(string Name, string Node, byte[] State)> Branches, string Then, byte[] ThenState) : NodeStep
+    public sealed record FanOut(IReadOnlyList<(string Name, string Node, byte[] State)> Branches, string Then, byte[] ThenState, RouteCursor ThenCursor) : NodeStep
     {
         public override IEnumerable<byte[]> States => [.. Branches.Select(b => b.State), ThenState];
     }
 
-    public sealed record Delay(DateTimeOffset Until, string Next, byte[] State) : NodeStep
+    public sealed record Delay(DateTimeOffset Until, string Next, byte[] State, RouteCursor Cursor) : NodeStep
     {
         public override IEnumerable<byte[]> States => [State];
     }
 
-    public sealed record Suspend(string WaitKey, DateTimeOffset? Deadline, byte[] State) : NodeStep
+    /// <summary>A wait for a signal, after which the same node runs again with its state and the cursor it ran with.</summary>
+    public sealed record Suspend(string WaitKey, DateTimeOffset? Deadline, byte[] State, RouteCursor Cursor) : NodeStep
     {
         public override IEnumerable<byte[]> States => [State];
     }
@@ -47,13 +48,13 @@ internal abstract record NodeStep
     /// A child run to start: its agent, its initial state, its scope attributes (the additions until
     /// <see cref="AgentRuns.Admit"/> extends the run's own with them), and the node to run after it with its state.
     /// </summary>
-    public sealed record StartChild(string Definition, byte[] ChildState, ScopeAttributes Attributes, string Then, byte[] State) : NodeStep
+    public sealed record StartChild(string Definition, byte[] ChildState, ScopeAttributes Attributes, string Then, byte[] State, RouteCursor Cursor) : NodeStep
     {
         public override IEnumerable<byte[]> States => [ChildState, State];
     }
 
     /// <summary>A proposed governed effect: its name, its parameters, and the node to run after it with its state.</summary>
-    public sealed record Effect(string Name, JsonElement Parameters, string Then, byte[] State) : NodeStep
+    public sealed record Effect(string Name, JsonElement Parameters, string Then, byte[] State, RouteCursor Cursor) : NodeStep
     {
         public override IEnumerable<byte[]> States => [State];
     }
@@ -141,7 +142,8 @@ internal sealed class RegisteredAgent<TState>(AgentDefinition<TState> definition
         var input = JsonSerializer.Deserialize(bytes.Span, state)!;
         try
         {
-            return Lower(await run(services, input, context).ConfigureAwait(false), clock.GetUtcNow(), services.GetService(typeof(AgentCatalog)) as AgentCatalog);
+            return Lower(
+                await run(services, input, context).ConfigureAwait(false), clock.GetUtcNow(), context.Cursor, services.GetService(typeof(AgentCatalog)) as AgentCatalog);
         }
         catch (InvalidNodeResultException invalid)
         {
@@ -151,18 +153,18 @@ internal sealed class RegisteredAgent<TState>(AgentDefinition<TState> definition
 
     /// <summary>
     /// Lowers a node's result to a step, refusing a route to a node the agent does not have, and a child of an
-    /// agent <paramref name="catalog"/> does not register.
+    /// agent <paramref name="catalog"/> does not register. A suspend commits <paramref name="ranWith"/>.
     /// </summary>
-    internal NodeStep Lower(NodeResult<TState>? result, DateTimeOffset now, AgentCatalog? catalog = null) => result switch
+    internal NodeStep Lower(NodeResult<TState>? result, DateTimeOffset now, RouteCursor ranWith, AgentCatalog? catalog = null) => result switch
     {
-        NodeResult<TState>.Continue c => new NodeStep.Continue(Known(c.Node), Serialize(c.State)),
+        NodeResult<TState>.Continue c => new NodeStep.Continue(Known(c.Node), Serialize(c.State), c.Cursor),
         NodeResult<TState>.FanOut f => new NodeStep.FanOut(
-            [.. f.Branches.Select(b => (b.Key, Known(b.Value.Node), Serialize(b.Value.State)))], Known(f.Then.Node), Serialize(f.Then.State)),
-        NodeResult<TState>.Delay d => new NodeStep.Delay(d.DueAt(now), Known(d.Then.Node), Serialize(d.Then.State)),
+            [.. f.Branches.Select(b => (b.Key, Known(b.Value.Node), Serialize(b.Value.State)))], Known(f.Then.Node), Serialize(f.Then.State), f.Then.Cursor),
+        NodeResult<TState>.Delay d => new NodeStep.Delay(d.DueAt(now), Known(d.Then.Node), Serialize(d.Then.State), d.Then.Cursor),
         NodeResult<TState>.Complete c => new NodeStep.Complete(Serialize(c.State)),
         NodeResult<TState>.Fail f => new NodeStep.Fail(f.Reason),
-        NodeResult<TState>.Suspend s => new NodeStep.Suspend(s.WaitKey, s.DeadlineAt(now), Serialize(s.State)),
-        NodeResult<TState>.Effect e => new NodeStep.Effect(e.Name, e.Parameters(strict), Known(e.Then.Node), Serialize(e.Then.State)),
+        NodeResult<TState>.Suspend s => new NodeStep.Suspend(s.WaitKey, s.DeadlineAt(now), Serialize(s.State), ranWith),
+        NodeResult<TState>.Effect e => new NodeStep.Effect(e.Name, e.Parameters(strict), Known(e.Then.Node), Serialize(e.Then.State), e.Then.Cursor),
         NodeResult<TState>.StartChild c => ChildOf(c, catalog?.Find(c.Agent) ?? throw new InvalidNodeResultException(
             $"It starts a child run of {c.Agent.Name}, which is not a registered agent. Add it with UseAgents(a => a.Add<{c.Agent.Name}>(...)).")),
         null => throw new InvalidNodeResultException("A node returns a result, not null."),
@@ -170,7 +172,7 @@ internal sealed class RegisteredAgent<TState>(AgentDefinition<TState> definition
     };
 
     private NodeStep.StartChild ChildOf(NodeResult<TState>.StartChild start, RegisteredAgent child)
-        => new(child.Definition.Name, start.Serialize(child), start.Attributes, Known(start.Then.Node), Serialize(start.Then.State));
+        => new(child.Definition.Name, start.Serialize(child), start.Attributes, Known(start.Then.Node), Serialize(start.Then.State), start.Then.Cursor);
 
     private string Known(string node) => definition.Nodes.ContainsKey(node)
         ? node
