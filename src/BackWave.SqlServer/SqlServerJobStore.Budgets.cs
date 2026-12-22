@@ -68,7 +68,7 @@ public sealed partial class SqlServerJobStore : IBudgetStore
                      WHERE l.budget_key = b.budget_key AND l.reservation_state = 0) x
         """;
 
-    private static string Seek(bool locking) => locking ? "WITH (READCOMMITTEDLOCK, FORCESEEK)" : "WITH (FORCESEEK)";
+    private static string Seek(bool locking) => locking ? "WITH (READCOMMITTEDLOCK, FORCESEEK)" : "WITH (READCOMMITTED, FORCESEEK)";
 
     /// <inheritdoc/>
     public async ValueTask<BudgetReserveResult> ReserveAsync(
@@ -289,9 +289,9 @@ public sealed partial class SqlServerJobStore : IBudgetStore
         var dead = new List<Guid>();
         await using (var scan = Cmd(
             """
-            SELECT TOP (@max) r.reservation_id FROM backwave.agent_budget_reservations r
+            SELECT TOP (@max) r.reservation_id FROM backwave.agent_budget_reservations r WITH (READCOMMITTED)
             WHERE r.reservation_state = 0
-              AND NOT EXISTS (SELECT 1 FROM backwave.jobs j
+              AND NOT EXISTS (SELECT 1 FROM backwave.jobs j WITH (READCOMMITTED)
                               WHERE j.job_id = r.job_id AND j.state = 2 AND j.attempt = r.attempt AND j.lease_expiry > @leaseNow)
             ORDER BY r.[sequence]
             """,
@@ -382,11 +382,12 @@ public sealed partial class SqlServerJobStore : IBudgetStore
             $"""
             UPDATE b SET consumed = CAST(CASE WHEN CAST(b.consumed AS decimal(38, 0)) + @charge > {LargestBigint} THEN {LargestBigint}
                                               ELSE CAST(b.consumed AS decimal(38, 0)) + @charge END AS bigint)
-            FROM backwave.agent_budget_reservation_lines l
+            FROM backwave.agent_budget_reservation_lines l WITH (READCOMMITTEDLOCK)
             JOIN backwave.agent_budgets b WITH (FORCESEEK) ON b.budget_key = l.budget_key
             WHERE l.reservation_id = @reservationId AND @charge <> 0 AND b.consumed <> {LargestBigint};
             UPDATE backwave.agent_budget_reservations SET reservation_state = @state WHERE reservation_id = @reservationId;
-            UPDATE backwave.agent_budget_reservation_lines SET reservation_state = @state WHERE reservation_id = @reservationId;
+            UPDATE backwave.agent_budget_reservation_lines WITH (READCOMMITTEDLOCK) SET reservation_state = @state
+            WHERE reservation_id = @reservationId;
             """,
             connection, transaction);
         write.Parameters.Add("charge", SqlDbType.BigInt).Value = charge;
