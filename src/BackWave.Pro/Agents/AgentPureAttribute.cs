@@ -21,10 +21,15 @@ namespace BackWave.Pro.Agents;
 /// <c>GetHashCode</c> override is trusted too. A mark on a virtual, abstract, or interface member trusts every
 /// override and implementation of it, whichever type the call names. A mark on one override or implementation
 /// trusts only that one and the overrides of it, and the analyzer still reads each other override and
-/// implementation in the project.
-/// A call through an unmarked member that a compiled library declares is not trusted, even when the project's
-/// implementation of it is marked, because the library can have implementations that the analyzer cannot
-/// see; call it from a method marked <see cref="AgentPureAttribute"/> instead.
+/// implementation in the project. Mark the getter of an interface or abstract property that the route reads
+/// when nothing in the project implements it, as in <c>int Round { [AgentPure] get; }</c>. Without the mark,
+/// the analyzer finds no body to read and reports an error.
+/// </para>
+/// <para>
+/// A call through an unmarked member that a compiled library declares, and that the analyzer does not list as
+/// a known pure API, is not trusted, even when the project's implementation of it is marked, because the
+/// library can have implementations that the analyzer cannot see. Call it from a method marked
+/// <see cref="AgentPureAttribute"/> instead.
 /// </para>
 /// </remarks>
 /// <example>
@@ -39,7 +44,8 @@ namespace BackWave.Pro.Agents;
 ///     private static readonly Regex OrderId = new("^ord-[0-9]+$", RegexOptions.None, Regex.InfiniteMatchTimeout);
 /// }
 ///
-/// branch.When(s =&gt; Scoring.LooksLikeOrderId(s.Reference));   // OK: the analyzer trusts [AgentPure]
+/// // repeat is a builder whose Until method takes a parameter marked [AgentRoute].
+/// repeat.Until(s =&gt; Scoring.LooksLikeOrderId(s.Reference));   // OK: the analyzer trusts [AgentPure]
 /// </code>
 /// </example>
 [AttributeUsage(AttributeTargets.Method, Inherited = false)]
