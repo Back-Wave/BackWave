@@ -19,37 +19,7 @@ public sealed class SqlServerCoordinatedMigrationTests
     private const string Schema = "bw_migtest";
     private const int Fleet = 16;
 
-    // SQL Server won't DROP a schema that still owns objects, so drop the schema's tables (FKs first)
-    // and sequences, then the schema itself. Guarded on SCHEMA_ID so a first run against a never-created
-    // schema is a no-op.
-    private static async Task DropSchemaAsync()
-    {
-        await using var connection = new SqlConnection(SqlServerTestDatabase.ConnectionString);
-        await connection.OpenAsync();
-        await using var drop = new SqlCommand(
-            $"""
-            IF SCHEMA_ID('{Schema}') IS NOT NULL
-            BEGIN
-                DECLARE @sql nvarchar(max) = N'';
-                SELECT @sql += 'ALTER TABLE ' + QUOTENAME(s.name) + '.' + QUOTENAME(t.name)
-                             + ' DROP CONSTRAINT ' + QUOTENAME(f.name) + ';'
-                  FROM sys.foreign_keys f
-                  JOIN sys.tables t ON f.parent_object_id = t.object_id
-                  JOIN sys.schemas s ON t.schema_id = s.schema_id
-                  WHERE s.name = '{Schema}';
-                SELECT @sql += 'DROP TABLE ' + QUOTENAME(s.name) + '.' + QUOTENAME(t.name) + ';'
-                  FROM sys.tables t JOIN sys.schemas s ON t.schema_id = s.schema_id
-                  WHERE s.name = '{Schema}';
-                SELECT @sql += 'DROP SEQUENCE ' + QUOTENAME(s.name) + '.' + QUOTENAME(sq.name) + ';'
-                  FROM sys.sequences sq JOIN sys.schemas s ON sq.schema_id = s.schema_id
-                  WHERE s.name = '{Schema}';
-                IF LEN(@sql) > 0 EXEC sp_executesql @sql;
-                EXEC('DROP SCHEMA {Schema}');
-            END
-            """,
-            connection);
-        await drop.ExecuteNonQueryAsync();
-    }
+    private static Task DropSchemaAsync() => SqlServerTestDatabase.DropSchemaAsync(Schema);
 
     // Fires K migrators as simultaneously as possible (a barrier releases them together) and returns
     // each task's outcome — null on success, the thrown exception otherwise.

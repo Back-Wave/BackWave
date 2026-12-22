@@ -17,6 +17,8 @@
          only building a real provider and watching a genuine signal arrive proves the name still
          matches. Version tracks the OpenTelemetry.Api 1.16.0 that package pins. -->
     <PackageReference Include="OpenTelemetry" Version="1.16.0" />
+    <!-- The generic host drives the Agents runtime against a real SQL Server store with real workers. -->
+    <PackageReference Include="Microsoft.Extensions.Hosting" Version="10.0.0" />
   </ItemGroup>
 
   <ItemGroup>
@@ -28,6 +30,10 @@
     <ProjectReference Include="..\..\src\BackWave.SqlServer\BackWave.SqlServer.csproj" />
     <ProjectReference Include="..\..\src\BackWave.Conformance\BackWave.Conformance.csproj" />
     <ProjectReference Include="..\..\src\BackWave.OpenTelemetry\BackWave.OpenTelemetry.csproj" />
+    <ProjectReference Include="..\..\src\BackWave.Pro\BackWave.Pro.csproj" />
+    <ProjectReference Include="..\..\src\BackWave.Testing\BackWave.Testing.csproj" />
+    <ProjectReference Include="..\..\src\BackWave.SourceGenerators\BackWave.SourceGenerators.csproj"
+                      OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
   </ItemGroup>
 
 </Project>

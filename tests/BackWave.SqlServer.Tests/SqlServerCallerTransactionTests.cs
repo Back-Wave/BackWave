@@ -5,13 +5,31 @@ using Microsoft.Data.SqlClient;
 
 namespace BackWave.SqlServer.Tests;
 
+/// <summary>
+/// With XACT_ABORT off, SQL Server rolls back only the statement that failed, so a caller that catches the error and
+/// commits would otherwise keep the write's earlier statements.
+/// </summary>
 [Collection("sqlserver")]
 public sealed class SqlServerCallerTransactionTests
 {
-    private const int ConstraintConflict = 547;
+    private const int LockTimeout = 1222;
+    private const string WaitKey = "approve";
     private static readonly DateTimeOffset T0 = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
 
     [Theory]
+    [InlineData("apply a control")]
+    [InlineData("lift a control")]
+    [InlineData("reserve a budget")]
+    [InlineData("settle a reservation")]
+    [InlineData("release a reservation")]
+    [InlineData("set a budget with its job")]
+    [InlineData("set a run's budget with its job")]
+    [InlineData("post a signal that wakes a successor")]
+    [InlineData("hold a slot")]
+    [InlineData("start a run")]
+    [InlineData("continue a run")]
+    [InlineData("record a decision")]
+    [InlineData("append governance records")]
     [InlineData("enqueue a job")]
     [InlineData("enqueue a workflow")]
     [InlineData("reschedule a job")]
@@ -19,27 +37,33 @@ public sealed class SqlServerCallerTransactionTests
     {
         var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
         var (failingTable, act) = await ArrangeAsync(store, write);
-        await ResetCallersOrdersAsync();
+        var callersWorkflow = Guid.NewGuid();
+        Assert.Equal(WorkflowEnqueueResult.Ok, await store.EnqueueWorkflowAsync(
+            new WorkflowDefinition { WorkflowId = callersWorkflow, Members = [Job("caller")] }, T0));
         var before = await RowsAsync();
-        var order = Guid.NewGuid();
 
         await using (await FailWritesToAsync(failingTable))
         {
-            await using var connection = await OpenAsync();
+            await using var connection = await OpenWithALockTimeoutAsync();
             await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
-            await using (var insert = new SqlCommand("INSERT INTO dbo.callers_orders (order_id) VALUES (@id)", connection, transaction))
-            {
-                insert.Parameters.AddWithValue("id", order);
-                await insert.ExecuteNonQueryAsync();
-            }
+            Assert.Equal(StateBlobPutResult.Stored, await store.PutStateBlobAsync(callersWorkflow, Address(7), "caller"u8.ToArray(), transaction));
             var error = await Assert.ThrowsAsync<SqlException>(() => act(transaction));
-            Assert.Equal(ConstraintConflict, error.Number);
+            Assert.Equal(LockTimeout, error.Number);
             await transaction.CommitAsync();
         }
 
-        Assert.Equal(before, await RowsAsync());
-        Assert.Equal([order], await CallersOrdersAsync());
+        var after = await RowsAsync();
+        Assert.Equal(InboxWrites.Contains(write) ? 1 : 0, InboxRows(after).Except(InboxRows(before)).Count());
+        var (kept, keptBefore) = (after.Except(InboxRows(after)).ToList(), before.Except(InboxRows(before)).ToList());
+        var callersRow = Assert.Single(kept.Except(keptBefore));
+        Assert.StartsWith("state_blobs: ", callersRow);
+        Assert.Equal(keptBefore, kept.Where(row => row != callersRow));
     }
+
+    private static readonly HashSet<string> InboxWrites =
+        ["set a run's budget with its job", "post a signal that wakes a successor", "hold a slot", "continue a run"];
+
+    private static IEnumerable<string> InboxRows(List<string> rows) => rows.Where(row => row.StartsWith("agent_inboxes: ", StringComparison.Ordinal));
 
     [Fact]
     public async Task AWorkflowEnqueueThatFindsADuplicateMemberPartway_LeavesNoneOfItsWrites()
@@ -60,7 +84,7 @@ public sealed class SqlServerCallerTransactionTests
         });
         var before = await RowsAsync();
 
-        await using (var connection = await OpenAsync())
+        await using (var connection = await SqlServerTestDatabase.OpenAsync())
         await using (var transaction = (SqlTransaction)await connection.BeginTransactionAsync())
         {
             Assert.Equal(WorkflowEnqueueResult.DuplicateMember, await racing.EnqueueWorkflowAsync(
@@ -81,9 +105,9 @@ public sealed class SqlServerCallerTransactionTests
         var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
         var first = Job("members");
         var second = Job("members") with { Parents = [first.JobId] };
-        await using var rival = await OpenAsync();
+        await using var rival = await SqlServerTestDatabase.OpenAsync();
         await using var rivalTransaction = (SqlTransaction)await rival.BeginTransactionAsync();
-        short session = 0;
+        var session = 0;
         Task? commitRival = null;
         var racing = new SqlServerJobStore(new SqlServerStoreOptions
         {
@@ -99,9 +123,9 @@ public sealed class SqlServerCallerTransactionTests
         });
         var before = await RowsAsync();
 
-        await using (var connection = await OpenAsync())
+        await using (var connection = await SqlServerTestDatabase.OpenAsync())
         {
-            session = await SessionOfAsync(connection);
+            session = connection.ServerProcessId;
             await using (var set = new SqlCommand("SET XACT_ABORT ON", connection))
             {
                 await set.ExecuteNonQueryAsync();
@@ -118,9 +142,9 @@ public sealed class SqlServerCallerTransactionTests
         Assert.DoesNotContain(after, row => row.Contains(first.JobId.ToString("D"), StringComparison.Ordinal));
     }
 
-    private static async Task CommitOnceBlockedAsync(short session, SqlTransaction transaction)
+    private static async Task CommitOnceBlockedAsync(int session, SqlTransaction transaction)
     {
-        await using var probe = await OpenAsync();
+        await using var probe = await SqlServerTestDatabase.OpenAsync();
         await using var blocked = new SqlCommand(
             "SELECT COUNT(*) FROM sys.dm_exec_requests WHERE session_id = @session AND blocking_session_id <> 0", probe);
         blocked.Parameters.AddWithValue("session", session);
@@ -150,7 +174,7 @@ public sealed class SqlServerCallerTransactionTests
                 }
             },
         });
-        await using var connection = await OpenAsync();
+        await using var connection = await SqlServerTestDatabase.OpenAsync();
         callers = connection;
         await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
 
@@ -158,30 +182,47 @@ public sealed class SqlServerCallerTransactionTests
             async () => await store.EnqueueAsync(Job("enqueued"), T0, transaction));
     }
 
-    [Fact]
-    public async Task AWriteWhoseSessionIsKilledPartway_ThrowsItsOwnFault_AndLeavesNoneOfItsWrites()
+    // Another session kills the caller's session partway. The server rolls back the whole transaction, so the
+    // rollback to the savepoint fails too.
+    [Theory]
+    [InlineData("enqueue")]
+    [InlineData("signal-post")]
+    public async Task AWriteWhoseSessionIsKilledPartway_ThrowsItsOwnFault_AndLeavesNoneOfItsWrites(string failpoint)
     {
-        await SqlServerTestDatabase.CreateFreshStoreAsync();
-        short session = 0;
+        var workflowId = await WaitingSuccessorAsync(await SqlServerTestDatabase.CreateFreshStoreAsync());
+        var session = 0;
         var store = new SqlServerJobStore(new SqlServerStoreOptions
         {
             ConnectionString = SqlServerTestDatabase.ConnectionString,
             FaultHook = async (name, _) =>
             {
-                if (name == "enqueue")
+                if (name == failpoint)
                 {
-                    await ExecuteAsync($"KILL {session}");
+                    await using var admin = await SqlServerTestDatabase.OpenAsync();
+                    await using var kill = new SqlCommand($"KILL {session}", admin);
+                    await kill.ExecuteNonQueryAsync();
                 }
             },
         });
         var before = await RowsAsync();
 
-        await using (var connection = await OpenAsync())
+        await using (var connection = new SqlConnection(
+            new SqlConnectionStringBuilder(SqlServerTestDatabase.ConnectionString) { Pooling = false }.ConnectionString))
         {
-            session = await SessionOfAsync(connection);
+            await connection.OpenAsync();
+            session = connection.ServerProcessId;
             await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
-            await Assert.ThrowsAsync<SqlException>(
-                async () => await store.EnqueueAsync(Job("enqueued"), T0, transaction));
+            await Assert.ThrowsAsync<SqlException>(async () =>
+            {
+                if (failpoint == "enqueue")
+                {
+                    await store.EnqueueAsync(Job("enqueued"), T0, transaction);
+                }
+                else
+                {
+                    await store.PostSignalAsync(Signal(workflowId), T0.AddMinutes(1), transaction);
+                }
+            });
         }
 
         Assert.Equal(before, await RowsAsync());
@@ -191,6 +232,123 @@ public sealed class SqlServerCallerTransactionTests
     {
         switch (write)
         {
+            case "apply a control":
+                return ("agent_audit", async transaction => await store.ApplyControlAsync(Control(), null, T0, transaction));
+            case "lift a control":
+            {
+                var control = Control();
+                Assert.Equal(ControlApplyResult.Applied, await store.ApplyControlAsync(control, null, T0));
+                return ("agent_audit", async transaction => await store.LiftControlAsync(control.ControlId, "bob", null, T0, transaction));
+            }
+            case "reserve a budget":
+            {
+                var (_, reservation) = await BudgetAndReservationAsync(store);
+                return ("agent_budget_reservation_lines", async transaction => await store.ReserveAsync(reservation, T0, transaction));
+            }
+            case "settle a reservation":
+            {
+                var (_, reservation) = await BudgetAndReservationAsync(store);
+                Assert.IsType<BudgetReserveResult.Reserved>(await store.ReserveAsync(reservation, T0));
+                return ("agent_budget_reservations", async transaction => await store.SettleAsync(reservation.ReservationId, 3, transaction));
+            }
+            case "release a reservation":
+            {
+                var (_, reservation) = await BudgetAndReservationAsync(store);
+                Assert.IsType<BudgetReserveResult.Reserved>(await store.ReserveAsync(reservation, T0));
+                return ("agent_budget_reservation_lines", async transaction => await store.ReleaseAsync(reservation.ReservationId, transaction));
+            }
+            case "set a budget with its job":
+            {
+                var budget = new NewBudget { BudgetKey = "set", Mode = BudgetMode.Hard, Unit = "tokens", Limit = 10 };
+                return ("job_transitions", async transaction => await store.SetBudgetAsync(budget, Job("budget-job"), T0, transaction));
+            }
+            case "set a run's budget with its job":
+            {
+                var runId = Guid.NewGuid();
+                Assert.Equal(WorkflowEnqueueResult.Ok, await store.EnqueueWorkflowAsync(
+                    new WorkflowDefinition { WorkflowId = runId, Members = [Job($"run-budget-{runId:N}")] }, T0));
+                var budget = new NewBudget
+                {
+                    BudgetKey = $"run-{runId:N}/set", Mode = BudgetMode.Hard, Unit = "tokens", Limit = 10, WorkflowId = runId,
+                };
+                return ("job_transitions", async transaction => await store.SetBudgetAsync(budget, Job("budget-job"), T0, transaction));
+            }
+            case "post a signal that wakes a successor":
+            {
+                var workflowId = await WaitingSuccessorAsync(store);
+                return ("agent_signals", async transaction => await store.PostSignalAsync(Signal(workflowId), T0.AddMinutes(1), transaction));
+            }
+            case "hold a slot":
+            {
+                var workflowId = Guid.NewGuid();
+                var queue = $"held-{workflowId:N}";
+                Assert.Equal(WorkflowEnqueueResult.Ok, await store.EnqueueWorkflowAsync(
+                    new WorkflowDefinition { WorkflowId = workflowId, Members = [Job(queue)] }, T0));
+                var slot = Assert.Single(await store.ClaimAsync(new ClaimRequest("w1", [queue], 1, TimeSpan.FromMinutes(5), T0)));
+                var hold = new ControlHoldRequest
+                {
+                    WorkflowId = workflowId,
+                    SlotId = slot.JobId,
+                    Attempt = slot.Attempt,
+                    Successor = Job(queue) with { Parents = [slot.JobId] },
+                    Reason = HoldReason.Paused,
+                    ControlId = Guid.NewGuid(),
+                };
+                return ("agent_holds", async transaction => await store.HoldAsync(hold, T0, transaction));
+            }
+            case "start a run":
+            {
+                var runId = Guid.NewGuid();
+                return ("agent_run_attributes", async transaction => await store.StartRunAsync(
+                    new WorkflowDefinition { WorkflowId = runId, Members = [Job($"run-{runId:N}")] },
+                    T0, Address(1), "state"u8.ToArray(), [new RunAttribute(RunAttribute.RunKey, runId.ToString("D"))], transaction: transaction));
+            }
+            case "continue a run":
+            {
+                var (runId, queue) = await LeasedRunWithItsInboxAndASignalAsync(store);
+                var continuation = new RunContinuation
+                {
+                    RunId = runId,
+                    From = runId,
+                    Segment = new WorkflowDefinition { WorkflowId = Guid.NewGuid(), Members = [Job(queue)] },
+                    Attributes = [],
+                    States = [Address(1)],
+                    OutputAddress = Address(2),
+                    Output = "output"u8.ToArray(),
+                };
+                return ("agent_run_continuations", async transaction => await store.ContinueRunAsync(continuation, T0, transaction));
+            }
+            case "record a decision":
+            {
+                var slot = await LeaseSlotAsync(store);
+                var decision = new GovernanceRecord
+                {
+                    RecordId = GovernanceRecordIds.Derive(slot.JobId, GovernanceRecordKind.EffectDecision, slot.Attempt),
+                    Kind = GovernanceRecordKind.EffectDecision,
+                    RunId = Guid.NewGuid(),
+                    RunAttributes = [new RunAttribute("tenant", "acme")],
+                    ExecutionId = slot.JobId,
+                    Attempt = slot.Attempt,
+                    ActionId = slot.JobId,
+                    ActorKind = GovernanceActorKind.Agent,
+                    Decision = GovernanceDecision.Allow,
+                    ControlEpoch = 0,
+                };
+                return ("agent_audit_run_attributes", async transaction => await store.RecordDecisionAsync(decision, T0, transaction));
+            }
+            case "append governance records":
+            {
+                var record = new GovernanceRecord
+                {
+                    RecordId = Guid.NewGuid(),
+                    Kind = GovernanceRecordKind.GrantChange,
+                    RunId = Guid.NewGuid(),
+                    RunAttributes = [new RunAttribute("tenant", "acme")],
+                    ActorKind = GovernanceActorKind.Application,
+                    Actor = "alice",
+                };
+                return ("agent_audit_run_attributes", async transaction => await store.AppendGovernanceRecordsAsync([record], T0, transaction));
+            }
             case "enqueue a job":
                 return ("job_transitions", async transaction => await store.EnqueueAsync(Job("enqueued"), T0, transaction));
             case "enqueue a workflow":
@@ -207,68 +365,41 @@ public sealed class SqlServerCallerTransactionTests
         }
     }
 
-    // A constraint conflict rolls back only its own statement and leaves the transaction open. A run that died before
-    // the drop left its constraint behind, so any copy goes first.
+    // Another session holds the table in a shared table lock, which lets a read or an update-locking read of it pass
+    // and makes every insert, update, or delete of it wait. The caller's session times its lock waits out, so that
+    // write fails with 1222, a statement-level error that leaves the transaction open.
     private static async Task<IAsyncDisposable> FailWritesToAsync(string table)
     {
-        await ExecuteAsync(
-            $"""
-            DECLARE @drop nvarchar(max) = N'';
-            SELECT @drop += N'ALTER TABLE backwave.' + QUOTENAME(OBJECT_NAME(parent_object_id)) + N' DROP CONSTRAINT bw_test_refuse_writes;'
-            FROM sys.check_constraints WHERE name = N'bw_test_refuse_writes' AND schema_id = SCHEMA_ID(N'backwave');
-            EXEC sys.sp_executesql @drop;
-            ALTER TABLE backwave.{table} WITH NOCHECK ADD CONSTRAINT bw_test_refuse_writes CHECK (1 = 0);
-            """);
-        return new DropConstraint(table);
+        var connection = await SqlServerTestDatabase.OpenAsync();
+        var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
+        await using var hold = new SqlCommand($"SELECT COUNT(*) FROM backwave.[{table}] WITH (TABLOCK, HOLDLOCK)", connection, transaction);
+        await hold.ExecuteScalarAsync();
+        return new ReleaseTable(connection, transaction);
     }
 
-    private sealed class DropConstraint(string table) : IAsyncDisposable
+    private sealed class ReleaseTable(SqlConnection connection, SqlTransaction transaction) : IAsyncDisposable
     {
-        public async ValueTask DisposeAsync() => await ExecuteAsync($"ALTER TABLE backwave.{table} DROP CONSTRAINT bw_test_refuse_writes");
-    }
-
-    private static Task ResetCallersOrdersAsync() => ExecuteAsync(
-        """
-        IF OBJECT_ID('dbo.callers_orders') IS NULL CREATE TABLE dbo.callers_orders (order_id uniqueidentifier PRIMARY KEY);
-        DELETE FROM dbo.callers_orders;
-        """);
-
-    private static async Task<List<Guid>> CallersOrdersAsync()
-    {
-        await using var connection = await OpenAsync();
-        await using var select = new SqlCommand("SELECT order_id FROM dbo.callers_orders", connection);
-        await using var reader = await select.ExecuteReaderAsync();
-        var orders = new List<Guid>();
-        while (await reader.ReadAsync())
+        public async ValueTask DisposeAsync()
         {
-            orders.Add(reader.GetGuid(0));
+            await transaction.RollbackAsync();
+            await connection.DisposeAsync();
         }
-        return orders;
     }
 
-    private static async Task<short> SessionOfAsync(SqlConnection connection)
+    // Unpooled, so the lock timeout leaves with the connection.
+    private static async Task<SqlConnection> OpenWithALockTimeoutAsync()
     {
-        await using var command = new SqlCommand("SELECT @@SPID", connection);
-        return (short)(await command.ExecuteScalarAsync())!;
-    }
-
-    private static async Task<SqlConnection> OpenAsync()
-    {
-        var connection = new SqlConnection(SqlServerTestDatabase.ConnectionString);
+        var connection = new SqlConnection(
+            new SqlConnectionStringBuilder(SqlServerTestDatabase.ConnectionString) { Pooling = false }.ConnectionString);
         await connection.OpenAsync();
+        await using var timeout = new SqlCommand("SET LOCK_TIMEOUT 1000", connection);
+        await timeout.ExecuteNonQueryAsync();
         return connection;
-    }
-
-    private static async Task ExecuteAsync(string sql)
-    {
-        await using var connection = await OpenAsync();
-        await using var command = new SqlCommand(sql, connection);
-        await command.ExecuteNonQueryAsync();
     }
 
     private static async Task<List<string>> RowsAsync()
     {
-        await using var connection = await OpenAsync();
+        await using var connection = await SqlServerTestDatabase.OpenAsync();
         var tables = new List<string>();
         await using (var list = new SqlCommand("SELECT name FROM sys.tables WHERE schema_id = SCHEMA_ID('backwave')", connection))
         await using (var reader = await list.ExecuteReaderAsync())
@@ -299,5 +430,82 @@ public sealed class SqlServerCallerTransactionTests
         _ => Convert.ToString(value, CultureInfo.InvariantCulture)!,
     };
 
+    private static async Task<(NewBudget Budget, BudgetReservation Reservation)> BudgetAndReservationAsync(SqlServerJobStore store)
+    {
+        var budget = new NewBudget { BudgetKey = "held", Mode = BudgetMode.Hard, Unit = "tokens", Limit = 10 };
+        Assert.Equal(BudgetSetResult.Created, await store.SetBudgetAsync(budget, null, T0));
+        var slot = await LeaseSlotAsync(store);
+        return (budget, new BudgetReservation
+        {
+            ReservationId = Guid.NewGuid(),
+            WorkflowId = slot.JobId,
+            JobId = slot.JobId,
+            Attempt = slot.Attempt,
+            Bound = 6,
+            Lines = [budget],
+        });
+    }
+
+    private static async Task<(Guid RunId, string Queue)> LeasedRunWithItsInboxAndASignalAsync(SqlServerJobStore store)
+    {
+        var runId = Guid.NewGuid();
+        var queue = $"run-{runId:N}";
+        Assert.Equal(WorkflowEnqueueResult.Ok, await store.StartRunAsync(
+            new WorkflowDefinition { WorkflowId = runId, Members = [Job(queue)] },
+            T0, Address(1), "state"u8.ToArray(), [new RunAttribute(RunAttribute.RunKey, runId.ToString("D"))]));
+        Assert.Single(await store.ClaimAsync(new ClaimRequest("w1", [queue], 1, TimeSpan.FromMinutes(5), T0)));
+        Assert.Equal(SignalPostResult.Posted, await store.PostSignalAsync(Signal(runId), T0));
+        return (runId, queue);
+    }
+
+    private static async Task<Guid> WaitingSuccessorAsync(SqlServerJobStore store)
+    {
+        var workflowId = Guid.NewGuid();
+        var queue = $"inbox-{workflowId:N}";
+        Assert.Equal(WorkflowEnqueueResult.Ok, await store.EnqueueWorkflowAsync(
+            new WorkflowDefinition { WorkflowId = workflowId, Members = [Job(queue)] }, T0));
+        var slot = Assert.Single(await store.ClaimAsync(new ClaimRequest("w1", [queue], 1, TimeSpan.FromMinutes(5), T0)));
+        var request = new WaitRequest
+        {
+            WorkflowId = workflowId,
+            SlotId = slot.JobId,
+            WaitKey = WaitKey,
+            Successor = Job(queue) with { DueTime = T0.AddDays(1), Parents = [slot.JobId] },
+        };
+        Assert.IsType<WaitDecision.Held>(await store.DecideAsync(request, T0));
+        Assert.Equal(OutcomeResult.Applied, await store.ReportOutcomeAsync(slot.JobId, "w1", slot.Attempt, new JobOutcome.Success(), T0));
+        return workflowId;
+    }
+
+    private static async Task<JobRecord> LeaseSlotAsync(SqlServerJobStore store)
+    {
+        var job = Job($"slot-{Guid.NewGuid():N}");
+        Assert.Equal(EnqueueResult.Ok, await store.EnqueueAsync(job, T0));
+        return Assert.Single(await store.ClaimAsync(new ClaimRequest("w1", [job.Queue], 1, TimeSpan.FromMinutes(5), T0)));
+    }
+
+    private static NewControl Control() => new()
+    {
+        ControlId = Guid.NewGuid(),
+        ScopeKind = ControlScopeKind.Attribute,
+        ScopeKey = "tenant",
+        ScopeValue = "acme",
+        Verb = ControlVerb.Cancel,
+        Actor = "alice",
+        Reason = "incident",
+    };
+
+    private static SignalPost Signal(Guid workflowId) => new()
+    {
+        RunId = workflowId,
+        WorkflowId = workflowId,
+        SignalId = Guid.NewGuid(),
+        WaitKey = WaitKey,
+        DedupeKey = "go",
+        Payload = "yes"u8.ToArray(),
+    };
+
     private static NewJob Job(string queue) => new(Guid.NewGuid(), "caller-probe", "{}"u8.ToArray(), queue, T0);
+
+    private static byte[] Address(byte seed) => Enumerable.Repeat(seed, StateBlobAddress.Length).ToArray();
 }
