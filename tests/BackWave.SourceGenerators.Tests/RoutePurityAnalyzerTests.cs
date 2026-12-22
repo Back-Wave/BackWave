@@ -2058,6 +2058,37 @@ public sealed class RoutePurityAnalyzerTests
             diagnostics);
     }
 
+    [Fact]
+    public void TheDocumentedOwnershipAndTrustRules_HoldForSplitAndToArrayResultsAMarkedOverrideStringReaderAndEncodingBuffers()
+    {
+        var diagnostics = Run("""
+            public class Check { public virtual bool Ok(ResearchState s) => true; }
+            public class Marked : Check { [AgentPure] public override bool Ok(ResearchState s) => Environment.ProcessorCount > 0; }
+            public sealed class Deeper : Marked { public override bool Ok(ResearchState s) => Environment.ProcessorCount > 1; }
+            public sealed class Unmarked : Check { public override bool Ok(ResearchState s) => Environment.ProcessorCount > 2; }
+
+            public static class Routes
+            {
+                public static void Build(Graph<ResearchState> g) =>
+                    g.Until(s => { var parts = s.Findings[0].Source.Split(','); parts[0] = "x"; return parts.Length > 1; })
+                     .Until(s => { var copy = s.Findings.ToArray(); copy[0] = new(1m); return copy.Length > 1; })
+                     .Until(s => new Deeper().Ok(s) && new Marked().Ok(s))
+                     .Until(s => new Unmarked().Ok(s))
+                     .Until(s => { var r = new StringReader(s.Findings[0].Source); return r.Peek() > 0 && r.Read() > 0 && r.ReadToEnd().Length > 0; })
+                     .Until(s => new StringReader("ab").ReadBlock(new char[2], 0, 2) > 0)
+                     .Until(s => Encoding.UTF8.GetChars(new byte[2], 0, 2, new char[2], 0) > 0);
+            }
+            """);
+
+        Assert.Equal(
+            [
+                "BW0028 'new Unmarked().Ok(s)' at 'Environment.ProcessorCount': The route reads the environment (Environment.ProcessorCount) through Unmarked.Ok. A rerun would route differently. Read the value in a node and store it in the state.",
+                "BW0028 'new StringReader(\"ab\").ReadBlock(new char[2], 0, 2)': The route reads I/O (TextReader.ReadBlock). A rerun would route differently. Do the I/O in a node and store the result in the state.",
+                "BW0031 'Encoding.UTF8.GetChars(new byte[2], 0, 2, new char[2], 0)': The route calls 'Encoding.GetChars', which has no source in this compilation and is not a known pure API. Call it in a node and store the result in the state, or call it from a method marked [AgentPure] if it is pure.",
+            ],
+            diagnostics);
+    }
+
     private static string[] Run(string source, params MetadataReference[] references) =>
         AnalyzerHarness.Run(new RoutePurityAnalyzer(), [Prelude + source], references)
             .Select(Describe)
