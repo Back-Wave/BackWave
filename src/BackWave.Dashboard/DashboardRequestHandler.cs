@@ -358,12 +358,13 @@ internal static class DashboardRequestHandler
     private static BackWaveOperator Operator(HttpContext context)
         => context.RequestServices.GetRequiredService<BackWaveOperator>();
 
-    private static IAntiforgery Antiforgery(HttpContext context)
+    internal static IAntiforgery Antiforgery(HttpContext context)
         => context.RequestServices.GetService<IAntiforgery>()
            ?? throw new InvalidOperationException(
                "BackWave dashboard Operator Actions require antiforgery services. Call " +
                "services.AddAntiforgery() in the host when you opt into AuthorizeRequeue/" +
-               "AuthorizeCancel/AuthorizePauseQueue/AuthorizeTriggerSchedule.");
+               "AuthorizeCancel/AuthorizePauseQueue/AuthorizeTriggerSchedule, or when a dashboard " +
+               "extension grants a write action of its own.");
 
     private static void SeeOther(HttpContext context, string location)
     {
