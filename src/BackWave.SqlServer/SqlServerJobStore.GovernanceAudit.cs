@@ -415,16 +415,14 @@ public sealed partial class SqlServerJobStore : IGovernanceAuditStore
     {
         RequireWritable(hold);
         await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
-        if (transaction is not null)
-        {
-            var (callerConnection, callerTransaction) = Enlist(transaction);
-            return await PlaceHoldCoreAsync(callerConnection, callerTransaction, hold, now, cancellationToken).ConfigureAwait(false);
-        }
-        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        await using var ownTransaction = (SqlTransaction)await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-        var result = await PlaceHoldCoreAsync(connection, ownTransaction, hold, now, cancellationToken).ConfigureAwait(false);
-        await ownTransaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-        return result;
+        return await InWriteTransactionAsync(
+            transaction, "hold_place",
+            async (connection, ownOrCaller) =>
+            {
+                var result = await PlaceHoldCoreAsync(connection, ownOrCaller, hold, now, cancellationToken).ConfigureAwait(false);
+                return (result, result == GovernanceHoldPlaceResult.Placed);
+            },
+            cancellationToken).ConfigureAwait(false);
     }
 
     private async ValueTask<GovernanceHoldPlaceResult> PlaceHoldCoreAsync(
@@ -475,16 +473,14 @@ public sealed partial class SqlServerJobStore : IGovernanceAuditStore
     {
         RequireActor(actor, $"the release of hold {holdId}");
         await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
-        if (transaction is not null)
-        {
-            var (callerConnection, callerTransaction) = Enlist(transaction);
-            return await ReleaseHoldAsync(callerConnection, callerTransaction, holdId, actor, now, cancellationToken).ConfigureAwait(false);
-        }
-        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        await using var ownTransaction = (SqlTransaction)await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-        var result = await ReleaseHoldAsync(connection, ownTransaction, holdId, actor, now, cancellationToken).ConfigureAwait(false);
-        await ownTransaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-        return result;
+        return await InWriteTransactionAsync(
+            transaction, "hold_release",
+            async (connection, ownOrCaller) =>
+            {
+                var result = await ReleaseHoldAsync(connection, ownOrCaller, holdId, actor, now, cancellationToken).ConfigureAwait(false);
+                return (result, result == GovernanceHoldReleaseResult.Released);
+            },
+            cancellationToken).ConfigureAwait(false);
     }
 
     private async ValueTask<GovernanceHoldReleaseResult> ReleaseHoldAsync(
@@ -526,11 +522,14 @@ public sealed partial class SqlServerJobStore : IGovernanceAuditStore
         return await ReadHoldAsync(connection, transaction: null, holdId, cancellationToken).ConfigureAwait(false);
     }
 
+    // READCOMMITTED: a place that lost its key in a SNAPSHOT transaction reads the hold that won it, which committed
+    // after the snapshot.
     private async ValueTask<GovernanceHoldRow?> ReadHoldAsync(
         SqlConnection connection, SqlTransaction? transaction, Guid holdId, CancellationToken cancellationToken)
     {
         await using var command = Cmd(
-            $"SELECT {GovernanceHoldColumns} FROM backwave.agent_audit_holds h WHERE h.hold_id = @holdId", connection, transaction);
+            $"SELECT {GovernanceHoldColumns} FROM backwave.agent_audit_holds h WITH (READCOMMITTED) WHERE h.hold_id = @holdId",
+            connection, transaction);
         command.Parameters.Add("holdId", SqlDbType.UniqueIdentifier).Value = holdId;
         await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
         if (!await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
