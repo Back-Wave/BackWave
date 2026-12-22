@@ -8,10 +8,11 @@ namespace BackWave.Torture;
 /// to a prior version N-1, this writes one populated database that covers every interesting shape the
 /// upgrade contract must carry across a migration, using ONLY the tables and columns that exist at N-1.
 /// The store names the first prior version that gets each gated fixture (IUpgradeStore.FirstVersionWith).
-/// The vN+ marks below are the default gates, which the Postgres and SQL Server runs use. SQLite's
-/// consolidated v1 has every fixture table, so it gets them all from v1. The current-build store cannot
-/// help here: it speaks only the current schema and fail-stops on any older one, so every fixture row is
-/// written with raw parameterized SQL.
+/// The vN+ marks below are the default gates, which the Postgres run uses. SQLite's and Oracle's
+/// consolidated v1 has every fixture table, so they get them all from v1. SQL Server's v1 has every
+/// fixture table but pumps (v5), and only the SQL Server run fills the observer delivery and pump tables.
+/// The current-build store cannot help here: it speaks only the current schema and fail-stops on any older
+/// one, so every fixture row is written with raw parameterized SQL.
 ///
 /// Population inventory (each shape recorded in the journal as an accepted enqueue so the post-upgrade
 /// conservation oracle proves it survived the migration — accounted for, none lost, no phantom rows):
@@ -34,6 +35,8 @@ namespace BackWave.Torture;
 ///   QUEUE LIMITS + PAUSE (backwave.queue_limits) — a concurrency-limited queue and (v3+) a paused queue.
 ///   OPERATOR AUDIT (backwave.operator_audit, v3+)— an append-only audit record.
 ///   OBSERVER CURSOR (backwave.observers, v5+)    — a registered observer with a non-initial cursor.
+///   OBSERVER DELIVERIES (backwave.observer_deliveries/_dead_letters) — a pending delivery and a dead letter.
+///   PUMP STATUS (backwave.pumps)                 — a stopped pump's last status row.
 ///   TAGS (backwave.job_tags, v6+)                — tag rows on a fixture job; the tag-durability oracle
 ///                                                  confirms they survive the migration.
 ///   WORKFLOW GRAPH (backwave.workflows/_edges, v7+) — a workflow with members and immutable edges.
@@ -160,6 +163,27 @@ internal sealed class UpgradePopulator(IUpgradeStore store, KeySpace keys)
             await store.ExecuteAsync(
                 "INSERT INTO backwave.observers (observer_id, cursor_pos, sub_states) VALUES (@p0, @p1, @p2)",
                 ["fixture-observer", 3L, ""], cancellationToken);
+        }
+
+        if (Has(priorVersion, FixtureFeature.ObserverDeliveries))
+        {
+            await store.ExecuteAsync(
+                "INSERT INTO backwave.observer_deliveries (observer_id, position, delivery_attempt, resolution, next_attempt_at) " +
+                "VALUES (@p0, @p1, @p2, @p3, @p4)",
+                ["fixture-observer", 4L, 2, 0, now.AddSeconds(30)], cancellationToken);
+            await store.ExecuteAsync(
+                "INSERT INTO backwave.observer_dead_letters " +
+                "(observer_id, position, job_id, ordinal, state, attempt, delivery_attempts, dead_lettered_at) " +
+                "VALUES (@p0, @p1, @p2, @p3, @p4, @p5, @p6, @p7)",
+                ["fixture-observer", 2L, deadLettered, 2L, 5, 4, 3, now.AddMinutes(-1)], cancellationToken);
+        }
+
+        if (Has(priorVersion, FixtureFeature.PumpStatus))
+        {
+            await store.ExecuteAsync(
+                "INSERT INTO backwave.pumps (worker_id, worker_group, state, fault_type, invariant_trigger, reported_at, report_interval_ms) " +
+                "VALUES (@p0, @p1, @p2, @p3, @p4, @p5, @p6)",
+                ["fixture-pump", "fixture", 4, null, null, now.AddMinutes(-1), 5000], cancellationToken);
         }
 
         // --- Tags: recorded in the journal so tag-durability proves they survive the migration -------
@@ -314,4 +338,6 @@ internal enum FixtureFeature
     Observers,
     Tags,
     Workflows,
+    ObserverDeliveries,
+    PumpStatus,
 }
