@@ -13,7 +13,7 @@ namespace BackWave.Pro.Dashboard;
 /// cancel-workflow action. It plugs into the base dashboard through the dashboard's own extension
 /// seam, so the base dashboard shows the Workflows surface only when this extension is registered —
 /// and renders identically to its un-extended self otherwise. Register it with
-/// <see cref="BackWaveProDashboardServiceCollectionExtensions.AddBackWaveProDashboard"/>.
+/// <see cref="BackWaveProDashboardServiceCollectionExtensions.AddBackWaveProDashboard(IServiceCollection)"/>.
 /// </summary>
 /// <remarks>
 /// Workflows are a BackWave Pro feature: this surface appears whenever the Pro dashboard package is

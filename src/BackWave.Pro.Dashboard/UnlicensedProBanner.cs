@@ -10,7 +10,7 @@ namespace BackWave.Pro.Dashboard;
 /// malformed, or out of term — and disappears once a valid license is in place. It is a
 /// presentation-only reminder: BackWave Pro features run identically regardless of license state, so
 /// the banner never changes what the dashboard or the product can do. Register it with
-/// <see cref="BackWaveProDashboardServiceCollectionExtensions.AddBackWaveProDashboard"/>.
+/// <see cref="BackWaveProDashboardServiceCollectionExtensions.AddBackWaveProDashboard(Microsoft.Extensions.DependencyInjection.IServiceCollection)"/>.
 /// </summary>
 /// <remarks>
 /// BackWave Pro is free to use for organizations under $1M in annual revenue; above that a license is
