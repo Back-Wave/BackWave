@@ -1,6 +1,6 @@
 ---
 name: commit-horizon-model
-description: Model-check the Observer Commit Horizon and the governance audit export horizon with TLA+ and TLC. Use before you merge a change to observer_log_horizon, agent_audit_horizon, the governance audit export claim or report, the writer epoch registration (the Postgres or Oracle observer_log_register trigger, the SQL Server RegisterTransitionWriter prefix), AdvanceCommitHorizonAsync, AdvanceObserverCursorAsync, the claim's catch-up sweep, CommitHorizon.Advance, or the observer_log_position sequence, and when a Transition Observer skips or stalls on a transition.
+description: Model-check the Observer Commit Horizon and the governance audit export horizon with TLA+ and TLC. Use before you merge a change to observer_log_horizon, agent_audit_horizon, the governance audit export claim or report, the writer epoch registration (the Postgres or Oracle observer_log_register trigger, the SQL Server RegisterTransitionWriter or RegisterAuditWriter prefix), AdvanceCommitHorizonAsync, AdvanceObserverCursorAsync, the claim's catch-up sweep, CommitHorizon.Advance, or the observer_log_position sequence, and when a Transition Observer skips or stalls on a transition.
 ---
 
 # Commit Horizon model
@@ -26,6 +26,7 @@ The model describes the code at the sync commit, the last commit that changed `C
 ```bash
 git diff --stat "$(git log -1 --format=%h -- tests/formal/commit-horizon/CommitHorizon.tla)" -- src/BackWave/Storage/CommitHorizon.cs \
   src/BackWave.Postgres/PostgresJobStore.cs src/BackWave.SqlServer/SqlServerJobStore.cs src/BackWave.Oracle/OracleJobStore.cs \
+  'src/BackWave.SqlServer/SqlServerJobStore.GovernanceAudit*.cs' 'src/BackWave.Oracle/OracleJobStore.GovernanceAudit*.cs' \
   'src/BackWave.Postgres/Schema/*' 'src/BackWave.SqlServer/Schema/*' 'src/BackWave.Oracle/Schema/*'
 ```
 
@@ -34,17 +35,17 @@ The three store files are large, so a file in this list may not have changes in 
 | Code (paths from the repo root) | Model action |
 |---|---|
 | `src/BackWave/Storage/CommitHorizon.cs` `Advance` | `Advance`, transcribed line for line |
-| Postgres `Schema/0005_observer_commit_horizon.sql` `observer_log_register` trigger, SQL Server `SqlServerJobStore.RegisterTransitionWriter` (the prefix of every `INSERT INTO backwave.job_transitions` in `SqlServerJobStore.cs`, today at :1966 and :2098), Oracle `Schema/0005_observer_commit_horizon.sql` trigger | `Register` |
+| Postgres `Schema/0005_observer_commit_horizon.sql` `observer_log_register` trigger, SQL Server `SqlServerJobStore.RegisterTransitionWriter` (the prefix of every `INSERT INTO backwave.job_transitions` in `SqlServerJobStore.cs`, today at :2020 and :2152), Oracle `Schema/0005_observer_commit_horizon.sql` trigger | `Register` |
 | `observer_log_position` sequence and the `job_transitions.position` default in each `Schema/0001_initial.sql` | `NextVal` (`Cache` = 1) |
 | The caller's transaction commit or rollback | `EndTxn` (`Commit` and `Rollback` in a trace) |
 | `ClaimObserverDeliveriesAsync` (lock statement with `resolvedAboveCursor`, scan with `LIMIT` and the backoff break, the catch-up branch) and `TryReportObserverDeliveriesAsync` (outcome writes) in each store | `Claim` |
 | A second Observer's report or catch-up claim that calls `AdvanceCommitHorizonAsync` | `ReporterStart`, which starts a stand-in's horizon step at any moment |
 | `AdvanceCommitHorizonAsync` in each store: the row lock with SKIP LOCKED or READPAST, the read of P, the two probes, the skipped-lock fallback, the `UPDATE` | `Snap`, `Lock`, `ReadH`, `ProbePrev`, `ProbeCur`, `Decided` |
-| Postgres `observer_log_epoch_free` and `agent_audit_epoch_free`, SQL Server `APPLOCK_TEST`, Oracle `observer_log_epoch_free` and `agent_audit_epoch_free` | `EpochFree` |
+| Postgres `observer_log_epoch_free` and `agent_audit_epoch_free`, SQL Server `APPLOCK_TEST` on the log's two application lock resources (`backwave.observer_log.0` and `.1`, `backwave.agent_audit.0` and `.1`, in `AdvanceCommitHorizonAsync`, `SqlServerJobStore.cs` today at :3987 and :3989), Oracle `observer_log_epoch_free` and `agent_audit_epoch_free` | `EpochFree` |
 | `AdvanceObserverCursorAsync` in each store: the block query, the target query, dead letters, the `observer_deliveries` delete, the cursor update, the commit | `Sweep` (and `Block`, `Target`, `Finish` for the no-horizon mutant) |
-| `IGovernanceAuditStore.ClaimGovernanceExportAsync` (`src/BackWave/Storage/IGovernanceAuditStore.cs`): the exporter row lock and the horizon step on `agent_audit_horizon`. Postgres runs it in this order in `PostgresJobStore.GovernanceAudit.cs` (the exporter upsert, then `AdvanceCommitHorizonAsync` with `AuditHorizon`), and Oracle in `OracleJobStore.GovernanceAuditExport.cs` (the exporter insert or lock, then `AdvanceCommitHorizonAsync` with `AuditHorizon`); each other SQL slice must too | `ExportClaim`, then the horizon actions |
+| `IGovernanceAuditStore.ClaimGovernanceExportAsync` (`src/BackWave/Storage/IGovernanceAuditStore.cs`): the exporter row lock and the horizon step on `agent_audit_horizon`. Postgres runs it in this order in `PostgresJobStore.GovernanceAudit.cs` (the exporter upsert, then `AdvanceCommitHorizonAsync` with `AuditHorizon`), Oracle in `OracleJobStore.GovernanceAuditExport.cs` (the exporter insert or lock, then `AdvanceCommitHorizonAsync` with `AuditHorizon`), and SQL Server in `SqlServerJobStore.GovernanceAuditExport.cs` (`ClaimGovernanceExportAsync`, today at :298: the exporter insert or lock, the lease renew, then `AdvanceCommitHorizonAsync` with `AuditHorizon` at :374); each other SQL slice must too | `ExportClaim`, then the horizon actions |
 | The claim's scan at or below the horizon, the sink's export, and `ReportGovernanceExportAsync` of the one worker that holds the lease. The lease and the fence are not modeled | `ExportFinish` |
-| The registration of every `agent_audit` insert on `agent_audit_horizon`'s epoch: the `agent_audit_register` trigger in Postgres and Oracle `Schema/0007_agents.sql` | `Register`, as for `job_transitions` |
+| The registration of every `agent_audit` insert on `agent_audit_horizon`'s epoch: the `agent_audit_register` trigger in Postgres and Oracle `Schema/0007_agents.sql`, and SQL Server `SqlServerJobStore.RegisterAuditWriter` (`SqlServerJobStore.GovernanceAudit.cs`, today at :30), a Shared `sp_getapplock` on `backwave.agent_audit.0` or `.1` by the horizon row's epoch (:38 and :40) that starts `InsertAuditRecord` (:49), the one insert into `agent_audit`. `AuditHorizon` (:46) names the log, its horizon row, and the resource prefix | `Register`, as for `job_transitions` |
 
 Each action's comment in the spec cites the file and line it models, and says why a fold of several statements into one action loses no order.
 

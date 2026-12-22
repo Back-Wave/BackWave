@@ -64,8 +64,9 @@ builder.Services.UseAgents(agents => agents
 
 Limits of the prerelease:
 
-- It runs on the **In-Memory**, **Postgres**, **SQLite**, and **Oracle** stores only. SQL Server does not support
-  Agents yet, and the host refuses to start when `UseAgents` meets a store that lacks a capability.
+- It runs on the **In-Memory**, **Postgres**, **SQLite**, **Oracle**, and **SQL Server** stores. The host refuses to
+  start when `UseAgents` meets a store that lacks a capability. SQL Server sends no wake-up hint, so a node that a
+  signal, an approval, or a control wakes starts at the next poll of a worker.
 - Agent state, signals, and audit detail are stored **without encryption at rest**, the same as job payloads.
 - The operator controls deny every request until you set their gates.
 
