@@ -4,7 +4,10 @@ using BackWave.Pro.Agents;
 
 namespace BackWave.Agents.Simulation.Harness;
 
-/// <summary>What a simulation checks. The first seven are the run invariants; the rest are the harness's own guards.</summary>
+/// <summary>
+/// What a simulation checks. The ones before <see cref="SlotsAgreeWithRun"/> are the run invariants, each broken by a store
+/// sabotage; the rest are checks of the reads and the harness's own guards.
+/// </summary>
 internal enum InvariantId
 {
     SingleCommit,
@@ -16,6 +19,10 @@ internal enum InvariantId
     NoSilentStuck,
     MarkedRunKeepsNoLiveSlot,
 
+    /// <summary>
+    /// The slots the monitor lists disagree with the node executions the run read shows. Both read the same store, so
+    /// no store sabotage splits them; a test drops a listed slot instead.
+    /// </summary>
     SlotsAgreeWithRun,
 
     /// <summary>After a step, a handler was neither done nor parked on a call or gate the harness owns.</summary>

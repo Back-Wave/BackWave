@@ -30,7 +30,7 @@ public sealed class SabotageTwinTests
     public void EverySabotage_HasATwin_AndEveryInvariantIsBrokenByOne()
     {
         Assert.Equal(Enum.GetValues<Sabotage>().Where(s => s != Sabotage.None).Order(), Breaks.Keys.Order());
-        Assert.Equal(Enum.GetValues<InvariantId>().Where(i => i < InvariantId.HandlerNotParked).Order(), Breaks.Values.Distinct().Order());
+        Assert.Equal(Enum.GetValues<InvariantId>().Where(i => i < InvariantId.SlotsAgreeWithRun).Order(), Breaks.Values.Distinct().Order());
     }
 
     [Theory]

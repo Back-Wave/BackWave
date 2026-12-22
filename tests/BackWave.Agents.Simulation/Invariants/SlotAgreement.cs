@@ -41,7 +41,7 @@ internal static class SlotAgreement
         }
         // A wait slot that a worker claimed and that was cancelled before it decided ran no node, so the run's history
         // leaves it out on purpose. The monitor still lists it, so an operator sees the attempt.
-        return slot.Decision is not null || !IsWait(view, view.Slots[slot.ExecutionId]);
+        return slot.Decision is not null || slot.Status != AgentSlotStatus.Cancelled || !IsWait(view, view.Slots[slot.ExecutionId]);
     }
 
     private static bool IsAppended(RunView view, Guid executionId) => view.Slots.ContainsKey(executionId);

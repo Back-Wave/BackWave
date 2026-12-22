@@ -227,9 +227,16 @@ internal sealed class AgentSimulation : IDisposable
         {
             Violate(stuck);
         }
-        if (_violation is null && await SlotsAgreeAsync(runs) is { } disagreement)
+        try
         {
-            Violate(disagreement);
+            if (_violation is null && await SlotsAgreeAsync(runs) is { } disagreement)
+            {
+                Violate(disagreement);
+            }
+        }
+        catch (Exception exception)
+        {
+            Violate(new Finding(InvariantId.UnexpectedException, "monitor", $"the monitor's slot read threw {exception}"));
         }
         return new SimResult(
             new AgentFaultPlan(_scenario, [.. _faults.Realized]), Trace.Hash(), steps, _violation, _faults.Vetoes, runs, [.. Trace.Tail], Trace.All)
