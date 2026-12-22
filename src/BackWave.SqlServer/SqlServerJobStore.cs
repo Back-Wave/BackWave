@@ -19,6 +19,15 @@ namespace BackWave.SqlServer;
 /// half-applied result. The database schema must already exist — apply it as part of your deployment,
 /// or set the options to create it on first use.
 /// </summary>
+/// <remarks>
+/// An enqueue, a workflow enqueue, or a reschedule in your transaction takes a savepoint first. When it throws, or
+/// returns a result that writes nothing, it rolls back to the savepoint, so your transaction keeps none of its rows and
+/// you can still commit your own writes. Keep XACT_ABORT OFF, the SqlClient default. Under XACT_ABORT ON, an error
+/// inside the write ends your whole transaction, also a duplicate key that the write reports as a result: a workflow
+/// enqueue that loses a race for a member's job id returns <see cref="WorkflowEnqueueResult.DuplicateMember"/>, and
+/// your commit then throws <see cref="InvalidOperationException"/>. A transaction that cannot take a savepoint, such as
+/// one that accessed a memory-optimized table, fails the call with <see cref="SqlException"/> 12326.
+/// </remarks>
 /// <param name="options">
 /// Connection string and behavior settings for the store. The connection string is required; the
 /// remaining settings default to safe production values.
