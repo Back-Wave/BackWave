@@ -163,6 +163,53 @@ public sealed class SqlServerSignalInboxRaceTests(ITestOutputHelper output)
         }
     }
 
+    // Under SERIALIZABLE a plain read locks the key range it read to the commit, so two posts to two runs whose reads
+    // cover one range would each wait at the insert for the other's range.
+    [Theory]
+    [InlineData(IsolationLevel.RepeatableRead)]
+    [InlineData(IsolationLevel.Serializable)]
+    public async Task TwoPostsToTwoRunsInCallersTransactions_ThatBothReadBeforeEitherInserts_BothCommit(IsolationLevel level)
+    {
+        var setup = await SqlServerTestDatabase.CreateFreshStoreAsync();
+        var (first, _) = await LeaseSlotAsync(setup);
+        var (second, _) = await LeaseSlotAsync(setup);
+        foreach (var run in new[] { first, second })
+        {
+            Assert.Equal(0, await setup.ExpireSignalsAsync(run, "approve", long.MaxValue, T0));
+        }
+        var arrived = 0;
+        var bothRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var store = new SqlServerJobStore(new SqlServerStoreOptions
+        {
+            ConnectionString = SqlServerTestDatabase.ConnectionString,
+            FaultHook = async (name, cancellationToken) =>
+            {
+                if (name == "signal-post")
+                {
+                    if (Interlocked.Increment(ref arrived) == 2)
+                    {
+                        bothRead.TrySetResult();
+                    }
+                    await bothRead.Task.WaitAsync(NoWait, cancellationToken);
+                }
+            },
+        });
+
+        var posts = await Task.WhenAll(PostAsync(first), PostAsync(second)).WaitAsync(NoWait * 2);
+
+        Assert.Equal([SignalPostResult.Posted, SignalPostResult.Posted], posts);
+
+        async Task<SignalPostResult> PostAsync(Guid workflowId)
+        {
+            await Task.Yield();
+            await using var connection = await SqlServerTestDatabase.OpenAsync();
+            await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(level);
+            var result = await store.PostSignalAsync(Signal(workflowId, "open"), T0, transaction);
+            await transaction.CommitAsync();
+            return result;
+        }
+    }
+
     // SQL Server ignores trailing spaces in every string comparison, also under the binary collation that tells the
     // cases apart.
     private static readonly string[] Tenants = ["tenant=Acme", "tenant=acme", "tenant=acme "];
