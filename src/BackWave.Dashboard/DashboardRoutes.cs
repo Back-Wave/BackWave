@@ -60,7 +60,9 @@ public sealed record DashboardPageRoute
 /// <param name="Actions">
 /// The write affordances and sensitive-data view permission the caller holds for this request, already
 /// resolved against the dashboard's default-deny permissions. Pass it to the rendered component so it
-/// shows only the controls the caller may use.
+/// shows only the controls the caller may use. It carries an antiforgery token only when the caller
+/// holds one of the dashboard's own write permissions. For a form that the extension's own permission
+/// guards, use <see cref="ActionsWithAntiforgery"/>.
 /// </param>
 /// <param name="Options">
 /// The dashboard's configured options — chiefly whether sensitive data exposure is enabled — so the
@@ -75,7 +77,51 @@ public sealed record DashboardPageContext(
     IReadOnlyDictionary<string, string> RouteValues,
     DashboardActions Actions,
     BackWaveDashboardOptions Options,
-    string BasePath);
+    string BasePath)
+{
+    /// <summary>
+    /// Returns <see cref="Actions"/> with an antiforgery token, for the forms of an extension action
+    /// that its own permission guards. The dashboard mints a token only when the caller holds one of
+    /// its own write permissions, so a caller who holds only the extension's permission otherwise gets
+    /// an empty token, and the POST fails the antiforgery check with <c>400</c>. Call this method only
+    /// after you check that the caller holds a write permission of the extension, because it mints a
+    /// token and sets the antiforgery cookie on the response. Pass the result to the forms the page
+    /// renders.
+    /// </summary>
+    /// <returns>
+    /// <see cref="Actions"/> unchanged when it already carries a token; otherwise a copy of it with
+    /// the antiforgery form field name and request token set. The permission flags do not change.
+    /// </returns>
+    /// <exception cref="InvalidOperationException">
+    /// The host registered no antiforgery services. Call <c>services.AddAntiforgery()</c> at startup.
+    /// </exception>
+    /// <example>
+    /// <code>
+    /// LoadAsync = async page =>
+    /// {
+    ///     var canArchive = await myOptions.AuthorizeArchive(page.Http);
+    ///     return new Dictionary&lt;string, object?&gt;
+    ///     {
+    ///         ["CanArchive"] = canArchive,
+    ///         ["Actions"] = canArchive ? page.ActionsWithAntiforgery() : page.Actions,
+    ///     };
+    /// },
+    /// </code>
+    /// </example>
+    public DashboardActions ActionsWithAntiforgery()
+    {
+        if (Actions.AntiforgeryToken.Length > 0)
+        {
+            return Actions;
+        }
+        var tokens = DashboardRequestHandler.Antiforgery(Http).GetAndStoreTokens(Http);
+        return Actions with
+        {
+            AntiforgeryFieldName = tokens.FormFieldName,
+            AntiforgeryToken = tokens.RequestToken ?? "",
+        };
+    }
+}
 
 /// <summary>
 /// A state-changing action a dashboard extension contributes through its
