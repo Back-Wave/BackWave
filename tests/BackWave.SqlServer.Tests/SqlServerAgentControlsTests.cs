@@ -241,6 +241,37 @@ public sealed class SqlServerAgentControlsTests
 
     // SQL Server checks a constraint only on an update of a column it names, so it names state. NOCHECK leaves the
     // row in place. The trigger Postgres and Oracle use would refuse every OUTPUT update of jobs.
+    // SqlClient's pool keeps a session's isolation level from its previous user, and the control reads run outside a
+    // transaction. On a session that application code left at READ UNCOMMITTED, a plain read would see an apply that
+    // has not committed, and a cache would keep its epoch.
+    [Fact]
+    public async Task TheControlReads_OnAPooledSessionLeftAtReadUncommitted_SeeOnlyCommittedControls()
+    {
+        await SqlServerTestDatabase.CreateFreshStoreAsync();
+        var pooled = new SqlConnectionStringBuilder(SqlServerTestDatabase.ConnectionString)
+        {
+            ApplicationName = $"read-uncommitted-{Guid.NewGuid():N}",
+            MaxPoolSize = 1,
+        }.ConnectionString;
+        var store = new SqlServerJobStore(new SqlServerStoreOptions { ConnectionString = pooled });
+        var committed = await store.ReadControlsAsync();
+        await using (var earlier = new SqlConnection(pooled))
+        {
+            await earlier.OpenAsync();
+            await ExecuteAsync(earlier, "SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED");
+        }
+        var control = Control();
+        await using var applying = await SqlServerTestDatabase.OpenAsync();
+        await using var transaction = (SqlTransaction)await applying.BeginTransactionAsync();
+        Assert.Equal(ControlApplyResult.Applied, await store.ApplyControlAsync(control, null, T0, transaction));
+
+        var read = await store.ReadControlsAsync();
+        Assert.Equal((committed.Epoch, 0), (read.Epoch, read.Active.Count));
+        Assert.Equal(committed.Epoch, await store.ReadControlEpochAsync());
+        Assert.Null(await store.GetControlAsync(control.ControlId));
+        await transaction.RollbackAsync();
+    }
+
     private static string FailUpdatesOf(Guid jobId) =>
         $"ALTER TABLE backwave.jobs WITH NOCHECK ADD CONSTRAINT bw_test_fail_updates CHECK (job_id <> '{jobId:D}' OR state IN (0, 1))";
 
