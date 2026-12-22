@@ -40,6 +40,12 @@ namespace BackWave.SqlServer;
 /// <see cref="SqlException"/> 3960, which rolls back your whole transaction, when another inbox write of the same
 /// run committed after your snapshot began; the write then stores nothing.
 /// </para>
+/// <para>
+/// An append to a workflow, a control hold of an agent slot, and a run continuation in your transaction read the
+/// workflow's cancel mark with a shared lock that they hold until you commit. A locking read sees the latest committed
+/// row, so a workflow cancel that committed before the read refuses the write at every isolation level, also in a
+/// SNAPSHOT transaction whose snapshot began before the cancel.
+/// </para>
 /// </remarks>
 /// <param name="options">
 /// Connection string and behavior settings for the store. The connection string is required; the
