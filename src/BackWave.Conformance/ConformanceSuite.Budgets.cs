@@ -516,7 +516,7 @@ public abstract partial class ConformanceSuite
 
     /// <summary>
     /// Certifies what goes with a job outside any workflow, which reserves under its own job id. Its budgets and
-    /// reservations stay while the job does, also when the purge of another run deletes that run's budgets. Once
+    /// reservations stay while the job does, also across the purge of another run. Once
     /// the job is purged, a sweep charges each of its reservations still reserved at its bound, as the reclaim
     /// would, and deletes its reservations and the budgets that name the job, which are then NotFound. A purged
     /// job that left only reserved reservations and no budget of its own waits for the reclaim, and its reclaimed

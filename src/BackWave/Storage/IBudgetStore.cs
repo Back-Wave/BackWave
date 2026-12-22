@@ -175,8 +175,9 @@ public sealed record NewBudget
 
     /// <summary>
     /// The workflow (segment) of a run-scoped budget, which is deleted with it; null for a budget that outlives every
-    /// run. <see cref="IBudgetStore.SetBudgetAsync"/> takes only a workflow id. A job outside any workflow gets a
-    /// budget under its own job id only from a line of its reservation, and that budget is deleted after the job's purge.
+    /// run. <see cref="IBudgetStore.SetBudgetAsync"/> returns <see cref="BudgetSetResult.NotFound"/> for an id that
+    /// names no workflow. A job outside any workflow gets a budget under its own job id only from a line of its
+    /// reservation, and that budget is deleted after the job's purge.
     /// </summary>
     public Guid? WorkflowId { get; init; }
 

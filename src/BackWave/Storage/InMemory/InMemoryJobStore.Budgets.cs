@@ -213,15 +213,13 @@ public sealed partial class InMemoryJobStore : IBudgetStore
         },
     };
 
-    private void RemoveBudgetsLocked(Guid workflowId) => _ledger.RemoveWorkflow(workflowId);
+    private void RemoveBudgetsLocked(Guid workflowId) => _ledger.RemoveOwner(workflowId);
 
-    // A job outside any workflow reserves under its own id, so an owner goes only once no workflow and no job has its
-    // id. An owner with only Reserved reservations waits for the reclaim, as in the SQL stores.
     private void RemoveOrphanedBudgetsLocked()
     {
-        foreach (var owner in _ledger.Owners().Where(id => !_workflows.ContainsKey(id) && !_jobs.ContainsKey(id)).ToList())
+        foreach (var owner in _ledger.OwnersOfRunBudgetsOrClosedReservations().Where(id => !_workflows.ContainsKey(id) && !_jobs.ContainsKey(id)).ToList())
         {
-            _ledger.RemoveWorkflow(owner);
+            _ledger.RemoveOwner(owner);
         }
     }
 
@@ -267,8 +265,7 @@ public sealed partial class InMemoryJobStore : IBudgetStore
 
         public BudgetLedger Clone() => new(new SortedDictionary<string, BudgetEntry>(_budgets, StringComparer.Ordinal), new(_reservations), _sequence);
 
-        /// <summary>The ids that a run-scoped budget or a closed reservation names.</summary>
-        public IEnumerable<Guid> Owners()
+        public IEnumerable<Guid> OwnersOfRunBudgetsOrClosedReservations()
             => _budgets.Values.Select(b => b.Terms.WorkflowId).OfType<Guid>()
                 .Concat(_reservations.Values.Where(r => r.State != ReservationState.Reserved).Select(r => r.Reservation.WorkflowId))
                 .Distinct();
@@ -372,18 +369,18 @@ public sealed partial class InMemoryJobStore : IBudgetStore
 
         public BudgetRow? Read(string key) => _budgets.TryGetValue(key, out var budget) ? Row(key, budget) : null;
 
-        /// <summary>Charges each reserved reservation of <paramref name="workflowId"/> at its bound, then deletes its reservations and run budgets.</summary>
-        public void RemoveWorkflow(Guid workflowId)
+        /// <summary>Charges each reserved reservation of <paramref name="ownerId"/> at its bound, then deletes its reservations and the budgets that name it.</summary>
+        public void RemoveOwner(Guid ownerId)
         {
-            foreach (var id in _reservations.Where(r => r.Value.State == ReservationState.Reserved && r.Value.Reservation.WorkflowId == workflowId).Select(r => r.Key).ToList())
+            foreach (var id in _reservations.Where(r => r.Value.State == ReservationState.Reserved && r.Value.Reservation.WorkflowId == ownerId).Select(r => r.Key).ToList())
             {
                 Reclaim(id);
             }
-            foreach (var key in _budgets.Where(b => b.Value.Terms.WorkflowId == workflowId).Select(b => b.Key).ToList())
+            foreach (var key in _budgets.Where(b => b.Value.Terms.WorkflowId == ownerId).Select(b => b.Key).ToList())
             {
                 _budgets.Remove(key);
             }
-            foreach (var id in _reservations.Where(r => r.Value.Reservation.WorkflowId == workflowId).Select(r => r.Key).ToList())
+            foreach (var id in _reservations.Where(r => r.Value.Reservation.WorkflowId == ownerId).Select(r => r.Key).ToList())
             {
                 _reservations.Remove(id);
             }

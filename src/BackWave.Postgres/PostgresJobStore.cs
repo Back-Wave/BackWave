@@ -3328,8 +3328,7 @@ public sealed partial class PostgresJobStore : IJobStore, IWakeUpHintSource, IAs
     // A node on an older schema version deletes an empty segment without its run budgets, its reservations, or its
     // run's taken keys. So the sweep also purges the budgets and reservations of segments whose workflows row is gone
     // and that hold a run budget or a closed reservation, as it does for the segments it deletes, and deletes the taken
-    // keys with the inbox row of a run that has nothing left. A job outside any workflow reserves under its own id,
-    // which has no workflows row, so its budgets and reservations stay while the job does.
+    // keys with the inbox row of a run that has nothing left.
     private async Task PruneEmptyWorkflowsAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
     {
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
