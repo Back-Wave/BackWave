@@ -15,9 +15,10 @@ namespace BackWave.Storage;
 /// </para>
 /// <para>
 /// A budget row that names a workflow is run-scoped. It is deleted with that workflow, and so is every
-/// reservation of the workflow. A budget row that names none, at definition, scope attribute, or global scope,
-/// is operator configuration and outlives every run. Every write locks the budget rows it touches in ascending
-/// ordinal budget key order, and then the reservation lines.
+/// reservation of the workflow. A job outside any workflow reserves under its own job id. Its budgets and
+/// reservations stay while the job exists and are deleted after its purge. A budget row that names none, at
+/// definition, scope attribute, or global scope, is operator configuration and outlives every run. Every write
+/// locks the budget rows it touches in ascending ordinal budget key order, and then the reservation lines.
 /// </para>
 /// </summary>
 public interface IBudgetStore
@@ -413,7 +414,10 @@ public sealed record BudgetRow
     /// </summary>
     public required long Reserved { get; init; }
 
-    /// <summary>The workflow of a run-scoped budget, or null.</summary>
+    /// <summary>
+    /// The workflow of a run-scoped budget, the job's own id for a budget that a job outside any workflow created
+    /// from a reservation line, or null.
+    /// </summary>
     public Guid? WorkflowId { get; init; }
 
     /// <summary>
