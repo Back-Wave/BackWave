@@ -312,6 +312,50 @@ public sealed class SqlServerCustomSchemaTests
     }
 
     [Fact]
+    public async Task CancelsWhileAControlIsActive_AndADeadlineDecision_RunUnderTheConfiguredSchema()
+    {
+        var store = await FreshCustomSchemaStoreAsync();
+        var defaultSchema = await DefaultSchemaRowsAsync();
+        var cancel = new NewControl
+        {
+            ControlId = Guid.NewGuid(),
+            ScopeKind = ControlScopeKind.Attribute,
+            ScopeKey = "tenant",
+            ScopeValue = "acme",
+            Verb = ControlVerb.Cancel,
+            Actor = "alice",
+            Reason = "incident",
+        };
+        Assert.Equal(ControlApplyResult.Applied, await store.ApplyControlAsync(cancel, null, T0));
+        var marked = Guid.NewGuid();
+        Assert.Equal(WorkflowEnqueueResult.Ok, await store.EnqueueWorkflowAsync(new WorkflowDefinition { WorkflowId = marked, Members = [Job()] }, T0));
+        var job = Job();
+        Assert.Equal(EnqueueResult.Ok, await store.EnqueueAsync(job, now: T0));
+
+        Assert.Equal(ControlCancelResult.Cancelled, await store.MarkWorkflowCancelledWhileActiveAsync(cancel.ControlId, marked, T0));
+        Assert.Equal(
+            WorkflowEnqueueResult.WorkflowCancelled,
+            await store.EnqueueWorkflowAsync(new WorkflowDefinition { WorkflowId = marked, Members = [Job()], IsAppend = true }, T0));
+        Assert.Equal(ControlCancelResult.Cancelled, await store.CancelJobWhileActiveAsync(cancel.ControlId, job.JobId, "sweeper", T0));
+        Assert.Equal(JobState.Cancelled, (await store.GetJobAsync(job.JobId))!.State);
+
+        var waiting = Guid.NewGuid();
+        var slot = Job();
+        Assert.Equal(WorkflowEnqueueResult.Ok, await store.EnqueueWorkflowAsync(new WorkflowDefinition { WorkflowId = waiting, Members = [slot] }, T0));
+        Assert.Contains(slot.JobId, (await store.ClaimAsync(new ClaimRequest("w1", ["default"], 10, TimeSpan.FromMinutes(5), T0))).Select(s => s.JobId));
+        Assert.IsType<WaitDecision.TimedOut>(await store.DecideAsync(new WaitRequest
+        {
+            WorkflowId = waiting,
+            SlotId = slot.JobId,
+            WaitKey = "approve",
+            Deadline = T0,
+            Successor = Successor(slot.JobId),
+        }, T0));
+
+        Assert.Equal(defaultSchema, await DefaultSchemaRowsAsync());
+    }
+
+    [Fact]
     public async Task AgentControlOperations_RunUnderTheConfiguredSchema()
     {
         var store = await FreshCustomSchemaStoreAsync();
