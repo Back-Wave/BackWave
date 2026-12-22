@@ -542,7 +542,8 @@ public sealed class SqlServerBudgetTests
 
     // A job outside any workflow reserves under its own id, which names no workflows row. The reserve locks a segment
     // row only when it exists, not the key range where it would be, so a caller that holds the reserve's budget row
-    // can still start a run in that range. The workflows table is empty here, so every workflow id falls in it.
+    // can still start a run in that range. The run takes the very id the reserve read: a range lock covers it whatever
+    // other keys, deleted rows not yet cleaned up among them, the index holds.
     [Fact]
     public async Task AReserveOfAJobOutsideAnyWorkflow_LocksNoWorkflowKeyRange_SoACallerThatHoldsItsBudgetCanStartARun()
     {
@@ -556,7 +557,7 @@ public sealed class SqlServerBudgetTests
 
         var reserve = Task.Run(async () => await store.ReserveAsync(Reservation(slot, 10, budget), T0));
         await SqlServerLockWaits.UntilBlockedByAsync(connection, reserve);
-        var run = Guid.NewGuid();
+        var run = slot.JobId;
         Assert.Equal(WorkflowEnqueueResult.Ok, await store.StartRunAsync(
             new WorkflowDefinition { WorkflowId = run, Members = [Job($"budget-{run:N}")] },
             T0, new byte[StateBlobAddress.Length], "state"u8.ToArray(), [new RunAttribute(RunAttribute.RunKey, run.ToString("D"))],
