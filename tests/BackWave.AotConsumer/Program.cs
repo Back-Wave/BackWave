@@ -59,6 +59,7 @@ var services = new ServiceCollection();
 services.UseAgents(agents => agents
     .Add<CountAgent>(o => o.Json(AgentJsonContext.Default))
     .Add<PayAgent>(o => o.Json(AgentJsonContext.Default))
+    .Add<TicketGraph>(o => o.Json(AgentJsonContext.Default))
     .UseGovernance(g => g
         .Effect<Pay, PayReceipt, PayHandler>()
         .Policy<Pay>("small-payments", r => r.Effect.Cents <= 1000 ? PolicyDecision.Allow : PolicyDecision.Deny("over 1000 cents"))));
@@ -84,7 +85,20 @@ Require(
     payment!.State.Deserialize(AgentJsonContext.Default.Payment)!.Receipt == payment.History[0].ExecutionId.ToString("D"),
     "The governed payment was not dispatched once, with the proposing node's id as its idempotency key");
 
-Console.WriteLine("Every job round-tripped through its generated codec, an agent ran to completion through a signal, and a governed effect was dispatched.");
+var ticketId = await agentClient.StartAsync<TicketGraph, Ticket>(new Ticket("checkout is down", false, []));
+await harness.AdvanceAsync(TimeSpan.FromMinutes(1));
+var ticket = await agentClient.GetRunAsync(ticketId);
+Require(ticket?.Status == AgentRunStatus.Completed, $"The graph agent run ended {ticket?.Status} ({ticket?.FailureReason}), not Completed");
+Require(
+    string.Join(",", ticket!.History.Select(h => h.Node)) == "triage,page,close",
+    $"The graph agent ran {string.Join(",", ticket.History.Select(h => h.Node))}, not triage,page,close");
+Require(
+    string.Join(",", ticket.State.Deserialize(AgentJsonContext.Default.Ticket)!.Log) == "triage,page,close",
+    "The graph agent's steps did not each add to its state");
+
+Console.WriteLine(
+    "Every job round-tripped through its generated codec, an agent ran to completion through a signal, a governed effect was dispatched, " +
+    "and a graph agent took its branch.");
 return 0;
 
 static void Require(bool condition, string failure)
