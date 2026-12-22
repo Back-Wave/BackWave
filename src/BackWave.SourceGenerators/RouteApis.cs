@@ -28,6 +28,21 @@ internal sealed record ChangeSource(string Name, string Fix)
 
     public static readonly ChangeSource Environment = new(
         "the environment", "Read the value in a node and store it in the state");
+
+    public static readonly ChangeSource HashSeed = new(
+        "a hash seeded per process", "Compare the values instead, or compute a stable key in a node and store it in the state");
+}
+
+/// <summary>The members of one type that read a source of change: some, or every member.</summary>
+internal sealed record ChangeMembers(string Type, ChangeSource Source, ImmutableHashSet<string> Members, bool AllMembers)
+{
+    public static ChangeMembers Only(string type, ChangeSource source, params string[] members) =>
+        new(type, source, [.. members], AllMembers: false);
+
+    public static ChangeMembers Every(string type, ChangeSource source) =>
+        new(type, source, [], AllMembers: true);
+
+    public bool Covers(string member) => AllMembers || Members.Contains(member);
 }
 
 internal readonly record struct RouteApi(RouteApiKind Kind, ChangeSource? Source = null)
@@ -40,20 +55,21 @@ internal readonly record struct RouteApi(RouteApiKind Kind, ChangeSource? Source
 
 internal static class RouteApis
 {
-    private static readonly ImmutableDictionary<string, (ChangeSource Source, ImmutableHashSet<string>? Members)> ChangeTypes =
-        new Dictionary<string, (ChangeSource, ImmutableHashSet<string>?)>
-        {
-            ["System.DateTime"] = (ChangeSource.Clock, ImmutableHashSet.Create("Now", "UtcNow", "Today")),
-            ["System.DateTimeOffset"] = (ChangeSource.Clock, ImmutableHashSet.Create("Now", "UtcNow")),
-            ["System.TimeProvider"] = (ChangeSource.Clock, null),
-            ["System.Diagnostics.Stopwatch"] = (ChangeSource.Clock, null),
-            ["System.Random"] = (ChangeSource.Random, null),
-            ["System.Security.Cryptography.RandomNumberGenerator"] = (ChangeSource.Random, null),
-            ["System.Guid"] = (ChangeSource.Random, ImmutableHashSet.Create("NewGuid", "CreateVersion7")),
-            ["System.Console"] = (ChangeSource.Io, null),
-            ["System.TimeZoneInfo"] = (ChangeSource.Environment, ImmutableHashSet.Create("Local")),
-            ["System.Globalization.CultureInfo"] = (ChangeSource.Environment, ImmutableHashSet.Create("CurrentCulture", "CurrentUICulture")),
-        }.ToImmutableDictionary();
+    private static readonly ILookup<string, ChangeMembers> ChangeTypes = new[]
+    {
+        ChangeMembers.Only("System.DateTime", ChangeSource.Clock, "Now", "UtcNow", "Today"),
+        ChangeMembers.Only("System.DateTime", ChangeSource.Environment, "ToLocalTime", "ToUniversalTime"),
+        ChangeMembers.Only("System.DateTimeOffset", ChangeSource.Clock, "Now", "UtcNow"),
+        ChangeMembers.Only("System.DateTimeOffset", ChangeSource.Environment, "ToLocalTime", "LocalDateTime"),
+        ChangeMembers.Every("System.TimeProvider", ChangeSource.Clock),
+        ChangeMembers.Every("System.Diagnostics.Stopwatch", ChangeSource.Clock),
+        ChangeMembers.Every("System.Random", ChangeSource.Random),
+        ChangeMembers.Every("System.Security.Cryptography.RandomNumberGenerator", ChangeSource.Random),
+        ChangeMembers.Only("System.Guid", ChangeSource.Random, "NewGuid", "CreateVersion7"),
+        ChangeMembers.Every("System.Console", ChangeSource.Io),
+        ChangeMembers.Only("System.TimeZoneInfo", ChangeSource.Environment, "Local"),
+        ChangeMembers.Only("System.Globalization.CultureInfo", ChangeSource.Environment, "CurrentCulture", "CurrentUICulture"),
+    }.ToLookup(c => c.Type);
 
     private static readonly ImmutableHashSet<string> ClockMembersOfEnvironment = ImmutableHashSet.Create("TickCount", "TickCount64");
 
@@ -162,7 +178,7 @@ internal static class RouteApis
         "BinarySearch", "Exists", "Find", "FindAll", "FindIndex", "FindLast", "FindLastIndex", "TrueForAll",
         "GetRange", "Slice", "ToArray", "ConvertAll", "AsReadOnly", "AsSpan", "GetEnumerator", "Peek", "TryPeek",
         "IsSubsetOf", "IsSupersetOf", "IsProperSubsetOf", "IsProperSupersetOf", "Overlaps", "SetEquals",
-        "GetViewBetween", "GetLength", "GetLowerBound", "GetUpperBound", "Empty", "Equals", "GetHashCode");
+        "GetViewBetween", "GetLength", "GetLowerBound", "GetUpperBound", "Empty", "Equals");
 
     private static readonly ImmutableHashSet<string> CollectionWrites = ImmutableHashSet.Create(
         "Add", "AddRange", "Insert", "InsertRange", "Remove", "RemoveAt", "RemoveAll", "RemoveRange", "RemoveWhere",
@@ -173,10 +189,10 @@ internal static class RouteApis
         "AddAfter", "RemoveFirst", "RemoveLast", "EnsureCapacity", "TrimExcess", "SetItem", "Move");
 
     private static readonly ImmutableHashSet<string> EqualityMembers = ImmutableHashSet.Create(
-        "Equals", "GetHashCode", "op_Equality", "op_Inequality", "ToString", "Deconstruct", "PrintMembers", "CompareTo");
+        "Equals", "op_Equality", "op_Inequality", "ToString", "Deconstruct", "PrintMembers", "CompareTo");
 
     private static readonly ImmutableHashSet<string> ObjectMembers = ImmutableHashSet.Create(
-        "Equals", "GetHashCode", "ReferenceEquals", "ToString", "GetType");
+        "Equals", "ReferenceEquals", "ToString", "GetType");
 
     public static RouteApi Classify(ISymbol member)
     {
@@ -189,9 +205,13 @@ internal static class RouteApis
         var typeName = MetadataName(type);
         var ns = type.ContainingNamespace.ToDisplayString();
 
-        if (ChangeTypes.TryGetValue(typeName, out var change) && (change.Members is null || change.Members.Contains(name)))
+        if (ChangeTypes[typeName].FirstOrDefault(c => c.Covers(name)) is { } change)
         {
             return new RouteApi(RouteApiKind.SourceOfChange, change.Source);
+        }
+        if (name == "GetHashCode" && !HasStableHash(type))
+        {
+            return new RouteApi(RouteApiKind.SourceOfChange, ChangeSource.HashSeed);
         }
         if (typeName == "System.Environment")
         {
@@ -250,6 +270,11 @@ internal static class RouteApis
             || (PureNamespaces.Contains(definition.ContainingNamespace.ToDisplayString()) && definition.Name != "Builder");
         return immutableShell && named.TypeArguments.All(IsImmutable);
     }
+
+    // A string's or an object's hash uses a seed that each process draws at random; a number's hash is the number.
+    private static bool HasStableHash(INamedTypeSymbol type) =>
+        type.TypeKind == TypeKind.Enum
+        || type.SpecialType is SpecialType.System_Enum or (>= SpecialType.System_Boolean and <= SpecialType.System_Double);
 
     private static RouteApi ClassifyCollection(string name) =>
         CollectionWrites.Contains(name) ? RouteApi.Mutates

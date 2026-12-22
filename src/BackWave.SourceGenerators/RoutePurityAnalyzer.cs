@@ -89,22 +89,37 @@ internal sealed record RouteFrame(IMethodSymbol? Root, bool IsClosure, bool Owns
 
 internal sealed class BodyWalk
 {
-    public bool StoppedAtRecursion { get; set; }
+    public bool DependsOnCallPath { get; set; }
 }
 
-internal sealed class RouteChecker(Compilation compilation, INamedTypeSymbol routeAttribute, INamedTypeSymbol? pureAttribute)
+internal sealed class RouteChecker
 {
     private const int MaxDepth = 4;
 
     private const string CaptureFix = "Write the value into the state in a node, then read it here";
     private const string StaticFix = "Make it a const or a static readonly field of an immutable type, or write the value into the state in a node";
     private const string CompiledFix = "Call it in a node and store the result in the state, or call it from a method marked [AgentPure] if it is pure";
+    private const string StaticConstructorFix = "Give it an initializer where it is declared, because the analyzer does not read a static constructor";
     private const string DepthFix = "Mark a method on the path [AgentPure] if it is pure, or call it in a node and store the result in the state";
 
     private static readonly SymbolDisplayFormat Short = new(
         typeQualificationStyle: SymbolDisplayTypeQualificationStyle.NameOnly,
         genericsOptions: SymbolDisplayGenericsOptions.None,
         memberOptions: SymbolDisplayMemberOptions.IncludeContainingType);
+
+    private readonly System.Lazy<ILookup<IMethodSymbol, IMethodSymbol>> overrides;
+
+    public RouteChecker(Compilation compilation, INamedTypeSymbol routeAttribute, INamedTypeSymbol? pureAttribute)
+    {
+        this.compilation = compilation;
+        this.routeAttribute = routeAttribute;
+        this.pureAttribute = pureAttribute;
+        overrides = new(IndexOverrides);
+    }
+
+    private readonly Compilation compilation;
+    private readonly INamedTypeSymbol routeAttribute;
+    private readonly INamedTypeSymbol? pureAttribute;
 
     private readonly ConcurrentDictionary<IAssemblySymbol, bool> canDeclareRoutes = new(SymbolEqualityComparer.Default);
 
@@ -182,6 +197,9 @@ internal sealed class RouteChecker(Compilation compilation, INamedTypeSymbol rou
                 break;
             case ILiteralOperation or IDefaultValueOperation when value.ConstantValue is { HasValue: true, Value: null }:
                 break;
+            case IParameterReferenceOperation { Parameter: var parameter } when IsRoute(parameter):
+                // A wrapper that passes on its own route parameter: the analyzer checks the wrapper's callers.
+                break;
             default:
                 findings.Add(RouteFinding.At(
                     AgentDiagnostics.RouteCallsUnknown, value, value.Syntax.ToString(),
@@ -234,6 +252,10 @@ internal sealed class RouteChecker(Compilation compilation, INamedTypeSymbol rou
 
             case IAssignmentOperation or IIncrementOrDecrementOperation:
                 return CheckWrite(operation, frame, findings);
+
+            case IArgumentOperation { Parameter.RefKind: RefKind.Out or RefKind.Ref } argument
+                when Written(argument.Value, frame) is { } written:
+                return Add(findings, RouteFinding.At(AgentDiagnostics.RouteWrites, operation, written));
 
             case IInvocationOperation invocation:
                 if (invocation.TargetMethod.MethodKind == MethodKind.DelegateInvoke
@@ -299,7 +321,7 @@ internal sealed class RouteChecker(Compilation compilation, INamedTypeSymbol rou
         {
             return broke;
         }
-        if (!InSource(property))
+        if (!InSource(property) || property.ContainingType.IsAnonymousType)
         {
             return false;
         }
@@ -325,16 +347,7 @@ internal sealed class RouteChecker(Compilation compilation, INamedTypeSymbol rou
         var targets = target is ITupleOperation tuple ? Flatten(tuple) : [target];
         foreach (var each in targets)
         {
-            var written = each switch
-            {
-                IMemberReferenceOperation member when !IsBuilding(member.Instance, frame) => Label(member.Member),
-                IArrayElementReferenceOperation => "an array element",
-                IInlineArrayAccessOperation => "an inline array element",
-                IDynamicMemberReferenceOperation or IDynamicIndexerAccessOperation => each.Syntax.ToString(),
-                IImplicitIndexerReferenceOperation { IndexerSymbol: var indexer } => Label(indexer),
-                _ => null,
-            };
-            if (written is not null)
+            if (Written(each, frame) is { } written)
             {
                 return Add(findings, RouteFinding.At(AgentDiagnostics.RouteWrites, operation, written));
             }
@@ -347,6 +360,17 @@ internal sealed class RouteChecker(Compilation compilation, INamedTypeSymbol rou
         };
         return method is not null && CheckCall(method, operation, frame, findings);
     }
+
+    /// <returns>What a write to <paramref name="target"/> changes, or null when it changes only the route's own locals or a new object.</returns>
+    private static string? Written(IOperation target, RouteFrame frame) => target switch
+    {
+        IMemberReferenceOperation member when !IsBuilding(member.Instance, frame) => Label(member.Member),
+        IArrayElementReferenceOperation => "an array element",
+        IInlineArrayAccessOperation => "an inline array element",
+        IDynamicMemberReferenceOperation or IDynamicIndexerAccessOperation => target.Syntax.ToString(),
+        IImplicitIndexerReferenceOperation { IndexerSymbol: var indexer } => Label(indexer),
+        _ => null,
+    };
 
     private bool CheckCall(IMethodSymbol method, IOperation site, RouteFrame frame, List<RouteFinding> findings)
     {
@@ -374,32 +398,128 @@ internal sealed class RouteChecker(Compilation compilation, INamedTypeSymbol rou
         }
         if (frame.Stack.Any(walking => SymbolEqualityComparer.Default.Equals(walking, definition)))
         {
-            frame.Walk.StoppedAtRecursion = true;
+            frame.Walk.DependsOnCallPath = true;
             return false;
         }
-        if (definition.IsImplicitlyDeclared && definition.MethodKind != MethodKind.Constructor)
+        if (definition.ContainingType?.IsAnonymousType == true
+            || (definition.IsImplicitlyDeclared && definition.MethodKind != MethodKind.Constructor))
         {
             return false;
         }
-        var body = Body(definition);
+        var targets = Dispatch(definition);
+        if (targets.IsEmpty)
+        {
+            return Add(findings, RouteFinding.At(
+                AgentDiagnostics.RouteCallsUnknown, site, Label(definition), "has no body the analyzer can read", CompiledFix));
+        }
+        var anyBroke = false;
+        foreach (var target in targets)
+        {
+            anyBroke |= CheckBody(target, site, frame, findings);
+        }
+        return anyBroke;
+    }
+
+    private bool CheckBody(IMethodSymbol method, IOperation site, RouteFrame frame, List<RouteFinding> findings)
+    {
+        var body = Body(method);
         if (body.IsEmpty)
         {
-            if (definition.MethodKind == MethodKind.Constructor || IsAccessor(definition))
+            if (method.MethodKind == MethodKind.Constructor || IsAccessor(method))
             {
                 return false;
             }
             return Add(findings, RouteFinding.At(
-                AgentDiagnostics.RouteCallsUnknown, site, Label(definition), "has no body the analyzer can read", CompiledFix));
+                AgentDiagnostics.RouteCallsUnknown, site, Label(method), "has no body the analyzer can read", CompiledFix));
         }
         if (frame.Depth >= MaxDepth)
         {
+            frame.Walk.DependsOnCallPath = true;
             return Add(findings, RouteFinding.At(
-                AgentDiagnostics.RouteCallsUnknown, site, Label(definition), "is more than four calls deep", DepthFix));
+                AgentDiagnostics.RouteCallsUnknown, site, Label(method), "is more than four calls deep", DepthFix));
         }
-        var found = definition.MethodKind == MethodKind.LocalFunction
-            ? WalkAll(body, CalleeFrame(definition, frame), frame).Findings
-            : Cached(definition, frame, () => WalkAll(body, CalleeFrame(definition, frame), frame));
-        return Through(found, Label(definition), site, findings);
+        var found = method.MethodKind == MethodKind.LocalFunction
+            ? WalkAll(body, CalleeFrame(method, frame), frame).Findings
+            : Cached(method, frame, () => WalkAll(body, CalleeFrame(method, frame), frame));
+        return Through(found, Label(method), site, findings);
+    }
+
+    /// <summary>
+    /// The bodies a call can run: the method's own, unless it is abstract, and every override or interface
+    /// implementation in this compilation. Empty for an abstract member that nothing here implements.
+    /// </summary>
+    private ImmutableArray<IMethodSymbol> Dispatch(IMethodSymbol method)
+    {
+        if (!method.IsVirtual && !method.IsAbstract && !method.IsOverride)
+        {
+            return [method];
+        }
+        var targets = new List<IMethodSymbol>();
+        var seen = new HashSet<IMethodSymbol>(SymbolEqualityComparer.Default);
+        var pending = new Stack<IMethodSymbol>([method]);
+        while (pending.Count > 0)
+        {
+            var next = pending.Pop();
+            if (!seen.Add(next))
+            {
+                continue;
+            }
+            if (!next.IsAbstract)
+            {
+                targets.Add(next);
+            }
+            foreach (var implementation in overrides.Value[next])
+            {
+                pending.Push(implementation);
+            }
+        }
+        return [.. targets];
+    }
+
+    /// <summary>Each virtual, abstract, or interface method of this compilation, to the methods here that override or implement it.</summary>
+    private ILookup<IMethodSymbol, IMethodSymbol> IndexOverrides()
+    {
+        var pairs = new List<(IMethodSymbol Member, IMethodSymbol Implementation)>();
+        foreach (var type in Types(compilation.Assembly.GlobalNamespace))
+        {
+            foreach (var method in type.GetMembers().OfType<IMethodSymbol>())
+            {
+                if (method.OverriddenMethod is { } overridden)
+                {
+                    pairs.Add((overridden.OriginalDefinition, method));
+                }
+            }
+            foreach (var contract in type.AllInterfaces)
+            {
+                foreach (var member in contract.GetMembers().OfType<IMethodSymbol>())
+                {
+                    if (type.FindImplementationForInterfaceMember(member) is IMethodSymbol implementation
+                        && InSource(implementation))
+                    {
+                        pairs.Add((member.OriginalDefinition, implementation.OriginalDefinition));
+                    }
+                }
+            }
+        }
+        return pairs.ToLookup(p => p.Member, p => p.Implementation, MethodComparer.Instance);
+    }
+
+    private static IEnumerable<INamedTypeSymbol> Types(INamespaceOrTypeSymbol container)
+    {
+        foreach (var member in container.GetMembers())
+        {
+            if (member is INamedTypeSymbol type)
+            {
+                yield return type;
+            }
+            if (member is INamespaceOrTypeSymbol inner)
+            {
+                foreach (var nested in Types(inner))
+                {
+                    yield return nested;
+                }
+            }
+        }
     }
 
     private ImmutableArray<RouteFinding> Cached(ISymbol member, RouteFrame caller, System.Func<(ImmutableArray<RouteFinding> Findings, bool Complete)> walk)
@@ -448,21 +568,22 @@ internal sealed class RouteChecker(Compilation compilation, INamedTypeSymbol rou
         {
             Walk(operation, frame, findings);
         }
-        if (frame.Walk.StoppedAtRecursion)
+        if (frame.Walk.DependsOnCallPath)
         {
-            caller.Walk.StoppedAtRecursion = true;
+            caller.Walk.DependsOnCallPath = true;
         }
-        return ([.. findings], !frame.Walk.StoppedAtRecursion);
+        return ([.. findings], !frame.Walk.DependsOnCallPath);
     }
 
     private bool CheckInitializer(ISymbol member, IOperation? initializer, IOperation site, RouteFrame frame, List<RouteFinding> findings)
     {
         if (initializer is null)
         {
-            return Add(findings, RouteFinding.At(AgentDiagnostics.RouteCaptures, site, Label(member), StaticFix));
+            return Add(findings, RouteFinding.At(AgentDiagnostics.RouteCaptures, site, Label(member), StaticConstructorFix));
         }
         if (frame.Depth >= MaxDepth)
         {
+            frame.Walk.DependsOnCallPath = true;
             return Add(findings, RouteFinding.At(
                 AgentDiagnostics.RouteCallsUnknown, site, Label(member), "is more than four calls deep", DepthFix));
         }
@@ -535,6 +656,8 @@ internal sealed class RouteChecker(Compilation compilation, INamedTypeSymbol rou
         return null;
     }
 
+// RS1030 guards against a model that shares no data, but the analyzer driver's caching semantic model
+// provider hands back the shared model for this compilation.
 #pragma warning disable RS1030
     private IOperation? Operation(SyntaxNode syntax) =>
         compilation.GetSemanticModel(syntax.SyntaxTree).GetOperation(syntax);
@@ -582,6 +705,15 @@ internal sealed class RouteChecker(Compilation compilation, INamedTypeSymbol rou
         IMethodSymbol { AssociatedSymbol: { } associated } => Label(associated),
         _ => symbol.ToDisplayString(Short),
     };
+
+    private sealed class MethodComparer : IEqualityComparer<IMethodSymbol>
+    {
+        public static readonly MethodComparer Instance = new();
+
+        public bool Equals(IMethodSymbol? x, IMethodSymbol? y) => SymbolEqualityComparer.Default.Equals(x, y);
+
+        public int GetHashCode(IMethodSymbol method) => SymbolEqualityComparer.Default.GetHashCode(method);
+    }
 
     private sealed class BodyKeyComparer : IEqualityComparer<(ISymbol Member, int Depth)>
     {

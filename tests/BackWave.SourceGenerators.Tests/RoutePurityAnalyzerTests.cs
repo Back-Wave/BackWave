@@ -101,6 +101,9 @@ public sealed class RoutePurityAnalyzerTests
             {
                 public static bool IsDone(ResearchState s) => s.Round >= Limits.MaxRounds;
 
+                public static Graph<ResearchState> RetryUntil(this Graph<ResearchState> g, [AgentRoute] Func<ResearchState, bool> done) =>
+                    g.Until(done);
+
                 public static void Build(Graph<ResearchState> g, Graph<int> counts)
                 {
                     g.Until(s => s with { Round = s.Round + 1 } is { Round: > 3 })
@@ -124,6 +127,9 @@ public sealed class RoutePurityAnalyzerTests
                      .Until(s => s.Deadline > DateTime.MinValue && s.Deadline.AddDays(1) > s.LastFoundAt)
                      .Until(s => s.Status.ToString() == nameof(Status.Done) || s.Round.Equals(4))
                      .Until(IsDone)
+                     .Until(s => s.Findings.Select(f => new { f.Source, Big = f.Score > 1m }).Any(x => x.Source == "web" && !x.Big))
+                     .Until(s => s.Round.GetHashCode() > 0 && s.Status.GetHashCode() >= 0)
+                     .RetryUntil(s => s.IsSufficient)
                      .Until(delegate (ResearchState s) { return s.Round > 2; })
                      .Until(static s => Local(s))
                      .Until(s =>
@@ -164,6 +170,9 @@ public sealed class RoutePurityAnalyzerTests
             {
                 public static int Seen;
                 public static readonly List<string> Blocked = ["spam"];
+                public static readonly TimeSpan Window;
+
+                static Counters() { Window = TimeSpan.FromMinutes(1); }
             }
 
             public sealed class Routes
@@ -175,6 +184,7 @@ public sealed class RoutePurityAnalyzerTests
                     g.Until(s => s.Round > limit)
                      .Until(s => s.Round > Counters.Seen)
                      .Until(s => Counters.Blocked.Contains(s.Findings[0].Source))
+                     .Until(s => s.Deadline - s.LastFoundAt > Counters.Window)
                      .Until(Done)
                      .Until(IsOver);
 
@@ -188,6 +198,7 @@ public sealed class RoutePurityAnalyzerTests
                 "BW0027 'limit': The route captures 'limit'. A route can read only its state. Write the value into the state in a node, then read it here.",
                 "BW0027 'Counters.Seen': The route captures 'Counters.Seen'. A route can read only its state. Make it a const or a static readonly field of an immutable type, or write the value into the state in a node.",
                 "BW0027 'Counters.Blocked': The route captures 'Counters.Blocked'. A route can read only its state. Make it a const or a static readonly field of an immutable type, or write the value into the state in a node.",
+                "BW0027 'Counters.Window': The route captures 'Counters.Window'. A route can read only its state. Give it an initializer where it is declared, because the analyzer does not read a static constructor.",
                 "BW0027 'Done': The route captures 'this'. A route can read only its state. Write the value into the state in a node, then read it here.",
                 "BW0027 'IsOver' at 'limit': The route captures 'limit' through IsOver. A route can read only its state. Write the value into the state in a node, then read it here.",
             ],
@@ -221,8 +232,14 @@ public sealed class RoutePurityAnalyzerTests
                      .Until(s => System.Diagnostics.Stopwatch.GetTimestamp() > 0)
                      .Until(s => IsLate(s))
                      .Until(s => s.LastFoundAt > Clock.Started)
-                     .Until(s => new Stamp("x").Note.Length > s.Round);
+                     .Until(s => new Stamp("x").Note.Length > s.Round)
+                     .Until(s => s.Findings[0].Source.GetHashCode() % 2 == 0)
+                     .Until(s => s.Deadline.ToLocalTime().Hour > 17)
+                     .RetryUntil(s => DateTime.UtcNow > s.Deadline);
                 }
+
+                public static Graph<ResearchState> RetryUntil(this Graph<ResearchState> g, [AgentRoute] Func<ResearchState, bool> done) =>
+                    g.Until(done);
             }
             """);
 
@@ -236,6 +253,9 @@ public sealed class RoutePurityAnalyzerTests
                 "BW0028 'IsLate(s)' at 'Environment.TickCount64': The route reads the clock (Environment.TickCount64) through Routes.IsLate. A rerun would route differently. Compare the time in a node and store the result, or use WaitFor with a timeout.",
                 "BW0028 'Clock.Started' at 'DateTime.UtcNow': The route reads the clock (DateTime.UtcNow) through Clock.Started. A rerun would route differently. Compare the time in a node and store the result, or use WaitFor with a timeout.",
                 "BW0028 'new Stamp(\"x\")' at 'DateTime.Now': The route reads the clock (DateTime.Now) through new Stamp. A rerun would route differently. Compare the time in a node and store the result, or use WaitFor with a timeout.",
+                "BW0028 's.Findings[0].Source.GetHashCode()': The route reads a hash seeded per process (String.GetHashCode). A rerun would route differently. Compare the values instead, or compute a stable key in a node and store it in the state.",
+                "BW0028 's.Deadline.ToLocalTime()': The route reads the environment (DateTime.ToLocalTime). A rerun would route differently. Read the value in a node and store it in the state.",
+                "BW0028 'DateTime.UtcNow': The route reads the clock (DateTime.UtcNow). A rerun would route differently. Compare the time in a node and store the result, or use WaitFor with a timeout.",
             ],
             diagnostics);
     }
@@ -263,7 +283,8 @@ public sealed class RoutePurityAnalyzerTests
                      .Until(m => (m.Total += 1) > 2)
                      .Until(m => { m.Items.Add(1); return true; })
                      .Until(m => { m.Changed += (_, _) => { }; return true; })
-                     .Until(m => m.Bump());
+                     .Until(m => m.Bump())
+                     .Until(m => int.TryParse("1", out m.Count));
                 }
             }
             """);
@@ -276,6 +297,7 @@ public sealed class RoutePurityAnalyzerTests
                 "BW0029 'm.Items.Add(1)': The route changes state (List.Add). Return a new value with 'with' in a node.",
                 "BW0029 'm.Changed += (_, _) => { }': The route changes state (Mutable.Changed). Return a new value with 'with' in a node.",
                 "BW0029 'm.Bump()' at '++Count': The route changes state (Mutable.Count) through Mutable.Bump. Return a new value with 'with' in a node.",
+                "BW0029 'out m.Count': The route changes state (Mutable.Count). Return a new value with 'with' in a node.",
             ],
             diagnostics);
     }
@@ -541,6 +563,109 @@ public sealed class RoutePurityAnalyzerTests
                 "BW0027 'AboveFloor' at '_floor': The route captures 'this' through AboveFloor. A route can read only its state. Write the value into the state in a node, then read it here.",
             ],
             diagnostics);
+    }
+
+    [Fact]
+    public void AVirtualOrInterfaceCall_ChecksEveryOverrideInTheCompilation()
+    {
+        var diagnostics = Run("""
+            public interface IGate { bool Open(int round); }
+
+            public abstract record Step
+            {
+                public abstract bool Done { get; }
+                public virtual bool Ready() => true;
+            }
+
+            public sealed record Approve(bool Signed) : Step
+            {
+                public override bool Done => Signed;
+            }
+
+            public sealed record Wait(DateTime Until) : Step
+            {
+                public override bool Done => DateTime.UtcNow > Until;
+                public override bool Ready() => Environment.ProcessorCount > 1;
+            }
+
+            public sealed record Flow(Step Current, IGate Gate, IGate? Unknown = null);
+
+            public sealed class EveryOther : IGate { public bool Open(int round) => round % 2 == 0; }
+
+            public static class Routes
+            {
+                public static void Build(Graph<Flow> g)
+                {
+                    g.Until(f => f.Current.Done)
+                     .Until(f => f.Current.Ready())
+                     .Until(f => f.Gate.Open(3));
+                }
+            }
+            """);
+
+        Assert.Equal(
+            [
+                "BW0028 'f.Current.Done' at 'DateTime.UtcNow': The route reads the clock (DateTime.UtcNow) through Wait.Done. A rerun would route differently. Compare the time in a node and store the result, or use WaitFor with a timeout.",
+                "BW0028 'f.Current.Ready()' at 'Environment.ProcessorCount': The route reads the environment (Environment.ProcessorCount) through Wait.Ready. A rerun would route differently. Read the value in a node and store it in the state.",
+            ],
+            diagnostics);
+    }
+
+    [Fact]
+    public void AnAbstractMemberThatNothingHereImplements_IsBW0031()
+    {
+        var diagnostics = Run("""
+            public abstract record Step { public abstract bool Done { get; } }
+
+            public sealed record Flow(Step Current);
+
+            public static class Routes
+            {
+                public static void Build(Graph<Flow> g) => g.Until(f => f.Current.Done);
+            }
+            """);
+
+        Assert.Equal(
+            [
+                "BW0031 'f.Current.Done': The route calls 'Step.Done', which has no body the analyzer can read. Call it in a node and store the result in the state, or call it from a method marked [AgentPure] if it is pure.",
+            ],
+            diagnostics);
+    }
+
+    [Fact]
+    public void ACycleReachedAtTheDepthLimit_GivesTheSameFindings_WhicheverRouteIsCheckedFirst()
+    {
+        const string cycle = """
+            public static class Cyc
+            {
+                public static bool X(ResearchState s) => B(s);
+                public static bool B(ResearchState s) => C(s);
+                public static bool C(ResearchState s) => D(s);
+                public static bool D(ResearchState s) => E(s);
+                public static bool E(ResearchState s) => s.Round > 9 || B(s);
+            }
+
+            """;
+
+        var alone = Run(cycle + """
+            public static class Routes
+            {
+                public static void Build(Graph<ResearchState> g) => g.Until(s => Cyc.E(s));
+            }
+            """);
+        var afterX = Run(cycle + """
+            public static class Routes
+            {
+                public static void Build(Graph<ResearchState> g) => g.Until(s => Cyc.X(s)).Until(s => Cyc.E(s));
+            }
+            """);
+
+        Assert.Empty(alone);
+        Assert.Equal(
+            [
+                "BW0031 'Cyc.X(s)' at 'E(s)': The route calls 'Cyc.E' through Cyc.X > Cyc.B > Cyc.C > Cyc.D, which is more than four calls deep. Mark a method on the path [AgentPure] if it is pure, or call it in a node and store the result in the state.",
+            ],
+            afterX);
     }
 
     [Fact]
