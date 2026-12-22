@@ -566,7 +566,8 @@ public sealed partial class SqlServerJobStore : IBudgetStore
     {
         ArgumentNullException.ThrowIfNull(budgetKeys);
         await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
-        string[] keys = [.. budgetKeys.Distinct(StringComparer.Ordinal)];
+        // The keys bind as varchar, which would turn a key no budget can have into another budget's key.
+        string[] keys = [.. budgetKeys.Where(CanBeBudgetKey).Distinct(StringComparer.Ordinal)];
         if (keys.Length == 0)
         {
             return [];
@@ -574,6 +575,9 @@ public sealed partial class SqlServerJobStore : IBudgetStore
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         return await ReadBudgetsAsync(connection, null, keys, locking: false, cancellationToken).ConfigureAwait(false);
     }
+
+    private static bool CanBeBudgetKey(string key)
+        => key is { Length: > 0 and <= NewBudget.MaxKeyLength } && key.All(c => c is >= '!' and <= '~');
 
     // Read by one statement, so the budgets come from one snapshot however many keys there are.
     private async ValueTask<List<BudgetRow>> ReadBudgetsAsync(
