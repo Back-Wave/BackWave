@@ -6,8 +6,9 @@ using Microsoft.Data.SqlClient;
 
 namespace BackWave.SqlServer;
 
-// A post reads with plain reads, which READ_COMMITTED_SNAPSHOT serves without a lock, so it holds nothing on its
-// segment.
+// A post's reads take no lock at any isolation level: READCOMMITTED reads the latest committed row versions, so the
+// post holds nothing on its segment, and a SERIALIZABLE caller locks no key range that another run's post inserts
+// into. Every write of a run's signals, taken keys, and holds holds the run's inbox row, as the post does.
 public sealed partial class SqlServerJobStore : ISignalInboxStore
 {
     private const string SignalColumns =
@@ -71,18 +72,19 @@ public sealed partial class SqlServerJobStore : ISignalInboxStore
             {CurrentSegment("@workflowId", "@segment")}
             SELECT w.workflow_id,
                    CASE WHEN w.cancelled_at IS NULL THEN 1 ELSE 0 END,
-                   CASE WHEN EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id AND j.state IN (0, 1, 2))
+                   CASE WHEN EXISTS (SELECT 1 FROM backwave.jobs j WITH (READCOMMITTED)
+                                     WHERE j.workflow_id = w.workflow_id AND j.state IN (0, 1, 2))
                         THEN 1 ELSE 0 END,
                    s.wait_key, s.payload_hash,
                    CASE WHEN s.consumed_by IS NOT NULL OR s.live_until > @now THEN 1 ELSE 0 END,
                    CASE WHEN s.consumed_by IS NULL AND s.live_until > @now THEN 1 ELSE 0 END,
                    t.wait_key, t.payload_hash,
                    (SELECT COUNT(*) FROM (
-                       SELECT TOP (@cap) p.[sequence] FROM backwave.agent_signals p
+                       SELECT TOP (@cap) p.[sequence] FROM backwave.agent_signals p WITH (READCOMMITTED)
                        WHERE p.run_id = @runId AND p.consumed_by IS NULL AND p.live_until > @now) pending)
-            FROM backwave.workflows w
-            LEFT JOIN backwave.agent_signals s ON s.run_id = @runId AND {SameText("s.dedupe_key", "@dedupeKey")}
-            LEFT JOIN backwave.agent_taken_keys t ON t.run_id = @runId AND {SameText("t.dedupe_key", "@dedupeKey")}
+            FROM backwave.workflows w WITH (READCOMMITTED)
+            LEFT JOIN backwave.agent_signals s WITH (READCOMMITTED) ON s.run_id = @runId AND {SameText("s.dedupe_key", "@dedupeKey")}
+            LEFT JOIN backwave.agent_taken_keys t WITH (READCOMMITTED) ON t.run_id = @runId AND {SameText("t.dedupe_key", "@dedupeKey")}
             WHERE w.workflow_id = @segment;
             """,
             connection, transaction);
@@ -127,8 +129,8 @@ public sealed partial class SqlServerJobStore : ISignalInboxStore
         var waiting = new List<Guid>();
         await using (var find = Cmd(
             $"""
-            SELECT j.job_id FROM backwave.agent_holds h
-            JOIN backwave.jobs j ON j.job_id = h.successor_job_id
+            SELECT j.job_id FROM backwave.agent_holds h WITH (READCOMMITTED)
+            JOIN backwave.jobs j WITH (READCOMMITTED) ON j.job_id = h.successor_job_id
             WHERE h.workflow_id = @workflowId AND h.reason = 0 AND {SameText("h.wait_key", "@waitKey")}
               AND j.state IN (0, 1) AND j.due_time > @now
             """,

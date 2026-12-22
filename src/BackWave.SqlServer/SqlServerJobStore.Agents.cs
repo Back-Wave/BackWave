@@ -52,7 +52,7 @@ public sealed partial class SqlServerJobStore
             SELECT CAST({workflowId} AS uniqueidentifier), 0
             UNION ALL
             SELECT c.continued_in, bw_chain.depth + 1
-            FROM backwave.agent_run_continuations c JOIN bw_chain ON c.workflow_id = bw_chain.workflow_id)
+            FROM backwave.agent_run_continuations c WITH (READCOMMITTED) JOIN bw_chain ON c.workflow_id = bw_chain.workflow_id)
         SELECT TOP (1) {into} = workflow_id FROM bw_chain ORDER BY depth DESC
         OPTION (MAXRECURSION 0);
         """;
