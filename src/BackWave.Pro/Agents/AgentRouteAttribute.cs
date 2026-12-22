@@ -14,9 +14,9 @@ namespace BackWave.Pro.Agents;
 /// </para>
 /// <list type="bullet">
 /// <item><description><c>BW0027</c>: the route captures a value. This is a local, a parameter of the enclosing
-/// method, <c>this</c> (also through a call of an instance method), a static field, a static auto-property
-/// with a setter, or a <c>static readonly</c> field or get-only static auto-property that does not hold an
-/// immutable value.</description></item>
+/// method, <c>this</c> (also through a call of an instance method), a static field, a static auto-property in
+/// the same project with a setter, or a <c>static readonly</c> field or get-only static auto-property that does
+/// not hold an immutable value.</description></item>
 /// <item><description><c>BW0028</c>: the route reads or calls a member that the analyzer lists as a source of
 /// change. Examples: the clock (<see cref="DateTime.UtcNow"/>, <see cref="DateTime.Now"/>,
 /// <see cref="DateTime.Today"/>, <see cref="DateTimeOffset.UtcNow"/>, <see cref="TimeProvider"/>,
@@ -35,14 +35,17 @@ namespace BackWave.Pro.Agents;
 /// <c>Path.GetRelativePath</c>, <c>Encoding.GetEncoding</c>, <c>Encoding.GetEncodings</c>,
 /// <c>Encoding.RegisterProvider</c>). Some types are listed whole, such as <c>Stream</c>. A type that derives
 /// from one is covered too, such as <c>FileStream</c> and <c>StreamReader</c>, unless the analyzer lists the
-/// derived type as pure, as it lists <c>StringReader</c>. A listed member is <c>BW0028</c> also when the rest of
+/// derived type as pure, as it lists the members that <c>StringReader</c> declares itself. A member that
+/// <c>StringReader</c> inherits, such as <c>Dispose</c> or <c>ReadBlock</c>, is <c>BW0028</c>. A listed member is <c>BW0028</c> also when the rest of
 /// its type is known pure, as <see cref="DateTime.Now"/> and <c>Path.Exists</c> are.</description></item>
-/// <item><description><c>BW0029</c>: the route writes. This is an assignment to a field, a property, an array
-/// element, an event, or a <c>ref</c> local, <c>++</c>, <c>+=</c>, one of these passed as an <c>out</c> or
-/// <c>ref</c> argument, or a call that the analyzer lists as a write, such as <c>List&lt;T&gt;.Add</c>,
-/// <c>StringBuilder.Append</c>, <c>Array.Sort</c>, <c>Array.CopyTo</c>, <c>MemoryExtensions.Sort</c>, or
+/// <item><description><c>BW0029</c>: the route writes. This is an assignment, <c>++</c>, or <c>+=</c> to a
+/// <c>ref</c> local, or to a field, a property, or an array element of an object that the route did not make,
+/// one of these passed as an <c>out</c> or <c>ref</c> argument, any event subscription, or a call that the
+/// analyzer lists as a write, such as <c>List&lt;T&gt;.Add</c>,
+/// <c>StringBuilder.Append</c>, <c>Array.Sort</c>, <c>MemoryExtensions.Sort</c>, or
 /// <c>ImmutableArray&lt;T&gt;.Builder.Add</c>, on an object that the route did not make. A call that writes into
-/// a buffer argument is a write too, such as <c>int.TryFormat</c>, <c>Convert.ToBase64CharArray</c>, and
+/// a buffer argument is a write too, such as <c>int.TryFormat</c>, <c>Array.CopyTo</c>,
+/// <c>Convert.ToBase64CharArray</c>, and
 /// <c>StringReader.Read</c>, unless the route made the buffer.</description></item>
 /// <item><description><c>BW0030</c>: the route blocks. This is any member that a type in
 /// <c>System.Threading.Tasks</c> declares, such as <c>Task.Result</c>, <c>Task.Wait</c>,
@@ -61,8 +64,10 @@ namespace BackWave.Pro.Agents;
 /// implementation of it.</description></item>
 /// </list>
 /// <para>
-/// What a route may read. A route may read any property of its state, also of a state type that another
-/// assembly declares. A read of a property of a compiled type, or of an instance field, is allowed unless the
+/// What a route may read. A route may read the properties of its state, also of a state type that another
+/// assembly declares. A property getter in the same project is read and checked like other code of the
+/// project, so a computed property such as <c>bool Late =&gt; DateTime.UtcNow &gt; Deadline</c> is
+/// <c>BW0028</c>. A read of a property of a compiled type, or of an instance field, is allowed unless the
 /// member is a source of change (<c>BW0028</c>) or a blocking type declares it (<c>BW0030</c>). So reads of
 /// <c>List&lt;T&gt;.Count</c>, <c>ImmutableArray&lt;T&gt;.Builder.Count</c>, and <c>HttpMethod.Get</c> are
 /// allowed, and a read of <c>RuntimeInformation.OSDescription</c> or <see cref="AppDomain.CurrentDomain"/> is
@@ -74,9 +79,11 @@ namespace BackWave.Pro.Agents;
 /// as <see cref="TimeSpan"/>, <see cref="DateTime"/>, <see cref="Guid"/>, <see cref="Version"/>,
 /// <see cref="Uri"/>, and <see cref="StringComparer"/>. An immutable or frozen collection, a tuple, a
 /// <c>KeyValuePair</c>, or a nullable value is immutable when its type arguments are. A struct in the same
-/// project is immutable when its fields are of immutable types. A record or sealed class in the same project is
-/// immutable when its fields and properties are all read-only (<c>get</c> or <c>init</c>) and of immutable
-/// types. A field typed as an interface or a base type is checked by the type of its initializer's value, so
+/// project is immutable when its fields and properties, computed ones included, are all of immutable types. A
+/// record or sealed class in the same project is immutable when its fields and properties, computed ones
+/// included, are all read-only (<c>get</c> or <c>init</c>) and of immutable types, and when each of its base
+/// classes is in the same project too. A field in the same project typed as an interface or a base type is checked by the type of its
+/// initializer's value, so
 /// <c>static readonly IEqualityComparer&lt;string&gt; Names = StringComparer.Ordinal</c> is allowed. In the same
 /// project, no static constructor may assign the field, and its initializer, if it has one, must obey the same
 /// rules as a route.
@@ -84,7 +91,8 @@ namespace BackWave.Pro.Agents;
 /// <para>
 /// What a route may make and change. A new local, a <c>with</c> expression, an object or collection
 /// initializer, a collection expression, and a pattern are allowed. A route may assign a local, change a field
-/// or property of a struct in a local, and call a mutating method of a struct in a local or parameter. It may
+/// or property of a struct in a local, and call a mutating method that the same project declares on a struct
+/// in a local or parameter. It may
 /// also call a mutating method on a local that starts as a new object and that nothing assigns again. A new
 /// object is one of these: a <c>new</c> with no arguments, a <c>new</c> of a <c>System.Collections.Generic</c>
 /// type, <c>ObservableCollection&lt;T&gt;</c>, or <c>StringBuilder</c>, a <c>new</c> of a class whose
@@ -110,8 +118,8 @@ namespace BackWave.Pro.Agents;
 /// <c>Enumerable</c>, <see cref="string"/>, <see cref="Math"/>, <see cref="Convert"/>, <c>BitOperations</c>,
 /// <see cref="int"/>, <see cref="double"/>, <see cref="decimal"/>, and the other built-in number types,
 /// <see cref="DateTime"/>, <see cref="TimeSpan"/>, <see cref="Guid"/>, <see cref="FormattableString"/>,
-/// <c>JsonElement</c>, <c>Path</c>, <c>WebUtility</c>, <c>IPAddress</c>, <c>StringReader</c>,
-/// <see cref="System.Text.Encoding"/>, <see cref="IEquatable{T}"/>, and <see cref="IComparable{T}"/>, and single
+/// <c>JsonElement</c>, <c>Path</c>, <c>WebUtility</c>, <c>IPAddress</c>, the members that
+/// <c>StringReader</c> declares, <see cref="System.Text.Encoding"/>, <see cref="IEquatable{T}"/>, and <see cref="IComparable{T}"/>, and single
 /// members such as <c>Debug.Assert</c> and <c>ArgumentNullException.ThrowIfNull</c>. The members of the
 /// immutable and frozen collections, such as <c>ImmutableArray&lt;T&gt;</c> and
 /// <c>FrozenDictionary&lt;TKey, TValue&gt;</c>, are pure, and their builders follow the collection rule below. A
@@ -125,7 +133,9 @@ namespace BackWave.Pro.Agents;
 /// The collection rule. On an array, a <c>Span&lt;T&gt;</c>, a <c>Memory&lt;T&gt;</c>, a <c>StringBuilder</c>, a
 /// builder of an immutable collection, or a type of <c>System.Collections</c>,
 /// <c>System.Collections.Generic</c>, <c>System.Collections.ObjectModel</c>, or
-/// <c>System.Collections.Concurrent</c>, only the methods on the analyzer's collection read list are pure, such
+/// <c>System.Collections.Concurrent</c>, except the types that the analyzer lists as pure, such as
+/// <c>KeyValuePair&lt;TKey, TValue&gt;</c>, <c>EqualityComparer&lt;T&gt;</c>, and <c>Comparer&lt;T&gt;</c>, only
+/// the methods on the analyzer's collection read list are pure, such
 /// as <c>List&lt;T&gt;.Contains</c>, <c>Dictionary&lt;TKey, TValue&gt;.TryGetValue</c>,
 /// <c>List&lt;T&gt;.ForEach</c>, <c>Array.Clone</c>, <c>ImmutableArray&lt;T&gt;.Builder.IndexOf</c>, and
 /// <c>ImmutableArray&lt;T&gt;.Builder.ToImmutable</c>. A method on the collection write list, such as
@@ -145,7 +155,8 @@ namespace BackWave.Pro.Agents;
 /// override carries <see cref="AgentPureAttribute"/>.
 /// </para>
 /// <para>
-/// A method marked <see cref="AgentPureAttribute"/> is trusted without a check, before every rule above. A mark
+/// A method marked <see cref="AgentPureAttribute"/> is trusted without a read of its body, before every rule
+/// above. The receiver and the arguments of the call are still checked. A mark
 /// on a virtual, abstract, or interface member trusts every override and implementation of it, whichever type
 /// the call names. A mark on one override or implementation trusts that one and the overrides of it only. A
 /// call through an unmarked member that a compiled library declares, and that is not a known pure API, is
@@ -168,7 +179,8 @@ namespace BackWave.Pro.Agents;
 /// <c>best ??= new()</c>, is <c>BW0029</c>. An overload of <c>Encoding.GetBytes</c> or <c>Encoding.GetChars</c>
 /// that writes into a buffer is <c>BW0031</c>, even when the buffer is new. A constructor chain in the same
 /// project deeper than four calls is <c>BW0031</c>. A <c>static readonly</c> field whose type is a record,
-/// struct, or sealed class from a compiled library is <c>BW0027</c>, because a library shows only its public
+/// struct, or sealed class from a compiled library, and that the analyzer does not list as immutable, is
+/// <c>BW0027</c>, because a library shows only its public
 /// and protected members. For each of them, move the code into a pure helper and mark the helper
 /// <see cref="AgentPureAttribute"/>, or write the value into the state in a node. Prefer that to
 /// <c>#pragma warning disable</c>, because a suppression can hide more than the one error. When a
@@ -179,7 +191,7 @@ namespace BackWave.Pro.Agents;
 /// In both cases it still checks the other subexpressions beside the one with the error.
 /// </para>
 /// <para>
-/// The analyzer cannot see into reflection, a delegate stored in the state, a method marked
+/// The analyzer cannot see into these, among others: reflection, a delegate stored in the state, a method marked
 /// <see cref="AgentPureAttribute"/> by mistake, an override in another assembly, or an override in the same
 /// project of a member that a compiled type declares when the route calls it through the compiled type, such
 /// as <c>ToString</c> through <see cref="object"/>, or <see cref="IComparer{T}.Compare"/> of a comparer that a
@@ -187,18 +199,24 @@ namespace BackWave.Pro.Agents;
 /// parameter, such as <c>T.Max</c> where <c>T : IThreshold</c> and <c>IThreshold</c> declares
 /// <c>static abstract int Max { get; }</c>, or <c>T.Zero</c> where <c>T : INumber&lt;T&gt;</c>. A static abstract
 /// method or operator is checked, so <c>a + b</c> or <c>T.CreateChecked(x)</c> over <c>T : INumber&lt;T&gt;</c> is
-/// <c>BW0031</c>. It cannot see a static property of a compiled type that its lists do not name, the
-/// initializer of a <c>static readonly</c> field that a compiled library declares, a derived record with mutable
+/// <c>BW0031</c>. It cannot see a property of a compiled type that its lists do not name, such as
+/// <c>Lazy&lt;T&gt;.Value</c>, which runs its factory, the initializer of a <c>static readonly</c> field that a compiled library declares, a derived record with mutable
 /// state in a <c>static readonly</c> field whose type is a record that is not sealed, or an item that a
 /// collection initializer adds to a compiled collection that keeps the list it is made with
-/// (<c>new Collection&lt;T&gt;(list) { x }</c>) or to a member of an object made with arguments.
+/// (<c>new Collection&lt;T&gt;(list) { x }</c>) or to a member of an object made with arguments. It treats an array
+/// that a known pure method returns from the state as a new object, so <c>var a = s.Arrays.First(); a[0] = 1;</c>
+/// writes into the state and passes. It does not read the <c>==</c> that the compiler writes for a record, so a
+/// route that compares two records of the same project with <c>==</c> passes even when an <c>Equals</c> that the
+/// record declares breaks a rule.
 /// </para>
 /// <para>
-/// It does not flag formatting or comparison that reads the current culture, such as <c>string.ToUpper</c>,
+/// It does not flag these sources of change, among others: formatting or comparison that reads the current culture, such as <c>string.ToUpper</c>,
 /// <c>int.ToString</c>, or <c>string.Compare</c>, a <c>Path</c> result that depends on the directory separator of
-/// the operating system, such as <c>Path.Combine</c> or <c>Path.DirectorySeparatorChar</c>, or the order of an
-/// immutable hashed set or dictionary of strings, which changes from process to process. Use the invariant
-/// overloads, <c>/</c> as the separator, and an ordered collection when the order decides the route. It does
+/// the operating system, such as <c>Path.Combine</c> or <c>Path.DirectorySeparatorChar</c>, the order of an
+/// immutable hashed set or dictionary of strings, which changes from process to process, and a result that can
+/// differ between runtime versions or platforms, such as <c>Math.Sin</c> or Unicode data. Use the invariant
+/// overloads, <c>/</c> as the separator, an ordered collection when the order decides the route, and a node
+/// that computes a platform-dependent result and stores it in the state. It does
 /// not read a <c>with</c> clone, a <c>foreach</c> enumerator, or a <c>Deconstruct</c> method, and it does not
 /// check a route in generated code.
 /// </para>

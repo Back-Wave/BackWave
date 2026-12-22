@@ -23,7 +23,7 @@ namespace BackWave.Pro.Agents;
 /// trusts only that one and the overrides of it, and the analyzer still reads each other override and
 /// implementation in the project. Mark the getter of an interface or abstract property that the route reads
 /// when nothing in the project implements it, as in <c>int Round { [AgentPure] get; }</c>. Without the mark,
-/// the analyzer finds no body to read and reports an error.
+/// the analyzer finds no body to read and reports <c>BW0031</c>.
 /// </para>
 /// <para>
 /// A call through an unmarked member that a compiled library declares, and that the analyzer does not list as
