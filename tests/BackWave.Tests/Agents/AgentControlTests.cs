@@ -341,6 +341,29 @@ public sealed class AgentControlTests
     }
 
     [Fact]
+    public async Task AnExplain_ListsOneMatchPerReason_InItsOrder_WithTheModeAndTheCapabilityEachControlSets()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<TickerAgent, TickState>(new TickState(0, 1_000));
+        var quarantine = await host.Operator.ApplyControlAsync(Control(ControlVerb.Quarantine, AgentControlScope.Run(runId)));
+        var disable = await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Capability("payments")));
+        var revoke = await host.Operator.ApplyControlAsync(Control(ControlVerb.Revoke, AgentControlScope.Global, "mail.send"));
+
+        var explained = (await host.Operator.ExplainAsync(runId))!;
+
+        Assert.Equal(AgentControlMode.Quarantine, explained.Mode);
+        Assert.Equal(3, explained.Reasons.Count);
+        Assert.Equal(explained.Reasons.Select(r => Guid.Parse(r[(r.LastIndexOf('[') + 1)..^1])), explained.Matches.Select(m => m.ControlId));
+        Assert.Equal(
+            [
+                new AgentControlMatch(quarantine.ControlId, ControlVerb.Quarantine, AgentControlScope.Run(runId), AgentControlMode.Quarantine, null, "alice", "incident"),
+                new AgentControlMatch(disable.ControlId, ControlVerb.Disable, AgentControlScope.Capability("payments"), AgentControlMode.Proceed, "payments", "alice", "incident"),
+                new AgentControlMatch(revoke.ControlId, ControlVerb.Revoke, AgentControlScope.Global, AgentControlMode.Proceed, "mail.send", "alice", "incident"),
+            ],
+            explained.Matches.OrderBy(m => m.Verb == ControlVerb.Quarantine ? 0 : m.Verb == ControlVerb.Disable ? 1 : 2));
+    }
+
+    [Fact]
     public async Task ARevokeOrAQuarantine_IsNeverLifted_AndAnApplyIsKeyedByItsControlId()
     {
         var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
