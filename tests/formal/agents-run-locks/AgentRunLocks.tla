@@ -18,10 +18,12 @@
 (*                                                                         *)
 (* The run's rendezvous is its inbox row "I" (ADR 0063 as amended on       *)
 (* 2026-12-13): a row of its own, keyed by the run, not a workflows row.   *)
-(* PostSignalAsync, DecideAsync, ContinueRunAsync, and hold release lock   *)
-(* it first. Inside a caller transaction, PostSignalAsync comes before any *)
-(* other write to that run's rows. The earlier design locked the           *)
-(* segment's workflows row (mutant RunLockOnWorkflows).                    *)
+(* PostSignalAsync, DecideAsync, and ContinueRunAsync lock it first. The   *)
+(* release of a hold is a Core reschedule of the held successor's job row, *)
+(* and takes no inbox row on any adapter. Inside a caller transaction,     *)
+(* PostSignalAsync comes before any other write to that run's rows. The    *)
+(* earlier design locked the segment's workflows row (mutant               *)
+(* RunLockOnWorkflows).                                                    *)
 (*                                                                         *)
 (* Steps:                                                                  *)
 (*  - A session asks for one row lock in one mode ("acq"). It gets the     *)
@@ -322,11 +324,17 @@ Crash(s) ==
     /\ UNCHANGED <<dbv, locks, queue, opsLeft>>
 
 (* DecideAsync (agents-0004): lock the run's inbox row; read back the slot's
-   claim or hold; else, if the attempt is live, not cancel-requested, and the
-   segment has no marker (a plain read), claim the lowest pending signal; else
-   append the hold successor through the Core append (the 0311 marker read of
-   LockAppendTargetAsync, the existence read, then the parent row lock of the
-   Core enqueue, PostgresJobStore.cs:334-337) and insert the hold row. *)
+   claim, then whether the segment exists, then the slot's hold; else, if the
+   slot's job row is Leased and not cancel-requested, claim the lowest pending
+   signal; else append the hold successor through the Core append (the 0311
+   marker read of LockAppendTargetAsync, the existence read, then the parent
+   row lock of the Core enqueue, PostgresJobStore.cs:334-337) and insert the
+   hold row. The adapters read the slot with plain reads in one statement
+   (ReadSlotAsync and EarlierOrEnded in each *JobStore.SignalInbox.cs). The
+   lease check reads only the state, not the attempt or the lease expiry, so
+   a lapsed or earlier attempt still decides for its slot, and no adapter
+   reads the cancel marker before a claim: only the hold path's append reads
+   it. *)
 DecideBegin(s) ==
     /\ S(s).pc = "decide"
     /\ LET rec == [S(s) EXCEPT !.pc = "d_check", !.w = job[Jb(s)].seg] IN
@@ -338,10 +346,14 @@ DecideCheck(s) ==
     /\ LET j == Jb(s)
            w == S(s).w
            claimed == {g \in Sigs : sig[g].ex /\ sig[g].by = j}
-       IN CASE claimed # {} \/ hold[j] ->
-                 Finish(s, [S(s) EXCEPT !.pc = IF claimed # {} THEN "t1" ELSE "outcome"])
-            [] ~Live(j, S(s).a) \/ job[j].creq \/ seg[w].marker ->
-                 Finish(s, Idle)
+       IN CASE claimed # {} ->
+                 Finish(s, [S(s) EXCEPT !.pc = "t1"])
+            [] ~seg[w].ex ->
+                 Finish(s, Idle)  \* RunEnded
+            [] hold[j] ->
+                 Finish(s, [S(s) EXCEPT !.pc = "outcome"])
+            [] ~(job[j].ex /\ job[j].st = "Leased") \/ job[j].creq ->
+                 Finish(s, Idle)  \* NotLive, or RunEnded for a pending cancel
             [] Pending(w) # {} ->
                  Ask(s, [S(s) EXCEPT !.pc = "d_claim", !.g = Pick(Pending(w))], Pick(Pending(w)), RowWrite, TRUE)
             [] Succ(j) = None ->
@@ -608,10 +620,12 @@ StartOp(s, o) ==
 (* PostSignalAsync (agents-0004, 0340-0342): find the current segment
    (agents-0016: the one with no continue successor, lock the run, check
    again), lock the run's inbox row, reject RunEnded (the segment is gone,
-   cancelled, or drained), insert the signal, whose foreign-key check locks
-   the segment row until commit, reschedule every Wait hold's successor to
-   now. At commit, a segment that purge deleted meanwhile makes the post
-   return RunEnded, not a foreign-key error (mutant PostNoSegmentRecheck).
+   cancelled, or drained), reschedule every Wait hold's successor to now,
+   then insert the signal, whose foreign-key check locks the segment row
+   until commit. Every adapter wakes before it stores the signal
+   (PostSignalCoreAsync in each *JobStore.SignalInbox.cs). At commit, a
+   segment that purge deleted meanwhile makes the post return RunEnded, not
+   a foreign-key error (mutant PostNoSegmentRecheck).
    The post of g1 in Wait and Drain runs in a caller transaction that also
    appends member C with no parents to the current segment: the 0311 marker
    read, then the member insert, whose foreign-key check the marker-read
@@ -665,21 +679,27 @@ PostCheck(s) ==
            [] ~seg[w].ex \/ seg[w].marker \/ Drained(w) ->
                 Finish(s, Idle)  \* RunEnded
            [] OTHER ->
-                Ask(s, [S(s) EXCEPT !.pc = "p_fk"], S(s).g, Ins, TRUE)
+                Go(s, [S(s) EXCEPT !.pc = "p_wake"])
+    /\ UNCHANGED <<dbv, opsLeft>>
+
+\* The wake: a plain read of the Wait holds' successors, then each job row.
+PostWake(s) ==
+    /\ S(s).pc = "p_wake"
+    /\ LET hs == {k \in HoldSucc(S(s).w) : job[k].due = "far"} IN
+         IF hs = {} THEN Go(s, [S(s) EXCEPT !.pc = "p_ins", !.k = None])
+                    ELSE Ask(s, [S(s) EXCEPT !.pc = "p_ins", !.k = OneOf(hs)], OneOf(hs), RowWrite, TRUE)
+    /\ UNCHANGED <<dbv, opsLeft>>
+
+PostIns(s) ==
+    /\ S(s).pc = "p_ins"
+    /\ Ask(s, [S(s) EXCEPT !.pc = "p_fk"], S(s).g, Ins, TRUE)
     /\ UNCHANGED <<dbv, opsLeft>>
 
 \* The foreign-key check of the signal insert, held to commit.
 PostFk(s) ==
     /\ S(s).pc = "p_fk"
-    /\ Ask(s, [S(s) EXCEPT !.pc = "p_wake"], S(s).w, PostFK, TRUE)
-    /\ UNCHANGED <<dbv, opsLeft>>
-
-PostWake(s) ==
-    /\ S(s).pc = "p_wake"
-    /\ LET hs == {k \in HoldSucc(S(s).w) : job[k].due = "far"}
-           nx == IF CallerTx(s) /\ ~Has("PostAfterCallerAppend") THEN "p_cw" ELSE "p_commit"
-       IN IF hs = {} THEN Go(s, [S(s) EXCEPT !.pc = nx, !.k = None])
-                     ELSE Ask(s, [S(s) EXCEPT !.pc = nx, !.k = OneOf(hs)], OneOf(hs), RowWrite, TRUE)
+    /\ LET nx == IF CallerTx(s) /\ ~Has("PostAfterCallerAppend") THEN "p_cw" ELSE "p_commit" IN
+         Ask(s, [S(s) EXCEPT !.pc = nx], S(s).w, PostFK, TRUE)
     /\ UNCHANGED <<dbv, opsLeft>>
 
 PostCommit(s) ==
@@ -702,23 +722,22 @@ PostCommit(s) ==
                /\ Finish(s, Idle)
     /\ UNCHANGED <<seg, hold, bud, resv, claims, opsLeft>>
 
-\* Enable or release of a hold (agents-0004): under the run's inbox row, reschedule the held successor.
+(* The release of a hold: the slot runner after a control lifted
+   (AgentSlotRunner.cs:382) and the control sweep (AgentControlSweep.cs:246)
+   call the Core RescheduleAsync on the held successor. It takes no inbox row
+   and reads no cancel marker: a plain read finds the hold, and one UPDATE of
+   the successor's job row WHERE state IN (0, 1) moves it to now
+   (RescheduleCoreAsync in each store). *)
 RelRead(s) ==
     /\ S(s).pc = "r_read"
-    /\ Ask(s, [S(s) EXCEPT !.pc = "r_check", !.w = CurrentSeg], RunRow(CurrentSeg), RunLock, TRUE)
-    /\ UNCHANGED <<dbv, opsLeft>>
-
-RelCheck(s) ==
-    /\ S(s).pc = "r_check"
-    /\ LET hs == HoldSucc(S(s).w) IN
-         IF hs = {} \/ seg[S(s).w].marker
-         THEN Finish(s, Idle)
+    /\ LET hs == HoldSucc(CurrentSeg) IN
+         IF hs = {} THEN Go(s, Idle)
          ELSE Ask(s, [S(s) EXCEPT !.pc = "r_commit", !.k = OneOf(hs)], OneOf(hs), RowWrite, TRUE)
     /\ UNCHANGED <<dbv, opsLeft>>
 
 RelCommit(s) ==
     /\ S(s).pc = "r_commit"
-    /\ job' = IF NonTerminal(job[S(s).k].st) THEN [job EXCEPT ![S(s).k].due = "now"] ELSE job
+    /\ job' = IF job[S(s).k].st \in {"Scheduled", "Awaiting"} THEN [job EXCEPT ![S(s).k].due = "now"] ELSE job
     /\ Finish(s, Idle)
     /\ UNCHANGED <<seg, sig, hold, bud, resv, claims, flagCancel, opsLeft>>
 
@@ -972,8 +991,8 @@ Step(s) ==
     \/ OutBegin(s) \/ OutFence(s) \/ OutKids(s)
     \/ ContBegin(s) \/ ContMark(s) \/ ContCheck(s) \/ ContRoot(s) \/ ContMove(s) \/ ContCommit(s)
     \/ PostRead(s) \/ PostCallerAppend(s) \/ PostCallerMember(s) \/ PostRun(s) \/ PostCheck(s)
-    \/ PostFk(s) \/ PostWake(s) \/ PostCommit(s)
-    \/ RelRead(s) \/ RelCheck(s) \/ RelCommit(s)
+    \/ PostWake(s) \/ PostIns(s) \/ PostFk(s) \/ PostCommit(s)
+    \/ RelRead(s) \/ RelCommit(s)
     \/ CancelLock(s) \/ CancelMark(s) \/ CancelRead(s) \/ CancelJob0(s) \/ CancelJob1(s)
     \/ CancelJob2(s) \/ CancelOne(s)
     \/ ExpireCheck(s) \/ ExpireKids(s)
