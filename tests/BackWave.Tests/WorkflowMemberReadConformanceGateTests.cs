@@ -7,11 +7,6 @@ using Xunit.Sdk;
 
 namespace BackWave.Tests;
 
-/// <summary>
-/// Proves the clause that pins how a workflow read shows its members can fail. Each planted fault breaks one
-/// guarantee on read: the In-Memory store writes correctly, and its workflow read, or both of its reads, show
-/// the members wrong. The same store with no fault passes the clause.
-/// </summary>
 public sealed class WorkflowMemberReadConformanceGateTests
 {
     public enum Fault
@@ -57,7 +52,6 @@ public sealed class WorkflowMemberReadConformanceGateTests
             => ValueTask.FromResult<IJobStore>(new FaultedMemberReadStore(new InMemoryJobStore(historyPolicy: historyPolicy), fault));
     }
 
-    /// <summary>The In-Memory store, except that its reads show members with the planted fault.</summary>
     private sealed class FaultedMemberReadStore(InMemoryJobStore memory, Fault fault) : DelegatingJobStore(memory), IJobStore
     {
         private readonly List<Guid> _appended = [];
@@ -95,7 +89,6 @@ public sealed class WorkflowMemberReadConformanceGateTests
             _ => member,
         };
 
-        /// <summary>The member with a sequence that puts the members appended last first, in both reads.</summary>
         private JobRecord Resequenced(JobRecord job)
             => _appended.IndexOf(job.JobId) is var at and >= 0 ? job with { Sequence = -_appended.Count + at } : job;
     }

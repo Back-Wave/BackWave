@@ -70,7 +70,6 @@ internal sealed class AgentCatalog
         => _byType.GetValueOrDefault(typeof(TAgent)) as RegisteredAgent<TState>
            ?? throw new InvalidOperationException($"Agent {typeof(TAgent).Name} is not registered. Add it with UseAgents(a => a.Add<{typeof(TAgent).Name}>(...)).");
 
-    /// <summary>The agent registered as <paramref name="name"/>, or null when none is.</summary>
     public RegisteredAgent? FindOrDefault(string name) => _byName.GetValueOrDefault(name);
 
     /// <summary>The agent registered for class <paramref name="type"/>, or null when none is.</summary>

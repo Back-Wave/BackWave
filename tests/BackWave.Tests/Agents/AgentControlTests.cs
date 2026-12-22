@@ -342,7 +342,6 @@ public sealed class AgentControlTests
 
     private static readonly Guid Someone = Guid.Parse("0193a1b2-0000-7000-8000-0000000000aa");
 
-    /// <summary>One request of each gate's family, with how a test sets that gate.</summary>
     private static readonly Dictionary<string, (Action<AgentControlGates, Func<AgentOperatorRequest, CancellationToken, ValueTask<bool>>> Set, AgentOperatorRequest Request)> GateFamilies = new()
     {
         ["cancel"] = ((g, f) => g.AuthorizeCancel = f, new AgentOperatorRequest.Apply(Control(ControlVerb.Cancel, AgentControlScope.Global))),
@@ -375,7 +374,6 @@ public sealed class AgentControlTests
         gates.AuthorizeBudget = gates.AuthorizeRemoveExporter = gates.AuthorizeViewRuns = gates.AuthorizeViewRunState = (_, _) => ValueTask.FromResult(true);
     }
 
-    /// <summary>Applies a global control of <paramref name="verb"/> straight to the store, past every gate.</summary>
     private static async Task<AgentControl> StoredControlAsync(AgentTestHost host, ControlVerb verb)
     {
         var controlId = Guid.NewGuid();

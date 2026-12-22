@@ -105,11 +105,6 @@ internal static class RunSegments
         return first is var (rootId, seed) ? new RunGraph(seed, rootId, kept, slots) : null;
     }
 
-    /// <summary>
-    /// The slots of segment <paramref name="segment"/>, in the order the store inserted them, each with its payload, its
-    /// committed output, and, for the segment's root, the output it continues from; null when the store holds no agent
-    /// run's workflow with this id.
-    /// </summary>
     public static async ValueTask<SegmentSlots?> ReadSegmentAsync(IJobStore store, Guid segment, CancellationToken cancellationToken)
     {
         var blobs = store as IStateBlobStore ?? throw AgentCatalog.MissingCapability(store);
@@ -139,5 +134,4 @@ internal sealed record RunGraph(AgentSeed Seed, Guid RootId, IReadOnlyList<Guid>
     public Guid Current => Segments[^1];
 }
 
-/// <summary>One segment of a run as the store holds it now: its root slot, the run's seed, and its slots in insertion order.</summary>
 internal sealed record SegmentSlots(Guid RootId, AgentSeed Seed, IReadOnlyList<RunSlot> Slots);

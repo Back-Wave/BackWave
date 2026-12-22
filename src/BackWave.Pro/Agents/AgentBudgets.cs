@@ -165,7 +165,6 @@ internal sealed record RunBudget(string Unit, BudgetMode Mode, long Limit);
 /// <summary>A budget a host sets at a scope above the run.</summary>
 internal sealed record ScopedBudget(AgentBudgetScope Scope, string Unit, BudgetMode Mode, long Limit);
 
-/// <summary>A budget a spend draws on: the scope it counts for, and the terms a reservation creates it with.</summary>
 internal sealed record BudgetLine(AgentBudgetScope Scope, NewBudget Terms);
 
 /// <summary>What one dispatch of an effect may spend, and what it did, in one unit.</summary>
@@ -254,20 +253,11 @@ internal static class BudgetRules
         WorkflowId = segment,
     };
 
-    /// <summary>The terms of every budget a spend of <paramref name="unit"/> by <paramref name="seed"/>'s run draws on, as <see cref="Draws"/> finds them, by key.</summary>
     public static IReadOnlyList<NewBudget> Lines(
         AgentSeed seed, Guid segment, string unit, IReadOnlyList<RunBudget> runBudgets, IReadOnlyList<ScopedBudget> scoped,
         IReadOnlyList<Guid> ancestors)
         => [.. Draws(seed, segment, unit, runBudgets, scoped, ancestors).Select(line => line.Terms).OrderBy(terms => terms.BudgetKey, StringComparer.Ordinal)];
 
-    /// <summary>
-    /// Every budget a spend of <paramref name="unit"/> by <paramref name="seed"/>'s run draws on, with the scope each
-    /// counts for: the run's own budget, which its start created, or a budget that only counts when the agent sets
-    /// none; that of each run in <paramref name="ancestors"/>, from the run's parent up, which the store skips when it
-    /// is absent, as that run has no budget; and each host budget whose scope matches the run, the agent's, then the
-    /// attributes' by key, then the global one. An attribute budget takes the place of a per-value one with the same
-    /// key, and a per-value budget counts for the run's value of its key.
-    /// </summary>
     public static IReadOnlyList<BudgetLine> Draws(
         AgentSeed seed, Guid segment, string unit, IReadOnlyList<RunBudget> runBudgets, IReadOnlyList<ScopedBudget> scoped,
         IReadOnlyList<Guid> ancestors)

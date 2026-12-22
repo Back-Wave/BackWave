@@ -832,7 +832,6 @@ public sealed class AgentControlGates
     /// </summary>
     public Func<AgentGovernanceQuery, CancellationToken, ValueTask<GovernanceAccess?>>? AuthorizeViewGovernance { get; set; }
 
-    /// <summary>The gate that decides <paramref name="request"/>, and its name: the one table every call, every read, and every question asks.</summary>
     internal (Func<AgentOperatorRequest, CancellationToken, ValueTask<bool>>? Gate, string Name) For(AgentOperatorRequest request) => request switch
     {
         AgentOperatorRequest.Apply apply => ForVerb(apply.Control.Verb),
@@ -849,11 +848,9 @@ public sealed class AgentControlGates
         _ => throw new UnreachableException($"No gate decides a {request.GetType().Name} request."),
     };
 
-    /// <summary>True when the gate of <paramref name="request"/> allows it; false when it denies it or is not set.</summary>
     internal async ValueTask<bool> AllowsAsync(AgentOperatorRequest request, CancellationToken cancellationToken)
         => For(request).Gate is { } gate && await gate(request, cancellationToken).ConfigureAwait(false);
 
-    /// <summary>Throws <see cref="UnauthorizedAccessException"/> unless the gate of <paramref name="request"/> allows it.</summary>
     internal async ValueTask AuthorizeAsync(AgentOperatorRequest request, CancellationToken cancellationToken)
     {
         var (gate, name) = For(request);

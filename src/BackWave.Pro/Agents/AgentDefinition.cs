@@ -64,7 +64,6 @@ public abstract class AgentDefinition
     /// <summary>The type of the state every node takes.</summary>
     public abstract Type StateType { get; }
 
-    /// <summary>Every node's name, sorted ordinally.</summary>
     internal IReadOnlyList<string> NodeNames { get; }
 
     internal abstract RegisteredAgent Bind(JsonSerializerContext json);

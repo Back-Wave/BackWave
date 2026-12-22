@@ -591,7 +591,6 @@ internal static class AgentRuns
 
     private static AgentWait HeldBy(HoldReason reason) => new(WaitReasonOf(reason), null);
 
-    /// <summary>Why a run that a hold for <paramref name="reason"/> holds waits.</summary>
     public static AgentWaitReason WaitReasonOf(HoldReason reason) => reason switch
     {
         HoldReason.Quarantined => AgentWaitReason.Quarantined,
