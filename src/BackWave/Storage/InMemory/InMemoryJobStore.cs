@@ -2088,6 +2088,7 @@ public sealed partial class InMemoryJobStore(
                     RemoveContinuationLocked(wf);
                 }
             }
+            RemoveOrphanedBudgetsLocked();
             return ValueTask.FromResult(purgeable.Count);
         }
     }
