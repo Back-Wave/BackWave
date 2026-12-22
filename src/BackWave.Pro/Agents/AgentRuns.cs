@@ -110,9 +110,12 @@ internal static class AgentRuns
     /// <paramref name="work"/> with every node it names located in <paramref name="definition"/>, the agent this host
     /// deployed: a node of the agent stays, and a name a move maps becomes the node it maps to, so the slot's output
     /// records the current name. When a name locates no node, the slot refuses the run at the first such name, since
-    /// a retry reads the same committed route.
+    /// a retry on a host of this version or a later one reads the same committed route. When a later version than this
+    /// host's committed the route (<paramref name="routedBy"/>), as during a rolling deploy, it throws instead, so the
+    /// slot retries, and a host of that version takes the retry.
     /// </summary>
-    public static SlotWork Place(SlotWork work, AgentDefinition definition)
+    /// <exception cref="InvalidOperationException">A name locates no node, and a later version of the agent committed the route.</exception>
+    public static SlotWork Place(SlotWork work, AgentDefinition definition, int? routedBy)
     {
         SlotWork.Refuse? refused = null;
         var placed = work switch
@@ -141,6 +144,12 @@ internal static class AgentRuns
             {
                 return current;
             }
+            if (routedBy > definition.Version)
+            {
+                throw new InvalidOperationException(
+                    $"Its next position '{node}' is not in agent '{definition.Name}' (version {definition.Version}), and version {routedBy} of the agent "
+                    + $"routed the run there. A host that runs version {routedBy} or later takes the retry.");
+            }
             refused ??= new SlotWork.Refuse(
                 node, state,
                 $"Its next position '{node}' is not in agent '{definition.Name}' (version {definition.Version}). "
@@ -148,6 +157,17 @@ internal static class AgentRuns
             return node;
         }
     }
+
+    /// <summary>
+    /// The version of the agent that committed the routes a slot whose parent committed <paramref name="parentOutput"/>
+    /// goes on from: the version that committed the output a hold or a roll-over carries, or else the parent's own.
+    /// </summary>
+    public static int? RoutedBy(SlotOutput? parentOutput) => parentOutput switch
+    {
+        SlotOutput.Paused paused => RoutedBy(paused.Resume),
+        SlotOutput.RolledOver rolled => RoutedBy(rolled.Resume),
+        _ => parentOutput?.RoutedBy,
+    };
 
     /// <summary>
     /// The time a delay to <paramref name="until"/> ends: <paramref name="until"/> rounded up to a whole microsecond,

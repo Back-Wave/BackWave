@@ -53,6 +53,30 @@ public sealed class SqliteAgentDeployTests
         Assert.Equal(["Write", "Review", "Approve", "Publish"], run.History.Select(h => h.Node));
     }
 
+    [Fact]
+    public async Task DuringARollingDeploy_AnOlderHostLeavesAStepANewerVersionRoutedToANodeItLacks_AndANewerHostRunsIt()
+    {
+        await using var file = TempSqliteStore.Create();
+        var clock = new DeployClock();
+        await using var v2 = new DeployHost(file.Store, clock, agents => agents.Add<PressReleaseV2>(o => o.Json(DeployJson.Default)));
+        var runId = await v2.Agents.StartAsync<PressReleaseV2, PressRelease>(new PressRelease("launch"));
+        await v2.AdvanceAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(["Write", "Approve"], (await v2.Agents.GetRunAsync(runId))!.History.Select(h => h.Node));
+
+        await using (var v1 = new DeployHost(file.Path, clock, agents => agents.Add<PressReleaseV1>(o => o.Json(DeployJson.Default))))
+        {
+            Assert.Equal(AgentSignalResult.Posted, await v1.Agents.SignalAsync(runId, new PressApproval("bob"), "approve-1", sender: "bob"));
+            await v1.AdvanceAsync(TimeSpan.Zero);
+        }
+        var waiting = Assert.Single((await v2.Store.GetWorkflowAsync(runId))!.Members, slot => !slot.State.IsTerminal());
+        Assert.Equal((JobState.Scheduled, 1), (waiting.State, waiting.Attempt));
+        await v2.AdvanceAsync(TimeSpan.FromMinutes(1));
+
+        var run = (await v2.Agents.GetRunAsync(runId))!;
+        Assert.Equal((AgentRunStatus.Completed, "bob"), (run.Status, run.State.GetProperty("ApprovedBy").GetString()));
+        Assert.Equal(["Write", "Approve", "Approve", "Publish"], run.History.Select(h => h.Node));
+    }
+
     /// <summary>Starts a press release on host v1, which writes it and parks at Review for an approval, then stops host v1.</summary>
     private static async Task<Guid> ParkAtReviewAsync(SqliteJobStore store, DeployClock clock)
     {

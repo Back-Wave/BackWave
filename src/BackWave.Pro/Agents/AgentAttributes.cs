@@ -32,7 +32,11 @@ public sealed class AgentAttribute(string name) : Attribute
     /// <summary>The agent's stable identity in storage.</summary>
     public string Name { get; } = name;
 
-    /// <summary>The definition version every new run records. Defaults to 1.</summary>
+    /// <summary>
+    /// The definition version every new run records. Defaults to 1. Raise it when a deploy adds, renames, or removes
+    /// a node. During a rolling deploy, a host of an older version then leaves a step that a newer version routed to
+    /// a node the older one lacks for a newer host to retry. Without the raise, the older host fails the run.
+    /// </summary>
     public int Version { get; set; } = 1;
 
     /// <summary>

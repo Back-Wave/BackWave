@@ -122,6 +122,23 @@ public sealed class AgentDefinition<TState> : AgentDefinition
         : base(name, version, startNode, [.. nodes.Keys], capabilities ?? [], moved ?? new Dictionary<string, string>())
         => Nodes = nodes;
 
+    /// <summary>Creates a definition with no moves. Code built against an earlier version calls this; you do not.</summary>
+    /// <param name="name">The agent's stable identity in storage.</param>
+    /// <param name="version">The definition version, 1 or more.</param>
+    /// <param name="startNode">The name of the node a new run starts at; one of <paramref name="nodes"/>.</param>
+    /// <param name="nodes">Every node, by name.</param>
+    /// <param name="capabilities">The capabilities the agent declares, or null for none.</param>
+    /// <exception cref="ArgumentNullException"><paramref name="name"/> is null.</exception>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="name"/> is empty or white space, or <paramref name="startNode"/> is not one of <paramref name="nodes"/>.
+    /// </exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="version"/> is less than 1.</exception>
+    public AgentDefinition(
+        string name, int version, string startNode, IReadOnlyDictionary<string, AgentNode<TState>> nodes, IReadOnlyList<string>? capabilities)
+        : this(name, version, startNode, nodes, capabilities, moved: null)
+    {
+    }
+
     /// <summary>Every node, by name.</summary>
     public IReadOnlyDictionary<string, AgentNode<TState>> Nodes { get; }
 

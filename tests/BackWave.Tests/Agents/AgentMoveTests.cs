@@ -20,22 +20,41 @@ public sealed class AgentMoveTests
     public void AWaitAtAMovedName_GoesOnAtTheNodeTheMoveMapsTo()
         => Assert.Equal(
             new SlotWork.Wait("approve", null, new Route("Approve", State)),
-            AgentRuns.Place(new SlotWork.Wait("approve", null, new Route("Review", State)), Moving));
+            AgentRuns.Place(new SlotWork.Wait("approve", null, new Route("Review", State)), Moving, routedBy: 1));
 
     [Fact]
     public void AFork_PlacesEveryBranchAndItsJoin_AndRefusesAtItsFirstUnknownName()
     {
         var placed = Assert.IsType<SlotWork.Fork>(AgentRuns.Place(
-            new SlotWork.Fork([new BranchRoute("a", "Review", State), new BranchRoute("b", "Publish", State)], new Route("Review", State)), Moving));
+            new SlotWork.Fork([new BranchRoute("a", "Review", State), new BranchRoute("b", "Publish", State)], new Route("Review", State)), Moving, routedBy: 1));
         Assert.Equal([("a", "Approve"), ("b", "Publish")], placed.Branches.Select(b => (b.Name, b.Node)));
         Assert.Equal("Approve", placed.Then.Node);
 
         var refused = Assert.IsType<SlotWork.Refuse>(AgentRuns.Place(
-            new SlotWork.Fork([new BranchRoute("a", "Search", State), new BranchRoute("b", "Edit", State)], new Route("Review", State)), Moving));
+            new SlotWork.Fork([new BranchRoute("a", "Search", State), new BranchRoute("b", "Edit", State)], new Route("Review", State)), Moving, routedBy: 1));
         Assert.Equal(
             ("Search", "Its next position 'Search' is not in agent 'press-release' (version 2). The agent has: Approve, Publish, Write. "
                 + "Add [AgentNode(MovedFrom = [\"Search\"])] to the node that replaces it."),
             (refused.Node, refused.Reason));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void ARouteThatThisVersionOrAnEarlierOneCommitted_ToANodeItLacks_IsRefused(int? routedBy)
+        => Assert.IsType<SlotWork.Refuse>(AgentRuns.Place(new SlotWork.Wait("approve", null, new Route("Edit", State)), Moving, routedBy));
+
+    [Fact]
+    public void ARouteThatALaterVersionCommitted_ToANodeThisVersionLacks_Throws_SoAHostOfThatVersionTakesTheRetry()
+    {
+        var thrown = Assert.Throws<InvalidOperationException>(
+            () => AgentRuns.Place(new SlotWork.Wait("approve", null, new Route("Edit", State)), Moving, routedBy: 3));
+
+        Assert.Equal(
+            "Its next position 'Edit' is not in agent 'press-release' (version 2), and version 3 of the agent routed the run there. "
+            + "A host that runs version 3 or later takes the retry.",
+            thrown.Message);
     }
 
     [Theory]
