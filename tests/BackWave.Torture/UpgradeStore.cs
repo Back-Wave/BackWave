@@ -73,14 +73,8 @@ internal interface IUpgradeStore : IAsyncDisposable
         _ => throw new ArgumentOutOfRangeException(nameof(feature)),
     };
 
-    /// <summary>
-    /// True when the harness checks this adapter's upgrade table by table: every table of the prior version
-    /// holds a fixture row and keeps its row count across the migration, and the upgraded schema has the
-    /// tables and the seeded rows of a fresh install.
-    /// </summary>
     bool CountsTableRows => false;
 
-    /// <summary>The row count of every BackWave table, by table name. Called only when <see cref="CountsTableRows"/>.</summary>
     ValueTask<IReadOnlyDictionary<string, long>> CountTableRowsAsync(CancellationToken cancellationToken)
         => throw new NotSupportedException();
 
@@ -281,8 +275,7 @@ internal sealed class SqlServerUpgradeStore : IUpgradeStore
     private static readonly string ConnectionString =
         new SqlConnectionStringBuilder(MasterConnectionString) { InitialCatalog = Database }.ConnectionString;
 
-    // Drops every BackWave object the catalog lists, foreign keys first so no table blocks the drop. Read from
-    // the catalog, the reset needs no edit when a schema version adds a table.
+    // Foreign keys go first, so no table blocks the drop.
     private const string ResetSql = """
         DECLARE @drop nvarchar(max);
         SELECT @drop = STRING_AGG(CAST(N'ALTER TABLE backwave.' + QUOTENAME(OBJECT_NAME(parent_object_id))
@@ -370,7 +363,6 @@ internal sealed class SqlServerUpgradeStore : IUpgradeStore
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    // v1 creates every fixture table but pumps, which v5 adds.
     public int FirstVersionWith(FixtureFeature feature) => feature == FixtureFeature.PumpStatus ? 5 : 1;
 
     public bool CountsTableRows => true;
@@ -516,7 +508,6 @@ internal sealed class SqliteUpgradeStore : IUpgradeStore
         await ExecuteAsync(sql, [jobId, (long)ordinal, recordedAt, state, attempt], cancellationToken);
     }
 
-    // The consolidated v1 already has every fixture table. This run leaves out the observer delivery and pump rows.
     public int FirstVersionWith(FixtureFeature feature)
         => feature is FixtureFeature.ObserverDeliveries or FixtureFeature.PumpStatus ? int.MaxValue : 1;
 
@@ -731,7 +722,6 @@ internal sealed partial class OracleUpgradeStore : IUpgradeStore
 
     private static string ToSchema(string sql) => sql.Replace("backwave.", Schema + ".", StringComparison.Ordinal);
 
-    // The consolidated v1 already has every fixture table. This run leaves out the observer delivery and pump rows.
     public int FirstVersionWith(FixtureFeature feature)
         => feature is FixtureFeature.ObserverDeliveries or FixtureFeature.PumpStatus ? int.MaxValue : 1;
 

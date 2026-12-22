@@ -6,11 +6,6 @@ using Microsoft.Extensions.Hosting;
 
 namespace BackWave.SqlServer.Tests;
 
-/// <summary>
-/// Agents on SQL Server in a Generic Host with real workers and the wall clock: a run fans out, joins, waits for a
-/// signal, and waits for the approval of its effect, then completes with the effect run once. SQL Server sends no
-/// wake-up hint, so each node that a signal, an approval, or a join wakes waits for the next poll of the worker.
-/// </summary>
 [Collection("sqlserver")]
 public sealed class SqlServerAgentHostedTests
 {
@@ -75,7 +70,6 @@ public sealed class SqlServerAgentHostedTests
     }
 }
 
-/// <summary>Searches two sources in parallel, joins, waits for a nudge, then proposes a refund that needs an approval.</summary>
 [Agent("sqlserver-pipeline", Requires = ["payments.refund"])]
 public partial class SqlServerPipelineAgent(NapLog log)
 {

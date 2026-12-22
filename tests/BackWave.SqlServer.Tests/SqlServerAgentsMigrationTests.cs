@@ -2,11 +2,6 @@ using Microsoft.Data.SqlClient;
 
 namespace BackWave.SqlServer.Tests;
 
-/// <summary>
-/// The v7 to v8 upgrade in place and the shape of the Agents tables: a schema the v7 scripts built, with a
-/// workflow in it, takes the Agents tables and keeps its rows, a second run of the script changes nothing, a
-/// custom schema holds every Agents object the default one does, and every text key compares ordinally.
-/// </summary>
 [Collection("sqlserver")]
 public sealed class SqlServerAgentsMigrationTests : IAsyncLifetime
 {
@@ -50,7 +45,6 @@ public sealed class SqlServerAgentsMigrationTests : IAsyncLifetime
         Assert.Equal(1, await ScalarAsync($"SELECT count(*) FROM {Schema}.state_blobs"));
     }
 
-    // A v8 node that runs its scripts on a database a later version stamped must not stamp the version back.
     [Fact]
     public async Task TheV8Script_NeverStampsALaterVersionBackDown()
     {
@@ -62,8 +56,6 @@ public sealed class SqlServerAgentsMigrationTests : IAsyncLifetime
         Assert.Equal(9, await ScalarAsync($"SELECT version FROM {Schema}.schema_version"));
     }
 
-    // Every Agents table, its columns, its indexes with their filters, and the audit sequence are the same under a
-    // custom schema as under the default one, and no index or constraint name carries the schema name.
     [Fact]
     public async Task ACustomSchema_HoldsEveryAgentsObjectTheDefaultSchemaHolds()
     {
@@ -79,8 +71,6 @@ public sealed class SqlServerAgentsMigrationTests : IAsyncLifetime
         Assert.DoesNotContain(custom, row => row.Contains(Schema, StringComparison.Ordinal));
     }
 
-    // tenant=Acme and tenant=acme are two scopes: every bounded text column of the Agents tables compares by code
-    // point, and every key that holds a scope or a key the caller names keeps both spellings apart.
     [Fact]
     public async Task EveryAgentsTextKey_TellsTenantAcmeFromTenantAcmeInLowerCase()
     {
@@ -167,9 +157,6 @@ public sealed class SqlServerAgentsMigrationTests : IAsyncLifetime
         Assert.Equal([], await UniqueTextKeysWithoutTheirLengthAsync());
     }
 
-    // Every text column in a primary key or a unique index of the Agents tables, named with its table and its index,
-    // that the next column of that key does not follow with its length in bytes, <column>_bytes. A budget key is
-    // visible ASCII, so it holds no space and needs none.
     private static async Task<List<string>> UniqueTextKeysWithoutTheirLengthAsync()
     {
         var columns = new List<string>();
@@ -205,8 +192,6 @@ public sealed class SqlServerAgentsMigrationTests : IAsyncLifetime
         return columns;
     }
 
-    // The text columns of the Agents tables that are bounded, so a key or a compared value, with any collation but
-    // the ordinal one.
     private static async Task<List<string>> TextColumnsNotBin2Async()
     {
         var columns = new List<string>();
@@ -233,7 +218,6 @@ public sealed class SqlServerAgentsMigrationTests : IAsyncLifetime
         return columns;
     }
 
-    // Every table, column, index, and sequence of the Agents objects in one schema, by name and definition.
     private static async Task<List<string>> AgentsShapeAsync(string schema)
     {
         var rows = new List<string>();
@@ -283,7 +267,6 @@ public sealed class SqlServerAgentsMigrationTests : IAsyncLifetime
         return rows;
     }
 
-    // Every object of the schema with the instant it last changed, and every index by name.
     private static async Task<List<string>> ObjectsAsync(string schema)
     {
         var objects = new List<string>();
@@ -321,7 +304,6 @@ public sealed class SqlServerAgentsMigrationTests : IAsyncLifetime
         }
     }
 
-    // Runs one shipped schema script, rewritten into this class's schema, exactly as the migrator would.
     private static async Task ApplyScriptAsync(string fileName)
     {
         var assembly = typeof(SqlServerMigrator).Assembly;

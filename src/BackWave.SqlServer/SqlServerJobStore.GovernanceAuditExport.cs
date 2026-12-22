@@ -5,12 +5,10 @@ using Microsoft.Data.SqlClient;
 
 namespace BackWave.SqlServer;
 
-// The export of the governance audit and the purge of its records, which stops at the lowest exporter cursor.
 public sealed partial class SqlServerJobStore
 {
     private const string ExporterColumns = "exporter_id, cursor_pos, lease_owner, lease_expiry";
 
-    // The highest sequence the purge may delete: the lowest exporter cursor, or every sequence with no exporter.
     private const string PurgeFloor =
         "COALESCE((SELECT MIN(cursor_pos) FROM backwave.agent_audit_exporters), 9223372036854775807)";
 
@@ -33,10 +31,8 @@ public sealed partial class SqlServerJobStore
         // The side rows first, in the order every writer takes them, approvals and then run attributes, so the
         // deletes below see a record that a writer holding one of them committed. A DELETE that waited for such a
         // row itself would not: it reads the trail at the snapshot of its first read, which can come before the
-        // wait. Then the workflow rows of each
-        // decision on a candidate's chain: an append holds a shared lock on its workflow row until it commits, so
-        // READPAST leaves a candidate whose run an append is filling for a later purge, and a later append waits
-        // for this purge. Nothing waits while this holds a workflow row.
+        // wait. An append holds a shared lock on its workflow row until it commits, so READPAST leaves a candidate
+        // whose run an append is filling for a later purge.
         Guid[] sortedApprovals = [.. approvals.Order()];
         var attributes = await ReadAuditRunAttributesAsync(connection, transaction, runs, cancellationToken).ConfigureAwait(false);
         await LockPurgeSideRowsAsync(connection, transaction, sortedApprovals, attributes, cancellationToken).ConfigureAwait(false);
@@ -52,10 +48,10 @@ public sealed partial class SqlServerJobStore
         }
 
         // Each statement reads a snapshot taken after the locks, so the keep rules and the floor see every append
-        // and every exporter that committed before them. The floor is read into a variable first, so the record
-        // DELETE seeks the rows this purge holds: with the floor inside it, the DELETE scans the trail under update
-        // locks, and waits for the open record of an append that waits for a side row this purge holds. The side rows
-        // go when no record is left that names them.
+        // and every exporter that committed before them.
+        // The floor is read into a variable first, so the record DELETE seeks the rows this purge holds: with the floor
+        // inside it, the DELETE scans the trail under update locks, and waits for the open record of an append that
+        // waits for a side row this purge holds.
         int purged;
         await using (var purge = Cmd(
             $"""
@@ -88,9 +84,6 @@ public sealed partial class SqlServerJobStore
         return purged;
     }
 
-    // The oldest records that no hold or open run keeps, up to `batch`, locked so a concurrent purge takes others.
-    // The candidates are read a window at a time, so the records a hold keeps at the start of the trail never end a
-    // batch short. A record never changes, so whether a hold or an open run keeps it is decided again by the delete.
     private async ValueTask<(List<long> Window, HashSet<Guid> Runs, HashSet<Guid> Approvals)> TakePurgeCandidatesAsync(
         SqlConnection connection, SqlTransaction transaction, DateTimeOffset cutoff, int batch, CancellationToken cancellationToken)
     {
@@ -146,11 +139,8 @@ public sealed partial class SqlServerJobStore
         return (window, runs, approvals);
     }
 
-    // A statement prefix that defines `chain`: each record of `roots`, a table variable with a [sequence] column,
-    // and every record up its relatedId chain, with the root it was walked from. A CTE cannot sit inside a
-    // subquery, so the walk is the statement's own CTE. It stops at a record the walk from that root met before,
-    // and a chain can be longer than the default recursion limit of 100, so the statement ends with
-    // OPTION (MAXRECURSION 0).
+    // A CTE cannot sit inside a subquery, so the walk is the statement's own CTE, and a chain can be longer than the
+    // default recursion limit of 100, so the statement ends with OPTION (MAXRECURSION 0).
     private static string RelatedChain(string roots) =>
         $"""
         WITH chain (root, record_id, related_id, kind, run_id, execution_id, capability, walked) AS (
@@ -164,12 +154,6 @@ public sealed partial class SqlServerJobStore
             WHERE CHARINDEX(CONVERT(nchar(36), k.record_id), chain.walked) = 0)
         """;
 
-    // Whether chain record k is kept on its own: a hold that keeps at the cutoff names it by its relatedId, its
-    // capability, or its run's audit attributes, or it is an effect or signal decision of an open run. A candidate is
-    // kept when a record of its chain is, which is the downward fixed point of the hold rule, decided per candidate.
-    // A run is open while a member is not Succeeded (3) or Cancelled (4). Its members are the jobs of the workflows
-    // its $run index rows name, or, with none, the decision's execution and the jobs of that job's workflow. A $run
-    // row carries the run id it names in run_id, so the run is found by id.
     private static readonly string KeptOnItsOwn =
         $"""
         EXISTS (
@@ -193,8 +177,6 @@ public sealed partial class SqlServerJobStore
                           SELECT 1 FROM backwave.jobs m WHERE m.workflow_id = e.workflow_id AND m.state NOT IN (3, 4)))))))
         """;
 
-    // Locks each approval row and then each audit attribute row, one statement a row, in the order the writers lock
-    // them. A row that a writer deleted meanwhile is gone, which is what the lock would have waited for.
     private async ValueTask LockPurgeSideRowsAsync(
         SqlConnection connection, SqlTransaction transaction, IReadOnlyList<Guid> sortedApprovals,
         IReadOnlyList<(Guid RunId, string Key, string Value)> sortedAttributes, CancellationToken cancellationToken)
@@ -231,8 +213,6 @@ public sealed partial class SqlServerJobStore
         await command.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    // The workflows each candidate's chain fences: those of its decisions' runs, or with no run index row, of
-    // their executions.
     private async ValueTask<List<(long Root, Guid WorkflowId)>> ReadPurgeFencesAsync(
         SqlConnection connection, SqlTransaction transaction, IReadOnlyList<long> window, CancellationToken cancellationToken)
     {
@@ -286,8 +266,6 @@ public sealed partial class SqlServerJobStore
         return locked;
     }
 
-    // The candidates whose every fence workflow this purge holds. One that another transaction holds, or that is
-    // gone, leaves its candidate for a later purge.
     private static IEnumerable<long> Fenced(IReadOnlyList<long> window, IReadOnlyList<(long Root, Guid WorkflowId)> fences, IReadOnlySet<Guid> locked)
     {
         var open = fences.Where(f => !locked.Contains(f.WorkflowId)).Select(f => f.Root).ToHashSet();
@@ -307,9 +285,7 @@ public sealed partial class SqlServerJobStore
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
 
-        // The batch registers the exporter or locks its row, so one worker at a time claims and the cursor read is
-        // the committed one. The worker id is bound unsized, so one longer than lease_owner fails the write instead
-        // of being cut short.
+        // The worker id is bound unsized, so one longer than lease_owner fails the write instead of being cut short.
         GovernanceExporterRow? exporter = null;
         long claimedFrom;
         await using (var take = Cmd(

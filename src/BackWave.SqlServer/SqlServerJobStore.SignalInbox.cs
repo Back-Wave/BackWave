@@ -6,13 +6,8 @@ using Microsoft.Data.SqlClient;
 
 namespace BackWave.SqlServer;
 
-// Every post, decision, hold, denial, and expiry of a run takes the run's row in agent_inboxes first and holds it to
-// the commit, never the workflows row that an append locks. A post names its run. A decision, a hold, and a denial
-// name only the workflow, so they take the row of the workflow's run, which is the same row in every segment of the
-// run. A post reads with plain reads, which READ_COMMITTED_SNAPSHOT serves without a lock, so it holds nothing on
-// its segment: its uncommitted signal row is its only tie to the workflows row, and a delete of that row waits for
-// it. A woken successor is due now, and a worker finds it at its next poll: SQL Server sends no wake-up hint.
-// Instants are UTC ticks.
+// A post reads with plain reads, which READ_COMMITTED_SNAPSHOT serves without a lock, so it holds nothing on its
+// segment.
 public sealed partial class SqlServerJobStore : ISignalInboxStore
 {
     private const string SignalColumns =
@@ -66,8 +61,6 @@ public sealed partial class SqlServerJobStore : ISignalInboxStore
         return (result, result is SignalPostResult.Posted or SignalPostResult.AlreadyPresent);
     }
 
-    // Under the run's inbox row, the post follows the continuations of the workflow it names to the run's current
-    // segment, so a post that races a continue lands in the segment the continue wrote.
     private async ValueTask<PostFacts?> ReadPostAsync(
         SqlConnection connection, SqlTransaction transaction, SignalPost signal, DateTimeOffset now,
         CancellationToken cancellationToken)
@@ -112,8 +105,6 @@ public sealed partial class SqlServerJobStore : ISignalInboxStore
         return new PostFacts(reader.GetGuid(0), reader.GetInt32(1) == 1, reader.GetInt32(2) == 1, same, taken, reader.GetInt32(9));
     }
 
-    // In order: the run ended, the run has a present signal with the dedupe key or a slot of the run took the key,
-    // or the run is at the cap. A repeat wakes again only while its signal is pending.
     private static (SignalPostResult Result, bool Wake) DecidePost(PostFacts? facts, string waitKey, byte[] hash, int cap)
     {
         if (facts is not { Open: true, Live: true })
@@ -129,8 +120,6 @@ public sealed partial class SqlServerJobStore : ISignalInboxStore
         return facts.PendingCount >= cap ? (SignalPostResult.InboxFull, false) : (SignalPostResult.Posted, true);
     }
 
-    // Moves the delayed successor of every wait hold of the workflow on the wait key to now, one job row per
-    // statement in job id order.
     private async ValueTask WakeWaitingSuccessorsAsync(
         SqlConnection connection, SqlTransaction transaction, Guid workflowId, string waitKey, DateTimeOffset now,
         CancellationToken cancellationToken)
@@ -167,9 +156,6 @@ public sealed partial class SqlServerJobStore : ISignalInboxStore
         }
     }
 
-    // A replaced signal expired before any slot took it, and the new one takes its dedupe key. False when the segment
-    // is gone by the insert (547): a node on an older schema version purged it after the post read it. The post then
-    // keeps nothing, so its rollback takes the delete back too.
     private async ValueTask<bool> StoreSignalAsync(
         SqlConnection connection, SqlTransaction transaction, SignalPost signal, byte[] hash, DateTimeOffset now,
         bool replace, CancellationToken cancellationToken)
@@ -260,10 +246,6 @@ public sealed partial class SqlServerJobStore : ISignalInboxStore
         return (held, held is WaitDecision.Held);
     }
 
-    // The lowest-sequence pending signal on the wait key that was received by the deadline and has not expired,
-    // claimed for the slot. The UPDATE checks consumed_by and the expiry again on the row it locks. The claim records
-    // the dedupe key under the run, where it outlives the segment that holds the signal; only a claim writes a taken
-    // key, and every claim of the run holds its inbox row, so the update-then-insert has no racing insert.
     private async ValueTask<InboxSignal?> ClaimSignalAsync(
         SqlConnection connection, SqlTransaction transaction, WaitRequest request, DateTimeOffset now,
         CancellationToken cancellationToken)
@@ -318,8 +300,6 @@ public sealed partial class SqlServerJobStore : ISignalInboxStore
             cancellationToken, InboxTake(RunOf("@workflowId"), "workflowId", request.WorkflowId, cancellationToken));
     }
 
-    // A new hold passes the slot's consumed claim and its timeout on to the successor, which does the slot's
-    // work after the hold. A denied claim stays with the slot.
     private async ValueTask<(WaitDecision Decision, bool Keep)> HoldCoreAsync(
         SqlConnection connection, SqlTransaction transaction, ControlHoldRequest request, DateTimeOffset now,
         CancellationToken cancellationToken)
@@ -360,9 +340,6 @@ public sealed partial class SqlServerJobStore : ISignalInboxStore
         return (held, true);
     }
 
-    // Appends the successor through the Core append, whose shared lock on the workflow row reads the cancel mark and
-    // holds the row to the commit, or moves the successor an earlier attempt of the slot appended to this workflow to
-    // its due time, unless it ended. Then writes the hold.
     private async ValueTask<WaitDecision> WriteHoldAsync(
         SqlConnection connection, SqlTransaction transaction, NewJob successor, RunHold hold, DateTimeOffset now,
         CancellationToken cancellationToken)
@@ -411,8 +388,6 @@ public sealed partial class SqlServerJobStore : ISignalInboxStore
         return new WaitDecision.Held(hold);
     }
 
-    // The slot's decision so far and its lease, read after the take of the inbox row of the workflow's run. A slot
-    // holds at most one consumed claim, and the lowest sequence reads first.
     private async ValueTask<SlotFacts> ReadSlotAsync(
         SqlConnection connection, SqlTransaction transaction, Guid workflowId, Guid slotId, CancellationToken cancellationToken)
     {
@@ -454,7 +429,6 @@ public sealed partial class SqlServerJobStore : ISignalInboxStore
             lease);
     }
 
-    // The decision the slot made before, or why it cannot decide now. Null when it is live and undecided.
     private static WaitDecision? EarlierOrEnded(SlotFacts slot, Guid workflowId)
     {
         if (slot.Claim is { } claim)
@@ -464,9 +438,6 @@ public sealed partial class SqlServerJobStore : ISignalInboxStore
         return slot.TimedOut ? new WaitDecision.TimedOut() : EarlierHoldOrEnded(slot, workflowId);
     }
 
-    // The hold the slot wrote before, or why it cannot hold now: the workflow is gone, the slot is not leased (by
-    // the asking attempt, with its lease unexpired, when a holder asks), or it has a pending cancel. Null when it
-    // is live and has not held, also when it claimed a signal or timed out before.
     private static WaitDecision? EarlierHoldOrEnded(SlotFacts slot, Guid workflowId, (int Attempt, DateTimeOffset Now)? holder = null)
     {
         if (!slot.WorkflowPresent)
@@ -536,8 +507,6 @@ public sealed partial class SqlServerJobStore : ISignalInboxStore
         return (SignalDenyResult.Denied, true);
     }
 
-    // What a denial returns without writing, in order: the slot denied the signal before, the slot is not leased,
-    // or the signal is not its consumed claim. Null when it denies the slot's consumed claim.
     private static SignalDenyResult? Denial(DenyFacts facts, Guid workflowId, Guid slotId)
     {
         if (facts is { Disposition: SignalDisposition.Denied } && facts.ConsumedBy == slotId)

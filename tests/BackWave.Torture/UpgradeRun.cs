@@ -12,8 +12,7 @@ namespace BackWave.Torture;
 /// migrated store (with a redundant idempotent re-migration running concurrently — the "migrate under
 /// load" case), the drain carries every live job to quiescence, and the full Torture oracle set audits
 /// the result: end-state + transition-log + conservation (every fixture job accounted for, none lost,
-/// none illegally transitioned by the migration itself). Where the store counts table rows, the run also
-/// checks the migration table by table against a fresh install (<see cref="UpgradeTableAudit"/>).
+/// none illegally transitioned by the migration itself).
 /// </summary>
 internal static class UpgradeRun
 {
@@ -82,8 +81,6 @@ internal static class UpgradeRun
         return 1;
     }
 
-    // The tables and seeded rows the migration of an empty database gives, the reference an upgraded schema must
-    // match. Null when the adapter is not checked table by table.
     private static async Task<IReadOnlyDictionary<string, long>?> FreshInstallTableRowsAsync(IUpgradeStore store)
     {
         if (!store.CountsTableRows)

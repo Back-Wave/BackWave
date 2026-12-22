@@ -3,13 +3,6 @@ using Microsoft.Data.SqlClient;
 
 namespace BackWave.SqlServer.Tests;
 
-/// <summary>
-/// The SQL Server signal inbox beyond the Conformance clauses: an open post holds its run's inbox row and nothing on
-/// the workflows row, so a second post of the run waits for it and another session can lock the workflows row at
-/// once. A post whose segment a purge deleted ends the run instead of failing on the foreign key. The retention sweep
-/// skips a run under an open post of the run without waiting on it or deadlocking with the post's transaction, and
-/// leaves no inbox row behind.
-/// </summary>
 [Collection("sqlserver")]
 public sealed class SqlServerSignalInboxTests
 {
@@ -17,7 +10,6 @@ public sealed class SqlServerSignalInboxTests
     private const int LockTimeout = 1222;
     private static readonly DateTimeOffset T0 = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
 
-    // Longer than any call here takes when it does not wait on a lock, on a server that runs under emulation.
     private static readonly TimeSpan NoWait = TimeSpan.FromSeconds(60);
 
     [Fact]
@@ -46,8 +38,6 @@ public sealed class SqlServerSignalInboxTests
         Assert.Equal(["open", "second"], (await store.ListSignalsAsync(workflowId)).Select(s => s.DedupeKey));
     }
 
-    // A node on the previous schema version purges the segment between the post's read and its insert: it deletes
-    // the jobs and then the empty workflows row, and knows nothing of the inbox.
     [Fact]
     public async Task APostWhoseSegmentAPurgeDeletedAfterItsRead_IsRunEnded_AndStoresNothing()
     {
@@ -65,8 +55,6 @@ public sealed class SqlServerSignalInboxTests
         Assert.Empty(await store.ListRunSignalsAsync(workflowId, WaitKey));
     }
 
-    // The sweep holds the run's inbox row from its first statement to its commit, so a post that comes after it waits
-    // for the commit, then reads the segment gone and ends the run, with no foreign-key error.
     [Fact]
     public async Task APostThatLosesToTheSweep_WaitsForItsCommit_AndIsRunEnded()
     {
@@ -123,10 +111,6 @@ public sealed class SqlServerSignalInboxTests
         Assert.Equal(0, await SqlServerTestDatabase.InboxRowsAsync(workflowId));
     }
 
-    // The run's first post inserts its inbox row in the caller's open transaction, and the sweep must see that row to
-    // skip the run. Had the sweep taken the segment, its delete would wait for the open post's signal insert, and the
-    // append below would wait for the sweep's lock on the segment: a deadlock. The caller's session volunteers as the
-    // deadlock victim, so a deadlock fails the append with 1205 instead of replaying the sweep without a trace.
     [Fact]
     public async Task TheSweep_SkipsARunWhoseFirstPostIsOpen_SoThePostsTransactionCanStillAppend()
     {

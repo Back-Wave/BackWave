@@ -4,13 +4,6 @@ using Microsoft.Data.SqlClient;
 
 namespace BackWave.SqlServer.Tests;
 
-/// <summary>
-/// The SQL Server governance audit beyond the Conformance clauses: the export claim stops at the audit commit horizon
-/// below an open record, the audit horizon and the transition log's horizon never wait for each other, and the
-/// decision, the approval use, and the purge keep their checks against writers on other connections. A decision
-/// takes the control epoch row and then the slot's job row under shared locks held to its commit; the races below
-/// fail without them, and the order facts fail when the job row comes first.
-/// </summary>
 [Collection("sqlserver")]
 public sealed class SqlServerGovernanceAuditTests
 {
@@ -187,8 +180,6 @@ public sealed class SqlServerGovernanceAuditTests
         Assert.Equal(GovernanceWriteResult.AttemptNotLive, await decision.WaitAsync(NoWait));
     }
 
-    // A decision that waits for the epoch behind an apply in flight has not locked its job row yet, so a write of the
-    // job row does not wait for the decision.
     [Fact]
     public async Task ADecisionThatWaitsForTheEpoch_HoldsNoLockOnItsJobRow()
     {
@@ -215,10 +206,6 @@ public sealed class SqlServerGovernanceAuditTests
         Assert.Equal(GovernanceWriteResult.EpochMoved, await decision.WaitAsync(NoWait));
     }
 
-    // A lift holds the epoch row and waits for its control row, and a cancel while the control is active holds the
-    // control row and waits for the slot's job row. A decision takes the epoch before the job row, so it never holds
-    // the job row while it waits for the epoch, and all three finish. The decision pauses after its locks, so the
-    // cancel and the lift queue behind it before it goes on.
     [Fact]
     public async Task ADecision_TakesTheEpochBeforeTheJobRow_SoACancelAndALiftInFlightDoNotDeadlockWithIt()
     {
@@ -279,8 +266,6 @@ public sealed class SqlServerGovernanceAuditTests
         Assert.Empty(await store.ListGovernanceRecordsAsync(new GovernanceRecordQuery { ExecutionId = slot.JobId }));
     }
 
-    // A decision under the epoch that the snapshot missed still sees the current epoch and the live attempt, so it is
-    // recorded.
     [Fact]
     public async Task InASnapshotTransaction_ADecisionUnderTheEpochThatMovedAfterTheSnapshot_IsRecorded()
     {
@@ -345,9 +330,6 @@ public sealed class SqlServerGovernanceAuditTests
         Assert.Equal(commit ? 1 : 0, (await store.ListGovernanceRecordsAsync(new GovernanceRecordQuery { RecordId = allow.RecordId })).Count);
     }
 
-    // The purge fences a decision of an indexed run by every workflow whose $run row names the run, so an open append
-    // to another segment of the run keeps the decision until it ends, without a wait. The second segment carries the
-    // run's $run row, as a continuation's segment does.
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -382,8 +364,7 @@ public sealed class SqlServerGovernanceAuditTests
     }
 
     // A DELETE reads the other tables at the snapshot of its first read. So a DELETE that met an open write's side
-    // row only after it had read for an earlier row would not see that write once it commits. The purge locks every
-    // side row it may delete first, so the open write names a row that sorts after one the purge deletes.
+    // row only after it had read for an earlier row would not see that write once it commits.
     [Fact]
     public async Task ThePurge_KeepsTheRunAttributes_ThatAnOpenWriteNamesAgain()
     {
@@ -406,10 +387,6 @@ public sealed class SqlServerGovernanceAuditTests
             Assert.Single(await store.ListGovernanceRecordsAsync(new GovernanceRecordQuery { RunId = runId })).Record.RunAttributes);
     }
 
-    // The purge locks a run's audit attribute rows before its deletes, and an append locks them after it inserts its
-    // record. So the deletes must not wait for an open record: an append that waits for the purge's lock holds its
-    // new record, and the purge would then wait for it in a cycle. The purge pauses after its locks, so the append
-    // queues behind it first.
     [Fact]
     public async Task ThePurge_HoldingARunsAttributes_DoesNotWaitForTheOpenRecordOfAnAppendThatWaitsForThem()
     {
@@ -445,9 +422,8 @@ public sealed class SqlServerGovernanceAuditTests
         Assert.Equal([tenant], Assert.Single(await store.ListGovernanceRecordsAsync(new GovernanceRecordQuery { RunId = runId })).Record.RunAttributes);
     }
 
-    // A decision that names an approval again holds the approval row to its commit, so the purge of the old record
-    // that names it waits for the row, and then keeps it for the new record. The purge deletes an approval that sorts
-    // first, so a DELETE that met the held row only after it had read for that one would miss the decision.
+    // A DELETE that met the held approval row only after it had read for one that sorts first would miss the
+    // decision.
     [Fact]
     public async Task ThePurge_KeepsAnApproval_ThatAnOpenDecisionNamesAgain()
     {
@@ -479,8 +455,6 @@ public sealed class SqlServerGovernanceAuditTests
         Assert.Equal(GovernanceWriteResult.ApprovalUsed, await store.RecordDecisionAsync(Decision(third) with { ApprovalId = approval }, T0));
     }
 
-    // The purge reads a batch's candidates a window at a time, so kept records at the start of the trail do not end
-    // it short: a short count means no record is left to delete.
     [Fact]
     public async Task ThePurge_LooksPastKeptRecords_ToFillItsBatch()
     {

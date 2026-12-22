@@ -8,11 +8,6 @@ using static BackWave.SqlServer.Tests.SqlServerSignalInboxTests;
 
 namespace BackWave.SqlServer.Tests;
 
-/// <summary>
-/// The lock facts of the SQL Server signal inbox under a caller's open transaction: what an open post blocks and what
-/// it does not, how long a delete of its segment waits for it, which caller isolation levels a post works in, and that
-/// a run's inbox row stays held to the caller's commit whatever the write did. Keys compare by their exact text.
-/// </summary>
 [Collection("sqlserver")]
 public sealed class SqlServerSignalInboxRaceTests(ITestOutputHelper output)
 {
@@ -21,9 +16,6 @@ public sealed class SqlServerSignalInboxRaceTests(ITestOutputHelper output)
     private static readonly DateTimeOffset T0 = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
     private static readonly TimeSpan NoWait = TimeSpan.FromSeconds(60);
 
-    // The post holds its run's inbox row and its uncommitted signal row. The append reads the segment's cancel marker
-    // under a shared lock held to its commit, and the foreign key of its member's workflow_edges row checks the
-    // segment. The release of a control hold moves its successor's job row. None of them touches a row the post holds.
     [Fact]
     public async Task AnOpenPost_BlocksNeitherAnAppendToItsSegment_NorTheReleaseOfAControlHold()
     {
@@ -56,9 +48,8 @@ public sealed class SqlServerSignalInboxRaceTests(ITestOutputHelper output)
         Assert.NotNull(await store.GetJobAsync(appended.JobId));
     }
 
-    // The post holds nothing on the segment's workflows row, so the delete takes it at once. Its cascade then waits,
-    // with a key-range lock on agent_signals, for the signal row that the post inserted and has not committed. The
-    // wait ends at the post's commit.
+    // The cascade waits, with a key-range lock on agent_signals, for the signal row that the post inserted and has not
+    // committed.
     [Fact]
     public async Task ASegmentDelete_WaitsForAnOpenPostsSignalInsert_AndItsCascadeThenRemovesTheSignal()
     {
@@ -134,9 +125,8 @@ public sealed class SqlServerSignalInboxRaceTests(ITestOutputHelper output)
         Assert.Empty(await store.ListSignalsAsync(workflowId));
     }
 
-    // Another post of the run commits between the caller's first read and the caller's post. The take of the run's
-    // inbox row writes a row that changed after a SNAPSHOT transaction began, so SQL Server ends that transaction with
-    // an update conflict before the post reads anything. The other isolation levels read the latest committed rows.
+    // The take of the run's inbox row writes a row that changed after a SNAPSHOT transaction began, so SQL Server ends
+    // that transaction with an update conflict. The other isolation levels read the latest committed rows.
     [Theory]
     [InlineData(IsolationLevel.Snapshot)]
     [InlineData(IsolationLevel.ReadCommitted)]
@@ -283,7 +273,6 @@ public sealed class SqlServerSignalInboxRaceTests(ITestOutputHelper output)
         Assert.Equal(1, await LockNowaitAsync(other, probe, LockInbox, runId));
     }
 
-    // The table, mode, and resource of the lock that a session waits for.
     private static async Task<string> LockWaitOfAsync(int session)
     {
         await using var connection = await SqlServerTestDatabase.OpenAsync();

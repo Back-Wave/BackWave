@@ -6,28 +6,21 @@ using Microsoft.Data.SqlClient;
 
 namespace BackWave.SqlServer;
 
-// Every write of a budget locks the budget rows it touches one statement per row, in ascending ordinal key order,
-// and then the reservation row: a statement that locks a set of rows locks them in no defined order. A budget key is
-// visible ASCII in a varchar BIN2 column, so the ordinal sort in C# is the order of the database. The dispatch
-// transaction holds the slot's job row in a shared lock while it waits for the budget rows. A shared lock lets an
-// UPDLOCK through, but SQL Server queues a new request behind a waiting one, so a lease write queued on that row
-// makes every later lock request on it wait too. So a holder of a budget row must not lock a job row after it: the
-// reclaim reads the attempt without a lock, which is safe because a dead attempt never becomes live again, and a
-// budget set locks the parents of its job, which its enqueue locks again, before the budget row.
+// A budget key is visible ASCII in a varchar BIN2 column, so the ordinal sort in C# is the order of the database. A
+// shared lock lets an UPDLOCK through, but SQL Server queues a new request behind a waiting one, so a lease write
+// queued on a job row makes every later lock request on it wait too.
 public sealed partial class SqlServerJobStore : IBudgetStore
 {
-    // The segment's workflows row, under a shared lock held to the commit: the dispatch transactions of a segment
-    // share it, and the sweep's XLOCK skips the segment while one is open. A reservation whose job has no workflow
-    // names no row and locks nothing. HOLDLOCK would lock the key range of an absent row, and a caller that holds a
-    // budget row and then creates a workflow in that range would deadlock with this reserve.
+    // HOLDLOCK would lock the key range of an absent row, and a caller that holds a budget row and then creates a
+    // workflow in that range would deadlock with this reserve.
     private const string LockSegment =
         """
         DECLARE @bw_segment int;
         SELECT @bw_segment = 1 FROM backwave.workflows WITH (REPEATABLEREAD, ROWLOCK) WHERE workflow_id = @workflowId;
         """;
 
-    // Locks the budget rows that @keys, a JSON array of keys that the caller sorts ordinally, names, one statement
-    // per row in the order of the array. A key with no row locks nothing.
+    // A statement that locks a set of rows locks them in no defined order, so each row is locked by a statement of
+    // its own.
     private const string LockBudgetRows =
         """
         DECLARE @bw_keys TABLE (ordinal int PRIMARY KEY, budget_key varchar(512) COLLATE Latin1_General_100_BIN2 NOT NULL);
@@ -41,7 +34,6 @@ public sealed partial class SqlServerJobStore : IBudgetStore
         END;
         """;
 
-    // The sums of bigint values are computed in decimal(38, 0) and clamped to the largest bigint.
     private const string LargestBigint = "9223372036854775807";
 
     private enum ReservationState
@@ -59,11 +51,11 @@ public sealed partial class SqlServerJobStore : IBudgetStore
         Reclaim,
     }
 
-    // A budget with what its Reserved lines hold. Under the budget rows' locks the reserve reads the lines with
-    // READCOMMITTEDLOCK: in a SNAPSHOT transaction a plain read would miss the lines of a reserve that committed after
-    // the snapshot, while the UPDLOCK of a budget row that only those lines changed does not fail. Every table is
-    // read by a seek: OPENJSON carries no cardinality, and left to itself the optimizer scans the reservations, so a
-    // locking read would wait for the uncommitted reservation of a reserve on any other budget.
+    // Under the budget rows' locks the reserve reads the lines with READCOMMITTEDLOCK: in a SNAPSHOT transaction a
+    // plain read would miss the lines of a reserve that committed after the snapshot, while the UPDLOCK of a budget
+    // row that only those lines changed does not fail. Every table is read by a seek: OPENJSON carries no
+    // cardinality, and left to itself the optimizer scans the reservations, so a locking read would wait for the
+    // uncommitted reservation of a reserve on any other budget.
     private static string BudgetRows(bool locking) =>
         $"""
         SELECT b.budget_key, b.mode, b.unit, b.limit_value, b.consumed, b.workflow_id,
@@ -98,14 +90,6 @@ public sealed partial class SqlServerJobStore : IBudgetStore
             cancellationToken).ConfigureAwait(false);
     }
 
-    // The dispatch decision transaction. It locks, each to the commit: the control epoch row in a shared lock when it
-    // funds a decision, the segment's workflows row in a shared lock, the slot's job row in a shared lock with the
-    // attempt-live read under it, and then each budget row with UPDLOCK in ascending ordinal key order. The epoch
-    // comes first: a lift holds the epoch row and waits for its control row, and a cancel mark while the control is
-    // active holds the control row and waits for the workflows row, so a reserve that asked for the epoch while it
-    // held the workflows row would close a cycle with them. The sums and the reservation's existence are read in new
-    // statements after the locks, so they count every line that committed before them, and no line of these budgets
-    // is added or closed until this transaction ends. Then the decision takes its approval row and writes its record.
     private async ValueTask<BudgetReserveResult> ReserveCoreAsync(
         SqlConnection connection, SqlTransaction transaction, BudgetReservation reservation, DateTimeOffset now,
         CancellationToken cancellationToken)
@@ -133,9 +117,8 @@ public sealed partial class SqlServerJobStore : IBudgetStore
             : new BudgetReserveResult.AlreadyReserved();
     }
 
-    // Takes each budget row of the reservation's lines, one statement per row. A line that may create its budget
-    // inserts it when it is absent; an insert of the key by another transaction fails this one with 2627, and the
-    // next pass locks the row that won.
+    // An insert of a budget key by another transaction fails this one with 2627, and the next pass locks the row that
+    // won.
     private async ValueTask<bool> LockReserveBudgetsAsync(
         SqlConnection connection, SqlTransaction transaction, BudgetReservation reservation, CancellationToken cancellationToken)
     {
@@ -181,7 +164,6 @@ public sealed partial class SqlServerJobStore : IBudgetStore
                 SELECT 1 FROM backwave.agent_budget_reservations WITH (READCOMMITTED) WHERE reservation_id = @reservationId) THEN 1 ELSE 0 END;
             """,
             connection, transaction);
-        // A line whose terms name another run's budget never creates it: that run has no budget.
         command.Parameters.Add("terms", SqlDbType.NVarChar, -1).Value = JsonSerializer.Serialize(lines.Select(l => new
         {
             Key = l.BudgetKey,
@@ -202,10 +184,6 @@ public sealed partial class SqlServerJobStore : IBudgetStore
         }
     }
 
-    // The first result that applies, in the order the contract checks them, over the budgets as locked, with the keys
-    // the reservation draws on when it fits. Every line that may create its budget has its row by now, so a key with
-    // no row is another workflow's budget that is absent, and its line is skipped. A line whose budget counts another
-    // unit throws, at its place in key order.
     private static (BudgetReserveResult Result, string[] Drawn) Reserving(
         BudgetReservation reservation, bool live, bool exists, GovernanceWriteResult? decided, IReadOnlyDictionary<string, BudgetRow> budgets)
     {
@@ -356,10 +334,6 @@ public sealed partial class SqlServerJobStore : IBudgetStore
             },
             cancellationToken);
 
-    // Locks the reservation's budget rows in ascending key order and then the reservation row, whose state the
-    // locking read takes as committed last, so a settle, a release, the reclaim, and the sweep close it once whatever
-    // closed it since the caller found it. A reservation's lines never change, so a plain read finds its keys. Every
-    // charge is computed in decimal and clamped to the largest bigint.
     private async ValueTask<BudgetCloseResult> CloseCoreAsync(
         SqlConnection connection, SqlTransaction transaction, Guid reservationId, ReservationClose close, long? actual,
         CancellationToken cancellationToken)
@@ -422,9 +396,6 @@ public sealed partial class SqlServerJobStore : IBudgetStore
         return result;
     }
 
-    // What a close does to a reservation in a state: its result and, when it closes it, the charge on each of its
-    // budgets and the state it moves to. A settle charges the actual, or the bound when it reported none, less the
-    // bound when a reclaim charged that already.
     private static (BudgetCloseResult Result, long Charge, ReservationState To) Closing(
         ReservationClose close, long? actual, ReservationState? from, long? bound)
     {
@@ -454,11 +425,6 @@ public sealed partial class SqlServerJobStore : IBudgetStore
             .ConfigureAwait(false);
     }
 
-    // A run-scoped budget takes the inbox row of its workflow's run first and lands on the run's current segment,
-    // read under that lock, so a continuation either moves it or commits before it. It holds the segment's workflows
-    // row in a shared lock to the commit, as a reserve does, so the sweep cannot delete the segment under it. The
-    // parents of the job that comes with the set are locked next, as the enqueue locks them. The budget row is
-    // inserted, or locked when it is there, and its terms are read by the locking read.
     private async ValueTask<(BudgetSetResult Result, bool Keep)> SetBudgetCoreAsync(
         SqlConnection connection, SqlTransaction transaction, NewBudget budget, IReadOnlyList<Guid> parents,
         CancellationToken cancellationToken)
@@ -557,9 +523,6 @@ public sealed partial class SqlServerJobStore : IBudgetStore
             : existing == terms ? BudgetSetResult.Unchanged
             : BudgetSetResult.Changed;
 
-    // A run's own budgets, one statement per row in ascending ordinal key order, each created with consumed 0. A
-    // key that is there already keeps its spend, and takes these terms when it is this run's budget in the same
-    // unit, as a set would change it. A budget of another run or unit is left as it is.
     private async ValueTask CreateRunBudgetsAsync(
         SqlConnection connection, SqlTransaction transaction, Guid workflowId, NewBudget[] owned, CancellationToken cancellationToken)
     {
@@ -612,8 +575,7 @@ public sealed partial class SqlServerJobStore : IBudgetStore
         return await ReadBudgetsAsync(connection, null, keys, locking: false, cancellationToken).ConfigureAwait(false);
     }
 
-    // The budgets with these keys, in ascending ordinal key order, read by one statement, so they come from one
-    // snapshot however many keys there are.
+    // Read by one statement, so the budgets come from one snapshot however many keys there are.
     private async ValueTask<List<BudgetRow>> ReadBudgetsAsync(
         SqlConnection connection, SqlTransaction? transaction, IReadOnlyList<string> keys, bool locking,
         CancellationToken cancellationToken)
@@ -639,9 +601,6 @@ public sealed partial class SqlServerJobStore : IBudgetStore
         return rows;
     }
 
-    // The ids with no workflows row and no job that still own a run budget or a closed reservation: segments an older
-    // node deleted, and jobs outside any workflow that are gone. Such an id with only Reserved reservations waits for
-    // the reclaim, which closes them.
     private async ValueTask<List<Guid>> FindOrphanedBudgetOwnersAsync(
         SqlConnection connection, SqlTransaction transaction, CancellationToken cancellationToken)
     {
@@ -669,13 +628,6 @@ public sealed partial class SqlServerJobStore : IBudgetStore
         return orphaned;
     }
 
-    // The sweep's part of the segments it locked and found empty, and of the orphaned ids, before the workflows rows
-    // go. It locks, in ascending key order, their run-scoped budget rows and the budget rows of their Reserved
-    // reservations, then their reservation rows, and charges each reservation still Reserved at its bound, as the
-    // reclaim does, so a shared budget keeps what a dead attempt may have spent. Then it deletes the run-scoped budget
-    // rows, the lines, and the reservations, in the order of a settle, since a cascade would take the lines before
-    // the budget rows. Every key of every segment is locked before any reservation row, so a batch of several slices
-    // keeps the one key order.
     private async Task PurgeSegmentBudgetsAsync(
         SqlConnection connection, SqlTransaction transaction, IReadOnlyList<Guid> segments, CancellationToken cancellationToken)
     {

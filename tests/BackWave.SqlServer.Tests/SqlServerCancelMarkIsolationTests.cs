@@ -5,9 +5,8 @@ using Microsoft.Data.SqlClient;
 namespace BackWave.SqlServer.Tests;
 
 /// <summary>
-/// An op that a cancel mark refuses sees every mark that committed before it read the mark, whatever the isolation
-/// level of the transaction it runs in. An append, a hold's successor, and a continuation read the mark with a locking
-/// read, which reads the latest committed row also in a SNAPSHOT transaction whose snapshot is older than the mark.
+/// An append, a hold's successor, and a continuation read the mark with a locking read, which reads the latest
+/// committed row also in a SNAPSHOT transaction whose snapshot is older than the mark.
 /// </summary>
 [Collection("sqlserver")]
 public sealed class SqlServerCancelMarkIsolationTests

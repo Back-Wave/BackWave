@@ -3,10 +3,6 @@ using BackWave.Storage;
 
 namespace BackWave.SqlServer.Tests;
 
-/// <summary>
-/// A run on SQL Server that waits for a signal: the signal wakes it once, a repeat of its dedupe key changes nothing,
-/// and a signal to the ended run is turned away.
-/// </summary>
 [Collection("sqlserver")]
 public sealed class SqlServerAgentSignalTests
 {

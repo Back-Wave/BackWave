@@ -4,11 +4,6 @@ using BackWave.Storage;
 
 namespace BackWave.SqlServer.Tests;
 
-/// <summary>
-/// An agent run on SQL Server, which a deterministic pump drives at instants the test picks. A delay that a Drain
-/// wakes while a Disable holds the run keeps its due time when the Drain ends first, and the run ends drained
-/// when the Disable ends first.
-/// </summary>
 [Collection("sqlserver")]
 public sealed class SqlServerAgentDelayTests
 {
@@ -72,10 +67,6 @@ public sealed class SqlServerAgentDelayTests
         Assert.Equal(["Sleep", "Wake"], host.Log.Nodes);
     }
 
-    /// <summary>
-    /// A run that waits on its delay, with a run Disable and a run Drain applied in the order
-    /// <paramref name="disableFirst"/> names, after the Drain's sweep woke the delay into the Disable's hold.
-    /// </summary>
     private static async Task<(Guid RunId, AgentWait Delay, AgentControl Disable, AgentControl Drain)> DelayWokenUnderADisableAsync(
         SqlServerAgentHost host, bool disableFirst)
     {

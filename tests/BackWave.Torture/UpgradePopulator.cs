@@ -178,7 +178,6 @@ internal sealed class UpgradePopulator(IUpgradeStore store, KeySpace keys)
                 ["fixture-observer", 2L, deadLettered, 2L, 5, 4, 3, now.AddMinutes(-1)], cancellationToken);
         }
 
-        // --- Pump status ----------------------------------------------------------------------------
         if (Has(priorVersion, FixtureFeature.PumpStatus))
         {
             await store.ExecuteAsync(

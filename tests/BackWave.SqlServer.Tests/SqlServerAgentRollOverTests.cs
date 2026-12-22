@@ -4,12 +4,6 @@ using BackWave.Storage;
 
 namespace BackWave.SqlServer.Tests;
 
-/// <summary>
-/// An agent run on SQL Server that rolls over into new segments: a run whose roll-over slot was killed after its
-/// continue reads its current state, a Cancel lifted after it marked only the segment the run left lets the run go
-/// on, an execution control on the node before a roll-over reaches the new segment's root, and a signal a killed
-/// attempt claimed reaches the node after the roll-over.
-/// </summary>
 [Collection("sqlserver")]
 public sealed class SqlServerAgentRollOverTests
 {

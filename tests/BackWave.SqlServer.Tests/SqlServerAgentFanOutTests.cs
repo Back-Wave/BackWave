@@ -3,12 +3,6 @@ using BackWave.Storage;
 
 namespace BackWave.SqlServer.Tests;
 
-/// <summary>
-/// A fan-out on SQL Server: an Execution Cancel of the pending join ends the run cancelled, runs no branch, and
-/// leaves no slot live, with or without a branch that a Disable holds, and also when the run listed the join before a
-/// Disable reached the slot that appends it. An Execution Drain of a branch runs every branch and ends the run drained
-/// at the join.
-/// </summary>
 [Collection("sqlserver")]
 public sealed class SqlServerAgentFanOutTests
 {

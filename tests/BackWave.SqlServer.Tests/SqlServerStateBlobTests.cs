@@ -3,10 +3,6 @@ using Microsoft.Data.SqlClient;
 
 namespace BackWave.SqlServer.Tests;
 
-/// <summary>
-/// The parts of the SQL Server state blobs that the Conformance Suite cannot see: a put waits for an open delete
-/// of its workflow, and a refused put leaves the caller's transaction usable.
-/// </summary>
 [Collection("sqlserver")]
 public sealed class SqlServerStateBlobTests
 {
@@ -17,7 +13,7 @@ public sealed class SqlServerStateBlobTests
     private static byte[] Address(byte seed) => Enumerable.Repeat(seed, StateBlobAddress.Length).ToArray();
 
     // The foreign key check of the insert waits for the delete of the workflow row and fails once the delete
-    // commits, which the retention sweep relies on: a put never leaves a blob under a purged workflow.
+    // commits.
     [Fact]
     public async Task APutIntoAWorkflowThatAnOpenDeleteRemoves_WaitsAndFindsNoWorkflow()
     {

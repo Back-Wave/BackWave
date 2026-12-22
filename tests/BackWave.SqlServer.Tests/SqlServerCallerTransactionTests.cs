@@ -6,8 +6,7 @@ using Microsoft.Data.SqlClient;
 namespace BackWave.SqlServer.Tests;
 
 /// <summary>
-/// A write in a caller's transaction that fails partway or keeps nothing leaves none of its statements behind. With
-/// XACT_ABORT off, SQL Server rolls back only the statement that failed, so a caller that catches the error and
+/// With XACT_ABORT off, SQL Server rolls back only the statement that failed, so a caller that catches the error and
 /// commits would otherwise keep the write's earlier statements.
 /// </summary>
 [Collection("sqlserver")]
@@ -53,7 +52,6 @@ public sealed class SqlServerCallerTransactionTests
         }
 
         var after = await RowsAsync();
-        // An inbox write takes its run's inbox row before its savepoint, so the caller's transaction keeps the take.
         Assert.Equal(InboxWrites.Contains(write) ? 1 : 0, InboxRows(after).Except(InboxRows(before)).Count());
         var (kept, keptBefore) = (after.Except(InboxRows(after)).ToList(), before.Except(InboxRows(before)).ToList());
         var callersRow = Assert.Single(kept.Except(keptBefore));
@@ -97,8 +95,6 @@ public sealed class SqlServerCallerTransactionTests
         Assert.DoesNotContain(after, row => row.Contains(first.JobId.ToString("D"), StringComparison.Ordinal));
     }
 
-    // The caller's connection closes partway, so the rollback to the savepoint fails too. The caller sees the fault
-    // that stopped the write, not the rollback's.
     // The rival's uncommitted member passes the insert's NOT EXISTS guard, so the member insert waits on its key and
     // fails with 2627 once the rival commits. Under XACT_ABORT ON that error ends the caller's whole transaction.
     [Fact]
@@ -185,7 +181,7 @@ public sealed class SqlServerCallerTransactionTests
     }
 
     // Another session kills the caller's session partway. The server rolls back the whole transaction, so the
-    // rollback to the savepoint fails too. The caller sees the write's own fault, and none of the write stays.
+    // rollback to the savepoint fails too.
     [Theory]
     [InlineData("enqueue")]
     [InlineData("signal-post")]

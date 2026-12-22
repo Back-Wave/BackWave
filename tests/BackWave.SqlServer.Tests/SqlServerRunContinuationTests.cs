@@ -3,20 +3,12 @@ using Microsoft.Data.SqlClient;
 
 namespace BackWave.SqlServer.Tests;
 
-/// <summary>
-/// The SQL Server run continuation beyond the Conformance clauses: every op of a run waits on one lock in every segment
-/// of the run, its inbox row. So a decision in a later segment waits for an open post to the run, a continuation
-/// waits for an open post or run-scoped budget set and moves its signal or budget, a run-scoped budget set that
-/// names the old segment waits for an open continuation and lands on the new one, and the retention sweep skips a
-/// segment of a run under an open post without waiting. Each test uses its own queue.
-/// </summary>
 [Collection("sqlserver")]
 public sealed class SqlServerRunContinuationTests
 {
     private const string WaitKey = "approve";
     private static readonly DateTimeOffset T0 = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
 
-    // Longer than any call here takes when it does not wait on a lock. The server may run under emulation.
     private static readonly TimeSpan NoWait = TimeSpan.FromSeconds(60);
 
     [Fact]
@@ -76,8 +68,6 @@ public sealed class SqlServerRunContinuationTests
         Assert.Empty(await store.ListSignalsAsync(run.RunId));
     }
 
-    // The set takes the run's inbox row before it reads the run's current segment, so it reads the segment after
-    // the continuation commits.
     [Fact]
     public async Task ARunBudgetSetOnTheOldSegment_WaitsForAnOpenContinuation_AndLandsOnTheNewSegment()
     {
@@ -97,8 +87,6 @@ public sealed class SqlServerRunContinuationTests
         Assert.Equal(segment, Assert.Single(await store.GetBudgetsAsync([budget.BudgetKey])).WorkflowId);
     }
 
-    // A post that names the old segment takes the run's inbox row before it reads the run's current segment, so it
-    // waits for an open continuation and then lands in the new segment.
     [Fact]
     public async Task APostToTheOldSegment_WaitsForAnOpenContinuation_AndLandsInTheNewSegment()
     {
@@ -119,9 +107,6 @@ public sealed class SqlServerRunContinuationTests
         Assert.Empty(await store.ListSignalsAsync(run.RunId));
     }
 
-    // The continuation reads the old segment's cancel marker under a shared lock, so it waits for an open cancel mark
-    // and is then refused, and the cancelled run gets no new segment with work to run. The mark is the store's own
-    // statement, held open in a transaction.
     [Fact]
     public async Task AContinuation_WaitsForAnOpenCancelMarkOfItsSegment_AndIsRefused_SoNoNewSegmentRuns()
     {
@@ -147,8 +132,6 @@ public sealed class SqlServerRunContinuationTests
         Assert.Empty(await store.ClaimAsync(new ClaimRequest("w1", [run.Queue], 1, TimeSpan.FromMinutes(5), T0)));
     }
 
-    // A continuation moves its run's budget rows by a seek in the workflow index, so it locks no other budget row and
-    // does not wait for an open reserve on another budget.
     [Fact]
     public async Task AContinuation_DoesNotWaitForAnOpenReserveOnAnotherBudget()
     {

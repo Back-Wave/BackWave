@@ -147,9 +147,8 @@ public sealed partial class SqlServerJobStore(SqlServerStoreOptions options) : I
         return bounds;
     }
 
-    // The governance text columns that a query compares are nvarchar(450), so a record's capability, a control's
-    // scope, a hold's scope, and an exporter id fit them only up to that bound. A sized bind would clip a longer
-    // one, so a wider bound is rejected when the store is created, as the tag bounds are.
+    // A sized bind would clip a record's capability, a control's scope, a hold's scope, or an exporter id longer than
+    // this, so a wider bound is rejected when the store is created, as the tag bounds are.
     private const int GovernanceTextColumnLength = 450;
 
     private static StoreBounds RejectGovernanceTextWiderThanColumn(StoreBounds bounds)
@@ -205,7 +204,6 @@ public sealed partial class SqlServerJobStore(SqlServerStoreOptions options) : I
             ? (connection, sqlTransaction)
             : throw new ArgumentException("The SQL Server adapter enlists in SqlTransaction instances only.", nameof(transaction));
 
-    // lockFirst runs before the write and holds its locks to the commit.
     private async ValueTask<T> InWriteTransactionAsync<T>(
         DbTransaction? transaction, string savepoint,
         Func<SqlConnection, SqlTransaction, ValueTask<(T Result, bool Keep)>> write, CancellationToken cancellationToken,
@@ -384,8 +382,8 @@ public sealed partial class SqlServerJobStore(SqlServerStoreOptions options) : I
             .ConfigureAwait(false);
     }
 
-    // The bound a job breaks, or null. A tag is rejected here, ahead of the sized nvarchar bind in InsertTagsAsync,
-    // which would otherwise clip an over-long tag to the column width without an error.
+    // A tag is rejected here, ahead of the sized nvarchar bind in InsertTagsAsync, which would otherwise clip an
+    // over-long tag to the column width without an error.
     private EnqueueResult? BoundsRejection(NewJob job)
     {
         if (job.Payload.Length > options.Bounds.MaxPayloadBytes)
@@ -3515,24 +3513,12 @@ public sealed partial class SqlServerJobStore(SqlServerStoreOptions options) : I
     // workflow for the whole batch. Each sweep takes at most MaxPurgeBatch rows, and later sweeps take
     // the rest of a backlog. A replay opens a new transaction and picks its candidates again.
     //
-    // An agent run's inbox row comes first, as in every inbox op. The sweep takes, UPDLOCK and READPAST,
-    // the inbox rows of the runs that have an empty workflow or no workflow at all, and then XLOCKs only
-    // a workflows row whose run's inbox row it took or whose run has no inbox row. A post holds its run's
-    // inbox row and nothing on the workflows row, so this is what keeps the sweep from deleting a segment
-    // under an open post and waiting on the post's signal insert, which deadlocks once the post's
-    // transaction appends to the segment. A run's first take inserts its inbox row in the post's own
-    // transaction, so the test for a run with no inbox row reads agent_inboxes WITH (READUNCOMMITTED): a
-    // row that an open inbox op inserted keeps the segment too. The check after the locks repeats that
-    // test, so a row inserted after the candidates were read keeps the segment as well, and once the
-    // sweep holds the segment a post's signal insert waits for it. A run's taken dedupe keys go with the
-    // last workflow that holds its $run row or one of its signals, and the inbox rows the sweep took
-    // whose run has no workflow left go last. The cascade of a workflows row delete takes key-range
-    // locks, so it also locks the next key past the segment's child rows and waits for another run's
-    // uncommitted row there. When that wait closes a deadlock cycle with a session at the default
-    // deadlock priority, the sweep's LOW priority makes it the victim, and it replays.
+    // A run's first take inserts its inbox row in the post's own transaction, so the test for a run with no inbox
+    // row reads agent_inboxes WITH (READUNCOMMITTED): a row that an open inbox op inserted keeps the segment too.
     //
-    // Before the workflows rows go, the sweep charges and deletes the run budgets and reservations of the
-    // segments it holds, and of the ids that an older node or a purged job left without a workflows row.
+    // The cascade of a workflows row delete takes key-range locks, so it also locks the next key past the segment's
+    // child rows and waits for another run's uncommitted row there. When that wait closes a deadlock cycle with a
+    // session at the default deadlock priority, the sweep's LOW priority makes it the victim, and it replays.
     private async Task PruneEmptyWorkflowsAsync(SqlConnection connection, CancellationToken cancellationToken)
         => await RetryOnDeadlockAsync(
             async () =>
@@ -3555,14 +3541,12 @@ public sealed partial class SqlServerJobStore(SqlServerStoreOptions options) : I
             },
             cancellationToken).ConfigureAwait(false);
 
-    // A run whose inbox row the sweep took, or that has none, not even one an open inbox op inserted.
     private const string TakenOrNoInbox =
         "e.run_id IN (SELECT run_id FROM @inboxes) " +
         "OR NOT EXISTS (SELECT 1 FROM backwave.agent_inboxes i WITH (READUNCOMMITTED) WHERE i.run_id = e.run_id)";
 
-    // The sweep's locks in the order of a run: the inbox rows, then the workflows rows. It returns the inbox rows it
-    // took and the workflows rows that pass the check after the locks, a new statement, whose read sees every append
-    // and every inbox row committed before it.
+    // The check after the locks is a new statement, whose read sees every append and every inbox row committed
+    // before it.
     private async ValueTask<(List<Guid> Inboxes, List<Guid> Empty)> LockEmptyWorkflowsAsync(
         SqlConnection connection, SqlTransaction transaction, CancellationToken cancellationToken)
     {
@@ -3617,10 +3601,6 @@ public sealed partial class SqlServerJobStore(SqlServerStoreOptions options) : I
         return (inboxes, empty);
     }
 
-    // Each slice deletes the taken keys of the runs whose last workflow it holds, checked against the rows of every
-    // other workflow before the workflows rows go, and then the workflows rows, whose delete cascades to their
-    // signals, holds, timeouts, blobs, and index rows. Then go the inbox rows the sweep took whose run has no
-    // workflow and no index row left, with the taken keys such a run still has.
     private async ValueTask DeleteEmptyWorkflowsAsync(
         SqlConnection connection, SqlTransaction transaction, List<Guid> inboxes, List<Guid> empty,
         CancellationToken cancellationToken)
@@ -4061,9 +4041,6 @@ public sealed partial class SqlServerJobStore(SqlServerStoreOptions options) : I
         }
     }
 
-    // A commit horizon: the log it covers and that log's position column, its one row, the application lock
-    // resources a writer of the log registers on (one per epoch, with the epoch as the suffix), and the prefix
-    // that registers a writer. Every insert batch of the log starts with Register, which the guard test checks.
     internal sealed record CommitHorizonLog(string Log, string Position, string Row, string Resource, string Register)
     {
         // Under RCSI each statement reads its own snapshot, so P is fixed before a probe runs. APPLOCK_TEST
@@ -4094,8 +4071,7 @@ public sealed partial class SqlServerJobStore(SqlServerStoreOptions options) : I
     internal static readonly CommitHorizonLog ObserverLogHorizon = new(
         "backwave.job_transitions", "position", "observer_log_horizon", "backwave.observer_log", RegisterTransitionWriter);
 
-    // Every log a commit horizon covers. A property, so it never reads a horizon that another part of the class
-    // has not initialized yet.
+    // A property, so it never reads a horizon that another part of the class has not initialized yet.
     internal static CommitHorizonLog[] CommitHorizonLogs => [ObserverLogHorizon, AuditHorizon];
 
     private async Task<long?> AdvanceCommitHorizonAsync(

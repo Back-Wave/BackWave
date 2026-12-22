@@ -3,11 +3,6 @@ using Microsoft.Data.SqlClient;
 
 namespace BackWave.SqlServer.Tests;
 
-/// <summary>
-/// The parts of the SQL Server run index that the Conformance Suite cannot see: the run_id a $run row carries, the
-/// savepoint that takes a caller's transaction back when a run start is rejected after its first insert, and the
-/// refusal of a run's budgets by a store that keeps none.
-/// </summary>
 [Collection("sqlserver")]
 public sealed class SqlServerRunIndexTests
 {
@@ -43,8 +38,7 @@ public sealed class SqlServerRunIndexTests
     }
 
     // A member another transaction inserts first passes the start's unlocked existence check, so the start writes
-    // the workflow row before the member insert waits on the primary key and fails it. The caller's transaction then
-    // goes on with its own earlier write and nothing of the start.
+    // the workflow row before the member insert waits on the primary key and fails it.
     [Fact]
     public async Task AStartRejectedAfterItsFirstInsert_LeavesNothingInTheCallersTransaction()
     {
@@ -75,8 +69,7 @@ public sealed class SqlServerRunIndexTests
         Assert.Empty(await store.FindRunsAsync("tenant", "rejected", null, 10));
     }
 
-    // The index compares ordinal: tenant=acme and tenant='acme ' are two attributes, which one run can hold both of,
-    // though SQL Server pads trailing spaces in every string comparison.
+    // SQL Server pads trailing spaces in every string comparison.
     [Fact]
     public async Task AttributesThatDifferOnlyByATrailingSpace_AreTwoAttributes()
     {

@@ -10,7 +10,6 @@ using Microsoft.Extensions.DependencyInjection;
 
 namespace BackWave.SqlServer.Tests;
 
-/// <summary>Agents on a fresh SQL Server store, run by one deterministic pump on a clock that moves only when the test moves it.</summary>
 internal sealed class SqlServerAgentHost : TimeProvider
 {
     public static readonly DateTimeOffset T0 = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
@@ -87,7 +86,6 @@ internal sealed class SqlServerAgentHost : TimeProvider
 
     public override DateTimeOffset GetUtcNow() => Now;
 
-    /// <summary>Runs what is due now, then moves the clock one second at a time for <paramref name="duration"/>, running what is due at each.</summary>
     public async Task AdvanceAsync(TimeSpan duration)
     {
         var target = Now + duration;
@@ -99,21 +97,18 @@ internal sealed class SqlServerAgentHost : TimeProvider
         }
     }
 
-    /// <summary>Moves the clock to <paramref name="at"/> at once and runs what is due then.</summary>
     public async Task AdvanceToAsync(DateTimeOffset at)
     {
         Now = at;
         await RunDueAsync();
     }
 
-    /// <summary>Claims one job due at <see cref="Now"/> as another worker, runs its handler, and reports its success with its output.</summary>
     public async Task RunOneAsync()
     {
         var (job, output) = await RunOneWithoutOutcomeAsync();
         await _store.ReportOutcomeAsync(job.JobId, "sqlserver-agents-step", job.Attempt, new JobOutcome.Success(), Now, output: output);
     }
 
-    /// <summary>Claims one job due at <see cref="Now"/> as another worker and runs its handler, but reports nothing, as a worker killed after the handler would.</summary>
     public async Task<(JobRecord Job, ReadOnlyMemory<byte>? Output)> RunOneWithoutOutcomeAsync()
     {
         var job = Assert.Single(await _store.ClaimAsync(
@@ -138,7 +133,6 @@ internal sealed class SqlServerAgentHost : TimeProvider
         return (job, context.BufferedOutput);
     }
 
-    /// <summary>Runs what is due at <see cref="Now"/>, and waits for each handler's store calls, so the clock never moves under one.</summary>
     private async Task RunDueAsync()
     {
         await _pump.PumpAsync(Now);
@@ -163,7 +157,6 @@ public sealed record SqlServerRefundReceipt(string RefundId);
 [AgentSignal("sqlserver-nudge")]
 public sealed partial record SqlServerNudge(string Word);
 
-/// <summary>The nodes the agents ran, in order.</summary>
 public sealed class NapLog
 {
     private readonly List<string> _nodes = [];
@@ -188,7 +181,6 @@ public sealed class NapLog
     }
 }
 
-/// <summary>The refunds the handler did.</summary>
 public sealed class RefundLedger
 {
     private int _count;
@@ -198,7 +190,6 @@ public sealed class RefundLedger
     public void Refunded() => Interlocked.Increment(ref _count);
 }
 
-/// <summary>Waits thirty days, then wakes and completes.</summary>
 [Agent("sqlserver-sleeper")]
 public partial class SqlServerSleeperAgent(NapLog log)
 {
@@ -219,7 +210,6 @@ public partial class SqlServerSleeperAgent(NapLog log)
     }
 }
 
-/// <summary>Searches two sources in parallel and joins what each branch found.</summary>
 [Agent("sqlserver-survey")]
 public partial class SqlServerSurveyAgent(NapLog log)
 {
@@ -244,7 +234,6 @@ public partial class SqlServerSurveyAgent(NapLog log)
     }
 }
 
-/// <summary>Waits for a nudge, then completes with its word.</summary>
 [Agent("sqlserver-waiter")]
 public partial class SqlServerWaiterAgent(NapLog log)
 {
@@ -258,7 +247,6 @@ public partial class SqlServerWaiterAgent(NapLog log)
     }
 }
 
-/// <summary>Counts up to its limit, one node a step, so a small segment limit rolls it over.</summary>
 [Agent("sqlserver-counter")]
 public partial class SqlServerCounterAgent(NapLog log)
 {
@@ -270,7 +258,6 @@ public partial class SqlServerCounterAgent(NapLog log)
     }
 }
 
-/// <summary>Waits for nudges until it has the number it wants, one node a nudge.</summary>
 [Agent("sqlserver-collector")]
 public partial class SqlServerCollectorAgent(NapLog log)
 {
@@ -298,7 +285,6 @@ public sealed class SqlServerRefundHandler(RefundLedger ledger) : IEffectHandler
     }
 }
 
-/// <summary>Proposes a refund that needs an approval, then records how it ended.</summary>
 [Agent("sqlserver-refunder", Requires = ["payments.refund"])]
 public partial class SqlServerRefundAgent
 {

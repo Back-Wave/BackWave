@@ -4,13 +4,6 @@ using Microsoft.Data.SqlClient;
 
 namespace BackWave.SqlServer.Tests;
 
-/// <summary>
-/// The SQL Server agent controls beyond the Conformance clauses. A wake, a mark, or a cancel while active reads the
-/// control row with the active filter under a shared lock held to its commit, and a lift updates the row. So a lift in
-/// flight makes the check wait and then find the control lifted, and a lift that comes later waits for the write that
-/// passed the check. The races below fail without the lock. A cancel sweep of an agent run that pauses across a lift
-/// cancels nothing after it, and a sweep that failed after its mark still ends the run cancelled on its retry.
-/// </summary>
 [Collection("sqlserver")]
 public sealed class SqlServerAgentControlsTests
 {
@@ -51,8 +44,6 @@ public sealed class SqlServerAgentControlsTests
         Assert.Equal(1, await store.ReadControlEpochAsync());
     }
 
-    // The job of a control write takes the store's enqueue bounds, so a tag longer than its column is refused, not
-    // cut down to the column by the sized bind.
     [Fact]
     public async Task AControlsJobWithATagLongerThanItsColumn_IsRefused_AndNothingIsWritten()
     {
@@ -116,8 +107,6 @@ public sealed class SqlServerAgentControlsTests
             await store.EnqueueWorkflowAsync(new WorkflowDefinition { WorkflowId = workflowId, Members = [Job("default")], IsAppend = true }, T0.AddSeconds(3)));
     }
 
-    // A mark is never undone, so a workflow marked before the lift reads as Cancelled from a mark that waited for
-    // the lift, and a workflow the control had not reached reads as ControlEnded and is left unmarked.
     [Fact]
     public async Task AMarkThatMeetsALiftInFlight_IsCancelledOnlyForAWorkflowMarkedBeforeIt()
     {
@@ -149,10 +138,6 @@ public sealed class SqlServerAgentControlsTests
             await store.EnqueueWorkflowAsync(new WorkflowDefinition { WorkflowId = unmarked, Members = [Job("default")], IsAppend = true }, T0.AddSeconds(4)));
     }
 
-    // The mark holds its control row from the check to its commit, so a lift that starts after the check waits for
-    // the mark and takes effect after it. The test holds the workflow row, so the mark waits between its check and
-    // its write. A second mark that comes after the lift queues behind the lift's request, holds nothing while it
-    // waits, and then finds the control lifted, so the three never wait for each other in a cycle.
     [Fact]
     public async Task AMarkWhileActive_HoldsItsControl_SoALiftWaitsForTheMarkToCommit()
     {
@@ -254,9 +239,8 @@ public sealed class SqlServerAgentControlsTests
         Assert.Equal(AgentRunStatus.Cancelled, (await host.Agents.GetRunAsync(runId))!.Status);
     }
 
-    // A constraint that refuses, with 547, any update that moves job jobId to a terminal state, as a database that
-    // stops answering would. SQL Server checks a constraint only on an update of a column it names, so it names state.
-    // NOCHECK leaves the row in place. The trigger Postgres and Oracle use would refuse every OUTPUT update of jobs.
+    // SQL Server checks a constraint only on an update of a column it names, so it names state. NOCHECK leaves the
+    // row in place. The trigger Postgres and Oracle use would refuse every OUTPUT update of jobs.
     private static string FailUpdatesOf(Guid jobId) =>
         $"ALTER TABLE backwave.jobs WITH NOCHECK ADD CONSTRAINT bw_test_fail_updates CHECK (job_id <> '{jobId:D}' OR state IN (0, 1))";
 

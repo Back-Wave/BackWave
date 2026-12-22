@@ -538,8 +538,6 @@ public sealed class SqlServerCustomSchemaTests
         Assert.Equal(defaultSchema, await DefaultSchemaRowsAsync());
     }
 
-    // An audit write registers on its schema's own application lock resource, which the export's horizon step
-    // probes, so it holds back the export of its own schema and no other.
     [Fact]
     public async Task AnOpenAuditWrite_HoldsItsSchemasAuditResource_AndNotTheDefaultSchemas()
     {
@@ -565,9 +563,7 @@ public sealed class SqlServerCustomSchemaTests
         }
     }
 
-    // A migration under another schema creates the same objects. The index names of the jobs tables carry the schema
-    // name, which the rewrite replaces, so the names are compared with the schema name taken out; the Agents objects
-    // carry none. The names SQL Server generates for unnamed constraints differ between schemas, so they are left out.
+    // The names SQL Server generates for unnamed constraints differ between schemas, so they are left out.
     [Fact]
     public async Task EveryObject_OfTheDefaultSchema_IsCreatedInTheConfiguredSchema()
     {
@@ -632,8 +628,6 @@ public sealed class SqlServerCustomSchemaTests
         return objects;
     }
 
-    // Both schemas live in one database, so a statement that missed the schema rewrite would reach the default tables
-    // without an error. The row count and checksum of each default table show that nothing did.
     private static async Task<List<string>> DefaultSchemaRowsAsync()
     {
         await using var connection = new SqlConnection(SqlServerTestDatabase.ConnectionString);

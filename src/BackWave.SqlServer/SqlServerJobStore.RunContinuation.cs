@@ -5,11 +5,6 @@ using Microsoft.Data.SqlClient;
 
 namespace BackWave.SqlServer;
 
-// A continuation takes the run's inbox row first, as every inbox op does, so a post, a decision, a hold, and a
-// run-scoped budget set of the run wait for it or it waits for them. Then it reads the old segment's workflows row
-// in a shared lock to the commit, as an append does, so a cancel mark that commits first refuses it and a cancel mark
-// that comes later waits for its commit. Then it writes in the lock order of the run: the new segment's rows, the
-// signals, the budget rows one key per statement in ascending key order, and the continuation row last.
 public sealed partial class SqlServerJobStore : IRunContinuationStore
 {
     /// <inheritdoc/>
@@ -48,8 +43,6 @@ public sealed partial class SqlServerJobStore : IRunContinuationStore
             cancellationToken, InboxTake("@runId", "runId", continuation.RunId, cancellationToken)).ConfigureAwait(false);
     }
 
-    // The new segment is written through the Core create. The pending signals, unconsumed and not expired, and the
-    // run-scoped budget rows move to it; the other signals, the holds, and the reservations stay with the old segment.
     // The move of the budget rows seeks them in the workflow index: a scan would ask for an update lock on every
     // budget row and wait for a reserve on any other budget.
     private async ValueTask<WorkflowEnqueueResult> ContinueRunCoreAsync(
@@ -103,7 +96,6 @@ public sealed partial class SqlServerJobStore : IRunContinuationStore
             AddAddresses(copy, slice);
             await copy.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
         }
-        // The output at the address of a copied state keeps the copy.
         await PutStateBlobCoreAsync(connection, transaction, segment, continuation.OutputAddress, continuation.Output, cancellationToken)
             .ConfigureAwait(false);
         await IndexRunAsync(
@@ -142,7 +134,6 @@ public sealed partial class SqlServerJobStore : IRunContinuationStore
         return created;
     }
 
-    // Whether the old segment has the $run row with the run id, and whether it continued before.
     private async ValueTask<(bool OfRun, bool Continued)> ReadContinueFactsAsync(
         SqlConnection connection, SqlTransaction transaction, RunContinuation continuation, CancellationToken cancellationToken)
     {
@@ -160,7 +151,6 @@ public sealed partial class SqlServerJobStore : IRunContinuationStore
         return (reader.GetInt32(0) > 0, reader.GetInt32(1) > 0);
     }
 
-    // The addresses of `states` that the old segment holds, as hex.
     private async ValueTask<HashSet<string>> HeldStatesAsync(
         SqlConnection connection, SqlTransaction transaction, Guid from, byte[][] states, CancellationToken cancellationToken)
     {

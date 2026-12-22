@@ -5,13 +5,6 @@ using static BackWave.SqlServer.Tests.SqlServerSignalInboxTests;
 
 namespace BackWave.SqlServer.Tests;
 
-/// <summary>
-/// The SQL Server budgets beyond the Conformance clauses, against writers on other connections: a reserve reads what
-/// is reserved under the budget's lock, reservations on many connections keep every Hard limit without a deadlock, and
-/// the reclaim reads a reservation's state again under the locks, so a settle that closed it first is charged once.
-/// The dispatch transaction holds the control epoch, its segment row, and the slot's job row in shared locks to its
-/// commit, the epoch first, and a budget set locks its job's parents before the budget row.
-/// </summary>
 [Collection("sqlserver")]
 public sealed class SqlServerBudgetTests
 {
@@ -19,7 +12,6 @@ public sealed class SqlServerBudgetTests
     private static readonly DateTimeOffset T0 = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
     private static readonly TimeSpan Lease = TimeSpan.FromMinutes(5);
 
-    // Longer than any call here takes when it does not wait on a lock. The server may run under emulation.
     private static readonly TimeSpan NoWait = TimeSpan.FromSeconds(60);
 
     [Theory]
@@ -144,10 +136,6 @@ public sealed class SqlServerBudgetTests
         Assert.Equal(BudgetCloseResult.NotFound, await store.SettleAsync(reservation.ReservationId, 1));
     }
 
-    // An open reserve holds its segment's workflows row in a shared lock, so the sweep's XLOCK skips the segment and
-    // never reaches the budget rows the reserve holds. The slot here is a job outside the segment, so the segment
-    // drains while the reserve is open. After the commit the next sweep deletes the segment and charges the
-    // reservation at its bound, once.
     [Fact]
     public async Task TheSweep_SkipsASegmentUnderAnOpenReserve_WithoutWaiting_AndChargesItsReservationOnceAfterTheCommit()
     {
@@ -179,8 +167,6 @@ public sealed class SqlServerBudgetTests
         Assert.Equal(BudgetCloseResult.NotFound, await store.SettleAsync(reservation.ReservationId, 1));
     }
 
-    // A job outside any workflow reserves under its own id, which names no workflows row, so the sweep must not take
-    // its budgets and reservations for those of a purged segment while the job lives.
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -201,8 +187,6 @@ public sealed class SqlServerBudgetTests
         Assert.Equal(7L, Assert.Single(await store.GetBudgetsAsync([budget.BudgetKey])).Consumed);
     }
 
-    // The attempt-live read of a reserve holds to its commit, so an attempt that ends while a reserve is open ends
-    // after it, and the reclaim then charges the reservation.
     [Fact]
     public async Task AnOpenReserve_HoldsItsSlotsJobRow_SoTheSlotsOutcomeWaitsForItsCommit()
     {
@@ -223,10 +207,6 @@ public sealed class SqlServerBudgetTests
         Assert.Equal((10L, 0L), (row.Consumed, row.Reserved));
     }
 
-    // A lift holds the epoch row and waits for its control row, and a cancel mark while the control is active holds
-    // the control row and waits for the segment row. A reserve that funds a decision takes the epoch before the
-    // segment row, so it never holds the segment row while it waits for the epoch, and all three finish. The reserve
-    // pauses after its first locks, so the mark and the lift queue behind it before it goes on.
     [Fact]
     public async Task AFundedReserve_TakesTheEpochBeforeTheSegmentRow_SoAMarkAndALiftInFlightDoNotDeadlockWithIt()
     {
@@ -264,9 +244,6 @@ public sealed class SqlServerBudgetTests
         Assert.Equal((ControlCancelResult.Cancelled, ControlLiftResult.Lifted), (marked, lifted));
     }
 
-    // AFundedReserve_TakesTheEpochBeforeTheSegmentRow_SoAMarkAndALiftInFlightDoNotDeadlockWithIt can only catch an
-    // epoch lock that comes after its pause. While a lift holds the epoch, a funded reserve waits for it before it
-    // locks the segment row, so the segment row stays free.
     [Fact]
     public async Task AFundedReserve_ThatWaitsForTheEpoch_HoldsNoSegmentRow()
     {
@@ -327,8 +304,8 @@ public sealed class SqlServerBudgetTests
     }
 
     // In a SNAPSHOT transaction a budget row that another transaction commits after the snapshot is not there for the
-    // set's lock and still fails its insert. The set fails instead of trying again forever: with 3960 when SQL Server
-    // refuses the locking read of the newer row, or with the store's error when its tries run out.
+    // set's lock and still fails its insert. The set fails with 3960 when SQL Server refuses the locking read of the
+    // newer row, or with the store's error when its tries run out.
     [Fact]
     public async Task ABudgetSet_InASnapshotTransaction_FailsOnARowCommittedAfterItsSnapshot_InsteadOfSpinning()
     {
@@ -350,10 +327,6 @@ public sealed class SqlServerBudgetTests
             $"The set failed with {error?.GetType().Name ?? "nothing"}: {error?.Message}");
     }
 
-    // A reserve holds its slot's job row in a shared lock while it waits for a budget row, and a heartbeat of the slot
-    // asks for that row to write it. A budget set whose job waits on the slot locks the slot's row before the budget
-    // row. Had it taken the budget row first, its lock on the slot's row would wait behind the heartbeat, the
-    // heartbeat behind the reserve, and the reserve behind the set.
     [Fact]
     public async Task ABudgetSetWithAJobThatWaitsOnASlot_LocksTheSlotBeforeTheBudget_SoAQueuedHeartbeatClosesNoCycle()
     {
@@ -396,9 +369,6 @@ public sealed class SqlServerBudgetTests
         Assert.True(Assert.Single(await heartbeat.WaitAsync(NoWait)).Renewed);
     }
 
-    // Two reserves whose lines name the same two budgets in opposite orders queue behind an open reserve of both. Each
-    // locks its budget rows in ascending key order, so both wait for the first key, and neither holds the second while
-    // it waits for the first.
     [Fact]
     public async Task TwoReservesThatNameTheirBudgetsInOppositeOrders_LockThemInKeyOrder_AndNeitherDeadlocks()
     {
@@ -423,9 +393,6 @@ public sealed class SqlServerBudgetTests
         Assert.All(await store.GetBudgetsAsync([a.BudgetKey, b.BudgetKey]), row => Assert.Equal(20L, row.Reserved));
     }
 
-    // An open reserve holds its budget row, its reservation row, and its lines. A reserve on another budget seeks only
-    // its own rows. Had the read of what its budget holds, or the key check of its lines, scanned the reservations, it
-    // would wait for the open reservation, and two reserves in caller transactions could wait for each other.
     [Fact]
     public async Task AReserve_DoesNotWaitForAnOpenReserveOnAnotherBudget()
     {
@@ -440,10 +407,6 @@ public sealed class SqlServerBudgetTests
         await transaction.CommitAsync();
     }
 
-    // The sweep locks a drained segment's row and then the segment's budget rows. A reserve whose slot is a job outside
-    // the segment holds the segment row before it asks for a budget row, so the sweep skips the segment and never waits
-    // for a budget row that the reserve holds. The reserve pauses after its first locks and volunteers as the deadlock
-    // victim, so a cycle would end it instead of the sweep, which would try again.
     [Fact]
     public async Task AReserve_TakesItsSegmentRowBeforeItsBudgetRows_SoTheSweepOfTheSegmentClosesNoCycleWithIt()
     {
@@ -472,10 +435,6 @@ public sealed class SqlServerBudgetTests
         Assert.NotNull(await store.GetWorkflowAsync(segment));
     }
 
-    // A later attempt of a job reserves while the reclaim closes a reservation of the attempt that ended. The reserve
-    // holds the job's row in a shared lock and pauses before its budget rows, and a heartbeat of the job queues to
-    // write that row. The reclaim reads the attempt without a lock, so it never asks for the job's row behind the
-    // heartbeat while it holds the budget row that the reserve asks for next.
     [Fact]
     public async Task TheReclaimOfAnEndedAttempt_NeverLocksItsJobRow_SoAReserveOfTheNextAttemptAndAQueuedHeartbeatCloseNoCycle()
     {
@@ -508,10 +467,6 @@ public sealed class SqlServerBudgetTests
         Assert.Equal((10L, 10L), (row.Consumed, row.Reserved));
     }
 
-    // The reclaim and the sweep both close a reserved reservation of a drained segment, and both lock its budget rows
-    // before its reservation row. So the sweep queues behind the reclaim on the budget row, and neither holds the
-    // reservation row while it waits for a budget row. An open reserve of another job holds the budget row until both
-    // queue. The sweep would lose a deadlock and try again, so the test counts the deadlocks the store absorbed.
     [Fact]
     public async Task TheReclaimAndTheSweep_LockTheBudgetRowsBeforeTheReservationRow_SoTheyNeverDeadlock()
     {
@@ -540,10 +495,6 @@ public sealed class SqlServerBudgetTests
         Assert.Equal((10L, 0L), (row.Consumed, row.Reserved));
     }
 
-    // A job outside any workflow reserves under its own id, which names no workflows row. The reserve locks a segment
-    // row only when it exists, not the key range where it would be, so a caller that holds the reserve's budget row
-    // can still start a run in that range. The run takes the very id the reserve read: a range lock covers it whatever
-    // other keys, deleted rows not yet cleaned up among them, the index holds.
     [Fact]
     public async Task AReserveOfAJobOutsideAnyWorkflow_LocksNoWorkflowKeyRange_SoACallerThatHoldsItsBudgetCanStartARun()
     {
@@ -567,9 +518,8 @@ public sealed class SqlServerBudgetTests
         Assert.IsType<BudgetReserveResult.Reserved>(await reserve.WaitAsync(NoWait));
     }
 
-    // Another transaction changes the budget row after the caller's first read. A SNAPSHOT transaction cannot lock a
-    // row version newer than its snapshot, so SQL Server ends it with an update conflict and the reserve stores
-    // nothing. The other isolation levels lock the latest committed row.
+    // A SNAPSHOT transaction cannot lock a row version newer than its snapshot, so SQL Server ends it with an update
+    // conflict. The other isolation levels lock the latest committed row.
     [Theory]
     [InlineData(IsolationLevel.Snapshot)]
     [InlineData(IsolationLevel.ReadCommitted)]
@@ -605,7 +555,7 @@ public sealed class SqlServerBudgetTests
 
     // A reserve adds lines and leaves its budget row as it is, so a SNAPSHOT reserve locks that row without a conflict
     // after another reserve committed lines on it. It reads what is reserved with READCOMMITTEDLOCK, which counts
-    // those lines, so it keeps the Hard limit.
+    // those lines.
     [Fact]
     public async Task AReserveInASnapshotTransaction_CountsTheLinesCommittedAfterItsSnapshot_AndKeepsTheHardLimit()
     {
@@ -712,7 +662,6 @@ public sealed class SqlServerBudgetTests
         await tb.CommitAsync();
     }
 
-    // A store on the test database that pauses at the failpoint the first time a call reaches it, until resumed.
     private static SqlServerJobStore PausingAt(string failpoint, TaskCompletionSource paused, TaskCompletionSource resume) => new(new SqlServerStoreOptions
     {
         ConnectionString = SqlServerTestDatabase.ConnectionString,
@@ -749,7 +698,6 @@ public sealed class SqlServerBudgetTests
         return control;
     }
 
-    // A reservation of a leased member of the segment that funds its Allow decision at the current control epoch.
     internal static async Task<BudgetReservation> FundedReservationAsync(SqlServerJobStore store, Guid segment)
     {
         var slot = await LeaseRunSlotAsync(store, segment);

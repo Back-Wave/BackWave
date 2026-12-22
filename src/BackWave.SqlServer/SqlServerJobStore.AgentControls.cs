@@ -33,7 +33,6 @@ public sealed partial class SqlServerJobStore : IAgentControlStore
             cancellationToken).ConfigureAwait(false);
     }
 
-    // The change record bounds the scope, the capability, and the actor, so each fits its sized bind.
     private async ValueTask<(ControlApplyResult Result, bool Keep)> ApplyControlCoreAsync(
         SqlConnection connection, SqlTransaction transaction, NewControl control, DateTimeOffset now,
         CancellationToken cancellationToken)
@@ -105,8 +104,6 @@ public sealed partial class SqlServerJobStore : IAgentControlStore
             cancellationToken).ConfigureAwait(false);
     }
 
-    // The UPDATE locks the control row after the epoch row, so a lift waits for a wake, a mark, or a cancel that
-    // holds the control row, and one that comes later waits for the lift and then finds the row lifted.
     private async ValueTask<(ControlLiftResult Result, bool Keep)> LiftControlCoreAsync(
         SqlConnection connection, SqlTransaction transaction, Guid controlId, string actor, DateTimeOffset now,
         CancellationToken cancellationToken)
@@ -206,10 +203,6 @@ public sealed partial class SqlServerJobStore : IAgentControlStore
         return cancelled == CancelResult.NotCancellable ? ControlCancelResult.NotCancellable : ControlCancelResult.Cancelled;
     }
 
-    // Reads the control row with the active filter under a shared lock held to the commit. A lift in flight holds the
-    // row's exclusive lock, so this waits for it and then reads the row lifted; a lift that starts later waits for
-    // this commit. It is the first lock of its transaction, so a call that waits for it, also behind a lift that
-    // waits for the row, holds nothing another call waits for. Wakes, marks, and cancels under one control share it.
     private async ValueTask<bool> LockActiveControlAsync(
         SqlConnection connection, SqlTransaction transaction, Guid controlId, CancellationToken cancellationToken)
     {
@@ -270,8 +263,7 @@ public sealed partial class SqlServerJobStore : IAgentControlStore
         await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-        // Every write of a control row holds the epoch row first, so no apply or lift sees a row this deletes. An
-        // update lock leaves the shared lock of a decision alone.
+        // An update lock leaves the shared lock of a decision alone.
         await using var command = Cmd(
             $"""
              DECLARE @epoch bigint;
@@ -317,9 +309,7 @@ public sealed partial class SqlServerJobStore : IAgentControlStore
             cancellationToken, lockFirst);
     }
 
-    // The UPDATE holds the epoch row's exclusive lock to the commit, so every apply and lift takes the next epoch in
-    // turn, and it waits for the shared lock of every open decision. In a SNAPSHOT transaction it fails with 3960 when
-    // the epoch moved after the snapshot.
+    // In a SNAPSHOT transaction the UPDATE fails with 3960 when the epoch moved after the snapshot.
     private async ValueTask<long> MoveControlEpochAsync(
         SqlConnection connection, SqlTransaction transaction, CancellationToken cancellationToken)
     {

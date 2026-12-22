@@ -35,9 +35,9 @@ public sealed partial class SqlServerJobStore : IStateBlobStore
         return result;
     }
 
-    // A plain insert, with the keys as the arbiters. A concurrent put of the same key waits on the primary key and
-    // then fails it. The foreign key check waits for a purge that deleted the workflow row and has not committed,
-    // and fails once it has. A refused insert rolls back only itself, so a caller's transaction goes on.
+    // A concurrent put of the same key waits on the primary key and then fails it. The foreign key check waits for a
+    // purge that deleted the workflow row and has not committed, and fails once it has. A refused insert rolls back
+    // only itself, so a caller's transaction goes on.
     private async ValueTask<StateBlobPutResult> PutStateBlobCoreAsync(
         SqlConnection connection, SqlTransaction transaction, Guid workflowId, ReadOnlyMemory<byte> address,
         ReadOnlyMemory<byte> content, CancellationToken cancellationToken)

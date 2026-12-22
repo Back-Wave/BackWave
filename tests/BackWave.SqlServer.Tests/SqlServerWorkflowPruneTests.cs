@@ -6,8 +6,7 @@ namespace BackWave.SqlServer.Tests;
 
 /// <summary>
 /// The retention sweep's workflow cleanup takes at most <c>MaxPurgeBatch</c> empty workflow rows per sweep,
-/// so a backlog of them clears over several sweeps instead of one unbounded statement. An agent run keeps its
-/// taken dedupe keys and its inbox row until the sweep deletes the last workflow of the run.
+/// so a backlog of them clears over several sweeps instead of one unbounded statement.
 /// </summary>
 [Collection("sqlserver")]
 public sealed class SqlServerWorkflowPruneTests

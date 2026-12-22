@@ -18,15 +18,11 @@ public sealed partial class SqlServerJobStore : IGovernanceAuditStore
     private const string GovernanceHoldColumns =
         "h.hold_id, h.scope_kind, h.scope_key, h.scope_value, h.actor, h.reason, h.placed_at, h.released_at, h.released_by";
 
-    // The control epoch's lock for a decision: a shared lock held to the commit, so an apply or a lift waits for every
-    // open decision, and a decision waits for an apply or a lift in flight and then reads the epoch it moved to. It is
-    // the first lock a decision takes, so a decision that waits for it holds no job row.
     private const string EpochShareLock =
         "SELECT @bw_epoch = epoch FROM backwave.agent_control_epoch WITH (REPEATABLEREAD, ROWLOCK) WHERE id = 1;";
 
-    // Registers the batch's transaction on the audit commit horizon before a record draws its sequence, and holds
-    // the registration to the commit. Every insert batch of agent_audit starts with it. READCOMMITTED reads the row
-    // version at any isolation level, so a caller's transaction never blocks the advance's write of the row.
+    // READCOMMITTED reads the row version at any isolation level, so a caller's transaction never blocks the
+    // advance's write of the row.
     internal const string RegisterAuditWriter =
         """
         DECLARE @bw_audit_epoch smallint = (SELECT epoch FROM backwave.agent_audit_horizon WITH (READCOMMITTED) WHERE id = 1), @bw_audit_lock int;
@@ -58,7 +54,6 @@ public sealed partial class SqlServerJobStore : IGovernanceAuditStore
                 @decision, @outcome, @reasonCode, @actionHash, @approvalId, @controlEpoch, @detail);
         """;
 
-    // Loads @attributes, a JSON array of audit attribute rows, into @rows with each row's place in the array.
     private const string DeclareAuditAttributeRows =
         """
         DECLARE @rows TABLE (
@@ -71,9 +66,8 @@ public sealed partial class SqlServerJobStore : IGovernanceAuditStore
         DECLARE @i int = 0, @n int = (SELECT COUNT(*) FROM @rows), @run uniqueidentifier, @k nvarchar(64), @v nvarchar(128), @present int;
         """;
 
-    // The one order every writer and the purge lock audit run attribute rows in, so no two of them wait for each
-    // other in a cycle. A statement that locks a set of rows locks them in no defined order, so each row is locked
-    // by a statement of its own in this order.
+    // A statement that locks a set of rows locks them in no defined order, so each row is locked by a statement of
+    // its own in this order.
     private static readonly Comparison<(Guid RunId, string Key, string Value)> AuditAttributeOrder = static (a, b)
         => a.RunId.CompareTo(b.RunId) is var byRun and not 0 ? byRun
             : string.CompareOrdinal(a.Key, b.Key) is var byKey and not 0 ? byKey
@@ -99,7 +93,6 @@ public sealed partial class SqlServerJobStore : IGovernanceAuditStore
             cancellationToken).ConfigureAwait(false);
     }
 
-    // Every lock here is held to the commit: the epoch row's shared lock, then the job row of the live attempt.
     private async ValueTask<GovernanceWriteResult> RecordDecisionCoreAsync(
         SqlConnection connection, SqlTransaction transaction, GovernanceRecord decision, DateTimeOffset now,
         CancellationToken cancellationToken)
@@ -113,11 +106,7 @@ public sealed partial class SqlServerJobStore : IGovernanceAuditStore
             : GovernanceWriteResult.AttemptNotLive;
     }
 
-    // Runs `locksFirst`, the statements that take the locks the caller's order puts before the job row, and then
-    // reads the job row with the live predicates under a shared lock held to the commit, so a lease change in flight
-    // makes this wait and then read the attempt not live, and none commits after the check. REPEATABLEREAD reads the
-    // latest committed row also in a caller's SNAPSHOT transaction. `locksFirst` may assign @bw_epoch, which the
-    // batch declares. Returns whether the attempt is live.
+    // REPEATABLEREAD reads the latest committed row also in a caller's SNAPSHOT transaction.
     private async ValueTask<bool> LockLiveAttemptAsync(
         SqlConnection connection, SqlTransaction transaction, string locksFirst, SqlParameter[] parameters, Guid jobId,
         int attempt, DateTimeOffset now, CancellationToken cancellationToken)
@@ -137,10 +126,8 @@ public sealed partial class SqlServerJobStore : IGovernanceAuditStore
         return (int)(await command.ExecuteScalarCountedAsync(cancellationToken).ConfigureAwait(false))! == 1;
     }
 
-    // The rest of a decision, under the epoch row and the job row of its live attempt. The epoch is read again under
-    // the lock this transaction holds, so it is the one the lock saw, also in a SNAPSHOT transaction, where a plain
-    // read would see the snapshot. The approval row is inserted, or locked when another decision has it, so of two
-    // transactions that name one approval for two actions only one can commit.
+    // The epoch is read again under the lock this transaction holds, so it is the one the lock saw, also in a
+    // SNAPSHOT transaction, where a plain read would see the snapshot.
     private async ValueTask<GovernanceWriteResult> DecideUnderLocksAsync(
         SqlConnection connection, SqlTransaction transaction, GovernanceRecord decision, DateTimeOffset now,
         CancellationToken cancellationToken)
@@ -201,8 +188,6 @@ public sealed partial class SqlServerJobStore : IGovernanceAuditStore
         return Decided(recorded, epochMoved, approvalUsed, inserted.Count == 1);
     }
 
-    // The first result that applies to a live attempt, in the order the contract checks them. A record id that a
-    // concurrent write took after the checks read the trail is a repeat too.
     private static GovernanceWriteResult Decided(bool recorded, bool epochMoved, bool approvalUsed, bool inserted)
         => recorded ? GovernanceWriteResult.AlreadyRecorded
             : epochMoved ? GovernanceWriteResult.EpochMoved
@@ -237,9 +222,7 @@ public sealed partial class SqlServerJobStore : IGovernanceAuditStore
         ];
     }
 
-    // Inserts the records in list order, and then adds the run attributes of each one written. A record id that is
-    // taken fails its insert alone, and the transaction goes on. The records come first, so a repeat adds no
-    // attribute row, and the attribute rows come after every record in one sorted pass, as the purge locks them.
+    // A record id that is taken fails its insert alone, and the transaction goes on.
     private async ValueTask<HashSet<Guid>> InsertGovernanceRecordsAsync(
         SqlConnection connection, SqlTransaction transaction, IReadOnlyList<GovernanceRecord> records, DateTimeOffset now,
         CancellationToken cancellationToken)
@@ -258,7 +241,6 @@ public sealed partial class SqlServerJobStore : IGovernanceAuditStore
         return inserted;
     }
 
-    // The capability column is nvarchar(450), and the store's bounds keep a capability within it.
     private async ValueTask<bool> TryInsertRecordAsync(
         SqlConnection connection, SqlTransaction transaction, GovernanceRecord record, DateTimeOffset now,
         CancellationToken cancellationToken)
@@ -302,9 +284,6 @@ public sealed partial class SqlServerJobStore : IGovernanceAuditStore
         }
     }
 
-    // Each row is inserted, or locked when it is there already, so a purge that would delete it waits for this
-    // write and then sees its record. A row another transaction inserts meanwhile fails the insert, and the next
-    // pass locks it. The lock read compares the text and its length, as the primary key does, so a row the key refuses is found.
     private async ValueTask AddAuditRunAttributesAsync(
         SqlConnection connection, SqlTransaction transaction, IReadOnlyList<GovernanceRecord> written,
         CancellationToken cancellationToken)
@@ -368,8 +347,6 @@ public sealed partial class SqlServerJobStore : IGovernanceAuditStore
         var limit = ClampPage(query.Limit, nameof(query));
         await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        // Only the filters the query sets go into the statement, so each one can seek its index. An attribute
-        // filter needs every row on the record's run, so a record that names no run matches only an empty set.
         var filters = new List<string> { "a.[sequence] > @after" };
         var parameters = new List<SqlParameter> { new("after", SqlDbType.BigInt) { Value = query.After } };
         void Exact(string column, Guid? value)
@@ -569,7 +546,6 @@ public sealed partial class SqlServerJobStore : IGovernanceAuditStore
             reader.IsDBNull(8) ? null : reader.GetString(8));
     }
 
-    // The records of one page, and then the audit attributes of their runs in one more read.
     private async ValueTask<IReadOnlyList<GovernanceRecordRow>> ReadRecordRowsAsync(
         SqlConnection connection, SqlTransaction? transaction, SqlCommand command, CancellationToken cancellationToken)
     {
@@ -594,7 +570,6 @@ public sealed partial class SqlServerJobStore : IGovernanceAuditStore
         ];
     }
 
-    // The audit attributes of these runs, in the order the writers lock them.
     private async ValueTask<List<(Guid RunId, string Key, string Value)>> ReadAuditRunAttributesAsync(
         SqlConnection connection, SqlTransaction? transaction, IReadOnlyCollection<Guid> runs, CancellationToken cancellationToken)
     {

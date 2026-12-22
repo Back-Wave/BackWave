@@ -84,7 +84,6 @@ public sealed partial class SqlServerJobStore : IRunIndexStore
         return result;
     }
 
-    // The index rows of a new workflow, each distinct row once.
     private async Task IndexRunAsync(
         SqlConnection connection, SqlTransaction transaction, Guid workflowId, RunAttribute[] rows, CancellationToken cancellationToken)
     {

@@ -5,10 +5,6 @@ using BackWave.Storage;
 
 namespace BackWave.SqlServer.Tests;
 
-/// <summary>
-/// A run on SQL Server that waits for an approval: a Disable or a Quarantine of its tenant still shows the approval and
-/// the execution that waits for it, and a workflow cancel by id leaves the run waiting.
-/// </summary>
 [Collection("sqlserver")]
 public sealed class SqlServerAgentApprovalTests
 {

@@ -1,12 +1,5 @@
 namespace BackWave.Torture;
 
-/// <summary>
-/// Checks one in-place upgrade table by table, from the row count of every BackWave table read after the
-/// fixture was written, again after the migration, and once on a fresh install of the current schema. Every
-/// table of the prior version holds a fixture row and keeps its row count across the migration. The upgraded
-/// schema has exactly the fresh install's tables, and each table the migration adds holds only the rows a
-/// fresh install seeds.
-/// </summary>
 internal static class UpgradeTableAudit
 {
     public const string Invariant = "UpgradeTables";
