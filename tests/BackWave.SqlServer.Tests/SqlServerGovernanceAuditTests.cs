@@ -553,6 +553,47 @@ public sealed class SqlServerGovernanceAuditTests
         Assert.Equal(exporter, Assert.Single(await store.ListGovernanceExportersAsync()).ExporterId);
     }
 
+    // SQL Server ignores trailing spaces when it compares strings, also under the binary collation.
+    [Fact]
+    public async Task ExporterIdsThatDifferByATrailingSpace_AreTwoExporters_ToTheClaimTheReportAndTheRemove()
+    {
+        var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
+        var record = Record();
+        await store.AppendGovernanceRecordsAsync([record], T0);
+        var first = await store.ClaimGovernanceExportAsync(new GovernanceExportClaimRequest("siem", "w1", 10, TimeSpan.FromSeconds(30), T0));
+        var through = Assert.Single(first.Records).Sequence;
+        Assert.Equal(GovernanceExportReportResult.Applied, await store.ReportGovernanceExportAsync("siem", "w1", through, T0));
+
+        var spaced = await store.ClaimGovernanceExportAsync(new GovernanceExportClaimRequest("siem ", "w2", 10, TimeSpan.FromSeconds(30), T0));
+
+        Assert.True(spaced.Acquired);
+        Assert.Equal([record.RecordId], spaced.Records.Select(r => r.Record.RecordId));
+        Assert.Equal(
+            [("siem", through, "w1"), ("siem ", 0L, "w2")],
+            (await store.ListGovernanceExportersAsync())
+                .Select(e => (e.ExporterId, e.Cursor, e.LeaseOwner))
+                .OrderBy(e => e.ExporterId, StringComparer.Ordinal));
+        Assert.True(await store.RemoveGovernanceExporterAsync("siem"));
+        Assert.Equal("siem ", Assert.Single(await store.ListGovernanceExportersAsync()).ExporterId);
+    }
+
+    [Fact]
+    public async Task RunAttributeValuesThatDifferByATrailingSpace_AreTwoAttributes_ToTheRecordAndTheQuery()
+    {
+        var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
+        var runId = Guid.NewGuid();
+        var (plain, spaced) = (new RunAttribute("tenant", "acme"), new RunAttribute("tenant", "acme "));
+        var (first, second) = (Record(runId) with { RunAttributes = [plain] }, Record(runId) with { RunAttributes = [spaced] });
+        await store.AppendGovernanceRecordsAsync([first], T0);
+        await store.AppendGovernanceRecordsAsync([second], T0);
+
+        var stored = await store.ListGovernanceRecordsAsync(new GovernanceRecordQuery { RecordId = second.RecordId });
+        Assert.Equal([plain, spaced], Assert.Single(stored).Record.RunAttributes.OrderBy(a => a.Value, StringComparer.Ordinal));
+        Assert.Equal(
+            [first.RecordId, second.RecordId],
+            (await store.ListGovernanceRecordsAsync(new GovernanceRecordQuery { Attributes = [spaced] })).Select(r => r.Record.RecordId));
+    }
+
     private static ValueTask<GovernanceExportClaim> ClaimAsync(SqlServerJobStore store)
         => store.ClaimGovernanceExportAsync(new GovernanceExportClaimRequest("siem", "w1", 10, TimeSpan.FromSeconds(30), T0));
 

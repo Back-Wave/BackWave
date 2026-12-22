@@ -196,6 +196,20 @@ public sealed class SqlServerRunContinuationTests
         Assert.Equal(0, await SqlServerTestDatabase.InboxRowsAsync(run.RunId));
     }
 
+    // SQL Server ignores trailing spaces when it compares strings, so "$run " would match the run key.
+    [Fact]
+    public async Task AContinuationFromAWorkflowWhoseAttributeKeyIsTheRunKeyWithATrailingSpace_IsRefusedAsNotOfTheRun()
+    {
+        var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
+        var run = await StartRunAsync(store);
+        var other = Guid.NewGuid();
+        Assert.Equal(WorkflowEnqueueResult.Ok, await store.StartRunAsync(
+            new WorkflowDefinition { WorkflowId = other, Members = [Member(run.Queue)] },
+            T0, Address(1), "state"u8.ToArray(), [new RunAttribute(RunAttribute.RunKey + " ", run.RunId.ToString("D"))]));
+
+        await Assert.ThrowsAsync<ArgumentException>(async () => await store.ContinueRunAsync(Continuation(run, other, Guid.NewGuid()), T0));
+    }
+
     private sealed record Run(Guid RunId, string Queue, JobRecord Slot);
 
     private static async Task<Run> StartRunAsync(SqlServerJobStore store)
