@@ -50,6 +50,55 @@ internal sealed partial class LoopAgent(ScriptedCalls calls, RunLedger ledger)
 }
 
 /// <summary>
+/// The thinking of <see cref="LoopAgent"/> as a graph step: one scripted answer, appended to the trail. The graph's
+/// branch reads that answer from the committed state, so a retry can take another route than the attempt it replaces.
+/// </summary>
+internal sealed class ThinkNode(ScriptedCalls calls, RunLedger ledger) : IAgentStep<LoopState>
+{
+    public async ValueTask<LoopState> RunAsync(LoopState state, AgentContext context)
+    {
+        ledger.Ran(context, SimJson.Default.LoopState, state);
+        var answer = await calls.CallAsync(context, "model");
+        return state with { Step = state.Step + 1, Trail = [.. state.Trail, answer] };
+    }
+}
+
+internal sealed class ActNode(ScriptedCalls calls, RunLedger ledger) : IAgentStep<LoopState>
+{
+    public async ValueTask<LoopState> RunAsync(LoopState state, AgentContext context)
+    {
+        ledger.Ran(context, SimJson.Default.LoopState, state);
+        var result = await calls.CallAsync(context, "tool");
+        return state with { Step = state.Step + 1, Trail = [.. state.Trail, result] };
+    }
+}
+
+internal sealed class ReportNode(RunLedger ledger) : IAgentStep<LoopState>
+{
+    public ValueTask<LoopState> RunAsync(LoopState state, AgentContext context)
+    {
+        ledger.Ran(context, SimJson.Default.LoopState, state);
+        return ValueTask.FromResult(state);
+    }
+}
+
+/// <summary><see cref="LoopAgent"/>'s think, act, and report as an agent graph.</summary>
+internal sealed class GraphAgent : IAgent<LoopState>
+{
+    public static AgentDefinition Definition { get; } = AgentGraph<LoopState>
+        .Create("sim-graph")
+        .Then<ThinkNode>()
+        .Branch(branch => branch
+            .When(s => s.Trail[^1] % 3 == 0)
+                .Then<ActNode>()
+                .Then<ActNode>(name: "act-again")
+            .When(s => s.Trail[^1] % 3 == 1)
+                .Complete())
+        .Then<ReportNode>()
+        .Build();
+}
+
+/// <summary>
 /// Searches in parallel branches, one fewer when the planner's answer is odd, joins what each branch found, waits
 /// thirty seconds, and reports. A branch whose tool answers 4 or 9 fails.
 /// </summary>

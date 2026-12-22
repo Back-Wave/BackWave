@@ -21,13 +21,18 @@ internal sealed class FaultSource
 
     private readonly DeterministicRandom? _random;
     private readonly DeterministicRandom? _marks;
+    private readonly DeterministicRandom? _graphs;
+    private readonly HashSet<string> _graphRuns;
     private readonly Dictionary<string, FaultEntry> _map;
     private readonly HashSet<string> _consulted = [];
 
-    private FaultSource(DeterministicRandom? random, DeterministicRandom? marks, IReadOnlyList<FaultEntry> map)
+    private FaultSource(
+        DeterministicRandom? random, DeterministicRandom? marks, DeterministicRandom? graphs, HashSet<string> graphRuns, IReadOnlyList<FaultEntry> map)
     {
         _random = random;
         _marks = marks;
+        _graphs = graphs;
+        _graphRuns = graphRuns;
         _map = map.ToDictionary(entry => entry.Key);
         Timeline = [.. map.Where(entry => entry is SignalFault or ControlFault or JoinCancelFault or RestartFault or CleanupFault)];
         Realized.AddRange(Timeline);
@@ -40,7 +45,7 @@ internal sealed class FaultSource
 
     public List<string> Vetoes { get; } = [];
 
-    public static FaultSource Replay(AgentFaultPlan plan) => new(null, null, plan.FaultMap);
+    public static FaultSource Replay(AgentFaultPlan plan) => new(null, null, null, [], plan.FaultMap);
 
     public static FaultSource Generate(AgentScenario scenario)
     {
@@ -48,7 +53,18 @@ internal sealed class FaultSource
         var marks = new DeterministicRandom(scenario.Seed ^ 0x5E6D_0000_0000_0000UL);
         FaultEntry[] drawn = [.. LiftCancels(scenario, DrawTimeline(random, scenario)), .. DrawJoinCancels(scenario), .. DrawCleanups(scenario)];
         var keys = drawn.Select(entry => entry.Key).ToHashSet();
-        return new FaultSource(random, marks, [.. drawn, .. DrawBranchDrains(scenario).Where(entry => keys.Add(entry.Key))]);
+        // The graph run's crashes and calls draw from a stream of their own, so adding it left every other run's
+        // draws, and each seed's replay, as they were.
+        var graphs = new DeterministicRandom(scenario.Seed ^ 0x6A40_0000_0000_0000UL);
+        HashSet<string> graphRuns = [.. scenario.Runs.Select((start, run) => (start, run)).Where(r => r.start.Agent == SimAgentKind.Graph).Select(r => $"r{r.run}")];
+        return new FaultSource(random, marks, graphs, graphRuns, [.. drawn, .. DrawBranchDrains(scenario).Where(entry => keys.Add(entry.Key))]);
+    }
+
+    /// <summary>The stream that answers the consults of the slot at <paramref name="path"/>.</summary>
+    private DeterministicRandom StreamOf(string path)
+    {
+        var root = path.IndexOf('/') is var slash and >= 0 ? path[..slash] : path;
+        return _graphRuns.Contains(root) ? _graphs! : _random!;
     }
 
     /// <summary>
@@ -63,8 +79,8 @@ internal sealed class FaultSource
         [SlotKind.Branch] = 0.4,
         [SlotKind.Fork] = 0.5,
         [SlotKind.Join] = 0.7,
-        [SlotKind.Release] = 0.7,
-        [SlotKind.Delayed] = 0.8,
+        [SlotKind.Release] = 1,
+        [SlotKind.Delayed] = 1,
         [SlotKind.ControlHeld] = 0.8,
         [SlotKind.Resumed] = 1,
         [SlotKind.RollOver] = 0.7,
@@ -104,10 +120,11 @@ internal sealed class FaultSource
         {
             return null;
         }
+        var random = StreamOf(path);
         if (!_targets.TryGetValue((path, attempt, kind), out var target))
         {
-            target = _random.NextDouble() < (attempt <= 2 ? Odds.GetValueOrDefault(kind) : LateOdds) && CrashCoverage.Reached.TryGetValue(kind, out var points)
-                ? Aim(_random, points)
+            target = random.NextDouble() < (attempt <= 2 ? Odds.GetValueOrDefault(kind) : LateOdds) && CrashCoverage.Reached.TryGetValue(kind, out var points)
+                ? Aim(random, points)
                 : null;
             _targets[(path, attempt, kind)] = target;
         }
@@ -117,8 +134,8 @@ internal sealed class FaultSource
         }
         _targets[(path, attempt, kind)] = null;
         TimeSpan? resumeAfter = target.Value.Crash == CrashKind.Kill
-            ? _random.NextDouble() < KillRestartChance ? Seconds(_random, 5, 60) : null
-            : Seconds(_random, 1, 100);
+            ? random.NextDouble() < KillRestartChance ? Seconds(random, 5, 60) : null
+            : Seconds(random, 1, 100);
         var crash = new CrashFault(path + at, attempt, point, target.Value.Crash, resumeAfter);
         Realized.Add(crash);
         return crash;
@@ -195,7 +212,8 @@ internal sealed class FaultSource
             }
             return new CallFault(path, attempt, index, DefaultCallValue, DefaultCallLatency);
         }
-        var call = new CallFault(path, attempt, index, _random.Next(10), TimeSpan.FromMilliseconds(_random.Next((int)MaxCallLatency.TotalMilliseconds)));
+        var random = StreamOf(path);
+        var call = new CallFault(path, attempt, index, random.Next(10), TimeSpan.FromMilliseconds(random.Next((int)MaxCallLatency.TotalMilliseconds)));
         Realized.Add(call);
         return call;
     }
@@ -260,7 +278,10 @@ internal sealed class FaultSource
                 2 => ControlVerb.Drain,
                 _ => ControlVerb.Quarantine,
             };
-            var run = random.Next(scenario.Runs.Count);
+            // The graph run is left out of the controls drawn by run index, so adding it left every other run's draws
+            // as they were. It still takes a control through its team attribute.
+            int[] targets = [.. scenario.Runs.Index().Where(r => r.Item.Agent != SimAgentKind.Graph).Select(r => r.Index)];
+            var run = targets[random.Next(targets.Length)];
             var at = At();
             TimeSpan? endAfter = verb != ControlVerb.Cancel && random.Next(10) < 7 ? Seconds(random, 5, 90) : null;
             var scope = random.Next(4) switch
