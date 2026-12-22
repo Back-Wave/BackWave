@@ -17,6 +17,12 @@ public sealed record AgentGovernanceQuery
     /// <summary>Only the records of this run, or null.</summary>
     public Guid? RunId { get; init; }
 
+    /// <summary>
+    /// Only the records of this node execution or governed step, or null: for example the decisions, approvals, and
+    /// outcomes of the effect that a slot from <see cref="AgentMonitor.ListSlotsAsync"/> governed.
+    /// </summary>
+    public Guid? ExecutionId { get; init; }
+
     /// <summary>Only the records of this kind, or null.</summary>
     public GovernanceRecordKind? Kind { get; init; }
 

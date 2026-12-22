@@ -554,6 +554,7 @@ public sealed class AgentOperator
                 After = query.After,
                 Limit = query.Limit,
                 RunId = query.RunId,
+                ExecutionId = query.ExecutionId,
                 Kind = query.Kind,
                 Attributes = [.. query.Attributes.Concat(access.Filter).Select(pair => new RunAttribute(pair.Key, pair.Value))],
             },
