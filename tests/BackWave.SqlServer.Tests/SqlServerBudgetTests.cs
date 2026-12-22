@@ -396,6 +396,255 @@ public sealed class SqlServerBudgetTests
         Assert.True(Assert.Single(await heartbeat.WaitAsync(NoWait)).Renewed);
     }
 
+    // Two reserves whose lines name the same two budgets in opposite orders queue behind an open reserve of both. Each
+    // locks its budget rows in ascending key order, so both wait for the first key, and neither holds the second while
+    // it waits for the first.
+    [Fact]
+    public async Task TwoReservesThatNameTheirBudgetsInOppositeOrders_LockThemInKeyOrder_AndNeitherDeadlocks()
+    {
+        var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
+        var (a, b) = (Hard("order-a", limit: 100), Hard("order-b", limit: 100));
+        foreach (var budget in new[] { a, b })
+        {
+            Assert.Equal(BudgetSetResult.Created, await store.SetBudgetAsync(budget, null, T0));
+        }
+        var (holder, forward, backward) = (await LeaseSlotAsync(store), await LeaseSlotAsync(store), await LeaseSlotAsync(store));
+        await using var connection = await SqlServerTestDatabase.OpenAsync();
+        await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
+        Assert.IsType<BudgetReserveResult.Reserved>(await store.ReserveAsync(Reservation(holder, 10, a, b), T0, transaction));
+
+        var first = Task.Run(async () => await store.ReserveAsync(Reservation(forward, 10, a, b), T0));
+        var second = Task.Run(async () => await store.ReserveAsync(Reservation(backward, 10, b, a), T0));
+        await SqlServerLockWaits.UntilQueuedBehindAsync(connection, first, second);
+        await transaction.RollbackAsync();
+
+        Assert.IsType<BudgetReserveResult.Reserved>(await first.WaitAsync(NoWait));
+        Assert.IsType<BudgetReserveResult.Reserved>(await second.WaitAsync(NoWait));
+        Assert.All(await store.GetBudgetsAsync([a.BudgetKey, b.BudgetKey]), row => Assert.Equal(20L, row.Reserved));
+    }
+
+    // An open reserve holds its budget row, its reservation row, and its lines. A reserve on another budget seeks only
+    // its own rows. Had the read of what its budget holds, or the key check of its lines, scanned the reservations, it
+    // would wait for the open reservation, and two reserves in caller transactions could wait for each other.
+    [Fact]
+    public async Task AReserve_DoesNotWaitForAnOpenReserveOnAnotherBudget()
+    {
+        var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
+        var (open, other) = (await LeaseSlotAsync(store), await LeaseSlotAsync(store));
+        await using var connection = await SqlServerTestDatabase.OpenAsync();
+        await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
+        Assert.IsType<BudgetReserveResult.Reserved>(await store.ReserveAsync(Reservation(open, 10, Hard("open", limit: 100)), T0, transaction));
+
+        Assert.IsType<BudgetReserveResult.Reserved>(await SqlServerLockWaits.WithoutWaitingOnAsync(
+            connection, store.ReserveAsync(Reservation(other, 10, Hard("other", limit: 100)), T0).AsTask()));
+        await transaction.CommitAsync();
+    }
+
+    // The sweep locks a drained segment's row and then the segment's budget rows. A reserve whose slot is a job outside
+    // the segment holds the segment row before it asks for a budget row, so the sweep skips the segment and never waits
+    // for a budget row that the reserve holds. The reserve pauses after its first locks and volunteers as the deadlock
+    // victim, so a cycle would end it instead of the sweep, which would try again.
+    [Fact]
+    public async Task AReserve_TakesItsSegmentRowBeforeItsBudgetRows_SoTheSweepOfTheSegmentClosesNoCycleWithIt()
+    {
+        var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
+        var (paused, resume) = (NewSignal(), NewSignal());
+        var pausing = PausingAt("budget-reserve", paused, resume);
+        var segment = Guid.NewGuid();
+        var member = await LeaseRunSlotAsync(store, segment);
+        var runBudget = Hard($"run:{segment:N}", limit: 50, workflowId: segment);
+        Assert.Equal(BudgetSetResult.Created, await store.SetBudgetAsync(runBudget, null, T0));
+        Assert.Equal(OutcomeResult.Applied, await store.ReportOutcomeAsync(member.JobId, "w1", member.Attempt, new JobOutcome.Success(), T0));
+        var reservation = Reservation(await LeaseSlotAsync(store), 10, runBudget) with { WorkflowId = segment };
+        await using var connection = await SqlServerTestDatabase.OpenAsync();
+        await VolunteerAsDeadlockVictimAsync(connection);
+        await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
+
+        var reserve = Task.Run(async () => await pausing.ReserveAsync(reservation, T0, transaction));
+        await paused.Task.WaitAsync(NoWait);
+        var sweep = Task.Run(async () => await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0.AddDays(1), 10));
+        await SqlServerLockWaits.UntilDoneOrBlockedByAsync(connection, sweep);
+        resume.SetResult();
+
+        Assert.IsType<BudgetReserveResult.Reserved>(await reserve.WaitAsync(NoWait));
+        await transaction.CommitAsync();
+        Assert.Equal(1, await sweep.WaitAsync(NoWait));
+        Assert.NotNull(await store.GetWorkflowAsync(segment));
+    }
+
+    // A later attempt of a job reserves while the reclaim closes a reservation of the attempt that ended. The reserve
+    // holds the job's row in a shared lock and pauses before its budget rows, and a heartbeat of the job queues to
+    // write that row. The reclaim reads the attempt without a lock, so it never asks for the job's row behind the
+    // heartbeat while it holds the budget row that the reserve asks for next.
+    [Fact]
+    public async Task TheReclaimOfAnEndedAttempt_NeverLocksItsJobRow_SoAReserveOfTheNextAttemptAndAQueuedHeartbeatCloseNoCycle()
+    {
+        var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
+        var (paused, resume) = (NewSignal(), NewSignal());
+        var pausing = PausingAt("budget-reserve", paused, resume);
+        var budget = Hard("retried", limit: 100);
+        var first = await LeaseSlotAsync(store);
+        Assert.IsType<BudgetReserveResult.Reserved>(await store.ReserveAsync(Reservation(first, 10, budget), T0));
+        Assert.Equal(OutcomeResult.Applied, await store.ReportOutcomeAsync(first.JobId, "w1", first.Attempt, new JobOutcome.Failure(T0, "retry"), T0));
+        var second = Assert.Single(await store.ClaimAsync(new ClaimRequest("w1", [first.Queue], 1, Lease, T0)));
+        Assert.Equal(first.Attempt + 1, second.Attempt);
+        await using var connection = await SqlServerTestDatabase.OpenAsync();
+        await VolunteerAsDeadlockVictimAsync(connection);
+        await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
+
+        var reserve = Task.Run(async () => await pausing.ReserveAsync(Reservation(second, 10, budget), T0, transaction));
+        await paused.Task.WaitAsync(NoWait);
+        var heartbeat = Task.Run(async () => await store.HeartbeatAsync("w1", [second.JobId], Lease, T0));
+        await SqlServerLockWaits.UntilBlockedByAsync(connection, heartbeat);
+        var reclaim = Task.Run(async () => await store.ReclaimAsync(T0, 32));
+        await SqlServerLockWaits.UntilDoneOrWaitingOnALockAsync(reclaim, others: 1);
+        resume.SetResult();
+
+        Assert.IsType<BudgetReserveResult.Reserved>(await reserve.WaitAsync(NoWait));
+        await transaction.CommitAsync();
+        Assert.Equal(1, await reclaim.WaitAsync(NoWait));
+        Assert.True(Assert.Single(await heartbeat.WaitAsync(NoWait)).Renewed);
+        var row = Assert.Single(await store.GetBudgetsAsync([budget.BudgetKey]));
+        Assert.Equal((10L, 10L), (row.Consumed, row.Reserved));
+    }
+
+    // The reclaim and the sweep both close a reserved reservation of a drained segment, and both lock its budget rows
+    // before its reservation row. So the sweep queues behind the reclaim on the budget row, and neither holds the
+    // reservation row while it waits for a budget row. An open reserve of another job holds the budget row until both
+    // queue. The sweep would lose a deadlock and try again, so the test counts the deadlocks the store absorbed.
+    [Fact]
+    public async Task TheReclaimAndTheSweep_LockTheBudgetRowsBeforeTheReservationRow_SoTheyNeverDeadlock()
+    {
+        var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
+        var budget = Hard("drained", limit: 100);
+        var segment = Guid.NewGuid();
+        var member = await LeaseRunSlotAsync(store, segment);
+        Assert.IsType<BudgetReserveResult.Reserved>(await store.ReserveAsync(Reservation(member, 10, budget), T0));
+        Assert.Equal(OutcomeResult.Applied, await store.ReportOutcomeAsync(member.JobId, "w1", member.Attempt, new JobOutcome.Success(), T0));
+        await using var connection = await SqlServerTestDatabase.OpenAsync();
+        await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
+        Assert.IsType<BudgetReserveResult.Reserved>(await store.ReserveAsync(Reservation(await LeaseSlotAsync(store), 5, budget), T0, transaction));
+
+        using var faults = new SqlServerConcurrentMaintenanceTests.StoreFaultCounter();
+        var reclaim = Task.Run(async () => await store.ReclaimAsync(T0, 32));
+        await SqlServerLockWaits.UntilBlockedByAsync(connection, reclaim);
+        var sweep = Task.Run(async () => await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0.AddDays(1), 10));
+        await SqlServerLockWaits.UntilQueuedBehindAsync(connection, reclaim, sweep);
+        await transaction.RollbackAsync();
+
+        Assert.Equal(1, await reclaim.WaitAsync(NoWait));
+        Assert.Equal(1, await sweep.WaitAsync(NoWait));
+        Assert.Equal((0, 0), (faults.Absorbed, faults.Terminal));
+        Assert.Null(await store.GetWorkflowAsync(segment));
+        var row = Assert.Single(await store.GetBudgetsAsync([budget.BudgetKey]));
+        Assert.Equal((10L, 0L), (row.Consumed, row.Reserved));
+    }
+
+    // A job outside any workflow reserves under its own id, which names no workflows row. The reserve locks a segment
+    // row only when it exists, not the key range where it would be, so a caller that holds the reserve's budget row
+    // can still start a run in that range. The workflows table is empty here, so every workflow id falls in it.
+    [Fact]
+    public async Task AReserveOfAJobOutsideAnyWorkflow_LocksNoWorkflowKeyRange_SoACallerThatHoldsItsBudgetCanStartARun()
+    {
+        var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
+        var budget = Hard("standalone", limit: 100);
+        Assert.Equal(BudgetSetResult.Created, await store.SetBudgetAsync(budget, null, T0));
+        var slot = await LeaseSlotAsync(store);
+        await using var connection = await SqlServerTestDatabase.OpenAsync();
+        await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
+        Assert.Equal(BudgetSetResult.Changed, await store.SetBudgetAsync(budget with { Limit = 200 }, null, T0, transaction));
+
+        var reserve = Task.Run(async () => await store.ReserveAsync(Reservation(slot, 10, budget), T0));
+        await SqlServerLockWaits.UntilBlockedByAsync(connection, reserve);
+        var run = Guid.NewGuid();
+        Assert.Equal(WorkflowEnqueueResult.Ok, await store.StartRunAsync(
+            new WorkflowDefinition { WorkflowId = run, Members = [Job($"budget-{run:N}")] },
+            T0, new byte[StateBlobAddress.Length], "state"u8.ToArray(), [new RunAttribute(RunAttribute.RunKey, run.ToString("D"))],
+            transaction: transaction));
+        await transaction.CommitAsync();
+
+        Assert.IsType<BudgetReserveResult.Reserved>(await reserve.WaitAsync(NoWait));
+    }
+
+    // Another transaction changes the budget row after the caller's first read. A SNAPSHOT transaction cannot lock a
+    // row version newer than its snapshot, so SQL Server ends it with an update conflict and the reserve stores
+    // nothing. The other isolation levels lock the latest committed row.
+    [Theory]
+    [InlineData(IsolationLevel.Snapshot)]
+    [InlineData(IsolationLevel.ReadCommitted)]
+    [InlineData(IsolationLevel.Serializable)]
+    public async Task AReserveInACallersTransaction_FailsOnlyUnderSnapshot_WhenItsBudgetRowChangedAfterTheTransactionBegan(IsolationLevel level)
+    {
+        var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
+        await AllowSnapshotIsolationAsync();
+        var budget = Hard("changed", limit: 100);
+        Assert.Equal(BudgetSetResult.Created, await store.SetBudgetAsync(budget, null, T0));
+        var slot = await LeaseSlotAsync(store);
+        var reservation = Reservation(slot, 10, budget);
+        await using var connection = await SqlServerTestDatabase.OpenAsync();
+        await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(level);
+        await FirstReadAsync(transaction, slot.JobId);
+        Assert.Equal(BudgetSetResult.Changed, await store.SetBudgetAsync(budget with { Limit = 200 }, null, T0));
+
+        if (level == IsolationLevel.Snapshot)
+        {
+            var conflict = await Assert.ThrowsAsync<SqlException>(async () => await store.ReserveAsync(reservation, T0, transaction));
+            Assert.Equal(SnapshotUpdateConflict, conflict.Number);
+            Assert.Null(transaction.Connection);
+            Assert.Equal(BudgetCloseResult.NotFound, await store.SettleAsync(reservation.ReservationId, 1));
+            Assert.Equal(0L, Assert.Single(await store.GetBudgetsAsync([budget.BudgetKey])).Reserved);
+        }
+        else
+        {
+            Assert.IsType<BudgetReserveResult.Reserved>(await store.ReserveAsync(reservation, T0, transaction));
+            await transaction.CommitAsync();
+            Assert.Equal(10L, Assert.Single(await store.GetBudgetsAsync([budget.BudgetKey])).Reserved);
+        }
+    }
+
+    // A reserve adds lines and leaves its budget row as it is, so a SNAPSHOT reserve locks that row without a conflict
+    // after another reserve committed lines on it. It reads what is reserved with READCOMMITTEDLOCK, which counts
+    // those lines, so it keeps the Hard limit.
+    [Fact]
+    public async Task AReserveInASnapshotTransaction_CountsTheLinesCommittedAfterItsSnapshot_AndKeepsTheHardLimit()
+    {
+        var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
+        await AllowSnapshotIsolationAsync();
+        var budget = Hard("snapshot-lines", limit: 10);
+        Assert.Equal(BudgetSetResult.Created, await store.SetBudgetAsync(budget, null, T0));
+        var (first, second) = (await LeaseSlotAsync(store), await LeaseSlotAsync(store));
+        await using var connection = await SqlServerTestDatabase.OpenAsync();
+        await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(IsolationLevel.Snapshot);
+        await FirstReadAsync(transaction, second.JobId);
+        Assert.IsType<BudgetReserveResult.Reserved>(await store.ReserveAsync(Reservation(first, 10, budget), T0));
+
+        var refused = Assert.IsType<BudgetReserveResult.Denied>(await store.ReserveAsync(Reservation(second, 5, budget), T0, transaction));
+        Assert.Equal(budget.BudgetKey, refused.BudgetKey);
+        await transaction.CommitAsync();
+        Assert.Equal(10L, Assert.Single(await store.GetBudgetsAsync([budget.BudgetKey])).Reserved);
+    }
+
+    // A store on the test database that pauses at the failpoint the first time a call reaches it, until resumed.
+    private static SqlServerJobStore PausingAt(string failpoint, TaskCompletionSource paused, TaskCompletionSource resume) => new(new SqlServerStoreOptions
+    {
+        ConnectionString = SqlServerTestDatabase.ConnectionString,
+        FaultHook = async (name, _) =>
+        {
+            if (name == failpoint && paused.TrySetResult())
+            {
+                await resume.Task;
+            }
+        },
+    });
+
+    // A SNAPSHOT transaction's snapshot begins at its first read.
+    private static async Task FirstReadAsync(SqlTransaction transaction, Guid jobId)
+    {
+        await using var read = new SqlCommand("SELECT count(*) FROM backwave.jobs WHERE job_id = @id", transaction.Connection, transaction);
+        read.Parameters.AddWithValue("id", jobId);
+        Assert.Equal(1, (int)(await read.ExecuteScalarAsync())!);
+    }
+
     internal static async Task<NewControl> ApplyCancelControlAsync(SqlServerJobStore store)
     {
         var control = new NewControl

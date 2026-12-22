@@ -117,6 +117,25 @@ internal static class SqlServerLockWaits
         }
     }
 
+    /// <summary>
+    /// Returns once <paramref name="call"/> finishes or more than <paramref name="others"/> sessions wait on a lock,
+    /// whoever holds it, so a test can go on to act on either. The tests of this database run one at a time, so every
+    /// lock wait in it is the test's own.
+    /// </summary>
+    public static async Task UntilDoneOrWaitingOnALockAsync(Task call, int others)
+    {
+        await using var probe = new SqlConnection(SqlServerTestDatabase.ConnectionString);
+        await probe.OpenAsync();
+        await using var waiting = new SqlCommand(
+            "SELECT count(*) FROM sys.dm_exec_requests WHERE database_id = DB_ID() AND wait_type LIKE N'LCK[_]M[_]%'", probe);
+        var deadline = DateTime.UtcNow + Timeout;
+        while (!call.IsCompleted && (int)(await waiting.ExecuteScalarAsync())! <= others)
+        {
+            Assert.True(DateTime.UtcNow < deadline, "The call neither finished nor waited on a lock.");
+            await Task.Delay(20);
+        }
+    }
+
     // The wait type and resource of a request that waits on the holder's session, or null when none does.
     private static async Task<string?> WaitOnAsync(SqlConnection probe, SqlConnection holder)
     {

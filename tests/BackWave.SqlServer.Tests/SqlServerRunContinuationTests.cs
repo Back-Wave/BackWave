@@ -97,6 +97,78 @@ public sealed class SqlServerRunContinuationTests
         Assert.Equal(segment, Assert.Single(await store.GetBudgetsAsync([budget.BudgetKey])).WorkflowId);
     }
 
+    // A post that names the old segment takes the run's inbox row before it reads the run's current segment, so it
+    // waits for an open continuation and then lands in the new segment.
+    [Fact]
+    public async Task APostToTheOldSegment_WaitsForAnOpenContinuation_AndLandsInTheNewSegment()
+    {
+        var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
+        var run = await StartRunAsync(store);
+        var segment = Guid.NewGuid();
+        await using var connection = await SqlServerTestDatabase.OpenAsync();
+        await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
+        Assert.Equal(WorkflowEnqueueResult.Ok, await store.ContinueRunAsync(Continuation(run, run.RunId, segment), T0, transaction));
+
+        var signal = Signal(run.RunId, "late");
+        var post = Task.Run(async () => await store.PostSignalAsync(signal, T0));
+        await SqlServerLockWaits.UntilBlockedByAsync(connection, post);
+        await transaction.CommitAsync();
+
+        Assert.Equal(SignalPostResult.Posted, await post.WaitAsync(NoWait));
+        Assert.Equal(signal.SignalId, Assert.Single(await store.ListSignalsAsync(segment)).SignalId);
+        Assert.Empty(await store.ListSignalsAsync(run.RunId));
+    }
+
+    // The continuation reads the old segment's cancel marker under a shared lock, so it waits for an open cancel mark
+    // and is then refused, and the cancelled run gets no new segment with work to run. The mark is the store's own
+    // statement, held open in a transaction.
+    [Fact]
+    public async Task AContinuation_WaitsForAnOpenCancelMarkOfItsSegment_AndIsRefused_SoNoNewSegmentRuns()
+    {
+        var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
+        var run = await StartRunAsync(store);
+        await using var connection = await SqlServerTestDatabase.OpenAsync();
+        await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
+        await using (var mark = new SqlCommand(
+            "UPDATE backwave.workflows SET cancelled_at = COALESCE(cancelled_at, @now) WHERE workflow_id = @id", connection, transaction))
+        {
+            mark.Parameters.AddWithValue("now", T0);
+            mark.Parameters.AddWithValue("id", run.RunId);
+            Assert.Equal(1, await mark.ExecuteNonQueryAsync());
+        }
+
+        var segment = Guid.NewGuid();
+        var continuation = Task.Run(async () => await store.ContinueRunAsync(Continuation(run, run.RunId, segment), T0));
+        await SqlServerLockWaits.UntilBlockedByAsync(connection, continuation);
+        await transaction.CommitAsync();
+
+        Assert.Equal(WorkflowEnqueueResult.WorkflowCancelled, await continuation.WaitAsync(NoWait));
+        Assert.Null(await store.GetWorkflowAsync(segment));
+        Assert.Empty(await store.ClaimAsync(new ClaimRequest("w1", [run.Queue], 1, TimeSpan.FromMinutes(5), T0)));
+    }
+
+    // A continuation moves its run's budget rows by a seek in the workflow index, so it locks no other budget row and
+    // does not wait for an open reserve on another budget.
+    [Fact]
+    public async Task AContinuation_DoesNotWaitForAnOpenReserveOnAnotherBudget()
+    {
+        var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
+        var run = await StartRunAsync(store);
+        var budget = RunBudget(run);
+        Assert.Equal(BudgetSetResult.Created, await store.SetBudgetAsync(budget, null, T0));
+        var slot = await SqlServerBudgetTests.LeaseSlotAsync(store);
+        await using var connection = await SqlServerTestDatabase.OpenAsync();
+        await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
+        Assert.IsType<BudgetReserveResult.Reserved>(await store.ReserveAsync(
+            SqlServerBudgetTests.Reservation(slot, 10, SqlServerBudgetTests.Hard("unrelated", limit: 100)), T0, transaction));
+
+        var segment = Guid.NewGuid();
+        Assert.Equal(WorkflowEnqueueResult.Ok, await SqlServerLockWaits.WithoutWaitingOnAsync(
+            connection, store.ContinueRunAsync(Continuation(run, run.RunId, segment), T0).AsTask()));
+        await transaction.CommitAsync();
+        Assert.Equal(segment, Assert.Single(await store.GetBudgetsAsync([budget.BudgetKey])).WorkflowId);
+    }
+
     [Fact]
     public async Task TheSweep_SkipsADrainedSegmentOfARunUnderAnOpenPost_WithoutWaiting_AndLeavesNoInboxRowAfterTheLastSegment()
     {
