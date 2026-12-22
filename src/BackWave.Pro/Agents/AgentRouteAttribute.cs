@@ -19,8 +19,8 @@ namespace BackWave.Pro.Agents;
 /// is declared, and the initializer must obey the same rules.</description></item>
 /// <item><description><c>BW0028</c>: the route reads a source of change: the clock
 /// (<see cref="DateTime.UtcNow"/>, <see cref="TimeProvider"/>, <c>Stopwatch</c>, <see cref="Environment.TickCount"/>),
-/// <see cref="Random"/>, <see cref="Guid.NewGuid"/>, a hash seeded per process (<c>GetHashCode</c> of a string,
-/// a record, or an object), I/O (<c>System.IO</c>, <c>System.Net</c>, <see cref="Console"/>), or the environment
+/// <see cref="Random"/>, <see cref="Guid.NewGuid"/>, a hash seeded per process (<c>GetHashCode</c>, except on a
+/// number, an enum, or a date, time, or <see cref="Guid"/> value), I/O (<c>System.IO</c>, <c>System.Net</c>, <see cref="Console"/>), or the environment
 /// (<see cref="Environment"/>, <c>CultureInfo.CurrentCulture</c>, <see cref="TimeZoneInfo.Local"/>,
 /// <see cref="DateTime.ToLocalTime"/>).</description></item>
 /// <item><description><c>BW0029</c>: the route writes: it assigns a field, a property, an array element, or an
@@ -37,8 +37,8 @@ namespace BackWave.Pro.Agents;
 /// </list>
 /// <para>
 /// A method, property getter, operator, or constructor in the same project is read and checked by the same
-/// rules, to a depth of four calls. A call to a virtual, abstract, or interface member reads each override and
-/// implementation in the same project. Inside a body, its own parameters and locals are allowed, and a
+/// rules, to a depth of four calls. A call to a virtual, abstract, or interface member declared in the same
+/// project reads each override and implementation in the project. Inside a body, its own parameters and locals are allowed, and a
 /// constructor or setter may assign the object it builds. A call into a compiled library is allowed for the
 /// known pure APIs: <c>System.Linq.Enumerable</c>, <see cref="string"/>, <see cref="Math"/>, the primitive and
 /// date and time value types, the immutable and frozen collections, the read members of the collection types
@@ -50,7 +50,8 @@ namespace BackWave.Pro.Agents;
 /// </para>
 /// <para>
 /// The analyzer cannot see into reflection, a delegate stored in the state, a method marked
-/// <see cref="AgentPureAttribute"/> by mistake, or an override in another assembly. It does not flag formatting
+/// <see cref="AgentPureAttribute"/> by mistake, an override in another assembly, or an override in the same
+/// project of a member that a compiled type declares, such as <c>ToString</c>. It does not flag formatting
 /// or comparison that reads the current culture (<c>ToUpper()</c>, <c>ToString()</c> of a number, ordering
 /// strings), or the order of a hashed set or dictionary of strings, which changes from process to process;
 /// use the invariant overloads and an ordered collection. It does not read a base class constructor, a

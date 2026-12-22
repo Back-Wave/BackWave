@@ -107,6 +107,7 @@ internal static class RouteApis
 
     private static readonly ImmutableHashSet<string> PureTypes = ImmutableHashSet.Create(
         "System.Linq.Enumerable",
+        "System.Linq.ImmutableArrayExtensions",
         "System.String",
         "System.Math",
         "System.MathF",
@@ -274,7 +275,9 @@ internal static class RouteApis
     // A string's or an object's hash uses a seed that each process draws at random; a number's hash is the number.
     private static bool HasStableHash(INamedTypeSymbol type) =>
         type.TypeKind == TypeKind.Enum
-        || type.SpecialType is SpecialType.System_Enum or (>= SpecialType.System_Boolean and <= SpecialType.System_Double);
+        || type.SpecialType is SpecialType.System_Enum or SpecialType.System_IntPtr or SpecialType.System_UIntPtr
+            or (>= SpecialType.System_Boolean and <= SpecialType.System_Double)
+        || (ImmutableTypes.Contains(MetadataName(type)) && MetadataName(type) != "System.Uri");
 
     private static RouteApi ClassifyCollection(string name) =>
         CollectionWrites.Contains(name) ? RouteApi.Mutates

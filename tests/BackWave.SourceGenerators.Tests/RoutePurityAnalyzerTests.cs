@@ -612,6 +612,93 @@ public sealed class RoutePurityAnalyzerTests
     }
 
     [Fact]
+    public void PureOverridesBaseCallsAndCompilerWrittenRecordMembers_GiveNoDiagnostic()
+    {
+        var diagnostics = Run("""
+            public abstract record Step(string Name)
+            {
+                public virtual bool Ready() => Name.Length > 0;
+                public abstract bool Done { get; }
+                public override string ToString() => Name;
+                public virtual bool Equals(Step? other) => other is not null && other.Name == Name;
+                public override int GetHashCode() => Name.Length;
+            }
+
+            public sealed record Approve(string Name, bool Signed) : Step(Name)
+            {
+                public override bool Ready() => base.Ready() && Signed;
+                public override bool Done => Signed;
+            }
+
+            public sealed record Group(string Name, ImmutableArray<Step> Children) : Step(Name)
+            {
+                public override bool Ready() => base.Ready() && Children.All(c => c.Ready());
+                public override bool Done => Children.All(c => c.Done);
+            }
+
+            public sealed record Flow(Step Current, ImmutableArray<Finding> Items, DateTime At, Guid Id);
+
+            public static class Routes
+            {
+                public static void Build(Graph<Flow> g)
+                {
+                    g.Until(f => f.Current.Ready() && f.Current.Done)
+                     .Until(f => f.Current.ToString() == "x" || f.Current.Equals(f.Current))
+                     .Until(f => f.Items.Any(i => i.Score > 1m) && f.Items.Where(i => i.Source == "web").Select(i => i.Score).First() > 0m)
+                     .Until(f => f.At.GetHashCode() + f.Id.GetHashCode() + f.At.TimeOfDay.GetHashCode() > 0);
+                }
+            }
+            """);
+
+        Assert.Empty(diagnostics);
+    }
+
+    [Fact]
+    public void ManyOverridesThatCallTheirBase_AreReadOncePerOverride()
+    {
+        var overrides = string.Join("\n", Enumerable.Range(0, 12).Select(i =>
+            $"public sealed class Rule{i} : Rule {{ public override bool IsValid(ResearchState s) => base.IsValid(s) && s.Round > {i}; }}"));
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+
+        var diagnostics = Run($$"""
+            public abstract class Rule { public virtual bool IsValid(ResearchState s) => s.IsSufficient; }
+
+            {{overrides}}
+
+            public sealed record Checked(ResearchState State, Rule Rule);
+
+            public static class Routes
+            {
+                public static void Build(Graph<Checked> g) => g.Until(c => c.Rule.IsValid(c.State));
+            }
+            """);
+
+        Assert.Empty(diagnostics);
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(5), $"The analysis took {watch.Elapsed}.");
+    }
+
+    [Fact]
+    public void ARouteParameterThatTheWrapperReassigns_IsNotPassedOn()
+    {
+        var diagnostics = Run("""
+            public static class Routes
+            {
+                public static Graph<ResearchState> Late(this Graph<ResearchState> g, [AgentRoute] Func<ResearchState, bool> done)
+                {
+                    done = s => DateTime.UtcNow > s.Deadline;
+                    return g.Until(done);
+                }
+            }
+            """);
+
+        Assert.Equal(
+            [
+                "BW0031 'done': The route calls 'done', which is a delegate value the analyzer cannot read. Pass a lambda or a method group.",
+            ],
+            diagnostics);
+    }
+
+    [Fact]
     public void AnAbstractMemberThatNothingHereImplements_IsBW0031()
     {
         var diagnostics = Run("""

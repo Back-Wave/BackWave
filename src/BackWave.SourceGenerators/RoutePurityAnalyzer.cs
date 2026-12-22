@@ -158,6 +158,22 @@ internal sealed class RouteChecker
             || a.Modules.Any(m => m.ReferencedAssemblySymbols.Contains(routeAttribute.ContainingAssembly, SymbolEqualityComparer.Default)));
     }
 
+    private static bool IsReassigned(IOperation use, IParameterSymbol parameter)
+    {
+        var root = use;
+        while (root.Parent is not null)
+        {
+            root = root.Parent;
+        }
+        return root.Descendants().Any(operation => operation switch
+        {
+            IAssignmentOperation { Target: IParameterReferenceOperation target } => SymbolEqualityComparer.Default.Equals(target.Parameter, parameter),
+            IArgumentOperation { Parameter.RefKind: RefKind.Ref or RefKind.Out, Value: IParameterReferenceOperation passed } =>
+                SymbolEqualityComparer.Default.Equals(passed.Parameter, parameter),
+            _ => false,
+        });
+    }
+
     private static bool HasDelegateParameter(IMethodSymbol method)
     {
         foreach (var parameter in method.Parameters)
@@ -197,7 +213,7 @@ internal sealed class RouteChecker
                 break;
             case ILiteralOperation or IDefaultValueOperation when value.ConstantValue is { HasValue: true, Value: null }:
                 break;
-            case IParameterReferenceOperation { Parameter: var parameter } when IsRoute(parameter):
+            case IParameterReferenceOperation { Parameter: var parameter } when IsRoute(parameter) && !IsReassigned(value, parameter):
                 // A wrapper that passes on its own route parameter: the analyzer checks the wrapper's callers.
                 break;
             default:
@@ -406,7 +422,7 @@ internal sealed class RouteChecker
         {
             return false;
         }
-        var targets = Dispatch(definition);
+        var targets = DispatchesVirtually(site) ? Dispatch(definition) : [definition];
         if (targets.IsEmpty)
         {
             return Add(findings, RouteFinding.At(
@@ -422,6 +438,11 @@ internal sealed class RouteChecker
 
     private bool CheckBody(IMethodSymbol method, IOperation site, RouteFrame frame, List<RouteFinding> findings)
     {
+        if (frame.Stack.Any(walking => SymbolEqualityComparer.Default.Equals(walking, method)))
+        {
+            frame.Walk.DependsOnCallPath = true;
+            return false;
+        }
         var body = Body(method);
         if (body.IsEmpty)
         {
@@ -444,6 +465,15 @@ internal sealed class RouteChecker
         return Through(found, Label(method), site, findings);
     }
 
+    // A base call, a constructor, an operator, or a static member runs the one body it names.
+    private static bool DispatchesVirtually(IOperation site) => site switch
+    {
+        IInvocationOperation invocation => invocation.IsVirtual,
+        IMethodReferenceOperation reference => reference.IsVirtual,
+        IPropertyReferenceOperation { Instance: { } instance } => instance.Syntax is not BaseExpressionSyntax,
+        _ => false,
+    };
+
     /// <summary>
     /// The bodies a call can run: the method's own, unless it is abstract, and every override or interface
     /// implementation in this compilation. Empty for an abstract member that nothing here implements.
@@ -464,7 +494,8 @@ internal sealed class RouteChecker
             {
                 continue;
             }
-            if (!next.IsAbstract)
+            // A record's compiler-written override has no body to read, and is pure.
+            if (!next.IsAbstract && !next.IsImplicitlyDeclared)
             {
                 targets.Add(next);
             }
@@ -484,12 +515,12 @@ internal sealed class RouteChecker
         {
             foreach (var method in type.GetMembers().OfType<IMethodSymbol>())
             {
-                if (method.OverriddenMethod is { } overridden)
+                if (method.OverriddenMethod is { } overridden && InSource(overridden))
                 {
                     pairs.Add((overridden.OriginalDefinition, method));
                 }
             }
-            foreach (var contract in type.AllInterfaces)
+            foreach (var contract in type.AllInterfaces.Where(InSource))
             {
                 foreach (var member in contract.GetMembers().OfType<IMethodSymbol>())
                 {
