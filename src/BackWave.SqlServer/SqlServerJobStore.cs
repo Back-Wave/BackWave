@@ -43,7 +43,7 @@ namespace BackWave.SqlServer;
 /// });
 /// </code>
 /// </example>
-public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore, IStoreFaultClassifier
+public sealed partial class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore, IStoreFaultClassifier
 {
     // The EFFECTIVE Job History Policy (§5.12, ADR 0011): the configured rung with the top one
     // downgraded by the Failure Detail env kill-switch. Resolved once — env is an input to the run.

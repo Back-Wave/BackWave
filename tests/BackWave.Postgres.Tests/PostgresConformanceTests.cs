@@ -34,7 +34,8 @@ public sealed class PostgresConformanceTests(ITestOutputHelper output) : Conform
         | ConformanceCapabilities.AgentControls
         | ConformanceCapabilities.GovernanceAudit
         | ConformanceCapabilities.Budgets
-        | ConformanceCapabilities.RunContinuation;
+        | ConformanceCapabilities.RunContinuation
+        | ConformanceCapabilities.JobHistoryBatch;
 
     protected override async ValueTask<IJobStore> CreateStoreAsync(JobHistoryPolicy historyPolicy)
         => await PostgresTestDatabase.CreateFreshStoreAsync(historyPolicy);

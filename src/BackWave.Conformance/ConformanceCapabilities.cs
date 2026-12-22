@@ -174,4 +174,13 @@ public enum ConformanceCapabilities
     /// clauses are skipped.
     /// </summary>
     RunContinuation = 1 << 18,
+
+    /// <summary>
+    /// The store implements <see cref="IJobHistoryBatchStore"/>. Declaring it proves each existing job's list
+    /// equals its own <see cref="IJobStore.GetJobHistoryAsync"/> list, oldest first, once per job even when an id
+    /// repeats; that a job with no recorded transition maps to an empty list while an unknown or purged id is
+    /// absent; and that a batch of more than <see cref="StoreBounds.MaxMonitorPageSize"/> ids is rejected. A store
+    /// that does not implement the interface leaves it undeclared, and the clauses are skipped.
+    /// </summary>
+    JobHistoryBatch = 1 << 19,
 }
