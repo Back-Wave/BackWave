@@ -533,7 +533,7 @@ internal static class AgentRuns
             (JobState.Scheduled, null) when parentOutput is SlotOutput.AwaitingApproval asked && last.Attempt == 0 && last.DueTime > now
                 => (AgentRunStatus.Waiting, null, new AgentWait(AgentWaitReason.Approval, asked.Deadline, Approvals.WaitKey(asked.ActionHash))
                 {
-                    Approval = new AgentPendingApproval(asked.ActionId, asked.Effect, asked.ActionHash, asked.Parameters),
+                    Approval = new AgentPendingApproval(asked.ActionId, asked.Effect, asked.ActionHash, asked.Parameters) { RequiredCapabilities = asked.Required },
                     ExecutionId = last.JobId,
                 }),
             _ => (AgentRunStatus.Running, null, null),
@@ -551,7 +551,8 @@ internal static class AgentRuns
         {
             wait = wait with { Reason = HeldBy(hold.Reason).Reason, Until = null };
         }
-        return new RunProjection(status, reason, wait, state, history, pending, current.Output?.Nodes ?? parentOutput?.Nodes ?? 0);
+        var endedAt = status is AgentRunStatus.Completed or AgentRunStatus.Failed or AgentRunStatus.Cancelled or AgentRunStatus.Drained ? last.TerminalAt : null;
+        return new RunProjection(status, reason, wait, state, history, pending, current.Output?.Nodes ?? parentOutput?.Nodes ?? 0, endedAt);
 
         void Record(RunSlot slot, AgentNodeExecution execution)
         {
@@ -632,4 +633,4 @@ internal static class ReservedKeys
 
 internal sealed record RunProjection(
     AgentRunStatus Status, string? FailureReason, AgentWait? Wait, StateAddress State, IReadOnlyList<AgentNodeExecution> History,
-    IReadOnlyList<AgentNodeExecution> Pending, int Nodes);
+    IReadOnlyList<AgentNodeExecution> Pending, int Nodes, DateTimeOffset? EndedAt);

@@ -39,6 +39,37 @@ public sealed class AgentRunTests
     }
 
     [Fact]
+    public async Task ARun_ShowsWhoStartedItForWhat_WhereAndWhen_WhenItEnded_AndItsNodeLimit()
+    {
+        var host = new AgentTestHost(agentOptions: (type, options) =>
+        {
+            if (type == typeof(TickerAgent))
+            {
+                options.Limits(l => l.MaxNodeExecutions = 50);
+            }
+        });
+        var startedAt = host.Harness.Now;
+        var runId = await host.Agents.StartAsync<TickerAgent, TickState>(new TickState(0, 2), new AgentStartOptions { Principal = "carol", Subject = "ticket-7" });
+        var research = await host.Agents.StartAsync<ResearchAgent, ResearchState>(Objective);
+        await host.Harness.RunDueAsync();
+
+        var waiting = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal((AgentRunStatus.Waiting, startedAt, (DateTimeOffset?)null), (waiting.Status, waiting.StartedAt, waiting.EndedAt));
+        Assert.Equal(
+            ("carol", "ticket-7", "default", (Guid?)null, (int?)50),
+            (waiting.Principal, waiting.Subject, waiting.Deployment, waiting.ParentRunId, waiting.MaxNodeExecutions));
+
+        await host.DrainAsync();
+
+        var ended = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal((AgentRunStatus.Completed, startedAt), (ended.Status, ended.StartedAt));
+        Assert.NotEqual(startedAt, ended.EndedAt);
+        Assert.Equal((await host.Harness.Store.GetJobAsync(ended.History[^1].ExecutionId))!.TerminalAt, ended.EndedAt);
+        var other = (await host.Agents.GetRunAsync(research))!;
+        Assert.Equal(((string?)null, (string?)null, (int?)null), (other.Principal, other.Subject, other.MaxNodeExecutions));
+    }
+
+    [Fact]
     public async Task ARetriedAppend_ReturnsDuplicateMember_AndTheRunContinuesOnce()
     {
         var host = new AgentTestHost();
