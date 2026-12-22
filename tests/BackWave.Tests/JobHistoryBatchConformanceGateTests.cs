@@ -6,11 +6,6 @@ using Xunit.Sdk;
 
 namespace BackWave.Tests;
 
-/// <summary>
-/// Proves the job history batch clauses can fail. Each planted fault breaks one guarantee of an otherwise correct
-/// batch read and must turn its clause red; the same read with no fault passes every clause, so each red comes from
-/// the planted fault alone. A store without the capability skips the clauses and says so.
-/// </summary>
 public sealed class JobHistoryBatchConformanceGateTests
 {
     public enum Fault
@@ -115,10 +110,6 @@ public sealed class JobHistoryBatchConformanceGateTests
             => ValueTask.FromResult<IJobStore>(new DelegatingJobStore(new InMemoryJobStore(historyPolicy: historyPolicy)));
     }
 
-    /// <summary>
-    /// A batch read built from the per-job reads of the In-Memory store, with one planted fault. With
-    /// <see cref="Fault.None"/> it is the contract: each existing job once, mapped to its own history.
-    /// </summary>
     private sealed class PlantedJobHistoryBatchStore(InMemoryJobStore memory, Fault fault)
         : DelegatingJobStore(memory), IJobHistoryBatchStore
     {
@@ -127,7 +118,7 @@ public sealed class JobHistoryBatchConformanceGateTests
         {
             IEnumerable<Guid> ids = fault == Fault.IgnoresThePageCap
                 ? jobIds.Distinct()
-                : JobHistoryBatch.DistinctIds(jobIds, memory.Bounds);
+                : JobHistoryBatch.ValidatedDistinctIds(jobIds, memory.Bounds);
             if (fault == Fault.DoublesARepeatedId)
             {
                 ids = jobIds;

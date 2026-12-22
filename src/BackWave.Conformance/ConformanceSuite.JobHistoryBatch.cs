@@ -6,13 +6,6 @@ namespace BackWave.Conformance;
 
 public abstract partial class ConformanceSuite
 {
-    // ── Job history batch ───────────────────────────────────────────────────────
-
-    /// <summary>
-    /// Gates a job history batch clause on <see cref="ConformanceCapabilities.JobHistoryBatch"/>. Fails the clause
-    /// when the declaration and the store disagree, in either direction; otherwise writes the "skipped" line when
-    /// the capability is not declared.
-    /// </summary>
     private bool ProvidesJobHistoryBatch(
         IJobStore store, [NotNullWhen(true)] out IJobHistoryBatchStore? batch, [CallerMemberName] string clause = "")
     {

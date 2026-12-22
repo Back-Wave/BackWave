@@ -6,7 +6,7 @@ public sealed partial class InMemoryJobStore : IJobHistoryBatchStore
     public ValueTask<IReadOnlyDictionary<Guid, IReadOnlyList<JobTransition>>> GetJobHistoriesAsync(
         IReadOnlyCollection<Guid> jobIds, CancellationToken cancellationToken = default)
     {
-        var ids = JobHistoryBatch.DistinctIds(jobIds, _bounds);
+        var ids = JobHistoryBatch.ValidatedDistinctIds(jobIds, _bounds);
         var histories = new Dictionary<Guid, IReadOnlyList<JobTransition>>(ids.Length);
         lock (_gate)
         {

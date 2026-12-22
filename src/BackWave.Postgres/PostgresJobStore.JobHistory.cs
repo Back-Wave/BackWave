@@ -8,7 +8,7 @@ public sealed partial class PostgresJobStore : IJobHistoryBatchStore
     public async ValueTask<IReadOnlyDictionary<Guid, IReadOnlyList<JobTransition>>> GetJobHistoriesAsync(
         IReadOnlyCollection<Guid> jobIds, CancellationToken cancellationToken = default)
     {
-        var ids = JobHistoryBatch.DistinctIds(jobIds, Bounds);
+        var ids = JobHistoryBatch.ValidatedDistinctIds(jobIds, Bounds);
         var histories = new Dictionary<Guid, IReadOnlyList<JobTransition>>(ids.Length);
         if (ids.Length == 0)
         {
@@ -16,7 +16,6 @@ public sealed partial class PostgresJobStore : IJobHistoryBatchStore
         }
         await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
 
-        // Driven from jobs so an existing job with no transition still yields one row, with a null ordinal.
         await using var connection = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using var command = Cmd(
             """

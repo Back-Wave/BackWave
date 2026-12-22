@@ -32,9 +32,7 @@ public interface IJobHistoryBatchStore
 
 internal static class JobHistoryBatch
 {
-    // Every store validates and dedupes before it reads: a repeated id would otherwise double its rows on a join
-    // or across IN-list chunks.
-    internal static Guid[] DistinctIds(IReadOnlyCollection<Guid> jobIds, StoreBounds bounds)
+    internal static Guid[] ValidatedDistinctIds(IReadOnlyCollection<Guid> jobIds, StoreBounds bounds)
     {
         ArgumentNullException.ThrowIfNull(jobIds);
         if (jobIds.Count > bounds.MaxMonitorPageSize)
