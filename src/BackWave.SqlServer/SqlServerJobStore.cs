@@ -153,6 +153,74 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         return connection;
     }
 
+    // A SqlTransaction that committed or rolled back has no connection.
+    private static (SqlConnection Connection, SqlTransaction Transaction) Enlist(DbTransaction transaction)
+        => transaction is SqlTransaction { Connection: { } connection } sqlTransaction
+            ? (connection, sqlTransaction)
+            : throw new ArgumentException("The SQL Server adapter enlists in SqlTransaction instances only.", nameof(transaction));
+
+    private async ValueTask<T> InWriteTransactionAsync<T>(
+        DbTransaction? transaction, string savepoint,
+        Func<SqlConnection, SqlTransaction, ValueTask<(T Result, bool Keep)>> write, CancellationToken cancellationToken)
+    {
+        await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
+        if (transaction is not null)
+        {
+            return await InSavepointAsync(transaction, savepoint, write).ConfigureAwait(false);
+        }
+
+        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        await using var ownTransaction = (SqlTransaction)await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        var (result, keep) = await write(connection, ownTransaction).ConfigureAwait(false);
+        if (keep)
+        {
+            await ownTransaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            await ownTransaction.RollbackAsync(cancellationToken).ConfigureAwait(false);
+        }
+        return result;
+    }
+
+    // With XACT_ABORT off, SQL Server rolls back only the statement that failed, so a caller that catches the error
+    // and commits would commit the statements before it. A deadlock victim or a killed session has lost the whole
+    // transaction, so the rollback to the savepoint fails as well. The savepoint name is at most 32 characters.
+    private static async ValueTask<T> InSavepointAsync<T>(
+        DbTransaction transaction, string savepoint,
+        Func<SqlConnection, SqlTransaction, ValueTask<(T Result, bool Keep)>> write)
+    {
+        var (connection, callerTransaction) = Enlist(transaction);
+        callerTransaction.Save(savepoint);
+        (T Result, bool Keep) written;
+        try
+        {
+            written = await write(connection, callerTransaction).ConfigureAwait(false);
+        }
+        catch
+        {
+            RollBackIgnoringItsOwnFault(callerTransaction, savepoint);
+            throw;
+        }
+        // Under XACT_ABORT ON, an error the write caught has already ended the caller's transaction.
+        if (!written.Keep && callerTransaction.Connection is not null)
+        {
+            callerTransaction.Rollback(savepoint);
+        }
+        return written.Result;
+    }
+
+    private static void RollBackIgnoringItsOwnFault(SqlTransaction transaction, string savepoint)
+    {
+        try
+        {
+            transaction.Rollback(savepoint);
+        }
+        catch (Exception)
+        {
+        }
+    }
+
     // Test-only failpoint (issue 0034): a no-op in production (hook null), but a test arms
     // SqlServerStoreOptions.FaultHook to throw at a named point between the effects of a
     // multi-effect operation, proving the surrounding transaction makes them all-or-nothing.
@@ -263,25 +331,12 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
             return EnqueueResult.TooManyParents;
         }
 
-        if (transaction is not null)
-        {
-            // Transactional Enqueue: enlist in the caller's ADO.NET transaction. Their
-            // rollback means the job never existed; their commit publishes it atomically.
-            if (transaction is not SqlTransaction { Connection: { } callerConnection } sqlTransaction)
-            {
-                throw new ArgumentException(
-                    "The SQL Server adapter enlists in SqlTransaction instances only.", nameof(transaction));
-            }
-            return await EnqueueCoreAsync(callerConnection, sqlTransaction, job, now, cancellationToken)
-                .ConfigureAwait(false);
-        }
-
-        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        await using var ownTransaction = (SqlTransaction)await connection
-            .BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-        var result = await EnqueueCoreAsync(connection, ownTransaction, job, now, cancellationToken).ConfigureAwait(false);
-        await ownTransaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-        return result;
+        return await InWriteTransactionAsync(
+                transaction, "enqueue_write",
+                async (connection, writing) =>
+                    (await EnqueueCoreAsync(connection, writing, job, now, cancellationToken).ConfigureAwait(false), true),
+                cancellationToken)
+            .ConfigureAwait(false);
     }
 
     private async ValueTask<EnqueueResult> EnqueueCoreAsync(
@@ -1768,27 +1823,12 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         Guid jobId, DateTimeOffset dueTime, string actor, DateTimeOffset now,
         DbTransaction? transaction = null, CancellationToken cancellationToken = default)
     {
-        await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
-
-        if (transaction is not null)
-        {
-            // Enlist in the caller's transaction: their rollback means the move never happened.
-            if (transaction is not SqlTransaction { Connection: { } callerConnection } sqlTransaction)
-            {
-                throw new ArgumentException(
-                    "The SQL Server adapter enlists in SqlTransaction instances only.", nameof(transaction));
-            }
-            return await RescheduleCoreAsync(callerConnection, sqlTransaction, jobId, dueTime, actor, now, cancellationToken)
-                .ConfigureAwait(false);
-        }
-
-        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        await using var ownTransaction = (SqlTransaction)await connection
-            .BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-        var result = await RescheduleCoreAsync(connection, ownTransaction, jobId, dueTime, actor, now, cancellationToken)
+        return await InWriteTransactionAsync(
+                transaction, "reschedule_write",
+                async (connection, writing) =>
+                    (await RescheduleCoreAsync(connection, writing, jobId, dueTime, actor, now, cancellationToken).ConfigureAwait(false), true),
+                cancellationToken)
             .ConfigureAwait(false);
-        await ownTransaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-        return result;
     }
 
     private async ValueTask<RescheduleResult> RescheduleCoreAsync(
@@ -2785,36 +2825,18 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         WorkflowDefinition workflow, DateTimeOffset now, DbTransaction? transaction = null,
         CancellationToken cancellationToken = default)
     {
-        await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
-
         workflow = workflow.WithDistinctParents();
 
-        if (transaction is not null)
-        {
-            if (transaction is not SqlTransaction { Connection: { } callerConnection } sqlTransaction)
-            {
-                throw new ArgumentException(
-                    "The SQL Server adapter enlists in SqlTransaction instances only.", nameof(transaction));
-            }
-            return await EnqueueWorkflowCoreAsync(callerConnection, sqlTransaction, workflow, now, cancellationToken)
-                .ConfigureAwait(false);
-        }
-
-        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        await using var ownTransaction = (SqlTransaction)await connection
-            .BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-        var result = await EnqueueWorkflowCoreAsync(connection, ownTransaction, workflow, now, cancellationToken)
+        return await InWriteTransactionAsync(
+                transaction, "workflow_write",
+                async (connection, writing) =>
+                {
+                    var result = await EnqueueWorkflowCoreAsync(connection, writing, workflow, now, cancellationToken)
+                        .ConfigureAwait(false);
+                    return (result, result == WorkflowEnqueueResult.Ok);
+                },
+                cancellationToken)
             .ConfigureAwait(false);
-        // All-or-nothing: a non-Ok validation leaves nothing inserted, so only Ok commits.
-        if (result == WorkflowEnqueueResult.Ok)
-        {
-            await ownTransaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-        }
-        else
-        {
-            await ownTransaction.RollbackAsync(cancellationToken).ConfigureAwait(false);
-        }
-        return result;
     }
 
     private async ValueTask<WorkflowEnqueueResult> EnqueueWorkflowCoreAsync(
