@@ -21,25 +21,28 @@ namespace BackWave.SqlServer;
 /// </summary>
 /// <remarks>
 /// <para>
-/// A write in your transaction takes a savepoint first. When it throws, or returns a result that writes nothing, it
-/// rolls back to the savepoint, so your transaction keeps none of its rows other than the inbox row that a signal inbox
-/// write takes before its savepoint, and you can still commit your own writes. Keep XACT_ABORT OFF, the SqlClient
-/// default. Under XACT_ABORT ON, an error inside the write ends your whole transaction, also a duplicate key that the
-/// write reports as a result: a workflow enqueue that loses a race for a member's job id returns
-/// <see cref="WorkflowEnqueueResult.DuplicateMember"/>, and your commit then throws
+/// A write in your transaction that throws, or that returns a result that writes nothing, leaves none of its rows in
+/// your transaction, so you can still commit your own writes. A write of more than one statement takes a savepoint
+/// first and rolls back to it. The one exception is the run's inbox row, which a write that names a run takes before
+/// its savepoint: a signal post, deny, or expiry, a control hold, a run continuation, and a budget set for a run. Keep
+/// XACT_ABORT OFF, the SqlClient default. Under XACT_ABORT ON, an error inside the write ends your whole transaction,
+/// also a duplicate key that the write reports as a result: a workflow enqueue that loses a race for a member's job id
+/// returns <see cref="WorkflowEnqueueResult.DuplicateMember"/>, and your commit then throws
 /// <see cref="InvalidOperationException"/>. A transaction that cannot take a savepoint, such as one that accessed a
-/// memory-optimized table, fails the call with <see cref="SqlException"/> 12326.
+/// memory-optimized table, fails such a write with <see cref="SqlException"/> 12326.
 /// </para>
 /// <para>
-/// SQL Server sends no wake-up hint. A signal post that wakes a waiting agent slot makes the slot's successor due
+/// This store sends no wake-up hint. A signal post that wakes a waiting agent slot makes the slot's successor due
 /// at once, and a worker claims it at its next poll, so the wait after the post is at most the worker's poll
 /// interval.
 /// </para>
 /// <para>
-/// A signal inbox write in your transaction locks the run's inbox row first and holds it until you commit. Use a
-/// READ COMMITTED, REPEATABLE READ, or SERIALIZABLE transaction. In a SNAPSHOT transaction, the write fails with
-/// <see cref="SqlException"/> 3960, which rolls back your whole transaction, when another inbox write of the same
-/// run committed after your snapshot began; the write then stores nothing.
+/// A write that names a run locks the run's inbox row first and holds it until you commit. Use a READ COMMITTED,
+/// REPEATABLE READ, or SERIALIZABLE transaction. In a SNAPSHOT transaction, a write fails with
+/// <see cref="SqlException"/> 3960, which rolls back your whole transaction, when a row it must change was changed by
+/// another transaction after your snapshot began; the write then stores nothing. Such rows include the run's inbox
+/// row for a write that names a run, the one control epoch row for an apply or a lift of an agent control, and the
+/// budget and reservation rows of a reserve, a close, or a budget set.
 /// </para>
 /// <para>
 /// An append to a workflow, a control hold of an agent slot, and a run continuation in your transaction read the
