@@ -61,10 +61,13 @@ internal static class RouteApis
         ChangeMembers.Only("System.DateTime", ChangeSource.Clock, "Now", "UtcNow", "Today"),
         ChangeMembers.Only("System.DateTime", ChangeSource.Environment, "ToLocalTime", "ToUniversalTime"),
         ChangeMembers.Only("System.DateTimeOffset", ChangeSource.Clock, "Now", "UtcNow"),
-        ChangeMembers.Only("System.DateTimeOffset", ChangeSource.Environment, "ToLocalTime", "LocalDateTime"),
+        ChangeMembers.Only("System.DateTimeOffset", ChangeSource.Environment, "ToLocalTime", "LocalDateTime", "op_Implicit"),
         ChangeMembers.Every("System.TimeProvider", ChangeSource.Clock),
         ChangeMembers.Every("System.Diagnostics.Stopwatch", ChangeSource.Clock),
         ChangeMembers.Every("System.Random", ChangeSource.Random),
+        ChangeMembers.Only("System.Linq.Enumerable", ChangeSource.Random, "Shuffle"),
+        ChangeMembers.Only("System.Linq.Queryable", ChangeSource.Random, "Shuffle"),
+        ChangeMembers.Only("System.Linq.AsyncEnumerable", ChangeSource.Random, "Shuffle"),
         ChangeMembers.Every("System.Security.Cryptography.RandomNumberGenerator", ChangeSource.Random),
         ChangeMembers.Only("System.Guid", ChangeSource.Random, "NewGuid", "CreateVersion7"),
         ChangeMembers.Every("System.HashCode", ChangeSource.HashSeed),
@@ -166,6 +169,7 @@ internal static class RouteApis
         "System.Linq.Enumerable",
         "System.Linq.ImmutableArrayExtensions",
         "System.String",
+        "System.FormattableString",
         "System.Math",
         "System.MathF",
         "System.Convert",
@@ -260,7 +264,8 @@ internal static class RouteApis
         "BinarySearch", "Exists", "Find", "FindAll", "FindIndex", "FindLast", "FindLastIndex", "TrueForAll",
         "GetRange", "Slice", "ToArray", "ConvertAll", "AsReadOnly", "AsSpan", "GetEnumerator", "Peek", "TryPeek",
         "IsSubsetOf", "IsSupersetOf", "IsProperSubsetOf", "IsProperSupersetOf", "Overlaps", "SetEquals",
-        "GetViewBetween", "GetLength", "GetLowerBound", "GetUpperBound", "Empty", "Equals", "ToString", "op_Implicit", "ToImmutable", "MoveNext", "ForEach");
+        "GetViewBetween", "GetLength", "GetLowerBound", "GetUpperBound", "Empty", "Equals", "ToString", "op_Implicit", "ToImmutable", "MoveNext", "ForEach",
+        "Clone");
 
     private static readonly ImmutableHashSet<string> CollectionWrites = ImmutableHashSet.Create(
         "Add", "AddRange", "Insert", "InsertRange", "Remove", "RemoveAt", "RemoveAll", "RemoveRange", "RemoveWhere",
@@ -289,7 +294,9 @@ internal static class RouteApis
     private static readonly ImmutableHashSet<string> ObjectMembers = ImmutableHashSet.Create(
         "Equals", "ReferenceEquals", "ToString", "GetType");
 
-    public static RouteApi Classify(ISymbol member)
+    /// <param name="member">The member's definition.</param>
+    /// <param name="constructed">The type that the call names, when it has type arguments that the definition does not.</param>
+    public static RouteApi Classify(ISymbol member, INamedTypeSymbol? constructed = null)
     {
         var type = member.ContainingType?.OriginalDefinition;
         if (type is null)
@@ -300,6 +307,13 @@ internal static class RouteApis
         var typeName = MetadataName(type);
         var ns = type.ContainingNamespace.ToDisplayString();
 
+        if (typeName == "System.DateTimeOffset"
+            && member is IMethodSymbol { MethodKind: MethodKind.Constructor, Parameters: { Length: 1 } parameters }
+            && parameters[0].Type.SpecialType == SpecialType.System_DateTime)
+        {
+            // A DateTime that is not UTC takes the offset of the local time zone.
+            return new RouteApi(RouteApiKind.SourceOfChange, ChangeSource.Environment);
+        }
         foreach (var self in SelfAndBasesUpToAKnownPureType(type))
         {
             if (ChangeTypes[MetadataName(self)].FirstOrDefault(c => c.Covers(name)) is { } change)
@@ -307,7 +321,7 @@ internal static class RouteApis
                 return new RouteApi(RouteApiKind.SourceOfChange, change.Source);
             }
         }
-        if (name == "GetHashCode" && !HasStableHash(type))
+        if (name == "GetHashCode" && !HasStableHash(constructed ?? type))
         {
             return new RouteApi(RouteApiKind.SourceOfChange, ChangeSource.HashSeed);
         }
@@ -321,7 +335,8 @@ internal static class RouteApis
         {
             return RouteApi.Blocks;
         }
-        if (typeName == "System.Diagnostics.Debug" && name == "Assert")
+        if ((typeName == "System.Diagnostics.Debug" && name == "Assert")
+            || (typeName == "System.Type" && name is "op_Equality" or "op_Inequality"))
         {
             return RouteApi.Pure;
         }
@@ -476,11 +491,18 @@ internal static class RouteApis
         {
             return method.IsStatic && (IsBuffer(declared.Type) || (declared.Ordinal == 0 && method.IsExtensionMethod));
         }
-        return kind == RouteApiKind.Pure
-            && MetadataName(method.ContainingType.OriginalDefinition) != "System.MemoryExtensions"
-            && (declared.Type is IArrayTypeSymbol
-                ? declared.Name is "destination" or "outArray"
-                : IsBuffer(declared.Type) && declared.Name is "destination" or "utf8Destination" or "bytes" or "chars");
+        if (kind != RouteApiKind.Pure || MetadataName(method.ContainingType.OriginalDefinition) == "System.MemoryExtensions")
+        {
+            return false;
+        }
+        if (declared.Name == "buffer" && method.Name.StartsWith("Read"))
+        {
+            // StringReader.Read and ReadBlock fill the buffer that they take.
+            return IsBuffer(declared.Type);
+        }
+        return declared.Type is IArrayTypeSymbol
+            ? declared.Name is "destination" or "outArray"
+            : IsBuffer(declared.Type) && declared.Name is "destination" or "utf8Destination" or "bytes" or "chars";
     }
 
     public static bool ReturnsItsReceiver(IMethodSymbol method) =>
@@ -513,16 +535,20 @@ internal static class RouteApis
             || MetadataName(named.OriginalDefinition) is "System.Text.StringBuilder" or "System.Collections.ObjectModel.ObservableCollection`1");
 
     public static bool MakesNewCollection(IMethodSymbol method) =>
-        NewCollections.Contains(method.Name)
-        && method.ContainingType is { } type
-        && NewCollectionNamespaces.Contains(type.ContainingNamespace.ToDisplayString());
+        method.ContainingType is { } type
+        && ((NewCollections.Contains(method.Name) && NewCollectionNamespaces.Contains(type.ContainingNamespace.ToDisplayString()))
+            || (method.Name == "Clone" && type.SpecialType == SpecialType.System_Array));
 
     // A string's or an object's hash uses a seed that each process draws at random; a number's hash is the number.
+    // Int128, UInt128, and Range combine their parts with HashCode, which is seeded too.
     private static bool HasStableHash(INamedTypeSymbol type) =>
-        type.TypeKind == TypeKind.Enum
-        || type.SpecialType is SpecialType.System_Enum or SpecialType.System_IntPtr or SpecialType.System_UIntPtr
-            or (>= SpecialType.System_Boolean and <= SpecialType.System_Double)
-        || (ImmutableTypes.Contains(MetadataName(type)) && MetadataName(type) is not ("System.Uri" or "System.StringComparer"));
+        type.OriginalDefinition.SpecialType == SpecialType.System_Nullable_T
+            ? type.TypeArguments[0] is INamedTypeSymbol value && HasStableHash(value)
+            : type.TypeKind == TypeKind.Enum
+                || type.SpecialType is SpecialType.System_Enum or SpecialType.System_IntPtr or SpecialType.System_UIntPtr
+                    or (>= SpecialType.System_Boolean and <= SpecialType.System_Double)
+                || (ImmutableTypes.Contains(MetadataName(type))
+                    && MetadataName(type) is not ("System.Uri" or "System.StringComparer" or "System.Int128" or "System.UInt128" or "System.Range"));
 
     // SortedSet.Reverse returns a reversed view; List.Reverse and Array.Reverse reverse in place.
     private static RouteApi ClassifyCollection(ISymbol member, string name) =>

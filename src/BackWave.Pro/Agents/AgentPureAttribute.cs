@@ -14,8 +14,9 @@ namespace BackWave.Pro.Agents;
 /// differently from the first run.
 /// </para>
 /// <para>
-/// Put the mark on the member that the route calls, or on a method that the route reaches through other
-/// calls. For a property, mark its getter: <c>public bool Ready { [AgentPure] get =&gt; ...; }</c>, also on a
+/// Put the mark on the method or property getter that the route calls, or on a method that the route reaches
+/// through other calls. A constructor cannot carry the mark, so make the object in a marked method. For a
+/// property, mark its getter: <c>public bool Ready { [AgentPure] get =&gt; ...; }</c>, also on a
 /// static auto-property. The analyzer trusts the mark before it applies its lists, so a marked
 /// <c>GetHashCode</c> override is trusted too. A mark on a virtual, abstract, or interface member trusts every
 /// override and implementation of it, whichever type the call names. A mark on one override or implementation
