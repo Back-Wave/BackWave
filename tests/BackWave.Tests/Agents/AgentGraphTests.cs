@@ -89,6 +89,50 @@ public sealed class AgentGraphTests
             refused.Problems);
     }
 
+    private static readonly StateAddress SomeState = StateAddress.Of(new byte[32], [1]);
+
+    private static AgentDefinition ThinkerAfterARename(int version) => AgentGraph<SupportState>
+        .Create("thinker")
+        .Version(version)
+        .Then<ReasonStep>()
+        .Then<FinalizeNode>()
+        .Build();
+
+    [Fact]
+    public void ARunThatAnEarlierVersionRoutedToARenamedStep_IsRefused_WithTheGraphFix()
+    {
+        var refused = Assert.IsType<SlotWork.Refuse>(AgentRuns.Place(
+            new SlotWork.RunNode("think", SomeState), ThinkerAfterARename(version: 2), routedBy: 1, attempt: 1, maxAttempts: 10));
+
+        Assert.Equal(
+            "Its next position 'think' is not in agent 'thinker' (version 2). The agent has: reason, finalize. "
+                + "Give the position that replaces it the id 'think': .Then<TStep>(name: \"think\").",
+            refused.Reason);
+    }
+
+    [Fact]
+    public void ARunThatTheSameVersionRoutedToARenamedStep_IsRefusedOnItsLastAttempt_WithTheGraphFix()
+    {
+        var refused = Assert.IsType<SlotWork.Refuse>(AgentRuns.Place(
+            new SlotWork.RunNode("think", SomeState), ThinkerAfterARename(version: 1), routedBy: 1, attempt: 10, maxAttempts: 10));
+
+        Assert.Equal(
+            "Its next position 'think' is not in agent 'thinker' (version 1), and the step has used its 10 attempts. "
+                + "The agent has: reason, finalize. If a deploy added 'think', raise the graph's Version(...) in that deploy. "
+                + "If a deploy renamed or removed it, give the position that replaces it the id 'think': .Then<TStep>(name: \"think\").",
+            refused.Reason);
+    }
+
+    [Fact]
+    public void ARenamedStepThatKeepsItsOldId_TakesTheRunThatWasRoutedThere()
+    {
+        var renamed = AgentGraph<SupportState>.Create("thinker").Version(2).Then<ReasonStep>(name: "think").Build();
+
+        Assert.Equal(
+            new SlotWork.RunNode("think", SomeState),
+            AgentRuns.Place(new SlotWork.RunNode("think", SomeState), renamed, routedBy: 1, attempt: 1, maxAttempts: 10));
+    }
+
     [Theory]
     [InlineData(GraphRoutes.Completed)]
     [InlineData(GraphRoutes.Failed)]
@@ -388,6 +432,11 @@ public sealed class ThinkStepNode : IAgentStep<SupportState>
 }
 
 public sealed class ThinkNodeStep : IAgentStep<SupportState>
+{
+    public ValueTask<SupportState> RunAsync(SupportState state, AgentContext context) => ValueTask.FromResult(state);
+}
+
+public sealed class ReasonStep : IAgentStep<SupportState>
 {
     public ValueTask<SupportState> RunAsync(SupportState state, AgentContext context) => ValueTask.FromResult(state);
 }

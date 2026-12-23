@@ -108,6 +108,9 @@ public abstract class AgentDefinition
     /// <summary>The DI registrations of the steps of a graph agent, which <c>UseAgents</c> adds. Empty for an agent class.</summary>
     internal IReadOnlyList<Action<IServiceCollection>> Registrations { get; init; } = [];
 
+    /// <summary>True for a definition that <see cref="AgentGraph{TState}.Build"/> returned, so a refusal names the graph's fix.</summary>
+    internal bool IsGraph { get; init; }
+
     /// <summary>Every node name, in the order the <c>Nodes</c> dictionary enumerates its keys.</summary>
     internal abstract IEnumerable<string> DeclaredNodeNames { get; }
 

@@ -135,6 +135,7 @@ public sealed class AgentGraph<TState> : AgentChain<TState, AgentGraph<TState>>
             _name, _version, graph.Start, graph.Positions.ToDictionary(p => p.Id, p => p.Run, StringComparer.Ordinal), _capabilities)
         {
             Registrations = graph.Registrations,
+            IsGraph = true,
         };
     }
 

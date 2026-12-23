@@ -25,7 +25,7 @@ public abstract class AgentChain<TState, TChain>
     /// position's id is <paramref name="name"/>, or else the step type's name in kebab case without one
     /// <c>Node</c> or <c>Step</c> suffix: <c>GenerateReportNode</c> runs at <c>generate-report</c> and
     /// <c>ThinkStep</c> at <c>think</c>. A run stores the id of the position it waits at, so treat an id like an
-    /// agent name: renaming the step type renames its default id.
+    /// agent name: renaming the step type renames its default id, so pass the old id as <paramref name="name"/> to keep it.
     /// </summary>
     /// <remarks>
     /// Only the last suffix drops (<c>ThinkStepNode</c> is <c>think-step</c>), and a type named only
