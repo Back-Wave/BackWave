@@ -230,6 +230,105 @@ public sealed class SqlServerCallerTransactionTests
         Assert.Equal(before, await RowsAsync());
     }
 
+    public static TheoryData<string, int> Repeats()
+    {
+        var data = new TheoryData<string, int>();
+        for (var i = 0; i < 100; i++)
+        {
+            data.Add("enqueue", i);
+            data.Add("signal-post", i);
+        }
+        return data;
+    }
+
+    [Theory]
+    [MemberData(nameof(Repeats))]
+    public async Task LoopOldDispose(string failpoint, int repeat)
+    {
+        _ = repeat;
+        var workflowId = await WaitingSuccessorAsync(await SqlServerTestDatabase.CreateFreshStoreAsync());
+        var session = 0;
+        var store = new SqlServerJobStore(new SqlServerStoreOptions
+        {
+            ConnectionString = SqlServerTestDatabase.ConnectionString,
+            FaultHook = async (name, _) =>
+            {
+                if (name == failpoint)
+                {
+                    await using var admin = await SqlServerTestDatabase.OpenAsync();
+                    await using var kill = new SqlCommand($"KILL {session}", admin);
+                    await kill.ExecuteNonQueryAsync();
+                }
+            },
+        });
+        var before = await RowsAsync();
+
+        await using (var connection = new SqlConnection(
+            new SqlConnectionStringBuilder(SqlServerTestDatabase.ConnectionString) { Pooling = false }.ConnectionString))
+        {
+            await connection.OpenAsync();
+            session = connection.ServerProcessId;
+            await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
+            await Assert.ThrowsAsync<SqlException>(async () =>
+            {
+                if (failpoint == "enqueue")
+                {
+                    await store.EnqueueAsync(Job("enqueued"), T0, transaction);
+                }
+                else
+                {
+                    await store.PostSignalAsync(Signal(workflowId), T0.AddMinutes(1), transaction);
+                }
+            });
+        }
+
+        Assert.Equal(before, await RowsAsync());
+    }
+
+    [Theory]
+    [MemberData(nameof(Repeats))]
+    public async Task LoopNewNoDispose(string failpoint, int repeat)
+    {
+        _ = repeat;
+        var workflowId = await WaitingSuccessorAsync(await SqlServerTestDatabase.CreateFreshStoreAsync());
+        var session = 0;
+        var store = new SqlServerJobStore(new SqlServerStoreOptions
+        {
+            ConnectionString = SqlServerTestDatabase.ConnectionString,
+            FaultHook = async (name, _) =>
+            {
+                if (name == failpoint)
+                {
+                    await using var admin = await SqlServerTestDatabase.OpenAsync();
+                    await using var kill = new SqlCommand($"KILL {session}", admin);
+                    await kill.ExecuteNonQueryAsync();
+                }
+            },
+        });
+        var before = await RowsAsync();
+
+        await using (var connection = new SqlConnection(
+            new SqlConnectionStringBuilder(SqlServerTestDatabase.ConnectionString) { Pooling = false }.ConnectionString))
+        {
+            await connection.OpenAsync();
+            session = connection.ServerProcessId;
+            var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
+            await Assert.ThrowsAsync<SqlException>(async () =>
+            {
+                if (failpoint == "enqueue")
+                {
+                    await store.EnqueueAsync(Job("enqueued"), T0, transaction);
+                }
+                else
+                {
+                    await store.PostSignalAsync(Signal(workflowId), T0.AddMinutes(1), transaction);
+                }
+            });
+        }
+
+        Assert.Equal(before, await RowsAsync());
+    }
+
     private static async Task<(string FailingTable, Func<SqlTransaction, Task> Act)> ArrangeAsync(SqlServerJobStore store, string write)
     {
         switch (write)
