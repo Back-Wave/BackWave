@@ -179,36 +179,29 @@ public sealed class SqlServerTransientFaultTests(Xunit.Abstractions.ITestOutputH
         Assert.False(Classifier.IsTransientFault(fault), SqlServerConnectionLossTests.Describe(fault));
     }
 
-    // The network resets the store's connection while the claim's statement waits on a rival's lock, as a firewall
-    // or a failover that drops the flow does. The store reaches the database only through a loopback forwarder, so
-    // the test can reset it.
-    [Fact]
-    public async Task A_connection_reset_while_a_claim_runs_is_a_transient_fault()
+    // The network resets or closes the connection while a statement waits on the server, as a firewall or a
+    // failover that drops the flow does. The connection reaches the database only through a loopback forwarder,
+    // so the test can cut it.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_connection_cut_while_a_statement_runs_is_a_transient_fault(bool reset)
     {
-        await SqlServerTestDatabase.CreateFreshStoreAsync();
-        var application = $"bw-connection-reset-{Guid.NewGuid():N}";
+        var application = $"bw-connection-cut-{Guid.NewGuid():N}";
         await using var forwarder = TcpForwarder.Start(
             SqlServerConnectionLossTests.Upstream.Host, SqlServerConnectionLossTests.Upstream.Port);
-        var store = new SqlServerJobStore(new SqlServerStoreOptions
-        {
-            ConnectionString = new SqlConnectionStringBuilder(SqlServerTestDatabase.ConnectionString)
-            {
-                DataSource = $"127.0.0.1,{forwarder.Port}",
-                ApplicationName = application,
-                ConnectTimeout = 3,
-            }.ConnectionString,
-        });
-        await using var rival = await SqlServerTestDatabase.OpenAsync();
-        await using var holding = await SqlServerConnectionLossTests.BlockClaimsAsync(rival);
 
-        var claim = Assert.ThrowsAsync<SqlException>(async () =>
-            await store.ClaimAsync(new ClaimRequest("w", ["default"], 1, TimeSpan.FromMinutes(1), T0)));
-        await WaitUntilBlockedAsync(application, rival);
-        await forwarder.StopAsync(reset: true);
-        var fault = await claim;
+        var running = Assert.ThrowsAsync<SqlException>(() => RunAsync("WAITFOR DELAY '00:00:30'", builder =>
+        {
+            builder.DataSource = $"127.0.0.1,{forwarder.Port}";
+            builder.ApplicationName = application;
+        }));
+        await WaitUntilWaitingAsync(application);
+        await forwarder.StopAsync(reset);
+        var fault = await running;
 
         output.WriteLine(SqlServerConnectionLossTests.Describe(fault));
-        Assert.True(store.IsTransientFault(fault), SqlServerConnectionLossTests.Describe(fault));
+        Assert.True(Classifier.IsTransientFault(fault), SqlServerConnectionLossTests.Describe(fault));
     }
 
     [Fact]
@@ -380,17 +373,21 @@ public sealed class SqlServerTransientFaultTests(Xunit.Abstractions.ITestOutputH
         await command.ExecuteNonQueryAsync();
     }
 
-    private static async Task WaitUntilBlockedAsync(string application, SqlConnection rival)
+    private static async Task WaitUntilWaitingAsync(string application)
     {
         await using var probe = await SqlServerTestDatabase.OpenAsync();
-        await using var blocked = new SqlCommand(
-            $"SELECT count(*) FROM sys.dm_exec_sessions WHERE program_name = @application AND {SqlServerConnectionLossTests.BlockedBy(rival)}",
+        await using var waiting = new SqlCommand(
+            """
+            SELECT count(*) FROM sys.dm_exec_requests AS r
+            JOIN sys.dm_exec_sessions AS s ON s.session_id = r.session_id
+            WHERE s.program_name = @application AND r.wait_type = 'WAITFOR'
+            """,
             probe);
-        blocked.Parameters.AddWithValue("application", application);
+        waiting.Parameters.AddWithValue("application", application);
         var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(15);
-        while ((int)(await blocked.ExecuteScalarAsync())! == 0)
+        while ((int)(await waiting.ExecuteScalarAsync())! == 0)
         {
-            Assert.True(DateTime.UtcNow < deadline, "the claim never waited on the rival's lock");
+            Assert.True(DateTime.UtcNow < deadline, "the statement never started to wait");
             await Task.Delay(20);
         }
     }

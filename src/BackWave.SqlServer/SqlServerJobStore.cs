@@ -327,15 +327,16 @@ public sealed partial class SqlServerJobStore(SqlServerStoreOptions options) : I
 
     /// <summary>
     /// Tells the host whether a fault this store raised is transient. On a transient fault the Worker Group
-    /// degrades and its pump retries on the next poll. On any other fault the group halts. SqlClient leaves
-    /// <c>DbException.IsTransient</c> false on every <see cref="SqlException"/>, so this store classifies SQL
+    /// degrades and its pump retries on the next poll. Any other fault is unclassified, and by default the group
+    /// halts on it (<c>WorkerGroupOptions.UnclassifiedStoreFaults</c> can make the group degrade instead). SqlClient
+    /// leaves <c>DbException.IsTransient</c> false on every <see cref="SqlException"/>, so this store classifies SQL
     /// Server faults itself.
     /// </summary>
     /// <param name="exception">The exception that a call to this store threw.</param>
     /// <returns>
     /// <c>true</c> when <paramref name="exception"/> is a <see cref="SqlException"/> for a transient SQL Server
-    /// fault. <c>false</c> for every other exception, which the host then treats as terminal unless its own rules
-    /// read it as transient (<c>DbException.IsTransient</c> set, or a <see cref="TimeoutException"/>).
+    /// fault. <c>false</c> for every other exception, which the host then treats as unclassified unless its own
+    /// rules read it as transient (<c>DbException.IsTransient</c> set, or a <see cref="TimeoutException"/>).
     /// </returns>
     /// <remarks>
     /// <para>
@@ -346,17 +347,20 @@ public sealed partial class SqlServerJobStore(SqlServerStoreOptions options) : I
     /// is out of resources, such as 4060, 40197, 40501, 40613, 10928 and 10929.
     /// </para>
     /// <para>
-    /// Terminal: a TLS failure (an untrusted certificate, a host name mismatch, an encryption mismatch), a failed
-    /// login (18456), a constraint violation (such as 2627, 2601, 547 or 515), a syntax or programming error, and
-    /// an error that the server itself sends at a fatal severity, such as a <c>RAISERROR</c> at severity 20, a
+    /// Not transient: a TLS failure (an untrusted certificate, a host name mismatch, an encryption mismatch), a
+    /// failed login (18456), a constraint violation (such as 2627, 2601, 547 or 515), a syntax or programming error,
+    /// and an error that the server itself sends at a fatal severity, such as a <c>RAISERROR</c> at severity 20, a
     /// corruption error, or a version error.
     /// </para>
     /// <para>
-    /// A mistyped database name (4060), host name, or instance name also reads as transient, because SQL Server and
-    /// SqlClient report it the same way as a database or host that is failing over. So do a few faults that SqlClient
-    /// raises while it opens a connection, such as a prelogin or routing error, because SqlClient reports them the
-    /// same way as a broken connection. Such a fault leaves the group degraded and retrying each poll instead of
-    /// halted. The group's degraded health entry names the fault.
+    /// A mistyped database name (4060), a login with no access to the database (also 4060), and a mistyped host
+    /// name or instance name also read as transient, because SQL Server and SqlClient report them the same way as a
+    /// database or host that is failing over. So do a Data Source that SqlClient cannot parse, a few faults that
+    /// SqlClient raises while it opens a connection, such as a prelogin or routing error, and a statement that the
+    /// server ends with "A severe error occurred on the current command" and no other error, because SqlClient
+    /// reports them the same way as a broken connection. On Windows, a TLS protocol mismatch can come back as a
+    /// connection reset and read as transient too. Such a fault leaves the group degraded and retrying each poll
+    /// instead of halted. The group's degraded health entry names the fault.
     /// </para>
     /// </remarks>
     public bool IsTransientFault(Exception exception)
