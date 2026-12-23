@@ -73,11 +73,13 @@ public readonly record struct AgentRunCount(long Count, bool AtLeast);
 /// <summary>
 /// How many runs that match a filter have each status and each wait reason, and how many need a person, as
 /// <see cref="AgentMonitor.CountRunsByStatusAsync"/> counts them. Each count stops at <see cref="AgentMonitor.MaxCount"/>,
-/// as a <see cref="AgentMonitor.CountRunsAsync"/> count does.
+/// as a <see cref="AgentMonitor.CountRunsAsync"/> count does. When more than
+/// <see cref="AgentMonitor.MaxRunsCountedByStatus"/> runs match, every count reports <see cref="AgentRunCount.AtLeast"/>.
 /// </summary>
 /// <param name="All">Every run that matches: the count that <see cref="AgentMonitor.CountRunsAsync"/> gives for the same filter.</param>
 /// <param name="NeedsAttention">
-/// The runs that need a person: the count that <see cref="AgentMonitor.CountRunsAsync"/> gives for the filter with
+/// The runs that need a person. While at most <see cref="AgentMonitor.MaxRunsCountedByStatus"/> runs match, this is
+/// the count that <see cref="AgentMonitor.CountRunsAsync"/> gives for the filter with
 /// <see cref="AgentRunFilter.NeedsAttention"/> set.
 /// </param>
 /// <param name="ByStatus">

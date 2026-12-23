@@ -127,8 +127,6 @@ public sealed class AgentMonitor
         await _catalog.Controls.AuthorizeAsync(new AgentOperatorRequest.ListRuns(filter), cancellationToken).ConfigureAwait(false);
         var summaries = (IAgentRunSummaryStore)_store;
         var storeFilter = AgentRunSummaries.Filter(filter);
-        // One row past the page shows whether a next page exists. The store caps a page at its MaxMonitorPageSize, so
-        // a page of that size asks for the row after it apart.
         var rows = await summaries.ListRunSummariesAsync(
             new RunSummaryQuery
             {
@@ -143,12 +141,15 @@ public sealed class AgentMonitor
             return new AgentRunPage(runs, null);
         }
         var next = new AgentRunCursor(runs[^1].StartedAt, runs[^1].RunId);
-        var more = rows.Count > query.Limit
-            || (await summaries.ListRunSummariesAsync(
-                new RunSummaryQuery { Filter = storeFilter, After = new RunSummaryCursor(next.StartedAt, next.RunId), Limit = 1 },
-                cancellationToken).ConfigureAwait(false)).Count > 0;
+        var more = rows.Count > query.Limit || await AnyRunAfterAsync(summaries, storeFilter, next, cancellationToken).ConfigureAwait(false);
         return new AgentRunPage(runs, more ? next : null);
     }
+
+    private static async ValueTask<bool> AnyRunAfterAsync(
+        IAgentRunSummaryStore summaries, RunSummaryFilter filter, AgentRunCursor cursor, CancellationToken cancellationToken)
+        => (await summaries.ListRunSummariesAsync(
+            new RunSummaryQuery { Filter = filter, After = new RunSummaryCursor(cursor.StartedAt, cursor.RunId), Limit = 1 },
+            cancellationToken).ConfigureAwait(false)).Count > 0;
 
     /// <summary>
     /// Counts the runs that match <paramref name="filter"/>, up to <see cref="MaxCount"/>. It counts the same summary
@@ -189,7 +190,7 @@ public sealed class AgentMonitor
     /// <para>
     /// The read stops after <see cref="MaxRunsCountedByStatus"/> matching runs, so its cost does not grow past that many rows.
     /// When more runs match, it counts that many of them, in no set order, and every count reports
-    /// <see cref="AgentRunCount.AtLeast"/>, also a count below <see cref="MaxCount"/> or of 0. Narrow the filter, for
+    /// <see cref="AgentRunCount.AtLeast"/>, even a count below <see cref="MaxCount"/> or of 0. Narrow the filter, for
     /// example by agent or by an attribute, for exact counts.
     /// </para>
     /// </summary>

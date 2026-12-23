@@ -362,10 +362,8 @@ public sealed partial class OracleJobStore : IAgentRunSummaryStore
         return ($"SELECT COUNT(*) FROM ({matched})", parameters);
     }
 
-    // At most :limit matching rows, each with `columns` of its agent_runs row. With attributes, the read takes the first
-    // attribute's index rows and probes the summary row of each one's segment, so it costs the rows it reads up to the
-    // limit. Written as a semi-join, the optimizer can read the whole table into a hash join once the attribute is
-    // common.
+    // Not a semi-join: Oracle can run a semi-join as a hash join, which reads the whole table once the attribute is
+    // common. CROSS APPLY with FETCH FIRST 1 keeps the read at the attribute rows it takes, up to :limit.
     private static (string Sql, OracleParameter[] Parameters) MatchedStatement(RunSummaryFilter filter, string columns)
     {
         if (filter.Attributes.Count == 0)

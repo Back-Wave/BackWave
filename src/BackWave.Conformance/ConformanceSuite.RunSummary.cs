@@ -973,9 +973,9 @@ public abstract partial class ConformanceSuite
     /// <summary>
     /// Certifies that the grouped count holds one group for each set of status, wait reason, and attention that a
     /// matching row holds: rows that differ only in their wait reason, a wait reason of none included, or only in
-    /// attention fall in groups of their own. It reads at most its limit of matching rows, so below the number that
-    /// match, its groups add up to the limit and none counts more rows than hold its values; at or above it, the groups
-    /// are exact. No matching row gives no group.
+    /// attention fall in groups of their own. It reads at most its limit of matching rows: with a limit below the
+    /// number of matching rows, its groups add up to the limit and none counts more rows than hold its values; with a
+    /// limit at or above that number, the groups are exact. No matching row gives no group.
     /// </summary>
     [Fact]
     public async Task Clause_5_22_RunSummary_TheGroupedCount_CountsEachSetOfValues_AndReadsAtMostItsLimit()

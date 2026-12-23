@@ -51,7 +51,7 @@ internal sealed class UpgradePopulator(IUpgradeStore store, KeySpace keys)
 {
     private static readonly byte[] Payload = [0x0B, 0xAC, 0x40, 0xAE];
 
-    private const int PostgresVersionThatAddsRunSummaries = 8;
+    private const int PostgresVersionThatAddsRunSummaries = 9;
 
     // The set of fixture job ids the harness must find intact after the upgrade — the conservation
     // baseline. Seeded via the journal too, but tracked here for the optional sabotage deletion.

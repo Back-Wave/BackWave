@@ -336,12 +336,7 @@ public sealed partial class PostgresJobStore : IAgentRunSummaryStore
             [.. parameters]);
     }
 
-    /// <summary>
-    /// The count of the rows the filter matches, which stops reading at the limit. A count with attributes reads the
-    /// first attribute's index rows and probes the summary row of each one's segment, so it costs the rows it reads
-    /// up to the limit. Written as a semi-join, the planner reads the whole table into a hash join once the attribute
-    /// is common.
-    /// </summary>
+    /// <summary>The count of the rows the filter matches, which stops reading at the limit.</summary>
     internal static SummaryStatement CountStatement(RunSummaryFilter filter, long limit)
     {
         var matched = MatchedStatement(filter, limit, "1");
@@ -357,8 +352,8 @@ public sealed partial class PostgresJobStore : IAgentRunSummaryStore
         };
     }
 
-    // At most `limit` matching rows, each with `columns` of its agent_runs row. With an attribute in the filter, the
-    // first attribute's index rows drive the read and each probes agent_runs by its segment.
+    // Not a semi-join: written as one, the planner reads the whole table into a hash join once the attribute is common.
+    // The lateral probe keeps the read at the attribute rows it takes, up to the limit.
     private static SummaryStatement MatchedStatement(RunSummaryFilter filter, long limit, string columns)
     {
         List<NpgsqlParameter> parameters = [new("limit", limit)];

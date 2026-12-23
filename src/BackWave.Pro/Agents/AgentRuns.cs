@@ -556,14 +556,13 @@ internal static class AgentRuns
         var (resumeAt, nothingBeforeCanChange, endsBeforeAPurgedSegment) = (walkFrom, true, false);
         while (true)
         {
-            // A walk from this slot starts its count at its parent's output, so it can start here only when that
-            // output counts every execution the walk has counted so far.
-            if (nothingBeforeCanChange && nodes == (ParentOutputOf(slots, current)?.Nodes ?? 0))
+            var parent = ParentOutputOf(slots, current);
+            var parentCountsEveryNodeSoFar = nodes == (parent?.Nodes ?? 0);
+            if (nothingBeforeCanChange && parentCountsEveryNodeSoFar)
             {
                 resumeAt = current.Job.JobId;
             }
             var rerunOf = current.Payload.Reruns is [.., var of] ? of : (Guid?)null;
-            var parent = ParentOutputOf(slots, current);
             work = Resolve(current.Job.JobId, current.Payload, seed, startNode, parent, rerunOf is { } gate ? slots[gate].Job.State : null);
             if (work is SlotWork.StartChild start)
             {

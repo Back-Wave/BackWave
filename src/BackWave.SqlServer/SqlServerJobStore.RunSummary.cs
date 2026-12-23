@@ -396,10 +396,8 @@ public sealed partial class SqlServerJobStore : IAgentRunSummaryStore
         return ($"SELECT COUNT_BIG(*) FROM ({matched}) c", parameters);
     }
 
-    // At most @limit matching rows, each with `columns` of its agent_runs row. With attributes, the read takes the first
-    // attribute's index rows and probes the summary row of each one's segment, so it costs the rows it reads up to the
-    // limit. Written as a semi-join, the optimizer can read the whole table into a hash join once the attribute is
-    // common.
+    // Not a semi-join: SQL Server can run a semi-join as a hash match, which reads the whole table once the attribute
+    // is common. CROSS APPLY with TOP (1) keeps the read at the attribute rows it takes, up to @limit.
     private static (string Sql, SqlParameter[] Parameters) MatchedStatement(RunSummaryFilter filter, string columns)
     {
         if (filter.Attributes.Count == 0)
