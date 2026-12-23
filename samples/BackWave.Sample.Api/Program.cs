@@ -137,7 +137,7 @@ builder.Services.AddBackWavePro(builder.Configuration["BackWave:ProLicense"]);
 
 // BackWave Agents (Pro): a research agent with a scripted search, a brief agent that fans out one branch
 // per source, a non-AI order follow-up whose refund waits for an approval, and a support-intake agent written
-// as a graph. The sample turns Agents on only for the stores whose SupportsAgents is true.
+// as a graph, and a shipment-watch agent that delays between carrier checks and rolls over on a long watch. The sample turns Agents on only for the stores whose SupportsAgents is true.
 if (store.SupportsAgents)
 {
     builder.Services.AddSampleAgents();

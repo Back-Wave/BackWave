@@ -61,7 +61,7 @@
         <div><span class="annotation">@(slot.Kind == AgentSlotKind.Governed ? "waited" : "took")</span><b>@AgentSlotText.Took(slot, Page.Now)</b></div>
         <div><span class="annotation">segment</span><b>@Inspector.SegmentNumber</b></div>
     </div>
-    <div class="ag-insp__block"><p class="annotation">decision</p><p class="ag-decision">@AgentRunExecution.Runs(AgentSlotText.Decision(slot, Page.Execution!.Waiting, Page.Now))</p></div>
+    <div class="ag-insp__block"><p class="annotation">decision</p><p class="ag-decision">@AgentRunExecution.Runs(AgentSlotText.Decision(slot, Waiting, Page.Now))</p></div>
     @if (Inspector.Hold is { } hold)
     {
         <div class="ag-insp__hold">@(hold.Verb == ControlVerb.Quarantine ? AgentRunMarkup.Snow : AgentRunMarkup.Pause)<span><b>@hold.Verb</b> @AgentRunWords.Scope(hold.Scope) holds this wait. The run waits at this execution, so a control on it acts on the wait.</span></div>
@@ -246,9 +246,18 @@
 
     private AgentRunPageModel.Shown Page => (AgentRunPageModel.Shown)Model;
 
-    private InspectorView Inspector => Page.Execution!.Inspector!;
+    /// <summary>The inspected slot's view. Not consumer API.</summary>
+    [Parameter, EditorRequired] public object Inspected { get; set; } = null!;
 
-    private string Select(AgentSlotView slot) => Page.Href(Page.Query with { Sel = slot.ExecutionId, ITab = null, Segment = slot.Segment });
+    /// <summary>The wait the run's current slot is in, or null. Not consumer API.</summary>
+    [Parameter] public object? Wait { get; set; }
+
+    private InspectorView Inspector => (InspectorView)Inspected;
+
+    private SlotWait? Waiting => (SlotWait?)Wait;
+
+    private string Select(AgentSlotView slot)
+        => Page.Href(Page.Query with { Sel = slot.ExecutionId, ITab = null, Segment = Page.Query.Tab == AgentRunTab.Execution ? slot.Segment : null });
 
     private static (InspectorTab Tab, string Label)[] Tabs(AgentSlotView slot) =>
     [

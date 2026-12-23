@@ -11,6 +11,8 @@ internal enum AgentRunTab
 {
     Execution,
 
+    Timeline,
+
     State,
 
     Audit,
@@ -36,8 +38,17 @@ internal sealed record AgentRunQuery(
 
     public long After { get; init; }
 
+    public bool Compress { get; init; } = true;
+
     public static AgentRunQuery Parse(Func<string, string?> get) => new(
-        get("tab") switch { "state" => AgentRunTab.State, "audit" => AgentRunTab.Audit, "controls" => AgentRunTab.Controls, _ => AgentRunTab.Execution },
+        get("tab") switch
+        {
+            "timeline" => AgentRunTab.Timeline,
+            "state" => AgentRunTab.State,
+            "audit" => AgentRunTab.Audit,
+            "controls" => AgentRunTab.Controls,
+            _ => AgentRunTab.Execution,
+        },
         Guid.TryParse(get("sel"), out var sel) ? sel : null,
         GraphKey.Parse(get("node")),
         get("itab") switch
@@ -53,6 +64,7 @@ internal sealed record AgentRunQuery(
         get("steps") == "all")
     {
         After = long.TryParse(get("after"), NumberStyles.None, CultureInfo.InvariantCulture, out var after) ? after : 0,
+        Compress = get("compress") != "0",
     };
 
     public string Href(string basePath, Guid runId)
@@ -89,6 +101,10 @@ internal sealed record AgentRunQuery(
         if (After > 0)
         {
             query.Add("after=" + After.ToString(CultureInfo.InvariantCulture));
+        }
+        if (!Compress)
+        {
+            query.Add("compress=0");
         }
         return RunPath(basePath, runId) + (query.Count == 0 ? "" : "?" + string.Join("&", query));
     }
@@ -461,6 +477,8 @@ internal abstract record AgentRunPageModel(string BasePath, Guid RunId)
         public required IReadOnlyList<ActionButton> HeaderButtons { get; init; }
 
         public ExecutionView? Execution { get; init; }
+
+        public TimelineView? Timeline { get; init; }
 
         public JsonElement? State { get; init; }
 

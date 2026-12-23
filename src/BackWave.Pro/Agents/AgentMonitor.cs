@@ -262,18 +262,30 @@ public sealed class AgentMonitor
     }
 
     internal async ValueTask<IReadOnlyList<AgentSlotView>> WithTimingAsync(IReadOnlyList<AgentSlotView> slots, CancellationToken cancellationToken)
+        => WithTiming(slots, await HistoriesAsync([.. slots.Select(slot => slot.ExecutionId)], cancellationToken).ConfigureAwait(false));
+
+    internal static IReadOnlyList<AgentSlotView> WithTiming(
+        IReadOnlyList<AgentSlotView> slots, IReadOnlyDictionary<Guid, IReadOnlyList<JobTransition>> histories)
+        => histories.Count == 0 ? slots : [.. slots.Select(slot => AgentSlots.Timed(slot, histories.GetValueOrDefault(slot.ExecutionId)))];
+
+    internal bool ReadsHistories => _store is IJobHistoryBatchStore;
+
+    internal async ValueTask<IReadOnlyDictionary<Guid, IReadOnlyList<JobTransition>>> HistoriesAsync(
+        IReadOnlyList<Guid> executionIds, CancellationToken cancellationToken)
     {
-        if (_store is not IJobHistoryBatchStore batch)
+        if (_store is not IJobHistoryBatchStore batch || executionIds.Count == 0)
         {
-            return slots;
+            return new Dictionary<Guid, IReadOnlyList<JobTransition>>();
         }
-        var timed = new List<AgentSlotView>(slots.Count);
-        foreach (var page in slots.Chunk(_store.Bounds.MaxMonitorPageSize))
+        var all = new Dictionary<Guid, IReadOnlyList<JobTransition>>(executionIds.Count);
+        foreach (var page in executionIds.Distinct().Chunk(_store.Bounds.MaxMonitorPageSize))
         {
-            var histories = await batch.GetJobHistoriesAsync([.. page.Select(slot => slot.ExecutionId)], cancellationToken).ConfigureAwait(false);
-            timed.AddRange(page.Select(slot => AgentSlots.Timed(slot, histories.GetValueOrDefault(slot.ExecutionId))));
+            foreach (var (id, history) in await batch.GetJobHistoriesAsync(page, cancellationToken).ConfigureAwait(false))
+            {
+                all[id] = history;
+            }
         }
-        return timed;
+        return all;
     }
 
     /// <summary>

@@ -211,6 +211,30 @@ internal static class AgentSteps
         return hidden == 0 ? [.. shown] : [new StepEntry.Earlier(hidden), .. shown];
     }
 
+    public static IEnumerable<Guid> SlotsOf(IEnumerable<StepEntry> entries)
+    {
+        foreach (var entry in entries)
+        {
+            IEnumerable<AgentSlotView?> slots = entry switch
+            {
+                StepEntry.Step step => [step.Slot],
+                StepEntry.FanOut fan => [fan.Fork, .. fan.Lanes.SelectMany(l => l.Slots).Select(s => s.Slot)],
+                StepEntry.ApprovalWait wait => [wait.Asked, wait.Decider, wait.Outcome],
+                StepEntry.HoldNote note => [note.Slot, note.Resumed],
+                StepEntry.ChildRun child => [child.Slot],
+                StepEntry.DelayNote delay => [delay.Slot, delay.Asked, delay.Resumed],
+                _ => [],
+            };
+            foreach (var slot in slots)
+            {
+                if (slot is not null)
+                {
+                    yield return slot.ExecutionId;
+                }
+            }
+        }
+    }
+
     public static IReadOnlyList<AgentSlotView> VisitsOf(GraphKey key, IReadOnlyList<AgentSlotView> all)
         => [.. all.Where(s => s.IsVisit() && GraphKey.Of(s) == key)];
 

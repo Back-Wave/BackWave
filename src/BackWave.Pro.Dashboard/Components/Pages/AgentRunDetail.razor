@@ -133,9 +133,7 @@
                 @foreach (var tab in Tabs(view))
                 {
                     var active = view.Query.Tab == tab;
-                    var query = tab == AgentRunTab.Execution
-                        ? view.Query with { Tab = tab, After = 0 }
-                        : AgentRunQuery.Default with { Tab = tab, Sel = view.Query.Sel };
+                    var query = TabQuery(view.Query, tab);
                     <a class="bw-tab @(active ? "bw-tab--active" : "")" href="@view.Href(query)" aria-current="@(active ? "page" : null)">@Tab(tab)@(active ? AgentRunMarkup.Ink : default)</a>
                 }
             </nav>
@@ -143,6 +141,10 @@
             @if (view.Execution is not null)
             {
                 <AgentRunExecution Model="view" />
+            }
+            else if (view.Timeline is not null)
+            {
+                <AgentRunTimeline Model="view" />
             }
             else if (view.Query.Tab == AgentRunTab.State)
             {

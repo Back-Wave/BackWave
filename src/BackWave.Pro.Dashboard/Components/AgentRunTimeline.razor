@@ -1,0 +1,171 @@
+@namespace BackWave.Pro.Dashboard
+@using static BackWave.Pro.Dashboard.AgentRunText
+<div class="ag-vc__body">
+    <div class="bw-card ag-tl-card">
+        <div class="bw-card__header">
+            <span class="bw-card__title">Trace</span>
+            <span class="ag-tools">
+                <a class="bw-switch" href="@Page.Href(Page.Query with { Compress = !Page.Query.Compress })" role="switch" aria-checked="@(Page.Query.Compress ? "true" : "false")"><span class="bw-switch__track @(Page.Query.Compress ? "ag-switch--on" : "")"></span>compress idle waits</a>
+                <a class="bw-switch" href="@Page.Href(Page.Query with { System = !Page.Query.System })" role="switch" aria-checked="@(Page.Query.System ? "true" : "false")"><span class="bw-switch__track @(Page.Query.System ? "ag-switch--on" : "")"></span>system slots</a>
+            </span>
+        </div>
+        @if (Timeline.HistoryNote is { } note)
+        {
+            <p class="ag-tl-note">@AgentRunMarkup.Clock<span>@note</span></p>
+        }
+        <div class="ag-tl">
+            @if (Timeline.Scale.Breaks.Count > 0)
+            {
+                <div class="ag-tl-breaks" aria-hidden="true">
+                    @foreach (var gap in Timeline.Scale.Breaks)
+                    {
+                        <span class="ag-tl-break" style="left:@P(gap.X);width:@P(gap.Width)"></span>
+                    }
+                </div>
+            }
+            <div class="ag-tl-row ag-tl-row--head">
+                <span class="ag-tl-name"><span class="annotation">execution</span></span>
+                <span class="ag-tl-took annotation">took</span>
+                <span class="ag-tl-track ag-tl-axis">
+                    <span class="annotation ag-tl-axis__l">@Clock(Timeline.Scale.Start)</span>
+                    <span class="annotation ag-tl-axis__r">@Clock(Timeline.Scale.End)</span>
+                    @foreach (var label in Timeline.BreakLabels)
+                    {
+                        <span class="ag-tl-axis__gap" style="@GapLabel(label)" title="@label.Title">@label.Text</span>
+                    }
+                </span>
+            </div>
+            @Row(Timeline.Root)
+            @if (Timeline.Purged is { } purged)
+            {
+                <div class="ag-tl-seg"><span class="annotation">@purged</span></div>
+            }
+            @foreach (var row in Timeline.Rows)
+            {
+                switch (row)
+                {
+                    case TimelineRow.Line line:
+                        @Row(line)
+                        break;
+                    case TimelineRow.Segment segment:
+                        <div class="ag-tl-seg"><span class="annotation">segment @segment.Number of @Page.Run.Segments.Count · workflow @Short(segment.Workflow)@(segment.Workflow == Page.Run.Segments.LastOrDefault() ? " · current" : "")</span></div>
+                        break;
+                    case TimelineRow.Earlier earlier:
+                        <div class="ag-tl-seg">
+                            <span class="annotation">@earlier.Slots.ToString("N0", CultureInfo.InvariantCulture) earlier @(earlier.Slots == 1 ? "slot" : "slots") not shown · </span><a class="ag-link-sm" href="@Page.Href(Page.Query with { AllSteps = true })">show all</a>
+                        </div>
+                        break;
+                }
+            }
+        </div>
+    </div>
+    <aside class="bw-card ag-vc__side" aria-label="Inspector">
+        @if (Timeline.Inspector is not null)
+        {
+            <AgentRunInspector Model="Page" Inspected="Timeline.Inspector" Wait="Timeline.Waiting" />
+        }
+        else
+        {
+            <div class="ag-insp ag-insp--empty"><p class="annotation">inspector</p><p>Select a step to see its state, its diff, its attempts, and the actions you can take on it.</p></div>
+        }
+    </aside>
+</div>
+
+@code {
+    /// <summary>The run page model. Not consumer API.</summary>
+    [Parameter, EditorRequired] public object Model { get; set; } = null!;
+
+    private AgentRunPageModel.Shown Page => (AgentRunPageModel.Shown)Model;
+
+    private TimelineView Timeline => Page.Timeline!;
+
+    private Guid? SelectedId => Timeline.Inspector?.Slot.ExecutionId;
+
+    private static string P(double percent) => percent.ToString("0.###", CultureInfo.InvariantCulture) + "%";
+
+    private const double EdgeAlign = 10;
+
+    private static string GapLabel(BreakLabel label) => ((label.From + label.To) / 2) switch
+    {
+        < EdgeAlign => $"left:{P(label.From)}",
+        > 100 - EdgeAlign => $"right:{P(100 - label.To)}",
+        var centre => $"left:{P(centre)};transform:translateX(-50%)",
+    };
+
+    private RenderFragment Row(TimelineRow.Line line) => __builder =>
+    {
+        var kind = line.Kind.ToString().ToLowerInvariant();
+        var selected = line.Select is { } id && id == SelectedId;
+        <div class="ag-tl-row ag-tl-row--@kind @(selected ? "ag-is-sel" : "")" title="@line.Title">
+            <span class="ag-tl-name ag-tl-name--d@(line.Depth)">
+                @Icon(line.Icon)
+                @if (line.Kind is not (LineKind.Wait or LineKind.Group))
+                {
+                    <span class="ag-tone-dot ag-tone-dot--@line.Tone"></span>
+                }
+                @if (line.Select is { } select)
+                {
+                    <a class="ag-tl-sel" href="@Page.Href(Page.Query with { Sel = select, ITab = null, Segment = null, Node = null })" aria-current="@(selected ? "true" : null)"><b>@line.Name</b></a>
+                }
+                else
+                {
+                    <b>@line.Name</b>
+                }
+                @if (line.Chip is { } chip)
+                {
+                    <span class="ag-chip ag-chip--xs">@chip</span>
+                }
+                @if (line.Sub is { } sub)
+                {
+                    <small>@sub</small>
+                }
+                @if (line.ChildRun is { } child)
+                {
+                    <a class="ag-link-sm ag-tl-open" href="@AgentRunQuery.RunPath(Page.BasePath, child)">open →</a>
+                }
+            </span>
+            <span class="ag-tl-took mono">@line.Took</span>
+            <span class="ag-tl-track">
+                @foreach (var mark in line.Marks)
+                {
+                    switch (mark.Kind)
+                    {
+                        case MarkKind.Queue:
+                            <span class="ag-tl-q" style="left:@P(mark.Left);width:@P(mark.Width)"></span>
+                            break;
+                        case MarkKind.Run:
+                            <span class="ag-tl-bar ag-tl-bar--@mark.Tone @(mark.Open ? "ag-tl-bar--open" : "")" style="left:@P(mark.Left);width:@P(mark.Width)"></span>
+                            break;
+                        case MarkKind.Wait:
+                            <span class="ag-tl-bar ag-tl-wait ag-tl-wait--@mark.Tone @(mark.Open ? "ag-tl-bar--open" : "")" style="left:@P(mark.Left);width:@P(mark.Width)"></span>
+                            break;
+                        case MarkKind.Span:
+                            <span class="ag-tl-span @(line.Kind == LineKind.Root ? "ag-tl-span--root" : "")" style="left:@P(mark.Left);width:@P(mark.Width)"></span>
+                            break;
+                        case MarkKind.Tick:
+                            <span class="ag-tl-tick ag-tl-tick--@mark.Tone" style="left:@P(mark.Left)"></span>
+                            break;
+                    }
+                }
+                @if (line.NoTiming)
+                {
+                    <span class="ag-tl-none">no timing</span>
+                }
+            </span>
+        </div>
+    };
+
+    private static MarkupString Icon(LineIcon icon) => icon switch
+    {
+        LineIcon.Gate => Wrap(AgentRunMarkup.Gate),
+        LineIcon.Branch => Wrap(AgentRunMarkup.Branch),
+        LineIcon.Child => Wrap(AgentRunMarkup.Child),
+        LineIcon.Clock => Wrap(AgentRunMarkup.Clock),
+        LineIcon.Hand => Wrap(AgentRunMarkup.Hand),
+        LineIcon.Pause => Wrap(AgentRunMarkup.Pause),
+        LineIcon.Snow => Wrap(AgentRunMarkup.Snow),
+        _ => default,
+    };
+
+    private static MarkupString Wrap(MarkupString svg) => new($"<span class=\"ag-tl-icon\">{svg.Value}</span>");
+}

@@ -21,6 +21,10 @@ else
             {
                 <input type="hidden" name="after" value="@Page.Query.After.ToString(CultureInfo.InvariantCulture)" />
             }
+            @if (!Page.Query.Compress)
+            {
+                <input type="hidden" name="compress" value="0" />
+            }
             @if (Page.Query.Sel is { } sel)
             {
                 <input type="hidden" name="sel" value="@sel.ToString("D")" />

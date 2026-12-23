@@ -67,6 +67,14 @@ internal static class AgentEndpoints
                 new SupportTicket(ticketId, text, TicketSeverity.Question, Log: []), StartOptions(tenant, principal))))
             .WithSummary("Start the support-intake graph agent. Text with \"down\" or \"outage\" pages on-call, \"free money\" fails as spam, and anything else gets a drafted reply.");
 
+        agents.MapPost("/shipment-watch", async (IAgentClient client, string parcel = "PCL-1001", int checks = 3, int every = 40, string tenant = "acme", string principal = "carol") =>
+            checks is < 1 or > ShipmentWatchAgent.MaxChecks || every < 1
+                ? Results.BadRequest(new { error = $"checks is 1 to {ShipmentWatchAgent.MaxChecks}, and every is at least 1 second." })
+                : Started(await client.StartAsync<ShipmentWatchAgent, ShipmentState>(
+                    new ShipmentState(parcel, Checks: 0, MaxChecks: checks, EverySeconds: every, Status: null, Note: null),
+                    StartOptions(tenant, principal) with { Subject = $"Watch parcel {parcel}" })))
+            .WithSummary($"Start the shipment-watch agent. It checks the parcel's status every `every` seconds, up to `checks` times (1 to {ShipmentWatchAgent.MaxChecks}), and the parcel is delivered on the last check. It rolls over into a new segment every {ShipmentWatchAgent.NodesPerSegment} node executions.");
+
         agents.MapGet("/runs/{runId:guid}", async (IAgentClient client, Guid runId) =>
             await client.GetRunAsync(runId) is { } run ? Results.Json(run, Json) : Results.NotFound())
             .WithSummary("Read a run: its status, what it waits for, the nodes it ran, and its latest state.");

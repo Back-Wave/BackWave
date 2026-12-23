@@ -8,8 +8,8 @@ namespace BackWave.Pro.Dashboard;
 // block, so the C# compiler (not the per-target-framework Razor parser) reads it.
 
 /// <summary>
-/// The BackWave Pro agent run page: the run's header, its callouts and budget meters, and its Execution, State, Audit,
-/// and Controls tabs. Not consumer API: the Pro dashboard renders it at <c>agents/runs/{runId}</c>.
+/// The BackWave Pro agent run page: the run's header, its callouts and budget meters, and its Execution, Timeline,
+/// State, Audit, and Controls tabs. Not consumer API: the Pro dashboard renders it at <c>agents/runs/{runId}</c>.
 /// </summary>
 public partial class AgentRunDetail
 {
@@ -31,11 +31,21 @@ public partial class AgentRunDetail
     };
 
     private static AgentRunTab[] Tabs(AgentRunPageModel.Shown view) => view.AuditShown
-        ? [AgentRunTab.Execution, AgentRunTab.State, AgentRunTab.Audit, AgentRunTab.Controls]
-        : [AgentRunTab.Execution, AgentRunTab.State, AgentRunTab.Controls];
+        ? [AgentRunTab.Execution, AgentRunTab.Timeline, AgentRunTab.State, AgentRunTab.Audit, AgentRunTab.Controls]
+        : [AgentRunTab.Execution, AgentRunTab.Timeline, AgentRunTab.State, AgentRunTab.Controls];
+
+    private static AgentRunQuery TabQuery(AgentRunQuery query, AgentRunTab tab) => tab switch
+    {
+        _ when tab == query.Tab => query with { After = 0 },
+        AgentRunTab.Execution or AgentRunTab.Timeline when query.Tab is AgentRunTab.Execution or AgentRunTab.Timeline
+            => AgentRunQuery.Default with { Tab = tab, Sel = query.Sel, System = query.System, AllSteps = query.AllSteps, Compress = query.Compress },
+        AgentRunTab.Execution => query with { Tab = tab, After = 0 },
+        _ => AgentRunQuery.Default with { Tab = tab, Sel = query.Sel },
+    };
 
     private static string Tab(AgentRunTab tab) => tab switch
     {
+        AgentRunTab.Timeline => "Timeline",
         AgentRunTab.State => "State",
         AgentRunTab.Audit => "Audit",
         AgentRunTab.Controls => "Controls",

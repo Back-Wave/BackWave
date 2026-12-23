@@ -244,6 +244,23 @@ public sealed class AgentRunPageActionTests
         AssertRedirect(posted, $"{Page(run)}?notice=lifted&tab=audit&after=2");
     }
 
+    [Theory]
+    [InlineData("execution", "")]
+    [InlineData("timeline", "&tab=timeline")]
+    [InlineData("state", "&tab=state")]
+    [InlineData("audit", "&tab=audit&after=2")]
+    [InlineData("controls", "&tab=controls")]
+    public async Task AnActionPostedFromEachTab_ReturnsToThatTab_KeepingTheAuditPageAndTheCompressSwitch(string tab, string back)
+    {
+        await using var host = await PageHost.StartAsync(new PageHostOptions());
+        var run = await WaitingAsync(host);
+        var form = await host.FormAsync($"{Page(run)}?tab={tab}&after=2&compress=0", $"{Page(run)}/quarantine");
+
+        using var posted = await host.PostFormAsync(form, ("scope", "run"), ("reason", "looks wrong"));
+
+        AssertRedirect(posted, $"{Page(run)}?notice=applied{back}&compress=0");
+    }
+
     [Fact]
     public async Task TheLiftForm_RefusesAControlThatDoesNotMatchThisRun()
     {
