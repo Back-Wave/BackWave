@@ -38,7 +38,7 @@ public sealed class AgentStepsTests
 
         Assert.Null(fanOut.End);
         Assert.Equal((DateTimeOffset?)chain.Slots[2].EndedAt, fanOut.Lanes[0].End);
-        Assert.Equal("under 1m", AgentSlotText.Wall(fanOut, fanOut.Start!.Value.AddSeconds(10)));
+        Assert.Equal("10 s", AgentSlotText.Wall(fanOut, fanOut.Start!.Value.AddSeconds(10)));
         Assert.Equal("3m", AgentSlotText.Wall(fanOut, fanOut.Start!.Value.AddSeconds(190)));
     }
 
@@ -221,15 +221,17 @@ public sealed class AgentStepsTests
     }
 
     [Fact]
-    public void AWaitRowThatStillWaits_ReadsTheSameAcrossALiveRefreshTick()
+    public void AWaitRowThatStillWaits_CountsSecondsUnderAMinute_ThenReadsTheSameAcrossALiveRefreshTick()
     {
         var refund = Fixtures.Refund();
         var paused = Fixtures.Paused();
         var hold = AgentSteps.Build(paused.Slots, false, null).OfType<StepEntry.HoldNote>().Single();
         var young = refund.Slots[^2].EndedAt!.Value.AddSeconds(5);
 
-        Assert.Equal("waiting under 1m for approval · expires in 2d", AgentSlotText.ApprovalLine(Approval(refund.Slots), young));
-        foreach (var now in (DateTimeOffset[])[young, refund.Now, refund.Now.AddMinutes(30)])
+        Assert.Equal(
+            ("waiting 5 s for approval · expires in 2d", "waiting 9 s for approval · expires in 2d"),
+            (AgentSlotText.ApprovalLine(Approval(refund.Slots), young), AgentSlotText.ApprovalLine(Approval(refund.Slots), young.AddSeconds(4))));
+        foreach (var now in (DateTimeOffset[])[refund.Now, refund.Now.AddMinutes(30)])
         {
             Assert.Equal(AgentSlotText.ApprovalLine(Approval(refund.Slots), now), AgentSlotText.ApprovalLine(Approval(refund.Slots), now.AddSeconds(4)));
             Assert.Equal(AgentSlotText.HoldLine(hold, null, now), AgentSlotText.HoldLine(hold, null, now.AddSeconds(4)));

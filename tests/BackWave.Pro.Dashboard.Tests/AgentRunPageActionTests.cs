@@ -245,21 +245,22 @@ public sealed class AgentRunPageActionTests
     }
 
     [Theory]
-    [InlineData("execution", "&node=start&itab=in&system=1&steps=all")]
-    [InlineData("timeline", "&tab=timeline&itab=in&system=1&steps=all&compress=0")]
-    [InlineData("state", "&tab=state")]
-    [InlineData("audit", "&tab=audit&after=2")]
-    [InlineData("controls", "&tab=controls")]
-    public async Task AnActionPostedFromEachTab_ReturnsToThatTab_KeepingEveryViewParameterThatTabReads(string tab, string back)
+    [InlineData("execution", "&sel={sel}&node=start&itab=in&system=1&steps=all")]
+    [InlineData("timeline", "&tab=timeline&sel={sel}&itab=in&system=1&steps=all&compress=0")]
+    [InlineData("state", "&tab=state&sel={sel}")]
+    [InlineData("audit", "&tab=audit&sel={sel}&after=2")]
+    [InlineData("controls", "&tab=controls&sel={sel}")]
+    public async Task AnActionPostedFromEachTab_ReturnsToThatTab_KeepingTheSelectionAndEveryViewParameterThatTabReads(string tab, string back)
     {
         await using var host = await PageHost.StartAsync(new PageHostOptions());
         var run = await WaitingAsync(host);
+        var sel = (await host.Monitor.ListSlotsAsync(run))!.Slots[0].ExecutionId.ToString("D");
         var form = await host.FormAsync(
-            $"{Page(run)}?tab={tab}&node=start&itab=in&system=1&steps=all&after=2&compress=0", $"{Page(run)}/quarantine");
+            $"{Page(run)}?tab={tab}&sel={sel}&node=start&itab=in&system=1&steps=all&after=2&compress=0", $"{Page(run)}/quarantine");
 
         using var posted = await host.PostFormAsync(form, ("scope", "run"), ("reason", "looks wrong"));
 
-        AssertRedirect(posted, $"{Page(run)}?notice=applied{back}");
+        AssertRedirect(posted, $"{Page(run)}?notice=applied{back.Replace("{sel}", sel, StringComparison.Ordinal)}");
     }
 
     [Fact]

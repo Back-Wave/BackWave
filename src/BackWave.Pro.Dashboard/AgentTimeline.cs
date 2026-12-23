@@ -16,7 +16,10 @@ internal enum MarkKind
     Tick,
 }
 
-internal sealed record TimelineMark(MarkKind Kind, double Left, double Width, string Tone, bool Open);
+internal sealed record TimelineMark(MarkKind Kind, double Left, double Width, string Tone, bool Open)
+{
+    public bool FillsBreak { get; init; }
+}
 
 internal enum LineKind
 {

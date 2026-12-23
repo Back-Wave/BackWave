@@ -66,6 +66,7 @@ public sealed class AgentTimelineTests
             Assert.Equal(MarkKind.Wait, bar.Kind);
             Assert.Equal(gap.X, bar.Left, 6);
             Assert.Equal(gap.X + gap.Width, bar.Left + bar.Width, 6);
+            Assert.True(bar.FillsBreak);
         }
         Assert.True(waits[^1].Marks[0].Open);
         Assert.Equal(100, waits[^1].Marks[0].Left + waits[^1].Marks[0].Width, 6);
@@ -74,6 +75,7 @@ public sealed class AgentTimelineTests
         var linear = Build(scenario, compress: false);
         Assert.Empty(linear.Scale.Breaks);
         Assert.Equal(7, Waits(linear).Count);
+        Assert.All(Waits(linear), w => Assert.False(Assert.Single(w.Marks).FillsBreak));
     }
 
     [Fact]
@@ -88,7 +90,25 @@ public sealed class AgentTimelineTests
         var view = Build(Fixtures.Run(chain, AgentRunStatus.Completed), chain.Slots, chain.Clock);
 
         Assert.Empty(view.Scale.Breaks);
-        Assert.Single(Waits(view));
+        Assert.False(Assert.Single(Assert.Single(Waits(view)).Marks).FillsBreak);
+    }
+
+    [Fact]
+    public void AShortDelayNextToALongHold_IsNotMarkedAsFillingTheHoldsBreak()
+    {
+        var chain = new SlotChain();
+        chain.Node("Check", new Decide.Delay(chain.Clock.AddSeconds(2), "Check"));
+        chain.Pass(new Decide.Release(chain.Clock.AddSeconds(1), "Check"));
+        chain.Pause(TimeSpan.FromSeconds(1));
+        chain.Node("Check", new Decide.Hold(AgentWaitReason.Quarantined, Fixtures.DisableId), seconds: 0.02);
+        chain.Pause(TimeSpan.FromMinutes(3));
+        chain.Node("Check", new Decide.Complete());
+        var view = Build(Fixtures.Run(chain, AgentRunStatus.Completed), chain.Slots, chain.Clock);
+
+        var waits = Waits(view).Select(w => (w.Name, Assert.Single(w.Marks).FillsBreak)).ToList();
+        Assert.Single(view.Scale.Breaks);
+        Assert.Contains(waits, w => w.Name.StartsWith("delayed", StringComparison.Ordinal) && !w.FillsBreak);
+        Assert.Contains(waits, w => w.Name.StartsWith("held", StringComparison.Ordinal) && w.FillsBreak);
     }
 
     [Fact]
@@ -167,8 +187,8 @@ public sealed class AgentTimelineTests
         Assert.True(running.Open);
         Assert.Equal(100, running.Left + running.Width, 6);
         Assert.Equal(now, view.Scale.End);
-        Assert.Equal("under 1m…", view.Root.Took);
-        Assert.Equal("under 1m…", Lines(view).Single(l => l.Name == "Match").Took);
+        Assert.Equal("6 s…", view.Root.Took);
+        Assert.Equal("5 s…", Lines(view).Single(l => l.Name == "Match").Took);
 
         var queued = new SlotChain();
         queued.Node("Fetch", new Decide.Continue("Match"));
@@ -178,9 +198,10 @@ public sealed class AgentTimelineTests
     }
 
     [Theory]
-    [InlineData(24, Status.Queued, "under 1m…")]
+    [InlineData(5, Status.Queued, "5 s…")]
+    [InlineData(55, Status.Queued, "55 s…")]
     [InlineData(67, Status.Queued, "1m…")]
-    [InlineData(24, Status.Running, "under 1m…")]
+    [InlineData(24, Status.Running, "24 s…")]
     [InlineData(185, Status.Running, "3m…")]
     public void AnOpenStep_ReadsTheSameTook_InItsTimelineRow_AsInTheInspectorAndTheStepsList(double seconds, Status status, string took)
     {

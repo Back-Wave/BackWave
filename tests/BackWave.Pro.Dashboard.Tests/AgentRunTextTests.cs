@@ -138,12 +138,17 @@ public sealed class AgentRunTextTests
     }
 
     [Theory]
-    [InlineData(0d, "under 1m", "1m", "just now")]
-    [InlineData(59_999d, "under 1m", "1m", "just now")]
+    [InlineData(0d, "0 s", "1 s", "just now")]
+    [InlineData(5_400d, "5 s", "6 s", "just now")]
+    [InlineData(8_000d, "8 s", "8 s", "just now")]
+    [InlineData(55_000d, "55 s", "55 s", "just now")]
+    [InlineData(59_999d, "59 s", "1m", "just now")]
     [InlineData(60_000d, "1m", "1m", "1m ago")]
-    [InlineData(185_000d, "3m", "4m", "3m ago")]
+    [InlineData(89_000d, "1m", "1m", "1m ago")]
+    [InlineData(90_000d, "1m", "2m", "1m ago")]
+    [InlineData(185_000d, "3m", "3m", "3m ago")]
     [InlineData(7_259_000d, "2h", "2h 1m", "2h ago")]
-    public void ALiveDuration_ReadsInWholeMinutes_SoItHoldsStillBetweenRefreshes(double milliseconds, string elapsed, string remaining, string ago)
+    public void ALiveDuration_ReadsWholeSecondsUnderAMinute_ThenWholeMinutes(double milliseconds, string elapsed, string remaining, string ago)
     {
         var span = TimeSpan.FromMilliseconds(milliseconds);
 

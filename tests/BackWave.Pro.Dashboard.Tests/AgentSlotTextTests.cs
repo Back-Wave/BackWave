@@ -124,7 +124,7 @@ public sealed class AgentSlotTextTests
         var drained = research.Slots[14] with { Decision = new AgentSlotDecision.End(AgentRunStatus.Drained, ["Drain run"]) };
         var limit = research.Slots[14] with { Decision = new AgentSlotDecision.End(AgentRunStatus.Failed, ["MaxDuration"]) };
 
-        Assert.Equal(("retrying", "under 1m…"), (Text(retrying), AgentSlotText.Took(retrying, research.Run, research.Now)));
+        Assert.Equal(("retrying", "1 s…"), (Text(retrying), AgentSlotText.Took(retrying, research.Run, research.Now)));
         Assert.Equal(("navy", "Ended the run Drained"), (AgentRunMarkup.Look(drained).Tone, AgentRunMarkup.Look(drained).Label));
         Assert.Equal("red", AgentRunMarkup.Look(limit).Tone);
         Assert.Equal(("red", "Failed"), (AgentRunMarkup.Look(Fixtures.Failed().Slots[1]).Tone, AgentRunMarkup.Look(Fixtures.Failed().Slots[1]).Label));
@@ -175,7 +175,7 @@ public sealed class AgentSlotTextTests
 
         Assert.Equal("19 s", AgentSlotText.Took(research.Slots[11], research.Run, research.Now));
         Assert.Equal("250 ms", AgentSlotText.Took(research.Slots[13], research.Run, research.Now));
-        Assert.Equal("under 1m…", AgentSlotText.Took(running, research.Run, research.Now));
+        Assert.Equal("1 s…", AgentSlotText.Took(running, research.Run, research.Now));
         Assert.Equal("running…", AgentSlotText.Took(running with { StartedAt = null, QueuedAt = null }, research.Run, research.Now));
         Assert.Equal("47m…", AgentSlotText.Took(refund.Slots[^1], refund.Run, refund.Now));
         Assert.Equal("-", AgentSlotText.Took(research.Slots[11] with { StartedAt = null, QueuedAt = null }, research.Run, research.Now));

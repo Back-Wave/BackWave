@@ -66,7 +66,7 @@ public sealed partial class AgentRunPageTimelineTests
     }
 
     [Fact]
-    public async Task TheTabLinks_KeepOnlyTheParametersEachTabReads()
+    public async Task TheTabLinks_KeepTheSelectionOnEveryTab_AndOnlyTheOtherParametersEachTabReads()
     {
         await using var host = await PageHost.StartAsync(new PageHostOptions());
         var run = await host.StartAsync<PageFanAgent>(Acme);
@@ -75,12 +75,35 @@ public sealed partial class AgentRunPageTimelineTests
 
         var timeline = await host.TextAsync($"{Page(run)}?tab=timeline&sel={sel:D}&system=1&steps=all&compress=0");
         Assert.Contains($"<a class=\"bw-tab \" href=\"{Page(run)}?sel={sel:D}&system=1&steps=all\">Execution</a>", timeline);
-        Assert.Contains($"<a class=\"bw-tab \" href=\"{Page(run)}?tab=state\">State</a>", timeline);
+        Assert.Contains($"<a class=\"bw-tab \" href=\"{Page(run)}?tab=state&sel={sel:D}\">State</a>", timeline);
         Assert.Contains($"<a class=\"bw-tab \" href=\"{Page(run)}?tab=controls&sel={sel:D}\">Controls</a>", timeline);
         Assert.Contains($"href=\"{Page(run)}?tab=timeline&sel={sel:D}&system=1&steps=all\" role=\"switch\" aria-checked=\"false\"", timeline);
 
         var execution = await host.TextAsync($"{Page(run)}?sel={sel:D}&system=1");
         Assert.Contains($"<a class=\"bw-tab \" href=\"{Page(run)}?tab=timeline&sel={sel:D}&system=1\">Timeline</a>", execution);
+
+        var state = await host.TextAsync($"{Page(run)}?tab=state&sel={sel:D}");
+        Assert.Contains($"<a class=\"bw-tab \" href=\"{Page(run)}?sel={sel:D}\">Execution</a>", state);
+        Assert.Contains($"<a class=\"bw-tab \" href=\"{Page(run)}?tab=timeline&sel={sel:D}\">Timeline</a>", state);
+    }
+
+    [Theory]
+    [InlineData("", "compress=0", "after=5")]
+    [InlineData("tab=timeline&", "node=", "segment=", "after=5")]
+    [InlineData("tab=state&", "node=", "itab=", "compress=0", "after=5")]
+    public async Task EveryLinkOnTheRunPage_DropsTheParametersItsTabDoesNotRead(string tab, params string[] dropped)
+    {
+        await using var host = await PageHost.StartAsync(new PageHostOptions());
+        var run = await host.StartAsync<PageFanAgent>(Acme);
+        await host.DoneAsync(run);
+        var merge = await host.SlotAsync(run, s => s.Node == "Merge");
+
+        var html = await host.TextAsync(
+            $"{Page(run)}?{tab}sel={merge.ExecutionId:D}&node=node:Merge&itab=in&segment={merge.Segment:D}&compress=0&after=5");
+
+        var links = Regex.Matches(html, $"href=\"{Regex.Escape(Page(run))}\\?([^\"]*)\"").Select(m => m.Groups[1].Value).ToList();
+        Assert.NotEmpty(links);
+        Assert.All(links, query => Assert.DoesNotContain(dropped, query.Contains));
     }
 
     [Fact]
