@@ -910,9 +910,10 @@ public abstract partial class ConformanceSuite
     }
 
     /// <summary>
-    /// Certifies that an attribute filter matches the run index rows of the row's current segment only: before a
-    /// write moves the row to a later segment, the later segment's rows do not match it; after, they do, and the first
-    /// segment's rows no longer do. Another run's row with the same rows matches throughout.
+    /// Certifies that an attribute filter matches the run index rows of the row's current segment only, in the list,
+    /// the count, and the grouped count alike: before a write moves the row to a later segment, the later segment's
+    /// rows do not match it; after, they do, and the first segment's rows no longer do. Another run's row with the
+    /// same rows matches throughout.
     /// </summary>
     [Fact]
     public async Task Clause_5_22_RunSummary_AnAttributeFilter_MatchesTheRowsCurrentSegment()
@@ -930,21 +931,52 @@ public abstract partial class ConformanceSuite
         RunSummaryFilter first = new() { Attributes = [new("tenant", "first")] };
         RunSummaryFilter second = new() { Attributes = [new("tenant", "second")] };
 
+        RunSummaryGroupCount Started(long count) => new(Status: 0, WaitReason: null, Attention: false, count);
+
         Assert.Equal([runId], await RunIdsAsync(store, summaries, first));
         Assert.Equal([other], await RunIdsAsync(store, summaries, second));
+        Assert.Equal(1, await summaries.CountRunSummariesAsync(second, 10));
+        Assert.Equal([Started(1)], await summaries.CountRunSummaryGroupsAsync(second, 10));
 
         Assert.True(await WriteOneSummaryAsync(summaries, StartSummary(runId) with { Segment = segment }, 1, DueBeforeEveryWrite, T0.AddMinutes(1)));
 
         Assert.Empty(await RunIdsAsync(store, summaries, first));
         Assert.Equal(0, await summaries.CountRunSummariesAsync(first, 10));
+        Assert.Empty(await summaries.CountRunSummaryGroupsAsync(first, 10));
         Assert.True(new HashSet<Guid> { runId, other }.SetEquals(await RunIdsAsync(store, summaries, second)));
         Assert.Equal(2, await summaries.CountRunSummariesAsync(second, 10));
+        Assert.Equal([Started(2)], await summaries.CountRunSummaryGroupsAsync(second, 10));
         Assert.Equal(segment, Assert.Single(await AllRunSummariesAsync(store, summaries), row => row.Summary.RunId == runId).Summary.Segment);
     }
 
     /// <summary>
+    /// Starts four runs whose first segment holds <paramref name="attribute"/>, then moves each row with a write to a
+    /// later segment that does not, so a filter on the attribute matches none of them. Two run ids sort before and two
+    /// after every random one, in each byte order a store may keep a <see cref="Guid"/> in, and the runs start before
+    /// the caller's, so a store that takes the attribute's index rows up to the limit before it checks each row's
+    /// current segment takes some of them and counts fewer rows than the limit.
+    /// </summary>
+    private static async Task StartRunsMovedOffAsync(IRunIndexStore index, IAgentRunSummaryStore summaries, RunAttribute attribute)
+    {
+        foreach (var edge in new byte[] { 0x00, 0xFF, 0x00, 0xFF })
+        {
+            var bytes = new byte[16];
+            Array.Fill(bytes, edge);
+            Random.Shared.NextBytes(bytes.AsSpan(6, 4));
+            var (runId, segment) = (new Guid(bytes), Guid.NewGuid());
+            var moved = StartSummary(runId) with { Status = 5 };
+            await StartSummarizedRunAsync(index, moved, attributes: [attribute]);
+            Assert.Equal(WorkflowEnqueueResult.Ok, await index.StartRunAsync(
+                Workflow(segment, [WorkflowMember(dueTime: T0.AddDays(1))]), T0, BlobAddress(77), BlobContent(4), [RunRow(runId)]));
+            Assert.True(await WriteOneSummaryAsync(summaries, moved with { Segment = segment }, 1, DueBeforeEveryWrite, T0.AddMinutes(1)));
+        }
+    }
+
+    /// <summary>
     /// Certifies that the count stops at its limit: it returns the number of matching rows when that is less than the
-    /// limit, else the limit, for every row and for a filter, up to a limit of <see cref="long.MaxValue"/>.
+    /// limit, else the limit, for every row and for a filter, up to a limit of <see cref="long.MaxValue"/>. With an
+    /// attribute filter the limit counts matching rows, not the attribute's index rows: rows whose earlier segment
+    /// holds the attribute do not match, and a limit below the number of matching rows still returns the limit.
     /// </summary>
     [Fact]
     public async Task Clause_5_22_RunSummary_TheCount_StopsAtItsLimit()
@@ -968,6 +1000,20 @@ public abstract partial class ConformanceSuite
         Assert.Equal(2, await summaries.CountRunSummariesAsync(new() { Agent = "b" }, 5));
         Assert.Equal(4, await summaries.CountRunSummariesAsync(new() { Agent = "a" }, 4));
         Assert.Equal(0, await summaries.CountRunSummariesAsync(new() { Agent = "c" }, 5));
+
+        RunAttribute tenant = new("tenant", "counted");
+        await StartRunsMovedOffAsync(index, summaries, tenant);
+        for (var i = 0; i < 5; i++)
+        {
+            await StartSummarizedRunAsync(index, StartSummary(Guid.NewGuid()), attributes: [tenant]);
+        }
+        RunSummaryFilter byTenant = new() { Attributes = [tenant] };
+        foreach (var limit in new long[] { 1, 3, 4, 5 })
+        {
+            Assert.Equal(limit, await summaries.CountRunSummariesAsync(byTenant, limit));
+        }
+        Assert.Equal(5, await summaries.CountRunSummariesAsync(byTenant, 6));
+        Assert.Equal(5, await summaries.CountRunSummariesAsync(byTenant, long.MaxValue));
     }
 
     /// <summary>
@@ -975,7 +1021,10 @@ public abstract partial class ConformanceSuite
     /// matching row holds: rows that differ only in their wait reason, a wait reason of none included, or only in
     /// attention fall in groups of their own. It reads at most its limit of matching rows: with a limit below the
     /// number of matching rows, its groups add up to the limit and none counts more rows than hold its values; with a
-    /// limit at or above that number, the groups are exact. No matching row gives no group.
+    /// limit at or above that number, the groups are exact, up to a limit of <see cref="long.MaxValue"/>. No matching
+    /// row gives no group. With an attribute filter the limit counts matching rows, not the attribute's index rows:
+    /// rows whose earlier segment holds the attribute fall in no group, and a limit below the number of matching rows
+    /// still gives groups that add up to the limit.
     /// </summary>
     [Fact]
     public async Task Clause_5_22_RunSummary_TheGroupedCount_CountsEachSetOfValues_AndReadsAtMostItsLimit()
@@ -1008,13 +1057,40 @@ public abstract partial class ConformanceSuite
         Assert.Equal(every, Ordered(await summaries.CountRunSummaryGroupsAsync(new(), long.MaxValue)));
         Assert.Equal(Groups(started[..^1]), Ordered(await summaries.CountRunSummaryGroupsAsync(new() { Agent = "triage" }, 100)));
         Assert.Empty(await summaries.CountRunSummaryGroupsAsync(new() { Agent = "none" }, 100));
+        async Task AssertCutAsync(RunSummaryFilter filter, long limit, List<RunSummaryGroupCount> exact)
+        {
+            var cut = await summaries.CountRunSummaryGroupsAsync(filter, limit);
+            Assert.Equal(limit, cut.Sum(group => group.Count));
+            Assert.All(cut, group => Assert.InRange(group.Count, 1, exact.FirstOrDefault(g => Key(g) == Key(group)).Count));
+        }
         foreach (var limit in new long[] { 1, 4, started.Length - 1 })
         {
-            var cut = await summaries.CountRunSummaryGroupsAsync(new(), limit);
-            Assert.Equal(limit, cut.Sum(group => group.Count));
-            Assert.All(cut, group => Assert.InRange(group.Count, 1, every.Single(g => Key(g) == Key(group)).Count));
+            await AssertCutAsync(new(), limit, every);
         }
         await Assert.ThrowsAsync<ArgumentOutOfRangeException>(async () => await summaries.CountRunSummaryGroupsAsync(new(), 0));
+
+        RunAttribute tenant = new("tenant", "grouped");
+        await StartRunsMovedOffAsync(index, summaries, tenant);
+        RunSummaryValues[] matching =
+        [
+            StartSummary(Guid.NewGuid()) with { Status = 0 },
+            StartSummary(Guid.NewGuid()) with { Status = 0 },
+            StartSummary(Guid.NewGuid()) with { Status = 0 },
+            StartSummary(Guid.NewGuid()) with { Status = 1, WaitReason = 3, Attention = true },
+            StartSummary(Guid.NewGuid()) with { Status = 1, WaitReason = 3, Attention = true },
+        ];
+        foreach (var summary in matching)
+        {
+            await StartSummarizedRunAsync(index, summary, attributes: [tenant]);
+        }
+        RunSummaryFilter byTenant = new() { Attributes = [tenant] };
+        var exact = Groups(matching);
+        foreach (var limit in new long[] { 1, 3, 4 })
+        {
+            await AssertCutAsync(byTenant, limit, exact);
+        }
+        Assert.Equal(exact, Ordered(await summaries.CountRunSummaryGroupsAsync(byTenant, matching.Length)));
+        Assert.Equal(exact, Ordered(await summaries.CountRunSummaryGroupsAsync(byTenant, long.MaxValue)));
 
         static (int, int?, bool) Key(RunSummaryGroupCount group) => (group.Status, group.WaitReason, group.Attention);
     }
@@ -1027,9 +1103,9 @@ public abstract partial class ConformanceSuite
         => [.. groups.OrderBy(group => group.Status).ThenBy(group => group.WaitReason ?? -1).ThenBy(group => group.Attention)];
 
     /// <summary>
-    /// Certifies that a limit below 1 is rejected with an <see cref="ArgumentOutOfRangeException"/> by the list, the
-    /// claim, and the count, and that a list or claim limit above <see cref="StoreBounds.MaxMonitorPageSize"/> is
-    /// clamped down to it.
+    /// Certifies that a limit below 1, 0 or a negative one, is rejected with an
+    /// <see cref="ArgumentOutOfRangeException"/> by the list, the claim, the count, and the grouped count, and that a
+    /// list or claim limit above <see cref="StoreBounds.MaxMonitorPageSize"/> is clamped down to it.
     /// </summary>
     [Fact]
     public async Task Clause_5_22_RunSummary_ALimitBelowOne_IsRejected_AndOneAboveTheCap_IsClamped()
@@ -1049,12 +1125,36 @@ public abstract partial class ConformanceSuite
         await Assert.ThrowsAsync<ArgumentOutOfRangeException>(async () => await summaries.ListRunSummariesAsync(new() { Limit = 0 }));
         await Assert.ThrowsAsync<ArgumentOutOfRangeException>(async () => await summaries.ListRunSummariesAsync(new() { Limit = -1 }));
         await Assert.ThrowsAsync<ArgumentOutOfRangeException>(async () => await summaries.ClaimDirtyRunSummariesAsync(Dirty(0), T0));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(async () => await summaries.ClaimDirtyRunSummariesAsync(Dirty(-1), T0));
         await Assert.ThrowsAsync<ArgumentOutOfRangeException>(async () => await summaries.CountRunSummariesAsync(new(), 0));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(async () => await summaries.CountRunSummariesAsync(new(), -1));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(async () => await summaries.CountRunSummaryGroupsAsync(new(), 0));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(async () => await summaries.CountRunSummaryGroupsAsync(new(), -1));
 
         Assert.Equal(max, (await summaries.ListRunSummariesAsync(new() { Limit = max + 1 })).Count);
         Assert.Equal(max, (await summaries.ListRunSummariesAsync(new() { Limit = int.MaxValue })).Count);
         Assert.Equal(max, (await summaries.ClaimDirtyRunSummariesAsync(Dirty(max + 1), T0)).Count);
         Assert.Equal(max, (await summaries.ClaimDirtyRunSummariesAsync(Dirty(int.MaxValue), T0)).Count);
+    }
+
+    /// <summary>
+    /// Certifies that the list and the claim reject a null query, and the count and the grouped count a null filter,
+    /// each with an <see cref="ArgumentNullException"/>, also when the store holds a row that every filter matches.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_22_RunSummary_ANullQueryOrFilter_IsRejected()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesRunSummary(store, out var summaries, out var index))
+        {
+            return;
+        }
+        await StartSummarizedRunAsync(index, StartSummary(Guid.NewGuid()));
+
+        await Assert.ThrowsAsync<ArgumentNullException>(async () => await summaries.ListRunSummariesAsync(null!));
+        await Assert.ThrowsAsync<ArgumentNullException>(async () => await summaries.ClaimDirtyRunSummariesAsync(null!, T0));
+        await Assert.ThrowsAsync<ArgumentNullException>(async () => await summaries.CountRunSummariesAsync(null!, 10));
+        await Assert.ThrowsAsync<ArgumentNullException>(async () => await summaries.CountRunSummaryGroupsAsync(null!, 10));
     }
 
     /// <summary>

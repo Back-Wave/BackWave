@@ -43,7 +43,9 @@ public abstract partial class ConformanceSuite
         await Assert.ThrowsAsync<ArgumentException>(
             async () => await summaries.MarkRunsStaleAsync([.. Enumerable.Range(0, cap).Select(_ => Guid.NewGuid()), untouched]));
         await summaries.MarkRunsStaleAsync([]);
-        await summaries.MarkRunsStaleAsync([.. Enumerable.Range(0, cap - 3).Select(_ => Guid.NewGuid()), idle, dirty, ended]);
+        var thrown = await Record.ExceptionAsync(
+            async () => await summaries.MarkRunsStaleAsync([.. Enumerable.Range(0, cap - 3).Select(_ => Guid.NewGuid()), idle, dirty, ended]));
+        Assert.True(thrown is null, $"A stale mark of exactly the cap threw {thrown?.GetType().Name}: {thrown?.Message}");
 
         Assert.Equal(
             [new DirtyRunSummary(dirty, "triage", 2, WalkFrom: null), new DirtyRunSummary(idle, "triage", 1, idleWalk), new DirtyRunSummary(stale, "triage", 1, WalkFrom: null)],

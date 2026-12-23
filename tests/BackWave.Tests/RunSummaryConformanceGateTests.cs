@@ -129,6 +129,31 @@ public sealed class RunSummaryConformanceGateTests
         WriteCutsTheLongestText,
         WriteReplacesNonAsciiText,
         WriteReplacesASurrogatePair,
+        CountLimitsBeforeTheAttributeFilter,
+        GroupCountLimitsBeforeTheAttributeFilter,
+        CountIgnoresItsLimitWithAnAttributeFilter,
+        GroupCountIgnoresItsLimitWithAnAttributeFilter,
+        CountMatchesAnySegment,
+        GroupCountMatchesAnySegment,
+        CountOverflowsALimitAboveIntMax,
+        GroupCountOverflowsALimitAboveIntMax,
+        GroupCountReturnsAZeroGroupWhenNothingMatches,
+        GroupCountMergesTheStatuses,
+        StartWritesTheRowClean,
+        StartDropsAValue,
+        ListsOldestFirst,
+        ClaimMatchesTheAgentCaseInsensitively,
+        ClaimTakesNoAgentsAsEveryAgent,
+        ClaimAcceptsALimitOfZero,
+        CountAcceptsALimitOfZero,
+        ListTakesANegativeLimitAsNoLimit,
+        ClaimTakesANegativeLimitAsNoLimit,
+        CountTakesANegativeLimitAsNoLimit,
+        GroupCountTakesANegativeLimitAsNoLimit,
+        ListAcceptsANullQuery,
+        ClaimAcceptsANullQuery,
+        CountAcceptsANullFilter,
+        GroupCountAcceptsANullFilter,
     }
 
     private static readonly Dictionary<string, Func<ConformanceSuite, Task>> Clauses = new()
@@ -154,6 +179,7 @@ public sealed class RunSummaryConformanceGateTests
         ["count limit"] = s => s.Clause_5_22_RunSummary_TheCount_StopsAtItsLimit(),
         ["grouped count"] = s => s.Clause_5_22_RunSummary_TheGroupedCount_CountsEachSetOfValues_AndReadsAtMostItsLimit(),
         ["page size"] = s => s.Clause_5_22_RunSummary_ALimitBelowOne_IsRejected_AndOneAboveTheCap_IsClamped(),
+        ["null arguments"] = s => s.Clause_5_22_RunSummary_ANullQueryOrFilter_IsRejected(),
         ["purge"] = s => s.Clause_5_22_RunSummary_TheRowIsDeletedWithTheRunsLastSegment(),
         ["leftover row"] = s => s.Clause_5_22_RunSummary_AStartOverALeftoverRow_ReplacesIt(),
         ["no due time"] = s => s.Clause_5_22_RunSummary_ARowWrittenWithNoDueTime_IsNeverStale_AndAMarkStillMakesItDirty(),
@@ -300,6 +326,31 @@ public sealed class RunSummaryConformanceGateTests
         { Fault.WriteCutsTheLongestText, "write" },
         { Fault.WriteReplacesNonAsciiText, "write" },
         { Fault.WriteReplacesASurrogatePair, "write" },
+        { Fault.CountLimitsBeforeTheAttributeFilter, "count limit" },
+        { Fault.GroupCountLimitsBeforeTheAttributeFilter, "grouped count" },
+        { Fault.CountIgnoresItsLimitWithAnAttributeFilter, "count limit" },
+        { Fault.GroupCountIgnoresItsLimitWithAnAttributeFilter, "grouped count" },
+        { Fault.CountMatchesAnySegment, "current segment" },
+        { Fault.GroupCountMatchesAnySegment, "current segment" },
+        { Fault.CountOverflowsALimitAboveIntMax, "count limit" },
+        { Fault.GroupCountOverflowsALimitAboveIntMax, "grouped count" },
+        { Fault.GroupCountReturnsAZeroGroupWhenNothingMatches, "grouped count" },
+        { Fault.GroupCountMergesTheStatuses, "grouped count" },
+        { Fault.StartWritesTheRowClean, "start values" },
+        { Fault.ListsOldestFirst, "pages" },
+        { Fault.ClaimMatchesTheAgentCaseInsensitively, "claim order" },
+        { Fault.ClaimTakesNoAgentsAsEveryAgent, "claim order" },
+        { Fault.ClaimAcceptsALimitOfZero, "page size" },
+        { Fault.CountAcceptsALimitOfZero, "page size" },
+        { Fault.GroupCountAcceptsALimitOfZero, "page size" },
+        { Fault.ListTakesANegativeLimitAsNoLimit, "page size" },
+        { Fault.ClaimTakesANegativeLimitAsNoLimit, "page size" },
+        { Fault.CountTakesANegativeLimitAsNoLimit, "page size" },
+        { Fault.GroupCountTakesANegativeLimitAsNoLimit, "page size" },
+        { Fault.ListAcceptsANullQuery, "null arguments" },
+        { Fault.ClaimAcceptsANullQuery, "null arguments" },
+        { Fault.CountAcceptsANullFilter, "null arguments" },
+        { Fault.GroupCountAcceptsANullFilter, "null arguments" },
     };
 
     public static TheoryData<string> EveryClause => [.. Clauses.Keys];
@@ -323,6 +374,20 @@ public sealed class RunSummaryConformanceGateTests
         var suite = new PlantedSuite(Fault.WriteKeepsAValue, faultedValue: value);
 
         await Assert.ThrowsAnyAsync<XunitException>(() => Clauses["write"](suite));
+    }
+
+    // A start that drops its segment or agent throws, and the start values clause starts no run with an end time.
+    public static TheoryData<string> EveryValueAStartDrops
+        => [.. typeof(RunSummaryValues).GetProperties().Select(value => value.Name)
+            .Except([nameof(RunSummaryValues.RunId), nameof(RunSummaryValues.Segment), nameof(RunSummaryValues.Agent), nameof(RunSummaryValues.EndedAt)])];
+
+    [Theory]
+    [MemberData(nameof(EveryValueAStartDrops))]
+    public async Task AStartThatDropsOneValue_TurnsTheStartValuesClauseRed(string value)
+    {
+        var suite = new PlantedSuite(Fault.StartDropsAValue, faultedValue: value);
+
+        await Assert.ThrowsAnyAsync<XunitException>(() => Clauses["start values"](suite));
     }
 
     [Theory]
@@ -447,6 +512,9 @@ public sealed class RunSummaryConformanceGateTests
 
         private int Cap => memory.Bounds.MaxMonitorPageSize;
 
+        // A fault keyed on the count of a list leaves a null list to the store's own check.
+        private static int CountOf(IReadOnlyCollection<Guid>? ids) => ids?.Count ?? -1;
+
         public async ValueTask<WorkflowEnqueueResult> StartRunAsync(
             WorkflowDefinition workflow, DateTimeOffset now, ReadOnlyMemory<byte> stateAddress, ReadOnlyMemory<byte> state,
             IReadOnlyCollection<RunAttribute> attributes, IReadOnlyCollection<NewBudget>? budgets = null, RunSummaryValues? summary = null,
@@ -512,6 +580,19 @@ public sealed class RunSummaryConformanceGateTests
                     return restarted;
                 case Fault.ReplacesAnUnpairedSurrogate when summary is not null:
                     return await Start(WithEachText(summary, ThroughUtf8), transaction);
+                case Fault.StartWritesTheRowClean when summary is not null:
+                    var clean = await Start(summary, transaction);
+                    if (clean == WorkflowEnqueueResult.Ok)
+                    {
+                        await WriteToMemoryAsync(summary, 1, null, now, cancellationToken);
+                    }
+                    return clean;
+                case Fault.StartDropsAValue when summary is not null:
+                    RunSummaryValues dropped = new()
+                    {
+                        RunId = summary.RunId, Segment = summary.Segment, Agent = summary.Agent, Version = default, Status = default, StartedAt = default,
+                    };
+                    return await Start(WithTheValueOf(summary, dropped, faultedValue!), transaction);
                 case Fault.KeepsTheRowAfterThePurge when summary is not null:
                     var kept = await Start(summary, transaction);
                     if (kept == WorkflowEnqueueResult.Ok)
@@ -689,10 +770,14 @@ public sealed class RunSummaryConformanceGateTests
             {
                 case Fault.AMembersByIdReadOfNullReadsNothing when jobIds is null:
                     return [];
-                case Fault.RejectsAMembersByIdReadOfExactlyTheCap when jobIds.Count == Cap:
+                case Fault.RejectsAMembersByIdReadOfExactlyTheCap when CountOf(jobIds) == Cap:
                     throw new ArgumentException($"A read of members takes fewer than {Cap} ids.", nameof(jobIds));
                 case Fault.IgnoresTheMembersByIdCap:
                 case Fault.MembersByIdReadARepeatedIdTwice:
+                    if (fault == Fault.MembersByIdReadARepeatedIdTwice)
+                    {
+                        RunSummaryArguments.MemberIds(jobIds, memory.Bounds);
+                    }
                     var pieces = new List<MemberRead>();
                     foreach (var chunk in jobIds.Chunk(fault == Fault.IgnoresTheMembersByIdCap ? Cap : 1))
                     {
@@ -747,10 +832,14 @@ public sealed class RunSummaryConformanceGateTests
             {
                 case Fault.AMemberReadOfNullReadsNothing when runIds is null:
                     return [];
-                case Fault.RejectsAMemberReadOfExactlyTheCap when runIds.Count == Cap:
+                case Fault.RejectsAMemberReadOfExactlyTheCap when CountOf(runIds) == Cap:
                     throw new ArgumentException($"A member read takes fewer than {Cap} ids.", nameof(runIds));
                 case Fault.IgnoresTheMemberReadCap:
                 case Fault.MembersReadARepeatedIdTwice:
+                    if (fault == Fault.MembersReadARepeatedIdTwice)
+                    {
+                        RunSummaryArguments.ReadIds(runIds, memory.Bounds);
+                    }
                     var pieces = new List<RunMember>();
                     foreach (var chunk in runIds.Chunk(fault == Fault.IgnoresTheMemberReadCap ? Cap : 1))
                     {
@@ -843,6 +932,7 @@ public sealed class RunSummaryConformanceGateTests
             switch (fault)
             {
                 case Fault.MarksARepeatedIdTwice:
+                    RunSummaryArguments.MarkIds(runIds, memory.Bounds);
                     foreach (var id in runIds)
                     {
                         await memory.MarkRunsDirtyAsync([id], cancellationToken);
@@ -854,9 +944,9 @@ public sealed class RunSummaryConformanceGateTests
                         await memory.MarkRunsDirtyAsync(chunk, cancellationToken);
                     }
                     return;
-                case Fault.RejectsAMarkOfExactlyTheCap when runIds.Count == Cap:
+                case Fault.RejectsAMarkOfExactlyTheCap when CountOf(runIds) == Cap:
                     throw new ArgumentException($"A mark takes fewer than {Cap} ids.", nameof(runIds));
-                case Fault.SkipsAMarkOfExactlyTheCap when runIds.Count == Cap:
+                case Fault.SkipsAMarkOfExactlyTheCap when CountOf(runIds) == Cap:
                     return;
                 case Fault.MarkSkipsARowWrittenWithNoDueTime:
                     runIds = [.. runIds.Where(id => !_writtenWithNoDueTime.Contains(id))];
@@ -880,9 +970,10 @@ public sealed class RunSummaryConformanceGateTests
                     await memory.MarkRunsDirtyAsync(runIds, cancellationToken);
                     return;
                 case Fault.StaleMarkChangesNothing:
+                    RunSummaryArguments.MarkIds(runIds, memory.Bounds);
                     return;
                 case Fault.StaleMarkTakesOnlyItsFirstId:
-                    await memory.MarkRunsStaleAsync([.. runIds.Take(1)], cancellationToken);
+                    await memory.MarkRunsStaleAsync([.. RunSummaryArguments.MarkIds(runIds, memory.Bounds).Take(1)], cancellationToken);
                     return;
                 case Fault.IgnoresTheStaleMarkCap:
                     foreach (var chunk in runIds.Chunk(Cap))
@@ -890,7 +981,7 @@ public sealed class RunSummaryConformanceGateTests
                         await memory.MarkRunsStaleAsync(chunk, cancellationToken);
                     }
                     return;
-                case Fault.RejectsAStaleMarkOfExactlyTheCap when runIds.Count == Cap:
+                case Fault.RejectsAStaleMarkOfExactlyTheCap when CountOf(runIds) == Cap:
                     throw new ArgumentException($"A stale mark takes fewer than {Cap} ids.", nameof(runIds));
                 case Fault.StaleMarkClearsTheWalkStart:
                     await memory.MarkRunsStaleAsync(runIds, cancellationToken);
@@ -957,8 +1048,21 @@ public sealed class RunSummaryConformanceGateTests
         {
             switch (fault)
             {
-                case Fault.AcceptsAPageSizeOfZero:
+                case Fault.ClaimAcceptsANullQuery when query is null:
+                    query = new() { RefreshedBefore = DateTimeOffset.MaxValue, StaleBefore = DateTimeOffset.MinValue };
+                    break;
+                case Fault.ClaimAcceptsALimitOfZero:
                     query = query with { Limit = Math.Max(query.Limit, 1) };
+                    break;
+                case Fault.ClaimTakesANegativeLimitAsNoLimit when query.Limit < 0:
+                    query = query with { Limit = int.MaxValue };
+                    break;
+                case Fault.ClaimMatchesTheAgentCaseInsensitively when query.Agents is { } named:
+                    var agents = (await CandidatesAsync(new(), cancellationToken)).Select(row => row.Summary.Agent).Distinct();
+                    query = query with { Agents = [.. agents.Where(agent => named.Contains(agent, StringComparer.OrdinalIgnoreCase))] };
+                    break;
+                case Fault.ClaimTakesNoAgentsAsEveryAgent when query.Agents is { Count: 0 }:
+                    query = query with { Agents = null };
                     break;
                 case Fault.IgnoresStaleRows:
                     query = query with { StaleBefore = DateTimeOffset.MinValue };
@@ -1072,11 +1176,19 @@ public sealed class RunSummaryConformanceGateTests
 
         private async ValueTask<IReadOnlyList<RunSummaryRow>> ListAsync(RunSummaryQuery query, CancellationToken cancellationToken)
         {
+            query = fault == Fault.ListAcceptsANullQuery ? query ?? new() : query ?? throw new ArgumentNullException(nameof(query));
             var filter = query.Filter;
             switch (fault)
             {
                 case Fault.AcceptsAPageSizeOfZero:
                     return await memory.ListRunSummariesAsync(query with { Limit = Math.Max(query.Limit, 1) }, cancellationToken);
+                case Fault.ListTakesANegativeLimitAsNoLimit when query.Limit < 0:
+                    return await memory.ListRunSummariesAsync(query with { Limit = int.MaxValue }, cancellationToken);
+                case Fault.ListsOldestFirst:
+                    var oldestFirst = (await CandidatesAsync(filter, cancellationToken))
+                        .Where(row => query.After is not { } cursor || Compare(Cursor(row), cursor) > 0).ToList();
+                    oldestFirst.Sort((x, y) => Compare(Cursor(x), Cursor(y)));
+                    return [.. oldestFirst.Take(RunSummaryArguments.PageSize(query.Limit, memory.Bounds))];
                 case Fault.IgnoresThePageCap when query.Limit > Cap:
                     var first = await memory.ListRunSummariesAsync(query, cancellationToken);
                     var rest = first.Count > 0 ? await memory.ListRunSummariesAsync(query with { After = Cursor(first[^1]) }, cancellationToken) : [];
@@ -1109,15 +1221,26 @@ public sealed class RunSummaryConformanceGateTests
         {
             switch (fault)
             {
-                case Fault.AcceptsAPageSizeOfZero:
+                case Fault.CountAcceptsANullFilter:
+                    filter ??= new();
+                    break;
+                case Fault.CountAcceptsALimitOfZero:
                     limit = Math.Max(limit, 1);
                     break;
+                case Fault.CountTakesANegativeLimitAsNoLimit when limit < 0:
                 case Fault.CountIgnoresItsLimit:
+                case Fault.CountIgnoresItsLimitWithAnAttributeFilter when filter.Attributes.Count > 0:
                     limit = long.MaxValue;
                     break;
                 case Fault.CountIgnoresTheFilter:
                     filter = new();
                     break;
+                case Fault.CountOverflowsALimitAboveIntMax when ACastToIntReadsNothing(limit):
+                    return 0;
+                case Fault.CountLimitsBeforeTheAttributeFilter when filter.Attributes.Count > 0:
+                    return (await ProbeTheAttributeRowsAsync(filter, limit, cancellationToken)).Count;
+                case Fault.CountMatchesAnySegment when filter.Attributes.Count > 0:
+                    return Math.Min(limit, (await MatchAnySegmentAsync(filter, cancellationToken)).Count);
             }
             if (Shadow.Count > 0 && IsEveryRow(filter))
             {
@@ -1131,26 +1254,83 @@ public sealed class RunSummaryConformanceGateTests
         {
             switch (fault)
             {
+                case Fault.GroupCountAcceptsANullFilter:
+                    filter ??= new();
+                    break;
                 case Fault.GroupCountIgnoresTheFilter:
                     filter = new();
                     break;
+                case Fault.GroupCountTakesANegativeLimitAsNoLimit when limit < 0:
                 case Fault.GroupCountIgnoresItsLimit:
+                case Fault.GroupCountIgnoresItsLimitWithAnAttributeFilter when filter.Attributes.Count > 0:
                     limit = long.MaxValue;
                     break;
                 case Fault.GroupCountAcceptsALimitOfZero:
                     limit = Math.Max(limit, 1);
                     break;
+                case Fault.GroupCountOverflowsALimitAboveIntMax when ACastToIntReadsNothing(limit):
+                    return [];
+                case Fault.GroupCountLimitsBeforeTheAttributeFilter when filter.Attributes.Count > 0:
+                    return GroupsOf(await ProbeTheAttributeRowsAsync(filter, limit, cancellationToken));
+                case Fault.GroupCountMatchesAnySegment when filter.Attributes.Count > 0:
+                    return GroupsOf((await MatchAnySegmentAsync(filter, cancellationToken)).Take((int)Math.Min(limit, int.MaxValue)));
             }
             var groups = await memory.CountRunSummaryGroupsAsync(filter, limit, cancellationToken);
             return fault switch
             {
                 Fault.GroupCountMergesTheWaitReasons => Merge(groups, group => group with { WaitReason = null }),
                 Fault.GroupCountMergesAttention => Merge(groups, group => group with { Attention = false }),
+                Fault.GroupCountMergesTheStatuses => Merge(groups, group => group with { Status = 0 }),
+                Fault.GroupCountReturnsAZeroGroupWhenNothingMatches when groups.Count == 0 => [new RunSummaryGroupCount(0, null, false, 0)],
                 _ => groups,
             };
 
             static RunSummaryGroupCount[] Merge(IEnumerable<RunSummaryGroupCount> groups, Func<RunSummaryGroupCount, RunSummaryGroupCount> key)
                 => [.. groups.GroupBy(group => key(group with { Count = 0 })).Select(merged => merged.Key with { Count = merged.Sum(group => group.Count) })];
+        }
+
+        // A cast that keeps the low 32 bits turns long.MaxValue into -1, and a take of a negative count reads nothing.
+        private static bool ACastToIntReadsNothing(long limit) => limit > int.MaxValue && unchecked((int)limit) < 1;
+
+        private static RunSummaryGroupCount[] GroupsOf(IEnumerable<RunSummaryValues> rows)
+            => [.. rows.GroupBy(row => (row.Status, row.WaitReason, row.Attention))
+                .Select(group => new RunSummaryGroupCount(group.Key.Status, group.Key.WaitReason, group.Key.Attention, group.LongCount()))];
+
+        /// <summary>
+        /// Reads an attribute filter the way a SQL store drives it, but limits too early: it takes the first
+        /// attribute's run index rows in index order up to <paramref name="limit"/>, and only then probes the row whose
+        /// current segment each names, so an index row of an earlier segment uses up the limit and counts nothing.
+        /// </summary>
+        private async ValueTask<List<RunSummaryValues>> ProbeTheAttributeRowsAsync(RunSummaryFilter filter, long limit, CancellationToken cancellationToken)
+        {
+            var bySegment = (await CandidatesAsync(filter with { Attributes = [] }, cancellationToken)).ToDictionary(row => row.Summary.Segment, row => row.Summary);
+            var driver = filter.Attributes.First();
+            var matched = new List<RunSummaryValues>();
+            foreach (var workflowId in await memory.FindRunsAsync(driver.Key, driver.Value, null, (int)Math.Min(limit, Cap), cancellationToken))
+            {
+                if (bySegment.TryGetValue(workflowId, out var row) && filter.Attributes.All((await memory.GetRunAttributesAsync(workflowId, cancellationToken)).Contains))
+                {
+                    matched.Add(row);
+                }
+            }
+            return matched;
+        }
+
+        private async ValueTask<List<RunSummaryValues>> MatchAnySegmentAsync(RunSummaryFilter filter, CancellationToken cancellationToken)
+        {
+            var matched = new List<RunSummaryValues>();
+            foreach (var row in await CandidatesAsync(filter with { Attributes = [] }, cancellationToken))
+            {
+                foreach (var segment in await memory.FindRunsAsync(RunAttribute.RunKey, row.Summary.RunId.ToString("D"), null, Cap, cancellationToken))
+                {
+                    if (filter.Attributes.All((await memory.GetRunAttributesAsync(segment, cancellationToken)).Contains))
+                    {
+                        matched.Add(row.Summary);
+                        break;
+                    }
+                }
+            }
+            return matched;
         }
 
         private async ValueTask<IReadOnlyList<RunSummaryRow>> ListInProcessAsync(
