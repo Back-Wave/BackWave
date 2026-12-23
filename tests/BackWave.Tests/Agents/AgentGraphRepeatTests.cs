@@ -306,9 +306,9 @@ public sealed class AgentGraphRepeatTests
             ["plan", .. Passes(2, "first/search", "first/evaluate"), .. Passes(2, "second/search", "second/evaluate"), "generate-report"],
             Nodes(run));
         Assert.Equal(
-            ["first/search-loop#end", "second/search-loop#end"],
+            ["first/search-loop#until", "second/search-loop#until"],
             AgentGraph<InquiryState>.Create("fragment-loop").Use(InquiryFragments.DeepSearch, name: "first").Use(InquiryFragments.DeepSearch, name: "second")
-                .Compile().Edges.Select(e => e.To).Where(to => to.EndsWith("#end", StringComparison.Ordinal)));
+                .Compile().Edges.Select(e => e.To).Where(to => to.EndsWith("#until", StringComparison.Ordinal)));
     }
 
     [Fact]
@@ -331,20 +331,20 @@ public sealed class AgentGraphRepeatTests
         [
             new GraphEdge("plan", "search", null),
             new GraphEdge("search", "evaluate", null),
-            new GraphEdge("evaluate", "search-loop#end", null),
-            new GraphEdge("search-loop#end", "generate-report", "s => s.IsSufficient, or pass 3"),
-            new GraphEdge("search-loop#end", "search", "again"),
+            new GraphEdge("evaluate", "search-loop#until", null),
+            new GraphEdge("search-loop#until", "generate-report", "s => s.IsSufficient, or pass 3"),
+            new GraphEdge("search-loop#until", "search", "again"),
             new GraphEdge("generate-report", "[complete]", null),
         ],
             research.Edges);
         Assert.Empty(shipment.Problems);
         Assert.Equal(
         [
-            new GraphEdge("check-shipment", "check-shipment-loop#end", null),
-            new GraphEdge("check-shipment-loop#end", "branch#1", "delivered, or pass 24"),
+            new GraphEdge("check-shipment", "check-shipment-loop#until", null),
+            new GraphEdge("check-shipment-loop#until", "branch#1", "delivered, or pass 24"),
             new GraphEdge("branch#1", "[fail]", "not delivered"),
             new GraphEdge("branch#1", "[complete]", "otherwise"),
-            new GraphEdge("check-shipment-loop#end", "check-shipment", "again, delay 01:00:00"),
+            new GraphEdge("check-shipment-loop#until", "check-shipment", "again, delay 1 hour"),
         ],
             shipment.Edges);
     }

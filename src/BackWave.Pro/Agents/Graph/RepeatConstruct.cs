@@ -14,7 +14,7 @@ internal sealed class RepeatConstruct<TState>(AgentLoop<TState> body, string? na
             Refuse(loop, graph);
             return next;
         }
-        var entry = graph.Sequence(body.Constructs, new GraphRoute<TState>.LoopEnd(loop, next));
+        var entry = graph.Grouped(loop.Group, () => graph.Sequence(body.Constructs, new GraphRoute<TState>.LoopEnd(loop, next)));
         if (entry is not GraphRoute<TState>.To first)
         {
             if (body.Constructs[0] is BranchConstruct<TState> or ParallelConstruct<TState> or DelayConstruct<TState> or UseConstruct<TState>)
@@ -95,16 +95,19 @@ internal sealed class GraphLoop<TState>(string construct, bool named, Func<TStat
 
     public string Id { get; private set; } = "";
 
-    public string EndPoint => $"{Id}#end";
+    public string EndPoint => $"{Id}#until";
 
     public string ExitLabel => until is null ? $"pass {maxIterations}" : $"{untilLabel}, or pass {maxIterations}";
 
     public GraphRoute<TState> Again { get; private set; } = GraphRoute<TState>.End;
 
+    public GraphGroup Group { get; } = new(AgentGroupKind.Loop);
+
     public void Close(string id, GraphRoute<TState> again)
     {
         Id = id;
         Again = again;
+        Group.Close(id, id[(id.LastIndexOf(PositionIds.Separator) + 1)..]);
     }
 
     public static IEnumerable<string> Problems(
@@ -128,6 +131,11 @@ internal sealed class GraphLoop<TState>(string construct, bool named, Func<TStat
             if (ids.Contains(named.Key))
             {
                 yield return $"Loop '{named.Key}' of {loop.Construct} has the id of a position. Give the loop another name: {rename}.";
+            }
+            if (graph.Scopes.FirstOrDefault(scope => scope.Id == named.Key) is { } scope)
+            {
+                yield return $"Loop '{named.Key}' of {loop.Construct} has the prefix of {scope.Construct}, and the agent's chart draws each as a group " +
+                    $"with that id. Give the loop another name: {rename}.";
             }
             if (named.Count() > 1)
             {

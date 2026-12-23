@@ -211,9 +211,7 @@ public sealed class AgentGraphUseIncludeTests
             new SlotWork.RunNode("triage/Escalate", SomeState), TriagedIntakeGraph.Definition, routedBy: 1, attempt: 10, maxAttempts: 10));
 
         Assert.EndsWith(
-            "If a deploy renamed or removed it, give the position that replaces it the id 'triage/Escalate': keep the names of the fragments and "
-                + "includes around it, and name the step 'Escalate' with .Then<TStep>(name: \"Escalate\"), or, in an included agent class, "
-                + "add [AgentNode(MovedFrom = [\"Escalate\"])] to the node that replaces it.",
+            "If a deploy renamed or removed it, add .Moved(\"triage/Escalate\", \"<new id>\") to the graph to continue runs parked at it.",
             refused.Reason);
     }
 

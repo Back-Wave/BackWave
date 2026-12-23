@@ -25,13 +25,17 @@ internal sealed class IncludeConstruct<TState, [DynamicallyAccessedMembers(Dynam
         {
             return next;
         }
-        return graph.Scoped(prefix, Construct, () =>
+        return graph.Scoped(prefix, Construct, AgentGroupKind.Include, PositionIds.TypeName(typeof(TAgent)), () =>
         {
             var ids = included.Nodes.Keys.ToDictionary(node => node, graph.InScope, StringComparer.Ordinal);
             var exit = new GraphRoute<TState>.Included([.. ids.Values], next);
             graph.Registrations.Add(static services => services.TryAddScoped<TAgent>());
             graph.Positions.AddRange(included.Nodes.Select(node => new GraphPosition<TState>(
-                ids[node.Key], typeof(TAgent), $"node {node.Key} of {Construct}", exit, Retargeting(node.Value, ids[node.Key], included.Name, ids, exit))));
+                ids[node.Key], typeof(TAgent), $"node {node.Key} of {Construct}", exit, Retargeting(node.Value, ids[node.Key], included.Name, ids, exit))
+            {
+                Kind = AgentPositionKind.Node,
+                TypeName = PositionIds.TypeName(typeof(TAgent)),
+            }));
             foreach (var (from, to) in included.Moved)
             {
                 graph.Moved.TryAdd(graph.InScope(from), ids[to]);

@@ -15,6 +15,8 @@ internal sealed class ProposeConstruct<TState, TEffect, TResult>(
         {
             Exits = [new("outcome", next)],
             Rename = $".Propose<{typeof(TEffect).Name}, {typeof(TResult).Name}>(..., name: \"...\")",
+            Kind = AgentPositionKind.Propose,
+            TypeName = PositionIds.TypeName(typeof(TEffect)),
         });
         return new GraphRoute<TState>.To(id);
 

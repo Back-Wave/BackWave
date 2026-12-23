@@ -19,7 +19,7 @@ internal sealed class ParallelConstruct<TState>(AgentParallelBuilder<TState> blo
         }
         var join = block.Joins[0].Position(next, graph);
         var end = new GraphRoute<TState>.BranchEnd(join);
-        return new GraphRoute<TState>.Fork(graph.NextForkId(), [.. block.Branches.Select(branch => branch.Position(end, graph))], join);
+        return new GraphRoute<TState>.Fork(graph.NewPoint(AgentPointKind.Fork), [.. block.Branches.Select(branch => branch.Position(end, graph))], join);
     }
 
     public override void Check(List<string> problems)
@@ -56,7 +56,12 @@ internal sealed class JoinConstruct<TState, [DynamicallyAccessedMembers(Dynamica
     {
         var id = graph.Qualify(Call.Id);
         graph.Registrations.Add(static services => services.TryAddScoped<TJoin>());
-        graph.Positions.Add(new GraphPosition<TState>(id, typeof(TJoin), Call.ToString(), next, Run) { Rename = Call.Rename });
+        graph.Positions.Add(new GraphPosition<TState>(id, typeof(TJoin), Call.ToString(), next, Run)
+        {
+            Rename = Call.Rename,
+            Kind = AgentPositionKind.Join,
+            TypeName = PositionIds.TypeName(typeof(TJoin)),
+        });
         return id;
 
         async ValueTask<NodeResult<TState>> Run(IServiceProvider services, TState state, AgentContext context)

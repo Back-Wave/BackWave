@@ -155,13 +155,11 @@ internal static class AgentRuns
             {
                 return current;
             }
-            var missing = $"Its next position '{node}' is not in agent '{definition.Name}' (version {definition.Version})";
-            var nodes = $"The agent has: {string.Join(", ", definition.DeclaredNodeNames)}.";
-            var step = node[(node.LastIndexOf(PositionIds.Separator) + 1)..];
-            var keepId = step == node
-                ? $"the position that replaces it the id '{node}': .Then<TStep>(name: \"{node}\")"
-                : $"the position that replaces it the id '{node}': keep the names of the fragments and includes around it, and name the step '{step}' "
-                    + $"with .Then<TStep>(name: \"{step}\"), or, in an included agent class, add [AgentNode(MovedFrom = [\"{step}\"])] to the node that replaces it";
+            var missing = $"Its next position '{node}' is not in {(definition.IsGraph ? "graph" : "agent")} '{definition.Name}' (version {definition.Version})";
+            var nodes = definition.IsGraph
+                ? $"The deployed graph has: {string.Join(", ", definition.DeclaredNodeNames)}."
+                : $"The agent has: {string.Join(", ", definition.DeclaredNodeNames)}.";
+            var graphMove = $".Moved(\"{node}\", \"<new id>\") to the graph to continue runs parked at it";
             var move = $"[AgentNode(MovedFrom = [\"{node}\"])] to the node that replaces it";
             var mapByHand = $"map '{node}' to that node in its moved parameter";
             if (routedBy > definition.Version)
@@ -172,7 +170,7 @@ internal static class AgentRuns
             if (routedBy < definition.Version)
             {
                 refused ??= new SlotWork.Refuse(node, state, definition.IsGraph
-                    ? $"{missing}. {nodes} Give {keepId}."
+                    ? $"{missing}. {nodes} Add {graphMove}."
                     : $"{missing}. {nodes} Add {move}. In an AgentDefinition built by hand, {mapByHand}.");
                 return node;
             }
@@ -184,7 +182,7 @@ internal static class AgentRuns
             refused ??= new SlotWork.Refuse(
                 node, state,
                 $"{missing}, and the step has used its {attempt} attempts. {nodes} " + (definition.IsGraph
-                    ? $"If a deploy added '{node}', raise the graph's Version(...) in that deploy. If a deploy renamed or removed it, give {keepId}."
+                    ? $"If a deploy added '{node}', raise the graph's Version(...) in that deploy. If a deploy renamed or removed it, add {graphMove}."
                     : $"If a deploy added '{node}', raise [Agent(Version)] in that deploy. "
                         + $"If a deploy renamed or removed it, add {move}. In an AgentDefinition built by hand, raise its version, or {mapByHand}."));
             return node;

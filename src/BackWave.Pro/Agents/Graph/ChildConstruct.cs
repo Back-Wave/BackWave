@@ -16,6 +16,8 @@ internal sealed class ChildConstruct<TState, TAgent, TChildState>(
             Exits = [new("outcome", next)],
             Rename = $".Child<{typeof(TAgent).Name}, {typeof(TChildState).Name}>(..., name: \"...\")",
             ChildAgent = typeof(TAgent),
+            Kind = AgentPositionKind.Child,
+            TypeName = PositionIds.TypeName(typeof(TAgent)),
         });
         return new GraphRoute<TState>.To(id);
 

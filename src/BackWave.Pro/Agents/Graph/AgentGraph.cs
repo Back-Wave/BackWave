@@ -32,7 +32,9 @@ namespace BackWave.Pro.Agents;
 /// </para>
 /// <para>
 /// A run stores the id of the position it waits at. A deploy can add positions and change any decision, and
-/// parked runs take the new decisions. Rename or remove a position only when no live run can be at it.
+/// parked runs take the new decisions. To rename or remove a position that a live run can be at, map its old id
+/// with <see cref="Moved"/> and raise <see cref="Version"/>. <see cref="AgentDefinition.Topology"/> holds the
+/// graph's positions and edges, and charts them for a test that checks the chart in.
 /// </para>
 /// </remarks>
 /// <typeparam name="TState">The agent's state type, which every step takes and returns.</typeparam>
@@ -61,6 +63,7 @@ public sealed class AgentGraph<TState> : AgentChain<TState, AgentGraph<TState>>
     private readonly string _name;
     private readonly List<string> _capabilities = [];
     private readonly GraphApprovals _approvals = new();
+    private readonly List<(string From, string To)> _moves = [];
     private int _version = 1;
 
     private AgentGraph(string name) => _name = name;
@@ -90,8 +93,9 @@ public sealed class AgentGraph<TState> : AgentChain<TState, AgentGraph<TState>>
     /// <summary>
     /// Sets the definition version every new run records. Defaults to 1. A run does not pin to it: after a
     /// deploy, every run takes the graph the host has. Raise it in a deploy that adds, renames, or removes a
-    /// position. Then a run that an older version routed to a position this graph lacks fails at once, with the
-    /// fix in its reason. Without the raise, it fails only after the step's retries.
+    /// position. Then a run that an older version routed to a position this graph lacks, and that no
+    /// <see cref="Moved"/> maps, fails at once, with the fix in its reason. Without the raise, it fails only after
+    /// the step's retries.
     /// </summary>
     /// <param name="version">The version, 1 or more.</param>
     /// <returns>This graph.</returns>
@@ -184,9 +188,45 @@ public sealed class AgentGraph<TState> : AgentChain<TState, AgentGraph<TState>>
     }
 
     /// <summary>
+    /// Maps the id <paramref name="from"/>, which a deploy renamed or removed, to the position
+    /// <paramref name="to"/>, so a run that waits at <paramref name="from"/> goes on at <paramref name="to"/>.
+    /// Without the move, such a run fails, because the graph has no position <paramref name="from"/>. The run's
+    /// history records the new id from then on.
+    /// </summary>
+    /// <remarks>
+    /// Raise <see cref="Version"/> in the same deploy, because the rename removes a position. Keep the move until
+    /// no live run can be at <paramref name="from"/>. <see cref="Build"/> refuses a move from a position the graph
+    /// has, a move to a position it lacks, and two moves from one id. The ids are whole, with the prefix of each
+    /// fragment and include around the position, such as <c>deep-search/search</c>.
+    /// </remarks>
+    /// <param name="from">The id a run may still wait at, which the graph no longer has.</param>
+    /// <param name="to">The id of the position that replaces it.</param>
+    /// <returns>This graph.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="from"/> or <paramref name="to"/> is null.</exception>
+    /// <example>
+    /// <code>
+    /// // Version 1 waited at 'editor-review'. Version 2 names the wait 'review', and a run parked at the old id goes on there.
+    /// AgentGraph&lt;DraftState&gt;.Create("press-release")
+    ///     .Version(2)
+    ///     .Then&lt;WriteDraftNode&gt;()
+    ///     .WaitFor&lt;EditorReview&gt;(TimeSpan.FromDays(2), (s, review) =&gt; s.Apply(review), name: "review")
+    ///     .Then&lt;PublishNode&gt;()
+    ///     .Moved("editor-review", "review")
+    ///     .Build();
+    /// </code>
+    /// </example>
+    public AgentGraph<TState> Moved(string from, string to)
+    {
+        ArgumentNullException.ThrowIfNull(from);
+        ArgumentNullException.ThrowIfNull(to);
+        _moves.Add((from, to));
+        return this;
+    }
+
+    /// <summary>
     /// Checks the whole graph and returns its definition: one node per position, the position a run starts
-    /// at, the agent's name, version, and capabilities with those of the classes it includes, the moves of those
-    /// classes, and the steps and included classes that <c>UseAgents</c> registers. A graph
+    /// at, the agent's name, version, and capabilities with those of the classes it includes, its moves with those
+    /// of those classes, its topology, and the steps and included classes that <c>UseAgents</c> registers. A graph
     /// that starts with a position starts at that position. A graph that starts with a branch, a parallel block, or a
     /// delay starts at a routing position named <c>start</c>, which runs no step and takes its route over the run's
     /// initial state.
@@ -206,7 +246,9 @@ public sealed class AgentGraph<TState> : AgentChain<TState, AgentGraph<TState>>
     /// step after its end; a loop with no <c>MaxIterations</c>, a cap below 1, an <c>Every</c> of zero or less, an
     /// empty body, a body that does not start with a position, a step after its <c>Until</c>, <c>MaxIterations</c>,
     /// or <c>Every</c>, one of those set twice, or a name that breaks the id rule, is longer than 64 characters with
-    /// its prefixes, or that a position or another loop has; or a position that no route reaches.
+    /// its prefixes, that a position or another loop has, or that is the prefix of a <c>Use</c> or <c>Include</c>; a
+    /// position that no route reaches; or a move from a position the graph has, to a position it lacks, or from an id
+    /// that another move maps.
     /// </exception>
     /// <example>
     /// <code>
@@ -234,6 +276,7 @@ public sealed class AgentGraph<TState> : AgentChain<TState, AgentGraph<TState>>
             IsGraph = true,
             Policies = _approvals.Policies(_name, _version),
             Children = [.. graph.Positions.Where(p => p.ChildAgent is not null).Select(p => (p.Id, p.ChildAgent!))],
+            Topology = GraphTopology.Of(_name, _version, graph),
         };
     }
 
@@ -264,6 +307,7 @@ public sealed class AgentGraph<TState> : AgentChain<TState, AgentGraph<TState>>
 
         var compilation = new GraphCompilation<TState>();
         var entry = compilation.Sequence(Constructs, GraphRoute<TState>.End);
+        compilation.NumberPoints();
         problems.AddRange(compilation.CompileProblems);
         string start;
         if (entry is GraphRoute<TState>.To first)
@@ -276,7 +320,11 @@ public sealed class AgentGraph<TState> : AgentChain<TState, AgentGraph<TState>>
             var before = Constructs is [var leading, ..] ? $"before the first {leading.Name}" : "of a graph with no steps";
             compilation.Positions.Add(new GraphPosition<TState>(
                 start, null, $"the routing position {before}", entry,
-                (_, state, context) => ValueTask.FromResult(GraphRoutes.Route(PositionIds.Start, entry, new Committed<TState>(state, null), context))));
+                (_, state, context) => ValueTask.FromResult(GraphRoutes.Route(PositionIds.Start, entry, new Committed<TState>(state, null), context)))
+            {
+                Kind = AgentPositionKind.Route,
+                TypeName = null,
+            });
         }
 
         var (positions, unreached) = InRunOrder(start, compilation.Positions);
@@ -308,8 +356,54 @@ public sealed class AgentGraph<TState> : AgentChain<TState, AgentGraph<TState>>
             compilation, positions, id => clashes.Any(clash => id.StartsWith(clash[0].Id + PositionIds.Separator, StringComparison.Ordinal))));
         problems.AddRange(unreached.Select(lost =>
             $"No route reaches position '{lost.Id}' of {lost.Construct}, because every arm of a Branch before it ends the run. Remove it, or let an arm go on."));
+        var moved = Moves(positions, compilation.Moved, problems);
         return new GraphModel<TState>(
-            start, positions, compilation.Scopes, compilation.Registrations, compilation.Moved, [.. _capabilities, .. compilation.Capabilities], problems);
+            start, positions, compilation.Scopes, compilation.Registrations, moved, [.. _capabilities, .. compilation.Capabilities], problems)
+        {
+            NumberedPoints = compilation.Points,
+            Loops = compilation.Loops,
+            Groups = compilation.Groups,
+            GroupOf = compilation.GroupOf,
+        };
+    }
+
+    /// <summary>
+    /// The graph's moves with those of its included classes, <paramref name="included"/>. Each problem of a move
+    /// goes into <paramref name="problems"/>: a move from a position the graph has, a move to a position it lacks,
+    /// or two moves from one id.
+    /// </summary>
+    private Dictionary<string, string> Moves(List<GraphPosition<TState>> positions, IReadOnlyDictionary<string, string> included, List<string> problems)
+    {
+        var ids = positions.Select(p => p.Id).ToHashSet(StringComparer.Ordinal);
+        var moved = new Dictionary<string, string>(included, StringComparer.Ordinal);
+        foreach (var (from, to) in _moves)
+        {
+            var call = $".Moved(\"{from}\", \"{to}\")";
+            if (ids.Contains(from))
+            {
+                problems.Add($"{call} moves '{from}', which is a position of the graph. A move maps only an id the graph no longer has. " +
+                    "Remove the move, or give the position another id.");
+            }
+            if (!ids.Contains(to))
+            {
+                problems.Add($"{call} moves to '{to}', which is not a position of the graph. " +
+                    $"Move it to a position the graph has: {string.Join(", ", positions.Select(p => p.Id))}.");
+            }
+        }
+        foreach (var same in _moves.GroupBy(m => m.From, StringComparer.Ordinal))
+        {
+            var calls = same.Select(m => $".Moved(\"{m.From}\", \"{m.To}\")").ToList();
+            if (included.TryGetValue(same.Key, out var by))
+            {
+                calls.Add($"the [AgentNode(MovedFrom)] of an included class, to '{by}'");
+            }
+            if (calls.Count > 1)
+            {
+                problems.Add($"{calls.Count} moves map '{same.Key}': {string.Join(", ", calls)}. A run at '{same.Key}' goes on at one position. Keep one move.");
+            }
+            moved.TryAdd(same.Key, same.First().To);
+        }
+        return moved;
     }
 
     /// <summary>

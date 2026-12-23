@@ -72,10 +72,10 @@ internal abstract partial record GraphRoute<TState>
     }
 
     /// <summary>
-    /// Take the first arm whose condition holds, or <see cref="Otherwise"/> when none does. <see cref="Id"/> names
-    /// the choice point in the graph's edges.
+    /// Take the first arm whose condition holds, or <see cref="Otherwise"/> when none does. <see cref="Point"/>
+    /// names the choice point in the graph's edges.
     /// </summary>
-    public sealed record Choice(string Id, IReadOnlyList<Arm> Arms, GraphRoute<TState> Otherwise) : GraphRoute<TState>
+    public sealed record Choice(GraphPoint Point, IReadOnlyList<Arm> Arms, GraphRoute<TState> Otherwise) : GraphRoute<TState>
     {
         public override bool ReadsState => true;
 
@@ -84,9 +84,9 @@ internal abstract partial record GraphRoute<TState>
 
         public override IEnumerable<GraphEdge> Edges(string from, string? label) =>
         [
-            new(from, Id, label),
-            .. Arms.SelectMany(arm => arm.Then.Edges(Id, arm.Label)),
-            .. Otherwise.Edges(Id, "otherwise"),
+            new(from, Point.Id, label),
+            .. Arms.SelectMany(arm => arm.Then.Edges(Point.Id, arm.Label)),
+            .. Otherwise.Edges(Point.Id, "otherwise"),
         ];
 
         public override string? NonPositionTarget => Arms.Select(arm => arm.Then).Append(Otherwise).Select(then => then.NonPositionTarget).FirstOrDefault(what => what is not null);
@@ -115,8 +115,8 @@ internal sealed record GraphEdge(string From, string To, string? Label);
 internal static partial class GraphRoutes
 {
     // Ids that are not positions. Each holds a character a position id cannot, so none collides with one.
-    public const string Completed = "[complete]";
-    public const string Failed = "[fail]";
+    public const string Completed = AgentTopology.Completed;
+    public const string Failed = AgentTopology.Failed;
 
     /// <summary>
     /// Routes after the step at <paramref name="position"/> returned <paramref name="state"/>. A route that reads
@@ -165,6 +165,27 @@ internal static partial class GraphRoutes
                 $"{route.Subject($"position '{position}'")} threw, and the run fails without a retry, because a route reads only the committed state. {e.GetType().Name}: {e.Message}");
         }
     }
+
+    /// <summary>
+    /// <paramref name="span"/> in the largest unit that measures it whole, for an edge's label: <c>2 days</c>,
+    /// <c>90 minutes</c>, <c>1 second</c>. A span with a fraction of a millisecond reads in the constant format.
+    /// </summary>
+    public static string Describe(TimeSpan span)
+    {
+        foreach (var (unit, ticks) in (ReadOnlySpan<(string, long)>)
+            [("day", TimeSpan.TicksPerDay), ("hour", TimeSpan.TicksPerHour), ("minute", TimeSpan.TicksPerMinute),
+                ("second", TimeSpan.TicksPerSecond), ("millisecond", TimeSpan.TicksPerMillisecond)])
+        {
+            if (span.Ticks % ticks == 0 && span.Ticks != 0)
+            {
+                var count = span.Ticks / ticks;
+                return count is 1 or -1 ? $"{count} {unit}" : $"{count} {unit}s";
+            }
+        }
+        return span == TimeSpan.Zero ? "0 seconds" : span.ToString("c", System.Globalization.CultureInfo.InvariantCulture);
+    }
+
+    public static string OneLine(string? text) => string.Join(' ', (text ?? "").Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
 
     private static JsonTypeInfo<TState> TypeInfo<TState>(AgentContext context)
         => (JsonTypeInfo<TState>)context.Json!.GetTypeInfo(typeof(TState));

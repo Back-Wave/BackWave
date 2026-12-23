@@ -12,7 +12,7 @@ internal abstract partial record GraphRoute<TState>
                 : throw new InvalidOperationException($"The route after a delay of {For} took no position.");
 
         public override IEnumerable<GraphEdge> Edges(string from, string? label)
-            => Then.Edges(from, label is null ? $"delay {For}" : $"{label}, delay {For}");
+            => Then.Edges(from, label is null ? $"delay {GraphRoutes.Describe(For)}" : $"{label}, delay {GraphRoutes.Describe(For)}");
 
         public override string NonPositionTarget => "another Delay";
     }

@@ -76,6 +76,7 @@ public abstract class AgentDefinition
         Capabilities = [.. capabilities.Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)];
         NodeNames = [.. nodes.Order(StringComparer.Ordinal)];
         Moved = new Dictionary<string, string>(moved, StringComparer.Ordinal);
+        Topology = AgentTopology.Undeclared(name, version, startNode, NodeNames);
     }
 
     /// <summary>The agent's stable identity in storage.</summary>
@@ -102,6 +103,23 @@ public abstract class AgentDefinition
 
     /// <summary>The type of the state every node takes.</summary>
     public abstract Type StateType { get; }
+
+    /// <summary>
+    /// The agent's shape: its positions, its start, and the edges and groups it declares. A graph agent declares
+    /// every edge, except between the nodes of an agent class it includes. An agent class routes in code, so its
+    /// topology has its nodes and its start, and no edges. <see cref="AgentTopology.ToMermaid"/> writes it as a chart.
+    /// </summary>
+    /// <example>
+    /// <code>
+    /// var topology = PressReleaseAgent.Definition.Topology;
+    /// foreach (var edge in topology.Edges)
+    /// {
+    ///     Console.WriteLine($"{edge.From} -&gt; {edge.To} {edge.Label}");
+    /// }
+    /// File.WriteAllText("press-release.mmd", topology.ToMermaid());
+    /// </code>
+    /// </example>
+    public AgentTopology Topology { get; internal init; }
 
     internal IReadOnlyList<string> NodeNames { get; }
 

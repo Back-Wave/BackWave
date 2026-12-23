@@ -105,8 +105,8 @@ public sealed class AgentGraphTests
             new SlotWork.RunNode("think", SomeState), ThinkerAfterARename(version: 2), routedBy: 1, attempt: 1, maxAttempts: 10));
 
         Assert.Equal(
-            "Its next position 'think' is not in agent 'thinker' (version 2). The agent has: reason, finalize. "
-                + "Give the position that replaces it the id 'think': .Then<TStep>(name: \"think\").",
+            "Its next position 'think' is not in graph 'thinker' (version 2). The deployed graph has: reason, finalize. "
+                + "Add .Moved(\"think\", \"<new id>\") to the graph to continue runs parked at it.",
             refused.Reason);
     }
 
@@ -117,9 +117,9 @@ public sealed class AgentGraphTests
             new SlotWork.RunNode("think", SomeState), ThinkerAfterARename(version: 1), routedBy: 1, attempt: 10, maxAttempts: 10));
 
         Assert.Equal(
-            "Its next position 'think' is not in agent 'thinker' (version 1), and the step has used its 10 attempts. "
-                + "The agent has: reason, finalize. If a deploy added 'think', raise the graph's Version(...) in that deploy. "
-                + "If a deploy renamed or removed it, give the position that replaces it the id 'think': .Then<TStep>(name: \"think\").",
+            "Its next position 'think' is not in graph 'thinker' (version 1), and the step has used its 10 attempts. "
+                + "The deployed graph has: reason, finalize. If a deploy added 'think', raise the graph's Version(...) in that deploy. "
+                + "If a deploy renamed or removed it, add .Moved(\"think\", \"<new id>\") to the graph to continue runs parked at it.",
             refused.Reason);
     }
 

@@ -6,7 +6,7 @@ internal sealed class UseConstruct<TState>(AgentFragment<TState> fragment, strin
     public override string Name => "Use";
 
     public override GraphRoute<TState> Compile(GraphRoute<TState> next, GraphCompilation<TState> graph)
-        => graph.Scoped(name, construct, () => graph.Sequence(fragment.Constructs, next));
+        => graph.Scoped(name, construct, AgentGroupKind.Fragment, fragment.Name, () => graph.Sequence(fragment.Constructs, next));
 
     public override void Check(List<string> problems)
     {

@@ -31,7 +31,8 @@ public abstract partial class AgentChain<TState, TChain>
     /// with no <c>MaxIterations</c>, a cap below 1, an <c>Every</c> of zero or less, an empty body, a body that
     /// starts with a branch, a parallel block, or a delay, a step after <c>Until</c>, <c>MaxIterations</c>, or
     /// <c>Every</c>, any of the three set twice, and a loop name that breaks the id rule, that is longer than 64
-    /// characters with its prefixes, that a position has, or that another loop has.
+    /// characters with its prefixes, that a position has, that another loop has, or that is the prefix of a <c>Use</c>
+    /// or an <c>Include</c>.
     /// </para>
     /// <para>
     /// A loop cap is control flow: the loop ends and the run goes on. The agent's <c>MaxNodeExecutions</c> limit is a
