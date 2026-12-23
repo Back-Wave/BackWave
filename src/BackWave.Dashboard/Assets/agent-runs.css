@@ -397,7 +397,7 @@ a.ag-stat:focus-visible { outline: 2.5px solid var(--wave-500); outline-offset: 
 .ag-runs-subj:hover { text-decoration: underline; text-underline-offset: 3px; }
 .ag-runs-meta { margin-top: 2px; overflow-wrap: anywhere; }
 .ag-runs-wait { margin-top: 4px; }
-.ag-why { font-weight: var(--weight-semibold); font-size: var(--text-sm); }
+.ag-why { font-weight: var(--weight-semibold); font-size: var(--text-sm); white-space: nowrap; }
 .ag-why--red { color: var(--pen-red); }
 .ag-why--amber { color: var(--pen-amber); }
 .ag-why__sub { font-size: var(--text-xs); color: var(--text-secondary); max-width: 300px; overflow-wrap: anywhere; }
