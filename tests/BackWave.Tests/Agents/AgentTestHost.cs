@@ -98,6 +98,7 @@ internal sealed class AgentTestHost
                 .Add<SnoozeGraph>(o => Configure<SnoozeGraph>(o.Json(GraphDurableTestJson.Default)))
                 .Add<RefundProposalGraph>(o => Configure<RefundProposalGraph>(o.Json(GraphDurableTestJson.Default)))
                 .Add<RefundDeskGraph>(o => Configure<RefundDeskGraph>(o.Json(GraphDurableTestJson.Default)))
+                .Add<ReviewedRefundGraph>(o => Configure<ReviewedRefundGraph>(o.Json(GraphDurableTestJson.Default)))
                 .Add<WardDeskGraph>(o => Configure<WardDeskGraph>(o.Json(GraphDurableTestJson.Default)))
                 .Add<BadFactoryGraph>(o => Configure<BadFactoryGraph>(o.Json(GraphDurableTestJson.Default)))
                 .Add<ShiftAgent>(o => Configure<ShiftAgent>(o.Json(AgentTestJson.Default)))

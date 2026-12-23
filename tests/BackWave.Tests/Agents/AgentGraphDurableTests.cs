@@ -113,6 +113,30 @@ public sealed class AgentGraphDurableTests
     }
 
     [Fact]
+    public async Task AWaitAndAProposalInsideAFragment_RunUnderItsPrefix_WakeThereAndFoldThere()
+    {
+        var host = new AgentTestHost();
+        var runId = await host.Agents.StartAsync<ReviewedRefundGraph, DeskState>(Ticket(40m));
+        await host.DrainAsync();
+
+        var waiting = await RunAsync(host, runId);
+        Assert.Equal((AgentRunStatus.Waiting, AgentWaitReason.Signal, "editor-review"), (waiting.Status, waiting.Wait!.Reason, waiting.Wait.WaitKey));
+        Assert.Equal(["take-ticket", "approval/editor-review"], Nodes(waiting));
+
+        Assert.Equal(AgentSignalResult.Posted, await host.Agents.SignalAsync(runId, new EditorReview(true, null), "review-1", sender: "editor"));
+        await host.DrainAsync();
+
+        var run = await RunAsync(host, runId);
+        Assert.Equal(AgentRunStatus.Completed, run.Status);
+        Assert.Equal(
+            ["take-ticket", "approval/editor-review", "approval/editor-review", "approval/issue-refund", "approval/issue-refund", "close-ticket"],
+            Nodes(run));
+        Assert.Equal(["take", "approved", "fold", "close"], DeskOf(run).Trail);
+        Assert.Equal("refunded refund-1", DeskOf(run).Outcome);
+        Assert.Equal(run.History[3].ExecutionId.ToString("D"), Assert.Single(host.Ledger.Refunds).Key);
+    }
+
+    [Fact]
     public async Task TheRefundDeskGraph_StartsItsChild_WaitsForIt_FoldsItsEnd_AndCompletes()
     {
         var host = new AgentTestHost(governance: g => ApprovalOver50(g));
@@ -550,6 +574,23 @@ public sealed class AgentGraphDurableTests
         Assert.Equal(
             ["2 positions have the id 'editor-review': WaitFor<EditorReview>(), WaitFor<EditorReview>(). Give one a name: .WaitFor<EditorReview>(..., name: \"...\")."],
             drafts.Problems);
+    }
+
+    [Fact]
+    public void Build_RefusesAWaitWhoseIdWithItsFragmentsPrefixIsOver64Characters_WithTheFix()
+    {
+        // 51 + "/editor-review" is 65 characters, and 51 + "/issue-refund" is 64, the longest id there is.
+        var prefix = new string('r', 51);
+
+        var refused = Assert.Throws<InvalidAgentGraphException>(() => AgentGraph<DeskState>
+            .Create("long-review")
+            .Use(DeskFragments.ReviewedRefund, name: prefix)
+            .Build());
+
+        Assert.Equal(
+            [$"Position id '{prefix}/editor-review' of WaitFor<EditorReview>() is 65 characters. An id with the prefixes of its fragments and " +
+                "includes is at most 64 characters. Shorten its name, or the name of a fragment or include around it."],
+            refused.Problems);
     }
 
     [Fact]

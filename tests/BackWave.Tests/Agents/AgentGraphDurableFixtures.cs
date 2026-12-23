@@ -224,6 +224,27 @@ public sealed class RefundDeskGraph : IAgent<DeskState>
         .Build();
 }
 
+/// <summary>Waits for an editor's review, then proposes the refund: two durable positions inside one fragment.</summary>
+public static class DeskFragments
+{
+    public static readonly AgentFragment<DeskState> ReviewedRefund = AgentFragment<DeskState>.Create("reviewed-refund", f => f
+        .WaitFor<EditorReview>(timeout: null, onSignal: (s, review) => s.With(review.Approved ? "approved" : "rejected"))
+        .Propose<IssueRefund, RefundReceipt>(
+            s => new IssueRefund(s.Order, s.Amount),
+            onOutcome: (s, outcome) => s.With("fold") with { Outcome = DeskState.Describe(outcome) }));
+}
+
+public sealed class ReviewedRefundGraph : IAgent<DeskState>
+{
+    public static AgentDefinition Definition { get; } = AgentGraph<DeskState>
+        .Create("reviewed-refund-desk")
+        .Requires("payments.refund")
+        .Then<TakeTicketNode>()
+        .Use(DeskFragments.ReviewedRefund, name: "approval")
+        .Then<CloseTicketNode>()
+        .Build();
+}
+
 public sealed class WardDeskGraph : IAgent<DeskState>
 {
     public static AgentDefinition Definition { get; } = AgentGraph<DeskState>
