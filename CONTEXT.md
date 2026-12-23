@@ -330,7 +330,7 @@ An agent written with `AgentGraph<TState>`: a chain of Agent Steps and decisions
 _Avoid_: Workflow (the job graph of one Segment), flow
 
 **Position**:
-One node of an agent, by its id: a key of the definition's nodes. A Position of an Agent Graph runs an Agent Step, or only a Route. Its id comes from the step type (`SearchNode` is `search`) or from a name the author gives. A parked run stores the id of its next Position, so the id is a wire identity, like an agent name.
+One node of an agent, by its id: a key of the definition's nodes. A Position of an Agent Graph runs an Agent Step, or only a Route. Its id comes from the step type, without one `Node` or `Step` suffix (`SearchNode` is `search`, `ThinkStep` is `think`), or from a name the author gives. A parked run stores the id of its next Position, so the id is a wire identity, like an agent name.
 _Avoid_: State (the agent's data), Agent Step (the code a Position runs)
 
 **Agent Step**:

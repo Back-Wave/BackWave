@@ -22,14 +22,18 @@ public abstract class AgentChain<TState, TChain>
 
     /// <summary>
     /// Adds a position that runs <typeparamref name="TStep"/> and then goes on with the rest of the chain. The
-    /// position's id is <paramref name="name"/>, or else the step type's name in kebab case without a
-    /// <c>Node</c> suffix: <c>GenerateReportNode</c> runs at <c>generate-report</c>. A run stores the id of the
-    /// position it waits at, so treat an id like an agent name: renaming the step type renames its default id.
+    /// position's id is <paramref name="name"/>, or else the step type's name in kebab case without one
+    /// <c>Node</c> or <c>Step</c> suffix: <c>GenerateReportNode</c> runs at <c>generate-report</c> and
+    /// <c>ThinkStep</c> at <c>think</c>. A run stores the id of the position it waits at, so treat an id like an
+    /// agent name: renaming the step type renames its default id.
     /// </summary>
     /// <remarks>
+    /// Only the last suffix drops (<c>ThinkStepNode</c> is <c>think-step</c>), and a type named only
+    /// <c>Node</c> or <c>Step</c> keeps its name (<c>node</c>, <c>step</c>).
     /// An id is 1 to 64 characters of ASCII letters, digits, <c>-</c>, and <c>_</c>, and starts with a letter.
     /// Every position of a graph has its own id, so a step that runs twice in one graph needs a name at one of
-    /// them. <see cref="AgentGraph{TState}.Build"/> refuses a duplicate id or an id that breaks the rule.
+    /// them, and so do two step types whose default ids match, such as <c>ThinkStep</c> and <c>ThinkNode</c>.
+    /// <see cref="AgentGraph{TState}.Build"/> refuses a duplicate id or an id that breaks the rule.
     /// </remarks>
     /// <typeparam name="TStep">
     /// The step to run. It resolves from DI once per attempt. <c>UseAgents</c> registers a concrete class

@@ -15,9 +15,11 @@ internal static class PositionIds
     public const string Start = "start";
 
     /// <summary>
-    /// The id of <paramref name="step"/>: its name without generic arity and without a <c>Node</c> suffix, in
-    /// kebab case, with a run of capitals kept together (<c>GenerateReportNode</c> is <c>generate-report</c>,
-    /// <c>HTTPFetchNode</c> is <c>http-fetch</c>).
+    /// The id of <paramref name="step"/>: its name without generic arity and without one <c>Node</c> or
+    /// <c>Step</c> suffix, in kebab case, with a run of capitals kept together (<c>GenerateReportNode</c> is
+    /// <c>generate-report</c>, <c>ThinkStep</c> is <c>think</c>, <c>HTTPFetchNode</c> is <c>http-fetch</c>).
+    /// Only the last suffix drops, so <c>ThinkStepNode</c> is <c>think-step</c>, and a name that is only the
+    /// suffix keeps it, so <c>Step</c> is <c>step</c>.
     /// </summary>
     public static string Of(Type step)
     {
@@ -26,9 +28,13 @@ internal static class PositionIds
         {
             name = name[..tick];
         }
-        if (name.Length > "Node".Length && name.EndsWith("Node", StringComparison.Ordinal))
+        foreach (var suffix in (ReadOnlySpan<string>)["Node", "Step"])
         {
-            name = name[..^"Node".Length];
+            if (name.Length > suffix.Length && name.EndsWith(suffix, StringComparison.Ordinal))
+            {
+                name = name[..^suffix.Length];
+                break;
+            }
         }
         var id = new StringBuilder(name.Length + 4);
         for (var i = 0; i < name.Length; i++)

@@ -68,8 +68,26 @@ public sealed class AgentGraphTests
     [InlineData(typeof(Node), "node")]
     [InlineData(typeof(Scorer<int>), "scorer")]
     [InlineData(typeof(Under_ScoreNode), "under_score")]
-    public void APositionId_IsTheStepTypeInKebabCase_WithoutANodeSuffix(Type step, string id)
+    [InlineData(typeof(ThinkStep), "think")]
+    [InlineData(typeof(Step), "step")]
+    [InlineData(typeof(ThinkStepNode), "think-step")]
+    [InlineData(typeof(ThinkNodeStep), "think-node")]
+    public void APositionId_IsTheStepTypeInKebabCase_WithoutOneNodeOrStepSuffix(Type step, string id)
         => Assert.Equal(id, PositionIds.Of(step));
+
+    [Fact]
+    public void Build_RefusesTwoStepsWhoseDefaultIdsCollide_AfterTheirSuffixesDrop()
+    {
+        var refused = Assert.Throws<InvalidAgentGraphException>(() => AgentGraph<SupportState>
+            .Create("two-thinks")
+            .Then<ThinkStep>()
+            .Then<ThinkNode>()
+            .Build());
+
+        Assert.Equal(
+            ["2 positions have the id 'think': Then<ThinkNode>(), Then<ThinkStep>(). Give one a name: .Then<ThinkStep>(name: \"...\")."],
+            refused.Problems);
+    }
 
     [Theory]
     [InlineData(GraphRoutes.Completed)]
@@ -345,6 +363,31 @@ public sealed class Scorer<T> : IAgentStep<SupportState>
 }
 
 public sealed class Under_ScoreNode : IAgentStep<SupportState>
+{
+    public ValueTask<SupportState> RunAsync(SupportState state, AgentContext context) => ValueTask.FromResult(state);
+}
+
+public sealed class ThinkStep : IAgentStep<SupportState>
+{
+    public ValueTask<SupportState> RunAsync(SupportState state, AgentContext context) => ValueTask.FromResult(state);
+}
+
+public sealed class ThinkNode : IAgentStep<SupportState>
+{
+    public ValueTask<SupportState> RunAsync(SupportState state, AgentContext context) => ValueTask.FromResult(state);
+}
+
+public sealed class Step : IAgentStep<SupportState>
+{
+    public ValueTask<SupportState> RunAsync(SupportState state, AgentContext context) => ValueTask.FromResult(state);
+}
+
+public sealed class ThinkStepNode : IAgentStep<SupportState>
+{
+    public ValueTask<SupportState> RunAsync(SupportState state, AgentContext context) => ValueTask.FromResult(state);
+}
+
+public sealed class ThinkNodeStep : IAgentStep<SupportState>
 {
     public ValueTask<SupportState> RunAsync(SupportState state, AgentContext context) => ValueTask.FromResult(state);
 }
