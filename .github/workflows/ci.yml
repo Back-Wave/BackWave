@@ -115,3 +115,23 @@ jobs:
             dotnet publish tests/BackWave.AotConsumer -c Release -f "$tfm" -o "aot-out/$tfm"
             "aot-out/$tfm/BackWave.AotConsumer"
           done
+
+  package-consumption:
+    name: Package consumption
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v5
+        with:
+          # net11 packs every shipped TFM; the consumers run on net10.
+          dotnet-version: |
+            10.0.x
+            11.0.x
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/Directory.Packages.props', '**/*.csproj') }}
+          restore-keys: nuget-${{ runner.os }}-
+      - name: Pack, then build consumers that install only BackWave.Hosting, BackWave.Pro, or BackWave.Pro.Dashboard
+        run: tests/BackWave.PackageConsumer/check.sh "${{ runner.temp }}/package-consumption"
