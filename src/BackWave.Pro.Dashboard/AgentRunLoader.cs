@@ -389,7 +389,8 @@ internal static class AgentRunLoader
             var view = AgentTimeline.Build(_run, all, AgentSteps.Build(all, _query.System, limit), attempts, hold, now, _query.Compress, _query.System);
             return view with
             {
-                HistoryOff = Http.RequestServices.GetRequiredService<BackWaveMonitor>().IsHistoryRecordingDisabled,
+                HistoryNote = AgentTimeline.HistoryNote(
+                    Http.RequestServices.GetRequiredService<BackWaveMonitor>().IsHistoryRecordingDisabled, _monitor.ReadsHistories),
                 Waiting = AgentSteps.WaitOf(_run, all),
                 Inspector = selected is null ? null : await InspectorAsync(selected, all, hold).ConfigureAwait(false),
             };

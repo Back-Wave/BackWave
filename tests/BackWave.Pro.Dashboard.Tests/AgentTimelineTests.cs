@@ -261,6 +261,17 @@ public sealed class AgentTimelineTests
     }
 
     [Fact]
+    public void TheTimelineSaysStartTimesAreUnknown_WhenHistoryIsOff_OrTheStoreCannotReadItInBatches()
+    {
+        Assert.Null(AgentTimeline.HistoryNote(recordingDisabled: false, storeReadsHistory: true));
+        Assert.StartsWith("Start times are unknown: this host records no job history", AgentTimeline.HistoryNote(true, true), StringComparison.Ordinal);
+        Assert.StartsWith("Start times are unknown: this host records no job history", AgentTimeline.HistoryNote(true, false), StringComparison.Ordinal);
+        Assert.StartsWith(
+            "Start times are unknown: this host's job store does not read job history in batches", AgentTimeline.HistoryNote(false, false),
+            StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void TheAxisNamesABreak_OnlyWhenItSitsFarEnoughFromTheLastNamedOne()
     {
         var at = Fixtures.T0;

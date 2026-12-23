@@ -268,6 +268,8 @@ public sealed class AgentMonitor
         IReadOnlyList<AgentSlotView> slots, IReadOnlyDictionary<Guid, IReadOnlyList<JobTransition>> histories)
         => histories.Count == 0 ? slots : [.. slots.Select(slot => AgentSlots.Timed(slot, histories.GetValueOrDefault(slot.ExecutionId)))];
 
+    internal bool ReadsHistories => _store is IJobHistoryBatchStore;
+
     internal async ValueTask<IReadOnlyDictionary<Guid, IReadOnlyList<JobTransition>>> HistoriesAsync(
         IReadOnlyList<Guid> executionIds, CancellationToken cancellationToken)
     {

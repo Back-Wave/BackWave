@@ -9,9 +9,9 @@
                 <a class="bw-switch" href="@Page.Href(Page.Query with { System = !Page.Query.System })" role="switch" aria-checked="@(Page.Query.System ? "true" : "false")"><span class="bw-switch__track @(Page.Query.System ? "ag-switch--on" : "")"></span>system slots</a>
             </span>
         </div>
-        @if (Timeline.HistoryOff)
+        @if (Timeline.HistoryNote is { } note)
         {
-            <p class="ag-tl-note">@AgentRunMarkup.Clock<span>Start times are unknown: this host records no job history, so each step shows only when it ended.</span></p>
+            <p class="ag-tl-note">@AgentRunMarkup.Clock<span>@note</span></p>
         }
         <div class="ag-tl">
             @if (Timeline.Scale.Breaks.Count > 0)

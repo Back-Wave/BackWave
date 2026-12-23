@@ -90,7 +90,7 @@ internal sealed record TimelineView(AgentTimeScale Scale, TimelineRow.Line Root,
 
     public string? Purged { get; init; }
 
-    public bool HistoryOff { get; init; }
+    public string? HistoryNote { get; init; }
 
     public SlotWait? Waiting { get; init; }
 
@@ -114,6 +114,13 @@ internal static class AgentTimeline
         }
         return named;
     }
+
+    public static string? HistoryNote(bool recordingDisabled, bool storeReadsHistory) => (recordingDisabled, storeReadsHistory) switch
+    {
+        (true, _) => "Start times are unknown: this host records no job history, so each step shows only when it ended.",
+        (false, false) => "Start times are unknown: this host's job store does not read job history in batches, so each step shows only when it ended.",
+        _ => null,
+    };
 
     public static TimelineView Build(
         AgentRun run, IReadOnlyList<AgentSlotView> slots, IReadOnlyList<StepEntry> entries, IReadOnlyDictionary<Guid, IReadOnlyList<AttemptRow>> attempts,
