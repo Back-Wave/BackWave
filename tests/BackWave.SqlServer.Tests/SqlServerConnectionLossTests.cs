@@ -41,14 +41,24 @@ public sealed class SqlServerConnectionLossTests(Xunit.Abstractions.ITestOutputH
         var observer = await SqlServerTestDatabase.CreateFreshStoreAsync();
         var application = ApplicationName();
         var killed = 0;
+        var degradedSeen = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var store = new SqlServerJobStore(new SqlServerStoreOptions
         {
             ConnectionString = Named(SqlServerTestDatabase.ConnectionString, application),
-            FaultHook = async (name, _) =>
+            FaultHook = async (name, cancellationToken) =>
             {
-                if (name == "claim" && Volatile.Read(ref killed) == 0)
+                if (name != "claim")
+                {
+                    return;
+                }
+                if (Volatile.Read(ref killed) == 0)
                 {
                     Volatile.Write(ref killed, await KillAsync(application, "open_transaction_count > 0"));
+                }
+                else
+                {
+                    // The retry's success clears the degraded mark, so it waits until the test has seen the mark.
+                    await degradedSeen.Task.WaitAsync(cancellationToken);
                 }
             },
         });
@@ -61,6 +71,7 @@ public sealed class SqlServerConnectionLossTests(Xunit.Abstractions.ITestOutputH
         {
             var cause = await WaitForDegradedAsync(health, "the killed session to mark the group degraded");
             output.WriteLine($"killed {Volatile.Read(ref killed)} session(s); degraded: {cause}");
+            degradedSeen.SetResult();
             await WaitForSucceededAsync(observer, health, jobId, TimeSpan.FromSeconds(10));
         }
         finally
@@ -106,9 +117,9 @@ public sealed class SqlServerConnectionLossTests(Xunit.Abstractions.ITestOutputH
     // A failover as the store sees it: the network drops while the claim holds its transaction open between two
     // statements, and connects are refused until the database answers again on the same address. The store
     // reaches the database only through a loopback forwarder, so the test can cut it.
-    // A drop while a statement waits on the server is left out here: there the store's own transaction dispose
-    // can throw an InvalidOperationException in place of the SqlException (issue 0417), in 3 of 1000 drops on CI
-    // and far more often on a loaded machine.
+    // A drop that SqlClient sees on an asynchronous read or write, as while a statement waits on the server, is
+    // left out here: then the store's own transaction dispose can throw an InvalidOperationException in place of
+    // the SqlException (issue 0417), in 3 of 1000 such drops on CI.
     [Fact]
     public async Task A_network_drop_and_refused_connects_degrade_the_group_and_its_job_runs_once_the_database_answers()
     {

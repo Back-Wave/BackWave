@@ -327,7 +327,7 @@ public sealed partial class SqlServerJobStore(SqlServerStoreOptions options) : I
 
     /// <summary>
     /// Tells the host whether a fault this store raised is transient. On a transient fault the Worker Group
-    /// degrades and its pump retries on the next poll. Any other fault is unclassified, and by default the group
+    /// degrades and its pump retries the call later. Any other fault is unclassified, and by default the group
     /// halts on it (<c>WorkerGroupOptions.UnclassifiedStoreFaults</c> can make the group degrade instead). SqlClient
     /// leaves <c>DbException.IsTransient</c> false on every <see cref="SqlException"/>, so this store classifies SQL
     /// Server faults itself.
@@ -354,13 +354,21 @@ public sealed partial class SqlServerJobStore(SqlServerStoreOptions options) : I
     /// </para>
     /// <para>
     /// A mistyped database name (4060), a login with no access to the database (also 4060), and a mistyped host
-    /// name or instance name also read as transient, because SQL Server and SqlClient report them the same way as a
+    /// name, port, or instance name also read as transient, because SQL Server and SqlClient report them the same way as a
     /// database or host that is failing over. So do a Data Source that SqlClient cannot parse, a few faults that
     /// SqlClient raises while it opens a connection, such as a prelogin or routing error, and a statement that the
     /// server ends with "A severe error occurred on the current command" and no other error, because SqlClient
     /// reports them the same way as a broken connection. On Windows, a TLS protocol mismatch can come back as a
-    /// connection reset and read as transient too. Such a fault leaves the group degraded and retrying each poll
-    /// instead of halted. The group's degraded health entry names the fault.
+    /// connection reset and read as transient too, and a statement that always runs past its command timeout (-2)
+    /// keeps failing as transient. Such a fault leaves the group degraded and retrying instead of halted. The group's
+    /// degraded health entry names the fault.
+    /// </para>
+    /// <para>
+    /// A connection that SqlClient finds broken while it reads or writes asynchronously can, rarely, reach the host
+    /// as an <see cref="InvalidOperationException"/> ("Invalid operation. The connection is closed.") from the
+    /// store's own transaction instead of the <see cref="SqlException"/>. That fault is not classified here, so by
+    /// default the group halts on it. Set <c>WorkerGroupOptions.UnclassifiedStoreFaults</c> to <c>Degrade</c> to
+    /// retry it as well.
     /// </para>
     /// </remarks>
     public bool IsTransientFault(Exception exception)
