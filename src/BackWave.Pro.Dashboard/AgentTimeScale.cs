@@ -4,8 +4,6 @@ internal readonly record struct TimeSpanOf(DateTimeOffset From, DateTimeOffset T
 
 internal sealed record TimeBreak(DateTimeOffset From, DateTimeOffset To, double X, double Width);
 
-// Maps a time to a horizontal position, in percent of the track, over a window. Each idle gap longer than IdleGap
-// shrinks to a fixed-width break, so a run that waited an hour between two one-second steps still shows its steps.
 internal sealed class AgentTimeScale
 {
     public static readonly TimeSpan IdleGap = TimeSpan.FromSeconds(30);

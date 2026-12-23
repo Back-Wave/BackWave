@@ -5,19 +5,14 @@ namespace BackWave.Pro.Dashboard;
 
 internal enum MarkKind
 {
-    // The time a slot sat queued behind a busy worker.
     Queue,
 
-    // One attempt of a slot, or the whole run of a slot with one attempt.
     Run,
 
-    // The time the run waited: for a delay, a signal, an approval, a child run, or a hold.
     Wait,
 
-    // The span of a fan-out, or of the whole run.
     Span,
 
-    // When a slot ended, for a slot whose start is unknown.
     Tick,
 }
 
@@ -91,9 +86,7 @@ internal abstract record TimelineRow
 
 internal sealed record TimelineView(AgentTimeScale Scale, TimelineRow.Line Root, IReadOnlyList<TimelineRow> Rows)
 {
-    // The breaks whose duration the axis names: a break too close to the last named one stays unnamed, so the
-    // labels never overlap.
-    public IReadOnlyList<TimeBreak> Named { get; init; } = [];
+    public IReadOnlyList<TimeBreak> LabeledBreaks { get; init; } = [];
 
     public string? Purged { get; init; }
 
@@ -108,7 +101,7 @@ internal static class AgentTimeline
 {
     public const double MinLabelGap = 16;
 
-    public static IReadOnlyList<TimeBreak> Named(IReadOnlyList<TimeBreak> breaks)
+    public static IReadOnlyList<TimeBreak> LabeledBreaksOf(IReadOnlyList<TimeBreak> breaks)
     {
         var named = new List<TimeBreak>();
         foreach (var gap in breaks)
@@ -140,7 +133,7 @@ internal static class AgentTimeline
         private readonly DateTimeOffset _open;
         private readonly bool _ended;
         private readonly Dictionary<Guid, int> _index = [];
-        private readonly HashSet<Guid> _waiters = [];
+        private readonly HashSet<Guid> _queuedBehindWait = [];
         private readonly List<(TimelineRow Row, Guid? Segment, IReadOnlyList<TimeMark> Marks)> _rows = [];
         private readonly List<TimeSpanOf> _busy = [];
 
@@ -162,10 +155,9 @@ internal static class AgentTimeline
                 var slot = slots[i];
                 _index[slot.ExecutionId] = i;
                 if (last.TryGetValue(slot.Branch ?? "", out var before)
-                    && before.Decision is AgentSlotDecision.Release or AgentSlotDecision.WaitOn or AgentSlotDecision.Hold or AgentSlotDecision.AwaitApproval)
+                    && (IsWaitSlot(before) || before.Decision is AgentSlotDecision.AwaitApproval))
                 {
-                    // The slot was queued behind a wait, so its queue time is the wait, not work.
-                    _waiters.Add(slot.ExecutionId);
+                    _queuedBehindWait.Add(slot.ExecutionId);
                 }
                 last[slot.Branch ?? ""] = slot;
             }
@@ -206,7 +198,7 @@ internal static class AgentTimeline
                 Marks = [new TimelineMark(MarkKind.Span, 0, 100, "", Open: !_ended)],
                 Title = $"{_run.Agent} · run {_run.RunId:D} · started {Clock(_run.StartedAt)} · ended {(_run.EndedAt is { } closed ? Clock(closed) : "not yet")}",
             };
-            return new TimelineView(scale, root, rows) { Purged = Purged(), Named = Named(scale.Breaks) };
+            return new TimelineView(scale, root, rows) { Purged = Purged(), LabeledBreaks = LabeledBreaksOf(scale.Breaks) };
         }
 
         private static TimelineMark Place(AgentTimeScale scale, TimeMark mark)
@@ -364,6 +356,9 @@ internal static class AgentTimeline
 
         private static DateTimeOffset? Resumed(AgentSlotView? resumed) => resumed?.StartedAt ?? resumed?.EndedAt;
 
+        private static bool IsWaitSlot(AgentSlotView slot)
+            => slot.Decision is AgentSlotDecision.Release or AgentSlotDecision.WaitOn or AgentSlotDecision.Hold;
+
         private AgentSlotView? After(int index, string? branch)
         {
             for (var j = index + 1; j < _slots.Count; j++)
@@ -379,7 +374,7 @@ internal static class AgentTimeline
         private IReadOnlyList<TimeMark> Marks(AgentSlotView slot)
         {
             var marks = new List<TimeMark>();
-            var waiter = _waiters.Contains(slot.ExecutionId);
+            var waiter = _queuedBehindWait.Contains(slot.ExecutionId);
             if (slot.StartedAt is not { } started)
             {
                 if (slot.EndedAt is { } ended)
@@ -418,12 +413,11 @@ internal static class AgentTimeline
 
         private void Busy(AgentSlotView slot)
         {
-            if (slot.Decision is AgentSlotDecision.Release or AgentSlotDecision.WaitOn or AgentSlotDecision.Hold)
+            if (IsWaitSlot(slot))
             {
-                // The pass-through slot that starts a wait, and its own queue time, belong to the wait.
                 return;
             }
-            var from = _waiters.Contains(slot.ExecutionId) ? slot.StartedAt : slot.QueuedAt ?? slot.StartedAt;
+            var from = _queuedBehindWait.Contains(slot.ExecutionId) ? slot.StartedAt : slot.QueuedAt ?? slot.StartedAt;
             if (from is { } start)
             {
                 _busy.Add(new TimeSpanOf(start, Later(start, slot.EndedAt ?? (slot.IsOpen() ? _open : start))));
@@ -458,8 +452,6 @@ internal static class AgentTimeline
             return string.Join(" · ", parts);
         }
 
-        // A slot with more than one attempt says only how many, so the sub text fits a narrow name column. The row's
-        // title still names what it decided.
         private static string Sub(AgentSlotView slot) => slot.Attempts > 1 ? $"{slot.Attempts} attempts" : What(slot);
 
         private static string What(AgentSlotView slot)

@@ -236,7 +236,7 @@ public sealed class AgentTimelineTests
         var at = Fixtures.T0;
         TimeBreak Gap(double x) => new(at, at.AddMinutes(1), x, 2);
 
-        var named = AgentTimeline.Named([Gap(0), Gap(5), Gap(15), Gap(16), Gap(40)]);
+        var named = AgentTimeline.LabeledBreaksOf([Gap(0), Gap(5), Gap(15), Gap(16), Gap(40)]);
 
         Assert.Equal([0d, 16, 40], named.Select(b => b.X));
     }

@@ -367,8 +367,6 @@ internal static class AgentRunLoader
             };
         }
 
-        // The timeline spans every kept segment. It reads the job histories of the rendered slots once, for their
-        // timing and for the attempts of each slot that ran more than once.
         private async Task<TimelineView> TimelineAsync(AgentControlMatch? hold, DateTimeOffset now)
         {
             var all = _slots;

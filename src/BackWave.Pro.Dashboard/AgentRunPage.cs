@@ -38,7 +38,6 @@ internal sealed record AgentRunQuery(
 
     public long After { get; init; }
 
-    // Compress idle waits on the Timeline tab: on unless the query says compress=0.
     public bool Compress { get; init; } = true;
 
     public static AgentRunQuery Parse(Func<string, string?> get) => new(

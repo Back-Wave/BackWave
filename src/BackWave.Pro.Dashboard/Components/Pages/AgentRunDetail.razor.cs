@@ -34,8 +34,6 @@ public partial class AgentRunDetail
         ? [AgentRunTab.Execution, AgentRunTab.Timeline, AgentRunTab.State, AgentRunTab.Audit, AgentRunTab.Controls]
         : [AgentRunTab.Execution, AgentRunTab.Timeline, AgentRunTab.State, AgentRunTab.Controls];
 
-    // Execution and Timeline show the same steps, so a switch between them keeps the selection and the step filters.
-    // Every tab link drops the Audit page (After), so each tab opens at its first page.
     private static AgentRunQuery TabQuery(AgentRunQuery query, AgentRunTab tab) => tab switch
     {
         _ when tab == query.Tab => query with { After = 0 },

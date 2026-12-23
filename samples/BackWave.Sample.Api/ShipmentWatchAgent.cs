@@ -31,7 +31,6 @@ public sealed partial class ShipmentWatchAgent
     public NodeResult<ShipmentState> Notify(ShipmentState state)
         => Complete(state with { Note = $"{state.Parcel} is {state.Status} after {state.Checks} checks" });
 
-    // A scripted carrier with no network: the parcel is delivered on the last check the watch allows.
     private static string Carrier(int check, int maxChecks) => check >= maxChecks ? "delivered"
         : check == maxChecks - 1 ? "out for delivery"
         : check == 1 ? "label created"
