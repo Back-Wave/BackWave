@@ -29,16 +29,25 @@ internal static class AgentEdgeScan
             scan.ReadNode(node);
         }
 
-        var plain = new HashSet<string>(StringComparer.Ordinal) { start };
         var branches = new HashSet<string>(scan.BranchStarts, StringComparer.Ordinal);
-        if (!scan.ReadsAll && SweepFanOuts(declarations, names, scan.ReadFanOuts, plain, cancellationToken))
+        if (!scan.ReadsAll)
         {
-            branches.UnionWith(names);
+            branches.UnionWith(names.Where(scan.EndsOnly));
+        }
+        var plain = new HashSet<string>(names.Where(n => n == start || !branches.Contains(n)), StringComparer.Ordinal);
+        if (!scan.ReadsAll)
+        {
+            SweepJoins(declarations, names, scan.ReadFanOuts, plain, cancellationToken);
         }
         FollowTheRun(plain, scan, names);
         branches.ExceptWith(plain);
-        var edges = scan.Edges.Where(e => !branches.Contains(e.From)).Concat(scan.BranchEnds).Distinct().ToImmutableArray();
-        return new AgentTopologyModel(new EquatableArray<AgentEdgeModel>(edges), new EquatableArray<string>(scan.Forks.ToImmutableArray()), scan.ReadsAll);
+        var forks = scan.Forks.Where(f => !branches.Contains(scan.ForkOwners[f])).ToImmutableArray();
+        var edges = scan.Edges
+            .Where(e => !branches.Contains(e.From) && (!scan.ForkOwners.ContainsKey(e.From) || forks.Contains(e.From)))
+            .Concat(scan.BranchEnds.Where(end => forks.Contains(end.Fork)).Select(end => end.Edge))
+            .Distinct()
+            .ToImmutableArray();
+        return new AgentTopologyModel(new EquatableArray<AgentEdgeModel>(edges), new EquatableArray<string>(forks), scan.ReadsAll);
     }
 
     private static void FollowTheRun(HashSet<string> plain, Scan scan, HashSet<string> nodes)
@@ -60,28 +69,17 @@ internal static class AgentEdgeScan
         }
     }
 
-    private static bool SweepFanOuts(
+    private static void SweepJoins(
         IEnumerable<SyntaxNode> declarations, HashSet<string> nodes, HashSet<ArgumentListSyntax> read, HashSet<string> plain,
         CancellationToken cancellationToken)
     {
-        var unread = false;
-        foreach (var name in declarations.SelectMany(d => d.DescendantNodes()).OfType<IdentifierNameSyntax>())
+        foreach (var call in declarations.SelectMany(d => d.DescendantNodes()).OfType<InvocationExpressionSyntax>())
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (name.Identifier.ValueText != "FanOut")
+            if (call.Expression is not IdentifierNameSyntax { Identifier.ValueText: "FanOut" } || read.Contains(call.ArgumentList))
             {
                 continue;
             }
-            if (name.Parent is not InvocationExpressionSyntax call || call.Expression != name)
-            {
-                unread = true;
-                continue;
-            }
-            if (read.Contains(call.ArgumentList))
-            {
-                continue;
-            }
-            unread = true;
             var then = call.ArgumentList.Arguments.FirstOrDefault(a => a.NameColon?.Name.Identifier.ValueText == "then")
                 ?? call.ArgumentList.Arguments.FirstOrDefault();
             foreach (var target in then?.DescendantNodes().OfType<MemberAccessExpressionSyntax>() ?? [])
@@ -92,7 +90,6 @@ internal static class AgentEdgeScan
                 }
             }
         }
-        return unread;
     }
 
     public static string Describe(TimeSpan span)
@@ -118,7 +115,7 @@ internal static class AgentEdgeScan
 
         public List<AgentEdgeModel> Edges { get; } = [];
 
-        public List<AgentEdgeModel> BranchEnds { get; } = [];
+        public List<(string Fork, AgentEdgeModel Edge)> BranchEnds { get; } = [];
 
         public List<string> BranchStarts { get; } = [];
 
@@ -126,9 +123,13 @@ internal static class AgentEdgeScan
 
         public Dictionary<string, IReadOnlyList<string>> Joins { get; } = new(StringComparer.Ordinal);
 
+        public Dictionary<string, string> ForkOwners { get; } = new(StringComparer.Ordinal);
+
         public HashSet<ArgumentListSyntax> ReadFanOuts { get; } = [];
 
         public bool ReadsAll { get; private set; } = true;
+
+        public bool EndsOnly(string node) => Edges.All(e => e.From != node || e.To is Completed or Failed);
 
         public void ReadNode(Node node)
         {
@@ -259,6 +260,7 @@ internal static class AgentEdgeScan
             var fork = $"{ForkPrefix}{Forks.Count + 1}";
             Forks.Add(fork);
             Joins[fork] = join;
+            ForkOwners[fork] = _node;
             ReadFanOuts.Add(args);
             Edge(fork, null);
             foreach (var (name, starts) in branches)
@@ -267,7 +269,7 @@ internal static class AgentEdgeScan
                 {
                     Edges.Add(new AgentEdgeModel(fork, start, name));
                     BranchStarts.Add(start);
-                    BranchEnds.AddRange(join.Select(to => new AgentEdgeModel(start, to, null)));
+                    BranchEnds.AddRange(join.Select(to => (fork, new AgentEdgeModel(start, to, null))));
                 }
             }
             return true;

@@ -305,6 +305,117 @@ public sealed class AgentDeclaredEdgesTests
     }
 
     [Fact]
+    public void AFanOutThatABranchReturns_NeverForks_SoItHasNoPointAndNoEdges()
+    {
+        var topology = Topology("""
+            [Agent("nested-fan-out")]
+            public partial class DemoAgent
+            {
+                [AgentNode(Start = true)]
+                public NodeResult<S> Plan(S state) => FanOut(Next.Merge(state), ("a", Next.Inner(state)));
+
+                [AgentNode]
+                public NodeResult<S> Inner(S state) => FanOut(Next.Done(state), ("b", Next.Leaf(state)));
+
+                [AgentNode]
+                public NodeResult<S> Leaf(S state) => Complete(state);
+
+                [AgentNode]
+                public NodeResult<S> Done(S state) => Complete(state);
+
+                [AgentNode]
+                public NodeResult<S> Merge(S state) => Complete(state);
+            }
+            """);
+
+        Assert.Equal(AgentEdgeCoverage.Complete, topology.EdgeCoverage);
+        Assert.Equal(["fan-out#1"], topology.Points.Select(p => p.Id));
+        Assert.Equal(
+            [Edge("Plan", "fan-out#1"), Edge("fan-out#1", "Inner", "a"), Edge("Done", AgentTopology.Completed), Edge("Merge", AgentTopology.Completed), Edge("Inner", "Merge")],
+            topology.Edges);
+    }
+
+    [Fact]
+    public void ANodeNoEdgeEnters_StillLeadsTheRunOn_SoABranchItReturnsKeepsItsOwnEdges()
+    {
+        var topology = Topology("""
+            [Agent("legacy-entry")]
+            public partial class DemoAgent
+            {
+                [AgentNode(Start = true)]
+                public NodeResult<S> Plan(S state) => FanOut(Next.Merge(state), ("r", Next.Review(state)));
+
+                [AgentNode]
+                public NodeResult<S> Legacy(S state) => Next.Review(state);
+
+                [AgentNode]
+                public NodeResult<S> Review(S state) => state.N > 0 ? Complete(state) : Fail("rejected");
+
+                [AgentNode]
+                public NodeResult<S> Merge(S state) => Complete(state);
+            }
+            """);
+
+        Assert.Equal(AgentEdgeCoverage.Complete, topology.EdgeCoverage);
+        Assert.Contains(Edge("Legacy", "Review"), topology.Edges);
+        Assert.Contains(Edge("Review", AgentTopology.Completed), topology.Edges);
+        Assert.Contains(Edge("Review", AgentTopology.Failed), topology.Edges);
+    }
+
+    [Fact]
+    public void APartialClass_KeepsTheRunEndsOfANodeThatANodeOutsideAnyFanOutReturns()
+    {
+        var topology = Topology("""
+            public interface IPlanner { NodeResult<S> Plan(S state); }
+
+            [Agent("served-fan-out")]
+            public partial class DemoAgent(IPlanner planner)
+            {
+                [AgentNode(Start = true)]
+                public NodeResult<S> Plan(S state) => state.N > 0 ? planner.Plan(state) : Next.Merge(state);
+
+                [AgentNode]
+                public NodeResult<S> Search(S state) => state.N > 0 ? Complete(state) : Fail("no hits");
+
+                [AgentNode]
+                public NodeResult<S> Retry(S state) => Delay(TimeSpan.FromMinutes(1), Next.Search(state));
+
+                [AgentNode]
+                public NodeResult<S> Merge(S state) => Complete(state);
+            }
+            """);
+
+        Assert.Equal(AgentEdgeCoverage.Partial, topology.EdgeCoverage);
+        Assert.Equal(
+            [Edge("Plan", "Merge"), Edge("Search", AgentTopology.Completed), Edge("Search", AgentTopology.Failed), Edge("Retry", "Search", "delay 1 minute"), Edge("Merge", AgentTopology.Completed)],
+            topology.Edges);
+    }
+
+    [Fact]
+    public void APartialClass_DropsTheRunEndsOfANodeNoReadEdgeReaches_SinceAFanOutFromAServiceCanStartIt()
+    {
+        var topology = Topology("""
+            public interface IPlanner { NodeResult<S> Plan(S state); }
+
+            [Agent("served-fan-out")]
+            public partial class DemoAgent(IPlanner planner)
+            {
+                [AgentNode(Start = true)]
+                public NodeResult<S> Plan(S state) => state.N > 0 ? planner.Plan(state) : Next.Merge(state);
+
+                [AgentNode]
+                public NodeResult<S> Search(S state) => state.N > 0 ? Complete(state) : Fail("no hits");
+
+                [AgentNode]
+                public NodeResult<S> Merge(S state) => Complete(state);
+            }
+            """);
+
+        Assert.Equal(AgentEdgeCoverage.Partial, topology.EdgeCoverage);
+        Assert.Equal([Edge("Plan", "Merge"), Edge("Merge", AgentTopology.Completed)], topology.Edges);
+    }
+
+    [Fact]
     public void TheScanFollowsReturns_ConditionalsSwitchesAndTasks_SoAClassItReadsInFullIsComplete()
     {
         var topology = Topology("""
@@ -390,6 +501,9 @@ public sealed class AgentDeclaredEdgesTests
 
                 [AgentNode]
                 public NodeResult<S> B(S state) => Complete(state);
+
+                [AgentNode]
+                public NodeResult<S> Retry(S state) => Delay(TimeSpan.FromSeconds(1), Next.B(state));
 
                 private static NodeResult<S> Route(S state) => Next.B(state);
 
