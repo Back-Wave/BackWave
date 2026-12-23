@@ -418,3 +418,12 @@ a.ag-stat:focus-visible { outline: 2.5px solid var(--wave-500); outline-offset: 
 @media (max-width: 1100px) {
   .ag-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+/* A narrow runs list stays dense: the run on top, then status and why, chain and nodes, budget and age
+   side by side, with no divider between fields. */
+@container card-mode (min-width: 0px) {
+  .ptable.ag-runs-table tbody tr { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: var(--space-2) var(--space-4); }
+  .ptable.ag-runs-table td { min-width: 0; padding: 0; border-bottom: none; }
+  .ptable.ag-runs-table td:first-child { grid-column: 1 / -1; padding: 0 0 var(--space-2); border-bottom: var(--stroke-hair) solid var(--line-faint); }
+  .ptable.ag-runs-table td::before { margin-bottom: 1px; }
+  .ptable.ag-runs-table .ag-glyph, .ptable.ag-runs-table .ag-mini-meter { padding-top: 2px; }
+}
