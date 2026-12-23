@@ -119,10 +119,15 @@ public sealed class AgentOperator
     /// Lifts a disable, a drain, or a cancel. The lift of a disable enqueues, in its own transaction, the sweep
     /// that moves the held slot of every run the disable paused to now, so each run resumes once, also when
     /// this process stops after the lift; a run that paused while the lift committed resumes itself. A lifted
-    /// scope cancel stops refusing new starts, and runs it cancelled stay cancelled. After the lift, its sweep marks
-    /// no new run cancelled. A run that it marked before the lift ends cancelled, also when a sweep attempt fails and
-    /// its retry runs after the lift. A run that started while the cancel committed marks itself cancelled through
-    /// its start when its start's check runs before the lift. If the starting process stops or fails after that
+    /// scope cancel stops refusing new starts, and runs it cancelled stay cancelled. A long run rolls over into a
+    /// new segment after <see cref="AgentLimits.NodesPerSegment"/> node executions (<see cref="AgentRun.Segments"/>).
+    /// A cancel's sweep marks each segment of a run it reaches, and a mark holds only its own segment. After the
+    /// lift, the sweep marks no new segment. A run whose current segment it marked before the lift ends cancelled,
+    /// also when a sweep attempt fails and its retry runs after the lift. A run that rolled over after the sweep read
+    /// its segments, and before the sweep marked the one it left, is not held by that mark: it ends cancelled only
+    /// when one of its node starts reads the cancel, or a later pass of the sweep marks its new segment, before the
+    /// lift. Otherwise it goes on after the lift to its own end. A run that started while the cancel committed marks
+    /// itself cancelled through its start when its start's check runs before the lift. If the starting process stops or fails after that
     /// mark and before it cancels the run's due slot, and the lift commits before that slot starts and before a pass
     /// of the cancel's sweep cancels it, that slot's node can run once. If the run goes on, its next step is refused
     /// and the run ends cancelled; if that node ends the run, the run keeps that end. A child run that the sweep had not

@@ -30,6 +30,11 @@ public interface IRunContinuationStore
     /// marked the old segment after it continued. A signal posted, or a run-scoped budget set, on the old segment
     /// afterwards is stored on the run's current segment.
     /// </para>
+    /// <para>
+    /// A cancel mark is per segment. A mark of the old segment that commits before the continue refuses it with
+    /// <see cref="WorkflowEnqueueResult.WorkflowCancelled"/>. A mark that commits after the continue marks the old
+    /// segment alone: the new segment still takes appends and signals until a mark of its own.
+    /// </para>
     /// </summary>
     /// <param name="continuation">What to continue, and from where.</param>
     /// <param name="now">The enqueue instant of the new segment's members.</param>
