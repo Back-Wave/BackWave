@@ -269,6 +269,7 @@ public sealed class AgentControlTests
         var run = (await host.Agents.GetRunAsync(runId))!;
         Assert.Equal(AgentRunStatus.Cancelled, run.Status);
         Assert.Equal(1, run.Totals.NodeExecutions);
+        Assert.Equal("Tick", Assert.Single(run.History).Node);
         Assert.Single(await host.SlotsAsync(runId));
     }
 
@@ -285,8 +286,37 @@ public sealed class AgentControlTests
         await host.Harness.Store.ReportOutcomeAsync(
             attempt.Job.JobId, "w1", attempt.Job.Attempt, new JobOutcome.Success(), host.Harness.Now, output: attempt.Output);
 
-        Assert.Equal(AgentRunStatus.Cancelled, (await host.Agents.GetRunAsync(runId))!.Status);
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Cancelled, run.Status);
         Assert.Null(Assert.Single(await host.Harness.Store.ListSignalsAsync(runId)).ConsumedBy);
+        Assert.Equal((1, "Ask"), (run.Totals.NodeExecutions, Assert.Single(run.History).Node));
+    }
+
+    [Fact]
+    public async Task ARunCancelledWhileItsWokenNodeAppendsItsNextWait_ListsThatNodeInItsHistory()
+    {
+        var host = new AgentTestHost();
+        var runId = await host.Agents.StartAsync<CollectorAgent, CollectState>(new CollectState([], 2));
+        await host.DrainAsync();
+        await host.Agents.SignalAsync(runId, new Approve(true, "alice"), "answer-1");
+        var cancelling = new AgentHoldTests.HookedHoldStore(host.Harness.Store)
+        {
+            AroundAppend = async append =>
+            {
+                await new BackWaveOperator(host.Harness.Store, host.Harness.Client.Clock).CancelWorkflowMembersAsync(runId, "operator", null, default);
+                return await append();
+            },
+        };
+
+        var attempt = await host.RunAttemptWithoutOutcomeAsync("w1", store: cancelling);
+        await host.Harness.Store.ReportOutcomeAsync(
+            attempt.Job.JobId, "w1", attempt.Job.Attempt, new JobOutcome.Success(), host.Harness.Now, output: attempt.Output);
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Cancelled, run.Status);
+        Assert.Equal(["alice"], host.Log.Notes);
+        Assert.Equal(2, run.Totals.NodeExecutions);
+        Assert.Equal(["Collect", "Collect"], run.History.Select(e => e.Node));
     }
 
     [Fact]

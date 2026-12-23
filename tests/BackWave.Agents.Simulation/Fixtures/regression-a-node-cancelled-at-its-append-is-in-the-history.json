@@ -1,0 +1,54 @@
+{
+  "Scenario": {
+    "Seed": 1446,
+    "Nodes": 3,
+    "PoolSize": 2,
+    "Horizon": "00:04:00",
+    "Runs": [
+      {
+        "Agent": "Loop",
+        "Size": 3
+      },
+      {
+        "Agent": "FanOut",
+        "Size": 3
+      },
+      {
+        "Agent": "CollectWithDeadline",
+        "Size": 2
+      },
+      {
+        "Agent": "CollectWithoutDeadline",
+        "Size": 2
+      },
+      {
+        "Agent": "Graph",
+        "Size": 1
+      },
+      {
+        "Agent": "LoopGraph",
+        "Size": 1
+      }
+    ],
+    "NodesPerSegment": null
+  },
+  "FaultMap": [
+    {
+      "fault": "control",
+      "At": "00:00:02.2970000",
+      "Run": 1,
+      "Verb": "Cancel",
+      "EndAfter": null,
+      "Scope": "Run",
+      "Target": 0
+    },
+    {
+      "fault": "crash",
+      "Path": "r1",
+      "Attempt": 1,
+      "Point": "AfterStatePut",
+      "Crash": "Zombie",
+      "ResumeAfter": "00:00:05.3220000"
+    }
+  ]
+}

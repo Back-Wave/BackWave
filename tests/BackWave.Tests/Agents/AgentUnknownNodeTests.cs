@@ -43,7 +43,10 @@ public sealed class AgentUnknownNodeTests
         Assert.Equal(MaxAttempts, Assert.Single(slots, slot => slot.Attempt > 1).Attempt);
         var run = (await host.Agents.GetRunAsync(runId))!;
         Assert.Equal((AgentRunStatus.Failed, Refusal(node, nodes)), (run.Status, run.FailureReason));
-        Assert.Equal(new AgentSlotDecision.Refuse(node, Refusal(node, nodes)), (await host.Monitor.ListSlotsAsync(runId))!.Slots[^1].Decision);
+        var refused = (await host.Monitor.ListSlotsAsync(runId))!.Slots[^1];
+        Assert.Equal(new AgentSlotDecision.Refuse(node, Refusal(node, nodes)), refused.Decision);
+        Assert.DoesNotContain(run.History, e => e.ExecutionId == refused.ExecutionId);
+        Assert.Equal(run.History.Count, run.Totals.NodeExecutions);
     }
 
     [Fact]
@@ -148,6 +151,41 @@ public sealed class AgentUnknownNodeTests
         Assert.Equal(
             [("docs", Refusal("Search", "Start, Review, Find")), ("web", Refusal("Search", "Start, Review, Find"))],
             ShiftAgent.FailedBranchesJoined);
+        Assert.Equal(["Start", "Review"], run.History.Select(e => e.Node));
+        Assert.Equal(2, run.Totals.NodeExecutions);
+    }
+
+    /// <summary>
+    /// A fan-out to docs, which runs Search, and web, which runs Review, joins at Review, under a MaxNodeExecutions of
+    /// 3. The fork admits both branches: 1 execution before it and 2 branches make 3. A deploy renames Search, so docs
+    /// is refused and runs no node. The join then runs as the third node execution, not a fourth: the refused branch
+    /// spent none of the limit, and no node ran past it.
+    /// </summary>
+    [Fact]
+    public async Task ARefusedBranch_SpendsNoNodeExecution_SoTheJoinRunsWithinMaxNodeExecutions_AndTheCountIsTheNodesThatRan()
+    {
+        const int max = 3;
+        var host = new AgentTestHost(maxAttempts: MaxAttempts, agentOptions: (type, options) =>
+        {
+            if (type == typeof(ShiftAgent))
+            {
+                options.Limits(l => l.MaxNodeExecutions = max);
+            }
+        });
+        var runId = await host.Agents.StartAsync<ShiftAgent, ShiftState>(new ShiftState(ShiftScenario.SplitFork));
+        await StepAsync(host);
+        await StepAsync(host);
+        Assert.Equal(5, (await host.SlotsAsync(runId)).Count);
+
+        ShiftAgent.Rename("Search", "Find");
+        await host.DrainAsync();
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal((AgentRunStatus.Completed, null), (run.Status, run.FailureReason));
+        Assert.Equal(["Start", "Review", "Review"], ShiftAgent.Ran);
+        Assert.Equal([("docs", Refusal("Search", "Start, Review, Find"))], ShiftAgent.FailedBranchesJoined);
+        Assert.Equal([("Start", null), ("Review", "web"), ("Review", null)], run.History.Select(e => (e.Node, e.Branch)));
+        Assert.Equal(ShiftAgent.Ran.Count, run.Totals.NodeExecutions);
     }
 
     [Fact]
@@ -210,6 +248,7 @@ public enum ShiftScenario
     Approval,
     Child,
     Fork,
+    SplitFork,
 }
 
 public sealed record ShiftState(ShiftScenario Scenario, string? Outcome = null);
@@ -217,7 +256,8 @@ public sealed record ShiftState(ShiftScenario Scenario, string? Outcome = null);
 /// <summary>
 /// A hand-built agent whose node map a test changes between slots, as a deploy changes the code a parked run
 /// goes on with. Its Start node parks the run by its scenario: at a wait in Review, at a delay before Review, at
-/// an approval before Review, at a child start before Review, or at a fan-out to Search that joins at Review.
+/// an approval before Review, at a child start before Review, or at a fan-out that joins at Review. Both branches of
+/// the fan-out run Search, or, when split, docs runs Search and web runs Review.
 /// Only <see cref="AgentUnknownNodeTests"/> starts it, one test at a time.
 /// </summary>
 public sealed class ShiftAgent : IAgent<ShiftState>
@@ -290,6 +330,8 @@ public sealed class ShiftAgent : IAgent<ShiftState>
             ShiftScenario.Child => NodeResult<ShiftState>.StartChild.Of<WardAgent, WardState>(new WardState("complete"), review),
             ShiftScenario.Fork => new NodeResult<ShiftState>.FanOut(
                 [("docs", new NodeResult<ShiftState>.Continue("Search", state)), ("web", new NodeResult<ShiftState>.Continue("Search", state))], review),
+            ShiftScenario.SplitFork => new NodeResult<ShiftState>.FanOut(
+                [("docs", new NodeResult<ShiftState>.Continue("Search", state)), ("web", new NodeResult<ShiftState>.Continue("Review", state))], review),
             _ => new NodeResult<ShiftState>.Fail($"unknown scenario {state.Scenario}"),
         };
     }

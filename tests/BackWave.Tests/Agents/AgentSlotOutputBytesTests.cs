@@ -62,7 +62,20 @@ public sealed class AgentSlotOutputBytesTests
 
         Assert.Equal((RunEnd.Drained, "drained", 4), (ended.End, Assert.Single(ended.Reasons), ended.Nodes));
         Assert.Equal((RunEnd.Drained, "drained", 4), (again.End, Assert.Single(again.Reasons), again.Nodes));
+        Assert.False(WrittenBack(committed).TryGetProperty("node", out _));
     }
+
+    [Fact]
+    public void AnEndedOutputOfASlotThatRanItsNode_KeepsTheNodeItRan()
+    {
+        var committed = """{"kind":"ended","end":0,"reasons":["The run was cancelled."],"nodes":1,"segmentStart":0,"node":"Tick"}"""u8.ToArray();
+
+        Assert.Equal("Tick", WrittenBack(committed).GetProperty("node").GetString());
+    }
+
+    private static JsonElement WrittenBack(byte[] committed)
+        => JsonDocument.Parse(JsonSerializer.SerializeToUtf8Bytes(JsonSerializer.Deserialize(committed, AgentJson.Default.SlotOutput)!, AgentJson.Default.SlotOutput))
+            .RootElement;
 
     private static string Kind(byte[] output) => JsonDocument.Parse(output).RootElement.GetProperty("kind").GetString()!;
 

@@ -405,6 +405,34 @@ public sealed class AgentChildRunTests
     }
 
     [Fact]
+    public async Task AChildCancelledWhileItsLastNodeReportsItsEnd_ListsThatNodeInItsHistory_AndReachesItsParent()
+    {
+        var host = new AgentTestHost();
+        var (guardian, ward) = await StartAsync(host, "wait");
+        await host.Agents.SignalAsync(ward, new Approve(true, "alice"), "approve-1");
+        var cancelling = new AgentHoldTests.HookedHoldStore(host.Harness.Store)
+        {
+            AroundAppend = async append =>
+            {
+                await Raw(host).CancelWorkflowMembersAsync(ward, "ops", null, default);
+                return await append();
+            },
+        };
+
+        var attempt = await host.RunAttemptWithoutOutcomeAsync("w1", store: cancelling);
+        await host.Harness.Store.ReportOutcomeAsync(
+            attempt.Job.JobId, "w1", attempt.Job.Attempt, new JobOutcome.Success(), host.Harness.Now, output: attempt.Output);
+        await host.DrainAsync();
+
+        var child = await RunAsync(host, ward);
+        Assert.Equal(ward, attempt.Job.WorkflowId);
+        Assert.Equal(AgentRunStatus.Cancelled, child.Status);
+        Assert.Equal(3, child.Totals.NodeExecutions);
+        Assert.Equal(["Start", "Act", "Act"], child.History.Select(e => e.Node));
+        Assert.StartsWith("cancelled:", OutcomeOf(await RunAsync(host, guardian)), StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task AChildCancelledWhileItsNodeRuns_ReachesItsParentWithinSeconds()
     {
         AgentTestHost host = null!;

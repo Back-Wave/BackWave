@@ -235,6 +235,21 @@ public sealed class RegressionTests
     public async Task AHeldWaitWhoseSuccessorIsARollOverSlot_DeliversItsClaimedSignal()
         => await ReplayGreenAsync("regression-held-wait-hands-its-signal-to-a-roll-over");
 
+    /// <summary>
+    /// Seed 1446: the root slot of r1 runs Plan and pauses after its state put, from 1 s to 6.3 s. A cancel of r1
+    /// commits at 2.3 s, so the append of Plan's successor finds the run cancelled. The run reads Cancelled, and its
+    /// history lists Plan, which its node execution count includes.
+    /// </summary>
+    [Fact]
+    public async Task ANodeWhoseAppendFindsTheRunCancelled_IsInTheHistoryItsCountIncludes()
+    {
+        var result = await ReplayGreenAsync("regression-a-node-cancelled-at-its-append-is-in-the-history");
+
+        var run = result.Runs[1]!;
+        Assert.Equal(AgentRunStatus.Cancelled, run.Status);
+        Assert.Equal((1, "Plan"), (run.Totals.NodeExecutions, Assert.Single(run.History).Node));
+    }
+
     private static async Task<SimResult> ReplayGreenAsync(string fixture)
     {
         var plan = AgentFaultPlan.FromJson(await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory, "Fixtures", fixture + ".json")));

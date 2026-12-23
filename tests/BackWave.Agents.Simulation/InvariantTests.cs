@@ -272,6 +272,24 @@ public sealed class InvariantTests
         Assert.Null(Marked(run.RunId, lifted: true));
     }
 
+    [Theory]
+    [InlineData(1)]
+    [InlineData(-1)]
+    public async Task ARunReadWithACountOffItsHistory_IsRed(int off)
+    {
+        var result = await AgentSimulation.GenerateAsync(AgentScenario.Generate(1));
+        var runs = result.Runs.ToList();
+        var run = runs[0]!;
+        runs[0] = run with { Totals = run.Totals with { NodeExecutions = run.History.Count + off } };
+
+        Assert.True(result.Violation is null, result.ToString());
+        Assert.Null(Quiescent(result.Final!, result.Runs, result.Record));
+        Assert.Equal((InvariantId.NodeCountMatchesHistory, "r0"), Quiescent(result.Final!, runs, result.Record) is { } finding ? (finding.Invariant, finding.Subject) : default);
+    }
+
+    private static Finding? Quiescent(Snapshot snapshot, IReadOnlyList<AgentRun?> runs, SimRecord record)
+        => AgentSimulation.NewInvariants(id => id.ToString("N")).Quiescent(snapshot, runs, record);
+
     private static Finding? Check(Snapshot snapshot, SimRecord record) => AgentSimulation.NewInvariants(id => id.ToString("N")).After(snapshot, record);
 
     private static SimRecord Copy(SimRecord record, Func<LedgerRow, LedgerRow> ledger)
