@@ -436,6 +436,23 @@ public sealed class AgentMonitorTests
     }
 
     [Fact]
+    public async Task TheHistoriesOfMoreSlotsThanTheStoresMonitorPage_AreReadOnePageAtATime_EachInFull()
+    {
+        var host = new AgentTestHost(gates: ViewRuns, bounds: new StoreBounds { MaxMonitorPageSize = 2 });
+        var runId = await host.Agents.StartAsync<CounterAgent, CountState>(new CountState(1, 5));
+        await host.DrainAsync();
+        var ids = (await ProjectedAsync(host.Monitor, runId)).Slots.Select(s => s.ExecutionId).ToList();
+
+        var histories = await host.Monitor.HistoriesAsync([.. ids, ids[0]], CancellationToken.None);
+
+        Assert.Equal(ids.Order(), histories.Keys.Order());
+        foreach (var id in ids)
+        {
+            Assert.Equal(Json(await host.Harness.Store.GetJobHistoryAsync(id)), Json(histories[id]));
+        }
+    }
+
+    [Fact]
     public async Task ARunRead_ReadsEachKeptSegmentOnce_AndWhatGetRunAsyncReadsButTheStateBlob_WhichTheStateReadReadsAlone()
     {
         var host = new AgentTestHost(gates: ViewEverything, agentOptions: For<CounterAgent>(o => o.Limits(l => l.NodesPerSegment = 1)));
