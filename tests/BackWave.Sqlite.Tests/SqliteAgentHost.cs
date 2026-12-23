@@ -42,6 +42,8 @@ internal sealed class SqliteAgentHost : TimeProvider, IAsyncDisposable
             agents.Add<SqliteTallyAgent>(Options);
             agents.Add<SqliteCounterAgent>(Options);
             agents.Add<SqliteRefundAgent>(Options);
+            agents.Add<SqliteReviewGraph>(o => o.Json(SqliteGraphJson.Default));
+            agents.Add<SqliteRefundGraph>(o => o.Json(SqliteGraphJson.Default));
             agents.UseGovernance(governance => governance
                 .Effect<SqliteRefund, SqliteRefundReceipt, SqliteRefundHandler>()
                 .Policy<SqliteRefund>(

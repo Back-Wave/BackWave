@@ -62,6 +62,7 @@ services.UseAgents(agents => agents
     .Add<TicketGraph>(o => o.Json(AgentJsonContext.Default))
     .Add<ResearchGraph>(o => o.Json(AgentJsonContext.Default))
     .Add<EscalatingTicketGraph>(o => o.Json(AgentJsonContext.Default))
+    .Add<ErrandGraph>(o => o.Json(ErrandJsonContext.Default))
     .UseGovernance(g => g
         .Effect<Pay, PayReceipt, PayHandler>()
         .Policy<Pay>("small-payments", r => r.Effect.Cents <= 1000 ? PolicyDecision.Allow : PolicyDecision.Deny("over 1000 cents"))));
@@ -123,6 +124,32 @@ Require(
 Require(
     string.Join(",", escalation.State.Deserialize(AgentJsonContext.Default.Ticket)!.Log) == "triage,page,assess,escalate,close",
     "The fragment's steps and the included class's nodes did not each add to the graph's state");
+
+var errandId = await agentClient.StartAsync<ErrandGraph, Errand>(new Errand("order-2", []));
+var lateErrandId = await agentClient.StartAsync<ErrandGraph, Errand>(new Errand("order-3", []));
+await harness.AdvanceAsync(TimeSpan.FromMinutes(10));
+var parked = await agentClient.GetRunAsync(errandId);
+Require(parked?.Wait?.WaitKey == "aot-proceed", $"The durable graph run is {parked?.Status}, not waiting for its signal");
+Require(await agentClient.SignalAsync(errandId, new Proceed(7), "proceed-errand") == AgentSignalResult.Posted, "The durable graph's signal was not posted");
+await harness.AdvanceAsync(ErrandGraph.Patience + TimeSpan.FromMinutes(1));
+foreach (var (id, positions, log) in new[]
+{
+    (errandId, "prepare,proceed,proceed,pay,pay,pay-agent,pay-agent,finish", "prepare,proceed,finish"),
+    (lateErrandId, "prepare,proceed,proceed,remind,pay,pay,pay-agent,pay-agent,finish", "prepare,remind,finish"),
+})
+{
+    var errand = await agentClient.GetRunAsync(id);
+    Require(errand?.Status == AgentRunStatus.Completed, $"The durable graph run ended {errand?.Status} ({errand?.FailureReason}), not Completed");
+    var ran = string.Join(",", errand!.History.Select(h => h.Node));
+    Require(ran == positions, $"The durable graph ran {ran}, not {positions}");
+    var done = errand.State.Deserialize(ErrandJsonContext.Default.Errand)!;
+    Require(string.Join(",", done.Log) == log, $"The durable graph's state logged {string.Join(",", done.Log)}, not {log}");
+    Require(done.Receipt is { Length: > 0 } and not "unpaid", "The durable graph's payment was not dispatched and folded in");
+    Require(done.ChildReceipt is { Length: > 0 } and not "no child receipt", "The durable graph's child run did not complete and fold in");
+}
+Require(
+    (await agentClient.GetRunAsync(errandId))!.State.Deserialize(ErrandJsonContext.Default.Errand)!.Bonus == 7,
+    "The durable graph did not fold its signal into its state");
 
 Console.WriteLine(
     "Every job round-tripped through its generated codec, an agent ran to completion through a signal, a governed effect was dispatched, " +
