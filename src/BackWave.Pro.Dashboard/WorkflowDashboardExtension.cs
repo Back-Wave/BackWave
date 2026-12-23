@@ -97,6 +97,8 @@ public sealed class WorkflowDashboardExtension : IDashboardExtension
         return services.GetService<BackWaveAgentsDashboardOptions>() is { } options
             && await options.AuthorizeViewAgents(context.Http).ConfigureAwait(false) is { } access
             && AgentRunVisibility.Allows(access, segment.Attributes)
+            && services.GetService<AgentOperator>() is { } @operator
+            && (await @operator.AskAsync(new AgentOperatorRequest.ViewSlots(segment.RunId), context.Http.RequestAborted).ConfigureAwait(false)).Allows
             ? segment.RunId
             : null;
     }

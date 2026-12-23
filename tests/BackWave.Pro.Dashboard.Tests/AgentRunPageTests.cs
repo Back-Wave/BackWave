@@ -332,7 +332,12 @@ public sealed partial class AgentRunPageTests
         var hiddenSegment = Assert.Single((await filtered.DoneAsync(hidden)).Segments);
         Assert.DoesNotContain("segment of agent run", await filtered.TextAsync($"/backwave/workflows/{hiddenSegment}"));
 
-        foreach (var options in new[] { new PageHostOptions { DashboardAgents = false }, new PageHostOptions { WorkflowsOnly = true } })
+        foreach (var options in new[]
+        {
+            new PageHostOptions { DashboardAgents = false },
+            new PageHostOptions { WorkflowsOnly = true },
+            new PageHostOptions { Gates = gates => gates.AuthorizeViewRuns = null },
+        })
         {
             await using var unset = await PageHost.StartAsync(options);
             var unlinked = await unset.StartAsync<PageFanAgent>(Acme);
