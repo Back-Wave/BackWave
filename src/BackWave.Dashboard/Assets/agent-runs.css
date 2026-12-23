@@ -407,7 +407,9 @@ a.ag-stat:focus-visible { outline: 2.5px solid var(--wave-500); outline-offset: 
 .ag-glyph__c--red { background: var(--pen-red); }
 .ag-glyph__c--amber { background: var(--pen-amber); }
 .ag-glyph__c--wave { background: var(--wave-500); }
-.ag-glyph__c--grey { background: var(--ink-500); }
+/* Cancelled and drained read as neutral grey; the ink scale is tinted blue, so it would read as running. */
+.ag-glyph__c--grey { background: #9A9EA5; }
+[data-theme="dark"] .ag-glyph__c--grey { background: #858A92; }
 .ag-glyph__more { font-style: normal; color: var(--text-muted); font-size: 11px; margin-right: 2px; }
 .ag-mini-meter { display: flex; align-items: center; gap: 8px; padding-top: 4px; }
 .ag-mini-meter__bar { position: relative; flex: none; width: 70px; height: 8px; border: 1px solid var(--line-strong); border-radius: var(--radius-pill); overflow: hidden; background: var(--surface-input); }
