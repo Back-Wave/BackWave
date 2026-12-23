@@ -73,7 +73,8 @@ internal sealed record AgentRunQuery(
         ChildrenAfter = ParseCursor(get("after")),
     }.Trim();
 
-    // A Child runs page cursor: the last child's start in UTC ticks, then its run id.
+    private static string CursorText(AgentRunCursor cursor) => FormattableString.Invariant($"{cursor.StartedAt.UtcTicks}_{cursor.RunId:N}");
+
     private static AgentRunCursor? ParseCursor(string? value)
         => value?.Split('_') is [var ticks, var id]
             && long.TryParse(ticks, NumberStyles.None, CultureInfo.InvariantCulture, out var at) && at <= DateTimeOffset.MaxValue.UtcTicks
@@ -131,7 +132,7 @@ internal sealed record AgentRunQuery(
         }
         if (kept.ChildrenAfter is { } older)
         {
-            yield return new("after", FormattableString.Invariant($"{older.StartedAt.UtcTicks}_{older.RunId:N}"));
+            yield return new("after", CursorText(older));
         }
     }
 
@@ -495,13 +496,13 @@ internal sealed record ControlRow(AgentControlMatch Match, AgentControl? Control
 
 internal sealed record GatePill(string Label, bool Allows, string? Note, bool Asked = true);
 
-// The Child runs tab: the run's direct children, newest first, from the run summaries. The count labels the tab on
-// every tab; a page of rows is read only while the tab is open.
 internal abstract record ChildRunsView
 {
     public sealed record Denied(string Gate, bool Unset) : ChildRunsView;
 
-    public sealed record Listed(AgentRunCount Count, AgentRunPage? Page) : ChildRunsView;
+    public sealed record Counted(AgentRunCount Count) : ChildRunsView;
+
+    public sealed record Listed(AgentRunCount Count, AgentRunPage Page) : ChildRunsView;
 }
 
 internal sealed record ControlsView(string ExplainGate, AgentControlDecision? Decision, IReadOnlyList<ControlRow> Rows, IReadOnlyList<GatePill> Gates);

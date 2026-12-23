@@ -48,10 +48,8 @@ public sealed partial class AgentRunChildRunsTests
     }
 
     [Fact]
-    public async Task ATenantScopedViewer_SeesOnlyTheChildRunsOfItsTenant()
+    public async Task ATenantScopedViewer_SeesNoChildRunOfAnotherTenantsTree_AndThatTreesRootIsNotFound()
     {
-        // A child keeps every scope attribute of its parent, so no child of a run inside the view can fall outside
-        // it. The other tenant's sibling tree stands in: its child is absent here, and its root answers 404.
         await using var host = await PageHost.StartAsync(new PageHostOptions { View = AgentViewAccess.Only(Acme) });
         var (acme, acmeChild, _) = await TreeAsync(host, Acme);
         var (globex, globexChild, _) = await TreeAsync(host, Globex);
@@ -142,13 +140,12 @@ public sealed partial class AgentRunChildRunsTests
         var child = (await host.UntilAsync(root, r => r.Wait?.Reason == AgentWaitReason.Child)).Wait!.ChildRunId!.Value;
         var grandchild = (await host.UntilAsync(child, r => r.Wait?.Reason == AgentWaitReason.Child)).Wait!.ChildRunId!.Value;
         await host.UntilAsync(grandchild, r => r.Wait?.Reason == AgentWaitReason.Signal);
-        await SummarizedAsync(host, root, child, AgentRunStatus.Waiting);
-        await SummarizedAsync(host, child, grandchild, AgentRunStatus.Waiting);
+        await UntilSummaryRefreshedAsync(host, root, child, AgentRunStatus.Waiting);
+        await UntilSummaryRefreshedAsync(host, child, grandchild, AgentRunStatus.Waiting);
         return (root, child, grandchild);
     }
 
-    // The list reads run summaries, which trail the run by a refresher pass.
-    private static async Task SummarizedAsync(PageHost host, Guid parent, Guid child, AgentRunStatus status)
+    private static async Task UntilSummaryRefreshedAsync(PageHost host, Guid parent, Guid child, AgentRunStatus status)
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var query = new AgentRunListQuery { Filter = new AgentRunFilter { ParentRunId = parent } };

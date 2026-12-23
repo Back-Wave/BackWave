@@ -47,7 +47,12 @@ public partial class AgentRunDetail
     };
 
     private static string? TabCount(AgentRunTab tab, ChildRunsView children)
-        => tab == AgentRunTab.Children && children is ChildRunsView.Listed { Count: var count } ? AgentRunText.Count(count) : null;
+        => tab != AgentRunTab.Children ? null : children switch
+        {
+            ChildRunsView.Listed listed => AgentRunText.Count(listed.Count),
+            ChildRunsView.Counted counted => AgentRunText.Count(counted.Count),
+            _ => null,
+        };
 
     private static string MeterFoot(Meter meter)
     {

@@ -204,10 +204,11 @@ internal static class AgentRunLoader
             try
             {
                 var count = await _monitor.CountRunsAsync(filter, _ct).ConfigureAwait(false);
-                var page = _query.Tab == AgentRunTab.Children
-                    ? await _monitor.ListRunsAsync(new AgentRunListQuery { Filter = filter, After = _query.ChildrenAfter, Limit = ChildPage }, _ct).ConfigureAwait(false)
-                    : null;
-                return new ChildRunsView.Listed(count, page);
+                return _query.Tab == AgentRunTab.Children
+                    ? new ChildRunsView.Listed(
+                        count,
+                        await _monitor.ListRunsAsync(new AgentRunListQuery { Filter = filter, After = _query.ChildrenAfter, Limit = ChildPage }, _ct).ConfigureAwait(false))
+                    : new ChildRunsView.Counted(count);
             }
             catch (UnauthorizedAccessException)
             {
