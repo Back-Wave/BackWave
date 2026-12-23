@@ -189,8 +189,8 @@ public abstract partial class AgentChain<TState, TChain>
     /// <para>
     /// Both functions must be pure: each reads only what it is given. <paramref name="start"/> runs over a fresh
     /// copy of the state the run committed, and <paramref name="onEnd"/> over a fresh copy of the state the run
-    /// committed with the child start. A function that throws fails the run at once, and so does a fold that
-    /// returns null, because a retry over the same values gets the same answer.
+    /// committed with the child start. A function that throws fails the run at once, and so does a start or a
+    /// fold that returns null, because a retry over the same values gets the same answer.
     /// </para>
     /// </remarks>
     /// <typeparam name="TAgent">A registered agent class, either an <see cref="AgentAttribute"/> class or a graph agent.</typeparam>
