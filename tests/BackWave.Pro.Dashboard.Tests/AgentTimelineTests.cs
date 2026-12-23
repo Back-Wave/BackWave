@@ -155,9 +155,13 @@ public sealed class AgentTimelineTests
         };
         var view = Build(Fixtures.Run(chain, AgentRunStatus.Completed), chain.Slots, chain.Clock, attempts: attempts);
 
-        var bars = Lines(view).Single().Marks.Where(m => m.Kind == MarkKind.Run).ToList();
+        var line = Lines(view).Single();
+        var bars = line.Marks.Where(m => m.Kind == MarkKind.Run).ToList();
         Assert.Equal(["red", "green"], bars.Select(b => b.Tone));
         Assert.True(bars[0].Left + bars[0].Width < bars[1].Left);
+        Assert.Equal("2 attempts", line.Sub);
+        Assert.StartsWith("Match · Complete · ", line.Title, StringComparison.Ordinal);
+        Assert.EndsWith(" · 2 attempts", line.Title, StringComparison.Ordinal);
     }
 
     [Fact]

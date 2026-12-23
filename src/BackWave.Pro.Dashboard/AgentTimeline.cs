@@ -264,7 +264,7 @@ internal static class AgentTimeline
                 Tone = look.Tone,
                 Icon = slot.Kind == AgentSlotKind.Governed ? LineIcon.Gate : LineIcon.None,
                 Select = slot.ExecutionId,
-                Title = $"{AgentRunExecution.Name(slot)}{(slot.Branch is { } branch ? $" [{branch}]" : "")} · {Sub(slot)} · {Title(slot)}",
+                Title = $"{AgentRunExecution.Name(slot)}{(slot.Branch is { } branch ? $" [{branch}]" : "")} · {What(slot)} · {Title(slot)}",
                 NoTiming = slot is { QueuedAt: null, StartedAt: null, EndedAt: null },
             };
             Busy(slot);
@@ -454,17 +454,16 @@ internal static class AgentTimeline
             }
             parts.Add($"ended {(slot.EndedAt is { } ended ? Clock(ended) : "not yet")}");
             parts.Add($"took {AgentSlotText.Took(slot, _now)}");
-            if (slot.Attempts <= 1)
-            {
-                // The row's sub text already names more than one attempt.
-                parts.Add($"{slot.Attempts} {(slot.Attempts == 1 ? "attempt" : "attempts")}");
-            }
+            parts.Add($"{slot.Attempts} {(slot.Attempts == 1 ? "attempt" : "attempts")}");
             return string.Join(" · ", parts);
         }
 
-        private static string Sub(AgentSlotView slot)
-        {
-            var what = slot switch
+        // A slot with more than one attempt says only how many, so the sub text fits a narrow name column. The row's
+        // title still names what it decided.
+        private static string Sub(AgentSlotView slot) => slot.Attempts > 1 ? $"{slot.Attempts} attempts" : What(slot);
+
+        private static string What(AgentSlotView slot)
+            => slot switch
             {
                 { Kind: AgentSlotKind.Governed, Decision: AgentSlotDecision.AwaitApproval } => "governed step · asked for approval",
                 { Kind: AgentSlotKind.Governed, Decision: AgentSlotDecision.Govern { Outcome: var outcome } } => $"governed step · {outcome}",
@@ -473,8 +472,6 @@ internal static class AgentTimeline
                 { Decision: { } decision } => decision.GetType().Name,
                 _ => slot.Status.ToString(),
             };
-            return slot.Attempts > 1 ? $"{what} · {slot.Attempts} attempts" : what;
-        }
 
         private int SegmentNumber(Guid segment)
         {
