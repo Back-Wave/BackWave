@@ -825,6 +825,9 @@ html, body { height: 100%; }
 @container content (max-width: 640px) {
   .ptable-scroll { container: card-mode / inline-size; }
 }
+@container content (max-width: 800px) {
+  .ptable-scroll:has(> .ptable > thead > tr > th:nth-child(6)) { container: card-mode / inline-size; }
+}
 @container content (max-width: 920px) {
   .ptable-scroll:has(> .ptable > thead > tr > th:nth-child(7)) { container: card-mode / inline-size; }
 }
