@@ -1424,7 +1424,7 @@ public sealed class RoutePurityAnalyzerTests
     }
 
     [Fact]
-    public void ARouteOnABuilderInACompiledLibrary_IsChecked_AsF13WillShipIt()
+    public void ARouteOnABuilderInACompiledLibrary_IsChecked()
     {
         var library = AnalyzerHarness.Library("FlowLibrary", """
             using System;

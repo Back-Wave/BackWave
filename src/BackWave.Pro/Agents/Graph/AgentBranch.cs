@@ -20,6 +20,9 @@ public sealed class AgentBranchBuilder<TState>
     /// <param name="condition">
     /// A pure function of the state: it reads only the state it is given and returns the same answer for the same
     /// state. It reads a fresh copy of the state the run commits.
+    /// The BackWave analyzer checks it as a route, as <see cref="AgentRouteAttribute"/> describes, so the build
+    /// fails when it captures a value, reads a source of change, writes, blocks, or calls code that the analyzer
+    /// cannot see is pure.
     /// </param>
     /// <param name="label">
     /// The arm's name in messages and on its edge in the agent's topology chart, as written. Null for the text of
@@ -38,7 +41,7 @@ public sealed class AgentBranchBuilder<TState>
     /// </code>
     /// </example>
     public AgentBranchArm<TState> When(
-        Func<TState, bool> condition, string? label = null, [CallerArgumentExpression(nameof(condition))] string? conditionText = null)
+        [AgentRoute] Func<TState, bool> condition, string? label = null, [CallerArgumentExpression(nameof(condition))] string? conditionText = null)
     {
         ArgumentNullException.ThrowIfNull(condition);
         return Start(condition, !string.IsNullOrWhiteSpace(label) ? label : GraphRoutes.OneLine(conditionText) is { Length: > 0 } text ? text : "when");
@@ -88,7 +91,12 @@ public sealed class AgentBranchArm<TState> : AgentChain<TState, AgentBranchArm<T
     /// Ends this arm and starts the next one, which the route takes when <paramref name="condition"/> holds and
     /// no arm before it held.
     /// </summary>
-    /// <param name="condition">A pure function of the state, over a fresh copy of the state the run commits.</param>
+    /// <param name="condition">
+    /// A pure function of the state, over a fresh copy of the state the run commits.
+    /// The BackWave analyzer checks it as a route, as <see cref="AgentRouteAttribute"/> describes, so the build
+    /// fails when it captures a value, reads a source of change, writes, blocks, or calls code that the analyzer
+    /// cannot see is pure.
+    /// </param>
     /// <param name="label">
     /// The arm's name in messages and in the chart, as written, or null for the text of <paramref name="condition"/>
     /// with each run of white space as one space.
@@ -97,7 +105,7 @@ public sealed class AgentBranchArm<TState> : AgentChain<TState, AgentBranchArm<T
     /// <returns>The new arm, to add steps to.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="condition"/> is null.</exception>
     public AgentBranchArm<TState> When(
-        Func<TState, bool> condition, string? label = null, [CallerArgumentExpression(nameof(condition))] string? conditionText = null)
+        [AgentRoute] Func<TState, bool> condition, string? label = null, [CallerArgumentExpression(nameof(condition))] string? conditionText = null)
         => _branch.When(condition, label, conditionText);
 
     /// <summary>Ends this arm and starts the last one, which the route takes when no arm before it held.</summary>
@@ -120,6 +128,9 @@ public sealed class AgentBranchArm<TState> : AgentChain<TState, AgentBranchArm<T
     /// </summary>
     /// <param name="reason">
     /// Gives the run's failure reason from the state. A pure function of the state, like a condition.
+    /// The BackWave analyzer checks it as a route, as <see cref="AgentRouteAttribute"/> describes, so the build
+    /// fails when it captures a value, reads a source of change, writes, blocks, or calls code that the analyzer
+    /// cannot see is pure.
     /// </param>
     /// <returns>The branch, to start the next arm.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="reason"/> is null.</exception>
@@ -130,7 +141,7 @@ public sealed class AgentBranchArm<TState> : AgentChain<TState, AgentBranchArm<T
     ///         .Fail(s =&gt; $"order {s.OrderId}: not delivered"))
     /// </code>
     /// </example>
-    public AgentBranchBuilder<TState> Fail(Func<TState, string> reason)
+    public AgentBranchBuilder<TState> Fail([AgentRoute] Func<TState, string> reason)
     {
         End.Fail(reason);
         return _branch;

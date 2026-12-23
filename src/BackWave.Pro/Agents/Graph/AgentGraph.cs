@@ -136,8 +136,10 @@ public sealed class AgentGraph<TState> : AgentChain<TState, AgentGraph<TState>>
     /// <see cref="AgentOptions.Policy{TEffect}"/> and of <see cref="GovernanceBuilder.Policy{TEffect}"/>. Any
     /// policy that denies wins over its ask and its Allow. The predicate runs in the governed step, over the effect
     /// parsed from the proposal, and again after an approval comes, before the dispatch; any approver's approval
-    /// meets its ask. It must be pure: it reads only the effect and never does I/O. When it throws, the effect is
-    /// denied with reason code <c>policy-threw</c>, for this agent only.
+    /// meets its ask. It must not do I/O. It is a policy, not a route: the decision record keeps each answer, so the
+    /// BackWave analyzer does not check it as it checks a route, and it may read a value that the code around it
+    /// captures, such as a limit from configuration. When it throws, the effect is denied with reason code
+    /// <c>policy-threw</c>, for this agent only.
     /// </para>
     /// <para>
     /// Decision records and their trace name the policy <c>RequireApproval&lt;TEffect&gt; of graph &lt;name&gt; version

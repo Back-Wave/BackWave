@@ -30,6 +30,9 @@ public sealed class AgentTimeoutPath<TState> : AgentChain<TState, AgentTimeoutPa
     /// <param name="reason">
     /// Gives the run's failure reason from the state. A pure function of the state: it reads only the state it is
     /// given, and returns the same reason for the same state.
+    /// The BackWave analyzer checks it as a route, as <see cref="AgentRouteAttribute"/> describes, so the build
+    /// fails when it captures a value, reads a source of change, writes, blocks, or calls code that the analyzer
+    /// cannot see is pure.
     /// </param>
     /// <exception cref="ArgumentNullException"><paramref name="reason"/> is null.</exception>
     /// <example>
@@ -40,7 +43,7 @@ public sealed class AgentTimeoutPath<TState> : AgentChain<TState, AgentTimeoutPa
     ///     onTimeout: late =&gt; late.Fail(s =&gt; $"order {s.OrderId} was not paid within an hour"))
     /// </code>
     /// </example>
-    public void Fail(Func<TState, string> reason) => End.Fail(reason);
+    public void Fail([AgentRoute] Func<TState, string> reason) => End.Fail(reason);
 
     private protected override void Add(GraphConstruct<TState> construct)
     {

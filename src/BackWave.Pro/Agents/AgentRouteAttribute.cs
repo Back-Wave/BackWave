@@ -8,12 +8,24 @@ namespace BackWave.Pro.Agents;
 /// </summary>
 /// <remarks>
 /// <para>
+/// Every route parameter of the graph builder carries it: the condition of
+/// <see cref="AgentBranchBuilder{TState}.When"/>, <see cref="AgentBranchArm{TState}.When"/>, and
+/// <see cref="AgentLoop{TState}.Until"/>, the reason of <see cref="AgentBranchArm{TState}.Fail"/> and
+/// <see cref="AgentTimeoutPath{TState}.Fail"/>, the <c>onSignal</c> fold of
+/// <see cref="AgentChain{TState, TChain}.WaitFor{TSignal}"/>, the effect factory and the <c>onOutcome</c> fold of
+/// <see cref="AgentChain{TState, TChain}.Propose{TEffect, TResult}"/>, and the <c>start</c> and <c>onEnd</c> of
+/// <see cref="AgentChain{TState, TChain}.Child{TAgent, TChildState}"/>. The predicate of
+/// <see cref="AgentGraph{TState}.RequireApproval{TEffect}"/> is a policy, not a route, so it does not carry it: the
+/// decision record keeps each answer that a policy gives.
+/// </para>
+/// <para>
 /// The analyzer reports the errors below. Each list of API names in these remarks gives examples. The
 /// analyzer holds longer lists, so an API that these remarks do not name can still be an error or be
-/// allowed.
+/// allowed. The same project, in these remarks, is the project that holds the route. A method in another project
+/// of your solution is compiled code to the analyzer, as a method of a library is.
 /// </para>
 /// <list type="bullet">
-/// <item><description><c>BW0027</c>: the route captures a value. This is a local, a parameter of the enclosing
+/// <item><description><c>BW0027</c>: the route captures a value. This includes a local, a parameter of the enclosing
 /// method, <c>this</c> (also through a call of an instance method), a static field, a static auto-property in
 /// the same project with a setter, or a <c>static readonly</c> field or get-only static auto-property that does
 /// not hold an immutable value.</description></item>
@@ -40,7 +52,7 @@ namespace BackWave.Pro.Agents;
 /// <c>StringReader</c> inherits, such as <c>Dispose</c> or <c>ReadBlock(char[], int, int)</c>, is <c>BW0028</c>. A
 /// listed member is <c>BW0028</c> also when the rest of
 /// its type is known pure, as <see cref="DateTime.Now"/> and <c>Path.Exists</c> are.</description></item>
-/// <item><description><c>BW0029</c>: the route writes. This is an assignment, <c>++</c>, or <c>+=</c> to a
+/// <item><description><c>BW0029</c>: the route writes. This includes an assignment, <c>++</c>, or <c>+=</c> to a
 /// <c>ref</c> local, or to a field, a property, or an array element of an object that the route did not make,
 /// one of these passed as an <c>out</c> or <c>ref</c> argument, any <c>+=</c> or <c>-=</c> on an event, or a call that
 /// the
@@ -55,7 +67,7 @@ namespace BackWave.Pro.Agents;
 /// <c>Task.IsCompleted</c>, or <c>Task.FromResult</c>, any member of a type that the analyzer lists as
 /// blocking, such as <c>TaskAwaiter.GetResult</c>, <c>Thread</c>, <c>Interlocked</c>, <c>Monitor</c>,
 /// <c>SemaphoreSlim</c>, or <c>ImmutableInterlocked</c>, and a <c>lock</c> statement.</description></item>
-/// <item><description><c>BW0031</c>: the route calls code that the analyzer cannot see is pure. This is a call
+/// <item><description><c>BW0031</c>: the route calls code that the analyzer cannot see is pure. This includes a call
 /// of a compiled method that is not a known pure API and carries no <see cref="AgentPureAttribute"/>, a call
 /// of a member in the same project that has no body the analyzer can read, a call more than four calls deep,
 /// <c>dynamic</c>, a function pointer, and a delegate value passed in place of a lambda or method group. A
@@ -153,8 +165,9 @@ namespace BackWave.Pro.Agents;
 /// <para>
 /// A <c>new</c> of a compiled type and a call of a delegate are allowed, unless another rule names them, as
 /// <c>BW0028</c> names <c>new Random()</c>. <c>Equals</c>, <c>==</c>, <c>!=</c>, <c>ToString</c>, and
-/// <c>CompareTo</c> of a compiled record or struct are allowed, and so are <c>Equals</c>,
-/// <c>ReferenceEquals</c>, <c>ToString</c>, and <c>GetType</c> of <see cref="object"/>. <c>GetHashCode</c> is allowed
+/// <c>CompareTo</c> of a compiled record or struct are allowed unless another rule names them.
+/// <c>ValueTask.Equals</c>, for example, is <c>BW0030</c>. <c>Equals</c>, <c>ReferenceEquals</c>, <c>ToString</c>, and <c>GetType</c> of
+/// <see cref="object"/> are allowed too. <c>GetHashCode</c> is allowed
 /// only on a type whose hash is the same
 /// in each process, such as <see cref="int"/>, <see cref="decimal"/>, <see cref="DateTime"/>,
 /// <see cref="Guid"/>, an enum, or a nullable of one. On any other type, such as <see cref="string"/>,
