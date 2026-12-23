@@ -32,7 +32,7 @@ public sealed class SabotageTwinTests
     /// </summary>
     private static readonly Dictionary<Sabotage, ulong[]> RareSeeds = new()
     {
-        [Sabotage.MarkedSegmentContinues] = [2619],
+        [Sabotage.MarkedSegmentContinues] = [4442],
     };
 
     public static TheoryData<string> Sabotages() => [.. Breaks.Keys.Select(sabotage => sabotage.ToString())];

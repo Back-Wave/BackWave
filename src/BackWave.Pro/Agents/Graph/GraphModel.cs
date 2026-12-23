@@ -77,6 +77,8 @@ internal sealed class GraphCompilation<TState>
 
     public List<Action<IServiceCollection>> Registrations { get; } = [];
 
+    public List<GraphLoop<TState>> Loops { get; } = [];
+
     /// <summary>The moves of the graph, each from an id a run may hold to the position that replaces it.</summary>
     public Dictionary<string, string> Moved { get; } = new(StringComparer.Ordinal);
 

@@ -53,10 +53,11 @@ internal sealed class FaultSource
         var marks = new DeterministicRandom(scenario.Seed ^ 0x5E6D_0000_0000_0000UL);
         FaultEntry[] drawn = [.. LiftCancels(scenario, DrawTimeline(random, scenario)), .. DrawJoinCancels(scenario), .. DrawCleanups(scenario)];
         var keys = drawn.Select(entry => entry.Key).ToHashSet();
-        // The graph run's crashes and calls draw from a stream of their own, so adding it left every other run's
-        // draws, and each seed's replay, as they were.
+        // The graph runs' crashes and calls draw from a stream of their own, so adding them left every other run's
+        // draws as they were. A new run still shifts each seed's interleaving, so a test that pins a race to a seed
+        // sweeps for its seed again.
         var graphs = new DeterministicRandom(scenario.Seed ^ 0x6A40_0000_0000_0000UL);
-        HashSet<string> graphRuns = [.. scenario.Runs.Select((start, run) => (start, run)).Where(r => r.start.Agent == SimAgentKind.Graph).Select(r => $"r{r.run}")];
+        HashSet<string> graphRuns = [.. scenario.Runs.Select((start, run) => (start, run)).Where(r => r.start.Agent is SimAgentKind.Graph or SimAgentKind.LoopGraph).Select(r => $"r{r.run}")];
         return new FaultSource(random, marks, graphs, graphRuns, [.. drawn, .. DrawBranchDrains(scenario).Where(entry => keys.Add(entry.Key))]);
     }
 
@@ -278,9 +279,9 @@ internal sealed class FaultSource
                 2 => ControlVerb.Drain,
                 _ => ControlVerb.Quarantine,
             };
-            // The graph run is left out of the controls drawn by run index, so adding it left every other run's draws
-            // as they were. It still takes a control through its team attribute.
-            int[] targets = [.. scenario.Runs.Index().Where(r => r.Item.Agent != SimAgentKind.Graph).Select(r => r.Index)];
+            // The graph runs are left out of the controls drawn by run index, so adding them left every other run's draws
+            // as they were. Each still takes a control through its team attribute.
+            int[] targets = [.. scenario.Runs.Index().Where(r => r.Item.Agent is not (SimAgentKind.Graph or SimAgentKind.LoopGraph)).Select(r => r.Index)];
             var run = targets[random.Next(targets.Length)];
             var at = At();
             TimeSpan? endAfter = verb != ControlVerb.Cancel && random.Next(10) < 7 ? Seconds(random, 5, 90) : null;

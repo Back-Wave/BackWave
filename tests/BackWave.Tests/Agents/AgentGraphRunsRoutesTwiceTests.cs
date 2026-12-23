@@ -403,4 +403,34 @@ public sealed class AgentGraphRunsRoutesTwiceTests
         Assert.Equal(2, RouteCalls.Count);
         Assert.Equal(["plan", "search-web", "search-documents", "merge-findings"], host.Log.Runs.Select(r => r.Node));
     }
+
+    [Fact]
+    public async Task UnderTheHarness_ALoopsUntilThatReadsAStaticCounter_FailsTheRunAtOnce_NamingTheLoopAndItsPosition()
+    {
+        RouteCalls.Reset();
+        var host = new AgentTestHost();
+
+        var run = await RunAsync<CountingUntilGraph, Repeating.InquiryState>(host, new Repeating.InquiryState(99, []));
+
+        const string searched = """{"SufficientAfter":99,"Trail":["search"],"Searches":1,"IsSufficient":false}""";
+        Assert.Equal(
+            (AgentRunStatus.Failed, $"The end of loop 'search-loop' after 'search' gave two different answers: continue to 'generate-report' with {searched} and " +
+                $"continue to 'search' at passes search-loop=2 with {searched}. {Fix}"),
+            (run.Status, run.FailureReason));
+        Assert.Equal(2, RouteCalls.Count);
+        Assert.Equal([("search", 1)], host.Log.Runs);
+    }
+
+    [Fact]
+    public async Task UnderTheHarness_ALoopsUntilThatGivesOneAnswerForOneState_RunsTwiceAtEachPassEnd_AndTheLoopExitsByIt()
+    {
+        RouteCalls.Reset();
+        var host = new AgentTestHost();
+
+        var run = await RunAsync<TallyingUntilGraph, Repeating.InquiryState>(host, new Repeating.InquiryState(2, []));
+
+        Assert.Equal(AgentRunStatus.Completed, run.Status);
+        Assert.Equal(["search", "evaluate", "search", "evaluate", "generate-report"], run.History.Select(h => h.Node));
+        Assert.Equal(4, RouteCalls.Count);
+    }
 }

@@ -97,7 +97,8 @@ internal sealed class AgentSimulation : IDisposable
                 .Add<CollectAgent>(Options)
                 .Add<ForeignAwaitAgent>(Options)
                 .Add<RandomStateAgent>(Options)
-                .Add<GraphAgent>(Options);
+                .Add<GraphAgent>(Options)
+                .Add<LoopGraphAgent>(Options);
         });
         _services = services.BuildServiceProvider();
         _registry = new JobRegistry(_services.GetServices<JobRegistration>());
@@ -329,6 +330,7 @@ internal sealed class AgentSimulation : IDisposable
                 SimAgentKind.ForeignAwait => await _client.StartAsync<ForeignAwaitAgent, RogueState>(new RogueState("start"), options),
                 SimAgentKind.RandomState => await _client.StartAsync<RandomStateAgent, RogueState>(new RogueState("start"), options),
                 SimAgentKind.Graph => await _client.StartAsync<GraphAgent, LoopState>(new LoopState(0, start.Size, []), options),
+                SimAgentKind.LoopGraph => await _client.StartAsync<LoopGraphAgent, LoopState>(new LoopState(0, start.Size, []), options),
                 _ => throw new ArgumentOutOfRangeException(nameof(start), start.Agent, null),
             };
             _paths[_entropy.Roots[index]] = $"r{index}";

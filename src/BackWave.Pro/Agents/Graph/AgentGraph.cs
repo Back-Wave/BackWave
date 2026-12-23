@@ -203,7 +203,10 @@ public sealed class AgentGraph<TState> : AgentChain<TState, AgentGraph<TState>>
     /// parallel block with no branches or more than 15, with no join or a second one, or with a branch after its
     /// join; a negative delay, or a delay that can be followed by something other than a position; a wait with a
     /// negative timeout, for a reserved signal name, or with a timeout path that has no timeout, is empty, or has a
-    /// step after its end; or a position that no route reaches.
+    /// step after its end; a loop with no <c>MaxIterations</c>, a cap below 1, an <c>Every</c> of zero or less, an
+    /// empty body, a body that does not start with a position, a step after its <c>Until</c>, <c>MaxIterations</c>,
+    /// or <c>Every</c>, one of those set twice, or a name that breaks the id rule, is longer than 64 characters with
+    /// its prefixes, or that a position or another loop has; or a position that no route reaches.
     /// </exception>
     /// <example>
     /// <code>
@@ -301,6 +304,8 @@ public sealed class AgentGraph<TState> : AgentChain<TState, AgentGraph<TState>>
                     $"Give one a name: {rename}.");
             }
         }
+        problems.AddRange(GraphLoop<TState>.Problems(
+            compilation, positions, id => clashes.Any(clash => id.StartsWith(clash[0].Id + PositionIds.Separator, StringComparison.Ordinal))));
         problems.AddRange(unreached.Select(lost =>
             $"No route reaches position '{lost.Id}' of {lost.Construct}, because every arm of a Branch before it ends the run. Remove it, or let an arm go on."));
         return new GraphModel<TState>(

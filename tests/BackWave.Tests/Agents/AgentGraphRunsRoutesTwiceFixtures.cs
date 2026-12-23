@@ -354,3 +354,32 @@ public sealed class CountingAfterParallelGraph : IAgent<FindingsState>
                 .Then<GenerateReportNode>())
         .Build();
 }
+
+public sealed class CountingUntilGraph : IAgent<Repeating.InquiryState>
+{
+    public static AgentDefinition Definition { get; } = AgentGraph<Repeating.InquiryState>
+        .Create("counting-until")
+        .Repeat(loop => loop
+            .Then<Repeating.SearchNode>()
+#pragma warning disable BW0027 // impure on purpose: the harness must catch a loop's Until that reads a static counter
+            .Until(_ => RouteCalls.Next() % 2 == 1)
+#pragma warning restore BW0027
+            .MaxIterations(3))
+        .Then<Repeating.GenerateReportNode>()
+        .Build();
+}
+
+public sealed class TallyingUntilGraph : IAgent<Repeating.InquiryState>
+{
+    public static AgentDefinition Definition { get; } = AgentGraph<Repeating.InquiryState>
+        .Create("tallying-until")
+        .Repeat(loop => loop
+            .Then<Repeating.SearchNode>()
+            .Then<Repeating.EvaluateNode>()
+#pragma warning disable BW0027 // counts its calls on purpose, so a test sees that the harness ran it twice
+            .Until(s => RouteCalls.Next() > 0 && s.IsSufficient)
+#pragma warning restore BW0027
+            .MaxIterations(3))
+        .Then<Repeating.GenerateReportNode>()
+        .Build();
+}

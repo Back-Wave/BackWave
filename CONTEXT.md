@@ -338,8 +338,12 @@ Reusable node code of an Agent Graph (`IAgentStep<TState>`): it takes state, ret
 _Avoid_: Step (a Workflows v2 term), Node Execution (one run of a Position)
 
 **Route**:
-The decision an Agent Graph makes after a Position, a pure function of the committed state. It runs in the Slot of the Position that just ran, over a fresh copy of the state that Slot commits, and commits with it.
+The decision an Agent Graph makes after a Position, a pure function of the committed state and the Loop passes. It runs in the Slot of the Position that just ran, over a fresh copy of the state that Slot commits, and commits with it.
 _Avoid_: Edge (one target a Route can take), transition
+
+**Loop**:
+A `Repeat` block of an Agent Graph: its body runs once per pass, and the Route of its last Position ends the Loop when `Until` holds or the pass reaches `MaxIterations`, or else goes back to its first Position. The Route counts the pass beside the state under the Loop's name, so a Loop cap is control flow and never fails the run. `MaxNodeExecutions` is a run limit, and a run that reaches it fails.
+_Avoid_: Iteration count in the state, retry (an Attempt of one Node Execution)
 
 **Agent Fragment**:
 A named, reusable chain of an Agent Graph (`AgentFragment<TState>`). `Use` inlines its Positions into the graph's own run, under the prefix `name/`, so one fragment can run twice in one graph under two names.

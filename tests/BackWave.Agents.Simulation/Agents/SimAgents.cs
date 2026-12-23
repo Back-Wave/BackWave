@@ -99,6 +99,30 @@ internal sealed class GraphAgent : IAgent<LoopState>
 }
 
 /// <summary>
+/// Thinks, and acts when the answer is a multiple of 3, in a loop that ends when an answer leaves 1 over 3, or after
+/// three passes, ten seconds apart. Then it reports.
+/// </summary>
+internal sealed class LoopGraphAgent : IAgent<LoopState>
+{
+    public const int Passes = 3;
+
+    public static readonly TimeSpan Interval = TimeSpan.FromSeconds(10);
+
+    public static AgentDefinition Definition { get; } = AgentGraph<LoopState>
+        .Create("sim-loop-graph")
+        .Repeat(loop => loop
+            .Then<ThinkNode>()
+            .Branch(branch => branch
+                .When(s => s.Trail[^1] % 3 == 0)
+                    .Then<ActNode>())
+            .Until(s => s.Trail[^1] % 3 == 1)
+            .MaxIterations(Passes)
+            .Every(Interval))
+        .Then<ReportNode>()
+        .Build();
+}
+
+/// <summary>
 /// Searches in parallel branches, one fewer when the planner's answer is odd, joins what each branch found, waits
 /// thirty seconds, and reports. A branch whose tool answers 4 or 9 fails.
 /// </summary>
