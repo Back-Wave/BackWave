@@ -36,35 +36,30 @@ jobs:
       - name: Start Postgres, SQL Server and Oracle (detached; boot overlaps with build)
         run: |
           for attempt in 1 2 3; do
-            docker compose pull -q postgres sqlserver oracle && break
+            docker compose pull -q sqlserver && break
             [ "$attempt" = 3 ] && exit 1
             sleep $((attempt * 20))
           done
-          docker compose up -d postgres sqlserver oracle
+          docker compose up -d sqlserver
       - name: Restore
         run: dotnet restore
       - name: Build
         run: dotnet build --no-restore -c Release
       - name: Wait for databases to be healthy
-        run: docker compose up -d --wait postgres sqlserver oracle
-      - name: Test (database-backed adapters)
+        run: docker compose up -d --wait sqlserver
+      - name: Test (THROWAWAY i0408 probe, SQL Server only)
         run: |
           rc=0
-          for proj in \
-            tests/BackWave.Postgres.Tests \
-            tests/BackWave.SqlServer.Tests \
-            tests/BackWave.Oracle.Tests \
-            tests/BackWave.EntityFrameworkCore.Tests \
-            tests/BackWave.SchemaGate.Tests \
-            tests/BackWave.Upgrade.Tests; do
-            dotnet test "$proj" --no-build -c Release --filter "Category!=Soak" || rc=1
-          done
+          dotnet test tests/BackWave.SqlServer.Tests --no-build -c Release \
+            --filter "FullyQualifiedName~I0417RaceMeasurement" \
+            --logger "console;verbosity=detailed" || rc=1
           exit $rc
 
   # Everything else: unit tests, embedded Sqlite, dashboards, source generators, and the
   # Simulator seed battery. No external database, so no Docker on this runner.
   unit-tests:
     name: Unit + Sqlite + dashboard + simulator tests
+    if: false
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
