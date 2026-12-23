@@ -374,22 +374,36 @@ public sealed class PostgresAgentsSchemaTests
     private static NewJob Successor(Guid slotId)
         => new(Guid.NewGuid(), "agents-schema", "{}"u8.ToArray(), "default", T0.AddDays(1)) { Parents = [slotId] };
 
+    // DROP DATABASE waits for an immediate checkpoint of the whole server,
+    // which on a loaded disk outlasts the 30 s command timeout. So it runs only to remove
+    // a database that an interrupted drop left invalid (datconnlimit -2).
     private static async Task<PostgresJobStore> StoreInAnEmptyDatabaseAsync()
     {
         await using (var admin = NpgsqlDataSource.Create(PostgresTestDatabase.ConnectionString))
         {
-            await using var drop = admin.CreateCommand($"DROP DATABASE IF EXISTS {Database} WITH (FORCE)");
+            await using var exists = admin.CreateCommand(
+                $"SELECT 1 FROM pg_database WHERE datname = '{Database}' AND datconnlimit <> -2");
+            if (await exists.ExecuteScalarAsync() is null)
+            {
+                await using var drop = admin.CreateCommand($"DROP DATABASE IF EXISTS {Database}");
+                await drop.ExecuteNonQueryAsync();
+                await using var create = admin.CreateCommand($"CREATE DATABASE {Database}");
+                await create.ExecuteNonQueryAsync();
+            }
+        }
+        var connectionString = new NpgsqlConnectionStringBuilder(PostgresTestDatabase.ConnectionString)
+        {
+            Database = Database,
+            MaxPoolSize = 4,
+        }.ConnectionString;
+        await using (var dataSource = NpgsqlDataSource.Create(connectionString))
+        {
+            await using var drop = dataSource.CreateCommand($"DROP SCHEMA IF EXISTS backwave, {Schema} CASCADE");
             await drop.ExecuteNonQueryAsync();
-            await using var create = admin.CreateCommand($"CREATE DATABASE {Database}");
-            await create.ExecuteNonQueryAsync();
         }
         return new PostgresJobStore(new PostgresStoreOptions
         {
-            ConnectionString = new NpgsqlConnectionStringBuilder(PostgresTestDatabase.ConnectionString)
-            {
-                Database = Database,
-                MaxPoolSize = 4,
-            }.ConnectionString,
+            ConnectionString = connectionString,
             SchemaName = Schema,
             AutoMigrate = true,
         });
