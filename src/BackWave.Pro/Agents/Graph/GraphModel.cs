@@ -7,11 +7,15 @@ namespace BackWave.Pro.Agents;
 /// <summary>
 /// One position of a graph: its id, the step type or the included agent class it runs (null for a routing
 /// position, which runs only its route), the construct that made it (for messages), the route after it, and the
-/// node delegate the definition holds for it.
+/// node delegate the definition holds for it. <see cref="Kind"/> and <see cref="TypeName"/> are what its topology shows.
 /// </summary>
 internal sealed record GraphPosition<TState>(
     string Id, Type? Step, string Construct, GraphRoute<TState> Exit, AgentNode<TState> Run)
 {
+    public required AgentPositionKind Kind { get; init; }
+
+    public required string? TypeName { get; init; }
+
     public IReadOnlyList<GraphExit<TState>> Exits { get; init; } = [new(null, Exit)];
 
     /// <summary>The call that gives the position another id, such as <c>.Then&lt;PlanNode&gt;(name: "...")</c>, or null when no call names it.</summary>
@@ -31,19 +35,47 @@ internal sealed record GraphExit<TState>(string? Label, GraphRoute<TState> Route
 /// </summary>
 internal sealed record GraphScope(string Id, string Construct);
 
+/// <summary>A group of a graph's topology, which holds the positions and points its construct compiles.</summary>
+internal sealed record GraphGroup(string Id, AgentGroupKind Kind, string Name);
+
+/// <summary>A choice or a fork, which is no position. <see cref="GraphCompilation{TState}.NumberPoints"/> sets its id once the whole graph has compiled.</summary>
+internal sealed class GraphPoint(AgentPointKind kind, string prefix, IReadOnlyList<int> key, string? group)
+{
+    public AgentPointKind Kind => kind;
+
+    public string Prefix => prefix;
+
+    public IReadOnlyList<int> Key => key;
+
+    public string? Group => group;
+
+    public string Id { get; private set; } = "";
+
+    public void Number(int number) => Id = prefix + (kind == AgentPointKind.Choice ? "branch#" : "parallel#") + number;
+}
+
 /// <summary>
 /// A compiled graph: the position a run starts at, every position, every prefix scope, the DI registrations of
-/// its steps and included classes, the moves of its included classes, its capabilities with those of its
-/// included classes, and every problem found. <see cref="AgentGraph{TState}.Build"/> lowers it to a definition
-/// when it has no problem.
+/// its steps and included classes, its moves with those of its included classes, its capabilities with those of
+/// its included classes, and every problem found. <see cref="AgentGraph{TState}.Build"/> lowers it to a
+/// definition when it has no problem.
 /// </summary>
 internal sealed record GraphModel<TState>(
     string Start, IReadOnlyList<GraphPosition<TState>> Positions, IReadOnlyList<GraphScope> Scopes,
     IReadOnlyList<Action<IServiceCollection>> Registrations, IReadOnlyDictionary<string, string> Moved, IReadOnlyList<string> Capabilities,
     IReadOnlyList<string> Problems)
 {
-    /// <summary>Every labeled edge, read from the positions' routes.</summary>
-    public IEnumerable<GraphEdge> Edges => Positions.SelectMany(p => p.Edges);
+    /// <summary>Every labeled edge, read from the positions' routes, each once.</summary>
+    public IEnumerable<GraphEdge> Edges => Positions.SelectMany(p => p.Edges).Distinct();
+
+    /// <summary>Every choice and fork.</summary>
+    public IReadOnlyList<GraphPoint> Points { get; init; } = [];
+
+    /// <summary>Every group, each with the id of the group around it.</summary>
+    public IReadOnlyList<(GraphGroup Group, string? Parent)> Groups { get; init; } = [];
+
+    /// <summary>The innermost group of each position in a group, by position id.</summary>
+    public IReadOnlyDictionary<string, string> GroupOf { get; init; } = new Dictionary<string, string>();
 }
 
 /// <summary>A part of a chain: one <c>Then</c>, one <c>Branch</c>, and so on.</summary>
@@ -67,13 +99,21 @@ internal abstract class GraphConstruct<TState>
 internal sealed class GraphCompilation<TState>
 {
     private readonly HashSet<string> _misnamed = new(StringComparer.Ordinal);
-    private int _choices;
-    private int _forks;
+    private readonly List<int> _path = [];
+    private readonly List<int> _chains = [0];
     private string? _scope;
+    private string? _group;
 
     public List<GraphPosition<TState>> Positions { get; } = [];
 
     public List<GraphScope> Scopes { get; } = [];
+
+    public List<GraphPoint> Points { get; } = [];
+
+    public List<(GraphGroup Group, string? Parent)> Groups { get; } = [];
+
+    /// <summary>The innermost group of each position in a group, by position id.</summary>
+    public Dictionary<string, string> GroupOf { get; } = new(StringComparer.Ordinal);
 
     public List<Action<IServiceCollection>> Registrations { get; } = [];
 
@@ -107,15 +147,35 @@ internal sealed class GraphCompilation<TState>
 
     /// <summary>
     /// Compiles <paramref name="compile"/> in a new scope named <paramref name="name"/> inside the current one, so
-    /// every id it qualifies gets the prefix, and records the scope for <paramref name="construct"/>.
+    /// every id it qualifies gets the prefix, and records the scope for <paramref name="construct"/>. The scope is a
+    /// group of the topology too, of <paramref name="kind"/>, for the fragment or the agent class <paramref name="of"/>.
     /// </summary>
-    public GraphRoute<TState> Scoped(string name, string construct, Func<GraphRoute<TState>> compile)
+    public GraphRoute<TState> Scoped(string name, string construct, AgentGroupKind kind, string of, Func<GraphRoute<TState>> compile)
     {
         var outer = _scope;
         _scope = InScope(name);
         Scopes.Add(new GraphScope(_scope, construct));
-        var entry = compile();
+        var entry = Grouped(new GraphGroup(_scope, kind, of), compile);
         _scope = outer;
+        return entry;
+    }
+
+    /// <summary>
+    /// Compiles <paramref name="compile"/> in <paramref name="group"/>, inside the current group: each position and
+    /// point it adds that no inner group holds is in <paramref name="group"/>.
+    /// </summary>
+    public GraphRoute<TState> Grouped(GraphGroup group, Func<GraphRoute<TState>> compile)
+    {
+        Groups.Add((group, _group));
+        var outer = _group;
+        _group = group.Id;
+        var first = Positions.Count;
+        var entry = compile();
+        foreach (var position in Positions.Skip(first))
+        {
+            GroupOf.TryAdd(position.Id, group.Id);
+        }
+        _group = outer;
         return entry;
     }
 
@@ -125,20 +185,61 @@ internal sealed class GraphCompilation<TState>
     /// </summary>
     public string InScope(string name) => _scope is null ? name : $"{_scope}{PositionIds.Separator}{name}";
 
-    /// <summary>A new id for a choice point. It holds <c>#</c>, which a position id cannot.</summary>
-    public string NextChoiceId() => $"branch#{++_choices}";
+    /// <summary>A new choice or fork of the construct that compiles now, in the current scope and group.</summary>
+    public GraphPoint NewPoint(AgentPointKind kind)
+    {
+        var point = new GraphPoint(kind, _scope is null ? "" : $"{_scope}{PositionIds.Separator}", [.. _path], _group);
+        Points.Add(point);
+        return point;
+    }
 
-    /// <summary>A new id for the fork of a parallel block.</summary>
-    public string NextForkId() => $"parallel#{++_forks}";
+    /// <summary>Numbers the points of each kind in each scope from 1, in the order the chain is written.</summary>
+    public void NumberPoints()
+    {
+        foreach (var same in Points.GroupBy(p => (p.Prefix, p.Kind)))
+        {
+            var number = 0;
+            foreach (var point in same.OrderBy(p => p.Key, ChainOrder.Instance))
+            {
+                point.Number(++number);
+            }
+        }
+    }
 
-    /// <summary>Compiles <paramref name="constructs"/> in order, followed by <paramref name="next"/>, and returns the route that enters them.</summary>
+    /// <summary>
+    /// Compiles <paramref name="constructs"/> in order, followed by <paramref name="next"/>, and returns the route
+    /// that enters them.
+    /// </summary>
     public GraphRoute<TState> Sequence(IReadOnlyList<GraphConstruct<TState>> constructs, GraphRoute<TState> next)
     {
+        var chain = _chains[^1]++;
         for (var i = constructs.Count - 1; i >= 0; i--)
         {
+            _path.AddRange([chain, i]);
+            _chains.Add(0);
             next = constructs[i].Compile(next, this);
+            _chains.RemoveAt(_chains.Count - 1);
+            _path.RemoveRange(_path.Count - 2, 2);
         }
         return next;
+    }
+
+    /// <summary>Orders places in a chain as written: a construct before the constructs inside it, and those before the next construct.</summary>
+    private sealed class ChainOrder : IComparer<IReadOnlyList<int>>
+    {
+        public static readonly ChainOrder Instance = new();
+
+        public int Compare(IReadOnlyList<int>? x, IReadOnlyList<int>? y)
+        {
+            for (var i = 0; i < Math.Min(x!.Count, y!.Count); i++)
+            {
+                if (x[i] != y[i])
+                {
+                    return x[i].CompareTo(y[i]);
+                }
+            }
+            return x.Count.CompareTo(y.Count);
+        }
     }
 }
 
@@ -168,7 +269,12 @@ internal sealed class StepConstruct<TState, [DynamicallyAccessedMembers(Dynamica
     {
         var id = graph.Qualify(Call.Id);
         graph.Registrations.Add(static services => services.TryAddScoped<TStep>());
-        graph.Positions.Add(new GraphPosition<TState>(id, typeof(TStep), Call.ToString(), next, Run) { Rename = Call.Rename });
+        graph.Positions.Add(new GraphPosition<TState>(id, typeof(TStep), Call.ToString(), next, Run)
+        {
+            Rename = Call.Rename,
+            Kind = AgentPositionKind.Step,
+            TypeName = PositionIds.TypeName(typeof(TStep)),
+        });
         return id;
 
         async ValueTask<NodeResult<TState>> Run(IServiceProvider services, TState state, AgentContext context)
@@ -197,12 +303,12 @@ internal sealed class BranchConstruct<TState>(IReadOnlyList<AgentBranchArm<TStat
 
     public override GraphRoute<TState> Compile(GraphRoute<TState> next, GraphCompilation<TState> graph)
     {
-        var id = graph.NextChoiceId();
+        var point = graph.NewPoint(AgentPointKind.Choice);
         var conditional = arms.Where(arm => arm.Condition is not null)
             .Select(arm => new GraphRoute<TState>.Arm(arm.Condition!, arm.Label, arm.End.Compile(next, graph)))
             .ToList();
         var otherwise = arms.FirstOrDefault(arm => arm.Condition is null) is { } other ? other.End.Compile(next, graph) : next;
-        return new GraphRoute<TState>.Choice(id, conditional, otherwise);
+        return new GraphRoute<TState>.Choice(point, conditional, otherwise);
     }
 
     public override void Check(List<string> problems)

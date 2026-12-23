@@ -316,8 +316,10 @@ public sealed class AgentGraphRunsRoutesTwiceTests
         var counting = new CountingScoreConverter();
         var json = new GraphTwiceTestJson(new JsonSerializerOptions { Converters = { counting } }).Options;
         AgentContext Context(bool twice) => new(Guid.NewGuid(), Guid.NewGuid(), 1, "score", CancellationToken.None) { Json = json, RunsRoutesTwice = twice };
+        var point = new GraphPoint(AgentPointKind.Choice, "", [1], null);
+        point.Number(1);
         var route = new GraphRoute<Score>.Choice(
-            "branch#1", [new(s => s.Points > 1, "high", new GraphRoute<Score>.To("high"))], new GraphRoute<Score>.To("low"));
+            point, [new(s => s.Points > 1, "high", new GraphRoute<Score>.To("high"))], new GraphRoute<Score>.To("low"));
         (int Writes, int Reads) Count(Func<NodeResult<Score>> run)
         {
             counting.Reset();

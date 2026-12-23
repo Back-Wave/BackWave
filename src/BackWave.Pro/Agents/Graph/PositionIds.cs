@@ -28,11 +28,7 @@ internal static class PositionIds
     /// </summary>
     public static string Of(Type step)
     {
-        var name = step.Name;
-        if (name.IndexOf('`') is var tick and >= 0)
-        {
-            name = name[..tick];
-        }
+        var name = TypeName(step);
         foreach (var suffix in (ReadOnlySpan<string>)["Node", "Step"])
         {
             if (name.Length > suffix.Length && name.EndsWith(suffix, StringComparison.Ordinal))
@@ -54,6 +50,9 @@ internal static class PositionIds
         }
         return id.ToString();
     }
+
+    /// <summary>The name of <paramref name="type"/> without its generic arity, as a chart shows it.</summary>
+    public static string TypeName(Type type) => type.Name.IndexOf('`') is var tick and >= 0 ? type.Name[..tick] : type.Name;
 
     /// <summary>
     /// True when <paramref name="id"/> is a valid name: the id of a position outside every fragment and include,

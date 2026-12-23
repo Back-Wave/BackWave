@@ -183,6 +183,16 @@ Require(
 Require(lost!.History.Count == ParcelWatchGraph.Checks, $"The looping graph ran {lost.History.Count} checks, not its cap of {ParcelWatchGraph.Checks}");
 Console.WriteLine("A looping graph agent ended by its Until and by its MaxIterations, a minute between passes.");
 
+var chart = ErrandGraph.Definition.Topology.ToMermaid();
+Require(chart.Contains("    pay_agent --> finish : outcome\n", StringComparison.Ordinal), $"The durable graph's chart lacks its child's outcome edge:\n{chart}");
+var manifest = Path.Combine(Path.GetTempPath(), $"aot-errand-{Guid.NewGuid():N}.mmd");
+File.WriteAllText(manifest, chart);
+AgentGraphManifest.Verify(chart, manifest);
+File.Delete(manifest);
+var moved = AgentGraph<Errand>.Create("aot-moved").Version(2).Then<FinishNode>(name: "done").Moved("finish", "done").Build();
+Require(moved.Moved.GetValueOrDefault("finish") == "done", "The graph's move did not reach its definition");
+Console.WriteLine($"A graph agent charted {ErrandGraph.Definition.Topology.Edges.Count} edges, matched its manifest, and moved a renamed position.");
+
 Console.WriteLine(
     "Every job round-tripped through its generated codec, an agent ran to completion through a signal, a governed effect was dispatched, " +
     "and a graph agent took its branch.");

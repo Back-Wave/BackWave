@@ -344,7 +344,7 @@ public sealed class AgentGraphRepeatTests
             new GraphEdge("check-shipment-loop#end", "branch#1", "delivered, or pass 24"),
             new GraphEdge("branch#1", "[fail]", "not delivered"),
             new GraphEdge("branch#1", "[complete]", "otherwise"),
-            new GraphEdge("check-shipment-loop#end", "check-shipment", "again, delay 01:00:00"),
+            new GraphEdge("check-shipment-loop#end", "check-shipment", "again, delay 1 hour"),
         ],
             shipment.Edges);
     }

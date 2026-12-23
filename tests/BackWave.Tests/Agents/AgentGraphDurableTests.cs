@@ -708,9 +708,9 @@ public sealed class AgentGraphDurableTests
         Assert.Empty(model.Problems);
         Assert.Equal(
         [
-            new GraphEdge("write-draft", "editor-review", "delay 00:05:00"),
-            new GraphEdge("editor-review", "issue-refund", "editor-review"),
-            new GraphEdge("editor-review", "escalate", "timeout 2.00:00:00"),
+            new GraphEdge("write-draft", "editor-review", "delay 5 minutes"),
+            new GraphEdge("editor-review", "issue-refund", "EditorReview"),
+            new GraphEdge("editor-review", "escalate", "after 2 days"),
             new GraphEdge("issue-refund", "refund-agent", "outcome"),
             new GraphEdge("escalate", "issue-refund", null),
             new GraphEdge("refund-agent", "publish", "outcome"),

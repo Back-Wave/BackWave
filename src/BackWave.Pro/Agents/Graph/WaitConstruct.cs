@@ -11,13 +11,16 @@ internal sealed class WaitConstruct<TState, TSignal>(
     {
         var id = graph.Qualify(name);
         var timedOut = onTimeout?.End.Compile(next, graph) ?? next;
-        GraphExit<TState> signalled = new(TSignal.SignalName, next);
+        var signal = PositionIds.TypeName(typeof(TSignal));
+        GraphExit<TState> signalled = new(signal, next);
         graph.Positions.Add(new GraphPosition<TState>(id, null, construct, next, Run)
         {
             Exits = timeout is null && onTimeout is null
                 ? [signalled]
-                : [signalled, new(timeout is { } wait ? $"timeout {wait}" : "timeout", timedOut)],
+                : [signalled, new(timeout is { } wait ? $"after {GraphRoutes.Describe(wait)}" : "timeout", timedOut)],
             Rename = $".WaitFor<{typeof(TSignal).Name}>(..., name: \"...\")",
+            Kind = AgentPositionKind.Wait,
+            TypeName = signal,
         });
         return new GraphRoute<TState>.To(id);
 

@@ -22,9 +22,12 @@ public sealed class AgentBranchBuilder<TState>
     /// state. It reads a fresh copy of the state the run commits.
     /// </param>
     /// <param name="label">
-    /// The arm's name in messages. The compiler fills it with the text of
-    /// <paramref name="condition"/>; pass a short name instead when the condition is long.
+    /// The arm's name in messages and on its edge in the agent's topology chart, as written. Null for the text of
+    /// <paramref name="condition"/>, with each run of white space as one space, so reindenting the code does not
+    /// change the chart. A line break inside the condition, such as before <c>.Any(...)</c>, still reads as a
+    /// space. Pass a short name when the condition is long, or to keep the chart fixed.
     /// </param>
+    /// <param name="conditionText">The text of <paramref name="condition"/>. The compiler fills it; do not pass it.</param>
     /// <returns>The new arm, to add steps to.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="condition"/> is null.</exception>
     /// <example>
@@ -34,10 +37,11 @@ public sealed class AgentBranchBuilder<TState>
     ///         .Then&lt;IssueRefundNode&gt;())
     /// </code>
     /// </example>
-    public AgentBranchArm<TState> When(Func<TState, bool> condition, [CallerArgumentExpression(nameof(condition))] string? label = null)
+    public AgentBranchArm<TState> When(
+        Func<TState, bool> condition, string? label = null, [CallerArgumentExpression(nameof(condition))] string? conditionText = null)
     {
         ArgumentNullException.ThrowIfNull(condition);
-        return Start(condition, string.IsNullOrWhiteSpace(label) ? "when" : label);
+        return Start(condition, !string.IsNullOrWhiteSpace(label) ? label : OneLine(conditionText) is { Length: > 0 } text ? text : "when");
     }
 
     /// <summary>
@@ -46,6 +50,8 @@ public sealed class AgentBranchBuilder<TState>
     /// </summary>
     /// <returns>The new arm, to add steps to.</returns>
     public AgentBranchArm<TState> Otherwise() => Start(null, "otherwise");
+
+    private static string OneLine(string? text) => string.Join(' ', (text ?? "").Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
 
     private AgentBranchArm<TState> Start(Func<TState, bool>? condition, string label)
     {
@@ -85,11 +91,16 @@ public sealed class AgentBranchArm<TState> : AgentChain<TState, AgentBranchArm<T
     /// no arm before it held.
     /// </summary>
     /// <param name="condition">A pure function of the state, over a fresh copy of the state the run commits.</param>
-    /// <param name="label">The arm's name in messages; the compiler fills it with the text of <paramref name="condition"/>.</param>
+    /// <param name="label">
+    /// The arm's name in messages and in the chart, as written, or null for the text of <paramref name="condition"/>
+    /// with each run of white space as one space.
+    /// </param>
+    /// <param name="conditionText">The text of <paramref name="condition"/>. The compiler fills it; do not pass it.</param>
     /// <returns>The new arm, to add steps to.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="condition"/> is null.</exception>
-    public AgentBranchArm<TState> When(Func<TState, bool> condition, [CallerArgumentExpression(nameof(condition))] string? label = null)
-        => _branch.When(condition, label);
+    public AgentBranchArm<TState> When(
+        Func<TState, bool> condition, string? label = null, [CallerArgumentExpression(nameof(condition))] string? conditionText = null)
+        => _branch.When(condition, label, conditionText);
 
     /// <summary>Ends this arm and starts the last one, which the route takes when no arm before it held.</summary>
     /// <returns>The new arm, to add steps to.</returns>
