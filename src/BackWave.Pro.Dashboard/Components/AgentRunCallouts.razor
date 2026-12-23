@@ -135,6 +135,9 @@
                         }
                     </p>
                     break;
+                case { Decision: AgentSlotDecision.Refuse refusal }:
+                    <p class="ag-muted"><b>@refusal.Node</b> did not run: the agent on the host that took this step has no node by that name.</p>
+                    break;
                 case { } decided:
                     <p class="ag-muted"><b>@(decided.Node ?? decided.Effect)</b> decided to fail the run.</p>
                     break;

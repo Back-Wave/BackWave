@@ -346,7 +346,7 @@ internal sealed record FailedCallout(AgentSlotView? Slot, ActionButton? Rerun)
     public static AgentSlotView? SlotOf(IEnumerable<AgentSlotView> slots) => slots.LastOrDefault(FailsRun);
 
     private static bool FailsRun(AgentSlotView slot) => slot.Branch is null
-        && (slot.Status == AgentSlotStatus.Failed || slot.Decision is AgentSlotDecision.Fail or AgentSlotDecision.End { Status: AgentRunStatus.Failed });
+        && (slot.Status == AgentSlotStatus.Failed || slot.Decision is AgentSlotDecision.Fail or AgentSlotDecision.Refuse or AgentSlotDecision.End { Status: AgentRunStatus.Failed });
 }
 
 internal sealed record BudgetCallout(string Title, ActionButton? Raise, string? NoRaise);

@@ -180,7 +180,8 @@ internal static class AgentRunLoader
             {
                 definition = null;
             }
-            var start = definition?.StartNode ?? _slots.FirstOrDefault(s => s.Kind == AgentSlotKind.Node)?.Node ?? "";
+            var started = _run.Segments is [var first, ..] && first != _run.RunId ? null : _slots.FirstOrDefault(s => s.Kind == AgentSlotKind.Node && s.IsVisit())?.Node;
+            var start = started ?? definition?.StartNode ?? "";
             return AgentGraph.Observe(start, definition?.Nodes ?? [], _slots, _run);
         }
 
@@ -447,6 +448,7 @@ internal static class AgentRunLoader
                 AgentSlotDecision.Govern { Outcome: AgentEffectOutcome.Succeeded } => ("Succeeded", "green"),
                 AgentSlotDecision.Govern { Outcome: AgentEffectOutcome.Denied } => ("Denied", "red"),
                 AgentSlotDecision.Govern => ("Unknown", "amber"),
+                AgentSlotDecision.Refuse => ("Refused", "red"),
                 _ when pending is not null => ("RequireApproval", "amber"),
                 _ => ("Pending", "wave"),
             };

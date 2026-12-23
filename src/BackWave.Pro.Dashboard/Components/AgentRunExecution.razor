@@ -140,7 +140,7 @@
     internal static string Name(AgentSlotView slot) => slot.Kind switch
     {
         AgentSlotKind.Governed => slot.Effect ?? "effect",
-        _ => slot.Node ?? "system",
+        _ => slot.Node ?? (slot.Decision as AgentSlotDecision.Refuse)?.Node ?? "system",
     };
 
     internal static RenderFragment Runs(IReadOnlyList<TextRun> runs) => builder =>

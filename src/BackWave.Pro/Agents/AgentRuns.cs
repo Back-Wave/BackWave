@@ -283,7 +283,7 @@ internal static class AgentRuns
         NodeStep.StartChild c => new SlotOutput.Spawning(
             node, new ChildRoute(c.Definition, StateAddress.Of(runKey, c.ChildState), c.Attributes), new Route(c.Then, StateAddress.Of(runKey, c.State), c.Cursor)),
         NodeStep.Complete c => new SlotOutput.Completed(node, StateAddress.Of(runKey, c.State)),
-        NodeStep.Fail f => new SlotOutput.Failed(node, input, f.Reason),
+        NodeStep.Fail f => new SlotOutput.Failed(node, input, f.Reason) { Refused = f.Refused },
         _ => throw new InvalidOperationException($"Unknown node step {step.GetType().Name}."),
     };
 
@@ -676,7 +676,7 @@ internal static class AgentRuns
     /// The node that a slot which committed <paramref name="output"/> ran, or null for an output that records none. A
     /// slot that a move placed ran the node the move maps to, not the name its parent's route committed.
     /// </summary>
-    private static string? NodeOf(SlotOutput? output) => output switch
+    public static string? NodeOf(SlotOutput? output) => output switch
     {
         SlotOutput.Continued c => c.Node,
         SlotOutput.Completed c => c.Node,

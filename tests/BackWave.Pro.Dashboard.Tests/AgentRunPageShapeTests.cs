@@ -1,0 +1,139 @@
+using System.Text.RegularExpressions;
+using BackWave.Pro.Agents;
+using BackWave.Storage.InMemory;
+
+namespace BackWave.Pro.Dashboard.Tests;
+
+public sealed partial class AgentRunPageShapeTests
+{
+    private static readonly ScopeAttributes Acme = ScopeAttributes.From([new("tenant", "acme")]);
+
+    private static string Page(Guid runId) => $"/backwave/agents/runs/{runId:D}";
+
+    private static IReadOnlyList<(string Node, string Decision)> Steps(string page)
+        => [.. StepRow().Matches(page).Select(m => (m.Groups[1].Value, Tags().Replace(m.Groups[2].Value, "")))];
+
+    [Fact]
+    public async Task ALoopingRun_ShowsEachPassAsAVisitOfItsNode_InTheGraphAndTheSteps()
+    {
+        await using var host = await PageHost.StartAsync(new PageHostOptions { Agents = a => a.Add<PageLoopAgent>(o => o.Json(PageJson.Default)) });
+        var run = await host.StartAsync<PageLoopAgent>(Acme);
+        Assert.Equal(AgentRunStatus.Completed, (await host.DoneAsync(run)).Status);
+
+        var page = await host.TextAsync(Page(run));
+
+        Assert.Equal(
+            [("Body", "Continue → Body"), ("Body", "Continue → Body"), ("Body", "Continue → Body"), ("Body", "Continue → Done"), ("Done", "Complete: ended the run")],
+            Steps(page));
+        Assert.Contains("<b>Body</b><small>4 visits</small></span><span class=\"ag-g-node__count\">×4</span>", page);
+        Assert.Contains("<b>Done</b><small>1 visit</small>", page);
+    }
+
+    private static async Task<(Guid Run, string Reason)> RefusedRunAsync(InMemoryJobStore store)
+    {
+        Guid run;
+        await using (var v1 = await PageHost.StartAsync(new PageHostOptions { Store = store, Agents = a => a.Add<PageShiftV1>(o => o.Json(PageJson.Default)) }))
+        {
+            run = await v1.StartAsync<PageShiftV1>(Acme);
+            await v1.UntilAsync(run, r => r.Wait?.Reason == AgentWaitReason.Signal);
+        }
+        await using var v2 = await PageHost.StartAsync(new PageHostOptions { Store = store, Agents = a => a.Add<PageShiftV2>(o => o.Json(PageJson.Default)) });
+        Assert.Equal(AgentSignalResult.Posted, await v2.Agents.SignalAsync(run, new Go("bob"), "go-1"));
+        var ended = await v2.DoneAsync(run);
+        Assert.Equal(AgentRunStatus.Failed, ended.Status);
+        return (run, ended.FailureReason!);
+    }
+
+    [Fact]
+    public async Task ARunRoutedToANodeTheDeployedVersionLacks_ShowsWhereItStarted_AndThatTheNodeWasRefused_NotThatItFailedTheRun()
+    {
+        var store = new InMemoryJobStore();
+        var (run, reason) = await RefusedRunAsync(store);
+        await using var v2 = await PageHost.StartAsync(new PageHostOptions { Store = store, Agents = a => a.Add<PageShiftV2>(o => o.Json(PageJson.Default)) });
+
+        var page = await v2.TextAsync(Page(run));
+
+        Assert.Equal([("Ask", "Suspend for signal go, no timeout"), ("Ask", $"Refused: {reason}")], Steps(page));
+        Assert.Contains("<b>Ask</b><small>refused</small>", page);
+        Assert.DoesNotContain("<b>Confirm</b>", page);
+        Assert.Contains("not visited: Confirm", page);
+        Assert.Contains("<b>Ask</b> did not run: the agent on the host that took this step has no node by that name.", page);
+        Assert.DoesNotContain("decided to fail the run", page);
+        Assert.Contains("Refused: node missing", page);
+        Assert.Contains("No state change: the node did not run.", page);
+    }
+
+    [Fact]
+    public async Task ARefusedNode_StillShowsAsRefused_AfterAFurtherDeployRaisedTheVersion()
+    {
+        var store = new InMemoryJobStore();
+        var (run, reason) = await RefusedRunAsync(store);
+        await using var v3 = await PageHost.StartAsync(new PageHostOptions { Store = store, Agents = a => a.Add<PageShiftV3>(o => o.Json(PageJson.Default)) });
+
+        var page = await v3.TextAsync(Page(run));
+
+        Assert.Equal([("Ask", "Suspend for signal go, no timeout"), ("Ask", $"Refused: {reason}")], Steps(page));
+        Assert.Contains("<b>Ask</b> did not run: the agent on the host that took this step has no node by that name.", page);
+        Assert.DoesNotContain("decided to fail the run", page);
+    }
+
+    [GeneratedRegex("""<span class="ag-st__name"><b>([^<]+)</b></span>\s*<span class="ag-st__dec">(.*?)</span>\s*<span class="ag-st__took""", RegexOptions.Singleline)]
+    private static partial Regex StepRow();
+
+    [GeneratedRegex("<[^>]+>")]
+    private static partial Regex Tags();
+}
+
+public sealed class PageLoopAgent : IAgent<PageState>
+{
+    public const int Passes = 3;
+
+    private const string Loop = "body";
+
+    public static AgentDefinition Definition { get; } = new AgentDefinition<PageState>(
+        "page-loop", 1, "Body",
+        new Dictionary<string, AgentNode<PageState>>(StringComparer.Ordinal)
+        {
+            ["Body"] = (_, state, context) =>
+            {
+                var pass = context.Cursor.PassOf(Loop);
+                NodeResult<PageState> next = pass == Passes
+                    ? new NodeResult<PageState>.Continue("Done", state) { Cursor = context.Cursor.Without(Loop) }
+                    : new NodeResult<PageState>.Continue("Body", state with { Found = [.. state.Found, $"pass {pass}"] }) { Cursor = context.Cursor.With(Loop, pass + 1) };
+                return ValueTask.FromResult(next);
+            },
+            ["Done"] = (_, state, _) => ValueTask.FromResult<NodeResult<PageState>>(new NodeResult<PageState>.Complete(state)),
+        });
+}
+
+public sealed class PageShiftV1 : IAgent<PageState>
+{
+    public static AgentDefinition Definition { get; } = new AgentDefinition<PageState>(
+        "page-shift", 1, "Ask",
+        new Dictionary<string, AgentNode<PageState>>(StringComparer.Ordinal)
+        {
+            ["Ask"] = (_, state, context) => ValueTask.FromResult<NodeResult<PageState>>(context.Signal<Go>() is null
+                ? NodeResult<PageState>.Suspend.For<Go>(state)
+                : new NodeResult<PageState>.Complete(state)),
+        });
+}
+
+public sealed class PageShiftV2 : IAgent<PageState>
+{
+    public static AgentDefinition Definition { get; } = new AgentDefinition<PageState>(
+        "page-shift", 2, "Confirm",
+        new Dictionary<string, AgentNode<PageState>>(StringComparer.Ordinal)
+        {
+            ["Confirm"] = (_, state, _) => ValueTask.FromResult<NodeResult<PageState>>(new NodeResult<PageState>.Complete(state)),
+        });
+}
+
+public sealed class PageShiftV3 : IAgent<PageState>
+{
+    public static AgentDefinition Definition { get; } = new AgentDefinition<PageState>(
+        "page-shift", 3, "Confirm",
+        new Dictionary<string, AgentNode<PageState>>(StringComparer.Ordinal)
+        {
+            ["Confirm"] = (_, state, _) => ValueTask.FromResult<NodeResult<PageState>>(new NodeResult<PageState>.Complete(state)),
+        });
+}

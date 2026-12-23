@@ -42,6 +42,8 @@ internal abstract record NodeStep
     public sealed record Fail(string Reason) : NodeStep
     {
         public override IEnumerable<byte[]> States => [];
+
+        public bool Refused { get; init; }
     }
 
     /// <summary>

@@ -224,13 +224,13 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
                 return;
             case SlotWork.Refuse refuse when slot.Branch is not null:
                 await CommitAsync(
-                    blobs, seed, workflowId, context, refuse.Node, refuse.State, new NodeStep.Fail(refuse.Reason), nodesBefore, segmentStart, version, cancellationToken)
-                    .ConfigureAwait(false);
+                    blobs, seed, workflowId, context, refuse.Node, refuse.State, new NodeStep.Fail(refuse.Reason) { Refused = true }, nodesBefore, segmentStart,
+                    version, cancellationToken).ConfigureAwait(false);
                 return;
             case SlotWork.Refuse refuse:
                 await CommitAndContinueAsync(
-                    store, blobs, seed, rawSeed, tags, workflowId, context, refuse.Node, refuse.State, new NodeStep.Fail(refuse.Reason), nodesBefore, segmentStart, clock,
-                    cancellationToken).ConfigureAwait(false);
+                    store, blobs, seed, rawSeed, tags, workflowId, context, refuse.Node, refuse.State, new NodeStep.Fail(refuse.Reason) { Refused = true },
+                    nodesBefore, segmentStart, clock, cancellationToken).ConfigureAwait(false);
                 return;
             case SlotWork.Fork fork:
                 context.SetOutput(new SlotOutput.Forked(fork.Branches, fork.Then) { Nodes = nodesBefore, SegmentStart = segmentStart, RoutedBy = version }, AgentJson.Default.SlotOutput);

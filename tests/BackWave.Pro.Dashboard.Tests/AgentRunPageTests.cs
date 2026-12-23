@@ -692,6 +692,8 @@ internal sealed record PageHostOptions
     public Action<GovernanceBuilder>? Governance { get; init; }
 
     public bool WorkflowsOnly { get; init; }
+
+    public Action<AgentsBuilder>? Agents { get; init; }
 }
 
 internal sealed record PageForm(string Action, string Cookie, IReadOnlyDictionary<string, string> Hidden, IReadOnlyList<string> Options);
@@ -780,6 +782,7 @@ internal sealed partial class PageHost : IAsyncDisposable
                         });
                     options.Governance?.Invoke(governance);
                 });
+            options.Agents?.Invoke(agents);
         });
         if (options.WorkflowsOnly)
         {

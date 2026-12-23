@@ -166,6 +166,7 @@ public sealed class AgentStepsTests
     [InlineData("running", "waited 47m for approval · deciding")]
     [InlineData("budget", "waited 47m for approval · held by a budget")]
     [InlineData("budget, then approved", "waited 47m for approval · approved")]
+    [InlineData("refused", "waited 47m for approval · refused: node missing")]
     public void AnApprovalWaitThatGotAnAnswer_SaysWhatTheGovernedStepDoesWithIt(string story, string line)
     {
         var refund = Fixtures.Refund();
@@ -183,6 +184,7 @@ public sealed class AgentStepsTests
         {
             "running" => [decider],
             "budget" => [held, resumed],
+            "refused" => [decider with { Status = AgentSlotStatus.Committed, EndedAt = answered.AddSeconds(1), Decision = new AgentSlotDecision.Refuse("Notify", "gone") }],
             _ => [held, approved],
         };
 
@@ -248,6 +250,17 @@ public sealed class AgentStepsTests
         Assert.Equal(
             ["1 Plan", "fan-out: web 2, filings 3 → Evaluate", "4 Evaluate", "5 AskScope", "6 AskScope", "7 AskScope"],
             AgentSteps.Build(slots, showSystem: true, limit: null).Select(Describe));
+    }
+
+    [Fact]
+    public void ASystemSlotThatRefusedTheNodeAfterIt_ShowsWithoutSystemSlots()
+    {
+        var chain = new SlotChain();
+        chain.Node("Check", new AgentSlotDecision.Delay(Fixtures.T0.AddMinutes(31), "Notify"));
+        var refused = chain.Pass(new AgentSlotDecision.Refuse("Notify", "gone"));
+
+        Assert.Equal(refused, Assert.Single(AgentSteps.Build(chain.Slots, showSystem: false, limit: null).OfType<StepEntry.Step>(), s => s.Number == 2).Slot);
+        Assert.Equal("Notify", AgentRunExecution.Name(refused));
     }
 
     [Fact]
