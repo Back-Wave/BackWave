@@ -233,7 +233,7 @@ public sealed class SqlServerCallerTransactionTests
     public static TheoryData<string, int> Repeats()
     {
         var data = new TheoryData<string, int>();
-        for (var i = 0; i < 100; i++)
+        for (var i = 0; i < 25; i++)
         {
             data.Add("enqueue", i);
             data.Add("signal-post", i);
@@ -245,7 +245,6 @@ public sealed class SqlServerCallerTransactionTests
     [MemberData(nameof(Repeats))]
     public async Task LoopOldDispose(string failpoint, int repeat)
     {
-        _ = repeat;
         var workflowId = await WaitingSuccessorAsync(await SqlServerTestDatabase.CreateFreshStoreAsync());
         var session = 0;
         var store = new SqlServerJobStore(new SqlServerStoreOptions
@@ -258,6 +257,13 @@ public sealed class SqlServerCallerTransactionTests
                     await using var admin = await SqlServerTestDatabase.OpenAsync();
                     await using var kill = new SqlCommand($"KILL {session}", admin);
                     await kill.ExecuteNonQueryAsync();
+                    if (repeat >= 0)
+                    {
+                        for (var i = 0; i < 4 * Environment.ProcessorCount; i++)
+                        {
+                            ThreadPool.UnsafeQueueUserWorkItem(_ => Thread.Sleep(1000), null);
+                        }
+                    }
                 }
             },
         });
@@ -289,7 +295,6 @@ public sealed class SqlServerCallerTransactionTests
     [MemberData(nameof(Repeats))]
     public async Task LoopNewNoDispose(string failpoint, int repeat)
     {
-        _ = repeat;
         var workflowId = await WaitingSuccessorAsync(await SqlServerTestDatabase.CreateFreshStoreAsync());
         var session = 0;
         var store = new SqlServerJobStore(new SqlServerStoreOptions
@@ -302,6 +307,13 @@ public sealed class SqlServerCallerTransactionTests
                     await using var admin = await SqlServerTestDatabase.OpenAsync();
                     await using var kill = new SqlCommand($"KILL {session}", admin);
                     await kill.ExecuteNonQueryAsync();
+                    if (repeat >= 0)
+                    {
+                        for (var i = 0; i < 4 * Environment.ProcessorCount; i++)
+                        {
+                            ThreadPool.UnsafeQueueUserWorkItem(_ => Thread.Sleep(1000), null);
+                        }
+                    }
                 }
             },
         });
