@@ -169,7 +169,7 @@ public sealed class AgentGeneratorTests
                             ["Review"] = "Approve",
                             ["Edit"] = "Approve",
                             ["Ship"] = "Publish",
-                        });
+                        },
             """, Assert.Single(sources), StringComparison.Ordinal);
     }
 

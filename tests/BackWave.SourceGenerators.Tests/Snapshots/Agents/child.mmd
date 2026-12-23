@@ -1,0 +1,10 @@
+%% agent parent, version 1
+%% positions: Read, Spawn
+stateDiagram-v2
+    direction LR
+    state "Read" as Read
+    state "Spawn" as Spawn
+    [*] --> Spawn
+    Spawn --> Read : child ChildAgent
+    Read --> [*]
+    Read --> [*] : fail

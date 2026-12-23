@@ -1,0 +1,17 @@
+%% agent fan-out, version 1
+%% positions: Merge, Plan, Query, Search
+stateDiagram-v2
+    direction LR
+    state "Merge" as Merge
+    state "Plan" as Plan
+    state "Query" as Query
+    state "Search" as Search
+    state fan_out_1 <<fork>>
+    [*] --> Plan
+    Plan --> fan_out_1
+    fan_out_1 --> Search : web
+    fan_out_1 --> Search : docs
+    fan_out_1 --> Query : db
+    Merge --> [*]
+    Search --> Merge
+    Query --> Merge

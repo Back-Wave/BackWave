@@ -1,0 +1,10 @@
+%% agent partial, version 1
+%% positions: Answer, Triage
+stateDiagram-v2
+    direction LR
+    %% Partial: a node builds a result in code the topology does not read, so the chart can miss an edge from it.
+    state "Answer" as Answer
+    state "Triage" as Triage
+    [*] --> Triage
+    Triage --> Answer
+    Answer --> [*]

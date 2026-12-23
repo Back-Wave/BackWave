@@ -33,6 +33,11 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- Checked-in agent charts that AgentGraphManifest.Verify reads from the output folder on a CI build. -->
+    <None Include="Agents/*.mmd" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\..\src\BackWave\BackWave.csproj" />
     <ProjectReference Include="..\..\src\BackWave.Hosting\BackWave.Hosting.csproj" />
     <ProjectReference Include="..\..\src\BackWave.Pro\BackWave.Pro.csproj" />

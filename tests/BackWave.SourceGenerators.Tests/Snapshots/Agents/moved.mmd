@@ -1,0 +1,12 @@
+%% agent press-release, version 2
+%% positions: Approve, Publish, Write
+stateDiagram-v2
+    direction LR
+    state "Approve" as Approve
+    state "Publish" as Publish
+    state "Write" as Write
+    [*] --> Write
+    Write --> Approve
+    Approve --> Publish
+    Approve --> Write
+    Publish --> [*]

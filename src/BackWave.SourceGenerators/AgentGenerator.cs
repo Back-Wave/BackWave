@@ -2,6 +2,7 @@ using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Linq;
 using System.Text;
+using System.Threading;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
@@ -37,7 +38,7 @@ public sealed class AgentGenerator : IIncrementalGenerator
         var agents = context.SyntaxProvider.ForAttributeWithMetadataName(
             AgentAttributeName,
             predicate: static (node, _) => node is ClassDeclarationSyntax or RecordDeclarationSyntax,
-            transform: static (ctx, _) => Parse(ctx));
+            transform: static (ctx, cancellationToken) => Parse(ctx, cancellationToken));
 
         context.RegisterSourceOutput(agents, static (spc, result) =>
         {
@@ -245,7 +246,7 @@ public sealed class AgentGenerator : IIncrementalGenerator
     private static string StringArray(EquatableArray<string> values)
         => values.Count == 0 ? "global::System.Array.Empty<string>()" : $"new string[] {{ {string.Join(", ", values.Select(Literal))} }}";
 
-    private static AgentParseResult Parse(GeneratorAttributeSyntaxContext context)
+    private static AgentParseResult Parse(GeneratorAttributeSyntaxContext context, CancellationToken cancellationToken)
     {
         var type = (INamedTypeSymbol)context.TargetSymbol;
         var classLocation = LocationInfo.CreateFrom(context.TargetNode.GetLocation());
@@ -288,6 +289,7 @@ public sealed class AgentGenerator : IIncrementalGenerator
 
         var diagnostics = new List<DiagnosticInfo>();
         var nodes = new List<AgentNodeModel>();
+        var methods = new List<IMethodSymbol>();
         var routes = new List<string>();
         var taken = new List<string>();
         string? stateFqn = null;
@@ -332,6 +334,7 @@ public sealed class AgentGenerator : IIncrementalGenerator
             stateFqn = node!.StateFqn;
             var movedFrom = Strings(nodeAttribute, "MovedFrom").Distinct().ToImmutableArray();
             nodes.Add(node with { MovedFrom = new EquatableArray<string>(movedFrom) });
+            methods.Add(method);
             moves.AddRange(movedFrom.Select(from => (from, node.Name, location)));
             if (nodeAttribute.NamedArguments.Any(a => a.Key == "Start" && a.Value.Value is true))
             {
@@ -364,7 +367,8 @@ public sealed class AgentGenerator : IIncrementalGenerator
 
         var ns = type.ContainingNamespace.IsGlobalNamespace ? null : type.ContainingNamespace.ToDisplayString();
         var definition = diagnostics.Count == 0
-            ? new AgentDefinitionModel(name!, version, starts[0], new EquatableArray<AgentNodeModel>(nodes.ToImmutableArray()), capabilities)
+            ? new AgentDefinitionModel(name!, version, starts[0], new EquatableArray<AgentNodeModel>(nodes.ToImmutableArray()), capabilities,
+                ProTakesEdges(context.SemanticModel.Compilation) ? ReadTopology(type, nodes, methods, starts[0], cancellationToken) : null)
             : null;
         var state = stateFqn ?? returnedState;
         var model = state is null
@@ -372,6 +376,23 @@ public sealed class AgentGenerator : IIncrementalGenerator
             : new AgentModel(ns, type.Name, state, new EquatableArray<string>(routes.ToImmutableArray()),
                 new EquatableArray<string>(taken.ToImmutableArray()), definition);
         return new AgentParseResult(model, new EquatableArray<DiagnosticInfo>(diagnostics.ToImmutableArray()));
+    }
+
+    private static bool ProTakesEdges(Compilation compilation)
+        => compilation.GetTypeByMetadataName($"{AgentsNamespace}.AgentDefinition`1") is { } definition
+           && definition.InstanceConstructors.Any(c => c.Parameters.Any(p => p.Name == "edgeCoverage"));
+
+    private static AgentTopologyModel ReadTopology(
+        INamedTypeSymbol type, List<AgentNodeModel> nodes, List<IMethodSymbol> methods, string start, CancellationToken cancellationToken)
+    {
+        var scanned = nodes.Select((node, i) => new AgentEdgeScan.Node(
+            node.Name,
+            (methods[i].PartialImplementationPart ?? methods[i]).DeclaringSyntaxReferences
+                .Select(reference => reference.GetSyntax(cancellationToken))
+                .OfType<MethodDeclarationSyntax>()
+                .FirstOrDefault(declaration => declaration.Body is not null || declaration.ExpressionBody is not null),
+            node.Return != NodeReturn.Direct)).ToList();
+        return AgentEdgeScan.Read(scanned, start, type.DeclaringSyntaxReferences.Select(reference => reference.GetSyntax(cancellationToken)), cancellationToken);
     }
 
     private static (AgentNodeModel? Node, string? Problem) ParseNode(IMethodSymbol method)
@@ -464,20 +485,22 @@ public sealed class AgentGenerator : IIncrementalGenerator
             }
             sb.AppendLine("            },");
             var moved = definition.Nodes.SelectMany(n => n.MovedFrom.Select(from => $"[{Literal(from)}] = {Literal(n.Name)}")).ToList();
-            if (moved.Count == 0)
+            List<List<string>> arguments = [[StringArray(definition.Capabilities)]];
+            if (moved.Count > 0)
             {
-                sb.AppendLine($"            {StringArray(definition.Capabilities)});");
+                arguments.Add(["new global::System.Collections.Generic.Dictionary<string, string>", "{", .. moved.Select(move => $"    {move},"), "}"]);
             }
-            else
+            if (definition.Topology is { } topology)
             {
-                sb.AppendLine($"            {StringArray(definition.Capabilities)},");
-                sb.AppendLine("            new global::System.Collections.Generic.Dictionary<string, string>");
-                sb.AppendLine("            {");
-                foreach (var move in moved)
+                arguments.AddRange(TopologyArguments(topology));
+            }
+            for (var i = 0; i < arguments.Count; i++)
+            {
+                for (var line = 0; line < arguments[i].Count; line++)
                 {
-                    sb.AppendLine($"                {move},");
+                    var end = line < arguments[i].Count - 1 ? "" : i < arguments.Count - 1 ? "," : ");";
+                    sb.AppendLine($"            {arguments[i][line]}{end}");
                 }
-                sb.AppendLine("            });");
             }
             sb.AppendLine();
             sb.AppendLine($"    private static {self} Resolve(global::System.IServiceProvider services)");
@@ -558,6 +581,40 @@ public sealed class AgentGenerator : IIncrementalGenerator
         bool Free(string helper) => !model.Taken.Contains(helper);
     }
 
+    private static IEnumerable<List<string>> TopologyArguments(AgentTopologyModel topology)
+    {
+        const string agents = "global::BackWave.Pro.Agents";
+        if (topology.Edges.Count > 0)
+        {
+            yield return
+            [
+                $"edges: new {agents}.AgentTopologyEdge[]", "{",
+                .. topology.Edges.Select(edge =>
+                {
+                    var to = edge.To switch
+                    {
+                        AgentEdgeScan.Completed => $"{agents}.AgentTopology.Completed",
+                        AgentEdgeScan.Failed => $"{agents}.AgentTopology.Failed",
+                        _ => Literal(edge.To),
+                    };
+                    var label = edge.Label is null ? "" : $", Label = {Literal(edge.Label)}";
+                    return $"    new() {{ From = {Literal(edge.From)}, To = {to}{label} }},";
+                }),
+                "}",
+            ];
+        }
+        if (topology.Forks.Count > 0)
+        {
+            yield return
+            [
+                $"points: new {agents}.AgentTopologyPoint[]", "{",
+                .. topology.Forks.Select(fork => $"    new() {{ Id = {Literal(fork)}, Kind = {agents}.AgentPointKind.Fork }},"),
+                "}",
+            ];
+        }
+        yield return [$"edgeCoverage: {agents}.AgentEdgeCoverage.{(topology.ReadsAll ? "Complete" : "Partial")}"];
+    }
+
     private static string Literal(string value) => SymbolDisplay.FormatLiteral(value, quote: true);
 }
 
@@ -571,7 +628,7 @@ internal enum NodeReturn
 internal sealed record AgentNodeModel(string Name, string StateFqn, bool TakesContext, NodeReturn Return, EquatableArray<string> MovedFrom = default);
 
 internal sealed record AgentDefinitionModel(
-    string Name, int Version, string StartNode, EquatableArray<AgentNodeModel> Nodes, EquatableArray<string> Capabilities);
+    string Name, int Version, string StartNode, EquatableArray<AgentNodeModel> Nodes, EquatableArray<string> Capabilities, AgentTopologyModel? Topology);
 
 /// <summary>
 /// An agent class's routing helpers: its state type, the nodes <c>Next</c> routes to, and the helper

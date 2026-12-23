@@ -1,0 +1,15 @@
+%% agent support-intake-class, version 3
+%% positions: Analyze, Draft, Finalize, Page
+stateDiagram-v2
+    direction LR
+    state "Analyze" as Analyze
+    state "Draft" as Draft
+    state "Finalize" as Finalize
+    state "Page" as Page
+    [*] --> Analyze
+    Analyze --> Page
+    Analyze --> [*] : fail
+    Analyze --> Draft
+    Page --> Finalize
+    Draft --> Finalize
+    Finalize --> [*]

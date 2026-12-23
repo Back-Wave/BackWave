@@ -1,0 +1,10 @@
+%% agent basic, version 1
+%% positions: First, Second
+stateDiagram-v2
+    direction LR
+    state "First" as First
+    state "Second" as Second
+    [*] --> First
+    First --> Second
+    Second --> [*]
+    Second --> [*] : fail
