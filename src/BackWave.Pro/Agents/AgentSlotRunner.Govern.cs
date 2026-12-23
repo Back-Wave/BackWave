@@ -246,7 +246,9 @@ internal sealed partial class AgentSlotRunner
                     : new SlotOutput.Governed(govern.Effect, govern.ActionId, EffectVerdict.Denied, verdict.Reason, null, govern.Then);
                 break;
         }
-        context.SetOutput<SlotOutput>(output with { Nodes = slot.Nodes, SegmentStart = SlotOutput.SegmentStartAfter(slot.ParentOutput) }, AgentJson.Default.SlotOutput);
+        context.SetOutput<SlotOutput>(
+            output with { Nodes = slot.Nodes, SegmentStart = SlotOutput.SegmentStartAfter(slot.ParentOutput), RoutedBy = slot.Agent.Definition.Version },
+            AgentJson.Default.SlotOutput);
         var appendedAt = clock.GetUtcNow();
         await AppendAsync(
             store, seed, slot.WorkflowId, context, [AgentRuns.Successor(context.JobId, slot.RawSeed, catalog.Queue, slot.Tags, appendedAt)], appendedAt,
@@ -327,6 +329,7 @@ internal sealed partial class AgentSlotRunner
                     {
                         Nodes = slot.Nodes,
                         SegmentStart = SlotOutput.SegmentStartAfter(slot.ParentOutput),
+                        RoutedBy = slot.Agent.Definition.Version,
                     },
                     AgentJson.Default.SlotOutput);
                 return null;

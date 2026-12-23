@@ -15,11 +15,11 @@ public sealed class AgentSlotOutputBytesTests
 {
     public static TheoryData<string, string, string> Scenarios => new()
     {
-        { "research", "completed,continued,rolledOver", "1C1CC56E76EC47C7E7B8350B9C66E7AB21BAC01BA17674C0E2C08ED08E72F347" },
-        { "survey", "completed,continued,fannedOut,forked", "3C5BF94FFD475DAFE8DC8A063798F644A9D1C53C33DD8248A778219622FC134C" },
-        { "ticker", "completed,delayed,paused,released", "1875935206DC150CE677A1F8E816C452F396249140711497A9DA7948913EFD06" },
-        { "collector", "completed,held,suspended", "8804C664CC4FF44F0E40CBEB87988A04620029BEB68154B60F0A19E895BCA4BC" },
-        { "refund", "awaitingApproval,completed,governed,proposed", "B812C05DD048BA02D8239209ADC79E6F22492292CA077167568F141C3078D5A1" },
+        { "research", "completed,continued,rolledOver", "B7122F5C83DCB55ABC66EABE225CC46C8BDFDB0058A24ABEC4C9531472217E65" },
+        { "survey", "completed,continued,fannedOut,forked", "B875A5FE5A6E735CAFF9A490D18DCD80DF5997B8F2EC3E07FE889E9B168E510C" },
+        { "ticker", "completed,delayed,paused,released", "69A2CBA757ECD4251F09A7CFB69840D2D6D5973D60FC4E6DF990BF4BBD076DEF" },
+        { "collector", "completed,held,suspended", "DD9C5237B8050A1F6C7BF20DBC32364690632AAC9BB64F2CF4C6B0F19168ED41" },
+        { "refund", "awaitingApproval,completed,governed,proposed", "EA4C4D6EAB8C7B2CCC7C4A8F9E3F9FE89DDC69B06F77DE2B828D3F1EF33550A4" },
     };
 
     [Theory]

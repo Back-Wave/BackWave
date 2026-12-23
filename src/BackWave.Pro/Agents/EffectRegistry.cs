@@ -35,6 +35,19 @@ internal sealed record NamedConstraint(string Name, Func<EffectRequest, PolicyDe
 
 internal sealed record ExternalEngine(Func<IServiceProvider, IExternalPolicyEngine?> Resolve, TimeSpan Timeout);
 
+internal sealed record EffectPolicy(string Effect, string Name, Func<EffectRequest, object, PolicyDecision> Check, string? ScopedTo = null)
+{
+    public static EffectPolicy Of<TEffect>(string name, Func<EffectRequest<TEffect>, PolicyDecision> policy)
+        where TEffect : class, IEffectContract
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        ArgumentNullException.ThrowIfNull(policy);
+        return new(TEffect.EffectName, name, (request, effect) => policy(new EffectRequest<TEffect>(request, (TEffect)effect)));
+    }
+
+    public bool Decides(string definition) => ScopedTo is null || ScopedTo == definition;
+}
+
 /// <summary>A check bound to one request, run by the pure policy evaluation.</summary>
 internal sealed record NamedCheck(string Name, Func<PolicyDecision> Decide);
 
@@ -62,7 +75,7 @@ internal abstract class EffectRegistration
     /// <summary>What one dispatch may spend and what it did, or null when the effect spends from no budget.</summary>
     public EffectSpend? Spend { get; set; }
 
-    public abstract void AddPolicy(string name, Func<EffectRequest, object, PolicyDecision> check);
+    public abstract void AddPolicy(EffectPolicy policy);
 
     /// <summary>Parses <paramref name="parameters"/> strictly into the effect with <paramref name="agent"/>'s serializer context.</summary>
     public abstract EffectParse Parse(JsonElement parameters, RegisteredAgent agent);
@@ -70,7 +83,7 @@ internal abstract class EffectRegistration
     /// <summary>The typed request of the parsed <paramref name="effect"/>.</summary>
     public abstract EffectRequest Typed(EffectRequest request, object effect);
 
-    /// <summary>The effect's own policies, bound to <paramref name="request"/>.</summary>
+    /// <summary>The effect's own policies that decide <paramref name="request"/>'s run, bound to it.</summary>
     public abstract IReadOnlyList<NamedCheck> Policies(EffectRequest request, object effect);
 
     /// <summary>Creates the effect's handler from <paramref name="services"/>. Nothing is dispatched yet.</summary>
@@ -88,13 +101,13 @@ internal abstract class EffectRegistration
 internal sealed class EffectRegistration<TEffect, TResult>(Func<IServiceProvider, IEffectHandler<TEffect, TResult>> handler) : EffectRegistration
     where TEffect : class, IEffect<TResult>, IEffectContract
 {
-    private readonly List<(string Name, Func<EffectRequest, object, PolicyDecision> Check)> _policies = [];
+    private readonly List<EffectPolicy> _policies = [];
 
     public override string Name => TEffect.EffectName;
 
     public override IReadOnlyList<string> Requires { get; } = [.. TEffect.RequiredCapabilities];
 
-    public override void AddPolicy(string name, Func<EffectRequest, object, PolicyDecision> check) => _policies.Add((name, check));
+    public override void AddPolicy(EffectPolicy policy) => _policies.Add(policy);
 
     public override EffectParse Parse(JsonElement parameters, RegisteredAgent agent)
     {
@@ -129,7 +142,9 @@ internal sealed class EffectRegistration<TEffect, TResult>(Func<IServiceProvider
     public override EffectRequest Typed(EffectRequest request, object effect) => new EffectRequest<TEffect>(request, (TEffect)effect);
 
     public override IReadOnlyList<NamedCheck> Policies(EffectRequest request, object effect)
-        => [.. _policies.Select(policy => new NamedCheck(policy.Name, () => policy.Check(request, effect)))];
+        => [.. _policies
+            .Where(policy => policy.Decides(request.Definition))
+            .Select(policy => new NamedCheck(policy.Name, () => policy.Check(request, effect)))];
 
     public override object CreateHandler(IServiceProvider services) => handler(services);
 

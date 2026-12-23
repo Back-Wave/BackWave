@@ -217,6 +217,7 @@ public sealed class AgentsBuilder
         options.LimitSettings.Validate(agent.Definition.Name);
         agent.Limits = options.LimitSettings;
         agent.RunBudgets = options.RunBudgets;
+        _governance.AddScoped(agent.Definition.Name, options.Policies);
         _agents.Add((typeof(TAgent), agent));
         _services.TryAddScoped<TAgent>();
         foreach (var register in agent.Definition.Registrations)
@@ -320,6 +321,8 @@ public sealed class AgentOptions
 
     internal List<RunBudget> RunBudgets { get; } = [];
 
+    internal List<EffectPolicy> Policies { get; } = [];
+
     /// <summary>The source-generated serializer context that lists the agent's state type.</summary>
     /// <param name="context">The context.</param>
     /// <returns>These options.</returns>
@@ -363,6 +366,44 @@ public sealed class AgentOptions
             throw new ArgumentException($"The agent already has a budget of {unit}.", nameof(unit));
         }
         RunBudgets.Add(new RunBudget(unit, mode, limit));
+        return this;
+    }
+
+    /// <summary>
+    /// Adds a policy of one effect that decides it only for the runs of this agent. For a run of any other agent it
+    /// abstains: it does not run, it does not deny, and it does not cover the effect, so that run's effect is
+    /// decided by its own policies and by those of <see cref="GovernanceBuilder.Policy{TEffect}"/>, which decide for
+    /// every agent. A child run is decided by the policies of its own agent, not of the run that started it, so
+    /// this policy decides a child run only when the child is a run of this agent too. Otherwise it acts as a
+    /// policy of <see cref="GovernanceBuilder.Policy{TEffect}"/> does: it must be pure, one allowing policy with
+    /// nothing denying allows the effect for this agent, and any policy that denies or throws denies it. The effect and its handler, and the constraints of every effect, are registered in
+    /// <see cref="AgentsBuilder.UseGovernance"/>.
+    /// </summary>
+    /// <typeparam name="TEffect">
+    /// The effect it decides, registered with <see cref="GovernanceBuilder.Effect{TEffect, TResult, THandler}"/>.
+    /// <c>UseAgents</c> throws <see cref="InvalidOperationException"/> when no <see cref="AgentsBuilder.UseGovernance"/>
+    /// call registers it.
+    /// </typeparam>
+    /// <param name="name">The policy's name, as decision records show it.</param>
+    /// <param name="policy">Decides one request of a run of this agent.</param>
+    /// <returns>These options.</returns>
+    /// <exception cref="ArgumentException"><paramref name="name"/> is null, empty, or white space.</exception>
+    /// <exception cref="ArgumentNullException"><paramref name="policy"/> is null.</exception>
+    /// <example>
+    /// <code>
+    /// agents
+    ///     .Add&lt;SupportAgent&gt;(o =&gt; o
+    ///         .Json(AppJsonContext.Default)
+    ///         .Policy&lt;IssueRefund&gt;("refund-limit", r =&gt; r.Effect.Amount &lt;= 50m
+    ///             ? PolicyDecision.Allow
+    ///             : PolicyDecision.RequireApproval("a refund over 50.00 needs a person")))
+    ///     .UseGovernance(g =&gt; g.Effect&lt;IssueRefund, RefundReceipt, RefundHandler&gt;());
+    /// </code>
+    /// </example>
+    public AgentOptions Policy<TEffect>(string name, Func<EffectRequest<TEffect>, PolicyDecision> policy)
+        where TEffect : class, IEffectContract
+    {
+        Policies.Add(EffectPolicy.Of(name, policy));
         return this;
     }
 }

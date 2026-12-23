@@ -19,6 +19,12 @@ public sealed class JobContext
     /// <summary>The current Attempt number, starting at 1 for the first execution try.</summary>
     public required int Attempt { get; init; }
 
+    /// <summary>
+    /// The attempt ceiling of the node running this Attempt: an Attempt at or past it that fails dead-letters the job
+    /// instead of retrying it. Null on a context that no pump built, such as one a test builds by hand.
+    /// </summary>
+    internal int? MaxAttempts { get; init; }
+
     // Wired by the Shell from the storage layer. Injected as an abstraction so the accessor stays
     // testable and a handler never touches edges.
     /// <summary>

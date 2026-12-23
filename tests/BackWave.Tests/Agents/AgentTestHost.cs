@@ -72,6 +72,7 @@ internal sealed class AgentTestHost
                 .Add<IgnoredFlagGraph>(o => Configure<IgnoredFlagGraph>(o.Json(GraphTestJson.Default)))
                 .Add<NullStepGraph>(o => Configure<NullStepGraph>(o.Json(GraphTestJson.Default)))
                 .Add<FlakyGraph>(o => Configure<FlakyGraph>(o.Json(GraphTestJson.Default)))
+                .Add<ShiftAgent>(o => Configure<ShiftAgent>(o.Json(AgentTestJson.Default)))
                 .UseGovernance(governance ?? DefaultGovernance);
 
             void Configure<TAgent>(AgentOptions options) => agentOptions?.Invoke(typeof(TAgent), options);

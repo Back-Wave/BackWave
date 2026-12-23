@@ -36,6 +36,14 @@ internal abstract record SlotOutput
     public int SegmentStart { get; init; }
 
     /// <summary>
+    /// The version of the agent that the host which committed this output runs, so a version that has every node the
+    /// output's routes name. Null for an output that a control or a limit ended the run with (<see cref="Ended"/>), one
+    /// that held the run for a control, or one that rolled it over, and for one that a host before this field committed.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? RoutedBy { get; init; }
+
+    /// <summary>
     /// The <see cref="SegmentStart"/> of a slot whose parent committed <paramref name="parent"/>: a segment's root reads the
     /// roll-over it continues from, and every other slot keeps its parent's.
     /// </summary>

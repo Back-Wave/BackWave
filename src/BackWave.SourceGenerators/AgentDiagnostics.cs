@@ -61,4 +61,44 @@ internal static class AgentDiagnostics
         Category,
         DiagnosticSeverity.Error,
         isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor RouteCaptures = new(
+        "BW0027",
+        "A route captures nothing",
+        "The route captures '{1}'{0}. A route can read only its state. {2}.",
+        Category,
+        DiagnosticSeverity.Error,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor RouteReadsChange = new(
+        "BW0028",
+        "A route reads no source of change",
+        "The route reads {1} ({2}){0}. A rerun would route differently. {3}.",
+        Category,
+        DiagnosticSeverity.Error,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor RouteWrites = new(
+        "BW0029",
+        "A route writes nothing",
+        "The route changes state ({1}){0}. Return a new value with 'with' in a node.",
+        Category,
+        DiagnosticSeverity.Error,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor RouteBlocks = new(
+        "BW0030",
+        "A route blocks on nothing",
+        "The route blocks ({1}){0}. A route must return at once. Await the work in a node and store the result in the state.",
+        Category,
+        DiagnosticSeverity.Error,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor RouteCallsUnknown = new(
+        "BW0031",
+        "A route calls only code that the analyzer can see is pure",
+        "The route calls '{1}'{0}, which {2}. {3}.",
+        Category,
+        DiagnosticSeverity.Error,
+        isEnabledByDefault: true);
 }

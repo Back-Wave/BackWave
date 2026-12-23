@@ -40,13 +40,15 @@ public interface IAgent<TState> : IAgent;
 public delegate ValueTask<NodeResult<TState>> AgentNode<TState>(IServiceProvider services, TState state, AgentContext context);
 
 /// <summary>
-/// An agent's definition: its stable name and version, the node a run starts at, and its nodes. The source
-/// generator emits one for every <see cref="AgentAttribute"/> class as its static <c>Definition</c>, and
+/// An agent's definition: its stable name and version, the node a run starts at, its nodes, and its moves. The
+/// source generator emits one for every <see cref="AgentAttribute"/> class as its static <c>Definition</c>, and
 /// <see cref="AgentGraph{TState}.Build"/> returns one for a graph agent.
 /// </summary>
 public abstract class AgentDefinition
 {
-    private protected AgentDefinition(string name, int version, string startNode, IReadOnlyCollection<string> nodes, IReadOnlyList<string> capabilities)
+    private protected AgentDefinition(
+        string name, int version, string startNode, IReadOnlyCollection<string> nodes, IReadOnlyList<string> capabilities,
+        IReadOnlyDictionary<string, string> moved)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
         ArgumentOutOfRangeException.ThrowIfLessThan(version, 1);
@@ -54,11 +56,26 @@ public abstract class AgentDefinition
         {
             throw new ArgumentException($"Agent '{name}' has no node named '{startNode}' to start at.", nameof(startNode));
         }
+        foreach (var (from, to) in moved)
+        {
+            if (nodes.Contains(from))
+            {
+                throw new ArgumentException(
+                    $"Agent '{name}' moves '{from}' to '{to}', but '{from}' is a node of the agent. A move maps only a name the agent no longer has.",
+                    nameof(moved));
+            }
+            if (!nodes.Contains(to))
+            {
+                throw new ArgumentException(
+                    $"Agent '{name}' moves '{from}' to '{to}', which is not a node of the agent. A move maps to a node the agent has.", nameof(moved));
+            }
+        }
         Name = name;
         Version = version;
         StartNode = startNode;
         Capabilities = [.. capabilities.Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)];
         NodeNames = [.. nodes.Order(StringComparer.Ordinal)];
+        Moved = new Dictionary<string, string>(moved, StringComparer.Ordinal);
     }
 
     /// <summary>The agent's stable identity in storage.</summary>
@@ -76,6 +93,13 @@ public abstract class AgentDefinition
     /// </summary>
     public IReadOnlyList<string> Capabilities { get; }
 
+    /// <summary>
+    /// The agent's moves: each maps a node name that an earlier version had to the node that replaces it. A run
+    /// that an earlier version left at, or routed to, a moved name goes on at the node it maps to. Empty when the
+    /// agent declares no move.
+    /// </summary>
+    public IReadOnlyDictionary<string, string> Moved { get; }
+
     /// <summary>The type of the state every node takes.</summary>
     public abstract Type StateType { get; }
 
@@ -83,6 +107,12 @@ public abstract class AgentDefinition
 
     /// <summary>The DI registrations of the steps of a graph agent, which <c>UseAgents</c> adds. Empty for an agent class.</summary>
     internal IReadOnlyList<Action<IServiceCollection>> Registrations { get; init; } = [];
+
+    /// <summary>Every node name, in the order the <c>Nodes</c> dictionary enumerates its keys.</summary>
+    internal abstract IEnumerable<string> DeclaredNodeNames { get; }
+
+    /// <summary>The node that <paramref name="node"/> names in this definition: the node itself, or the node a move maps it to. Null for neither.</summary>
+    internal abstract string? Locate(string node);
 
     internal abstract RegisteredAgent Bind(JsonSerializerContext json);
 }
@@ -97,16 +127,48 @@ public sealed class AgentDefinition<TState> : AgentDefinition
     /// <param name="startNode">The name of the node a new run starts at; one of <paramref name="nodes"/>.</param>
     /// <param name="nodes">Every node, by name.</param>
     /// <param name="capabilities">The capabilities the agent declares, or null for none.</param>
+    /// <param name="moved">
+    /// The agent's moves, or null for none: each maps a node name an earlier version had to the node of
+    /// <paramref name="nodes"/> that replaces it.
+    /// </param>
+    /// <exception cref="ArgumentNullException"><paramref name="name"/> is null.</exception>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="name"/> is empty or white space, <paramref name="startNode"/> is not one of <paramref name="nodes"/>, or a
+    /// move of <paramref name="moved"/> maps a name that is one of <paramref name="nodes"/>, or maps to a name that is not one.
+    /// </exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="version"/> is less than 1.</exception>
     public AgentDefinition(
-        string name, int version, string startNode, IReadOnlyDictionary<string, AgentNode<TState>> nodes, IReadOnlyList<string>? capabilities = null)
-        : base(name, version, startNode, [.. nodes.Keys], capabilities ?? [])
+        string name, int version, string startNode, IReadOnlyDictionary<string, AgentNode<TState>> nodes, IReadOnlyList<string>? capabilities = null,
+        IReadOnlyDictionary<string, string>? moved = null)
+        : base(name, version, startNode, [.. nodes.Keys], capabilities ?? [], moved ?? new Dictionary<string, string>())
         => Nodes = nodes;
+
+    /// <summary>Creates a definition with no moves. The source generator calls this for an agent that declares no move.</summary>
+    /// <param name="name">The agent's stable identity in storage.</param>
+    /// <param name="version">The definition version, 1 or more.</param>
+    /// <param name="startNode">The name of the node a new run starts at; one of <paramref name="nodes"/>.</param>
+    /// <param name="nodes">Every node, by name.</param>
+    /// <param name="capabilities">The capabilities the agent declares, or null for none.</param>
+    /// <exception cref="ArgumentNullException"><paramref name="name"/> is null.</exception>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="name"/> is empty or white space, or <paramref name="startNode"/> is not one of <paramref name="nodes"/>.
+    /// </exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="version"/> is less than 1.</exception>
+    public AgentDefinition(
+        string name, int version, string startNode, IReadOnlyDictionary<string, AgentNode<TState>> nodes, IReadOnlyList<string>? capabilities)
+        : this(name, version, startNode, nodes, capabilities, moved: null)
+    {
+    }
 
     /// <summary>Every node, by name.</summary>
     public IReadOnlyDictionary<string, AgentNode<TState>> Nodes { get; }
 
     /// <inheritdoc/>
     public override Type StateType => typeof(TState);
+
+    internal override IEnumerable<string> DeclaredNodeNames => Nodes.Keys;
+
+    internal override string? Locate(string node) => Nodes.ContainsKey(node) ? node : Moved.GetValueOrDefault(node);
 
     internal override RegisteredAgent Bind(JsonSerializerContext json)
     {
