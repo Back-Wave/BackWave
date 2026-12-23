@@ -33,7 +33,7 @@ var workflowId = await client.Workflow("order-fulfillment")
 If a node dead-letters, its on-success dependents cancel and the whole workflow projects Failed. Failure
 dominates.
 
-## Agents (prerelease)
+## Agents
 
 **Agents** are durable, governed agent runs on the same engine. An agent is a class of nodes, and each
 node returns what comes next: another node, a wait for a signal, a delay, a governed effect, or the end.
@@ -62,7 +62,7 @@ builder.Services.UseAgents(agents => agents
         .CheckApprover((r, _) => ValueTask.FromResult(r.Approver != r.Principal))));
 ```
 
-Limits of the prerelease:
+Limits:
 
 - It runs on the **In-Memory**, **Postgres**, **SQLite**, **Oracle**, and **SQL Server** stores. The host refuses to
   start when `UseAgents` meets a store that lacks a capability. SQL Server sends no wake-up hint, so a node that a

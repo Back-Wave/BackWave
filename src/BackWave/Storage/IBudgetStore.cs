@@ -21,6 +21,10 @@ namespace BackWave.Storage;
 /// locks the budget rows it touches in ascending ordinal budget key order, and then the reservation lines.
 /// </para>
 /// </summary>
+/// <remarks>
+/// Like every Agents store interface, this interface can change in a minor release of BackWave. A custom store
+/// that implements it can need changes when you upgrade.
+/// </remarks>
 public interface IBudgetStore
 {
     /// <summary>

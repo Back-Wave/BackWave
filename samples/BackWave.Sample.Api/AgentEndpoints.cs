@@ -23,7 +23,7 @@ internal static class AgentEndpoints
             var reason = SampleAgents.OffReason(store);
             app.Map("/agents/{**path}", () => Results.Conflict(new { error = reason }))
                 .WithTags("Agents")
-                .WithSummary("Answers 409: this store does not run Agents in the prerelease.");
+                .WithSummary("Answers 409: the sample does not run Agents on this store.");
             return;
         }
 
