@@ -11,8 +11,6 @@ internal sealed class AgentTimeScale
 {
     public static readonly TimeSpan IdleGap = TimeSpan.FromSeconds(30);
 
-    // The idle tail of a run that still waits is compressed once it is longer than this, so it never stretches over
-    // most of the track, and does not jump from a wide span to a break at IdleGap.
     public static readonly TimeSpan OpenIdleGap = TimeSpan.FromSeconds(1);
 
     public const double BreakWidth = 5;
@@ -35,7 +33,6 @@ internal sealed class AgentTimeScale
 
     public IReadOnlyList<TimeBreak> Breaks { get; }
 
-    // More breaks than fit at BreakWidth share MaxBreakShare, too narrow for the dashed edges of each break to read.
     public bool Dense => Breaks is [var first, ..] && first.Width < BreakWidth;
 
     public static AgentTimeScale Of(DateTimeOffset start, DateTimeOffset end, IEnumerable<TimeSpanOf> busy, bool compress, bool openEnd = false)

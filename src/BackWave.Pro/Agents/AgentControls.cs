@@ -154,7 +154,7 @@ public sealed record AgentControlRequest
 /// <param name="Reason">Why.</param>
 /// <param name="CreatedAt">When it was applied.</param>
 /// <param name="Epoch">
-/// The control epoch its apply moved to. When the hourly cleanup of controls whose run is gone deletes the control
+/// The control epoch its apply moved to. When the hourly cleanup of controls whose run is gone deletes a new control
 /// during <see cref="AgentOperator.ApplyControlAsync(AgentControlRequest, CancellationToken)"/>, the control that call
 /// returns carries the epoch read after the apply instead, which is later when another control was applied in between.
 /// </param>

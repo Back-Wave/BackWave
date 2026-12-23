@@ -189,9 +189,10 @@ public sealed class AgentTimelineTests
         var open = chain.Node("Match", null, status);
         var now = (open.StartedAt ?? open.QueuedAt!.Value).AddSeconds(seconds);
 
-        var row = Lines(Build(Fixtures.Run(chain, AgentRunStatus.Running), chain.Slots, now)).Single(l => l.Name == "Match");
+        var run = Fixtures.Run(chain, AgentRunStatus.Running);
+        var row = Lines(Build(run, chain.Slots, now)).Single(l => l.Name == "Match");
 
-        Assert.Equal((took, took), (row.Took, AgentSlotText.Took(open, now)));
+        Assert.Equal((took, took), (row.Took, AgentSlotText.Took(open, run, now)));
     }
 
     [Fact]

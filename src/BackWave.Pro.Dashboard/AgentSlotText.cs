@@ -92,10 +92,9 @@ internal static class AgentSlotText
         return RequestedRounded(deadline - committed);
     }
 
-    // Every tab shows an open step's time with this one rule: from its start, or from its queueing before it starts,
-    // in the whole minutes of Elapsed. Pass the run's end as `until` once the run has ended.
-    public static string Took(AgentSlotView slot, DateTimeOffset until)
+    public static string Took(AgentSlotView slot, AgentRun run, DateTimeOffset now)
     {
+        var until = run.EndedAt ?? now;
         var from = slot.Kind == AgentSlotKind.Governed ? slot.QueuedAt : slot.StartedAt;
         return slot switch
         {

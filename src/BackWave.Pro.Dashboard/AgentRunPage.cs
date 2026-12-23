@@ -67,7 +67,6 @@ internal sealed record AgentRunQuery(
         Compress = get("compress") != "0",
     };
 
-    // Each tab reads only some parameters. A tab link and an action's redirect keep those and drop the rest.
     public AgentRunQuery Trim() => Tab switch
     {
         AgentRunTab.Execution => Default with { Sel = Sel, Node = Node, ITab = ITab, System = System, Segment = Segment, AllSteps = AllSteps },
