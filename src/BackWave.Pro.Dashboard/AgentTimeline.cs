@@ -454,7 +454,11 @@ internal static class AgentTimeline
             }
             parts.Add($"ended {(slot.EndedAt is { } ended ? Clock(ended) : "not yet")}");
             parts.Add($"took {AgentSlotText.Took(slot, _now)}");
-            parts.Add($"{slot.Attempts} {(slot.Attempts == 1 ? "attempt" : "attempts")}");
+            if (slot.Attempts <= 1)
+            {
+                // The row's sub text already names more than one attempt.
+                parts.Add($"{slot.Attempts} {(slot.Attempts == 1 ? "attempt" : "attempts")}");
+            }
             return string.Join(" · ", parts);
         }
 
