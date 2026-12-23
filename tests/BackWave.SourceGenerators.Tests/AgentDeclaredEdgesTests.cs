@@ -483,6 +483,26 @@ public sealed class AgentDeclaredEdgesTests
         Assert.Equal(AgentEdgeCoverage.Partial, topology.EdgeCoverage);
     }
 
+    [Theory]
+    [InlineData("null")]
+    [InlineData("default")]
+    [InlineData("default(TimeSpan?)")]
+    [InlineData("(TimeSpan?)null")]
+    public void AWaitWithANullTimeout_HasNoTimeoutEdge(string timeout)
+    {
+        var topology = Topology($$"""
+            [Agent("no-timeout")]
+            public partial class DemoAgent
+            {
+                [AgentNode(Start = true)]
+                public NodeResult<S> Wait(S state, AgentContext context) => context.Signal<Go>() is null ? Suspend.For<Go>(state, {{timeout}}) : Complete(state);
+            }
+            """);
+
+        Assert.Equal(AgentEdgeCoverage.Complete, topology.EdgeCoverage);
+        Assert.Equal([Edge("Wait", "Wait", "Go"), Edge("Wait", AgentTopology.Completed)], topology.Edges);
+    }
+
     [Fact]
     public void TheScanFollowsReturns_ConditionalsSwitchesAndTasks_SoAClassItReadsInFullIsComplete()
     {

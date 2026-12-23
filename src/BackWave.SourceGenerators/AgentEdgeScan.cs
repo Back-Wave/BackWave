@@ -222,8 +222,7 @@ internal static class AgentEdgeScan
                     return Then(Continues(Arg(args, "then", 1)), DelayLabel(Arg(args, "delay", 0) ?? Arg(args, "until", 0)));
                 case MemberAccessExpressionSyntax { Expression: IdentifierNameSyntax { Identifier.ValueText: "Suspend" }, Name: GenericNameSyntax { Identifier.ValueText: "For", TypeArgumentList.Arguments: { Count: 1 } signal } }:
                     Edge(_node, TypeName(signal[0]));
-                    if (Arg(args, "timeout", 1) is { } timeout
-                        && Strip(timeout) is not LiteralExpressionSyntax { RawKind: (int)SyntaxKind.NullLiteralExpression or (int)SyntaxKind.DefaultLiteralExpression })
+                    if (Arg(args, "timeout", 1) is { } timeout && !NoTimeout(timeout))
                     {
                         Edge(_node, Span(timeout) is { } wait ? $"after {Describe(wait)}" : "timeout");
                     }
@@ -423,6 +422,14 @@ internal static class AgentEdgeScan
             MemberAccessExpressionSyntax access => access.Name.Identifier.ValueText,
             AliasQualifiedNameSyntax alias => alias.Name.Identifier.ValueText,
             _ => null,
+        };
+
+        private static bool NoTimeout(ExpressionSyntax timeout) => Strip(timeout) switch
+        {
+            LiteralExpressionSyntax { RawKind: (int)SyntaxKind.NullLiteralExpression or (int)SyntaxKind.DefaultLiteralExpression } => true,
+            DefaultExpressionSyntax { Type: NullableTypeSyntax } => true,
+            CastExpressionSyntax { Type: NullableTypeSyntax } cast => NoTimeout(cast.Expression),
+            _ => false,
         };
 
         private static ExpressionSyntax? Strip(ExpressionSyntax? expression)

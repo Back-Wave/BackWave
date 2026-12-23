@@ -24,7 +24,14 @@ namespace BackWave.Pro.Agents;
 /// that a move maps to, a node that no fan-out names as a branch, the join of a fan-out, or a node that such a node
 /// returns. A result the generator cannot read can be a fan-out, so in a class with such a result, every node that
 /// does not run on the run and whose read results only complete or fail counts as a branch, as does each node that a
-/// <c>FanOut(...)</c> the generator cannot read names as a branch.
+/// <c>FanOut(...)</c> the generator cannot read names as a branch. A node that a hidden fan-out starts but that can
+/// also return a result that does not end, such as <c>Next</c> or <c>Suspend</c>, counts as on the run, so its chart
+/// shows its own edges and the edges of the nodes it returns. At run time such a result fails the branch.
+/// </para>
+/// <para>
+/// The edges describe runs of this version. A run that an earlier version parked before a node goes on there as a
+/// plain node, even when this version runs that node only as a branch, and the topology does not list the edges that
+/// run then takes, unless the node takes a move.
 /// </para>
 /// <para>
 /// A definition built by hand has the edges it passes to the <see cref="AgentDefinition{TState}"/> constructor,
@@ -324,13 +331,15 @@ public enum AgentEdgeCoverage
     None,
 
     /// <summary>
-    /// Some: every edge the topology lists is one a run can take, and a run can take an edge it does not list.
-    /// A graph has it when it includes an agent class, whose nodes route in code. An agent class has it when a
-    /// node builds a result the source generator does not read, such as in a helper method, in a local variable,
-    /// or from a service: the chart draws only edges a run can take, and some edges the class can take are missing.
+    /// Some: a run can take an edge the topology does not list. A graph has it when it includes an agent class, whose
+    /// nodes route in code, and each edge it lists is one a run can take. An agent class has it when a node builds a
+    /// result the source generator does not read, such as in a helper method, in a local variable, or from a service.
+    /// Each edge it lists is one the class's code returns, so some edges are missing. An edge from a node that a
+    /// fan-out the generator cannot see starts, and that also returns a result that does not end, can be one no run
+    /// takes, since that result fails the branch.
     /// </summary>
     Partial,
 
-    /// <summary>All: a run takes only the edges the topology lists.</summary>
+    /// <summary>All: a run that starts on this version takes only the edges the topology lists.</summary>
     Complete,
 }
