@@ -121,13 +121,13 @@ public sealed class AgentOperator
     /// this process stops after the lift; a run that paused while the lift committed resumes itself. A lifted
     /// scope cancel stops refusing new starts, and runs it cancelled stay cancelled. A long run rolls over into a
     /// new segment after <see cref="AgentLimits.NodesPerSegment"/> node executions (<see cref="AgentRun.Segments"/>).
-    /// The sweep of a cancel that is not of an execution marks each segment of a run it reaches, and a mark holds
-    /// only its own segment. After the lift, the sweep marks no new segment. A run whose current segment it marked
-    /// before the lift ends cancelled, also when a sweep attempt fails and its retry runs after the lift. A run that
-    /// rolled over after the sweep read its segments, and before the sweep marked the one it left, is not held by that
-    /// mark. It ends cancelled only when one of its node starts reads the cancel, which a node start in another
-    /// process can still do up to 5 seconds after the lift, or when a sweep attempt that runs before the lift marks
-    /// its new segment. Otherwise it goes on to its own end. A run that started while the cancel committed marks
+    /// The sweep of a cancel marks each segment of each run it reaches (for an execution cancel, each child run its
+    /// slots started), and a mark holds only its own segment. After the lift, the sweep marks no new segment. A run
+    /// whose current segment it marked before the lift ends cancelled, also when a sweep attempt fails and its retry
+    /// runs after the lift. A run that rolled over after the sweep read its segments, and before the sweep marked the
+    /// one it left, is not held by that mark. It ends cancelled only when one of its node starts reads the cancel,
+    /// which a node start can still do up to 5 seconds after the lift, or when a pass of the sweep, or a retry of
+    /// one, marks its new segment before the lift commits. Otherwise it goes on to its own end. A run that started while the cancel committed marks
     /// itself cancelled through its start when its start's check runs before the lift. If the starting process stops
     /// or fails after that mark and before it cancels the run's due slot, and the lift commits before that slot
     /// starts and before a pass of the cancel's sweep cancels it, that slot's node can run once. If the run goes on, its next step is refused
