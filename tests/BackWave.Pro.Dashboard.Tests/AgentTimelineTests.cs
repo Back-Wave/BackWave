@@ -224,4 +224,15 @@ public sealed class AgentTimelineTests
         Assert.True(view.Scale.Start > scenario.Run.StartedAt);
         AssertInRange(view);
     }
+
+    [Fact]
+    public void TheAxisNamesABreak_OnlyWhenItSitsFarEnoughFromTheLastNamedOne()
+    {
+        var at = Fixtures.T0;
+        TimeBreak Gap(double x) => new(at, at.AddMinutes(1), x, 2);
+
+        var named = AgentTimeline.Named([Gap(0), Gap(3), Gap(9), Gap(10), Gap(40)]);
+
+        Assert.Equal([0d, 9, 40], named.Select(b => b.X));
+    }
 }

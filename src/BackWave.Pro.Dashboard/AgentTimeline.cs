@@ -91,6 +91,10 @@ internal abstract record TimelineRow
 
 internal sealed record TimelineView(AgentTimeScale Scale, TimelineRow.Line Root, IReadOnlyList<TimelineRow> Rows)
 {
+    // The breaks whose duration the axis names: a break too close to the last named one stays unnamed, so the
+    // labels never overlap.
+    public IReadOnlyList<TimeBreak> Named { get; init; } = [];
+
     public string? Purged { get; init; }
 
     public bool HistoryOff { get; init; }
@@ -102,6 +106,22 @@ internal sealed record TimelineView(AgentTimeScale Scale, TimelineRow.Line Root,
 
 internal static class AgentTimeline
 {
+    public const double MinLabelGap = 8;
+
+    public static IReadOnlyList<TimeBreak> Named(IReadOnlyList<TimeBreak> breaks)
+    {
+        var named = new List<TimeBreak>();
+        foreach (var gap in breaks)
+        {
+            if (named is [.., var last] && gap.X + gap.Width / 2 - (last.X + last.Width / 2) < MinLabelGap)
+            {
+                continue;
+            }
+            named.Add(gap);
+        }
+        return named;
+    }
+
     public static TimelineView Build(
         AgentRun run, IReadOnlyList<AgentSlotView> slots, IReadOnlyList<StepEntry> entries, IReadOnlyDictionary<Guid, IReadOnlyList<AttemptRow>> attempts,
         AgentControlMatch? hold, DateTimeOffset now, bool compress, bool showSystem)
@@ -186,7 +206,7 @@ internal static class AgentTimeline
                 Marks = [new TimelineMark(MarkKind.Span, 0, 100, "", Open: !_ended)],
                 Title = $"{_run.Agent} · run {_run.RunId:D} · started {Clock(_run.StartedAt)} · ended {(_run.EndedAt is { } closed ? Clock(closed) : "not yet")}",
             };
-            return new TimelineView(scale, root, rows) { Purged = Purged() };
+            return new TimelineView(scale, root, rows) { Purged = Purged(), Named = Named(scale.Breaks) };
         }
 
         private static TimelineMark Place(AgentTimeScale scale, TimeMark mark)

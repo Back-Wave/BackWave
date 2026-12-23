@@ -29,12 +29,9 @@
                 <span class="ag-tl-track ag-tl-axis">
                     <span class="annotation ag-tl-axis__l">@Clock(Timeline.Scale.Start)</span>
                     <span class="annotation ag-tl-axis__r">@Clock(Timeline.Scale.End)</span>
-                    @if (Timeline.Scale.Breaks.Count <= MaxBreakLabels)
+                    @foreach (var gap in Timeline.Named)
                     {
-                        @foreach (var gap in Timeline.Scale.Breaks)
-                        {
-                            <span class="ag-tl-axis__gap" style="left:@P(gap.X + gap.Width / 2)" title="@Duration(gap.To - gap.From) idle, compressed">@Duration(gap.To - gap.From)</span>
-                        }
+                        <span class="ag-tl-axis__gap" style="left:@P(gap.X + gap.Width / 2)" title="@Duration(gap.To - gap.From) idle, compressed">@Duration(gap.To - gap.From)</span>
                     }
                 </span>
             </div>
@@ -75,9 +72,6 @@
 </div>
 
 @code {
-    // Above this many breaks, the axis labels of the compressed gaps would collide, so only their titles name them.
-    private const int MaxBreakLabels = 12;
-
     /// <summary>The run page model. Not consumer API.</summary>
     [Parameter, EditorRequired] public object Model { get; set; } = null!;
 
