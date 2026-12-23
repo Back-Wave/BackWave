@@ -447,8 +447,10 @@ public sealed class AgentGraphRepeatTests
             refused.Problems);
     }
 
-    [Fact]
-    public async Task AnUntilThatThrows_FailsTheRunAtOnce_WithoutARetry()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AnUntilThatThrows_FailsTheRunAtOnce_WithoutARetry(bool runsRoutesTwice)
     {
         var definition = (AgentDefinition<InquiryState>)AgentGraph<InquiryState>
             .Create("throwing-until")
@@ -460,7 +462,7 @@ public sealed class AgentGraphRepeatTests
             register(services);
         }
         using var provider = services.BuildServiceProvider();
-        var context = new AgentContext(Guid.NewGuid(), Guid.NewGuid(), 1, "search", CancellationToken.None) { Json = RepeatTestJson.Default.Options };
+        var context = new AgentContext(Guid.NewGuid(), Guid.NewGuid(), 1, "search", CancellationToken.None) { Json = RepeatTestJson.Default.Options, RunsRoutesTwice = runsRoutesTwice };
 
         var failed = Assert.IsType<NodeResult<InquiryState>.Fail>(await definition.Nodes["search"](provider, Inquiry(99), context));
 

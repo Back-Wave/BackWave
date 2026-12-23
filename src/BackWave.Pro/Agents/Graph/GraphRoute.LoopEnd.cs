@@ -23,6 +23,6 @@ internal abstract partial record GraphRoute<TState>
 
         public override string? NonPositionTarget => Loop.Every is { } every ? $"the Every({every}) of {Loop.Construct}" : Exit.NonPositionTarget;
 
-        public override string Subject(string position) => $"The end of loop '{Loop.Id}' after position '{position}'";
+        public override string Subject(string at) => $"The end of loop '{Loop.Id}' after {at}";
     }
 }

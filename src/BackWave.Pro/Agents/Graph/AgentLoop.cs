@@ -45,7 +45,8 @@ public sealed class AgentLoop<TState> : AgentChain<TState, AgentLoop<TState>>
     /// <param name="condition">
     /// A pure function of the state: it reads only the state it is given and returns the same answer for the same
     /// state. It reads a fresh copy of the state the run commits, like a branch condition, and a condition that
-    /// throws fails the run at once.
+    /// throws fails the run at once. Under <c>BackWaveHarness</c>, each time it runs, it runs twice, over two fresh
+    /// copies, and two different answers fail the run.
     /// </param>
     /// <param name="label">
     /// The exit's name in the graph's edges. The compiler fills it with the text of

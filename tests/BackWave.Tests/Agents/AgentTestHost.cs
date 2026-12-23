@@ -121,6 +121,8 @@ internal sealed class AgentTestHost
                 .Add<FragmentCountingFoldGraph>(o => Configure<FragmentCountingFoldGraph>(o.Json(GraphDurableTestJson.Default)))
                 .Add<CountingBeforeParallelGraph>(o => Configure<CountingBeforeParallelGraph>(o.Json(ParallelTestJson.Default)))
                 .Add<CountingAfterParallelGraph>(o => Configure<CountingAfterParallelGraph>(o.Json(ParallelTestJson.Default)))
+                .Add<CountingUntilGraph>(o => Configure<CountingUntilGraph>(o.Json(Repeating.RepeatTestJson.Default)))
+                .Add<TallyingUntilGraph>(o => Configure<TallyingUntilGraph>(o.Json(Repeating.RepeatTestJson.Default)))
                 .Add<ShiftAgent>(o => Configure<ShiftAgent>(o.Json(AgentTestJson.Default)))
                 .Add<Repeating.ResearchLoopGraph>(o => Configure<Repeating.ResearchLoopGraph>(o.Json(Repeating.RepeatTestJson.Default)))
                 .Add<Repeating.ShipmentWatchGraph>(o => Configure<Repeating.ShipmentWatchGraph>(o.Json(Repeating.RepeatTestJson.Default)))
