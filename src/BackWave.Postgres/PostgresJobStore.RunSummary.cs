@@ -174,8 +174,8 @@ public sealed partial class PostgresJobStore : IAgentRunSummaryStore
         await command.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    // The rows are locked in run id order before the update, so two statements that share rows wait for each other
-    // instead of each holding a row the other waits for. An update alone locks them in the order its plan
+    // The rows are locked in run id order before the update, so two writes or marks that share rows wait for each
+    // other instead of each holding a row the other waits for. An update alone locks them in the order its plan
     // meets them, which differs between plans.
     private static string LockedInRunIdOrder(string ids, string filter = "")
         => $"locked AS MATERIALIZED (SELECT run_id FROM backwave.agent_runs WHERE run_id = ANY({ids}){filter} ORDER BY run_id FOR UPDATE)";

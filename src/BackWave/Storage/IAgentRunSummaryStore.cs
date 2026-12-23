@@ -421,8 +421,8 @@ public sealed record DirtyRunSummary(Guid RunId, string Agent, long Version, Gui
 /// <see cref="DateTimeOffset.MaxValue"/>, the due time of a wait with no deadline.
 /// </param>
 /// <param name="WalkFrom">
-/// The slot of the run that the next refresh starts its read from, or null for a refresh that reads every member of
-/// the run. The store keeps the id as given and does not check it.
+/// The slot of the run that the next refresh starts its read from, or null when the next refresh is to read every
+/// member of the run. The store keeps the id as given and does not check it.
 /// </param>
 public sealed record RunSummaryWrite(RunSummaryValues Summary, long Version, DateTimeOffset? DueAt, Guid? WalkFrom);
 

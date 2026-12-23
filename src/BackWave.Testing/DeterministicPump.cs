@@ -339,6 +339,15 @@ internal sealed class DeterministicPump(
                 }
                 finally
                 {
+                    // An apply that throws may still have committed, so each row calls its callback, as the Worker
+                    // Group does.
+                    if (answers is null)
+                    {
+                        foreach (var hook in hooks)
+                        {
+                            CallIgnoringExceptions(hook);
+                        }
+                    }
                     // Settle each held-open process span from the store's answer: a Failure lands
                     // retry-scheduled or dead-lettered as the Driver computed its next-due time, unless a
                     // pending cancel ended it Cancelled, then the span stops. A row the store's fence refused

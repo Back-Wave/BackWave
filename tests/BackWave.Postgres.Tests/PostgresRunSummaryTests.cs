@@ -249,8 +249,10 @@ public sealed class PostgresRunSummaryTests(ITestOutputHelper output)
         Assert.Equal([held, free], (await store.ClaimDirtyRunSummariesAsync(everyDirtyRow, T0.AddMinutes(2))).Select(row => row.RunId));
     }
 
-    [Fact]
-    public async Task AMark_LocksItsRowsInRunIdOrder()
+    [Theory]
+    [InlineData("mark")]
+    [InlineData("write")]
+    public async Task AMarkAndAWriteOfSeveralRuns_LockTheirRowsInRunIdOrder(string call)
     {
         await using var store = await PostgresTestDatabase.CreateFreshStoreAsync();
         await using var dataSource = NpgsqlDataSource.Create(PostgresTestDatabase.ConnectionString);
@@ -267,13 +269,15 @@ public sealed class PostgresRunSummaryTests(ITestOutputHelper output)
             await hold.ExecuteNonQueryAsync();
         }
 
-        var mark = store.MarkRunsDirtyAsync(ids).AsTask();
+        var locking = call == "mark"
+            ? store.MarkRunsDirtyAsync(ids).AsTask()
+            : store.WriteRunSummariesAsync([.. ids.Select(id => new RunSummaryWrite(Summary(id), 1, null, null))], T0).AsTask();
         var waiting = Stopwatch.StartNew();
         while (await ScalarAsync<long>(
             dataSource, "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%agent_runs%' AND pid <> pg_backend_pid()") == 0)
         {
-            Assert.True(waiting.Elapsed < TimeSpan.FromSeconds(10), "The mark did not wait for the held row.");
-            Assert.False(mark.IsCompleted, "The mark did not wait for the held row.");
+            Assert.True(waiting.Elapsed < TimeSpan.FromSeconds(10), $"The {call} did not wait for the held row.");
+            Assert.False(locking.IsCompleted, $"The {call} did not wait for the held row.");
             await Task.Delay(10);
         }
         await using var free = dataSource.CreateCommand("SELECT count(*) FROM (SELECT 1 FROM backwave.agent_runs WHERE run_id = ANY(@ids) FOR UPDATE SKIP LOCKED) AS f");
@@ -281,15 +285,16 @@ public sealed class PostgresRunSummaryTests(ITestOutputHelper output)
 
         Assert.Equal(ids.Length - 1, (long)(await free.ExecuteScalarAsync())!);
         await holder.RollbackAsync();
-        await mark.WaitAsync(TimeSpan.FromSeconds(10));
+        await locking.WaitAsync(TimeSpan.FromSeconds(10));
     }
 
     private static Task<WorkflowEnqueueResult> StartAsync(PostgresJobStore store, Guid runId, NpgsqlTransaction? transaction)
         => store.StartRunAsync(
             new WorkflowDefinition { WorkflowId = runId, Members = [new NewJob(Guid.NewGuid(), "root", "{}"u8.ToArray(), "default", T0)] },
             T0, new byte[StateBlobAddress.Length], "state"u8.ToArray(), [new(RunAttribute.RunKey, runId.ToString("D"))],
-            summary: new RunSummaryValues { RunId = runId, Segment = runId, Agent = "triage", Version = 1, Status = 0, StartedAt = T0 },
-            transaction: transaction).AsTask();
+            summary: Summary(runId), transaction: transaction).AsTask();
+
+    private static RunSummaryValues Summary(Guid runId) => new() { RunId = runId, Segment = runId, Agent = "triage", Version = 1, Status = 0, StartedAt = T0 };
 
     // A tenant holds 20 runs; at 200, a hundredth of this table, the planner lists them by reading the whole table into
     // a hash join instead, which at this size costs less.

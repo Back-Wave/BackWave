@@ -8,7 +8,7 @@ public abstract partial class ConformanceSuite
     {
         RunId = runId,
         Segment = Guid.NewGuid(),
-        Agent = "triage",
+        Agent = $"triage-{position}",
         Version = 10 + position,
         Principal = $"principal-{position}",
         Subject = $"subject-{position}",
@@ -71,11 +71,12 @@ public abstract partial class ConformanceSuite
     /// <summary>
     /// Certifies that a write of several runs decides each write on its own version and answers in the order of the
     /// writes: one call holds a write at the version its row was read at, a write at a version before a later mark,
-    /// and a write for a run with no row. Each write has a version of its own and summary values that differ from the
-    /// other writes' in every value but the agent. The same three writes go in three orders, and each call returns true
-    /// for the first write and false for the other two, in the order it was given them. Only the first write's row
-    /// changes, to that write's values: the other row keeps its values, refresh time, versions, and walk start, and the
-    /// run with no row gets none. An empty call returns an empty list and changes no row.
+    /// and a write for a run with no row. Each write has a version, a walk start, and summary values of its own, and
+    /// only the first has no due time. The same three writes go in three orders, and each call returns true for the
+    /// first write and false for the other two, in the order it was given them. Only the first write's row changes, to
+    /// that write's values: it never goes stale, and after a mark a claim returns it with that write's walk start. The
+    /// other row keeps its values, refresh time, versions, and walk start, and the run with no row gets none. An empty
+    /// call returns an empty list and changes no row.
     /// </summary>
     [Fact]
     public async Task Clause_5_22_RunSummary_AWriteOfSeveralRuns_DecidesEachWriteOnItsOwn_InTheOrderOfTheWrites()
@@ -94,9 +95,9 @@ public abstract partial class ConformanceSuite
         Assert.True(await WriteOneSummaryAsync(summaries, staleValues, 2, DueBeforeEveryWrite, T0, staleWalk));
         RunSummaryWrite[] writes =
         [
-            new(BatchValues(accepted, 0, endedAt: T0.AddSeconds(20)), 3, DueAt: null, Guid.NewGuid()),
+            new(BatchValues(accepted, 0, endedAt: null), 3, DueAt: null, Guid.NewGuid()),
             new(BatchValues(stale, 1, endedAt: T0.AddSeconds(21)), 1, DueBeforeEveryWrite, Guid.NewGuid()),
-            new(BatchValues(unknown, 2, endedAt: null), 2, DueBeforeEveryWrite, Guid.NewGuid()),
+            new(BatchValues(unknown, 2, endedAt: T0.AddSeconds(22)), 2, DueBeforeEveryWrite, Guid.NewGuid()),
         ];
 
         for (var turn = 0; turn < writes.Length; turn++)
@@ -111,6 +112,8 @@ public abstract partial class ConformanceSuite
         Assert.Equal((staleValues, T0), (rows[stale].Summary, rows[stale].RefreshedAt));
         Assert.Empty(await ClaimDirtyRowsAsync(store, summaries, T0.AddMinutes(4)));
         Assert.Equal([new DirtyRunSummary(stale, "triage", 2, staleWalk)], await ClaimStaleRowsAsync(summaries, T0.AddMinutes(4), T0.AddMinutes(5)));
+        await summaries.MarkRunsDirtyAsync([accepted]);
+        Assert.Equal([new DirtyRunSummary(accepted, "triage-0", 4, writes[0].WalkFrom)], await ClaimDirtyRowsAsync(store, summaries, T0.AddMinutes(5)));
 
         var before = await AllRunSummariesAsync(store, summaries);
         IReadOnlyList<bool>? empty = null;
@@ -123,7 +126,7 @@ public abstract partial class ConformanceSuite
     /// <summary>
     /// Certifies that a write that takes several runs at once stores each write on its own row. One call holds three
     /// writes the store accepts, each at a version of its own, with its own due time and walk start, and with summary
-    /// values that differ from the other writes' in every value but the agent: one with no due time, one with a due
+    /// values that differ from the other writes' in every value: one with no due time, one with a due
     /// time, and one at a version below a later mark, which leaves its row dirty. Each row then holds its own write's
     /// values and refresh time. A claim of dirty rows returns only the row the write left dirty, at its dirty version
     /// and with that write's walk start. A claim of stale rows returns only the row written with a due time, with that
@@ -158,10 +161,10 @@ public abstract partial class ConformanceSuite
         Assert.Equal(
             writes.Select(write => (write.Summary, T0.AddMinutes(1))),
             writes.Select(write => (rows[write.Summary.RunId].Summary, rows[write.Summary.RunId].RefreshedAt)));
-        Assert.Equal([new DirtyRunSummary(leftDirty, "triage", 4, writes[2].WalkFrom)], await ClaimDirtyRowsAsync(store, summaries, T0.AddMinutes(2)));
-        Assert.Equal([new DirtyRunSummary(dueTime, "triage", 1, writes[1].WalkFrom)], await ClaimStaleRowsAsync(summaries, T0.AddMinutes(3), T0.AddMinutes(3)));
+        Assert.Equal([new DirtyRunSummary(leftDirty, "triage-2", 4, writes[2].WalkFrom)], await ClaimDirtyRowsAsync(store, summaries, T0.AddMinutes(2)));
+        Assert.Equal([new DirtyRunSummary(dueTime, "triage-1", 1, writes[1].WalkFrom)], await ClaimStaleRowsAsync(summaries, T0.AddMinutes(3), T0.AddMinutes(3)));
         await summaries.MarkRunsDirtyAsync([noDueTime]);
-        Assert.Contains(new DirtyRunSummary(noDueTime, "triage", 3, writes[0].WalkFrom), await ClaimDirtyRowsAsync(store, summaries, T0.AddMinutes(4)));
+        Assert.Contains(new DirtyRunSummary(noDueTime, "triage-0", 3, writes[0].WalkFrom), await ClaimDirtyRowsAsync(store, summaries, T0.AddMinutes(4)));
     }
 
     /// <summary>

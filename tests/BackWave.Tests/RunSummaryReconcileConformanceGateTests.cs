@@ -31,6 +31,7 @@ public sealed class RunSummaryReconcileConformanceGateTests
         MarksNoRow,
         MarksARowRefreshedAfterItsMemberEnded,
         MarksARowWithAnEndTime,
+        MarksByTheRunsFirstWorkflow,
         IgnoresTheCutoff,
     }
 
@@ -61,6 +62,7 @@ public sealed class RunSummaryReconcileConformanceGateTests
         { Fault.MarksNoRow, "changed run" },
         { Fault.MarksARowRefreshedAfterItsMemberEnded, "changed run" },
         { Fault.MarksARowWithAnEndTime, "changed run" },
+        { Fault.MarksByTheRunsFirstWorkflow, "changed run" },
         { Fault.MarksEveryRowAgain, "changed run" },
         { Fault.IgnoresTheLimit, "changed run" },
         { Fault.IgnoresTheCutoff, "changed run" },
@@ -202,8 +204,13 @@ public sealed class RunSummaryReconcileConformanceGateTests
                     }
                     break;
                 case Fault.MarksNoRow:
-                    _unmarked.UnionWith(await RowsWithAMemberEndedAfterAsync(before.Values, endedBefore, cancellationToken));
+                    _unmarked.UnionWith(await RowsWithAMemberEndedAfterAsync(before.Values, row => row.Summary.Segment, endedBefore, cancellationToken));
                     return result with { Marked = 0 };
+                case Fault.MarksByTheRunsFirstWorkflow:
+                    var onlyInALaterSegment = (await RowsWithAMemberEndedAfterAsync(before.Values, row => row.Summary.Segment, endedBefore, cancellationToken))
+                        .Except(await RowsWithAMemberEndedAfterAsync(before.Values, row => row.Summary.RunId, endedBefore, cancellationToken)).ToList();
+                    _unmarked.UnionWith(onlyInALaterSegment);
+                    return result with { Marked = result.Marked - onlyInALaterSegment.Count };
                 case Fault.MarksARowRefreshedAfterItsMemberEnded:
                 case Fault.MarksARowWithAnEndTime:
                     var extra = new List<Guid>();
@@ -228,12 +235,12 @@ public sealed class RunSummaryReconcileConformanceGateTests
         }
 
         private async ValueTask<List<Guid>> RowsWithAMemberEndedAfterAsync(
-            IEnumerable<RunSummaryRow> rows, DateTimeOffset endedBefore, CancellationToken cancellationToken)
+            IEnumerable<RunSummaryRow> rows, Func<RunSummaryRow, Guid> workflowOf, DateTimeOffset endedBefore, CancellationToken cancellationToken)
         {
             var found = new List<Guid>();
             foreach (var row in rows.Where(row => row.Summary.EndedAt is null))
             {
-                var members = (await memory.GetWorkflowAsync(row.Summary.Segment, cancellationToken))?.Members ?? [];
+                var members = (await memory.GetWorkflowAsync(workflowOf(row), cancellationToken))?.Members ?? [];
                 if (members.Any(member => member.TerminalAt > row.RefreshedAt && member.TerminalAt < endedBefore))
                 {
                     found.Add(row.Summary.RunId);

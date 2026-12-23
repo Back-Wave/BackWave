@@ -75,7 +75,7 @@ public sealed partial class SqliteJobStore
         }
         catch
         {
-            await RollBackIgnoringItsOwnFaultAsync(callerTransaction, Savepoint).ConfigureAwait(false);
+            await RollBackToAsync(callerTransaction, Savepoint).ConfigureAwait(false);
             throw;
         }
         if (!written.Wrote)
@@ -88,15 +88,18 @@ public sealed partial class SqliteJobStore
 
     private static bool EngineEndedTheTransaction(SqliteConnection connection) => raw.sqlite3_get_autocommit(connection.Handle) != 0;
 
-    private static async ValueTask RollBackIgnoringItsOwnFaultAsync(SqliteTransaction transaction, string savepoint)
+    // A ROLLBACK TO that fails leaves the transaction open with the writes made after the savepoint, so the whole
+    // transaction is rolled back, as Postgres aborts one, and a commit cannot keep half a write.
+    private static async ValueTask RollBackToAsync(SqliteTransaction transaction, string savepoint)
     {
         try
         {
             await transaction.RollbackAsync(savepoint, CancellationToken.None).ConfigureAwait(false);
             await transaction.ReleaseAsync(savepoint, CancellationToken.None).ConfigureAwait(false);
         }
-        catch (Exception)
+        catch (SqliteException)
         {
+            await transaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
         }
     }
 

@@ -167,6 +167,11 @@ internal sealed class AgentRunSummaryRefresher(IJobStore store, AgentCatalog cat
                 try
                 {
                     walk.Seed ??= JsonSerializer.Deserialize(AgentSlot.RawSeed(startSlot.Job.Payload), AgentJson.Default.AgentSeed)!;
+                    if (walk.Seed.RunId != walk.Row.RunId)
+                    {
+                        walk.Outcome = WalkOutcome.NeedsFullRead;
+                        continue;
+                    }
                     Walk(walk, walk.Seed, walk.ById, start, active, readAt);
                 }
                 catch (Exception exception)

@@ -522,10 +522,11 @@ public sealed class AgentRunListTests
             while (true)
             {
                 var row = Assert.Single((await monitor.ListRunsAsync()).Runs, listed => listed.RunId == runId);
-                if (shows(row) || TimeProvider.System.GetUtcNow() > deadline)
+                if (shows(row))
                 {
                     return row;
                 }
+                Assert.True(TimeProvider.System.GetUtcNow() <= deadline, $"After 20 s the list still showed {row}.");
                 await Task.Delay(TimeSpan.FromMilliseconds(50));
             }
         }
@@ -1056,6 +1057,35 @@ public sealed class AgentRunListTests
         Assert.DoesNotContain(capture.Records, record => record.EventId == 3116);
         Assert.Equal(1, purging.ReadRunMembersCalls);
         Assert.Equal((await host.Agents.GetRunAsync(runId))!.Status, (await RowAsync(host, runId)).Status);
+    }
+
+    [Fact]
+    public async Task ARowWhoseWalkStartIsASlotOfAnotherRun_IsReadInFull_AndLeavesTheOtherRunsRowAsItWas()
+    {
+        var host = new AgentTestHost(gates: AllowAll);
+        var (other, run) = (await host.Agents.StartAsync<RouteAgent, RouteState>(new RouteState("start")),
+            await host.Agents.StartAsync<RouteAgent, RouteState>(new RouteState("start")));
+        await host.DrainAsync();
+        await host.RefreshAsync();
+        var store = host.Harness.Store;
+        await store.MarkRunsDirtyAsync([run]);
+        var claimed = Assert.Single(store.PeekDirtyRunSummaries(
+            new() { RefreshedBefore = DateTimeOffset.MaxValue, StaleBefore = DateTimeOffset.MinValue, Limit = 10 }));
+        var otherSlot = (await host.SlotsAsync(other))[0].JobId;
+        var rows = await store.ListRunSummariesAsync(new() { Filter = new(), Limit = 10 });
+        var row = rows.Single(listed => listed.Summary.RunId == run).Summary;
+        Assert.Equal([true], await store.WriteRunSummariesAsync([new RunSummaryWrite(row, claimed.Version, null, otherSlot)], host.Harness.Now));
+        await store.MarkRunsDirtyAsync([run]);
+        await host.Harness.AdvanceAsync(AgentTestHost.RefreshGap);
+        var counting = new AgentHoldTests.HookedHoldStore(store);
+
+        await host.RefresherOver(counting).PassAsync(CancellationToken.None);
+
+        Assert.Empty(DirtyRuns(host));
+        Assert.Equal(1, counting.ReadRunMembersCalls);
+        var after = await store.ListRunSummariesAsync(new() { Filter = new(), Limit = 10 });
+        Assert.Equal(rows.Single(listed => listed.Summary.RunId == other), after.Single(listed => listed.Summary.RunId == other));
+        Assert.Equal(row, after.Single(listed => listed.Summary.RunId == run).Summary);
     }
 
     private static async Task<List<Guid>> FiveRefreshedRunsMarkedDirtyAsync(AgentTestHost host, bool refreshed = true)

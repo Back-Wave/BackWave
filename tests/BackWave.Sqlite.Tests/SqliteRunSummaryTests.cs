@@ -46,7 +46,7 @@ public sealed class SqliteRunSummaryTests
     }
 
     [Fact]
-    public async Task ARunStartInTheCallersTransaction_WhoseRollbackFailsToo_ThrowsTheFaultThatEndedTheStart()
+    public async Task ARunStartInTheCallersTransaction_WhoseRollbackFailsToo_ThrowsTheFaultThatEndedTheStart_AndRollsBackTheTransaction()
     {
         await using var temp = TempSqliteStore.Create();
         await SqliteMigrator.MigrateAsync($"Data Source={temp.Path}");
@@ -62,9 +62,13 @@ public sealed class SqliteRunSummaryTests
         raw.sqlite3_set_authorizer(connection.Handle, refuseRollbackTo, null);
         await using var transaction = connection.BeginTransaction();
 
-        var fault = await Assert.ThrowsAsync<SqliteException>(async () => await StartAsync(temp.Store, Guid.NewGuid(), transaction));
+        var runId = Guid.NewGuid();
+        var fault = await Assert.ThrowsAsync<SqliteException>(async () => await StartAsync(temp.Store, runId, transaction));
 
         Assert.Contains("planted", fault.Message, StringComparison.Ordinal);
+        Assert.Throws<InvalidOperationException>(transaction.Commit);
+        Assert.Null(await temp.Store.GetWorkflowAsync(runId));
+        Assert.Empty(await temp.Store.GetRunAttributesAsync(runId));
     }
 
     private static Task<WorkflowEnqueueResult> StartAsync(SqliteJobStore store, Guid runId, SqliteTransaction transaction)

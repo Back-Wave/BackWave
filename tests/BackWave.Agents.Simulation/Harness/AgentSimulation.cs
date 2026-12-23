@@ -816,6 +816,18 @@ internal sealed class AgentSimulation : IDisposable
             finally
             {
                 handler.Done = true;
+                // The nodes share one Agents catalog and its marks. A killed process loses its marks, so the
+                // callback of a process that died before its outcome write returned marks nothing.
+                if (context.OnOutcomeApplied is { } applied)
+                {
+                    context.OnOutcomeApplied = () =>
+                    {
+                        if (process.Status != ProcessStatus.Dead)
+                        {
+                            applied();
+                        }
+                    };
+                }
             }
         },
     };

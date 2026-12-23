@@ -134,6 +134,23 @@ public sealed class OutcomeAppliedHookTests
     }
 
     [Fact]
+    public async Task AnOutcomeWriteThatCommitsAndThenThrows_StillCallsItsCallback()
+    {
+        var store = new FaultableStore(new InMemoryJobStore()) { CommitNextOutcomesThenThrow = true };
+        var log = new OutcomeHookLog();
+        await using var app = await StartAsync(store, log);
+        var client = app.Services.GetRequiredService<BackWaveClient>();
+
+        var committed = await client.EnqueueAsync(new OutputJob("committed"), dueTime: DateTimeOffset.UtcNow);
+        await log.WaitForAsync("committed");
+        await app.StopAsync();
+
+        Assert.False(store.CommitNextOutcomesThenThrow);
+        Assert.Equal([("committed", 1)], log.Calls);
+        Assert.Equal(JobState.Succeeded, (await store.GetJobAsync(committed))!.State);
+    }
+
+    [Fact]
     public async Task ARowAppliedBeforeTheStoreRejectedItsBatch_CallsItsCallbackAfterTheReApply()
     {
         // A store that applies rows one at a time settles the rows ahead of an over-cap Job Output before it

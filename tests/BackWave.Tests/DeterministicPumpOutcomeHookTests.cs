@@ -61,7 +61,7 @@ public sealed class DeterministicPumpOutcomeHookTests
         _client = new BackWaveClient(_store, _registry);
     }
 
-    private DeterministicPump Pump(string workerId) => new(
+    private DeterministicPump Pump(string workerId, IJobStore? store = null) => new(
         new NodeDriver(new NodeOptions
         {
             WorkerId = workerId,
@@ -69,7 +69,7 @@ public sealed class DeterministicPumpOutcomeHookTests
             LeaseDuration = Lease,
             RetryPolicy = new RetryPolicy { MaxAttempts = 5, Backoff = _ => TimeSpan.Zero },
         }),
-        _store, _registry, _services);
+        store ?? _store, _registry, _services);
 
     // With no SynchronizationContext a released gate ends its handler inline, so the next pump call sees the
     // execution complete.
@@ -102,6 +102,29 @@ public sealed class DeterministicPumpOutcomeHookTests
         Assert.Equal(JobState.Succeeded, (await _store.GetJobAsync(throwing))!.State);
         Assert.Equal(JobState.Succeeded, (await _store.GetJobAsync(applied))!.State);
     });
+
+    [Fact]
+    public Task AnOutcomeWriteThatCommitsAndThenThrows_StillCallsItsCallback() => WithoutSynchronizationContext(async () =>
+    {
+        var pump = Pump("node-a", new CommitsThenThrows(_store));
+        _gates.For(1).SetResult();
+        var job = await _client.EnqueueAsync(new HookedImport("committed"), dueTime: T0);
+
+        await Assert.ThrowsAsync<TimeoutException>(async () => await pump.PumpAsync(T0));
+
+        Assert.Equal([("committed", 1)], _applied.Calls);
+        Assert.Equal(JobState.Succeeded, (await _store.GetJobAsync(job))!.State);
+    });
+
+    private sealed class CommitsThenThrows(IJobStore inner) : DelegatingJobStore(inner), IJobStore
+    {
+        public new async ValueTask<IReadOnlyList<OutcomeReportResult>> ReportOutcomesAsync(
+            IReadOnlyList<OutcomeReport> batch, DateTimeOffset now, CancellationToken cancellationToken = default)
+        {
+            await base.ReportOutcomesAsync(batch, now, cancellationToken);
+            throw new TimeoutException("The connection dropped after the outcome write committed.");
+        }
+    }
 
     [Fact]
     public Task AnAttemptWhoseJobWasReclaimed_ReportsNothing_AndNeverCallsItsCallback() => WithoutSynchronizationContext(async () =>

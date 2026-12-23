@@ -36,9 +36,13 @@ public sealed partial class InMemoryJobStore
                 _runSummaries[runId] = new SummaryRow(placeholder, DirtyVersion: 1, CleanVersion: 0, RefreshedAt: DateTimeOffset.MinValue, StaleFrom: null, WalkFrom: null);
                 added++;
             }
+            var lastEnded = _jobs.Values
+                .Where(job => job.WorkflowId is not null && job.TerminalAt < endedBefore)
+                .GroupBy(job => job.WorkflowId!.Value)
+                .ToDictionary(segment => segment.Key, segment => segment.Max(job => job.TerminalAt));
             var changed = _runSummaries
                 .Where(entry => entry.Value is { Summary.EndedAt: null, IsDirty: false } row
-                    && _jobs.Values.Any(job => job.WorkflowId == row.Summary.Segment && job.TerminalAt > row.RefreshedAt && job.TerminalAt < endedBefore))
+                    && lastEnded.TryGetValue(row.Summary.Segment, out var ended) && ended > row.RefreshedAt)
                 .Select(entry => entry.Key).Take(limit).ToList();
             foreach (var runId in changed)
             {

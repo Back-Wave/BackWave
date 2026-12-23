@@ -163,7 +163,8 @@ public abstract partial class ConformanceSuite
 
     /// <summary>
     /// Certifies that a reconcile marks, as a mark does, each clean row with no end time whose segment has a member that
-    /// ended after the row's refresh time and before the given cutoff, and only such a row: not a row refreshed after
+    /// ended after the row's refresh time and before the given cutoff, also when that segment is a later workflow of the
+    /// run than its first, and only such a row: not a row refreshed after
     /// its member ended, not a row whose member ended at the cutoff, not a row with an end time, and not a row that is
     /// already dirty; that it marks at most the limit; and that once a refresh writes a marked row, a reconcile leaves
     /// it as it is.
@@ -184,11 +185,18 @@ public abstract partial class ConformanceSuite
         {
             walks[runId] = Guid.NewGuid();
             var queue = $"reconcile-{runId:N}";
+            var segment = runId == alsoChanged ? Guid.NewGuid() : runId;
             Assert.Equal(WorkflowEnqueueResult.Ok, await index.StartRunAsync(
-                Workflow(runId, [WorkflowMember(queue: queue)], name: "triage"), T0, BlobAddress(80), BlobContent(4), [RunRow(runId)],
-                summary: StartSummary(runId)));
+                Workflow(runId, [WorkflowMember(queue: segment == runId ? queue : $"{queue}-first")], name: "triage"), T0, BlobAddress(80),
+                BlobContent(4), [RunRow(runId)], summary: StartSummary(runId)));
+            if (segment != runId)
+            {
+                Assert.Equal(WorkflowEnqueueResult.Ok, await index.StartRunAsync(
+                    Workflow(segment, [WorkflowMember(queue: queue)], name: "triage"), T0, BlobAddress(80), BlobContent(4), [RunRow(runId)]));
+            }
             Assert.True(await WriteOneSummaryAsync(
-                summaries, StartSummary(runId) with { EndedAt = runId == ended ? T0.AddSeconds(30) : null }, 1, null, T0.AddSeconds(30), walks[runId]));
+                summaries, StartSummary(runId) with { Segment = segment, EndedAt = runId == ended ? T0.AddSeconds(30) : null }, 1, null,
+                T0.AddSeconds(30), walks[runId]));
             var endsAt = runId == endsAtTheCutoff ? cutoff : T0.AddMinutes(1);
             var claimed = Assert.Single(await ClaimAsync(store, endsAt, queue: queue));
             await store.ReportOutcomeAsync(claimed.JobId, "w1", claimed.Attempt, new JobOutcome.Success(), endsAt);

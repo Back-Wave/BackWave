@@ -1215,6 +1215,14 @@ internal sealed class WorkerGroupService(
         }
         finally
         {
+            // An apply that throws may still have committed, so each row calls its callback. An extra call is harmless.
+            if (batchResults is null)
+            {
+                foreach (var hook in hooks)
+                {
+                    CallIgnoringExceptions(hook);
+                }
+            }
             // Settle the held-open process spans from the row as APPLIED, not as the handler left
             // it. ApplyOutcomesAsync rewrites a row whose Job Output the store rejected into a
             // terminal Failure, and a span closed on the original Success would record a

@@ -249,7 +249,9 @@ public sealed class RunSummaryConformanceGateTests
         { Fault.MarkClearsTheWalkStart, "walk start" },
         { Fault.StartKeepsTheWalkStartOfALeftoverRow, "leftover row" },
         { Fault.ReturnsTheResultsInRunIdOrder, "several runs" },
+        { Fault.MisalignsTheWalkStartsOfABatch, "several runs" },
         { Fault.MisalignsTheWalkStartsOfABatch, "several accepted" },
+        { Fault.MisalignsTheDueTimesOfABatch, "several runs" },
         { Fault.MisalignsTheDueTimesOfABatch, "several accepted" },
         { Fault.KeepsTheWalkStartOfAWriteThatLeavesTheRowDirty, "several accepted" },
         { Fault.StopsAtTheFirstRefusedWrite, "several runs" },
@@ -293,9 +295,6 @@ public sealed class RunSummaryConformanceGateTests
     public static TheoryData<string> EveryValueAWriteStores
         => [.. typeof(RunSummaryValues).GetProperties().Select(value => value.Name).Where(name => name != nameof(RunSummaryValues.RunId))];
 
-    public static TheoryData<string> EveryValueABatchCanMisalign
-        => [.. typeof(RunSummaryValues).GetProperties().Select(value => value.Name).Where(name => name is not (nameof(RunSummaryValues.RunId) or nameof(RunSummaryValues.Agent)))];
-
     [Theory]
     [MemberData(nameof(PlantedFaults))]
     public async Task APlantedFault_TurnsItsClauseRed(Fault fault, string clause)
@@ -315,7 +314,7 @@ public sealed class RunSummaryConformanceGateTests
     }
 
     [Theory]
-    [MemberData(nameof(EveryValueABatchCanMisalign))]
+    [MemberData(nameof(EveryValueAWriteStores))]
     public async Task AWriteThatMovesOneValueToAnotherRowOfItsBatch_TurnsTheBatchClausesRed(string value)
     {
         await Assert.ThrowsAnyAsync<XunitException>(() => Clauses["several runs"](new PlantedSuite(Fault.MisalignsAValueOfABatch, faultedValue: value)));
