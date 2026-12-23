@@ -177,6 +177,14 @@ internal static class AgentSlotText
         _ => "held by a budget",
     };
 
+    public static string SignalLine(string signal, DateTimeOffset? from, DateTimeOffset? to, DateTimeOffset now) => (from, to) switch
+    {
+        ({ } start, { } end) => $"waited {Duration(end - start)} for signal {signal}",
+        ({ } start, null) => $"waiting {Elapsed(now - start)} for signal {signal}",
+        (null, { }) => $"waited for signal {signal}",
+        _ => $"waits for signal {signal}",
+    };
+
     public static string ChildLine(StepEntry.ChildRun child) => $"child run {child.Agent ?? Short(child.ChildRunId)}";
 
     public static string Wall(StepEntry.FanOut fanOut, DateTimeOffset now) => fanOut switch

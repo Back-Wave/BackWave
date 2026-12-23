@@ -168,6 +168,7 @@ internal static class AgentRunLoader
                 Callouts = await CalloutsAsync(held, hold, decision, controls, explain.Gate, budgets, budgetHold).ConfigureAwait(false),
                 HeaderButtons = header,
                 Execution = _query.Tab == AgentRunTab.Execution ? await ExecutionAsync(graph, hold).ConfigureAwait(false) : null,
+                Timeline = _query.Tab == AgentRunTab.Timeline ? await TimelineAsync(hold, now).ConfigureAwait(false) : null,
                 Controls = _query.Tab == AgentRunTab.Controls ? await ControlsAsync(explain.Gate, decision, controls, budgets).ConfigureAwait(false) : null,
                 AuditShown = governance is not null,
                 Audit = _query.Tab == AgentRunTab.Audit ? await AuditAsync(governance!).ConfigureAwait(false) : null,
@@ -343,7 +344,7 @@ internal static class AgentRunLoader
             var limit = _query.AllSteps ? (int?)null : StepWindow;
 
             var draft = AgentSteps.Build([.. all.Where(s => s.Segment == shown)], _query.System, limit);
-            var rendered = SlotsOf(draft).ToHashSet();
+            var rendered = AgentSteps.SlotsOf(draft).ToHashSet();
             if (selected is not null)
             {
                 rendered.Add(selected.ExecutionId);
@@ -362,6 +363,36 @@ internal static class AgentRunLoader
                 Waiting = AgentSteps.WaitOf(_run, all),
                 Segment = shown,
                 Segments = segments,
+                Inspector = selected is null ? null : await InspectorAsync(selected, all, hold).ConfigureAwait(false),
+            };
+        }
+
+        // The timeline spans every kept segment. It reads the job histories of the rendered slots once, for their
+        // timing and for the attempts of each slot that ran more than once.
+        private async Task<TimelineView> TimelineAsync(AgentControlMatch? hold, DateTimeOffset now)
+        {
+            var all = _slots;
+            var selected = (_query.Sel is { } sel ? all.FirstOrDefault(s => s.ExecutionId == sel) : null)
+                ?? (AgentSteps.DefaultSelection(_run, all) is { } fallback ? all.First(s => s.ExecutionId == fallback) : null);
+            var limit = _query.AllSteps ? (int?)null : StepWindow;
+
+            var rendered = AgentSteps.SlotsOf(AgentSteps.Build(all, _query.System, limit)).ToHashSet();
+            if (selected is not null)
+            {
+                rendered.Add(selected.ExecutionId);
+            }
+            var histories = await _monitor.HistoriesAsync([.. rendered], _ct).ConfigureAwait(false);
+            all = AgentMonitor.WithTiming(all, histories);
+            var attempts = all
+                .Where(s => s.Attempts > 1 && histories.ContainsKey(s.ExecutionId))
+                .ToDictionary(s => s.ExecutionId, s => AgentRunText.Attempts(histories[s.ExecutionId]));
+            selected = selected is null ? null : all.First(s => s.ExecutionId == selected.ExecutionId);
+
+            var view = AgentTimeline.Build(_run, all, AgentSteps.Build(all, _query.System, limit), attempts, hold, now, _query.Compress, _query.System);
+            return view with
+            {
+                HistoryOff = Http.RequestServices.GetRequiredService<BackWaveMonitor>().IsHistoryRecordingDisabled,
+                Waiting = AgentSteps.WaitOf(_run, all),
                 Inspector = selected is null ? null : await InspectorAsync(selected, all, hold).ConfigureAwait(false),
             };
         }
@@ -614,30 +645,6 @@ internal static class AgentRunLoader
             => slot.Status is AgentSlotStatus.Running or AgentSlotStatus.Retrying or AgentSlotStatus.Failed;
 
         private string? Closed(AgentSlotView slot) => slot.Segment == _currentSegment ? null : SegmentClosed;
-
-        private static IEnumerable<Guid> SlotsOf(IEnumerable<StepEntry> entries)
-        {
-            foreach (var entry in entries)
-            {
-                IEnumerable<AgentSlotView?> slots = entry switch
-                {
-                    StepEntry.Step step => [step.Slot],
-                    StepEntry.FanOut fan => [fan.Fork, .. fan.Lanes.SelectMany(l => l.Slots).Select(s => s.Slot)],
-                    StepEntry.ApprovalWait wait => [wait.Asked, wait.Decider, wait.Outcome],
-                    StepEntry.HoldNote note => [note.Slot, note.Resumed],
-                    StepEntry.ChildRun child => [child.Slot],
-                    StepEntry.DelayNote delay => [delay.Slot, delay.Asked, delay.Resumed],
-                    _ => [],
-                };
-                foreach (var slot in slots)
-                {
-                    if (slot is not null)
-                    {
-                        yield return slot.ExecutionId;
-                    }
-                }
-            }
-        }
 
         private readonly record struct JsonParameters(JsonElement? Value, string? Hidden);
     }

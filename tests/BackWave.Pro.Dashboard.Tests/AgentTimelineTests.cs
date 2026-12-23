@@ -1,0 +1,227 @@
+using BackWave.Pro.Agents;
+using Decide = BackWave.Pro.Agents.AgentSlotDecision;
+using Status = BackWave.Pro.Agents.AgentSlotStatus;
+
+namespace BackWave.Pro.Dashboard.Tests;
+
+public sealed class AgentTimelineTests
+{
+    private static readonly IReadOnlyDictionary<Guid, IReadOnlyList<AttemptRow>> NoAttempts = new Dictionary<Guid, IReadOnlyList<AttemptRow>>();
+
+    private static TimelineView Build(
+        AgentRun run, IReadOnlyList<AgentSlotView> slots, DateTimeOffset now, bool compress = true,
+        IReadOnlyDictionary<Guid, IReadOnlyList<AttemptRow>>? attempts = null, int? limit = null)
+        => AgentTimeline.Build(run, slots, AgentSteps.Build(slots, showSystem: false, limit), attempts ?? NoAttempts, null, now, compress, showSystem: false);
+
+    private static TimelineView Build(Scenario scenario, bool compress = true) => Build(scenario.Run, scenario.Slots, scenario.Now, compress);
+
+    private static List<TimelineRow.Line> Lines(TimelineView view) => [.. view.Rows.OfType<TimelineRow.Line>()];
+
+    private static List<TimelineRow.Line> Waits(TimelineView view) => [.. Lines(view).Where(l => l.Kind == LineKind.Wait)];
+
+    private static void AssertInRange(TimelineView view)
+    {
+        foreach (var mark in Lines(view).Append(view.Root).SelectMany(l => l.Marks))
+        {
+            Assert.InRange(mark.Left, 0, 100);
+            Assert.InRange(mark.Width, 0, 100);
+            Assert.InRange(mark.Left + mark.Width, 0, 100.000001);
+        }
+    }
+
+    [Fact]
+    public void Bars_FollowTheAppendOrder_AndFanOutLanesSitIndentedUnderTheirGroup()
+    {
+        var scenario = Fixtures.Research();
+        var view = Build(scenario);
+
+        var selectable = Lines(view).Where(l => l.Select is not null).Select(l => l.Select!.Value).ToList();
+        var order = scenario.Slots.Select(s => s.ExecutionId).ToList();
+        Assert.Equal(selectable.OrderBy(order.IndexOf), selectable);
+
+        var lines = Lines(view);
+        var group = lines.FindIndex(l => l.Kind == LineKind.Group);
+        Assert.Equal("3 branches → join Evaluate", lines[group].Sub);
+        Assert.Equal(["eu-oj", "news", "arxiv"], lines.Skip(group + 1).Take(3).Select(l => l.Chip));
+        Assert.All(lines.Skip(group + 1).Take(3), l => Assert.Equal((1, "Search"), (l.Depth, l.Name)));
+        Assert.Equal(0, lines[group + 4].Depth);
+
+        var mainBars = lines.Where(l => l is { Kind: LineKind.Step, Depth: 0 }).Select(l => l.Marks.First(m => m.Kind == MarkKind.Run).Left).ToList();
+        Assert.Equal(mainBars.Order(), mainBars);
+        AssertInRange(view);
+    }
+
+    [Fact]
+    public void ADelayLoop_GetsOneMarkedBreakPerWaitOver30Seconds_WithAWaitRowSpanningEachBreak()
+    {
+        var scenario = Fixtures.DelayLoop(checks: 8);
+        var view = Build(scenario);
+
+        var waits = Waits(view);
+        Assert.Equal(7, waits.Count);
+        Assert.Equal(7, view.Scale.Breaks.Count);
+        foreach (var (wait, gap) in waits.Zip(view.Scale.Breaks))
+        {
+            var bar = Assert.Single(wait.Marks);
+            Assert.Equal(MarkKind.Wait, bar.Kind);
+            Assert.True(bar.Left <= gap.X + 1e-9, $"the wait starts at {bar.Left}, after its break at {gap.X}");
+            Assert.True(bar.Left + bar.Width >= gap.X + gap.Width - 1e-9, "the wait ends before its break ends");
+        }
+        Assert.True(waits[^1].Marks[0].Open);
+        Assert.Equal(100, waits[^1].Marks[0].Left + waits[^1].Marks[0].Width, 6);
+        AssertInRange(view);
+
+        var linear = Build(scenario, compress: false);
+        Assert.Empty(linear.Scale.Breaks);
+        Assert.Equal(7, Waits(linear).Count);
+    }
+
+    [Fact]
+    public void ADelayOf20Seconds_IsNotCompressed()
+    {
+        var chain = new SlotChain();
+        var until = chain.Clock.AddSeconds(21);
+        chain.Node("Check", new Decide.Delay(until, "Check"));
+        chain.Pass(new Decide.Release(until, "Check"));
+        chain.Pause(until - chain.Clock);
+        chain.Node("Check", new Decide.Complete());
+        var view = Build(Fixtures.Run(chain, AgentRunStatus.Completed), chain.Slots, chain.Clock);
+
+        Assert.Empty(view.Scale.Breaks);
+        Assert.Single(Waits(view));
+    }
+
+    [Fact]
+    public void SignalApprovalHoldAndChildWaits_EachDrawAWaitMark()
+    {
+        foreach (var (scenario, label) in (IEnumerable<(Scenario, string)>)
+            [
+                (Fixtures.Quarantined(), "for signal approve-scope"),
+                (Fixtures.Refund(), "for approval"),
+                (Fixtures.Paused(), "paused"),
+                (Fixtures.Child(), "child run"),
+            ])
+        {
+            var view = Build(scenario);
+            var line = Lines(view).First(l => l.Name.Contains(label, StringComparison.Ordinal));
+            Assert.Contains(line.Marks, m => m.Kind == MarkKind.Wait);
+            AssertInRange(view);
+        }
+    }
+
+    [Fact]
+    public void AChildRunRow_SelectsItsSlot_AndLinksTheChild()
+    {
+        var scenario = Fixtures.Child();
+        var child = Lines(Build(scenario)).Where(l => l.Kind == LineKind.Child).ToList();
+
+        Assert.Equal([Fixtures.KycChild, Fixtures.ProvisionChild], child.Select(l => l.ChildRun!.Value));
+        Assert.All(child, l => Assert.NotNull(l.Select));
+        Assert.True(child[^1].Marks[0].Open);
+    }
+
+    [Fact]
+    public void AnOpenRun_DrawsItsRunningBarAndItsWait_ToNow()
+    {
+        var refund = Build(Fixtures.Refund());
+        var wait = Assert.Single(Waits(refund)).Marks[0];
+        Assert.True(wait.Open);
+        Assert.Equal(100, wait.Left + wait.Width, 6);
+
+        var chain = new SlotChain();
+        chain.Node("Fetch", new Decide.Continue("Match"));
+        chain.Node("Match", null, Status.Running);
+        var now = chain.Clock.AddSeconds(5);
+        var view = Build(Fixtures.Run(chain, AgentRunStatus.Running), chain.Slots, now);
+        var running = Lines(view).Single(l => l.Name == "Match").Marks.Single(m => m.Kind == MarkKind.Run);
+        Assert.True(running.Open);
+        Assert.Equal(100, running.Left + running.Width, 6);
+        Assert.Equal(now, view.Scale.End);
+    }
+
+    [Fact]
+    public void ASlotWithMoreThanOneAttempt_DrawsABarPerAttempt()
+    {
+        var chain = new SlotChain();
+        var flaky = chain.Node("Match", new Decide.Complete(), attempts: 2, seconds: 10);
+        var started = flaky.StartedAt!.Value;
+        var attempts = new Dictionary<Guid, IReadOnlyList<AttemptRow>>
+        {
+            [flaky.ExecutionId] =
+            [
+                new AttemptRow(1, AttemptOutcome.Failed, started, started.AddSeconds(2), "boom"),
+                new AttemptRow(2, AttemptOutcome.Succeeded, started.AddSeconds(6), flaky.EndedAt, null),
+            ],
+        };
+        var view = Build(Fixtures.Run(chain, AgentRunStatus.Completed), chain.Slots, chain.Clock, attempts: attempts);
+
+        var bars = Lines(view).Single().Marks.Where(m => m.Kind == MarkKind.Run).ToList();
+        Assert.Equal(["red", "green"], bars.Select(b => b.Tone));
+        Assert.True(bars[0].Left + bars[0].Width < bars[1].Left);
+    }
+
+    [Fact]
+    public void SlotsWithNoStartTime_DrawATickWhereTheyEnded_OrSayNoTiming()
+    {
+        var scenario = Fixtures.Research();
+        var slots = scenario.Slots.Select((s, i) => i == 0 ? s with { QueuedAt = null, StartedAt = null, EndedAt = null } : s with { QueuedAt = null, StartedAt = null })
+            .ToList();
+        var view = Build(scenario.Run, slots, scenario.Now);
+
+        var lines = Lines(view);
+        var first = lines.First(l => l.Select == slots[0].ExecutionId);
+        Assert.True(first.NoTiming);
+        Assert.Empty(first.Marks);
+        Assert.Equal("no timing", first.Title);
+        var ticked = lines.Where(l => l is { Kind: LineKind.Step } && !l.NoTiming).ToList();
+        Assert.NotEmpty(ticked);
+        Assert.All(ticked, l => Assert.Equal(MarkKind.Tick, Assert.Single(l.Marks).Kind));
+        Assert.All(ticked, l => Assert.StartsWith("start time unknown", l.Title, StringComparison.Ordinal));
+        AssertInRange(view);
+    }
+
+    [Fact]
+    public void RolledOverSegments_GetADividerAtEachBoundary()
+    {
+        var first = new SlotChain(Fixtures.T0, Guid.NewGuid());
+        first.Node("Tick", new Decide.Continue("Tick"));
+        var second = new SlotChain(first.Clock, Guid.NewGuid());
+        first.Pass(new Decide.RollOver(second.Segment));
+        second.Node("Tick", new Decide.Continue("Tick"));
+        second.Node("Tick", new Decide.Complete());
+        var run = Fixtures.Run(first, AgentRunStatus.Completed) with { Segments = [first.Segment, second.Segment] };
+
+        var view = Build(run, [.. first.Slots, .. second.Slots], second.Clock);
+
+        Assert.Equal([1, 2], view.Rows.OfType<TimelineRow.Segment>().Select(s => s.Number));
+        Assert.IsType<TimelineRow.Segment>(view.Rows[0]);
+        Assert.Null(view.Purged);
+    }
+
+    [Fact]
+    public void APurgedFirstSegment_MovesTheWindowStartToTheEarliestShownTime_AndSaysSo()
+    {
+        var kept = new SlotChain(Fixtures.T0.AddHours(3), Guid.NewGuid());
+        kept.Node("Tick", new Decide.Continue("Tick"));
+        kept.Node("Tick", new Decide.Complete());
+        var purged = Guid.NewGuid();
+        var run = Fixtures.Run(kept, AgentRunStatus.Completed) with { RunId = purged, Segments = [purged, kept.Segment] };
+
+        var view = Build(run, kept.Slots, kept.Clock);
+
+        Assert.Equal(kept.Slots[0].QueuedAt, view.Scale.Start);
+        Assert.Equal("segment 1 purged by retention · their steps are not shown", view.Purged);
+        Assert.Equal(2, Assert.IsType<TimelineRow.Segment>(view.Rows[0]).Number);
+    }
+
+    [Fact]
+    public void TheEarlierSlotsWindow_StartsTheScaleAtTheFirstShownSlot()
+    {
+        var scenario = Fixtures.DelayLoop(checks: 8);
+        var view = Build(scenario.Run, scenario.Slots, scenario.Now, limit: 4);
+
+        Assert.IsType<TimelineRow.Earlier>(view.Rows[0]);
+        Assert.True(view.Scale.Start > scenario.Run.StartedAt);
+        AssertInRange(view);
+    }
+}
