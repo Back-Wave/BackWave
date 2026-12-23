@@ -30,6 +30,7 @@ public sealed class RunContinuationConformanceGateTests
         KeepsTakenKeysPastTheRun,
         SetsTheBudgetOnTheOldSegment,
         ContinuesACancelledSegment,
+        MarksTheNewSegmentWithTheOld,
         ContinuesASegmentTwice,
         ChecksTheCancelMarkerBeforeTheContinuation,
         TearsARejectedContinue,
@@ -51,6 +52,7 @@ public sealed class RunContinuationConformanceGateTests
         ["taken-keys"] = s => s.Clause_5_21_RunContinuation_ARunsTakenDedupeKeys_AreDeletedWithItsLastSegment(),
         ["budget-set"] = s => s.Clause_5_21_RunContinuation_ABudgetSetOnTheOldSegment_IsSetOnTheRunsCurrentSegment(),
         ["once"] = s => s.Clause_5_21_RunContinuation_ACancelledSegmentDoesNotContinue_AndASegmentContinuesOnce(),
+        ["per-segment"] = s => s.Clause_5_21_RunContinuation_AControlMarkIsPerSegment_ItRefusesTheContinue_AndAMarkAfterItLeavesTheNewSegmentUnmarked(),
         ["rejected"] = s => s.Clause_5_21_RunContinuation_ARejectedContinue_WritesNothing(),
         ["faulted"] = s => s.Clause_5_21_RunContinuation_AContinueInterruptedBeforeCommit_WritesNothing(),
         ["transaction"] = s => s.Clause_5_21_RunContinuation_AContinueCommitsAndRollsBackWithTheCallersTransaction(),
@@ -74,6 +76,8 @@ public sealed class RunContinuationConformanceGateTests
         { Fault.KeepsTakenKeysPastTheRun, "taken-keys" },
         { Fault.SetsTheBudgetOnTheOldSegment, "budget-set" },
         { Fault.ContinuesACancelledSegment, "once" },
+        { Fault.ContinuesACancelledSegment, "per-segment" },
+        { Fault.MarksTheNewSegmentWithTheOld, "per-segment" },
         { Fault.ContinuesASegmentTwice, "once" },
         { Fault.ChecksTheCancelMarkerBeforeTheContinuation, "once" },
         { Fault.TearsARejectedContinue, "rejected" },
@@ -138,7 +142,8 @@ public sealed class RunContinuationConformanceGateTests
         private PlantedContinuationStore? _store;
 
         protected override ConformanceCapabilities Capabilities
-            => capabilities ?? ConformanceCapabilities.RunContinuation | ConformanceCapabilities.GovernanceAudit | ConformanceCapabilities.FaultInjection;
+            => capabilities ?? ConformanceCapabilities.RunContinuation | ConformanceCapabilities.GovernanceAudit | ConformanceCapabilities.FaultInjection
+               | ConformanceCapabilities.AgentControls;
 
         protected override ValueTask<IJobStore> CreateStoreAsync(JobHistoryPolicy historyPolicy)
         {
@@ -167,7 +172,8 @@ public sealed class RunContinuationConformanceGateTests
     /// signals and budgets the continuation moved read back where a faulty store would have left them.
     /// </summary>
     private sealed class PlantedContinuationStore(InMemoryJobStore memory, Fault fault, bool armed = false)
-        : DelegatingJobStore(memory), IJobStore, IRunContinuationStore, IRunIndexStore, IStateBlobStore, ISignalInboxStore, IBudgetStore, IGovernanceAuditStore
+        : DelegatingJobStore(memory), IJobStore, IRunContinuationStore, IRunIndexStore, IStateBlobStore, ISignalInboxStore, IBudgetStore, IGovernanceAuditStore,
+            IAgentControlStore
     {
         private readonly Dictionary<Guid, (Guid RunId, Guid Segment, Guid[] Signals, string[] TakenKeys)> _continued = [];
         private readonly Dictionary<string, Guid> _runBudgets = new(StringComparer.Ordinal);
@@ -330,6 +336,47 @@ public sealed class RunContinuationConformanceGateTests
             _cancelled.Add(workflowId);
             return await memory.MarkWorkflowCancelledAsync(workflowId, now, cancellationToken);
         }
+
+        public async ValueTask<ControlCancelResult> MarkWorkflowCancelledWhileActiveAsync(
+            Guid controlId, Guid workflowId, DateTimeOffset now, CancellationToken cancellationToken = default)
+        {
+            var marked = await memory.MarkWorkflowCancelledWhileActiveAsync(controlId, workflowId, now, cancellationToken);
+            if (marked == ControlCancelResult.Cancelled)
+            {
+                _cancelled.Add(workflowId);
+                if (fault == Fault.MarksTheNewSegmentWithTheOld && _continued.TryGetValue(workflowId, out var next))
+                {
+                    await memory.MarkWorkflowCancelledAsync(next.Segment, now, cancellationToken);
+                }
+            }
+            return marked;
+        }
+
+        public ValueTask<ControlApplyResult> ApplyControlAsync(
+            NewControl control, NewJob? job, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            => memory.ApplyControlAsync(control, job, now, transaction, cancellationToken);
+
+        public ValueTask<ControlLiftResult> LiftControlAsync(
+            Guid controlId, string actor, NewJob? job, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            => memory.LiftControlAsync(controlId, actor, job, now, transaction, cancellationToken);
+
+        public ValueTask<ControlSet> ReadControlsAsync(CancellationToken cancellationToken = default) => memory.ReadControlsAsync(cancellationToken);
+
+        public ValueTask<long> ReadControlEpochAsync(CancellationToken cancellationToken = default) => memory.ReadControlEpochAsync(cancellationToken);
+
+        public ValueTask<ControlRow?> GetControlAsync(Guid controlId, CancellationToken cancellationToken = default)
+            => memory.GetControlAsync(controlId, cancellationToken);
+
+        public ValueTask<ControlWakeResult> WakeWhileActiveAsync(
+            Guid controlId, Guid jobId, string actor, DateTimeOffset now, CancellationToken cancellationToken = default)
+            => memory.WakeWhileActiveAsync(controlId, jobId, actor, now, cancellationToken);
+
+        public ValueTask<ControlCancelResult> CancelJobWhileActiveAsync(
+            Guid controlId, Guid jobId, string actor, DateTimeOffset now, CancellationToken cancellationToken = default)
+            => memory.CancelJobWhileActiveAsync(controlId, jobId, actor, now, cancellationToken);
+
+        public ValueTask<int> DeleteOrphanedControlsAsync(CancellationToken cancellationToken = default)
+            => memory.DeleteOrphanedControlsAsync(cancellationToken);
 
         public async ValueTask<WorkflowEnqueueResult> StartRunAsync(
             WorkflowDefinition workflow, DateTimeOffset now, ReadOnlyMemory<byte> stateAddress, ReadOnlyMemory<byte> state,
