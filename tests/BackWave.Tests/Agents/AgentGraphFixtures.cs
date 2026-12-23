@@ -215,6 +215,15 @@ public sealed class FlakyGraph : IAgent<SupportState>
         .Build();
 }
 
+public sealed class FlakyLastGraph : IAgent<SupportState>
+{
+    public static AgentDefinition Definition { get; } = AgentGraph<SupportState>
+        .Create("flaky-last")
+        .Then<FinalizeNode>()
+        .Then<FlakyNode>()
+        .Build();
+}
+
 /// <summary>Two positions share the id <c>finalize</c>, so its static initializer throws.</summary>
 public sealed class BrokenGraph : IAgent<SupportState>
 {

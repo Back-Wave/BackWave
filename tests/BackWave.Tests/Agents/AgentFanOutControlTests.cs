@@ -99,7 +99,10 @@ public sealed class AgentFanOutControlTests
 
         Assert.Single(host.Log.Runs, r => r.Node == "Search");
         Assert.DoesNotContain(host.Log.Runs, r => r.Node == "Merge");
-        Assert.Equal(new AgentWait(AgentWaitReason.Paused, null), (await host.Agents.GetRunAsync(runId))!.Wait);
+        var held = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(new AgentWait(AgentWaitReason.Paused, null), held.Wait);
+        Assert.Equal([("Plan", null), ("Search", "docs"), ("Explode", "broken")], held.History.Select(h => (h.Node, h.Branch)));
+        Assert.Equal(3, held.Totals.NodeExecutions);
 
         await EndAsync(host, ControlVerb.Disable, disable.ControlId);
         await host.DrainAsync();
@@ -107,6 +110,8 @@ public sealed class AgentFanOutControlTests
         var run = (await host.Agents.GetRunAsync(runId))!;
         Assert.Equal(AgentRunStatus.Completed, run.Status);
         Assert.Equal(["docs: completed with docs result", "web: completed with web result"], run.State.Deserialize(AgentTestJson.Default.SurveyState)!.Found[1..]);
+        Assert.Equal(6, run.History.Count);
+        Assert.Equal(6, run.Totals.NodeExecutions);
     }
 
     [Fact]
@@ -335,6 +340,8 @@ public sealed class AgentFanOutControlTests
         Assert.Equal(["docs: completed with docs result", "web: skipped"], run.State.Deserialize(AgentTestJson.Default.SurveyState)!.Found[1..]);
         Assert.Single(host.Log.Runs, r => r.Node == "Search");
         Assert.Single(host.Log.Runs, r => r.Node == "Merge");
+        Assert.Equal(5, run.History.Count);
+        Assert.Equal(5, run.Totals.NodeExecutions);
     }
 
     [Fact]
@@ -592,6 +599,68 @@ public sealed class AgentFanOutControlTests
 
         Assert.Equal(AgentRerunOutcome.Draining, rerun.Outcome);
         Assert.False((await host.Harness.Store.GetJobAsync(join))!.CancelRequested);
+    }
+
+    [Fact]
+    public async Task ARerunOfAJoinThatADisableHolds_CountsTheCancelledJoinAndItsRerun_LikeItsHistory()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<WideSurveyAgent, SurveyState>(new SurveyState("", []));
+        await RunToTheFanOutAsync(host);
+        var join = (await host.Agents.GetRunAsync(runId))!.Pending.Single(p => p.Branch is null).ExecutionId;
+        OrphanAttempt attempt;
+        while ((attempt = await host.RunAttemptWithoutOutcomeAsync("w1")).Job.JobId != join)
+        {
+            await host.Harness.Store.ReportOutcomeAsync(
+                attempt.Job.JobId, attempt.WorkerId, attempt.Job.Attempt, new JobOutcome.Success(), host.Harness.Now, output: attempt.Output);
+        }
+        var disable = await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Run(runId)));
+        Assert.Equal(AgentRerunOutcome.Requested, (await host.Operator.RerunAsync(join, "alice", "stuck")).Outcome);
+        await host.Harness.Store.ReportOutcomeAsync(join, attempt.WorkerId, attempt.Job.Attempt, new JobOutcome.Cancelled("rerun"), host.Harness.Now);
+        await host.DrainAsync();
+
+        await EndAsync(host, ControlVerb.Disable, disable.ControlId);
+        await host.DrainAsync();
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Completed, run.Status);
+        Assert.Equal(2, run.History.Count(h => h.Node == "Merge"));
+        Assert.Equal(run.History.Count, run.Totals.NodeExecutions);
+    }
+
+    [Fact]
+    public async Task ARerunOfTheRerunOfAJoinThatADisableHeld_CountsEveryExecution_LikeItsHistory()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var runId = await host.Agents.StartAsync<WideSurveyAgent, SurveyState>(new SurveyState("", []));
+        await RunToTheFanOutAsync(host);
+        var join = (await host.Agents.GetRunAsync(runId))!.Pending.Single(p => p.Branch is null).ExecutionId;
+        OrphanAttempt attempt;
+        while ((attempt = await host.RunAttemptWithoutOutcomeAsync("w1")).Job.JobId != join)
+        {
+            await host.Harness.Store.ReportOutcomeAsync(
+                attempt.Job.JobId, attempt.WorkerId, attempt.Job.Attempt, new JobOutcome.Success(), host.Harness.Now, output: attempt.Output);
+        }
+        var disable = await host.Operator.ApplyControlAsync(Control(ControlVerb.Disable, AgentControlScope.Run(runId)));
+        Assert.Equal(AgentRerunOutcome.Requested, (await host.Operator.RerunAsync(join, "alice", "stuck")).Outcome);
+        await host.Harness.Store.ReportOutcomeAsync(join, attempt.WorkerId, attempt.Job.Attempt, new JobOutcome.Cancelled("rerun"), host.Harness.Now);
+        await host.DrainAsync();
+        await EndAsync(host, ControlVerb.Disable, disable.ControlId);
+        OrphanAttempt resumed;
+        while ((resumed = await host.RunAttemptWithoutOutcomeAsync("w1")).Job.WireName != AgentSlot.WireName)
+        {
+            await host.Harness.Store.ReportOutcomeAsync(
+                resumed.Job.JobId, resumed.WorkerId, resumed.Job.Attempt, new JobOutcome.Success(), host.Harness.Now, output: resumed.Output);
+        }
+
+        Assert.Equal(AgentRerunOutcome.Requested, (await host.Operator.RerunAsync(resumed.Job.JobId, "alice", "stuck again")).Outcome);
+        await host.Harness.Store.ReportOutcomeAsync(resumed.Job.JobId, resumed.WorkerId, resumed.Job.Attempt, new JobOutcome.Cancelled("rerun"), host.Harness.Now);
+        await host.DrainAsync();
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Completed, run.Status);
+        Assert.Equal(3, run.History.Count(h => h.Node == "Merge"));
+        Assert.Equal(run.History.Count, run.Totals.NodeExecutions);
     }
 
     [Fact]

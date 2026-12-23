@@ -74,6 +74,7 @@ internal sealed class AgentTestHost
                 .Add<IgnoredFlagGraph>(o => Configure<IgnoredFlagGraph>(o.Json(GraphTestJson.Default)))
                 .Add<NullStepGraph>(o => Configure<NullStepGraph>(o.Json(GraphTestJson.Default)))
                 .Add<FlakyGraph>(o => Configure<FlakyGraph>(o.Json(GraphTestJson.Default)))
+                .Add<FlakyLastGraph>(o => Configure<FlakyLastGraph>(o.Json(GraphTestJson.Default)))
                 .Add<ResearchParallelGraph>(o => Configure<ResearchParallelGraph>(o.Json(ParallelTestJson.Default)))
                 .Add<ResearchParallelClass>(o => Configure<ResearchParallelClass>(o.Json(ParallelTestJson.Default)))
                 .Add<ParallelFirstGraph>(o => Configure<ParallelFirstGraph>(o.Json(ParallelTestJson.Default)))
