@@ -313,13 +313,13 @@ a.ag-g-node:focus-visible, a.ag-g-gate:focus-visible, a.ag-st:focus-visible, a.a
 .ag-tl-card { padding: var(--space-4); min-width: 0; }
 .ag-tl-note { display: flex; gap: 8px; align-items: center; margin-bottom: var(--space-3); padding: 6px 10px; border: 1px dashed var(--line-soft); border-radius: var(--radius-sketch-sm); background: var(--surface-sunken); font-size: var(--text-xs); color: var(--text-secondary); }
 .ag-tl-note svg { flex: none; }
-.ag-tl { --tl-name: clamp(150px, 36%, 320px); --tl-took: 84px; --tl-end: 14px; position: relative; display: flex; flex-direction: column; }
-.ag-tl-breaks { position: absolute; top: 22px; bottom: 0; left: calc(var(--tl-name) + var(--tl-took)); right: var(--tl-end); pointer-events: none; z-index: 1; }
+.ag-tl { --tl-name: clamp(150px, 36%, 320px); --tl-took: 84px; --tl-end: 14px; --tl-head: 40px; position: relative; display: flex; flex-direction: column; }
+.ag-tl-breaks { position: absolute; top: var(--tl-head); bottom: 0; left: calc(var(--tl-name) + var(--tl-took)); right: var(--tl-end); pointer-events: none; z-index: 1; }
 .ag-tl-break { position: absolute; top: 0; bottom: 0; min-width: 4px; border-left: 1.5px dashed var(--ink-300); border-right: 1.5px dashed var(--ink-300); background-image: repeating-linear-gradient(90deg, transparent 0 3px, color-mix(in srgb, var(--line-soft) 70%, transparent) 3px 4px); }
 .ag-tl-row { position: relative; display: grid; grid-template-columns: var(--tl-name) var(--tl-took) minmax(0, 1fr); align-items: center; min-height: 34px; border-bottom: 1px solid var(--line-faint); }
 .ag-tl-row:not(.ag-tl-row--head):not(.ag-tl-row--root):hover { background: var(--surface-sunken); }
 .ag-tl-row.ag-is-sel, .ag-tl-row.ag-is-sel:hover { background: var(--wave-100); box-shadow: inset 3px 0 0 var(--wave-500); }
-.ag-tl-row--head { min-height: 40px; border-bottom: 1.5px solid var(--line-soft); }
+.ag-tl-row--head { min-height: var(--tl-head); border-bottom: 1.5px solid var(--line-soft); }
 .ag-tl-row--root .ag-tl-name b { font-weight: 600; }
 .ag-tl-row--group .ag-tl-name b { font-weight: 600; color: var(--text-heading); }
 .ag-tl-row--wait .ag-tl-name { color: var(--pen-amber); }
@@ -339,13 +339,13 @@ a.ag-g-node:focus-visible, a.ag-g-gate:focus-visible, a.ag-st:focus-visible, a.a
 .ag-tl-took { font-size: var(--text-xs); text-align: right; padding-right: 12px; color: var(--text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ag-tl-row--root .ag-tl-took { color: var(--text-body); font-weight: 600; }
 .ag-tl-track { position: relative; align-self: stretch; min-height: 34px; margin-right: var(--tl-end); }
-.ag-tl-axis { min-height: 40px; }
+.ag-tl-axis { min-height: var(--tl-head); }
 .ag-tl-axis__l, .ag-tl-axis__r { position: absolute; top: 4px; z-index: 2; padding: 0 3px; background: var(--surface-card); white-space: nowrap; }
 .ag-tl-axis__l { left: 0; }
 .ag-tl-axis__r { right: 0; }
 .ag-tl-axis__gap { position: absolute; bottom: 3px; z-index: 2; font: 600 9px/1 var(--font-mono); color: var(--text-secondary); background: var(--surface-card); padding: 1px 3px; border-radius: 3px; white-space: nowrap; }
 .ag-tl-q { position: absolute; top: 50%; height: 2px; margin-top: -1px; background: var(--ink-300); opacity: 0.7; }
-.ag-tl-bar { position: absolute; top: 50%; height: 14px; margin-top: -7px; min-width: 3px; border-radius: 3px; display: block; box-sizing: border-box; }
+.ag-tl-bar { position: absolute; top: 50%; height: 14px; margin-top: -7px; min-width: 4px; border-radius: 3px; display: block; box-sizing: border-box; }
 .ag-tl-bar--green { background: var(--pen-green); }
 .ag-tl-bar--red { background: var(--pen-red); }
 .ag-tl-bar--wave { background: var(--wave-500); }
@@ -358,6 +358,7 @@ a.ag-g-node:focus-visible, a.ag-g-gate:focus-visible, a.ag-st:focus-visible, a.a
 .ag-tl-wait--red.ag-tl-bar--open { border-right-color: var(--pen-red); }
 .ag-tl-span { position: absolute; top: 50%; height: 6px; margin-top: -3px; min-width: 2px; border-radius: 3px; background: var(--ink-150); }
 .ag-tl-span--root { background: var(--line-soft); }
+[data-theme="dark"] .ag-tl-span:not(.ag-tl-span--root) { background: var(--ink-300); }
 .ag-tl-tick { position: absolute; top: 50%; width: 3px; height: 16px; margin: -8px 0 0 -1.5px; border-radius: 2px; background: var(--ink-500); }
 .ag-tl-tick--green { background: var(--pen-green); }
 .ag-tl-tick--red { background: var(--pen-red); }
