@@ -113,7 +113,8 @@ public sealed class AgentGraph<TState> : AgentChain<TState, AgentGraph<TState>>
     /// Asks a person to approve each <typeparamref name="TEffect"/> that a run of this agent proposes when
     /// <paramref name="predicate"/> holds, and allows the others. It adds one policy of the effect, scoped to this
     /// agent, that returns RequireApproval with <paramref name="reason"/> when the predicate is true and Allow
-    /// otherwise. Its Allow covers the effect, so a proposal it allows dispatches with no other policy. For a run of
+    /// otherwise. Its Allow covers the effect, so a proposal it allows dispatches with no other policy, as long as
+    /// <see cref="Requires"/> declares every capability the effect requires. For a run of
     /// any other agent the policy abstains: it does not run, does not deny, and does not cover the effect, so that
     /// run's own policies decide.
     /// </summary>
