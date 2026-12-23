@@ -114,7 +114,11 @@ internal sealed class SqliteAgentHost : TimeProvider, IAsyncDisposable
         await Store.ReportOutcomeAsync(job.JobId, "sqlite-agents-step", job.Attempt, new JobOutcome.Success(), Now, output: output);
     }
 
-    public async Task<(JobRecord Job, ReadOnlyMemory<byte>? Output)> RunOneWithoutOutcomeAsync()
+    /// <summary>
+    /// Claims the one due job and runs it to the end of its handler without reporting its outcome. The handler reads
+    /// and writes through <paramref name="store"/>, or through the host's store when it is null.
+    /// </summary>
+    public async Task<(JobRecord Job, ReadOnlyMemory<byte>? Output)> RunOneWithoutOutcomeAsync(IJobStore? store = null)
     {
         var job = Assert.Single(await Store.ClaimAsync(
             new ClaimRequest("sqlite-agents-step", [.. _registry.Registrations.Select(r => r.Queue).Distinct()], 1, Lease, Now)));
@@ -127,7 +131,7 @@ internal sealed class SqliteAgentHost : TimeProvider, IAsyncDisposable
             Payload = job.Payload,
             Registry = _registry,
             RunningWireName = job.WireName,
-            Store = Store,
+            Store = store ?? Store,
             Clock = this,
             WorkflowId = job.WorkflowId,
         };

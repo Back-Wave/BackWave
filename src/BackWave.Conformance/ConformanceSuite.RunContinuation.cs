@@ -443,6 +443,48 @@ public abstract partial class ConformanceSuite
     }
 
     /// <summary>
+    /// Certifies that a cancel mark is per segment. A segment that a Cancel control marked while it was active does
+    /// not continue. A mark of a segment after its continue committed marks only that segment: the new segment
+    /// still takes an append and a signal, and once the control is lifted a mark of the new segment returns
+    /// <see cref="ControlCancelResult.ControlEnded"/> and writes nothing, while the segment marked before the lift
+    /// still reads <see cref="ControlCancelResult.Cancelled"/>.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_21_RunContinuation_AControlMarkIsPerSegment_ItRefusesTheContinue_AndAMarkAfterItLeavesTheNewSegmentUnmarked()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesRunContinuation(store, out var runs) || !ProvidesAgentControls(store, out var controls))
+        {
+            return;
+        }
+        var cancel = Control(ControlVerb.Cancel, "run", Guid.NewGuid().ToString("D"), ControlScopeKind.Level);
+        Assert.Equal(ControlApplyResult.Applied, await controls.ApplyControlAsync(cancel, null, T0));
+
+        var (refusedRun, _) = await StartRunToContinueAsync(store);
+        Assert.Equal(ControlCancelResult.Cancelled, await controls.MarkWorkflowCancelledWhileActiveAsync(cancel.ControlId, refusedRun, T0.AddSeconds(1)));
+        var refused = Continuation(refusedRun, refusedRun);
+        Assert.Equal(WorkflowEnqueueResult.WorkflowCancelled, await runs.ContinueRunAsync(refused, T0.AddSeconds(2)));
+        await AssertNotContinuedAsync(store, refusedRun, refused);
+
+        var (runId, _) = await StartRunToContinueAsync(store);
+        var continuation = Continuation(runId, runId);
+        var segment = continuation.Segment.WorkflowId;
+        Assert.Equal(WorkflowEnqueueResult.Ok, await runs.ContinueRunAsync(continuation, T0.AddSeconds(1)));
+        Assert.Equal(ControlCancelResult.Cancelled, await controls.MarkWorkflowCancelledWhileActiveAsync(cancel.ControlId, runId, T0.AddSeconds(2)));
+        Assert.Equal(WorkflowEnqueueResult.DuplicateWorkflow, await runs.ContinueRunAsync(continuation, T0.AddSeconds(3)));
+        Assert.Equal(WorkflowEnqueueResult.Ok, await store.EnqueueWorkflowAsync(Workflow(segment, [WorkflowMember()], isAppend: true), T0.AddSeconds(3)));
+        var post = new SignalPost
+        {
+            RunId = runId, WorkflowId = segment, SignalId = Guid.NewGuid(), WaitKey = "answer", DedupeKey = "after-the-mark", Payload = BlobContent(8, seed: 70),
+        };
+        Assert.Equal(SignalPostResult.Posted, await ((ISignalInboxStore)store).PostSignalAsync(post, T0.AddSeconds(3)));
+        Assert.Equal(ControlLiftResult.Lifted, await controls.LiftControlAsync(cancel.ControlId, "bob", null, T0.AddSeconds(4)));
+        Assert.Equal(ControlCancelResult.ControlEnded, await controls.MarkWorkflowCancelledWhileActiveAsync(cancel.ControlId, segment, T0.AddSeconds(5)));
+        Assert.Equal(WorkflowEnqueueResult.Ok, await store.EnqueueWorkflowAsync(Workflow(segment, [WorkflowMember()], isAppend: true), T0.AddSeconds(6)));
+        Assert.Equal(ControlCancelResult.Cancelled, await controls.MarkWorkflowCancelledWhileActiveAsync(cancel.ControlId, runId, T0.AddSeconds(6)));
+    }
+
+    /// <summary>
     /// Certifies that a rejected continuation writes nothing and moves nothing: a state the old segment does not
     /// hold, an old segment of another run, an output over the cap, an append, and a segment the store rejects each
     /// leave no segment, no row, and no blob, and the signal and the budget stay with the old segment.

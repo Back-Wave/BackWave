@@ -46,6 +46,12 @@ internal enum Sabotage
 
     /// <summary>A cancel of a scheduled job answers CancelledImmediately, and stores nothing.</summary>
     ScheduledCancelNotStored,
+
+    /// <summary>
+    /// A roll-over from a segment that a cancel marked starts the new segment anyway, with the states and output it
+    /// names and the run's index rows, and answers Ok.
+    /// </summary>
+    MarkedSegmentContinues,
 }
 
 /// <summary>The one store every process shares: the in-memory store, with at most one planted bug.</summary>
@@ -108,6 +114,27 @@ internal sealed class SabotageStore(InMemoryJobStore inner, Sabotage sabotage) :
             workflow = workflow with { Members = [.. workflow.Members.Skip(1).SkipLast(1), join with { Parents = [.. join.Parents.Where(p => p != dropped.JobId)] }] };
         }
         return await base.EnqueueWorkflowAsync(workflow, now, transaction, cancellationToken);
+    }
+
+    public override async ValueTask<WorkflowEnqueueResult> ContinueRunAsync(
+        RunContinuation continuation, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+    {
+        var result = await base.ContinueRunAsync(continuation, now, transaction, cancellationToken);
+        if (sabotage != Sabotage.MarkedSegmentContinues || result != WorkflowEnqueueResult.WorkflowCancelled)
+        {
+            return result;
+        }
+        var segment = continuation.Segment.WorkflowId;
+        var started = await Inner.StartRunAsync(
+            continuation.Segment, now, continuation.OutputAddress, continuation.Output,
+            [.. continuation.Attributes, new(RunAttribute.RunKey, continuation.RunId.ToString("D"))], transaction: transaction, cancellationToken: cancellationToken);
+        foreach (var address in continuation.States)
+        {
+            var state = await Inner.GetStateBlobAsync(continuation.From, address, cancellationToken)
+                ?? throw new InvalidOperationException($"Segment {continuation.From} holds no state the continuation names.");
+            await Inner.PutStateBlobAsync(segment, address, state, transaction, cancellationToken);
+        }
+        return started;
     }
 
     public override async ValueTask<ControlApplyResult> ApplyControlAsync(

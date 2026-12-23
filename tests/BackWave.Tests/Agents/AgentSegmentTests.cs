@@ -383,6 +383,48 @@ public sealed class AgentSegmentTests
         Assert.Equal((AgentRunStatus.Completed, 2, 2), (run.Status, run.Totals.NodeExecutions, run.Segments.Count));
     }
 
+    /// <summary>
+    /// A cancel's sweep reads the run's one segment, the run rolls over with no crash, and the sweep then marks the
+    /// segment the run left. The mark is per segment, so once the cancel is lifted the run goes on in its new segment
+    /// and completes.
+    /// </summary>
+    [Fact]
+    public async Task ACancelSweepThatMarksTheSegmentARollOverLeftAfterItReadTheSegments_ThenTheLift_LetsTheRunComplete()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything, agentOptions: Segments<CounterAgent>(1));
+        var runId = await host.Agents.StartAsync<CounterAgent, CountState>(new CountState(1, 2));
+        var root = await host.RunAttemptWithoutOutcomeAsync("root-worker");
+        var cancel = await host.Operator.ApplyControlAsync(Control(ControlVerb.Cancel, AgentControlScope.Run(runId)));
+        var marks = new List<ControlCancelResult>();
+        var rollingOver = new AgentHoldTests.HookedHoldStore(host.Harness.Store)
+        {
+            AroundMark = async mark =>
+            {
+                if (marks.Count == 0)
+                {
+                    Assert.Equal(OutcomeResult.Applied, await host.Harness.Store.ReportOutcomeAsync(
+                        root.Job.JobId, root.WorkerId, root.Job.Attempt, new JobOutcome.Success(), host.Harness.Now, output: root.Output));
+                    await RunDueSlotAsync(host);
+                }
+                var marked = await mark();
+                marks.Add(marked);
+                return marked;
+            },
+        };
+
+        var sweep = await host.RunAttemptWithoutOutcomeAsync("sweeper", store: rollingOver);
+        Assert.Equal("agent-control-sweep", sweep.Job.WireName);
+        Assert.Equal(OutcomeResult.Applied, await host.Harness.Store.ReportOutcomeAsync(
+            sweep.Job.JobId, sweep.WorkerId, sweep.Job.Attempt, new JobOutcome.Success(), host.Harness.Now, output: sweep.Output));
+        Assert.Equal([ControlCancelResult.Cancelled], marks);
+        Assert.Equal(ControlLiftResult.Lifted, await host.Operator.LiftControlAsync(cancel.ControlId, "bob"));
+        await host.DrainAsync();
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal((AgentRunStatus.Completed, 2, 2), (run.Status, run.Totals.NodeExecutions, run.Segments.Count));
+        Assert.All(await host.SlotsAsync(runId), slot => Assert.Equal(JobState.Succeeded, slot.State));
+    }
+
     [Fact]
     public async Task AWaitHeldAfterAKilledAttemptClaimedItsSignalAndAppendedTheRollOver_HandsTheSignalToTheNodeAfterTheLift()
     {

@@ -1,0 +1,106 @@
+{
+  "Scenario": {
+    "Seed": 2619,
+    "Nodes": 3,
+    "PoolSize": 2,
+    "Horizon": "00:04:00",
+    "Runs": [
+      {
+        "Agent": "Loop",
+        "Size": 5
+      },
+      {
+        "Agent": "FanOut",
+        "Size": 7
+      },
+      {
+        "Agent": "CollectWithDeadline",
+        "Size": 2
+      },
+      {
+        "Agent": "CollectWithoutDeadline",
+        "Size": 2
+      },
+      {
+        "Agent": "Graph",
+        "Size": 1
+      }
+    ],
+    "NodesPerSegment": 3
+  },
+  "FaultMap": [
+    {
+      "fault": "control",
+      "At": "00:01:09.2610000",
+      "Run": 0,
+      "Verb": "Cancel",
+      "EndAfter": null,
+      "Scope": "Attribute",
+      "Target": 0
+    },
+    {
+      "fault": "call",
+      "Path": "r0",
+      "Attempt": 1,
+      "Index": 0,
+      "Value": 7,
+      "Latency": "00:00:11.2340000"
+    },
+    {
+      "fault": "call",
+      "Path": "r4",
+      "Attempt": 1,
+      "Index": 0,
+      "Value": 0,
+      "Latency": "00:00:16.8970000"
+    },
+    {
+      "fault": "crash",
+      "Path": "r1/next",
+      "Attempt": 1,
+      "Point": "AfterAppend",
+      "Crash": "Zombie",
+      "ResumeAfter": "00:00:38.7610000"
+    },
+    {
+      "fault": "call",
+      "Path": "r0",
+      "Attempt": 2,
+      "Index": 0,
+      "Value": 2,
+      "Latency": "00:00:14.0100000"
+    },
+    {
+      "fault": "call",
+      "Path": "r0/next",
+      "Attempt": 1,
+      "Index": 0,
+      "Value": 4,
+      "Latency": "00:00:12.0130000"
+    },
+    {
+      "fault": "call",
+      "Path": "r0/next/next",
+      "Attempt": 1,
+      "Index": 0,
+      "Value": 4,
+      "Latency": "00:00:06.3210000"
+    },
+    {
+      "fault": "crash",
+      "Path": "sweep:r0-Cancel of team=even@69.261:1",
+      "Attempt": 1,
+      "Point": "SlotStart",
+      "Crash": "Zombie",
+      "ResumeAfter": "00:00:35.7990000"
+    },
+    {
+      "fault": "crash",
+      "Path": "r0/next/next/next",
+      "Attempt": 1,
+      "Point": "SlotStart",
+      "Crash": "Zombie",
+      "ResumeAfter": "00:00:38.4340000"
+    }
+  ]
+}

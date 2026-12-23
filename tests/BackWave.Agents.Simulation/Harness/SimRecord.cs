@@ -22,6 +22,9 @@ internal sealed class SimRecord
 
     public HashSet<Guid> CancelledWorkflows { get; } = [];
 
+    /// <summary>Each segment that a roll-over continued from after a cancel had marked it, with the trace line of the continue.</summary>
+    public List<(Guid Segment, long Line)> ContinuedAfterTheirMark { get; } = [];
+
     /// <summary>The applied success report of a slot: the one output it committed, or null while it has none.</summary>
     public ReportFact? Committed(Guid jobId) => Reports.FirstOrDefault(r => r.JobId == jobId && r is { Applied: true, Outcome: JobOutcome.Success });
 
@@ -61,6 +64,10 @@ internal sealed class SimRecord
                 break;
             case (nameof(IAgentControlStore.MarkWorkflowCancelledWhileActiveAsync), ControlCancelResult.Cancelled):
                 CancelledWorkflows.Add((Guid)arguments[1]!);
+                break;
+            case (nameof(IRunContinuationStore.ContinueRunAsync), WorkflowEnqueueResult.Ok)
+                when CancelledWorkflows.Contains(((RunContinuation)arguments[0]!).From):
+                ContinuedAfterTheirMark.Add((((RunContinuation)arguments[0]!).From, line));
                 break;
             case (nameof(IJobStore.EnqueueWorkflowAsync), WorkflowEnqueueResult.WorkflowCancelled):
                 CancelledWorkflows.Add(((WorkflowDefinition)arguments[0]!).WorkflowId);
