@@ -20,9 +20,11 @@ namespace BackWave.Pro.Agents;
 /// side of <c>?:</c>, and each arm of a <c>switch</c> expression. A result that a node builds any other way, such
 /// as in a helper method, in a local variable, or from a service, makes the coverage
 /// <see cref="AgentEdgeCoverage.Partial"/>. A branch's result ends the branch, not the run, so a node that runs only
-/// as a branch has no edges of its own, only its edge to the join. A result the generator cannot read can be a
-/// fan-out, so in a class with such a result, a node whose read results only complete or fail, and that no read edge
-/// reaches, gets no edges of its own: it can run only as a branch.
+/// as a branch has no edges of its own, only its edge to the join. A node runs on the run when it is the start, a node
+/// that a move maps to, a node that no fan-out names as a branch, the join of a fan-out, or a node that such a node
+/// returns. A result the generator cannot read can be a fan-out, so in a class with such a result, every node that
+/// does not run on the run and whose read results only complete or fail counts as a branch, as does each node that a
+/// <c>FanOut(...)</c> the generator cannot read names as a branch.
 /// </para>
 /// <para>
 /// A definition built by hand has the edges it passes to the <see cref="AgentDefinition{TState}"/> constructor,
@@ -70,7 +72,8 @@ public sealed class AgentTopology
     /// The points where a route decides or fans out without a position of its own: the choice of each
     /// <c>Branch</c>, the choice at the end of each <c>Repeat</c> loop, and the fork of each <c>Parallel</c> block,
     /// in the order the edges first reach them. An <see cref="AgentAttribute"/> class has a fork for each
-    /// <c>FanOut(...)</c> its nodes return, in the order they are written.
+    /// <c>FanOut(...)</c> a node returns on the run, numbered in the order they are written. A fan-out that a branch
+    /// returns never forks, so it has no fork, and the numbers can skip one.
     /// </summary>
     public IReadOnlyList<AgentTopologyPoint> Points { get; }
 

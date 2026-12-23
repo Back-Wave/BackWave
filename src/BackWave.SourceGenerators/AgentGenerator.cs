@@ -391,7 +391,8 @@ public sealed class AgentGenerator : IIncrementalGenerator
                 .Select(reference => reference.GetSyntax(cancellationToken))
                 .OfType<MethodDeclarationSyntax>()
                 .FirstOrDefault(declaration => declaration.Body is not null || declaration.ExpressionBody is not null),
-            node.Return != NodeReturn.Direct)).ToList();
+            node.Return != NodeReturn.Direct,
+            node.MovedFrom.Count > 0)).ToList();
         return AgentEdgeScan.Read(scanned, start, type.DeclaringSyntaxReferences.Select(reference => reference.GetSyntax(cancellationToken)), cancellationToken);
     }
 

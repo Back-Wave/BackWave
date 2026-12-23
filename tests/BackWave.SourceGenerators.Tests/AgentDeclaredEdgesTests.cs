@@ -416,6 +416,74 @@ public sealed class AgentDeclaredEdgesTests
     }
 
     [Fact]
+    public void ABranchAnUnreadFanOutNames_HasNoEdgesOfItsOwn_EvenWhenItsCodeDoesNotOnlyEnd()
+    {
+        var topology = Topology("""
+            [Agent("unread-branch")]
+            public partial class DemoAgent
+            {
+                [AgentNode(Start = true)]
+                public NodeResult<S> Plan(S state) => Spread(state);
+
+                [AgentNode]
+                public NodeResult<S> Search(S state) => state.N > 3 ? Complete(state) : Delay(TimeSpan.FromMinutes(1), Next.Search(state));
+
+                [AgentNode]
+                public NodeResult<S> Merge(S state) => Complete(state);
+
+                private static NodeResult<S> Spread(S state) => FanOut(Next.Merge(state), ("a", Next.Search(state)));
+            }
+            """);
+
+        Assert.Equal(AgentEdgeCoverage.Partial, topology.EdgeCoverage);
+        Assert.Equal([Edge("Merge", AgentTopology.Completed)], topology.Edges);
+    }
+
+    [Fact]
+    public void ANodeAMoveMapsTo_LeadsTheRunOn_SinceAParkedRunGoesOnThereOnItsOwn()
+    {
+        var topology = Topology("""
+            [Agent("moved-branch", Version = 2)]
+            public partial class DemoAgent
+            {
+                [AgentNode(Start = true)]
+                public NodeResult<S> Plan(S state) => FanOut(Next.Merge(state), ("c", Next.Check(state)));
+
+                [AgentNode(MovedFrom = ["Review"])]
+                public NodeResult<S> Check(S state) => state.N > 0 ? Complete(state) : Fail("rejected");
+
+                [AgentNode]
+                public NodeResult<S> Merge(S state) => Complete(state);
+            }
+            """);
+
+        Assert.Equal(AgentEdgeCoverage.Complete, topology.EdgeCoverage);
+        Assert.Contains(Edge("Check", AgentTopology.Completed), topology.Edges);
+        Assert.Contains(Edge("Check", AgentTopology.Failed), topology.Edges);
+        Assert.Contains(Edge("Check", "Merge"), topology.Edges);
+    }
+
+    [Theory]
+    [InlineData("{ NodeResult<S> Complete(S s) => Next.Other(s); return Complete(state); }")]
+    [InlineData("{ Func<S, NodeResult<S>> Complete = s => Next.Other(s); return Complete(state); }")]
+    public void ANodeThatHidesAHelperWithALocal_IsPartial_SinceTheScanReadsNamesNotSymbols(string body)
+    {
+        var topology = Topology($$"""
+            [Agent("hidden-helper")]
+            public partial class DemoAgent
+            {
+                [AgentNode(Start = true)]
+                public NodeResult<S> Plan(S state) {{body}}
+
+                [AgentNode]
+                public NodeResult<S> Other(S state) => Complete(state);
+            }
+            """);
+
+        Assert.Equal(AgentEdgeCoverage.Partial, topology.EdgeCoverage);
+    }
+
+    [Fact]
     public void TheScanFollowsReturns_ConditionalsSwitchesAndTasks_SoAClassItReadsInFullIsComplete()
     {
         var topology = Topology("""

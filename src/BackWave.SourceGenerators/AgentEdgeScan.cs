@@ -16,7 +16,12 @@ internal static class AgentEdgeScan
     public const string Failed = "[fail]";
     private const string ForkPrefix = "fan-out#";
 
-    public sealed record Node(string Name, MethodDeclarationSyntax? Declaration, bool ReturnsTask);
+    private static readonly HashSet<string> Helpers = new(StringComparer.Ordinal)
+    {
+        "Next", "Complete", "Fail", "Delay", "Suspend", "Effect", "StartChild", "FanOut",
+    };
+
+    public sealed record Node(string Name, MethodDeclarationSyntax? Declaration, bool ReturnsTask, bool IsMoveTarget);
 
     public static AgentTopologyModel Read(
         IReadOnlyList<Node> nodes, string start, IEnumerable<SyntaxNode> declarations, CancellationToken cancellationToken)
@@ -30,15 +35,15 @@ internal static class AgentEdgeScan
         }
 
         var branches = new HashSet<string>(scan.BranchStarts, StringComparer.Ordinal);
+        var joins = new HashSet<string>(StringComparer.Ordinal);
         if (!scan.ReadsAll)
         {
             branches.UnionWith(names.Where(scan.EndsOnly));
+            SweepFanOuts(declarations, names, scan.ReadFanOuts, branches, joins, cancellationToken);
         }
-        var plain = new HashSet<string>(names.Where(n => n == start || !branches.Contains(n)), StringComparer.Ordinal);
-        if (!scan.ReadsAll)
-        {
-            SweepJoins(declarations, names, scan.ReadFanOuts, plain, cancellationToken);
-        }
+        var plain = new HashSet<string>(
+            nodes.Where(n => n.Name == start || n.IsMoveTarget || !branches.Contains(n.Name)).Select(n => n.Name), StringComparer.Ordinal);
+        plain.UnionWith(joins);
         FollowTheRun(plain, scan, names);
         branches.ExceptWith(plain);
         var forks = scan.Forks.Where(f => !branches.Contains(scan.ForkOwners[f])).ToImmutableArray();
@@ -69,9 +74,9 @@ internal static class AgentEdgeScan
         }
     }
 
-    private static void SweepJoins(
-        IEnumerable<SyntaxNode> declarations, HashSet<string> nodes, HashSet<ArgumentListSyntax> read, HashSet<string> plain,
-        CancellationToken cancellationToken)
+    private static void SweepFanOuts(
+        IEnumerable<SyntaxNode> declarations, HashSet<string> nodes, HashSet<ArgumentListSyntax> read, HashSet<string> branches,
+        HashSet<string> joins, CancellationToken cancellationToken)
     {
         foreach (var call in declarations.SelectMany(d => d.DescendantNodes()).OfType<InvocationExpressionSyntax>())
         {
@@ -82,11 +87,14 @@ internal static class AgentEdgeScan
             }
             var then = call.ArgumentList.Arguments.FirstOrDefault(a => a.NameColon?.Name.Identifier.ValueText == "then")
                 ?? call.ArgumentList.Arguments.FirstOrDefault();
-            foreach (var target in then?.DescendantNodes().OfType<MemberAccessExpressionSyntax>() ?? [])
+            foreach (var arg in call.ArgumentList.Arguments)
             {
-                if (target is { Expression: IdentifierNameSyntax { Identifier.ValueText: "Next" }, Name: IdentifierNameSyntax next } && nodes.Contains(next.Identifier.ValueText))
+                foreach (var target in arg.DescendantNodes().OfType<MemberAccessExpressionSyntax>())
                 {
-                    plain.Add(next.Identifier.ValueText);
+                    if (target is { Expression: IdentifierNameSyntax { Identifier.ValueText: "Next" }, Name: IdentifierNameSyntax next } && nodes.Contains(next.Identifier.ValueText))
+                    {
+                        (arg == then ? joins : branches).Add(next.Identifier.ValueText);
+                    }
                 }
             }
         }
@@ -135,6 +143,10 @@ internal static class AgentEdgeScan
         {
             _node = node.Name;
             var declaration = node.Declaration;
+            if (declaration?.DescendantNodes().Any(HidesAHelper) == true)
+            {
+                ReadsAll = false;
+            }
             var wrapped = node.ReturnsTask && declaration?.Modifiers.Any(SyntaxKind.AsyncKeyword) != true;
             if (declaration?.ExpressionBody is { } arrow)
             {
@@ -319,6 +331,16 @@ internal static class AgentEdgeScan
                 : null;
             return type is null or "Proposal" ? "propose" : $"propose {type}";
         }
+
+        private static bool HidesAHelper(SyntaxNode node) => node switch
+        {
+            LocalFunctionStatementSyntax function => Helpers.Contains(function.Identifier.ValueText),
+            VariableDeclaratorSyntax variable => Helpers.Contains(variable.Identifier.ValueText),
+            ParameterSyntax parameter => Helpers.Contains(parameter.Identifier.ValueText),
+            SingleVariableDesignationSyntax designation => Helpers.Contains(designation.Identifier.ValueText),
+            ForEachStatementSyntax loop => Helpers.Contains(loop.Identifier.ValueText),
+            _ => false,
+        };
 
         private static bool OutsideLambdasAndLocalFunctions(SyntaxNode node) => node is not (ExpressionSyntax or LocalFunctionStatementSyntax);
 
