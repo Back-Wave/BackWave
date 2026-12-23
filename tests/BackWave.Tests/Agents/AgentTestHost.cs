@@ -90,6 +90,7 @@ internal sealed class AgentTestHost
                 .Add<UseAndInclude.SurveyDeskGraph>(o => Configure<UseAndInclude.SurveyDeskGraph>(o.Json(AgentTestJson.Default)))
                 .Add<UseAndInclude.SleeperDeskGraph>(o => Configure<UseAndInclude.SleeperDeskGraph>(o.Json(AgentTestJson.Default)))
                 .Add<UseAndInclude.ShapesGraph>(o => Configure<UseAndInclude.ShapesGraph>(o.Json(GraphTestJson.Default)))
+                .Add<UseAndInclude.IncludedLoopEndGraph>(o => Configure<UseAndInclude.IncludedLoopEndGraph>(o.Json(GraphTestJson.Default)))
                 .Add<PressReleaseGraph>(o => Configure<PressReleaseGraph>(o.Json(GraphDurableTestJson.Default)))
                 .Add<DeadlineGraph>(o => Configure<DeadlineGraph>(o.Json(GraphDurableTestJson.Default)))
                 .Add<PatientGraph>(o => Configure<PatientGraph>(o.Json(GraphDurableTestJson.Default)))

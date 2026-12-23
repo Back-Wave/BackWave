@@ -75,6 +75,24 @@ public sealed class AgentGraphUseIncludeTests
     }
 
     [Fact]
+    public void ANodeOfAnIncludeThatIsTooLongWithItsPrefixes_IsRefused_WithTheFixThatAppliesToAnIncludedNode()
+    {
+        var prefix = new string('t', 56);
+
+        var refused = Assert.Throws<InvalidAgentGraphException>(() => AgentGraph<SupportState>
+            .Create("long-include")
+            .Include<TriageRouter>(prefix)
+            .Build());
+
+        Assert.Equal(
+            [.. new[] { ("Classify", 65), ("PageOnCall", 67) }.Select(node =>
+                $"Position id '{prefix}/{node.Item1}' of node {node.Item1} of Include<TriageRouter>(\"{prefix}\") is {node.Item2} characters. " +
+                "An id with the prefixes of its fragments and includes is at most 64 characters. " +
+                "Shorten the prefix of the include or the name of a fragment around it, or rename the node in its agent class.")],
+            refused.Problems);
+    }
+
+    [Fact]
     public void AGraphThatStartsWithAFragmentThatStartsWithABranch_NamesItsRoutingStartPosition_ByTheUse()
     {
         var spam = AgentFragment<SupportState>.Create("spam-gate", f => f
@@ -245,6 +263,19 @@ public sealed class AgentGraphUseIncludeTests
         Assert.StartsWith("succeeded ", run.State.Deserialize(AgentTestJson.Default.RefundState)!.Outcome);
         var refund = Assert.Single(host.Ledger.Refunds).Value;
         Assert.Equal(("order-7", 40m), (refund.OrderId, refund.Amount));
+    }
+
+    [Fact]
+    public async Task ALoopEndRightAfterAnInclude_WhoseUntilThrows_NamesTheLoopEndInTheFailure()
+    {
+        var host = new AgentTestHost();
+
+        var run = await RunAsync<IncludedLoopEndGraph, SupportState>(host, new SupportState("login", Severity.Low, []));
+
+        Assert.Equal(
+            (AgentRunStatus.Failed, "The end of loop 'triage-loop' after position 'triage/Classify' threw, and the run fails without a retry, " +
+                "because a route reads only the committed state. InvalidOperationException: ticket 'login' has no order"),
+            (run.Status, run.FailureReason));
     }
 
     [Fact]

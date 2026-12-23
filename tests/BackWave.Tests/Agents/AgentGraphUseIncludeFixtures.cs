@@ -235,3 +235,15 @@ public sealed class MismatchedAgent : IAgent<SupportState>
             ["Go"] = (_, state, _) => ValueTask.FromResult<NodeResult<RouteState>>(new NodeResult<RouteState>.Complete(state)),
         });
 }
+
+/// <summary>Ends a loop right after an include, with an Until that throws, so a test reads the failure's subject.</summary>
+public sealed class IncludedLoopEndGraph : IAgent<SupportState>
+{
+    public static AgentDefinition Definition { get; } = AgentGraph<SupportState>
+        .Create("included-loop-end")
+        .Repeat(loop => loop
+            .Include<TriageRouter>("triage")
+            .Until(s => s.Trail.Count > 0 ? throw new InvalidOperationException($"ticket '{s.Ticket}' has no order") : true)
+            .MaxIterations(3), name: "triage-loop")
+        .Build();
+}

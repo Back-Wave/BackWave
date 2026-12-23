@@ -346,7 +346,9 @@ public sealed class AgentGraph<TState> : AgentChain<TState, AgentGraph<TState>>
             {
                 problems.Add($"Position id '{shared.Key}' of {shared.First().Construct} is {shared.Key.Length} characters. An id with the prefixes of " +
                     $"its fragments and includes is at most {PositionIds.MaxLength} characters. " +
-                    (named is null ? "Shorten its name" : $"Give it a shorter name with {named}") + ", or shorten the name of a fragment or include around it.");
+                    (named is null
+                        ? "Shorten the prefix of the include or the name of a fragment around it, or rename the node in its agent class."
+                        : $"Give it a shorter name with {named}, or shorten the name of a fragment or include around it."));
             }
             if (shared.Count() > 1 && !clashes.Any(clash => shared.Key.StartsWith(clash[0].Id + PositionIds.Separator, StringComparison.Ordinal)))
             {
