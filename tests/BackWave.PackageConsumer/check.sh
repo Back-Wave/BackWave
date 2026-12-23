@@ -5,6 +5,8 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
 version="${BACKWAVE_PACKAGE_VERSION:-0.0.0-packagecheck}"
 work="${1:-$(mktemp -d)}"
+mkdir -p "$work"
+work="$(cd "$work" && pwd)"
 feed="$work/feed"
 rm -rf "$feed" "$work/packages"
 mkdir -p "$feed"
@@ -34,6 +36,14 @@ for package in "${entries[@]}"; do
     <add key="local" value="$feed" />
     <add key="nuget.org" value="https://api.nuget.org/v3/index.json" />
   </packageSources>
+  <packageSourceMapping>
+    <packageSource key="local">
+      <package pattern="BackWave*" />
+    </packageSource>
+    <packageSource key="nuget.org">
+      <package pattern="*" />
+    </packageSource>
+  </packageSourceMapping>
 </configuration>
 EOF
   props=(-p:EntryPackage="$package" -p:BackWavePackageVersion="$version" -p:WithAgents="$agents")
