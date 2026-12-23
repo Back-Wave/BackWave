@@ -1,0 +1,83 @@
+@namespace BackWave.Pro.Dashboard
+@using BackWave.Pro.Agents
+@using static BackWave.Pro.Dashboard.AgentRunText
+@switch (Page.Children)
+{
+    case ChildRunsView.Denied denied:
+        <div class="ag-callout ag-callout--red">
+            <div class="ag-callout__icon">@AgentRunMarkup.Lock</div>
+            <div class="ag-callout__body">
+                <p class="ag-callout__title">This tab shows no child runs.</p>
+                @if (denied.Unset)
+                {
+                    <p><code>@denied.Gate</code> is not set on this host, so it denies every request to list runs.</p>
+                }
+                else
+                {
+                    <p><code>@denied.Gate</code> denied you the list of this run's child runs.</p>
+                }
+            </div>
+        </div>
+        break;
+    case ChildRunsView.Listed { Page: { Runs.Count: 0 } } when Page.Query.ChildrenAfter is null:
+        <div class="bw-card"><p class="ag-muted ag-pad">This run started no child runs.</p></div>
+        break;
+    case ChildRunsView.Listed { Page: { } page }:
+        <div class="bw-card">
+            <div class="bw-card__header">
+                <span class="bw-card__title">Child runs</span>
+                <span class="bw-card__aside">a few seconds behind · each child's own page is live</span>
+            </div>
+            <div class="ptable-scroll">
+                <table class="ptable ag-children">
+                    <thead><tr><th>child</th><th>status</th><th>started</th><th class="num">node executions</th></tr></thead>
+                    <tbody>
+                        @foreach (var child in page.Runs)
+                        {
+                            <tr>
+                                <td><a class="ag-child-link" href="@AgentRunQuery.RunPath(Page.BasePath, child.RunId)"><b class="mono">@child.Agent v@(child.Version)</b></a><div class="mono ag-muted ag-children__sub">@Short(child.RunId)</div></td>
+                                <td data-label="status">
+                                    <span class="ag-children__status">
+                                        <span class="bw-badge bw-badge--@AgentRunMarkup.Tone(child.Status)"><span class="bw-badge__dot"></span>@child.Status</span>
+                                        @if (child is { Status: AgentRunStatus.Waiting, Wait: { } wait })
+                                        {
+                                            <span class="bw-badge bw-badge--@AgentRunMarkup.Tone(wait.Reason)">@AgentRunMarkup.Words(wait.Reason)</span>
+                                        }
+                                    </span>
+                                </td>
+                                <td class="nowrap" data-label="started">
+                                    <span class="mono" title="@Date(child.StartedAt)">@Ago(child.StartedAt, Page.Now)</span>
+                                    @if (child.EndedAt is { } ended)
+                                    {
+                                        <div class="ag-muted ag-children__sub">took @Duration(ended - child.StartedAt)</div>
+                                    }
+                                </td>
+                                <td class="num mono" data-label="node executions">@Count(child.NodeExecutions)</td>
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+            </div>
+            @if (Page.Query.ChildrenAfter is not null || page.Next is not null)
+            {
+                <div class="ag-children__pager">
+                    @if (Page.Query.ChildrenAfter is not null)
+                    {
+                        <a class="bw-btn bw-btn--sm" href="@Page.Href(Page.Query with { ChildrenAfter = null })">Newest</a>
+                    }
+                    @if (page.Next is { } next)
+                    {
+                        <a class="bw-btn bw-btn--sm" href="@Page.Href(Page.Query with { ChildrenAfter = next })" rel="next">Older</a>
+                    }
+                </div>
+            }
+        </div>
+        break;
+}
+
+@code {
+    /// <summary>The run page model. Not consumer API.</summary>
+    [Parameter, EditorRequired] public object Model { get; set; } = null!;
+
+    private AgentRunPageModel.Shown Page => (AgentRunPageModel.Shown)Model;
+}

@@ -150,6 +150,28 @@ public sealed partial class PageParentAgent
     public NodeResult<PageState> Done(PageState state) => Complete(state);
 }
 
+[Agent("page-tree")]
+public sealed partial class PageTreeAgent
+{
+    [AgentNode(Start = true)]
+    public NodeResult<PageState> Root(PageState state) => StartChild<PageParentAgent, PageState>(state, state, then: Next.Done);
+
+    [AgentNode]
+    public NodeResult<PageState> Done(PageState state) => Complete(state);
+}
+
+[Agent("page-brood")]
+public sealed partial class PageBroodAgent
+{
+    public const int Children = 51;
+
+    [AgentNode(Start = true)]
+    public NodeResult<PageState> Hatch(PageState state)
+        => state.Found.Count == Children
+            ? Complete(state)
+            : StartChild<PageSkipAgent, PageState>(state with { Found = [.. state.Found, $"child {state.Found.Count + 1}"] }, state, then: Next.Hatch);
+}
+
 [Agent("page-roll")]
 public sealed partial class PageRollAgent
 {

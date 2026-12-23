@@ -59,6 +59,7 @@ public sealed class AgentRunPageCalloutTests
             Meters = [],
             Callouts = new RunCallouts(null, null, null, failed, null, null),
             HeaderButtons = [],
+            Children = new ChildRunsView.Listed(new AgentRunCount(0, AtLeast: false), null),
         };
         await using var services = new ServiceCollection().BuildServiceProvider();
         await using var renderer = new HtmlRenderer(services, NullLoggerFactory.Instance);

@@ -769,6 +769,8 @@ internal sealed partial class PageHost : IAsyncDisposable
                 .Add<PageSkipAgent>(o => o.Json(PageJson.Default))
                 .Add<PageBranchFailAgent>(o => o.Json(PageJson.Default))
                 .Add<PageParentAgent>(o => o.Json(PageJson.Default))
+                .Add<PageTreeAgent>(o => o.Json(PageJson.Default))
+                .Add<PageBroodAgent>(o => o.Json(PageJson.Default))
                 .Add<PageRollAgent>(o => o.Json(PageJson.Default).Limits(l => l.NodesPerSegment = PageRollAgent.NodesPerSegment))
                 .Add<PageLimitAgent>(o => o.Json(PageJson.Default).Limits(l => l.MaxNodeExecutions = PageLimitAgent.MaxNodeExecutions))
                 .Add<PageSlowAgent>(o => o.Json(PageJson.Default))

@@ -52,6 +52,9 @@ internal static class AgentRunMarkup
         _ => "navy",
     };
 
+    public static string Tone(AgentWaitReason reason)
+        => reason is AgentWaitReason.Quarantined or AgentWaitReason.BudgetExhausted ? "red" : "amber";
+
     public static string Words(AgentWaitReason reason) => reason switch
     {
         AgentWaitReason.Paused => "Paused by a disable",

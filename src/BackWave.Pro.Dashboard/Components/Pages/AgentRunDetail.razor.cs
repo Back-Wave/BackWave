@@ -9,7 +9,7 @@ namespace BackWave.Pro.Dashboard;
 
 /// <summary>
 /// The BackWave Pro agent run page: the run's header, its callouts and budget meters, and its Execution, Timeline,
-/// State, Audit, and Controls tabs. Not consumer API: the Pro dashboard renders it at <c>agents/runs/{runId}</c>.
+/// State, Audit, Controls, and Child runs tabs. Not consumer API: the Pro dashboard renders it at <c>agents/runs/{runId}</c>.
 /// </summary>
 public partial class AgentRunDetail
 {
@@ -31,10 +31,10 @@ public partial class AgentRunDetail
     };
 
     private static AgentRunTab[] Tabs(AgentRunPageModel.Shown view) => view.AuditShown
-        ? [AgentRunTab.Execution, AgentRunTab.Timeline, AgentRunTab.State, AgentRunTab.Audit, AgentRunTab.Controls]
-        : [AgentRunTab.Execution, AgentRunTab.Timeline, AgentRunTab.State, AgentRunTab.Controls];
+        ? [AgentRunTab.Execution, AgentRunTab.Timeline, AgentRunTab.State, AgentRunTab.Audit, AgentRunTab.Controls, AgentRunTab.Children]
+        : [AgentRunTab.Execution, AgentRunTab.Timeline, AgentRunTab.State, AgentRunTab.Controls, AgentRunTab.Children];
 
-    private static AgentRunQuery TabQuery(AgentRunQuery query, AgentRunTab tab) => query with { Tab = tab, After = 0 };
+    private static AgentRunQuery TabQuery(AgentRunQuery query, AgentRunTab tab) => query with { Tab = tab, After = 0, ChildrenAfter = null };
 
     private static string Tab(AgentRunTab tab) => tab switch
     {
@@ -42,13 +42,12 @@ public partial class AgentRunDetail
         AgentRunTab.State => "State",
         AgentRunTab.Audit => "Audit",
         AgentRunTab.Controls => "Controls",
+        AgentRunTab.Children => "Child runs",
         _ => "Execution",
     };
 
-    private static string WaitTone(AgentWaitReason reason)
-        => reason is AgentWaitReason.Quarantined or AgentWaitReason.BudgetExhausted ? "red" : "amber";
-
-    private static string Count(long value) => value.ToString("N0", CultureInfo.InvariantCulture);
+    private static string? TabCount(AgentRunTab tab, ChildRunsView children)
+        => tab == AgentRunTab.Children && children is ChildRunsView.Listed { Count: var count } ? AgentRunText.Count(count) : null;
 
     private static string MeterFoot(Meter meter)
     {
@@ -59,11 +58,11 @@ public partial class AgentRunDetail
         }
         if (meter is { Over: true, Limit: { } limit })
         {
-            foot += $" · over by {Count(meter.Consumed - limit)}";
+            foot += $" · over by {AgentRunText.Count(meter.Consumed - limit)}";
         }
         if (meter.Reserved > 0)
         {
-            foot += $" · {Count(meter.Reserved)} reserved in flight";
+            foot += $" · {AgentRunText.Count(meter.Reserved)} reserved in flight";
         }
         if (meter.Mode == "Soft")
         {

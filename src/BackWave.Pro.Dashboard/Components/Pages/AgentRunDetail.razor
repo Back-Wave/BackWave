@@ -60,7 +60,7 @@
                         <span class="bw-badge bw-badge--@AgentRunMarkup.Tone(run.Status)"><span class="bw-badge__dot"></span>@run.Status</span>
                         @if (run.Wait is { } wait && run.Status == AgentRunStatus.Waiting)
                         {
-                            <span class="bw-badge bw-badge--@WaitTone(wait.Reason)">@AgentRunMarkup.Words(wait.Reason)</span>
+                            <span class="bw-badge bw-badge--@AgentRunMarkup.Tone(wait.Reason)">@AgentRunMarkup.Words(wait.Reason)</span>
                         }
                         <span class="ag-muted" data-bw-text>@WaitLine(run, view.Current, view.HoldMatch, view.Now)</span>
                     </div>
@@ -134,7 +134,8 @@
                 {
                     var active = view.Query.Tab == tab;
                     var query = TabQuery(view.Query, tab);
-                    <a class="bw-tab @(active ? "bw-tab--active" : "")" href="@view.Href(query)" aria-current="@(active ? "page" : null)">@Tab(tab)@(active ? AgentRunMarkup.Ink : default)</a>
+                    var count = TabCount(tab, view.Children);
+                    <a class="bw-tab @(active ? "bw-tab--active" : "")" href="@view.Href(query)" aria-current="@(active ? "page" : null)">@Tab(tab)@if (count is not null){<span class="bw-tab__count">@count</span>}@(active ? AgentRunMarkup.Ink : default)</a>
                 }
             </nav>
 
@@ -167,6 +168,10 @@
             else if (view.Controls is not null)
             {
                 <AgentRunControls Model="view" />
+            }
+            else if (view.Query.Tab == AgentRunTab.Children)
+            {
+                <AgentRunChildren Model="view" />
             }
         </div>
     }

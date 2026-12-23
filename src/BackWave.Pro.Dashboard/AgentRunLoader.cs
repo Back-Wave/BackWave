@@ -14,6 +14,8 @@ internal static class AgentRunLoader
 
     private const int HeldCap = 200;
 
+    private const int ChildPage = 50;
+
     private const string SegmentClosed = "This execution is in a segment the run rolled over from, so a rerun is refused.";
 
     private const string StateDenied = "Hidden: AuthorizeViewRunState denies state reads for this run.";
@@ -170,6 +172,7 @@ internal static class AgentRunLoader
                 Controls = _query.Tab == AgentRunTab.Controls ? await ControlsAsync(explain.Gate, decision, controls, budgets).ConfigureAwait(false) : null,
                 AuditShown = governance is not null,
                 Audit = _query.Tab == AgentRunTab.Audit ? await AuditAsync(governance!).ConfigureAwait(false) : null,
+                Children = await ChildrenAsync().ConfigureAwait(false),
             };
             if (_query.Tab == AgentRunTab.State)
             {
@@ -193,6 +196,24 @@ internal static class AgentRunLoader
             var started = _run.Segments is [var first, ..] && first != _run.RunId ? null : _slots.FirstOrDefault(s => s.Kind == AgentSlotKind.Node && s.IsVisit())?.Node;
             var start = started ?? definition?.StartNode ?? "";
             return AgentGraph.Observe(start, definition?.Nodes ?? [], _slots, _run);
+        }
+
+        private async Task<ChildRunsView> ChildrenAsync()
+        {
+            var filter = new AgentRunFilter { ParentRunId = RunId, Attributes = _reach.View.Filter };
+            try
+            {
+                var count = await _monitor.CountRunsAsync(filter, _ct).ConfigureAwait(false);
+                var page = _query.Tab == AgentRunTab.Children
+                    ? await _monitor.ListRunsAsync(new AgentRunListQuery { Filter = filter, After = _query.ChildrenAfter, Limit = ChildPage }, _ct).ConfigureAwait(false)
+                    : null;
+                return new ChildRunsView.Listed(count, page);
+            }
+            catch (UnauthorizedAccessException)
+            {
+                var asked = await _operator.AskAsync(new AgentOperatorRequest.ListRuns(filter), _ct).ConfigureAwait(false);
+                return new ChildRunsView.Denied(asked.Gate, !asked.Set);
+            }
         }
 
         private async Task<IReadOnlyList<AgentBudgetView>?> BudgetsAsync()
