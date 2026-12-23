@@ -71,6 +71,12 @@ internal abstract record SlotWork
     /// without committing. It succeeds with no output and appends nothing.
     /// </summary>
     public sealed record NoOp : SlotWork;
+
+    /// <summary>
+    /// A slot whose work names <paramref name="Node"/>, which the deployed agent does not have: it fails the run
+    /// there with <paramref name="Reason"/>, and does none of the work.
+    /// </summary>
+    public sealed record Refuse(string Node, StateAddress State, string Reason) : SlotWork;
 }
 
 /// <summary>
@@ -104,6 +110,89 @@ internal static class AgentRuns
     /// </summary>
     public static SlotWork At(SlotWork work, DateTimeOffset now)
         => work is SlotWork.RunNode { Due: { } due } early && due > now ? new SlotWork.Release(due, early.Route) : work;
+
+    /// <summary>
+    /// <paramref name="work"/> with every node it names located in <paramref name="definition"/>, the agent this host
+    /// deployed: a node of the agent stays, and a name a move maps becomes the node it maps to, so the slot's output
+    /// records the current name. A name that locates no node is judged by <paramref name="routedBy"/>, the version
+    /// whose host committed the route. When a later version committed it, as during a rolling deploy, a host of that
+    /// version has the node, so the attempt throws and the slot retries. When an earlier version committed it, that
+    /// version's node was renamed or removed, and a retry reads the same route, so the slot refuses the run at the
+    /// first such name. At the same version, or for a route that records no version, the host cannot tell older code
+    /// from newer: the attempt throws so that a host with the node can take the retry, and attempt
+    /// <paramref name="attempt"/> refuses the run instead once it reaches <paramref name="maxAttempts"/>.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">
+    /// A name locates no node, and a later version committed the route, or the same version or an unknown one did and
+    /// <paramref name="attempt"/> is below <paramref name="maxAttempts"/> or <paramref name="maxAttempts"/> is null.
+    /// </exception>
+    public static SlotWork Place(SlotWork work, AgentDefinition definition, int? routedBy, int attempt, int? maxAttempts)
+    {
+        SlotWork.Refuse? refused = null;
+        var placed = work switch
+        {
+            SlotWork.RunNode run => run with { Node = Locate(run.Node, run.State) },
+            SlotWork.RunBranch branch => branch with { Node = Locate(branch.Node, branch.State) },
+            SlotWork.Fork fork => fork with
+            {
+                Branches = [.. fork.Branches.Select(b => b with { Node = Locate(b.Node, b.State) })],
+                Then = Then(fork.Then),
+            },
+            SlotWork.Govern govern => govern with { Then = Then(govern.Then) },
+            SlotWork.Release release => release with { Then = Then(release.Then) },
+            SlotWork.Wait wait => wait with { Then = Then(wait.Then) },
+            SlotWork.StartChild start => start with { Then = Then(start.Then) },
+            SlotWork.Report or SlotWork.RollOver or SlotWork.NoOp or SlotWork.Refuse => work,
+            _ => throw new InvalidOperationException($"Unknown slot work {work.GetType().Name}."),
+        };
+        return refused ?? placed;
+
+        Route Then(Route route) => route with { Node = Locate(route.Node, route.State) };
+
+        string Locate(string node, StateAddress state)
+        {
+            if (definition.Locate(node) is { } current)
+            {
+                return current;
+            }
+            var missing = $"Its next position '{node}' is not in agent '{definition.Name}' (version {definition.Version})";
+            var nodes = $"The agent has: {string.Join(", ", definition.DeclaredNodeNames)}.";
+            var move = $"[AgentNode(MovedFrom = [\"{node}\"])] to the node that replaces it";
+            var mapByHand = $"map '{node}' to that node in its moved parameter";
+            if (routedBy > definition.Version)
+            {
+                throw new InvalidOperationException(
+                    $"{missing}, and version {routedBy} of the agent routed the run there. Only a host that runs version {routedBy} or later can run the step.");
+            }
+            if (routedBy < definition.Version)
+            {
+                refused ??= new SlotWork.Refuse(node, state, $"{missing}. {nodes} Add {move}. In an AgentDefinition built by hand, {mapByHand}.");
+                return node;
+            }
+            if (maxAttempts is not { } ceiling || attempt < ceiling)
+            {
+                throw new InvalidOperationException(
+                    $"{missing}. A host of the same version may have it, so the step retries, and its last attempt fails the run.");
+            }
+            refused ??= new SlotWork.Refuse(
+                node, state,
+                $"{missing}, and the step has used its {attempt} attempts. {nodes} "
+                + $"If a deploy added '{node}', raise [Agent(Version)] in that deploy. "
+                + $"If a deploy renamed or removed it, add {move}. In an AgentDefinition built by hand, raise its version, or {mapByHand}.");
+            return node;
+        }
+    }
+
+    /// <summary>
+    /// The version of the agent that committed the routes a slot whose parent committed <paramref name="parentOutput"/>
+    /// goes on from: the version that committed the output a hold or a roll-over carries, or else the parent's own.
+    /// </summary>
+    public static int? RoutedBy(SlotOutput? parentOutput) => parentOutput switch
+    {
+        SlotOutput.Paused paused => RoutedBy(paused.Resume),
+        SlotOutput.RolledOver rolled => RoutedBy(rolled.Resume),
+        _ => parentOutput?.RoutedBy,
+    };
 
     /// <summary>
     /// The time a delay to <paramref name="until"/> ends: <paramref name="until"/> rounded up to a whole microsecond,
@@ -570,10 +659,27 @@ internal static class AgentRuns
             }
             else if (slot.Job.Attempt > 0 && slot.Output is not (SlotOutput.Ended or SlotOutput.Paused))
             {
-                history.Add(execution);
+                history.Add(execution with { Node = NodeOf(slot.Output) ?? execution.Node });
             }
         }
     }
+
+    /// <summary>
+    /// The node that a slot which committed <paramref name="output"/> ran, or null for an output that records none. A
+    /// slot that a move placed ran the node the move maps to, not the name its parent's route committed.
+    /// </summary>
+    private static string? NodeOf(SlotOutput? output) => output switch
+    {
+        SlotOutput.Continued c => c.Node,
+        SlotOutput.Completed c => c.Node,
+        SlotOutput.Failed f => f.Node,
+        SlotOutput.FannedOut f => f.Node,
+        SlotOutput.Delayed d => d.Node,
+        SlotOutput.Suspended w => w.Node,
+        SlotOutput.Proposed p => p.Node,
+        SlotOutput.Spawning s => s.Node,
+        _ => null,
+    };
 
     /// <summary>The state the run holds after a slot committed <paramref name="output"/>, which was <paramref name="state"/> before it.</summary>
     private static StateAddress StateAfter(SlotOutput? output, StateAddress state) => output switch

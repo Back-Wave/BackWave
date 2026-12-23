@@ -248,6 +248,7 @@ internal sealed class DeterministicPump(
                         {
                             JobId = execute.Job.JobId,
                             Attempt = execute.Job.Attempt,
+                            MaxAttempts = execute.MaxAttempts,
                             // The read side of Job Output (ADR 0026): the handler may pull a transitive
                             // ancestor's output, resolved through the Storage Contract above the boundary.
                             DependencyResolver = new StoreDependencyResolver(store),

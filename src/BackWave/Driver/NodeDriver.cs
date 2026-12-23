@@ -146,7 +146,7 @@ internal sealed class NodeDriver(NodeOptions options)
                 foreach (var job in claim.Jobs)
                 {
                     _executing.Add(job.JobId);
-                    executions.Add(new Command.ExecuteJob(job));
+                    executions.Add(new Command.ExecuteJob(job, MaxAttemptsOf(job.WireName)));
                 }
                 // Weighted issues one batch per Queue. Credit advances at ISSUE, not allocation,
                 // so a pass interrupted before it drains strands none — advance for this batch now. A
@@ -258,6 +258,10 @@ internal sealed class NodeDriver(NodeOptions options)
                 throw new ArgumentOutOfRangeException(nameof(nodeEvent));
         }
     }
+
+    /// <summary>The attempt ceiling of a job of <paramref name="wireName"/> on this node: its <c>[Retry]</c> override's, or else the Worker Group policy's.</summary>
+    private int MaxAttemptsOf(string wireName)
+        => options.RetryOverrides.TryGetValue(wireName, out var retry) ? retry.MaxAttempts : options.RetryPolicy.MaxAttempts;
 
     /// <summary>
     /// Buffers a finished job's terminal outcome, flushing the batch when a flush trigger fires: the buffer

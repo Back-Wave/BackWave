@@ -142,6 +142,58 @@ public sealed class AgentGeneratorTests
         Assert.Contains(reason, diagnostic.GetMessage(), StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void ANodeThatMovedFrom_EmitsTheMoveIntoTheDefinition_ThatCompiles()
+    {
+        var (generator, compilation, sources) = RunWithSources(Usings + """
+            [Agent("press-release", Version = 2)]
+            public partial class PressRelease
+            {
+                [AgentNode(Start = true)]
+                public NodeResult<S> Write(S s) => Next.Approve(s);
+
+                [AgentNode(MovedFrom = ["Review", "Edit"])]
+                public NodeResult<S> Approve(S s) => Next.Publish(s);
+
+                [AgentNode(MovedFrom = ["Ship"])]
+                public NodeResult<S> Publish(S s) => Complete(s);
+            }
+            """);
+
+        Assert.Empty(generator);
+        Assert.DoesNotContain(compilation, d => d.Severity == DiagnosticSeverity.Error);
+        Assert.Contains("""
+                        global::System.Array.Empty<string>(),
+                        new global::System.Collections.Generic.Dictionary<string, string>
+                        {
+                            ["Review"] = "Approve",
+                            ["Edit"] = "Approve",
+                            ["Ship"] = "Publish",
+                        });
+            """, Assert.Single(sources), StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("[AgentNode(MovedFrom = [\"Begin\"])] public NodeResult<S> A(S s) => null!;", "moves from 'Begin', which is a node of the agent")]
+    [InlineData("[AgentNode(MovedFrom = [\"\"])] public NodeResult<S> A(S s) => null!;", "moves from an empty name")]
+    [InlineData(
+        "[AgentNode(MovedFrom = [\"Old\"])] public NodeResult<S> A(S s) => null!; [AgentNode(MovedFrom = [\"Old\"])] public NodeResult<S> B(S s) => null!;",
+        "'B' moves from 'Old', which node 'A' also moves from")]
+    public void AnInvalidMove_ReportsBW0022(string nodes, string reason)
+    {
+        var diagnostic = Assert.Single(Run(Usings + """
+            [Agent("x")]
+            public partial class X
+            {
+                [AgentNode(Start = true)]
+                public NodeResult<S> Begin(S s) => null!;
+
+            """ + nodes + "\n}").Generator);
+
+        Assert.Equal("BW0022", diagnostic.Id);
+        Assert.Contains(reason, diagnostic.GetMessage(), StringComparison.Ordinal);
+    }
+
     [Theory]
     [InlineData("[Agent(\"x\")]", "[AgentNode] public static NodeResult<S> Broken(S s) => Complete(s);", "BW0022")]
     [InlineData("[Agent(\"x\")]", "[AgentNode] public NodeResult<S> Broken(string s) => Next.Begin(new S(0));", "BW0022")]

@@ -82,6 +82,7 @@ public sealed record ForgedChildEnd(string Status) : IAgentSignal
 [JsonSerializable(typeof(ForgedApproval))]
 [JsonSerializable(typeof(ForgedChildEnd))]
 [JsonSerializable(typeof(ShapeShifter))]
+[JsonSerializable(typeof(ShiftState))]
 public partial class AgentTestJson : JsonSerializerContext;
 
 /// <summary>Names properties in camel case and lists signals of its own, so a signal it writes reads wrong elsewhere.</summary>
