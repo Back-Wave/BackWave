@@ -1,3 +1,4 @@
+using System.Text.Json;
 using BackWave.Pro;
 using BackWave.Pro.Agents;
 using BackWave.Storage;
@@ -161,6 +162,29 @@ public sealed class AgentUnknownNodeTests
 
         var failed = Assert.Single((await host.Monitor.ListSlotsAsync(runId))!.Slots);
         Assert.Equal(("Start", new AgentSlotDecision.Fail("no stock")), (failed.Node, failed.Decision));
+    }
+
+    [Fact]
+    public async Task AnOrdinaryFailure_StoresNoRefusedKey_AndARefusalStoresIt()
+    {
+        var failing = new AgentTestHost(maxAttempts: MaxAttempts);
+        ShiftAgent.Nodes["Start"] = (_, _, _) => ValueTask.FromResult<NodeResult<ShiftState>>(new NodeResult<ShiftState>.Fail("no stock"));
+        var failedRun = await failing.Agents.StartAsync<ShiftAgent, ShiftState>(new ShiftState(ShiftScenario.Wait));
+        await failing.DrainAsync();
+        ShiftAgent.Reset();
+        var refusing = new AgentTestHost(maxAttempts: MaxAttempts);
+        var refusedRun = await refusing.Agents.StartAsync<ShiftAgent, ShiftState>(new ShiftState(ShiftScenario.Wait));
+        await refusing.DrainAsync();
+        ShiftAgent.Rename("Review", "Approve");
+        Assert.Equal(AgentSignalResult.Posted, await refusing.Agents.SignalAsync(refusedRun, new Approve(true, "bob"), "approve-1"));
+        await refusing.DrainAsync();
+
+        Assert.Equal(AgentRunStatus.Failed, (await failing.Agents.GetRunAsync(failedRun))!.Status);
+        Assert.Equal(AgentRunStatus.Failed, (await refusing.Agents.GetRunAsync(refusedRun))!.Status);
+        Assert.False(StoredOutput(await failing.SlotsAsync(failedRun)).TryGetProperty("refused", out _));
+        Assert.True(StoredOutput(await refusing.SlotsAsync(refusedRun)).GetProperty("refused").GetBoolean());
+
+        static JsonElement StoredOutput(IReadOnlyList<JobRecord> slots) => JsonDocument.Parse(slots[^1].Output!.Value).RootElement;
     }
 
     [Fact]
