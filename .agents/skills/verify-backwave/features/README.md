@@ -6,7 +6,7 @@ This directory is the maintained source for verifying the user-facing behavior o
 
 - `bwv launch` printed `READY`, and `bwv doctor` passes every check on the run that you drive.
 - The run's Sample.Api starts with no jobs. Each recipe creates its own jobs through the sample's HTTP endpoints with `bwv api`.
-- The run's store is its own SQLite file (the default), its own Postgres container (`--store postgres`), or its own Oracle container (`--store oracle`). The queues are `critical`, `bulk`, `limited` (concurrency limit 1), `high`, and `low`. On In-Memory (`--store inmemory`) and Postgres, the sample also runs Agents on the `agents` queue.
+- The run's store is its own SQLite file (the default), its own Postgres container (`--store postgres`), or its own Oracle container (`--store oracle`). The queues are `critical`, `bulk`, `limited` (concurrency limit 1), `high`, and `low`. On SQLite, In-Memory (`--store inmemory`), and Postgres, the sample also runs Agents on the `agents` queue. On Oracle, it does not.
 - The operator actor on the dashboard and on `/ops/*` is `sample-operator`. The startup limit on `limited` has the actor `startup`.
 - Never drive an app, a container, or a browser session that this run did not start.
 
@@ -47,6 +47,6 @@ Keep implementation details out of the map. Name only user paths, stable handles
 - [Queue pause and resume](./queue-pause-resume.md) covers Pause and Resume on the Queues page, the Overview "Paused Queues" count, the stalled claims, and the audit rows.
 - [Workflows](./workflows.md) covers the Workflows list, the member graph of `order-fulfillment`, member inspection, a failed workflow, and Cancel Workflow.
 - [Tag filter](./tag-filter.md) covers the tag pills on jobs, the Label and key-value filters, the combined filter, and the "Top labels" facet.
-- [Agents](./agents.md) covers the `/agents` endpoints of the sample: a run, its slots and their decisions, a slot's states, a run's budgets, and an agent's definition, on In-Memory and Postgres.
+- [Agents](./agents.md) covers the `/agents` endpoints of the sample: a run, its slots and their decisions, a slot's states, a run's budgets, an agent's definition, and the controls, on SQLite, In-Memory, and Postgres.
 
 Secondary surfaces have no recipe yet: the Sample HTTP API and Swagger as a surface of their own, the Agents endpoints at `/agents/*`, the MCP server at `/backwave-mcp`, the `BackWave.Demo` host, Recurring Schedules, Observers, Executing now, and Pump Status (`/backwave/pumps`). Report them as not verified with this skill.

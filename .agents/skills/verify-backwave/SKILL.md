@@ -13,10 +13,10 @@ bwv() { "$(git rev-parse --show-toplevel)/.agents/skills/verify-backwave/scripts
 
 **Primary surface:** the BackWave dashboard at `/backwave` on `samples/BackWave.Sample.Api`, driven with `chrome-devtools-axi`. The jobs on the dashboard are real: the sample's own HTTP endpoints enqueue them, and the sample's real workers run them.
 
-**Secondary surfaces:** these surfaces have no drive recipe in the feature map. `bwv api` reaches the first two on the same run.
+**Secondary surfaces:** only the Agents endpoints have a recipe in the feature map. `bwv api` reaches the first two on the same run.
 
 - The Sample HTTP API: `/jobs/*`, `/workflows/*`, `/schedules/*`, `/ops/*`, `/monitor/*`, `/tx`, and Swagger at `/swagger`.
-- The Pro Agents endpoints at `/agents/*`: start the sample's two agents, answer them, and apply controls. They run only on `--store inmemory` and `--store postgres`. On SQLite and Oracle, every `/agents/*` route answers 409 with the reason. The dashboard has no Agents page, but agent jobs show on the Jobs list (queue `agents`) and each run shows on the Workflows list.
+- The Pro Agents endpoints at `/agents/*`: start the sample's three agents, answer them, and apply controls. [`features/agents.md`](features/agents.md) is their recipe. They run on `--store inmemory`, `--store postgres`, and SQLite (the default). On Oracle, every `/agents/*` route answers 409 with the reason. The dashboard has no Agents page, but agent jobs show on the Jobs list (queue `agents`) and each run shows on the Workflows list.
 - The Pro MCP server at `/backwave-mcp` on the same host.
 - `samples/BackWave.Demo`: a SQLite host with the dashboard at `/`, deployed to demo.backwave.app.
 - The library API itself (`BackWaveClient`, `BackWaveOperator`, `BackWaveMonitor`) and the test projects under `tests/`.
