@@ -168,6 +168,13 @@ public sealed class AgentTimelineTests
         Assert.Equal(100, running.Left + running.Width, 6);
         Assert.Equal(now, view.Scale.End);
         Assert.Equal("6.3 s…", view.Root.Took);
+        Assert.Equal("5.1 s…", Lines(view).Single(l => l.Name == "Match").Took);
+
+        var queued = new SlotChain();
+        queued.Node("Fetch", new Decide.Continue("Match"));
+        queued.Node("Match", null, Status.Queued);
+        var waiting = Build(Fixtures.Run(queued, AgentRunStatus.Running), queued.Slots, queued.Clock.AddSeconds(43));
+        Assert.Equal("43 s…", Lines(waiting).Single(l => l.Name == "Match").Took);
     }
 
     [Fact]

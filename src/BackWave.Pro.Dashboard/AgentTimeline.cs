@@ -255,7 +255,7 @@ internal static class AgentTimeline
             {
                 Sub = Sub(slot),
                 Chip = slot.Branch,
-                Took = AgentSlotText.Took(slot, _now),
+                Took = Took(slot),
                 Tone = look.Tone,
                 Icon = slot.Kind == AgentSlotKind.Governed ? LineIcon.Gate : LineIcon.None,
                 Select = slot.ExecutionId,
@@ -467,9 +467,15 @@ internal static class AgentTimeline
                 parts.Add($"started {Clock(slot.StartedAt)}");
             }
             parts.Add($"ended {(slot.EndedAt is { } ended ? Clock(ended) : "not yet")}");
-            parts.Add($"took {AgentSlotText.Took(slot, _now)}");
+            parts.Add($"took {Took(slot)}");
             parts.Add($"{slot.Attempts} {(slot.Attempts == 1 ? "attempt" : "attempts")}");
             return string.Join(" · ", parts);
+        }
+
+        private string Took(AgentSlotView slot)
+        {
+            var from = slot.Kind == AgentSlotKind.Governed ? slot.QueuedAt : slot.StartedAt ?? slot.QueuedAt;
+            return slot.EndedAt is null && slot.IsOpen() && from is { } start ? Duration(Later(start, _open) - start) + "…" : AgentSlotText.Took(slot, _now);
         }
 
         private static string Sub(AgentSlotView slot) => slot.Attempts > 1 ? $"{slot.Attempts} attempts" : What(slot);
