@@ -132,7 +132,7 @@ internal static class AgentTimeline
         }
         var text = durations.Distinct().Count() == 1
             ? $"{cluster.Count} × {durations[0]}"
-            : $"{cluster.Count} gaps · {Duration(TimeSpan.FromTicks(cluster.Sum(g => (g.To - g.From).Ticks)))}";
+            : $"{cluster.Count} gaps";
         return new BreakLabel(from, to, text, $"{cluster.Count} idle gaps, compressed: {string.Join(", ", durations)}");
     }
 

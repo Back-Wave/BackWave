@@ -287,7 +287,7 @@ public sealed class AgentTimelineTests
         var labels = AgentTimeline.BreakLabelsOf([Gap(0), Gap(5), Gap(14, 41), Gap(40), Gap(70), Gap(92)]);
 
         Assert.Equal(
-            [(0d, 16d, "3 gaps · 2m 1s"), (40, 42, "40 s"), (70, 72, "40 s"), (92, 94, "40 s")],
+            [(0d, 16d, "3 gaps"), (40, 42, "40 s"), (70, 72, "40 s"), (92, 94, "40 s")],
             labels.Select(l => (l.From, l.To, l.Text)));
         Assert.Equal("3 idle gaps, compressed: 40 s, 40 s, 41 s", labels[0].Title);
         Assert.Equal("40 s idle, compressed", labels[1].Title);

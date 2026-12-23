@@ -258,7 +258,7 @@ until_status $RUN Completed
 curl -s "$B/agents/runs/$RUN" | jq -c '.segments | length'          # 3: the watch rolled over twice
 ```
 
-Open `/backwave/agents/runs/$RUN?tab=timeline` to see each check, each delay, and a divider at each
+Open `$B/backwave/agents/runs/$RUN?tab=timeline` to see each check, each delay, and a divider at each
 segment.
 
 Try the order follow-up agent. The approver reads the refund and its action hash, then answers
