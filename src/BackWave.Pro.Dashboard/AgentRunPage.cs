@@ -185,7 +185,7 @@ internal static class AgentRunNotices
         [AgentRunNotice.Lifted] = ("lifted", true, "The control is lifted."),
         [AgentRunNotice.Released] = ("released", true, "The quarantine is released."),
         [AgentRunNotice.AlreadyLifted] = ("already-lifted", false, "The control was lifted already. Nothing changed."),
-        [AgentRunNotice.ControlGone] = ("control-gone", false, "The control no longer exists. Nothing changed."),
+        [AgentRunNotice.ControlGone] = ("control-gone", false, "The control is no longer active: it was lifted, released, or removed. Nothing changed."),
         [AgentRunNotice.ControlNotMatching] = ("control-not-matching", false, "That control does not match this run. Nothing changed."),
         [AgentRunNotice.ControlOutsideView] = ("control-outside-view", false, "That control also reaches runs outside your view, so this page does not end it. Nothing changed."),
         [AgentRunNotice.RerunRequested] = ("rerun", true, "The rerun is requested. It runs the node again from the same checkpoint."),
