@@ -14,10 +14,6 @@
         </span>
     </div>
     <div class="ag-g-wrap">
-        @if (Execution.Model.NotVisited.Count > 0)
-        {
-            <span class="ag-g-hidden annotation">not visited: @string.Join(", ", Execution.Model.NotVisited)</span>
-        }
         <div class="ag-g-canvas" data-w="@Px(Graph.Width)" data-h="@Px(Graph.Height)" style="width:@(Px(Graph.Width))px;height:@(Px(Graph.Height))px">
             @Edges()
             @foreach (var placed in Graph.Nodes)
@@ -56,6 +52,13 @@
             }
         </div>
     </div>
+    @if (Execution.Model.NotVisited is { Count: > 0 } notVisited)
+    {
+        <p class="ag-g-hidden annotation">not visited:@for (var i = 0; i < notVisited.Count; i++)
+        {
+            @(" ")<span>@notVisited[i]@(i < notVisited.Count - 1 ? "," : "")</span>
+        }</p>
+    }
 </div>
 
 @code {

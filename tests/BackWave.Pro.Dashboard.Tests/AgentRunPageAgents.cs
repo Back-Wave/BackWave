@@ -79,6 +79,16 @@ public sealed partial class PageFailAgent
     public NodeResult<PageState> Check(PageState state) => Fail(Reason);
 }
 
+[Agent("page-skip")]
+public sealed partial class PageSkipAgent
+{
+    [AgentNode(Start = true)]
+    public NodeResult<PageState> Triage(PageState state) => state.Note == "escalate" ? Next.Escalate(state) : Complete(state);
+
+    [AgentNode]
+    public NodeResult<PageState> Escalate(PageState state) => Complete(state);
+}
+
 [Agent("page-join-fail")]
 public sealed partial class PageJoinFailAgent
 {

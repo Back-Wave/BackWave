@@ -95,6 +95,39 @@ public sealed partial class AgentRunPageTests
     }
 
     [Fact]
+    public async Task TheNotVisitedList_SitsBelowTheGraphFrame_NotOnTheDrawing()
+    {
+        await using var host = await PageHost.StartAsync(new PageHostOptions());
+        var run = await host.StartAsync<PageSkipAgent>(Acme);
+        await host.DoneAsync(run);
+
+        var html = await host.TextAsync(Page(run));
+        var frame = OuterDiv(html, "<div class=\"ag-g-wrap\">");
+        Assert.Contains("ag-g-node", frame);
+        Assert.DoesNotContain("not visited:", frame);
+        var list = html.IndexOf("<p class=\"ag-g-hidden annotation\">not visited: <span>Escalate</span></p>", StringComparison.Ordinal);
+        Assert.True(list >= html.IndexOf(frame, StringComparison.Ordinal) + frame.Length, "the not-visited list follows the graph frame");
+    }
+
+    private static string OuterDiv(string html, string openTag)
+    {
+        var start = html.IndexOf(openTag, StringComparison.Ordinal);
+        Assert.True(start >= 0, $"no {openTag} on the page");
+        var depth = 0;
+        for (var at = start; ; at++)
+        {
+            if (string.CompareOrdinal(html, at, "<div", 0, 4) == 0)
+            {
+                depth++;
+            }
+            else if (string.CompareOrdinal(html, at, "</div>", 0, 6) == 0 && --depth == 0)
+            {
+                return html[start..(at + 6)];
+            }
+        }
+    }
+
+    [Fact]
     public async Task SensitivePanels_AreHidden_WithoutTheSensitiveDataPermission()
     {
         await using var host = await PageHost.StartAsync(new PageHostOptions { Sensitive = false, Approve = false });
@@ -720,6 +753,7 @@ internal sealed partial class PageHost : IAsyncDisposable
                 .Add<PageWaitAgent>(o => o.Json(PageJson.Default))
                 .Add<PageJoinFailAgent>(o => o.Json(PageJson.Default))
                 .Add<PageFailAgent>(o => o.Json(PageJson.Default))
+                .Add<PageSkipAgent>(o => o.Json(PageJson.Default))
                 .Add<PageBranchFailAgent>(o => o.Json(PageJson.Default))
                 .Add<PageParentAgent>(o => o.Json(PageJson.Default))
                 .Add<PageRollAgent>(o => o.Json(PageJson.Default).Limits(l => l.NodesPerSegment = PageRollAgent.NodesPerSegment))
