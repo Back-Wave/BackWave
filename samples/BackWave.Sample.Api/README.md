@@ -36,11 +36,12 @@ Storage is chosen by the `BackWave:Store` config key: `InMemory` (default), `Sql
 | `SqliteDedicated` | none — a local file    | returns **409** (BackWave on its own file) | ✅                 |
 | `Postgres`        | `docker compose up -d` | ✅ commits/rolls back atomically           | ✅                 |
 | `SqlServer`       | `docker compose up -d` | ✅ commits/rolls back atomically           | returns **409**    |
-| `Oracle`          | `docker compose up -d` | returns **409** (no business table)        | returns **409**    |
+| `Oracle`          | `docker compose up -d` | returns **409** (no business table)        | ✅                 |
 
-The sample turns Agents on for In-Memory, Postgres, and SQLite. On any other store it skips
-`UseAgents`, logs `Agents are off on the <store> store: ...` at startup, and every `/agents` route
-answers 409 with the same reason. See [Agents (BackWave Pro)](#agents-backwave-pro).
+The sample runs Agents on In-Memory, Postgres, SQLite, and Oracle. It keeps them off on SQL Server,
+which has no `bwv` lane to verify them. There the sample skips `UseAgents`, logs
+`Agents are off on the SqlServer store: ...` at startup, and every `/agents` route answers 409 with
+the same reason. See [Agents (BackWave Pro)](#agents-backwave-pro).
 
 The **SQLite Embedded Adapter** needs no server — just a local `.db` file (written under the content
 root). Two deployments demonstrate the spectrum:
@@ -174,6 +175,10 @@ The sample registers its BackWave Agents in `SampleAgents.cs`, and maps their en
   run suspends until it gets the `approve-scope` signal. The search only reads, so the node calls it
   directly. A call that spends money or writes goes through an `[Effect]` with a budget instead,
   because a call made straight from a node passes no policy and no revoke stops it.
+- **brief** (`BriefAgent.cs`) plans, then searches three sources (`eu-oj`, `news`, `arxiv`) in
+  parallel with a fan-out, and joins at Evaluate. Evaluate searches every source again until it
+  has 6 findings, then Publish completes the run. The search is scripted, with no network. The
+  `arxiv` search times out on its first attempt in round 1, so its slot retries once.
 - **order-follow-up** (`OrderFollowUpAgent.cs`) proposes an `IssueRefund` effect, which a fake
   in-process payment gateway dispatches with the effect's idempotency key. The `refund-approval`
   policy lets a refund of up to 50.00 go out at once. A larger refund waits for a person's approval,
@@ -195,7 +200,7 @@ The agents run on their own `agents` queue, which the sample's `agents` Worker G
 > checks who asks, in each gate. A closed gate answers 403.
 
 The worker runs each node a moment after a call returns, so the commands below read a run again
-until it reaches the status they need. They work on In-Memory, Postgres, and SQLite. Set up once (needs `jq`):
+until it reaches the status they need. They work on every store that runs Agents. Set up once (needs `jq`):
 
 ```bash
 B=http://localhost:5283
@@ -223,6 +228,19 @@ RUN=$(curl -s -X POST "$B/agents/support-intake?text=free%20money" | jq -r .runI
 until_status $RUN Failed
 curl -s "$B/agents/runs/$RUN" | jq -c '.failureReason'              # "ticket T-1001 is spam"
 ```
+
+Try the brief agent. Round 1 finds 3 items, so Evaluate fans out a second round:
+
+```bash
+RUN=$(curl -s -X POST "$B/agents/brief?subject=EU%20AI%20Act" | jq -r .runId)
+until_status $RUN Completed
+curl -s "$B/agents/runs/$RUN" | jq -c '{status, brief: .state.brief, nodes: .totals.nodeExecutions}'   # 6 findings from 2 rounds, 10 nodes
+```
+
+Open `/backwave/agents/runs/$RUN` to see the run on the dashboard: the graph, the step list with
+one lane per source, and the retried `arxiv` lane. The sample opens every Agents dashboard
+permission (`SampleAgents.OpenEveryDashboardPermission`, sample only). Start the app with
+`BackWave__AgentsDashboard=false` to keep the default-deny permissions: the run page answers 404.
 
 Try the order follow-up agent. The approver reads the refund and its action hash, then answers
 that exact action. If the run proposes something else, the answer comes back `NotPending`.

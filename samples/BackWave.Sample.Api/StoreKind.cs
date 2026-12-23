@@ -175,7 +175,7 @@ internal abstract class StoreKind
 
         public override string Name => "Oracle";
         public override bool SupportsTransactionalEnqueue => false;
-        public override bool SupportsAgents => false;
+        public override bool SupportsAgents => true;
 
         public override IJobStore CreateStore(IConfiguration configuration, ILoggerFactory loggerFactory)
             => new OracleJobStore(new OracleStoreOptions
