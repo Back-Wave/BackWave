@@ -85,6 +85,29 @@ public sealed class AgentControlTests
             $"tick {lastTick} started {started + lastTick * TickerAgent.Interval:O}, after the control held from {committedAt + AgentControlSnapshot.MaxAge:O}");
     }
 
+    [Theory]
+    [InlineData(ControlVerb.Drain, AgentRunStatus.Drained)]
+    [InlineData(ControlVerb.Cancel, AgentRunStatus.Cancelled)]
+    public async Task ARunThatAControlEndsAtANodeStart_KeepsTheNodeExecutionsItRan(ControlVerb verb, AgentRunStatus status)
+    {
+        var host = new AgentTestHost();
+        var runId = await host.Agents.StartAsync<TickerAgent, TickState>(new TickState(0, 100));
+        await host.Harness.AdvanceAsync(TimeSpan.FromSeconds(3.5));
+        var scope = AgentControlScope.Run(runId);
+        await host.Harness.Store.ApplyControlAsync(
+            new NewControl
+            {
+                ControlId = Guid.NewGuid(), ScopeKind = scope.Kind, ScopeKey = scope.Key, ScopeValue = scope.Value, Verb = verb, Actor = "alice", Reason = "incident",
+            },
+            null, host.Harness.Now);
+
+        await host.Harness.AdvanceAsync(TimeSpan.FromMinutes(1));
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(status, run.Status);
+        Assert.Equal(host.Log.Notes.Count, run.Totals.NodeExecutions);
+    }
+
     [Fact]
     public async Task ASlotASweepWakesBeforeItsDueTime_ReadsTheControlsFresh()
     {
@@ -243,7 +266,9 @@ public sealed class AgentControlTests
         await host.Harness.Store.ReportOutcomeAsync(
             attempt.Job.JobId, "w1", attempt.Job.Attempt, new JobOutcome.Success(), host.Harness.Now, output: attempt.Output);
 
-        Assert.Equal(AgentRunStatus.Cancelled, (await host.Agents.GetRunAsync(runId))!.Status);
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Cancelled, run.Status);
+        Assert.Equal(1, run.Totals.NodeExecutions);
         Assert.Single(await host.SlotsAsync(runId));
     }
 
