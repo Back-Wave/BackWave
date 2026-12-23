@@ -60,8 +60,8 @@ public sealed class AgentSlotOutputBytesTests
         var again = Assert.IsType<SlotOutput.Ended>(
             JsonSerializer.Deserialize(JsonSerializer.SerializeToUtf8Bytes<SlotOutput>(ended, AgentJson.Default.SlotOutput), AgentJson.Default.SlotOutput));
 
-        Assert.Equal((RunEnd.Drained, "drained", 4), (ended.End, Assert.Single(ended.Reasons), ended.Nodes));
-        Assert.Equal((RunEnd.Drained, "drained", 4), (again.End, Assert.Single(again.Reasons), again.Nodes));
+        Assert.Equal((RunEnd.Drained, "drained", 4, null), (ended.End, Assert.Single(ended.Reasons), ended.Nodes, ended.Node));
+        Assert.Equal((RunEnd.Drained, "drained", 4, null), (again.End, Assert.Single(again.Reasons), again.Nodes, again.Node));
         Assert.False(WrittenBack(committed).TryGetProperty("node", out _));
     }
 

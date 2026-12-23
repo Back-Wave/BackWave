@@ -623,17 +623,22 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
             case WorkflowEnqueueResult.Ok or WorkflowEnqueueResult.DuplicateMember:
                 return;
             case WorkflowEnqueueResult.WorkflowCancelled:
-                await EndCancelledAsync(store, seed, context, OutputOf(context.BufferedOutput)!.Nodes, now).ConfigureAwait(false);
+                var buffered = OutputOf(context.BufferedOutput)!;
+                await EndCancelledAsync(store, seed, context, buffered.Nodes, now, nodeRan: AgentRuns.NodeOf(buffered)).ConfigureAwait(false);
                 return;
             default:
                 throw new InvalidOperationException($"Agent run {seed.RunId}: appending {members.Count} slot(s) returned {appended}.");
         }
     }
 
-    /// <summary>Sets the slot's output to the cancel of a run that ended while it ran, and probes a child run's end.</summary>
-    private async ValueTask EndCancelledAsync(IJobStore store, AgentSeed seed, JobContext context, int nodes, DateTimeOffset now)
+    /// <summary>
+    /// Sets the slot's output to the cancel of a run that ended while it ran, with <paramref name="nodeRan"/>, the node it ran
+    /// before it found the cancel, and probes a child run's end.
+    /// </summary>
+    private async ValueTask EndCancelledAsync(IJobStore store, AgentSeed seed, JobContext context, int nodes, DateTimeOffset now, string? nodeRan = null)
     {
-        context.SetOutput<SlotOutput>(new SlotOutput.Ended(RunEnd.Cancelled, ["The run was cancelled."], nodes), AgentJson.Default.SlotOutput);
+        context.SetOutput<SlotOutput>(
+            new SlotOutput.Ended(RunEnd.Cancelled, ["The run was cancelled."], nodes) { Node = nodeRan }, AgentJson.Default.SlotOutput);
         await ProbeChildEndAsync(store, seed, context, now).ConfigureAwait(false);
     }
 

@@ -298,13 +298,20 @@ public abstract record AgentSlotDecision
     /// <param name="ControlId">The disable or the quarantine that held the run, or null for a budget.</param>
     public sealed record Hold(AgentWaitReason Reason, Guid? ControlId) : AgentSlotDecision;
 
-    /// <summary>A control or a limit ended the run here, before the slot did its work.</summary>
+    /// <summary>
+    /// A control or a limit ended the run here, before the slot did its work, unless <see cref="NodeRan"/> is true. Then
+    /// the slot ran its node and found the run cancelled when it appended its next slot, and the run's history lists that node execution.
+    /// </summary>
     /// <param name="Status">
     /// How the run ended: <see cref="AgentRunStatus.Cancelled"/>, <see cref="AgentRunStatus.Drained"/>, or
     /// <see cref="AgentRunStatus.Failed"/> when it passed one of its limits.
     /// </param>
     /// <param name="Reasons">The controls, or the limit, that ended it.</param>
-    public sealed record End(AgentRunStatus Status, IReadOnlyList<string> Reasons) : AgentSlotDecision;
+    public sealed record End(AgentRunStatus Status, IReadOnlyList<string> Reasons) : AgentSlotDecision
+    {
+        /// <summary>True when the slot ran its node before a cancel ended the run; false when the run ended before the node ran.</summary>
+        public bool NodeRan { get; init; }
+    }
 
     /// <summary>The run rolled over here into segment <paramref name="Segment"/>, whose first slot does the work that comes next.</summary>
     /// <param name="Segment">The segment the run goes on in.</param>
@@ -433,7 +440,7 @@ internal static class AgentSlots
             : new AgentSlotDecision.WaitOn(held.WaitKey, null, held.Deadline),
         SlotOutput.Paused paused => new AgentSlotDecision.Hold(
             AgentRuns.WaitReasonOf(paused.Reason), paused.Reason == HoldReason.BudgetExhausted ? null : paused.ControlId),
-        SlotOutput.Ended ended => new AgentSlotDecision.End(StatusOf(ended.End), ended.Reasons),
+        SlotOutput.Ended ended => new AgentSlotDecision.End(StatusOf(ended.End), ended.Reasons) { NodeRan = ended.Node is not null },
         SlotOutput.RolledOver rolledOver => new AgentSlotDecision.RollOver(rolledOver.Segment),
         _ => throw new UnreachableException($"Unknown slot output {output.GetType().Name}."),
     };

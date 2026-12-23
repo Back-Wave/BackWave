@@ -407,7 +407,7 @@ public sealed class AgentChildRunTests
     [Fact]
     public async Task AChildCancelledWhileItsLastNodeReportsItsEnd_ListsThatNodeInItsHistory_AndReachesItsParent()
     {
-        var host = new AgentTestHost();
+        var host = new AgentTestHost(gates: AgentControlTests.ViewRuns);
         var (guardian, ward) = await StartAsync(host, "wait");
         await host.Agents.SignalAsync(ward, new Approve(true, "alice"), "approve-1");
         var cancelling = new AgentHoldTests.HookedHoldStore(host.Harness.Store)
@@ -429,6 +429,7 @@ public sealed class AgentChildRunTests
         Assert.Equal(AgentRunStatus.Cancelled, child.Status);
         Assert.Equal(3, child.Totals.NodeExecutions);
         Assert.Equal(["Start", "Act", "Act"], child.History.Select(e => e.Node));
+        Assert.True(await AgentControlTests.EndedAfterItsNodeAsync(host, ward));
         Assert.StartsWith("cancelled:", OutcomeOf(await RunAsync(host, guardian)), StringComparison.Ordinal);
     }
 

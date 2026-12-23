@@ -258,7 +258,7 @@ public sealed class AgentControlTests
     [Fact]
     public async Task ARunCancelledWhileANodeRuns_ReadsCancelled_WhenTheNodeCannotAppendItsSuccessor()
     {
-        var host = new AgentTestHost();
+        var host = new AgentTestHost(gates: ViewRuns);
         var runId = await host.Agents.StartAsync<TickerAgent, TickState>(new TickState(0, 5));
 
         var attempt = await host.RunAttemptWithoutOutcomeAsync("w1", afterClaim: async _ =>
@@ -271,12 +271,13 @@ public sealed class AgentControlTests
         Assert.Equal(1, run.Totals.NodeExecutions);
         Assert.Equal("Tick", Assert.Single(run.History).Node);
         Assert.Single(await host.SlotsAsync(runId));
+        Assert.True(await EndedAfterItsNodeAsync(host, runId));
     }
 
     [Fact]
     public async Task ARunCancelledWhileItsWokenSlotRuns_ReadsCancelled_AndTakesNoSignal()
     {
-        var host = new AgentTestHost();
+        var host = new AgentTestHost(gates: ViewRuns);
         var runId = await host.Agents.StartAsync<ApproverAgent, ApprovalState>(Forever);
         await host.DrainAsync();
         await host.Agents.SignalAsync(runId, new Approve(true, "alice"), "alice");
@@ -290,12 +291,13 @@ public sealed class AgentControlTests
         Assert.Equal(AgentRunStatus.Cancelled, run.Status);
         Assert.Null(Assert.Single(await host.Harness.Store.ListSignalsAsync(runId)).ConsumedBy);
         Assert.Equal((1, "Ask"), (run.Totals.NodeExecutions, Assert.Single(run.History).Node));
+        Assert.False(await EndedAfterItsNodeAsync(host, runId));
     }
 
     [Fact]
     public async Task ARunCancelledWhileItsWokenNodeAppendsItsNextWait_ListsThatNodeInItsHistory()
     {
-        var host = new AgentTestHost();
+        var host = new AgentTestHost(gates: ViewRuns);
         var runId = await host.Agents.StartAsync<CollectorAgent, CollectState>(new CollectState([], 2));
         await host.DrainAsync();
         await host.Agents.SignalAsync(runId, new Approve(true, "alice"), "answer-1");
@@ -317,7 +319,13 @@ public sealed class AgentControlTests
         Assert.Equal(["alice"], host.Log.Notes);
         Assert.Equal(2, run.Totals.NodeExecutions);
         Assert.Equal(["Collect", "Collect"], run.History.Select(e => e.Node));
+        Assert.True(await EndedAfterItsNodeAsync(host, runId));
     }
+
+    internal static void ViewRuns(AgentControlGates gates) => gates.AuthorizeViewRuns = (_, _) => ValueTask.FromResult(true);
+
+    internal static async Task<bool> EndedAfterItsNodeAsync(AgentTestHost host, Guid runId)
+        => Assert.IsType<AgentSlotDecision.End>((await host.Monitor.ListSlotsAsync(runId))!.Slots[^1].Decision).NodeRan;
 
     [Fact]
     public async Task ADrainedRunReadsDrained_AndTheDrainStatusIsEmptyWhenTheScopesLastRunEnds()
