@@ -482,10 +482,10 @@ public sealed class AgentGraphDurableTests
         Assert.Equal(
         [
             "Delay(-00:01:00) waits a negative time. A delay is zero or more.",
-            "Delay(01:00:00) can be followed by the end of the run, but a delay must end at a position. Move the Delay before a position, such as a Then<TStep>().",
-            "Delay(00:15:00) can be followed by a Fail(...) that ends the run, but a delay must end at a position. Move the Delay before a position, such as a Then<TStep>().",
-            "Delay(00:10:00) can be followed by the end of the run, but a delay must end at a position. Move the Delay before a position, such as a Then<TStep>().",
-            "Delay(00:05:00) can be followed by another Delay, but a delay must end at a position. Move the Delay before a position, such as a Then<TStep>().",
+            "Delay(01:00:00) can be followed by the end of the run, but a delay must end at a position. Put a position, such as a Then<TStep>(), between the Delay and what follows.",
+            "Delay(00:15:00) can be followed by a Fail(...) that ends the run, but a delay must end at a position. Put a position, such as a Then<TStep>(), between the Delay and what follows.",
+            "Delay(00:10:00) can be followed by the end of the run, but a delay must end at a position. Put a position, such as a Then<TStep>(), between the Delay and what follows.",
+            "Delay(00:05:00) can be followed by another Delay, but a delay must end at a position. Put a position, such as a Then<TStep>(), between the Delay and what follows.",
         ],
             refused.Problems);
     }
@@ -509,8 +509,8 @@ public sealed class AgentGraphDurableTests
 
         Assert.Equal(
         [
-            "Delay(00:02:00) can be followed by something other than a position, but a delay must end at a position. Move the Delay before a position, such as a Then<TStep>().",
-            "Delay(00:01:00) can be followed by something other than a position, but a delay must end at a position. Move the Delay before a position, such as a Then<TStep>().",
+            "Delay(00:02:00) can be followed by a Parallel block, but a delay must end at a position. Put a position, such as a Then<TStep>(), between the Delay and what follows.",
+            "Delay(00:01:00) can be followed by a Parallel block, but a delay must end at a position. Put a position, such as a Then<TStep>(), between the Delay and what follows.",
         ],
             refused.Problems);
     }

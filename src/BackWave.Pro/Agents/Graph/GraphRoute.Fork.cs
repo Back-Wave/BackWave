@@ -14,5 +14,7 @@ internal abstract partial record GraphRoute<TState>
 
         public override IEnumerable<GraphEdge> Edges(string from, string? label) =>
             [new(from, Id, label), .. Branches.Select(branch => new GraphEdge(Id, branch, null))];
+
+        public override string NonPositionTarget => "a Parallel block";
     }
 }

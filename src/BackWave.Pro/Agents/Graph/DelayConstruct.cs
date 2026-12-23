@@ -11,7 +11,7 @@ internal sealed class DelayConstruct<TState>(TimeSpan delay) : GraphConstruct<TS
         if (next.NonPositionTarget is { } other)
         {
             graph.CompileProblems.Add(
-                $"{Construct} can be followed by {other}, but a delay must end at a position. Move the Delay before a position, such as a Then<TStep>().");
+                $"{Construct} can be followed by {other}, but a delay must end at a position. Put a position, such as a Then<TStep>(), between the Delay and what follows.");
         }
         return new GraphRoute<TState>.Delay(delay, next);
     }
