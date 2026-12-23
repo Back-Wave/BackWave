@@ -61,6 +61,7 @@ services.UseAgents(agents => agents
     .Add<PayAgent>(o => o.Json(AgentJsonContext.Default))
     .Add<TicketGraph>(o => o.Json(AgentJsonContext.Default))
     .Add<ResearchGraph>(o => o.Json(AgentJsonContext.Default))
+    .Add<EscalatingTicketGraph>(o => o.Json(AgentJsonContext.Default))
     .UseGovernance(g => g
         .Effect<Pay, PayReceipt, PayHandler>()
         .Policy<Pay>("small-payments", r => r.Effect.Cents <= 1000 ? PolicyDecision.Allow : PolicyDecision.Deny("over 1000 cents"))));
@@ -109,6 +110,19 @@ Require(
     string.Join(",", researched.Findings) == "database,documents,web" && string.Join(",", researched.Log) == "plan,merge,evaluate,report",
     "The parallel graph agent's join did not read every branch's state");
 Console.WriteLine("A graph agent ran a parallel block of three branches, and its join read every branch.");
+
+var escalationId = await agentClient.StartAsync<EscalatingTicketGraph, Ticket>(new Ticket("checkout is down", false, []));
+await harness.AdvanceAsync(TimeSpan.FromMinutes(1));
+var escalation = await agentClient.GetRunAsync(escalationId);
+Require(
+    escalation?.Status == AgentRunStatus.Completed,
+    $"The graph agent with a fragment and an include ended {escalation?.Status} ({escalation?.FailureReason}), not Completed");
+Require(
+    string.Join(",", escalation!.History.Select(h => h.Node)) == "intake/triage,intake/page,escalation/Assess,escalation/Escalate,close",
+    $"The graph agent with a fragment and an include ran {string.Join(",", escalation.History.Select(h => h.Node))}");
+Require(
+    string.Join(",", escalation.State.Deserialize(AgentJsonContext.Default.Ticket)!.Log) == "triage,page,assess,escalate,close",
+    "The fragment's steps and the included class's nodes did not each add to the graph's state");
 
 Console.WriteLine(
     "Every job round-tripped through its generated codec, an agent ran to completion through a signal, a governed effect was dispatched, " +

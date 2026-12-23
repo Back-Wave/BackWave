@@ -138,3 +138,35 @@ public sealed class ResearchGraph : IAgent<Research>
         .Then<GenerateReportNode>()
         .Build();
 }
+
+/// <summary>An agent class that a graph includes: it routes by its own code, and its Complete goes on with the graph.</summary>
+[Agent("aot-escalation")]
+public partial class EscalationAgent
+{
+    [AgentNode(Start = true)]
+    public NodeResult<Ticket> Assess(Ticket state)
+        => state.Urgent ? Next.Escalate(state with { Log = [.. state.Log, "assess"] }) : Complete(state with { Log = [.. state.Log, "assess"] });
+
+    [AgentNode]
+    public NodeResult<Ticket> Escalate(Ticket state) => Complete(state with { Log = [.. state.Log, "escalate"] });
+}
+
+public static class TicketFragments
+{
+    public static readonly AgentFragment<Ticket> Intake = AgentFragment<Ticket>.Create("intake", f => f
+        .Then<TriageNode>()
+        .Branch(branch => branch
+            .When(t => t.Urgent)
+                .Then<PageNode>()));
+}
+
+/// <summary>A graph that uses a fragment under its prefix and includes an agent class under another.</summary>
+public sealed class EscalatingTicketGraph : IAgent<Ticket>
+{
+    public static AgentDefinition Definition { get; } = AgentGraph<Ticket>
+        .Create("aot-escalating-ticket")
+        .Use(TicketFragments.Intake)
+        .Include<EscalationAgent>("escalation")
+        .Then<CloseNode>()
+        .Build();
+}
