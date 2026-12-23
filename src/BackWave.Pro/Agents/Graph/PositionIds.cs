@@ -4,12 +4,17 @@ namespace BackWave.Pro.Agents;
 
 /// <summary>
 /// The rule for a graph position's id, and the id a step type gives. An id is a wire identity: a parked run
-/// stores the id of its next position, so renaming a step type renames its default id.
+/// stores the id of its next position, so renaming a step type renames its default id. A fragment or an include
+/// puts its name and a <see cref="Separator"/> before the ids inside it, so an id is one or more names joined by
+/// <see cref="Separator"/>, and each name follows <see cref="IsValid"/>.
 /// </summary>
 internal static class PositionIds
 {
-    /// <summary>The longest id.</summary>
+    /// <summary>The longest id, its prefixes included.</summary>
     public const int MaxLength = NodeResult<object>.FanOut.MaxBranchNameLength;
+
+    /// <summary>What joins the prefix of a fragment or an include to the ids inside it.</summary>
+    public const char Separator = '/';
 
     /// <summary>The routing position a graph that starts with a decision starts at. It runs no step.</summary>
     public const string Start = "start";
@@ -51,8 +56,9 @@ internal static class PositionIds
     }
 
     /// <summary>
-    /// True when <paramref name="id"/> is 1 to <see cref="MaxLength"/> characters of ASCII letters, digits,
-    /// <c>-</c>, and <c>_</c>, starting with a letter.
+    /// True when <paramref name="id"/> is a valid name: the id of a position outside every fragment and include,
+    /// a position's own name inside one, a fragment's name, or an include's prefix. It is 1 to <see cref="MaxLength"/>
+    /// characters of ASCII letters, digits, <c>-</c>, and <c>_</c>, starting with a letter.
     /// </summary>
     public static bool IsValid(string id)
         => id.Length is > 0 and <= MaxLength && char.IsAsciiLetter(id[0]) && id.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_');

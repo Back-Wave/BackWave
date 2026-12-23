@@ -271,6 +271,9 @@ public abstract class NodeResult<TState>
 
         internal Func<RegisteredAgent, byte[]> Serialize { get; }
 
+        /// <summary>This child start with <paramref name="then"/> as the node to run once the child has ended.</summary>
+        internal StartChild With(Continue then) => new(Agent, Serialize, Attributes, then);
+
         /// <summary>Starts a run of <typeparamref name="TChild"/> with <paramref name="state"/>, then runs <paramref name="then"/> once it ends.</summary>
         /// <typeparam name="TChild">A registered agent class.</typeparam>
         /// <typeparam name="TChildState">The child agent's state type.</typeparam>
@@ -351,6 +354,9 @@ public abstract class NodeResult<TState>
 
         /// <summary>The effect's parameters, a typed effect serialized with <paramref name="strict"/>.</summary>
         internal JsonElement Parameters(JsonSerializerOptions strict) => _parameters(strict);
+
+        /// <summary>This proposal with <paramref name="then"/> as the node to run after the effect is decided.</summary>
+        internal Effect With(Continue then) => new(Name, _parameters, then);
     }
 }
 

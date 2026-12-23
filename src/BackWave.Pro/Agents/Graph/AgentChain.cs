@@ -31,7 +31,8 @@ public abstract partial class AgentChain<TState, TChain>
     /// Only the last suffix drops (<c>ThinkStepNode</c> is <c>think-step</c>), and a type named only
     /// <c>Node</c> or <c>Step</c> keeps its name (<c>node</c>, <c>step</c>).
     /// An id is 1 to 64 characters of ASCII letters, digits, <c>-</c>, and <c>_</c>, and starts with a letter.
-    /// Every position of a graph has its own id, so a step that runs twice in one graph needs a name at one of
+    /// Inside a fragment, the graph puts the fragment's prefix and a <c>/</c> before it, and the whole id is at most
+    /// 64 characters. Every position of a graph has its own id, so a step that runs twice in one graph needs a name at one of
     /// them, and so do two step types whose default ids match, such as <c>ThinkStep</c> and <c>ThinkNode</c>.
     /// <see cref="AgentGraph{TState}.Build"/> refuses a duplicate id or an id that breaks the rule.
     /// </remarks>

@@ -103,7 +103,8 @@ public sealed class AgentGraph<TState> : AgentChain<TState, AgentGraph<TState>>
 
     /// <summary>
     /// Checks the whole graph and returns its definition: one node per position, the position a run starts
-    /// at, the agent's name, version, and capabilities, and the steps that <c>UseAgents</c> registers. A graph
+    /// at, the agent's name, version, and capabilities with those of the classes it includes, the moves of those
+    /// classes, and the steps and included classes that <c>UseAgents</c> registers. A graph
     /// that starts with a step starts at that step. A graph that starts with a branch or a parallel block starts
     /// at a routing position named <c>start</c>, which runs no step and takes the branch or starts the block over
     /// the run's initial state.
@@ -111,10 +112,13 @@ public sealed class AgentGraph<TState> : AgentChain<TState, AgentGraph<TState>>
     /// <returns>The definition, for the agent class's static <c>Definition</c>.</returns>
     /// <exception cref="InvalidAgentGraphException">
     /// The graph has problems, all listed: an invalid name, version, or capability; no steps; a position id
-    /// that breaks the id rule, or one that two positions share; a branch with no arms, an empty arm, an arm
-    /// after <c>Otherwise()</c> or a second <c>Otherwise()</c>, or a step after an arm's end; a parallel block
-    /// with no branches or more than 15, with no join or a second one, or with a branch after its join; or a
-    /// position that no route reaches.
+    /// that breaks the id rule, is longer than 64 characters with its prefixes, or that two positions share; a
+    /// fragment name or an include prefix that breaks the id rule, a fragment with no steps, two uses or includes
+    /// under one prefix, an included graph agent, a graph that includes itself, an included class over another
+    /// state type, or an included class's node name that breaks the id rule; a branch with no arms, an empty arm,
+    /// an arm after <c>Otherwise()</c> or a second <c>Otherwise()</c>, or a step after an arm's end; a parallel
+    /// block with no branches or more than 15, with no join or a second one, or with a branch after its join; or
+    /// a position that no route reaches.
     /// </exception>
     /// <example>
     /// <code>
@@ -136,7 +140,7 @@ public sealed class AgentGraph<TState> : AgentChain<TState, AgentGraph<TState>>
             throw new InvalidAgentGraphException(_name, graph.Problems);
         }
         return new AgentDefinition<TState>(
-            _name, _version, graph.Start, graph.Positions.ToDictionary(p => p.Id, p => p.Run, StringComparer.Ordinal), _capabilities)
+            _name, _version, graph.Start, graph.Positions.ToDictionary(p => p.Id, p => p.Run, StringComparer.Ordinal), graph.Capabilities, graph.Moved)
         {
             Registrations = graph.Registrations,
             IsGraph = true,
@@ -184,14 +188,23 @@ public sealed class AgentGraph<TState> : AgentChain<TState, AgentGraph<TState>>
         }
 
         var (positions, unreached) = InRunOrder(start, compilation.Positions);
+        var clashes = Clashes(compilation.Scopes);
+        problems.AddRange(clashes.Select(clash =>
+            $"{clash.Count} blocks put their positions under the prefix '{clash[0].Id}': {string.Join(", ", clash.Select(s => s.Construct))}. " +
+            "Give each its own name: .Use(fragment, name: \"...\") or .Include<TAgent>(\"...\")."));
         foreach (var shared in positions.GroupBy(p => p.Id, StringComparer.Ordinal))
         {
             var rename = shared.LastOrDefault(p => p.Rename is not null)?.Rename ?? ".Then<TStep>(name: \"...\")";
-            if (!PositionIds.IsValid(shared.Key))
+            if (compilation.IsMisnamed(shared.Key))
             {
                 problems.Add($"Position id '{shared.Key}' of {shared.First().Construct} is not valid. {PositionIds.Rule} Give it a name: {rename}.");
             }
-            if (shared.Count() > 1)
+            else if (shared.Key.Length > PositionIds.MaxLength)
+            {
+                problems.Add($"Position id '{shared.Key}' of {shared.First().Construct} is {shared.Key.Length} characters. An id with the prefixes of " +
+                    $"its fragments and includes is at most {PositionIds.MaxLength} characters. Shorten its name, or the name of a fragment or include around it.");
+            }
+            if (shared.Count() > 1 && !clashes.Any(clash => shared.Key.StartsWith(clash[0].Id + PositionIds.Separator, StringComparison.Ordinal)))
             {
                 problems.Add($"{shared.Count()} positions have the id '{shared.Key}': {string.Join(", ", shared.Select(p => p.Construct))}. " +
                     $"Give one a name: {rename}.");
@@ -199,27 +212,40 @@ public sealed class AgentGraph<TState> : AgentChain<TState, AgentGraph<TState>>
         }
         problems.AddRange(unreached.Select(lost =>
             $"No route reaches position '{lost.Id}' of {lost.Construct}, because every arm of a Branch before it ends the run. Remove it, or let an arm go on."));
-        return new GraphModel<TState>(start, positions, compilation.Registrations, problems);
+        return new GraphModel<TState>(
+            start, positions, compilation.Scopes, compilation.Registrations, compilation.Moved, [.. _capabilities, .. compilation.Capabilities], problems);
+    }
+
+    /// <summary>
+    /// The scopes that share a prefix, each group with every scope that has it, leaving out a group inside another
+    /// group.
+    /// </summary>
+    private static List<List<GraphScope>> Clashes(List<GraphScope> scopes)
+    {
+        var clashes = scopes.GroupBy(s => s.Id, StringComparer.Ordinal).Where(g => g.Count() > 1).Select(g => g.ToList()).ToList();
+        return [.. clashes.Where(clash => !clashes.Any(outer => clash[0].Id.StartsWith(outer[0].Id + PositionIds.Separator, StringComparison.Ordinal)))];
     }
 
     /// <summary>
     /// The positions in the order a run first reaches them from <paramref name="start"/>, breadth first along
-    /// the edges, which reads like the chain, then those no edge reaches.
+    /// the edges and the undeclared routes of included nodes, which reads like the chain, then those none reaches.
     /// </summary>
     private static (List<GraphPosition<TState>> Ordered, List<GraphPosition<TState>> Unreached) InRunOrder(
         string start, List<GraphPosition<TState>> positions)
     {
         var byId = positions.ToLookup(p => p.Id, StringComparer.Ordinal);
-        var edges = positions.SelectMany(p => p.Exit.Edges(p.Id, null)).ToLookup(e => e.From, StringComparer.Ordinal);
+        var edges = positions
+            .SelectMany(p => p.Exit.Undeclared.Select(to => (From: p.Id, To: to)).Concat(p.Exit.Edges(p.Id, null).Select(e => (e.From, e.To))))
+            .ToLookup(e => e.From, e => e.To, StringComparer.Ordinal);
         var ordered = new List<GraphPosition<TState>>(positions.Count);
         var seen = new HashSet<string>(StringComparer.Ordinal) { start };
         var queue = new Queue<string>([start]);
         while (queue.TryDequeue(out var at))
         {
             ordered.AddRange(byId[at]);
-            foreach (var edge in edges[at].Where(e => seen.Add(e.To)))
+            foreach (var to in edges[at].Where(seen.Add))
             {
-                queue.Enqueue(edge.To);
+                queue.Enqueue(to);
             }
         }
         var unreached = positions.Where(p => !seen.Contains(p.Id)).ToList();

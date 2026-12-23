@@ -5,9 +5,9 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 namespace BackWave.Pro.Agents;
 
 /// <summary>
-/// One position of a graph: its id, the step type it runs (null for a routing position, which runs only its
-/// route), the construct that made it (for messages), the route after it, and the node delegate the definition
-/// holds for it.
+/// One position of a graph: its id, the step type or the included agent class it runs (null for a routing
+/// position, which runs only its route), the construct that made it (for messages), the route after it, and the
+/// node delegate the definition holds for it.
 /// </summary>
 internal sealed record GraphPosition<TState>(
     string Id, Type? Step, string Construct, GraphRoute<TState> Exit, AgentNode<TState> Run)
@@ -17,11 +17,22 @@ internal sealed record GraphPosition<TState>(
 }
 
 /// <summary>
-/// A compiled graph: the position a run starts at, every position, the DI registrations of its steps, and every
-/// problem found. <see cref="AgentGraph{TState}.Build"/> lowers it to a definition when it has no problem.
+/// A prefix scope: a <c>Use</c> of a fragment or an <c>Include</c> of an agent class. <see cref="Id"/> is its
+/// prefix with the prefixes of the scopes around it, and every position whose id starts with <see cref="Id"/>
+/// and a <c>/</c> sits in it.
+/// </summary>
+internal sealed record GraphScope(string Id, string Construct);
+
+/// <summary>
+/// A compiled graph: the position a run starts at, every position, every prefix scope, the DI registrations of
+/// its steps and included classes, the moves of its included classes, its capabilities with those of its
+/// included classes, and every problem found. <see cref="AgentGraph{TState}.Build"/> lowers it to a definition
+/// when it has no problem.
 /// </summary>
 internal sealed record GraphModel<TState>(
-    string Start, IReadOnlyList<GraphPosition<TState>> Positions, IReadOnlyList<Action<IServiceCollection>> Registrations, IReadOnlyList<string> Problems)
+    string Start, IReadOnlyList<GraphPosition<TState>> Positions, IReadOnlyList<GraphScope> Scopes,
+    IReadOnlyList<Action<IServiceCollection>> Registrations, IReadOnlyDictionary<string, string> Moved, IReadOnlyList<string> Capabilities,
+    IReadOnlyList<string> Problems)
 {
     /// <summary>Every labeled edge, read from the positions' routes.</summary>
     public IEnumerable<GraphEdge> Edges => Positions.SelectMany(p => p.Exit.Edges(p.Id, null));
@@ -47,19 +58,60 @@ internal abstract class GraphConstruct<TState>
 
 internal sealed class GraphCompilation<TState>
 {
+    private readonly HashSet<string> _misnamed = new(StringComparer.Ordinal);
     private int _choices;
     private int _forks;
+    private string? _scope;
 
     public List<GraphPosition<TState>> Positions { get; } = [];
 
+    public List<GraphScope> Scopes { get; } = [];
+
     public List<Action<IServiceCollection>> Registrations { get; } = [];
 
+    /// <summary>The moves of the graph, each from an id a run may hold to the position that replaces it.</summary>
+    public Dictionary<string, string> Moved { get; } = new(StringComparer.Ordinal);
+
+    /// <summary>The capabilities the included agent classes declare.</summary>
+    public List<string> Capabilities { get; } = [];
+
     /// <summary>
-    /// The id of the position a construct names <paramref name="id"/>, in the scope the construct compiles in. Every
-    /// construct takes the ids of its positions through it, so a construct that scopes the positions inside it
-    /// changes only this method.
+    /// The id of the position a construct names <paramref name="id"/>: the prefixes of the scopes the construct
+    /// compiles in, each followed by a <c>/</c>, then <paramref name="id"/>. It records the id when
+    /// <paramref name="id"/> breaks the id rule, for <see cref="IsMisnamed"/>.
     /// </summary>
-    public string Qualify(string id) => id;
+    public string Qualify(string id)
+    {
+        var qualified = InScope(id);
+        if (!PositionIds.IsValid(id))
+        {
+            _misnamed.Add(qualified);
+        }
+        return qualified;
+    }
+
+    /// <summary>True when the name a construct gave <paramref name="id"/>, before its prefixes, breaks the id rule.</summary>
+    public bool IsMisnamed(string id) => _misnamed.Contains(id);
+
+    /// <summary>
+    /// Compiles <paramref name="compile"/> in a new scope named <paramref name="name"/> inside the current one, so
+    /// every id it qualifies gets the prefix, and records the scope for <paramref name="construct"/>.
+    /// </summary>
+    public GraphRoute<TState> Scoped(string name, string construct, Func<GraphRoute<TState>> compile)
+    {
+        var outer = _scope;
+        _scope = InScope(name);
+        Scopes.Add(new GraphScope(_scope, construct));
+        var entry = compile();
+        _scope = outer;
+        return entry;
+    }
+
+    /// <summary>
+    /// <paramref name="name"/> with the prefixes of the scopes the construct compiles in, each followed by a
+    /// <c>/</c>. A construct that checks its names itself takes its ids through it, not through <see cref="Qualify"/>.
+    /// </summary>
+    public string InScope(string name) => _scope is null ? name : $"{_scope}{PositionIds.Separator}{name}";
 
     /// <summary>A new id for a choice point. It holds <c>#</c>, which a position id cannot.</summary>
     public string NextChoiceId() => $"branch#{++_choices}";
