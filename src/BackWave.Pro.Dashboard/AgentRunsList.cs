@@ -256,23 +256,25 @@ internal static class AgentRunsRows
 
     public static RunWhy? Why(AgentRunSummary run, Meter? nearBudget, DateTimeOffset now)
     {
+        var tone = State(run).Tone;
         if (run.Status == AgentRunStatus.Failed)
         {
-            return new("red", "Failed", run.FailureReason);
+            return new(tone, "Failed", run.FailureReason);
         }
         if (run is { Status: AgentRunStatus.Waiting, Wait: { } wait })
         {
             var since = wait.Since is { } at ? $"for {Elapsed(now - at)}" : null;
-            switch (wait.Reason)
+            var text = wait.Reason switch
             {
-                case AgentWaitReason.Approval:
-                    return new("amber", "Needs approval", since);
-                case AgentWaitReason.Quarantined:
-                    return new("red", "Quarantined", since);
-                case AgentWaitReason.Paused:
-                    return new("amber", "Paused", since);
-                case AgentWaitReason.BudgetExhausted:
-                    return new("red", "Budget exhausted", since);
+                AgentWaitReason.Approval => "Needs approval",
+                AgentWaitReason.Quarantined => "Quarantined",
+                AgentWaitReason.Paused => "Paused",
+                AgentWaitReason.BudgetExhausted => "Budget exhausted",
+                _ => null,
+            };
+            if (text is not null)
+            {
+                return new(tone, text, since);
             }
         }
         return nearBudget is { Limit: { } limit } meter
@@ -280,20 +282,28 @@ internal static class AgentRunsRows
             : null;
     }
 
+    /// <summary>
+    /// The tone and word of where a run is now. The reason label and the chain glyph's last cell both read it, so they
+    /// never disagree: red for a run that failed or that a quarantine or an exhausted budget holds, amber for every
+    /// other wait, blue running, green completed, grey cancelled or drained.
+    /// </summary>
+    public static (string Tone, string Word) State(AgentRunSummary run) => (run.Status, run.Wait?.Reason) switch
+    {
+        (AgentRunStatus.Running, _) => ("wave", "running"),
+        (AgentRunStatus.Waiting, AgentWaitReason.Quarantined) => ("red", "quarantined"),
+        (AgentRunStatus.Waiting, AgentWaitReason.BudgetExhausted) => ("red", "budget exhausted"),
+        (AgentRunStatus.Waiting, AgentWaitReason.Paused) => ("amber", "paused"),
+        (AgentRunStatus.Waiting, AgentWaitReason.Approval) => ("amber", "needs approval"),
+        (AgentRunStatus.Waiting, _) => ("amber", "waiting"),
+        (AgentRunStatus.Failed, _) => ("red", "failed"),
+        (AgentRunStatus.Completed, _) => ("green", "completed"),
+        (AgentRunStatus.Cancelled, _) => ("grey", "cancelled"),
+        _ => ("grey", "drained"),
+    };
+
     public static RunGlyph Glyph(AgentRunSummary run)
     {
-        var (tone, state) = (run.Status, run.Wait?.Reason) switch
-        {
-            (AgentRunStatus.Running, _) => ("wave", "running"),
-            (AgentRunStatus.Waiting, AgentWaitReason.Quarantined) => ("red", "quarantined"),
-            (AgentRunStatus.Waiting, AgentWaitReason.Paused) => ("red", "paused"),
-            (AgentRunStatus.Waiting, AgentWaitReason.BudgetExhausted) => ("red", "budget exhausted"),
-            (AgentRunStatus.Waiting, _) => ("amber", "waiting"),
-            (AgentRunStatus.Failed, _) => ("red", "failed"),
-            (AgentRunStatus.Completed, _) => ("green", "completed"),
-            (AgentRunStatus.Cancelled, _) => ("grey", "cancelled"),
-            _ => ("grey", "drained"),
-        };
+        var (tone, state) = State(run);
         var count = run.NodeExecutions;
         return new RunGlyph(count > GlyphCells, Math.Min(count, GlyphCells), tone, $"{Number(count)} node {(count == 1 ? "execution" : "executions")}, {state}");
     }

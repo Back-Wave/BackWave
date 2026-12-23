@@ -80,6 +80,9 @@ public sealed partial class AgentRunsPageTests
         Assert.Contains($"aria-label=\"{await NodesAsync(host, runs.Failed)}, failed\"", Row(all, runs.Failed));
         Assert.Contains($"aria-label=\"{await NodesAsync(host, runs.Quarantined)}, quarantined\"", Row(all, runs.Quarantined));
         Assert.Contains($"href=\"{Runs}/{runs.Failed:D}\"", Row(all, runs.Failed));
+        Assert.Contains("<span class=\"ag-why ag-why--amber\">Paused</span>", Row(all, runs.Paused));
+        Assert.Equal("amber", LastCellTone(Row(all, runs.Paused)));
+        Assert.Equal("red", LastCellTone(Row(all, runs.Quarantined)));
 
         Assert.Equal(Ids(runs.Failed), Ids([.. RowIds(await host.TextAsync($"{Runs}?tab=failed"))]));
         Assert.Equal(Ids(runs.Completed), Ids([.. RowIds(await host.TextAsync($"{Runs}?tab=completed"))]));
@@ -307,10 +310,16 @@ public sealed partial class AgentRunsPageTests
         return html[start..html.IndexOf("</tr>", start, StringComparison.Ordinal)];
     }
 
+    private static string LastCellTone(string row)
+        => GlyphCell().Matches(row).Last().Groups[1].Value;
+
     private static string Ids(params Guid[] runs) => string.Join(",", runs.Select(r => r.ToString("D")).Order(StringComparer.Ordinal));
 
     [GeneratedRegex("<tr data-run=\"([0-9a-f-]{36})\"")]
     private static partial Regex RowLink();
+
+    [GeneratedRegex("<i class=\"ag-glyph__c ag-glyph__c--([a-z]+)\"></i>")]
+    private static partial Regex GlyphCell();
 
     [GeneratedRegex("<a class=\"bw-btn bw-btn--sm\" href=\"([^\"]+)\">Older")]
     private static partial Regex OlderLink();
