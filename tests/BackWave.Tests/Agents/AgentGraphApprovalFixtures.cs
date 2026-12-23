@@ -92,3 +92,33 @@ public sealed class BatchApprovalGraph : IAgent<SupportCase>
         .Then<ReadCustomerNode>()
         .Build();
 }
+
+/// <summary>Requires nothing itself: the refund capability comes from <see cref="RefundAgent"/>, which it includes and whose node proposes the refund.</summary>
+public sealed class IncludedRefundApprovalGraph : IAgent<RefundState>
+{
+    public static AgentDefinition Definition { get; } = AgentGraph<RefundState>
+        .Create("included-refund-desk")
+        .RequireApproval<IssueRefund>(refund => refund.Amount > 50m, reason: "a refund over 50.00 needs a person")
+        .Include<RefundAgent>("refund")
+        .Then<UseAndInclude.WrapUpStep<RefundState>>()
+        .Build();
+}
+
+public static class SupportFragments
+{
+    public static readonly AgentFragment<SupportCase> Refund = AgentFragment<SupportCase>.Create("refund", f => f
+        .Propose<IssueRefund, RefundReceipt>(s => new IssueRefund(s.Order, s.Amount), onOutcome: (s, outcome) => s.Fold(outcome)));
+}
+
+/// <summary>Proposes its refund from inside a fragment, under the fragment's prefix.</summary>
+public sealed class FragmentRefundApprovalGraph : IAgent<SupportCase>
+{
+    public static AgentDefinition Definition { get; } = AgentGraph<SupportCase>
+        .Create("fragment-support")
+        .Requires("payments.refund")
+        .RequireApproval<IssueRefund>(refund => refund.Amount > 50m, reason: "a refund over 50.00 needs a person")
+        .Then<ReadCustomerNode>()
+        .Use(SupportFragments.Refund)
+        .Then<ResolveCaseNode>()
+        .Build();
+}

@@ -112,6 +112,59 @@ public sealed class AgentGraphApprovalTests
     }
 
     [Fact]
+    public async Task ARefundFromAnIncludedClassesNode_IsDecidedByTheGraphsApprovalPolicy_UnderTheCapabilityTheClassDeclares()
+    {
+        const string policy = "RequireApproval<IssueRefund> of graph included-refund-desk version 1";
+        var host = new ApprovalHost();
+        var small = await host.StartAsync<IncludedRefundApprovalGraph, RefundState>(new RefundState("order-3", 20m));
+        var large = await host.StartAsync<IncludedRefundApprovalGraph, RefundState>(new RefundState("order-4", 120m));
+
+        Assert.Equal(["payments.refund"], IncludedRefundApprovalGraph.Definition.Capabilities);
+        var allowed = Assert.Single(await DecisionsAsync(host, small));
+        Assert.Equal((GovernanceDecision.Allow, "allowed"), (allowed.Decision!.Value, allowed.ReasonCode!));
+        Assert.Contains($"policy {policy}: allow", DetailOf(allowed).Trace, StringComparison.Ordinal);
+        var waiting = await RunAsync(host, large);
+        Assert.Equal((AgentRunStatus.Waiting, AgentWaitReason.Approval), (waiting.Status, waiting.Wait?.Reason));
+        Assert.Equal($"The policy '{policy}' requires an approval: a refund over 50.00 needs a person", DetailOf(Assert.Single(await DecisionsAsync(host, large))).Reason);
+        Assert.Single(host.Ledger.Calls);
+
+        Assert.Equal(AgentApprovalResult.Posted, await host.Agents.ApproveAsync(large, waiting.Wait!.Approval!.ActionHash, "bob"));
+        await host.DrainAsync();
+
+        foreach (var id in new[] { small, large })
+        {
+            var run = await RunAsync(host, id);
+            Assert.Equal(AgentRunStatus.Completed, run.Status);
+            Assert.Equal(["refund/Propose", "refund/Report", "wrap-up"], run.History.Select(h => h.Node));
+            Assert.StartsWith("succeeded ", run.State.Deserialize(AgentTestJson.Default.RefundState)!.Outcome, StringComparison.Ordinal);
+        }
+        Assert.Equal(2, host.Ledger.Calls.Count);
+    }
+
+    [Fact]
+    public async Task ARefundOf120_FromAFragmentsPropose_WaitsForTheGraphsApproval_AndDispatchesAfterApproveAsync()
+    {
+        var host = new ApprovalHost();
+        var runId = await host.StartAsync<FragmentRefundApprovalGraph>(Case(120m));
+
+        var waiting = await RunAsync(host, runId);
+        Assert.Equal((AgentRunStatus.Waiting, AgentWaitReason.Approval), (waiting.Status, waiting.Wait?.Reason));
+        Assert.Equal(
+            "The policy 'RequireApproval<IssueRefund> of graph fragment-support version 1' requires an approval: a refund over 50.00 needs a person",
+            DetailOf(Assert.Single(await DecisionsAsync(host, runId))).Reason);
+        Assert.Empty(host.Ledger.Calls);
+
+        Assert.Equal(AgentApprovalResult.Posted, await host.Agents.ApproveAsync(runId, waiting.Wait!.Approval!.ActionHash, "bob"));
+        await host.DrainAsync();
+
+        var run = await RunAsync(host, runId);
+        Assert.Equal(AgentRunStatus.Completed, run.Status);
+        Assert.Equal(["read", "fold", "resolve"], CaseOf(run).Trail);
+        Assert.Equal("succeeded", CaseOf(run).Outcome);
+        Assert.Single(host.Ledger.Calls);
+    }
+
+    [Fact]
     public async Task APredicateThatThrows_DeniesTheEffectPolicyThrew_ForItsGraphOnly()
     {
         var host = new ApprovalHost();
@@ -205,6 +258,8 @@ public sealed class AgentGraphApprovalTests
             services.UseAgents(agents => agents
                 .Add<CustomerSupportGraph>(o => (support ?? (_ => { }))(o.Json(GraphApprovalTestJson.Default)))
                 .Add<BrittleSupportGraph>(o => o.Json(GraphApprovalTestJson.Default))
+                .Add<IncludedRefundApprovalGraph>(o => o.Json(AgentTestJson.Default))
+                .Add<FragmentRefundApprovalGraph>(o => o.Json(GraphApprovalTestJson.Default))
                 .Add<RefundAgent>(o => (refunder ?? (_ => { }))(o.Json(AgentTestJson.Default)))
                 .UseGovernance(g => g
                     .Effect<IssueRefund, RefundReceipt, RefundHandler>()
