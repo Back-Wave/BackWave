@@ -84,9 +84,11 @@ internal abstract record TimelineRow
     public sealed record Earlier(int Slots) : TimelineRow;
 }
 
+internal sealed record BreakLabel(double From, double To, string Text, string Title);
+
 internal sealed record TimelineView(AgentTimeScale Scale, TimelineRow.Line Root, IReadOnlyList<TimelineRow> Rows)
 {
-    public IReadOnlyList<TimeBreak> LabeledBreaks { get; init; } = [];
+    public IReadOnlyList<BreakLabel> BreakLabels { get; init; } = [];
 
     public string? Purged { get; init; }
 
@@ -99,20 +101,39 @@ internal sealed record TimelineView(AgentTimeScale Scale, TimelineRow.Line Root,
 
 internal static class AgentTimeline
 {
-    public const double MinLabelGap = 16;
+    public const double MinLabelGap = 20;
 
-    public static IReadOnlyList<TimeBreak> LabeledBreaksOf(IReadOnlyList<TimeBreak> breaks)
+    public static IReadOnlyList<BreakLabel> BreakLabelsOf(IReadOnlyList<TimeBreak> breaks)
     {
-        var named = new List<TimeBreak>();
+        var clusters = new List<List<TimeBreak>>();
         foreach (var gap in breaks)
         {
-            if (named is [.., var last] && gap.X + gap.Width / 2 - (last.X + last.Width / 2) < MinLabelGap)
+            if (clusters is [.., [.., var last] cluster] && Centre(gap) - Centre(last) < MinLabelGap)
             {
-                continue;
+                cluster.Add(gap);
             }
-            named.Add(gap);
+            else
+            {
+                clusters.Add([gap]);
+            }
         }
-        return named;
+        return [.. clusters.Select(LabelOf)];
+
+        static double Centre(TimeBreak gap) => gap.X + gap.Width / 2;
+    }
+
+    private static BreakLabel LabelOf(List<TimeBreak> cluster)
+    {
+        var durations = cluster.Select(g => Duration(g.To - g.From)).ToList();
+        var (from, to) = (cluster[0].X, cluster[^1].X + cluster[^1].Width);
+        if (cluster.Count == 1)
+        {
+            return new BreakLabel(from, to, durations[0], $"{durations[0]} idle, compressed");
+        }
+        var text = durations.Distinct().Count() == 1
+            ? $"{cluster.Count} × {durations[0]}"
+            : $"{cluster.Count} gaps · {Duration(TimeSpan.FromTicks(cluster.Sum(g => (g.To - g.From).Ticks)))}";
+        return new BreakLabel(from, to, text, $"{cluster.Count} idle gaps, compressed: {string.Join(", ", durations)}");
     }
 
     public static string? HistoryNote(bool recordingDisabled, bool storeReadsHistory) => (recordingDisabled, storeReadsHistory) switch
@@ -205,7 +226,7 @@ internal static class AgentTimeline
                 Marks = [new TimelineMark(MarkKind.Span, 0, 100, "", Open: !_ended)],
                 Title = $"{_run.Agent} · run {_run.RunId:D} · started {Clock(_run.StartedAt)} · ended {(_run.EndedAt is { } closed ? Clock(closed) : "not yet")}",
             };
-            return new TimelineView(scale, root, rows) { Purged = Purged(), LabeledBreaks = LabeledBreaksOf(scale.Breaks) };
+            return new TimelineView(scale, root, rows) { Purged = Purged(), BreakLabels = BreakLabelsOf(scale.Breaks) };
         }
 
         private static TimelineMark Place(AgentTimeScale scale, TimeMark mark)
