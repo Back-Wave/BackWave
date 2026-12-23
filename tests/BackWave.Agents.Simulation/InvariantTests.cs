@@ -205,6 +205,37 @@ public sealed class InvariantTests
     }
 
     /// <summary>
+    /// Seed 3962: an attribute cancel's sweep marks r3's first segment after r3 rolled over, and the cancel is lifted,
+    /// so r3 goes on waiting in its second segment. A signal consumed there by a slot that then ended Cancelled never
+    /// reached a node, and the mark on the segment r3 left does not excuse it: red. The same slot is green when a
+    /// cancel marked its own segment.
+    /// </summary>
+    [Fact]
+    public async Task ASignalLostInASegmentNoMarkReached_IsRed_ThoughALiftedCancelMarkedTheSegmentTheRunLeft()
+    {
+        var result = await AgentSimulation.GenerateAsync(AgentScenario.Generate(3962));
+        var run = result.Final!.Runs[3];
+        var waiting = run.Slots.Values.Single(slot => slot.Job.WorkflowId == run.Segments[^1] && !slot.Job.State.IsTerminal());
+        var taken = run.Signals.First(s => s.ConsumedBy is not null) with { DedupeKey = "r3-k1", ConsumedBy = waiting.Job.JobId };
+        var lost = run with
+        {
+            Signals = [.. run.Signals, taken],
+            Slots = run.Slots.ToDictionary(
+                pair => pair.Key, pair => pair.Key == waiting.Job.JobId ? pair.Value with { Job = pair.Value.Job with { State = JobState.Cancelled } } : pair.Value),
+        };
+        var snapshot = result.Final with { Runs = [.. result.Final.Runs.Select(r => r == run ? lost : r)] };
+        var markedThere = Copy(result.Record, row => row);
+        markedThere.CancelledWorkflows.Add(run.Segments[^1]);
+
+        Assert.True(result.Violation is null, result.ToString());
+        Assert.Equal((AgentRunStatus.Waiting, 2), (result.Runs[3]!.Status, run.Segments.Count));
+        Assert.Equal([run.Segments[0]], run.Segments.Where(result.Record.CancelledWorkflows.Contains));
+        Assert.Contains(result.Record.Controls, c => c is { Run: 3, Verb: ControlVerb.Cancel, Action: ControlAction.Ended });
+        Assert.Equal((InvariantId.SignalNotLost, "r3:r3-k1"), Check(snapshot, result.Record) is { } finding ? (finding.Invariant, finding.Subject) : default);
+        Assert.Null(Check(snapshot, markedThere));
+    }
+
+    /// <summary>
     /// A run rolls over after its one node and waits in its second segment for a signal with no deadline, which is
     /// green. A cancel mark on that segment is red, also after the lift, and also with every slot ended, since the run
     /// still reads Waiting. A mark on the first segment alone is red while the cancel is open, and red when the run
@@ -253,6 +284,7 @@ public sealed class InvariantTests
         copy.Signals.AddRange(record.Signals);
         copy.Controls.AddRange(record.Controls);
         copy.CancelledWorkflows.UnionWith(record.CancelledWorkflows);
+        copy.ContinuedAfterTheirMark.AddRange(record.ContinuedAfterTheirMark);
         return copy;
     }
 }

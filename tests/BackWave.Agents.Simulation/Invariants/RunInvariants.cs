@@ -37,9 +37,9 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
     /// its key. A run still running, or waiting for anything else, is stuck.</item>
     /// <item>MarkedRunKeepsNoLiveSlot: a segment that a cancel marked refuses every signal and append, so it keeps no
     /// live slot, also when the cancel was lifted after the mark. A run whose current segment is marked, or that has a
-    /// mark and a cancel still open, does not read Waiting or Running. A marked segment refuses the roll-over too, so a
-    /// mark on an earlier segment, once the cancel is lifted, leaves the run going on. A run with a mark that reads
-    /// ended keeps no live slot in any segment.</item>
+    /// mark and a cancel still open, does not read Waiting or Running. A marked segment refuses the roll-over too, so no
+    /// segment continues after its mark, and a mark on an earlier segment, once the cancel is lifted, leaves the run
+    /// going on. A run with a mark that reads ended keeps no live slot in any segment.</item>
     /// </list>
     /// </summary>
     public Finding? Quiescent(Snapshot snapshot, IReadOnlyList<AgentRun?> runs, SimRecord record)
@@ -57,6 +57,11 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
         }
         foreach (var view in snapshot.Runs)
         {
+            if (record.ContinuedAfterTheirMark.Where(c => view.Segments.Contains(c.Segment)).ToList() is [(var left, var line), ..])
+            {
+                return new(InvariantId.MarkedRunKeepsNoLiveSlot, $"r{view.Index}",
+                    $"segment {view.Segments.ToList().IndexOf(left)} of r{view.Index} rolled over at trace line {line}, after a cancel marked it");
+            }
             var marked = view.Segments.Where(record.CancelledWorkflows.Contains).ToHashSet();
             var openCancel = record.Controls.Any(c => c.Run == view.Index
                 && c is { Verb: ControlVerb.Cancel, Action: ControlAction.Applied, Execution: null } && EndedAt(c.ControlId, record) is null);
@@ -453,7 +458,8 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
     /// <summary>
     /// SignalNotLost: a posted signal stays in the inbox of a segment of its run, consumed or pending. A consumed
     /// signal reaches the node of the attempt that committed its consuming slot, unless a control ended the run
-    /// there, or the run was cancelled or a cancel marked any of its segments, and no two committed slots consume it.
+    /// there, and no two committed slots consume it. A consuming slot may end cancelled only when a cancel marked its
+    /// own segment, or an execution cancel of its run committed.
     /// </summary>
     private Finding? SignalNotLost(Snapshot snapshot, SimRecord record)
     {
@@ -464,11 +470,10 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
             {
                 return new(InvariantId.SignalNotLost, $"r{run.Index}:{lost.DedupeKey}", $"signal {lost.DedupeKey} was posted to r{run.Index} and is not in its inbox");
             }
-            var cancelled = run.Segments.Any(record.CancelledWorkflows.Contains)
-                || record.Controls.Any(c => c.Run == run.Index && c is { Verb: ControlVerb.Cancel, Action: ControlAction.Applied });
+            var executionCancelled = record.Controls.Any(c => c.Run == run.Index && c is { Verb: ControlVerb.Cancel, Action: ControlAction.Applied, Execution: not null });
             foreach (var signal in run.Signals)
             {
-                if (signal.ConsumedBy is { } consumer && Undelivered(signal, consumer, run, record, cancelled) is { } why)
+                if (signal.ConsumedBy is { } consumer && Undelivered(signal, consumer, run, record, executionCancelled) is { } why)
                 {
                     return new(InvariantId.SignalNotLost, $"r{run.Index}:{signal.DedupeKey}", $"signal {signal.DedupeKey} of r{run.Index} was consumed by {why}");
                 }
@@ -491,12 +496,13 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
     /// Why <paramref name="signal"/>, consumed by <paramref name="consumer"/>, never reached a node, or null
     /// while it may still, or did.
     /// </summary>
-    private string? Undelivered(InboxSignal signal, Guid consumer, RunView run, SimRecord record, bool cancelled)
+    private string? Undelivered(InboxSignal signal, Guid consumer, RunView run, SimRecord record, bool executionCancelled)
     {
         if (!run.Slots.TryGetValue(consumer, out var slot))
         {
             return $"{consumer:N}, which is no slot of the run";
         }
+        var cancelled = executionCancelled || record.CancelledWorkflows.Contains(slot.Job.WorkflowId!.Value);
         var path = pathOf(consumer);
         switch (slot.Job.State)
         {

@@ -22,6 +22,17 @@ public sealed class SabotageTwinTests
         [Sabotage.StaleBranchRead] = InvariantId.SingleCommit,
         [Sabotage.HoldNotStored] = InvariantId.NoWorkAfterTerminalOrCancel,
         [Sabotage.ScheduledCancelNotStored] = InvariantId.MarkedRunKeepsNoLiveSlot,
+        [Sabotage.MarkedSegmentContinues] = InvariantId.MarkedRunKeepsNoLiveSlot,
+    };
+
+    /// <summary>
+    /// The seeds to search instead of the battery, for a sabotage whose bug no battery seed reaches. A roll-over
+    /// continues from a marked segment only when a cancel's sweep marks the segment while the roll-over slot runs,
+    /// before its continue.
+    /// </summary>
+    private static readonly Dictionary<Sabotage, ulong[]> RareSeeds = new()
+    {
+        [Sabotage.MarkedSegmentContinues] = [2619],
     };
 
     public static TheoryData<string> Sabotages() => [.. Breaks.Keys.Select(sabotage => sabotage.ToString())];
@@ -35,12 +46,12 @@ public sealed class SabotageTwinTests
 
     [Theory]
     [MemberData(nameof(Sabotages))]
-    public async Task ASabotage_TurnsItsInvariantRedOnABatterySeed_AndTheMinimizerShrinksItsPlan(string name)
+    public async Task ASabotage_TurnsItsInvariantRedOnASearchedSeed_AndTheMinimizerShrinksItsPlan(string name)
     {
         var sabotage = Enum.Parse<Sabotage>(name);
         var invariant = Breaks[sabotage];
         SimResult? red = null;
-        foreach (var seed in Battery.Seeds)
+        foreach (var seed in RareSeeds.GetValueOrDefault(sabotage) ?? Battery.Seeds)
         {
             var result = await AgentSimulation.GenerateAsync(AgentScenario.Generate(seed), sabotage);
             if (result.Violation?.Invariant == invariant)
@@ -49,7 +60,7 @@ public sealed class SabotageTwinTests
                 break;
             }
         }
-        Assert.True(red is not null, $"{sabotage} left {invariant} green on every battery seed");
+        Assert.True(red is not null, $"{sabotage} left {invariant} green on every searched seed");
 
         var minimal = await AgentSimulation.MinimizeAsync(red.Realized, sabotage, red.Violation!, MinimizeBudget);
 
