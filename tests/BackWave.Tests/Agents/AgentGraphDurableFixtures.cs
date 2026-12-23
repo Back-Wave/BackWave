@@ -42,6 +42,7 @@ public sealed record DeskState(string Order, decimal Amount, List<string> Trail,
 [JsonSerializable(typeof(DeskState))]
 [JsonSerializable(typeof(IssueRefund))]
 [JsonSerializable(typeof(RefundReceipt))]
+[JsonSerializable(typeof(FindingsState))]
 public partial class GraphDurableTestJson : JsonSerializerContext;
 
 public sealed class WriteDraftNode(NodeLog log) : IAgentStep<DraftState>
@@ -224,7 +225,10 @@ public sealed class RefundDeskGraph : IAgent<DeskState>
         .Build();
 }
 
-/// <summary>Waits for an editor's review, then proposes the refund: two durable positions inside one fragment.</summary>
+/// <summary>
+/// Durable positions inside fragments: <see cref="ReviewedRefund"/> waits for an editor's review, then proposes the
+/// refund, and <see cref="ChildRefund"/> starts the refund as a child run.
+/// </summary>
 public static class DeskFragments
 {
     public static readonly AgentFragment<DeskState> ReviewedRefund = AgentFragment<DeskState>.Create("reviewed-refund", f => f
@@ -232,6 +236,9 @@ public static class DeskFragments
         .Propose<IssueRefund, RefundReceipt>(
             s => new IssueRefund(s.Order, s.Amount),
             onOutcome: (s, outcome) => s.With("fold") with { Outcome = DeskState.Describe(outcome) }));
+
+    public static readonly AgentFragment<DeskState> ChildRefund = AgentFragment<DeskState>.Create("child-refund", f => f
+        .Child<RefundAgent, RefundState>(start: s => new RefundState(s.Order, s.Amount), onEnd: (s, _) => s));
 }
 
 public sealed class ReviewedRefundGraph : IAgent<DeskState>
@@ -269,5 +276,46 @@ public sealed class BadFactoryGraph : IAgent<DeskState>
         .Propose<IssueRefund, RefundReceipt>(
             s => s.Order == "throw" ? throw new InvalidOperationException("the amount is not a number") : new IssueRefund(s.Order, s.Amount),
             onOutcome: (s, outcome) => s with { Outcome = DeskState.Describe(outcome) })
+        .Build();
+}
+
+public sealed class ReviewedResearchGraph : IAgent<FindingsState>
+{
+    public static readonly TimeSpan Patience = TimeSpan.FromDays(2);
+
+    public static AgentDefinition Definition { get; } = AgentGraph<FindingsState>
+        .Create("reviewed-research")
+        .Then<PlanNode>()
+        .WaitFor<EditorReview>(
+            timeout: Patience,
+            onSignal: (s, review) => s.With(review.Approved ? "approved" : "rejected"),
+            onTimeout: late => late
+                .Parallel(block => block
+                    .Branch<SearchDatabaseNode>()
+                    .Branch<SearchDocumentsNode>()
+                    .Join<MergeFindingsNode>(name: "late-merge"))
+                .Complete())
+        .Parallel(block => block
+            .Branch<SearchWebNode>()
+            .Branch<SearchDocumentsNode>(name: "docs")
+            .Join<MergeFindingsNode>())
+        .Then<GenerateReportNode>()
+        .Build();
+}
+
+public sealed class FundedResearchGraph : IAgent<FindingsState>
+{
+    public static AgentDefinition Definition { get; } = AgentGraph<FindingsState>
+        .Create("funded-research")
+        .Requires("payments.refund")
+        .Then<PlanNode>()
+        .Propose<IssueRefund, RefundReceipt>(
+            _ => new IssueRefund("order-1", 10m),
+            onOutcome: (s, outcome) => s.With(outcome is EffectOutcome<RefundReceipt>.Succeeded ? "paid" : "unpaid"))
+        .Parallel(block => block
+            .Branch<SearchWebNode>()
+            .Branch<SearchDocumentsNode>()
+            .Join<MergeFindingsNode>())
+        .Then<GenerateReportNode>()
         .Build();
 }

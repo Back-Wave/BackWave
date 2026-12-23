@@ -22,6 +22,10 @@ public sealed class AgentGraphDurableTests
 
     private static DeskState DeskOf(AgentRun run) => run.State.Deserialize(GraphDurableTestJson.Default.DeskState)!;
 
+    private static FindingsState FindingsOf(AgentRun run) => run.State.Deserialize(GraphDurableTestJson.Default.FindingsState)!;
+
+    private static FindingsState Objective() => new("x", null, [], []);
+
     private static async Task<IReadOnlyList<Guid>> ChildrenAsync(AgentTestHost host, Guid runId)
         => await host.Harness.Store.FindRunsAsync("$ancestor", runId.ToString("D"), null, 50);
 
@@ -87,6 +91,45 @@ public sealed class AgentGraphDurableTests
     }
 
     [Fact]
+    public async Task AWaitRightBeforeAParallelBlock_AnsweredByASignal_FansOutAfterTheFold_AndGoesOnAfterTheJoin()
+    {
+        var host = new AgentTestHost();
+        var runId = await host.Agents.StartAsync<ReviewedResearchGraph, FindingsState>(Objective());
+        await host.DrainAsync();
+        Assert.Equal(AgentRunStatus.Waiting, (await RunAsync(host, runId)).Status);
+
+        Assert.Equal(AgentSignalResult.Posted, await host.Agents.SignalAsync(runId, new EditorReview(true, null), "review-1", sender: "editor"));
+        await host.DrainAsync();
+
+        var run = await RunAsync(host, runId);
+        Assert.Equal(AgentRunStatus.Completed, run.Status);
+        Assert.Equal(
+            [("plan", null), ("editor-review", null), ("editor-review", null), ("search-web", "search-web"), ("docs", "docs"), ("merge-findings", null), ("generate-report", null)],
+            run.History.Select(h => (h.Node, h.Branch)));
+        Assert.Equal(["plan", "approved", "merge", "report"], FindingsOf(run).Trail);
+        Assert.Equal(["docs: completed with documents on x", "search-web: completed with web on x"], FindingsOf(run).Findings);
+    }
+
+    [Fact]
+    public async Task ATimeoutPathThatHoldsAParallelBlock_FansOutWhenTheWaitTimesOut_AndCompletesAtItsEnd()
+    {
+        var host = new AgentTestHost();
+        var runId = await host.Agents.StartAsync<ReviewedResearchGraph, FindingsState>(Objective());
+        await host.DrainAsync();
+
+        await host.Harness.AdvanceAsync(ReviewedResearchGraph.Patience);
+        await host.DrainAsync();
+
+        var run = await RunAsync(host, runId);
+        Assert.Equal(AgentRunStatus.Completed, run.Status);
+        Assert.Equal(
+            [("plan", null), ("editor-review", null), ("editor-review", null), ("search-database", "search-database"), ("search-documents", "search-documents"), ("late-merge", null)],
+            run.History.Select(h => (h.Node, h.Branch)));
+        Assert.Equal(["plan", "merge"], FindingsOf(run).Trail);
+        Assert.Equal(["search-database: completed with database on x", "search-documents: completed with documents on x"], FindingsOf(run).Findings);
+    }
+
+    [Fact]
     public async Task ARefundOf120_WaitsForAnApproval_AndDispatchesOnceAfterApproveAsync()
     {
         var host = new AgentTestHost(governance: g => ApprovalOver50(g));
@@ -134,6 +177,21 @@ public sealed class AgentGraphDurableTests
         Assert.Equal(["take", "approved", "fold", "close"], DeskOf(run).Trail);
         Assert.Equal("refunded refund-1", DeskOf(run).Outcome);
         Assert.Equal(run.History[3].ExecutionId.ToString("D"), Assert.Single(host.Ledger.Refunds).Key);
+    }
+
+    [Fact]
+    public async Task AProposalRightBeforeAParallelBlock_FansOutAfterItFoldsTheOutcome_AndGoesOnAfterTheJoin()
+    {
+        var host = new AgentTestHost();
+        var runId = await host.Agents.StartAsync<FundedResearchGraph, FindingsState>(Objective());
+        await host.DrainAsync();
+
+        var run = await RunAsync(host, runId);
+        Assert.Equal(AgentRunStatus.Completed, run.Status);
+        Assert.Equal(
+            [("plan", null), ("issue-refund", null), ("issue-refund", null), ("search-web", "search-web"), ("search-documents", "search-documents"), ("merge-findings", null), ("generate-report", null)],
+            run.History.Select(h => (h.Node, h.Branch)));
+        Assert.Equal(["plan", "paid", "merge", "report"], FindingsOf(run).Trail);
     }
 
     [Fact]
@@ -590,6 +648,31 @@ public sealed class AgentGraphDurableTests
         Assert.Equal(
             [$"Position id '{prefix}/editor-review' of WaitFor<EditorReview>() is 65 characters. An id with the prefixes of its fragments and " +
                 "includes is at most 64 characters. Give it a shorter name with .WaitFor<EditorReview>(..., name: \"...\"), " +
+                "or shorten the name of a fragment or include around it."],
+            refused.Problems);
+    }
+
+    [Fact]
+    public void AChildInsideAFragment_TakesItsPrefix_AndAnOverLongPrefixedChildIdIsRefusedWithItsRename()
+    {
+        // 52 + "/refund-agent" is 65 characters.
+        var prefix = new string('k', 52);
+
+        var definition = AgentGraph<DeskState>
+            .Create("child-in-fragment")
+            .Then<TakeTicketNode>()
+            .Use(DeskFragments.ChildRefund, name: "outer")
+            .Build();
+        var refused = Assert.Throws<InvalidAgentGraphException>(() => AgentGraph<DeskState>
+            .Create("long-child")
+            .Use(DeskFragments.ChildRefund, name: prefix)
+            .Build());
+
+        Assert.Equal([("outer/refund-agent", typeof(RefundAgent))], definition.Children);
+        Assert.Contains("outer/refund-agent", definition.Nodes.Keys);
+        Assert.Equal(
+            [$"Position id '{prefix}/refund-agent' of Child<RefundAgent, RefundState>() is 65 characters. An id with the prefixes of its fragments and " +
+                "includes is at most 64 characters. Give it a shorter name with .Child<RefundAgent, RefundState>(..., name: \"...\"), " +
                 "or shorten the name of a fragment or include around it."],
             refused.Problems);
     }
