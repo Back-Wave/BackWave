@@ -53,6 +53,7 @@ public sealed class AgentGraph<TState> : AgentChain<TState, AgentGraph<TState>>
 {
     private readonly string _name;
     private readonly List<string> _capabilities = [];
+    private readonly GraphApprovals _approvals = new();
     private int _version = 1;
 
     private AgentGraph(string name) => _name = name;
@@ -109,6 +110,73 @@ public sealed class AgentGraph<TState> : AgentChain<TState, AgentGraph<TState>>
     }
 
     /// <summary>
+    /// Asks a person to approve each <typeparamref name="TEffect"/> that a run of this agent proposes when
+    /// <paramref name="predicate"/> holds, and allows the others. It adds one policy of the effect, scoped to this
+    /// agent, that returns RequireApproval with <paramref name="reason"/> when the predicate is true and Allow
+    /// otherwise. Its Allow covers the effect, so a proposal it allows dispatches with no other policy, as long as
+    /// the graph declares every capability the effect requires, with <see cref="Requires"/> or through a class it
+    /// includes. It decides each proposal of a run of this agent, also one inside a fragment or from an included
+    /// class's node. For a run of any other agent the policy abstains: it does not run, does not deny, and does not
+    /// cover the effect, so that run's own policies decide.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// It decides together with every other policy of the effect for this agent: those of
+    /// <see cref="AgentOptions.Policy{TEffect}"/> and of <see cref="GovernanceBuilder.Policy{TEffect}"/>. Any
+    /// policy that denies wins over its ask and its Allow. The predicate runs in the governed step, over the effect
+    /// parsed from the proposal, and again after an approval comes, before the dispatch; any approver's approval
+    /// meets its ask. It must be pure: it reads only the effect and never does I/O. When it throws, the effect is
+    /// denied with reason code <c>policy-threw</c>, for this agent only.
+    /// </para>
+    /// <para>
+    /// Decision records and their trace name the policy <c>RequireApproval&lt;TEffect&gt; of graph &lt;name&gt; version
+    /// &lt;version&gt;</c>, with the effect's type name and this graph's name and <see cref="Version"/>, for example
+    /// <c>RequireApproval&lt;IssueRefund&gt; of graph customer-support version 2</c>. Two calls for one effect would
+    /// record one name, so a graph asks once per effect: <see cref="Build"/> refuses a second call for the same effect.
+    /// It also refuses a call whose reason is empty or white space.
+    /// </para>
+    /// </remarks>
+    /// <typeparam name="TEffect">
+    /// The effect it decides, registered with <see cref="GovernanceBuilder.Effect{TEffect, TResult, THandler}"/>.
+    /// <c>UseAgents</c> throws <see cref="InvalidOperationException"/> when no <see cref="AgentsBuilder.UseGovernance"/>
+    /// call registers it, with the same reason as for a policy of every agent.
+    /// </typeparam>
+    /// <param name="predicate">True when the effect needs a person's approval.</param>
+    /// <param name="reason">Why it needs one, as the decision record shows it.</param>
+    /// <returns>This graph.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="predicate"/> or <paramref name="reason"/> is null.</exception>
+    /// <example>
+    /// <code>
+    /// public sealed class CustomerSupportAgent : IAgent&lt;SupportState&gt;
+    /// {
+    ///     public static AgentDefinition Definition { get; } = AgentGraph&lt;SupportState&gt;
+    ///         .Create("customer-support")
+    ///         .Requires("customers.read", "tickets.update", "payments.refund")
+    ///         .RequireApproval&lt;IssueRefund&gt;(refund =&gt; refund.Amount &gt; 50m, reason: "a refund over 50.00 needs a person")
+    ///         .Then&lt;AnalyzeTicketNode&gt;()
+    ///         .Propose&lt;IssueRefund, RefundReceipt&gt;(
+    ///             s =&gt; new IssueRefund(s.OrderId, s.RefundAmount),
+    ///             onOutcome: (s, outcome) =&gt; s.Apply(outcome))
+    ///         .Then&lt;FinalizeNode&gt;()
+    ///         .Build();
+    /// }
+    ///
+    /// // The effect and its handler stay in the host.
+    /// builder.Services.UseAgents(agents =&gt; agents
+    ///     .Add&lt;CustomerSupportAgent&gt;(o =&gt; o.Json(AppJsonContext.Default))
+    ///     .UseGovernance(g =&gt; g.Effect&lt;IssueRefund, RefundReceipt, RefundHandler&gt;()));
+    /// </code>
+    /// </example>
+    public AgentGraph<TState> RequireApproval<TEffect>(Func<TEffect, bool> predicate, string reason)
+        where TEffect : class, IEffectContract
+    {
+        ArgumentNullException.ThrowIfNull(predicate);
+        ArgumentNullException.ThrowIfNull(reason);
+        _approvals.Add(predicate, reason);
+        return this;
+    }
+
+    /// <summary>
     /// Checks the whole graph and returns its definition: one node per position, the position a run starts
     /// at, the agent's name, version, and capabilities with those of the classes it includes, the moves of those
     /// classes, and the steps and included classes that <c>UseAgents</c> registers. A graph
@@ -118,16 +186,17 @@ public sealed class AgentGraph<TState> : AgentChain<TState, AgentGraph<TState>>
     /// </summary>
     /// <returns>The definition, for the agent class's static <c>Definition</c>.</returns>
     /// <exception cref="InvalidAgentGraphException">
-    /// The graph has problems, all listed: an invalid name, version, or capability; no steps; a position id
-    /// that breaks the id rule, is longer than 64 characters with its prefixes, or that two positions share; a
-    /// fragment name or an include prefix that breaks the id rule, a fragment with no steps, two uses or includes
-    /// under one prefix, an included graph agent, a graph that includes itself, an included class over another
-    /// state type, or an included class's node name that breaks the id rule; a branch with no arms, an empty arm,
-    /// an arm after <c>Otherwise()</c> or a second <c>Otherwise()</c>, or a step after an arm's end; a parallel
-    /// block with no branches or more than 15, with no join or a second one, or with a branch after its join; a
-    /// negative delay, or a delay that can be followed by something other than a position; a wait with a negative
-    /// timeout, for a reserved signal name, or with a timeout path that has no timeout, is empty, or has a step
-    /// after its end; or a position that no route reaches.
+    /// The graph has problems, all listed: an invalid name, version, or capability; two
+    /// <see cref="RequireApproval{TEffect}"/> calls for one effect, or one with an empty or white-space reason; no
+    /// steps; a position id that breaks the id rule, is longer than 64 characters with its prefixes, or that two
+    /// positions share; a fragment name or an include prefix that breaks the id rule, a fragment with no steps, two
+    /// uses or includes under one prefix, an included graph agent, a graph that includes itself, an included class
+    /// over another state type, or an included class's node name that breaks the id rule; a branch with no arms, an
+    /// empty arm, an arm after <c>Otherwise()</c> or a second <c>Otherwise()</c>, or a step after an arm's end; a
+    /// parallel block with no branches or more than 15, with no join or a second one, or with a branch after its
+    /// join; a negative delay, or a delay that can be followed by something other than a position; a wait with a
+    /// negative timeout, for a reserved signal name, or with a timeout path that has no timeout, is empty, or has a
+    /// step after its end; or a position that no route reaches.
     /// </exception>
     /// <example>
     /// <code>
@@ -153,6 +222,7 @@ public sealed class AgentGraph<TState> : AgentChain<TState, AgentGraph<TState>>
         {
             Registrations = graph.Registrations,
             IsGraph = true,
+            Policies = _approvals.Policies(_name, _version),
             Children = [.. graph.Positions.Where(p => p.ChildAgent is not null).Select(p => (p.Id, p.ChildAgent!))],
         };
     }
@@ -171,6 +241,7 @@ public sealed class AgentGraph<TState> : AgentChain<TState, AgentGraph<TState>>
         }
         problems.AddRange(_capabilities.Where(c => !ScopeAttributes.IsValue(c)).Select(c =>
             $"Capability '{c}' is not 1 to {ScopeAttributes.MaxValueLength} visible ASCII characters with no space."));
+        problems.AddRange(_approvals.Problems(_name, _version));
         if (Constructs.Count == 0)
         {
             problems.Add("The graph has no steps. Add one with Then<TStep>().");

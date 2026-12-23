@@ -63,6 +63,7 @@ services.UseAgents(agents => agents
     .Add<ResearchGraph>(o => o.Json(AgentJsonContext.Default))
     .Add<EscalatingTicketGraph>(o => o.Json(AgentJsonContext.Default))
     .Add<ErrandGraph>(o => o.Json(ErrandJsonContext.Default))
+    .Add<ApprovalGraph>(o => o.Json(ErrandJsonContext.Default))
     .UseGovernance(g => g
         .Effect<Pay, PayReceipt, PayHandler>()
         .Policy<Pay>("small-payments", r => r.Effect.Cents <= 1000 ? PolicyDecision.Allow : PolicyDecision.Deny("over 1000 cents"))));
@@ -150,6 +151,24 @@ foreach (var (id, positions, log) in new[]
 Require(
     (await agentClient.GetRunAsync(errandId))!.State.Deserialize(ErrandJsonContext.Default.Errand)!.Bonus == 7,
     "The durable graph did not fold its signal into its state");
+
+var smallPayId = await agentClient.StartAsync<ApprovalGraph, Errand>(new Errand("order-4", []));
+var largePayId = await agentClient.StartAsync<ApprovalGraph, Errand>(new Errand("order-5", [], Bonus: 400));
+await harness.AdvanceAsync(TimeSpan.FromMinutes(1));
+var asking = await agentClient.GetRunAsync(largePayId);
+Require(asking?.Wait?.Reason == AgentWaitReason.Approval, $"The approval graph's payment of 500 cents is {asking?.Status}, not waiting for an approval");
+Require(
+    await agentClient.ApproveAsync(largePayId, asking!.Wait!.Approval!.ActionHash, "aot-approver") == AgentApprovalResult.Posted,
+    "The approval of the graph's payment was not posted");
+await harness.AdvanceAsync(TimeSpan.FromMinutes(1));
+foreach (var id in new[] { smallPayId, largePayId })
+{
+    var paid = await agentClient.GetRunAsync(id);
+    Require(paid?.Status == AgentRunStatus.Completed, $"The approval graph run ended {paid?.Status} ({paid?.FailureReason}), not Completed");
+    Require(
+        paid!.State.Deserialize(ErrandJsonContext.Default.Errand)!.Receipt is { Length: > 0 } and not "unpaid",
+        "The approval graph's payment was not dispatched and folded in");
+}
 
 Console.WriteLine(
     "Every job round-tripped through its generated codec, an agent ran to completion through a signal, a governed effect was dispatched, " +

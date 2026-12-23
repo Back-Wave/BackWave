@@ -200,7 +200,9 @@ public sealed class AgentsBuilder
     /// <summary>
     /// Adds an agent class. Its constructor dependencies resolve from DI, once per node attempt. For a graph
     /// agent, it also adds each step of the graph as scoped, unless the app registered the step first, and each
-    /// step's constructor dependencies resolve the same way.
+    /// step's constructor dependencies resolve the same way, and it adds the policy of each
+    /// <see cref="AgentGraph{TState}.RequireApproval{TEffect}"/> call, scoped to the agent, as
+    /// <see cref="AgentOptions.Policy{TEffect}"/> adds one.
     /// </summary>
     /// <typeparam name="TAgent">An <see cref="AgentAttribute"/> class, or a class whose <c>Definition</c> an <see cref="AgentGraph{TState}"/> builds.</typeparam>
     /// <param name="configure">Sets the agent's state serializer.</param>
@@ -220,7 +222,7 @@ public sealed class AgentsBuilder
         options.LimitSettings.Validate(agent.Definition.Name);
         agent.Limits = options.LimitSettings;
         agent.RunBudgets = options.RunBudgets;
-        _governance.AddScoped(agent.Definition.Name, options.Policies);
+        _governance.AddScoped(agent.Definition.Name, [.. agent.Definition.Policies, .. options.Policies]);
         _agents.Add((typeof(TAgent), agent));
         _services.TryAddScoped<TAgent>();
         foreach (var register in agent.Definition.Registrations)

@@ -108,6 +108,12 @@ public abstract class AgentDefinition
     /// <summary>The DI registrations of the steps of a graph agent, which <c>UseAgents</c> adds. Empty for an agent class.</summary>
     internal IReadOnlyList<Action<IServiceCollection>> Registrations { get; init; } = [];
 
+    /// <summary>
+    /// The policies of a graph agent's <see cref="AgentGraph{TState}.RequireApproval{TEffect}"/> calls, which <c>Add&lt;TAgent&gt;</c>
+    /// registers scoped to the agent. Empty for an agent class.
+    /// </summary>
+    internal IReadOnlyList<EffectPolicy> Policies { get; init; } = [];
+
     /// <summary>True for a definition that <see cref="AgentGraph{TState}.Build"/> returned, so a refusal names the graph's fix.</summary>
     internal bool IsGraph { get; init; }
 
