@@ -17,7 +17,9 @@ public abstract partial class AgentChain<TState, TChain>
     /// (<c>outer/deep-search/search</c>), and a position id with its prefixes is at most 64 characters.
     /// <see cref="AgentGraph{TState}.Build"/> refuses a longer id, a name that breaks the id rule, a fragment with no
     /// steps, and two uses or includes under one prefix. A parked run stores the prefixed id, so renaming a fragment
-    /// or the name it is used under renames its positions.
+    /// or the name it is used under renames its positions. A <c>Parallel</c> block inside a fragment names each branch
+    /// by its prefixed position id, so the join of a block in <c>Use(fragment, name: "first")</c> reads
+    /// <c>branches["first/search-web"]</c>, not <c>branches["search-web"]</c>.
     /// </remarks>
     /// <param name="fragment">The fragment to add.</param>
     /// <param name="name">
