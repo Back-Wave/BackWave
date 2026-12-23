@@ -90,6 +90,16 @@ internal sealed class AgentTestHost
                 .Add<UseAndInclude.SurveyDeskGraph>(o => Configure<UseAndInclude.SurveyDeskGraph>(o.Json(AgentTestJson.Default)))
                 .Add<UseAndInclude.SleeperDeskGraph>(o => Configure<UseAndInclude.SleeperDeskGraph>(o.Json(AgentTestJson.Default)))
                 .Add<UseAndInclude.ShapesGraph>(o => Configure<UseAndInclude.ShapesGraph>(o.Json(GraphTestJson.Default)))
+                .Add<PressReleaseGraph>(o => Configure<PressReleaseGraph>(o.Json(GraphDurableTestJson.Default)))
+                .Add<DeadlineGraph>(o => Configure<DeadlineGraph>(o.Json(GraphDurableTestJson.Default)))
+                .Add<PatientGraph>(o => Configure<PatientGraph>(o.Json(GraphDurableTestJson.Default)))
+                .Add<BadFoldGraph>(o => Configure<BadFoldGraph>(o.Json(GraphDurableTestJson.Default)))
+                .Add<FollowUpGraph>(o => Configure<FollowUpGraph>(o.Json(GraphDurableTestJson.Default)))
+                .Add<SnoozeGraph>(o => Configure<SnoozeGraph>(o.Json(GraphDurableTestJson.Default)))
+                .Add<RefundProposalGraph>(o => Configure<RefundProposalGraph>(o.Json(GraphDurableTestJson.Default)))
+                .Add<RefundDeskGraph>(o => Configure<RefundDeskGraph>(o.Json(GraphDurableTestJson.Default)))
+                .Add<WardDeskGraph>(o => Configure<WardDeskGraph>(o.Json(GraphDurableTestJson.Default)))
+                .Add<BadFactoryGraph>(o => Configure<BadFactoryGraph>(o.Json(GraphDurableTestJson.Default)))
                 .Add<ShiftAgent>(o => Configure<ShiftAgent>(o.Json(AgentTestJson.Default)))
                 .UseGovernance(governance ?? DefaultGovernance);
 

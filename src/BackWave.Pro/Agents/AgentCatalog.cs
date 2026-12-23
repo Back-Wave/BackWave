@@ -39,6 +39,18 @@ internal sealed class AgentCatalog
             }
             _byType.Add(type, agent);
         }
+        foreach (var (_, agent) in agents)
+        {
+            foreach (var (position, child) in agent.Definition.Children)
+            {
+                if (!_byType.ContainsKey(child))
+                {
+                    throw new InvalidOperationException(
+                        $"Agent '{agent.Definition.Name}' starts a child run of {child.Name} at position '{position}', but {child.Name} is not registered. " +
+                        $"Add it in the same UseAgents call: a.Add<{child.Name}>(...).");
+                }
+            }
+        }
     }
 
     public string Deployment { get; }

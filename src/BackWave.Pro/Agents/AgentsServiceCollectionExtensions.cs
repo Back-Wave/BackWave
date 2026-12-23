@@ -35,7 +35,10 @@ public static class AgentsServiceCollectionExtensions
     /// <param name="services">The service collection.</param>
     /// <param name="configure">Adds the agents.</param>
     /// <returns>The same service collection.</returns>
-    /// <exception cref="InvalidOperationException">UseAgents was already called on this collection.</exception>
+    /// <exception cref="InvalidOperationException">
+    /// UseAgents was already called on this collection, two agents have the same name, or a graph agent starts a
+    /// child run of an agent class that the same call does not add.
+    /// </exception>
     /// <example>
     /// <code>
     /// builder.Services.UseAgents(agents => agents

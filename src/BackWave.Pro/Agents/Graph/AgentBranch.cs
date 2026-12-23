@@ -70,6 +70,7 @@ public sealed class AgentBranchArm<TState> : AgentChain<TState, AgentBranchArm<T
         _branch = branch;
         Condition = condition;
         Label = label;
+        End = new(Constructs);
     }
 
     /// <summary>The arm's condition, or null for the <c>Otherwise()</c> arm.</summary>
@@ -77,10 +78,7 @@ public sealed class AgentBranchArm<TState> : AgentChain<TState, AgentBranchArm<T
 
     internal string Label { get; }
 
-    /// <summary>How the arm ends the run, or null when it goes on after the branch.</summary>
-    internal GraphRoute<TState>? End { get; private set; }
-
-    internal bool AddedAfterEnd { get; private set; }
+    internal ChainEnd<TState> End { get; }
 
     /// <summary>
     /// Ends this arm and starts the next one, which the route takes when <paramref name="condition"/> holds and
@@ -102,7 +100,11 @@ public sealed class AgentBranchArm<TState> : AgentChain<TState, AgentBranchArm<T
     /// Nothing after the branch runs.
     /// </summary>
     /// <returns>The branch, to start the next arm.</returns>
-    public AgentBranchBuilder<TState> Complete() => Ends(GraphRoute<TState>.End);
+    public AgentBranchBuilder<TState> Complete()
+    {
+        End.Complete();
+        return _branch;
+    }
 
     /// <summary>
     /// Ends the run as failed when the route takes this arm. Nothing after the branch runs.
@@ -121,22 +123,15 @@ public sealed class AgentBranchArm<TState> : AgentChain<TState, AgentBranchArm<T
     /// </example>
     public AgentBranchBuilder<TState> Fail(Func<TState, string> reason)
     {
-        ArgumentNullException.ThrowIfNull(reason);
-        return Ends(new GraphRoute<TState>.Fail(reason));
+        End.Fail(reason);
+        return _branch;
     }
 
     internal string Describe() => Condition is null ? "Otherwise()" : $"When({Label})";
 
     private protected override void Add(GraphConstruct<TState> construct)
     {
-        AddedAfterEnd |= End is not null;
+        End.Adding();
         base.Add(construct);
-    }
-
-    private AgentBranchBuilder<TState> Ends(GraphRoute<TState> end)
-    {
-        AddedAfterEnd |= End is not null;
-        End = end;
-        return _branch;
     }
 }

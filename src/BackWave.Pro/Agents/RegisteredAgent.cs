@@ -162,11 +162,11 @@ internal sealed class RegisteredAgent<TState>(AgentDefinition<TState> definition
         NodeResult<TState>.Continue c => new NodeStep.Continue(Known(c.Node), c.Serialized ?? Serialize(c.State), c.Cursor),
         NodeResult<TState>.FanOut f => new NodeStep.FanOut(
             [.. f.Branches.Select(b => (b.Key, Known(b.Value.Node), Serialize(b.Value.State)))], Known(f.Then.Node), Serialize(f.Then.State), f.Then.Cursor),
-        NodeResult<TState>.Delay d => new NodeStep.Delay(d.DueAt(now), Known(d.Then.Node), Serialize(d.Then.State), d.Then.Cursor),
+        NodeResult<TState>.Delay d => new NodeStep.Delay(d.DueAt(now), Known(d.Then.Node), d.Then.Serialized ?? Serialize(d.Then.State), d.Then.Cursor),
         NodeResult<TState>.Complete c => new NodeStep.Complete(c.Serialized ?? Serialize(c.State)),
         NodeResult<TState>.Fail f => new NodeStep.Fail(f.Reason),
         NodeResult<TState>.Suspend s => new NodeStep.Suspend(s.WaitKey, s.DeadlineAt(now), Serialize(s.State), ranWith),
-        NodeResult<TState>.Effect e => new NodeStep.Effect(e.Name, e.Parameters(strict), Known(e.Then.Node), Serialize(e.Then.State), e.Then.Cursor),
+        NodeResult<TState>.Effect e => new NodeStep.Effect(e.Name, e.Parameters(strict), Known(e.Then.Node), e.Then.Serialized ?? Serialize(e.Then.State), e.Then.Cursor),
         NodeResult<TState>.StartChild c => ChildOf(c, catalog?.Find(c.Agent) ?? throw new InvalidNodeResultException(
             $"It starts a child run of {c.Agent.Name}, which is not a registered agent. Add it with UseAgents(a => a.Add<{c.Agent.Name}>(...)).")),
         null => throw new InvalidNodeResultException("A node returns a result, not null."),
@@ -174,7 +174,7 @@ internal sealed class RegisteredAgent<TState>(AgentDefinition<TState> definition
     };
 
     private NodeStep.StartChild ChildOf(NodeResult<TState>.StartChild start, RegisteredAgent child)
-        => new(child.Definition.Name, start.Serialize(child), start.Attributes, Known(start.Then.Node), Serialize(start.Then.State), start.Then.Cursor);
+        => new(child.Definition.Name, start.Serialize(child), start.Attributes, Known(start.Then.Node), start.Then.Serialized ?? Serialize(start.Then.State), start.Then.Cursor);
 
     private string Known(string node) => definition.Nodes.ContainsKey(node)
         ? node

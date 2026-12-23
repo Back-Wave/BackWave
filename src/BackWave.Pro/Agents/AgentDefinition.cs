@@ -111,6 +111,8 @@ public abstract class AgentDefinition
     /// <summary>True for a definition that <see cref="AgentGraph{TState}.Build"/> returned, so a refusal names the graph's fix.</summary>
     internal bool IsGraph { get; init; }
 
+    internal IReadOnlyList<(string Position, Type Agent)> Children { get; init; } = [];
+
     /// <summary>Every node name, in the order the <c>Nodes</c> dictionary enumerates its keys.</summary>
     internal abstract IEnumerable<string> DeclaredNodeNames { get; }
 
