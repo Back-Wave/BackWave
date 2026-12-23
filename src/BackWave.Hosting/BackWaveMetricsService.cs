@@ -20,17 +20,25 @@ internal sealed class BackWaveMetricsService(IJobStore store) : BackgroundServic
         IReadOnlyList<QueueStateCount> depths = [];
         using var registration = BackWaveDiagnostics.RegisterQueueDepthSource(() => depths);
         using var timer = new PeriodicTimer(RefreshInterval);
-        do
+        try
         {
-            try
+            do
             {
-                depths = await store.CountJobsAsync(stoppingToken).ConfigureAwait(false);
+                try
+                {
+                    depths = await store.CountJobsAsync(stoppingToken).ConfigureAwait(false);
+                }
+                catch (Exception) when (!stoppingToken.IsCancellationRequested)
+                {
+                    // Keep the previous snapshot; the next tick retries.
+                }
             }
-            catch (Exception) when (!stoppingToken.IsCancellationRequested)
-            {
-                // Keep the previous snapshot; the next tick retries.
-            }
+            while (await timer.WaitForNextTickAsync(stoppingToken).ConfigureAwait(false));
         }
-        while (await timer.WaitForNextTickAsync(stoppingToken).ConfigureAwait(false));
+        catch (Exception) when (stoppingToken.IsCancellationRequested)
+        {
+            // Runs to completion, so a host that disposes without a stop does not log it as a failure. Some
+            // stores report a count the stop cut short as a provider error, not as a cancellation.
+        }
     }
 }

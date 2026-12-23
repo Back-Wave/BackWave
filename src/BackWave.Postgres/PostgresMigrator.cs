@@ -17,7 +17,7 @@ namespace BackWave.Postgres;
 public static class PostgresMigrator
 {
     /// <summary>The schema version this build of the adapter requires.</summary>
-    public const int ExpectedSchemaVersion = 5;
+    public const int ExpectedSchemaVersion = 7;
 
     // Reserved advisory-lock classid for migration coordination (ADR 0046). pg_advisory_xact_lock has
     // a two-int32 key space that is DISJOINT from the single-bigint per-queue config lock (issue 0193),
@@ -26,7 +26,7 @@ public static class PostgresMigrator
     // under different keys, defeating the coordination. objid = hashtext(folded schema name) keeps
     // independent schemas sharing one database from false-contending. Value is ASCII "BWM1" (BackWave
     // Migration v1).
-    private const int MigrationLockClassId = 0x42574D31;
+    internal const int MigrationLockClassId = 0x42574D31;
 
     /// <summary>
     /// Applies every schema script in version order, creating or upgrading the job-store tables.
@@ -144,24 +144,33 @@ public static class PostgresMigrator
         }
     }
 
-    // True when the deployed schema is at ExpectedSchemaVersion or newer. Uses to_regclass to probe for
-    // the table WITHOUT raising: a missing-table error inside the migration transaction would poison it
+    // True when the deployed schema is at ExpectedSchemaVersion or newer. Probes the catalog for the
+    // table WITHOUT raising: a missing-table error inside the migration transaction would poison it
     // (Postgres aborts a transaction on the first error), so the in-lock re-check must never throw for
     // a not-yet-created schema. Returns false for both a missing and a stale schema - either needs the
     // (idempotent) scripts run. A newer schema is current for this build: every script it ships is
     // already applied, and re-running them would stamp the version back down under the nodes that need it.
+    //
+    // to_regclass looks the name up with NoLock and never applies pending catalog invalidations, so it
+    // can miss a schema committed while this transaction waited on the advisory lock. A pg_class query
+    // reads through the statement's snapshot and sees it.
     private static async Task<bool> IsSchemaCurrentAsync(
         NpgsqlConnection connection, NpgsqlTransaction? transaction, SchemaRewriter rewriter,
         CancellationToken cancellationToken)
     {
         await using (var probe = new NpgsqlCommand(
-            rewriter.Rewrite("SELECT to_regclass('backwave.schema_version')::text"), connection, transaction))
+            """
+            SELECT EXISTS (
+                SELECT 1 FROM pg_catalog.pg_class c
+                JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = @schema AND c.relname = 'schema_version')
+            """, connection, transaction))
         {
+            probe.Parameters.AddWithValue("schema", rewriter.FoldedName);
             // uncounted round trip: the schema-current probe runs only inside MigrateAsync, on the
             // migrator's own connection and inside the migration transaction. No operation is measured
             // through it.
-            var exists = await probe.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
-            if (exists is null or DBNull)
+            if (await probe.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not true)
             {
                 return false;
             }

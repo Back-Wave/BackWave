@@ -1,6 +1,10 @@
 using System.Text;
 using System.Text.Json;
 using BackWave.AotConsumer;
+using BackWave.Jobs;
+using BackWave.Pro.Agents;
+using BackWave.Testing;
+using Microsoft.Extensions.DependencyInjection;
 
 var mixed = new Mixed(
     "order-1",
@@ -51,7 +55,50 @@ var bucketBack = BucketWire.Deserialize(bucketBytes);
 Require(bucketBack.Buckets["north"].Single().Shade == Shade.Pale, "Bucket.Buckets did not round-trip");
 Require(bucketBytes.AsSpan().SequenceEqual(BucketWire.Serialize(bucketBack)), "Bucket did not round-trip");
 
-Console.WriteLine("Every job round-tripped through its generated codec.");
+var services = new ServiceCollection();
+services.UseAgents(agents => agents
+    .Add<CountAgent>(o => o.Json(AgentJsonContext.Default))
+    .Add<PayAgent>(o => o.Json(AgentJsonContext.Default))
+    .Add<TicketGraph>(o => o.Json(AgentJsonContext.Default))
+    .UseGovernance(g => g
+        .Effect<Pay, PayReceipt, PayHandler>()
+        .Policy<Pay>("small-payments", r => r.Effect.Cents <= 1000 ? PolicyDecision.Allow : PolicyDecision.Deny("over 1000 cents"))));
+var provider = services.BuildServiceProvider();
+var harness = new BackWaveHarness(new JobRegistry(provider.GetServices<JobRegistration>()), provider);
+var agentClient = harness.Client.Agents(provider);
+var runId = await agentClient.StartAsync<CountAgent, Counter>(new Counter(0));
+await harness.AdvanceAsync(TimeSpan.FromMinutes(1));
+var waiting = await agentClient.GetRunAsync(runId);
+Require(waiting?.Status == AgentRunStatus.Waiting, $"The agent run is {waiting?.Status}, not Waiting for its signal");
+Require(await agentClient.SignalAsync(runId, new Proceed(10), "proceed") == AgentSignalResult.Posted, "The signal was not posted");
+await harness.AdvanceAsync(TimeSpan.FromMinutes(1));
+var run = await agentClient.GetRunAsync(runId);
+Require(run?.Status == AgentRunStatus.Completed, $"The agent run ended {run?.Status}, not Completed");
+Require(run!.History.Count == 5, $"The agent run executed {run.History.Count} nodes, not 5");
+Require(run.State.Deserialize(AgentJsonContext.Default.Counter)!.Value == 13, "The agent run did not count to 3 and add the signal's 10");
+
+var paymentId = await agentClient.StartAsync<PayAgent, Payment>(new Payment("order-1", 500, null));
+await harness.AdvanceAsync(TimeSpan.FromMinutes(1));
+var payment = await agentClient.GetRunAsync(paymentId);
+Require(payment?.Status == AgentRunStatus.Completed, $"The paying agent run ended {payment?.Status} ({payment?.FailureReason}), not Completed");
+Require(
+    payment!.State.Deserialize(AgentJsonContext.Default.Payment)!.Receipt == payment.History[0].ExecutionId.ToString("D"),
+    "The governed payment was not dispatched once, with the proposing node's id as its idempotency key");
+
+var ticketId = await agentClient.StartAsync<TicketGraph, Ticket>(new Ticket("checkout is down", false, []));
+await harness.AdvanceAsync(TimeSpan.FromMinutes(1));
+var ticket = await agentClient.GetRunAsync(ticketId);
+Require(ticket?.Status == AgentRunStatus.Completed, $"The graph agent run ended {ticket?.Status} ({ticket?.FailureReason}), not Completed");
+Require(
+    string.Join(",", ticket!.History.Select(h => h.Node)) == "triage,page,close",
+    $"The graph agent ran {string.Join(",", ticket.History.Select(h => h.Node))}, not triage,page,close");
+Require(
+    string.Join(",", ticket.State.Deserialize(AgentJsonContext.Default.Ticket)!.Log) == "triage,page,close",
+    "The graph agent's steps did not each add to its state");
+
+Console.WriteLine(
+    "Every job round-tripped through its generated codec, an agent ran to completion through a signal, a governed effect was dispatched, " +
+    "and a graph agent took its branch.");
 return 0;
 
 static void Require(bool condition, string failure)

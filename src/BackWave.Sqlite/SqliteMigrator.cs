@@ -19,7 +19,7 @@ namespace BackWave.Sqlite;
 public static partial class SqliteMigrator
 {
     /// <summary>The schema version this build of the adapter requires the database to be at.</summary>
-    public const int ExpectedSchemaVersion = 5;
+    public const int ExpectedSchemaVersion = 7;
 
     // 3.35 is the floor that ships UPDATE … RETURNING, which the claim path relies on (ADR 0019).
     internal static readonly Version MinimumEngineVersion = new(3, 35, 0);
@@ -118,7 +118,7 @@ public static partial class SqliteMigrator
         // fresh file blocks here (up to busy_timeout) until this connection commits, then proceeds and
         // finds the schema current. Running the whole migration in this one transaction also makes it
         // atomic (all-or-nothing) — a fault mid-run rolls every DDL statement back.
-        await using var transaction = (SqliteTransaction)connection.BeginTransaction(deferred: false);
+        await using var transaction = connection.BeginWriteCancellable(cancellationToken);
 
         // Double-checked locking: re-verify inside the write lock so a waiter that queued behind the
         // actual migrator finds the schema current and no-ops instead of re-running the scripts.

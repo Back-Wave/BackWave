@@ -1,0 +1,214 @@
+{
+  "Scenario": {
+    "Seed": 17354,
+    "Nodes": 3,
+    "PoolSize": 2,
+    "Horizon": "00:04:00",
+    "Runs": [
+      {
+        "Agent": "Loop",
+        "Size": 3
+      },
+      {
+        "Agent": "FanOut",
+        "Size": 14
+      },
+      {
+        "Agent": "CollectWithDeadline",
+        "Size": 2
+      },
+      {
+        "Agent": "CollectWithoutDeadline",
+        "Size": 2
+      }
+    ],
+    "NodesPerSegment": 4
+  },
+  "FaultMap": [
+    {
+      "fault": "control",
+      "At": "00:02:31.3610000",
+      "Run": 0,
+      "Verb": "Quarantine",
+      "EndAfter": "00:00:28.0940000",
+      "Scope": "Execution",
+      "Target": 3
+    },
+    {
+      "fault": "call",
+      "Path": "r0",
+      "Attempt": 1,
+      "Index": 0,
+      "Value": 4,
+      "Latency": "00:00:19.7210000"
+    },
+    {
+      "fault": "call",
+      "Path": "r1",
+      "Attempt": 1,
+      "Index": 0,
+      "Value": 0,
+      "Latency": "00:00:14.7860000"
+    },
+    {
+      "fault": "crash",
+      "Path": "r2",
+      "Attempt": 1,
+      "Point": "AfterAppend",
+      "Crash": "Kill",
+      "ResumeAfter": "00:00:30.6160000"
+    },
+    {
+      "fault": "call",
+      "Path": "r0/next",
+      "Attempt": 1,
+      "Index": 0,
+      "Value": 3,
+      "Latency": "00:00:18.2900000"
+    },
+    {
+      "fault": "call",
+      "Path": "r1/next/branch:a",
+      "Attempt": 1,
+      "Index": 0,
+      "Value": 9,
+      "Latency": "00:00:15.9640000"
+    },
+    {
+      "fault": "call",
+      "Path": "r1/next/branch:b",
+      "Attempt": 1,
+      "Index": 0,
+      "Value": 2,
+      "Latency": "00:00:12.2000000"
+    },
+    {
+      "fault": "call",
+      "Path": "r1/next/branch:c",
+      "Attempt": 1,
+      "Index": 0,
+      "Value": 1,
+      "Latency": "00:00:16.6730000"
+    },
+    {
+      "fault": "crash",
+      "Path": "r1/next/branch:d",
+      "Attempt": 1,
+      "Point": "AfterParentRead",
+      "Crash": "Zombie",
+      "ResumeAfter": "00:01:15.6680000"
+    },
+    {
+      "fault": "call",
+      "Path": "r1/next/branch:h",
+      "Attempt": 1,
+      "Index": 0,
+      "Value": 2,
+      "Latency": "00:00:03.5970000"
+    },
+    {
+      "fault": "call",
+      "Path": "r1/next/branch:i",
+      "Attempt": 1,
+      "Index": 0,
+      "Value": 1,
+      "Latency": "00:00:11.1640000"
+    },
+    {
+      "fault": "call",
+      "Path": "r1/next/branch:j",
+      "Attempt": 1,
+      "Index": 0,
+      "Value": 1,
+      "Latency": "00:00:19.7180000"
+    },
+    {
+      "fault": "call",
+      "Path": "r1/next/branch:l",
+      "Attempt": 1,
+      "Index": 0,
+      "Value": 9,
+      "Latency": "00:00:12.6250000"
+    },
+    {
+      "fault": "crash",
+      "Path": "r1/next/branch:m",
+      "Attempt": 1,
+      "Point": "AfterControlRead",
+      "Crash": "Kill",
+      "ResumeAfter": "00:00:10.5320000"
+    },
+    {
+      "fault": "crash",
+      "Path": "r1/next/branch:n",
+      "Attempt": 1,
+      "Point": "BeforeStateRead",
+      "Crash": "Zombie",
+      "ResumeAfter": "00:01:27.4300000"
+    },
+    {
+      "fault": "call",
+      "Path": "r0/next/next",
+      "Attempt": 1,
+      "Index": 0,
+      "Value": 2,
+      "Latency": "00:00:11.3550000"
+    },
+    {
+      "fault": "crash",
+      "Path": "r1/next/branch:e",
+      "Attempt": 2,
+      "Point": "BeforeOutcomeWrite",
+      "Crash": "Kill",
+      "ResumeAfter": "00:00:14.9750000"
+    },
+    {
+      "fault": "call",
+      "Path": "r1/next/branch:j",
+      "Attempt": 2,
+      "Index": 0,
+      "Value": 6,
+      "Latency": "00:00:07.3460000"
+    },
+    {
+      "fault": "call",
+      "Path": "r1/next/branch:m",
+      "Attempt": 2,
+      "Index": 0,
+      "Value": 1,
+      "Latency": "00:00:07.6040000"
+    },
+    {
+      "fault": "crash",
+      "Path": "r1/next/branch:m",
+      "Attempt": 2,
+      "Point": "AfterStatePut",
+      "Crash": "Zombie",
+      "ResumeAfter": "00:00:53.2240000"
+    },
+    {
+      "fault": "crash",
+      "Path": "r1/next/branch:e",
+      "Attempt": 1,
+      "Point": "AfterParentRead",
+      "Crash": "Zombie",
+      "ResumeAfter": "00:00:43.9960000"
+    },
+    {
+      "fault": "call",
+      "Path": "r0/next/next/next",
+      "Attempt": 2,
+      "Index": 0,
+      "Value": 8,
+      "Latency": "00:00:18.0950000"
+    },
+    {
+      "fault": "call",
+      "Path": "r1/next/branch:j",
+      "Attempt": 3,
+      "Index": 0,
+      "Value": 5,
+      "Latency": "00:00:16.2790000"
+    }
+  ]
+}

@@ -85,6 +85,7 @@ internal sealed record Scenario
     public bool SabotageInlineUnroutableReport { get; init; }
     public bool SabotageDeferredUnroutableReport { get; init; }
     public bool SabotageDoubleClaim { get; init; }
+    public bool SabotageCancelledAnswer { get; init; }
 
     // Radioactive regime — carried so a Plan captured by the --radioactive swarm replays with the same liveness
     // oracles disarmed (a safety finding still re-trips its per-step oracle either way; this keeps replay exact).
@@ -147,6 +148,7 @@ internal sealed record Scenario
         SabotageInlineUnroutableReport = o.SabotageInlineUnroutableReport,
         SabotageDeferredUnroutableReport = o.SabotageDeferredUnroutableReport,
         SabotageDoubleClaim = o.SabotageDoubleClaim,
+        SabotageCancelledAnswer = o.SabotageCancelledAnswer,
         RadioactiveMode = o.RadioactiveMode,
     };
 
@@ -207,6 +209,7 @@ internal sealed record Scenario
         SabotageInlineUnroutableReport = SabotageInlineUnroutableReport,
         SabotageDeferredUnroutableReport = SabotageDeferredUnroutableReport,
         SabotageDoubleClaim = SabotageDoubleClaim,
+        SabotageCancelledAnswer = SabotageCancelledAnswer,
         RadioactiveMode = RadioactiveMode,
     };
 }

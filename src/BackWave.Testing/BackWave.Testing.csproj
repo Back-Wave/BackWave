@@ -8,6 +8,11 @@
     <!-- The low-level pump stays internal; BackWave's own test suites drive it directly. -->
     <InternalsVisibleTo Include="BackWave.Tests" />
     <InternalsVisibleTo Include="BackWave.Testing.Tests" />
+    <InternalsVisibleTo Include="BackWave.Agents.Simulation" />
+    <InternalsVisibleTo Include="BackWave.Postgres.Tests" />
+    <InternalsVisibleTo Include="BackWave.Sqlite.Tests" />
+    <InternalsVisibleTo Include="BackWave.Oracle.Tests" />
+    <InternalsVisibleTo Include="BackWave.SqlServer.Tests" />
   </ItemGroup>
 
   <PropertyGroup>

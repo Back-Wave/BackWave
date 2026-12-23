@@ -91,4 +91,96 @@ public enum ConformanceCapabilities
     /// list nothing.
     /// </summary>
     PumpStatuses = 1 << 10,
+
+    /// <summary>
+    /// The store implements <see cref="IStateBlobStore"/>. Declaring it proves a state blob is stored once
+    /// and never replaced, reads back byte for byte, respects <see cref="StoreBounds.MaxStateBlobBytes"/>,
+    /// needs an existing workflow but no lease, and is deleted with its workflow's last member. A store
+    /// that does not implement the interface leaves it undeclared, and the clauses are skipped.
+    /// </summary>
+    StateBlobs = 1 << 11,
+
+    /// <summary>
+    /// The store implements <see cref="IRunIndexStore"/>. Declaring it proves a run start writes its
+    /// workflow, initial state blob, and index rows together or not at all, the lookup by key and value is
+    /// exact and pages in order with no duplicate and no gap, and the rows are deleted with the workflow's
+    /// last member. A store that does not implement the interface leaves it undeclared, and the clauses are
+    /// skipped.
+    /// </summary>
+    RunIndex = 1 << 12,
+
+    /// <summary>
+    /// The store implements <see cref="ISignalInboxStore"/>. Declaring it proves a signal posted before its
+    /// slot waits is claimed when the slot decides, a decision is keyed by the slot so a signal is claimed
+    /// once, dedupe and the per-run cap hold, an ended run takes no signal, a post wakes the waiting slot even
+    /// in a caller transaction, the deadline and expiry count right, a control hold is keyed by the slot, is
+    /// never woken by a post, and is found by its control while its successor waits, and the rows are deleted
+    /// with the workflow's last member. A store that does not implement the interface leaves it undeclared, and the
+    /// clauses are skipped.
+    /// </summary>
+    SignalInbox = 1 << 13,
+
+    /// <summary>
+    /// The store implements <see cref="IAgentControlStore"/>. Declaring it proves every apply and lift moves the
+    /// control epoch by one in the same transaction, an apply is keyed by its control id and enqueues its job
+    /// with the row, a caller transaction commits or rolls back all of it, and control rows outlive their run
+    /// until the cleanup deletes the orphans. A store that declares it also implements
+    /// <see cref="IRunIndexStore"/>, which the cleanup finds runs by. A store that does not implement the
+    /// interface leaves it undeclared, and the clauses are skipped.
+    /// </summary>
+    AgentControls = 1 << 14,
+
+    /// <summary>
+    /// The store implements <see cref="IGovernanceAuditStore"/>. Declaring it proves a record is written once per
+    /// record id, a decision is written only under an unmoved control epoch by a live attempt, records outlive
+    /// their run's workflow, the purge skips every record a hold keeps until one window after its release, the
+    /// list pages in sequence order and filters exactly, open dispatches are the allows with no outcome, a
+    /// control change is recorded with its epoch, and a faulted write and a rolled-back caller transaction leave
+    /// nothing. A store that declares it also implements <see cref="IAgentControlStore"/> and
+    /// <see cref="IRunIndexStore"/>. A store that does not implement the interface leaves it undeclared, and the
+    /// clauses are skipped.
+    /// </summary>
+    GovernanceAudit = 1 << 15,
+
+    /// <summary>
+    /// The store makes every write wait while another transaction that wrote is open, as SQLite's
+    /// <c>BEGIN IMMEDIATE</c> does. No record can then commit while an earlier one is open, so the audit export
+    /// commit horizon clauses start the later write while the caller transaction is open, fail if it returns
+    /// within 1 s, then end the caller transaction and say so. Without the declaration they write the later
+    /// record while the caller transaction is open, and a store whose write waits for it, or throws because it
+    /// cannot wait, fails them. A store that declares it must wait well past the 1 s probe before it gives up: 5 s,
+    /// the SQLite adapter's default busy timeout, is safe, and 1 s to 2 s can fail the clauses at random.
+    /// </summary>
+    SerializedWriters = 1 << 16,
+
+    /// <summary>
+    /// The store implements <see cref="IBudgetStore"/>. Declaring it proves a reservation reserves on every
+    /// budget it draws on or on none, that concurrent reservations never take a Hard budget past its limit,
+    /// that a Hard budget denies a reservation with no bound, that a settle charges once, that the reclaim
+    /// charges a dead attempt at its bound and a late settle corrects it, and that only run-scoped budgets
+    /// and the reservations go with their workflow. A store that does not implement the interface leaves it
+    /// undeclared, and the clauses are skipped.
+    /// </summary>
+    Budgets = 1 << 17,
+
+    /// <summary>
+    /// The store implements <see cref="IRunContinuationStore"/>. Declaring it proves a run continues in a new
+    /// segment with its states, its output, its index rows, its signals in order, and its run-scoped budgets, all or
+    /// nothing; that a cancelled segment does not continue and a segment continues once; that a signal posted, or a
+    /// run-scoped budget set, on the old segment reaches the new one; and that a purge of the old segment keeps the
+    /// run's budgets, its signal dedupe keys, and the decisions the run can still read. A store that declares it
+    /// also implements <see cref="IRunIndexStore"/>, <see cref="IStateBlobStore"/>, <see cref="ISignalInboxStore"/>,
+    /// and <see cref="IBudgetStore"/>. A store that does not implement the interface leaves it undeclared, and the
+    /// clauses are skipped.
+    /// </summary>
+    RunContinuation = 1 << 18,
+
+    /// <summary>
+    /// The store implements <see cref="IJobHistoryBatchStore"/>. Declaring it proves each existing job's list
+    /// equals its own <see cref="IJobStore.GetJobHistoryAsync"/> list, oldest first, once per job even when an id
+    /// repeats; that a job with no recorded transition maps to an empty list while an unknown or purged id is
+    /// absent; and that a batch of more than <see cref="StoreBounds.MaxMonitorPageSize"/> ids is rejected. A store
+    /// that does not implement the interface leaves it undeclared, and the clauses are skipped.
+    /// </summary>
+    JobHistoryBatch = 1 << 19,
 }

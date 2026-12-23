@@ -113,6 +113,20 @@ public interface IJobStore
     /// <see cref="OutcomeResult.StaleLease"/>. This is what makes a late report from an
     /// isolated-then-recovered worker harmless.
     /// <para>
+    /// A <see cref="JobOutcome.Failure"/> on a job with a pending cancel request ends it Cancelled
+    /// instead of retrying or dead-lettering it, so the job never runs again: the store MUST read the
+    /// request in the same atomic write, clear it, append the Cancelled transition (with the failure
+    /// detail), and resolve the job's dependent latches as a cancel does. It MUST answer
+    /// <see cref="OutcomeResult.Cancelled"/>, not <see cref="OutcomeResult.Applied"/>, so the caller
+    /// reports the cancel and not the retry or Dead-Letter it asked for.
+    /// </para>
+    /// <para>
+    /// Every applied outcome clears a pending cancel request in the same write, because the lease ends:
+    /// a <see cref="JobOutcome.Success"/> or an <see cref="JobOutcome.Unroutable"/> keeps its own
+    /// outcome and leaves no request pending. A report fenced out as <see cref="OutcomeResult.StaleLease"/>
+    /// changes nothing, so the request stays pending on the live lease.
+    /// </para>
+    /// <para>
     /// <paramref name="failureDetail"/> is optional, write-only diagnostics (the captured exception
     /// type, message, and stack) recorded only on a <see cref="JobOutcome.Failure"/> outcome and
     /// left null for every other outcome. It is bounded for storage: detail longer than the store's
@@ -147,7 +161,7 @@ public interface IJobStore
     /// <param name="addedTags">Optional tag delta to union onto the job's tags when the outcome is applied; discarded if the report is fenced out.</param>
     /// <param name="output">Optional result blob persisted only on a success outcome; rejected (never truncated) if it exceeds the store's output cap.</param>
     /// <param name="cancellationToken">Cancels the operation.</param>
-    /// <returns><see cref="OutcomeResult.Applied"/> when the outcome was applied; <see cref="OutcomeResult.StaleLease"/> when the caller no longer held the live lease for this Attempt and nothing changed.</returns>
+    /// <returns><see cref="OutcomeResult.Applied"/> when the outcome was applied; <see cref="OutcomeResult.Cancelled"/> when a failure was applied as a cancel because one was pending; <see cref="OutcomeResult.StaleLease"/> when the caller no longer held the live lease for this Attempt and nothing changed.</returns>
     /// <exception cref="JobOutputTooLargeException">A success outcome carried <paramref name="output"/> larger than the store's output cap; the write is rejected, never truncated.</exception>
     /// <exception cref="JobTagTooLongException"><paramref name="addedTags"/> carried a tag whose key or value exceeds the store's tag length bounds; the write is rejected, never truncated.</exception>
     ValueTask<OutcomeResult> ReportOutcomeAsync(
@@ -161,7 +175,8 @@ public interface IJobStore
     /// Applies a batch of execution outcomes in one operation, returning one result per row in the same
     /// order. Each row carries the full payload of a single <see cref="ReportOutcomeAsync"/> call and is
     /// fenced INDEPENDENTLY by its own <c>(WorkerId, Attempt)</c> pair: a row whose caller still holds the
-    /// live lease for exactly that Attempt is applied and reported <see cref="OutcomeResult.Applied"/>;
+    /// live lease for exactly that Attempt is applied and reported <see cref="OutcomeResult.Applied"/>, or
+    /// <see cref="OutcomeResult.Cancelled"/> when it is a failure a pending cancel ended Cancelled;
     /// any other row changes nothing and is reported <see cref="OutcomeResult.StaleLease"/>. A batch may
     /// freely mix applied and stale rows. The semantics of each row — the failure-detail truncation, the
     /// tag union, the success-only output persistence, and the loud rejection of over-cap output — are
@@ -190,7 +205,7 @@ public interface IJobStore
     /// <param name="batch">The outcome rows to apply, each carrying its own job id, worker id, attempt, outcome, and optional failure detail, tag delta, and output.</param>
     /// <param name="now">The current instant, used for every transition timestamp and any time-dependent decision (the store must not read its own clock).</param>
     /// <param name="cancellationToken">Cancels the operation.</param>
-    /// <returns>One result per input row, in the same order, each pairing the row's job id with whether its outcome was <see cref="OutcomeResult.Applied"/> or fenced out as <see cref="OutcomeResult.StaleLease"/>.</returns>
+    /// <returns>One result per input row, in the same order, each pairing the row's job id with whether its outcome was <see cref="OutcomeResult.Applied"/>, applied as a pending cancel (<see cref="OutcomeResult.Cancelled"/>), or fenced out as <see cref="OutcomeResult.StaleLease"/>.</returns>
     /// <exception cref="JobOutputTooLargeException">A success row carried output larger than the store's output cap; that write is rejected, never truncated. Whether the rows ahead of it in the batch were already applied depends on the store - see the batch-shape rule above.</exception>
     /// <exception cref="JobTagTooLongException">A row's tag delta carried a tag whose key or value exceeds the store's tag length bounds; that write is rejected, never truncated, under the same batch-shape rule as over-cap output.</exception>
     async ValueTask<IReadOnlyList<OutcomeReportResult>> ReportOutcomesAsync(
@@ -233,10 +248,14 @@ public interface IJobStore
     /// <paramref name="now"/>) in the given <paramref name="queues"/>. Because the original claim
     /// already counted the Attempt, each expired job is either rescheduled at the backoff instant
     /// carried by <paramref name="disposition"/> or, once its attempt ceiling is reached,
-    /// Dead-Lettered. Implementations MUST dispose each expired lease exactly once even when several
-    /// nodes sweep concurrently, and MUST treat <paramref name="disposition"/> as pure data, never
-    /// as executable code. Restricting the sweep to the caller's served Queues lets a job's own
-    /// policy govern regardless of which node performs the sweep.
+    /// Dead-Lettered. An expired job with a pending cancel request is Cancelled instead, whatever its
+    /// Attempt, because its worker is gone and cannot cancel it cooperatively: the store MUST clear
+    /// the request, append the Cancelled transition, and resolve the job's dependent latches as a
+    /// cancel does, so the job never runs again. Implementations MUST dispose each expired lease
+    /// exactly once even when several nodes sweep concurrently, and MUST treat
+    /// <paramref name="disposition"/> as pure data, never as executable code. Restricting the sweep to
+    /// the caller's served Queues lets a job's own policy govern regardless of which node performs
+    /// the sweep.
     /// </summary>
     /// <param name="now">The current instant; a lease is expired when its expiry is at or before this.</param>
     /// <param name="maxJobs">The maximum number of expired leases to dispose in this call, bounding the sweep.</param>
@@ -264,10 +283,12 @@ public interface IJobStore
     /// costs today. Each relinquished job returns to Scheduled at <paramref name="now"/>, skipping the
     /// retry backoff because a clean stop is not a failure, except that a job whose attempt ceiling is
     /// already reached (<paramref name="disposition"/> yields no next attempt) is Dead-Lettered instead,
-    /// exactly as an expired lease would be. Implementations MUST append one transition per affected
+    /// exactly as an expired lease would be. A job with a pending cancel request is Cancelled instead,
+    /// whatever its Attempt, with the request cleared, so it never runs again on another node.
+    /// Implementations MUST append one transition per affected
     /// job, at the unchanged Attempt, atomically with the state write, MUST resolve the dependent latches
-    /// of every job the ceiling branch Dead-Letters - each AwaitingParent child of a dead-lettered job
-    /// settles exactly as it does when an expired lease dead-letters its parent, so a child is never left
+    /// of every job the hand-back ends - each AwaitingParent child of a dead-lettered or cancelled job
+    /// settles exactly as it does when an expired lease ends its parent, so a child is never left
     /// waiting on a parent that can no longer run - and MUST treat <paramref name="disposition"/> as pure
     /// data, never as executable code.
     /// <para>
@@ -289,10 +310,11 @@ public interface IJobStore
     /// <summary>
     /// Requests cancellation of one job. A job not yet running (Scheduled or AwaitingParent)
     /// transitions to Cancelled immediately; a job currently leased instead has its
-    /// cancellation-requested flag set and cancels cooperatively when its worker next heartbeats. A
-    /// job already terminal cannot be cancelled. Implementations MUST append the operator audit
-    /// record naming <paramref name="actor"/> atomically with the effect, so the audit trail and the
-    /// state change can never disagree.
+    /// cancellation-requested flag set and cancels cooperatively when its worker next heartbeats. If
+    /// its lease ends first, by the expiry sweep, a clean-stop hand-back, or a failed attempt, the job
+    /// ends Cancelled there instead of running again. A job already terminal cannot be cancelled.
+    /// Implementations MUST append the operator audit record naming <paramref name="actor"/>
+    /// atomically with the effect, so the audit trail and the state change can never disagree.
     /// </summary>
     /// <param name="jobId">The id of the job to cancel.</param>
     /// <param name="actor">Who requested the cancellation; recorded in the audit log.</param>
@@ -664,7 +686,9 @@ public interface IJobStore
     /// record). Members land like ordinary jobs, so a member with gating parents starts in
     /// AwaitingParent. Implementations MUST enforce intra-workflow containment here — every gating
     /// parent of a member must itself be a member of the same workflow, else
-    /// <see cref="WorkflowEnqueueResult.ContainmentViolation"/>. When <paramref name="transaction"/>
+    /// <see cref="WorkflowEnqueueResult.ContainmentViolation"/>. They MUST reject an append to a workflow
+    /// marked by <see cref="MarkWorkflowCancelledAsync"/> with
+    /// <see cref="WorkflowEnqueueResult.WorkflowCancelled"/>. When <paramref name="transaction"/>
     /// is supplied the whole graph MUST commit or roll back atomically with the caller's own writes;
     /// a store whose <see cref="SupportsTransactionalEnqueue"/> is <c>false</c> MUST reject a non-null
     /// transaction loudly.
@@ -677,6 +701,25 @@ public interface IJobStore
     ValueTask<WorkflowEnqueueResult> EnqueueWorkflowAsync(
         WorkflowDefinition workflow, DateTimeOffset now, DbTransaction? transaction = null,
         CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Marks a workflow as cancelled by an operator, so that every later append to it is rejected with
+    /// <see cref="WorkflowEnqueueResult.WorkflowCancelled"/> and inserts nothing. The mark is permanent,
+    /// and a repeat keeps the first instant. It changes no member: the Workflow Cancel operator action
+    /// marks the workflow first and then cancels each live member. Implementations MUST order an append
+    /// that races the mark against it: the append either sees the mark, or commits before the mark
+    /// does, so a member read after this returns holds every member that an append added. A future
+    /// in-place Workflow Retry must clear the mark, or every append to the retried workflow fails.
+    /// </summary>
+    /// <param name="workflowId">The id of the workflow to mark.</param>
+    /// <param name="now">The current instant, recorded as the cancel instant (the store must not read its own clock).</param>
+    /// <param name="cancellationToken">Cancels the operation.</param>
+    /// <returns><see langword="true"/> when the workflow exists and is now marked; <see langword="false"/> when no workflow has the id.</returns>
+    /// <exception cref="NotSupportedException">The store does not implement the cancel mark.</exception>
+    ValueTask<bool> MarkWorkflowCancelledAsync(
+        Guid workflowId, DateTimeOffset now, CancellationToken cancellationToken = default)
+        => throw new NotSupportedException(
+            $"{GetType().Name} does not implement MarkWorkflowCancelledAsync. Implement it to support the Workflow Cancel operator action.");
 
     /// <summary>
     /// Reads every workflow, oldest first by creation time, for monitoring — each with its derived
@@ -1162,6 +1205,13 @@ public enum CancelResult
 
     /// <summary>The job was absent or already terminal, so it could not be cancelled; nothing changed.</summary>
     NotCancellable,
+
+    /// <summary>
+    /// The job belongs to a run that the store indexes, such as a BackWave Agents run, which only a Cancel control
+    /// ends, or its registration sets <see cref="Jobs.JobRegistration.CancelRefusal"/>; nothing changed and nothing
+    /// was recorded.
+    /// </summary>
+    Refused,
 }
 
 /// <summary>The outcome of an operator requeue.</summary>
@@ -1172,6 +1222,12 @@ public enum RequeueResult
 
     /// <summary>The job was absent or in a state that cannot be requeued; nothing changed.</summary>
     NotRequeueable,
+
+    /// <summary>
+    /// The job's type is never requeued, and <see cref="Jobs.JobRegistration.RequeueRefusal"/> says why and what to
+    /// do instead; nothing changed.
+    /// </summary>
+    Refused,
 }
 
 /// <summary>The outcome of an operator reschedule.</summary>
@@ -1182,6 +1238,13 @@ public enum RescheduleResult
 
     /// <summary>The job was absent, running, or terminal, so its due time cannot move; nothing changed.</summary>
     NotReschedulable,
+
+    /// <summary>
+    /// The job belongs to a run that the store indexes, such as a BackWave Agents run, whose due times follow its
+    /// delays and controls, or its registration sets <see cref="Jobs.JobRegistration.RescheduleRefusal"/>; nothing
+    /// changed and nothing was recorded.
+    /// </summary>
+    Refused,
 }
 
 /// <summary>The outcome of triggering a recurring schedule immediately.</summary>
@@ -1352,7 +1415,7 @@ public sealed record ClaimRequest(
 /// </param>
 public sealed record ClaimResult(IReadOnlyList<JobRecord> Jobs, DateTimeOffset? NextDue);
 
-/// <summary>Whether an outcome report was applied or fenced out by a stale lease.</summary>
+/// <summary>Whether an outcome report was applied, applied as a cancel, or fenced out by a stale lease.</summary>
 public enum OutcomeResult
 {
     /// <summary>The caller held the live lease for this Attempt; the outcome was applied.</summary>
@@ -1360,6 +1423,13 @@ public enum OutcomeResult
 
     /// <summary>The caller no longer held the live lease for this Attempt; nothing changed.</summary>
     StaleLease,
+
+    /// <summary>
+    /// The caller held the live lease for this Attempt and reported a <see cref="JobOutcome.Failure"/>, but
+    /// the job had a cancel pending, so the store ended it Cancelled in place of the retry or Dead-Letter
+    /// the failure asked for. Every other outcome answers <see cref="Applied"/> when it applies.
+    /// </summary>
+    Cancelled,
 }
 
 /// <summary>
@@ -1385,9 +1455,9 @@ public sealed record OutcomeReport(Guid JobId, string WorkerId, int Attempt, Job
     public ReadOnlyMemory<byte>? Output { get; init; }
 }
 
-/// <summary>The per-row result of a batched outcome report: which job the result is for and whether its outcome applied or was fenced out as stale.</summary>
+/// <summary>The per-row result of a batched outcome report: which job the result is for and whether its outcome applied, applied as a pending cancel, or was fenced out as stale.</summary>
 /// <param name="JobId">The id of the job this result is for.</param>
-/// <param name="Result">Whether this row's outcome was <see cref="OutcomeResult.Applied"/> or fenced out as <see cref="OutcomeResult.StaleLease"/>.</param>
+/// <param name="Result">Whether this row's outcome was <see cref="OutcomeResult.Applied"/>, applied as a pending cancel (<see cref="OutcomeResult.Cancelled"/>), or fenced out as <see cref="OutcomeResult.StaleLease"/>.</param>
 public sealed record OutcomeReportResult(Guid JobId, OutcomeResult Result);
 
 /// <summary>

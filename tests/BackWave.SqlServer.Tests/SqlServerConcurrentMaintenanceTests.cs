@@ -145,11 +145,11 @@ public sealed class SqlServerConcurrentMaintenanceTests
     }
 
     // The hand-back a node runs on a clean stop, raced against the claims its peers still make. The
-    // relinquish selects by lease_owner, which no index covers, so its UPDLOCK scan can hold locks on
-    // rows outside its own batch. A claim that reaches for a Scheduled row inside that footprint then
-    // closes a cycle. Expiry never reaches this window - it takes only Leases that already lapsed, which
-    // no live claimer races - so the hand-back is the one maintenance path the two pins above leave
-    // uncovered.
+    // relinquish selects by lease_owner under UPDLOCK. A plan that scans the live Leases instead of
+    // seeking ix_backwave_jobs_lease_owner holds locks on rows outside its own batch, and a claim that
+    // reaches for a Scheduled row inside that footprint then closes a cycle. Expiry never reaches this
+    // window - it takes only Leases that already lapsed, which no live claimer races - so the hand-back
+    // is the one maintenance path the two pins above leave uncovered.
     //
     // Each worker revokes its NEIGHBOR's Leases, never its own, so every hand-back lands on a worker that
     // is mid-claim. MaxAttempts equals Passes, so the early passes reach the ready UPDATE and the last
@@ -215,12 +215,25 @@ public sealed class SqlServerConcurrentMaintenanceTests
     // bystander row and returns at once. A read that scans the live Leases under UPDLOCK asks for a U
     // lock on that row and waits - the oversized footprint the deadlock is built from, caught here with
     // one writer and no timing window.
+    //
+    // The plan is the hand-back's whole footprint, and SQL Server reuses whichever plan it compiled first.
+    // A hand-back on a nearly empty store, as earlier tests in a suite run make, compiles a clustered
+    // scan. So the test evicts the cached plan and compiles it on a one-row store before it measures.
     [Fact]
     public async Task A_hand_back_never_locks_a_row_it_does_not_hand_back()
     {
+        // The setup changes about two rows per bystander. SQL Server recompiles a cached plan once a small
+        // table passes 500 row changes, and a plan recompiled on the full store can seek on its own and
+        // hide the bug. So keep Bystanders well under 250.
         const int Bystanders = 200;
         var disposition = new RetryPolicy { MaxAttempts = 5, Backoff = _ => TimeSpan.FromMinutes(1) }.ToDisposition();
         var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
+        await EvictCachedPlans("%lease_owner = @owner%");
+        await store.EnqueueAsync(new NewJob(Guid.NewGuid(), "t", "{}"u8.ToArray(), "default", T0), T0);
+        Assert.Single(await store.ClaimAsync(new ClaimRequest("primer", ["default"], 1, Lease, T0)));
+        Assert.Equal(1, await store.RelinquishLeasesAsync("primer", T0, disposition));
+
+        store = await SqlServerTestDatabase.CreateFreshStoreAsync();
         for (var i = 0; i <= Bystanders; i++)
         {
             await store.EnqueueAsync(new NewJob(Guid.NewGuid(), "t", "{}"u8.ToArray(), "default", T0), T0);
@@ -543,7 +556,131 @@ public sealed class SqlServerConcurrentMaintenanceTests
         Assert.All(listed, status => Assert.Equal(T0 + TimeSpan.FromMinutes(Rounds - 1), status.ReportedAt));
     }
 
+    // The sweep's job DELETE cascades into job_transitions, and SQL Server runs a cascade with key-range
+    // locks: past each purged job's rows it locks the next key, and so the gap below that key. Transition
+    // keys lead with a random job id, so a concurrent append inserts into those gaps. Ids are fixed here to
+    // build the cycle the system_health graphs show. The append writes a transition above the second
+    // purged job and parks. The sweep locks the gap after the first purged job, then blocks on the parked
+    // row. The append then inserts a transition into the locked gap. The append must win, because a
+    // caller's transaction cannot replay it.
+    [Fact]
+    public async Task An_append_never_loses_a_deadlock_to_the_retention_sweep()
+    {
+        var firstPurged = new Guid("00000000-0000-0000-0000-000000000200");
+        var intoTheGap = new Guid("00000000-0000-0000-0000-000000000250");
+        var live = new Guid("00000000-0000-0000-0000-000000000300");
+        var secondPurged = new Guid("00000000-0000-0000-0000-000000000500");
+        var parkedAbove = new Guid("00000000-0000-0000-0000-000000000600");
+        var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
+
+        foreach (var purged in new[] { firstPurged, secondPurged })
+        {
+            await store.EnqueueWorkflowAsync(new WorkflowDefinition
+            {
+                WorkflowId = Guid.NewGuid(),
+                Members = [new NewJob(purged, "t", "{}"u8.ToArray(), "drained", T0)],
+            }, T0);
+            var claimed = Assert.Single(await store.ClaimAsync(new ClaimRequest("w", ["drained"], 1, Lease, T0)));
+            await store.ReportOutcomeAsync(claimed.JobId, "w", claimed.Attempt, new JobOutcome.Success(), T0);
+        }
+        var target = Guid.NewGuid();
+        await store.EnqueueWorkflowAsync(new WorkflowDefinition
+        {
+            WorkflowId = target,
+            Members = [new NewJob(live, "t", "{}"u8.ToArray(), "live", T0)],
+        }, T0);
+
+        var memberInserts = 0;
+        var parked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var appending = new SqlServerJobStore(new SqlServerStoreOptions
+        {
+            ConnectionString = SqlServerTestDatabase.ConnectionString,
+            FaultHook = (name, _) =>
+            {
+                if (name != "enqueue" || ++memberInserts != 2)
+                {
+                    return Task.CompletedTask;
+                }
+                parked.SetResult();
+                return release.Task;
+            },
+        });
+
+        using var faults = new StoreFaultCounter();
+        var append = Task.Run(() => appending.EnqueueWorkflowAsync(new WorkflowDefinition
+        {
+            WorkflowId = target,
+            IsAppend = true,
+            Members =
+            [
+                new NewJob(parkedAbove, "t", "{}"u8.ToArray(), "live", T0),
+                new NewJob(intoTheGap, "t", "{}"u8.ToArray(), "live", T0),
+            ],
+        }, T0).AsTask());
+        await parked.Task.WaitAsync(TimeSpan.FromSeconds(30));
+
+        var sweep = Task.Run(() => store
+            .PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0 + TimeSpan.FromSeconds(1), 32).AsTask());
+        try
+        {
+            await WaitUntilADeleteIsBlocked();
+        }
+        finally
+        {
+            release.SetResult();
+        }
+
+        // The store counts a deadlock the append loses as transient too, so Absorbed alone cannot tell
+        // which side lost. The append's own Ok is what proves the sweep was the victim.
+        Assert.Equal(WorkflowEnqueueResult.Ok, await append.WaitAsync(TimeSpan.FromSeconds(60)));
+        Assert.Equal(2, await sweep.WaitAsync(TimeSpan.FromSeconds(60)));
+        Assert.True(faults.Absorbed > 0, "The sweep never lost a deadlock, so the cycle was never closed.");
+        Assert.Equal(0, faults.Terminal);
+        Assert.NotNull(await store.GetJobAsync(intoTheGap));
+    }
+
+    // The sweep runs at LOW deadlock priority. A pooled session must come back at normal priority, or the
+    // next caller on it would lose every deadlock the way the sweep does.
+    [Fact]
+    public async Task The_sweep_hands_its_pooled_connection_back_at_normal_deadlock_priority()
+    {
+        await SqlServerTestDatabase.CreateFreshStoreAsync();
+        var oneSession = new SqlConnectionStringBuilder(SqlServerTestDatabase.ConnectionString)
+        {
+            ApplicationName = $"sweep-priority-{Guid.NewGuid():N}",
+            MaxPoolSize = 1,
+        }.ConnectionString;
+        var store = new SqlServerJobStore(new SqlServerStoreOptions { ConnectionString = oneSession });
+
+        await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0, 32);
+
+        await using var next = new SqlConnection(oneSession);
+        await next.OpenAsync();
+        Assert.Equal(0, (int)(await Scalar(next, null,
+            "SELECT deadlock_priority FROM sys.dm_exec_sessions WHERE session_id = @@SPID"))!);
+    }
+
     // ── harness ─────────────────────────────────────────────────────────────────
+
+    private static async Task WaitUntilADeleteIsBlocked()
+    {
+        await using var watcher = new SqlConnection(SqlServerTestDatabase.ConnectionString);
+        await watcher.OpenAsync();
+        var deadline = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(30);
+        while (DateTimeOffset.UtcNow < deadline)
+        {
+            var blocked = (int)(await Scalar(watcher, null,
+                "SELECT count(*) FROM sys.dm_exec_requests " +
+                "WHERE blocking_session_id <> 0 AND command = 'DELETE' AND database_id = DB_ID()"))!;
+            if (blocked > 0)
+            {
+                return;
+            }
+            await Task.Delay(25);
+        }
+        Assert.Fail("The sweep's DELETE never blocked on the parked append, so the deadlock cycle was never set up.");
+    }
 
     // One statement on the rival session. The Task comes back so a caller can issue a statement WITHOUT
     // awaiting it, which is how the blocked half of the cycle above is set up.
@@ -644,6 +781,31 @@ public sealed class SqlServerConcurrentMaintenanceTests
         return written;
     }
 
+    // Drops every cached plan whose statement text matches the LIKE pattern, so the next run compiles anew.
+    private static async Task EvictCachedPlans(string pattern)
+    {
+        await using var connection = new SqlConnection(SqlServerTestDatabase.ConnectionString);
+        await connection.OpenAsync();
+        await using var command = new SqlCommand(
+            """
+            DECLARE @handle varbinary(64);
+            DECLARE plans CURSOR LOCAL FAST_FORWARD FOR
+                SELECT DISTINCT cp.plan_handle FROM sys.dm_exec_cached_plans cp
+                CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) st
+                WHERE st.text LIKE @pattern AND st.text NOT LIKE '%dm_exec_cached_plans%';
+            OPEN plans;
+            FETCH NEXT FROM plans INTO @handle;
+            WHILE @@FETCH_STATUS = 0
+            BEGIN
+                DBCC FREEPROCCACHE (@handle) WITH NO_INFOMSGS;
+                FETCH NEXT FROM plans INTO @handle;
+            END;
+            """,
+            connection);
+        command.Parameters.AddWithValue("pattern", pattern);
+        await command.ExecuteNonQueryAsync();
+    }
+
     // One scalar query on a caller's session.
     private static async Task<object?> Scalar(
         SqlConnection connection, SqlTransaction? transaction, string sql, Guid? id = null)
@@ -674,7 +836,7 @@ public sealed class SqlServerConcurrentMaintenanceTests
     /// the OTel database convention's own attribute for a native error code - added where the counter
     /// is recorded in SqlServerDiagnostics.
     /// </summary>
-    private sealed class StoreFaultCounter : IDisposable
+    internal sealed class StoreFaultCounter : IDisposable
     {
         private readonly Activity _marker;
         private readonly MeterListener _listener;
@@ -720,10 +882,13 @@ public sealed class SqlServerConcurrentMaintenanceTests
             _listener.Start();
         }
 
-        /// <summary>Deadlocks the store's bounded retry swallowed, which the caller never sees.</summary>
+        /// <summary>
+        /// Faults the store counted as transient: each deadlock its bounded retry swallowed, which the caller
+        /// never sees, and a deadlock it rethrew.
+        /// </summary>
         public int Absorbed => Volatile.Read(ref _transient);
 
-        /// <summary>Faults the store gave up on and rethrew.</summary>
+        /// <summary>Faults the store counted as terminal and rethrew.</summary>
         public int Terminal => Volatile.Read(ref _terminal);
 
         public void Dispose()

@@ -34,9 +34,9 @@ campaign.SendAt = newSendAt;
 await db.SaveChangesAsync();
 
 var result = await backWaveOperator.RescheduleAsync(campaign.SendJobId, newSendAt, userId, db);
-if (result == RescheduleResult.NotReschedulable)
+if (result != RescheduleResult.Rescheduled)
 {
-    await tx.RollbackAsync(); // the campaign is already sending or sent
+    await tx.RollbackAsync(); // the campaign is already sending or sent, or its job is never moved
     return;
 }
 await tx.CommitAsync(); // the campaign date and the job's due time commit together

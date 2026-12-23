@@ -8,8 +8,11 @@ namespace BackWave.Postgres.Tests;
 
 /// <summary>The Conformance Suite against real Postgres (spec §10).</summary>
 [Collection("postgres")]
-public sealed class PostgresConformanceTests(ITestOutputHelper output) : ConformanceSuite(output)
+public sealed class PostgresConformanceTests(ITestOutputHelper output) : ConformanceSuite(output), IDisposable
 {
+    // A disposed transaction leaves its connection open, so the connections BeginTransaction opens close with the test.
+    private readonly List<NpgsqlConnection> _callerConnections = [];
+
     // Every optional capability: the store computes NextDue, hands leases back, names its observer
     // refusals, and applies a batch in one transaction (multi-row UPDATE FROM unnest); the hooks below
     // provide the rest.
@@ -24,7 +27,15 @@ public sealed class PostgresConformanceTests(ITestOutputHelper output) : Conform
         | ConformanceCapabilities.ConcurrentTagInsert
         | ConformanceCapabilities.ConcurrentEdgeInsert
         | ConformanceCapabilities.OutOfBandStateWrite
-        | ConformanceCapabilities.PumpStatuses;
+        | ConformanceCapabilities.PumpStatuses
+        | ConformanceCapabilities.StateBlobs
+        | ConformanceCapabilities.RunIndex
+        | ConformanceCapabilities.SignalInbox
+        | ConformanceCapabilities.AgentControls
+        | ConformanceCapabilities.GovernanceAudit
+        | ConformanceCapabilities.Budgets
+        | ConformanceCapabilities.RunContinuation
+        | ConformanceCapabilities.JobHistoryBatch;
 
     protected override async ValueTask<IJobStore> CreateStoreAsync(JobHistoryPolicy historyPolicy)
         => await PostgresTestDatabase.CreateFreshStoreAsync(historyPolicy);
@@ -145,7 +156,19 @@ public sealed class PostgresConformanceTests(ITestOutputHelper output) : Conform
         // The caller's own ADO.NET transaction on the caller's own connection — exactly
         // the shape application code uses for Transactional Enqueue.
         var connection = new NpgsqlConnection(PostgresTestDatabase.ConnectionString);
+        lock (_callerConnections)
+        {
+            _callerConnections.Add(connection);
+        }
         connection.Open();
         return connection.BeginTransaction();
+    }
+
+    public void Dispose()
+    {
+        foreach (var connection in _callerConnections)
+        {
+            connection.Dispose();
+        }
     }
 }

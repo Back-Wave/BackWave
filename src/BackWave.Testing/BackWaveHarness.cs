@@ -56,6 +56,8 @@ namespace BackWave.Testing;
 public sealed class BackWaveHarness
 {
     private readonly DeterministicPump _pump;
+    private readonly DateTimeOffset _startTime;
+    private readonly TimeSpan _heartbeatInterval;
 
     /// <summary>
     /// Creates a harness over a fresh in-memory store and a virtual clock that starts at
@@ -78,7 +80,7 @@ public sealed class BackWaveHarness
     public BackWaveHarness(JobRegistry registry, IServiceProvider services, BackWaveHarnessOptions? options = null)
     {
         options ??= new BackWaveHarnessOptions();
-        Now = options.StartTime;
+        Now = _startTime = options.StartTime;
         Store = new InMemoryJobStore(options.Bounds);
         var clock = new VirtualClock(this);
         Client = new BackWaveClient(Store, registry, clock);
@@ -87,14 +89,16 @@ public sealed class BackWaveHarness
         // Default policy: serve every Queue the registry declares, plus "default".
         var policy = options.Policy ?? new DispatchPolicy.Strict(
             [.. registry.Registrations.Select(r => r.Queue).Append("default").Distinct().Order()]);
-        var driver = new NodeDriver(new NodeOptions
+        var nodeOptions = new NodeOptions
         {
             WorkerId = "test-node",
             Policy = policy,
             RetryPolicy = options.RetryPolicy,
             RetryOverrides = registry.RetryOverrides, // honor per-job-type [Retry] overrides as production does (0051)
             Retention = options.Retention,
-        });
+        };
+        _heartbeatInterval = nodeOptions.LeaseDuration / 3;
+        var driver = new NodeDriver(nodeOptions);
         // Thread Virtual Time into the pump too, so the messaging.process.duration histogram it emits at the
         // execute edge measures virtual elapsed rather than wall-clock. Without this the pump falls back
         // to TimeProvider.System and records nondeterministic wall-clock noise under the harness.
@@ -233,9 +237,9 @@ public sealed class BackWaveHarness
 
     /// <summary>
     /// Advances virtual time by <paramref name="duration"/>, stopping at every instant in between
-    /// where anything becomes due — a recurring tick, a retry backoff, a lease expiry, a released
-    /// dependency — and fully processing it before moving on. Time-based effects (such as retention
-    /// purges) at the final instant are applied too.
+    /// where anything becomes due (a recurring tick, a retry backoff, a lease expiry, a released
+    /// dependency, a lease heartbeat while a handler still runs) and fully processing it before
+    /// moving on. Time-based effects (such as retention purges) at the final instant are applied too.
     /// </summary>
     /// <param name="duration">How far to advance. Must be zero or positive — virtual time only moves forward.</param>
     /// <returns>A task that completes once the clock has reached the target instant and all intervening work has run.</returns>
@@ -249,7 +253,7 @@ public sealed class BackWaveHarness
 
         await _pump.PumpAsync(Now).ConfigureAwait(false);
         var target = Now + duration;
-        while (Store.NextActivityAfter(Now) is { } next && next <= target)
+        while (NextStopAfter(Now) is { } next && next <= target)
         {
             Now = next;
             await _pump.HeartbeatAsync(Now).ConfigureAwait(false); // cancellation round-trip
@@ -257,6 +261,20 @@ public sealed class BackWaveHarness
         }
         Now = target;
         await _pump.PumpAsync(Now).ConfigureAwait(false); // time-based effects (e.g. retention) at the target instant
+    }
+
+    // Heartbeat ticks, every third of the lease as in a Worker Group, count only while a handler runs,
+    // so an idle advance still takes one step per due instant.
+    private DateTimeOffset? NextStopAfter(DateTimeOffset now)
+    {
+        var activity = Store.NextActivityAfter(now);
+        if (!_pump.HasWorkInFlight)
+        {
+            return activity;
+        }
+        var interval = _heartbeatInterval.Ticks;
+        var heartbeat = _startTime + TimeSpan.FromTicks(((now - _startTime).Ticks / interval + 1) * interval);
+        return activity < heartbeat ? activity : heartbeat;
     }
 
     /// <summary>The client's clock IS Virtual Time: enqueue-time stamps stay deterministic.</summary>

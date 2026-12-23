@@ -19,6 +19,42 @@ namespace BackWave.SqlServer;
 /// half-applied result. The database schema must already exist — apply it as part of your deployment,
 /// or set the options to create it on first use.
 /// </summary>
+/// <remarks>
+/// <para>
+/// A write in your transaction that throws, or that returns a result that writes nothing, leaves none of its rows in
+/// your transaction, so you can still commit your own writes. A write of more than one statement takes a savepoint
+/// first and rolls back to it. The one exception is the run's inbox row, which a write that names a run takes before
+/// its savepoint: a signal post, deny, or expiry, a control hold, a run continuation, and a budget set for a run. Keep
+/// XACT_ABORT OFF, the SqlClient default. Under XACT_ABORT ON, an error inside the write ends your whole transaction,
+/// also a duplicate key that the write reports as a result: a workflow enqueue that loses a race for a member's job id
+/// returns <see cref="WorkflowEnqueueResult.DuplicateMember"/>, and your commit then throws
+/// <see cref="InvalidOperationException"/>. A transaction that cannot take a savepoint, such as one that accessed a
+/// memory-optimized table, fails such a write with <see cref="SqlException"/> 12326.
+/// </para>
+/// <para>
+/// Each of those writes locks the run's inbox row first and holds it until you commit. Use a READ COMMITTED,
+/// REPEATABLE READ, or SERIALIZABLE transaction. In a SERIALIZABLE transaction SQL Server also holds a lock on each key
+/// range that a read in it covers until you commit, so two SERIALIZABLE transactions that each make several writes can
+/// deadlock, and SQL Server then rolls one of them back with <see cref="SqlException"/> 1205, which you can retry. In a
+/// SNAPSHOT transaction, a write fails with
+/// <see cref="SqlException"/> 3960, which rolls back your whole transaction, when a row it must change or lock was
+/// changed or inserted by another transaction after your snapshot began; the write then stores nothing. Such rows
+/// include the run's inbox row for each of those writes, the one control epoch row for an apply or a lift of an agent
+/// control, the budget rows of a reserve, a close, or a budget set, the reservation row of a close, and the approval
+/// and audit run attribute rows of a governance decision or record.
+/// </para>
+/// <para>
+/// An append to a workflow, a control hold of an agent slot, and a run continuation in your transaction read the
+/// workflow's cancel mark with a shared lock that they hold until you commit. A locking read sees the latest committed
+/// row, so a workflow cancel that committed before the read refuses the write at every isolation level, also in a
+/// SNAPSHOT transaction whose snapshot began before the cancel.
+/// </para>
+/// <para>
+/// This store sends no wake-up hint. A signal post that wakes a waiting agent slot makes the slot's successor due
+/// at once, and a worker claims it at its next poll, so the wait after the post is at most the worker's poll
+/// interval.
+/// </para>
+/// </remarks>
 /// <param name="options">
 /// Connection string and behavior settings for the store. The connection string is required; the
 /// remaining settings default to safe production values.
@@ -34,7 +70,7 @@ namespace BackWave.SqlServer;
 /// });
 /// </code>
 /// </example>
-public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
+public sealed partial class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore, IStoreFaultClassifier
 {
     // The EFFECTIVE Job History Policy (§5.12, ADR 0011): the configured rung with the top one
     // downgraded by the Failure Detail env kill-switch. Resolved once — env is an input to the run.
@@ -98,7 +134,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
     public JobHistoryPolicy HistoryPolicy => _historyPolicy;
 
     /// <inheritdoc/>
-    public StoreBounds Bounds { get; } = RejectTagBoundsWiderThanColumn(options.Bounds);
+    public StoreBounds Bounds { get; } = RejectGovernanceTextWiderThanColumn(RejectTagBoundsWiderThanColumn(options.Bounds));
 
     // The job_tags key/value columns are nvarchar(200) and the schema is BackWave's to version, so on
     // this adapter the tag bounds can only be tightened. A wider bound would pass the enqueue guard
@@ -113,6 +149,22 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
             throw new ArgumentException(
                 $"MaxTagKeyLength and MaxTagValueLength cannot exceed {TagColumnLength} on SQL Server: the job_tags " +
                 $"key and value columns are nvarchar({TagColumnLength}). These bounds can only be tightened on this adapter.",
+                nameof(options));
+        }
+        return bounds;
+    }
+
+    // A sized bind would clip a record's capability, a control's scope, a hold's scope, or an exporter id longer than
+    // this, so a wider bound is rejected when the store is created, as the tag bounds are.
+    private const int GovernanceTextColumnLength = 450;
+
+    private static StoreBounds RejectGovernanceTextWiderThanColumn(StoreBounds bounds)
+    {
+        if (bounds.MaxGovernanceTextLength > GovernanceTextColumnLength)
+        {
+            throw new ArgumentException(
+                $"MaxGovernanceTextLength cannot exceed {GovernanceTextColumnLength} on SQL Server: the governance audit " +
+                $"columns it bounds are nvarchar({GovernanceTextColumnLength}). This bound can only be tightened on this adapter.",
                 nameof(options));
         }
         return bounds;
@@ -153,6 +205,86 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         return connection;
     }
 
+    // A SqlTransaction that committed or rolled back has no connection.
+    private static (SqlConnection Connection, SqlTransaction Transaction) Enlist(DbTransaction transaction)
+        => transaction is SqlTransaction { Connection: { } connection } sqlTransaction
+            ? (connection, sqlTransaction)
+            : throw new ArgumentException("The SQL Server adapter enlists in SqlTransaction instances only.", nameof(transaction));
+
+    private async ValueTask<T> InWriteTransactionAsync<T>(
+        DbTransaction? transaction, string savepoint,
+        Func<SqlConnection, SqlTransaction, ValueTask<(T Result, bool Keep)>> write, CancellationToken cancellationToken,
+        Func<SqlConnection, SqlTransaction, ValueTask>? lockFirst = null)
+    {
+        await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
+        if (transaction is not null)
+        {
+            return await InSavepointAsync(transaction, savepoint, write, lockFirst).ConfigureAwait(false);
+        }
+
+        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        await using var ownTransaction = (SqlTransaction)await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        if (lockFirst is not null)
+        {
+            await lockFirst(connection, ownTransaction).ConfigureAwait(false);
+        }
+        var (result, keep) = await write(connection, ownTransaction).ConfigureAwait(false);
+        if (keep)
+        {
+            await ownTransaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            await ownTransaction.RollbackAsync(cancellationToken).ConfigureAwait(false);
+        }
+        return result;
+    }
+
+    // With XACT_ABORT off, SQL Server rolls back only the statement that failed, so a caller that catches the error
+    // and commits would commit the statements before it. A deadlock victim or a killed session has lost the whole
+    // transaction, so the rollback to the savepoint fails as well. A rollback to a savepoint releases the locks taken
+    // after it, so lockFirst runs before the savepoint and the caller holds its locks to the commit. The savepoint
+    // name is at most 32 characters.
+    private static async ValueTask<T> InSavepointAsync<T>(
+        DbTransaction transaction, string savepoint,
+        Func<SqlConnection, SqlTransaction, ValueTask<(T Result, bool Keep)>> write,
+        Func<SqlConnection, SqlTransaction, ValueTask>? lockFirst = null)
+    {
+        var (connection, callerTransaction) = Enlist(transaction);
+        if (lockFirst is not null)
+        {
+            await lockFirst(connection, callerTransaction).ConfigureAwait(false);
+        }
+        callerTransaction.Save(savepoint);
+        (T Result, bool Keep) written;
+        try
+        {
+            written = await write(connection, callerTransaction).ConfigureAwait(false);
+        }
+        catch
+        {
+            RollBackIgnoringItsOwnFault(callerTransaction, savepoint);
+            throw;
+        }
+        // Under XACT_ABORT ON, an error the write caught has already ended the caller's transaction.
+        if (!written.Keep && callerTransaction.Connection is not null)
+        {
+            callerTransaction.Rollback(savepoint);
+        }
+        return written.Result;
+    }
+
+    private static void RollBackIgnoringItsOwnFault(SqlTransaction transaction, string savepoint)
+    {
+        try
+        {
+            transaction.Rollback(savepoint);
+        }
+        catch (Exception)
+        {
+        }
+    }
+
     // Test-only failpoint (issue 0034): a no-op in production (hook null), but a test arms
     // SqlServerStoreOptions.FaultHook to throw at a named point between the effects of a
     // multi-effect operation, proving the surrounding transaction makes them all-or-nothing.
@@ -164,12 +296,11 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
     private string JobsCollection => _schema.Rewrite("backwave.jobs");
 
     // Classifies a store fault for the backwave.store.faults metric tag, mirroring the host's own
-    // transient/terminal split: SqlClient surfaces its transient conditions (connection reset, failover,
-    // deadlock victim, command timeout) through DbException.IsTransient, so that flag plus a bare
-    // TimeoutException is the whole transient set. This is emit-only - the host still makes the real
-    // retry/fail-stop decision from the rethrown exception.
-    private static bool IsTransientStoreFault(Exception exception)
-        => exception is DbException { IsTransient: true } or TimeoutException;
+    // transient/terminal split: DbException.IsTransient, a bare TimeoutException, and this adapter's
+    // IsTransientFault, which adds the deadlock victim that SqlClient leaves IsTransient false on. This is
+    // emit-only - the host still makes the real retry/fail-stop decision from the rethrown exception.
+    private bool IsTransientStoreFault(Exception exception)
+        => exception is DbException { IsTransient: true } or TimeoutException || IsTransientFault(exception);
 
     // Bounded deadlock retry for the hot-path writes. SQL Server picks one victim of a deadlock and
     // rolls its transaction back whole, so a losing attempt leaves no effect behind and the operation
@@ -190,8 +321,12 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
     // than the batch, and the statements that make the footprint are shaped to seek their own rows in
     // §5.2, §5.5 and §5.6. What no shape controls is the plan the optimizer picks for a foreign-key
     // check, so a rare loss can still occur, and the fleet pays milliseconds for it instead of failing
-    // a maintenance sweep. On exhaustion the last fault propagates (fail-stop preserved).
+    // a maintenance sweep. On exhaustion the last fault propagates, and IsTransientFault tells the host to
+    // retry it on the next poll instead of fail-stopping the group.
     private const int DeadlockVictim = 1205;
+
+    /// <inheritdoc/>
+    public bool IsTransientFault(Exception exception) => exception is SqlException { Number: DeadlockVictim };
 
     private static async ValueTask<T> RetryOnDeadlockAsync<T>(
         Func<ValueTask<T>> operation, CancellationToken cancellationToken)
@@ -241,6 +376,23 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         // The parent set is a set (§5.1): duplicate ids collapse before any rule applies.
         job = job.WithDistinctParents();
 
+        if (BoundsRejection(job) is { } rejected)
+        {
+            return rejected;
+        }
+
+        return await InWriteTransactionAsync(
+                transaction, "enqueue_write",
+                async (connection, writing) =>
+                    (await EnqueueCoreAsync(connection, writing, job, now, cancellationToken).ConfigureAwait(false), true),
+                cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    // A tag is rejected here, ahead of the sized nvarchar bind in InsertTagsAsync, which would otherwise clip an
+    // over-long tag to the column width without an error.
+    private EnqueueResult? BoundsRejection(NewJob job)
+    {
         if (job.Payload.Length > options.Bounds.MaxPayloadBytes)
         {
             return EnqueueResult.PayloadTooLarge;
@@ -249,8 +401,6 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         {
             return EnqueueResult.WireNameTooLong;
         }
-        // Rejected here, ahead of the sized nvarchar bind in InsertTagsAsync, which would otherwise
-        // clip an over-long tag to the column width without an error.
         if (options.Bounds.FindOverLengthTag(job.Tags) is not null)
         {
             return EnqueueResult.TagTooLong;
@@ -259,26 +409,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         {
             return EnqueueResult.TooManyParents;
         }
-
-        if (transaction is not null)
-        {
-            // Transactional Enqueue: enlist in the caller's ADO.NET transaction. Their
-            // rollback means the job never existed; their commit publishes it atomically.
-            if (transaction is not SqlTransaction { Connection: { } callerConnection } sqlTransaction)
-            {
-                throw new ArgumentException(
-                    "The SQL Server adapter enlists in SqlTransaction instances only.", nameof(transaction));
-            }
-            return await EnqueueCoreAsync(callerConnection, sqlTransaction, job, now, cancellationToken)
-                .ConfigureAwait(false);
-        }
-
-        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        await using var ownTransaction = (SqlTransaction)await connection
-            .BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-        var result = await EnqueueCoreAsync(connection, ownTransaction, job, now, cancellationToken).ConfigureAwait(false);
-        await ownTransaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-        return result;
+        return null;
     }
 
     private async ValueTask<EnqueueResult> EnqueueCoreAsync(
@@ -521,7 +652,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
             {
                 limit.Parameters.AddWithValue("queue", queue);
                 await using var reader = await limit.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-                if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                if (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
                 {
                     configured = reader.IsDBNull(0) ? null : reader.GetInt32(0);
                     paused = reader.GetBoolean(1);
@@ -595,9 +726,9 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
             if (recordTransitions)
             {
                 maxNewOrdinal = await ReadMaxOrdinalAsync(reader, cancellationToken).ConfigureAwait(false);
-                await reader.NextResultAsync(cancellationToken).ConfigureAwait(false);
+                await reader.NextResultCancellableAsync(cancellationToken).ConfigureAwait(false);
             }
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 var job = ReadJob(reader);
                 if (job.State != JobState.Leased || !string.Equals(job.LeaseOwner, request.WorkerId, StringComparison.Ordinal))
@@ -808,7 +939,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         var (sql, configure) = outcome switch
         {
             JobOutcome.Success =>
-                ("state = 3, lease_owner = NULL, lease_expiry = NULL, terminal_at = @now"
+                ("state = 3, lease_owner = NULL, lease_expiry = NULL, cancel_requested = 0, terminal_at = @now"
                  + (writeOutput ? ", output = @output" : string.Empty),
                     (Action<SqlCommand>)(command =>
                     {
@@ -817,18 +948,36 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
                             command.Parameters.Add("output", SqlDbType.VarBinary, -1).Value = output!.Value.ToArray();
                         }
                     })),
+            // A Failure reads cancel_requested from the row it updates: with a cancel pending the job
+            // ends Cancelled, whatever the Core asked for, and keeps its due_time and retry_cause.
             JobOutcome.Failure { NextDueTime: { } retryAt } =>
-                ("state = 0, due_time = @retryAt, lease_owner = NULL, lease_expiry = NULL, retry_cause = 1",
-                    command => command.Parameters.AddWithValue("retryAt", retryAt)),
+                ("state = CASE WHEN cancel_requested = 1 THEN 4 ELSE 0 END, " +
+                 "due_time = CASE WHEN cancel_requested = 1 THEN due_time ELSE @retryAt END, " +
+                 "lease_owner = NULL, lease_expiry = NULL, cancel_requested = 0, " +
+                 "retry_cause = CASE WHEN cancel_requested = 1 THEN retry_cause ELSE 1 END, " +
+                 "terminal_at = CASE WHEN cancel_requested = 1 THEN @now ELSE terminal_at END, " +
+                 "terminal_cause = CASE WHEN cancel_requested = 1 THEN @cancelCause ELSE terminal_cause END",
+                    command =>
+                    {
+                        command.Parameters.AddWithValue("retryAt", retryAt);
+                        command.Parameters.AddWithValue("cancelCause", LeaseEnd.FailedWithACancel(attempt).Cause);
+                    }),
             JobOutcome.Failure failure =>
-                ("state = 5, lease_owner = NULL, lease_expiry = NULL, terminal_at = @now, terminal_cause = @cause",
-                    command => command.Parameters.AddWithValue("cause", failure.Error)),
+                ("state = CASE WHEN cancel_requested = 1 THEN 4 ELSE 5 END, " +
+                 "lease_owner = NULL, lease_expiry = NULL, cancel_requested = 0, terminal_at = @now, " +
+                 "terminal_cause = CASE WHEN cancel_requested = 1 THEN @cancelCause ELSE @cause END",
+                    command =>
+                    {
+                        command.Parameters.AddWithValue("cause", failure.Error);
+                        command.Parameters.AddWithValue("cancelCause", LeaseEnd.FailedWithACancel(attempt).Cause);
+                    }),
             JobOutcome.Cancelled cancelled =>
                 ("state = 4, lease_owner = NULL, lease_expiry = NULL, cancel_requested = 0, " +
                  "terminal_at = @now, terminal_cause = @cause",
                     command => command.Parameters.AddWithValue("cause", cancelled.Cause)),
             JobOutcome.Unroutable unroutable =>
-                ("state = 6, lease_owner = NULL, lease_expiry = NULL, terminal_at = @now, terminal_cause = @cause",
+                ("state = 6, lease_owner = NULL, lease_expiry = NULL, cancel_requested = 0, terminal_at = @now, " +
+                 "terminal_cause = @cause",
                     command => command.Parameters.AddWithValue("cause", unroutable.Reason)),
             _ => throw new ArgumentOutOfRangeException(nameof(outcome)),
         };
@@ -882,7 +1031,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
                 .ConfigureAwait(false);
         }
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-        return OutcomeResult.Applied;
+        return LeaseEnd.Answer(outcome, (JobState)newState);
     }
 
     // ── §5.6b ReportOutcomes (batch) ─────────────────────────────────────────────
@@ -958,8 +1107,10 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
             var detail = row.Outcome is JobOutcome.Failure && _historyPolicy == JobHistoryPolicy.TransitionsAndFailureDetail
                 ? options.Bounds.ClampFailureDetail(row.FailureDetail)
                 : null;
+            var cancelCause = row.Outcome is JobOutcome.Failure ? LeaseEnd.FailedWithACancel(row.Attempt).Cause : null;
             rows[i] = new OutcomeRow(
-                row.JobId, row.WorkerId, row.Attempt, target.State, target.Cause, target.Due, target.TerminalAt, detail);
+                row.JobId, row.WorkerId, row.Attempt, target.State, target.Cause, target.Due, target.TerminalAt, detail,
+                cancelCause);
         }
         var payload = JsonSerializer.Serialize(rows);
 
@@ -972,9 +1123,10 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         // longer live simply fails to join and changes nothing (StaleLease). The fenced rows go into
         // @batch under UPDLOCK, so they hold only U locks until the UPDATE. The UPDATE returns each
         // applied row via OUTPUT, keyed by job id. due_time moves only for a retry row (COALESCE keeps
-        // it for everyone else); cancel_requested clears only for a Cancelled row (CASE).
+        // it for everyone else); cancel_requested clears on every row, since the lease ends.
         // terminal_at/terminal_cause carry per-row (null for a retry). retry_cause records a
-        // handler-failure retry and is left alone on every terminal row.
+        // handler-failure retry and is left alone on every terminal row. A Failure row whose job has
+        // cancel_requested set, read under the same UPDLOCK as the fence, enters @batch as Cancelled.
         //
         // Transition Log (§5.12): one entry per fenced row for its resulting state at this Attempt,
         // written between the fence and the UPDATE - see the note in ExpireLeasesUntracedAsync. The
@@ -993,12 +1145,17 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
                 job_id uniqueidentifier PRIMARY KEY, state int, attempt int, detail nvarchar(max),
                 cause nvarchar(max), due datetimeoffset, terminal_at datetimeoffset);
             INSERT INTO @batch (job_id, state, attempt, detail, cause, due, terminal_at)
-            SELECT d.job_id, d.state, d.attempt, d.detail, d.cause, d.due, d.terminal_at
+            SELECT d.job_id,
+                CASE WHEN j.cancel_requested = 1 AND d.cancel_cause IS NOT NULL THEN 4 ELSE d.state END,
+                d.attempt, d.detail,
+                CASE WHEN j.cancel_requested = 1 AND d.cancel_cause IS NOT NULL THEN d.cancel_cause ELSE d.cause END,
+                CASE WHEN j.cancel_requested = 1 AND d.cancel_cause IS NOT NULL THEN NULL ELSE d.due END,
+                CASE WHEN j.cancel_requested = 1 AND d.cancel_cause IS NOT NULL THEN @now ELSE d.terminal_at END
             FROM OPENJSON(@payload)
                 WITH (job_id uniqueidentifier '$.JobId', worker nvarchar(450) '$.WorkerId',
                       attempt int '$.Attempt', state int '$.State', cause nvarchar(max) '$.Cause',
                       due datetimeoffset '$.Due', terminal_at datetimeoffset '$.TerminalAt',
-                      detail nvarchar(max) '$.Detail') d
+                      detail nvarchar(max) '$.Detail', cancel_cause nvarchar(max) '$.CancelCause') d
             INNER LOOP JOIN backwave.jobs j WITH (UPDLOCK, ROWLOCK) ON j.job_id = d.job_id
             WHERE j.state = 2 AND j.lease_owner = d.worker AND j.attempt = d.attempt
               AND j.lease_expiry > @now;
@@ -1012,7 +1169,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
                 terminal_at = d.terminal_at,
                 terminal_cause = d.cause,
                 due_time = COALESCE(d.due, j.due_time),
-                cancel_requested = CASE WHEN d.state = 4 THEN 0 ELSE j.cancel_requested END,
+                cancel_requested = 0,
                 retry_cause = CASE WHEN d.state = 0 THEN 1 ELSE j.retry_cause END
             OUTPUT inserted.job_id, inserted.state
             FROM @batch d
@@ -1026,9 +1183,9 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
             if (recordTransitions)
             {
                 maxNewOrdinal = await ReadMaxOrdinalAsync(reader, cancellationToken).ConfigureAwait(false);
-                await reader.NextResultAsync(cancellationToken).ConfigureAwait(false);
+                await reader.NextResultCancellableAsync(cancellationToken).ConfigureAwait(false);
             }
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 matched[reader.GetGuid(0)] = reader.GetInt32(1);
             }
@@ -1089,7 +1246,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
                     connection, transaction);
                 AddIdList(withChildren, "p", slice);
                 await using var reader = await withChildren.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-                while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
                 {
                     parents.Add(reader.GetGuid(0));
                 }
@@ -1111,13 +1268,16 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
 
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
 
-        // One result per input row, in input order, keyed by job id: matched ⇒ Applied, else StaleLease.
+        // One result per input row, in input order, keyed by job id: matched ⇒ the answer for the state it
+        // wrote, else StaleLease.
         var results = new OutcomeReportResult[count];
         for (var i = 0; i < count; i++)
         {
             results[i] = new OutcomeReportResult(
                 batch[i].JobId,
-                matched.ContainsKey(batch[i].JobId) ? OutcomeResult.Applied : OutcomeResult.StaleLease);
+                matched.TryGetValue(batch[i].JobId, out var state)
+                    ? LeaseEnd.Answer(batch[i].Outcome, (JobState)state)
+                    : OutcomeResult.StaleLease);
         }
         return results;
     }
@@ -1126,7 +1286,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
     // Property names are the OPENJSON '$.X' paths above; the CLR types map to the WITH column types.
     private sealed record OutcomeRow(
         Guid JobId, string WorkerId, int Attempt, int State, string? Cause,
-        DateTimeOffset? Due, DateTimeOffset? TerminalAt, string? Detail);
+        DateTimeOffset? Due, DateTimeOffset? TerminalAt, string? Detail, string? CancelCause);
 
     /// <summary>
     /// The latch (invariant I2), inside the same transaction as the terminal transition.
@@ -1150,7 +1310,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
             {
                 edges.Parameters.AddWithValue("parent", currentParent);
                 await using var reader = await edges.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-                while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
                 {
                     children.Add(reader.GetGuid(0));
                 }
@@ -1171,7 +1331,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
                 {
                     child.Parameters.AddWithValue("id", childId);
                     await using var reader = await child.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-                    if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                    if (!await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
                     {
                         throw Invariant.Halt(
                             InvariantTrigger.DanglingGatingEdge,
@@ -1281,7 +1441,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         var renewed = new Dictionary<Guid, bool>();
         await using (var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false))
         {
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 renewed[reader.GetGuid(0)] = reader.GetBoolean(1);
             }
@@ -1331,10 +1491,10 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         // READPAST makes concurrent sweeps dispose disjoint sets: exactly-once disposal.
         // Scoped to the caller's served Queues so each group applies its own policy (§5.5).
         var queueParams = string.Join(", ", queues.Select((_, i) => $"@q{i}"));
-        var expired = new List<(Guid JobId, int Attempt)>();
+        var expired = new List<(Guid JobId, int Attempt, bool CancelRequested)>();
         await using (var select = Cmd(
             $"""
-            SELECT TOP (@max) job_id, attempt
+            SELECT TOP (@max) job_id, attempt, cancel_requested
             FROM backwave.jobs WITH (UPDLOCK, READPAST, ROWLOCK)
             WHERE state = 2 AND lease_expiry <= @now AND queue IN ({queueParams})
             ORDER BY lease_expiry
@@ -1348,36 +1508,37 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
                 select.Parameters.AddWithValue($"q{i}", queues[i]);
             }
             await using var reader = await select.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
-                expired.Add((reader.GetGuid(0), reader.GetInt32(1)));
+                expired.Add((reader.GetGuid(0), reader.GetInt32(1), reader.GetBoolean(2)));
             }
         }
 
-        // Partition by the disposition (pure data): retry at a backoff instant, or dead-letter
-        // at the ceiling. The claim already counted the Attempt, so expiry just disposes it.
+        // Partition by the disposition (pure data): retry at a backoff instant, or end the job,
+        // Cancelled when a cancel is pending and Dead-Lettered at the ceiling.
         //
         // Transition Log (§5.12): one entry per expired job for its resulting state -
-        // Scheduled (rescheduled) or DeadLettered (ceiling) - at its post-claim Attempt
+        // Scheduled, Cancelled, or DeadLettered - at its post-claim Attempt
         // (expiry counts as the already-claimed Attempt), atomic with the disposition writes.
         // Batched, so a wide sweep does not undo the two set-based UPDATEs below with one
         // insert per job. Each job appears once here (job_id is the key), so its ordinal holds.
         // Built in this same pass, because the ceiling is the policy's answer and asking it
         // twice for one job invites two answers.
-        var retries = new List<(Guid JobId, DateTimeOffset Due)>();
-        var deadLettered = new List<(Guid JobId, string Cause)>();
+        var retries = new List<RetryRow>();
+        var ended = new List<EndedRow>();
         var transitions = new List<(Guid JobId, JobState State, int Attempt, string? FailureDetail)>(expired.Count);
-        foreach (var (jobId, attempt) in expired)
+        foreach (var (jobId, attempt, cancelRequested) in expired)
         {
-            if (disposition.NextAttemptAt(attempt, now) is { } retryAt)
+            switch (LeaseEnd.Expire(attempt, cancelRequested, now, disposition))
             {
-                retries.Add((jobId, retryAt));
-                transitions.Add((jobId, JobState.Scheduled, attempt, null));
-            }
-            else
-            {
-                deadLettered.Add((jobId, $"Lease expired on attempt {attempt} (attempt ceiling reached)."));
-                transitions.Add((jobId, JobState.DeadLettered, attempt, null));
+                case LeaseEnd.Retry retry:
+                    retries.Add(new RetryRow(jobId, retry.DueTime));
+                    transitions.Add((jobId, JobState.Scheduled, attempt, null));
+                    break;
+                case LeaseEnd.End end:
+                    ended.Add(new EndedRow(jobId, (int)end.State, end.Cause));
+                    transitions.Add((jobId, end.State, attempt, null));
+                    break;
             }
         }
 
@@ -1390,65 +1551,59 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         // S lock per row, and S is compatible with the U locks the READPAST select above holds, so
         // concurrent sweeps pass through each other. Writing it last instead puts the same scan behind
         // every other sweeper's X locks, and two sweeps then deadlock on jobs (§5.5).
-        // Set-based disposition: one UPDATE joins the whole retry set to a VALUES list of
-        // (job_id, due_time), one more does the dead-letter set - O(1) statements, not one per job.
-        // Both put the VALUES list first and hint INNER LOOP JOIN so each seeks the clustered PK per
-        // row and locks only its own jobs. See the note on the fenced outcome UPDATE above.
+        // Set-based disposition: one UPDATE does the whole retry set, one more does the ended set -
+        // O(1) statements, not one per job. The sweep takes up to the group's MaxClaimBatch rows,
+        // which nothing caps, so each set rides in as one JSON parameter and OPENJSON unpacks it: a
+        // per-row parameter list passes the 2,100-parameter limit of one statement. Both put the
+        // payload first and hint INNER LOOP JOIN so each seeks the clustered PK per row and locks only
+        // its own jobs. See the note on the fenced outcome UPDATE above.
         if (retries.Count > 0)
         {
-            var rows = string.Join(", ", retries.Select((_, i) => $"(@rid{i}, @rdue{i})"));
             await using var reschedule = Cmd(
-                $"""
+                """
                 UPDATE j SET state = 0, due_time = d.due, lease_owner = NULL, lease_expiry = NULL, retry_cause = 2
-                FROM (VALUES {rows}) AS d(job_id, due)
+                FROM OPENJSON(@payload) WITH (job_id uniqueidentifier '$.JobId', due datetimeoffset '$.Due') d
                 INNER LOOP JOIN backwave.jobs j ON j.job_id = d.job_id
                 """,
                 connection, transaction);
-            for (var i = 0; i < retries.Count; i++)
-            {
-                reschedule.Parameters.Add($"rid{i}", SqlDbType.UniqueIdentifier).Value = retries[i].JobId;
-                reschedule.Parameters.Add($"rdue{i}", SqlDbType.DateTimeOffset).Value = retries[i].Due;
-            }
+            reschedule.Parameters.Add("payload", SqlDbType.NVarChar, -1).Value = JsonSerializer.Serialize(retries);
             await reschedule.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        if (deadLettered.Count > 0)
+        if (ended.Count > 0)
         {
-            var rows = string.Join(", ", deadLettered.Select((_, i) => $"(@did{i}, @dcause{i})"));
-            await using var deadLetter = Cmd(
-                $"""
-                UPDATE j SET state = 5, lease_owner = NULL, lease_expiry = NULL, terminal_at = @now, terminal_cause = d.cause
-                FROM (VALUES {rows}) AS d(job_id, cause)
+            var payload = JsonSerializer.Serialize(ended);
+            await using var end = Cmd(
+                """
+                UPDATE j SET state = d.state, lease_owner = NULL, lease_expiry = NULL, cancel_requested = 0,
+                    terminal_at = @now, terminal_cause = d.cause
+                FROM OPENJSON(@payload)
+                    WITH (job_id uniqueidentifier '$.JobId', state int '$.State', cause nvarchar(max) '$.Cause') d
                 INNER LOOP JOIN backwave.jobs j ON j.job_id = d.job_id
                 """,
                 connection, transaction);
-            deadLetter.Parameters.AddWithValue("now", now);
-            for (var i = 0; i < deadLettered.Count; i++)
-            {
-                deadLetter.Parameters.Add($"did{i}", SqlDbType.UniqueIdentifier).Value = deadLettered[i].JobId;
-                deadLetter.Parameters.Add($"dcause{i}", SqlDbType.NVarChar).Value = deadLettered[i].Cause;
-            }
-            await deadLetter.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
+            end.Parameters.AddWithValue("now", now);
+            end.Parameters.Add("payload", SqlDbType.NVarChar, -1).Value = payload;
+            await end.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
 
-            // Crash after the dead-letter write, before the latch cascade: rollback must leave the
+            // Crash after the terminal write, before the latch cascade: rollback must leave the
             // parent leased and every child latch un-resolved (issue 0034, invariant I2).
             await FailpointAsync("lease-expiry", cancellationToken).ConfigureAwait(false);
 
-            // Latch resolution touches only dead-lettered jobs that actually parent a
-            // Dependency — one lookup for the whole set, then cascade just those (§5.6, I2).
-            // The common no-children sweep adds zero per-job statements.
+            // Latch resolution touches only ended jobs that actually parent a Dependency - one
+            // lookup for the whole set, then cascade just those (§5.6, I2). The common
+            // no-children sweep adds zero per-job statements.
             var parents = new List<Guid>();
-            var inList = string.Join(", ", deadLettered.Select((_, i) => $"@p{i}"));
             await using (var withChildren = Cmd(
-                $"SELECT DISTINCT parent_id FROM backwave.job_parents WHERE parent_id IN ({inList})",
+                """
+                SELECT DISTINCT parent_id FROM backwave.job_parents
+                WHERE parent_id IN (SELECT job_id FROM OPENJSON(@payload) WITH (job_id uniqueidentifier '$.JobId'))
+                """,
                 connection, transaction))
             {
-                for (var i = 0; i < deadLettered.Count; i++)
-                {
-                    withChildren.Parameters.Add($"p{i}", SqlDbType.UniqueIdentifier).Value = deadLettered[i].JobId;
-                }
+                withChildren.Parameters.Add("payload", SqlDbType.NVarChar, -1).Value = payload;
                 await using var reader = await withChildren.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-                while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
                 {
                     parents.Add(reader.GetGuid(0));
                 }
@@ -1456,7 +1611,8 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
             parents.Sort(); // deterministic lock order, as everywhere else (issue 0032)
             foreach (var parentId in parents)
             {
-                await ResolveChildLatchesAsync(connection, transaction, parentId, JobState.DeadLettered, now, cancellationToken)
+                var parentState = (JobState)ended.Find(e => e.JobId == parentId)!.State;
+                await ResolveChildLatchesAsync(connection, transaction, parentId, parentState, now, cancellationToken)
                     .ConfigureAwait(false);
             }
         }
@@ -1464,6 +1620,9 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         return expired.Count;
     }
+
+    // The set-valued payload row for the sweep's retry UPDATE.
+    private sealed record RetryRow(Guid JobId, DateTimeOffset Due);
 
     /// <inheritdoc/>
     public async ValueTask<int> RelinquishLeasesAsync(
@@ -1495,12 +1654,14 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
             .BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
 
         // Fenced on the lease itself: only rows this worker still holds, still Leased, so a job that
-        // already reported an outcome is never revived.
-        var held = new List<(Guid JobId, int Attempt)>();
+        // already reported an outcome is never revived. FORCESEEK keeps the read on
+        // ix_backwave_jobs_lease_owner: a plan compiled on a small table scans the clustered index and
+        // waits for a U lock on every live Lease it passes, which is how a hand-back and a claim deadlock.
+        var held = new List<(Guid JobId, int Attempt, bool CancelRequested)>();
         await using (var select = Cmd(
             """
-            SELECT job_id, attempt
-            FROM backwave.jobs WITH (UPDLOCK, ROWLOCK)
+            SELECT job_id, attempt, cancel_requested
+            FROM backwave.jobs WITH (UPDLOCK, ROWLOCK, FORCESEEK)
             WHERE state = 2 AND lease_owner = @owner
             ORDER BY job_id
             """,
@@ -1508,9 +1669,9 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         {
             select.Parameters.AddWithValue("owner", workerId);
             await using var reader = await select.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
-                held.Add((reader.GetGuid(0), reader.GetInt32(1)));
+                held.Add((reader.GetGuid(0), reader.GetInt32(1), reader.GetBoolean(2)));
             }
         }
 
@@ -1521,25 +1682,26 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         }
 
         // The claim already counted the Attempt, so the hand-back leaves it alone: a clean stop
-        // skips the backoff but not the ceiling.
+        // skips the backoff but not the ceiling, and ends the job Cancelled when a cancel is pending.
         //
         // Transition Log (§5.12): one entry per relinquished job for its resulting state, at its
         // unchanged Attempt, atomic with the state writes. Built in this same pass, because the
         // ceiling is the policy's answer and asking it twice for one job invites two answers.
         var ready = new List<Guid>();
-        var deadLettered = new List<DeadLetterRow>();
+        var ended = new List<EndedRow>();
         var transitions = new List<(Guid JobId, JobState State, int Attempt, string? FailureDetail)>(held.Count);
-        foreach (var (jobId, attempt) in held)
+        foreach (var (jobId, attempt, cancelRequested) in held)
         {
-            if (disposition.NextAttemptAt(attempt, now) is not null)
+            switch (LeaseEnd.Relinquish(attempt, cancelRequested, now, disposition))
             {
-                ready.Add(jobId);
-                transitions.Add((jobId, JobState.Scheduled, attempt, null));
-            }
-            else
-            {
-                deadLettered.Add(new DeadLetterRow(jobId, $"Lease relinquished on attempt {attempt} (attempt ceiling reached)."));
-                transitions.Add((jobId, JobState.DeadLettered, attempt, null));
+                case LeaseEnd.Retry:
+                    ready.Add(jobId);
+                    transitions.Add((jobId, JobState.Scheduled, attempt, null));
+                    break;
+                case LeaseEnd.End end:
+                    ended.Add(new EndedRow(jobId, (int)end.State, end.Cause));
+                    transitions.Add((jobId, end.State, attempt, null));
+                    break;
             }
         }
 
@@ -1548,12 +1710,11 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         await RecordTransitionsBatchAsync(connection, transaction, transitions, now, cancellationToken)
             .ConfigureAwait(false);
 
-        // The held set is every job this worker still holds, and a worker's pool has no ceiling, so
-        // unlike the expiry sweep's TOP-bounded batch it can pass the 2,100-parameter limit of one
-        // statement. Each set rides in as one JSON parameter and OPENJSON unpacks it, as ReportOutcomes
-        // does. The two UPDATEs on jobs use INNER LOOP JOIN to pin the seek per row: OPENJSON carries
-        // no cardinality, and left to itself the optimizer scans backwave.jobs and locks every row it
-        // passes (§5.5).
+        // The held set is every job this worker still holds, and a worker's pool has no ceiling, so it
+        // can pass the 2,100-parameter limit of one statement. Each set rides in as one JSON parameter
+        // and OPENJSON unpacks it, as the expiry sweep and ReportOutcomes do. The two UPDATEs on jobs
+        // use INNER LOOP JOIN to pin the seek per row: OPENJSON carries no cardinality, and left to
+        // itself the optimizer scans backwave.jobs and locks every row it passes (§5.5).
         if (ready.Count > 0)
         {
             // Every relinquished job comes back due at the same instant, so the ready set needs no
@@ -1571,27 +1732,29 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
             await restore.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        if (deadLettered.Count > 0)
+        if (ended.Count > 0)
         {
-            var payload = JsonSerializer.Serialize(deadLettered);
-            await using var deadLetter = Cmd(
+            var payload = JsonSerializer.Serialize(ended);
+            await using var end = Cmd(
                 """
-                UPDATE j SET state = 5, lease_owner = NULL, lease_expiry = NULL, terminal_at = @now, terminal_cause = d.cause
-                FROM OPENJSON(@payload) WITH (job_id uniqueidentifier '$.JobId', cause nvarchar(max) '$.Cause') d
+                UPDATE j SET state = d.state, lease_owner = NULL, lease_expiry = NULL, cancel_requested = 0,
+                    terminal_at = @now, terminal_cause = d.cause
+                FROM OPENJSON(@payload)
+                    WITH (job_id uniqueidentifier '$.JobId', state int '$.State', cause nvarchar(max) '$.Cause') d
                 INNER LOOP JOIN backwave.jobs j ON j.job_id = d.job_id
                 """,
                 connection, transaction);
-            deadLetter.Parameters.AddWithValue("now", now);
-            deadLetter.Parameters.Add("payload", SqlDbType.NVarChar, -1).Value = payload;
-            await deadLetter.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
+            end.Parameters.AddWithValue("now", now);
+            end.Parameters.Add("payload", SqlDbType.NVarChar, -1).Value = payload;
+            await end.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
 
-            // Crash after the dead-letter write, before the latch cascade: the hand-back opens the
+            // Crash after the terminal write, before the latch cascade: the hand-back opens the
             // same torn-write window the expiry sweep does, so it gets the same seam under its own
             // name (issue 0034, invariant I2).
             await FailpointAsync("lease-relinquish", cancellationToken).ConfigureAwait(false);
 
-            // Latch resolution touches only dead-lettered jobs that actually parent a
-            // Dependency, exactly as the expiry path does (§5.6, I2).
+            // Latch resolution touches only ended jobs that actually parent a Dependency, exactly
+            // as the expiry path does (§5.6, I2).
             var parents = new List<Guid>();
             await using (var withChildren = Cmd(
                 """
@@ -1602,7 +1765,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
             {
                 withChildren.Parameters.Add("payload", SqlDbType.NVarChar, -1).Value = payload;
                 await using var reader = await withChildren.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-                while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
                 {
                     parents.Add(reader.GetGuid(0));
                 }
@@ -1610,7 +1773,8 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
             parents.Sort(); // deterministic lock order, as everywhere else (issue 0032)
             foreach (var parentId in parents)
             {
-                await ResolveChildLatchesAsync(connection, transaction, parentId, JobState.DeadLettered, now, cancellationToken)
+                var parentState = (JobState)ended.Find(e => e.JobId == parentId)!.State;
+                await ResolveChildLatchesAsync(connection, transaction, parentId, parentState, now, cancellationToken)
                     .ConfigureAwait(false);
             }
         }
@@ -1619,8 +1783,8 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         return held.Count;
     }
 
-    // The set-valued payload row for the hand-back's dead-letter UPDATE and its parent lookup.
-    private sealed record DeadLetterRow(Guid JobId, string Cause);
+    // The set-valued payload row for the terminal UPDATE and parent lookup of the sweep and the hand-back.
+    private sealed record EndedRow(Guid JobId, int State, string Cause);
 
     // ── §5.8 Cancel ─────────────────────────────────────────────────────────────
 
@@ -1633,14 +1797,22 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         await using var transaction = (SqlTransaction)await connection
             .BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        var result = await CancelCoreAsync(connection, transaction, jobId, actor, now, cancellationToken).ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        return result;
+    }
 
+    private async ValueTask<CancelResult> CancelCoreAsync(
+        SqlConnection connection, SqlTransaction transaction, Guid jobId, string actor, DateTimeOffset now,
+        CancellationToken cancellationToken)
+    {
         int state, attempt;
         await using (var current = Cmd(
             "SELECT state, attempt FROM backwave.jobs WITH (UPDLOCK, ROWLOCK) WHERE job_id = @id", connection, transaction))
         {
             current.Parameters.AddWithValue("id", jobId);
             await using var reader = await current.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            if (!await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 return CancelResult.NotCancellable;
             }
@@ -1666,7 +1838,6 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
                     .ConfigureAwait(false);
                 await AppendAuditAsync(connection, transaction, actor, OperatorAction.Cancel, jobId.ToString(), now, cancellationToken)
                     .ConfigureAwait(false);
-                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
                 return CancelResult.CancelledImmediately;
 
             case JobState.Leased:
@@ -1678,11 +1849,9 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
                 }
                 await AppendAuditAsync(connection, transaction, actor, OperatorAction.Cancel, jobId.ToString(), now, cancellationToken)
                     .ConfigureAwait(false);
-                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
                 return CancelResult.CancellationRequested;
 
             default:
-                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
                 return CancelResult.NotCancellable;
         }
     }
@@ -1732,27 +1901,12 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         Guid jobId, DateTimeOffset dueTime, string actor, DateTimeOffset now,
         DbTransaction? transaction = null, CancellationToken cancellationToken = default)
     {
-        await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
-
-        if (transaction is not null)
-        {
-            // Enlist in the caller's transaction: their rollback means the move never happened.
-            if (transaction is not SqlTransaction { Connection: { } callerConnection } sqlTransaction)
-            {
-                throw new ArgumentException(
-                    "The SQL Server adapter enlists in SqlTransaction instances only.", nameof(transaction));
-            }
-            return await RescheduleCoreAsync(callerConnection, sqlTransaction, jobId, dueTime, actor, now, cancellationToken)
-                .ConfigureAwait(false);
-        }
-
-        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        await using var ownTransaction = (SqlTransaction)await connection
-            .BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-        var result = await RescheduleCoreAsync(connection, ownTransaction, jobId, dueTime, actor, now, cancellationToken)
+        return await InWriteTransactionAsync(
+                transaction, "reschedule_write",
+                async (connection, writing) =>
+                    (await RescheduleCoreAsync(connection, writing, jobId, dueTime, actor, now, cancellationToken).ConfigureAwait(false), true),
+                cancellationToken)
             .ConfigureAwait(false);
-        await ownTransaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-        return result;
     }
 
     private async ValueTask<RescheduleResult> RescheduleCoreAsync(
@@ -1844,7 +1998,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         {
             select.Parameters.AddWithValue("id", scheduleId);
             await using var reader = await select.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            if (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 schedule = (reader.GetString(0), reader.GetFieldValue<byte[]>(1), reader.GetString(2));
             }
@@ -1898,7 +2052,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
 
         var records = new List<OperatorAuditRecord>();
         await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
         {
             var action = (OperatorAction)reader.GetInt32(1);
             records.Add(new OperatorAuditRecord(
@@ -2113,7 +2267,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
     private static async ValueTask<long> ReadMaxOrdinalAsync(SqlDataReader reader, CancellationToken cancellationToken)
     {
         var maxNewOrdinal = -1L;
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
         {
             var ordinal = reader.GetInt64(0);
             if (ordinal > maxNewOrdinal)
@@ -2230,7 +2384,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
 
         var snapshots = new List<ScheduleSnapshot>();
         await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
         {
             snapshots.Add(new ScheduleSnapshot(
                 new ScheduleRecord
@@ -2279,7 +2433,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
                 fence.Parameters.AddWithValue("expected", decision.ExpectedCursor);
                 fence.Parameters.AddWithValue("newCursor", decision.NewCursor);
                 await using var reader = await fence.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-                if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                if (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
                 {
                     schedule = (reader.GetString(0), reader.GetFieldValue<byte[]>(1),
                         reader.GetString(2), reader.GetString(3));
@@ -2389,7 +2543,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         JobRecord? record;
         await using (var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false))
         {
-            record = await reader.ReadAsync(cancellationToken).ConfigureAwait(false) ? ReadJob(reader) : null;
+            record = await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false) ? ReadJob(reader) : null;
         }
         if (record is null)
         {
@@ -2436,7 +2590,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
 
         var transitions = new List<JobTransition>();
         await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
         {
             transitions.Add(new JobTransition(
                 reader.GetInt64(0),
@@ -2476,7 +2630,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         var jobs = new List<JobRecord>();
         await using (var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false))
         {
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 jobs.Add(ReadJob(reader));
             }
@@ -2496,7 +2650,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
 
         var counts = new List<QueueStateCount>();
         await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
         {
             counts.Add(new QueueStateCount(
                 reader.GetString(0), ReadState(reader, 1), reader.GetInt32(2)));
@@ -2606,7 +2760,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
 
         var facets = new List<TagFacet>();
         await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
         {
             facets.Add(new TagFacet(reader.GetString(0), reader.GetInt32(1)));
         }
@@ -2659,7 +2813,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
                 + "ORDER BY LOWER(v) COLLATE Latin1_General_BIN2, v COLLATE Latin1_General_BIN2");
 
             await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 suggestions.Add(new TagSuggestion(query.Key, reader.GetString(0)));
             }
@@ -2697,7 +2851,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
             + "ORDER BY section, LOWER(name) COLLATE Latin1_General_BIN2, name COLLATE Latin1_General_BIN2");
 
         await using var stageOneReader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-        while (await stageOneReader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        while (await stageOneReader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
         {
             var name = stageOneReader.GetString(1);
             suggestions.Add(stageOneReader.GetInt32(0) == 0
@@ -2728,7 +2882,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
 
         var settings = new List<QueueSettings>();
         await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
         {
             settings.Add(new QueueSettings(
                 reader.GetString(0), reader.GetBoolean(1), reader.IsDBNull(2) ? null : reader.GetInt32(2)));
@@ -2749,36 +2903,18 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         WorkflowDefinition workflow, DateTimeOffset now, DbTransaction? transaction = null,
         CancellationToken cancellationToken = default)
     {
-        await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
-
         workflow = workflow.WithDistinctParents();
 
-        if (transaction is not null)
-        {
-            if (transaction is not SqlTransaction { Connection: { } callerConnection } sqlTransaction)
-            {
-                throw new ArgumentException(
-                    "The SQL Server adapter enlists in SqlTransaction instances only.", nameof(transaction));
-            }
-            return await EnqueueWorkflowCoreAsync(callerConnection, sqlTransaction, workflow, now, cancellationToken)
-                .ConfigureAwait(false);
-        }
-
-        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        await using var ownTransaction = (SqlTransaction)await connection
-            .BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-        var result = await EnqueueWorkflowCoreAsync(connection, ownTransaction, workflow, now, cancellationToken)
+        return await InWriteTransactionAsync(
+                transaction, "workflow_write",
+                async (connection, writing) =>
+                {
+                    var result = await EnqueueWorkflowCoreAsync(connection, writing, workflow, now, cancellationToken)
+                        .ConfigureAwait(false);
+                    return (result, result == WorkflowEnqueueResult.Ok);
+                },
+                cancellationToken)
             .ConfigureAwait(false);
-        // All-or-nothing: a non-Ok validation leaves nothing inserted, so only Ok commits.
-        if (result == WorkflowEnqueueResult.Ok)
-        {
-            await ownTransaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-        }
-        else
-        {
-            await ownTransaction.RollbackAsync(cancellationToken).ConfigureAwait(false);
-        }
-        return result;
     }
 
     private async ValueTask<WorkflowEnqueueResult> EnqueueWorkflowCoreAsync(
@@ -2794,16 +2930,16 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
             return WorkflowEnqueueResult.EmptyWorkflow;
         }
 
-        var workflowExists = await WorkflowExistsAsync(connection, transaction, workflow.WorkflowId, cancellationToken)
-            .ConfigureAwait(false);
         if (workflow.IsAppend)
         {
-            if (!workflowExists)
+            var target = await LockAppendTargetAsync(connection, transaction, workflow.WorkflowId, cancellationToken)
+                .ConfigureAwait(false);
+            if (target != WorkflowEnqueueResult.Ok)
             {
-                return WorkflowEnqueueResult.WorkflowNotFound; // nothing to append to
+                return target;
             }
         }
-        else if (workflowExists)
+        else if (await WorkflowExistsAsync(connection, transaction, workflow.WorkflowId, cancellationToken).ConfigureAwait(false))
         {
             return WorkflowEnqueueResult.DuplicateWorkflow;
         }
@@ -2816,12 +2952,14 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
                 return WorkflowEnqueueResult.DuplicateMember; // the same JobId twice in one batch
             }
         }
-        // Allowed parents: new members ∪ (on append) the existing members of this Workflow.
+        // Allowed parents: new members ∪ (on append) the existing members of this Workflow that the batch names.
         var allowedParents = new HashSet<Guid>(newMemberIds);
         if (workflow.IsAppend)
         {
+            var namedOutsideBatch = workflow.Members.SelectMany(m => m.Parents).Where(p => !newMemberIds.Contains(p))
+                .Distinct().ToList();
             allowedParents.UnionWith(
-                await MembersOfAsync(connection, transaction, workflow.WorkflowId, cancellationToken)
+                await ExistingMembersAsync(connection, transaction, workflow.WorkflowId, namedOutsideBatch, cancellationToken)
                     .ConfigureAwait(false));
         }
 
@@ -2947,6 +3085,37 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         return WorkflowEnqueueResult.Ok;
     }
 
+    // REPEATABLEREAD holds the shared lock until the append commits, also under READ_COMMITTED_SNAPSHOT, so
+    // it orders the append against a cancel mark.
+    private async ValueTask<WorkflowEnqueueResult> LockAppendTargetAsync(
+        SqlConnection connection, SqlTransaction transaction, Guid workflowId, CancellationToken cancellationToken)
+    {
+        await using var command = Cmd(
+            "SELECT cancelled_at FROM backwave.workflows WITH (REPEATABLEREAD, ROWLOCK) WHERE workflow_id = @id",
+            connection, transaction);
+        command.Parameters.AddWithValue("id", workflowId);
+        return await command.ExecuteScalarCountedAsync(cancellationToken).ConfigureAwait(false) switch
+        {
+            null => WorkflowEnqueueResult.WorkflowNotFound,
+            DBNull => WorkflowEnqueueResult.Ok,
+            _ => WorkflowEnqueueResult.WorkflowCancelled,
+        };
+    }
+
+    /// <inheritdoc/>
+    public async ValueTask<bool> MarkWorkflowCancelledAsync(
+        Guid workflowId, DateTimeOffset now, CancellationToken cancellationToken = default)
+    {
+        await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
+        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        await using var command = Cmd(
+            "UPDATE backwave.workflows SET cancelled_at = COALESCE(cancelled_at, @now) WHERE workflow_id = @id",
+            connection);
+        command.Parameters.AddWithValue("id", workflowId);
+        command.Parameters.AddWithValue("now", now);
+        return await command.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false) == 1;
+    }
+
     private async ValueTask<bool> WorkflowExistsAsync(
         SqlConnection connection, SqlTransaction transaction, Guid workflowId, CancellationToken cancellationToken)
     {
@@ -2965,17 +3134,24 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         return await command.ExecuteScalarCountedAsync(cancellationToken).ConfigureAwait(false) is not null;
     }
 
-    private async ValueTask<HashSet<Guid>> MembersOfAsync(
-        SqlConnection connection, SqlTransaction transaction, Guid workflowId, CancellationToken cancellationToken)
+    /// <summary>The ids among <paramref name="jobIds"/> that are already members of the workflow.</summary>
+    private async ValueTask<HashSet<Guid>> ExistingMembersAsync(
+        SqlConnection connection, SqlTransaction transaction, Guid workflowId, IReadOnlyList<Guid> jobIds,
+        CancellationToken cancellationToken)
     {
         var members = new HashSet<Guid>();
-        await using var command = Cmd(
-            "SELECT job_id FROM backwave.jobs WHERE workflow_id = @id", connection, transaction);
-        command.Parameters.AddWithValue("id", workflowId);
-        await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        foreach (var slice in jobIds.Chunk(MaxIdsPerCommand))
         {
-            members.Add(reader.GetGuid(0));
+            await using var command = Cmd(
+                $"SELECT job_id FROM backwave.jobs WHERE job_id IN ({ParameterList("p", slice.Length)}) AND workflow_id = @id",
+                connection, transaction);
+            command.Parameters.AddWithValue("id", workflowId);
+            AddIdList(command, "p", slice);
+            await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
+            {
+                members.Add(reader.GetGuid(0));
+            }
         }
         return members;
     }
@@ -3046,7 +3222,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
             "SELECT workflow_id, state FROM backwave.jobs WHERE workflow_id IS NOT NULL", connection))
         {
             await using var reader = await members.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 var wf = reader.GetGuid(0);
                 (statesByWorkflow.TryGetValue(wf, out var list) ? list : statesByWorkflow[wf] = [])
@@ -3060,7 +3236,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
             "ORDER BY created_at, workflow_id", connection))
         {
             await using var reader = await workflows.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 var workflowId = reader.GetGuid(0);
                 var states = statesByWorkflow.GetValueOrDefault(workflowId) ?? [];
@@ -3107,7 +3283,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
                 $"SELECT TOP (@take) workflow_id, name, created_at, restarted_from FROM backwave.workflows {where}{order}");
             workflows.Parameters.AddWithValue("take", query.ClampedMaxResults(options.Bounds));
             await using var reader = await workflows.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 page.Add((
                     reader.GetGuid(0),
@@ -3125,7 +3301,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
                 $"SELECT workflow_id, state FROM backwave.jobs WHERE workflow_id IN ({ParameterList("w", ids.Count)})", connection);
             AddIdList(members, "w", ids);
             await using var reader = await members.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 var wf = reader.GetGuid(0);
                 (statesByWorkflow.TryGetValue(wf, out var list) ? list : statesByWorkflow[wf] = [])
@@ -3165,7 +3341,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         {
             row.Parameters.AddWithValue("id", workflowId);
             await using var reader = await row.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            if (!await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 return null;
             }
@@ -3182,7 +3358,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         {
             memberRows.Parameters.AddWithValue("id", workflowId);
             await using var reader = await memberRows.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 members.Add(ReadJob(reader));
             }
@@ -3196,7 +3372,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         {
             edgeRows.Parameters.AddWithValue("id", workflowId);
             await using var reader = await edgeRows.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 edges.Add(new WorkflowEdge(reader.GetGuid(0), reader.GetGuid(1)));
             }
@@ -3229,7 +3405,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         {
             parents.Parameters.AddWithValue("id", jobId);
             await using var reader = await parents.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 gatingParents.Add(reader.GetGuid(0));
             }
@@ -3241,7 +3417,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         {
             childRows.Parameters.AddWithValue("id", jobId);
             await using var reader = await childRows.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 children.Add(reader.GetGuid(0));
             }
@@ -3256,6 +3432,23 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         TerminalStateClass stateClass, DateTimeOffset terminalBefore, int maxJobs,
         CancellationToken cancellationToken = default)
     {
+        using var activity = SqlServerDiagnostics.StartStore("purge_terminal", JobsCollection);
+        try
+        {
+            return await PurgeTerminalUntracedAsync(stateClass, terminalBefore, maxJobs, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            SqlServerDiagnostics.RecordStoreFault(activity, exception, IsTransientStoreFault(exception));
+            throw;
+        }
+    }
+
+    private async ValueTask<int> PurgeTerminalUntracedAsync(
+        TerminalStateClass stateClass, DateTimeOffset terminalBefore, int maxJobs,
+        CancellationToken cancellationToken)
+    {
         await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
 
         // Workflow-aware retention (ADR 0023, §5.11), byte-equivalent to InMemoryJobStore: a NON-workflow
@@ -3268,9 +3461,17 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         // A drained Workflow takes the class of its WORST member: has_dead (MAX over "is DeadLettered or
         // Quarantined") puts every member in the DeadLetteredOrQuarantined class whatever its own state,
         // so the graph purges whole at that cutoff, never half-present.
+        // The job delete and the workflow prune below cascade into child tables, and a cascade locks key
+        // ranges there. Those keys lead with random job or workflow ids, so a concurrent insert of a
+        // transition, tag or edge can land in a gap the sweep holds, and no statement order removes that.
+        // So both volunteer as the deadlock victim and replay on a loss, while an enqueue or an append can
+        // ride a caller's transaction that only the caller can start over. FORCESEEK keeps the delete on the
+        // rows it picked: a scan of the target U-locks every live row it passes and waits on any job an
+        // append has not committed yet.
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         await using var command = Cmd(
             """
+            SET DEADLOCK_PRIORITY LOW;
             WITH drained AS (
                 SELECT workflow_id,
                        CASE WHEN MIN(CASE WHEN state IN (3, 4, 5, 6) THEN 1 ELSE 0 END) = 1
@@ -3280,8 +3481,8 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
                 WHERE workflow_id IS NOT NULL
                 GROUP BY workflow_id
             )
-            DELETE FROM backwave.jobs
-            WHERE job_id IN (
+            DELETE purge FROM backwave.jobs purge WITH (FORCESEEK)
+            WHERE purge.job_id IN (
                 SELECT TOP (@max) j.job_id
                 FROM backwave.jobs j WITH (UPDLOCK, READPAST, ROWLOCK)
                 LEFT JOIN drained d ON d.workflow_id = j.workflow_id
@@ -3299,19 +3500,158 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         command.Parameters.AddWithValue("dead", stateClass == TerminalStateClass.DeadLetteredOrQuarantined ? 1 : 0);
         command.Parameters.AddWithValue("before", terminalBefore);
         command.Parameters.AddWithValue("max", Math.Min(maxJobs, options.Bounds.MaxPurgeBatch));
-        var purged = await command.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
+        var purged = await RetryOnDeadlockAsync(
+            async () => await command.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false),
+            cancellationToken).ConfigureAwait(false);
 
-        // When a Workflow's last member is purged, drop its now-orphaned identity row (structural edges
-        // cascade via FK) so the tables never leak rows for Workflows with no surviving jobs.
-        await using var prune = Cmd(
-            """
-            DELETE w FROM backwave.workflows w
-            WHERE NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id)
-            """,
-            connection);
-        await prune.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
-
+        await PruneEmptyWorkflowsAsync(connection, cancellationToken).ConfigureAwait(false);
         return purged;
+    }
+
+    // When a Workflow's last member is purged, drop its now-orphaned identity row (structural edges
+    // cascade via FK) so the tables never leak rows for Workflows with no surviving jobs. An append
+    // holds a shared lock on its workflow row until it commits. XLOCK conflicts with that lock, where
+    // UPDLOCK would not, so READPAST skips a row an append is filling, and a later append waits for
+    // this batch and then finds no row. The job check runs as its own statement after the lock, so its
+    // snapshot sees every append that committed before it. In one DELETE, the check reads the version
+    // from before the lock wait and deletes a row an append just committed a job into. The candidates
+    // are read without a lock and then locked by key seek: an XLOCK on the scan that filters them is
+    // held to commit on every row it reads, so it would block appends and cancels on every live
+    // workflow for the whole batch. Each sweep takes at most MaxPurgeBatch rows, and later sweeps take
+    // the rest of a backlog. A replay opens a new transaction and picks its candidates again.
+    //
+    // A run's first take inserts its inbox row in the post's own transaction, so the test for a run with no inbox
+    // row reads agent_inboxes WITH (READUNCOMMITTED): a row that an open inbox op inserted keeps the segment too.
+    //
+    // The cascade of a workflows row delete takes key-range locks, so it also locks the next key past the segment's
+    // child rows and waits for another run's uncommitted row there. When that wait closes a deadlock cycle with a
+    // session at the default deadlock priority, the sweep's LOW priority makes it the victim, and it replays.
+    private async Task PruneEmptyWorkflowsAsync(SqlConnection connection, CancellationToken cancellationToken)
+        => await RetryOnDeadlockAsync(
+            async () =>
+            {
+                await using var transaction = (SqlTransaction)await connection
+                    .BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+                var (inboxes, empty) = await LockEmptyWorkflowsAsync(connection, transaction, cancellationToken)
+                    .ConfigureAwait(false);
+                var orphaned = await FindOrphanedBudgetOwnersAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
+                if (empty.Count + orphaned.Count > 0)
+                {
+                    await PurgeSegmentBudgetsAsync(connection, transaction, [.. empty, .. orphaned], cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                await DeleteEmptyWorkflowsAsync(connection, transaction, inboxes, empty, cancellationToken)
+                    .ConfigureAwait(false);
+                await FailpointAsync("workflow-prune", cancellationToken).ConfigureAwait(false);
+                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+                return true;
+            },
+            cancellationToken).ConfigureAwait(false);
+
+    private const string TakenOrNoInbox =
+        "e.run_id IN (SELECT run_id FROM @inboxes) " +
+        "OR NOT EXISTS (SELECT 1 FROM backwave.agent_inboxes i WITH (READUNCOMMITTED) WHERE i.run_id = e.run_id)";
+
+    // The sweep's locks in the order of a run: the inbox rows, then the workflows rows. A post holds its run's inbox
+    // row and nothing on the workflows row, so this keeps the sweep from deleting a segment under an open post and
+    // waiting on its signal insert, which deadlocks once the post's transaction appends to the segment. The check
+    // after the locks is a new statement, whose read sees every append and every inbox row committed before it.
+    private async ValueTask<(List<Guid> Inboxes, List<Guid> Empty)> LockEmptyWorkflowsAsync(
+        SqlConnection connection, SqlTransaction transaction, CancellationToken cancellationToken)
+    {
+        await using var command = Cmd(
+            $"""
+            SET DEADLOCK_PRIORITY LOW;
+            DECLARE @runs TABLE (run_id uniqueidentifier PRIMARY KEY);
+            INSERT INTO @runs (run_id)
+            SELECT TOP (@maxRuns) c.run_id FROM backwave.agent_inboxes c
+            WHERE EXISTS (SELECT 1 FROM backwave.workflows w
+                          WHERE w.workflow_id = c.run_id
+                            AND NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id))
+               OR EXISTS (SELECT 1 FROM backwave.agent_run_attributes a
+                          WHERE a.run_id = c.run_id
+                            AND NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = a.workflow_id))
+               OR (NOT EXISTS (SELECT 1 FROM backwave.workflows w WHERE w.workflow_id = c.run_id)
+                   AND NOT EXISTS (SELECT 1 FROM backwave.agent_run_attributes a WHERE a.run_id = c.run_id));
+            DECLARE @inboxes TABLE (run_id uniqueidentifier PRIMARY KEY);
+            INSERT INTO @inboxes (run_id)
+            SELECT i.run_id FROM @runs r
+            JOIN backwave.agent_inboxes i WITH (UPDLOCK, ROWLOCK, READPAST, FORCESEEK) ON i.run_id = r.run_id;
+            DECLARE @candidates TABLE (workflow_id uniqueidentifier PRIMARY KEY);
+            INSERT INTO @candidates (workflow_id)
+            SELECT TOP (@max) e.workflow_id FROM (
+                SELECT w.workflow_id, {RunOf("w.workflow_id")} AS run_id FROM backwave.workflows w
+                WHERE NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id)) e
+            WHERE {TakenOrNoInbox};
+            DECLARE @locked TABLE (workflow_id uniqueidentifier PRIMARY KEY);
+            INSERT INTO @locked (workflow_id)
+            SELECT w.workflow_id FROM @candidates c
+            JOIN backwave.workflows w WITH (XLOCK, ROWLOCK, READPAST, FORCESEEK) ON w.workflow_id = c.workflow_id;
+            SELECT run_id FROM @inboxes;
+            SELECT e.workflow_id FROM (
+                SELECT l.workflow_id, {RunOf("l.workflow_id")} AS run_id FROM @locked l
+                WHERE NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = l.workflow_id)) e
+            WHERE {TakenOrNoInbox};
+            """,
+            connection, transaction);
+        command.Parameters.AddWithValue("maxRuns", Math.Min(options.Bounds.MaxPurgeBatch, MaxIdsPerCommand));
+        command.Parameters.AddWithValue("max", options.Bounds.MaxPurgeBatch);
+        var (inboxes, empty) = (new List<Guid>(), new List<Guid>());
+        await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
+        {
+            inboxes.Add(reader.GetGuid(0));
+        }
+        await reader.NextResultCancellableAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
+        {
+            empty.Add(reader.GetGuid(0));
+        }
+        return (inboxes, empty);
+    }
+
+    private async ValueTask DeleteEmptyWorkflowsAsync(
+        SqlConnection connection, SqlTransaction transaction, List<Guid> inboxes, List<Guid> empty,
+        CancellationToken cancellationToken)
+    {
+        foreach (var slice in empty.Chunk(MaxIdsPerCommand))
+        {
+            var ids = ParameterList("w", slice.Length);
+            await using var prune = Cmd(
+                $"""
+                DELETE t FROM backwave.agent_taken_keys t WITH (FORCESEEK)
+                JOIN (SELECT a.run_id FROM backwave.agent_run_attributes a WHERE a.workflow_id IN ({ids}) AND a.run_id IS NOT NULL
+                      UNION
+                      SELECT s.run_id FROM backwave.agent_signals s WHERE s.workflow_id IN ({ids})) r ON r.run_id = t.run_id
+                WHERE NOT EXISTS (SELECT 1 FROM backwave.agent_run_attributes a
+                                  WHERE a.run_id = t.run_id AND a.workflow_id NOT IN ({ids}))
+                  AND NOT EXISTS (SELECT 1 FROM backwave.agent_signals s WHERE s.run_id = t.run_id AND s.workflow_id NOT IN ({ids}));
+                DELETE w FROM backwave.workflows w WITH (FORCESEEK) WHERE w.workflow_id IN ({ids});
+                """,
+                connection, transaction);
+            AddIdList(prune, "w", slice);
+            await prune.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        if (inboxes.Count > 0)
+        {
+            var runs = ParameterList("run", inboxes.Count);
+            await using var dropInboxes = Cmd(
+                $"""
+                DELETE t FROM backwave.agent_taken_keys t WITH (FORCESEEK)
+                WHERE t.run_id IN ({runs})
+                  AND NOT EXISTS (SELECT 1 FROM backwave.workflows w WHERE w.workflow_id = t.run_id)
+                  AND NOT EXISTS (SELECT 1 FROM backwave.agent_run_attributes a WHERE a.run_id = t.run_id)
+                  AND NOT EXISTS (SELECT 1 FROM backwave.agent_signals s WHERE s.run_id = t.run_id);
+                DELETE i FROM backwave.agent_inboxes i WITH (FORCESEEK)
+                WHERE i.run_id IN ({runs})
+                  AND NOT EXISTS (SELECT 1 FROM backwave.workflows w WHERE w.workflow_id = i.run_id)
+                  AND NOT EXISTS (SELECT 1 FROM backwave.agent_run_attributes a WHERE a.run_id = i.run_id);
+                """,
+                connection, transaction);
+            AddIdList(dropInboxes, "run", inboxes);
+            await dropInboxes.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
+        }
     }
 
     // ── §5.13 Observer-delivery capability (ADR 0017) ────────────────────────────
@@ -3356,7 +3696,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         {
             locked.Parameters.AddWithValue("id", request.ObserverId);
             await using var reader = await locked.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            if (!await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 // Degrade, not Halt. The only caller of this path is the observer dispatch pump, which is
                 // fail-soft on purpose: it catches every exception without reading a trigger, logs it, and
@@ -3424,7 +3764,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
             scan.Parameters.Add("queue", SqlDbType.NVarChar, -1).Value = (object?)request.Queue ?? DBNull.Value;
             scan.Parameters.AddWithValue("take", Math.Max(0, request.MaxRows));
             await using var reader = await scan.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 var nextAttemptAt = reader.IsDBNull(10) ? (DateTimeOffset?)null : reader.GetFieldValue<DateTimeOffset>(10);
                 // Head-of-line (§0077): a row still in its backoff window holds the cursor — claim
@@ -3515,7 +3855,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         {
             locked.Parameters.AddWithValue("id", report.ObserverId);
             await using var reader = await locked.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            found = await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+            found = await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false);
             if (found)
             {
                 cursor = reader.GetInt64(0);
@@ -3601,7 +3941,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         SqlConnection connection, SqlTransaction transaction, string observerId, long cursor,
         int[] states, string? wireName, string? queue, DateTimeOffset now, CancellationToken cancellationToken)
     {
-        if (await AdvanceCommitHorizonAsync(connection, transaction, cancellationToken).ConfigureAwait(false)
+        if (await AdvanceCommitHorizonAsync(connection, transaction, ObserverLogHorizon, cancellationToken).ConfigureAwait(false)
             is not { } horizon)
         {
             return;
@@ -3710,41 +4050,54 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         }
     }
 
-    private async Task<long?> AdvanceCommitHorizonAsync(
-        SqlConnection connection, SqlTransaction transaction, CancellationToken cancellationToken)
+    internal sealed record CommitHorizonLog(string Log, string Position, string Row, string Resource, string Register)
     {
         // Under RCSI each statement reads its own snapshot, so P is fixed before a probe runs. APPLOCK_TEST
         // takes no lock.
+        public string Step { get; } =
+            $"""
+            DECLARE @epoch smallint, @candidate bigint, @horizon bigint, @max bigint;
+            SELECT @epoch = epoch, @candidate = candidate_pos, @horizon = horizon_pos
+            FROM backwave.{Row} WITH (UPDLOCK, READPAST, ROWLOCK)
+            WHERE id = 1;
+            IF @epoch IS NULL
+                SELECT NULL, NULL, horizon_pos FROM backwave.{Row} WHERE id = 1;
+            ELSE
+            BEGIN
+                SELECT @max = COALESCE(MAX({Position}), 0) FROM {Log};
+                SELECT @epoch, @candidate, @horizon, @max,
+                       APPLOCK_TEST(N'public', CASE @epoch WHEN 0 THEN N'{Resource}.1' ELSE N'{Resource}.0' END,
+                                    N'Exclusive', N'Transaction'),
+                       APPLOCK_TEST(N'public', CASE @epoch WHEN 0 THEN N'{Resource}.0' ELSE N'{Resource}.1' END,
+                                    N'Exclusive', N'Transaction');
+            END
+            """;
+
+        public string Write { get; } =
+            $"UPDATE backwave.{Row} SET epoch = @epoch, candidate_pos = @candidate, horizon_pos = @horizon WHERE id = 1";
+    }
+
+    internal static readonly CommitHorizonLog ObserverLogHorizon = new(
+        "backwave.job_transitions", "position", "observer_log_horizon", "backwave.observer_log", RegisterTransitionWriter);
+
+    // A property, so it never reads a horizon that another part of the class has not initialized yet.
+    internal static CommitHorizonLog[] CommitHorizonLogs => [ObserverLogHorizon, AuditHorizon];
+
+    private async Task<long?> AdvanceCommitHorizonAsync(
+        SqlConnection connection, SqlTransaction transaction, CommitHorizonLog log, CancellationToken cancellationToken)
+    {
         CommitHorizon state;
         long maxPosition;
         bool previousFree;
         bool currentFree;
-        await using (var step = Cmd(
-            """
-            DECLARE @epoch smallint, @candidate bigint, @horizon bigint, @max bigint;
-            SELECT @epoch = epoch, @candidate = candidate_pos, @horizon = horizon_pos
-            FROM backwave.observer_log_horizon WITH (UPDLOCK, READPAST, ROWLOCK)
-            WHERE id = 1;
-            IF @epoch IS NULL
-                SELECT NULL, NULL, horizon_pos FROM backwave.observer_log_horizon WHERE id = 1;
-            ELSE
-            BEGIN
-                SELECT @max = COALESCE(MAX(position), 0) FROM backwave.job_transitions;
-                SELECT @epoch, @candidate, @horizon, @max,
-                       APPLOCK_TEST(N'public', CASE @epoch WHEN 0 THEN N'backwave.observer_log.1' ELSE N'backwave.observer_log.0' END,
-                                    N'Exclusive', N'Transaction'),
-                       APPLOCK_TEST(N'public', CASE @epoch WHEN 0 THEN N'backwave.observer_log.0' ELSE N'backwave.observer_log.1' END,
-                                    N'Exclusive', N'Transaction');
-            END
-            """,
-            connection, transaction))
+        await using (var step = Cmd(log.Step, connection, transaction))
         {
             await using var reader = await step.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            if (!await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 Invariant.Degrade(
                     _logger, InvariantTrigger.GuaranteedRowAbsent,
-                    "The Commit Horizon row is missing; the schema migration seeds it and nothing deletes it.");
+                    $"The commit horizon row {log.Row} is missing; the schema migration seeds it and nothing deletes it.");
                 return null;
             }
             if (reader.IsDBNull(0))
@@ -3761,10 +4114,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         var next = state.Advance(maxPosition, previousFree, currentFree);
         if (next != state)
         {
-            await using var write = Cmd(
-                "UPDATE backwave.observer_log_horizon " +
-                "SET epoch = @epoch, candidate_pos = @candidate, horizon_pos = @horizon WHERE id = 1",
-                connection, transaction);
+            await using var write = Cmd(log.Write, connection, transaction);
             write.Parameters.Add("epoch", SqlDbType.SmallInt).Value = (short)next.Epoch;
             write.Parameters.Add("candidate", SqlDbType.BigInt).Value = (object?)next.Candidate ?? DBNull.Value;
             write.Parameters.Add("horizon", SqlDbType.BigInt).Value = next.Horizon;
@@ -3822,7 +4172,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
         command.Parameters.AddWithValue("queue", (object?)request.Queue ?? DBNull.Value);
 
         await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        if (!await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
         {
             // Degrade, not Halt. This is a Monitor read, reached from the dashboard and the MCP tools
             // rather than from any pump, so a throw here fail-stops nothing and surfaces as a failed
@@ -3854,7 +4204,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
 
         var records = new List<ObserverDeadLetterRecord>();
         await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
         {
             records.Add(new ObserverDeadLetterRecord(
                 reader.GetInt64(0), reader.GetGuid(1), reader.GetInt64(2), ReadState(reader, 3),
@@ -3960,7 +4310,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
 
         var statuses = new List<PumpStatus>();
         await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
         {
             var state = (PumpState)reader.GetInt32(2);
             var trigger = reader.IsDBNull(4) ? null : reader.GetString(4);
@@ -4125,7 +4475,7 @@ public sealed class SqlServerJobStore(SqlServerStoreOptions options) : IJobStore
                 connection);
             AddIdList(command, "id", slice);
             await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 var jobId = reader.GetGuid(0);
                 var key = reader.GetString(1);

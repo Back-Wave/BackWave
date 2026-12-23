@@ -775,12 +775,13 @@ html, body { height: 100%; }
 .screen__head { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-4); }
 .stats-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: var(--space-4); }
 .stat-card { padding: var(--space-4); }
-.dash-grid { display: grid; grid-template-columns: 1fr 1fr; gap: var(--space-4); align-items: stretch; }
+/* minmax(0, 1fr): a card never grows past its column; a wider table scrolls inside it. */
+.dash-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-4); align-items: stretch; }
 @container content (max-width: 720px) {
   .stats-row { grid-template-columns: 1fr; }
 }
-@container content (max-width: 920px) {
-  .dash-grid { grid-template-columns: 1fr; }
+@container content (max-width: 960px) {
+  .dash-grid { grid-template-columns: minmax(0, 1fr); }
 }
 .risk-list { display: flex; flex-direction: column; gap: var(--space-4); }
 .risk-row { display: flex; flex-direction: column; gap: var(--space-2); }
@@ -815,6 +816,8 @@ html, body { height: 100%; }
 .ptable tbody tr { transition: background-color var(--duration-fast) var(--ease-settle); }
 .ptable tbody tr:hover { background: var(--surface-sunken); }
 .ptable tbody tr:last-child td { border-bottom: none; }
+.ptable--plain th { border-bottom: var(--stroke-hair) solid var(--line-faint); }
+.ptable--plain tbody tr:last-child th { border-bottom: none; }
 .ptable__empty { text-align: center; color: var(--text-secondary); padding: var(--space-6) !important; }
 .avatar-stack { display: inline-flex; }
 .avatar-stack .bw-avatar:not(:first-child) { margin-left: -8px; }
@@ -903,6 +906,8 @@ html, body { height: 100%; }
 
 /* ---- Numeric table cells (right-aligned mono figures) ---- */
 .ptable td.num, .num { text-align: right; font-family: var(--font-mono); }
+.ptable td.num { white-space: nowrap; }
+.ptable th.num { text-align: right; }
 code, .mono { font-family: var(--font-mono); }
 
 /* ---- JSON payload highlighting (best-effort, server-rendered spans) ---- */
@@ -979,17 +984,20 @@ code, .mono { font-family: var(--font-mono); }
   width: 100%;
   height: 460px;
   max-height: min(460px, 70vh);   /* cap to viewport so a tall DAG stays on-screen */
-  overflow: auto;                 /* no-JS fallback: native scroll */
+  overflow: auto;
   border: var(--stroke-hair) solid var(--line-soft);
   border-radius: var(--radius-sketch-sm);
   background:
     radial-gradient(var(--line-faint) 1px, transparent 1px) 0 0 / 22px 22px,
     var(--surface-sunken);
-  touch-action: none;
+  background-attachment: local;
+  /* A canvas smaller than the pane sits centered (auto margins); a larger one scrolls from its edge. */
+  display: flex;
+  scrollbar-color: var(--line-strong) transparent;
 }
-.bw-graph.is-interactive .bw-graph__pane { overflow: hidden; cursor: grab; }
+.bw-graph.is-interactive .bw-graph__pane { cursor: grab; }
 .bw-graph.is-interactive .bw-graph__pane:active { cursor: grabbing; }
-.bw-graph__canvas { position: relative; transform-origin: 0 0; }
+.bw-graph__canvas { position: relative; flex: none; margin: auto; }
 .bw-graph__edges { position: absolute; top: 0; left: 0; overflow: visible; pointer-events: none; }
 .bw-graph__edge { fill: none; stroke: var(--line-strong); stroke-width: 1.5; opacity: 0.5; }
 .bw-graph__edge.is-pending { stroke-dasharray: 5 5; opacity: 0.38; }

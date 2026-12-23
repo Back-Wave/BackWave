@@ -1,0 +1,50 @@
+{
+  "Scenario": {
+    "Seed": 6316,
+    "Nodes": 2,
+    "PoolSize": 2,
+    "Horizon": "00:04:00",
+    "Runs": [
+      {
+        "Agent": "Loop",
+        "Size": 5
+      },
+      {
+        "Agent": "FanOut",
+        "Size": 2
+      },
+      {
+        "Agent": "CollectWithDeadline",
+        "Size": 2
+      },
+      {
+        "Agent": "CollectWithoutDeadline",
+        "Size": 2
+      }
+    ]
+  },
+  "FaultMap": [
+    {
+      "fault": "control",
+      "At": "00:00:23.1630000",
+      "Run": 1,
+      "Verb": "Quarantine",
+      "EndAfter": "00:01:15.9440000",
+      "Scope": "Attribute",
+      "Target": 0
+    },
+    {
+      "fault": "join-cancel",
+      "At": "00:00:25.8150000",
+      "Run": 1
+    },
+    {
+      "fault": "crash",
+      "Path": "r1/next",
+      "Attempt": 1,
+      "Point": "AfterAppend",
+      "Crash": "Kill",
+      "ResumeAfter": null
+    }
+  ]
+}

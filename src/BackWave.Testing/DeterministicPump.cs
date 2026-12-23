@@ -68,6 +68,8 @@ internal sealed class DeterministicPump(
     // the store persists it only on a Success outcome (a superseded or failed Attempt discards it).
     private readonly Dictionary<(Guid JobId, int Attempt), ReadOnlyMemory<byte>> _bufferedOutput = [];
 
+    public bool HasWorkInFlight => _inFlight.Count > 0;
+
     // Polls for due work at `now` and drains everything that can finish.
     public Task PumpAsync(DateTimeOffset now) => DriveAsync(new NodeEvent.PollDue(now), now);
 
@@ -144,7 +146,7 @@ internal sealed class DeterministicPump(
                 _events.Enqueue(verdict.Failure is { } exception
                     ? StashFailureAndReport(flight.Job, exception, now)
                     : verdict.IsCancelled
-                        ? new NodeEvent.ExecutionCancelled(flight.Job, "operator-cancel", now)
+                        ? new NodeEvent.ExecutionCancelled(flight.Job, NodeEvent.ExecutionCancelled.OperatorCancel, now)
                         : new NodeEvent.ExecutionSucceeded(flight.Job, now));
             }
         }
@@ -246,6 +248,7 @@ internal sealed class DeterministicPump(
                         {
                             JobId = execute.Job.JobId,
                             Attempt = execute.Job.Attempt,
+                            MaxAttempts = execute.MaxAttempts,
                             // The read side of Job Output (ADR 0026): the handler may pull a transitive
                             // ancestor's output, resolved through the Storage Contract above the boundary.
                             DependencyResolver = new StoreDependencyResolver(store),
@@ -257,6 +260,9 @@ internal sealed class DeterministicPump(
                             // The running step's Wire Name so the typed SetOutput accessor can reject a
                             // handler that tries to emit output for a step other than the one it runs.
                             RunningWireName = routed.Registration.WireName,
+                            Store = store,
+                            Clock = _clock,
+                            WorkflowId = execute.Job.WorkflowId,
                         };
                         // Open the process span here, then restore the ambient Activity: the span is held
                         // open past handler return (settled on the outcome report), so it must not leak
@@ -266,6 +272,19 @@ internal sealed class DeterministicPump(
                         var activity = BackWaveDiagnostics.StartProcess(execute.Job, _consumerGroup);
                         Activity.Current = ambient;
                         var execution = RunHandlerAsync(routed.Registration, execute.Job, routed.Payload, context, activity, cancellation.Token);
+                        // One execution per job, as the Worker Group keys them: a claim of a job this node
+                        // still runs means the running Attempt's Lease lapsed and was reclaimed, so the new
+                        // Attempt replaces it and the earlier one runs on untracked and reports nothing. Its
+                        // span stays open until it ends, so what it records still lands on an open span.
+                        if (_inFlight.SingleOrDefault(f => f.Job.JobId == execute.Job.JobId) is { } superseded)
+                        {
+                            Untrack(superseded);
+                            _ = superseded.Execution.ContinueWith(
+                                _ => BackWaveDiagnostics.RecordLeaseLost(superseded.Process),
+                                CancellationToken.None,
+                                TaskContinuationOptions.ExecuteSynchronously,
+                                TaskScheduler.Default);
+                        }
                         _inFlight.Add(new InFlight(execute.Job, execution, cancellation, context, activity));
                         // The execution entered the pool: occupy a worker slot (backwave.worker.slots.active),
                         // released when the flight completes or is abandoned.
@@ -285,14 +304,6 @@ internal sealed class DeterministicPump(
                     _failureDetail.Remove((outcome.JobId, outcome.Attempt), out var rowDetail);
                     _bufferedTags.Remove((outcome.JobId, outcome.Attempt), out var rowTags);
                     var rowHasOutput = _bufferedOutput.Remove((outcome.JobId, outcome.Attempt), out var rowOutput);
-                    // Settle the held-open process span: a Failure lands retry-scheduled or dead-lettered,
-                    // then the span stops. This is the authoritative disposition - the Driver computed the
-                    // next-due time this row carries.
-                    if (_pendingProcessOutcomes.Remove((outcome.JobId, outcome.Attempt), out var span))
-                    {
-                        BackWaveDiagnostics.CompleteProcess(span.Span, outcome.Outcome, span.WireName, span.Queue);
-                        LogSettlement(outcome, span.WireName, span.Queue);
-                    }
                     reports.Add(new OutcomeReport(outcome.JobId, outcome.WorkerId, outcome.Attempt, outcome.Outcome)
                     {
                         FailureDetail = outcome.Outcome is JobOutcome.Failure ? rowDetail : null,
@@ -303,7 +314,49 @@ internal sealed class DeterministicPump(
                         Output = rowHasOutput ? rowOutput : (ReadOnlyMemory<byte>?)null,
                     });
                 }
-                events.Enqueue(new NodeEvent.OutcomeBatchReported(await store.ReportOutcomesAsync(reports, now), now));
+                IReadOnlyList<OutcomeReportResult>? answers = null;
+                try
+                {
+                    var reported = await store.ReportOutcomesAsync(reports, now);
+                    // The Storage Contract is one result per input row, in input order, and the Driver
+                    // pairs the two by position, so a short or long answer halts as the Worker Group does.
+                    if (reported.Count != reports.Count)
+                    {
+                        throw Invariant.Halt(
+                            InvariantTrigger.OutcomeBatchCountMismatch,
+                            $"Outcome batch of {reports.Count} row(s) came back with {reported.Count} result(s).");
+                    }
+                    answers = reported;
+                }
+                finally
+                {
+                    // Settle each held-open process span from the store's answer: a Failure lands
+                    // retry-scheduled or dead-lettered as the Driver computed its next-due time, unless a
+                    // pending cancel ended it Cancelled, then the span stops. A row the store's fence refused
+                    // settles fenced-out. In a finally, so a store fault settles each span from the outcome
+                    // the Core asked for instead of leaving it open.
+                    for (var i = 0; i < batch.Outcomes.Count; i++)
+                    {
+                        var outcome = batch.Outcomes[i];
+                        if (_pendingProcessOutcomes.Remove((outcome.JobId, outcome.Attempt), out var span))
+                        {
+                            if (answers?[i].Result is OutcomeResult.StaleLease)
+                            {
+                                BackWaveDiagnostics.RecordFencedOut(span.Span);
+                                continue;
+                            }
+                            var settled = answers is null
+                                ? outcome
+                                : outcome with
+                                {
+                                    Outcome = LeaseEnd.Applied(outcome.Outcome, outcome.Attempt, answers[i].Result),
+                                };
+                            BackWaveDiagnostics.CompleteProcess(span.Span, settled.Outcome, span.WireName, span.Queue);
+                            LogSettlement(settled, span.WireName, span.Queue);
+                        }
+                    }
+                }
+                events.Enqueue(new NodeEvent.OutcomeBatchReported(answers, now));
                 break;
 
             case Command.Heartbeat heartbeat:
@@ -320,20 +373,23 @@ internal sealed class DeterministicPump(
                 var lost = _inFlight.SingleOrDefault(f => f.Job.JobId == abandon.JobId);
                 if (lost is not null)
                 {
-                    _inFlight.Remove(lost);
-                    // The execution left the pool: release its worker slot (backwave.worker.slots.active).
-                    BackWaveDiagnostics.RecordWorkerSlotReleased(lost.Job);
-                    // The Lease lapsed and was reclaimed: this Attempt reports no outcome, so close its
-                    // process span here with a lease-lost event rather than leaking it open.
+                    Untrack(lost);
                     BackWaveDiagnostics.RecordLeaseLost(lost.Process);
-                    using (BackWaveLog.BeginJobScope(
-                        _log, lost.Job.JobId, lost.Job.WireName, lost.Job.Attempt, lost.Job.Queue))
-                    {
-                        BackWaveLog.LeaseLost(_log);
-                    }
                     await lost.Cancellation.CancelAsync();
                 }
                 break;
+        }
+    }
+
+    // Stops tracking an execution whose Lease lapsed and was reclaimed. The Attempt reports no outcome, so
+    // its worker slot is released here. The caller closes its process span with a lease-lost event.
+    private void Untrack(InFlight lost)
+    {
+        _inFlight.Remove(lost);
+        BackWaveDiagnostics.RecordWorkerSlotReleased(lost.Job);
+        using (BackWaveLog.BeginJobScope(_log, lost.Job.JobId, lost.Job.WireName, lost.Job.Attempt, lost.Job.Queue))
+        {
+            BackWaveLog.LeaseLost(_log);
         }
     }
 

@@ -225,10 +225,11 @@ internal sealed class WorkerGroupService(
     // <summary>
     // The classification boundary (ADR-0007 amendment): a transient store fault retries, an
     // invariant violation (and anything unclassifiable) fail-stops, unless UnclassifiedStoreFaults
-    // lets a store-raised fault degrade instead. Both adapters surface
-    // provider-transient conditions — connection reset, failover, deadlock victim, command
-    // timeout — through <see cref="DbException.IsTransient"/>, so that one flag plus
-    // <see cref="TimeoutException"/> is the whole transient set.
+    // lets a store-raised fault degrade instead. A provider surfaces most transient conditions -
+    // connection reset, failover, command timeout - through <see cref="DbException.IsTransient"/>, so
+    // that flag plus <see cref="TimeoutException"/> is the common set. The store's own
+    // <see cref="IStoreFaultClassifier"/> adds what its provider leaves out, such as a SQL Server
+    // deadlock victim.
     // </summary>
     private bool IsTransientStoreFault(Exception exception) => exception switch
     {
@@ -252,11 +253,24 @@ internal sealed class WorkerGroupService(
     // An exception filter that never matches: it records the fault and lets it unwind untouched, so its
     // type and stack reach the halt site exactly as they would with no filter at all.
     // </summary>
-    private bool NoteStoreFault(Exception fault)
+    private bool NoteStoreFault(Exception fault, CancellationToken cancellationToken)
     {
         _storeFault = fault;
+        _cutStoreFault = cancellationToken.IsCancellationRequested ? fault : null;
         return false;
     }
+
+    // <summary>
+    // The store fault raised after the stop cancelled the call that raised it. A store may report a call cut
+    // short as a provider error, not as an OperationCanceledException, so only the token tells it apart from
+    // a fault. Written and read on the pump loop alone.
+    // </summary>
+    private Exception? _cutStoreFault;
+
+    // The retention sweeps whose last pass faulted. The group stays Degraded while any is here, so a
+    // sweep that faults every pass shows on the health check even though the claims behind it succeed.
+    // Written and read on the pump loop alone.
+    private readonly HashSet<TerminalStateClass> _faultingSweeps = [];
 
     private readonly StoreLane _claim = new();
 
@@ -273,6 +287,7 @@ internal sealed class WorkerGroupService(
             if (ending.FromStore)
             {
                 _storeFault = fault.SourceException;
+                _cutStoreFault = ending.CutShort ? fault.SourceException : null;
             }
             fault.Throw();
         }
@@ -452,9 +467,27 @@ internal sealed class WorkerGroupService(
                         };
                         foreach (var command in commands)
                         {
-                            await ExecuteAsync(command, events.Writer, stoppingToken).ConfigureAwait(false);
+                            try
+                            {
+                                await ExecuteAsync(command, events.Writer, stoppingToken).ConfigureAwait(false);
+                                reached |= command is not (Command.ClaimBatch or Command.ReportOutcomeBatch);
+                                if (command is Command.PurgeTerminal swept)
+                                {
+                                    _faultingSweeps.Remove(swept.StateClass);
+                                }
+                            }
+                            catch (Exception exception) when (
+                                command is Command.PurgeTerminal faulted
+                                && !ReferenceEquals(exception, _cutStoreFault)
+                                && IsTransientStoreFault(exception))
+                            {
+                                // The next maintenance pass sweeps again, so a lost sweep costs neither the
+                                // other sweep nor the claim behind it.
+                                BackWaveLog.StoreFaultTransientRetry(logger, options.Name, exception);
+                                health.ReportDegraded(options.Name, _workerId, exception, _clock.GetUtcNow());
+                                _faultingSweeps.Add(faulted.StateClass);
+                            }
                             issued++;
-                            reached |= command is not (Command.ClaimBatch or Command.ReportOutcomeBatch);
                         }
                     }
                     catch
@@ -462,7 +495,7 @@ internal sealed class WorkerGroupService(
                         ReleaseUnissuedBatches(commands, issued, events.Writer, _clock.GetUtcNow());
                         throw;
                     }
-                    if (reached)
+                    if (reached && _faultingSweeps.Count == 0)
                     {
                         health.ReportRecovered(options.Name, _workerId);
                     }
@@ -474,6 +507,21 @@ internal sealed class WorkerGroupService(
                     // own fault classifier gets a say in whether it is retryable. Rethrown to the single
                     // halt call site in ExecuteAsync, which stops this group exactly as it does today.
                     throw;
+                }
+                catch (Exception exception) when (ReferenceEquals(exception, _cutStoreFault))
+                {
+                    // Ahead of the transient catch, because a store can report the cut call as a cancellation
+                    // that wraps a transient provider fault, such as SQLite's busy wait.
+                    if (exception is not OperationCanceledException
+                        || exception.InnerException is { } and not OperationCanceledException)
+                    {
+                        HostingLog.StopCutStoreCallShort(logger, options.Name, exception);
+                    }
+                    if (exception is OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    throw new OperationCanceledException("The stop cut a store call short.", exception, stoppingToken);
                 }
                 catch (Exception exception) when (IsTransientStoreFault(exception))
                 {
@@ -916,7 +964,7 @@ internal sealed class WorkerGroupService(
                 {
                     reclaimed = await store.ExpireLeasesAsync(now, expire.MaxJobs, expire.Queues, expire.Disposition, stoppingToken).ConfigureAwait(false);
                 }
-                catch (Exception fault) when (NoteStoreFault(fault))
+                catch (Exception fault) when (NoteStoreFault(fault, stoppingToken))
                 {
                     throw;
                 }
@@ -933,7 +981,7 @@ internal sealed class WorkerGroupService(
                     purged = await store.PurgeTerminalAsync(
                         purge.StateClass, purge.TerminalBefore, purge.MaxJobs, stoppingToken).ConfigureAwait(false);
                 }
-                catch (Exception fault) when (NoteStoreFault(fault))
+                catch (Exception fault) when (NoteStoreFault(fault, stoppingToken))
                 {
                     throw;
                 }
@@ -946,7 +994,7 @@ internal sealed class WorkerGroupService(
                 {
                     schedules = await store.ListSchedulesAsync(stoppingToken).ConfigureAwait(false);
                 }
-                catch (Exception fault) when (NoteStoreFault(fault))
+                catch (Exception fault) when (NoteStoreFault(fault, stoppingToken))
                 {
                     throw;
                 }
@@ -962,7 +1010,7 @@ internal sealed class WorkerGroupService(
                 {
                     minted = await store.MintDueAsync(mint.Decisions, stoppingToken).ConfigureAwait(false);
                 }
-                catch (Exception fault) when (NoteStoreFault(fault))
+                catch (Exception fault) when (NoteStoreFault(fault, stoppingToken))
                 {
                     throw;
                 }
@@ -983,7 +1031,7 @@ internal sealed class WorkerGroupService(
                 break;
 
             case Command.ExecuteJob execute:
-                StartExecution(execute.Job, events, stoppingToken);
+                StartExecution(execute.Job, execute.MaxAttempts, events, stoppingToken);
                 break;
 
             case Command.ReportOutcomeBatch batch:
@@ -1000,7 +1048,7 @@ internal sealed class WorkerGroupService(
                     results = await store.HeartbeatAsync(
                         heartbeat.WorkerId, heartbeat.JobIds, heartbeat.LeaseDuration, now, stoppingToken).ConfigureAwait(false);
                 }
-                catch (Exception fault) when (NoteStoreFault(fault))
+                catch (Exception fault) when (NoteStoreFault(fault, stoppingToken))
                 {
                     throw;
                 }
@@ -1144,12 +1192,22 @@ internal sealed class WorkerGroupService(
                 Output = rowHasOutput ? rowOutput : (ReadOnlyMemory<byte>?)null,
             });
         }
-        IReadOnlyList<OutcomeReportResult> batchResults;
-        bool[] fencedByDesign;
+        IReadOnlyList<OutcomeReportResult>? batchResults = null;
+        bool[] fencedByDesign = [];
         try
         {
-            (batchResults, fencedByDesign) =
+            (var results, fencedByDesign) =
                 await ApplyOutcomesAsync(reports, now, cancellationToken).ConfigureAwait(false);
+            // The Storage Contract is one result per input row, in input order, and the Driver pairs
+            // the two by position. A short or long answer means some row's outcome is silently
+            // unreported or misattributed, so stop before the Driver acts on a mispaired result.
+            if (results.Count != reports.Count)
+            {
+                throw Invariant.Halt(
+                    InvariantTrigger.OutcomeBatchCountMismatch,
+                    $"Outcome batch of {reports.Count} row(s) came back with {results.Count} result(s).");
+            }
+            batchResults = results;
         }
         finally
         {
@@ -1160,27 +1218,31 @@ internal sealed class WorkerGroupService(
             // backwave.jobs.dead_lettered increment, and no Dead-Lettered log, so an operator
             // alerting on any of the three is blind to the whole class. A Failure lands
             // retry-scheduled or dead-lettered (the disposition the Driver computed into this row's
-            // next-due time), then it stops.
+            // next-due time), unless the store answered that a pending cancel ended it Cancelled,
+            // then it stops. A row the store's fence refused settles fenced-out: the store did not
+            // take it, so the job's real end is decided elsewhere.
             // In a finally, because a store fault on the apply would otherwise leave every span in
             // the batch open forever - the pump already took them out of _pendingProcessOutcomes.
             for (var i = 0; i < reports.Count; i++)
             {
                 if (pendingSpans[i] is { } settling)
                 {
+                    if (batchResults?[i].Result is OutcomeResult.StaleLease)
+                    {
+                        BackWaveDiagnostics.RecordFencedOut(settling.Span);
+                        continue;
+                    }
+                    var settled = batchResults is null
+                        ? reports[i]
+                        : reports[i] with
+                        {
+                            Outcome = LeaseEnd.Applied(reports[i].Outcome, reports[i].Attempt, batchResults[i].Result),
+                        };
                     BackWaveDiagnostics.CompleteProcess(
-                        settling.Span, reports[i].Outcome, settling.WireName, settling.Queue);
-                    LogSettlement(reports[i], settling.WireName, settling.Queue);
+                        settling.Span, settled.Outcome, settling.WireName, settling.Queue);
+                    LogSettlement(settled, settling.WireName, settling.Queue);
                 }
             }
-        }
-        // The Storage Contract is one result per input row, in input order, and the Driver pairs the
-        // two by position. A short or long answer means some row's outcome is silently unreported or
-        // misattributed, so stop before the Driver acts on a mispaired result.
-        if (batchResults.Count != reports.Count)
-        {
-            throw Invariant.Halt(
-                InvariantTrigger.OutcomeBatchCountMismatch,
-                $"Outcome batch of {reports.Count} row(s) came back with {batchResults.Count} result(s).");
         }
         for (var i = 0; i < batchResults.Count; i++)
         {
@@ -1328,7 +1390,7 @@ internal sealed class WorkerGroupService(
         }
     }
 
-    private void StartExecution(JobRecord job, ChannelWriter<NodeEvent> events, CancellationToken stoppingToken)
+    private void StartExecution(JobRecord job, int maxAttempts, ChannelWriter<NodeEvent> events, CancellationToken stoppingToken)
     {
         switch (registry.Route(job))
         {
@@ -1367,6 +1429,7 @@ internal sealed class WorkerGroupService(
                     {
                         JobId = job.JobId,
                         Attempt = job.Attempt,
+                        MaxAttempts = maxAttempts,
                         // The read side of Job Output (ADR 0026): the handler may pull a transitive
                         // ancestor's output, resolved through the Storage Contract above the boundary.
                         DependencyResolver = new StoreDependencyResolver(store),
@@ -1378,6 +1441,9 @@ internal sealed class WorkerGroupService(
                         // The running step's Wire Name so the typed SetOutput accessor can reject a
                         // handler that tries to emit output for a step other than the one it runs.
                         RunningWireName = routed.Registration.WireName,
+                        Store = store,
+                        Clock = _clock,
+                        WorkflowId = job.WorkflowId,
                     };
                     // Monotonic start for the messaging.process.duration histogram, read off the pump's
                     // injected clock so it measures virtual time under a test clock and system time in
@@ -1446,7 +1512,7 @@ internal sealed class WorkerGroupService(
                                 _failureDetail[(job.JobId, job.Attempt)] = FailureDetail(cancelled);
                             }
                             outcome = operatorCancel
-                                ? new NodeEvent.ExecutionCancelled(job, "operator-cancel", _clock.GetUtcNow())
+                                ? new NodeEvent.ExecutionCancelled(job, NodeEvent.ExecutionCancelled.OperatorCancel, _clock.GetUtcNow())
                                 : shutdown
                                     ? null
                                     : new NodeEvent.ExecutionFailed(job, cancelled.Message, _clock.GetUtcNow());

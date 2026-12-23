@@ -17,6 +17,7 @@ public sealed class SqlServerConformanceTests(ITestOutputHelper output) : Confor
         => ConformanceCapabilities.NextDue
         | ConformanceCapabilities.LeaseRelinquish
         | ConformanceCapabilities.ObserverReportOutcomes
+        | ConformanceCapabilities.JobHistoryBatch
         | ConformanceCapabilities.AtomicBatchOutcomes
         | ConformanceCapabilities.FaultInjection
         | ConformanceCapabilities.ForcedInterleaving
@@ -24,7 +25,14 @@ public sealed class SqlServerConformanceTests(ITestOutputHelper output) : Confor
         | ConformanceCapabilities.ConcurrentTagInsert
         | ConformanceCapabilities.ConcurrentEdgeInsert
         | ConformanceCapabilities.OutOfBandStateWrite
-        | ConformanceCapabilities.PumpStatuses;
+        | ConformanceCapabilities.PumpStatuses
+        | ConformanceCapabilities.StateBlobs
+        | ConformanceCapabilities.RunIndex
+        | ConformanceCapabilities.SignalInbox
+        | ConformanceCapabilities.GovernanceAudit
+        | ConformanceCapabilities.AgentControls
+        | ConformanceCapabilities.Budgets
+        | ConformanceCapabilities.RunContinuation;
 
     protected override async ValueTask<IJobStore> CreateStoreAsync(JobHistoryPolicy historyPolicy)
         => await SqlServerTestDatabase.CreateFreshStoreAsync(historyPolicy);

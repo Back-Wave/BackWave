@@ -139,8 +139,8 @@ public sealed class OracleBatchOutcomeTests
     {
         // One MERGE now writes every outcome kind, so the per-state columns are decided by expressions
         // over the payload rather than by which SQL text the loop chose. due_time must move only for a
-        // retry and cancel_requested must clear only for a cancel; a CASE or COALESCE that spans the
-        // wrong rows is invisible until the wrong job runs early or a cancel flag survives a success.
+        // retry and cancel_requested must clear on every row; a CASE or COALESCE that spans the wrong
+        // rows is invisible until the wrong job runs early or a cancel flag survives a success.
         var store = await OracleTestDatabase.CreateFreshStoreAsync();
         var ids = new List<Guid>();
         for (var i = 0; i < 5; i++)
@@ -153,9 +153,10 @@ public sealed class OracleBatchOutcomeTests
         Assert.Equal(5, claimed.Count);
         var byId = claimed.ToDictionary(job => job.JobId);
 
-        // Every one of them carries a pending cancel request, so "cleared only on a cancelled row" is
-        // a claim four of the five rows can falsify.
-        foreach (var id in ids)
+        // The success, cancel, and unroutable rows carry a pending cancel request, and each must clear
+        // it whatever its outcome. A failure with a cancel pending ends Cancelled, so the two failure rows
+        // carry none and keep their retry and dead-letter columns.
+        foreach (var id in new[] { ids[0], ids[3], ids[4] })
         {
             Assert.Equal(CancelResult.CancellationRequested, await store.CancelJobAsync(id, "op", T0));
         }
@@ -177,33 +178,33 @@ public sealed class OracleBatchOutcomeTests
         Assert.Equal(T0, succeeded.TerminalAt);
         Assert.Null(succeeded.TerminalCause);
         Assert.Equal(T0, succeeded.DueTime); // untouched by a non-retry row
-        Assert.True(succeeded.CancelRequested);
+        Assert.False(succeeded.CancelRequested);
 
         var retrying = (await store.GetJobAsync(ids[1]))!;
         Assert.Equal(JobState.Scheduled, retrying.State);
         Assert.Equal(retryAt, retrying.DueTime);
         Assert.Null(retrying.TerminalAt);
         Assert.Null(retrying.TerminalCause);
-        Assert.True(retrying.CancelRequested);
+        Assert.False(retrying.CancelRequested);
 
         var deadLettered = (await store.GetJobAsync(ids[2]))!;
         Assert.Equal(JobState.DeadLettered, deadLettered.State);
         Assert.Equal(T0, deadLettered.TerminalAt);
         Assert.Equal("ceiling", deadLettered.TerminalCause);
         Assert.Equal(T0, deadLettered.DueTime);
-        Assert.True(deadLettered.CancelRequested);
+        Assert.False(deadLettered.CancelRequested);
 
         var cancelled = (await store.GetJobAsync(ids[3]))!;
         Assert.Equal(JobState.Cancelled, cancelled.State);
         Assert.Equal(T0, cancelled.TerminalAt);
         Assert.Equal("operator", cancelled.TerminalCause);
-        Assert.False(cancelled.CancelRequested); // the one row that clears it
+        Assert.False(cancelled.CancelRequested);
 
         var quarantined = (await store.GetJobAsync(ids[4]))!;
         Assert.Equal(JobState.Quarantined, quarantined.State);
         Assert.Equal(T0, quarantined.TerminalAt);
         Assert.Equal("no handler", quarantined.TerminalCause);
-        Assert.True(quarantined.CancelRequested);
+        Assert.False(quarantined.CancelRequested);
 
         // Every matched row drops its lease, whatever it resolved to.
         foreach (var id in ids)

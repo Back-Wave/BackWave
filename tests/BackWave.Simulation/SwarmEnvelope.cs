@@ -161,6 +161,7 @@ internal static class SwarmEnvelope
             SabotageServedSet = false,
             SabotageInlineUnroutableReport = false,
             SabotageDeferredUnroutableReport = false,
+            SabotageCancelledAnswer = false,
         };
     }
 

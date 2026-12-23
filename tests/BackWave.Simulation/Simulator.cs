@@ -369,6 +369,14 @@ internal sealed record SimulationOptions
     public bool SabotageDoubleClaim { get; init; }
 
     /// <summary>
+    /// Oracle self-test for the outcome answer: models an adapter that applies a pending cancel to a
+    /// reported failure but still answers <see cref="OutcomeResult.Applied"/>, as every store did before
+    /// <see cref="OutcomeResult.Cancelled"/> existed. A live <see cref="InvariantId.OutcomeAnswer"/> oracle
+    /// MUST catch the answer that hides the cancel. Never set in real regimes.
+    /// </summary>
+    public bool SabotageCancelledAnswer { get; init; }
+
+    /// <summary>
     /// Weighted-under-load regime (issue 0075, ADR 0016): force EVERY node's Worker Group to the Weighted
     /// Dispatch Policy instead of leaving the Strict/Weighted choice to the topology coin in
     /// <see cref="MakePolicy"/>. Paired with a finite <see cref="PoolSize"/> (claims go partial) and Driver
@@ -553,6 +561,9 @@ internal sealed record SimulationResult(
 
     /// <summary>Cooperative cancels that completed: ExecutionCancelled → ReportOutcome(Cancelled) applied.</summary>
     public int CooperativeCancels { get; init; }
+
+    /// <summary>Failures the store applied while a cancel was pending, which end the job Cancelled.</summary>
+    public int FailuresEndedByCancel { get; init; }
 
     public int OperatorRequeues { get; init; }
     public int QueuePauses { get; init; }
@@ -762,6 +773,9 @@ internal sealed class Simulator(SimulationOptions options, FaultPlan? faultPlan 
     // a cancel the latch already fired.
     private readonly HashSet<Guid> _cancelTargets = [];
     private readonly HashSet<Guid> _dependencyCancelled = [];
+    // Expiry-Honors-Cancel: jobs the operator asked to cancel while Leased, kept until they end. A
+    // failed attempt can retry with the request still pending, so a job stays here across leases.
+    private readonly HashSet<Guid> _cancelRequested = [];
     // Legal-transition oracle (§3): the last Transition Log entry validated per tracked job. The walk
     // reads a job's history only when its (State, Attempt) changed since the previous step, so each
     // recorded edge is checked once and the walk stays off the hot path. Truncation past
@@ -782,6 +796,7 @@ internal sealed class Simulator(SimulationOptions options, FaultPlan? faultPlan 
     private int _operatorCancels;
     private int _operatorCancelRequests;
     private int _cooperativeCancels;
+    private int _failuresEndedByCancel;
     private int _operatorRequeues;
     private int _queuePauses;
     private int _scheduleTriggers;
@@ -1305,6 +1320,7 @@ internal sealed class Simulator(SimulationOptions options, FaultPlan? faultPlan 
             OperatorCancels = _operatorCancels,
             OperatorCancelRequests = _operatorCancelRequests,
             CooperativeCancels = _cooperativeCancels,
+            FailuresEndedByCancel = _failuresEndedByCancel,
             OperatorRequeues = _operatorRequeues,
             QueuePauses = _queuePauses,
             ScheduleTriggers = _scheduleTriggers,
@@ -1781,9 +1797,49 @@ internal sealed class Simulator(SimulationOptions options, FaultPlan? faultPlan 
                 break;
             case CancelResult.CancellationRequested:
                 _operatorCancelRequests++;
+                _cancelRequested.Add(jobId);
                 RecordCancelTarget(jobId);
                 RecordIssuedAudit(OperatorAction.Cancel, jobId.ToString());
                 break;
+        }
+    }
+
+    /// <summary>
+    /// The Leased jobs with a pending cancel request that <paramref name="reachable"/> selects: the ones
+    /// an expiry sweep or a hand-back may end. Drops jobs that have ended.
+    /// </summary>
+    private List<Guid> LeasesWithACancel(Func<JobRecord, bool> reachable)
+    {
+        var due = new List<Guid>();
+        foreach (var jobId in _cancelRequested.ToList())
+        {
+            var job = Get(_store.GetJobAsync(jobId))!;
+            if (job.State.IsTerminal())
+            {
+                _cancelRequested.Remove(jobId);
+            }
+            else if (job is { State: JobState.Leased, CancelRequested: true } && reachable(job))
+            {
+                due.Add(jobId);
+            }
+        }
+        return due;
+    }
+
+    /// <summary>
+    /// Lease-End-Honors-Cancel: a lease with a pending cancel that ends by <paramref name="how"/> ends
+    /// Cancelled, or stays Leased when the call did not reach the row. A retry would run the job again
+    /// after the cancel.
+    /// </summary>
+    private void CheckLeaseEndHonorsCancel(List<Guid> cancelsDue, string how)
+    {
+        foreach (var jobId in cancelsDue)
+        {
+            var job = Get(_store.GetJobAsync(jobId))!;
+            Invariant(
+                InvariantId.LeaseEndHonorsCancel,
+                job.State is JobState.Leased or JobState.Cancelled,
+                $"job {jobId} had a pending cancel, and {how} moved it to {job.State}");
         }
     }
 
@@ -1978,7 +2034,10 @@ internal sealed class Simulator(SimulationOptions options, FaultPlan? faultPlan 
                     // Migration-Liveness Oracle must then flag the stranded job. Real regimes always sweep.
                     if (!options.SabotageMigrationSweep)
                     {
-                        _leasesExpired += Get(_nodeFaulty[nodeIndex].ExpireLeasesAsync(NodeNow(nodeIndex), expire.MaxJobs, expire.Queues, expire.Disposition));
+                        var sweepNow = NodeNow(nodeIndex);
+                        var cancelsDue = LeasesWithACancel(job => job.LeaseExpiry <= sweepNow && expire.Queues.Contains(job.Queue));
+                        _leasesExpired += Get(_nodeFaulty[nodeIndex].ExpireLeasesAsync(sweepNow, expire.MaxJobs, expire.Queues, expire.Disposition));
+                        CheckLeaseEndHonorsCancel(cancelsDue, "the expiry sweep");
                     }
                     break;
 
@@ -2269,6 +2328,11 @@ internal sealed class Simulator(SimulationOptions options, FaultPlan? faultPlan 
         var results = dropBatchFence
             ? Get(BatchFenceDroppingStore.ReportOutcomesAsync(reports, reportNow))
             : Get(_nodeFaulty[nodeIndex].ReportOutcomesAsync(reports, reportNow));
+        if (options.SabotageCancelledAnswer)
+        {
+            results = [.. results.Select(row =>
+                row.Result is OutcomeResult.Cancelled ? row with { Result = OutcomeResult.Applied } : row)];
+        }
         for (var i = 0; i < batch.Outcomes.Count; i++)
         {
             var row = batch.Outcomes[i];
@@ -2322,11 +2386,12 @@ internal sealed class Simulator(SimulationOptions options, FaultPlan? faultPlan 
         // the same job concurrently never reaches here as a violation — only a store WRITE does
         // (at-least-once execution working as designed). The verdict is captured and asserted in
         // CheckInvariants so the oracle fires there.
-        if ((result == OutcomeResult.Applied) != fenceShouldApply)
+        var applied = result is not OutcomeResult.StaleLease;
+        if (applied != fenceShouldApply)
         {
             _provenanceViolation ??=
                 $"Outcome-Provenance: job {jobId} outcome by {workerId} attempt {attempt} "
-                + $"applied={result == OutcomeResult.Applied} but the live-Lease fence said {fenceShouldApply} "
+                + $"applied={applied} but the live-Lease fence said {fenceShouldApply} "
                 + $"(store holder {pre?.LeaseOwner}, attempt {pre?.Attempt})";
         }
         if (result == OutcomeResult.StaleLease)
@@ -2341,7 +2406,7 @@ internal sealed class Simulator(SimulationOptions options, FaultPlan? faultPlan 
         // charged. An operator Requeue resets the Attempt budget to 0 (§3), recycling Attempt
         // numbers across a NEW lease lifetime; OperatorRequeue forgets the prior tally so the two
         // legitimate releases of recycled Attempt 1 are not conflated into a false double (0130).
-        if (result == OutcomeResult.Applied && pre is { State: JobState.Leased } && _limits.ContainsKey(pre.Queue))
+        if (applied && pre is { State: JobState.Leased } && _limits.ContainsKey(pre.Queue))
         {
             RecordSlotRelease(jobId, pre.Attempt);
         }
@@ -2352,6 +2417,19 @@ internal sealed class Simulator(SimulationOptions options, FaultPlan? faultPlan 
         {
             _cooperativeCancels++;
         }
+        var endedByCancel = applied && outcome is JobOutcome.Failure && pre is { CancelRequested: true };
+        if (endedByCancel)
+        {
+            _failuresEndedByCancel++;
+            CheckLeaseEndHonorsCancel([jobId], "a failed attempt");
+        }
+        // Outcome-Answer: the store answers Cancelled exactly when a pending cancel ended the failure it
+        // applied, so the pump's logs and telemetry report the cancel and not the retry or Dead-Letter.
+        Invariant(
+            InvariantId.OutcomeAnswer,
+            (result == OutcomeResult.Cancelled) == endedByCancel,
+            $"job {jobId} outcome {outcome.GetType().Name} by {workerId} attempt {attempt} answered {result}, "
+                + $"but a pending cancel {(endedByCancel ? "ended" : "did not end")} it");
     }
 
     /// <summary>Drives one node event, absorbing a transient store fault as a retry-next-tick no-op.</summary>
@@ -2679,9 +2757,12 @@ internal sealed class Simulator(SimulationOptions options, FaultPlan? faultPlan 
         {
             try
             {
+                var workerId = $"node-{nodeIndex}";
+                var cancelsDue = LeasesWithACancel(job => job.LeaseOwner == workerId);
                 _leasesRelinquished += Get(_nodeFaulty[nodeIndex].RelinquishLeasesAsync(
-                    $"node-{nodeIndex}", _now, _retryPolicy.ToDisposition()));
+                    workerId, _now, _retryPolicy.ToDisposition()));
                 node.RelinquishLanded = true;
+                CheckLeaseEndHonorsCancel(cancelsDue, "the clean-stop hand-back");
             }
             catch (SimTransientFault)
             {
@@ -3709,6 +3790,9 @@ internal sealed class FaultInjectingStore(IJobStore inner, Func<string, bool> sh
         CancellationToken cancellationToken = default)
         => inner.EnqueueWorkflowAsync(workflow, now, transaction, cancellationToken);
 
+    public ValueTask<bool> MarkWorkflowCancelledAsync(Guid workflowId, DateTimeOffset now, CancellationToken cancellationToken = default)
+        => inner.MarkWorkflowCancelledAsync(workflowId, now, cancellationToken);
+
     public ValueTask<IReadOnlyList<WorkflowSnapshot>> ListWorkflowsAsync(CancellationToken cancellationToken = default)
         => inner.ListWorkflowsAsync(cancellationToken);
 
@@ -3910,6 +3994,9 @@ internal sealed class FenceDroppingStore(IJobStore inner) : IJobStore
         WorkflowDefinition workflow, DateTimeOffset now, System.Data.Common.DbTransaction? transaction = null,
         CancellationToken cancellationToken = default)
         => inner.EnqueueWorkflowAsync(workflow, now, transaction, cancellationToken);
+
+    public ValueTask<bool> MarkWorkflowCancelledAsync(Guid workflowId, DateTimeOffset now, CancellationToken cancellationToken = default)
+        => inner.MarkWorkflowCancelledAsync(workflowId, now, cancellationToken);
 
     public ValueTask<IReadOnlyList<WorkflowSnapshot>> ListWorkflowsAsync(CancellationToken cancellationToken = default)
         => inner.ListWorkflowsAsync(cancellationToken);

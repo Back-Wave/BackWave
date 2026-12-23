@@ -3,6 +3,7 @@ using System.Diagnostics.CodeAnalysis;
 using System.Text;
 using System.Text.Json;
 using BackWave.Dashboard.Components.Pages;
+using BackWave.Jobs;
 using BackWave.Monitor;
 using BackWave.Observers;
 using BackWave.Operations;
@@ -151,8 +152,8 @@ internal static class DashboardRequestHandler
         {
             case ["jobs", var raw, "requeue"] when Guid.TryParse(raw, out var jobId):
                 if (!await GuardAsync(context, options.AuthorizeRequeue).ConfigureAwait(false)) return;
-                await Operator(context).RequeueAsync(jobId, options.ResolveActor(context)).ConfigureAwait(false);
-                SeeOther(context, $"{basePath}/jobs/{jobId}");
+                var requeued = await Operator(context).RequeueAsync(jobId, options.ResolveActor(context)).ConfigureAwait(false);
+                SeeOther(context, requeued == RequeueResult.Refused ? $"{basePath}/jobs/{jobId}?{RequeueRefusedQuery}" : $"{basePath}/jobs/{jobId}");
                 return;
 
             case ["jobs", var raw, "cancel"] when Guid.TryParse(raw, out var jobId):
@@ -334,6 +335,8 @@ internal static class DashboardRequestHandler
             : default;
         return new DashboardActions
         {
+            NotRequeueable = WireNamesWhere(context, r => r.RequeueRefusal is not null),
+            NotCancellable = WireNamesWhere(context, r => r.CancelRefusal is not null),
             CanRequeue = canRequeue,
             CanCancel = canCancel,
             CanPauseQueue = canPauseQueue,
@@ -344,15 +347,24 @@ internal static class DashboardRequestHandler
         };
     }
 
+    private const string RequeueRefusedKey = "requeue-refused";
+    private const string RequeueRefusedQuery = RequeueRefusedKey + "=1";
+
+    private static HashSet<string> WireNamesWhere(HttpContext context, Func<JobRegistration, bool> refuses)
+        => context.RequestServices.GetService<JobRegistry>() is { } registry
+            ? registry.Registrations.Where(refuses).Select(r => r.WireName).ToHashSet(StringComparer.Ordinal)
+            : [];
+
     private static BackWaveOperator Operator(HttpContext context)
         => context.RequestServices.GetRequiredService<BackWaveOperator>();
 
-    private static IAntiforgery Antiforgery(HttpContext context)
+    internal static IAntiforgery Antiforgery(HttpContext context)
         => context.RequestServices.GetService<IAntiforgery>()
            ?? throw new InvalidOperationException(
                "BackWave dashboard Operator Actions require antiforgery services. Call " +
                "services.AddAntiforgery() in the host when you opt into AuthorizeRequeue/" +
-               "AuthorizeCancel/AuthorizePauseQueue/AuthorizeTriggerSchedule.");
+               "AuthorizeCancel/AuthorizePauseQueue/AuthorizeTriggerSchedule, or when a dashboard " +
+               "extension grants a write action of its own.");
 
     private static void SeeOther(HttpContext context, string location)
     {
@@ -720,11 +732,23 @@ internal static class DashboardRequestHandler
         var output = canViewSensitiveData
             ? await monitor.GetJobOutputViewAsync(jobId).ConfigureAwait(false)
             : null;
+        // A refused requeue redirects here with a marker; the reason is the operator's own text for the
+        // job, never anything the query carries.
+        var requeueRefusal = context.Request.Query.ContainsKey(RequeueRefusedKey)
+            ? await Operator(context).RequeueRefusalAsync(job.WireName, job.WorkflowId, context.RequestAborted).ConfigureAwait(false)
+            : null;
+        // A job of a run, or of a type that refuses a cancel, offers no Cancel: the page says why, and a POST is
+        // refused the same way.
+        var cancelRefusal = actions.CanCancel && !DashboardGlossary.IsTerminal(job.State)
+            ? await Operator(context).CancelRefusalAsync(job.WireName, job.WorkflowId, context.RequestAborted).ConfigureAwait(false)
+            : null;
         var html = await DashboardRenderer.RenderDocumentAsync<JobDetail>(context, new Dictionary<string, object?>
         {
             ["BasePath"] = basePath,
             ["Job"] = job,
             ["Actions"] = actions,
+            ["RequeueRefusal"] = requeueRefusal,
+            ["CancelRefusal"] = cancelRefusal,
             ["GatingParents"] = gatingParents,
             ["History"] = history,
             ["HistoryDisabled"] = historyDisabled,

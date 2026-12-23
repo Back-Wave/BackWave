@@ -62,9 +62,11 @@
         : Category.DeadLettered;
 
     // Requeue: a Dead-Lettered/Quarantined job back to Scheduled (Attempt reset). Rendered
-    // only where AuthorizeRequeue passed.
+    // only where AuthorizeRequeue passed, and only for a job whose type takes a requeue.
     private RenderFragment<JobSnapshot>? RequeueAction => Actions.CanRequeue
-        ? job =>@<ActionForm Action="@($"{BasePath}/jobs/{job.JobId}/requeue")" Label="Requeue" Actions="Actions" />
+        ? job => Actions.OffersRequeue(job)
+            ? @<ActionForm Action="@($"{BasePath}/jobs/{job.JobId}/requeue")" Label="Requeue" Actions="Actions" />
+            : @<text>—</text>
         : null;
 
     // A tag pill on a failed job deep-links to the Jobs list filtered to this terminal state AND the

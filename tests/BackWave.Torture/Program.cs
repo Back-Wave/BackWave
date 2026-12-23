@@ -122,8 +122,8 @@ static async Task<int> RunChildVerbAsync(string[] args)
 }
 
 // In-place upgrade harness (issue 0202 / ADR 0038): migrate a populated vN-1 database to current, under
-// a live workload, then audit with the Torture oracles. Postgres + SQL Server only (SQLite has no
-// vN-1 → vN step yet). Exit codes match the torture verb: 0 clean, 1 violations, 2 infra, 3 usage.
+// a live workload, then audit with the Torture oracles. Exit codes match the torture verb: 0 clean,
+// 1 violations, 2 infra, 3 usage.
 static async Task<int> RunUpgradeVerbAsync(string[] args)
 {
     UpgradeAdapter? adapter = null;
@@ -142,6 +142,8 @@ static async Task<int> RunUpgradeVerbAsync(string[] args)
                 {
                     "postgres" or "pg" => UpgradeAdapter.Postgres,
                     "sqlserver" or "mssql" => UpgradeAdapter.SqlServer,
+                    "sqlite" => UpgradeAdapter.Sqlite,
+                    "oracle" or "ora" => UpgradeAdapter.Oracle,
                     var other => Fail<UpgradeAdapter?>($"unknown adapter '{other}'"),
                 };
                 break;
@@ -184,7 +186,7 @@ static async Task<int> RunUpgradeVerbAsync(string[] args)
 static int UpgradeUsage()
 {
     Console.Error.WriteLine("""
-        usage: BackWave.Torture upgrade --adapter <postgres|sqlserver> [options]
+        usage: BackWave.Torture upgrade --adapter <postgres|sqlserver|sqlite|oracle> [options]
 
         options:
           --seed <n|0xHEX>       workload + fixture seed (default: fixed, so runs are reproducible)
@@ -193,7 +195,8 @@ static int UpgradeUsage()
           --only-version <n>     run just this single prior version (default: the whole v1..v(current-1) matrix)
           --sabotage             hand-break the migration (delete a populated job) to prove the harness goes RED
 
-        Postgres/SQL Server need: docker compose up -d postgres sqlserver
+        Postgres/SQL Server need: docker compose up -d postgres sqlserver (SQLite uses a temp file)
+        Oracle needs: docker compose up -d oracle
         Migrates every shipped prior version (v1..v(current-1)) to current, audits with the Torture oracle set.
         """);
     return 3;

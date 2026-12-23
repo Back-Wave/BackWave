@@ -87,7 +87,7 @@ public sealed class SqliteAdapterIntegrationTests
         // Not yet due: waking a pump now would be pointless, so no hint fires (§8).
         await temp.Store.EnqueueAsync(new NewJob(Guid.NewGuid(), "demo", default, "orders", T0.AddHours(1)), T0);
 
-        await Assert.ThrowsAsync<TimeoutException>(async () => await hinted.Task.WaitAsync(TimeSpan.FromMilliseconds(300)));
+        await Assert.ThrowsAsync<TimeoutException>(async () => await hinted.Task.WaitAsync(WakeUpHints.QuietWindow));
     }
 
     [Fact]
@@ -109,24 +109,20 @@ public sealed class SqliteAdapterIntegrationTests
         // The caller owns the commit; ADO.NET exposes no commit callback, so a hint here would race
         // the user's commit and could wake the pump to an invisible row. The adapter stays silent —
         // polling carries the work (ADR 0005). Correctness is unaffected: the job IS committed.
-        await Assert.ThrowsAsync<TimeoutException>(async () => await hinted.Task.WaitAsync(TimeSpan.FromMilliseconds(300)));
+        await Assert.ThrowsAsync<TimeoutException>(async () => await hinted.Task.WaitAsync(WakeUpHints.QuietWindow));
         Assert.Equal(1, (await temp.Store.CountJobsAsync()).Sum(c => c.Count));
     }
 
     [Fact]
     public async Task Hints_can_be_disabled()
     {
-        await using var store = new SqliteJobStore(new SqliteStoreOptions
-        {
-            ConnectionString = $"Data Source={Path.Combine(Path.GetTempPath(), $"backwave_sqlite_{Guid.NewGuid():N}.db")}",
-            AutoMigrate = true,
-            EnableInProcessHints = false,
-        });
+        await using var temp = TempSqliteStore.Create(enableInProcessHints: false);
+        var store = temp.Store;
         var hinted = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         await using var subscription = await store.SubscribeAsync(queue => hinted.TrySetResult(queue));
 
         await store.EnqueueAsync(new NewJob(Guid.NewGuid(), "demo", default, "orders", T0), T0);
 
-        await Assert.ThrowsAsync<TimeoutException>(async () => await hinted.Task.WaitAsync(TimeSpan.FromMilliseconds(300)));
+        await Assert.ThrowsAsync<TimeoutException>(async () => await hinted.Task.WaitAsync(WakeUpHints.QuietWindow));
     }
 }

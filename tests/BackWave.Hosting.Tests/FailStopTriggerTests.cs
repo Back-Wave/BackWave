@@ -561,6 +561,223 @@ public class FailStopTriggerTests
         Assert.DoesNotContain(logs.Entries, e => e.EventId == 2005);
     }
 
+    public static TheoryData<string, UnclassifiedStoreFaultAction> CutShortStoreCalls() => new()
+    {
+        { "purge terminal", UnclassifiedStoreFaultAction.Halt },
+        { "purge terminal", UnclassifiedStoreFaultAction.Degrade },
+        { "expire leases", UnclassifiedStoreFaultAction.Halt },
+        { "expire leases", UnclassifiedStoreFaultAction.Degrade },
+        { "heartbeat", UnclassifiedStoreFaultAction.Halt },
+        { "heartbeat", UnclassifiedStoreFaultAction.Degrade },
+    };
+
+    [Theory]
+    [MemberData(nameof(CutShortStoreCalls))]
+    public async Task AStopThatCutsAStoreCallShort_IsACleanStop_EvenWhenTheStoreThrowsAProviderFault(
+        string operation, UnclassifiedStoreFaultAction unclassified)
+    {
+        var store = new FaultableStore(new InMemoryJobStore()) { ParkedOperation = operation };
+        var logs = new CapturingLoggerProvider();
+        using var halted = new HaltedPumpRecorder("workers");
+        var group = Group("workers") with
+        {
+            UnclassifiedStoreFaults = unclassified,
+            HeartbeatInterval = TimeSpan.FromMilliseconds(50),
+        };
+
+        await using var app = BuildHost(store, logs, group);
+        await app.StartAsync();
+        await app.Services.GetRequiredService<BackWaveClient>()
+            .EnqueueAsync(new ParkedJob("parked"), dueTime: DateTimeOffset.UtcNow);
+        await store.ParkedCallEntered.WaitAsync(TestTimeout);
+        await app.StopAsync();
+
+        AssertStoppedCleanly(app, logs, halted, store);
+    }
+
+    [Theory]
+    [InlineData("purge terminal")]
+    [InlineData("expire leases")]
+    [InlineData("heartbeat")]
+    public async Task AStopThatCutsAStoreCallShort_IsACleanStop_EvenWhenTheStoreReportsATransientFault(string operation)
+    {
+        var store = new FaultableStore(new InMemoryJobStore())
+        {
+            ParkedOperation = operation,
+            ParkedCallFault = _ => new TransientStoreException(),
+        };
+        var logs = new CapturingLoggerProvider();
+        using var halted = new HaltedPumpRecorder("workers");
+        var group = Group("workers") with { HeartbeatInterval = TimeSpan.FromMilliseconds(50) };
+
+        await using var app = BuildHost(store, logs, group);
+        await app.StartAsync();
+        await app.Services.GetRequiredService<BackWaveClient>()
+            .EnqueueAsync(new ParkedJob("parked"), dueTime: DateTimeOffset.UtcNow);
+        await store.ParkedCallEntered.WaitAsync(TestTimeout);
+        await app.StopAsync();
+
+        AssertStoppedCleanly(app, logs, halted, store);
+        Assert.Empty(app.Services.GetRequiredService<BackWaveHealth>().DegradedGroups);
+    }
+
+    [Theory]
+    [InlineData(UnclassifiedStoreFaultAction.Halt)]
+    [InlineData(UnclassifiedStoreFaultAction.Degrade)]
+    public async Task AStopThatCutsAClaimShort_WhileThePumpIsBusy_IsACleanStop(UnclassifiedStoreFaultAction unclassified)
+    {
+        var store = new FaultableStore(new InMemoryJobStore()) { ParkedOperation = "claim" };
+        var logs = new CapturingLoggerProvider();
+        using var halted = new HaltedPumpRecorder("workers");
+        var group = Group("workers") with { UnclassifiedStoreFaults = unclassified, MaintenanceInterval = TimeSpan.Zero };
+
+        await using var app = BuildHost(store, logs, group);
+        await app.StartAsync();
+        await store.ParkedCallEntered.WaitAsync(TestTimeout);
+
+        // Keep the pump inside a later poll's maintenance, so the claim's answer queues behind that step and
+        // the pump steps it after the stop instead of leaving on an empty queue.
+        store.HoldScheduleLists = true;
+        await store.HeldScheduleListEntered.WaitAsync(TestTimeout);
+        var stopping = app.StopAsync();
+        await store.ParkedCallFaulted.WaitAsync(TestTimeout);
+        await Task.Delay(100);
+        store.ReleaseScheduleLists();
+        await stopping.WaitAsync(TestTimeout);
+
+        AssertStoppedCleanly(app, logs, halted, store);
+    }
+
+    [Theory]
+    [InlineData("purge terminal")]
+    [InlineData("expire leases")]
+    [InlineData("heartbeat")]
+    public async Task AStopThatCutsAStoreCallShort_IsACleanStop_EvenWhenTheCancellationWrapsATransientFault(
+        string operation)
+    {
+        var store = new FaultableStore(new InMemoryJobStore())
+        {
+            ParkedOperation = operation,
+            ParkedCallFault = CancellationOverTransient,
+        };
+        var logs = new CapturingLoggerProvider();
+        using var halted = new HaltedPumpRecorder("workers");
+        var group = Group("workers") with { HeartbeatInterval = TimeSpan.FromMilliseconds(50) };
+
+        await using var app = BuildHost(store, logs, group);
+        await app.StartAsync();
+        await app.Services.GetRequiredService<BackWaveClient>()
+            .EnqueueAsync(new ParkedJob("parked"), dueTime: DateTimeOffset.UtcNow);
+        await store.ParkedCallEntered.WaitAsync(TestTimeout);
+        await app.StopAsync();
+
+        AssertStoppedCleanly(app, logs, halted, store);
+        Assert.Empty(app.Services.GetRequiredService<BackWaveHealth>().DegradedGroups);
+        var cut = Assert.Single(logs.Entries, e => e.EventId == 2007);
+        Assert.Equal(LogLevel.Debug, cut.Level);
+        Assert.IsType<TransientStoreException>(cut.Exception?.InnerException);
+    }
+
+    [Fact]
+    public async Task AStopThatCutsAClaimShort_WhileThePumpIsBusy_IsACleanStop_EvenWhenTheCancellationWrapsATransientFault()
+    {
+        var store = new FaultableStore(new InMemoryJobStore())
+        {
+            ParkedOperation = "claim",
+            ParkedCallFault = CancellationOverTransient,
+        };
+        var logs = new CapturingLoggerProvider();
+        using var halted = new HaltedPumpRecorder("workers");
+        var group = Group("workers") with { MaintenanceInterval = TimeSpan.Zero };
+
+        await using var app = BuildHost(store, logs, group);
+        await app.StartAsync();
+        await store.ParkedCallEntered.WaitAsync(TestTimeout);
+
+        store.HoldScheduleLists = true;
+        await store.HeldScheduleListEntered.WaitAsync(TestTimeout);
+        var stopping = app.StopAsync();
+        await store.ParkedCallFaulted.WaitAsync(TestTimeout);
+        await Task.Delay(100);
+        store.ReleaseScheduleLists();
+        await stopping.WaitAsync(TestTimeout);
+
+        AssertStoppedCleanly(app, logs, halted, store);
+        Assert.Empty(app.Services.GetRequiredService<BackWaveHealth>().DegradedGroups);
+    }
+
+    [Fact]
+    public async Task AStopThatCutsAStoreCallShort_LogsTheProviderFault_AtDebug()
+    {
+        var store = new FaultableStore(new InMemoryJobStore()) { ParkedOperation = "purge terminal" };
+        var logs = new CapturingLoggerProvider();
+
+        await using var app = BuildHost(store, logs, Group("workers"));
+        await app.StartAsync();
+        await store.ParkedCallEntered.WaitAsync(TestTimeout);
+        await app.StopAsync();
+
+        var cut = Assert.Single(logs.Entries, e => e.Exception is CancelledCommandException);
+        Assert.Equal(LogLevel.Debug, cut.Level);
+        Assert.Contains("workers", cut.Message);
+    }
+
+    [Theory]
+    [InlineData("purge terminal")]
+    [InlineData("expire leases")]
+    [InlineData("heartbeat")]
+    [InlineData("claim")]
+    public async Task AProviderFaultRaisedBeforeAnyStop_StillFailStops_AndTheStopAfterItHandsNothingBack(string operation)
+    {
+        var store = new FaultableStore(new InMemoryJobStore()) { UnclassifiedFaultsAreProviderFaults = true };
+        if (operation == "heartbeat")
+        {
+            store.UnclassifiedHeartbeatFaults = 1;
+        }
+        else if (operation == "claim")
+        {
+            store.UnclassifiedClaimFaults = 1;
+        }
+        else
+        {
+            store.UnclassifiedMaintenanceOperation = operation;
+            store.UnclassifiedMaintenanceFaults = 1;
+        }
+        var logs = new CapturingLoggerProvider();
+        var gate = new ExecutionGate();
+
+        await using var app = BuildHost(
+            store, logs, Group("workers") with { HeartbeatInterval = TimeSpan.FromMilliseconds(50) }, gate);
+        await app.StartAsync();
+        await app.Services.GetRequiredService<BackWaveClient>()
+            .EnqueueAsync(new ParkedJob("parked"), dueTime: DateTimeOffset.UtcNow);
+        var health = app.Services.GetRequiredService<BackWaveHealth>();
+        await WaitForAsync(
+            () => ValueTask.FromResult(health.HaltedGroups.ContainsKey("workers")),
+            $"the Worker Group to fail-stop on the {operation} fault");
+        await app.StopAsync();
+
+        var critical = Assert.Single(logs.Entries, e => e.Level == LogLevel.Critical);
+        Assert.Equal(2001, critical.EventId);
+        Assert.IsType<TerminalStoreException>(critical.Exception);
+        Assert.True(health.HaltedGroups.ContainsKey("workers"));
+        Assert.Equal(0, store.RelinquishCalls);
+        gate.Released.TrySetResult();
+    }
+
+    // What the SQLite adapter throws for a busy wait the stop cuts short.
+    private static Exception CancellationOverTransient(CancellationToken cancellationToken)
+        => new OperationCanceledException("cut short", new TransientStoreException(), cancellationToken);
+
+    private static void AssertStoppedCleanly(
+        WebApplication app, CapturingLoggerProvider logs, HaltedPumpRecorder halted, FaultableStore store)
+    {
+        Assert.Empty(app.Services.GetRequiredService<BackWaveHealth>().HaltedGroups);
+        Assert.Empty(halted.Measurements);
+        Assert.DoesNotContain(logs.Entries, e => e.Level >= LogLevel.Warning);
+        Assert.Equal(1, store.RelinquishCalls);
+    }
+
     [Fact]
     public async Task NamedInvariantThrownByTheStore_UnderDegrade_StillFailStops()
     {

@@ -1,4 +1,5 @@
 using System.Data.Common;
+using System.Diagnostics;
 using BackWave.Diagnostics;
 
 namespace BackWave.Storage.InMemory;
@@ -12,9 +13,9 @@ namespace BackWave.Storage.InMemory;
 /// </summary>
 /// <param name="bounds">The size and batch limits to enforce; the default bounds when null.</param>
 /// <param name="historyPolicy">How much of each job's transition log to record; the full log by default.</param>
-public sealed class InMemoryJobStore(
+public sealed partial class InMemoryJobStore(
     StoreBounds? bounds = null, JobHistoryPolicy historyPolicy = JobHistoryPolicy.TransitionsAndFailureDetail)
-    : IJobStore
+    : IJobStore, IStateBlobStore, IRunIndexStore
 {
     private readonly StoreBounds _bounds = bounds ?? StoreBounds.Default;
 
@@ -39,6 +40,16 @@ public sealed class InMemoryJobStore(
     // scanning _jobs for the WorkflowId scalar, so there is no separate membership index to keep.
     private readonly Dictionary<Guid, WorkflowRecord> _workflows = [];
     private readonly Dictionary<Guid, List<WorkflowEdge>> _workflowEdges = [];
+    private readonly HashSet<Guid> _cancelledWorkflows = [];
+
+    // Insert-only state blobs per workflow, keyed by the hex of the 32-byte address. Removed only with
+    // their workflow.
+    private readonly Dictionary<Guid, Dictionary<string, byte[]>> _stateBlobs = [];
+
+    // The run index: workflow ids per (key, value) in Guid.CompareTo order, this store's page order, and
+    // each workflow's rows so they are removed with it.
+    private readonly Dictionary<(string Key, string Value), SortedSet<Guid>> _runIndex = [];
+    private readonly Dictionary<Guid, HashSet<RunAttribute>> _runAttributes = [];
     private readonly Dictionary<string, int?> _queueLimits = new(StringComparer.Ordinal);
     private readonly HashSet<string> _pausedQueues = new(StringComparer.Ordinal);
     private readonly List<OperatorAuditRecord> _audit = [];
@@ -140,7 +151,17 @@ public sealed class InMemoryJobStore(
         IReadOnlyList<(NewJob Job, DateTimeOffset Now)> pending,
         IReadOnlyList<(WorkflowDefinition Def, DateTimeOffset Now)> pendingWorkflows,
         IReadOnlyList<PendingReschedule> pendingReschedules,
-        IEnumerable<NewJob> pendingJobs)
+        IEnumerable<NewJob> pendingJobs,
+        IReadOnlyList<PendingStateBlob> pendingStateBlobs,
+        IReadOnlyList<PendingRunIndex> pendingRunIndexes,
+        IReadOnlyList<PendingSignal> pendingSignals,
+        IReadOnlyList<PendingControl> pendingControls,
+        IReadOnlyList<PendingHold> pendingHolds,
+        IReadOnlyList<PendingDenial> pendingDenials,
+        IReadOnlyList<PendingExpiry> pendingExpiries,
+        IReadOnlyList<PendingGovernance> pendingGovernance,
+        IReadOnlyList<PendingBudget> pendingBudgets,
+        IReadOnlyList<PendingContinuation> pendingContinuations)
     {
         lock (_gate)
         {
@@ -175,18 +196,16 @@ public sealed class InMemoryJobStore(
                 var def = pendingWorkflows[i].Def;
                 // Existing members of an append target: committed members plus any added by a
                 // preceding pending workflow with the same id (create-then-append within one txn).
-                var existingMembers = def.IsAppend
-                    ? (HashSet<Guid>)
-                        [.. MembersOfLocked(def.WorkflowId),
-                         .. pendingWorkflows.Take(i).Where(w => w.Def.WorkflowId == def.WorkflowId)
-                            .SelectMany(w => w.Def.Members.Select(m => m.JobId))]
-                    : EmptyGuidSet;
+                var pendingMembers = pendingWorkflows.Take(i).Where(w => w.Def.WorkflowId == def.WorkflowId)
+                    .SelectMany(w => w.Def.Members.Select(m => m.JobId))
+                    .ToHashSet();
                 var result = ValidateWorkflowLocked(
                     def,
                     jobExists: id => _jobs.ContainsKey(id) || plainJobIds.Contains(id) || precedingMemberIds.Contains(id),
                     workflowExists: id => _workflows.ContainsKey(id)
                         || pendingWorkflows.Take(i).Any(w => w.Def.WorkflowId == id),
-                    existingMembers: existingMembers);
+                    isExistingMember: id => def.IsAppend
+                        && (IsMemberLocked(id, def.WorkflowId) || pendingMembers.Contains(id)));
                 if (result != WorkflowEnqueueResult.Ok)
                 {
                     throw new InvalidOperationException(
@@ -225,6 +244,48 @@ public sealed class InMemoryJobStore(
                 }
             }
 
+            foreach (var blob in pendingStateBlobs)
+            {
+                if (!_workflows.ContainsKey(blob.WorkflowId)
+                    && !pendingWorkflows.Any(w => !w.Def.IsAppend && w.Def.WorkflowId == blob.WorkflowId))
+                {
+                    throw new InvalidOperationException(
+                        $"Transactional state blob commit failed for workflow {blob.WorkflowId}: it no longer exists.");
+                }
+            }
+
+            for (var i = 0; i < pendingSignals.Count; i++)
+            {
+                ValidatePendingSignalLocked(pendingSignals[i], [.. pendingSignals.Take(i)]);
+            }
+
+            ValidatePendingControlsLocked(pendingControls);
+
+            foreach (var hold in pendingHolds)
+            {
+                ValidatePendingHoldLocked(hold);
+            }
+
+            foreach (var denial in pendingDenials)
+            {
+                ValidatePendingDenialLocked(denial);
+            }
+
+            foreach (var expiry in pendingExpiries)
+            {
+                ValidatePendingExpiryLocked(expiry);
+            }
+
+            ValidatePendingGovernanceLocked(pendingGovernance);
+
+            ValidatePendingBudgetsLocked(
+                pendingBudgets, id => _workflows.ContainsKey(id) || pendingWorkflows.Any(w => !w.Def.IsAppend && w.Def.WorkflowId == id));
+
+            foreach (var continuation in pendingContinuations)
+            {
+                ValidatePendingContinuationLocked(continuation);
+            }
+
             // Apply Workflows first so a plain pending job may legitimately depend on a member.
             foreach (var (def, now) in pendingWorkflows)
             {
@@ -239,6 +300,54 @@ public sealed class InMemoryJobStore(
                     throw new InvalidOperationException(
                         $"Transactional Enqueue commit failed for job {job.JobId}: {applied}.");
                 }
+            }
+
+            foreach (var blob in pendingStateBlobs)
+            {
+                PutStateBlobLocked(blob.WorkflowId, blob.Address, blob.Content);
+            }
+
+            // A pending run's workflow was created in the same transaction and validated above.
+            foreach (var run in pendingRunIndexes)
+            {
+                IndexRunLocked(run.WorkflowId, run.Attributes);
+            }
+
+            foreach (var signal in pendingSignals)
+            {
+                ApplyPendingSignalLocked(signal);
+            }
+
+            foreach (var control in pendingControls)
+            {
+                ApplyPendingControlLocked(control);
+            }
+
+            foreach (var hold in pendingHolds)
+            {
+                ApplyPendingHoldLocked(hold);
+            }
+
+            foreach (var denial in pendingDenials)
+            {
+                ApplyPendingDenialLocked(denial);
+            }
+
+            foreach (var expiry in pendingExpiries)
+            {
+                ApplyPendingExpiryLocked(expiry);
+            }
+
+            ApplyPendingBudgetsLocked(pendingBudgets);
+
+            foreach (var continuation in pendingContinuations)
+            {
+                ApplyContinueLocked(continuation.Continuation, continuation.Now);
+            }
+
+            foreach (var governance in pendingGovernance)
+            {
+                ApplyPendingGovernanceLocked(governance);
             }
 
             // Reschedules go last, so one may move a job enqueued earlier in the same transaction.
@@ -399,6 +508,206 @@ public sealed class InMemoryJobStore(
         return state;
     }
 
+    // ── State blobs ──────────────────────────────────────────────────────────────
+
+    /// <inheritdoc/>
+    public ValueTask<StateBlobPutResult> PutStateBlobAsync(
+        Guid workflowId, ReadOnlyMemory<byte> address, ReadOnlyMemory<byte> content,
+        DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+    {
+        StateBlobAddress.Validate(address);
+        if (content.Length > _bounds.MaxStateBlobBytes)
+        {
+            throw new StateBlobTooLargeException(workflowId, content.Length, _bounds.MaxStateBlobBytes);
+        }
+        var key = Convert.ToHexString(address.Span);
+
+        if (transaction is not null)
+        {
+            if (transaction is not InMemoryTransaction memoryTransaction || memoryTransaction.Store != this)
+            {
+                throw new ArgumentException(
+                    "The In-Memory Store only enlists in transactions created by its own BeginTransaction().",
+                    nameof(transaction));
+            }
+
+            lock (_gate)
+            {
+                if (!_workflows.ContainsKey(workflowId) && !memoryTransaction.HasPendingWorkflow(workflowId))
+                {
+                    return ValueTask.FromResult(StateBlobPutResult.WorkflowNotFound);
+                }
+                if (HasStateBlobLocked(workflowId, key) || memoryTransaction.HasPendingStateBlob(workflowId, key))
+                {
+                    return ValueTask.FromResult(StateBlobPutResult.AlreadyPresent);
+                }
+                memoryTransaction.AddPendingStateBlob(new PendingStateBlob(workflowId, key, content.ToArray()));
+                return ValueTask.FromResult(StateBlobPutResult.Stored);
+            }
+        }
+
+        lock (_gate)
+        {
+            if (!_workflows.ContainsKey(workflowId))
+            {
+                return ValueTask.FromResult(StateBlobPutResult.WorkflowNotFound);
+            }
+            return ValueTask.FromResult(PutStateBlobLocked(workflowId, key, content.ToArray()));
+        }
+    }
+
+    /// <inheritdoc/>
+    public ValueTask<ReadOnlyMemory<byte>?> GetStateBlobAsync(
+        Guid workflowId, ReadOnlyMemory<byte> address, CancellationToken cancellationToken = default)
+    {
+        StateBlobAddress.Validate(address);
+        lock (_gate)
+        {
+            return ValueTask.FromResult(
+                _stateBlobs.TryGetValue(workflowId, out var blobs)
+                && blobs.TryGetValue(Convert.ToHexString(address.Span), out var content)
+                    ? (ReadOnlyMemory<byte>?)content.ToArray()
+                    : null);
+        }
+    }
+
+    private bool HasStateBlobLocked(Guid workflowId, string address)
+        => _stateBlobs.TryGetValue(workflowId, out var blobs) && blobs.ContainsKey(address);
+
+    private StateBlobPutResult PutStateBlobLocked(Guid workflowId, string address, byte[] content)
+    {
+        if (!_stateBlobs.TryGetValue(workflowId, out var blobs))
+        {
+            blobs = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+            _stateBlobs[workflowId] = blobs;
+        }
+        return blobs.TryAdd(address, content) ? StateBlobPutResult.Stored : StateBlobPutResult.AlreadyPresent;
+    }
+
+    // ── Run index ────────────────────────────────────────────────────────────────
+
+    /// <inheritdoc/>
+    public ValueTask<WorkflowEnqueueResult> StartRunAsync(
+        WorkflowDefinition workflow, DateTimeOffset now, ReadOnlyMemory<byte> stateAddress, ReadOnlyMemory<byte> state,
+        IReadOnlyCollection<RunAttribute> attributes, IReadOnlyCollection<NewBudget>? budgets = null, DbTransaction? transaction = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(workflow);
+        ArgumentNullException.ThrowIfNull(attributes);
+        RunAttribute[] rows = [.. attributes];
+        if (workflow.IsAppend)
+        {
+            throw new ArgumentException("A run starts a new workflow, so its definition cannot be an append.", nameof(workflow));
+        }
+        StateBlobAddress.Validate(stateAddress);
+        if (state.Length > _bounds.MaxStateBlobBytes)
+        {
+            throw new StateBlobTooLargeException(workflow.WorkflowId, state.Length, _bounds.MaxStateBlobBytes);
+        }
+        if (rows.Any(a => a is null))
+        {
+            throw new ArgumentException("A run's attributes hold a null.", nameof(attributes));
+        }
+        var owned = NewBudget.RunBudgets(workflow.WorkflowId, budgets);
+        workflow = workflow.WithDistinctParents();
+        var address = Convert.ToHexString(stateAddress.Span);
+
+        if (transaction is not null)
+        {
+            if (transaction is not InMemoryTransaction memoryTransaction || memoryTransaction.Store != this)
+            {
+                throw new ArgumentException(
+                    "The In-Memory Store only enlists in transactions created by its own BeginTransaction().",
+                    nameof(transaction));
+            }
+
+            lock (_gate)
+            {
+                var result = ValidateWorkflowLocked(
+                    workflow,
+                    jobExists: id => _jobs.ContainsKey(id) || memoryTransaction.HasPending(id),
+                    workflowExists: id => _workflows.ContainsKey(id) || memoryTransaction.HasPendingWorkflow(id),
+                    isExistingMember: static _ => false);
+                if (result == WorkflowEnqueueResult.Ok)
+                {
+                    memoryTransaction.AddPendingWorkflow(workflow, now);
+                    memoryTransaction.AddPendingStateBlob(new PendingStateBlob(workflow.WorkflowId, address, state.ToArray()));
+                    memoryTransaction.AddPendingRunIndex(new PendingRunIndex(workflow.WorkflowId, rows));
+                    foreach (var budget in owned)
+                    {
+                        memoryTransaction.AddPendingBudget(new PendingBudget.Set(budget, BudgetSetResult.Created));
+                    }
+                }
+                return ValueTask.FromResult(result);
+            }
+        }
+
+        lock (_gate)
+        {
+            var result = ValidateWorkflowLocked(
+                workflow, jobExists: _jobs.ContainsKey, workflowExists: _workflows.ContainsKey, isExistingMember: static _ => false);
+            if (result != WorkflowEnqueueResult.Ok)
+            {
+                return ValueTask.FromResult(result);
+            }
+            ApplyWorkflowLocked(workflow, now);
+            PutStateBlobLocked(workflow.WorkflowId, address, state.ToArray());
+            IndexRunLocked(workflow.WorkflowId, rows);
+            CreateRunBudgetsLocked(owned);
+            return ValueTask.FromResult(WorkflowEnqueueResult.Ok);
+        }
+    }
+
+    private void IndexRunLocked(Guid workflowId, RunAttribute[] rows)
+    {
+        _runAttributes[workflowId] = [.. rows];
+        foreach (var row in rows)
+        {
+            if (!_runIndex.TryGetValue((row.Key, row.Value), out var runs))
+            {
+                runs = [];
+                _runIndex[(row.Key, row.Value)] = runs;
+            }
+            runs.Add(workflowId);
+        }
+    }
+
+    /// <inheritdoc/>
+    public ValueTask<IReadOnlyList<Guid>> FindRunsAsync(
+        string key, string value, Guid? after, int limit, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(key);
+        ArgumentNullException.ThrowIfNull(value);
+        ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
+        limit = Math.Min(limit, _bounds.MaxMonitorPageSize);
+        lock (_gate)
+        {
+            if (!_runIndex.TryGetValue((key, value), out var runs) || (after is { } last && last.CompareTo(runs.Max) >= 0))
+            {
+                return ValueTask.FromResult<IReadOnlyList<Guid>>([]);
+            }
+            var tail = after is { } from ? runs.GetViewBetween(from, runs.Max).Where(id => id != from) : runs;
+            return ValueTask.FromResult<IReadOnlyList<Guid>>([.. tail.Take(limit)]);
+        }
+    }
+
+    private void RemoveRunIndexLocked(Guid workflowId)
+    {
+        if (!_runAttributes.Remove(workflowId, out var attributes))
+        {
+            return;
+        }
+        foreach (var attribute in attributes)
+        {
+            var runs = _runIndex[(attribute.Key, attribute.Value)];
+            runs.Remove(workflowId);
+            if (runs.Count == 0)
+            {
+                _runIndex.Remove((attribute.Key, attribute.Value));
+            }
+        }
+    }
+
     // ── Workflows (ADR 0023) ─────────────────────────────────────────────────────
 
     /// <inheritdoc/>
@@ -426,7 +735,7 @@ public sealed class InMemoryJobStore(
                     workflow,
                     jobExists: id => _jobs.ContainsKey(id) || memoryTransaction.HasPending(id),
                     workflowExists: id => _workflows.ContainsKey(id) || memoryTransaction.HasPendingWorkflow(id),
-                    existingMembers: workflow.IsAppend ? MembersOfLocked(workflow.WorkflowId) : EmptyGuidSet);
+                    isExistingMember: id => workflow.IsAppend && IsMemberLocked(id, workflow.WorkflowId));
                 if (result == WorkflowEnqueueResult.Ok)
                 {
                     memoryTransaction.AddPendingWorkflow(workflow, now);
@@ -439,7 +748,7 @@ public sealed class InMemoryJobStore(
         {
             var result = ValidateWorkflowLocked(
                 workflow, jobExists: _jobs.ContainsKey, workflowExists: _workflows.ContainsKey,
-                existingMembers: workflow.IsAppend ? MembersOfLocked(workflow.WorkflowId) : EmptyGuidSet);
+                isExistingMember: id => workflow.IsAppend && IsMemberLocked(id, workflow.WorkflowId));
             if (result == WorkflowEnqueueResult.Ok)
             {
                 ApplyWorkflowLocked(workflow, now);
@@ -448,11 +757,24 @@ public sealed class InMemoryJobStore(
         }
     }
 
-    private static readonly HashSet<Guid> EmptyGuidSet = [];
+    /// <inheritdoc/>
+    public ValueTask<bool> MarkWorkflowCancelledAsync(
+        Guid workflowId, DateTimeOffset now, CancellationToken cancellationToken = default)
+    {
+        lock (_gate)
+        {
+            if (!_workflows.ContainsKey(workflowId))
+            {
+                return ValueTask.FromResult(false);
+            }
+            _cancelledWorkflows.Add(workflowId);
+            return ValueTask.FromResult(true);
+        }
+    }
 
-    /// <summary>The id set of the jobs currently carrying <paramref name="workflowId"/> (caller holds the gate).</summary>
-    private HashSet<Guid> MembersOfLocked(Guid workflowId)
-        => [.. _jobs.Values.Where(j => j.WorkflowId == workflowId).Select(j => j.JobId)];
+    /// <summary>Whether job <paramref name="jobId"/> is a member of <paramref name="workflowId"/> (caller holds the gate).</summary>
+    private bool IsMemberLocked(Guid jobId, Guid workflowId)
+        => _jobs.TryGetValue(jobId, out var job) && job.WorkflowId == workflowId;
 
     /// <summary>
     /// The admission rules for a whole workflow, shared by the direct and buffered
@@ -463,7 +785,7 @@ public sealed class InMemoryJobStore(
     /// </summary>
     private WorkflowEnqueueResult ValidateWorkflowLocked(
         WorkflowDefinition workflow, Func<Guid, bool> jobExists, Func<Guid, bool> workflowExists,
-        IReadOnlySet<Guid> existingMembers)
+        Func<Guid, bool> isExistingMember)
     {
         if (workflow.Members.Count == 0)
         {
@@ -475,6 +797,10 @@ public sealed class InMemoryJobStore(
             {
                 return WorkflowEnqueueResult.WorkflowNotFound; // nothing to append to
             }
+            if (_cancelledWorkflows.Contains(workflow.WorkflowId))
+            {
+                return WorkflowEnqueueResult.WorkflowCancelled;
+            }
         }
         else if (workflowExists(workflow.WorkflowId))
         {
@@ -483,7 +809,7 @@ public sealed class InMemoryJobStore(
 
         // Containment (ADR 0023): a member's gating parent must be a member of THIS Workflow. On the
         // creation path that means another member of this same batch; on the append path it may also
-        // be an already-existing member. Build the allowed-parent id set (new members ∪ existing).
+        // be an already-existing member.
         var memberIds = new HashSet<Guid>();
         foreach (var member in workflow.Members)
         {
@@ -492,9 +818,6 @@ public sealed class InMemoryJobStore(
                 return WorkflowEnqueueResult.DuplicateMember; // the same JobId twice in one batch
             }
         }
-        var allowedParents = new HashSet<Guid>(memberIds);
-        allowedParents.UnionWith(existingMembers);
-
         foreach (var member in workflow.Members)
         {
             if (jobExists(member.JobId))
@@ -517,7 +840,7 @@ public sealed class InMemoryJobStore(
             {
                 return WorkflowEnqueueResult.TooManyParents;
             }
-            if (member.Parents.Any(p => !allowedParents.Contains(p)))
+            if (member.Parents.Any(p => !memberIds.Contains(p) && !isExistingMember(p)))
             {
                 return WorkflowEnqueueResult.ContainmentViolation;
             }
@@ -881,23 +1204,29 @@ public sealed class InMemoryJobStore(
                     State = JobState.Succeeded,
                     LeaseOwner = null,
                     LeaseExpiry = null,
+                    CancelRequested = false,
                     TerminalAt = now,
                 },
-                JobOutcome.Failure { NextDueTime: { } retryAt } => job with
+                JobOutcome.Failure failure => LeaseEnd.Fail(attempt, job.CancelRequested, failure) switch
                 {
-                    State = JobState.Scheduled,
-                    DueTime = retryAt,
-                    LeaseOwner = null,
-                    LeaseExpiry = null,
-                    RetryCause = RetryCause.HandlerFailed,
-                },
-                JobOutcome.Failure failure => job with
-                {
-                    State = JobState.DeadLettered,
-                    LeaseOwner = null,
-                    LeaseExpiry = null,
-                    TerminalAt = now,
-                    TerminalCause = failure.Error,
+                    LeaseEnd.Retry retry => job with
+                    {
+                        State = JobState.Scheduled,
+                        DueTime = retry.DueTime,
+                        LeaseOwner = null,
+                        LeaseExpiry = null,
+                        RetryCause = RetryCause.HandlerFailed,
+                    },
+                    LeaseEnd.End end => job with
+                    {
+                        State = end.State,
+                        LeaseOwner = null,
+                        LeaseExpiry = null,
+                        CancelRequested = false,
+                        TerminalAt = now,
+                        TerminalCause = end.Cause,
+                    },
+                    _ => throw new UnreachableException(),
                 },
                 JobOutcome.Cancelled cancelled => job with
                 {
@@ -913,6 +1242,7 @@ public sealed class InMemoryJobStore(
                     State = JobState.Quarantined,
                     LeaseOwner = null,
                     LeaseExpiry = null,
+                    CancelRequested = false,
                     TerminalAt = now,
                     TerminalCause = unroutable.Reason,
                 },
@@ -942,7 +1272,7 @@ public sealed class InMemoryJobStore(
             {
                 ResolveChildLatches(jobId, next.State, now);
             }
-            return ValueTask.FromResult(OutcomeResult.Applied);
+            return ValueTask.FromResult(LeaseEnd.Answer(outcome, next.State));
         }
     }
 
@@ -1037,28 +1367,30 @@ public sealed class InMemoryJobStore(
 
             foreach (var job in dueForExpiry)
             {
-                // The claim already counted this Attempt, so expiry just disposes it.
-                var retryAt = disposition.NextAttemptAt(job.Attempt, now);
-                var next = retryAt is { } dueTime
-                    ? job with
+                var next = LeaseEnd.Expire(job.Attempt, job.CancelRequested, now, disposition) switch
+                {
+                    LeaseEnd.Retry retry => job with
                     {
                         State = JobState.Scheduled,
-                        DueTime = dueTime,
+                        DueTime = retry.DueTime,
                         LeaseOwner = null,
                         LeaseExpiry = null,
                         RetryCause = RetryCause.LeaseExpired,
-                    }
-                    : job with
+                    },
+                    LeaseEnd.End end => job with
                     {
-                        State = JobState.DeadLettered,
+                        State = end.State,
                         LeaseOwner = null,
                         LeaseExpiry = null,
+                        CancelRequested = false,
                         TerminalAt = now,
-                        TerminalCause = $"Lease expired on attempt {job.Attempt} (attempt ceiling reached).",
-                    };
+                        TerminalCause = end.Cause,
+                    },
+                    _ => throw new UnreachableException(),
+                };
                 _jobs[next.JobId] = next;
                 RecordTransition(next.JobId, next.State, next.Attempt, now);
-                if (next.State == JobState.DeadLettered)
+                if (next.State != JobState.Scheduled)
                 {
                     ResolveChildLatches(next.JobId, next.State, now);
                 }
@@ -1085,27 +1417,30 @@ public sealed class InMemoryJobStore(
 
             foreach (var job in held)
             {
-                // The claim already counted this Attempt, so the hand-back leaves it alone; the
-                // clean stop skips the backoff but not the ceiling.
-                var next = disposition.NextAttemptAt(job.Attempt, now) is null
-                    ? job with
-                    {
-                        State = JobState.DeadLettered,
-                        LeaseOwner = null,
-                        LeaseExpiry = null,
-                        TerminalAt = now,
-                        TerminalCause = $"Lease relinquished on attempt {job.Attempt} (attempt ceiling reached).",
-                    }
-                    : job with
+                // The claim already counted this Attempt, so the hand-back leaves it alone.
+                var next = LeaseEnd.Relinquish(job.Attempt, job.CancelRequested, now, disposition) switch
+                {
+                    LeaseEnd.Retry retry => job with
                     {
                         State = JobState.Scheduled,
-                        DueTime = now,
+                        DueTime = retry.DueTime,
                         LeaseOwner = null,
                         LeaseExpiry = null,
-                    };
+                    },
+                    LeaseEnd.End end => job with
+                    {
+                        State = end.State,
+                        LeaseOwner = null,
+                        LeaseExpiry = null,
+                        CancelRequested = false,
+                        TerminalAt = now,
+                        TerminalCause = end.Cause,
+                    },
+                    _ => throw new UnreachableException(),
+                };
                 _jobs[next.JobId] = next;
                 RecordTransition(next.JobId, next.State, next.Attempt, now);
-                if (next.State == JobState.DeadLettered)
+                if (next.State != JobState.Scheduled)
                 {
                     ResolveChildLatches(next.JobId, next.State, now);
                 }
@@ -1122,33 +1457,38 @@ public sealed class InMemoryJobStore(
     {
         lock (_gate)
         {
-            if (!_jobs.TryGetValue(jobId, out var job))
-            {
-                return ValueTask.FromResult(CancelResult.NotCancellable);
-            }
+            return ValueTask.FromResult(CancelJobLocked(jobId, actor, now));
+        }
+    }
 
-            switch (job.State)
-            {
-                case JobState.Scheduled or JobState.AwaitingParent:
-                    _jobs[jobId] = job with
-                    {
-                        State = JobState.Cancelled,
-                        TerminalAt = now,
-                        TerminalCause = actor,
-                    };
-                    RecordTransition(jobId, JobState.Cancelled, job.Attempt, now);
-                    ResolveChildLatches(jobId, JobState.Cancelled, now);
-                    AppendAudit(actor, OperatorAction.Cancel, jobId.ToString(), now);
-                    return ValueTask.FromResult(CancelResult.CancelledImmediately);
+    private CancelResult CancelJobLocked(Guid jobId, string actor, DateTimeOffset now)
+    {
+        if (!_jobs.TryGetValue(jobId, out var job))
+        {
+            return CancelResult.NotCancellable;
+        }
 
-                case JobState.Leased:
-                    _jobs[jobId] = job with { CancelRequested = true };
-                    AppendAudit(actor, OperatorAction.Cancel, jobId.ToString(), now);
-                    return ValueTask.FromResult(CancelResult.CancellationRequested);
+        switch (job.State)
+        {
+            case JobState.Scheduled or JobState.AwaitingParent:
+                _jobs[jobId] = job with
+                {
+                    State = JobState.Cancelled,
+                    TerminalAt = now,
+                    TerminalCause = actor,
+                };
+                RecordTransition(jobId, JobState.Cancelled, job.Attempt, now);
+                ResolveChildLatches(jobId, JobState.Cancelled, now);
+                AppendAudit(actor, OperatorAction.Cancel, jobId.ToString(), now);
+                return CancelResult.CancelledImmediately;
 
-                default:
-                    return ValueTask.FromResult(CancelResult.NotCancellable);
-            }
+            case JobState.Leased:
+                _jobs[jobId] = job with { CancelRequested = true };
+                AppendAudit(actor, OperatorAction.Cancel, jobId.ToString(), now);
+                return CancelResult.CancellationRequested;
+
+            default:
+                return CancelResult.NotCancellable;
         }
     }
 
@@ -1737,10 +2077,18 @@ public sealed class InMemoryJobStore(
             {
                 if (!_jobs.Values.Any(j => j.WorkflowId == wf))
                 {
+                    var runs = RunsOfInboxLocked(wf);
                     _workflows.Remove(wf);
                     _workflowEdges.Remove(wf);
+                    _cancelledWorkflows.Remove(wf);
+                    _stateBlobs.Remove(wf);
+                    RemoveRunIndexLocked(wf);
+                    RemoveInboxLocked(wf, runs);
+                    RemoveBudgetsLocked(wf);
+                    RemoveContinuationLocked(wf);
                 }
             }
+            RemoveOrphanedBudgetsLocked();
             return ValueTask.FromResult(purgeable.Count);
         }
     }

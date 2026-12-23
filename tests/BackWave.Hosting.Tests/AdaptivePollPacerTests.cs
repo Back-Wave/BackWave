@@ -295,6 +295,9 @@ internal sealed class ClaimRecordingStore(IJobStore inner) : IJobStore
         CancellationToken cancellationToken = default)
         => inner.EnqueueWorkflowAsync(workflow, now, transaction, cancellationToken);
 
+    public ValueTask<bool> MarkWorkflowCancelledAsync(Guid workflowId, DateTimeOffset now, CancellationToken cancellationToken = default)
+        => inner.MarkWorkflowCancelledAsync(workflowId, now, cancellationToken);
+
     public ValueTask<IReadOnlyList<WorkflowSnapshot>> ListWorkflowsAsync(CancellationToken cancellationToken = default)
         => inner.ListWorkflowsAsync(cancellationToken);
 

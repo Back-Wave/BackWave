@@ -18,12 +18,13 @@
     <Using Include="Xunit" />
   </ItemGroup>
 
-  <!-- The gate references all three relational adapters so it reads their shipped schema scripts
+  <!-- The gate references every relational adapter so it reads their shipped schema scripts
        from embedded resources (location-independent) and the classifier lives once. -->
   <ItemGroup>
     <ProjectReference Include="..\..\src\BackWave.Postgres\BackWave.Postgres.csproj" />
     <ProjectReference Include="..\..\src\BackWave.SqlServer\BackWave.SqlServer.csproj" />
     <ProjectReference Include="..\..\src\BackWave.Sqlite\BackWave.Sqlite.csproj" />
+    <ProjectReference Include="..\..\src\BackWave.Oracle\BackWave.Oracle.csproj" />
   </ItemGroup>
 
 </Project>

@@ -95,7 +95,8 @@ internal sealed class JournalOracle
                     claimed.FirstClaimReturn = Math.Min(claimed.FirstClaimReturn, entry.T1);
                     break;
 
-                case Ops.Outcome when entry.Result == nameof(OutcomeResult.Applied) && entry.Attempt is { } reportedAttempt:
+                case Ops.Outcome when entry.Result is nameof(OutcomeResult.Applied) or nameof(OutcomeResult.Cancelled)
+                    && entry.Attempt is { } reportedAttempt:
                     job.Attempt(reportedAttempt).Applied++;
                     job.AppliedOutcomes.Add(new AppliedOutcome(reportedAttempt, entry.T0));
                     break;

@@ -23,15 +23,16 @@ public static class BackWaveServiceCollectionExtensions
     /// Callback that configures BackWave on the supplied builder. At minimum it must call
     /// <see cref="BackWaveBuilder.UseStore(IJobStore)"/> (or its factory overload), supply the jobs
     /// via <see cref="BackWaveBuilder.UseJobs(JobModule)"/> or
-    /// <see cref="BackWaveBuilder.UseRegistry(JobRegistry)"/>, and add at least one worker group with
+    /// <see cref="BackWaveBuilder.UseRegistry(JobRegistry)"/>, unless a package such as BackWave Agents
+    /// registers every job the host runs, and add at least one worker group with
     /// <see cref="BackWaveBuilder.AddWorkerGroup(WorkerGroupOptions)"/>.
     /// </param>
     /// <returns>The same service collection, so registration calls can be chained.</returns>
     /// <exception cref="InvalidOperationException">
-    /// No store was configured (<see cref="BackWaveBuilder.UseStore(IJobStore)"/> was never called),
-    /// no job registry was configured (<see cref="BackWaveBuilder.UseJobs(JobModule)"/> or
-    /// <see cref="BackWaveBuilder.UseRegistry(JobRegistry)"/> was never called), or the same worker
-    /// group name was added twice.
+    /// No store was configured (<see cref="BackWaveBuilder.UseStore(IJobStore)"/> was never called), or
+    /// the same worker group name was added twice. A host with no job registry, from
+    /// <see cref="BackWaveBuilder.UseJobs(JobModule)"/> or <see cref="BackWaveBuilder.UseRegistry(JobRegistry)"/>,
+    /// and no package that registers every job it runs, fails at start.
     /// </exception>
     /// <example>
     /// <code>
@@ -109,8 +110,11 @@ public sealed class BackWaveBuilder
     /// <summary>
     /// Sets a hand-built job registry — the catalog mapping each job type to its handler. Most
     /// applications use <see cref="UseJobs(JobModule)"/> with the generated module instead; reach for
-    /// this only when building the registry by hand. Required: registration fails without a registry
-    /// (whether from this method or from <see cref="UseJobs(JobModule)"/>).
+    /// this only when building the registry by hand. A host that runs only agents needs neither this nor
+    /// <see cref="UseJobs(JobModule)"/>. When it shares a store with another app, put the agents on their
+    /// own queue (<c>Queue = "agents"</c> in <c>UseAgents</c>) and give it worker groups that serve only
+    /// that queue: a worker group that claims a job type it has no registration for quarantines the job as
+    /// Unroutable.
     /// </summary>
     /// <param name="registry">The registry mapping job types to handlers.</param>
     /// <returns>The same builder, so calls can be chained.</returns>
@@ -118,8 +122,7 @@ public sealed class BackWaveBuilder
 
     /// <summary>
     /// Sets the job registry via a factory resolved from the application's service provider — use
-    /// this overload when the registry depends on other registered services. Required: registration
-    /// fails without a registry (whether from this method or from <see cref="UseJobs(JobModule)"/>).
+    /// this overload when the registry depends on other registered services.
     /// </summary>
     /// <param name="factory">
     /// Builds the registry from the service provider. Invoked once, when the registry is first resolved.
@@ -315,23 +318,26 @@ public sealed class BackWaveBuilder
         {
             throw new InvalidOperationException("AddBackWave requires UseStore(...): BackWave has no default storage.");
         }
-        if (_registry is null)
-        {
-            throw new InvalidOperationException(
-                "AddBackWave requires UseRegistry(...): pass BackWaveJobs.CreateRegistry() (generated) or a hand-built JobRegistry.");
-        }
 
         services.AddSingleton(_store);
         // A host may contribute extra JobRegistrations through DI - for example a workflow gate registered
-        // with AddWorkflowGate - which are folded into the module (or hand-built) registry here. With none
-        // contributed the base registry is returned unchanged, so a consumer that never contributes one
-        // gets byte-for-byte the prior single-registration.
+        // with AddWorkflowGate, or the agent jobs of UseAgents - which are folded into the module (or
+        // hand-built) registry here. With none contributed the base registry is returned unchanged. Only a
+        // package that marks its jobs as enough for a whole host, such as UseAgents, lets a host skip its own.
         services.AddSingleton<JobRegistry>(sp =>
         {
-            var baseRegistry = _registry!(sp);
             var contributed = sp.GetServices<JobRegistration>().ToList();
-            return contributed.Count == 0 ? baseRegistry : baseRegistry.WithAdditional(contributed);
+            return _registry switch
+            {
+                null when sp.GetService<ContributedJobsSuffice>() is not null => new JobRegistry(contributed),
+                null => throw new InvalidOperationException(
+                    "AddBackWave requires UseJobs(BackWaveJobs.Module) for the generated jobs, UseRegistry(...) for a " +
+                    "hand-built JobRegistry, or UseAgents for a host that runs only agents."),
+                var registry when contributed.Count == 0 => registry(sp),
+                var registry => registry(sp).WithAdditional(contributed),
+            };
         });
+        services.AddSingleton<Microsoft.Extensions.Hosting.IHostedService, RegistryStartupCheck>();
         // Handlers from UseJobs(JobModule) register scoped (ADR 0021): the pump opens a DI scope per
         // Attempt and resolves the handler from it, so its scoped dependencies resolve and dispose
         // per Attempt. A host may still register a handler itself for a different lifetime.
@@ -367,7 +373,8 @@ public sealed class BackWaveBuilder
             // Time) governs the now an Operator Action records.
             new Operations.BackWaveOperator(
                 sp.GetRequiredService<IJobStore>(),
-                sp.GetService<TimeProvider>()));
+                sp.GetService<TimeProvider>(),
+                sp.GetRequiredService<JobRegistry>()));
         services.AddSingleton<BackWaveHealth>();
         services.AddSingleton<BackWaveHealthCheck>();
         services.AddSingleton<Microsoft.Extensions.Hosting.IHostedService>(sp =>
@@ -418,4 +425,24 @@ public sealed class BackWaveBuilder
             configure(services);
         }
     }
+}
+
+/// <summary>Fails host start, before any worker starts, when the host has no job registry.</summary>
+internal sealed class RegistryStartupCheck(IServiceProvider services) : Microsoft.Extensions.Hosting.IHostedLifecycleService
+{
+    public Task StartingAsync(CancellationToken cancellationToken)
+    {
+        services.GetRequiredService<JobRegistry>();
+        return Task.CompletedTask;
+    }
+
+    public Task StartAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+    public Task StartedAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+    public Task StoppingAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+    public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+    public Task StoppedAsync(CancellationToken cancellationToken) => Task.CompletedTask;
 }

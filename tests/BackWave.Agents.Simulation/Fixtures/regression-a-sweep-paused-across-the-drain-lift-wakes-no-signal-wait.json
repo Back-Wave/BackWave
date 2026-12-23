@@ -1,0 +1,132 @@
+{
+  "Scenario": {
+    "Seed": 17922,
+    "Nodes": 3,
+    "PoolSize": 2,
+    "Horizon": "00:04:00",
+    "Runs": [
+      {
+        "Agent": "Loop",
+        "Size": 4
+      },
+      {
+        "Agent": "FanOut",
+        "Size": 2
+      },
+      {
+        "Agent": "CollectWithDeadline",
+        "Size": 2
+      },
+      {
+        "Agent": "CollectWithoutDeadline",
+        "Size": 2
+      }
+    ]
+  },
+  "FaultMap": [
+    {
+      "fault": "signal",
+      "At": "00:00:36.5280000",
+      "Run": 2,
+      "DedupeKey": "r2-k0",
+      "Payload": "r2-k0"
+    },
+    {
+      "fault": "signal",
+      "At": "00:01:34.8030000",
+      "Run": 3,
+      "DedupeKey": "r3-k0",
+      "Payload": "r3-k0"
+    },
+    {
+      "fault": "control",
+      "At": "00:01:03.3740000",
+      "Run": 1,
+      "Verb": "Quarantine",
+      "EndAfter": "00:00:45.6600000",
+      "Scope": "Execution",
+      "Target": 3
+    },
+    {
+      "fault": "control",
+      "At": "00:00:13.4710000",
+      "Run": 3,
+      "Verb": "Drain",
+      "EndAfter": "00:01:22.8610000",
+      "Scope": "Execution",
+      "Target": 3
+    },
+    {
+      "fault": "crash",
+      "Path": "r1",
+      "Attempt": 1,
+      "Point": "InCall",
+      "Crash": "Kill",
+      "ResumeAfter": "00:00:29.6970000"
+    },
+    {
+      "fault": "crash",
+      "Path": "sweep:r3-Drain of 2e705e66363f8c40b221daac14cfeaac@13.471:1/page1",
+      "Attempt": 1,
+      "Point": "AfterSweepPage",
+      "Crash": "Kill",
+      "ResumeAfter": null
+    },
+    {
+      "fault": "call",
+      "Path": "r0",
+      "Attempt": 2,
+      "Index": 0,
+      "Value": 3,
+      "Latency": "00:00:14.9020000"
+    },
+    {
+      "fault": "call",
+      "Path": "r1",
+      "Attempt": 2,
+      "Index": 0,
+      "Value": 0,
+      "Latency": "00:00:19.8800000"
+    },
+    {
+      "fault": "crash",
+      "Path": "r2/next/next",
+      "Attempt": 1,
+      "Point": "SlotStart",
+      "Crash": "Zombie",
+      "ResumeAfter": "00:00:15.9450000"
+    },
+    {
+      "fault": "crash",
+      "Path": "r0",
+      "Attempt": 2,
+      "Point": "AfterCall",
+      "Crash": "Kill",
+      "ResumeAfter": "00:00:57.4950000"
+    },
+    {
+      "fault": "crash",
+      "Path": "sweep:r3-Drain of 2e705e66363f8c40b221daac14cfeaac@13.471:1/page1",
+      "Attempt": 2,
+      "Point": "AfterSweepPage",
+      "Crash": "Zombie",
+      "ResumeAfter": "00:00:56.4740000"
+    },
+    {
+      "fault": "crash",
+      "Path": "sweep:r1-Quarantine of r1@63.374:resume/page1",
+      "Attempt": 1,
+      "Point": "AfterSweepPage",
+      "Crash": "Kill",
+      "ResumeAfter": "00:00:40.6170000"
+    },
+    {
+      "fault": "crash",
+      "Path": "r1/next",
+      "Attempt": 1,
+      "Point": "AfterControlRead",
+      "Crash": "Zombie",
+      "ResumeAfter": "00:01:18.6950000"
+    }
+  ]
+}

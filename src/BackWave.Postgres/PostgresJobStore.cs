@@ -20,7 +20,7 @@ namespace BackWave.Postgres;
 // lock (pg_advisory_xact_lock) taken by the claim's config-read path and the operator config setters:
 // a row lock on a not-yet-existent queue_limits row locks nothing, so it cannot serialize a claim
 // against the FIRST pause/limit — the advisory key exists before the row does (issue 0193).
-public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDisposable
+public sealed partial class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDisposable
 {
     private readonly NpgsqlDataSource _dataSource;
     private readonly PostgresStoreOptions _options;
@@ -857,7 +857,7 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
         var (sql, configure) = outcome switch
         {
             JobOutcome.Success =>
-                ("state = 3, lease_owner = NULL, lease_expiry = NULL, terminal_at = @now"
+                ("state = 3, lease_owner = NULL, lease_expiry = NULL, cancel_requested = false, terminal_at = @now"
                  + (writeOutput ? ", output = @output" : string.Empty),
                     (Action<NpgsqlCommand>)(command =>
                     {
@@ -866,18 +866,35 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
                             command.Parameters.AddWithValue("output", output!.Value.ToArray());
                         }
                     })),
+            // A failure whose job has a cancel pending ends Cancelled, decided on the row this UPDATE locks.
             JobOutcome.Failure { NextDueTime: { } retryAt } =>
-                ("state = 0, due_time = @retryAt, lease_owner = NULL, lease_expiry = NULL, retry_cause = 1",
-                    command => command.Parameters.AddWithValue("retryAt", retryAt.ToUniversalTime())),
+                ("state = CASE WHEN cancel_requested THEN 4 ELSE 0 END, " +
+                 "due_time = CASE WHEN cancel_requested THEN due_time ELSE @retryAt END, " +
+                 "retry_cause = CASE WHEN cancel_requested THEN retry_cause ELSE 1 END, " +
+                 "terminal_at = CASE WHEN cancel_requested THEN @now ELSE terminal_at END, " +
+                 "terminal_cause = CASE WHEN cancel_requested THEN @cancelCause ELSE terminal_cause END, " +
+                 "cancel_requested = false, lease_owner = NULL, lease_expiry = NULL",
+                    command =>
+                    {
+                        command.Parameters.AddWithValue("retryAt", retryAt.ToUniversalTime());
+                        command.Parameters.AddWithValue("cancelCause", LeaseEnd.FailedWithACancel(attempt).Cause);
+                    }),
             JobOutcome.Failure failure =>
-                ("state = 5, lease_owner = NULL, lease_expiry = NULL, terminal_at = @now, terminal_cause = @cause",
-                    command => command.Parameters.AddWithValue("cause", failure.Error)),
+                ("state = CASE WHEN cancel_requested THEN 4 ELSE 5 END, " +
+                 "terminal_cause = CASE WHEN cancel_requested THEN @cancelCause ELSE @cause END, " +
+                 "cancel_requested = false, lease_owner = NULL, lease_expiry = NULL, terminal_at = @now",
+                    command =>
+                    {
+                        command.Parameters.AddWithValue("cause", failure.Error);
+                        command.Parameters.AddWithValue("cancelCause", LeaseEnd.FailedWithACancel(attempt).Cause);
+                    }),
             JobOutcome.Cancelled cancelled =>
                 ("state = 4, lease_owner = NULL, lease_expiry = NULL, cancel_requested = false, " +
                  "terminal_at = @now, terminal_cause = @cause",
                     command => command.Parameters.AddWithValue("cause", cancelled.Cause)),
             JobOutcome.Unroutable unroutable =>
-                ("state = 6, lease_owner = NULL, lease_expiry = NULL, terminal_at = @now, terminal_cause = @cause",
+                ("state = 6, lease_owner = NULL, lease_expiry = NULL, cancel_requested = false, terminal_at = @now, " +
+                 "terminal_cause = @cause",
                     command => command.Parameters.AddWithValue("cause", unroutable.Reason)),
             _ => throw new ArgumentOutOfRangeException(nameof(outcome)),
         };
@@ -930,7 +947,7 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
                 .ConfigureAwait(false);
         }
         await transaction.CommitCountedAsync(cancellationToken).ConfigureAwait(false);
-        return OutcomeResult.Applied;
+        return LeaseEnd.Answer(outcome, (JobState)newState);
     }
 
     // ── §5.6b ReportOutcomes (batch) ─────────────────────────────────────────────
@@ -988,7 +1005,9 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
         {
             results[i] = new OutcomeReportResult(
                 batch[i].JobId,
-                applied.ContainsKey(batch[i].JobId) ? OutcomeResult.Applied : OutcomeResult.StaleLease);
+                applied.TryGetValue(batch[i].JobId, out var state)
+                    ? LeaseEnd.Answer(batch[i].Outcome, state)
+                    : OutcomeResult.StaleLease);
         }
         return results;
     }
@@ -997,7 +1016,7 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
     // inside the transaction.
     private sealed record OutcomeVector(
         Guid[] Ids, string[] Workers, int[] Attempts, int[] States, string?[] Causes,
-        DateTimeOffset?[] Dues, DateTimeOffset?[] TerminalAts, string?[] Details)
+        DateTimeOffset?[] Dues, DateTimeOffset?[] TerminalAts, string?[] Details, string?[] CancelCauses)
     {
         public static OutcomeVector From(
             IReadOnlyList<OutcomeReport> batch, DateTimeOffset nowUtc, Func<string?, string?> transitionDetail)
@@ -1005,7 +1024,7 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
             var count = batch.Count;
             var vector = new OutcomeVector(
                 new Guid[count], new string[count], new int[count], new int[count], new string?[count],
-                new DateTimeOffset?[count], new DateTimeOffset?[count], new string?[count]);
+                new DateTimeOffset?[count], new DateTimeOffset?[count], new string?[count], new string?[count]);
             for (var i = 0; i < count; i++)
             {
                 var row = batch[i];
@@ -1024,6 +1043,7 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
                 (var state, vector.Causes[i], vector.Dues[i], vector.TerminalAts[i]) = target;
                 vector.States[i] = (int)state;
                 vector.Details[i] = row.Outcome is JobOutcome.Failure ? transitionDetail(row.FailureDetail) : null;
+                vector.CancelCauses[i] = row.Outcome is JobOutcome.Failure ? LeaseEnd.FailedWithACancel(row.Attempt).Cause : null;
             }
             return vector;
         }
@@ -1038,6 +1058,7 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
             command.Parameters.AddWithValue("dues", Dues);
             command.Parameters.AddWithValue("terminalAts", TerminalAts);
             command.Parameters.AddWithValue("details", Details);
+            command.Parameters.AddWithValue("cancelCauses", CancelCauses);
         }
     }
 
@@ -1100,7 +1121,7 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
     private string OutcomeCommandSql(string gate) =>
         $"""
         {LockOutcomeRows};
-        WITH d AS (SELECT * FROM {OutcomeRows}),
+        WITH d AS ({OutcomeTargets}),
         gate AS ({gate}),
         {OutcomeWrite}
         {TransitionLogCtes("written")}
@@ -1126,15 +1147,34 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
     private const string OutcomeRows =
         """
         unnest(@ids::uuid[], @workers::text[], @attempts::int[], @states::int[], @causes::text[],
-               @dues::timestamptz[], @terminalAts::timestamptz[], @details::text[])
-            WITH ORDINALITY AS d(job_id, worker, attempt, state, cause, due, terminal_at, detail, ord)
+               @dues::timestamptz[], @terminalAts::timestamptz[], @details::text[], @cancelCauses::text[])
+            WITH ORDINALITY AS d(job_id, worker, attempt, state, cause, due, terminal_at, detail, cancel_cause, ord)
         """;
 
+    // The state each row will be written in. A Failure row whose job has a cancel pending ends Cancelled
+    // with its cancel cause and keeps its due_time. The rows are locked by now, so cancel_requested here is
+    // the value the write sees, and the gate counts the row as terminal.
+    private const string OutcomeTargets =
+        $"""
+        SELECT d.job_id, d.worker, d.attempt, d.detail, d.ord,
+               CASE WHEN c.cancels THEN 4 ELSE d.state END AS state,
+               CASE WHEN c.cancels THEN d.cancel_cause ELSE d.cause END AS cause,
+               CASE WHEN c.cancels THEN NULL ELSE d.due END AS due,
+               CASE WHEN c.cancels THEN @now ELSE d.terminal_at END AS terminal_at
+        FROM {OutcomeRows}
+        JOIN backwave.jobs j ON j.job_id = d.job_id
+        CROSS JOIN LATERAL (SELECT d.cancel_cause IS NOT NULL AND j.cancel_requested AS cancels) c
+        """;
+
+    // The lock leaves out the fence's lease_expiry check, so it also locks a row whose lease has lapsed at
+    // @now. The same worker's heartbeat, stamped with an earlier instant, can renew such a row before the
+    // write, and the write then matches it. With the lock, every row the write matches is a row this
+    // command holds, so the cancel_requested the write reads is the row's latest.
     private const string LockOutcomeRows =
         $"""
         SELECT count(*) FROM (
             SELECT 1 FROM backwave.jobs j, {OutcomeRows}
-            WHERE {OutcomeFence}
+            WHERE j.job_id = d.job_id AND j.state = 2 AND j.lease_owner = d.worker AND j.attempt = d.attempt
             ORDER BY j.job_id
             FOR NO KEY UPDATE OF j
         ) locked
@@ -1152,7 +1192,7 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
                 terminal_at = d.terminal_at,
                 terminal_cause = d.cause,
                 due_time = COALESCE(d.due, j.due_time),
-                cancel_requested = CASE WHEN d.state = 4 THEN false ELSE j.cancel_requested END,
+                cancel_requested = false,
                 retry_cause = CASE WHEN d.state = 0 THEN 1 ELSE j.retry_cause END
             FROM d, gate
             WHERE NOT gate.gated AND {OutcomeFence}
@@ -1425,10 +1465,10 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
 
         // SKIP LOCKED makes concurrent sweeps dispose disjoint sets: exactly-once disposal.
         // Scoped to the caller's served Queues so each group applies its own policy (§5.5).
-        var expired = new List<(Guid JobId, int Attempt)>();
+        var expired = new List<(Guid JobId, int Attempt, bool CancelRequested)>();
         await using (var select = Cmd(
             """
-            SELECT job_id, attempt FROM backwave.jobs
+            SELECT job_id, attempt, cancel_requested FROM backwave.jobs
             WHERE state = 2 AND lease_expiry <= @now AND queue = ANY(@queues)
             ORDER BY lease_expiry
             LIMIT @max
@@ -1442,15 +1482,15 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
             await using var reader = await select.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
-                expired.Add((reader.GetGuid(0), reader.GetInt32(1)));
+                expired.Add((reader.GetGuid(0), reader.GetInt32(1), reader.GetBoolean(2)));
             }
         }
 
-        // Partition by the disposition (pure data): retry at a backoff instant, or dead-letter
-        // at the ceiling. The claim already counted the Attempt, so expiry just disposes it.
+        // Partition by the disposition (pure data): retry at a backoff instant, or end the job,
+        // Cancelled when a cancel is pending and Dead-Lettered at the ceiling.
         //
         // Transition Log (§5.12): one entry per expired job for its resulting state -
-        // Scheduled (rescheduled) or DeadLettered (ceiling) - at its post-claim Attempt
+        // Scheduled, Cancelled, or DeadLettered - at its post-claim Attempt
         // (expiry counts as the already-claimed Attempt), atomic with the disposition writes.
         // Batched, so a wide sweep does not undo the two set-based UPDATEs below with one
         // insert per job. Each job appears once here (job_id is the key), so its ordinal holds.
@@ -1458,22 +1498,25 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
         // twice for one job invites two answers.
         var retryIds = new List<Guid>();
         var retryDueTimes = new List<DateTimeOffset>();
-        var deadIds = new List<Guid>();
-        var deadCauses = new List<string>();
+        var endIds = new List<Guid>();
+        var endStates = new List<int>();
+        var endCauses = new List<string>();
         var transitions = new List<(Guid JobId, JobState State, int Attempt, string? FailureDetail)>(expired.Count);
-        foreach (var (jobId, attempt) in expired)
+        foreach (var (jobId, attempt, cancelRequested) in expired)
         {
-            if (disposition.NextAttemptAt(attempt, now) is { } retryAt)
+            switch (LeaseEnd.Expire(attempt, cancelRequested, now, disposition))
             {
-                retryIds.Add(jobId);
-                retryDueTimes.Add(retryAt.ToUniversalTime());
-                transitions.Add((jobId, JobState.Scheduled, attempt, null));
-            }
-            else
-            {
-                deadIds.Add(jobId);
-                deadCauses.Add($"Lease expired on attempt {attempt} (attempt ceiling reached).");
-                transitions.Add((jobId, JobState.DeadLettered, attempt, null));
+                case LeaseEnd.Retry retry:
+                    retryIds.Add(jobId);
+                    retryDueTimes.Add(retry.DueTime.ToUniversalTime());
+                    transitions.Add((jobId, JobState.Scheduled, attempt, null));
+                    break;
+                case LeaseEnd.End end:
+                    endIds.Add(jobId);
+                    endStates.Add((int)end.State);
+                    endCauses.Add(end.Cause);
+                    transitions.Add((jobId, end.State, attempt, null));
+                    break;
             }
         }
 
@@ -1486,7 +1529,7 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
         await RecordTransitionsBatchAsync(connection, transaction, transitions, now, cancellationToken)
             .ConfigureAwait(false);
 
-        // Set-based disposition: one UPDATE for the whole retry set, one for the dead-letter set
+        // Set-based disposition: one UPDATE for the whole retry set, one for the ended set
         // — O(1) statements, not one per job. The per-row due_time/cause ride in as arrays.
         if (retryIds.Count > 0)
         {
@@ -1503,34 +1546,36 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
             await reschedule.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        if (deadIds.Count > 0)
+        if (endIds.Count > 0)
         {
-            await using var deadLetter = Cmd(
+            await using var end = Cmd(
                 """
                 UPDATE backwave.jobs j
-                SET state = 5, lease_owner = NULL, lease_expiry = NULL, terminal_at = @now, terminal_cause = d.cause
-                FROM unnest(@ids::uuid[], @causes::text[]) AS d(job_id, cause)
+                SET state = d.state, lease_owner = NULL, lease_expiry = NULL, cancel_requested = false,
+                    terminal_at = @now, terminal_cause = d.cause
+                FROM unnest(@ids::uuid[], @states::int[], @causes::text[]) AS d(job_id, state, cause)
                 WHERE j.job_id = d.job_id
                 """,
                 connection, transaction);
-            deadLetter.Parameters.AddWithValue("now", now.ToUniversalTime());
-            deadLetter.Parameters.AddWithValue("ids", deadIds.ToArray());
-            deadLetter.Parameters.AddWithValue("causes", deadCauses.ToArray());
-            await deadLetter.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
+            end.Parameters.AddWithValue("now", now.ToUniversalTime());
+            end.Parameters.AddWithValue("ids", endIds.ToArray());
+            end.Parameters.AddWithValue("states", endStates.ToArray());
+            end.Parameters.AddWithValue("causes", endCauses.ToArray());
+            await end.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
 
-            // Crash after the dead-letter write, before the latch cascade: rollback must leave the
+            // Crash after the terminal write, before the latch cascade: rollback must leave the
             // parent leased and every child latch un-resolved (issue 0034, invariant I2).
             await FailpointAsync("lease-expiry", cancellationToken).ConfigureAwait(false);
 
-            // Latch resolution touches only dead-lettered jobs that actually parent a
-            // Dependency — one lookup for the whole set, then cascade just those (§5.6, I2).
-            // The common no-children sweep adds zero per-job statements.
+            // Latch resolution touches only ended jobs that actually parent a Dependency - one
+            // lookup for the whole set, then cascade just those (§5.6, I2). The common
+            // no-children sweep adds zero per-job statements.
             var parents = new List<Guid>();
             await using (var withChildren = Cmd(
                 "SELECT DISTINCT parent_id FROM backwave.job_parents WHERE parent_id = ANY(@ids)",
                 connection, transaction))
             {
-                withChildren.Parameters.AddWithValue("ids", deadIds.ToArray());
+                withChildren.Parameters.AddWithValue("ids", endIds.ToArray());
                 await using var reader = await withChildren.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
                 while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
                 {
@@ -1540,7 +1585,8 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
             parents.Sort(); // deterministic lock order, as everywhere else (issue 0032)
             foreach (var parentId in parents)
             {
-                await ResolveChildLatchesAsync(connection, transaction, parentId, JobState.DeadLettered, now, cancellationToken)
+                var parentState = (JobState)endStates[endIds.IndexOf(parentId)];
+                await ResolveChildLatchesAsync(connection, transaction, parentId, parentState, now, cancellationToken)
                     .ConfigureAwait(false);
             }
         }
@@ -1578,10 +1624,10 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
 
         // Fenced on the lease itself: only rows this worker still holds, still Leased, so a job that
         // already reported an outcome is never revived.
-        var held = new List<(Guid JobId, int Attempt, string Queue)>();
+        var held = new List<(Guid JobId, int Attempt, string Queue, bool CancelRequested)>();
         await using (var select = Cmd(
             """
-            SELECT job_id, attempt, queue FROM backwave.jobs
+            SELECT job_id, attempt, queue, cancel_requested FROM backwave.jobs
             WHERE state = 2 AND lease_owner = @owner
             ORDER BY job_id
             FOR UPDATE
@@ -1592,7 +1638,7 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
             await using var reader = await select.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
-                held.Add((reader.GetGuid(0), reader.GetInt32(1), reader.GetString(2)));
+                held.Add((reader.GetGuid(0), reader.GetInt32(1), reader.GetString(2), reader.GetBoolean(3)));
             }
         }
 
@@ -1603,29 +1649,32 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
         }
 
         // The claim already counted the Attempt, so the hand-back leaves it alone: a clean stop
-        // skips the backoff but not the ceiling.
+        // skips the backoff but not the ceiling. A pending cancel ends the job Cancelled.
         //
         // Transition Log (§5.12): one entry per relinquished job for its resulting state, at its
         // unchanged Attempt, atomic with the state writes. Built in this same pass, because the
         // ceiling is the policy's answer and asking it twice for one job invites two answers.
         var readyIds = new List<Guid>();
         var readyQueues = new SortedSet<string>(StringComparer.Ordinal);
-        var deadIds = new List<Guid>();
-        var deadCauses = new List<string>();
+        var endIds = new List<Guid>();
+        var endStates = new List<int>();
+        var endCauses = new List<string>();
         var transitions = new List<(Guid JobId, JobState State, int Attempt, string? FailureDetail)>(held.Count);
-        foreach (var (jobId, attempt, queue) in held)
+        foreach (var (jobId, attempt, queue, cancelRequested) in held)
         {
-            if (disposition.NextAttemptAt(attempt, now) is not null)
+            switch (LeaseEnd.Relinquish(attempt, cancelRequested, now, disposition))
             {
-                readyIds.Add(jobId);
-                readyQueues.Add(queue);
-                transitions.Add((jobId, JobState.Scheduled, attempt, null));
-            }
-            else
-            {
-                deadIds.Add(jobId);
-                deadCauses.Add($"Lease relinquished on attempt {attempt} (attempt ceiling reached).");
-                transitions.Add((jobId, JobState.DeadLettered, attempt, null));
+                case LeaseEnd.Retry:
+                    readyIds.Add(jobId);
+                    readyQueues.Add(queue);
+                    transitions.Add((jobId, JobState.Scheduled, attempt, null));
+                    break;
+                case LeaseEnd.End end:
+                    endIds.Add(jobId);
+                    endStates.Add((int)end.State);
+                    endCauses.Add(end.Cause);
+                    transitions.Add((jobId, end.State, attempt, null));
+                    break;
             }
         }
 
@@ -1666,34 +1715,36 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
             }
         }
 
-        if (deadIds.Count > 0)
+        if (endIds.Count > 0)
         {
-            await using var deadLetter = Cmd(
+            await using var end = Cmd(
                 """
                 UPDATE backwave.jobs j
-                SET state = 5, lease_owner = NULL, lease_expiry = NULL, terminal_at = @now, terminal_cause = d.cause
-                FROM unnest(@ids::uuid[], @causes::text[]) AS d(job_id, cause)
+                SET state = d.state, lease_owner = NULL, lease_expiry = NULL, cancel_requested = false,
+                    terminal_at = @now, terminal_cause = d.cause
+                FROM unnest(@ids::uuid[], @states::int[], @causes::text[]) AS d(job_id, state, cause)
                 WHERE j.job_id = d.job_id
                 """,
                 connection, transaction);
-            deadLetter.Parameters.AddWithValue("now", now.ToUniversalTime());
-            deadLetter.Parameters.AddWithValue("ids", deadIds.ToArray());
-            deadLetter.Parameters.AddWithValue("causes", deadCauses.ToArray());
-            await deadLetter.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
+            end.Parameters.AddWithValue("now", now.ToUniversalTime());
+            end.Parameters.AddWithValue("ids", endIds.ToArray());
+            end.Parameters.AddWithValue("states", endStates.ToArray());
+            end.Parameters.AddWithValue("causes", endCauses.ToArray());
+            await end.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
 
-            // Crash after the dead-letter write, before the latch cascade: the hand-back opens the
+            // Crash after the terminal write, before the latch cascade: the hand-back opens the
             // same torn-write window the expiry sweep does, so it gets the same seam under its own
             // name (issue 0034, invariant I2).
             await FailpointAsync("lease-relinquish", cancellationToken).ConfigureAwait(false);
 
-            // Latch resolution touches only dead-lettered jobs that actually parent a
-            // Dependency, exactly as the expiry path does (§5.6, I2).
+            // Latch resolution touches only ended jobs that actually parent a Dependency,
+            // exactly as the expiry path does (§5.6, I2).
             var parents = new List<Guid>();
             await using (var withChildren = Cmd(
                 "SELECT DISTINCT parent_id FROM backwave.job_parents WHERE parent_id = ANY(@ids)",
                 connection, transaction))
             {
-                withChildren.Parameters.AddWithValue("ids", deadIds.ToArray());
+                withChildren.Parameters.AddWithValue("ids", endIds.ToArray());
                 await using var reader = await withChildren.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
                 while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
                 {
@@ -1703,7 +1754,8 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
             parents.Sort(); // deterministic lock order, as everywhere else (issue 0032)
             foreach (var parentId in parents)
             {
-                await ResolveChildLatchesAsync(connection, transaction, parentId, JobState.DeadLettered, now, cancellationToken)
+                var parentState = (JobState)endStates[endIds.IndexOf(parentId)];
+                await ResolveChildLatchesAsync(connection, transaction, parentId, parentState, now, cancellationToken)
                     .ConfigureAwait(false);
             }
         }
@@ -1722,7 +1774,15 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
 
         await using var connection = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        var result = await CancelCoreAsync(connection, transaction, jobId, actor, now, cancellationToken).ConfigureAwait(false);
+        await transaction.CommitCountedAsync(cancellationToken).ConfigureAwait(false);
+        return result;
+    }
 
+    private async ValueTask<CancelResult> CancelCoreAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid jobId, string actor, DateTimeOffset now,
+        CancellationToken cancellationToken)
+    {
         int state, attempt;
         await using (var current = Cmd(
             "SELECT state, attempt FROM backwave.jobs WHERE job_id = @id FOR UPDATE", connection, transaction))
@@ -1755,7 +1815,6 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
                     .ConfigureAwait(false);
                 await AppendAuditAsync(connection, transaction, actor, OperatorAction.Cancel, jobId.ToString(), now, cancellationToken)
                     .ConfigureAwait(false);
-                await transaction.CommitCountedAsync(cancellationToken).ConfigureAwait(false);
                 return CancelResult.CancelledImmediately;
 
             case JobState.Leased:
@@ -1767,11 +1826,9 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
                 }
                 await AppendAuditAsync(connection, transaction, actor, OperatorAction.Cancel, jobId.ToString(), now, cancellationToken)
                     .ConfigureAwait(false);
-                await transaction.CommitCountedAsync(cancellationToken).ConfigureAwait(false);
                 return CancelResult.CancellationRequested;
 
             default:
-                await transaction.CommitCountedAsync(cancellationToken).ConfigureAwait(false);
                 return CancelResult.NotCancellable;
         }
     }
@@ -2721,16 +2778,16 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
             return WorkflowEnqueueResult.EmptyWorkflow;
         }
 
-        var workflowExists = await WorkflowExistsAsync(connection, transaction, workflow.WorkflowId, cancellationToken)
-            .ConfigureAwait(false);
         if (workflow.IsAppend)
         {
-            if (!workflowExists)
+            var target = await LockAppendTargetAsync(connection, transaction, workflow.WorkflowId, cancellationToken)
+                .ConfigureAwait(false);
+            if (target != WorkflowEnqueueResult.Ok)
             {
-                return WorkflowEnqueueResult.WorkflowNotFound; // nothing to append to
+                return target;
             }
         }
-        else if (workflowExists)
+        else if (await WorkflowExistsAsync(connection, transaction, workflow.WorkflowId, cancellationToken).ConfigureAwait(false))
         {
             return WorkflowEnqueueResult.DuplicateWorkflow;
         }
@@ -2743,12 +2800,14 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
                 return WorkflowEnqueueResult.DuplicateMember; // the same JobId twice in one batch
             }
         }
-        // Allowed parents: new members ∪ (on append) the existing members of this Workflow.
+        // Allowed parents: new members ∪ (on append) the existing members of this Workflow that the batch names.
         var allowedParents = new HashSet<Guid>(newMemberIds);
         if (workflow.IsAppend)
         {
+            var namedOutsideBatch = workflow.Members.SelectMany(m => m.Parents).Where(p => !newMemberIds.Contains(p))
+                .Distinct().ToList();
             allowedParents.UnionWith(
-                await MembersOfAsync(connection, transaction, workflow.WorkflowId, cancellationToken)
+                await ExistingMembersAsync(connection, transaction, workflow.WorkflowId, namedOutsideBatch, cancellationToken)
                     .ConfigureAwait(false));
         }
 
@@ -2861,6 +2920,35 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
         return WorkflowEnqueueResult.Ok;
     }
 
+    // The share lock orders the append against a cancel mark until the append commits.
+    private async ValueTask<WorkflowEnqueueResult> LockAppendTargetAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid workflowId, CancellationToken cancellationToken)
+    {
+        await using var command = Cmd(
+            "SELECT cancelled_at FROM backwave.workflows WHERE workflow_id = @id FOR SHARE", connection, transaction);
+        command.Parameters.AddWithValue("id", workflowId);
+        return await command.ExecuteScalarCountedAsync(cancellationToken).ConfigureAwait(false) switch
+        {
+            null => WorkflowEnqueueResult.WorkflowNotFound,
+            DBNull => WorkflowEnqueueResult.Ok,
+            _ => WorkflowEnqueueResult.WorkflowCancelled,
+        };
+    }
+
+    /// <inheritdoc/>
+    public async ValueTask<bool> MarkWorkflowCancelledAsync(
+        Guid workflowId, DateTimeOffset now, CancellationToken cancellationToken = default)
+    {
+        await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
+        await using var connection = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var command = Cmd(
+            "UPDATE backwave.workflows SET cancelled_at = COALESCE(cancelled_at, @now) WHERE workflow_id = @id",
+            connection);
+        command.Parameters.AddWithValue("id", workflowId);
+        command.Parameters.AddWithValue("now", now.ToUniversalTime());
+        return await command.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false) == 1;
+    }
+
     private async ValueTask<bool> WorkflowExistsAsync(
         NpgsqlConnection connection, NpgsqlTransaction transaction, Guid workflowId, CancellationToken cancellationToken)
     {
@@ -2879,12 +2967,19 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
         return await command.ExecuteScalarCountedAsync(cancellationToken).ConfigureAwait(false) is not null;
     }
 
-    private async ValueTask<HashSet<Guid>> MembersOfAsync(
-        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid workflowId, CancellationToken cancellationToken)
+    /// <summary>The ids among <paramref name="jobIds"/> that are already members of the workflow.</summary>
+    private async ValueTask<HashSet<Guid>> ExistingMembersAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid workflowId, IReadOnlyList<Guid> jobIds,
+        CancellationToken cancellationToken)
     {
         var members = new HashSet<Guid>();
+        if (jobIds.Count == 0)
+        {
+            return members;
+        }
         await using var command = Cmd(
-            "SELECT job_id FROM backwave.jobs WHERE workflow_id = @id", connection, transaction);
+            "SELECT job_id FROM backwave.jobs WHERE job_id = ANY(@ids) AND workflow_id = @id", connection, transaction);
+        command.Parameters.AddWithValue("ids", jobIds.ToArray());
         command.Parameters.AddWithValue("id", workflowId);
         await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
@@ -3213,17 +3308,161 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
         command.Parameters.AddWithValue("max", Math.Min(maxJobs, _options.Bounds.MaxPurgeBatch));
         var purged = await command.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
 
-        // When a Workflow's last member is purged, drop its now-orphaned identity row (structural edges
-        // cascade via FK) so the tables never leak rows for Workflows with no surviving jobs.
-        await using var prune = Cmd(
-            """
-            DELETE FROM backwave.workflows w
-            WHERE NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id)
-            """,
-            connection);
-        await prune.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
-
+        await PruneEmptyWorkflowsAsync(connection, cancellationToken).ConfigureAwait(false);
         return purged;
+    }
+
+    // When a Workflow's last member is purged, drop its now-orphaned identity row (structural edges
+    // cascade via FK) so the tables never leak rows for Workflows with no surviving jobs. An append holds
+    // FOR SHARE on its workflow row until it commits, so the lock skips a row an append is filling, and a
+    // later append waits for this one and then finds no row. The job check runs as its own statement after
+    // the lock, so its snapshot sees every append that committed before it. In one DELETE, the check uses
+    // the snapshot from before the lock wait and deletes a row an append just committed a job into. Each
+    // sweep takes at most MaxPurgeBatch rows, and later sweeps take the rest of a backlog.
+    //
+    // An agent run's inbox row comes first, as in every inbox op. It takes the inbox rows of the runs that have an
+    // empty workflow or no workflow at all, skips a workflow whose run's inbox row another transaction holds, and
+    // deletes the inbox rows it took whose run has no workflow left. A run's taken dedupe keys go with the last
+    // workflow that holds its $run row or one of its signals.
+    //
+    // A node on an older schema version deletes an empty segment without its run budgets, its reservations, or its
+    // run's taken keys. So the sweep also purges the budgets and reservations of segments whose workflows row is gone
+    // and that hold a run budget or a closed reservation, as it does for the segments it deletes, and deletes the taken
+    // keys with the inbox row of a run that has nothing left.
+    private async Task PruneEmptyWorkflowsAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
+    {
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        var inboxes = new List<Guid>();
+        await using (var lockInboxes = Cmd(
+            $"""
+            SELECT i.run_id FROM backwave.agent_inboxes i
+            WHERE EXISTS (SELECT 1 FROM backwave.workflows w
+                          WHERE w.workflow_id = i.run_id
+                            AND NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id))
+               OR EXISTS (SELECT 1 FROM backwave.agent_run_attributes a
+                          WHERE a.key = '{RunAttribute.RunKey}' AND a.value = i.run_id::text
+                            AND NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = a.workflow_id))
+               OR NOT EXISTS (SELECT 1 FROM backwave.workflows w WHERE w.workflow_id = i.run_id)
+                  AND NOT EXISTS (SELECT 1 FROM backwave.agent_run_attributes a
+                                  WHERE a.key = '{RunAttribute.RunKey}' AND a.value = i.run_id::text)
+            LIMIT @max
+            FOR NO KEY UPDATE SKIP LOCKED
+            """,
+            connection, transaction))
+        {
+            lockInboxes.Parameters.AddWithValue("max", _options.Bounds.MaxPurgeBatch);
+            await using var reader = await lockInboxes.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                inboxes.Add(reader.GetGuid(0));
+            }
+        }
+        var candidates = new List<Guid>();
+        await using (var lockEmpty = Cmd(
+            $"""
+            SELECT w.workflow_id FROM backwave.workflows w
+            CROSS JOIN LATERAL (SELECT {RunOf("w.workflow_id")} AS run_id) r
+            WHERE NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id)
+              AND (r.run_id = ANY(@inboxes)
+                   OR NOT EXISTS (SELECT 1 FROM backwave.agent_inboxes i WHERE i.run_id = r.run_id))
+            LIMIT @max
+            FOR UPDATE OF w SKIP LOCKED
+            """,
+            connection, transaction))
+        {
+            lockEmpty.Parameters.AddWithValue("inboxes", inboxes.ToArray());
+            lockEmpty.Parameters.AddWithValue("max", _options.Bounds.MaxPurgeBatch);
+            await using var reader = await lockEmpty.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                candidates.Add(reader.GetGuid(0));
+            }
+        }
+        var empty = new List<Guid>();
+        if (candidates.Count > 0)
+        {
+            await using var check = Cmd(
+                """
+                SELECT c.workflow_id FROM unnest(@ids::uuid[]) AS c(workflow_id)
+                WHERE NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = c.workflow_id)
+                """,
+                connection, transaction);
+            check.Parameters.AddWithValue("ids", candidates.ToArray());
+            await using var reader = await check.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                empty.Add(reader.GetGuid(0));
+            }
+        }
+        var orphaned = new List<Guid>();
+        await using (var findOrphaned = Cmd(
+            """
+            SELECT b.workflow_id FROM backwave.agent_budgets b
+            WHERE b.workflow_id IS NOT NULL
+              AND NOT EXISTS (SELECT 1 FROM backwave.workflows w WHERE w.workflow_id = b.workflow_id)
+              AND NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.job_id = b.workflow_id)
+            UNION
+            SELECT r.workflow_id FROM backwave.agent_budget_reservations r
+            WHERE r.reservation_state <> 0
+              AND NOT EXISTS (SELECT 1 FROM backwave.workflows w WHERE w.workflow_id = r.workflow_id)
+              AND NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.job_id = r.workflow_id)
+            LIMIT @max
+            """,
+            connection, transaction))
+        {
+            findOrphaned.Parameters.AddWithValue("max", _options.Bounds.MaxPurgeBatch);
+            await using var reader = await findOrphaned.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                orphaned.Add(reader.GetGuid(0));
+            }
+        }
+        if (empty.Count + orphaned.Count > 0)
+        {
+            await PurgeSegmentBudgetsAsync(connection, transaction, [.. empty, .. orphaned], cancellationToken).ConfigureAwait(false);
+        }
+        if (empty.Count > 0)
+        {
+            // The taken keys are checked before the workflows rows go, against the rows of every other workflow.
+            await using var prune = Cmd(
+                $"""
+                DELETE FROM backwave.agent_taken_keys t
+                WHERE t.run_id IN (
+                        SELECT a.value::uuid FROM backwave.agent_run_attributes a
+                        WHERE a.workflow_id = ANY(@ids) AND a.key = '{RunAttribute.RunKey}' AND a.value ~ '{RunIdPattern}'
+                        UNION
+                        SELECT s.run_id FROM backwave.agent_signals s WHERE s.workflow_id = ANY(@ids))
+                  AND NOT EXISTS (SELECT 1 FROM backwave.agent_run_attributes a
+                                  WHERE a.key = '{RunAttribute.RunKey}' AND a.value = t.run_id::text AND a.workflow_id <> ALL(@ids))
+                  AND NOT EXISTS (SELECT 1 FROM backwave.agent_signals s WHERE s.run_id = t.run_id AND s.workflow_id <> ALL(@ids));
+                DELETE FROM backwave.workflows WHERE workflow_id = ANY(@ids)
+                """,
+                connection, transaction);
+            prune.Parameters.AddWithValue("ids", empty.ToArray());
+            await prune.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
+        }
+        if (inboxes.Count > 0)
+        {
+            await using var dropInboxes = Cmd(
+                $"""
+                DELETE FROM backwave.agent_taken_keys t
+                WHERE t.run_id = ANY(@inboxes)
+                  AND NOT EXISTS (SELECT 1 FROM backwave.workflows w WHERE w.workflow_id = t.run_id)
+                  AND NOT EXISTS (SELECT 1 FROM backwave.agent_run_attributes a
+                                  WHERE a.key = '{RunAttribute.RunKey}' AND a.value = t.run_id::text)
+                  AND NOT EXISTS (SELECT 1 FROM backwave.agent_signals s WHERE s.run_id = t.run_id);
+                DELETE FROM backwave.agent_inboxes i
+                WHERE i.run_id = ANY(@inboxes)
+                  AND NOT EXISTS (SELECT 1 FROM backwave.workflows w WHERE w.workflow_id = i.run_id)
+                  AND NOT EXISTS (SELECT 1 FROM backwave.agent_run_attributes a
+                                  WHERE a.key = '{RunAttribute.RunKey}' AND a.value = i.run_id::text)
+                """,
+                connection, transaction);
+            dropInboxes.Parameters.AddWithValue("inboxes", inboxes.ToArray());
+            await dropInboxes.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
+        }
+        await FailpointAsync("workflow-prune", cancellationToken).ConfigureAwait(false);
+        await transaction.CommitCountedAsync(cancellationToken).ConfigureAwait(false);
     }
 
     // ── §5.13 Observer-delivery capability (ADR 0017) ────────────────────────────
@@ -3510,7 +3749,7 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
         NpgsqlConnection connection, NpgsqlTransaction transaction, string observerId, long cursor,
         int[] states, string? wireName, string? queue, DateTimeOffset now, CancellationToken cancellationToken)
     {
-        if (await AdvanceCommitHorizonAsync(connection, transaction, cancellationToken).ConfigureAwait(false)
+        if (await AdvanceCommitHorizonAsync(connection, transaction, ObserverLogHorizon, cancellationToken).ConfigureAwait(false)
             is not { } horizon)
         {
             return;
@@ -3619,37 +3858,49 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
         }
     }
 
-    private async Task<long?> AdvanceCommitHorizonAsync(
-        NpgsqlConnection connection, NpgsqlTransaction transaction, CancellationToken cancellationToken)
+    private static readonly CommitHorizonLog ObserverLogHorizon = new(
+        "observer_log_horizon", "SELECT COALESCE(MAX(position), 0) FROM backwave.job_transitions", "observer_log_epoch_free");
+
+    // A commit horizon: its one row, the statement that reads the highest visible position of the log it
+    // covers, and the function that probes an epoch's registration locks.
+    private sealed record CommitHorizonLog(string Row, string MaxPosition, string EpochFree)
     {
         // Every part of one statement reads the snapshot taken when it starts, so P is fixed before a probe
         // runs. The probes sit above the locked row, so they run on its epoch, after the lock.
+        public string Step { get; } =
+            $"""
+            WITH locked AS (
+                SELECT epoch, candidate_pos, horizon_pos FROM backwave.{Row}
+                WHERE id = 1
+                FOR UPDATE SKIP LOCKED)
+            SELECT h.horizon_pos, l.epoch, l.candidate_pos, l.horizon_pos,
+                   ({MaxPosition}),
+                   CASE WHEN l.epoch IS NOT NULL THEN backwave.{EpochFree}(1 - l.epoch) END,
+                   CASE WHEN l.epoch IS NOT NULL THEN backwave.{EpochFree}(l.epoch) END
+            FROM backwave.{Row} h
+            LEFT JOIN locked l ON true
+            WHERE h.id = 1
+            """;
+
+        public string Write { get; } =
+            $"UPDATE backwave.{Row} SET epoch = @epoch, candidate_pos = @candidate, horizon_pos = @horizon WHERE id = 1";
+    }
+
+    private async Task<long?> AdvanceCommitHorizonAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, CommitHorizonLog log, CancellationToken cancellationToken)
+    {
         CommitHorizon state;
         long maxPosition;
         bool previousFree;
         bool currentFree;
-        await using (var step = Cmd(
-            """
-            WITH locked AS (
-                SELECT epoch, candidate_pos, horizon_pos FROM backwave.observer_log_horizon
-                WHERE id = 1
-                FOR UPDATE SKIP LOCKED)
-            SELECT h.horizon_pos, l.epoch, l.candidate_pos, l.horizon_pos,
-                   (SELECT COALESCE(MAX(position), 0) FROM backwave.job_transitions),
-                   CASE WHEN l.epoch IS NOT NULL THEN backwave.observer_log_epoch_free(1 - l.epoch) END,
-                   CASE WHEN l.epoch IS NOT NULL THEN backwave.observer_log_epoch_free(l.epoch) END
-            FROM backwave.observer_log_horizon h
-            LEFT JOIN locked l ON true
-            WHERE h.id = 1
-            """,
-            connection, transaction))
+        await using (var step = Cmd(log.Step, connection, transaction))
         {
             await using var reader = await step.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
             if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
                 Invariant.Degrade(
                     _logger, InvariantTrigger.GuaranteedRowAbsent,
-                    "The Commit Horizon row is missing; the schema migration seeds it and nothing deletes it.");
+                    $"The commit horizon row of {log.Row} is missing; the schema migration seeds it and nothing deletes it.");
                 return null;
             }
             if (reader.IsDBNull(1))
@@ -3666,10 +3917,7 @@ public sealed class PostgresJobStore : IJobStore, IWakeUpHintSource, IAsyncDispo
         var next = state.Advance(maxPosition, previousFree, currentFree);
         if (next != state)
         {
-            await using var write = Cmd(
-                "UPDATE backwave.observer_log_horizon " +
-                "SET epoch = @epoch, candidate_pos = @candidate, horizon_pos = @horizon WHERE id = 1",
-                connection, transaction);
+            await using var write = Cmd(log.Write, connection, transaction);
             write.Parameters.AddWithValue("epoch", (short)next.Epoch);
             write.Parameters.AddWithValue("candidate", (object?)next.Candidate ?? DBNull.Value);
             write.Parameters.AddWithValue("horizon", next.Horizon);

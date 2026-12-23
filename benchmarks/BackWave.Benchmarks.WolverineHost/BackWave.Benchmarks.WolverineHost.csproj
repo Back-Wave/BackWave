@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- The Wolverine competitor host. It is a separate executable so that Wolverine's JasperFx, Weasel, and
+       Npgsql package graph stays apart from the harness and the other competitors. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>false</IsTestProject>
+    <RootNamespace>BackWave.Benchmarks.WolverineHost</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="WolverineFx" Version="6.67.0" />
+    <PackageReference Include="WolverineFx.Postgresql" Version="6.67.0" />
+    <PackageReference Include="WolverineFx.RuntimeCompilation" Version="6.67.0" />
+    <PackageReference Include="Microsoft.Extensions.Hosting" Version="10.0.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="..\BackWave.Benchmarks\Workload\WorkloadSpec.cs" Link="Shared\WorkloadSpec.cs" />
+    <Compile Include="..\BackWave.Benchmarks\Workload\ParallelProducer.cs" Link="Shared\ParallelProducer.cs" />
+    <Compile Include="..\BackWave.Benchmarks\Workload\CompletionLog.cs" Link="Shared\CompletionLog.cs" />
+    <Compile Include="..\BackWave.Benchmarks\Targets\WolverineHostProtocol.cs" Link="Shared\WolverineHostProtocol.cs" />
+  </ItemGroup>
+
+</Project>

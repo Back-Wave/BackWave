@@ -13,7 +13,7 @@ namespace BackWave.Pro.Dashboard;
 /// cancel-workflow action. It plugs into the base dashboard through the dashboard's own extension
 /// seam, so the base dashboard shows the Workflows surface only when this extension is registered —
 /// and renders identically to its un-extended self otherwise. Register it with
-/// <see cref="BackWaveProDashboardServiceCollectionExtensions.AddBackWaveProDashboard"/>.
+/// <see cref="BackWaveProDashboardServiceCollectionExtensions.AddBackWaveProDashboard(IServiceCollection)"/>.
 /// </summary>
 /// <remarks>
 /// Workflows are a BackWave Pro feature: this surface appears whenever the Pro dashboard package is
@@ -105,6 +105,10 @@ public sealed class WorkflowDashboardExtension : IDashboardExtension
             ["BasePath"] = context.BasePath,
             ["Workflow"] = workflow,
             ["Actions"] = context.Actions,
+            ["CancelRefusal"] = context.Actions.CanCancel && workflow.Status == WorkflowStatus.Running
+                ? await context.Http.RequestServices.GetRequiredService<BackWaveOperator>().CancelRefusalAsync(workflowId, context.Http.RequestAborted)
+                    .ConfigureAwait(false)
+                : null,
         };
 
         // In-place member selection (?member=): when the query names a member of THIS Workflow, fetch
@@ -138,7 +142,8 @@ public sealed class WorkflowDashboardExtension : IDashboardExtension
 
     // Cancel the Workflow's non-terminal members through the Pro operator surface, stamped with the
     // resolved actor, then redirect back to the Workflow's detail page. A non-Guid id (only reachable
-    // by a hand-crafted POST) redirects to the list rather than acting.
+    // by a hand-crafted POST) redirects to the list rather than acting. The cancel of a workflow of an
+    // Agents run is refused and changes nothing; the detail page says why.
     private static async Task<string> CancelAsync(DashboardActionContext context)
     {
         if (!Guid.TryParse(context.RouteValues["id"], out var workflowId))

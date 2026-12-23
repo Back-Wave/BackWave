@@ -234,6 +234,39 @@ public sealed class WorkflowDashboardTests
     }
 
     [Fact]
+    public async Task WorkflowDetail_SelectingAMember_MarksExactlyThatNodeSelected()
+    {
+        var (app, store, http) = await StartAsync();
+        await using (app)
+        {
+            var (workflowId, _, receipt) = await EnqueueLinearWorkflowAsync(store);
+
+            var html = await http.GetStringAsync($"/backwave/workflows/{workflowId}?member={receipt}");
+
+            var selected = Regex.Matches(html, "<div class=\"bw-gnode [^\"]*\\bis-selected\\b[^\"]*\"[^>]*>\\s*<a class=\"bw-gnode__hit\" href=\"([^\"]*)\" aria-label=\"([^\"]*)\"");
+            var node = Assert.Single(selected);
+            Assert.Equal($"/backwave/workflows/{workflowId}", node.Groups[1].Value);
+            Assert.Equal("Inspect receipt", node.Groups[2].Value);
+        }
+    }
+
+    [Fact]
+    public async Task WorkflowDetail_InteractiveGraphPane_ScrollsInsteadOfClipping()
+    {
+        var (app, store, http) = await StartAsync();
+        await using (app)
+        {
+            var (workflowId, _, _) = await EnqueueLinearWorkflowAsync(store);
+
+            var html = await http.GetStringAsync($"/backwave/workflows/{workflowId}");
+
+            Assert.Contains(".bw-graph__pane", html);
+            Assert.DoesNotMatch(
+                new Regex(@"\.bw-graph\.is-interactive\s+\.bw-graph__pane\s*\{[^}]*overflow\s*:\s*hidden"), html);
+        }
+    }
+
+    [Fact]
     public async Task WorkflowDetail_MemberNotInThisWorkflow_SelectsNothing()
     {
         var (app, store, http) = await StartAsync();
@@ -323,6 +356,34 @@ public sealed class WorkflowDashboardTests
             var afterHtml = await http.GetStringAsync($"/backwave/workflows/{workflowId}");
             Assert.Contains("Cancelled", afterHtml);
             Assert.DoesNotContain($"/backwave/workflows/{workflowId}/cancel", afterHtml);
+        }
+    }
+
+    [Fact]
+    public async Task WorkflowCancel_OfARun_IsRefused_AndTheControlIsHidden_EvenWhenAuthorized()
+    {
+        var (app, store, http) = await StartAsync(new BackWaveDashboardOptions
+        {
+            AuthorizeCancel = _ => ValueTask.FromResult(true),
+        });
+        await using (app)
+        {
+            var (plain, _, _) = await EnqueueLinearWorkflowAsync(store);
+            var (runId, slotId) = (Guid.NewGuid(), Guid.NewGuid());
+            Assert.Equal(WorkflowEnqueueResult.Ok, await store.StartRunAsync(
+                new WorkflowDefinition { WorkflowId = runId, Name = "order-follow-up", Members = [Member(slotId, "agent-slot")] },
+                T0, new byte[32], "{}"u8.ToArray(), [new RunAttribute(RunAttribute.RunKey, runId.ToString("D"))]));
+
+            var html = await http.GetStringAsync($"/backwave/workflows/{runId}");
+            Assert.DoesNotContain($"/backwave/workflows/{runId}/cancel", html);
+            Assert.Contains("AgentOperator", html);
+
+            var (cookie, token) = await AntiforgeryAsync(http, $"/backwave/workflows/{plain}");
+            var resp = await PostActionAsync(http, $"/backwave/workflows/{runId}/cancel", cookie, token);
+            Assert.Equal(HttpStatusCode.SeeOther, resp.StatusCode);
+            Assert.Equal($"/backwave/workflows/{runId}", resp.Headers.Location?.ToString());
+            Assert.NotEqual(JobState.Cancelled, (await new BackWaveMonitor(store).GetJobAsync(slotId))!.State);
+            Assert.Empty(await store.ListAuditRecordsAsync(slotId.ToString()));
         }
     }
 

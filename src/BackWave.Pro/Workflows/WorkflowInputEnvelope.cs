@@ -21,7 +21,7 @@ internal static class WorkflowInputEnvelope
     // a property keeps the object shape the step decoder tolerates while carrying the metadata alongside.
     // Splice refuses to run on a step whose own payload already claims a property in this namespace.
     private const string ReservedPrefix = "$backwave.";
-    private const string InputKey = "$backwave.workflowInput";
+    internal const string InputKey = "$backwave.workflowInput";
     // The parent-wire-names key is shared with Core, which reads it back at execute to emit the
     // backwave.workflow.after span tag; keep the two in lockstep by referencing the one constant.
     private const string AfterKey = BackWaveDiagnostics.WorkflowAfterPayloadKey;
@@ -86,7 +86,7 @@ internal static class WorkflowInputEnvelope
             var array = new JsonArray();
             foreach (var wireName in afterWireNames)
             {
-                array.Add(wireName);
+                array.Add((JsonNode?)wireName);
             }
             obj[AfterKey] = array;
         }
@@ -95,11 +95,22 @@ internal static class WorkflowInputEnvelope
             var array = new JsonArray();
             foreach (var traceContext in afterTraceContexts)
             {
-                array.Add(traceContext);
+                array.Add((JsonNode?)traceContext);
             }
             obj[AfterTraceKey] = array;
         }
-        return JsonSerializer.SerializeToUtf8Bytes(obj);
+        return ToUtf8Bytes(obj);
+    }
+
+    /// <summary>Writes <paramref name="node"/> as compact UTF-8 JSON.</summary>
+    internal static byte[] ToUtf8Bytes(JsonNode node)
+    {
+        var buffer = new System.Buffers.ArrayBufferWriter<byte>();
+        using (var writer = new Utf8JsonWriter(buffer))
+        {
+            node.WriteTo(writer);
+        }
+        return buffer.WrittenSpan.ToArray();
     }
 
     /// <summary>

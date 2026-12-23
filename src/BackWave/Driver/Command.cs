@@ -33,7 +33,12 @@ internal abstract record Command
         TimeSpan LeaseDuration) : Command;
 
     /// <summary>Run the leased job's handler.</summary>
-    public sealed record ExecuteJob(JobRecord Job) : Command;
+    /// <param name="Job">The leased job.</param>
+    /// <param name="MaxAttempts">
+    /// The attempt ceiling this node fails the job under: an attempt at or past it that fails dead-letters the job
+    /// instead of retrying it.
+    /// </param>
+    public sealed record ExecuteJob(JobRecord Job, int MaxAttempts) : Command;
 
     /// <summary>
     /// Report a coalesced batch of terminal outcomes to the store in one fenced write. The Driver

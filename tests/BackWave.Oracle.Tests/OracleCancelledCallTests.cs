@@ -1,0 +1,99 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using BackWave.Core;
+using BackWave.Storage;
+using Oracle.ManagedDataAccess.Client;
+
+namespace BackWave.Oracle.Tests;
+
+/// <summary>
+/// A host stop cancels the store calls in flight. Every caller reads OperationCanceledException as the stop
+/// and anything else as a store fault, so a call cancelled mid-execute must surface as the former and must
+/// not mark its span as an error. ODP.NET raises it itself, with ORA-01013 as the inner exception, but only
+/// once the server stops waiting: a cancel does not cut a lock wait short.
+/// </summary>
+[Collection("oracle")]
+public sealed class OracleCancelledCallTests
+{
+    private static readonly DateTimeOffset Now = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+    private static readonly TimeSpan Lease = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(30);
+
+    // Reads are left out: Oracle serves them from undo, so no lock can make one wait on the server.
+    public static TheoryData<string> Operations() => ["purge terminal", "heartbeat", "expire leases", "claim"];
+
+    [Theory]
+    [MemberData(nameof(Operations))]
+    public async Task A_call_cancelled_while_it_waits_on_the_server_throws_OperationCanceledException(string operation)
+    {
+        var store = await OracleTestDatabase.CreateFreshStoreAsync();
+        await store.EnqueueAsync(new NewJob(Guid.NewGuid(), "t", "{}"u8.ToArray(), "default", Now), Now);
+        await using var locker = new OracleConnection(OracleTestDatabase.ConnectionString);
+        await locker.OpenAsync();
+        await using var lockHeld = locker.BeginTransaction();
+        await using (var lockJobs = new OracleCommand("LOCK TABLE backwave.jobs IN EXCLUSIVE MODE", locker))
+        {
+            await lockJobs.ExecuteNonQueryAsync();
+        }
+        using var spans = new StoreSpanRecorder();
+        using var cancel = new CancellationTokenSource();
+
+        var call = Call(store, operation, cancel.Token);
+        await WaitUntilBlockedAsync(locker);
+        cancel.Cancel();
+        await Task.Delay(TimeSpan.FromSeconds(1));
+        await lockHeld.RollbackAsync();
+
+        var exception = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => call).WaitAsync(Timeout);
+        Assert.Equal(1013, Assert.IsType<OracleException>(exception.InnerException).Number);
+        Assert.DoesNotContain(spans.Stopped, span => span.Status == ActivityStatusCode.Error);
+    }
+
+    private static Task Call(OracleJobStore store, string operation, CancellationToken cancellationToken) => operation switch
+    {
+        "purge terminal" => store.PurgeTerminalAsync(
+            TerminalStateClass.SucceededOrCancelled, Now, 100, cancellationToken).AsTask(),
+        "heartbeat" => store.HeartbeatAsync("w", [Guid.NewGuid()], Lease, Now, cancellationToken).AsTask(),
+        "expire leases" => store.ExpireLeasesAsync(
+            Now, 100, ["default"], new RetryPolicy().ToDisposition(), cancellationToken).AsTask(),
+        "claim" => store.ClaimAsync(new ClaimRequest("w", ["default"], 1, Lease, Now), cancellationToken).AsTask(),
+        _ => throw new ArgumentOutOfRangeException(nameof(operation), operation, null),
+    };
+
+    private static async Task WaitUntilBlockedAsync(OracleConnection locker)
+    {
+        await using var sid = new OracleCommand("SELECT SYS_CONTEXT('USERENV', 'SID') FROM dual", locker);
+        var lockerSession = Convert.ToInt32(await sid.ExecuteScalarAsync());
+        await using var probe = new OracleConnection(OracleTestDatabase.SystemConnectionString);
+        await probe.OpenAsync();
+        await using var blocked = new OracleCommand(
+            "SELECT COUNT(*) FROM v$session WHERE blocking_session = :locker", probe);
+        blocked.Parameters.Add("locker", lockerSession);
+        var deadline = DateTime.UtcNow + Timeout;
+        while (Convert.ToInt32(await blocked.ExecuteScalarAsync()) == 0)
+        {
+            Assert.True(DateTime.UtcNow < deadline, "the store call never waited on the locked table");
+            await Task.Delay(20);
+        }
+    }
+
+    private sealed class StoreSpanRecorder : IDisposable
+    {
+        private readonly ActivityListener _listener;
+
+        public ConcurrentBag<Activity> Stopped { get; } = [];
+
+        public StoreSpanRecorder()
+        {
+            _listener = new ActivityListener
+            {
+                ShouldListenTo = source => source.Name == OracleDiagnostics.SourceName,
+                Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllData,
+                ActivityStopped = Stopped.Add,
+            };
+            ActivitySource.AddActivityListener(_listener);
+        }
+
+        public void Dispose() => _listener.Dispose();
+    }
+}

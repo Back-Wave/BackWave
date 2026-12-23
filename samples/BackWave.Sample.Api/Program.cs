@@ -76,6 +76,18 @@ builder.Services.AddBackWave(backwave =>
         RetryPolicy = new RetryPolicy { MaxAttempts = 3, Backoff = _ => TimeSpan.FromMilliseconds(500) },
     });
 
+    // The agents run on their own queue, so they get their own Worker Group (see SampleAgents.cs).
+    if (store.SupportsAgents)
+    {
+        backwave.AddWorkerGroup(new WorkerGroupOptions
+        {
+            Name = "agents",
+            UnclassifiedStoreFaults = unclassifiedStoreFaults,
+            Policy = new DispatchPolicy.Strict([SampleAgents.Queue]),
+            PollInterval = TimeSpan.FromMilliseconds(250),
+        });
+    }
+
     // A Transition Observer hosted in-process alongside the Worker Groups — single `dotnet run`,
     // no separate host. The dummy SlackObserver pretends to post to Slack but really logs one
     // structured console line per delivery, reading the job's payload body to prove the lazy read.
@@ -122,6 +134,14 @@ builder.Services.AddBackWave(backwave =>
 // null — the realistic free-use default for a small org — so startup logs the one-line unlicensed
 // warning and everything runs in full. Set it (e.g. BackWave__ProLicense=<key>) to run licensed.
 builder.Services.AddBackWavePro(builder.Configuration["BackWave:ProLicense"]);
+
+// BackWave Agents (Pro): a research agent with a scripted search, a non-AI order follow-up whose refund
+// waits for an approval, and a support-intake agent written as a graph. The sample turns Agents on only for
+// the stores whose SupportsAgents is true.
+if (store.SupportsAgents)
+{
+    builder.Services.AddSampleAgents();
+}
 
 // BackWave Pro dashboard surfaces: adds the Workflows tab/graph (and the unlicensed-Pro banner) to the
 // dashboard mounted below. The Workflows surface appears because this package is installed — the base
@@ -216,6 +236,10 @@ builder.Services.AddAntiforgery();
 var app = builder.Build();
 
 app.Logger.LogInformation("BackWave sample starting on the {Store} store.", store);
+if (!store.SupportsAgents)
+{
+    app.Logger.LogWarning("{Reason}", SampleAgents.OffReason(store));
+}
 
 // ── Startup schema bootstrap ─────────────────────────────────────────────────
 // Relational stores create the business table before the store migrates (see StoreKind);
@@ -666,7 +690,10 @@ ops.MapPost("/schedules/{id}/trigger", async (BackWaveOperator op, string id) =>
     .WithSummary("Trigger a Recurring Schedule now (mint one instance immediately).");
 
 ops.MapPost("/workflows/{id:guid}/cancel", async (BackWaveOperator op, Guid id) =>
-    Results.Ok(new { result = (await op.CancelWorkflowAsync(id, actor)).ToString() }))
+{
+    var result = await op.CancelWorkflowAsync(id, actor);
+    return result.Refusal is { } refusal ? Results.Conflict(new { error = refusal }) : Results.Ok(new { result = result.ToString() });
+})
     .WithSummary("Cancel a whole Workflow — fans the per-job Cancel out over its non-terminal members (reuses the Cancel permission).");
 
 // ── Monitor reads ────────────────────────────────────────────────────────────
@@ -723,6 +750,10 @@ monitor.MapGet("/tagged", async (BackWaveMonitor m, string? tenant, string? labe
 monitor.MapGet("/facet", async (BackWaveMonitor m, string key = "") =>
     Results.Ok(await m.GetTagFacetAsync(key)))
     .WithSummary("Facet jobs by one tag dimension: ?key=tenant for per-tenant counts (or amount-band), or ?key= (empty) to facet Labels.");
+
+// ── Agents (Pro) ─────────────────────────────────────────────────────────────
+// On a store without Agents, every /agents route answers 409 with the reason.
+app.MapAgents(store, actor);
 
 // ── Transactional Enqueue ────────────────────────────────────────────────────
 app.MapPost("/tx", async (IServiceProvider sp, BackWaveClient client, bool fail) =>
@@ -785,7 +816,7 @@ app.MapPost("/tx/reschedule", async (IServiceProvider sp, BackWaveOperator op, G
     // The new due time rides on the EF transaction: it commits or rolls back atomically with the row.
     var result = await op.RescheduleAsync(jobId, dueTime, actor, db);
 
-    if (fail || result == RescheduleResult.NotReschedulable)
+    if (fail || result != RescheduleResult.Rescheduled)
     {
         await transaction.RollbackAsync();
         return Results.Ok(new

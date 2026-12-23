@@ -785,6 +785,35 @@ public class SimulatorTests
     }
 
     /// <summary>
+    /// Oracle self-test for the outcome answer: SabotageCancelledAnswer models an adapter that applies a
+    /// pending cancel to a reported failure but answers Applied, so the pump would log and count the retry
+    /// or Dead-Letter the Core asked for. A live Outcome-Answer oracle MUST catch it.
+    /// </summary>
+    [Fact]
+    public void OutcomeAnswerSelfTest_ACancelAnsweredAsApplied_FailsTheRun_AndPrintsTheSeed()
+    {
+        // Many cancels and failures, so some failure lands while its cancel is still pending.
+        static SimulationOptions Regime(ulong seed, bool sabotage) => new()
+        {
+            Seed = seed,
+            OperatorActionCount = 200,
+            HandlerFailureProbability = 0.5,
+            SabotageCancelledAnswer = sabotage,
+        };
+        // The sabotage changes only the answer to such a failure, so a seed whose clean run applies one
+        // runs the same path up to it.
+        var seed = Enumerable.Range(1, 20).Select(s => (ulong)s)
+            .FirstOrDefault(s => new Simulator(Regime(s, sabotage: false)).Run().FailuresEndedByCancel > 0);
+        Assert.True(seed != 0, "no seed in 1..20 applied a failure while its cancel was pending");
+
+        var exception = Assert.Throws<SimulationInvariantException>(() =>
+            new Simulator(Regime(seed, sabotage: true)).Run());
+
+        Assert.Contains($"seed {seed}", exception.Message);
+        Assert.Equal(InvariantId.OutcomeAnswer, exception.InvariantId);
+    }
+
+    /// <summary>
     /// Oracle self-test for the double-execution invariant (I1): SabotageDoubleClaim hands one claim a row a
     /// peer is still executing under a Lease live on the peer's own clock, so two nodes run the same job
     /// while each believes it holds a live Lease. The store row is untouched (the peer stays its owner), so an

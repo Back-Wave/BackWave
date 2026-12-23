@@ -226,6 +226,64 @@ public class ObserverDispatchServiceTests
         Assert.Contains(logs.Entries, e => e.Level == LogLevel.Error && e.Exception is not null);
     }
 
+    [Fact]
+    public async Task AStopThatCutsAClaimShort_LogsTheProviderFault_AtDebug()
+    {
+        var logs = new CapturingLoggerProvider();
+        using var loggerFactory = LoggerFactory.Create(b => b.AddProvider(logs).SetMinimumLevel(LogLevel.Trace));
+        await using var provider = new ServiceCollection().BuildServiceProvider();
+        var store = new FaultableStore(new InMemoryJobStore()) { ParkedOperation = "observer claim" };
+        var binding = new ObserverBinding(
+            new ObserverRegistration("test-obs", new ObserverSubscription([JobState.Succeeded])),
+            typeof(RecordingObserver));
+        var service = new ObserverDispatchService(
+            new ObserverPumpOptions { PollInterval = FastPoll },
+            [binding],
+            store,
+            provider.GetRequiredService<IServiceScopeFactory>(),
+            loggerFactory.CreateLogger<ObserverDispatchService>());
+
+        await service.StartAsync(CancellationToken.None);
+        await store.ParkedCallEntered.WaitAsync(TestTimeout);
+        await service.StopAsync(CancellationToken.None);
+
+        Assert.True(service.ExecuteTask!.IsCompletedSuccessfully);
+        Assert.DoesNotContain(logs.Entries, e => e.Level >= LogLevel.Warning);
+        var cut = Assert.Single(logs.Entries, e => e.EventId == 2107);
+        Assert.Equal(LogLevel.Debug, cut.Level);
+        Assert.IsType<CancelledCommandException>(cut.Exception);
+    }
+
+    [Fact]
+    public async Task AnInvariantViolationRaisedDuringTheStop_IsStillLoggedAtError()
+    {
+        var logs = new CapturingLoggerProvider();
+        using var loggerFactory = LoggerFactory.Create(b => b.AddProvider(logs).SetMinimumLevel(LogLevel.Trace));
+        await using var provider = new ServiceCollection().BuildServiceProvider();
+        var store = new FaultableStore(new InMemoryJobStore())
+        {
+            ParkedOperation = "observer claim",
+            ParkedCallFault = _ => new InvariantViolationException(InvariantTrigger.ClaimedJobTerminal, "forced"),
+        };
+        var binding = new ObserverBinding(
+            new ObserverRegistration("test-obs", new ObserverSubscription([JobState.Succeeded])),
+            typeof(RecordingObserver));
+        var service = new ObserverDispatchService(
+            new ObserverPumpOptions { PollInterval = FastPoll },
+            [binding],
+            store,
+            provider.GetRequiredService<IServiceScopeFactory>(),
+            loggerFactory.CreateLogger<ObserverDispatchService>());
+
+        await service.StartAsync(CancellationToken.None);
+        await store.ParkedCallEntered.WaitAsync(TestTimeout);
+        await service.StopAsync(CancellationToken.None);
+
+        var faulted = Assert.Single(logs.Entries, e => e.EventId == 2101);
+        Assert.Equal(LogLevel.Error, faulted.Level);
+        Assert.IsType<InvariantViolationException>(faulted.Exception);
+    }
+
     /// <summary>Captures the observer-delivery counters for one Observer id off the static BackWave Meter.</summary>
     private sealed class ObserverCounterCapture : IDisposable
     {

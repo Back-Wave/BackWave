@@ -41,7 +41,7 @@ namespace BackWave.Conformance;
 /// }
 /// </code>
 /// </example>
-public abstract class ConformanceSuite
+public abstract partial class ConformanceSuite
 {
     private readonly ITestOutputHelper? _output;
 
@@ -870,6 +870,119 @@ public abstract class ConformanceSuite
     // ── §5.6b ReportOutcomes (batch) ─────────────────────────────────────────────
 
     /// <summary>
+    /// Certifies that a failed attempt whose job has a pending cancel request ends Cancelled, whether the
+    /// Core asked for a retry or a dead-letter: the request is cleared, the Cancelled transition keeps the
+    /// failure detail, the on-success children are cancelled, and the job never runs again. A failure on
+    /// a job with no cancel requested still retries.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_6_Failure_WithACancelRequested_EndsCancelled_NeverRetries()
+    {
+        var store = await CreateStoreAsync();
+        var cancelled = Job();
+        var retried = Job();
+        await store.EnqueueAsync(cancelled, now: T0);
+        await store.EnqueueAsync(retried, now: T0);
+        var child = Job() with { Parents = [cancelled.JobId] };
+        await store.EnqueueAsync(child, now: T0);
+        Assert.Equal(2, (await ClaimAsync(store, T0)).Count);
+        Assert.Equal(CancelResult.CancellationRequested, await store.CancelJobAsync(cancelled.JobId, "operator", T0));
+
+        var failedAt = T0.AddSeconds(5);
+        var retryAt = failedAt.AddMinutes(1);
+        Assert.Equal(OutcomeResult.Cancelled, await store.ReportOutcomeAsync(
+            cancelled.JobId, "w1", 1, new JobOutcome.Failure(retryAt, "boom"), failedAt, failureDetail: "the stack"));
+        Assert.Equal(OutcomeResult.Applied, await store.ReportOutcomeAsync(
+            retried.JobId, "w1", 1, new JobOutcome.Failure(retryAt, "boom"), failedAt));
+
+        var job = await store.GetJobAsync(cancelled.JobId);
+        Assert.Equal(JobState.Cancelled, job!.State);
+        Assert.Equal(1, job.Attempt);
+        Assert.Null(job.LeaseOwner);
+        Assert.Null(job.LeaseExpiry);
+        Assert.False(job.CancelRequested);
+        Assert.Equal(failedAt, job.TerminalAt);
+        Assert.Equal("Handler failed on attempt 1 (cancel requested).", job.TerminalCause);
+        Assert.Null(job.RetryCause);
+        var last = (await store.GetJobHistoryAsync(cancelled.JobId))[^1];
+        Assert.Equal((JobState.Cancelled, 1, "the stack"), (last.State, last.Attempt, last.FailureDetail));
+        var childRow = await store.GetJobAsync(child.JobId);
+        Assert.Equal((JobState.Cancelled, "parent-failure:Cancelled"), (childRow!.State, childRow.TerminalCause));
+        Assert.Equal(JobState.Scheduled, (await store.GetJobAsync(retried.JobId))!.State);
+
+        var reclaimed = Assert.Single(await ClaimAsync(store, retryAt));
+        Assert.Equal(retried.JobId, reclaimed.JobId);
+
+        // A failure the Core would dead-letter ends Cancelled as well.
+        Assert.Equal(CancelResult.CancellationRequested, await store.CancelJobAsync(retried.JobId, "operator", retryAt));
+        Assert.Equal(OutcomeResult.Cancelled, await store.ReportOutcomeAsync(
+            retried.JobId, "w1", 2, new JobOutcome.Failure(null, "fatal"), retryAt));
+        var atCeiling = await store.GetJobAsync(retried.JobId);
+        Assert.Equal(JobState.Cancelled, atCeiling!.State);
+        Assert.Equal("Handler failed on attempt 2 (cancel requested).", atCeiling.TerminalCause);
+    }
+
+    /// <summary>
+    /// Certifies that a Success or an Unroutable outcome on a job with a pending cancel request keeps its own
+    /// outcome and clears the request: the job reads Succeeded or Quarantined with no cancel pending, and the
+    /// on-success child of the Succeeded job is released.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_6_SuccessOrUnroutable_WithACancelRequested_KeepsItsOutcome_AndClearsTheRequest()
+    {
+        var store = await CreateStoreAsync();
+        var succeeded = Job();
+        var quarantined = Job();
+        await store.EnqueueAsync(succeeded, now: T0);
+        await store.EnqueueAsync(quarantined, now: T0);
+        var child = Job() with { Parents = [succeeded.JobId] };
+        await store.EnqueueAsync(child, now: T0);
+        Assert.Equal(2, (await ClaimAsync(store, T0)).Count);
+        foreach (var jobId in new[] { succeeded.JobId, quarantined.JobId })
+        {
+            Assert.Equal(CancelResult.CancellationRequested, await store.CancelJobAsync(jobId, "operator", T0));
+        }
+
+        var doneAt = T0.AddSeconds(5);
+        Assert.Equal(OutcomeResult.Applied, await store.ReportOutcomeAsync(
+            succeeded.JobId, "w1", 1, new JobOutcome.Success(), doneAt));
+        Assert.Equal(OutcomeResult.Applied, await store.ReportOutcomeAsync(
+            quarantined.JobId, "w1", 1, new JobOutcome.Unroutable("no handler"), doneAt));
+
+        var success = await store.GetJobAsync(succeeded.JobId);
+        Assert.Equal((JobState.Succeeded, false, doneAt), (success!.State, success.CancelRequested, success.TerminalAt));
+        Assert.Equal(JobState.Succeeded, (await store.GetJobHistoryAsync(succeeded.JobId))[^1].State);
+        var quarantine = await store.GetJobAsync(quarantined.JobId);
+        Assert.Equal((JobState.Quarantined, false, "no handler"), (quarantine!.State, quarantine.CancelRequested, quarantine.TerminalCause));
+        Assert.Equal(JobState.Quarantined, (await store.GetJobHistoryAsync(quarantined.JobId))[^1].State);
+        Assert.Equal(JobState.Scheduled, (await store.GetJobAsync(child.JobId))!.State);
+    }
+
+    /// <summary>
+    /// Certifies that a fenced-out outcome leaves a pending cancel request alone: a report from the wrong worker
+    /// or for the wrong attempt returns StaleLease, and the job stays Leased with the request still set.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_6_StaleOutcome_WithACancelRequested_LeavesTheRequestPending()
+    {
+        var store = await CreateStoreAsync();
+        await store.EnqueueAsync(Job(), now: T0);
+        var claimed = Assert.Single(await ClaimAsync(store, T0));
+        Assert.Equal(CancelResult.CancellationRequested, await store.CancelJobAsync(claimed.JobId, "operator", T0));
+
+        var doneAt = T0.AddSeconds(5);
+        Assert.Equal(OutcomeResult.StaleLease, await store.ReportOutcomeAsync(
+            claimed.JobId, "impostor", claimed.Attempt, new JobOutcome.Success(), doneAt));
+        Assert.Equal(OutcomeResult.StaleLease, await store.ReportOutcomeAsync(
+            claimed.JobId, "w1", claimed.Attempt + 1, new JobOutcome.Unroutable("no handler"), doneAt));
+        Assert.Equal(OutcomeResult.StaleLease, await store.ReportOutcomeAsync(
+            claimed.JobId, "w1", claimed.Attempt + 1, new JobOutcome.Failure(null, "boom"), doneAt));
+
+        var job = await store.GetJobAsync(claimed.JobId);
+        Assert.Equal((JobState.Leased, true, claimed.Attempt), (job!.State, job.CancelRequested, job.Attempt));
+    }
+
+    /// <summary>
     /// Certifies that a batched outcome report applies every row whose lease is live, fences every
     /// stale row, and returns one result per row, in order, keyed by job id.
     /// </summary>
@@ -1182,6 +1295,214 @@ public abstract class ConformanceSuite
     }
 
     /// <summary>
+    /// Certifies that the outcome report tells the caller when a pending cancel replaced the failure it
+    /// reported: such a row answers Cancelled, singly and in a batch, so the caller never reports a retry
+    /// or Dead-Letter that did not happen. A failure with no cancel pending, and a cooperative cancel or a
+    /// success on a job with a cancel pending, answer Applied; a stale row answers StaleLease.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_6_Failure_EndedByAPendingCancel_AnswersCancelled()
+    {
+        var store = await CreateStoreAsync();
+        var single = Job();
+        var retry = Job();
+        var deadLetter = Job();
+        var plain = Job();
+        var cooperative = Job();
+        var succeeded = Job();
+        var stale = Job();
+        var all = new[] { single, retry, deadLetter, plain, cooperative, succeeded, stale };
+        foreach (var job in all)
+        {
+            await store.EnqueueAsync(job, now: T0);
+        }
+        Assert.Equal(all.Length, (await ClaimAsync(store, T0)).Count);
+        foreach (var job in new[] { single, retry, deadLetter, cooperative, succeeded })
+        {
+            Assert.Equal(CancelResult.CancellationRequested, await store.CancelJobAsync(job.JobId, "operator", T0));
+        }
+
+        var at = T0.AddSeconds(5);
+        var retryAt = at.AddMinutes(1);
+        Assert.Equal(OutcomeResult.Cancelled, await store.ReportOutcomeAsync(
+            single.JobId, "w1", 1, new JobOutcome.Failure(retryAt, "boom"), at));
+        var results = await store.ReportOutcomesAsync(
+        [
+            new OutcomeReport(retry.JobId, "w1", 1, new JobOutcome.Failure(retryAt, "boom")),
+            new OutcomeReport(deadLetter.JobId, "w1", 1, new JobOutcome.Failure(null, "fatal")),
+            new OutcomeReport(plain.JobId, "w1", 1, new JobOutcome.Failure(retryAt, "boom")),
+            new OutcomeReport(cooperative.JobId, "w1", 1, new JobOutcome.Cancelled("cancelled")),
+            new OutcomeReport(succeeded.JobId, "w1", 1, new JobOutcome.Success()),
+            new OutcomeReport(stale.JobId, "impostor", 1, new JobOutcome.Failure(retryAt, "boom")),
+        ], at);
+
+        Assert.Equal(
+            [
+                (retry.JobId, OutcomeResult.Cancelled),
+                (deadLetter.JobId, OutcomeResult.Cancelled),
+                (plain.JobId, OutcomeResult.Applied),
+                (cooperative.JobId, OutcomeResult.Applied),
+                (succeeded.JobId, OutcomeResult.Applied),
+                (stale.JobId, OutcomeResult.StaleLease),
+            ],
+            results.Select(row => (row.JobId, row.Result)));
+        foreach (var job in new[] { single, retry, deadLetter, cooperative })
+        {
+            Assert.Equal(JobState.Cancelled, (await store.GetJobAsync(job.JobId))!.State);
+        }
+        Assert.Equal(JobState.Scheduled, (await store.GetJobAsync(plain.JobId))!.State);
+        Assert.Equal(JobState.Succeeded, (await store.GetJobAsync(succeeded.JobId))!.State);
+    }
+
+    /// <summary>
+    /// Certifies that the batched report applies the pending-cancel rule per row: a failed row whose job
+    /// has a cancel requested ends Cancelled, whether the Core asked for a retry or a dead-letter, with its
+    /// failure detail on the Cancelled transition and its on-success children cancelled, in a batch with
+    /// children and in one without, while a failed row with no cancel requested still retries.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_6b_Batch_Failure_WithACancelRequested_EndsCancelled_NeverRetries()
+    {
+        var store = await CreateStoreAsync();
+        var parent = Job();
+        var lone = Job();
+        var fatal = Job();
+        var retried = Job();
+        foreach (var job in new[] { parent, lone, fatal, retried })
+        {
+            await store.EnqueueAsync(job, now: T0);
+        }
+        var child = Job() with { Parents = [parent.JobId] };
+        await store.EnqueueAsync(child, now: T0);
+        Assert.Equal(4, (await ClaimAsync(store, T0)).Count);
+        foreach (var jobId in new[] { parent.JobId, lone.JobId, fatal.JobId })
+        {
+            Assert.Equal(CancelResult.CancellationRequested, await store.CancelJobAsync(jobId, "operator", T0));
+        }
+
+        var failedAt = T0.AddSeconds(5);
+        var retryAt = failedAt.AddMinutes(1);
+        var failure = new JobOutcome.Failure(retryAt, "boom");
+        var noChildren = await store.ReportOutcomesAsync(
+        [
+            new OutcomeReport(lone.JobId, "w1", 1, failure) { FailureDetail = "lone stack" },
+            new OutcomeReport(fatal.JobId, "w1", 1, new JobOutcome.Failure(null, "fatal")) { FailureDetail = "fatal stack" },
+            new OutcomeReport(retried.JobId, "w1", 1, failure),
+        ], failedAt);
+        Assert.Equal(
+            [OutcomeResult.Cancelled, OutcomeResult.Cancelled, OutcomeResult.Applied],
+            noChildren.Select(row => row.Result));
+        var withChild = await store.ReportOutcomesAsync(
+            [new OutcomeReport(parent.JobId, "w1", 1, failure) { FailureDetail = "parent stack" }], failedAt);
+        Assert.Equal(OutcomeResult.Cancelled, Assert.Single(withChild).Result);
+
+        foreach (var (jobId, detail) in new[] { (parent.JobId, "parent stack"), (lone.JobId, "lone stack"), (fatal.JobId, "fatal stack") })
+        {
+            var job = await store.GetJobAsync(jobId);
+            Assert.Equal(JobState.Cancelled, job!.State);
+            Assert.False(job.CancelRequested);
+            Assert.Equal(failedAt, job.TerminalAt);
+            Assert.Equal("Handler failed on attempt 1 (cancel requested).", job.TerminalCause);
+            var last = (await store.GetJobHistoryAsync(jobId))[^1];
+            Assert.Equal((JobState.Cancelled, 1, detail), (last.State, last.Attempt, last.FailureDetail));
+        }
+        var childRow = await store.GetJobAsync(child.JobId);
+        Assert.Equal((JobState.Cancelled, "parent-failure:Cancelled"), (childRow!.State, childRow.TerminalCause));
+        Assert.Equal(JobState.Scheduled, (await store.GetJobAsync(retried.JobId))!.State);
+
+        var reclaimed = Assert.Single(await ClaimAsync(store, retryAt));
+        Assert.Equal(retried.JobId, reclaimed.JobId);
+    }
+
+    /// <summary>
+    /// Certifies that a batched outcome report applies the rule of the single report per row: a Success or an
+    /// Unroutable row on a job with a pending cancel request keeps its own outcome and clears the request, in a
+    /// batch with children and in one without. The two batches take the two Postgres batch paths: the one with a
+    /// child runs in the transaction that cascades the latches, and the one without runs in one round trip.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_6b_Batch_SuccessOrUnroutable_WithACancelRequested_KeepsItsOutcome_AndClearsTheRequest()
+    {
+        var store = await CreateStoreAsync();
+        var parent = Job();
+        var lone = Job();
+        var quarantined = Job();
+        foreach (var job in new[] { parent, lone, quarantined })
+        {
+            await store.EnqueueAsync(job, now: T0);
+        }
+        var child = Job() with { Parents = [parent.JobId] };
+        await store.EnqueueAsync(child, now: T0);
+        Assert.Equal(3, (await ClaimAsync(store, T0)).Count);
+        foreach (var jobId in new[] { parent.JobId, lone.JobId, quarantined.JobId })
+        {
+            Assert.Equal(CancelResult.CancellationRequested, await store.CancelJobAsync(jobId, "operator", T0));
+        }
+
+        var doneAt = T0.AddSeconds(5);
+        var noChildren = await store.ReportOutcomesAsync(
+        [
+            new OutcomeReport(lone.JobId, "w1", 1, new JobOutcome.Success()),
+            new OutcomeReport(quarantined.JobId, "w1", 1, new JobOutcome.Unroutable("no handler")),
+        ], doneAt);
+        Assert.All(noChildren, row => Assert.Equal(OutcomeResult.Applied, row.Result));
+        var withChild = await store.ReportOutcomesAsync(
+            [new OutcomeReport(parent.JobId, "w1", 1, new JobOutcome.Success())], doneAt);
+        Assert.Equal(OutcomeResult.Applied, Assert.Single(withChild).Result);
+
+        foreach (var jobId in new[] { parent.JobId, lone.JobId })
+        {
+            var job = await store.GetJobAsync(jobId);
+            Assert.Equal((JobState.Succeeded, false, doneAt), (job!.State, job.CancelRequested, job.TerminalAt));
+            Assert.Equal(JobState.Succeeded, (await store.GetJobHistoryAsync(jobId))[^1].State);
+        }
+        var quarantine = await store.GetJobAsync(quarantined.JobId);
+        Assert.Equal((JobState.Quarantined, false, "no handler"), (quarantine!.State, quarantine.CancelRequested, quarantine.TerminalCause));
+        Assert.Equal(JobState.Scheduled, (await store.GetJobAsync(child.JobId))!.State);
+    }
+
+    /// <summary>
+    /// Certifies that a fenced-out row of a batched report leaves the pending cancel request of its job alone:
+    /// next to a live row that applies, a row from the wrong worker or for the wrong attempt returns StaleLease,
+    /// and its job stays Leased with the request still set. The batch whose live row has a child takes the
+    /// Postgres transaction path, and the other batch takes its one-round-trip path.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_6b_Batch_StaleRow_WithACancelRequested_LeavesTheRequestPending()
+    {
+        var store = await CreateStoreAsync();
+        var requested = Job();
+        var lone = Job();
+        var parent = Job();
+        foreach (var enqueued in new[] { requested, lone, parent })
+        {
+            await store.EnqueueAsync(enqueued, now: T0);
+        }
+        await store.EnqueueAsync(Job() with { Parents = [parent.JobId] }, now: T0);
+        Assert.Equal(3, (await ClaimAsync(store, T0)).Count);
+        Assert.Equal(CancelResult.CancellationRequested, await store.CancelJobAsync(requested.JobId, "operator", T0));
+
+        var doneAt = T0.AddSeconds(5);
+        var wrongAttempt = await store.ReportOutcomesAsync(
+        [
+            new OutcomeReport(lone.JobId, "w1", 1, new JobOutcome.Success()),
+            new OutcomeReport(requested.JobId, "w1", 2, new JobOutcome.Success()),
+        ], doneAt);
+        Assert.Equal(new[] { OutcomeResult.Applied, OutcomeResult.StaleLease }, wrongAttempt.Select(row => row.Result));
+        var wrongWorker = await store.ReportOutcomesAsync(
+        [
+            new OutcomeReport(requested.JobId, "impostor", 1, new JobOutcome.Failure(null, "boom")),
+            new OutcomeReport(parent.JobId, "w1", 1, new JobOutcome.Success()),
+        ], doneAt);
+        Assert.Equal(new[] { OutcomeResult.StaleLease, OutcomeResult.Applied }, wrongWorker.Select(row => row.Result));
+
+        var job = await store.GetJobAsync(requested.JobId);
+        Assert.Equal((JobState.Leased, true, 1), (job!.State, job.CancelRequested, job.Attempt));
+        Assert.Equal(JobState.Succeeded, (await store.GetJobAsync(lone.JobId))!.State);
+        Assert.Equal(JobState.Succeeded, (await store.GetJobAsync(parent.JobId))!.State);
+    }
+
+    /// <summary>
     /// Certifies that a batched outcome report interrupted before the child-latch cascade rolls back
     /// whole: the parent stays Leased and the child stays latched, then a clean batch resolves it.
     /// </summary>
@@ -1451,6 +1772,53 @@ public abstract class ConformanceSuite
         Assert.Equal(JobState.Cancelled, (await store.GetJobAsync(childB.JobId))!.State);
     }
 
+    /// <summary>
+    /// Certifies that the expiry sweep honors a pending cancel: a lapsed lease whose job has a cancel
+    /// requested ends Cancelled, logged at its claimed Attempt with its on-success children cancelled,
+    /// and never runs again, even with attempts left or at the ceiling. A lapsed lease in the same sweep
+    /// with no cancel requested still retries.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_5_ExpiredLease_WithACancelRequested_EndsCancelled_NeverRetries()
+    {
+        var store = await CreateStoreAsync();
+        var cancelled = Job();
+        var retried = Job();
+        await store.EnqueueAsync(cancelled, now: T0);
+        await store.EnqueueAsync(retried, now: T0);
+        var child = Job() with { Parents = [cancelled.JobId] };
+        await store.EnqueueAsync(child, now: T0);
+        Assert.Equal(2, (await ClaimAsync(store, T0)).Count); // attempt 1 of 2 each
+        Assert.Equal(CancelResult.CancellationRequested, await store.CancelJobAsync(cancelled.JobId, "operator", T0));
+
+        var afterExpiry = T0 + Lease + TimeSpan.FromSeconds(1);
+        Assert.Equal(2, await store.ExpireLeasesAsync(afterExpiry, maxJobs: 32, DefaultQueues, TwoAttempts));
+
+        var job = await store.GetJobAsync(cancelled.JobId);
+        Assert.Equal(JobState.Cancelled, job!.State);
+        Assert.Equal(1, job.Attempt);
+        Assert.Null(job.LeaseOwner);
+        Assert.Null(job.LeaseExpiry);
+        Assert.False(job.CancelRequested);
+        Assert.Equal(afterExpiry, job.TerminalAt);
+        Assert.Equal("Lease expired on attempt 1 (cancel requested).", job.TerminalCause);
+        var last = (await store.GetJobHistoryAsync(cancelled.JobId))[^1];
+        Assert.Equal((JobState.Cancelled, 1), (last.State, last.Attempt));
+        Assert.Equal(JobState.Cancelled, (await store.GetJobAsync(child.JobId))!.State);
+        Assert.Equal(JobState.Scheduled, (await store.GetJobAsync(retried.JobId))!.State);
+
+        var reclaimed = Assert.Single(await ClaimAsync(store, afterExpiry.AddMinutes(2)));
+        Assert.Equal(retried.JobId, reclaimed.JobId);
+
+        // At the attempt ceiling the cancel still wins over the dead-letter.
+        Assert.Equal(CancelResult.CancellationRequested, await store.CancelJobAsync(retried.JobId, "operator", afterExpiry.AddMinutes(2)));
+        var ceilingExpiry = afterExpiry.AddMinutes(2) + Lease + TimeSpan.FromSeconds(1);
+        Assert.Equal(1, await store.ExpireLeasesAsync(ceilingExpiry, maxJobs: 32, DefaultQueues, TwoAttempts));
+        var atCeiling = await store.GetJobAsync(retried.JobId);
+        Assert.Equal(JobState.Cancelled, atCeiling!.State);
+        Assert.Equal("Lease expired on attempt 2 (cancel requested).", atCeiling.TerminalCause);
+    }
+
     // ── §5.5.1 RelinquishLeases ───────────────────────────────────────────────────
 
     // The documented default for a store that declares it omits the optional hand-back: the call
@@ -1623,6 +1991,59 @@ public abstract class ConformanceSuite
             Assert.Equal(JobState.DeadLettered, dead!.State);
             Assert.Equal(2, dead.Attempt);
         }
+    }
+
+    /// <summary>
+    /// Certifies that the hand-back honors a pending cancel: a relinquished lease whose job has a cancel
+    /// requested ends Cancelled, logged at its claimed Attempt with its on-success children cancelled,
+    /// and never runs again, even with attempts left or at the ceiling. A lease in the same hand-back
+    /// with no cancel requested still returns to Scheduled.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_5_1_Relinquish_WithACancelRequested_EndsCancelled_NeverRetries()
+    {
+        var store = await CreateStoreAsync();
+        var cancelled = Job();
+        var retried = Job();
+        await store.EnqueueAsync(cancelled, now: T0);
+        await store.EnqueueAsync(retried, now: T0);
+        var child = Job() with { Parents = [cancelled.JobId] };
+        await store.EnqueueAsync(child, now: T0);
+        Assert.Equal(2, (await ClaimAsync(store, T0)).Count); // attempt 1 of 2 each
+        Assert.Equal(CancelResult.CancellationRequested, await store.CancelJobAsync(cancelled.JobId, "operator", T0));
+
+        var handBack = T0.AddSeconds(5);
+        if (!Declares(ConformanceCapabilities.LeaseRelinquish))
+        {
+            await AssertRelinquishIsANoOpAsync(store, handBack, TwoAttempts, cancelled.JobId, retried.JobId);
+            return;
+        }
+        Assert.Equal(2, await store.RelinquishLeasesAsync("w1", handBack, TwoAttempts));
+
+        var job = await store.GetJobAsync(cancelled.JobId);
+        Assert.Equal(JobState.Cancelled, job!.State);
+        Assert.Equal(1, job.Attempt);
+        Assert.Null(job.LeaseOwner);
+        Assert.Null(job.LeaseExpiry);
+        Assert.False(job.CancelRequested);
+        Assert.Equal(handBack, job.TerminalAt);
+        Assert.Equal("Lease relinquished on attempt 1 (cancel requested).", job.TerminalCause);
+        var last = (await store.GetJobHistoryAsync(cancelled.JobId))[^1];
+        Assert.Equal((JobState.Cancelled, 1), (last.State, last.Attempt));
+        var childRow = await store.GetJobAsync(child.JobId);
+        Assert.Equal((JobState.Cancelled, "parent-failure:Cancelled"), (childRow!.State, childRow.TerminalCause));
+        Assert.Equal(JobState.Scheduled, (await store.GetJobAsync(retried.JobId))!.State);
+
+        var reclaimed = Assert.Single(await ClaimAsync(store, handBack, worker: "w2"));
+        Assert.Equal(retried.JobId, reclaimed.JobId);
+
+        // At the attempt ceiling the cancel still wins over the dead-letter.
+        Assert.Equal(CancelResult.CancellationRequested, await store.CancelJobAsync(retried.JobId, "operator", handBack));
+        var secondHandBack = handBack.AddSeconds(5);
+        Assert.Equal(1, await store.RelinquishLeasesAsync("w2", secondHandBack, TwoAttempts));
+        var atCeiling = await store.GetJobAsync(retried.JobId);
+        Assert.Equal(JobState.Cancelled, atCeiling!.State);
+        Assert.Equal("Lease relinquished on attempt 2 (cancel requested).", atCeiling.TerminalCause);
     }
 
     /// <summary>
@@ -2605,7 +3026,7 @@ public abstract class ConformanceSuite
     /// <see cref="ConformanceCapabilities.FaultInjection"/> in <see cref="Capabilities"/>; those tests
     /// fail when the two disagree.
     /// </summary>
-    /// <param name="failpoint">The failpoint to arm: "claim", "enqueue", "report-outcome", "mint-due", "lease-expiry", or "lease-relinquish".</param>
+    /// <param name="failpoint">The failpoint to arm: "claim", "enqueue", "report-outcome", "mint-due", "lease-expiry", "lease-relinquish", "state-blob-put" (a store that also implements <see cref="IStateBlobStore"/>), or "run-start" (a store that also implements <see cref="IRunIndexStore"/>).</param>
     /// <returns>The fault-armed store over this test's database, or null when interruption is not simulable on this store.</returns>
     protected virtual ValueTask<IJobStore?> CreateFaultArmedStoreAsync(string failpoint)
         => new((IJobStore?)null);
@@ -3920,8 +4341,8 @@ public abstract class ConformanceSuite
         var enqueueB = Task.Run(async () => await store.EnqueueWorkflowAsync(createB, T0));
 
         // Hold both past their existence checks, then loose them to race the inserts.
-        await arrived.WaitAsync();
-        await arrived.WaitAsync();
+        await AssertParkedAsync(arrived, "the first create");
+        await AssertParkedAsync(arrived, "the second create");
         release.SetResult();
 
         var results = await Task.WhenAll(enqueueA, enqueueB); // throws here (RED) if the loser raises a raw PK error
@@ -3961,8 +4382,8 @@ public abstract class ConformanceSuite
         var enqueueA = Task.Run(async () => await store.EnqueueWorkflowAsync(createA, T0));
         var enqueueB = Task.Run(async () => await store.EnqueueWorkflowAsync(createB, T0));
 
-        await arrived.WaitAsync();
-        await arrived.WaitAsync();
+        await AssertParkedAsync(arrived, "the first create");
+        await AssertParkedAsync(arrived, "the second create");
         release.SetResult();
 
         var results = await Task.WhenAll(enqueueA, enqueueB); // throws here (RED) if the loser re-throws "commit failed"
@@ -6552,6 +6973,48 @@ public abstract class ConformanceSuite
     }
 
     /// <summary>
+    /// Certifies that a workflow read shows each member as a job read of it does: the same sequence, state, attempt,
+    /// due time, and terminal time, for a member that succeeded, one that waits to retry, one that is leased, one
+    /// that an append gates on a live parent, and one that an append gates on a parent that ended. A member appended
+    /// later has a greater sequence than every member stored before it. A monitor reads a workflow's members in one
+    /// read and lists them in sequence order.
+    /// </summary>
+    [Fact]
+    public async Task Clause_Workflow_MembersReadAsTheirJobs_AndAnAppendedMemberSortsAfterEveryEarlierOne()
+    {
+        var store = await CreateStoreAsync();
+        var workflowId = Guid.NewGuid();
+        var (succeeds, retries, leased) = (WorkflowMember(), WorkflowMember(), WorkflowMember());
+        await store.EnqueueWorkflowAsync(Workflow(workflowId, [succeeds, retries, leased]), T0);
+        var claimed = (await ClaimAsync(store, T0)).ToDictionary(job => job.JobId);
+        Assert.Equal(3, claimed.Count);
+        await store.ReportOutcomeAsync(succeeds.JobId, "w1", claimed[succeeds.JobId].Attempt, new JobOutcome.Success(), T0.AddSeconds(1));
+        await store.ReportOutcomeAsync(
+            retries.JobId, "w1", claimed[retries.JobId].Attempt, new JobOutcome.Failure(T0.AddMinutes(5), "transient"), T0.AddSeconds(2));
+        var gated = WorkflowMember() with { Parents = [retries.JobId] };
+        Assert.Equal(WorkflowEnqueueResult.Ok, await store.EnqueueWorkflowAsync(Workflow(workflowId, [gated], isAppend: true), T0.AddSeconds(3)));
+        var released = WorkflowMember(dueTime: T0.AddMinutes(1)) with { Parents = [succeeds.JobId] };
+        Assert.Equal(WorkflowEnqueueResult.Ok, await store.EnqueueWorkflowAsync(Workflow(workflowId, [released], isAppend: true), T0.AddSeconds(4)));
+
+        var members = (await store.GetWorkflowAsync(workflowId))!.Members.ToDictionary(member => member.JobId);
+
+        NewJob[] stored = [succeeds, retries, leased, gated, released];
+        Assert.Equal(stored.Select(m => m.JobId).Order(), members.Keys.Order());
+        Assert.Equal(
+            [JobState.Succeeded, JobState.Scheduled, JobState.Leased, JobState.AwaitingParent, JobState.Scheduled],
+            stored.Select(m => members[m.JobId].State));
+        foreach (var member in members.Values)
+        {
+            var job = (await store.GetJobAsync(member.JobId))!;
+            Assert.Equal(
+                (job.Sequence, job.State, job.Attempt, job.DueTime, job.TerminalAt),
+                (member.Sequence, member.State, member.Attempt, member.DueTime, member.TerminalAt));
+        }
+        Assert.True(new[] { succeeds, retries, leased }.Max(m => members[m.JobId].Sequence) < members[gated.JobId].Sequence);
+        Assert.True(members[gated.JobId].Sequence < members[released.JobId].Sequence);
+    }
+
+    /// <summary>
     /// Certifies that appending to a workflow that does not exist is rejected.
     /// </summary>
     [Fact]
@@ -6560,6 +7023,88 @@ public abstract class ConformanceSuite
         var store = await CreateStoreAsync();
         Assert.Equal(WorkflowEnqueueResult.WorkflowNotFound,
             await store.EnqueueWorkflowAsync(Workflow(Guid.NewGuid(), [WorkflowMember()], isAppend: true), T0));
+    }
+
+    /// <summary>
+    /// Certifies that an append accepts as a parent only a job that is already a member of the same
+    /// workflow, however many such members one append names. A plain job or a member of another workflow
+    /// is a containment violation, and the rejected append leaves nothing behind.
+    /// </summary>
+    [Fact]
+    public async Task Clause_Workflow_Append_AcceptsOnlyExistingMembersOfTheSameWorkflowAsParents()
+    {
+        var store = await CreateStoreAsync();
+        var workflowId = Guid.NewGuid();
+        var existing = Enumerable.Range(0, 2_001).Select(_ => WorkflowMember()).ToList();
+        Assert.Equal(WorkflowEnqueueResult.Ok, await store.EnqueueWorkflowAsync(Workflow(workflowId, existing), T0));
+        var otherWorkflowMember = WorkflowMember();
+        Assert.Equal(WorkflowEnqueueResult.Ok,
+            await store.EnqueueWorkflowAsync(Workflow(Guid.NewGuid(), [otherWorkflowMember]), T0));
+        var plain = Job();
+        Assert.Equal(EnqueueResult.Ok, await store.EnqueueAsync(plain, T0));
+
+        foreach (var outsider in new[] { otherWorkflowMember.JobId, plain.JobId })
+        {
+            var child = WorkflowMember() with { Parents = [existing[0].JobId, outsider] };
+            Assert.Equal(WorkflowEnqueueResult.ContainmentViolation,
+                await store.EnqueueWorkflowAsync(Workflow(workflowId, [child], isAppend: true), T0));
+            Assert.Null(await store.GetJobAsync(child.JobId));
+        }
+
+        List<NewJob> appended = [.. existing.Chunk(16).Select(parents =>
+            WorkflowMember() with { Parents = [.. parents.Select(p => p.JobId)] })];
+        Assert.Equal(WorkflowEnqueueResult.Ok,
+            await store.EnqueueWorkflowAsync(Workflow(workflowId, appended, isAppend: true), T0));
+        var graph = await store.GetWorkflowAsync(workflowId);
+        Assert.Equal(existing.Count + appended.Count, graph!.Members.Count);
+        Assert.Equal(existing.Count, graph.Edges.Count);
+    }
+
+    /// <summary>
+    /// Certifies that an appended member gated on-any-terminal on an existing member is released by
+    /// however that member ends. Under a leased member it awaits, and the member's cancel releases it
+    /// Scheduled while an on-success sibling under the same member ends Cancelled. Under a member that
+    /// already dead-lettered it is Scheduled at the append. A repeat of the append is
+    /// <see cref="WorkflowEnqueueResult.DuplicateMember"/> and changes nothing.
+    /// </summary>
+    [Fact]
+    public async Task Clause_Workflow_AnAppendGatedOnAnyTerminal_IsReleasedByItsParentsEnd()
+    {
+        var store = await CreateStoreAsync();
+        var workflowId = Guid.NewGuid();
+        var running = WorkflowMember("running");
+        var failing = WorkflowMember("failing");
+        await store.EnqueueWorkflowAsync(Workflow(workflowId, [running, failing]), T0);
+        var claimed = await ClaimAsync(store, T0);
+        Assert.Equal(2, claimed.Count);
+        var failed = claimed.Single(j => j.JobId == failing.JobId);
+        await store.ReportOutcomeAsync(failed.JobId, "w1", failed.Attempt, new JobOutcome.Failure(null, "boom"), T0);
+        Assert.Equal(JobState.DeadLettered, (await store.GetJobAsync(failing.JobId))!.State);
+
+        var afterRunning = WorkflowMember("after-running") with { Parents = [running.JobId], Mode = DependencyMode.OnAnyTerminal };
+        var onSuccess = WorkflowMember("on-success") with { Parents = [running.JobId] };
+        var afterFailing = WorkflowMember("after-failing") with { Parents = [failing.JobId], Mode = DependencyMode.OnAnyTerminal };
+        Assert.Equal(WorkflowEnqueueResult.Ok,
+            await store.EnqueueWorkflowAsync(Workflow(workflowId, [afterRunning, onSuccess], isAppend: true), T0.AddSeconds(1)));
+        Assert.Equal(WorkflowEnqueueResult.Ok,
+            await store.EnqueueWorkflowAsync(Workflow(workflowId, [afterFailing], isAppend: true), T0.AddSeconds(1)));
+        Assert.Equal(JobState.AwaitingParent, (await store.GetJobAsync(afterRunning.JobId))!.State);
+        Assert.Equal(JobState.AwaitingParent, (await store.GetJobAsync(onSuccess.JobId))!.State);
+        Assert.Equal(JobState.Scheduled, (await store.GetJobAsync(afterFailing.JobId))!.State);
+
+        Assert.Equal(WorkflowEnqueueResult.DuplicateMember,
+            await store.EnqueueWorkflowAsync(Workflow(workflowId, [afterRunning], isAppend: true), T0.AddSeconds(2)));
+        var graph = await store.GetWorkflowAsync(workflowId);
+        Assert.Equal(5, graph!.Members.Count);
+        Assert.Equal(3, graph.Edges.Count);
+        Assert.Equal(JobState.AwaitingParent, (await store.GetJobAsync(afterRunning.JobId))!.State);
+
+        Assert.Equal(CancelResult.CancellationRequested, await store.CancelJobAsync(running.JobId, "operator", T0.AddSeconds(3)));
+        var leased = claimed.Single(j => j.JobId == running.JobId);
+        await store.ReportOutcomeAsync(leased.JobId, "w1", leased.Attempt, new JobOutcome.Cancelled("operator-cancel"), T0.AddSeconds(4));
+        Assert.Equal(JobState.Cancelled, (await store.GetJobAsync(running.JobId))!.State);
+        Assert.Equal(JobState.Scheduled, (await store.GetJobAsync(afterRunning.JobId))!.State);
+        Assert.Equal(JobState.Cancelled, (await store.GetJobAsync(onSuccess.JobId))!.State);
     }
 
     /// <summary>
@@ -6607,6 +7152,79 @@ public abstract class ConformanceSuite
         }
 
         Assert.Equal(WorkflowStatus.Cancelled, (await store.GetWorkflowAsync(workflowId))!.Status);
+    }
+
+    /// <summary>
+    /// Certifies that an append to a workflow marked cancelled is rejected and inserts nothing, that a
+    /// repeat mark still reports the workflow, and that marking an unknown workflow reports it absent.
+    /// </summary>
+    [Fact]
+    public async Task Clause_Workflow_AppendToACancelledWorkflow_IsRejected_AndInsertsNothing()
+    {
+        var store = await CreateStoreAsync();
+        var workflowId = Guid.NewGuid();
+        var first = WorkflowMember("first");
+        await store.EnqueueWorkflowAsync(Workflow(workflowId, [first]), T0);
+
+        Assert.True(await store.MarkWorkflowCancelledAsync(workflowId, T0));
+        Assert.True(await store.MarkWorkflowCancelledAsync(workflowId, T0.AddMinutes(1)));
+        Assert.False(await store.MarkWorkflowCancelledAsync(Guid.NewGuid(), T0));
+
+        var late = WorkflowMember("late");
+        var lateChild = WorkflowMember("late-child") with { Parents = [first.JobId] };
+        Assert.Equal(WorkflowEnqueueResult.WorkflowCancelled,
+            await store.EnqueueWorkflowAsync(Workflow(workflowId, [late, lateChild], isAppend: true), T0.AddMinutes(2)));
+
+        Assert.Null(await store.GetJobAsync(late.JobId));
+        Assert.Null(await store.GetJobAsync(lateChild.JobId));
+        var graph = await store.GetWorkflowAsync(workflowId);
+        Assert.Equal([first.JobId], graph!.Members.Select(m => m.JobId));
+        Assert.Empty(graph.Edges);
+    }
+
+    /// <summary>
+    /// Certifies that an append still open in a caller transaction when the cancel mark runs ends in
+    /// one of two ways: the append commits and a read right after the mark holds the appended member,
+    /// or the commit fails and the append inserts nothing.
+    /// </summary>
+    [Fact]
+    public async Task Clause_Workflow_CancelMarkRacingAnOpenAppend_NeverLeavesAnUnseenMember()
+    {
+        var store = await CreateStoreAsync();
+        if (!store.SupportsTransactionalEnqueue)
+        {
+            return;
+        }
+
+        var workflowId = Guid.NewGuid();
+        await store.EnqueueWorkflowAsync(Workflow(workflowId, [WorkflowMember("first")]), T0);
+        var appended = WorkflowMember("appended");
+
+        using var transaction = BeginTransaction(store);
+        Assert.Equal(WorkflowEnqueueResult.Ok,
+            await store.EnqueueWorkflowAsync(Workflow(workflowId, [appended], isAppend: true), T0, transaction));
+
+        var mark = Task.Run(async () =>
+        {
+            var marked = await store.MarkWorkflowCancelledAsync(workflowId, T0);
+            return (marked, seenByCancel: await store.GetWorkflowAsync(workflowId));
+        });
+        // Give the mark time to run against the open append. The outcome below, not this wait,
+        // decides which result is valid.
+        await Task.WhenAny(mark, Task.Delay(TimeSpan.FromMilliseconds(500)));
+        var commitError = Record.Exception(transaction.Commit);
+        var (marked, seenByCancel) = await mark;
+
+        Assert.True(marked);
+        if (commitError is not null)
+        {
+            Assert.Null(await store.GetJobAsync(appended.JobId));
+        }
+        else
+        {
+            Assert.Contains((await store.GetWorkflowAsync(workflowId))!.Members, m => m.JobId == appended.JobId);
+            Assert.Contains(seenByCancel!.Members, m => m.JobId == appended.JobId);
+        }
     }
 
     /// <summary>
@@ -6811,6 +7429,119 @@ public abstract class ConformanceSuite
         Assert.Null(await store.GetWorkflowAsync(workflowId)); // orphaned identity dropped
         Assert.Empty(await store.ListWorkflowsAsync());
     }
+
+    /// <summary>
+    /// Certifies that the retention sweep never deletes a workflow row that a concurrent append is
+    /// committing a job into: when an append into a drained workflow races the sweep, either the append
+    /// commits and the workflow survives with its new member, or the sweep wins and the append returns
+    /// WorkflowNotFound. No job is left pointing at a missing workflow.
+    /// </summary>
+    [Fact]
+    public async Task Clause_Workflow_Retention_RacingAnAppend_LeavesNoJobPointingAtAMissingWorkflow()
+    {
+        var parked = await ParkedWorkflowCreateStoreAsync(CreateInterleavingStoreAsync);
+        if (!Provided(ConformanceCapabilities.ForcedInterleaving, parked, nameof(CreateInterleavingStoreAsync)))
+        {
+            return; // race not simulable on this store (see CreateInterleavingStoreAsync)
+        }
+        var (appender, arrived, release) = parked.Value;
+        var store = await CreateStoreAsync(); // truncates for a clean slate, then reads back the same DB
+
+        // A drained workflow whose only member succeeded at T0, so a sweep at T0 purges it whole.
+        var workflowId = Guid.NewGuid();
+        await store.EnqueueWorkflowAsync(Workflow(workflowId, [WorkflowMember()]), T0);
+        var claim = Assert.Single(await ClaimAsync(store, T0));
+        await store.ReportOutcomeAsync(claim.JobId, "w1", claim.Attempt, new JobOutcome.Success(), T0);
+
+        // Park the append past its read of the workflow row, then run the sweep while it is parked.
+        var appended = WorkflowMember("appended");
+        var appendTask = Task.Run(async () =>
+            await appender.EnqueueWorkflowAsync(Workflow(workflowId, [appended], isAppend: true), T0));
+        await AssertParkedAsync(arrived, "the append");
+        var purgeTask = Task.Run(async () =>
+            await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0, maxJobs: 32));
+        await Task.WhenAny(purgeTask, Task.Delay(PurgeAppendRaceWindow));
+
+        release.SetResult();
+        var appendResult = await appendTask;
+        await purgeTask;
+
+        var job = await store.GetJobAsync(appended.JobId);
+        var workflow = await store.GetWorkflowAsync(workflowId);
+        if (appendResult == WorkflowEnqueueResult.Ok)
+        {
+            Assert.Equal(workflowId, job?.WorkflowId);
+            Assert.True(workflow is not null, "the sweep deleted a workflow row that an append committed a job into");
+            Assert.Contains(workflow!.Members, m => m.JobId == appended.JobId);
+        }
+        else
+        {
+            Assert.Equal(WorkflowEnqueueResult.WorkflowNotFound, appendResult);
+            Assert.Null(job);
+            Assert.Null(workflow);
+        }
+    }
+
+    // How long the race clause gives a sweep to finish while an append is parked. A sweep that waits on
+    // the append's lock is still waiting when the append is released, which is the window the race needs.
+    private static readonly TimeSpan PurgeAppendRaceWindow = TimeSpan.FromSeconds(2);
+
+    /// <summary>
+    /// Certifies that the retention sweep's workflow cleanup holds no lock on a live workflow: while a
+    /// sweep that is deleting an empty workflow row has not yet committed, a cancel on an unrelated live
+    /// workflow completes without waiting for it.
+    /// </summary>
+    [Fact]
+    public async Task Clause_Workflow_Retention_OpenCleanup_DoesNotBlockACancelOnALiveWorkflow()
+    {
+        var arrived = new SemaphoreSlim(0);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sweeper = await CreateInterleavingStoreAsync(async (name, _) =>
+        {
+            if (name != "workflow-prune")
+            {
+                return;
+            }
+            arrived.Release();
+            await release.Task;
+        });
+        if (!Provided(ConformanceCapabilities.ForcedInterleaving, sweeper, nameof(CreateInterleavingStoreAsync)))
+        {
+            return; // race not simulable on this store (see CreateInterleavingStoreAsync)
+        }
+        var store = await CreateStoreAsync(); // truncates for a clean slate, then reads back the same DB
+
+        // A drained workflow the sweep empties and deletes, and a live one nobody has claimed.
+        var drainedId = Guid.NewGuid();
+        await store.EnqueueWorkflowAsync(Workflow(drainedId, [WorkflowMember()]), T0);
+        var claim = Assert.Single(await ClaimAsync(store, T0));
+        await store.ReportOutcomeAsync(claim.JobId, "w1", claim.Attempt, new JobOutcome.Success(), T0);
+        var liveId = Guid.NewGuid();
+        await store.EnqueueWorkflowAsync(Workflow(liveId, [WorkflowMember()]), T0);
+
+        var sweep = Task.Run(async () =>
+            await sweeper!.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0, maxJobs: 32));
+        await AssertParkedAsync(arrived, "the sweep");
+        var cancel = Task.Run(async () => await store.MarkWorkflowCancelledAsync(liveId, T0));
+        var first = await Task.WhenAny(cancel, Task.Delay(OpenCleanupCancelWindow));
+        release.SetResult();
+        await sweep;
+
+        Assert.True(first == cancel, "a cancel on a live workflow waited for the sweep's cleanup to commit");
+        Assert.True(await cancel);
+        Assert.Null(await store.GetWorkflowAsync(drainedId));
+        Assert.NotNull(await store.GetWorkflowAsync(liveId));
+    }
+
+    // A cancel on an unrelated workflow takes milliseconds. Anything near this means it waited on a lock.
+    private static readonly TimeSpan OpenCleanupCancelWindow = TimeSpan.FromSeconds(5);
+
+    // How long a clause waits for a parked operation to reach its failpoint. An operation that returns
+    // before its failpoint never signals, so the wait fails the clause instead of hanging the suite.
+    private static readonly TimeSpan ParkTimeout = TimeSpan.FromSeconds(30);
+
+    private static async Task AssertParkedAsync(SemaphoreSlim arrived, string operation)
+        => Assert.True(await arrived.WaitAsync(ParkTimeout), $"{operation} never reached its failpoint");
 
     /// <summary>
     /// Certifies that a drained workflow is purged whole under its worst member's class: with one

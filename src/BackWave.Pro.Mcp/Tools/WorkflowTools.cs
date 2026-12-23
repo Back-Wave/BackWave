@@ -161,8 +161,9 @@ internal sealed class WorkflowTools(
         "moment of the call: a member that has not started is cancelled immediately, a running " +
         "member is asked to stop cooperatively, and members that already finished are left " +
         "untouched. An unknown workflow id is an answer, not a fault: the result carries " +
-        "found=false and nothing changes. Each member cancel is recorded in the operator audit " +
-        "trail.")]
+        "found=false and nothing changes. A workflow of a BackWave Agents run is refused: the " +
+        "result carries the refusal and nothing changes. Each member cancel is recorded in the " +
+        "operator audit trail.")]
     public async Task<CancelWorkflowToolResult> CancelWorkflowAsync(
         [Description("The id of the workflow to cancel, as a GUID string. Workflow ids appear in list_workflows results.")]
         string workflow_id,
@@ -180,7 +181,7 @@ internal sealed class WorkflowTools(
             .CancelWorkflowAsync(workflowId, ResolveActor(), cancellationToken: cancellationToken)
             .ConfigureAwait(false);
         return new CancelWorkflowToolResult(
-            result.Found, result.CancelledImmediately, result.CancellationRequested);
+            result.Found, result.CancelledImmediately, result.CancellationRequested, result.Refusal);
     }
 
     // Every write stamps the audit record with the host-resolved actor, exactly like WriteTools:
@@ -330,10 +331,13 @@ internal sealed record WorkflowEdgeRow(
 /// <param name="Found">Whether the workflow existed.</param>
 /// <param name="CancelledImmediately">How many members were cancelled outright.</param>
 /// <param name="CancellationRequested">How many running members were asked to stop cooperatively.</param>
+/// <param name="Refusal">Why the cancel was refused, or null.</param>
 internal sealed record CancelWorkflowToolResult(
     [property: Description("Whether a workflow with the requested id existed. False means nothing was cancelled — an answer, not an error.")]
     bool Found,
     [property: Description("How many still-pending members were cancelled outright and are now terminal Cancelled.")]
     int CancelledImmediately,
     [property: Description("How many running members were asked to stop cooperatively; each cancels when its handler next checks. Members that had already finished are counted in neither field.")]
-    int CancellationRequested);
+    int CancellationRequested,
+    [property: Description("Why the cancel was refused, or null when it was not. A workflow of a BackWave Agents run is never cancelled here: only a Cancel control, applied through AgentOperator, ends a run. A refused cancel changes nothing and records nothing.")]
+    string? Refusal);

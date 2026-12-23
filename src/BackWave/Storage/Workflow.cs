@@ -221,6 +221,9 @@ public enum WorkflowEnqueueResult
 
     /// <summary>A member's tag key or value exceeds the store's tag length bound; nothing was created (never truncated).</summary>
     TagTooLong,
+
+    /// <summary>An append targeted a workflow that an operator cancelled. A cancelled workflow takes no new members.</summary>
+    WorkflowCancelled,
 }
 
 /// <summary>

@@ -209,14 +209,14 @@
 
     // The single per-row Operator Action, picked by the row's state and the caller's Permissions:
     // Requeue for a Dead-Lettered/Quarantined job (the only requeue-eligible states; ADR 0010),
-    // else Cancel for a non-terminal job, else "—". Each control appears only where its own
-    // Permission passed, so an ineligible state is never offered a control (default-deny). The
+    // else Cancel for a non-terminal job whose type takes a cancel, else "—". Each control appears
+    // only where its own Permission passed, so an ineligible state is never offered a control (default-deny). The
     // column itself appears only when at least one of the two Permissions is granted.
     private RenderFragment<JobSnapshot>? RowAction => Actions.CanRequeue || Actions.CanCancel
         ? job =>
-            Actions.CanRequeue && job.State is JobState.DeadLettered or JobState.Quarantined
+            Actions.OffersRequeue(job)
                 ? @<ActionForm Action="@($"{BasePath}/jobs/{job.JobId}/requeue")" Label="Requeue" Actions="Actions" />
-                : Actions.CanCancel && !DashboardGlossary.IsTerminal(job.State)
+                : Actions.OffersCancel(job)
                     ? @<ActionForm Action="@($"{BasePath}/jobs/{job.JobId}/cancel")" Label="Cancel" Actions="Actions" />
                     : @<text>—</text>
         : null;

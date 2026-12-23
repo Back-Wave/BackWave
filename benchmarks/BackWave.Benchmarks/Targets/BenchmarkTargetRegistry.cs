@@ -78,9 +78,14 @@ public static class BenchmarkTargetRegistry
             ActaPostgresTarget.ConnectionStringEnvVar,
             DatabaseDriver.Postgres,
             static () => new ActaPostgresTarget()),
+        "wolverine-postgres" or "wolverine-pg" => new BenchmarkTargetDescriptor(
+            "wolverine-postgres",
+            WolverinePostgresTarget.ConnectionStringEnvVar,
+            DatabaseDriver.Postgres,
+            static () => new WolverinePostgresTarget()),
         _ => throw new ArgumentException(
             $"Unknown target '{target}'. Expected 'postgres', 'sqlserver', 'oracle', " +
-            "'hangfire-postgres', 'hangfire-sqlserver', 'jobmaster-postgres', 'tickerq-postgres', 'quartz-postgres', 'masstransit-postgres', or 'acta-postgres'."),
+            "'hangfire-postgres', 'hangfire-sqlserver', 'jobmaster-postgres', 'tickerq-postgres', 'quartz-postgres', 'masstransit-postgres', 'acta-postgres', or 'wolverine-postgres'."),
     };
 
     /// <summary>Resolves a <c>--target</c> name to its target, or throws for a name nothing serves.</summary>

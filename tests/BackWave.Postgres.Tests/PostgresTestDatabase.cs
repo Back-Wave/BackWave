@@ -10,9 +10,15 @@ namespace BackWave.Postgres.Tests;
 /// </summary>
 public static class PostgresTestDatabase
 {
-    public static readonly string ConnectionString =
+    // Tests construct stores and never dispose them, so every pool closes its idle connections after a second.
+    // Otherwise each lingers for Npgsql's default five minutes, and a long suite trips max_connections (53300).
+    public static readonly string ConnectionString = new NpgsqlConnectionStringBuilder(
         Environment.GetEnvironmentVariable("BACKWAVE_POSTGRES_DSN")
-        ?? "Host=localhost;Port=5499;Username=backwave;Password=backwave;Database=backwave_test";
+        ?? "Host=localhost;Port=5499;Username=backwave;Password=backwave;Database=backwave_test")
+    {
+        ConnectionIdleLifetime = 1,
+        ConnectionPruningInterval = 1,
+    }.ConnectionString;
 
     private static readonly SemaphoreSlim Gate = new(1, 1);
     private static bool _migrated;
@@ -42,8 +48,12 @@ public static class PostgresTestDatabase
             await using var truncate = dataSource.CreateCommand(
                 "TRUNCATE backwave.jobs, backwave.job_parents, backwave.job_tags, backwave.schedules, backwave.queue_limits, " +
                 "backwave.operator_audit, backwave.observers, backwave.observer_deliveries, " +
-                "backwave.observer_dead_letters, backwave.workflows, backwave.workflow_edges, backwave.pumps " +
-                "RESTART IDENTITY CASCADE");
+                "backwave.observer_dead_letters, backwave.workflows, backwave.workflow_edges, backwave.pumps, backwave.agent_inboxes, " +
+                "backwave.agent_controls, backwave.agent_audit, backwave.agent_audit_run_attributes, backwave.agent_audit_approvals, " +
+                "backwave.agent_audit_holds, backwave.agent_audit_exporters, backwave.agent_budgets, backwave.agent_budget_reservations, " +
+                "backwave.agent_budget_reservation_lines, backwave.agent_taken_keys RESTART IDENTITY CASCADE; " +
+                "UPDATE backwave.agent_control_epoch SET epoch = 0; " +
+                "UPDATE backwave.agent_audit_horizon SET epoch = 0, candidate_pos = NULL, horizon_pos = 0");
             await truncate.ExecuteNonQueryAsync();
         }
         finally
@@ -51,14 +61,9 @@ public static class PostgresTestDatabase
             Gate.Release();
         }
 
-        // Each test constructs a store but never disposes it, so its NpgsqlDataSource pool lingers.
-        // Bound the pool and prune idle connections quickly so a long suite never trips Postgres's
-        // max_connections (53300: too many clients) — purely a test-harness concern.
         var bounded = new NpgsqlConnectionStringBuilder(ConnectionString)
         {
             MaxPoolSize = 4,
-            ConnectionIdleLifetime = 1,
-            ConnectionPruningInterval = 1,
             ApplicationName = applicationName,
         }.ConnectionString;
 

@@ -19,6 +19,12 @@ public sealed class JobContext
     /// <summary>The current Attempt number, starting at 1 for the first execution try.</summary>
     public required int Attempt { get; init; }
 
+    /// <summary>
+    /// The attempt ceiling of the node running this Attempt: an Attempt at or past it that fails dead-letters the job
+    /// instead of retrying it. Null on a context that no pump built, such as one a test builds by hand.
+    /// </summary>
+    internal int? MaxAttempts { get; init; }
+
     // Wired by the Shell from the storage layer. Injected as an abstraction so the accessor stays
     // testable and a handler never touches edges.
     /// <summary>
@@ -57,6 +63,21 @@ public sealed class JobContext
     /// execution. Lets the workflow layer confirm a handler emits Job Output only for its own step type.
     /// </summary>
     internal string? RunningWireName { get; init; }
+
+    /// <summary>
+    /// The store the running job lives in, or null on a context not built for handler execution. Lets the
+    /// Pro agent layer append to the job's workflow and keep its state; an ordinary handler never needs it.
+    /// </summary>
+    internal IJobStore? Store { get; init; }
+
+    /// <summary>
+    /// The clock the running node stamps its writes with, or null on a context not built for handler
+    /// execution. Virtual Time under the test harness.
+    /// </summary>
+    internal TimeProvider? Clock { get; init; }
+
+    /// <summary>The workflow the running job is a member of, or null when it is not a workflow member.</summary>
+    internal Guid? WorkflowId { get; init; }
 
     private JobTags _bufferedTags = JobTags.Empty;
 

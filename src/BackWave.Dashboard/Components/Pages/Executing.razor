@@ -35,7 +35,7 @@
                         {
                             <tr>
                                 <td data-label="Job"><a class="mono" href="@($"{BasePath}/jobs/{job.JobId}")">@(job.JobId.ToString()[..8])…</a></td>
-                                <td data-label="Wire Name">@job.WireName</td>
+                                <td class="nowrap" data-label="Wire Name">@job.WireName</td>
                                 <td class="mono" data-label="Queue">@job.Queue</td>
                                 <td class="num" data-label="Attempt">@job.Attempt</td>
                                 <td class="mono wrap-anywhere" data-label="Lease owner">@(job.LeaseOwner ?? "—")</td>

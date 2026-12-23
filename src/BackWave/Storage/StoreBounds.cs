@@ -44,7 +44,7 @@ public sealed record StoreBounds
     /// <summary>The largest page size a monitor listing may request. A larger request is clamped down to this.</summary>
     public int MaxMonitorPageSize { get; init; } = 200;
 
-    /// <summary>The most jobs a single purge call removes. A larger request is clamped down to this.</summary>
+    /// <summary>The most jobs a single purge call removes, and the most emptied workflow rows its cleanup deletes; later calls take the rest. A larger request is clamped down to this.</summary>
     public int MaxPurgeBatch { get; init; } = 500;
 
     /// <summary>
@@ -93,6 +93,40 @@ public sealed record StoreBounds
     /// class for one job's result.
     /// </summary>
     public int MaxOutputBytes { get; init; } = 65_536;
+
+    /// <summary>
+    /// The largest state blob a store with <see cref="IStateBlobStore"/> accepts, in bytes. Like
+    /// <see cref="MaxOutputBytes"/>, this one rejects rather than truncates: a clipped state cannot be
+    /// read back. Defaults to 16 MiB.
+    /// </summary>
+    public int MaxStateBlobBytes { get; init; } = 16 * 1024 * 1024;
+
+    /// <summary>
+    /// The largest signal payload a store with <see cref="ISignalInboxStore"/> accepts, in bytes. An
+    /// over-limit post is rejected, never truncated. Defaults to 64 KiB.
+    /// </summary>
+    public int MaxSignalPayloadBytes { get; init; } = 65_536;
+
+    /// <summary>
+    /// The most unconsumed signals that have not expired one run may hold in a store with
+    /// <see cref="ISignalInboxStore"/>. A post past it returns <see cref="SignalPostResult.InboxFull"/>.
+    /// Defaults to 256.
+    /// </summary>
+    public int MaxPendingSignalsPerRun { get; init; } = 256;
+
+    /// <summary>
+    /// The largest governance record detail a store with <see cref="IGovernanceAuditStore"/> accepts, in bytes.
+    /// An over-limit write is rejected, never truncated. Defaults to 64 KiB.
+    /// </summary>
+    public int MaxGovernanceDetailBytes { get; init; } = 65_536;
+
+    /// <summary>
+    /// The longest text field of a governance record a store with <see cref="IGovernanceAuditStore"/> accepts, in
+    /// characters: the actor, the subject, the agent, the deployment, the capability, the effect, the resource,
+    /// the policy version, the outcome, the reason code, and the action hash. An over-limit write is rejected,
+    /// never truncated. Defaults to 256.
+    /// </summary>
+    public int MaxGovernanceTextLength { get; init; } = 256;
 
     /// <summary>
     /// Clamps a failure-detail string to <see cref="MaxFailureDetailBytes"/> UTF-8 bytes, truncating

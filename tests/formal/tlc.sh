@@ -64,15 +64,32 @@ if [[ ! -f "$jar" || "$(sha256 "$jar")" != "$TLA_SHA256" ]]; then
   mv "$jar.tmp" "$jar"
 fi
 
-if [[ -n "${JAVA_HOME:-}" && -x "$JAVA_HOME/bin/java" ]]; then
-  java=("$JAVA_HOME/bin/java")
-elif java -version >/dev/null 2>&1; then
-  java=(java)
-elif command -v mise >/dev/null 2>&1; then
-  mise install --quiet "java@$JAVA_PIN" >/dev/null
-  java=(mise exec "java@$JAVA_PIN" -- java)
-else
-  echo "No Java runtime found. Install Java 11 or later, or install mise." >&2
+# Java: JAVA_HOME, then a java on PATH that runs (the macOS /usr/bin/java stub does not), then a
+# JDK that mise installed (the pin first), found with or without mise on PATH, then a mise install.
+runs() { [[ -x "$1" ]] && "$1" -version >/dev/null 2>&1; }
+find_java() {
+  local c
+  if [[ -n "${JAVA_HOME:-}" ]]; then
+    runs "$JAVA_HOME/bin/java" && { echo "$JAVA_HOME/bin/java"; return; }
+    echo "warning: JAVA_HOME=$JAVA_HOME has no working bin/java; looking for another Java." >&2
+  fi
+  c="$(command -v java 2>/dev/null)" && runs "$c" && { echo "$c"; return; }
+  if command -v mise >/dev/null 2>&1; then
+    c="$(mise where "java@$JAVA_PIN" 2>/dev/null)/bin/java" && runs "$c" && { echo "$c"; return; }
+  fi
+  local installs="${MISE_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/mise}/installs/java"
+  for c in "$installs/$JAVA_PIN/bin/java" "$installs"/*/bin/java; do
+    runs "$c" && { echo "$c"; return; }
+  done
+  if command -v mise >/dev/null 2>&1; then
+    mise install --quiet "java@$JAVA_PIN" >/dev/null
+    c="$(mise where "java@$JAVA_PIN")/bin/java" && runs "$c" && { echo "$c"; return; }
+  fi
+  return 1
+}
+if ! java="$(find_java)"; then
+  echo "No Java runtime found: JAVA_HOME is unset or has no working bin/java, no java on PATH runs," >&2
+  echo "and mise has no Java installed. Install Java 11 or later and set JAVA_HOME, or install mise." >&2
   exit 1
 fi
 
@@ -83,7 +100,7 @@ spec_file="$(basename "$spec")"
 states="$(mktemp -d)"
 
 cd "$spec_dir"
-"${java[@]}" "-Xmx$heap" -XX:+UseParallelGC -cp "$jar" tlc2.TLC \
+"$java" "-Xmx$heap" -XX:+UseParallelGC -cp "$jar" tlc2.TLC \
   -workers "$workers" -cleanup -metadir "$states" "$spec_file" "$@" &
 child=$!
 trap 'kill "$child" 2>/dev/null' INT TERM HUP
