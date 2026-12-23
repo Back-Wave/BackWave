@@ -188,6 +188,79 @@ public sealed class AgentGraphTopologyTests
     }
 
     [Fact]
+    public void AGraphThatRequiresApproval_ChartsEveryDurableConstruct_AsTheSameGraphWithoutTheApprovalDoes()
+    {
+        static AgentGraph<SupportCase> Desk(bool approval)
+        {
+            var graph = AgentGraph<SupportCase>.Create("approval-desk").Requires("payments.refund");
+            return approval ? graph.RequireApproval<IssueRefund>(refund => refund.Amount > 50m, reason: "a refund over 50.00 needs a person") : graph;
+        }
+        static AgentDefinition Chain(AgentGraph<SupportCase> graph) => graph
+            .Then<ReadCustomerNode>()
+            .Delay(TimeSpan.FromHours(1))
+            .Then<ResolveCaseNode>(name: "triage")
+            .WaitFor<EditorReview>(TimeSpan.FromDays(2), (s, review) => s.With("reviewed"), late => late.Then<ResolveCaseNode>(name: "escalate"))
+            .Propose<IssueRefund, RefundReceipt>(s => new IssueRefund(s.Order, s.Amount), onOutcome: (s, outcome) => s.Fold(outcome))
+            .Child<RefundAgent, RefundState>(start: s => new RefundState(s.Order, s.Amount), onEnd: (s, child) => s.With("refunded"))
+            .Then<ResolveCaseNode>()
+            .Build();
+
+        var approved = Chain(Desk(approval: true));
+
+        Assert.Single(approved.Policies);
+        Assert.Equal(Chain(Desk(approval: false)).Topology.ToMermaid(), approved.Topology.ToMermaid());
+        Assert.Equal(
+            Chart(
+                "%% agent approval-desk, version 1",
+                "%% positions: read-customer, triage, editor-review, issue-refund, escalate, refund-agent, resolve-case",
+                "stateDiagram-v2",
+                "    direction LR",
+                "    state \"read-customer\" as read_customer",
+                "    state \"triage\" as triage",
+                "    state \"editor-review (wait for EditorReview)\" as editor_review",
+                "    state \"issue-refund (propose IssueRefund)\" as issue_refund",
+                "    state \"escalate\" as escalate",
+                "    state \"refund-agent (child RefundAgent)\" as refund_agent",
+                "    state \"resolve-case\" as resolve_case",
+                "    [*] --> read_customer",
+                "    read_customer --> triage : delay 1 hour",
+                "    triage --> editor_review",
+                "    editor_review --> issue_refund : EditorReview",
+                "    editor_review --> escalate : after 2 days",
+                "    issue_refund --> refund_agent : outcome",
+                "    escalate --> issue_refund",
+                "    refund_agent --> resolve_case : outcome",
+                "    resolve_case --> [*]"),
+            approved.Topology.ToMermaid());
+    }
+
+    [Fact]
+    public void AGraphThatStartsWithADelay_ChartsItsStartRoutingPosition_AsARoute()
+    {
+        var topology = AgentGraph<SupportCase>
+            .Create("delayed-desk")
+            .Delay(TimeSpan.FromHours(1))
+            .Then<ReadCustomerNode>()
+            .Build()
+            .Topology;
+
+        Assert.Equal("start", topology.Start);
+        Assert.Equal(new AgentTopologyPosition { Id = "start", Kind = AgentPositionKind.Route, TypeName = null }, topology.Positions[0]);
+        Assert.Equal(
+            Chart(
+                "%% agent delayed-desk, version 1",
+                "%% positions: start, read-customer",
+                "stateDiagram-v2",
+                "    direction LR",
+                "    state \"start (route)\" as start",
+                "    state \"read-customer\" as read_customer",
+                "    [*] --> start",
+                "    start --> read_customer : delay 1 hour",
+                "    read_customer --> [*]"),
+            topology.ToMermaid());
+    }
+
+    [Fact]
     public void Use_ChartsAGroupPerUse_AndAnEdgeThatCrossesAGroupsSideGoesThroughTheGroup()
     {
         var topology = UseAndInclude.DeepResearchGraph.Definition.Topology;
