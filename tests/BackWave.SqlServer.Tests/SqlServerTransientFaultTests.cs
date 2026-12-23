@@ -204,6 +204,33 @@ public sealed class SqlServerTransientFaultTests(Xunit.Abstractions.ITestOutputH
         Assert.True(Classifier.IsTransientFault(fault), SqlServerConnectionLossTests.Describe(fault));
     }
 
+    // An idle connection dies, and SqlClient's own reconnect fails because the database still does not answer, as
+    // in a failover that outlasts the reconnect. SqlClient wraps the failed attempt's fault in its reconnect failure.
+    [Fact]
+    public async Task A_failed_reconnect_of_a_dropped_idle_connection_is_a_transient_fault()
+    {
+        await using var forwarder = TcpForwarder.Start(
+            SqlServerConnectionLossTests.Upstream.Host, SqlServerConnectionLossTests.Upstream.Port);
+        var builder = new SqlConnectionStringBuilder(SqlServerTestDatabase.ConnectionString)
+        {
+            DataSource = $"127.0.0.1,{forwarder.Port}",
+            Pooling = false,
+            ConnectTimeout = 3,
+            ConnectRetryCount = 1,
+        };
+        await using var connection = new SqlConnection(builder.ConnectionString);
+        await connection.OpenAsync();
+        await using var command = new SqlCommand("SELECT 1", connection);
+        await command.ExecuteScalarAsync();
+        await forwarder.StopAsync();
+
+        var fault = await Assert.ThrowsAsync<SqlException>(() => command.ExecuteScalarAsync());
+
+        output.WriteLine(SqlServerConnectionLossTests.Describe(fault));
+        Assert.IsType<SqlException>(fault.InnerException);
+        Assert.True(Classifier.IsTransientFault(fault), SqlServerConnectionLossTests.Describe(fault));
+    }
+
     [Fact]
     public async Task A_deadlock_victim_is_a_transient_fault_and_a_syntax_error_is_not()
     {

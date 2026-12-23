@@ -41,8 +41,8 @@ namespace BackWave.SqlServer;
 //   connection is broken and recovery is not possible") and a network drop. An error token that the server
 //   sends never has number 0, so a server-sent fatal error such as RAISERROR at severity 20 stays terminal.
 //   Accepted residual: SqlClient raises the same shape for a few other faults. While it opens a connection:
-//   a Data Source it cannot parse, a routing error, a prelogin error, an Azure managed identity failure, a user
-//   instance failure, and MultiSubnetFailover together with a failover partner. After it: a statement that the
+//   a Data Source it cannot parse, a routing error, a prelogin error, a user instance or LocalDB failure, and a
+//   MultiSubnetFailover or MARS setting it cannot honor. After it: a statement that the
 //   server ends with its done-with-server-error flag and no error token, which SqlClient reports as "A severe
 //   error occurred on the current command" and the server follows by closing the connection. Only the message
 //   text tells them from a broken connection, and the text of a prelogin error also covers a server that is too
