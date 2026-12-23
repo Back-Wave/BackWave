@@ -8,7 +8,7 @@ namespace BackWave.SqlServer.Tests;
 [Collection("sqlserver")]
 public sealed class I0417RaceMeasurementTests(Xunit.Abstractions.ITestOutputHelper output)
 {
-    private const int Iterations = 60;
+    private const int Iterations = 1000;
     private static readonly DateTimeOffset T0 = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
 
     [Theory]
