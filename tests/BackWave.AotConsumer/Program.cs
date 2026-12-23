@@ -64,6 +64,7 @@ services.UseAgents(agents => agents
     .Add<EscalatingTicketGraph>(o => o.Json(AgentJsonContext.Default))
     .Add<ErrandGraph>(o => o.Json(ErrandJsonContext.Default))
     .Add<ApprovalGraph>(o => o.Json(ErrandJsonContext.Default))
+    .Add<ParcelWatchGraph>(o => o.Json(ParcelJsonContext.Default))
     .UseGovernance(g => g
         .Effect<Pay, PayReceipt, PayHandler>()
         .Policy<Pay>("small-payments", r => r.Effect.Cents <= 1000 ? PolicyDecision.Allow : PolicyDecision.Deny("over 1000 cents"))));
@@ -169,6 +170,18 @@ foreach (var id in new[] { smallPayId, largePayId })
         paid!.State.Deserialize(ErrandJsonContext.Default.Errand)!.Receipt is { Length: > 0 } and not "unpaid",
         "The approval graph's payment was not dispatched and folded in");
 }
+var deliveredId = await agentClient.StartAsync<ParcelWatchGraph, Parcel>(new Parcel("parcel-1", DeliveredAt: 2));
+var lostId = await agentClient.StartAsync<ParcelWatchGraph, Parcel>(new Parcel("parcel-2", DeliveredAt: null));
+await harness.AdvanceAsync(ParcelWatchGraph.Interval * (ParcelWatchGraph.Checks + 1));
+var delivered = await agentClient.GetRunAsync(deliveredId);
+Require(delivered?.Status == AgentRunStatus.Completed, $"The looping graph run ended {delivered?.Status} ({delivered?.FailureReason}), not Completed");
+Require(delivered!.History.Count == 2, $"The looping graph ran {delivered.History.Count} checks, not the 2 until its Until held");
+var lost = await agentClient.GetRunAsync(lostId);
+Require(
+    lost?.Status == AgentRunStatus.Failed && lost.FailureReason == "parcel parcel-2 was not delivered",
+    $"The capped looping graph run ended {lost?.Status} ({lost?.FailureReason}), not Failed by its branch");
+Require(lost!.History.Count == ParcelWatchGraph.Checks, $"The looping graph ran {lost.History.Count} checks, not its cap of {ParcelWatchGraph.Checks}");
+Console.WriteLine("A looping graph agent ended by its Until and by its MaxIterations, a minute between passes.");
 
 Console.WriteLine(
     "Every job round-tripped through its generated codec, an agent ran to completion through a signal, a governed effect was dispatched, " +
