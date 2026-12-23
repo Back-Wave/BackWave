@@ -58,7 +58,13 @@ public sealed class AgentOperator
     /// </summary>
     /// <param name="request">The control.</param>
     /// <param name="cancellationToken">Cancels the request.</param>
-    /// <returns>The control as stored.</returns>
+    /// <returns>
+    /// The control as stored. Once an hour, every process deletes the run and execution controls whose run does not
+    /// exist or is gone, and that cleanup can run between the apply and the read of the stored control. Then a
+    /// request that repeats a stored control returns the control as stored before the apply. Any other request
+    /// returns the control as this call applied it, created at the time of the apply, with the control epoch read
+    /// after the apply. That epoch is later than the one the apply moved to when another control was applied meanwhile.
+    /// </returns>
     /// <exception cref="UnauthorizedAccessException">The verb's gate denied the request, or is not set.</exception>
     /// <exception cref="ArgumentException">
     /// <see cref="AgentControlRequest.Capability"/> is set for a verb other than revoke, or for a capability scope;
@@ -109,10 +115,15 @@ public sealed class AgentOperator
         };
         var sweep = AgentControlSweep.First(request, _catalog.Queue, now);
         var applied = await _controls.ApplyControlAsync(control, sweep, now, cancellationToken: cancellationToken).ConfigureAwait(false);
-        AgentControlSnapshot.For(_controls).Invalidate(await _controls.ReadControlEpochAsync(cancellationToken).ConfigureAwait(false));
-        return applied == ControlApplyResult.Conflict
-            ? throw new InvalidOperationException($"Control {request.ControlId} already exists with other content.")
-            : AgentControl.Of((await _controls.GetControlAsync(request.ControlId, cancellationToken).ConfigureAwait(false))!);
+        var epoch = await _controls.ReadControlEpochAsync(cancellationToken).ConfigureAwait(false);
+        AgentControlSnapshot.For(_controls).Invalidate(epoch);
+        if (applied == ControlApplyResult.Conflict)
+        {
+            throw new InvalidOperationException($"Control {request.ControlId} already exists with other content.");
+        }
+        var read = await _controls.GetControlAsync(request.ControlId, cancellationToken).ConfigureAwait(false)
+            ?? (applied == ControlApplyResult.AlreadyPresent ? stored : null);
+        return read is not null ? AgentControl.Of(read) : AgentControl.Of(control, now, epoch);
     }
 
     /// <summary>
