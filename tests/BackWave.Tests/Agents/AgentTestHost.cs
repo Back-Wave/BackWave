@@ -117,6 +117,10 @@ internal sealed class AgentTestHost
                 .Add<InPlaceFoldGraph>(o => Configure<InPlaceFoldGraph>(o.Json(GraphTwiceTestJson.Default)))
                 .Add<CountingEffectGraph>(o => Configure<CountingEffectGraph>(o.Json(GraphDurableTestJson.Default)))
                 .Add<CountingChildGraph>(o => Configure<CountingChildGraph>(o.Json(GraphDurableTestJson.Default)))
+                .Add<FragmentCountingRouteGraph>(o => Configure<FragmentCountingRouteGraph>(o.Json(GraphTestJson.Default)))
+                .Add<FragmentCountingFoldGraph>(o => Configure<FragmentCountingFoldGraph>(o.Json(GraphDurableTestJson.Default)))
+                .Add<CountingBeforeParallelGraph>(o => Configure<CountingBeforeParallelGraph>(o.Json(ParallelTestJson.Default)))
+                .Add<CountingAfterParallelGraph>(o => Configure<CountingAfterParallelGraph>(o.Json(ParallelTestJson.Default)))
                 .Add<ShiftAgent>(o => Configure<ShiftAgent>(o.Json(AgentTestJson.Default)))
                 .UseGovernance(governance ?? DefaultGovernance);
 

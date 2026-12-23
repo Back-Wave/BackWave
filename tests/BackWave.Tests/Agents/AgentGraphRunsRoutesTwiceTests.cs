@@ -330,4 +330,77 @@ public sealed class AgentGraphRunsRoutesTwiceTests
         Assert.Equal((0, 0), Count(() => GraphRoutes.Route("start", route, new Committed<Score>(new Score(2), null), Context(twice: false))));
         Assert.Equal((1, 2), Count(() => GraphRoutes.After("score", route, new Score(2), Context(twice: true))));
     }
+
+    [Fact]
+    public async Task UnderTheHarness_ARouteInsideAFragmentThatReadsAStaticCounter_FailsTheRun_NamingThePrefixedPosition()
+    {
+        RouteCalls.Reset();
+        var host = new AgentTestHost();
+
+        var run = await RunAsync<FragmentCountingRouteGraph, SupportState>(host, Ticket("password"));
+
+        const string evaluated = """{"Ticket":"password","Severity":0,"Trail":["analyze"]}""";
+        Assert.Equal(
+            (AgentRunStatus.Failed, $"The route after 'triage/evaluate' gave two different answers: continue to 'triage/page-on-call' with {evaluated} and " +
+                $"continue to 'triage/draft-response' with {evaluated}. {Fix}"),
+            (run.Status, run.FailureReason));
+        Assert.Equal(2, RouteCalls.Count);
+        Assert.Equal([("triage/evaluate", 1)], host.Log.Runs);
+    }
+
+    [Fact]
+    public async Task UnderTheHarness_AFoldInsideAFragmentThatReadsAStaticCounter_FailsTheRun_NamingThePrefixedPosition()
+    {
+        RouteCalls.Reset();
+        var host = new AgentTestHost();
+        var runId = await host.Agents.StartAsync<FragmentCountingFoldGraph, DraftState>(new DraftState("launch", []));
+        await host.DrainAsync();
+
+        Assert.Equal(AgentSignalResult.Posted, await host.Agents.SignalAsync(runId, new EditorReview(true, null), "review-1"));
+        await host.DrainAsync();
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(
+            (AgentRunStatus.Failed, "The fold of 'review/editor-review' gave two different answers: " +
+                """{"Title":"launch","Trail":["write","review 1"],"Approved":false,"Notes":null} and """ +
+                $$"""{"Title":"launch","Trail":["write","review 2"],"Approved":false,"Notes":null}. {{Fix}}"""),
+            (run.Status, run.FailureReason));
+        Assert.Equal([("write-draft", 1)], host.Log.Runs);
+    }
+
+    [Fact]
+    public async Task UnderTheHarness_ARouteRightBeforeAParallelBlockThatReadsAStaticCounter_FailsTheRun_AndFansOutToNoBranch()
+    {
+        RouteCalls.Reset();
+        var host = new AgentTestHost();
+
+        var run = await RunAsync<CountingBeforeParallelGraph, FindingsState>(host, new FindingsState("pricing", null, [], []));
+
+        const string planned = """{"Objective":"pricing","Down":null,"Findings":[],"Trail":["plan"]}""";
+        Assert.Equal(
+            (AgentRunStatus.Failed, $"The route after 'plan' gave two different answers: complete with {planned} and " +
+                $"fan out to search-web (continue to 'search-web' with {planned}), search-documents (continue to 'search-documents' with {planned}), " +
+                $"then continue to 'merge-findings' with {planned}. {Fix}"),
+            (run.Status, run.FailureReason));
+        Assert.Equal(2, RouteCalls.Count);
+        Assert.Equal([("plan", 1)], host.Log.Runs);
+    }
+
+    [Fact]
+    public async Task UnderTheHarness_TheRouteAfterAParallelBlocksJoinThatReadsAStaticCounter_FailsTheRun_NamingTheJoin()
+    {
+        RouteCalls.Reset();
+        var host = new AgentTestHost();
+
+        var run = await RunAsync<CountingAfterParallelGraph, FindingsState>(host, new FindingsState("pricing", null, [], []));
+
+        const string merged = "{\"Objective\":\"pricing\",\"Down\":null,\"Findings\":[\"search-documents: completed with documents on pricing\"," +
+            "\"search-web: completed with web on pricing\"],\"Trail\":[\"plan\",\"merge\"]}";
+        Assert.Equal(
+            (AgentRunStatus.Failed, $"The route after 'merge-findings' gave two different answers: continue to 'evaluate' with {merged} and " +
+                $"continue to 'generate-report' with {merged}. {Fix}"),
+            (run.Status, run.FailureReason));
+        Assert.Equal(2, RouteCalls.Count);
+        Assert.Equal(["plan", "search-web", "search-documents", "merge-findings"], host.Log.Runs.Select(r => r.Node));
+    }
 }

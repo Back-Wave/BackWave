@@ -281,3 +281,76 @@ public sealed class SharedListChildGraph : IAgent<DeskState>
         .Then<CloseTicketNode>()
         .Build();
 }
+
+public sealed class FragmentCountingRouteGraph : IAgent<SupportState>
+{
+    public static readonly AgentFragment<SupportState> Triage = AgentFragment<SupportState>.Create("triage", f => f
+        .Then<AnalyzeTicketNode>(name: "evaluate")
+        .Branch(branch => branch
+#pragma warning disable BW0027 // impure on purpose: the harness must catch a route inside a fragment that reads a static counter
+            .When(_ => RouteCalls.Next() % 2 == 1)
+#pragma warning restore BW0027
+                .Then<PageOnCallNode>()
+            .Otherwise()
+                .Then<DraftResponseNode>()));
+
+    public static AgentDefinition Definition { get; } = AgentGraph<SupportState>
+        .Create("fragment-counting-route")
+        .Use(Triage)
+        .Then<FinalizeNode>()
+        .Build();
+}
+
+public sealed class FragmentCountingFoldGraph : IAgent<DraftState>
+{
+    public static readonly AgentFragment<DraftState> Review = AgentFragment<DraftState>.Create("review", f => f
+        .WaitFor<EditorReview>(
+            timeout: null,
+#pragma warning disable BW0027 // impure on purpose: the harness must catch a fold inside a fragment that reads a static counter
+            onSignal: (s, review) => s.With($"review {RouteCalls.Next()}")));
+#pragma warning restore BW0027
+
+    public static AgentDefinition Definition { get; } = AgentGraph<DraftState>
+        .Create("fragment-counting-fold")
+        .Then<WriteDraftNode>()
+        .Use(Review)
+        .Then<PublishNode>()
+        .Build();
+}
+
+public sealed class CountingBeforeParallelGraph : IAgent<FindingsState>
+{
+    public static AgentDefinition Definition { get; } = AgentGraph<FindingsState>
+        .Create("counting-before-parallel")
+        .Then<PlanNode>()
+        .Branch(branch => branch
+#pragma warning disable BW0027 // impure on purpose: the harness must catch a route right before a Parallel block that reads a static counter
+            .When(_ => RouteCalls.Next() % 2 == 1)
+#pragma warning restore BW0027
+                .Complete())
+        .Parallel(parallel => parallel
+            .Branch<SearchWebNode>()
+            .Branch<SearchDocumentsNode>()
+            .Join<MergeFindingsNode>())
+        .Then<EvaluateNode>()
+        .Build();
+}
+
+public sealed class CountingAfterParallelGraph : IAgent<FindingsState>
+{
+    public static AgentDefinition Definition { get; } = AgentGraph<FindingsState>
+        .Create("counting-after-parallel")
+        .Then<PlanNode>()
+        .Parallel(parallel => parallel
+            .Branch<SearchWebNode>()
+            .Branch<SearchDocumentsNode>()
+            .Join<MergeFindingsNode>())
+        .Branch(branch => branch
+#pragma warning disable BW0027 // impure on purpose: the harness must catch the route of a Parallel block's join that reads a static counter
+            .When(_ => RouteCalls.Next() % 2 == 1)
+#pragma warning restore BW0027
+                .Then<EvaluateNode>()
+            .Otherwise()
+                .Then<GenerateReportNode>())
+        .Build();
+}
