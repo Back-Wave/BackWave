@@ -374,18 +374,83 @@ public partial class DashboardLayout
             var url = new URL(window.location.href);
             url.searchParams.set('live', '1');
             var es = null;
+            var pending = null;
+            function selecting(region) {
+                var selection = window.getSelection && window.getSelection();
+                return !!(selection && !selection.isCollapsed && selection.rangeCount > 0
+                    && region.contains(selection.getRangeAt(0).commonAncestorContainer));
+            }
+            function busy(region) {
+                try {
+                    if (region.querySelector(':popover-open, dialog[open]')) return true;
+                } catch (err) {
+                    if (region.querySelector('dialog[open]')) return true;
+                }
+                var el = document.activeElement;
+                return !!(el && region.contains(el) && el.matches(
+                    'textarea, select, input:not([type=hidden]):not([type=submit]):not([type=button]):not([type=checkbox]):not([type=radio])'));
+            }
+            function identity(el) {
+                if (el.id) return '#' + el.id;
+                var label = el.tagName === 'DETAILS' ? el.querySelector('summary')
+                    : el.tagName === 'BUTTON' || el.tagName === 'A' ? el : null;
+                return [el.tagName, el.getAttribute('class'), el.form ? el.form.getAttribute('action') : '',
+                    el.getAttribute('formaction'), el.getAttribute('popovertarget'), el.getAttribute('name'),
+                    el.getAttribute('value'), el.getAttribute('href'), label ? label.textContent.trim() : ''].join('|');
+            }
+            function uniquelyKeyed(region, selector) {
+                var count = {}, keys = [];
+                region.querySelectorAll(selector).forEach(function (el) {
+                    var key = identity(el);
+                    count[key] = (count[key] || 0) + 1;
+                    keys.push({ el: el, key: key });
+                });
+                return keys.filter(function (k) { return count[k.key] === 1; });
+            }
+            function capture(region) {
+                var state = { open: {}, scroll: {}, focus: null }, active = document.activeElement;
+                uniquelyKeyed(region, 'details').forEach(function (d) { state.open[d.key] = d.el.open; });
+                uniquelyKeyed(region, '*').forEach(function (s) {
+                    if (s.el.scrollTop || s.el.scrollLeft) state.scroll[s.key] = [s.el.scrollTop, s.el.scrollLeft];
+                    if (s.el === active) state.focus = s.key;
+                });
+                return state;
+            }
+            function restore(region, state) {
+                uniquelyKeyed(region, 'details').forEach(function (d) { if (d.key in state.open) d.el.open = state.open[d.key]; });
+                uniquelyKeyed(region, '*').forEach(function (s) {
+                    var at = state.scroll[s.key];
+                    if (at) { s.el.scrollTop = at[0]; s.el.scrollLeft = at[1]; }
+                    if (s.key === state.focus) s.el.focus({ preventScroll: true });
+                });
+            }
+            function swap() {
+                var region = document.getElementById('bw-live');
+                if (!region || pending === null) return;
+                var selected = selecting(region), cue = document.getElementById('bw-live-held');
+                if (cue) cue.hidden = !selected;
+                if (selected || busy(region)) return;
+                // Swapping the region's innerHTML momentarily shrinks the document, so a page
+                // scrolled past the new (smaller) height gets clamped to the top mid-swap. Only
+                // bites where the page is tall enough to scroll (narrow viewports). Capture the
+                // offset and restore it after the swap so a live tick never yanks the reader up.
+                var x = window.scrollX, y = window.scrollY;
+                var state = capture(region);
+                region.innerHTML = pending;
+                pending = null;
+                restore(region, state);
+                if (window.scrollX !== x || window.scrollY !== y) window.scrollTo(x, y);
+            }
+            function later() { setTimeout(swap, 0); }
+            document.addEventListener('focusout', later, true);
+            document.addEventListener('toggle', later, true);
+            document.addEventListener('close', later, true);
+            document.addEventListener('selectionchange', later);
             function open() {
                 es = new EventSource(url.toString());
                 es.addEventListener('update', function (e) {
-                    var region = document.getElementById('bw-live');
-                    if (!region) return;
-                    // Swapping the region's innerHTML momentarily shrinks the document, so a page
-                    // scrolled past the new (smaller) height gets clamped to the top mid-swap. Only
-                    // bites where the page is tall enough to scroll (narrow viewports). Capture the
-                    // offset and restore it after the swap so a live tick never yanks the reader up.
-                    var x = window.scrollX, y = window.scrollY;
-                    region.innerHTML = e.data;
-                    if (window.scrollX !== x || window.scrollY !== y) window.scrollTo(x, y);
+                    pending = e.data;
+                    swap();
                 });
             }
             function close() {
