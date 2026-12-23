@@ -62,6 +62,7 @@ public sealed partial class AgentRunsPageTests
         Assert.Contains("needs a person</span><span class=\"ag-stat__num\">1</span>", html);
         Assert.Contains("held</span><span class=\"ag-stat__num\">3</span><span class=\"ag-stat__sub\">1 quarantined · 1 paused · 1 budget exhausted</span>", html);
         Assert.Contains("running · waiting</span><span class=\"ag-stat__num\">1 · 5</span>", html);
+        Assert.Equal("1", Regex.Match(html, "tenant=globex</td>.*?data-label=\"runs\">([^<]*)<", RegexOptions.Singleline).Groups[1].Value);
         Assert.Contains("failed</span><span class=\"ag-stat__num ag-is-red\">1</span>", html);
         Assert.Contains(PageFailAgent.Reason, html);
         Assert.Contains("Needs approval", html);

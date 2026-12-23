@@ -10,7 +10,6 @@ internal static class AgentRunsLoader
 {
     private const int PageSize = 50;
 
-    private const int HeldCap = 200;
 
     public static async Task<Dictionary<string, object?>?> LoadAsync(DashboardPageContext context)
         => await ModelAsync(context).ConfigureAwait(false) is { } model
@@ -71,7 +70,7 @@ internal static class AgentRunsLoader
             Rows = [.. page.Runs.Select(run => AgentRunsRows.Row(run, spends[run.RunId], now))],
             Next = page.Next,
             Agents = [.. catalog.AgentNames.Append(query.Agent).OfType<string>().Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)],
-            Controls = await ControlsAsync(services, @operator, buttons, AgentRunReach.OfView(access), ct).ConfigureAwait(false),
+            Controls = await ControlsAsync(monitor, @operator, buttons, AgentRunReach.OfView(access), ct).ConfigureAwait(false),
         };
         if (!buttons.AnyLive)
         {
@@ -156,7 +155,7 @@ internal static class AgentRunsLoader
     }
 
     private static async Task<ControlsCard> ControlsAsync(
-        IServiceProvider services, AgentOperator @operator, AgentRunButtons buttons, AgentRunReach reach, CancellationToken ct)
+        AgentMonitor monitor, AgentOperator @operator, AgentRunButtons buttons, AgentRunReach reach, CancellationToken ct)
     {
         var (gate, set, allows) = await @operator.AskAsync(new AgentOperatorRequest.List(), ct).ConfigureAwait(false);
         IReadOnlyList<AgentControl> controls;
@@ -172,16 +171,12 @@ internal static class AgentRunsLoader
         {
             return new ControlsCard(gate, !set, Shown: false, [], 0);
         }
-        var cap = Math.Min(HeldCap, services.GetRequiredService<BackWaveMonitor>().MaxMonitorPageSize);
         var lines = new List<ControlLine>();
         foreach (var control in controls.Where(c => reach.Covers(c.Scope)))
         {
-            string? held = null;
-            if (control.Verb is ControlVerb.Quarantine or ControlVerb.Disable)
-            {
-                var segments = await @operator.HoldSegmentsAsync(control.ControlId, cap, ct).ConfigureAwait(false);
-                held = AgentRunsRows.Number(segments.Distinct().Count()) + (segments.Count >= cap ? "+" : "");
-            }
+            var held = AgentRunsRows.HeldBy(control) is { } filter
+                ? AgentRunsCounts.Text(await monitor.CountRunsAsync(filter, ct).ConfigureAwait(false))
+                : null;
             var button = await buttons.EndControlAsync("ag-dlg-ctl", control.ControlId, control.Verb, control.Scope, null, "", ct).ConfigureAwait(false);
             lines.Add(new ControlLine(control, held, button));
         }

@@ -1,5 +1,6 @@
 using System.Globalization;
 using BackWave.Pro.Agents;
+using BackWave.Storage;
 using static BackWave.Pro.Dashboard.AgentRunText;
 
 namespace BackWave.Pro.Dashboard;
@@ -310,6 +311,31 @@ internal static class AgentRunsRows
         return meters.Count == 0
             ? RunSpend.None
             : new RunSpend.Shown(meters.OrderByDescending(m => m.Over).ThenByDescending(m => m.Percent ?? 0).First());
+    }
+
+    /// <summary>
+    /// The filter that finds the runs a quarantine or a disable holds: the waiting runs whose wait it names, inside its
+    /// scope. Null for another verb, and for a scope that no filter can name, such as one run or one execution.
+    /// </summary>
+    public static AgentRunFilter? HeldBy(AgentControl control)
+    {
+        AgentWaitReason? reason = control.Verb switch
+        {
+            ControlVerb.Quarantine => AgentWaitReason.Quarantined,
+            ControlVerb.Disable => AgentWaitReason.Paused,
+            _ => null,
+        };
+        if (reason is null)
+        {
+            return null;
+        }
+        var held = new AgentRunFilter { Status = AgentRunStatus.Waiting, WaitReason = reason };
+        return control.Scope switch
+        {
+            { Kind: ControlScopeKind.Attribute } scope => held with { Attributes = ScopeAttributes.Empty.With(scope.Key, scope.Value) },
+            var scope when scope == AgentControlScope.Global => held,
+            _ => null,
+        };
     }
 
     public static string Number(long value) => value.ToString("N0", CultureInfo.InvariantCulture);
