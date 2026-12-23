@@ -139,7 +139,7 @@ public sealed partial class AgentRunPageTimelineTests
         var html = await host.TextAsync($"{Page(run)}?tab=timeline");
         Assert.Contains("Start times are unknown: this host records no job history", html);
         Assert.Contains("class=\"ag-tl-tick", html);
-        Assert.Contains("title=\"start time unknown", html);
+        Assert.Matches("title=\"Look \\[left\\] · Complete · start time unknown · ended \\d\\d:\\d\\d:\\d\\dZ", html);
         Assert.DoesNotContain("class=\"ag-tl-bar ag-tl-bar--", html);
     }
 

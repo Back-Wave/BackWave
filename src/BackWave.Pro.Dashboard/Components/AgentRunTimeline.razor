@@ -96,7 +96,7 @@
         <div class="ag-tl-row ag-tl-row--@kind @(selected ? "ag-is-sel" : "")" title="@line.Title">
             <span class="ag-tl-name ag-tl-name--d@(line.Depth)">
                 @Icon(line.Icon)
-                @if (line.Kind != LineKind.Wait)
+                @if (line.Kind is not (LineKind.Wait or LineKind.Group))
                 {
                     <span class="ag-tone-dot ag-tone-dot--@line.Tone"></span>
                 }

@@ -184,7 +184,7 @@ internal static class AgentTimeline
                 Took = _run.EndedAt is { } ended ? Duration(ended - _run.StartedAt) : Elapsed(_now - _run.StartedAt) + "…",
                 Tone = AgentRunMarkup.Tone(_run.Status),
                 Marks = [new TimelineMark(MarkKind.Span, 0, 100, "", Open: !_ended)],
-                Title = $"started {Clock(_run.StartedAt)} · ended {(_run.EndedAt is { } closed ? Clock(closed) : "not yet")}",
+                Title = $"{_run.Agent} · run {_run.RunId:D} · started {Clock(_run.StartedAt)} · ended {(_run.EndedAt is { } closed ? Clock(closed) : "not yet")}",
             };
             return new TimelineView(scale, root, rows) { Purged = Purged() };
         }
@@ -213,7 +213,6 @@ internal static class AgentTimeline
                         approval.AnsweredAt);
                     break;
                 case StepEntry.HoldNote note:
-                    Busy(note.Slot);
                     var match = _hold is { } held && held.ControlId == note.ControlId ? held : null;
                     AddWait(
                         note.Slot.Segment, AgentSlotText.HoldLine(note, match, _now),
@@ -224,7 +223,6 @@ internal static class AgentTimeline
                     AddChild(child);
                     break;
                 case StepEntry.DelayNote delay:
-                    Busy(delay.Slot);
                     AddWait(
                         delay.Slot.Segment, AgentSlotText.DelayLine(delay, _now), LineIcon.Clock, "amber",
                         delay.Asked?.EndedAt ?? delay.Slot.EndedAt ?? delay.Slot.QueuedAt, Resumed(delay.Resumed));
@@ -246,7 +244,7 @@ internal static class AgentTimeline
                 Tone = look.Tone,
                 Icon = slot.Kind == AgentSlotKind.Governed ? LineIcon.Gate : LineIcon.None,
                 Select = slot.ExecutionId,
-                Title = Title(slot),
+                Title = $"{AgentRunExecution.Name(slot)}{(slot.Branch is { } branch ? $" [{branch}]" : "")} · {Sub(slot)} · {Title(slot)}",
                 NoTiming = slot is { QueuedAt: null, StartedAt: null, EndedAt: null },
             };
             Busy(slot);
@@ -264,7 +262,8 @@ internal static class AgentTimeline
                 Sub = $"{fan.Lanes.Count} {(fan.Lanes.Count == 1 ? "branch" : "branches")} → join {fan.Join}",
                 Took = AgentSlotText.Wall(fan, _now),
                 Icon = LineIcon.Branch,
-                Title = fan.Start is { } from ? $"started {Clock(from)} · ended {(fan.End is { } to ? Clock(to) : "not yet")}" : "no timing",
+                Title = $"fan-out of {fan.Lanes.Count} · join {fan.Join} · "
+                    + (fan.Start is { } from ? $"started {Clock(from)} · ended {(fan.End is { } to ? Clock(to) : "not yet")}" : "no timing"),
                 NoTiming = fan.Start is null,
             };
             _rows.Add((line, fan.Fork.Segment, marks));
@@ -279,7 +278,6 @@ internal static class AgentTimeline
 
         private void AddChild(StepEntry.ChildRun child)
         {
-            Busy(child.Slot);
             var last = _index[child.Slot.ExecutionId];
             while (last + 1 < _slots.Count && _slots[last + 1].Decision is AgentSlotDecision.WaitOn { ChildRunId: var again } && again == child.ChildRunId)
             {
@@ -400,6 +398,11 @@ internal static class AgentTimeline
 
         private void Busy(AgentSlotView slot)
         {
+            if (slot.Decision is AgentSlotDecision.Release or AgentSlotDecision.WaitOn or AgentSlotDecision.Hold)
+            {
+                // The pass-through slot that starts a wait, and its own queue time, belong to the wait.
+                return;
+            }
             var from = _waiters.Contains(slot.ExecutionId) ? slot.StartedAt : slot.QueuedAt ?? slot.StartedAt;
             if (from is { } start)
             {

@@ -64,8 +64,8 @@ public sealed class AgentTimelineTests
         {
             var bar = Assert.Single(wait.Marks);
             Assert.Equal(MarkKind.Wait, bar.Kind);
-            Assert.True(bar.Left <= gap.X + 1e-9, $"the wait starts at {bar.Left}, after its break at {gap.X}");
-            Assert.True(bar.Left + bar.Width >= gap.X + gap.Width - 1e-9, "the wait ends before its break ends");
+            Assert.Equal(gap.X, bar.Left, 6);
+            Assert.Equal(gap.X + gap.Width, bar.Left + bar.Width, 6);
         }
         Assert.True(waits[^1].Marks[0].Open);
         Assert.Equal(100, waits[^1].Marks[0].Left + waits[^1].Marks[0].Width, 6);
@@ -172,11 +172,11 @@ public sealed class AgentTimelineTests
         var first = lines.First(l => l.Select == slots[0].ExecutionId);
         Assert.True(first.NoTiming);
         Assert.Empty(first.Marks);
-        Assert.Equal("no timing", first.Title);
+        Assert.EndsWith(" · no timing", first.Title, StringComparison.Ordinal);
         var ticked = lines.Where(l => l is { Kind: LineKind.Step } && !l.NoTiming).ToList();
         Assert.NotEmpty(ticked);
         Assert.All(ticked, l => Assert.Equal(MarkKind.Tick, Assert.Single(l.Marks).Kind));
-        Assert.All(ticked, l => Assert.StartsWith("start time unknown", l.Title, StringComparison.Ordinal));
+        Assert.All(ticked, l => Assert.Contains(" · start time unknown · ended ", l.Title, StringComparison.Ordinal));
         AssertInRange(view);
     }
 
