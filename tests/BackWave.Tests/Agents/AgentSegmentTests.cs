@@ -174,9 +174,8 @@ public sealed class AgentSegmentTests
         var refused = await host.RunAttemptWithoutOutcomeAsync(
             "roll-over-worker", afterClaim: _ => host.Harness.Store.MarkWorkflowCancelledAsync(runId, host.Harness.Now).AsTask());
 
-        Assert.Equal(
-            new SlotOutput.Ended(RunEnd.Cancelled, ["The run was cancelled."]).End,
-            Assert.IsType<SlotOutput.Ended>(JsonSerializer.Deserialize(refused.Output.Span, AgentJson.Default.SlotOutput)).End);
+        var ended = Assert.IsType<SlotOutput.Ended>(JsonSerializer.Deserialize(refused.Output.Span, AgentJson.Default.SlotOutput));
+        Assert.Equal((RunEnd.Cancelled, 1), (ended.End, ended.Nodes));
         Assert.Equal([runId], await SegmentsOfAsync(host, runId));
         await host.DrainAsync();
         Assert.Equal(AgentRunStatus.Cancelled, (await host.Agents.GetRunAsync(runId))!.Status);

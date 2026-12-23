@@ -51,6 +51,19 @@ public sealed class AgentSlotOutputBytesTests
         Assert.True(actual == hash, $"The outputs of '{scenario}' hash to {actual}:\n{text}");
     }
 
+    [Fact]
+    public void AnEndedOutputCommittedBefore_ReadsWithItsNodeExecutions_AndWritesThemBack()
+    {
+        var committed = """{"kind":"ended","end":1,"reasons":["drained"],"nodes":4,"segmentStart":0}"""u8.ToArray();
+
+        var ended = Assert.IsType<SlotOutput.Ended>(JsonSerializer.Deserialize(committed, AgentJson.Default.SlotOutput));
+        var again = Assert.IsType<SlotOutput.Ended>(
+            JsonSerializer.Deserialize(JsonSerializer.SerializeToUtf8Bytes<SlotOutput>(ended, AgentJson.Default.SlotOutput), AgentJson.Default.SlotOutput));
+
+        Assert.Equal((RunEnd.Drained, "drained", 4), (ended.End, Assert.Single(ended.Reasons), ended.Nodes));
+        Assert.Equal((RunEnd.Drained, "drained", 4), (again.End, Assert.Single(again.Reasons), again.Nodes));
+    }
+
     private static string Kind(byte[] output) => JsonDocument.Parse(output).RootElement.GetProperty("kind").GetString()!;
 
     private static async Task<Guid> RunAsync(AgentTestHost host, string scenario)

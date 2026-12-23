@@ -33,8 +33,6 @@ namespace BackWave.Pro.Agents;
 /// </summary>
 internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<AgentSlotRunner> logger)
 {
-    private static readonly SlotOutput RunCancelled = new SlotOutput.Ended(RunEnd.Cancelled, ["The run was cancelled."]);
-
     /// <summary>Runs the attempt. When it fails and its run is a child run, it first enqueues a probe of the child's end.</summary>
     public async Task RunAsync(IServiceProvider services, AgentSlot slot, JobContext context, CancellationToken cancellationToken)
     {
@@ -155,7 +153,7 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
             if (AgentRuns.EndOf(decision) is { } end)
             {
                 await ResolveRerunAsync(store, seed, workflowId, rerun, rerunOf, ran: false, clock, cancellationToken).ConfigureAwait(false);
-                await EndAsync(store, seed, rawSeed, tags, workflowId, context, new SlotOutput.Ended(end, decision.Reasons), clock, cancellationToken)
+                await EndAsync(store, seed, rawSeed, tags, workflowId, context, new SlotOutput.Ended(end, decision.Reasons, nodesBefore), clock, cancellationToken)
                     .ConfigureAwait(false);
                 return;
             }
@@ -163,7 +161,7 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
             {
                 await ResolveRerunAsync(store, seed, workflowId, rerun, rerunOf, ran: false, clock, cancellationToken).ConfigureAwait(false);
                 await EndAsync(
-                    store, seed, rawSeed, tags, workflowId, context, new SlotOutput.Ended(RunEnd.LimitExceeded, [exceeded]) { Nodes = nodesBefore }, clock,
+                    store, seed, rawSeed, tags, workflowId, context, new SlotOutput.Ended(RunEnd.LimitExceeded, [exceeded], nodesBefore), clock,
                     cancellationToken).ConfigureAwait(false);
                 return;
             }
@@ -261,7 +259,7 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
                         .ConfigureAwait(false);
                     if (sender is SenderCheck.Ended ended)
                     {
-                        await EndAsync(store, seed, rawSeed, tags, workflowId, context, new SlotOutput.Ended(ended.End, ended.Reasons), clock, cancellationToken)
+                        await EndAsync(store, seed, rawSeed, tags, workflowId, context, new SlotOutput.Ended(ended.End, ended.Reasons, nodesBefore), clock, cancellationToken)
                             .ConfigureAwait(false);
                         return;
                     }
@@ -406,7 +404,7 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
                 }
                 return true;
             case WaitDecision.RunEnded:
-                await EndCancelledAsync(store, seed, context, clock.GetUtcNow()).ConfigureAwait(false);
+                await EndCancelledAsync(store, seed, context, nodes, clock.GetUtcNow()).ConfigureAwait(false);
                 return true;
             case WaitDecision.NotLive:
                 throw new InvalidOperationException($"Agent run {seed.RunId}: slot {context.JobId} is no longer leased, so it decides nothing.");
@@ -476,7 +474,7 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
                 context.SetOutput<SlotOutput>(rolled, AgentJson.Default.SlotOutput);
                 return;
             case WorkflowEnqueueResult.WorkflowCancelled:
-                await EndCancelledAsync(store, seed, context, now).ConfigureAwait(false);
+                await EndCancelledAsync(store, seed, context, rolled.Nodes, now).ConfigureAwait(false);
                 return;
             default:
                 throw new InvalidOperationException($"Agent run {seed.RunId}: continuing segment {workflowId} in {segment} returned {continued}.");
@@ -624,7 +622,7 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
             case WorkflowEnqueueResult.Ok or WorkflowEnqueueResult.DuplicateMember:
                 return;
             case WorkflowEnqueueResult.WorkflowCancelled:
-                await EndCancelledAsync(store, seed, context, now).ConfigureAwait(false);
+                await EndCancelledAsync(store, seed, context, OutputOf(context.BufferedOutput)!.Nodes, now).ConfigureAwait(false);
                 return;
             default:
                 throw new InvalidOperationException($"Agent run {seed.RunId}: appending {members.Count} slot(s) returned {appended}.");
@@ -632,9 +630,9 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
     }
 
     /// <summary>Sets the slot's output to the cancel of a run that ended while it ran, and probes a child run's end.</summary>
-    private async ValueTask EndCancelledAsync(IJobStore store, AgentSeed seed, JobContext context, DateTimeOffset now)
+    private async ValueTask EndCancelledAsync(IJobStore store, AgentSeed seed, JobContext context, int nodes, DateTimeOffset now)
     {
-        context.SetOutput(RunCancelled, AgentJson.Default.SlotOutput);
+        context.SetOutput<SlotOutput>(new SlotOutput.Ended(RunEnd.Cancelled, ["The run was cancelled."], nodes), AgentJson.Default.SlotOutput);
         await ProbeChildEndAsync(store, seed, context, now).ConfigureAwait(false);
     }
 
