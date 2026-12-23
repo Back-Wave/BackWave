@@ -131,7 +131,10 @@ internal abstract record SlotOutput
     /// </summary>
     public sealed record Spawning(string Node, ChildRoute Child, Route Then) : SlotOutput;
 
-    /// <summary>A control or a limit ended the run here, before the slot ran its node, for <see cref="Reasons"/>.</summary>
+    /// <summary>
+    /// A control or a limit ended the run here, for <see cref="Reasons"/>: before the slot ran its node, or, when the
+    /// slot found the run cancelled as it appended its successor, after it ran <see cref="Node"/>.
+    /// </summary>
     public sealed record Ended : SlotOutput
     {
         public Ended(RunEnd end, IReadOnlyList<string> reasons, int nodes) => (End, Reasons, Nodes) = (end, reasons, nodes);
@@ -139,6 +142,13 @@ internal abstract record SlotOutput
         public RunEnd End { get; }
 
         public IReadOnlyList<string> Reasons { get; }
+
+        /// <summary>
+        /// The node the slot ran before it found the run cancelled, or null when the run ended before the slot ran one, and
+        /// for an output that a host before this field committed.
+        /// </summary>
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? Node { get; init; }
     }
 
     /// <summary>

@@ -35,7 +35,8 @@ internal static class SlotAgreement
         {
             return true;
         }
-        if (slot.Attempts == 0 || slot.Decision is AgentSlotDecision.End or AgentSlotDecision.Hold or AgentSlotDecision.WaitOn)
+        if (slot.Attempts == 0
+            || slot.Decision is AgentSlotDecision.End { NodeRan: false } or AgentSlotDecision.Refuse or AgentSlotDecision.Hold or AgentSlotDecision.WaitOn)
         {
             return false;
         }

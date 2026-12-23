@@ -64,6 +64,19 @@ public sealed class AgentStepsTests
             AgentSteps.JoinOutcomes(join, chain.Slots).Select(o => (o.Branch, o.Outcome)));
     }
 
+    [Theory]
+    [InlineData(true, new[] { "1 Plan", "2 Search" })]
+    [InlineData(false, new[] { "1 Plan" })]
+    public void ANodeThatRanBeforeACancelEndedTheRun_IsAStepAndAVisit_AndAnEndBeforeItsNodeIsNeither(bool nodeRan, string[] steps)
+    {
+        var chain = new SlotChain();
+        chain.Node("Plan", new AgentSlotDecision.Continue("Search"));
+        var ended = chain.Node("Search", new AgentSlotDecision.End(AgentRunStatus.Cancelled, ["The run was cancelled."]) { NodeRan = nodeRan });
+
+        Assert.Equal(steps, AgentSteps.Build(chain.Slots, showSystem: false, limit: null).Select(Describe));
+        Assert.Equal(nodeRan, AgentSteps.VisitsOf(new GraphKey.Node("Search"), chain.Slots).Contains(ended));
+    }
+
     [Fact]
     public void ACancelledBranch_ReadsSkipped_AsItsJoinReadIt_AndADrainedOneSaysSoInLowerCase()
     {
