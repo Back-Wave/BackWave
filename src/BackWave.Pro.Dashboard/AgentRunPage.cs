@@ -251,27 +251,33 @@ internal static class AgentRunNotices
 
 internal sealed record ScopeOffer(string Token, string Label, string Code, AgentControlScope Scope);
 
-internal sealed record AgentRunReach(ScopeAttributes Filter, Guid RunId, IReadOnlySet<Guid> Executions)
+internal sealed record AgentViewReach(ScopeAttributes Filter)
 {
-    public static AgentRunReach Of(AgentViewAccess access, Guid runId, IEnumerable<AgentSlotView> slots)
-        => new(access.Filter, runId, slots.Select(s => s.ExecutionId).ToHashSet());
+    public static AgentViewReach Of(AgentViewAccess access) => new(access.Filter);
 
-    public static AgentRunReach OfView(AgentViewAccess access) => new(access.Filter, Guid.Empty, new HashSet<Guid>());
+    public bool Unfiltered => Filter.Count == 0;
 
-    public bool Covers(AgentControlScope scope) => Filter.Count == 0 || scope switch
-    {
-        { Kind: ControlScopeKind.Level, Key: ControlLevels.Execution } => Guid.TryParse(scope.Value, out var id) && Executions.Contains(id),
-        { Kind: ControlScopeKind.Level, Key: ControlLevels.Run } => scope.Value == RunId.ToString("D"),
-        { Kind: ControlScopeKind.Attribute } => IsFilter(scope.Key, scope.Value),
-        _ => false,
-    };
-
-    public bool Covers(AgentBudgetScope scope) => Filter.Count == 0
-        || (scope.Key == ReservedKeys.Run ? scope.Value == RunId.ToString("D") : scope.Value is { } value && IsFilter(scope.Key, value));
+    public bool Covers(AgentControlScope scope) => Unfiltered || scope is { Kind: ControlScopeKind.Attribute } && IsFilter(scope.Key, scope.Value);
 
     // A scope attribute reaches only runs inside the filter when the filter is that one pair: a filter of two pairs
     // hides runs that have one of them.
-    private bool IsFilter(string key, string value) => Filter.Count == 1 && Filter.TryGetValue(key, out var only) && only == value;
+    public bool IsFilter(string key, string value) => Filter.Count == 1 && Filter.TryGetValue(key, out var only) && only == value;
+}
+
+internal sealed record AgentRunReach(AgentViewReach View, Guid RunId, IReadOnlySet<Guid> Executions)
+{
+    public static AgentRunReach Of(AgentViewAccess access, Guid runId, IEnumerable<AgentSlotView> slots)
+        => new(AgentViewReach.Of(access), runId, slots.Select(s => s.ExecutionId).ToHashSet());
+
+    public bool Covers(AgentControlScope scope) => View.Unfiltered || scope switch
+    {
+        { Kind: ControlScopeKind.Level, Key: ControlLevels.Execution } => Guid.TryParse(scope.Value, out var id) && Executions.Contains(id),
+        { Kind: ControlScopeKind.Level, Key: ControlLevels.Run } => scope.Value == RunId.ToString("D"),
+        _ => View.Covers(scope),
+    };
+
+    public bool Covers(AgentBudgetScope scope) => View.Unfiltered
+        || (scope.Key == ReservedKeys.Run ? scope.Value == RunId.ToString("D") : scope.Value is { } value && View.IsFilter(scope.Key, value));
 }
 
 internal static class ScopeOffers

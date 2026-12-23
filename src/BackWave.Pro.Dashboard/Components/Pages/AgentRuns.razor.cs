@@ -25,11 +25,13 @@ public partial class AgentRuns
         0,
         """<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 9.00005C18 9.00005 13.5811 15 12 15C10.4188 15 6 9 6 9"/></svg>""");
 
+    private const string NoBreakSeparator = "\u00A0· ";
+
     private static string SubLine(AgentRunSummary run)
     {
         var line = run.Version > 0 ? $"{run.Agent} v{run.Version}" : run.Agent;
-        line += $"\u00A0· {AgentRunText.Short(run.RunId)}";
-        return run.Principal is { } principal ? $"{line}\u00A0· {principal}" : line;
+        line += NoBreakSeparator + AgentRunText.Short(run.RunId);
+        return run.Principal is { } principal ? line + NoBreakSeparator + principal : line;
     }
 
     private static string EmptyText(AgentRunsPageModel.Shown view) => view switch

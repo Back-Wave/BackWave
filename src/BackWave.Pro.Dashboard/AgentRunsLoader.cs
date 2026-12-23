@@ -69,7 +69,7 @@ internal static class AgentRunsLoader
             Rows = [.. page.Runs.Select(run => AgentRunsRows.Row(run, spends[run.RunId], now))],
             Next = page.Next,
             Agents = [.. catalog.AgentNames.Append(query.Agent).OfType<string>().Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)],
-            Controls = await ControlsAsync(monitor, @operator, buttons, AgentRunReach.OfView(access), ct).ConfigureAwait(false),
+            Controls = await ControlsAsync(monitor, @operator, buttons, AgentViewReach.Of(access), ct).ConfigureAwait(false),
         };
         if (!buttons.AnyLive)
         {
@@ -82,9 +82,10 @@ internal static class AgentRunsLoader
 
     private static async Task<AgentRunPage> PageAsync(AgentMonitor monitor, AgentRunFilter filter, AgentRunCursor? after, int max, CancellationToken ct)
     {
-        var limit = Math.Min(PageSize + 1, max);
+        var pagedByStoreBound = max <= PageSize;
+        var limit = pagedByStoreBound ? max : PageSize + 1;
         var page = await monitor.ListRunsAsync(new AgentRunListQuery { Filter = filter, After = after, Limit = limit }, ct).ConfigureAwait(false);
-        if (limit <= PageSize)
+        if (pagedByStoreBound)
         {
             return page;
         }
@@ -128,11 +129,11 @@ internal static class AgentRunsLoader
                 keys[BudgetRules.RunKey(run.RunId, unit)] = (run.RunId, unit);
             }
         }
-        if (keys.Count == 0 || services.GetRequiredService<IJobStore>() is not IBudgetStore store)
+        if (keys.Count == 0)
         {
             return spends;
         }
-        var rows = await store.GetBudgetsAsync(keys.Keys, ct).ConfigureAwait(false);
+        var rows = await ((IBudgetStore)services.GetRequiredService<IJobStore>()).GetBudgetsAsync(keys.Keys, ct).ConfigureAwait(false);
         foreach (var byRun in rows.Where(r => keys.ContainsKey(r.BudgetKey)).GroupBy(r => keys[r.BudgetKey].RunId))
         {
             spends[byRun.Key] = AgentRunsRows.Spend(byRun.Key, byRun.Select(row => new AgentBudgetView
@@ -149,7 +150,7 @@ internal static class AgentRunsLoader
     }
 
     private static async Task<ControlsCard> ControlsAsync(
-        AgentMonitor monitor, AgentOperator @operator, AgentRunButtons buttons, AgentRunReach reach, CancellationToken ct)
+        AgentMonitor monitor, AgentOperator @operator, AgentRunButtons buttons, AgentViewReach reach, CancellationToken ct)
     {
         var (gate, set, allows) = await @operator.AskAsync(new AgentOperatorRequest.List(), ct).ConfigureAwait(false);
         if (!allows)

@@ -61,7 +61,7 @@ internal static class SampleAgents
             (_, _) => ValueTask.FromResult<GovernanceAccess?>(GovernanceAccess.Everything with { ViewSensitiveData = true });
     }
 
-    public const string TenantCookie = "sample-tenant";
+    public const string UnauthenticatedDemoTenantCookie = "sample-tenant";
 
     private static AgentViewAccess? ViewOf(string? tenant)
     {
@@ -81,7 +81,8 @@ internal static class SampleAgents
 
     public static void OpenEveryDashboardPermission(BackWaveAgentsDashboardOptions agents)
     {
-        agents.AuthorizeViewAgents = http => ValueTask.FromResult(ViewOf(http.Request.Cookies[TenantCookie]));
+        // Demo only: any caller can set this cookie. A real host takes the tenant from its authenticated user.
+        agents.AuthorizeViewAgents = http => ValueTask.FromResult(ViewOf(http.Request.Cookies[UnauthenticatedDemoTenantCookie]));
         agents.AuthorizeViewAgentGovernance =
             _ => ValueTask.FromResult<GovernanceAccess?>(GovernanceAccess.Everything with { ViewSensitiveData = true });
         agents.AuthorizeAgentAction = (_, _) => ValueTask.FromResult(true);

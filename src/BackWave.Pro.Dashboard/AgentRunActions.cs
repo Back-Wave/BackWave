@@ -71,7 +71,7 @@ internal static class AgentRunActions
         {
             var decision = await target.Operator.ExplainAsync(target.Run.RunId, ct).ConfigureAwait(false);
             return decision?.Matches.FirstOrDefault(m => m.ControlId == controlId) is { } match
-                ? await EndAsync(target.Operator, controlId, match.Verb, match.Scope, release, target.Reach, AgentRunNotice.ControlNotMatching, context.Actor, ct)
+                ? await EndAsync(target.Operator, controlId, match.Verb, release, target.Reach.Covers(match.Scope), AgentRunNotice.ControlNotMatching, context.Actor, ct)
                     .ConfigureAwait(false)
                 : AgentRunNotice.ControlNotMatching;
         }).ConfigureAwait(false));
@@ -95,20 +95,20 @@ internal static class AgentRunActions
             {
                 return AgentRunNotice.ControlGone;
             }
-            return await EndAsync(@operator, controlId, control.Verb, control.Scope, release, AgentRunReach.OfView(access), AgentRunNotice.Refused, context.Actor, ct)
+            return await EndAsync(@operator, controlId, control.Verb, release, AgentViewReach.Of(access).Covers(control.Scope), AgentRunNotice.Refused, context.Actor, ct)
                 .ConfigureAwait(false);
         }).ConfigureAwait(false)));
     }
 
     private static async Task<AgentRunNotice> EndAsync(
-        AgentOperator @operator, Guid controlId, ControlVerb verb, AgentControlScope scope, bool release, AgentRunReach reach, AgentRunNotice wrongVerb,
+        AgentOperator @operator, Guid controlId, ControlVerb verb, bool release, bool inView, AgentRunNotice wrongVerb,
         string actor, CancellationToken ct)
     {
         if (release != (verb == ControlVerb.Quarantine))
         {
             return wrongVerb;
         }
-        if (!reach.Covers(scope))
+        if (!inView)
         {
             return AgentRunNotice.ControlOutsideView;
         }
