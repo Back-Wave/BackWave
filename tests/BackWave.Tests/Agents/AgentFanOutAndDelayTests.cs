@@ -32,6 +32,7 @@ public sealed class AgentFanOutAndDelayTests
         Assert.Equal(
             [("Plan", null), ("Search", "web"), ("Search", "docs"), ("Explode", "broken"), ("Merge", null), ("Report", null)],
             run.History.Select(h => (h.Node, h.Branch)));
+        Assert.Equal(6, run.Totals.NodeExecutions);
         Assert.Equal(2, host.Log.Runs.Count(r => r.Node == "Explode"));
         Assert.Single(host.Log.Runs, r => r.Node == "Merge");
     }
@@ -81,6 +82,7 @@ public sealed class AgentFanOutAndDelayTests
         Assert.Equal(AgentRunStatus.Running, run.Status);
         Assert.Equal([("Plan", null), ("Search", "web"), ("Search", "docs")], run.History.Select(h => (h.Node, h.Branch)));
         Assert.Equal([("Explode", "broken"), ("Merge", null)], run.Pending.Select(h => (h.Node, h.Branch)));
+        Assert.Equal(3, run.Totals.NodeExecutions);
 
         await host.DrainAsync();
 
@@ -234,6 +236,8 @@ public sealed class AgentFanOutAndDelayTests
             ["broken: skipped", "docs: completed with docs result", "web: completed with web result"],
             run.State.Deserialize(AgentTestJson.Default.SurveyState)!.Found);
         Assert.DoesNotContain(host.Log.Runs, r => r.Node == "Explode");
+        Assert.Equal([("Plan", null), ("Search", "web"), ("Search", "docs"), ("Merge", null), ("Report", null)], run.History.Select(h => (h.Node, h.Branch)));
+        Assert.Equal(5, run.Totals.NodeExecutions);
     }
 
     [Fact]

@@ -110,24 +110,25 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
             return;
         }
         var segmentStart = SlotOutput.SegmentStartAfter(parentOutput);
-        var nodesBefore = (parentOutput?.Nodes ?? 0)
-            + (parentOutput is SlotOutput.Forked && work is SlotWork.RunNode { Branches: { } joining } ? joining.Count : 0)
-            + (resolved is SlotWork.RunNode && slot.Reruns is { } reruns ? reruns.Count : 0);
         IReadOnlyList<BranchTip>? branches = null;
         if (work is SlotWork.RunNode { JoinOf: { } forkId, Branches: { } names })
         {
             branches = await ReadBranchTipsAsync(store, seed, forkId, names, cancellationToken).ConfigureAwait(false);
-            if (branches.FirstOrDefault(b => !b.Slot.State.IsTerminal()) is { } first)
-            {
-                var heldBy = first.HeldBy
-                    ?? throw new InvalidOperationException($"Agent run {seed.RunId}: fan-out branch '{first.Name}' ({first.Slot.JobId}) has not ended, and no control held it.");
-                context.SetOutput(AgentRuns.Paused(heldBy.Reason, heldBy.ControlId, slot, parentOutput, nodesBefore), AgentJson.Default.SlotOutput);
-                var joinsAt = clock.GetUtcNow();
-                await AppendAsync(
-                    store, seed, workflowId, context, [AgentRuns.JoinAfter(context.JobId, first.Slot.JobId, rawSeed, catalog.Queue, tags, joinsAt)],
-                    joinsAt, cancellationToken).ConfigureAwait(false);
-                return;
-            }
+        }
+        var nodesBefore = branches is null
+            ? (parentOutput?.Nodes ?? 0) + (resolved is SlotWork.RunNode && slot.Reruns is { } reruns ? reruns.Count : 0)
+            : ((parentOutput as SlotOutput.Paused)?.Resume ?? parentOutput)!.Nodes + branches.Count(b => AgentRuns.RanNode(b.Slot, b.Output))
+                + lineage.Reruns;
+        if (branches?.FirstOrDefault(b => !b.Slot.State.IsTerminal()) is { } first)
+        {
+            var heldBy = first.HeldBy
+                ?? throw new InvalidOperationException($"Agent run {seed.RunId}: fan-out branch '{first.Name}' ({first.Slot.JobId}) has not ended, and no control held it.");
+            context.SetOutput(AgentRuns.Paused(heldBy.Reason, heldBy.ControlId, slot, parentOutput, nodesBefore), AgentJson.Default.SlotOutput);
+            var joinsAt = clock.GetUtcNow();
+            await AppendAsync(
+                store, seed, workflowId, context, [AgentRuns.JoinAfter(context.JobId, first.Slot.JobId, rawSeed, catalog.Queue, tags, joinsAt)],
+                joinsAt, cancellationToken).ConfigureAwait(false);
+            return;
         }
         var budgetFits = BudgetFitsOf(store, agent, seed, workflowId, work);
         var version = agent.Definition.Version;

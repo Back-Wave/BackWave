@@ -544,6 +544,7 @@ internal static class AgentRuns
         var history = new List<AgentNodeExecution>();
         var pending = new List<AgentNodeExecution>();
         var current = slots[rootId];
+        var nodes = ParentOutputOf(slots, current)?.Nodes ?? 0;
         var state = (current.Continued is SlotOutput.RolledOver rolled ? ChangedStateOf(rolled.Resume) : null) ?? seed.Input;
         var stateSlot = rootId;
         HoldReason? branchHold = null;
@@ -577,6 +578,10 @@ internal static class AgentRuns
             else if (work is SlotWork.Release release && !current.Job.State.IsTerminal())
             {
                 pending.Add(new AgentNodeExecution(LineageIds.Derive(current.Job.JobId, LineageIds.Next), release.Then.Node));
+            }
+            if (current.Output is { } committed and not SlotOutput.Paused)
+            {
+                nodes = committed.Nodes;
             }
             if (ChangedStateOf(current.Output) is { } set)
             {
@@ -659,7 +664,7 @@ internal static class AgentRuns
             wait = wait with { Reason = HeldBy(hold.Reason).Reason, Until = null };
         }
         var endedAt = status is AgentRunStatus.Completed or AgentRunStatus.Failed or AgentRunStatus.Cancelled or AgentRunStatus.Drained ? last.TerminalAt : null;
-        return new RunProjection(status, reason, wait, state, stateSlot, history, pending, current.Output?.Nodes ?? parentOutput?.Nodes ?? 0, endedAt);
+        return new RunProjection(status, reason, wait, state, stateSlot, history, pending, nodes, endedAt);
 
         void Record(RunSlot slot, AgentNodeExecution execution)
         {
@@ -667,12 +672,16 @@ internal static class AgentRuns
             {
                 pending.Add(execution);
             }
-            else if (slot.Job.Attempt > 0 && slot.Output is not (SlotOutput.Ended or SlotOutput.Paused))
+            else if (RanNode(slot.Job, slot.Output))
             {
                 history.Add(execution with { Node = NodeOf(slot.Output) ?? execution.Node });
+                nodes++;
             }
         }
     }
+
+    public static bool RanNode(JobRecord job, SlotOutput? output)
+        => job.State.IsTerminal() && job.Attempt > 0 && output is not (SlotOutput.Ended or SlotOutput.Paused);
 
     /// <summary>
     /// The node that a slot which committed <paramref name="output"/> ran, or null for an output that records none. A

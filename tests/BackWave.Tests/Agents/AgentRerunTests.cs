@@ -401,6 +401,39 @@ public sealed class AgentRerunTests
     }
 
     [Fact]
+    public async Task ARerunThatDeadLettersAgain_CountsBothExecutions_LikeItsHistory()
+    {
+        var host = Host(maxAttempts: 1);
+        host.Gate.Fail().Fail();
+        var (runId, root) = await StartAsync(host);
+        await host.DrainAsync();
+
+        var result = await host.Operator.RerunAsync(root, Actor, "try once more");
+        await host.DrainAsync();
+
+        Assert.Equal(JobState.DeadLettered, (await JobAsync(host, result.RerunId!.Value)).State);
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Failed, run.Status);
+        Assert.Equal([root, result.RerunId.Value], run.History.Select(h => h.ExecutionId));
+        Assert.Equal(2, run.Totals.NodeExecutions);
+    }
+
+    [Fact]
+    public async Task ANodeCancelledWhileItWaitsToRetry_CountsTheAttemptItRan_LikeItsHistory()
+    {
+        var host = Host();
+        host.Gate.Fail();
+        var (runId, root) = await StartAsync(host);
+
+        Assert.Equal(CancelResult.CancelledImmediately, await host.Harness.Store.CancelJobAsync(root, "operator", host.Harness.Now));
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Cancelled, run.Status);
+        Assert.Equal(["Work"], run.History.Select(h => h.Node));
+        Assert.Equal(1, run.Totals.NodeExecutions);
+    }
+
+    [Fact]
     public async Task ANodeWaitingToRetry_IsCancelledAtOnce_AndRerunNow()
     {
         var host = Host();

@@ -227,6 +227,18 @@ public sealed class AgentGraphTests
     }
 
     [Fact]
+    public async Task ALastStepThatDeadLetters_CountsAsANodeExecution_LikeItsHistory()
+    {
+        var host = new AgentTestHost(maxAttempts: 1);
+
+        var (run, _) = await RunAsync<FlakyLastGraph>(host, Ticket("password"));
+
+        Assert.Equal(AgentRunStatus.Failed, run.Status);
+        Assert.Equal(["finalize", "flaky"], run.History.Select(h => h.Node));
+        Assert.Equal(2, run.Totals.NodeExecutions);
+    }
+
+    [Fact]
     public void Add_RegistersEveryStepOfTheGraphAsScoped_AndKeepsAStepTheAppRegisteredFirst()
     {
         var services = new ServiceCollection().AddSingleton<NodeLog>().AddSingleton<FinalizeNode>();
