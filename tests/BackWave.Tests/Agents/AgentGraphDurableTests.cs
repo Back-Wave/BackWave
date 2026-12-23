@@ -467,6 +467,31 @@ public sealed class AgentGraphDurableTests
     }
 
     [Fact]
+    public void Build_RefusesADelayRightBeforeAParallelBlock_WhichFansOutInsteadOfTakingAPosition()
+    {
+        var refused = Assert.Throws<InvalidAgentGraphException>(() => AgentGraph<FindingsState>
+            .Create("delayed-fan-out")
+            .Delay(TimeSpan.FromMinutes(1))
+            .Parallel(block => block
+                .Branch<SearchWebNode>()
+                .Join<MergeFindingsNode>())
+            .Then<EvaluateNode>()
+            .Delay(TimeSpan.FromMinutes(2))
+            .Parallel(block => block
+                .Branch<SearchDocumentsNode>()
+                .Join<MergeFindingsNode>(name: "merge-again"))
+            .Then<GenerateReportNode>()
+            .Build());
+
+        Assert.Equal(
+        [
+            "Delay(00:02:00) can be followed by something other than a position, but a delay must end at a position. Move the Delay before a position, such as a Then<TStep>().",
+            "Delay(00:01:00) can be followed by something other than a position, but a delay must end at a position. Move the Delay before a position, such as a Then<TStep>().",
+        ],
+            refused.Problems);
+    }
+
+    [Fact]
     public void Build_RefusesANegativeTimeout_ATimeoutPathWithNoTimeoutOrNoStep_AStepAfterItsEnd_AndAReservedSignal()
     {
         var refused = Assert.Throws<InvalidAgentGraphException>(() => AgentGraph<DraftState>
