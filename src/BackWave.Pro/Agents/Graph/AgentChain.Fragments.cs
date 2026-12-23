@@ -65,7 +65,9 @@ public abstract partial class AgentChain<TState, TChain>
     /// <para>
     /// The graph declares the capabilities the class declares, so an effect an included node proposes is governed
     /// as it is in the class. Policies run as for any node of the graph: a policy scoped to the graph applies,
-    /// and one that the class's own <c>Add</c> scopes to the class does not. The graph's serializer context must
+    /// and one that the class's own <c>Add</c> scopes to the class does not. A run of the graph runs under the
+    /// graph's name, so a control scoped to the class's agent name acts on runs of the class, not on its nodes in
+    /// the graph; scope it to the graph's name or to a capability. The graph's serializer context must
     /// list every signal, effect, and effect result the class uses. The class's moves move with the prefix, so a
     /// run at <c>triage/Old</c> goes on at <c>triage/New</c>.
     /// </para>
