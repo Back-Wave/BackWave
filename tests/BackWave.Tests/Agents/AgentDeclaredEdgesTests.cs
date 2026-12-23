@@ -33,9 +33,10 @@ public sealed class AgentDeclaredEdgesTests
     [InlineData("Gather", "Merge", "edges", "which leaves no node or point of the agent.")]
     [InlineData("Plan", "Review", "edges", "which enters no node or point of the agent, and neither Completed nor Failed.")]
     [InlineData(AgentTopology.Completed, "Plan", "edges", "which leaves no node or point of the agent.")]
-    public void AnEdgeThatLeavesOrEntersNoNode_IsRefused(string from, string to, string parameter, string reason)
+    [InlineData("Plan", null, "edges", "which enters no node or point of the agent, and neither Completed nor Failed.")]
+    public void AnEdgeThatLeavesOrEntersNoNode_IsRefused(string from, string? to, string parameter, string reason)
     {
-        var refused = Assert.Throws<ArgumentException>(() => Define([Edge(from, to)], null, AgentEdgeCoverage.Partial));
+        var refused = Assert.Throws<ArgumentException>(() => Define([Edge(from, to!)], null, AgentEdgeCoverage.Partial));
 
         Assert.Equal(parameter, refused.ParamName);
         Assert.Contains(reason, refused.Message, StringComparison.Ordinal);

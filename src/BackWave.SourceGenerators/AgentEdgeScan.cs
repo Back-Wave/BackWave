@@ -338,6 +338,7 @@ internal static class AgentEdgeScan
             ParameterSyntax parameter => Helpers.Contains(parameter.Identifier.ValueText),
             SingleVariableDesignationSyntax designation => Helpers.Contains(designation.Identifier.ValueText),
             ForEachStatementSyntax loop => Helpers.Contains(loop.Identifier.ValueText),
+            CatchDeclarationSyntax caught => Helpers.Contains(caught.Identifier.ValueText),
             _ => false,
         };
 

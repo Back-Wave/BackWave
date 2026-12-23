@@ -108,8 +108,9 @@ public abstract class AgentDefinition
     /// <summary>
     /// The agent's shape: its positions, its start, and the edges and groups it declares. A graph agent declares
     /// every edge, except between the nodes of an agent class it includes. An agent class routes in code, and the
-    /// source generator reads the edges from that code: its topology has its nodes, its start, and each edge the
-    /// nodes' results name, with <see cref="AgentTopology.EdgeCoverage"/> saying whether that is every edge.
+    /// source generator reads the edges from that code: its topology has its nodes, its start, and the edges the
+    /// nodes' results name, where a node that runs only as a branch has only its edge to the join, with
+    /// <see cref="AgentTopology.EdgeCoverage"/> saying whether that is every edge.
     /// <see cref="AgentTopology.ToMermaid"/> writes it as a chart.
     /// </summary>
     /// <example>

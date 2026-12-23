@@ -19,19 +19,24 @@ namespace BackWave.Pro.Agents;
 /// each branch's node to the join node. The generator reads a result in a <c>return</c>, an expression body, either
 /// side of <c>?:</c>, and each arm of a <c>switch</c> expression. A result that a node builds any other way, such
 /// as in a helper method, in a local variable, or from a service, makes the coverage
-/// <see cref="AgentEdgeCoverage.Partial"/>. A branch's result ends the branch, not the run, so a node that runs only
-/// as a branch has no edges of its own, only its edge to the join. A node runs on the run when it is the start, a node
-/// that a move maps to, a node that no fan-out names as a branch, the join of a fan-out, or a node that such a node
-/// returns. A result the generator cannot read can be a fan-out, so in a class with such a result, every node that
-/// does not run on the run and whose read results only complete or fail counts as a branch, as does each node that a
-/// <c>FanOut(...)</c> the generator cannot read names as a branch. A node that a hidden fan-out starts but that can
-/// also return a result that does not end, such as <c>Next</c> or <c>Suspend</c>, counts as on the run, so its chart
-/// shows its own edges and the edges of the nodes it returns. At run time such a result fails the branch.
+/// <see cref="AgentEdgeCoverage.Partial"/>. An exception a node throws is not an edge.
+/// </para>
+/// <para>
+/// A branch's result ends the branch, not the run, so a node that runs only as a branch has no edges of its own,
+/// only its edge to the join. The generator counts as a branch each node that a <c>FanOut(...)</c> it reads names as
+/// a branch. A result it cannot read can be a fan-out, so in a class with such a result it also counts as a branch
+/// each node that an unread <c>FanOut(...)</c> names as a branch, and each node whose read results only complete or
+/// fail. The run starts at the start, at each node that a move maps to, at each node not counted as a branch, and at
+/// the join that each unread <c>FanOut(...)</c> names. It then reaches each node that a reached node returns, and the join of each fan-out that a reached node returns. A
+/// reached node keeps its own edges, even when it is also a branch; any other node counted as a branch does not. So a
+/// node that a hidden fan-out starts but that can also return a result that does not end, such as <c>Next</c> or
+/// <c>Suspend</c>, keeps its own edges, and so do the nodes the run reaches from it, though at run time that result
+/// fails the branch.
 /// </para>
 /// <para>
 /// The edges describe runs of this version. A run that an earlier version parked before a node goes on there as a
 /// plain node, even when this version runs that node only as a branch, and the topology does not list the edges that
-/// run then takes, unless the node takes a move.
+/// run then takes, unless a move maps to that node.
 /// </para>
 /// <para>
 /// A definition built by hand has the edges it passes to the <see cref="AgentDefinition{TState}"/> constructor,
@@ -79,8 +84,8 @@ public sealed class AgentTopology
     /// The points where a route decides or fans out without a position of its own: the choice of each
     /// <c>Branch</c>, the choice at the end of each <c>Repeat</c> loop, and the fork of each <c>Parallel</c> block,
     /// in the order the edges first reach them. An <see cref="AgentAttribute"/> class has a fork for each
-    /// <c>FanOut(...)</c> a node returns on the run, numbered in the order they are written. A fan-out that a branch
-    /// returns never forks, so it has no fork, and the numbers can skip one.
+    /// <c>FanOut(...)</c> the generator reads that a node the run reaches returns, numbered in the order they are
+    /// written. A fan-out that a branch returns never forks, so it has no fork, and the numbers can skip one.
     /// </summary>
     public IReadOnlyList<AgentTopologyPoint> Points { get; }
 
@@ -176,7 +181,7 @@ public sealed class AgentTopology
             if (edge.To is not (Completed or Failed) && !ids.Contains(edge.To))
             {
                 throw new ArgumentException(
-                    moved.TryGetValue(edge.To, out var current)
+                    edge.To is not null && moved.TryGetValue(edge.To, out var current)
                         ? $"Agent '{agent}' has the edge {edge.From} -> {edge.To}, but '{edge.To}' moved to '{current}'. An edge enters '{current}' itself."
                         : $"Agent '{agent}' has the edge {edge.From} -> {edge.To}, which enters no node or point of the agent, and neither Completed nor Failed.",
                     edgesName);
@@ -340,6 +345,9 @@ public enum AgentEdgeCoverage
     /// </summary>
     Partial,
 
-    /// <summary>All: a run that starts on this version takes only the edges the topology lists.</summary>
+    /// <summary>
+    /// All: a run that starts on this version takes only the edges the topology lists, besides failing on an
+    /// exception a node throws, which is not an edge.
+    /// </summary>
     Complete,
 }

@@ -466,9 +466,15 @@ public sealed class AgentDeclaredEdgesTests
     [Theory]
     [InlineData("{ NodeResult<S> Complete(S s) => Next.Other(s); return Complete(state); }")]
     [InlineData("{ Func<S, NodeResult<S>> Complete = s => Next.Other(s); return Complete(state); }")]
+    [InlineData("{ try { return Next.Other(state); } catch (Hop Next) { return Next.Other(state); } }")]
     public void ANodeThatHidesAHelperWithALocal_IsPartial_SinceTheScanReadsNamesNotSymbols(string body)
     {
         var topology = Topology($$"""
+            public sealed class Hop : Exception
+            {
+                public NodeResult<S> Other(S state) => null!;
+            }
+
             [Agent("hidden-helper")]
             public partial class DemoAgent
             {
