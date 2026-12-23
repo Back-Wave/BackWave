@@ -109,7 +109,7 @@ internal sealed class GraphCompilation<TState>
 
     /// <summary>
     /// <paramref name="name"/> with the prefixes of the scopes the construct compiles in, each followed by a
-    /// <c>/</c>. A construct that checks its names itself takes its ids through it, not through <see cref="Qualify"/>.
+    /// <c>/</c>.
     /// </summary>
     public string InScope(string name) => _scope is null ? name : $"{_scope}{PositionIds.Separator}{name}";
 
