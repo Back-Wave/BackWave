@@ -153,7 +153,7 @@ public partial class WorkflowDetail
             var minReadableScale = 0.7;
             function fitScale() { return Math.max(minReadableScale, Math.min(1, pane.clientWidth / cw)); }
             function fit() {
-                setScale(fitScale());
+                lockPaneHeightToFit();
                 pane.scrollLeft = 0;
                 pane.scrollTop = 0;
                 syncMini();
@@ -251,29 +251,28 @@ public partial class WorkflowDetail
             var stateKey = 'bw-graph-scroll:' + location.pathname;
             function saveState() {
                 try {
-                    sessionStorage.setItem(stateKey, JSON.stringify({ s: scale, x: pane.scrollLeft, y: pane.scrollTop, sc: window.scrollY }));
+                    sessionStorage.setItem(stateKey, JSON.stringify({ s: scale, f: scale === fitted, x: pane.scrollLeft, y: pane.scrollTop, sc: window.scrollY }));
                 } catch (_) {}
             }
             var restoredScrollY = null;
             function restoreState() {
                 try {
                     var saved = JSON.parse(sessionStorage.getItem(stateKey) || 'null');
-                    if (!saved || typeof saved.s !== 'number') return false;
-                    setScale(clamp(saved.s));
+                    if (!saved || typeof saved.s !== 'number') return;
+                    if (!saved.f) setScale(clamp(saved.s));
                     pane.scrollLeft = saved.x;
                     pane.scrollTop = saved.y;
                     syncMini();
                     if (typeof saved.sc === 'number') restoredScrollY = saved.sc;
-                    return true;
-                } catch (_) { return false; }
+                } catch (_) {}
             }
             function settle() {
                 if (restoredScrollY !== null) window.scrollTo(0, restoredScrollY);
                 revealSelected();
             }
 
-            lockPaneHeightToFit();
-            if (!restoreState()) fit();
+            fit();
+            restoreState();
             settle();
             window.addEventListener('load', settle);
             window.addEventListener('pagehide', saveState);
