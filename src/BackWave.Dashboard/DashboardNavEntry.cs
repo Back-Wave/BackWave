@@ -1,3 +1,5 @@
+using Microsoft.AspNetCore.Http;
+
 namespace BackWave.Dashboard;
 
 /// <summary>
@@ -35,4 +37,21 @@ public sealed record DashboardNavEntry(string Key, string Label, string Href)
     /// or no entry with that key exists, the entry is appended after the built-in entries.
     /// </summary>
     public string? After { get; init; }
+
+    /// <summary>
+    /// Decides whether the entry shows in the sidebar for the caller of one request, for example from the
+    /// signed-in user's role. The dashboard asks it once for each full page it renders, before the page
+    /// renders, and leaves the entry out when it returns <see langword="false"/>. Hiding an entry hides only
+    /// the link: the pages it links to must still check the caller themselves. When
+    /// <see langword="null"/>, the entry shows for every caller.
+    /// </summary>
+    /// <example>
+    /// <code>
+    /// new DashboardNavEntry("reports", "Reports", "/reports")
+    /// {
+    ///     Visible = http => ValueTask.FromResult(http.User.IsInRole("ops")),
+    /// };
+    /// </code>
+    /// </example>
+    public Func<HttpContext, ValueTask<bool>>? Visible { get; init; }
 }

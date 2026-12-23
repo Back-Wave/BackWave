@@ -60,6 +60,38 @@ public sealed class ExtensionPointTests
     }
 
     [Fact]
+    public async Task ANavEntry_WhoseVisibleSaysNo_IsLeftOutOfTheSidebar_ForThatCallerOnly()
+    {
+        var calls = 0;
+        var (app, http) = await StartAsync(new StubExtension(
+        [
+            new DashboardNavEntry("secret", "Secret", "/secret")
+            {
+                Visible = context =>
+                {
+                    Interlocked.Increment(ref calls);
+                    return ValueTask.FromResult(context.Request.Headers["X-Role"] == "ops");
+                },
+            },
+            new DashboardNavEntry("metrics", "Metrics", "/metrics"),
+        ], banner: null));
+        await using (app)
+        {
+            var hidden = await http.GetStringAsync("/backwave/");
+            Assert.DoesNotContain("href=\"/backwave/secret\"", hidden);
+            Assert.Contains("href=\"/backwave/metrics\"", hidden);
+            Assert.Equal(1, calls);
+
+            using var request = new HttpRequestMessage(HttpMethod.Get, "/backwave/");
+            request.Headers.Add("X-Role", "ops");
+            using var response = await http.SendAsync(request);
+            var shown = await response.Content.ReadAsStringAsync();
+            Assert.Contains("href=\"/backwave/secret\"", shown);
+            Assert.Contains("href=\"/backwave/metrics\"", shown);
+        }
+    }
+
+    [Fact]
     public async Task Banner_ContributedByAnExtension_RendersAtopThePageContent()
     {
         const string marker = "<div id=\"stub-banner\">heads up</div>";
