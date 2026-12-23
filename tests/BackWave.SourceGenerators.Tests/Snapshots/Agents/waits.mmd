@@ -1,0 +1,16 @@
+%% agent waits, version 1
+%% positions: Ask, Chase, Remind
+stateDiagram-v2
+    direction LR
+    state "Ask" as Ask
+    state "Chase" as Chase
+    state "Remind" as Remind
+    [*] --> Ask
+    Ask --> Remind
+    Ask --> Ask : Go
+    Remind --> Chase
+    Remind --> Remind : Go
+    Remind --> Remind : after 2 days
+    Chase --> [*] : fail
+    Chase --> Chase : Go
+    Chase --> Chase : timeout

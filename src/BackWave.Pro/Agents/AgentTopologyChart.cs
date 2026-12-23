@@ -36,8 +36,11 @@ internal static partial class TopologyChart
             case AgentEdgeCoverage.None:
                 text.Append("    %% The agent routes in code, so the chart shows no edges.\n");
                 break;
-            case AgentEdgeCoverage.Partial:
+            case AgentEdgeCoverage.Partial when topology.Groups.Any(g => g.Kind == AgentGroupKind.Include):
                 text.Append("    %% An included agent class routes in code, so the chart shows no edges between its nodes.\n");
+                break;
+            case AgentEdgeCoverage.Partial:
+                text.Append("    %% Partial: a node builds a result in code the topology does not read, so the chart can miss an edge from it.\n");
                 break;
         }
         chart.WriteScope(text, null, 1);

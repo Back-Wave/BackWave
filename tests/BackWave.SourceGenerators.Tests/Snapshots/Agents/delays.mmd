@@ -1,0 +1,16 @@
+%% agent delays, version 1
+%% positions: Clock, Computed, Done, Instant, Minutes
+stateDiagram-v2
+    direction LR
+    state "Clock" as Clock
+    state "Computed" as Computed
+    state "Done" as Done
+    state "Instant" as Instant
+    state "Minutes" as Minutes
+    [*] --> Minutes
+    Minutes --> Clock : delay 90 minutes
+    Clock --> Computed : delay 90 minutes
+    Computed --> Instant : delay
+    Computed --> Clock : delay
+    Instant --> Done : delay
+    Done --> [*]

@@ -1,0 +1,13 @@
+%% agent effects, version 1
+%% positions: Done, Explicit, Raw, Typed
+stateDiagram-v2
+    direction LR
+    state "Done" as Done
+    state "Explicit" as Explicit
+    state "Raw" as Raw
+    state "Typed" as Typed
+    [*] --> Typed
+    Typed --> Raw : propose Refund
+    Raw --> Explicit : propose
+    Explicit --> Done : propose Refund
+    Done --> [*]

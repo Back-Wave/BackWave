@@ -385,29 +385,22 @@ public sealed class AgentGraphTopologyTests
     }
 
     [Fact]
-    public void AnAgentClass_HasItsPositionsAndStart_AndNoEdges()
+    public void AnAgentClass_ChartsTheEdgesItsNodesReturn_WithCompleteCoverage_AndMatchesItsCheckedInChart()
     {
         var topology = SupportIntakeClass.Definition.Topology;
 
-        Assert.Equal(("support-intake-class", 3, "Analyze", AgentEdgeCoverage.None), (topology.Agent, topology.Version, topology.Start, topology.EdgeCoverage));
+        Assert.Equal(("support-intake-class", 3, "Analyze", AgentEdgeCoverage.Complete), (topology.Agent, topology.Version, topology.Start, topology.EdgeCoverage));
         Assert.Equal(["Analyze", "Draft", "Finalize", "Page"], topology.Positions.Select(p => p.Id));
         Assert.All(topology.Positions, p => Assert.Equal((AgentPositionKind.Node, null, null), (p.Kind, p.TypeName, p.Group)));
-        Assert.Empty(topology.Edges);
+        Assert.Equal(
+            [
+                Edge("Analyze", "Page"), Edge("Analyze", AgentTopology.Failed), Edge("Analyze", "Draft"), Edge("Page", "Finalize"), Edge("Draft", "Finalize"),
+                Edge("Finalize", AgentTopology.Completed),
+            ],
+            topology.Edges);
         Assert.Empty(topology.Points);
         Assert.Empty(topology.Groups);
-        Assert.Equal(
-            Chart(
-                "%% agent support-intake-class, version 3",
-                "%% positions: Analyze, Draft, Finalize, Page",
-                "stateDiagram-v2",
-                "    direction LR",
-                "    %% The agent routes in code, so the chart shows no edges.",
-                "    state \"Analyze\" as Analyze",
-                "    state \"Draft\" as Draft",
-                "    state \"Finalize\" as Finalize",
-                "    state \"Page\" as Page",
-                "    [*] --> Analyze"),
-            topology.ToMermaid());
+        AgentGraphManifest.Verify(topology.ToMermaid(), "Agents/support-intake-class.mmd");
     }
 
     [Fact]
