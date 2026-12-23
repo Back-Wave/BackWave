@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Text.RegularExpressions;
 using BackWave.Dashboard;
@@ -213,6 +214,29 @@ public sealed class WorkflowDashboardTests
     }
 
     [Fact]
+    public async Task WorkflowDetail_ZoomControls_SitInTheCardHeader_OutsideTheDrawing()
+    {
+        var (app, store, http) = await StartAsync();
+        await using (app)
+        {
+            var (workflowId, _, _) = await EnqueueLinearWorkflowAsync(store);
+
+            var html = await http.GetStringAsync($"/backwave/workflows/{workflowId}");
+
+            var header = html.IndexOf("<span class=\"bw-card__title\">Member graph</span>", StringComparison.Ordinal);
+            var drawing = html.IndexOf("<div class=\"bw-graph\" data-graph>", StringComparison.Ordinal);
+            Assert.True(header >= 0 && drawing > header, "The member graph card renders its header, then the drawing.");
+            var headerToDrawing = html[header..drawing];
+            Assert.Matches("<div class=\"bw-graph__controls\" data-graph-controls hidden\\b", headerToDrawing);
+            foreach (var kind in (string[])["in", "out", "fit"])
+            {
+                Assert.Contains($"data-graph-zoom=\"{kind}\"", headerToDrawing);
+                Assert.Single(Regex.Matches(html, $"data-graph-zoom=\"{kind}\""));
+            }
+        }
+    }
+
+    [Fact]
     public async Task WorkflowDetail_SelectingAMember_RendersItsJobDetailPanelInline()
     {
         var (app, store, http) = await StartAsync();
@@ -263,6 +287,58 @@ public sealed class WorkflowDashboardTests
             Assert.Contains(".bw-graph__pane", html);
             Assert.DoesNotMatch(
                 new Regex(@"\.bw-graph\.is-interactive\s+\.bw-graph__pane\s*\{[^}]*overflow\s*:\s*hidden"), html);
+        }
+    }
+
+    [Fact]
+    public async Task WorkflowDetail_ADeepChainFlowsDown_AndAWideFanOutFlowsRight()
+    {
+        var (app, store, http) = await StartAsync();
+        await using (app)
+        {
+            var chainId = Guid.NewGuid();
+            Guid[] chain = [Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()];
+            await store.EnqueueWorkflowAsync(new WorkflowDefinition
+            {
+                WorkflowId = chainId,
+                Members = [.. chain.Select((id, i) => Member(id, $"step-{i}", parents: i == 0 ? [] : [chain[i - 1]]))],
+            }, T0);
+            var fanOutId = Guid.NewGuid();
+            var root = Guid.NewGuid();
+            Guid[] leaves = [Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()];
+            await store.EnqueueWorkflowAsync(new WorkflowDefinition
+            {
+                WorkflowId = fanOutId,
+                Members = [Member(root, "root"), .. leaves.Select((id, i) => Member(id, $"leaf-{i}", parents: [root]))],
+            }, T0);
+
+            var down = NodeOrigins(await http.GetStringAsync($"/backwave/workflows/{chainId}"));
+            Assert.Equal(4, down.Count);
+            Assert.All(down, n => Assert.Equal(down[0].Left, n.Left));
+            Assert.True(down.Zip(down.Skip(1)).All(p => p.First.Top < p.Second.Top), "Each step sits below its parent.");
+
+            var right = NodeOrigins(await http.GetStringAsync($"/backwave/workflows/{fanOutId}"));
+            Assert.Equal(5, right.Count);
+            Assert.All(right.Skip(1), n => Assert.True(n.Left > right[0].Left, "Each leaf sits right of the root."));
+            Assert.Equal(4, right.Skip(1).Select(n => n.Top).Distinct().Count());
+        }
+    }
+
+    [Fact]
+    public async Task Workflows_NameAndCreatedCells_NeverWrap()
+    {
+        var (app, store, http) = await StartAsync();
+        await using (app)
+        {
+            await EnqueueLinearWorkflowAsync(store, "order-fulfillment ORD-9");
+
+            var html = await http.GetStringAsync("/backwave/workflows");
+
+            foreach (var label in (string[])["Name", "Created"])
+            {
+                var cell = Assert.Single(Regex.Matches(html, $"<td\\b[^>]*data-label=\"{label}\"[^>]*>"));
+                Assert.Matches("class=\"[^\"]*\\bnowrap\\b", cell.Value);
+            }
         }
     }
 
@@ -492,6 +568,10 @@ public sealed class WorkflowDashboardTests
                 $"Job {jobIds[i - 1]} should appear before {jobIds[i]}.");
         }
     }
+
+    private static List<(double Left, double Top)> NodeOrigins(string html) =>
+        [.. Regex.Matches(html, "<div class=\"bw-gnode [^\"]*\"\\s+style=\"left:([0-9.]+)px;top:([0-9.]+)px;")
+            .Select(m => (double.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture), double.Parse(m.Groups[2].Value, CultureInfo.InvariantCulture)))];
 
     private static async Task<(string Cookie, string Token)> AntiforgeryAsync(HttpClient http, string getPath)
     {

@@ -777,7 +777,7 @@ html, body { height: 100%; }
 .stat-card { padding: var(--space-4); }
 /* minmax(0, 1fr): a card never grows past its column; a wider table scrolls inside it. */
 .dash-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-4); align-items: stretch; }
-@container content (max-width: 720px) {
+@container content (max-width: 640px) {
   .stats-row { grid-template-columns: 1fr; }
 }
 @container content (max-width: 960px) {
@@ -824,6 +824,9 @@ html, body { height: 100%; }
 
 @container content (max-width: 640px) {
   .ptable-scroll { container: card-mode / inline-size; }
+}
+@container content (max-width: 800px) {
+  .ptable-scroll:has(> .ptable > thead > tr > th:nth-child(6)) { container: card-mode / inline-size; }
 }
 @container content (max-width: 920px) {
   .ptable-scroll:has(> .ptable > thead > tr > th:nth-child(7)) { container: card-mode / inline-size; }
@@ -916,8 +919,6 @@ code, .mono { font-family: var(--font-mono); }
 .bw-json__str  { color: var(--pen-green); }
 .bw-json__num  { color: var(--wave-600); }
 .bw-json__bool { color: var(--pen-amber); }
-.bw-json__null { color: var(--text-muted); }
-.bw-json__punc { color: var(--text-muted); }
 
 /* ---- Copyable code block (payload, etc.): a copy button floated over a <pre> ---- */
 .bw-codeblock { position: relative; }
@@ -982,8 +983,6 @@ code, .mono { font-family: var(--font-mono); }
 .bw-graph__pane {
   position: relative;
   width: 100%;
-  height: 460px;
-  max-height: min(460px, 70vh);   /* cap to viewport so a tall DAG stays on-screen */
   overflow: auto;
   border: var(--stroke-hair) solid var(--line-soft);
   border-radius: var(--radius-sketch-sm);
@@ -1045,12 +1044,10 @@ code, .mono { font-family: var(--font-mono); }
 .bw-gnode__spin { animation: bw-graph-spin 1.1s linear infinite; transform-origin: center; }
 @keyframes bw-graph-spin { to { transform: rotate(360deg); } }
 
-/* zoom controls */
-.bw-graph__controls {
-  position: absolute; left: var(--space-3); bottom: var(--space-3); z-index: 4;
-  display: none; flex-direction: column; gap: 4px;
-}
-.bw-graph.is-interactive .bw-graph__controls { display: flex; }
+/* toolbar */
+.bw-graph__toolbar { display: flex; align-items: center; gap: var(--space-3); }
+.bw-graph__controls { display: flex; gap: 4px; }
+.bw-graph__controls[hidden] { display: none; }
 .bw-graph__controls button {
   width: var(--control-sm); height: var(--control-sm);
   display: inline-flex; align-items: center; justify-content: center;
@@ -1063,7 +1060,7 @@ code, .mono { font-family: var(--font-mono); }
 
 /* minimap */
 .bw-graph__minimap {
-  position: absolute; right: var(--space-3); bottom: var(--space-3); z-index: 4;
+  position: absolute; right: var(--space-3); top: var(--space-3); z-index: 4;
   width: 168px; height: 108px;
   display: none;
   border: var(--stroke-pen) solid var(--line-strong);
@@ -1071,7 +1068,7 @@ code, .mono { font-family: var(--font-mono); }
   background: var(--surface-card);
   overflow: hidden; cursor: pointer;
 }
-.bw-graph.is-interactive .bw-graph__minimap { display: block; }
+.bw-graph.is-interactive.is-overflowing .bw-graph__minimap { display: block; }
 .bw-graph__minimap svg { width: 100%; height: 100%; display: block; }
 .bw-graph__minimap-node { opacity: 0.85; fill: var(--ink-300); }
 .bw-graph__minimap-node.is-green { fill: var(--pen-green); }

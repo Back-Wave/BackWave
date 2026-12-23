@@ -4,48 +4,35 @@ using BackWave.Storage;
 
 namespace BackWave.Pro.Dashboard;
 
-/// <summary>
-/// A server-computed layered layout for a Workflow's member DAG. The members are
-/// laid out left-to-right in columns by their longest-path depth (a parent always sits in an
-/// earlier column than its children), the row order within a column following the stable
-/// topological order so the picture is deterministic. The dashboard renders the result as
-/// absolutely-positioned nodes over an SVG edge overlay, then a small client script pans/zooms
-/// the whole canvas. Nodes are returned in topological order, so the DOM order is parents-before-
-/// children regardless of pixel position.
-/// </summary>
 internal static class WorkflowGraphLayout
 {
     // The node box and the gaps between boxes, in CSS pixels at scale 1. The client script scales
     // the whole canvas, so these are just the intrinsic geometry.
     public const double NodeWidth = 224;
     public const double NodeHeight = 68;
-    public const double ColumnGap = 72;
-    public const double RowGap = 28;
+    public const double LayerGapRight = 72;
+    public const double LayerGapDown = 56;
+    public const double SlotGap = 28;
     public const double Padding = 28;
 
-    /// <summary>One laid-out member: its snapshot, its column/row in the grid, and its top-left pixel origin.</summary>
-    public sealed record Node(JobSnapshot Member, int Column, int Row, double X, double Y);
+    public sealed record Node(JobSnapshot Member, int Layer, int Slot, double X, double Y);
 
-    /// <summary>One structural edge, with the parent's right-anchor and the child's left-anchor in pixels.
-    /// <paramref name="Pending"/> is true while the child is still Awaiting Parent — the gate has not yet
-    /// released — which the view draws as a dashed line (a satisfied/flowing edge is solid).</summary>
     public sealed record Edge(Guid Parent, Guid Child, double X1, double Y1, double X2, double Y2, bool Pending);
 
-    /// <summary>The full layout: nodes in topological order, edges, and the canvas extents.</summary>
-    public sealed record Result(IReadOnlyList<Node> Nodes, IReadOnlyList<Edge> Edges, double Width, double Height);
+    public sealed record Result(IReadOnlyList<Node> Nodes, IReadOnlyList<Edge> Edges, double Width, double Height, bool FlowsDown);
 
     public static Result Compute(WorkflowView workflow)
     {
         var ordered = TopologicalOrder(workflow);
         if (ordered.Count == 0)
         {
-            return new Result([], [], Padding * 2, Padding * 2);
+            return new Result([], [], Padding * 2, Padding * 2, FlowsDown: false);
         }
 
         var byId = ordered.ToDictionary(m => m.JobId);
         var parents = ParentsByChild(workflow.Edges, byId.Keys);
 
-        // Longest-path layering: a node's column is one past its deepest parent. `ordered` is
+        // Longest-path layering: a node's layer is one past its deepest parent. `ordered` is
         // topological, so every parent's depth is already settled when we reach the child.
         var depth = new Dictionary<Guid, int>(ordered.Count);
         foreach (var member in ordered)
@@ -61,45 +48,38 @@ internal static class WorkflowGraphLayout
             depth[member.JobId] = parentDepth + 1;
         }
 
-        // Row index within each column, in topological order, so siblings stack stably.
-        var rowInColumn = new Dictionary<Guid, int>(ordered.Count);
-        var columnCount = new Dictionary<int, int>();
+        // Slot index within each layer, in topological order, so siblings stack stably.
+        var layerSize = new Dictionary<int, int>();
         var nodes = new List<Node>(ordered.Count);
         foreach (var member in ordered)
         {
-            var col = depth[member.JobId];
-            var row = columnCount.TryGetValue(col, out var c) ? c : 0;
-            columnCount[col] = row + 1;
-            rowInColumn[member.JobId] = row;
-            nodes.Add(new Node(member, col, row, 0, 0)); // positions filled below once heights are known
+            var layer = depth[member.JobId];
+            var slot = layerSize.TryGetValue(layer, out var c) ? c : 0;
+            layerSize[layer] = slot + 1;
+            nodes.Add(new Node(member, layer, slot, 0, 0)); // positions filled below once heights are known
         }
 
-        // Each column is centred vertically against the tallest column, so the graph reads as a
-        // balanced tree rather than top-stacked.
-        var tallestRows = columnCount.Values.Max();
-        var canvasHeight = Padding * 2 + tallestRows * NodeHeight + (tallestRows - 1) * RowGap;
-        var maxColumn = depth.Values.Max();
-        var canvasWidth = Padding * 2 + (maxColumn + 1) * NodeWidth + maxColumn * ColumnGap;
-
-        double ColumnTop(int col)
-        {
-            var rows = columnCount[col];
-            var columnHeight = rows * NodeHeight + (rows - 1) * RowGap;
-            return Padding + (canvasHeight - Padding * 2 - columnHeight) / 2;
-        }
+        var layers = depth.Values.Max() + 1;
+        var widestLayer = layerSize.Values.Max();
+        var flowsDown = PaddedSpan(widestLayer, NodeWidth, SlotGap) < PaddedSpan(layers, NodeWidth, LayerGapRight);
+        var (alongNode, alongGap, acrossNode) = flowsDown
+            ? (NodeHeight, LayerGapDown, NodeWidth)
+            : (NodeWidth, LayerGapRight, NodeHeight);
+        var alongExtent = PaddedSpan(layers, alongNode, alongGap);
+        var acrossExtent = PaddedSpan(widestLayer, acrossNode, SlotGap);
+        double CentredLayerStart(int layer) => Padding + (acrossExtent - PaddedSpan(layerSize[layer], acrossNode, SlotGap)) / 2;
 
         var positioned = new List<Node>(nodes.Count);
         var originById = new Dictionary<Guid, (double X, double Y)>(nodes.Count);
         foreach (var n in nodes)
         {
-            var x = Padding + n.Column * (NodeWidth + ColumnGap);
-            var y = ColumnTop(n.Column) + n.Row * (NodeHeight + RowGap);
+            var along = Padding + n.Layer * (alongNode + alongGap);
+            var across = CentredLayerStart(n.Layer) + n.Slot * (acrossNode + SlotGap);
+            var (x, y) = flowsDown ? (across, along) : (along, across);
             positioned.Add(n with { X = x, Y = y });
             originById[n.Member.JobId] = (x, y);
         }
 
-        // Edges anchor parent-right-centre to child-left-centre. Edges touching a non-member (which
-        // store-side containment rejects on a normal enqueue) are skipped — nothing to anchor to.
         var edges = new List<Edge>(workflow.Edges.Count);
         foreach (var e in workflow.Edges)
         {
@@ -108,15 +88,16 @@ internal static class WorkflowGraphLayout
                 continue;
             }
             var pending = byId[e.Child].State == JobState.AwaitingParent;
-            edges.Add(new Edge(
-                e.Parent, e.Child,
-                p.X + NodeWidth, p.Y + NodeHeight / 2,
-                c.X, c.Y + NodeHeight / 2,
-                pending));
+            edges.Add(flowsDown
+                ? new Edge(e.Parent, e.Child, p.X + NodeWidth / 2, p.Y + NodeHeight, c.X + NodeWidth / 2, c.Y, pending)
+                : new Edge(e.Parent, e.Child, p.X + NodeWidth, p.Y + NodeHeight / 2, c.X, c.Y + NodeHeight / 2, pending));
         }
 
-        return new Result(positioned, edges, canvasWidth, canvasHeight);
+        var (width, height) = flowsDown ? (acrossExtent, alongExtent) : (alongExtent, acrossExtent);
+        return new Result(positioned, edges, width, height, flowsDown);
     }
+
+    private static double PaddedSpan(int count, double box, double gap) => Padding * 2 + count * box + (count - 1) * gap;
 
     /// <summary>The structural parents (the edge Parent ends) keyed by child — the "depends on" set.</summary>
     private static Dictionary<Guid, List<Guid>> ParentsByChild(IReadOnlyList<WorkflowEdge> edges, IEnumerable<Guid> members)

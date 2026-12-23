@@ -1,5 +1,5 @@
 @namespace BackWave.Pro.Dashboard
-@* Workflow graph view (a BackWave Pro surface): the DAG of members laid out left-to-right by
+@* Workflow graph view (a BackWave Pro surface): the DAG of members laid out in layers by
    dependency depth, each member's per-job state, the immutable structural Dependency edges, and the
    derived Workflow status (failure-dominates, visible at the Workflow level). The canvas pans/zooms
    with a minimap; clicking a node selects it in place (the ?member= query) and renders its full Job
@@ -56,16 +56,20 @@
             </table>
         </div>
 
-        @* The DAG canvas: members in columns by dependency depth (parents left of children), drawn
-           over an SVG edge overlay. Edges are the immutable structural WorkflowEdges — total for the
-           Workflow's whole life — dashed while the child is still Awaiting Parent (gate not yet
-           released), solid once it has been let through. The whole canvas pans/zooms; a minimap and
-           zoom controls ride on top. Nodes are emitted in dependency order, so the markup reads
-           parents-before-children regardless of pixel position. *@
         <div class="bw-card">
             <div class="bw-card__header">
                 <span class="bw-card__title">Member graph</span>
-                <span class="bw-card__aside">@Workflow.Members.Count members · @Workflow.Edges.Count edges</span>
+                <div class="bw-graph__toolbar">
+                    <span class="bw-card__aside">@Workflow.Members.Count members · @Workflow.Edges.Count edges</span>
+                    @if (Workflow.Members.Count > 0)
+                    {
+                        <div class="bw-graph__controls" data-graph-controls hidden role="group" aria-label="Graph zoom">
+                            <button type="button" data-graph-zoom="in" title="Zoom in" aria-label="Zoom in">+</button>
+                            <button type="button" data-graph-zoom="out" title="Zoom out" aria-label="Zoom out">−</button>
+                            <button type="button" data-graph-zoom="fit" title="Fit to view" aria-label="Fit to view">⤢</button>
+                        </div>
+                    }
+                </div>
             </div>
             @if (Workflow.Members.Count == 0)
             {
@@ -84,7 +88,7 @@
                                  viewBox="0 0 @Px(layout.Width) @Px(layout.Height)" fill="none" aria-hidden="true">
                                 @foreach (var edge in layout.Edges)
                                 {
-                                    <path class="bw-graph__edge @(edge.Pending ? "is-pending" : "")" d="@EdgePath(edge)" />
+                                    <path class="bw-graph__edge @(edge.Pending ? "is-pending" : "")" d="@EdgePath(edge, layout.FlowsDown)" />
                                 }
                             </svg>
                             @foreach (var node in layout.Nodes)
@@ -107,11 +111,6 @@
                                 </div>
                             }
                         </div>
-                    </div>
-                    <div class="bw-graph__controls" aria-hidden="true">
-                        <button type="button" data-graph-zoom="in" title="Zoom in" aria-label="Zoom in">+</button>
-                        <button type="button" data-graph-zoom="out" title="Zoom out" aria-label="Zoom out">−</button>
-                        <button type="button" data-graph-zoom="fit" title="Fit to view" aria-label="Fit to view">⤢</button>
                     </div>
                     <div class="bw-graph__minimap" data-graph-minimap aria-hidden="true">
                         <svg viewBox="0 0 @Px(layout.Width) @Px(layout.Height)" preserveAspectRatio="xMidYMid meet">

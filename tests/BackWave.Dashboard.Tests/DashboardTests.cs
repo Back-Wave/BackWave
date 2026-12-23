@@ -1388,6 +1388,7 @@ public class DashboardTests
             Assert.Matches(@"data-label=""Pump"">\s*<div>billing</div>\s*<div[^>]*>node-a:billing:1</div>", halted);
             Assert.Contains("data-label=\"Fault\">BackWave.<wbr>InvariantViolationException (ClaimedJobTerminal)</td>", halted);
             Assert.Contains(DashboardGlossary.Instant(reportedAt), halted);
+            Assert.Matches("<td class=\"[^\"]*\\bnowrap\\b[^\"]*\" data-label=\"Last report\">", halted);
             Assert.Contains("System.<wbr>TimeoutException", PumpRow(html, "node-a:default:1"));
             Assert.Contains("data-label=\"Fault\">-</td>", PumpRow(html, "node-b:default:1"));
 

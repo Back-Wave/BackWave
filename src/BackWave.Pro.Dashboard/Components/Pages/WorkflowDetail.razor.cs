@@ -52,11 +52,17 @@ public partial class WorkflowDetail
     /// <summary>Pixels, invariant-formatted — never the ambient culture's decimal comma in a style or SVG path.</summary>
     private static string Px(double value) => value.ToString("0.##", CultureInfo.InvariantCulture);
 
-    /// <summary>One structural edge as a horizontal cubic bezier from the parent's right anchor to the
-    /// child's left anchor (the React-Flow look), with a minimum control reach so short hops still curve.</summary>
-    private static string EdgePath(WorkflowGraphLayout.Edge e)
+    private const double MinControlReach = 28;
+
+    private static string EdgePath(WorkflowGraphLayout.Edge e, bool flowsDown)
     {
-        var dx = Math.Max(28, (e.X2 - e.X1) / 2);
+        if (flowsDown)
+        {
+            var dy = Math.Max(MinControlReach, (e.Y2 - e.Y1) / 2);
+            return string.Create(CultureInfo.InvariantCulture,
+                $"M {e.X1} {e.Y1} C {e.X1} {e.Y1 + dy} {e.X2} {e.Y2 - dy} {e.X2} {e.Y2}");
+        }
+        var dx = Math.Max(MinControlReach, (e.X2 - e.X1) / 2);
         return string.Create(CultureInfo.InvariantCulture,
             $"M {e.X1} {e.Y1} C {e.X1 + dx} {e.Y1} {e.X2 - dx} {e.Y2} {e.X2} {e.Y2}");
     }
@@ -89,6 +95,7 @@ public partial class WorkflowDetail
             if (!pane || !canvas) return;
             var mini = root.querySelector('[data-graph-minimap]');
             var miniView = root.querySelector('[data-graph-view]');
+            var controls = document.querySelector('[data-graph-controls]');
             var cw = parseFloat(canvas.getAttribute('data-w')) || canvas.offsetWidth;
             var ch = parseFloat(canvas.getAttribute('data-h')) || canvas.offsetHeight;
             var scale = 1, minS = 0.2, maxS = 2.5;
@@ -106,6 +113,7 @@ public partial class WorkflowDetail
                 miniView.setAttribute('y', vy);
                 miniView.setAttribute('width', Math.min(cw - vx, pane.clientWidth / scale));
                 miniView.setAttribute('height', Math.min(ch - vy, pane.clientHeight / scale));
+                root.classList.toggle('is-overflowing', pane.scrollWidth > pane.clientWidth + 1 || pane.scrollHeight > pane.clientHeight + 1);
             }
             function onScrollbar(e) {
                 var v = paneClientBox();
@@ -143,12 +151,20 @@ public partial class WorkflowDetail
                 pane.scrollTop = v.top + o.y + p.y * ns - y;
                 syncMini();
             }
-            var minReadableScale = 0.85;
+            var minReadableScale = 0.7;
+            function fitScale() { return Math.max(minReadableScale, Math.min(1, pane.clientWidth / cw)); }
             function fit() {
-                setScale(Math.max(minReadableScale, clamp(Math.min(pane.clientWidth / cw, pane.clientHeight / ch) * 0.92)));
+                lockPaneHeightToFit();
                 pane.scrollLeft = 0;
                 pane.scrollTop = 0;
                 syncMini();
+            }
+            var fitted = 0;
+            function lockPaneHeightToFit() {
+                pane.style.height = '';
+                fitted = fitScale();
+                setScale(fitted);
+                pane.style.height = pane.offsetHeight + 'px';
             }
             function revealSelected() {
                 var node = canvas.querySelector('.bw-gnode.is-selected');
@@ -171,6 +187,7 @@ public partial class WorkflowDetail
             }
 
             root.classList.add('is-interactive');
+            controls.hidden = false;
 
             pane.addEventListener('wheel', function (e) {
                 // Pinch on a trackpad arrives as a wheel with ctrlKey.
@@ -212,7 +229,7 @@ public partial class WorkflowDetail
                 if (moved) { e.preventDefault(); e.stopPropagation(); moved = false; }
             }, true);
 
-            root.querySelectorAll('[data-graph-zoom]').forEach(function (btn) {
+            controls.querySelectorAll('[data-graph-zoom]').forEach(function (btn) {
                 btn.addEventListener('click', function () {
                     var v = paneClientBox(), kind = btn.getAttribute('data-graph-zoom');
                     if (kind === 'fit') fit();
@@ -236,32 +253,35 @@ public partial class WorkflowDetail
             var stateKey = 'bw-graph-scroll:' + location.pathname;
             function saveState() {
                 try {
-                    sessionStorage.setItem(stateKey, JSON.stringify({ s: scale, x: pane.scrollLeft, y: pane.scrollTop, sc: window.scrollY }));
+                    sessionStorage.setItem(stateKey, JSON.stringify({ s: scale, f: scale === fitted, x: pane.scrollLeft, y: pane.scrollTop, sc: window.scrollY }));
                 } catch (_) {}
             }
             var restoredScrollY = null;
             function restoreState() {
                 try {
                     var saved = JSON.parse(sessionStorage.getItem(stateKey) || 'null');
-                    if (!saved || typeof saved.s !== 'number') return false;
-                    setScale(clamp(saved.s));
+                    if (!saved || typeof saved.s !== 'number') return;
+                    if (!saved.f) setScale(clamp(saved.s));
                     pane.scrollLeft = saved.x;
                     pane.scrollTop = saved.y;
                     syncMini();
                     if (typeof saved.sc === 'number') restoredScrollY = saved.sc;
-                    return true;
-                } catch (_) { return false; }
+                } catch (_) {}
             }
             function settle() {
                 if (restoredScrollY !== null) window.scrollTo(0, restoredScrollY);
                 revealSelected();
             }
 
-            if (!restoreState()) fit();
+            fit();
+            restoreState();
             settle();
             window.addEventListener('load', settle);
             window.addEventListener('pagehide', saveState);
-            window.addEventListener('resize', syncMini);
+            window.addEventListener('resize', function () {
+                if (scale === fitted) lockPaneHeightToFit();
+                syncMini();
+            });
         })();
         </script>
         """;
