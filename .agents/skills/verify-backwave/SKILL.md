@@ -13,9 +13,10 @@ bwv() { "$(git rev-parse --show-toplevel)/.agents/skills/verify-backwave/scripts
 
 **Primary surface:** the BackWave dashboard at `/backwave` on `samples/BackWave.Sample.Api`, driven with `chrome-devtools-axi`. The jobs on the dashboard are real: the sample's own HTTP endpoints enqueue them, and the sample's real workers run them.
 
-**Secondary surfaces:** these surfaces have no drive recipe in the feature map. `bwv api` reaches the first two on the same run.
+**Secondary surfaces:** only the Agents endpoints have a recipe in the feature map. `bwv api` reaches the first two on the same run.
 
 - The Sample HTTP API: `/jobs/*`, `/workflows/*`, `/schedules/*`, `/ops/*`, `/monitor/*`, `/tx`, and Swagger at `/swagger`.
+- The Pro Agents endpoints at `/agents/*`: start the sample's three agents, answer them, and apply controls. [`features/agents.md`](features/agents.md) is their recipe. They run on `--store inmemory`, `--store postgres`, and SQLite (the default). On Oracle, every `/agents/*` route answers 409 with the reason. The dashboard has no Agents page, but agent jobs show on the Jobs list (queue `agents`) and each run shows on the Workflows list.
 - The Pro MCP server at `/backwave-mcp` on the same host.
 - `samples/BackWave.Demo`: a SQLite host with the dashboard at `/`, deployed to demo.backwave.app.
 - The library API itself (`BackWaveClient`, `BackWaveOperator`, `BackWaveMonitor`) and the test projects under `tests/`.
@@ -174,6 +175,7 @@ Run cleanup after every failed iteration too. `bwv runs` lists every run in this
 
 ## Gotchas
 
+- **The build needs a .NET 11 SDK on `PATH`.** The sample targets `net10.0`, but the `src/*` projects it references multi-target `net8.0;net9.0;net10.0;net11.0`. A .NET 10 SDK cannot evaluate the `net11.0` target, so `bwv launch` fails with `NETSDK1045`. The output stays under `bin/Debug/net10.0`.
 - **A launch that hangs before `READY` with an empty `app.log`** can be a stalled `sync()`. The appsettings FileSystemWatcher calls `sync()` on macOS. A stuck Time Machine backup to a network volume blocks `sync()` for all processes. `bwv` sets `DOTNET_hostBuilder__reloadConfigOnChange=false` to prevent this. If you start the sample yourself, set it too.
 - **The first `bwv browser` call takes 20-40 s.** The bridge starts `npx chrome-devtools-mcp@latest`. `bwv` sets `CHROME_DEVTOOLS_AXI_BRIDGE_TIMEOUT_MS=120000`. The default deadline of 30 s fails on a cold start.
 - **`app.log` grows by about 800 KB per minute.** The OpenTelemetry console exporter writes a span for each idle poll. To find a log line, `grep` for the message text or for `LogRecord.FormattedMessage`.
