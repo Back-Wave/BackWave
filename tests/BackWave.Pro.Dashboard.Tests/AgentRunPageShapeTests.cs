@@ -56,7 +56,7 @@ public sealed partial class AgentRunPageShapeTests
         Assert.Equal([("Ask", "Suspend for signal go, no timeout"), ("Ask", $"Refused: {reason}")], Steps(page));
         Assert.Contains("<b>Ask</b><small>refused</small>", page);
         Assert.DoesNotContain("<b>Confirm</b>", page);
-        Assert.Contains("not visited: Confirm", page);
+        Assert.Contains("not visited: <span>Confirm</span>", page);
         Assert.Contains("<b>Ask</b> did not run: the agent on the host that took this step has no node by that name.", page);
         Assert.DoesNotContain("decided to fail the run", page);
         Assert.Contains("Refused: node missing", page);
