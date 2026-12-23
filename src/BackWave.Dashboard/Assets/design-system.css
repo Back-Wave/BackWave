@@ -1070,7 +1070,12 @@ code, .mono { font-family: var(--font-mono); }
   background: var(--surface-card);
   overflow: hidden; cursor: pointer;
 }
-.bw-graph.is-interactive.is-overflowing .bw-graph__minimap { display: block; }
+.bw-graph__controls .bw-graph__minimap-toggle { display: none; }
+.bw-graph__controls .bw-graph__minimap-toggle[aria-pressed="true"] { color: var(--text-accent); border-color: var(--text-accent); background: var(--wave-100); }
+@container content (min-width: 801px) {
+  .bw-graph.is-interactive.is-overflowing:not(.is-minimap-off) .bw-graph__minimap { display: block; }
+  .bw-graph__controls .bw-graph__minimap-toggle { display: inline-flex; }
+}
 .bw-graph__minimap svg { width: 100%; height: 100%; display: block; }
 .bw-graph__minimap-node { opacity: 0.85; fill: var(--ink-300); }
 .bw-graph__minimap-node.is-green { fill: var(--pen-green); }

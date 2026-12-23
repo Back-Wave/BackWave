@@ -237,6 +237,99 @@ public sealed class WorkflowDashboardTests
     }
 
     [Fact]
+    public async Task WorkflowDetail_Minimap_ShowsOnlyInAFrameWiderThan800px_AndOnlyWhileTheViewerKeepsItOn()
+    {
+        var (app, store, http) = await StartAsync();
+        await using (app)
+        {
+            var (workflowId, _, _) = await EnqueueLinearWorkflowAsync(store);
+
+            var html = await http.GetStringAsync($"/backwave/workflows/{workflowId}");
+
+            var rules = CssRules(html);
+            Assert.Contains(rules, r => r.AtRules.Count == 0 && r.Selector == ".bw-graph__minimap"
+                && Regex.IsMatch(r.Declarations, @"display\s*:\s*none"));
+            var shows = rules.Where(r => Displays(r, ".bw-graph__minimap")).ToList();
+            Assert.NotEmpty(shows);
+            foreach (var rule in shows)
+            {
+                Assert.True(MinContentWidth(rule) > 800, $"`{rule.Selector}` shows the minimap in a frame of 800 px or less.");
+                Assert.Contains(":not(.is-minimap-off)", rule.Selector);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task WorkflowDetail_MinimapToggle_SitsWithTheZoomControls_InTheSameFramesAsTheMinimap()
+    {
+        var (app, store, http) = await StartAsync();
+        await using (app)
+        {
+            var (workflowId, _, _) = await EnqueueLinearWorkflowAsync(store);
+
+            var html = await http.GetStringAsync($"/backwave/workflows/{workflowId}");
+
+            var controls = Regex.Match(html, "<div class=\"bw-graph__controls\"[^>]*>(.*?)</div>", RegexOptions.Singleline);
+            Assert.True(controls.Success, "The member graph card renders its zoom controls.");
+            Assert.Matches(
+                "<button type=\"button\" class=\"bw-graph__minimap-toggle\" data-graph-minimap-toggle aria-pressed=\"true\" title=\"Hide minimap\" aria-label=\"Minimap\">",
+                controls.Groups[1].Value);
+            var rules = CssRules(html);
+            Assert.Contains(rules, r => r.AtRules.Count == 0 && r.Selector == ".bw-graph__controls .bw-graph__minimap-toggle"
+                && Regex.IsMatch(r.Declarations, @"display\s*:\s*none"));
+            var shows = rules.Where(r => Displays(r, ".bw-graph__minimap-toggle")).ToList();
+            Assert.NotEmpty(shows);
+            Assert.All(shows, rule => Assert.True(MinContentWidth(rule) > 800, $"`{rule.Selector}` shows the toggle in a frame of 800 px or less."));
+        }
+    }
+
+    private sealed record CssRule(IReadOnlyList<string> AtRules, string Selector, string Declarations);
+
+    private static List<CssRule> CssRules(string html)
+    {
+        var css = string.Concat(Regex.Matches(html, "<style>(.*?)</style>", RegexOptions.Singleline).Select(m => m.Groups[1].Value));
+        css = Regex.Replace(css, @"/\*.*?\*/", "", RegexOptions.Singleline);
+        var rules = new List<CssRule>();
+        var atRules = new Stack<string>();
+        var start = 0;
+        for (var i = 0; i < css.Length; i++)
+        {
+            if (css[i] == '{')
+            {
+                var prelude = css[start..i].Trim();
+                if (prelude.StartsWith('@'))
+                {
+                    atRules.Push(prelude);
+                    start = i + 1;
+                    continue;
+                }
+                var end = css.IndexOf('}', i);
+                rules.Add(new CssRule([.. atRules], prelude, css[(i + 1)..end]));
+                i = end;
+                start = end + 1;
+            }
+            else if (css[i] == '}')
+            {
+                atRules.Pop();
+                start = i + 1;
+            }
+        }
+        return rules;
+    }
+
+    private static bool Displays(CssRule rule, string className) =>
+        rule.Selector.Split(',').Any(s => Regex.IsMatch(s.Trim(), Regex.Escape(className) + @"(\[[^\]]*\])?$"))
+        && Regex.Match(rule.Declarations, @"(?:^|;)\s*display\s*:\s*([a-z-]+)") is { Success: true } display
+        && display.Groups[1].Value != "none";
+
+    private static int MinContentWidth(CssRule rule) => rule.AtRules
+        .Select(a => Regex.Match(a, @"^@container\s+content\s*\(\s*min-width\s*:\s*(\d+)px\s*\)$"))
+        .Where(m => m.Success)
+        .Select(m => int.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture))
+        .DefaultIfEmpty(0)
+        .Max();
+
+    [Fact]
     public async Task WorkflowDetail_SelectingAMember_RendersItsJobDetailPanelInline()
     {
         var (app, store, http) = await StartAsync();

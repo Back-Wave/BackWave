@@ -240,6 +240,20 @@ public partial class WorkflowDetail
                 });
             });
 
+            var miniToggle = controls.querySelector('[data-graph-minimap-toggle]');
+            var miniKey = 'bw-graph-minimap';
+            function showMini(on) {
+                root.classList.toggle('is-minimap-off', !on);
+                miniToggle.setAttribute('aria-pressed', on ? 'true' : 'false');
+                miniToggle.title = on ? 'Hide minimap' : 'Show minimap';
+            }
+            try { showMini(localStorage.getItem(miniKey) !== 'off'); } catch (_) {}
+            miniToggle.addEventListener('click', function () {
+                var turnOn = root.classList.contains('is-minimap-off');
+                showMini(turnOn);
+                try { localStorage.setItem(miniKey, turnOn ? 'on' : 'off'); } catch (_) {}
+            });
+
             if (mini) {
                 mini.addEventListener('click', function (e) {
                     var svg = mini.querySelector('svg');
