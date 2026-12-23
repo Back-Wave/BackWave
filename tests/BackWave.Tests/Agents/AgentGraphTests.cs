@@ -356,6 +356,36 @@ public sealed class AgentGraphTests
     }
 
     [Fact]
+    public async Task ARoute_CarriesTheCursorOfTheSlotThatRunsIt_FromAStep_ThroughABranch_AndFromTheStartPosition()
+    {
+        var definition = AgentGraph<SupportState>
+            .Create("cursor-carry")
+            .Branch(branch => branch
+                .When(s => s.Ticket.Contains("outage", StringComparison.Ordinal))
+                    .Then<PageOnCallNode>())
+            .Then<FinalizeNode>()
+            .Build();
+        var services = new ServiceCollection().AddSingleton<NodeLog>();
+        foreach (var register in definition.Registrations)
+        {
+            register(services);
+        }
+        using var provider = services.BuildServiceProvider();
+        var cursor = RouteCursor.Empty.With("outer", 2).With("inner", 1);
+        AgentContext At(string node) => new(Guid.NewGuid(), Guid.NewGuid(), 1, node, CancellationToken.None)
+        {
+            Cursor = cursor,
+            Json = GraphTestJson.Default.Options,
+        };
+
+        var fromStart = await definition.Nodes["start"](provider, Ticket("db outage"), At("start"));
+        var fromStep = await definition.Nodes["page-on-call"](provider, Ticket("db outage"), At("page-on-call"));
+
+        Assert.Equal(cursor, Assert.IsType<NodeResult<SupportState>.Continue>(fromStart).Cursor);
+        Assert.Equal(cursor, Assert.IsType<NodeResult<SupportState>.Continue>(fromStep).Cursor);
+    }
+
+    [Fact]
     public void TheGraphModel_LabelsEachEdge_WithItsArm()
     {
         var model = AgentGraph<SupportState>

@@ -9,7 +9,7 @@ namespace BackWave.Pro.Agents;
 /// </summary>
 /// <typeparam name="TState">The agent's state type.</typeparam>
 /// <typeparam name="TChain">The chain type itself, which each method returns.</typeparam>
-public abstract class AgentChain<TState, TChain>
+public abstract partial class AgentChain<TState, TChain>
     where TChain : AgentChain<TState, TChain>
 {
     private readonly List<GraphConstruct<TState>> _constructs = [];

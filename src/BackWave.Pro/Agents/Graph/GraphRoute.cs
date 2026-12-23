@@ -12,9 +12,11 @@ internal readonly record struct Committed<TState>(TState State, byte[]? Bytes);
 
 /// <summary>
 /// The decision a graph makes after a position, as data: run a position, end the run, or choose by the state.
-/// The lowering takes it, and the edges of the graph are read from it, so the two cannot disagree.
+/// Each kind takes itself over the committed state and the cursor, and names its own edges, so the lowering and
+/// the edges of the graph cannot disagree. A construct that needs a new kind adds it as a nested record in a file
+/// of its own.
 /// </summary>
-internal abstract record GraphRoute<TState>
+internal abstract partial record GraphRoute<TState>
 {
     private GraphRoute()
     {
@@ -26,16 +28,37 @@ internal abstract record GraphRoute<TState>
     /// <summary>True when taking the route reads the state, so it must read a fresh copy of the committed bytes.</summary>
     public virtual bool ReadsState => false;
 
+    /// <summary>The node result this route decides for <paramref name="committed"/>, carrying <paramref name="cursor"/> on.</summary>
+    public abstract NodeResult<TState> Take(Committed<TState> committed, RouteCursor cursor);
+
+    /// <summary>The edges from <paramref name="from"/> that this route can take, the first one labeled <paramref name="label"/>.</summary>
+    public abstract IEnumerable<GraphEdge> Edges(string from, string? label);
+
     /// <summary>Run <see cref="Position"/> next.</summary>
-    public sealed record To(string Position) : GraphRoute<TState>;
+    public sealed record To(string Position) : GraphRoute<TState>
+    {
+        public override NodeResult<TState> Take(Committed<TState> committed, RouteCursor cursor)
+            => new NodeResult<TState>.Continue(Position, committed) { Cursor = cursor };
+
+        public override IEnumerable<GraphEdge> Edges(string from, string? label) => [new(from, Position, label)];
+    }
 
     /// <summary>End the run as completed.</summary>
-    public sealed record Complete : GraphRoute<TState>;
+    public sealed record Complete : GraphRoute<TState>
+    {
+        public override NodeResult<TState> Take(Committed<TState> committed, RouteCursor cursor) => new NodeResult<TState>.Complete(committed);
+
+        public override IEnumerable<GraphEdge> Edges(string from, string? label) => [new(from, GraphRoutes.Completed, label)];
+    }
 
     /// <summary>End the run as failed, for the reason the state gives.</summary>
     public sealed record Fail(Func<TState, string> Reason) : GraphRoute<TState>
     {
         public override bool ReadsState => true;
+
+        public override NodeResult<TState> Take(Committed<TState> committed, RouteCursor cursor) => new NodeResult<TState>.Fail(Reason(committed.State));
+
+        public override IEnumerable<GraphEdge> Edges(string from, string? label) => [new(from, GraphRoutes.Failed, label)];
     }
 
     /// <summary>
@@ -45,6 +68,28 @@ internal abstract record GraphRoute<TState>
     public sealed record Choice(string Id, IReadOnlyList<Arm> Arms, GraphRoute<TState> Otherwise) : GraphRoute<TState>
     {
         public override bool ReadsState => true;
+
+        public override NodeResult<TState> Take(Committed<TState> committed, RouteCursor cursor)
+            => Chosen(committed.State).Take(committed, cursor);
+
+        public override IEnumerable<GraphEdge> Edges(string from, string? label) =>
+        [
+            new(from, Id, label),
+            .. Arms.SelectMany(arm => arm.Then.Edges(Id, arm.Label)),
+            .. Otherwise.Edges(Id, "otherwise"),
+        ];
+
+        private GraphRoute<TState> Chosen(TState state)
+        {
+            foreach (var arm in Arms)
+            {
+                if (arm.Condition(state))
+                {
+                    return arm.Then;
+                }
+            }
+            return Otherwise;
+        }
     }
 
     /// <summary>One arm of a <see cref="Choice"/>.</summary>
@@ -61,22 +106,6 @@ internal static class GraphRoutes
     public const string Completed = "[complete]";
     public const string Failed = "[fail]";
 
-    /// <summary>The node result <paramref name="route"/> decides for <paramref name="committed"/>.</summary>
-    public static NodeResult<TState> Take<TState>(GraphRoute<TState> route, Committed<TState> committed)
-    {
-        while (route is GraphRoute<TState>.Choice choice)
-        {
-            route = Chosen(choice, committed.State);
-        }
-        return route switch
-        {
-            GraphRoute<TState>.To to => new NodeResult<TState>.Continue(to.Position, committed),
-            GraphRoute<TState>.Complete => new NodeResult<TState>.Complete(committed),
-            GraphRoute<TState>.Fail fail => new NodeResult<TState>.Fail(fail.Reason(committed.State)),
-            _ => throw new InvalidOperationException($"Unknown graph route {route.GetType().Name}."),
-        };
-    }
-
     /// <summary>
     /// Routes after the step at <paramref name="position"/> returned <paramref name="state"/>. A route that reads
     /// the state reads a copy deserialized from the bytes the slot commits, so a member the serializer skips
@@ -86,55 +115,28 @@ internal static class GraphRoutes
     {
         if (!route.ReadsState)
         {
-            return Take(route, new Committed<TState>(state, null));
+            return route.Take(new Committed<TState>(state, null), context.Cursor);
         }
         var json = TypeInfo<TState>(context);
         var bytes = JsonSerializer.SerializeToUtf8Bytes(state, json);
-        return Route(position, route, new Committed<TState>(JsonSerializer.Deserialize(bytes, json)!, bytes));
+        return Route(position, route, new Committed<TState>(JsonSerializer.Deserialize(bytes, json)!, bytes), context.Cursor);
     }
 
     /// <summary>
-    /// Takes <paramref name="route"/> over <paramref name="committed"/>. A route that throws fails the run at once:
-    /// a condition reads only the committed state, and a retry does not change it.
+    /// Takes <paramref name="route"/> over <paramref name="committed"/> and <paramref name="cursor"/>. A route that
+    /// throws fails the run at once: a condition reads only the committed state, and a retry does not change it.
     /// </summary>
-    public static NodeResult<TState> Route<TState>(string position, GraphRoute<TState> route, Committed<TState> committed)
+    public static NodeResult<TState> Route<TState>(string position, GraphRoute<TState> route, Committed<TState> committed, RouteCursor cursor)
     {
         try
         {
-            return Take(route, committed);
+            return route.Take(committed, cursor);
         }
         catch (Exception e)
         {
             return new NodeResult<TState>.Fail(
                 $"The route after position '{position}' threw, and the run fails without a retry, because a route reads only the committed state. {e.GetType().Name}: {e.Message}");
         }
-    }
-
-    /// <summary>The edges from <paramref name="from"/> that <paramref name="route"/> can take, with a choice point as a node of its own.</summary>
-    public static IEnumerable<GraphEdge> Edges<TState>(string from, GraphRoute<TState> route, string? label = null) => route switch
-    {
-        GraphRoute<TState>.To to => [new(from, to.Position, label)],
-        GraphRoute<TState>.Complete => [new(from, Completed, label)],
-        GraphRoute<TState>.Fail => [new(from, Failed, label)],
-        GraphRoute<TState>.Choice choice =>
-        [
-            new(from, choice.Id, label),
-            .. choice.Arms.SelectMany(arm => Edges(choice.Id, arm.Then, arm.Label)),
-            .. Edges(choice.Id, choice.Otherwise, "otherwise"),
-        ],
-        _ => throw new InvalidOperationException($"Unknown graph route {route.GetType().Name}."),
-    };
-
-    private static GraphRoute<TState> Chosen<TState>(GraphRoute<TState>.Choice choice, TState state)
-    {
-        foreach (var arm in choice.Arms)
-        {
-            if (arm.Condition(state))
-            {
-                return arm.Then;
-            }
-        }
-        return choice.Otherwise;
     }
 
     private static JsonTypeInfo<TState> TypeInfo<TState>(AgentContext context)

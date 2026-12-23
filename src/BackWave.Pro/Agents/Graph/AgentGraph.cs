@@ -177,7 +177,7 @@ public sealed class AgentGraph<TState> : AgentChain<TState, AgentGraph<TState>>
             start = PositionIds.Start;
             compilation.Positions.Add(new GraphPosition<TState>(
                 start, null, "the routing position before the first Branch", entry,
-                (_, state, _) => ValueTask.FromResult(GraphRoutes.Route(PositionIds.Start, entry, new Committed<TState>(state, null)))));
+                (_, state, context) => ValueTask.FromResult(GraphRoutes.Route(PositionIds.Start, entry, new Committed<TState>(state, null), context.Cursor))));
         }
 
         var (positions, unreached) = InRunOrder(start, compilation.Positions);
@@ -207,7 +207,7 @@ public sealed class AgentGraph<TState> : AgentChain<TState, AgentGraph<TState>>
         string start, List<GraphPosition<TState>> positions)
     {
         var byId = positions.ToLookup(p => p.Id, StringComparer.Ordinal);
-        var edges = positions.SelectMany(p => GraphRoutes.Edges(p.Id, p.Exit)).ToLookup(e => e.From, StringComparer.Ordinal);
+        var edges = positions.SelectMany(p => p.Exit.Edges(p.Id, null)).ToLookup(e => e.From, StringComparer.Ordinal);
         var ordered = new List<GraphPosition<TState>>(positions.Count);
         var seen = new HashSet<string>(StringComparer.Ordinal) { start };
         var queue = new Queue<string>([start]);

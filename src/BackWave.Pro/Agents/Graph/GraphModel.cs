@@ -20,7 +20,7 @@ internal sealed record GraphModel<TState>(
     string Start, IReadOnlyList<GraphPosition<TState>> Positions, IReadOnlyList<Action<IServiceCollection>> Registrations, IReadOnlyList<string> Problems)
 {
     /// <summary>Every labeled edge, read from the positions' routes.</summary>
-    public IEnumerable<GraphEdge> Edges => Positions.SelectMany(p => GraphRoutes.Edges(p.Id, p.Exit));
+    public IEnumerable<GraphEdge> Edges => Positions.SelectMany(p => p.Exit.Edges(p.Id, null));
 }
 
 /// <summary>A part of a chain: one <c>Then</c>, one <c>Branch</c>, and so on.</summary>
@@ -46,6 +46,13 @@ internal sealed class GraphCompilation<TState>
 
     public List<Action<IServiceCollection>> Registrations { get; } = [];
 
+    /// <summary>
+    /// The id of the position a construct names <paramref name="id"/>, in the scope the construct compiles in. Every
+    /// construct takes the ids of its positions through it, so a construct that scopes the positions inside it
+    /// changes only this method.
+    /// </summary>
+    public string Qualify(string id) => id;
+
     /// <summary>A new id for a choice point. It holds <c>#</c>, which a position id cannot.</summary>
     public string NextChoiceId() => $"branch#{++_choices}";
 
@@ -61,12 +68,13 @@ internal sealed class GraphCompilation<TState>
 }
 
 /// <summary><c>Then&lt;TStep&gt;()</c>: a position that runs <typeparamref name="TStep"/>, then routes over the state it returns.</summary>
-internal sealed class StepConstruct<TState, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TStep>(string id, string construct)
+internal sealed class StepConstruct<TState, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TStep>(string name, string construct)
     : GraphConstruct<TState>
     where TStep : class, IAgentStep<TState>
 {
     public override GraphRoute<TState> Compile(GraphRoute<TState> next, GraphCompilation<TState> graph)
     {
+        var id = graph.Qualify(name);
         graph.Registrations.Add(static services => services.TryAddScoped<TStep>());
         graph.Positions.Add(new GraphPosition<TState>(id, typeof(TStep), construct, next, Run));
         return new GraphRoute<TState>.To(id);
