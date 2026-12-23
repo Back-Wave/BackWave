@@ -20,6 +20,8 @@ internal static partial class AgentGraph
     private const double GateSize = 44;
     private const double TerminalSize = 28;
     public const double TerminalLabelWidth = 44;
+    public const double TerminalLabelHeight = 14;
+    private const double TerminalLabelGap = 4;
     public const double GateCaptionHalfWidth = 80;
     public const double GateCaptionGap = 4;
     public const double GateCaptionHeight = 29;
@@ -103,6 +105,8 @@ internal static partial class AgentGraph
             .Max();
         return new AgentGraphLayout(width, height, placed, drawn);
     }
+
+    public static double TerminalLabelTop(PlacedNode terminal) => terminal.Y - TerminalLabelGap - TerminalLabelHeight;
 
     private static double RightOf(PlacedNode placed) => placed.Node switch
     {

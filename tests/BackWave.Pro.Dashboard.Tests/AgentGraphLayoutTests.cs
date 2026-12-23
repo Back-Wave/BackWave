@@ -8,7 +8,7 @@ namespace BackWave.Pro.Dashboard.Tests;
 public sealed partial class AgentGraphLayoutTests
 {
     private static readonly string[] Names =
-        ["research", "refund", "quarantined", "failed", "child", "delay", "paused", "survey", "skip", "rows", "across", "deepskip", "twin", "budget", "kinds"];
+        ["research", "refund", "quarantined", "failed", "child", "delay", "paused", "survey", "skip", "rows", "across", "deepskip", "twin", "budget", "kinds", "declined", "ends"];
 
     public static TheoryData<string> Runs => [.. Names];
 
@@ -198,6 +198,24 @@ public sealed partial class AgentGraphLayoutTests
 
     [Theory]
     [MemberData(nameof(Runs))]
+    public void NoEdge_PassesThroughTheStartOrEndLabel(string name)
+    {
+        var layout = AgentGraph.Layout(Scenario(name).Graph());
+
+        foreach (var terminal in layout.Nodes.Where(n => n.Node.Key is GraphKey.Start or GraphKey.End))
+        {
+            var box = Overhang(terminal)!.Value;
+            foreach (var edge in layout.Edges)
+            {
+                Assert.All(Trace(edge.Path), p => Assert.False(
+                    p.X > box.Left && p.X < box.Right && p.Y > box.Top && p.Y < box.Bottom,
+                    $"{edge.Edge.From.Id}>{edge.Edge.To.Id} passes through the label of {terminal.Node.Key.Id} at ({p.X:0.#}, {p.Y:0.#}) in {name}"));
+            }
+        }
+    }
+
+    [Theory]
+    [MemberData(nameof(Runs))]
     public void EdgesBetweenTheSameNodes_AreDrawnApart_AndNoEdgeCrossesAnotherEdgesLabel(string name)
     {
         var layout = AgentGraph.Layout(Scenario(name).Graph());
@@ -297,6 +315,8 @@ public sealed partial class AgentGraphLayoutTests
         "twin" => Fixtures.RefundAgain(),
         "budget" => BudgetHeld(),
         "kinds" => Fixtures.MixedKinds(),
+        "declined" => Declined(),
+        "ends" => EndsFromEveryColumn(),
         _ => Skip(),
     };
 
@@ -309,6 +329,30 @@ public sealed partial class AgentGraphLayoutTests
         chain.Node("Plan", new Decide.Continue("Report"));
         chain.Node("Report", new Decide.Complete());
         return new Scenario("Plan", ["Plan", "Report", "Search"], Fixtures.Run(chain, AgentRunStatus.Completed), chain.Slots, chain.Clock);
+    }
+
+    private static Scenario Declined()
+    {
+        var chain = new SlotChain();
+        chain.Node("Plan", new Decide.Continue("Search"));
+        chain.Node("Search", new Decide.Continue("Evaluate"));
+        chain.Node("Evaluate", new Decide.Continue("Search"));
+        chain.Node("Search", new Decide.Complete());
+        return new Scenario("Plan", ["Evaluate", "Plan", "Search"], Fixtures.Run(chain, AgentRunStatus.Completed), chain.Slots, chain.Clock);
+    }
+
+    private static Scenario EndsFromEveryColumn()
+    {
+        var chain = new SlotChain();
+        chain.Node("Plan", new Decide.Continue("Search"));
+        chain.Node("Search", new Decide.Continue("Evaluate"));
+        chain.Node("Evaluate", new Decide.Continue("Report"));
+        chain.Node("Report", new Decide.Continue("Plan"));
+        chain.Node("Plan", new Decide.Fail("no sources"));
+        chain.Node("Search", new Decide.Complete());
+        chain.Node("Evaluate", new Decide.Fail("rejected"));
+        chain.Node("Report", new Decide.Complete());
+        return new Scenario("Plan", ["Evaluate", "Plan", "Report", "Search"], Fixtures.Run(chain, AgentRunStatus.Completed), chain.Slots, chain.Clock);
     }
 
     private static Scenario BudgetHeld()
@@ -406,6 +450,9 @@ public sealed partial class AgentGraphLayoutTests
         { Key: GraphKey.Gate } => (
             node.CenterX - AgentGraph.GateCaptionHalfWidth, node.Y + node.Height + AgentGraph.GateCaptionGap,
             node.CenterX + AgentGraph.GateCaptionHalfWidth, node.Y + node.Height + AgentGraph.GateCaptionGap + AgentGraph.GateCaptionHeight),
+        { Key: GraphKey.Start or GraphKey.End } => (
+            node.CenterX - AgentGraph.TerminalLabelWidth / 2, AgentGraph.TerminalLabelTop(node),
+            node.CenterX + AgentGraph.TerminalLabelWidth / 2, AgentGraph.TerminalLabelTop(node) + AgentGraph.TerminalLabelHeight),
         { Key: GraphKey.Node, Visits: > 1 } => (node.X, node.Y - 10, node.X + node.Width + 10, node.Y + node.Height),
         _ => null,
     };

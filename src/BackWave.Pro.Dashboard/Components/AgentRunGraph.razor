@@ -24,7 +24,7 @@
                 {
                     case GraphKey.Start or GraphKey.End:
                         <div class="ag-g-term" style="left:@(Px(placed.X))px;top:@(Px(placed.Y))px"></div>
-                        <div class="ag-g-term__label" style="left:@(Px(placed.CenterX - AgentGraph.TerminalLabelWidth / 2))px;top:@(Px(placed.Y + 32))px;width:@(Px(AgentGraph.TerminalLabelWidth))px">@node.Key.Label</div>
+                        <div class="ag-g-term__label" style="left:@(Px(placed.CenterX - AgentGraph.TerminalLabelWidth / 2))px;top:@(Px(AgentGraph.TerminalLabelTop(placed)))px;width:@(Px(AgentGraph.TerminalLabelWidth))px">@node.Key.Label</div>
                         break;
                     case GraphKey.Gate gate:
                         <a class="ag-g-gate ag-g-gate--@AgentRunMarkup.GateClass(node.State) @(node.Current ? "ag-is-current" : "") @(selected ? "ag-is-sel" : "")" href="@Href(node.Key)" style="left:@(Px(placed.X))px;top:@(Px(placed.Y))px" title="governed step: @gate.Effect" aria-label="governed step @gate.Effect"><span>@AgentRunMarkup.Gate</span></a>
