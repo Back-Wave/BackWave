@@ -35,8 +35,8 @@
                             <td class="mono" data-label="seq">@row.Row.Sequence</td>
                             <td class="mono nowrap" data-label="recorded" title="@row.Row.RecordedAt.UtcDateTime.ToString("O")">@Clock(row.Row.RecordedAt)</td>
                             <td data-label="kind"><span class="bw-badge bw-badge--@row.Tone">@record.Kind</span></td>
-                            <td data-label="actor"><span class="mono">@(record.Actor ?? "-")</span><div class="annotation">@AgentAuditText.ActorKind(record.ActorKind)</div></td>
-                            <td class="mono" data-label="approver">@if (record.Approver is { } approver) { @approver } else { <span class="ag-muted">-</span> }</td>
+                            <td data-label="actor">@Name(record.Actor)<div class="annotation">@AgentAuditText.ActorKind(record.ActorKind)</div></td>
+                            <td data-label="approver">@Name(record.Approver)</td>
                             <td data-label="what">
                                 @row.What
                                 @if (row.Execution is { } execution)
@@ -89,4 +89,18 @@
     private AgentRunPageModel.Shown Page => (AgentRunPageModel.Shown)Model;
 
     private AuditView Audit => Page.Audit!;
+
+    private RenderFragment Name(string? name) => __builder =>
+    {
+        if (name is null)
+        {
+            <span class="ag-muted">-</span>
+            return;
+        }
+        <span class="mono ag-audit__name" title="@name">@name</span>
+        if (name.Length >= Audit.TextLimit)
+        {
+            <div class="annotation ag-audit__cut" title="The store keeps at most @(Audit.TextLimit) characters of a name, so a longer name ends here.">@(Audit.TextLimit)-character limit</div>
+        }
+    };
 }

@@ -124,7 +124,7 @@ internal static class AgentTimeline
 
     private static BreakLabel LabelOf(List<TimeBreak> cluster)
     {
-        var durations = cluster.Select(g => Duration(g.To - g.From)).ToList();
+        var durations = cluster.Select(g => g.Open ? Elapsed(g.To - g.From) + "…" : Duration(g.To - g.From)).ToList();
         var (from, to) = (cluster[0].X, cluster[^1].X + cluster[^1].Width);
         if (cluster.Count == 1)
         {
@@ -204,7 +204,7 @@ internal static class AgentTimeline
                 ? known.Append(_run.StartedAt).Min()
                 : known.Count > 0 ? known.Min() : _run.StartedAt;
             var end = known.Append(_open).Max();
-            var scale = AgentTimeScale.Of(start, end, _busy, compress);
+            var scale = AgentTimeScale.Of(start, end, _busy, compress, openEnd: !_ended);
 
             var rows = new List<TimelineRow>(_rows.Count);
             Guid? segment = null;
@@ -221,7 +221,7 @@ internal static class AgentTimeline
             var root = new TimelineRow.Line(LineKind.Root, _run.Agent, 0)
             {
                 Sub = $"run {Short(_run.RunId)}",
-                Took = _run.EndedAt is { } ended ? Duration(ended - _run.StartedAt) : Duration(_now - _run.StartedAt) + "…",
+                Took = _run.EndedAt is { } ended ? Duration(ended - _run.StartedAt) : Elapsed(_now - _run.StartedAt) + "…",
                 Tone = AgentRunMarkup.Tone(_run.Status),
                 Marks = [new TimelineMark(MarkKind.Span, 0, 100, "", Open: !_ended)],
                 Title = $"{_run.Agent} · run {_run.RunId:D} · started {Clock(_run.StartedAt)} · ended {(_run.EndedAt is { } closed ? Clock(closed) : "not yet")}",
@@ -276,7 +276,7 @@ internal static class AgentTimeline
             {
                 Sub = Sub(slot),
                 Chip = slot.Branch,
-                Took = Took(slot),
+                Took = AgentSlotText.Took(slot, _run, _now),
                 Tone = look.Tone,
                 Icon = slot.Kind == AgentSlotKind.Governed ? LineIcon.Gate : LineIcon.None,
                 Select = slot.ExecutionId,
@@ -388,7 +388,7 @@ internal static class AgentTimeline
         private string WaitTook(DateTimeOffset? from, DateTimeOffset? to) => (from, to) switch
         {
             ({ } start, { } end) => Duration(end - start),
-            ({ } start, null) => _ended ? Duration(_open - start) : Duration(_now - start) + "…",
+            ({ } start, null) => _ended ? Duration(_open - start) : Elapsed(_now - start) + "…",
             _ => "-",
         };
 
@@ -488,15 +488,9 @@ internal static class AgentTimeline
                 parts.Add($"started {Clock(slot.StartedAt)}");
             }
             parts.Add($"ended {(slot.EndedAt is { } ended ? Clock(ended) : "not yet")}");
-            parts.Add($"took {Took(slot)}");
+            parts.Add($"took {AgentSlotText.Took(slot, _run, _now)}");
             parts.Add($"{slot.Attempts} {(slot.Attempts == 1 ? "attempt" : "attempts")}");
             return string.Join(" · ", parts);
-        }
-
-        private string Took(AgentSlotView slot)
-        {
-            var from = slot.Kind == AgentSlotKind.Governed ? slot.QueuedAt : slot.StartedAt ?? slot.QueuedAt;
-            return slot.EndedAt is null && slot.IsOpen() && from is { } start ? Duration(Later(start, _open) - start) + "…" : AgentSlotText.Took(slot, _now);
         }
 
         private static string Sub(AgentSlotView slot) => slot.Attempts > 1 ? $"{slot.Attempts} attempts" : What(slot);

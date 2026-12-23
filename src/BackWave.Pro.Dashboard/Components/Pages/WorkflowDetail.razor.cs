@@ -99,6 +99,7 @@ public partial class WorkflowDetail
             var mini = root.querySelector('[data-graph-minimap]');
             var miniView = root.querySelector('[data-graph-view]');
             var controls = document.querySelector('[data-graph-controls]');
+            var miniToggle = controls.querySelector('[data-graph-minimap-toggle]');
             var cw = parseFloat(canvas.getAttribute('data-w')) || canvas.offsetWidth;
             var ch = parseFloat(canvas.getAttribute('data-h')) || canvas.offsetHeight;
             var scale = 1, minS = 0.2, maxS = 2.5;
@@ -116,7 +117,14 @@ public partial class WorkflowDetail
                 miniView.setAttribute('y', vy);
                 miniView.setAttribute('width', Math.min(cw - vx, pane.clientWidth / scale));
                 miniView.setAttribute('height', Math.min(ch - vy, pane.clientHeight / scale));
-                root.classList.toggle('is-overflowing', pane.scrollWidth > pane.clientWidth + 1 || pane.scrollHeight > pane.clientHeight + 1);
+                var over = pane.scrollWidth > pane.clientWidth + 1 || pane.scrollHeight > pane.clientHeight + 1;
+                root.classList.toggle('is-overflowing', over);
+                miniToggle.disabled = !over;
+                titleMini();
+            }
+            function titleMini() {
+                miniToggle.title = miniToggle.disabled ? 'The whole graph is in view, so no minimap shows'
+                    : root.classList.contains('is-minimap-off') ? 'Show minimap' : 'Hide minimap';
             }
             function onScrollbar(e) {
                 var v = paneClientBox();
@@ -240,12 +248,11 @@ public partial class WorkflowDetail
                 });
             });
 
-            var miniToggle = controls.querySelector('[data-graph-minimap-toggle]');
             var miniKey = 'bw-graph-minimap';
             function showMini(on) {
                 root.classList.toggle('is-minimap-off', !on);
                 miniToggle.setAttribute('aria-pressed', on ? 'true' : 'false');
-                miniToggle.title = on ? 'Hide minimap' : 'Show minimap';
+                titleMini();
             }
             try { showMini(localStorage.getItem(miniKey) !== 'off'); } catch (_) {}
             miniToggle.addEventListener('click', function () {

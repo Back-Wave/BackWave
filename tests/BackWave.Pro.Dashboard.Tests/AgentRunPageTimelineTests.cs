@@ -66,7 +66,7 @@ public sealed partial class AgentRunPageTimelineTests
     }
 
     [Fact]
-    public async Task TheTabLinks_KeepTheSelectionAndTheStepFilters_BetweenExecutionAndTimeline()
+    public async Task TheTabLinks_KeepOnlyTheParametersEachTabReads()
     {
         await using var host = await PageHost.StartAsync(new PageHostOptions());
         var run = await host.StartAsync<PageFanAgent>(Acme);
@@ -74,8 +74,9 @@ public sealed partial class AgentRunPageTimelineTests
         var sel = (await host.SlotAsync(run, s => s.Node == "Merge")).ExecutionId;
 
         var timeline = await host.TextAsync($"{Page(run)}?tab=timeline&sel={sel:D}&system=1&steps=all&compress=0");
-        Assert.Contains($"<a class=\"bw-tab \" href=\"{Page(run)}?sel={sel:D}&system=1&steps=all&compress=0\">Execution</a>", timeline);
-        Assert.Contains($"<a class=\"bw-tab \" href=\"{Page(run)}?tab=state&sel={sel:D}\">State</a>", timeline);
+        Assert.Contains($"<a class=\"bw-tab \" href=\"{Page(run)}?sel={sel:D}&system=1&steps=all\">Execution</a>", timeline);
+        Assert.Contains($"<a class=\"bw-tab \" href=\"{Page(run)}?tab=state\">State</a>", timeline);
+        Assert.Contains($"<a class=\"bw-tab \" href=\"{Page(run)}?tab=controls&sel={sel:D}\">Controls</a>", timeline);
         Assert.Contains($"href=\"{Page(run)}?tab=timeline&sel={sel:D}&system=1&steps=all\" role=\"switch\" aria-checked=\"false\"", timeline);
 
         var execution = await host.TextAsync($"{Page(run)}?sel={sel:D}&system=1");
@@ -94,8 +95,24 @@ public sealed partial class AgentRunPageTimelineTests
         using var posted = await host.PostFormAsync(form, ("scope", "run"), ("reason", "looks wrong"));
 
         Assert.Equal(
-            $"SeeOther {Page(run)}?notice=applied&tab=timeline&compress=0&sel={sel:D}",
+            $"SeeOther {Page(run)}?notice=applied&tab=timeline&sel={sel:D}&compress=0",
             $"{posted.StatusCode} {posted.Headers.Location?.OriginalString}");
+    }
+
+    [Fact]
+    public async Task AFanOutBranch_ThatDelaysOrWaitsForASignal_FailsItsLane_SoOnlyAHoldEverWaitsInALane()
+    {
+        await using var host = await PageHost.StartAsync(new PageHostOptions());
+        var run = await host.StartAsync<PageLaneWaitAgent>(Acme);
+        await host.DoneAsync(run);
+
+        var nap = await host.SlotAsync(run, s => s.Branch == "nap");
+        var ask = await host.SlotAsync(run, s => s.Branch == "ask");
+
+        Assert.Equal(
+            ("Node 'Nap' ran as a fan-out branch and returned Delay. A branch node must complete or fail.",
+                "Node 'Ask' ran as a fan-out branch and returned Suspend. A branch node must complete or fail."),
+            (Assert.IsType<AgentSlotDecision.Fail>(nap.Decision).Reason, Assert.IsType<AgentSlotDecision.Fail>(ask.Decision).Reason));
     }
 
     [Fact]

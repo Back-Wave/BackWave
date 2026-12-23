@@ -16,7 +16,7 @@
         <div class="ag-tl">
             @if (Timeline.Scale.Breaks.Count > 0)
             {
-                <div class="ag-tl-breaks" aria-hidden="true">
+                <div class="ag-tl-breaks @(Timeline.Scale.Dense ? "ag-tl-breaks--dense" : "")" aria-hidden="true">
                     @foreach (var gap in Timeline.Scale.Breaks)
                     {
                         <span class="ag-tl-break" style="left:@P(gap.X);width:@P(gap.Width)"></span>

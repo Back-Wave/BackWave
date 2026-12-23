@@ -58,7 +58,7 @@
     <div class="ag-timing">
         <div><span class="annotation">queued</span><b>@Clock(slot.QueuedAt)</b></div>
         <div><span class="annotation">started</span><b>@Clock(slot.StartedAt)</b></div>
-        <div><span class="annotation">@(slot.Kind == AgentSlotKind.Governed ? "waited" : "took")</span><b>@AgentSlotText.Took(slot, Page.Now)</b></div>
+        <div><span class="annotation">@(slot.Kind == AgentSlotKind.Governed ? "waited" : "took")</span><b>@AgentSlotText.Took(slot, Page.Run, Page.Now)</b></div>
         <div><span class="annotation">segment</span><b>@Inspector.SegmentNumber</b></div>
     </div>
     <div class="ag-insp__block"><p class="annotation">decision</p><p class="ag-decision">@AgentRunExecution.Runs(AgentSlotText.Decision(slot, Waiting, Page.Now))</p></div>

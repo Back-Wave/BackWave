@@ -92,15 +92,15 @@ internal static class AgentSlotText
         return RequestedRounded(deadline - committed);
     }
 
-    public static string Took(AgentSlotView slot, DateTimeOffset now)
+    public static string Took(AgentSlotView slot, AgentRun run, DateTimeOffset now)
     {
         var from = slot.Kind == AgentSlotKind.Governed ? slot.QueuedAt : slot.StartedAt;
         return slot switch
         {
             { EndedAt: { } ended } => from is { } start ? Duration(ended - start) : "-",
+            _ when (from ?? slot.QueuedAt) is { } start => run.EndedAt is { } runEnded ? Duration(runEnded - start) : Elapsed(now - start) + "…",
             { Status: AgentSlotStatus.Running } => "running…",
             { Status: AgentSlotStatus.Retrying } => "retrying…",
-            { QueuedAt: { } queued } => Elapsed(now - queued) + "…",
             _ => "…",
         };
     }
