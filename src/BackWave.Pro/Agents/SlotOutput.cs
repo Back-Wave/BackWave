@@ -131,8 +131,15 @@ internal abstract record SlotOutput
     /// </summary>
     public sealed record Spawning(string Node, ChildRoute Child, Route Then) : SlotOutput;
 
-    /// <summary>A control or a limit ended the run here, before the slot ran its node, for <paramref name="Reasons"/>.</summary>
-    public sealed record Ended(RunEnd End, IReadOnlyList<string> Reasons) : SlotOutput;
+    /// <summary>A control or a limit ended the run here, before the slot ran its node, for <see cref="Reasons"/>.</summary>
+    public sealed record Ended : SlotOutput
+    {
+        public Ended(RunEnd end, IReadOnlyList<string> reasons, int nodes) => (End, Reasons, Nodes) = (end, reasons, nodes);
+
+        public RunEnd End { get; }
+
+        public IReadOnlyList<string> Reasons { get; }
+    }
 
     /// <summary>
     /// Control <paramref name="ControlId"/> held the run here, before the slot did its work, or, at a join, held a

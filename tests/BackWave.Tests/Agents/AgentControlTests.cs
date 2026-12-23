@@ -85,6 +85,29 @@ public sealed class AgentControlTests
             $"tick {lastTick} started {started + lastTick * TickerAgent.Interval:O}, after the control held from {committedAt + AgentControlSnapshot.MaxAge:O}");
     }
 
+    [Theory]
+    [InlineData(ControlVerb.Drain, AgentRunStatus.Drained)]
+    [InlineData(ControlVerb.Cancel, AgentRunStatus.Cancelled)]
+    public async Task ARunThatAControlEndsAtANodeStart_KeepsTheNodeExecutionsItRan(ControlVerb verb, AgentRunStatus status)
+    {
+        var host = new AgentTestHost();
+        var runId = await host.Agents.StartAsync<TickerAgent, TickState>(new TickState(0, 100));
+        await host.Harness.AdvanceAsync(TimeSpan.FromSeconds(3.5));
+        var scope = AgentControlScope.Run(runId);
+        await host.Harness.Store.ApplyControlAsync(
+            new NewControl
+            {
+                ControlId = Guid.NewGuid(), ScopeKind = scope.Kind, ScopeKey = scope.Key, ScopeValue = scope.Value, Verb = verb, Actor = "alice", Reason = "incident",
+            },
+            null, host.Harness.Now);
+
+        await host.Harness.AdvanceAsync(TimeSpan.FromMinutes(1));
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(status, run.Status);
+        Assert.Equal(host.Log.Notes.Count, run.Totals.NodeExecutions);
+    }
+
     [Fact]
     public async Task ASlotASweepWakesBeforeItsDueTime_ReadsTheControlsFresh()
     {
@@ -243,7 +266,9 @@ public sealed class AgentControlTests
         await host.Harness.Store.ReportOutcomeAsync(
             attempt.Job.JobId, "w1", attempt.Job.Attempt, new JobOutcome.Success(), host.Harness.Now, output: attempt.Output);
 
-        Assert.Equal(AgentRunStatus.Cancelled, (await host.Agents.GetRunAsync(runId))!.Status);
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(AgentRunStatus.Cancelled, run.Status);
+        Assert.Equal(1, run.Totals.NodeExecutions);
         Assert.Single(await host.SlotsAsync(runId));
     }
 
@@ -825,6 +850,23 @@ public sealed class AgentControlTests
     }
 
     [Fact]
+    public async Task AControlOnARunThatIsGone_WhichTheCleanupDeletesBeforeTheReadBack_ReturnsTheControlAsApplied()
+    {
+        var host = new AgentTestHost(gates: AgentTestHost.AllowEverything);
+        var store = new AfterStartStore(host.Harness.Store) { CleansUpAfterApply = true };
+        var @operator = new BackWaveOperator(store, host.Harness.Client.Clock).Agents(host.Services);
+        var request = Control(ControlVerb.Drain, AgentControlScope.Run(Guid.NewGuid()));
+        var epochBefore = await host.Harness.Store.ReadControlEpochAsync();
+
+        var control = await @operator.ApplyControlAsync(request);
+
+        Assert.Null(await host.Harness.Store.GetControlAsync(request.ControlId));
+        Assert.Equal(
+            new AgentControl(request.ControlId, ControlVerb.Drain, request.Scope, null, "alice", "incident", host.Harness.Now, epochBefore + 1, null, null),
+            control);
+    }
+
+    [Fact]
     public async Task ARunWhoseStartMeetsACancelThatIsLiftedBeforeTheStartCancelsIt_GoesOn()
     {
         var entropy = new RacingEntropy();
@@ -1173,6 +1215,8 @@ public sealed class AgentControlTests
 
         public Func<Task>? AfterMark { get; init; }
 
+        public bool CleansUpAfterApply { get; init; }
+
         public async ValueTask<WorkflowEnqueueResult> StartRunAsync(
             WorkflowDefinition workflow, DateTimeOffset now, ReadOnlyMemory<byte> stateAddress, ReadOnlyMemory<byte> state,
             IReadOnlyCollection<RunAttribute> attributes, IReadOnlyCollection<NewBudget>? budgets = null, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
@@ -1237,9 +1281,16 @@ public sealed class AgentControlTests
         public ValueTask<IReadOnlyList<RunHold>> ListHoldsAsync(Guid workflowId, CancellationToken cancellationToken = default)
             => inner.ListHoldsAsync(workflowId, cancellationToken);
 
-        public ValueTask<ControlApplyResult> ApplyControlAsync(
+        public async ValueTask<ControlApplyResult> ApplyControlAsync(
             NewControl control, NewJob? job, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
-            => inner.ApplyControlAsync(control, job, now, transaction, cancellationToken);
+        {
+            var applied = await inner.ApplyControlAsync(control, job, now, transaction, cancellationToken);
+            if (CleansUpAfterApply)
+            {
+                await inner.DeleteOrphanedControlsAsync(cancellationToken);
+            }
+            return applied;
+        }
 
         public ValueTask<ControlLiftResult> LiftControlAsync(
             Guid controlId, string actor, NewJob? job, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)

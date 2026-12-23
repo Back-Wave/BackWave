@@ -85,6 +85,8 @@ public sealed record AgentControlScope
 
     internal static AgentControlScope Of(ControlRow row) => new(row.ScopeKind, row.ScopeKey, row.ScopeValue);
 
+    internal static AgentControlScope Of(NewControl control) => new(control.ScopeKind, control.ScopeKey, control.ScopeValue);
+
     /// <summary>The run index row that finds every run in this scope, or null for an execution.</summary>
     internal RunAttribute? IndexRow => (Kind, Key) switch
     {
@@ -161,6 +163,9 @@ public sealed record AgentControl(
     internal static AgentControl Of(ControlRow row) => new(
         row.ControlId, row.Verb, AgentControlScope.Of(row), row.Capability, row.Actor, row.Reason, row.CreatedAt, row.Epoch,
         row.LiftedAt, row.LiftedBy);
+
+    internal static AgentControl Of(NewControl control, DateTimeOffset createdAt, long epoch) => new(
+        control.ControlId, control.Verb, AgentControlScope.Of(control), control.Capability, control.Actor, control.Reason, createdAt, epoch, null, null);
 }
 
 /// <summary>What the controls make a run do at one point, from the least to the most restrictive.</summary>
