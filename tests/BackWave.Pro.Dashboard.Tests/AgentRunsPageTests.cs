@@ -302,6 +302,26 @@ public sealed partial class AgentRunsPageTests
     }
 
     [Fact]
+    public async Task ATenantScopedViewer_PostingARelease_OfAControlOutsideItsView_GetsTheOutsideViewNotice_AndTheControlStaysActive()
+    {
+        await using var host = await PageHost.StartAsync(new PageHostOptions { View = AgentViewAccess.Only(Acme) });
+        await host.Operator.ApplyControlAsync(new AgentControlRequest
+        {
+            Verb = ControlVerb.Disable, Scope = AgentControlScope.Attribute("tenant", "acme"), Actor = "dana", Reason = "acme hotfix",
+        });
+        var theirs = await host.Operator.ApplyControlAsync(new AgentControlRequest
+        {
+            Verb = ControlVerb.Quarantine, Scope = AgentControlScope.Attribute("tenant", "globex"), Actor = "erin", Reason = "globex review",
+        });
+
+        var (cookie, token) = await host.AntiforgeryAsync(Runs);
+        using var posted = await host.PostAsync($"/backwave/agents/controls/{theirs.ControlId:D}/release", cookie, token);
+        Assert.Equal(HttpStatusCode.SeeOther, posted.StatusCode);
+        Assert.Equal($"{Runs}?notice=control-outside-view", posted.Headers.Location!.OriginalString);
+        Assert.Contains(theirs.ControlId, (await host.Operator.ListControlsAsync()).Select(c => c.ControlId));
+    }
+
+    [Fact]
     public async Task PageTwo_ListsNoRunOfPageOne_AndTheNewestLinkGoesBack()
     {
         await using var host = await PageHost.StartAsync(new PageHostOptions());
