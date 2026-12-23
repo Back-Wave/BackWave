@@ -182,13 +182,13 @@ public sealed class AgentSlotTextTests
     }
 
     [Fact]
-    public void AnOpenStep_OfAnEndedRun_TookUntilTheRunEnded_NotUntilNow()
+    public void AnOpenStep_OfAnEndedRun_TookExactlyUntilTheRunEnded()
     {
         var refund = Fixtures.Refund();
         var open = refund.Slots[^1];
-        var ended = refund.Run with { EndedAt = open.QueuedAt!.Value.AddMinutes(3) };
+        var ended = refund.Run with { EndedAt = open.QueuedAt!.Value.AddSeconds(187) };
 
-        Assert.Equal("3m…", AgentSlotText.Took(open, ended, ended.EndedAt!.Value.AddHours(5)));
+        Assert.Equal("3m 7s", AgentSlotText.Took(open, ended, ended.EndedAt!.Value.AddHours(5)));
     }
 
     [Fact]

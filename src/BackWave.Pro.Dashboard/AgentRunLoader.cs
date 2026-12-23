@@ -236,12 +236,13 @@ internal static class AgentRunLoader
 
         private async Task<AuditView> AuditAsync(GovernanceAccess access)
         {
+            var limit = Math.Min(AuditPage + 1, Http.RequestServices.GetRequiredService<BackWaveMonitor>().MaxMonitorPageSize);
             IReadOnlyList<GovernanceRecordRow> rows;
             GovernanceAccess gate;
             try
             {
                 (rows, gate) = await _operator.ReadGovernanceRecordsAsync(
-                    new AgentGovernanceQuery { RunId = RunId, After = _query.After, Limit = AuditPage + 1, Attributes = access.Filter }, _ct).ConfigureAwait(false);
+                    new AgentGovernanceQuery { RunId = RunId, After = _query.After, Limit = limit, Attributes = access.Filter }, _ct).ConfigureAwait(false);
             }
             catch (UnauthorizedAccessException)
             {
@@ -256,7 +257,7 @@ internal static class AgentRunLoader
                     : !access.ViewSensitiveData ? "Detail hidden: AuthorizeViewAgentGovernance does not grant you sensitive data."
                     : !_sensitive ? "Detail hidden: it needs the dashboard's AuthorizeViewSensitiveData permission, with sensitive data exposed on this host."
                     : $"Detail hidden: {AuditView.Gate} does not grant sensitive data.",
-                Next = rows.Count > AuditPage ? rows[AuditPage - 1].Sequence : null,
+                Next = rows.Count >= limit ? rows[Math.Min(rows.Count, AuditPage) - 1].Sequence : null,
                 TextLimit = Http.RequestServices.GetRequiredService<IJobStore>().Bounds.MaxGovernanceTextLength,
                 Paged = _query.After > 0,
             };

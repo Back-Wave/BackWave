@@ -2,6 +2,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using BackWave.Pro.Agents;
 using BackWave.Storage;
+using BackWave.Storage.InMemory;
 
 namespace BackWave.Pro.Dashboard.Tests;
 
@@ -170,6 +171,21 @@ public sealed partial class AgentRunAuditTests
         Assert.DoesNotMatch(NextPage(), full);
         Assert.Equal(100, Sequences().Matches(more).Count);
         Assert.Matches(NextPage(), more);
+    }
+
+    [Fact]
+    public async Task AStorePageOfAtMost100Records_StillOffersLaterRecords_WhenItIsFull()
+    {
+        var store = new InMemoryJobStore(StoreBounds.Default with { MaxMonitorPageSize = 100 });
+        await using var host = await PageHost.StartAsync(new PageHostOptions { Store = store });
+        var run = await ApprovedAsync(host, "bob");
+        var stored = (await host.Operator.ListGovernanceRecordsAsync(new AgentGovernanceQuery { RunId = run, Limit = 100 })).Count;
+        await AppendAsync(host, run, 150 - stored);
+
+        var first = await host.TextAsync($"{Page(run)}?tab=audit");
+
+        Assert.Equal(100, Sequences().Matches(first).Count);
+        Assert.Matches(NextPage(), first);
     }
 
     [Fact]
