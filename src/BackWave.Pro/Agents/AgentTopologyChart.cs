@@ -11,10 +11,10 @@ namespace BackWave.Pro.Agents;
 /// </summary>
 internal static partial class TopologyChart
 {
-    // Mermaid keywords that a state id cannot be, compared without case.
+    // Mermaid keywords that a state id cannot be, compared without case, and root, Mermaid's id for the chart itself.
     private static readonly HashSet<string> Reserved = new(StringComparer.OrdinalIgnoreCase)
     {
-        "state", "note", "class", "classDef", "style", "default", "click", "scale", "direction", "end", "as", "hide", "href", "accTitle", "accDescr",
+        "root", "state", "note", "class", "classDef", "style", "default", "click", "scale", "direction", "end", "as", "hide", "href", "accTitle", "accDescr",
     };
 
     public static string Write(AgentTopology topology)

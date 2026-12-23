@@ -616,6 +616,36 @@ public sealed class AgentGraphTopologyTests
     }
 
     [Fact]
+    public void ALoopNamedRoot_GetsAnotherChartId_BecauseMermaidCallsTheChartItselfRoot()
+    {
+        Assert.Equal(
+            Chart(
+                "%% agent root-loop, version 1",
+                "%% positions: analyze-ticket, finalize",
+                "stateDiagram-v2",
+                "    direction LR",
+                "    state \"root (loop)\" as root_ {",
+                "        state \"analyze-ticket\" as analyze_ticket",
+                "        state root_until <<choice>>",
+                "        [*] --> analyze_ticket",
+                "        analyze_ticket --> root_until",
+                "        root_until --> [*] : pass 2",
+                "        root_until --> analyze_ticket : again",
+                "    }",
+                "    state \"finalize\" as finalize",
+                "    [*] --> root_",
+                "    root_ --> finalize : pass 2",
+                "    finalize --> [*]"),
+            AgentGraph<SupportState>
+                .Create("root-loop")
+                .Repeat(loop => loop.Then<AnalyzeTicketNode>().MaxIterations(2), name: "root")
+                .Then<FinalizeNode>()
+                .Build()
+                .Topology
+                .ToMermaid());
+    }
+
+    [Fact]
     public void ChoicesAndForks_AreNumberedInTheOrderTheChainIsWritten()
     {
         var model = AgentGraph<SupportState>
