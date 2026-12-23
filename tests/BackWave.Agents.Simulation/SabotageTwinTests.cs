@@ -60,7 +60,9 @@ public sealed class SabotageTwinTests
                 break;
             }
         }
-        Assert.True(red is not null, $"{sabotage} left {invariant} green on every searched seed");
+        Assert.True(red is not null, RareSeeds.ContainsKey(sabotage)
+            ? $"{sabotage} left {invariant} green on seed {string.Join(", ", RareSeeds[sabotage])}. If the scenario changed, sweep for a seed that reaches the race again and update RareSeeds."
+            : $"{sabotage} left {invariant} green on every battery seed");
 
         var minimal = await AgentSimulation.MinimizeAsync(red.Realized, sabotage, red.Violation!, MinimizeBudget);
 
