@@ -28,9 +28,11 @@ builder.Services.AddBackWave(backwave =>
 
 - **`AutoMigrate = true`** applies the embedded, versioned schema on startup. Leave it off to run the
   migration yourself.
-- **`SchemaName`** places BackWave's tables in a schema of your choosing (defaults to `dbo`).
+- **`SchemaName`** places BackWave's tables in a schema of your choosing (defaults to `backwave`).
 - **Transactional Enqueue** lets you enqueue on your own `SqlTransaction` or `DbTransaction`, so the job
   and the rows it depends on commit or roll back together. For EF Core unit-of-work integration, add
   **BackWave.EntityFrameworkCore**.
+- **Tested versions.** CI tests this adapter, BackWave Agents included, on SQL Server 2022. It does not
+  test SQL Server 2019 or Azure SQL Database.
 
 Requires a running BackWave host, so add **BackWave.Hosting**. Full documentation: https://backwave.app

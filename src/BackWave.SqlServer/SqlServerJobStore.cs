@@ -59,6 +59,13 @@ namespace BackWave.SqlServer;
 /// Connection string and behavior settings for the store. The connection string is required; the
 /// remaining settings default to safe production values.
 /// </param>
+/// <exception cref="ArgumentException">
+/// <see cref="SqlServerStoreOptions.SchemaName"/> is not a valid SQL Server schema name (1 to 128 characters: a letter
+/// or underscore, then letters, digits, or underscores); or <see cref="StoreBounds.MaxTagKeyLength"/> or
+/// <see cref="StoreBounds.MaxTagValueLength"/> in <see cref="SqlServerStoreOptions.Bounds"/> is more than 200, the
+/// width of the tag key and value columns; or <see cref="StoreBounds.MaxGovernanceTextLength"/> is more than 450,
+/// the width of the governance audit text columns. On SQL Server these bounds can only be tightened.
+/// </exception>
 /// <example>
 /// <code>
 /// services.AddBackWave(backwave =&gt;
