@@ -19,6 +19,10 @@
                     </span>
                     <span style="margin-left:8px;">@DashboardGlossary.WorkflowStatusBlurb(Workflow.Status)</span>
                 </p>
+                @if (AgentRunId is { } runId)
+                {
+                    <p style="margin-top:4px;"><a href="@BasePath/agents/runs/@runId.ToString("D")">segment of agent run <span class="mono">@runId.ToString("N")[..8]</span></a></p>
+                }
             </div>
             @* The Cancel control is gated on the Cancel Permission (CanCancel) — the SAME Permission
                the per-job Cancel uses; CancelWorkflowAsync cancels the non-terminal members, so no new

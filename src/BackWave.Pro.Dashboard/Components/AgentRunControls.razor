@@ -1,0 +1,69 @@
+@namespace BackWave.Pro.Dashboard
+@using BackWave.Pro.Agents
+@using static BackWave.Pro.Dashboard.AgentRunText
+<div class="bw-card">
+    <div class="bw-card__header">
+        <span class="bw-card__title">Controls that match this run</span>
+        <span class="bw-card__aside">@(Controls.Decision is { } decision ? $"ExplainAsync: {decision.Mode}" : $"{Controls.ExplainGate} denies")</span>
+    </div>
+    @if (Controls.Decision is null)
+    {
+        <p class="ag-muted ag-pad"><code>@Controls.ExplainGate</code> denies you the explain read, so the page cannot list the controls that match this run.</p>
+    }
+    else if (Controls.Rows.Count == 0)
+    {
+        <p class="ag-muted ag-pad">No active control matches this run. ExplainAsync returns Proceed.</p>
+    }
+    else
+    {
+        <div class="ptable-scroll">
+            <table class="ptable">
+                <thead><tr><th>verb</th><th>scope</th><th>actor · reason</th><th>applied</th><th class="num" title="Runs this control holds now: this run, and each run it stopped at a node start. Another run that still waits for a signal, an approval, or a child run counts once that wait ends.">runs</th><th></th></tr></thead>
+                <tbody>
+                    @foreach (var row in Controls.Rows)
+                    {
+                        <tr>
+                            <td data-label="verb"><span class="bw-badge bw-badge--@AgentRunMarkup.Tone(row.Match.Verb)">@row.Match.Verb</span></td>
+                            <td class="mono nowrap" data-label="scope">@AgentRunWords.Scope(row.Match.Scope)</td>
+                            <td data-label="actor · reason"><span class="mono">@row.Match.Actor</span><div class="ag-muted">@row.Match.Reason</div></td>
+                            <td class="mono nowrap" data-label="applied">@(row.Control is { } control ? Ago(control.CreatedAt, Page.Now) : "-")</td>
+                            <td class="num" data-label="runs">@(row.Held ?? "-")</td>
+                            <td class="nowrap" data-label="action">
+                                @if (row.Button is { } button)
+                                {
+                                    <AgentActionButton Model="Page" Button="button" />
+                                }
+                                else if (row.Match.Verb == ControlVerb.Revoke)
+                                {
+                                    <span class="annotation">never lifted</span>
+                                }
+                                else
+                                {
+                                    <span class="annotation" title="This control's scope reaches runs outside your view, so it cannot be ended from this page.">outside your view</span>
+                                }
+                            </td>
+                        </tr>
+                    }
+                </tbody>
+            </table>
+        </div>
+    }
+    <div class="ag-gates">
+        <p class="annotation">your gates (AgentControlGates) · unset gates deny</p>
+        <div class="ag-gates__row">
+            @foreach (var gate in Controls.Gates)
+            {
+                <span class="ag-gate-pill ag-gate-pill--@(gate.Allows ? "ok" : gate.Asked ? "no" : "na")">@(gate.Allows ? AgentRunMarkup.Check : gate.Asked ? AgentRunMarkup.Lock : default) @gate.Label@(gate.Note is { } note ? $" · {note}" : "")</span>
+            }
+        </div>
+    </div>
+</div>
+
+@code {
+    /// <summary>The run page model. Not consumer API.</summary>
+    [Parameter, EditorRequired] public object Model { get; set; } = null!;
+
+    private AgentRunPageModel.Shown Page => (AgentRunPageModel.Shown)Model;
+
+    private ControlsView Controls => Page.Controls!;
+}

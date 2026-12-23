@@ -66,7 +66,13 @@ public sealed record AgentViewAccess
 
     /// <summary>
     /// Only the runs that started with every one of <paramref name="attributes"/>. The runs list, its
-    /// counts, and the child runs show only those runs, and the page of any other run is not found.
+    /// counts, and the child runs show only those runs. The page of any other run answers Not Found while the
+    /// <see cref="AgentControlGates.AuthorizeViewRuns"/> gate allows the read of its steps; while the gate denies
+    /// it, every run page names the gate and shows no run data. On a run page, a budget that also counts runs
+    /// outside these attributes, such as a global or an agent budget, shows no amounts, and the Controls tab
+    /// counts only this run as held by a control that also reaches runs outside them. A control action reaches
+    /// only scopes inside these attributes. A control other than a drain on a run also holds or ends its child
+    /// runs, and a child run keeps every scope attribute of its parent, so it is inside these attributes too.
     /// </summary>
     /// <param name="attributes">At least one scope attribute, for example <c>tenant=acme</c>.</param>
     /// <returns>The access.</returns>

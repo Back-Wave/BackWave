@@ -1,0 +1,281 @@
+@namespace BackWave.Pro.Dashboard
+@using BackWave.Pro.Agents
+@using static BackWave.Pro.Dashboard.AgentRunText
+@{
+    var slot = Inspector.Slot;
+    var look = AgentRunMarkup.Look(slot);
+    var visit = Inspector.Visits.ToList().FindIndex(v => v.ExecutionId == slot.ExecutionId);
+}
+<div class="ag-insp">
+    <div class="ag-insp__head">
+        <div class="ag-insp__title">
+            <span class="ag-tone-dot ag-tone-dot--@look.Tone"></span>
+            <h3>@AgentRunExecution.Name(slot)</h3>
+            @if (slot.Branch is { } branch)
+            {
+                <span class="ag-chip">@AgentRunMarkup.Branch @branch</span>
+            }
+            @if (slot.Kind == AgentSlotKind.Governed)
+            {
+                <span class="ag-chip">governed step</span>
+            }
+            @if (slot.Kind == AgentSlotKind.PassThrough)
+            {
+                <span class="ag-chip">system slot</span>
+            }
+        </div>
+        @if (Inspector.Visits.Count > 1 && visit >= 0)
+        {
+            <div class="ag-pager">
+                @if (visit > 0)
+                {
+                    <a class="bw-btn bw-btn--ghost bw-btn--icon bw-btn--sm" href="@Select(Inspector.Visits[visit - 1])" aria-label="previous visit">@AgentRunMarkup.Previous</a>
+                }
+                else
+                {
+                    <span class="bw-btn bw-btn--ghost bw-btn--icon bw-btn--sm" aria-disabled="true">@AgentRunMarkup.Previous</span>
+                }
+                <span class="annotation">visit @(visit + 1) of @Inspector.Visits.Count</span>
+                @if (visit < Inspector.Visits.Count - 1)
+                {
+                    <a class="bw-btn bw-btn--ghost bw-btn--icon bw-btn--sm" href="@Select(Inspector.Visits[visit + 1])" aria-label="next visit">@AgentRunMarkup.Next</a>
+                }
+                else
+                {
+                    <span class="bw-btn bw-btn--ghost bw-btn--icon bw-btn--sm" aria-disabled="true">@AgentRunMarkup.Next</span>
+                }
+            </div>
+        }
+    </div>
+    <div class="ag-insp__sub">
+        <span class="bw-badge bw-badge--@look.Tone"><span class="bw-badge__dot"></span>@look.Label</span>
+        <span class="mono ag-id" title="@slot.ExecutionId.ToString("D")">exec @slot.ExecutionId.ToString("D")</span>
+        @if (slot.RerunOf is { } rerunOf)
+        {
+            <span class="ag-chip">rerun of @Short(rerunOf)</span>
+        }
+    </div>
+    <div class="ag-timing">
+        <div><span class="annotation">queued</span><b>@Clock(slot.QueuedAt)</b></div>
+        <div><span class="annotation">started</span><b>@Clock(slot.StartedAt)</b></div>
+        <div><span class="annotation">@(slot.Kind == AgentSlotKind.Governed ? "waited" : "took")</span><b>@AgentSlotText.Took(slot, Page.Now)</b></div>
+        <div><span class="annotation">segment</span><b>@Inspector.SegmentNumber</b></div>
+    </div>
+    <div class="ag-insp__block"><p class="annotation">decision</p><p class="ag-decision">@AgentRunExecution.Runs(AgentSlotText.Decision(slot, Page.Execution!.Waiting, Page.Now))</p></div>
+    @if (Inspector.Hold is { } hold)
+    {
+        <div class="ag-insp__hold">@(hold.Verb == ControlVerb.Quarantine ? AgentRunMarkup.Snow : AgentRunMarkup.Pause)<span><b>@hold.Verb</b> @AgentRunWords.Scope(hold.Scope) holds this wait. The run waits at this execution, so a control on it acts on the wait.</span></div>
+    }
+    @if (Inspector.Effect is { } effect)
+    {
+        <div class="ag-insp__block">
+            <p class="annotation">governed effect</p>
+            <dl class="ag-kv">
+                <dt>effect</dt><dd class="mono">@effect.Effect</dd>
+                <dt>decision</dt><dd><span class="bw-badge bw-badge--@effect.Tone"><span class="bw-badge__dot"></span>@effect.Decision</span></dd>
+                @if (effect.Required.Count > 0)
+                {
+                    <dt>needs</dt><dd class="mono">@string.Join(", ", effect.Required)</dd>
+                }
+                @if (effect.ActionHash is { } hash)
+                {
+                    <dt>action hash</dt><dd class="mono"><span class="bw-codeblock ag-idcopy"><span title="@hash" aria-hidden="true">@ShortHash(hash)</span><span class="ag-sr">@hash</span><pre hidden>@hash</pre><CopyButton Label="action hash" /></span></dd>
+                }
+            </dl>
+            @if (effect.Parameters is { } parameters)
+            {
+                <div class="bw-codeblock"><pre class="ag-code ag-small bw-json">@AgentRunMarkup.Code(Json(parameters))</pre><CopyButton Label="parameters" /></div>
+            }
+            else if (effect.ParametersHidden is { } hidden)
+            {
+                <p class="ag-hint">@hidden</p>
+            }
+            @if (effect.Approve is { } approve && effect.Reject is { } reject)
+            {
+                <div class="ag-btnrow"><AgentActionButton Model="Page" Button="approve" /><AgentActionButton Model="Page" Button="reject" /></div>
+                <p class="ag-hint">Calls IAgentClient.ApproveAsync or RejectAsync with this action hash, as you.</p>
+            }
+        </div>
+    }
+    @if (Inspector.JoinOutcomes.Count > 0)
+    {
+        <div class="ag-insp__block">
+            <p class="annotation">branch outcomes this join read</p>
+            <table class="ptable ag-mini">
+                <tbody>
+                    @foreach (var outcome in Inspector.JoinOutcomes)
+                    {
+                        <tr>
+                            <td class="mono">@outcome.Branch</td>
+                            <td><span class="bw-badge bw-badge--@AgentRunMarkup.Tone(outcome.Outcome)"><span class="bw-badge__dot"></span>@outcome.Outcome</span></td>
+                            <td class="ag-muted">@(outcome.Reason ?? outcome.Node)</td>
+                        </tr>
+                    }
+                </tbody>
+            </table>
+        </div>
+    }
+    <nav class="bw-tabs ag-insp__tabs" aria-label="Inspector tabs">
+        @foreach (var (tab, label) in Tabs(slot))
+        {
+            var active = Inspector.Tab == tab;
+            <a class="bw-tab @(active ? "bw-tab--active" : "")" href="@Page.Href(Page.Query with { Sel = slot.ExecutionId, ITab = tab })" aria-current="@(active ? "page" : null)">@label@(active ? AgentRunMarkup.Ink : default)</a>
+        }
+    </nav>
+    <div class="ag-insp__body">
+        @if (Inspector.Tab == InspectorTab.Attempts)
+        {
+            @if (Inspector.HistoryOff)
+            {
+                <p class="ag-muted ag-pad">This host records no job history, so the attempts are unknown.</p>
+            }
+            else if (Inspector.Attempts is not { Count: > 0 } attempts)
+            {
+                <p class="ag-muted ag-pad">@(slot.Kind == AgentSlotKind.Governed ? "A governed step runs no node, so it has no node attempts." : "No attempts yet.")</p>
+            }
+            else
+            {
+                <table class="ptable ag-mini">
+                    <thead><tr><th>#</th><th>outcome</th><th class="num">started</th><th class="num">took</th></tr></thead>
+                    <tbody>
+                        @foreach (var attempt in attempts)
+                        {
+                            <tr>
+                                <td class="mono">@attempt.Number</td>
+                                <td>
+                                    <span class="bw-badge bw-badge--@AgentRunMarkup.Tone(attempt.Outcome)"><span class="bw-badge__dot"></span>@attempt.Outcome.ToString().ToLowerInvariant()</span>
+                                    @if (attempt.FailureDetail is { } detail)
+                                    {
+                                        var (message, trace) = FirstLine(detail);
+                                        @if (trace.Length > 0)
+                                        {
+                                            <details class="ag-trace"><summary class="ag-err" title="Show the failure detail">@message</summary><pre class="ag-code ag-small">@trace</pre></details>
+                                        }
+                                        else
+                                        {
+                                            <div class="ag-err">@message</div>
+                                        }
+                                    }
+                                </td>
+                                <td class="num">@Clock(attempt.Started)</td>
+                                <td class="num">@(attempt.Ended is { } ended ? Duration(ended - attempt.Started) : "…")</td>
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+                @if (Inspector.FailureDetailHidden)
+                {
+                    <p class="ag-hint">Failure details are hidden: they need the dashboard's AuthorizeViewSensitiveData permission, with sensitive data exposed on this host.</p>
+                }
+            }
+        }
+        else if (Inspector.States is { } states)
+        {
+            @if (states.Hidden is { } hidden)
+            {
+                <p class="ag-muted ag-pad">@hidden</p>
+            }
+            else if (Inspector.Tab == InspectorTab.Diff)
+            {
+                var rows = StateDiff(slot, states.Input, states.Output);
+                var changed = rows.Where(r => r.Kind != DiffKind.Same).ToList();
+                var same = rows.Where(r => r.Kind == DiffKind.Same).Select(r => r.Key).ToList();
+                @if (changed.Count == 0)
+                {
+                    <p class="ag-muted ag-pad">@NoChange(slot, states)</p>
+                }
+                else
+                {
+                    <div class="ag-diff">
+                        @foreach (var row in changed)
+                        {
+                            @if (row.Kind is DiffKind.Changed or DiffKind.Removed)
+                            {
+                                <div class="ag-diff__row ag-diff__row--del"><span>− @row.Key</span><code>@row.Before</code></div>
+                            }
+                            @if (row.Kind is DiffKind.Changed or DiffKind.Added)
+                            {
+                                <div class="ag-diff__row ag-diff__row--add"><span>+ @row.Key</span><code>@row.After</code></div>
+                            }
+                        }
+                        @if (same.Count > 0)
+                        {
+                            <div class="ag-diff__same">unchanged: @string.Join(", ", same)</div>
+                        }
+                    </div>
+                }
+            }
+            else
+            {
+                var state = Inspector.Tab == InspectorTab.In ? states.Input : states.Output;
+                @if (state is { } json)
+                {
+                    <div class="bw-codeblock"><pre class="ag-code bw-json">@AgentRunMarkup.Code(Json(json))</pre><CopyButton Label="state" /></div>
+                }
+                else
+                {
+                    <p class="ag-muted ag-pad">@(Inspector.Tab == InspectorTab.In ? "No state in: the store keeps none for this slot." : NotCommitted(slot, "state out"))</p>
+                }
+            }
+        }
+    </div>
+    @if (Inspector.Buttons.Count > 0)
+    {
+        <div class="ag-insp__block">
+            <p class="annotation">act on execution @Short(slot.ExecutionId)</p>
+            <div class="ag-btnrow">
+                @foreach (var button in Inspector.Buttons)
+                {
+                    <AgentActionButton Model="Page" Button="button" />
+                }
+            </div>
+            <p class="ag-hint">
+                @if (Inspector.HintScope is { } scope)
+                {
+                    @("Scope: ")<code class="ag-code--end">@scope</code>@(". ")
+                }
+                @Inspector.Hint
+            </p>
+        </div>
+    }
+</div>
+
+@code {
+    /// <summary>The run page model. Not consumer API.</summary>
+    [Parameter, EditorRequired] public object Model { get; set; } = null!;
+
+    private AgentRunPageModel.Shown Page => (AgentRunPageModel.Shown)Model;
+
+    private InspectorView Inspector => Page.Execution!.Inspector!;
+
+    private string Select(AgentSlotView slot) => Page.Href(Page.Query with { Sel = slot.ExecutionId, ITab = null, Segment = slot.Segment });
+
+    private static (InspectorTab Tab, string Label)[] Tabs(AgentSlotView slot) =>
+    [
+        (InspectorTab.Diff, "State diff"),
+        (InspectorTab.In, "State in"),
+        (InspectorTab.Out, "State out"),
+        (InspectorTab.Attempts, $"Attempts ({slot.Attempts})"),
+    ];
+
+    private static (string Message, string Trace) FirstLine(string detail)
+    {
+        var end = detail.IndexOf('\n');
+        return end < 0 ? (detail.Trim(), "") : (detail[..end].Trim(), detail[(end + 1)..].TrimEnd());
+    }
+
+    private static string NoChange(AgentSlotView slot, StatesView states) => slot switch
+    {
+        { Kind: AgentSlotKind.Governed } => "No state change: a governed step runs no node and keeps the state.",
+        _ when states.Output is null => NotCommitted(slot, "state change"),
+        _ => "No state change.",
+    };
+
+    private static string NotCommitted(AgentSlotView slot, string what) => slot.Status switch
+    {
+        AgentSlotStatus.Committed => $"No {what}: this step committed no state.",
+        AgentSlotStatus.Failed => $"No {what}: this execution failed before it committed.",
+        AgentSlotStatus.Cancelled => $"No {what}: this execution was cancelled before it committed.",
+        _ => $"No {what} yet: this execution has not committed.",
+    };
+}

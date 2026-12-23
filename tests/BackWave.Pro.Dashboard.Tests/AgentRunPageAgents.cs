@@ -1,0 +1,169 @@
+using System.Collections.Concurrent;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using BackWave.Pro.Agents;
+
+namespace BackWave.Pro.Dashboard.Tests;
+
+public sealed record PageState(string Subject, string? Branch, IReadOnlyList<string> Found, string? Note);
+
+[Agent("page-fan")]
+public sealed partial class PageFanAgent
+{
+    public const string FirstFailure = "the right source did not answer in time";
+
+    [AgentNode(Start = true)]
+    public NodeResult<PageState> Plan(PageState state)
+        => FanOut(Next.Merge(state), ("left", Next.Look(state with { Branch = "left" })), ("right", Next.Look(state with { Branch = "right" })));
+
+    [AgentNode]
+    public NodeResult<PageState> Look(PageState state, AgentContext context)
+    {
+        if (state.Branch == "right" && context.Attempt == 1)
+        {
+            throw new TimeoutException(FirstFailure);
+        }
+        return Complete(state with { Found = [$"{state.Branch} found {state.Subject}"] });
+    }
+
+    [AgentNode]
+    public NodeResult<PageState> Merge(PageState state, AgentContext context)
+        => Complete(state with
+        {
+            Found = [.. context.Branches<PageState>()!.Values.OfType<BranchOutcome<PageState>.Completed>().SelectMany(b => b.State.Found)],
+        });
+}
+
+[AgentSignal("go")]
+public sealed partial record Go(string By);
+
+[Agent("page-wait")]
+public sealed partial class PageWaitAgent
+{
+    [AgentNode(Start = true)]
+    public NodeResult<PageState> Ask(PageState state, AgentContext context)
+        => context.Signal<Go>() is { } go ? Complete(state with { Note = $"{go.By} said go" }) : Suspend.For<Go>(state, TimeSpan.FromDays(1));
+}
+
+[Effect("page.refund", Requires = ["page.refund"])]
+public sealed partial record PageRefund(string OrderId, decimal Amount) : IEffect<PageReceipt>;
+
+public sealed record PageReceipt(string RefundId);
+
+[Agent("page-refund", Requires = ["page.refund"])]
+public sealed partial class PageRefundAgent
+{
+    public const string Unit = "usd-cents";
+    public const long Budget = 50_000;
+
+    [AgentNode(Start = true)]
+    public NodeResult<PageState> Propose(PageState state) => Effect(state, new PageRefund("ORD-480", 480m), then: Next.Record);
+
+    [AgentNode]
+    public NodeResult<PageState> Record(PageState state, AgentContext context)
+        => Complete(state with { Note = context.Outcome<PageReceipt>() is EffectOutcome<PageReceipt>.Succeeded ? "refunded" : "not refunded" });
+}
+
+public sealed class PageRefundHandler : IEffectHandler<PageRefund, PageReceipt>
+{
+    public ValueTask<PageReceipt> DispatchAsync(PageRefund effect, EffectContext context, CancellationToken cancellationToken)
+        => ValueTask.FromResult(new PageReceipt("rf_0001"));
+}
+
+[Agent("page-fail")]
+public sealed partial class PageFailAgent
+{
+    public const string Reason = "the order was not found";
+
+    [AgentNode(Start = true)]
+    public NodeResult<PageState> Check(PageState state) => Fail(Reason);
+}
+
+[Agent("page-join-fail")]
+public sealed partial class PageJoinFailAgent
+{
+    public const string Reason = "a branch found nothing";
+
+    [AgentNode(Start = true)]
+    public NodeResult<PageState> Split(PageState state)
+        => FanOut(Next.Gather(state), ("good", Next.Find(state with { Branch = "good" })), ("dead", Next.Find(state with { Branch = "dead" })));
+
+    [AgentNode]
+    public NodeResult<PageState> Find(PageState state)
+        => state.Branch == "dead" ? throw new InvalidOperationException("the source is down") : Complete(state);
+
+    [AgentNode]
+    public NodeResult<PageState> Gather(PageState state, AgentContext context)
+        => context.Branches<PageState>()!.Values.Any(b => b is BranchOutcome<PageState>.Failed) ? Fail(Reason) : Complete(state);
+}
+
+[Agent("page-branch-fail")]
+public sealed partial class PageBranchFailAgent
+{
+    [AgentNode(Start = true)]
+    public NodeResult<PageState> Split(PageState state)
+        => FanOut(Next.Gather(state), ("good", Next.Find(state with { Branch = "good" })), ("dead", Next.Find(state with { Branch = "dead" })));
+
+    [AgentNode]
+    public NodeResult<PageState> Find(PageState state) => state.Branch == "dead" ? Fail("the source found nothing") : Complete(state);
+
+    [AgentNode]
+    public NodeResult<PageState> Gather(PageState state) => Next.Ship(state);
+
+    [AgentNode]
+    public NodeResult<PageState> Ship(PageState state) => throw new InvalidOperationException("the carrier is down");
+}
+
+[Agent("page-limit")]
+public sealed partial class PageLimitAgent
+{
+    public const int MaxNodeExecutions = 4;
+
+    private static readonly ConcurrentDictionary<Guid, bool> Failed = new();
+
+    [AgentNode(Start = true)]
+    public NodeResult<PageState> Flaky(PageState state, AgentContext context)
+        => Failed.TryAdd(context.RunId, true) ? throw new InvalidOperationException("the first try fails") : Next.Spin(state);
+
+    [AgentNode]
+    public NodeResult<PageState> Spin(PageState state) => Next.Spin(state);
+}
+
+[Agent("page-parent")]
+public sealed partial class PageParentAgent
+{
+    [AgentNode(Start = true)]
+    public NodeResult<PageState> Spawn(PageState state)
+        => StartChild<PageWaitAgent, PageState>(state, state, then: Next.Done, ScopeAttributes.From([new("region", "eu")]));
+
+    [AgentNode]
+    public NodeResult<PageState> Done(PageState state) => Complete(state);
+}
+
+[Agent("page-roll")]
+public sealed partial class PageRollAgent
+{
+    public const int NodesPerSegment = 2;
+
+    [AgentNode(Start = true)]
+    public NodeResult<PageState> Tick(PageState state)
+        => state.Found.Count == 4 ? Complete(state) : Next.Tick(state with { Found = [.. state.Found, $"tick {state.Found.Count + 1}"] });
+}
+
+[Agent("page-slow")]
+public sealed partial class PageSlowAgent
+{
+    [AgentNode(Start = true)]
+    public async Task<NodeResult<PageState>> Work(PageState state, AgentContext context)
+    {
+        await Task.Delay(Timeout.Infinite, context.CancellationToken);
+        return Complete(state);
+    }
+}
+
+[JsonSourceGenerationOptions(JsonSerializerDefaults.Web)]
+[JsonSerializable(typeof(PageState))]
+[JsonSerializable(typeof(Go))]
+[JsonSerializable(typeof(PageRefund))]
+[JsonSerializable(typeof(PageReceipt))]
+internal sealed partial class PageJson : JsonSerializerContext;

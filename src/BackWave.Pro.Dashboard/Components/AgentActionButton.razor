@@ -1,0 +1,100 @@
+@namespace BackWave.Pro.Dashboard
+@if (Page.LockOf(Action) is { } locked)
+{
+    <button type="button" class="@AgentRunMarkup.ButtonClass(Action.Tone) ag-act ag-act--denied" aria-disabled="true" title="@locked" popovertarget="@(Action.Id)-why" style="anchor-name:--@(Action.Id)">@AgentRunMarkup.Lock@Action.Label<span class="ag-sr"> (locked: @locked)</span></button>
+    <div id="@(Action.Id)-why" popover class="ag-act__why" style="position-anchor:--@(Action.Id)">@locked</div>
+}
+else
+{
+    var dialog = Action.Dialog;
+    var first = dialog.Scopes.Count > 0 ? "scope" : dialog.Budgets.Count > 0 ? "budget" : dialog.AsksReason ? "reason" : "close";
+    <button type="button" class="@AgentRunMarkup.ButtonClass(Action.Tone) ag-act" popovertarget="@Action.Id">@Action.Label</button>
+    <div id="@Action.Id" popover class="ag-dialog" role="dialog" aria-labelledby="@(Action.Id)-title">
+        <h3 id="@(Action.Id)-title">@dialog.Title</h3>
+        <form method="post" action="@dialog.Url">
+            <input type="hidden" name="@Page.AntiforgeryField" value="@Page.AntiforgeryToken" />
+            @if (Page.Query.Tab != AgentRunTab.Execution)
+            {
+                <input type="hidden" name="tab" value="@(Page.Query.Tab == AgentRunTab.State ? "state" : "controls")" />
+            }
+            @if (Page.Query.Sel is { } sel)
+            {
+                <input type="hidden" name="sel" value="@sel.ToString("D")" />
+            }
+            @foreach (var (name, value) in dialog.Hidden)
+            {
+                <input type="hidden" name="@name" value="@value" />
+            }
+            <p class="ag-muted">
+                @if (dialog.Answer is { } answer)
+                {
+                    @($"You {answer.Verb} action ")<code title="@answer.ActionHash" aria-hidden="true">@AgentRunText.ShortHash(answer.ActionHash)</code><span class="ag-sr">@answer.ActionHash</span>@(" as ")<span class="mono ag-nobr">@answer.Actor</span>@(". ")
+                }
+                @dialog.Blurb
+            </p>
+            @if (dialog.Scopes.Count > 0)
+            {
+                <div class="bw-field">
+                    <label for="@(Action.Id)-scope">Scope</label>
+                    <div class="bw-select">
+                        <select id="@(Action.Id)-scope" name="scope" autofocus="@(first == "scope")">
+                            @foreach (var scope in dialog.Scopes)
+                            {
+                                <option value="@scope.Token" data-req="@scope.Code">@scope.Label</option>
+                            }
+                        </select>
+                        @Chevron
+                    </div>
+                </div>
+            }
+            @if (dialog.Budgets.Count > 0)
+            {
+                <div class="bw-field">
+                    <label for="@(Action.Id)-budget">Budget</label>
+                    <div class="bw-select">
+                        <select id="@(Action.Id)-budget" name="budget" autofocus="@(first == "budget")">
+                            @foreach (var budget in dialog.Budgets)
+                            {
+                                <option value="@budget.Token">@budget.Label</option>
+                            }
+                        </select>
+                        @Chevron
+                    </div>
+                </div>
+                <div class="bw-field">
+                    <label for="@(Action.Id)-limit">New limit</label>
+                    <input id="@(Action.Id)-limit" class="bw-input" type="number" name="limit" min="0" step="1" inputmode="numeric" required />
+                </div>
+            }
+            @if (dialog.AsksReason)
+            {
+                <div class="bw-field">
+                    <label for="@(Action.Id)-reason">Reason <span class="ag-muted">(recorded in the audit)</span></label>
+                    <textarea id="@(Action.Id)-reason" class="bw-input" name="reason" rows="2" placeholder="why" required="@dialog.ReasonRequired" autofocus="@(first == "reason")"></textarea>
+                </div>
+            }
+            @if (dialog is { Preview: { } preview, Scopes: [var shown, ..] })
+            {
+                <pre class="ag-code ag-small"><output for="@(Action.Id)-scope @(Action.Id)-reason" aria-live="off">new AgentControlRequest { Verb = ControlVerb.@preview.Verb, Scope = <span data-ag-req="scope">@shown.Code</span>, Actor = "@preview.Actor", Reason = <span data-ag-req="reason">…</span> }</output></pre>
+            }
+            <div class="ag-btnrow ag-end">
+                <button type="button" class="bw-btn bw-btn--sm" popovertarget="@Action.Id" popovertargetaction="hide" autofocus="@(first == "close")">Close</button>
+                <button type="submit" class="@AgentRunMarkup.ButtonClass(dialog.Tone)">@dialog.Submit</button>
+            </div>
+        </form>
+    </div>
+}
+
+@code {
+    /// <summary>The run page model the button belongs to: its antiforgery token and its page-wide lock. Not consumer API.</summary>
+    [Parameter, EditorRequired] public object Model { get; set; } = null!;
+
+    /// <summary>The button and its dialog. Not consumer API.</summary>
+    [Parameter, EditorRequired] public object Button { get; set; } = null!;
+
+    private AgentRunPageModel.Shown Page => (AgentRunPageModel.Shown)Model;
+
+    private ActionButton Action => (ActionButton)Button;
+
+    private static readonly RenderFragment Chevron = @<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 9.00005C18 9.00005 13.5811 15 12 15C10.4188 15 6 9 6 9"/></svg>;
+}
