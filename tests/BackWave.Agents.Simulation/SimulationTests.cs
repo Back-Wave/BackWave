@@ -1,3 +1,4 @@
+using BackWave.Agents.Simulation.Agents;
 using BackWave.Agents.Simulation.Harness;
 using BackWave.Agents.Simulation.Plan;
 using BackWave.Pro.Agents;
@@ -26,6 +27,27 @@ public sealed class SimulationTests
     }
 
     [Fact]
+    public async Task TheLoopGraphRun_NeverRunsPastItsCap_AndCompletesAfterOneOrEveryPass_AcrossTheBattery()
+    {
+        var passes = new HashSet<int>();
+        foreach (var seed in Battery.Seeds.Take(32))
+        {
+            var scenario = AgentScenario.Generate(seed);
+            var loop = scenario.Runs.Index().Single(r => r.Item.Agent == SimAgentKind.LoopGraph).Index;
+            var run = (await AgentSimulation.GenerateAsync(scenario)).Runs[loop]!;
+            var thinks = run.History.Count(h => h.Node == "think");
+            Assert.InRange(thinks, 0, LoopGraphAgent.Passes);
+            if (run.Status == AgentRunStatus.Completed)
+            {
+                Assert.Equal("report", run.History[^1].Node);
+                passes.Add(thinks);
+            }
+        }
+
+        Assert.Superset(new HashSet<int> { 1, LoopGraphAgent.Passes }, passes);
+    }
+
+    [Fact]
     public async Task APlanWithNoFaults_RunsEveryRunToItsEnd()
     {
         var scenario = AgentScenario.Generate(1);
@@ -47,7 +69,7 @@ public sealed class SimulationTests
     /// <summary>
     /// In each seed a node halts again while it resumes, with a release still to run: a pause keeps the release for
     /// the next resume, and a kill drops it. Seeds 78 and 96 pause and kill, and 2462 and 2776 do the same in seeds
-    /// whose runs roll over.
+    /// whose runs roll over, each without the loop graph run.
     /// </summary>
     [Theory]
     [InlineData(78UL)]
@@ -56,10 +78,11 @@ public sealed class SimulationTests
     [InlineData(2776UL)]
     public async Task ANodeThatHaltsAgainWhileItResumes_CompletesNoCallOfAHandlerUntilItIsAlive(ulong seed)
     {
-        var result = await AgentSimulation.GenerateAsync(AgentScenario.Generate(seed), keepTrace: true);
+        var result = await AgentSimulation.GenerateAsync(AgentScenario.GenerateWithoutTheLoopGraph(seed), keepTrace: true);
 
         Assert.True(result.Violation is null, result.ToString());
         var halted = new HashSet<string>();
+        var resumedAfterAHalt = false;
         foreach (var words in result.Trace!.Select(line => line.Split(' ')[2..]))
         {
             switch (words)
@@ -68,13 +91,15 @@ public sealed class SimulationTests
                     halted.Add(node);
                     break;
                 case [var node, "resumes"]:
-                    halted.Remove(node);
+                    resumedAfterAHalt |= halted.Remove(node);
                     break;
                 case [.., "call", _, "done"]:
                     Assert.DoesNotContain(words[Array.IndexOf(words, "on") + 1], halted);
                     break;
             }
         }
+
+        Assert.True(resumedAfterAHalt, "no node halted and then resumed");
     }
 
     [Fact]

@@ -46,8 +46,19 @@ internal sealed record AgentScenario(ulong Seed, int Nodes, int PoolSize, TimeSp
                 new RunStart(SimAgentKind.CollectWithDeadline, 2),
                 new RunStart(SimAgentKind.CollectWithoutDeadline, 2),
                 new RunStart(SimAgentKind.Graph, 1),
+                new RunStart(SimAgentKind.LoopGraph, 1),
             ],
             DrawNodesPerSegment(seed));
+    }
+
+    /// <summary>
+    /// The scenario <paramref name="seed"/> generated before the loop graph run joined each scenario. That run shifts
+    /// the interleaving of every seed, so a test that pins a race found before it replays this scenario.
+    /// </summary>
+    public static AgentScenario GenerateWithoutTheLoopGraph(ulong seed)
+    {
+        var scenario = Generate(seed);
+        return scenario with { Runs = [.. scenario.Runs.Where(start => start.Agent != SimAgentKind.LoopGraph)] };
     }
 
     /// <summary>
@@ -83,6 +94,9 @@ internal enum SimAgentKind
 
     /// <summary>The agent graph: a step, a branch with an arm that ends the run, and a step under a second name.</summary>
     Graph,
+
+    /// <summary>The looping agent graph: a step and a branch, repeated until a condition holds or for at most three passes, with a wait between passes.</summary>
+    LoopGraph,
 
     /// <summary>Breaks the first determinism guard: its node awaits a task the harness does not own.</summary>
     ForeignAwait,

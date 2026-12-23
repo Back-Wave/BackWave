@@ -205,15 +205,14 @@ public sealed class InvariantTests
     }
 
     /// <summary>
-    /// Seed 3962: an attribute cancel's sweep marks r3's first segment after r3 rolled over, and the cancel is lifted,
-    /// so r3 goes on waiting in its second segment. A signal consumed there by a slot that then ended Cancelled never
-    /// reached a node, and the mark on the segment r3 left does not excuse it: red. The same slot is green when a
-    /// cancel marked its own segment.
+    /// Seed 3962, without the loop graph run: an attribute cancel's sweep marks r3's first segment after r3 rolled over,
+    /// and the cancel is lifted, so r3 goes on waiting in its second segment. A signal consumed there by a slot that then ended Cancelled never reached a node, and the mark
+    /// on the segment r3 left does not excuse it: red. The same slot is green when a cancel marked its own segment.
     /// </summary>
     [Fact]
     public async Task ASignalLostInASegmentNoMarkReached_IsRed_ThoughALiftedCancelMarkedTheSegmentTheRunLeft()
     {
-        var result = await AgentSimulation.GenerateAsync(AgentScenario.Generate(3962));
+        var result = await AgentSimulation.GenerateAsync(AgentScenario.GenerateWithoutTheLoopGraph(3962));
         var run = result.Final!.Runs[3];
         var waiting = run.Slots.Values.Single(slot => slot.Job.WorkflowId == run.Segments[^1] && !slot.Job.State.IsTerminal());
         var taken = run.Signals.First(s => s.ConsumedBy is not null) with { DedupeKey = "r3-k1", ConsumedBy = waiting.Job.JobId };
