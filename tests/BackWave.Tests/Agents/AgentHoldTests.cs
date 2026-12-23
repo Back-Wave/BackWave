@@ -992,9 +992,10 @@ public sealed class AgentHoldTests
     /// a hook around every signal expiry, so a test can fail it or open a later round of an approval just before it,
     /// a hook around every append, so a test can run a retry before a stale attempt appends, a hook around every run
     /// continuation, so a test can kill a roll-over on either side of its commit, a hook around every budget set,
-    /// so a test can commit a roll-over between the operator's read of the run and its set, a hook around every wait
-    /// decision, so a test can commit a control just after a claim, and a switch that fails every scan for the holds
-    /// of a control.
+    /// so a test can commit a roll-over between the operator's read of the run and its set, a hook around every
+    /// cancel mark, so a test can commit a roll-over between a sweep's read of the run's segments and its mark, a
+    /// hook around every wait decision, so a test can commit a control just after a claim, and a switch that fails
+    /// every scan for the holds of a control.
     /// </summary>
     internal sealed class HookedHoldStore(InMemoryJobStore inner)
         : DelegatingJobStore(inner), IJobStore, IStateBlobStore, IRunIndexStore, ISignalInboxStore, IAgentControlStore, IGovernanceAuditStore, IBudgetStore, IRunContinuationStore
@@ -1175,9 +1176,11 @@ public sealed class AgentHoldTests
             Guid controlId, Guid jobId, string actor, DateTimeOffset now, CancellationToken cancellationToken = default)
             => inner.WakeWhileActiveAsync(controlId, jobId, actor, now, cancellationToken);
 
-        public ValueTask<ControlCancelResult> MarkWorkflowCancelledWhileActiveAsync(
+        public Func<Func<Task<ControlCancelResult>>, Task<ControlCancelResult>> AroundMark { get; init; } = mark => mark();
+
+        public async ValueTask<ControlCancelResult> MarkWorkflowCancelledWhileActiveAsync(
             Guid controlId, Guid workflowId, DateTimeOffset now, CancellationToken cancellationToken = default)
-            => inner.MarkWorkflowCancelledWhileActiveAsync(controlId, workflowId, now, cancellationToken);
+            => await AroundMark(() => inner.MarkWorkflowCancelledWhileActiveAsync(controlId, workflowId, now, cancellationToken).AsTask());
 
         public ValueTask<ControlCancelResult> CancelJobWhileActiveAsync(
             Guid controlId, Guid jobId, string actor, DateTimeOffset now, CancellationToken cancellationToken = default)

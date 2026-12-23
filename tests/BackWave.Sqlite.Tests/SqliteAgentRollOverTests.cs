@@ -45,6 +45,45 @@ public sealed class SqliteAgentRollOverTests
         Assert.Equal((AgentRunStatus.Completed, 2, 2), (run.Status, run.Totals.NodeExecutions, run.Segments.Count));
     }
 
+    /// <summary>
+    /// A cancel's sweep reads the run's one segment, the run rolls over with no crash, and the sweep then marks the
+    /// segment the run left. The mark is per segment, so once the cancel is lifted the run goes on in its new segment
+    /// and completes.
+    /// </summary>
+    [Fact]
+    public async Task ACancelSweepThatMarksTheSegmentARollOverLeftAfterItReadTheSegments_ThenTheLift_LetsTheRunComplete()
+    {
+        await using var host = SqliteAgentHost.Start(nodesPerSegment: 1);
+        var runId = await host.Agents.StartAsync<SqliteCounterAgent, CountState>(new CountState(1, 2));
+        var (root, rootOutput) = await host.RunOneWithoutOutcomeAsync();
+        var cancel = await host.Operator.ApplyControlAsync(Control(ControlVerb.Cancel, AgentControlScope.Run(runId)));
+        var marks = new List<ControlCancelResult>();
+        var rollingOver = MarkHookedStore.Wrap(host.Store, async mark =>
+        {
+            if (marks.Count == 0)
+            {
+                Assert.Equal(OutcomeResult.Applied, await host.Store.ReportOutcomeAsync(
+                    root.JobId, "sqlite-agents-step", root.Attempt, new JobOutcome.Success(), host.Now, output: rootOutput));
+                await host.RunOneAsync();
+            }
+            var marked = await mark();
+            marks.Add(marked);
+            return marked;
+        });
+
+        var (sweep, sweepOutput) = await host.RunOneWithoutOutcomeAsync(rollingOver);
+        Assert.Equal("agent-control-sweep", sweep.WireName);
+        Assert.Equal(OutcomeResult.Applied, await host.Store.ReportOutcomeAsync(
+            sweep.JobId, "sqlite-agents-step", sweep.Attempt, new JobOutcome.Success(), host.Now, output: sweepOutput));
+        Assert.Equal([ControlCancelResult.Cancelled], marks);
+        Assert.Equal(ControlLiftResult.Lifted, await host.Operator.LiftControlAsync(cancel.ControlId, "bob"));
+        await host.AdvanceAsync(LeaseLapse);
+
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal((AgentRunStatus.Completed, 2, 2), (run.Status, run.Totals.NodeExecutions, run.Segments.Count));
+        Assert.All((await host.Store.GetWorkflowAsync(runId))!.Members, slot => Assert.Equal(JobState.Succeeded, slot.State));
+    }
+
     [Theory]
     [InlineData(ControlVerb.Cancel)]
     [InlineData(ControlVerb.Disable)]
