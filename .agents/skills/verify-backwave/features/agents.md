@@ -1,10 +1,10 @@
 # Agents
 
-The sample runs four BackWave Agents on the `agents` queue: `research`, `brief`, `order-follow-up`, and the graph agent `support-intake`. An operator starts a run, reads it, answers what it waits for, and applies and ends controls through the `/agents` HTTP endpoints. The run read shows the status, the wait, the history, the pending nodes, and the latest state. The slot read shows each step of one segment of the run: a node, a governed effect, or a pass-through, with its status and what it decided. Other reads show the state a slot received and committed, the budgets a run draws on, and an agent's definition. On the dashboard, the agent run page shows one run: its graph, its step list with one lane per fan-out branch, an inspector for one step, its state, and the controls that hold it, with forms to act on it. Each run segment is also a workflow named after the agent, and each slot is an `agent-slot` job on the `agents` queue.
+The sample runs five BackWave Agents on the `agents` queue: `research`, `brief`, `order-follow-up`, `shipment-watch`, and the graph agent `support-intake`. An operator starts a run, reads it, answers what it waits for, and applies and ends controls through the `/agents` HTTP endpoints. The run read shows the status, the wait, the history, the pending nodes, and the latest state. The slot read shows each step of one segment of the run: a node, a governed effect, or a pass-through, with its status and what it decided. Other reads show the state a slot received and committed, the budgets a run draws on, and an agent's definition. On the dashboard, the agent run page shows one run: its graph, its step list with one lane per fan-out branch, a timeline of when each step ran and where the run waited, an inspector for one step, its state, and the controls that hold it, with forms to act on it. Each run segment is also a workflow named after the agent, and each slot is an `agent-slot` job on the `agents` queue.
 
 ## Sub-features
 
-- `agents-start` starts a `research`, a `brief`, or an `order-follow-up` run, and refuses a start that a control blocks.
+- `agents-start` starts a `research`, a `brief`, an `order-follow-up`, or a `shipment-watch` run, and refuses a start that a control blocks.
 - `agents-run` reads a run: its status, wait, history, pending nodes, state, totals, segments, start and end times, and principal.
 - `agents-slots` lists the slots of one segment of a run, with each slot's kind, node or effect, status, attempts, and decision, one page at a time.
 - `agents-slot-states` reads the state a slot received and the state it committed.
@@ -14,11 +14,11 @@ The sample runs four BackWave Agents on the `agents` queue: `research`, `brief`,
 - `agents-controls` applies a control to a run, a tenant, or one execution, lists the active controls, explains what holds a run, and ends a control.
 - `agents-rerun` reruns every in-flight node of a run, or one node execution.
 - `agents-audit` reads the governance audit trail, oldest first. An effect decision that weighed an answer to an approval names its approver in `approver`.
-- `agents-run-page` shows one run on the dashboard: the header, the hold callout, the graph, the step list with fan-out lanes, the inspector, the State, Audit, and Controls tabs, and the action forms. It answers 404 when the host leaves the Agents dashboard options unset.
+- `agents-run-page` shows one run on the dashboard: the header, the hold callout, the graph, the step list with fan-out lanes, the inspector, the Timeline, State, Audit, and Controls tabs, and the action forms. It answers 404 when the host leaves the Agents dashboard options unset.
 
 ## How to get to it (user POV)
 
-- `POST /agents/research?objective=&tenant=&principal=`, `POST /agents/brief?subject=&tenant=&principal=`, and `POST /agents/order-follow-up?orderId=&amount=&tenant=&principal=` start a run.
+- `POST /agents/research?objective=&tenant=&principal=`, `POST /agents/brief?subject=&tenant=&principal=`, `POST /agents/order-follow-up?orderId=&amount=&tenant=&principal=`, and `POST /agents/shipment-watch?parcel=&checks=3&every=40&tenant=&principal=` start a run. `shipment-watch` checks a parcel `checks` times (1 to 100), `every` seconds apart, and rolls over into a new segment every 10 node executions.
 - `GET /agents/runs/{runId}` reads a run. `GET /agents/runs/{runId}/explain` explains what the active controls decide for it.
 - `GET /agents/runs/{runId}/slots?segment=&after=&limit=` lists the slots of a segment. `GET /agents/runs/{runId}/slots/{executionId}/states` reads one slot's states.
 - `GET /agents/runs/{runId}/budgets` reads a run's budgets. `GET /agents/definitions/{agent}` reads a definition.
@@ -27,7 +27,7 @@ The sample runs four BackWave Agents on the `agents` queue: `research`, `brief`,
 - `POST /agents/runs/{runId}/rerun` and `POST /agents/executions/{executionId}/rerun` rerun nodes.
 - `GET /agents/audit?runId=&after=&limit=` reads the audit trail.
 - Swagger at `/swagger` lists every route under the `Agents` tag.
-- On the dashboard, open `/backwave/agents/runs/<runId>` by URL. The sidebar has no Agents entry until the runs list ships. The page takes `?tab=execution|state|audit|controls`, `?after=<sequence>` (the Audit tab's page), `?sel=<executionId>` (the step the inspector shows), `?node=node:<node>` or `?node=gate:<effect>` (the graph node whose visits the step list shows), and `?itab=diff|in|out|attempts` (the inspector tab).
+- On the dashboard, open `/backwave/agents/runs/<runId>` by URL. The sidebar has no Agents entry until the runs list ships. The page takes `?tab=execution|timeline|state|audit|controls`, `?compress=0` (the Timeline tab draws idle gaps at their real length; compression is on by default), `?after=<sequence>` (the Audit tab's page), `?system=1` (show system slots), `?steps=all` (show every slot, not the last 200), `?sel=<executionId>` (the step the inspector shows), `?node=node:<node>` or `?node=gate:<effect>` (the graph node whose visits the step list shows), and `?itab=diff|in|out|attempts` (the inspector tab).
 - On the dashboard, choose `Workflows` in the sidebar: each run segment is a row named after the agent, with the run id as the workflow id. The Jobs list with the `agents` queue shows the `agent-slot` jobs.
 
 ## Driving it with bwv
@@ -66,6 +66,22 @@ Preconditions:
 - **Read who approved on the Audit tab.** Start `bwv api POST '/agents/order-follow-up?amount=480' agents-p6-refund`, read it until `wait.reason` is `Approval`, and approve it as `bob` with `POST /agents/runs/<runId>/approve?actionHash=<wait.approval.actionHash>&approver=bob`. Read it until it reads `Completed`. `bwv api GET '/agents/audit?runId=<runId>' agents-p6-audit` lists `RunStarted`, a `RequireApproval` decision, an `Allow` decision, and an `Outcome`. Only the `Allow` decision has `"approver": "bob"`, and every record's `actor` is `carol`, the run's principal. Open `/backwave/agents/runs/<runId>?tab=audit` and `bwv shot agents-p6-audit`. Pass: the `Allow` row reads `bob` in the `approver` column, with every `detail` disclosure closed. The `what` column reads `payments.refund allowed` and links `exec <8 hex digits>` to the governed step. A `detail` disclosure opens the decoded reason and trace as JSON, because the sample allows sensitive data.
 - **See the 303.** `app.log` has no request lines, so it does not show the redirect. After a form click, run `bwv browser eval "() => performance.getEntriesByType('navigation')[0].redirectCount"`. It prints `1`. The page URL ends with the `?notice=` code of the action, for example `?notice=approved`.
 - **Options unset.** Run `bwv cleanup`, then `BackWave__AgentsDashboard=false bwv launch`. Start a `brief` run and read it until it reads `Completed`. Pass: `curl -s -o /dev/null -w '%{http_code}' "$(bwv url /backwave/agents/runs/<runId>)"` prints `404`, where the same request printed `200` with the options set. `curl -s "$(bwv url /backwave/workflows/<runId>)"` answers `200` and has no `segment of agent run` link. The sidebar has no Agents entry in either launch.
+
+### Timeline tab (`agents-run-page`, `?tab=timeline`)
+
+Preconditions:
+
+- A new `bwv launch` (SQLite) printed `READY`, and `bwv doctor` passes.
+- `BackWave__AgentsDashboard` is unset.
+
+- **Start four runs.** Run `bwv api POST /agents/shipment-watch agents-p5-ship` (3 checks 40 s apart), `bwv api POST '/agents/shipment-watch?parcel=PCL-2002&checks=25&every=2' agents-p5-long`, `bwv api POST /agents/research agents-p5-research`, and `bwv api POST /agents/brief agents-p5-brief`. After about 50 s, send the research run its signal with `bwv api POST '/agents/runs/<research runId>/scope?approved=true&by=alice' agents-p5-signal`, so its signal wait lasts more than 30 s. Read each run until it reads `Completed`. The default watch takes about 80 s. The long watch reads 3 `segments`.
+- **Delay run.** Open `/backwave/agents/runs/<ship runId>?tab=timeline`, then `bwv browser screenshot <absolute path> --full-page`. Pass: the `Trace` card lists `Check`, `delayed 40 s`, `Check`, `delayed 40 s`, `Check`, `Notify` in that order. Each `delayed 40 s` row has a hatched amber bar that sits exactly on a dashed, compressed break, and the axis names the break `40 s`. The bars of the steps run left to right in row order. The inspector shows `Notify`. With `?compress=0` the page has no break, and the two waits take most of the track.
+- **While it waits.** Open the same URL while the run reads `Waiting` with `wait.reason` `Delay`. Pass: the last wait row reads `delayed until <clock> (in 1m)`, its bar ends at the right edge of the track with a dashed end, and the next live refresh (about 5 s) grows it to the new now. The inspector shows the queued `Check`, as on the Execution tab.
+- **Signal wait.** Open `/backwave/agents/runs/<research runId>?tab=timeline`. Pass: after `Search Suspend` a row reads `waited <n> s for signal approve-scope`, with a hatched bar on a break that the axis names `<n> s`.
+- **Fan-out and retries.** Open `/backwave/agents/runs/<brief runId>?tab=timeline`. Pass: two `fan-out` rows read `3 branches → join Evaluate`, each followed by three indented `Search` rows with the chips `eu-oj`, `news`, and `arxiv`. The first `arxiv` row reads `2 attempts` (its title still names `Complete`) and draws a red bar for attempt 1 and a green bar for attempt 2.
+- **Selection is shared.** On the brief timeline, take a new `snapshot`, then click the third `link "Search"` (the first `arxiv` lane). Pass: `bwv browser eval "() => [location.search, document.querySelector('.ag-id').title]"` shows `?tab=timeline&sel=<id>` and the same `<id>`, and the row has a blue left edge. Take a new `snapshot` and click `link "Execution"`. Pass: the URL is `?sel=<id>`, the inspector shows the same `<id>`, and the `arxiv` lane of the first fan-out is selected.
+- **Long run.** Open `/backwave/agents/runs/<long runId>?tab=timeline`. Pass: the rows of all 3 segments show, each segment after a divider `segment N of 3 · workflow <8 hex digits>`, the last with `· current`. The 2 s delays are not compressed, so the page has no break.
+- **Layout.** Shoot each run at 1440, 1200, and 768 px wide (`bwv browser resize <w> 1000`), in light and dark (see Gotchas). Pass: above 1250 px the inspector sits right of the trace, below it stacks under it. At 768 px the name, took, and track columns fit with no horizontal page scroll, and long sub text ends in an ellipsis.
 
 ## Gotchas
 
