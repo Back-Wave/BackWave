@@ -79,6 +79,7 @@ internal sealed class AgentTestHost
                 .Add<WidestParallelGraph>(o => Configure<WidestParallelGraph>(o.Json(ParallelTestJson.Default)))
                 .Add<NullJoinGraph>(o => Configure<NullJoinGraph>(o.Json(ParallelTestJson.Default)))
                 .Add<NullBranchGraph>(o => Configure<NullBranchGraph>(o.Json(ParallelTestJson.Default)))
+                .Add<FragmentParallelGraph>(o => Configure<FragmentParallelGraph>(o.Json(ParallelTestJson.Default)))
                 .Add<UseAndInclude.DeepResearchGraph>(o => Configure<UseAndInclude.DeepResearchGraph>(o.Json(AgentTestJson.Default)))
                 .Add<UseAndInclude.TriagedIntakeGraph>(o => Configure<UseAndInclude.TriagedIntakeGraph>(o.Json(GraphTestJson.Default)))
                 .Add<UseAndInclude.TwiceTriagedGraph>(o => Configure<UseAndInclude.TwiceTriagedGraph>(o.Json(GraphTestJson.Default)))

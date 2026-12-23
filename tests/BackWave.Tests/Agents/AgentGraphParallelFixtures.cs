@@ -118,6 +118,23 @@ public sealed class ResearchParallelGraph : IAgent<FindingsState>
         .Build();
 }
 
+/// <summary>The parallel block of <see cref="ResearchParallelGraph"/> in a fragment, used under a name.</summary>
+public sealed class FragmentParallelGraph : IAgent<FindingsState>
+{
+    public static readonly AgentFragment<FindingsState> Search = AgentFragment<FindingsState>.Create("search", f => f
+        .Parallel(parallel => parallel
+            .Branch<SearchWebNode>()
+            .Branch<SearchDocumentsNode>()
+            .Join<MergeFindingsNode>()));
+
+    public static AgentDefinition Definition { get; } = AgentGraph<FindingsState>
+        .Create("fragment-parallel")
+        .Then<PlanNode>()
+        .Use(Search, name: "first")
+        .Then<EvaluateNode>()
+        .Build();
+}
+
 [Agent("research-parallel-class")]
 public sealed partial class ResearchParallelClass(NodeLog log)
 {
