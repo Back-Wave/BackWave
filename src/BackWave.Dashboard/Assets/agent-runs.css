@@ -268,12 +268,12 @@ pre.ag-code.ag-small { font-size: 11px; max-height: 180px; }
   .ag-vc__side { position: static; max-height: none; }
 }
 
-a.ag-g-node, a.ag-g-gate, a.ag-st, a.ag-lane, a.bw-tab { text-decoration: none; }
+a.ag-g-node, a.ag-g-gate, a.ag-st, a.ag-lane, .ag-run a.bw-tab { text-decoration: none; }
 a.ag-g-node:focus-visible, a.ag-g-gate:focus-visible, a.ag-st:focus-visible, a.ag-lane:focus-visible { outline: 2.5px solid var(--wave-500); outline-offset: 2px; }
 .ag-tools { display: flex; gap: var(--space-4); align-items: center; flex-wrap: wrap; justify-content: flex-end; }
 .ag-tools .bw-switch { font-size: var(--text-xs); color: var(--text-body); text-decoration: none; }
-a.bw-switch:focus-visible { outline: none; }
-a.bw-switch:focus-visible .bw-switch__track { box-shadow: var(--focus-ring); }
+.ag-run a.bw-switch:focus-visible { outline: none; }
+.ag-run a.bw-switch:focus-visible .bw-switch__track { box-shadow: var(--focus-ring); }
 .ag-st-seg a { color: var(--text-link); }
 .ag-pager .bw-btn[aria-disabled="true"] { opacity: 0.4; pointer-events: none; }
 

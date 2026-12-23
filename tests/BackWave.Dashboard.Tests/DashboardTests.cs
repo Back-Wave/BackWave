@@ -360,7 +360,7 @@ public class DashboardTests
             var results = await LiveScriptHarness.RunAsync(await http.GetStringAsync("/backwave/failures"));
 
             Assert.Equal(
-                ["plain", "focusedLink", "field", "popover", "selection", "selectionCue", "kept", "prependedRow", "pauseBecameResume", "ambiguous"],
+                ["plain", "focusedLink", "field", "fieldCue", "popover", "popoverCue", "selection", "selectionCue", "kept", "prependedRow", "pauseBecameResume", "ambiguous"],
                 results.Where(r => r.Value.GetBoolean()).Select(r => r.Key));
         }
     }

@@ -380,15 +380,17 @@ public partial class DashboardLayout
                 return !!(selection && !selection.isCollapsed && selection.rangeCount > 0
                     && region.contains(selection.getRangeAt(0).commonAncestorContainer));
             }
-            function busy(region) {
+            function held(region) {
+                if (selecting(region)) return 'while text is selected';
                 try {
-                    if (region.querySelector(':popover-open, dialog[open]')) return true;
+                    if (region.querySelector(':popover-open, dialog[open]')) return 'while a dialog is open';
                 } catch (err) {
-                    if (region.querySelector('dialog[open]')) return true;
+                    if (region.querySelector('dialog[open]')) return 'while a dialog is open';
                 }
                 var el = document.activeElement;
-                return !!(el && region.contains(el) && el.matches(
-                    'textarea, select, input:not([type=hidden]):not([type=submit]):not([type=button]):not([type=checkbox]):not([type=radio])'));
+                return el && region.contains(el) && el.matches(
+                    'textarea, select, input:not([type=hidden]):not([type=submit]):not([type=button]):not([type=checkbox]):not([type=radio])')
+                    ? 'while you edit a field' : null;
             }
             function identity(el) {
                 if (el.id) return '#' + el.id;
@@ -427,9 +429,12 @@ public partial class DashboardLayout
             function swap() {
                 var region = document.getElementById('bw-live');
                 if (!region || pending === null) return;
-                var selected = selecting(region), cue = document.getElementById('bw-live-held');
-                if (cue) cue.hidden = !selected;
-                if (selected || busy(region)) return;
+                var why = held(region), cue = document.getElementById('bw-live-held');
+                if (cue) {
+                    cue.hidden = !why;
+                    if (why) cue.querySelector('[data-why]').textContent = 'Live updates paused ' + why;
+                }
+                if (why) return;
                 // Swapping the region's innerHTML momentarily shrinks the document, so a page
                 // scrolled past the new (smaller) height gets clamped to the top mid-swap. Only
                 // bites where the page is tall enough to scroll (narrow viewports). Capture the

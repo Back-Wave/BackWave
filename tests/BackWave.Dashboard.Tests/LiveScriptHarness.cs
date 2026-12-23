@@ -79,7 +79,8 @@ internal static partial class LiveScriptHarness
           region.children = children.map(s => element(s, doc));
           doc.body = {};
           doc.activeElement = doc.body;
-          const cue = { hidden: true };
+          const why = { textContent: '' };
+          const cue = { hidden: true, querySelector: s => s === '[data-why]' ? why : null, get why() { return why.textContent; } };
           doc.getElementById = id => id === 'bw-live' ? region : id === 'bw-live-held' ? cue : null;
           let stream = null;
           let selection = { isCollapsed: true, rangeCount: 0 };
@@ -116,20 +117,22 @@ internal static partial class LiveScriptHarness
           p = page([{ tag: 'input', field: true }]);
           p.doc.activeElement = p.region.children[0];
           p.push([{ tag: 'input', field: true }]);
-          const heldByField = p.region.swaps === 0;
+          const heldByField = p.region.swaps === 0, fieldCue = !p.cue.hidden && p.cue.why === 'Live updates paused while you edit a field';
           p.doc.activeElement = p.doc.body;
           p.fire('focusout');
           await tick();
           results.field = heldByField && p.region.swaps === 1;
+          results.fieldCue = fieldCue && p.cue.hidden;
 
           p = page([{ tag: 'div', popoverOpen: true }]);
           p.push([{ tag: 'div' }]);
           results.popover = p.region.swaps === 0;
+          results.popoverCue = !p.cue.hidden && p.cue.why === 'Live updates paused while a dialog is open';
 
           p = page([{ tag: 'pre' }]);
           p.select(p.region.children[0]);
           p.push([{ tag: 'pre' }]);
-          const heldBySelection = p.region.swaps === 0, cueWhileHeld = !p.cue.hidden;
+          const heldBySelection = p.region.swaps === 0, cueWhileHeld = !p.cue.hidden && p.cue.why === 'Live updates paused while text is selected';
           p.select(null);
           p.fire('selectionchange');
           await tick();
