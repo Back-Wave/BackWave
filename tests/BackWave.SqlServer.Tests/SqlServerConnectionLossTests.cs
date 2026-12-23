@@ -30,6 +30,7 @@ public sealed class SqlServerConnectionLossTests(Xunit.Abstractions.ITestOutputH
 {
     private const string Group = "connection-loss-workers";
     private static readonly TimeSpan PollInterval = TimeSpan.FromMilliseconds(200);
+    private const int ConnectTimeoutSeconds = 3;
     private static readonly DateTimeOffset T0 = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
 
     // Another session kills the claim's session while it sits between two statements with its transaction
@@ -81,7 +82,7 @@ public sealed class SqlServerConnectionLossTests(Xunit.Abstractions.ITestOutputH
         });
         var jobId = await EnqueueAsync(observer);
         await using var rival = await SqlServerTestDatabase.OpenAsync();
-        await using var holding = await HoldQueueConfigAsync(rival);
+        await using var holding = await BlockClaimsAsync(rival);
 
         using var host = BuildHost(store);
         var health = host.Services.GetRequiredService<BackWaveHealth>();
@@ -117,12 +118,12 @@ public sealed class SqlServerConnectionLossTests(Xunit.Abstractions.ITestOutputH
             {
                 DataSource = $"127.0.0.1,{forwarder.Port}",
                 ApplicationName = application,
-                ConnectTimeout = 3,
+                ConnectTimeout = ConnectTimeoutSeconds,
             }.ConnectionString,
         });
         var jobId = await EnqueueAsync(observer);
         await using var rival = await SqlServerTestDatabase.OpenAsync();
-        await using var holding = await HoldQueueConfigAsync(rival);
+        await using var holding = await BlockClaimsAsync(rival);
 
         using var host = BuildHost(store);
         var health = host.Services.GetRequiredService<BackWaveHealth>();
@@ -135,8 +136,7 @@ public sealed class SqlServerConnectionLossTests(Xunit.Abstractions.ITestOutputH
             output.WriteLine($"degraded by the drop: {cause}");
             await holding.RollbackAsync();
 
-            // Longer than the connect timeout, so at least one connect is refused while the port is closed.
-            foreach (var refused in await WatchNotHaltedAsync(health, TimeSpan.FromSeconds(5)))
+            foreach (var refused in await WatchNotHaltedAsync(health, TimeSpan.FromSeconds(ConnectTimeoutSeconds + 2)))
             {
                 output.WriteLine($"degraded while refused: {refused}");
             }
@@ -192,7 +192,7 @@ public sealed class SqlServerConnectionLossTests(Xunit.Abstractions.ITestOutputH
             ConnectionString = new SqlConnectionStringBuilder(SqlServerTestDatabase.ConnectionString) { CommandTimeout = 1 }.ConnectionString,
         });
         await using var rival = await SqlServerTestDatabase.OpenAsync();
-        await using var holding = await HoldQueueConfigAsync(rival);
+        await using var holding = await BlockClaimsAsync(rival);
 
         var timeout = await Assert.ThrowsAsync<SqlException>(async () =>
             await store.ClaimAsync(new ClaimRequest("w", ["default"], 1, TimeSpan.FromMinutes(1), T0)));
@@ -234,9 +234,7 @@ public sealed class SqlServerConnectionLossTests(Xunit.Abstractions.ITestOutputH
         return builder.Build();
     }
 
-    // An uncommitted queue_limits row for the default Queue. A claim reads that row under UPDLOCK, so its
-    // statement waits on the rival until the rival ends its transaction.
-    private static async Task<SqlTransaction> HoldQueueConfigAsync(SqlConnection rival)
+    internal static async Task<SqlTransaction> BlockClaimsAsync(SqlConnection rival)
     {
         var transaction = (SqlTransaction)await rival.BeginTransactionAsync();
         await using var insert = new SqlCommand(
@@ -245,10 +243,9 @@ public sealed class SqlServerConnectionLossTests(Xunit.Abstractions.ITestOutputH
         return transaction;
     }
 
-    private static string BlockedBy(SqlConnection rival) =>
+    internal static string BlockedBy(SqlConnection rival) =>
         $"session_id IN (SELECT session_id FROM sys.dm_exec_requests WHERE blocking_session_id = {rival.ServerProcessId})";
 
-    // Kills each session of the application that matches the condition, and returns how many it killed.
     private static async Task<int> KillAsync(string application, string condition)
     {
         await using var admin = await SqlServerTestDatabase.OpenAsync();
@@ -281,7 +278,6 @@ public sealed class SqlServerConnectionLossTests(Xunit.Abstractions.ITestOutputH
             "the claim to wait on the rival's lock", TimeSpan.FromSeconds(15), TimeSpan.FromMilliseconds(20));
     }
 
-    // A halt of one pump counts too, so the check reads the partly halted groups as well.
     private static void AssertNotHalted(BackWaveHealth health)
     {
         var halted = health.HaltedGroups.TryGetValue(Group, out var halt)
@@ -289,8 +285,6 @@ public sealed class SqlServerConnectionLossTests(Xunit.Abstractions.ITestOutputH
         Assert.False(halted, $"the connection loss fail-stopped the group: {halt?.ExceptionType}: {halt?.Message}");
     }
 
-    // Polls the condition and fails the moment the group halts, so a fail-stop reports its cause instead of a
-    // timeout.
     private static async Task WaitForAsync(
         Func<Task<bool>> condition, BackWaveHealth health, string description, TimeSpan timeout, TimeSpan interval)
     {
@@ -308,17 +302,14 @@ public sealed class SqlServerConnectionLossTests(Xunit.Abstractions.ITestOutputH
         Assert.Fail($"Timed out waiting for: {description}");
     }
 
-    // Samples the health state until the group is degraded. The next clean poll clears the mark, so the sample
-    // interval stays well under the poll interval.
     private static async Task<string> WaitForDegradedAsync(BackWaveHealth health, string description)
     {
         var cause = "";
         await WaitForAsync(() => Task.FromResult(health.DegradedGroups.TryGetValue(Group, out cause!)), health,
-            description, TimeSpan.FromSeconds(15), TimeSpan.FromMilliseconds(5));
+            description, TimeSpan.FromSeconds(15), PollInterval / 40);
         return cause;
     }
 
-    // Watches the group for the whole duration and returns each distinct degraded cause it saw.
     private static async Task<IReadOnlyCollection<string>> WatchNotHaltedAsync(BackWaveHealth health, TimeSpan duration)
     {
         var causes = new HashSet<string>(StringComparer.Ordinal);
@@ -340,22 +331,23 @@ public sealed class SqlServerConnectionLossTests(Xunit.Abstractions.ITestOutputH
         WaitForAsync(async () => (await observer.GetJobAsync(jobId))?.State == JobState.Succeeded, health,
             $"job {jobId} to reach Succeeded", timeout, TimeSpan.FromMilliseconds(20));
 
-    // The fault's shape as SqlClient raised it: each error's number and class, and the inner exception chain.
-    private static string Describe(SqlException fault)
+    internal static string Describe(SqlException fault)
     {
         var errors = string.Join("; ", fault.Errors.Cast<SqlError>().Select(e => $"{e.Number}/class {e.Class}/state {e.State}"));
         var inner = new List<string>();
         for (var current = fault.InnerException; current is not null; current = current.InnerException)
         {
-            inner.Add(current is System.Net.Sockets.SocketException socket
-                ? $"{current.GetType().Name}({socket.SocketErrorCode})"
-                : current.GetType().Name);
+            inner.Add(current switch
+            {
+                System.Net.Sockets.SocketException socket => $"{current.GetType().Name}({socket.SocketErrorCode})",
+                System.ComponentModel.Win32Exception win32 => $"{current.GetType().Name}({win32.NativeErrorCode})",
+                _ => current.GetType().Name,
+            });
         }
         return $"SqlException {fault.Number}/class {fault.Class} [{errors}] inner [{string.Join(" > ", inner)}]: {fault.Message}";
     }
 
-    // The real database endpoint, from the test DSN's host,port data source.
-    private static class Upstream
+    internal static class Upstream
     {
         private static readonly string DataSource =
             new SqlConnectionStringBuilder(SqlServerTestDatabase.ConnectionString).DataSource.Replace("tcp:", "", StringComparison.Ordinal);

@@ -4,11 +4,6 @@ using System.Net.Sockets;
 
 namespace BackWave.SqlServer.Tests;
 
-/// <summary>
-/// Accepts each client on a loopback port and pumps its bytes both ways to an upstream endpoint, so a test can
-/// cut the network between a store and its database. <see cref="Stop"/> drops every live connection and closes
-/// the port, so a new connect is refused. <see cref="Resume"/> opens the same port again.
-/// </summary>
 internal sealed class TcpForwarder : IAsyncDisposable
 {
     private readonly string _upstreamHost;
@@ -25,14 +20,23 @@ internal sealed class TcpForwarder : IAsyncDisposable
         Listen(0);
     }
 
-    /// <summary>The loopback port the forwarder listens on.</summary>
     public int Port { get; private set; }
 
     public static TcpForwarder Start(string upstreamHost, int upstreamPort) => new(upstreamHost, upstreamPort);
 
-    /// <summary>The network drops: every live connection closes, and connects are refused until <see cref="Resume"/>.</summary>
-    public async Task StopAsync()
+    public async Task StopAsync(bool reset = false)
     {
+        if (reset)
+        {
+            // A zero linger makes the close send a RST. This disposes the socket itself, before the pumps are
+            // cancelled, because TcpClient.Dispose shuts the socket down first and so sends a FIN ahead of the RST.
+            // On Linux a read that sees the FIN returns end of stream, not the reset.
+            foreach (var (client, _) in _connections.Values)
+            {
+                client.Client.LingerState = new LingerOption(true, 0);
+                client.Client.Dispose();
+            }
+        }
         _stopping.Cancel();
         _listener?.Stop();
         _listener = null;
@@ -46,7 +50,6 @@ internal sealed class TcpForwarder : IAsyncDisposable
         _stopping = new CancellationTokenSource();
     }
 
-    /// <summary>The database answers again on the same port.</summary>
     public void Resume() => Listen(Port);
 
     public async ValueTask DisposeAsync()
@@ -83,7 +86,6 @@ internal sealed class TcpForwarder : IAsyncDisposable
         }
     }
 
-    // Pumps both ways until either side closes, then closes both, so the other side sees the drop too.
     private async Task PumpAsync(TcpClient client, TcpClient upstream, TaskCompletionSource completed, CancellationToken stopping)
     {
         try
