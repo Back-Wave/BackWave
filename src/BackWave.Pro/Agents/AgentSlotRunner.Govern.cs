@@ -107,7 +107,7 @@ internal sealed partial class AgentSlotRunner
                 rerunRequested));
             decision = AgentGovernance.EffectDecision(
                 seed, slot.WorkflowId, context.JobId, context.Attempt, govern.ActionId, govern.Effect, actionHash, controls.Epoch, verdict,
-                store.Bounds.MaxGovernanceDetailBytes);
+                approval, store.Bounds);
             decidedAt = clock.GetUtcNow();
             var reserved = verdict.Decision == GovernanceDecision.Allow && spend is not null
                 ? await budgets.ReserveAsync(
@@ -128,7 +128,7 @@ internal sealed partial class AgentSlotRunner
                 verdict = BudgetRules.Refused(verdict, govern.Effect, denied);
                 decision = AgentGovernance.EffectDecision(
                     seed, slot.WorkflowId, context.JobId, context.Attempt, govern.ActionId, govern.Effect, actionHash, controls.Epoch, verdict,
-                    store.Bounds.MaxGovernanceDetailBytes);
+                    approval, store.Bounds);
                 reserved = null;
             }
             var written = reserved switch

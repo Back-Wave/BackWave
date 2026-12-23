@@ -133,7 +133,7 @@ public abstract partial class ConformanceSuite
             Capability = "payments.refund",
             Effect = "issue-refund",
             Resource = "order-42",
-            PolicyVersion = "p-9",
+            Approver = "bob",
             Decision = GovernanceDecision.RequireApproval,
             Outcome = "Succeeded",
             ReasonCode = "BoundExceeded",

@@ -8,8 +8,8 @@ namespace BackWave.Pro.Dashboard;
 // block, so the C# compiler (not the per-target-framework Razor parser) reads it.
 
 /// <summary>
-/// The BackWave Pro agent run page: the run's header, its callouts and budget meters, and its Execution, State, and
-/// Controls tabs. Not consumer API: the Pro dashboard renders it at <c>agents/runs/{runId}</c>.
+/// The BackWave Pro agent run page: the run's header, its callouts and budget meters, and its Execution, State, Audit,
+/// and Controls tabs. Not consumer API: the Pro dashboard renders it at <c>agents/runs/{runId}</c>.
 /// </summary>
 public partial class AgentRunDetail
 {
@@ -30,9 +30,14 @@ public partial class AgentRunDetail
         _ => $"Agent run {AgentRunText.Short(page.RunId)}",
     };
 
+    private static AgentRunTab[] Tabs(AgentRunPageModel.Shown view) => view.AuditShown
+        ? [AgentRunTab.Execution, AgentRunTab.State, AgentRunTab.Audit, AgentRunTab.Controls]
+        : [AgentRunTab.Execution, AgentRunTab.State, AgentRunTab.Controls];
+
     private static string Tab(AgentRunTab tab) => tab switch
     {
         AgentRunTab.State => "State",
+        AgentRunTab.Audit => "Audit",
         AgentRunTab.Controls => "Controls",
         _ => "Execution",
     };

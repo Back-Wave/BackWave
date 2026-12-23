@@ -13,6 +13,8 @@ internal enum AgentRunTab
 
     State,
 
+    Audit,
+
     Controls,
 }
 
@@ -32,8 +34,10 @@ internal sealed record AgentRunQuery(
 {
     public static AgentRunQuery Default { get; } = new(AgentRunTab.Execution, null, null, null, false, null, false);
 
+    public long After { get; init; }
+
     public static AgentRunQuery Parse(Func<string, string?> get) => new(
-        get("tab") switch { "state" => AgentRunTab.State, "controls" => AgentRunTab.Controls, _ => AgentRunTab.Execution },
+        get("tab") switch { "state" => AgentRunTab.State, "audit" => AgentRunTab.Audit, "controls" => AgentRunTab.Controls, _ => AgentRunTab.Execution },
         Guid.TryParse(get("sel"), out var sel) ? sel : null,
         GraphKey.Parse(get("node")),
         get("itab") switch
@@ -46,14 +50,17 @@ internal sealed record AgentRunQuery(
         },
         get("system") == "1",
         Guid.TryParse(get("segment"), out var segment) ? segment : null,
-        get("steps") == "all");
+        get("steps") == "all")
+    {
+        After = long.TryParse(get("after"), NumberStyles.None, CultureInfo.InvariantCulture, out var after) ? after : 0,
+    };
 
     public string Href(string basePath, Guid runId)
     {
         var query = new List<string>();
         if (Tab != AgentRunTab.Execution)
         {
-            query.Add("tab=" + (Tab == AgentRunTab.State ? "state" : "controls"));
+            query.Add("tab=" + Tab.ToString().ToLowerInvariant());
         }
         if (Sel is { } sel)
         {
@@ -78,6 +85,10 @@ internal sealed record AgentRunQuery(
         if (AllSteps)
         {
             query.Add("steps=all");
+        }
+        if (After > 0)
+        {
+            query.Add("after=" + After.ToString(CultureInfo.InvariantCulture));
         }
         return RunPath(basePath, runId) + (query.Count == 0 ? "" : "?" + string.Join("&", query));
     }
@@ -456,6 +467,10 @@ internal abstract record AgentRunPageModel(string BasePath, Guid RunId)
         public string? StateHidden { get; init; }
 
         public ControlsView? Controls { get; init; }
+
+        public bool AuditShown { get; init; }
+
+        public AuditView? Audit { get; init; }
 
         public string AntiforgeryField { get; init; } = "";
 

@@ -16,7 +16,7 @@ public sealed partial class SqliteJobStore : IGovernanceAuditStore
     private const string RecordColumns =
         "a.sequence, a.recorded_at, a.record_id, a.kind, a.run_id, a.segment_id, a.execution_id, a.attempt, a.action_id, "
         + "a.related_id, a.actor_kind, a.actor, a.subject, a.agent, a.definition_version, a.deployment, a.capability, a.effect, "
-        + "a.resource, a.policy_version, a.decision, a.outcome, a.reason_code, a.action_hash, a.approval_id, a.control_epoch, "
+        + "a.resource, a.approver, a.decision, a.outcome, a.reason_code, a.action_hash, a.approval_id, a.control_epoch, "
         + "a.detail, "
         + "(SELECT json_group_array(json_array(r.key, r.value)) FROM backwave_agent_audit_run_attributes r WHERE r.run_id = a.run_id)";
 
@@ -139,10 +139,10 @@ public sealed partial class SqliteJobStore : IGovernanceAuditStore
                 """
                 INSERT INTO backwave_agent_audit
                     (record_id, kind, recorded_at, run_id, segment_id, execution_id, attempt, action_id, related_id, actor_kind,
-                     actor, subject, agent, definition_version, deployment, capability, effect, resource, policy_version,
+                     actor, subject, agent, definition_version, deployment, capability, effect, resource, approver,
                      decision, outcome, reason_code, action_hash, approval_id, control_epoch, detail)
                 VALUES ($recordId, $kind, $now, $runId, $segmentId, $executionId, $attempt, $actionId, $relatedId, $actorKind,
-                        $actor, $subject, $agent, $definitionVersion, $deployment, $capability, $effect, $resource, $policyVersion,
+                        $actor, $subject, $agent, $definitionVersion, $deployment, $capability, $effect, $resource, $approver,
                         $decision, $outcome, $reasonCode, $actionHash, $approvalId, $controlEpoch, $detail)
                 ON CONFLICT (record_id) DO NOTHING
                 """,
@@ -165,7 +165,7 @@ public sealed partial class SqliteJobStore : IGovernanceAuditStore
             insert.Parameters.AddWithValue("$capability", (object?)record.Capability ?? DBNull.Value);
             insert.Parameters.AddWithValue("$effect", (object?)record.Effect ?? DBNull.Value);
             insert.Parameters.AddWithValue("$resource", (object?)record.Resource ?? DBNull.Value);
-            insert.Parameters.AddWithValue("$policyVersion", (object?)record.PolicyVersion ?? DBNull.Value);
+            insert.Parameters.AddWithValue("$approver", (object?)record.Approver ?? DBNull.Value);
             insert.Parameters.AddWithValue("$decision", (object?)(int?)record.Decision ?? DBNull.Value);
             insert.Parameters.AddWithValue("$outcome", (object?)record.Outcome ?? DBNull.Value);
             insert.Parameters.AddWithValue("$reasonCode", (object?)record.ReasonCode ?? DBNull.Value);
@@ -649,7 +649,7 @@ public sealed partial class SqliteJobStore : IGovernanceAuditStore
             Capability = Text(16),
             Effect = Text(17),
             Resource = Text(18),
-            PolicyVersion = Text(19),
+            Approver = Text(19),
             Decision = reader.IsDBNull(20) ? null : SqliteValueCodec.ToEnum<GovernanceDecision>(reader.GetInt64(20)),
             Outcome = Text(21),
             ReasonCode = Text(22),
@@ -695,7 +695,7 @@ public sealed partial class SqliteJobStore : IGovernanceAuditStore
                 nameof(record));
         }
         if (new[] { record.Actor, record.Subject, record.Agent, record.Deployment, record.Capability, record.Effect, record.Resource,
-                record.PolicyVersion, record.Outcome, record.ReasonCode, record.ActionHash }.FirstOrDefault(t => t?.Length > bounds.MaxGovernanceTextLength) is { } text)
+                record.Approver, record.Outcome, record.ReasonCode, record.ActionHash }.FirstOrDefault(t => t?.Length > bounds.MaxGovernanceTextLength) is { } text)
         {
             throw new ArgumentException(
                 $"Governance record {record.RecordId} has a text field of {text.Length} characters, more than the MaxGovernanceTextLength bound of {bounds.MaxGovernanceTextLength}.",

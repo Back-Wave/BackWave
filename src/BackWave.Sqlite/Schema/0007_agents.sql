@@ -154,7 +154,7 @@ CREATE TABLE IF NOT EXISTS backwave_agent_audit (
     capability         TEXT NULL,
     effect             TEXT NULL,
     resource           TEXT NULL,
-    policy_version     TEXT NULL,
+    approver           TEXT NULL,
     decision           INTEGER NULL,
     outcome            TEXT NULL,
     reason_code        TEXT NULL,

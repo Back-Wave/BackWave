@@ -17,7 +17,7 @@ public sealed class GovernanceAuditConformanceGateTests
     public enum Fault
     {
         None,
-        DropsThePolicyVersion,
+        DropsTheApprover,
         ReportsARepeatRecorded,
         IgnoresTheEpoch,
         IgnoresTheLeaseExpiry,
@@ -84,7 +84,7 @@ public sealed class GovernanceAuditConformanceGateTests
 
     public static TheoryData<Fault, string> PlantedFaults => new()
     {
-        { Fault.DropsThePolicyVersion, "round trip" },
+        { Fault.DropsTheApprover, "round trip" },
         { Fault.ReportsARepeatRecorded, "repeat" },
         { Fault.ReportsARepeatRecorded, "concurrent" },
         { Fault.IgnoresTheEpoch, "epoch" },
@@ -372,7 +372,7 @@ public sealed class GovernanceAuditConformanceGateTests
             page = [.. page.Select(r => _hiddenApprovals.TryGetValue(r.Record.RecordId, out var approval) ? r with { Record = r.Record with { ApprovalId = approval } } : r)];
             return fault switch
             {
-                Fault.DropsThePolicyVersion => [.. page.Select(r => r with { Record = r.Record with { PolicyVersion = null } })],
+                Fault.DropsTheApprover => [.. page.Select(r => r with { Record = r.Record with { Approver = null } })],
                 Fault.DropsTheApprovalId => [.. page.Select(r => r with { Record = r.Record with { ApprovalId = null } })],
                 Fault.SkipsTheFirstRowOfALaterPage when query.After > 0 => [.. page.Skip(1)],
                 _ => page,

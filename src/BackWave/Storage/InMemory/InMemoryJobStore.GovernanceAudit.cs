@@ -414,7 +414,7 @@ public sealed partial class InMemoryJobStore : IGovernanceAuditStore
                 nameof(record));
         }
         if (new[] { record.Actor, record.Subject, record.Agent, record.Deployment, record.Capability, record.Effect, record.Resource,
-                record.PolicyVersion, record.Outcome, record.ReasonCode, record.ActionHash }.FirstOrDefault(t => t?.Length > _bounds.MaxGovernanceTextLength) is { } text)
+                record.Approver, record.Outcome, record.ReasonCode, record.ActionHash }.FirstOrDefault(t => t?.Length > _bounds.MaxGovernanceTextLength) is { } text)
         {
             throw new ArgumentException(
                 $"Governance record {record.RecordId} has a text field of {text.Length} characters, more than the MaxGovernanceTextLength bound of {_bounds.MaxGovernanceTextLength}.",

@@ -128,7 +128,7 @@ public sealed record StoreBounds
     /// <summary>
     /// The longest text field of a governance record a store with <see cref="IGovernanceAuditStore"/> accepts, in
     /// characters: the actor, the subject, the agent, the deployment, the capability, the effect, the resource,
-    /// the policy version, the outcome, the reason code, and the action hash. An over-limit write is rejected,
+    /// the approver, the outcome, the reason code, and the action hash. An over-limit write is rejected,
     /// never truncated. Defaults to 256.
     /// </summary>
     public int MaxGovernanceTextLength { get; init; } = 256;

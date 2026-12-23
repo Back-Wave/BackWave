@@ -109,13 +109,13 @@ internal static class AgentGovernance
     /// <summary>
     /// The <see cref="GovernanceRecordKind.EffectDecision"/> record of attempt <paramref name="attempt"/> of the
     /// governed slot <paramref name="execution"/>, decided under control epoch <paramref name="epoch"/>. Its
-    /// detail holds the reason and the trace, cut to <paramref name="maxDetailBytes"/>. A held decision names
+    /// detail holds the reason and the trace, cut to the detail bound of <paramref name="bounds"/>. A held decision names
     /// the control that holds the run as its related id, and a RequireApproval that turned an answer away
     /// names that answer.
     /// </summary>
     public static GovernanceRecord EffectDecision(
         AgentSeed seed, Guid segment, Guid execution, int attempt, Guid action, string effect, string? actionHash, long epoch,
-        PolicyVerdict verdict, int maxDetailBytes) => new()
+        PolicyVerdict verdict, ApprovalEvidence approval, StoreBounds bounds) => new()
     {
         RecordId = GovernanceRecordIds.Derive(execution, GovernanceRecordKind.EffectDecision, attempt),
         Kind = GovernanceRecordKind.EffectDecision,
@@ -136,9 +136,10 @@ internal static class AgentGovernance
         Decision = verdict.Decision,
         ReasonCode = verdict.ReasonCode,
         ActionHash = actionHash,
+        Approver = Cut(Approvals.ApproverOf(approval, verdict), bounds.MaxGovernanceTextLength),
         ApprovalId = verdict.ApprovalId,
         ControlEpoch = epoch,
-        Detail = Detail(verdict, maxDetailBytes),
+        Detail = Detail(verdict, bounds.MaxGovernanceDetailBytes),
     };
 
     /// <summary>
@@ -158,7 +159,7 @@ internal static class AgentGovernance
         Attempt = attempt,
         RelatedId = signal.SignalId,
         ActorKind = GovernanceActorKind.Application,
-        Actor = signal.Sender is { } sender && sender.Length > bounds.MaxGovernanceTextLength ? sender[..bounds.MaxGovernanceTextLength] : signal.Sender,
+        Actor = Cut(signal.Sender, bounds.MaxGovernanceTextLength),
         Subject = seed.Subject,
         Agent = seed.Agent,
         DefinitionVersion = seed.Version,
@@ -268,6 +269,7 @@ internal static class AgentGovernance
         RelatedId = decision.RecordId,
         Decision = null,
         ReasonCode = reasonCode,
+        Approver = null,
         ControlEpoch = null,
         Detail = detail,
         RunAttributes = [],
@@ -296,6 +298,7 @@ internal static class AgentGovernance
         ActorKind = actor,
         Decision = null,
         ReasonCode = null,
+        Approver = null,
         ControlEpoch = null,
         Outcome = outcome,
         Detail = null,
@@ -442,4 +445,6 @@ internal static class AgentGovernance
         while (purged > 0);
         return total;
     }
+
+    private static string? Cut(string? text, int max) => text is not null && text.Length > max ? text[..max] : text;
 }

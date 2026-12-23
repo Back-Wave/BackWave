@@ -1,4 +1,6 @@
+using System.Globalization;
 using System.Reflection;
+using System.Text.RegularExpressions;
 using BackWave.Oracle;
 using BackWave.Postgres;
 using BackWave.Sqlite;
@@ -12,7 +14,7 @@ namespace BackWave.SchemaGate.Tests;
 /// an N-1 binary during a rolling deploy. No database, no Docker — pure resource reads + string
 /// classification, so it runs on every PR.
 /// </summary>
-public sealed class SchemaGateTests
+public sealed partial class SchemaGateTests
 {
     // Each adapter's assembly, reached through a type it ships, so the gate reads the SAME embedded
     // scripts the migrator runs. SQLite is here too: its consolidated v1 script plus its incremental
@@ -46,6 +48,38 @@ public sealed class SchemaGateTests
             $"Non-additive DDL breaks the ADR 0038 N-1 mixed-fleet contract. Land the destructive change in a " +
             $"LATER release; keep this one additive-first. Findings:{Environment.NewLine}{string.Join(Environment.NewLine, findings)}");
     }
+
+    // Two branches can each add a script for the same next version under different names, and git merges both
+    // without a conflict. A database already stamped with that version then never runs the second script. Each
+    // script's number must be its place in the run order, each later script must stamp that number, and the count
+    // must be the version the migrator requires.
+    [Theory]
+    [MemberData(nameof(Adapters))]
+    public void EachScriptNumber_IsItsVersion_AndStampsIt_AndTheLastIsTheExpectedVersion(string adapter, Assembly adapterAssembly)
+    {
+        var scripts = SchemaScripts.Load(adapterAssembly);
+
+        Assert.Equal(
+            scripts.Select(script => script.Version),
+            scripts.Select(script => int.Parse(ScriptNumber().Match(script.ResourceName).Groups[1].Value, CultureInfo.InvariantCulture)));
+        Assert.All(scripts.Skip(1), script => Assert.Equal(
+            script.Version, int.Parse(StampedVersion().Match(script.Sql).Groups[1].Value, CultureInfo.InvariantCulture)));
+        Assert.Equal(ExpectedVersion(adapter), scripts.Count);
+    }
+
+    private static int ExpectedVersion(string adapter) => adapter switch
+    {
+        "Postgres" => PostgresMigrator.ExpectedSchemaVersion,
+        "SqlServer" => SqlServerMigrator.ExpectedSchemaVersion,
+        "Sqlite" => SqliteMigrator.ExpectedSchemaVersion,
+        _ => OracleMigrator.ExpectedSchemaVersion,
+    };
+
+    [GeneratedRegex(@"\.(\d{4})_[^.]+\.sql$")]
+    private static partial Regex ScriptNumber();
+
+    [GeneratedRegex(@"SET version = (\d+)", RegexOptions.IgnoreCase)]
+    private static partial Regex StampedVersion();
 
     [Fact]
     public void Sqlite_ShipsOneIncrementalStepPerVersion_InVersionOrder()

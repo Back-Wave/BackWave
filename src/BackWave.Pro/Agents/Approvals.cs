@@ -21,8 +21,11 @@ internal abstract record ApprovalEvidence
     /// </summary>
     public sealed record Approved(Guid ApprovalId, string ActionHash, string Approver, bool ApproverChecked) : ApprovalEvidence;
 
-    /// <summary>A rejection of action hash <paramref name="ActionHash"/> by <paramref name="Approver"/>, for <paramref name="Reason"/>.</summary>
-    public sealed record Rejected(Guid ApprovalId, string ActionHash, string Approver, string Reason) : ApprovalEvidence;
+    /// <summary>
+    /// A rejection of action hash <paramref name="ActionHash"/> by <paramref name="Approver"/>, for <paramref name="Reason"/>.
+    /// The approver is null for an answer that does not parse and has no sender.
+    /// </summary>
+    public sealed record Rejected(Guid ApprovalId, string ActionHash, string? Approver, string Reason) : ApprovalEvidence;
 
     /// <summary>The deadline passed with no answer.</summary>
     public sealed record Expired : ApprovalEvidence;
@@ -66,6 +69,23 @@ internal static class Approvals
     /// </summary>
     public static string DedupeKey(string actionHash, string approver)
         => $"{WaitKey(actionHash)}:{Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(approver)), 0, 16).ToLowerInvariant()}";
+
+    /// <summary>
+    /// Who answered, when <paramref name="verdict"/> turns on the answer that <paramref name="evidence"/> holds: an allow
+    /// with the approval, a rejection, an answer to another action, or an approval a check turned away. Null when
+    /// another check decided, or no answer came.
+    /// </summary>
+    public static string? ApproverOf(ApprovalEvidence evidence, PolicyVerdict verdict)
+    {
+        var decided = verdict.ApprovalId is not null || verdict.TurnedAway is not null
+            || verdict.ReasonCode is "approval-rejected" or "approval-mismatch";
+        return (decided, evidence) switch
+        {
+            (true, ApprovalEvidence.Approved approved) => approved.Approver,
+            (true, ApprovalEvidence.Rejected rejected) => rejected.Approver,
+            _ => null,
+        };
+    }
 
     /// <summary>True when <paramref name="text"/> has the form of an action hash: 64 lower-case hex characters.</summary>
     public static bool IsActionHash(string? text) => text is { Length: 64 } && text.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f');
@@ -147,7 +167,7 @@ internal static class Approvals
         {
             { Approved: true } => new ApprovalEvidence.Approved(signal.SignalId, actionHash, answer.Approver, answer.ApproverChecked),
             { } rejected => new ApprovalEvidence.Rejected(signal.SignalId, actionHash, rejected.Approver, rejected.Reason ?? "no reason given"),
-            null => new ApprovalEvidence.Rejected(signal.SignalId, actionHash, signal.Sender ?? "", "the answer does not parse"),
+            null => new ApprovalEvidence.Rejected(signal.SignalId, actionHash, signal.Sender, "the answer does not parse"),
         };
     }
 

@@ -11,7 +11,7 @@ public sealed partial class PostgresJobStore : IGovernanceAuditStore
     private const string RecordColumns =
         "a.sequence, a.recorded_at, a.record_id, a.kind, a.run_id, a.segment_id, a.execution_id, a.attempt, a.action_id, "
         + "a.related_id, a.actor_kind, a.actor, a.subject, a.agent, a.definition_version, a.deployment, a.capability, a.effect, "
-        + "a.resource, a.policy_version, a.decision, a.outcome, a.reason_code, a.action_hash, a.approval_id, a.control_epoch, "
+        + "a.resource, a.approver, a.decision, a.outcome, a.reason_code, a.action_hash, a.approval_id, a.control_epoch, "
         + "a.detail, "
         + "(SELECT array_agg(r.key ORDER BY r.key, r.value) FROM backwave.agent_audit_run_attributes r WHERE r.run_id = a.run_id), "
         + "(SELECT array_agg(r.value ORDER BY r.key, r.value) FROM backwave.agent_audit_run_attributes r WHERE r.run_id = a.run_id)";
@@ -194,21 +194,21 @@ public sealed partial class PostgresJobStore : IGovernanceAuditStore
         inserted AS (
             INSERT INTO backwave.agent_audit
                 (record_id, kind, recorded_at, run_id, segment_id, execution_id, attempt, action_id, related_id, actor_kind,
-                 actor, subject, agent, definition_version, deployment, capability, effect, resource, policy_version,
+                 actor, subject, agent, definition_version, deployment, capability, effect, resource, approver,
                  decision, outcome, reason_code, action_hash, approval_id, control_epoch, detail)
             SELECT r.record_id, r.kind, @now, r.run_id, r.segment_id, r.execution_id, r.attempt, r.action_id, r.related_id,
                    r.actor_kind, r.actor, r.subject, r.agent, r.definition_version, r.deployment, r.capability, r.effect,
-                   r.resource, r.policy_version, r.decision, r.outcome, r.reason_code, r.action_hash, r.approval_id,
+                   r.resource, r.approver, r.decision, r.outcome, r.reason_code, r.action_hash, r.approval_id,
                    r.control_epoch, r.detail
             FROM unnest(
                 @recordIds::uuid[], @kinds::int[], @runIds::uuid[], @segmentIds::uuid[], @executionIds::uuid[],
                 @attempts::int[], @actionIds::uuid[], @relatedIds::uuid[], @actorKinds::int[], @actors::text[],
                 @subjects::text[], @agents::text[], @definitionVersions::int[], @deployments::text[], @capabilities::text[],
-                @effects::text[], @resources::text[], @policyVersions::text[], @decisions::int[], @outcomes::text[],
+                @effects::text[], @resources::text[], @approvers::text[], @decisions::int[], @outcomes::text[],
                 @reasonCodes::text[], @actionHashes::text[], @approvalIds::uuid[], @controlEpochs::bigint[], @details::bytea[])
                 WITH ORDINALITY AS r(
                     record_id, kind, run_id, segment_id, execution_id, attempt, action_id, related_id, actor_kind, actor,
-                    subject, agent, definition_version, deployment, capability, effect, resource, policy_version, decision,
+                    subject, agent, definition_version, deployment, capability, effect, resource, approver, decision,
                     outcome, reason_code, action_hash, approval_id, control_epoch, detail, ord)
             WHERE {gate}
             ORDER BY r.ord
@@ -246,7 +246,7 @@ public sealed partial class PostgresJobStore : IGovernanceAuditStore
         command.Parameters.AddWithValue("capabilities", records.Select(r => r.Capability).ToArray());
         command.Parameters.AddWithValue("effects", records.Select(r => r.Effect).ToArray());
         command.Parameters.AddWithValue("resources", records.Select(r => r.Resource).ToArray());
-        command.Parameters.AddWithValue("policyVersions", records.Select(r => r.PolicyVersion).ToArray());
+        command.Parameters.AddWithValue("approvers", records.Select(r => r.Approver).ToArray());
         command.Parameters.AddWithValue("decisions", records.Select(r => (int?)r.Decision).ToArray());
         command.Parameters.AddWithValue("outcomes", records.Select(r => r.Outcome).ToArray());
         command.Parameters.AddWithValue("reasonCodes", records.Select(r => r.ReasonCode).ToArray());
@@ -779,7 +779,7 @@ public sealed partial class PostgresJobStore : IGovernanceAuditStore
             Capability = Text(16),
             Effect = Text(17),
             Resource = Text(18),
-            PolicyVersion = Text(19),
+            Approver = Text(19),
             Decision = (GovernanceDecision?)Number(20),
             Outcome = Text(21),
             ReasonCode = Text(22),
@@ -831,7 +831,7 @@ public sealed partial class PostgresJobStore : IGovernanceAuditStore
                 nameof(record));
         }
         if (new[] { record.Actor, record.Subject, record.Agent, record.Deployment, record.Capability, record.Effect, record.Resource,
-                record.PolicyVersion, record.Outcome, record.ReasonCode, record.ActionHash }.FirstOrDefault(t => t?.Length > bounds.MaxGovernanceTextLength) is { } text)
+                record.Approver, record.Outcome, record.ReasonCode, record.ActionHash }.FirstOrDefault(t => t?.Length > bounds.MaxGovernanceTextLength) is { } text)
         {
             throw new ArgumentException(
                 $"Governance record {record.RecordId} has a text field of {text.Length} characters, more than the MaxGovernanceTextLength bound of {bounds.MaxGovernanceTextLength}.",

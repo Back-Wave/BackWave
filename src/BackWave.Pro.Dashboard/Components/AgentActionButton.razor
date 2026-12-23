@@ -15,7 +15,11 @@ else
             <input type="hidden" name="@Page.AntiforgeryField" value="@Page.AntiforgeryToken" />
             @if (Page.Query.Tab != AgentRunTab.Execution)
             {
-                <input type="hidden" name="tab" value="@(Page.Query.Tab == AgentRunTab.State ? "state" : "controls")" />
+                <input type="hidden" name="tab" value="@Page.Query.Tab.ToString().ToLowerInvariant()" />
+            }
+            @if (Page.Query.Tab == AgentRunTab.Audit && Page.Query.After > 0)
+            {
+                <input type="hidden" name="after" value="@Page.Query.After.ToString(CultureInfo.InvariantCulture)" />
             }
             @if (Page.Query.Sel is { } sel)
             {

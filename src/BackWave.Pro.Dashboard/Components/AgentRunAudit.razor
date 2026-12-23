@@ -1,0 +1,92 @@
+@namespace BackWave.Pro.Dashboard
+@using static BackWave.Pro.Dashboard.AgentRunText
+<div class="bw-card">
+    <div class="bw-card__header">
+        <span class="bw-card__title">Governance audit</span>
+        <span class="bw-card__aside">@(Audit.Denied ? $"{AuditView.Gate} denies" : $"ListGovernanceRecordsAsync · {AuditView.Gate}")</span>
+    </div>
+    @if (Audit.Denied)
+    {
+        <p class="ag-muted ag-pad">
+            @if (Audit.Unset)
+            {
+                <code>@AuditView.Gate</code> @(" is not set on this host, so it denies every request to read the audit.")
+            }
+            else
+            {
+                <code>@AuditView.Gate</code> @(" denied you the audit records of this run.")
+            }
+        </p>
+    }
+    else if (Audit.Rows.Count == 0)
+    {
+        <p class="ag-muted ag-pad">@(Audit.Paged ? "No later governance records for this run." : "No governance records for this run that you may see.")</p>
+    }
+    else
+    {
+        <div class="ptable-scroll">
+            <table class="ptable ag-audit">
+                <thead><tr><th>seq</th><th>recorded</th><th>kind</th><th>actor</th><th>approver</th><th>what</th></tr></thead>
+                <tbody>
+                    @foreach (var row in Audit.Rows)
+                    {
+                        var record = row.Row.Record;
+                        <tr>
+                            <td class="mono" data-label="seq">@row.Row.Sequence</td>
+                            <td class="mono nowrap" data-label="recorded" title="@row.Row.RecordedAt.UtcDateTime.ToString("O")">@Clock(row.Row.RecordedAt)</td>
+                            <td data-label="kind"><span class="bw-badge bw-badge--@row.Tone">@record.Kind</span></td>
+                            <td data-label="actor"><span class="mono">@(record.Actor ?? "-")</span><div class="annotation">@AgentAuditText.ActorKind(record.ActorKind)</div></td>
+                            <td class="mono" data-label="approver">@if (record.Approver is { } approver) { @approver } else { <span class="ag-muted">-</span> }</td>
+                            <td data-label="what">
+                                @row.What
+                                @if (row.Execution is { } execution)
+                                {
+                                    <div><a class="ag-link-sm" href="@Page.Href(AgentRunQuery.Default with { Sel = execution })">exec @Short(execution)</a></div>
+                                }
+                                @if (row.Detail is { } detail)
+                                {
+                                    <details class="ag-explain" id="audit-detail-@row.Row.Sequence">
+                                        <summary>detail</summary>
+                                        @if (detail.Json)
+                                        {
+                                            <pre class="ag-code ag-small bw-json">@AgentRunMarkup.Code(detail.Text)</pre>
+                                        }
+                                        else
+                                        {
+                                            <pre class="ag-code ag-small">@detail.Text</pre>
+                                        }
+                                    </details>
+                                }
+                            </td>
+                        </tr>
+                    }
+                </tbody>
+            </table>
+        </div>
+    }
+    @if (!Audit.Denied && (Audit.DetailHidden is not null || Audit.Paged || Audit.Next is not null))
+    {
+        <div class="ag-audit__foot">
+            <span class="ag-muted">@Audit.DetailHidden</span>
+            <span class="ag-audit__pages">
+                @if (Audit.Paged)
+                {
+                    <a class="ag-link-sm" href="@Page.Href(AgentRunQuery.Default with { Tab = AgentRunTab.Audit })">first records</a>
+                }
+                @if (Audit.Next is { } next)
+                {
+                    <a class="ag-link-sm" href="@Page.Href(AgentRunQuery.Default with { Tab = AgentRunTab.Audit, After = next })">later records →</a>
+                }
+            </span>
+        </div>
+    }
+</div>
+
+@code {
+    /// <summary>The run page model. Not consumer API.</summary>
+    [Parameter, EditorRequired] public object Model { get; set; } = null!;
+
+    private AgentRunPageModel.Shown Page => (AgentRunPageModel.Shown)Model;
+
+    private AuditView Audit => Page.Audit!;
+}

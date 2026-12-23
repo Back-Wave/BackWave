@@ -25,6 +25,8 @@ internal static class AgentRunLoader
     private const string BudgetsDenied
         = "Hidden: AuthorizeViewRuns denies you the budgets of this run, so the page shows no budget meter and cannot set a budget.";
 
+    private const int AuditPage = 100;
+
     private static readonly ControlVerb[] Verbs = [ControlVerb.Disable, ControlVerb.Quarantine, ControlVerb.Drain, ControlVerb.Cancel];
 
     public static async Task<Dictionary<string, object?>?> LoadAsync(DashboardPageContext context)
@@ -74,6 +76,7 @@ internal static class AgentRunLoader
     private sealed class Load
     {
         private readonly DashboardPageContext _context;
+        private readonly BackWaveAgentsDashboardOptions _agents;
         private readonly AgentMonitor _monitor;
         private readonly AgentOperator _operator;
         private readonly AgentRunRead.Projected _read;
@@ -92,6 +95,7 @@ internal static class AgentRunLoader
             AgentRunRead.Projected read)
         {
             _context = context;
+            _agents = agents;
             _monitor = monitor;
             _operator = @operator;
             _read = read;
@@ -120,6 +124,11 @@ internal static class AgentRunLoader
                 _query = _query with { Node = null };
             }
             var budgets = await BudgetsAsync().ConfigureAwait(false);
+            var governance = await _agents.AuthorizeViewAgentGovernance(Http).ConfigureAwait(false);
+            if (_query.Tab == AgentRunTab.Audit && governance is null)
+            {
+                _query = _query with { Tab = AgentRunTab.Execution, After = 0 };
+            }
 
             var explain = await _operator.AskAsync(new AgentOperatorRequest.Explain(RunId), _ct).ConfigureAwait(false);
             var held = _run.Wait?.Reason is AgentWaitReason.Quarantined or AgentWaitReason.Paused;
@@ -160,6 +169,8 @@ internal static class AgentRunLoader
                 HeaderButtons = header,
                 Execution = _query.Tab == AgentRunTab.Execution ? await ExecutionAsync(graph, hold).ConfigureAwait(false) : null,
                 Controls = _query.Tab == AgentRunTab.Controls ? await ControlsAsync(explain.Gate, decision, controls, budgets).ConfigureAwait(false) : null,
+                AuditShown = governance is not null,
+                Audit = _query.Tab == AgentRunTab.Audit ? await AuditAsync(governance!).ConfigureAwait(false) : null,
             };
             if (_query.Tab == AgentRunTab.State)
             {
@@ -220,6 +231,33 @@ internal static class AgentRunLoader
             {
                 return (decision, null);
             }
+        }
+
+        private async Task<AuditView> AuditAsync(GovernanceAccess access)
+        {
+            IReadOnlyList<GovernanceRecordRow> rows;
+            GovernanceAccess gate;
+            try
+            {
+                (rows, gate) = await _operator.ReadGovernanceRecordsAsync(
+                    new AgentGovernanceQuery { RunId = RunId, After = _query.After, Limit = AuditPage, Attributes = access.Filter }, _ct).ConfigureAwait(false);
+            }
+            catch (UnauthorizedAccessException)
+            {
+                return new AuditView { Unset = !_operator.ViewGovernanceSet, Denied = true };
+            }
+            var detail = access.ViewSensitiveData && _sensitive && gate.ViewSensitiveData;
+            var slots = _slots.Select(s => s.ExecutionId).ToHashSet();
+            return new AuditView
+            {
+                Rows = [.. rows.Select(row => AgentAuditText.Row(row, slots, detail))],
+                DetailHidden = detail ? null
+                    : !access.ViewSensitiveData ? "Detail hidden: AuthorizeViewAgentGovernance does not grant you sensitive data."
+                    : !_sensitive ? "Detail hidden: it needs the dashboard's AuthorizeViewSensitiveData permission, with sensitive data exposed on this host."
+                    : $"Detail hidden: {AuditView.Gate} does not grant sensitive data.",
+                Next = rows.Count == AuditPage ? rows[^1].Sequence : null,
+                Paged = _query.After > 0,
+            };
         }
 
         private async Task<(JsonElement? State, string? Hidden)> StateAsync()

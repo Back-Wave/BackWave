@@ -228,6 +228,23 @@ public sealed class AgentRunPageActionTests
     }
 
     [Fact]
+    public async Task AnActionPostedFromALaterAuditPage_ReturnsToThatPage()
+    {
+        await using var host = await PageHost.StartAsync(new PageHostOptions());
+        var run = await WaitingAsync(host);
+        var disable = await host.Operator.ApplyControlAsync(new AgentControlRequest
+        {
+            Verb = ControlVerb.Disable, Scope = AgentControlScope.Run(run), Actor = "dana", Reason = "why",
+        });
+        var (cookie, token) = await host.AntiforgeryAsync($"{Page(run)}?tab=audit&after=2");
+
+        using var posted = await host.PostAsync(
+            $"{Page(run)}/controls/{disable.ControlId:D}/lift", cookie, token, ("tab", "audit"), ("after", "2"));
+
+        AssertRedirect(posted, $"{Page(run)}?notice=lifted&tab=audit&after=2");
+    }
+
+    [Fact]
     public async Task TheLiftForm_RefusesAControlThatDoesNotMatchThisRun()
     {
         await using var host = await PageHost.StartAsync(new PageHostOptions());

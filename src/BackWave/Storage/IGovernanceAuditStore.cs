@@ -379,7 +379,7 @@ public enum GovernanceHoldReleaseResult
 }
 
 /// <summary>
-/// One governance audit record, as written. Ids, codes, the actor, the subject, and the resource are stored as
+/// One governance audit record, as written. Ids, codes, the actor, the approver, the subject, and the resource are stored as
 /// plain text; parameters, policy traces, and free-text reasons go in <see cref="Detail"/>.
 /// </summary>
 public sealed record GovernanceRecord
@@ -442,9 +442,6 @@ public sealed record GovernanceRecord
     /// <summary>What the effect or control acts on.</summary>
     public string? Resource { get; init; }
 
-    /// <summary>The version of the policy set that decided.</summary>
-    public string? PolicyVersion { get; init; }
-
     /// <summary>What the policy decided.</summary>
     public GovernanceDecision? Decision { get; init; }
 
@@ -456,6 +453,16 @@ public sealed record GovernanceRecord
 
     /// <summary>The hash of the effect's canonical parameters.</summary>
     public string? ActionHash { get; init; }
+
+    /// <summary>
+    /// For a decision that weighed a person's answer to an approval, who answered: the approver of the approval
+    /// that allowed it, of the rejection that denied it, or of the approval that it turned away or that did not
+    /// match it. Null for every other record, also for a decision that another check made while an answer was in
+    /// hand. It names the approver in plain text, so a reader of the trail sees who approved or rejected an action
+    /// without the protected <see cref="Detail"/>. It is the name the approver answered with, which an approver
+    /// check vetted only when the app set one.
+    /// </summary>
+    public string? Approver { get; init; }
 
     /// <summary>
     /// For a decision that an approval allowed, the approval it used. Every decision that names one approval is a

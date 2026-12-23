@@ -302,3 +302,10 @@ a.ag-g-node:focus-visible, a.ag-g-gate:focus-visible, a.ag-st:focus-visible, a.a
 .ag-trace > summary::-webkit-details-marker { display: none; }
 .ag-trace > summary:hover, .ag-trace[open] > summary { text-decoration: underline dotted; text-underline-offset: 2px; }
 .ag-trace pre.ag-code { margin-top: 4px; }
+.ag-audit td { vertical-align: top; }
+.ag-audit .ag-explain pre.ag-code { margin-top: 4px; max-width: 72ch; white-space: pre-wrap; overflow-wrap: anywhere; }
+.ag-audit__foot { display: flex; justify-content: space-between; align-items: baseline; gap: var(--space-4); flex-wrap: wrap; padding-top: var(--space-3); font-size: var(--text-sm); }
+.ag-audit__pages { display: flex; gap: var(--space-4); margin-left: auto; }
+@container card-mode (min-width: 0px) {
+  .ptable.ag-audit td:first-child::before { display: inline; content: "Record #"; font: inherit; letter-spacing: normal; text-transform: none; color: inherit; margin: 0; }
+}
