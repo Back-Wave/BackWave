@@ -1,11 +1,11 @@
 @namespace BackWave.Pro.Dashboard
 @using BackWave.Pro.Agents
 @using static BackWave.Pro.Dashboard.AgentRunText
-<DashboardLayout BasePath="@Page.BasePath" Title="@Title(Page)" Active="" ContentOnly="@ContentOnly" Live="@Live">
+<DashboardLayout BasePath="@Page.BasePath" Title="@Title(Page)" Active="@AgentsDashboardExtension.NavKey" ContentOnly="@ContentOnly" Live="@Live">
     @if (Page is AgentRunPageModel.Denied denied)
     {
         <div class="ag-run" data-screen-label="Agent run">
-            <div class="ag-crumbs"><span>Agent runs</span> <span>/</span> <span class="mono">@Short(denied.RunId)</span></div>
+            <div class="ag-crumbs"><a href="@AgentRunsQuery.ListPath(Page.BasePath)">Agent runs</a> <span>/</span> <span class="mono">@Short(denied.RunId)</span></div>
             <header class="screen__head ag-run-head">
                 <div class="ag-run-head__main"><h1 class="ag-run-title">Agent run @Short(denied.RunId)</h1></div>
             </header>
@@ -28,7 +28,7 @@
     else if (Page is AgentRunPageModel.Unregistered unregistered)
     {
         <div class="ag-run" data-screen-label="Agent run">
-            <div class="ag-crumbs"><span>Agent runs</span> <span>/</span> <span>@unregistered.Agent</span> <span>/</span> <span class="mono">@Short(unregistered.RunId)</span></div>
+            <div class="ag-crumbs"><a href="@AgentRunsQuery.ListPath(Page.BasePath)">Agent runs</a> <span>/</span> <span>@unregistered.Agent</span> <span>/</span> <span class="mono">@Short(unregistered.RunId)</span></div>
             <header class="screen__head ag-run-head">
                 <div class="ag-run-head__main"><h1 class="ag-run-title">Agent run @Short(unregistered.RunId)</h1></div>
             </header>
@@ -45,7 +45,7 @@
     {
         var run = view.Run;
         <div class="ag-run" data-screen-label="Agent run">
-            <div class="ag-crumbs"><span>Agent runs</span> <span>/</span> <span>@run.Agent</span> <span>/</span> <span class="mono">@Short(run.RunId)</span></div>
+            <div class="ag-crumbs"><a href="@AgentRunsQuery.ListPath(Page.BasePath)">Agent runs</a> <span>/</span> <span>@run.Agent</span> <span>/</span> <span class="mono">@Short(run.RunId)</span></div>
 
             @if (view.Notice is { } notice)
             {

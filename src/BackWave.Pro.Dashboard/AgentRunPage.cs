@@ -209,6 +209,8 @@ internal static class AgentRunNotices
 
     public static string Code(AgentRunNotice notice) => Table[notice].Code;
 
+    public static string Text(AgentRunNotice notice) => Table[notice].Text;
+
     public static string Text(AgentRunNotice notice, AgentRun run)
         => Outcome(notice, run) is { } outcome ? $"{Table[notice].Text} {outcome}" : Table[notice].Text;
 
@@ -253,6 +255,10 @@ internal sealed record AgentRunReach(ScopeAttributes Filter, Guid RunId, IReadOn
 {
     public static AgentRunReach Of(AgentViewAccess access, Guid runId, IEnumerable<AgentSlotView> slots)
         => new(access.Filter, runId, slots.Select(s => s.ExecutionId).ToHashSet());
+
+    // The reach of a view with no run in hand, as on the runs list: it covers only the scope attribute of a filter
+    // that names exactly one, or every scope when the view has no filter.
+    public static AgentRunReach OfView(AgentViewAccess access) => new(access.Filter, Guid.Empty, new HashSet<Guid>());
 
     public bool Covers(AgentControlScope scope) => Filter.Count == 0 || scope switch
     {
@@ -377,6 +383,18 @@ internal sealed record DialogAnswer(string Verb, string ActionHash, string Actor
 
 internal sealed record ActionButton(string Id, string Label, string Tone, string? Locked, ActionDialog Dialog);
 
+/// <summary>What a page gives each action form it renders: the antiforgery token, the page-wide lock, and the fields that bring the redirect back to this view.</summary>
+internal interface IActionForms
+{
+    string AntiforgeryField { get; }
+
+    string AntiforgeryToken { get; }
+
+    IEnumerable<KeyValuePair<string, string>> BackFields { get; }
+
+    string? LockOf(ActionButton button);
+}
+
 internal sealed record HoldCallout(
     AgentWaitReason Reason, AgentControlMatch? Match, AgentControl? Control, AgentControlDecision? Decision, string ExplainGate, ActionButton? Button);
 
@@ -463,7 +481,7 @@ internal abstract record AgentRunPageModel(string BasePath, Guid RunId)
 
     public sealed record Unregistered(string BasePath, Guid RunId, string Agent) : AgentRunPageModel(BasePath, RunId);
 
-    public sealed record Shown : AgentRunPageModel
+    public sealed record Shown : AgentRunPageModel, IActionForms
     {
         public Shown(string basePath, Guid runId)
             : base(basePath, runId)
@@ -511,6 +529,8 @@ internal abstract record AgentRunPageModel(string BasePath, Guid RunId)
         public string? FormsLocked { get; init; }
 
         public string? LockOf(ActionButton button) => button.Locked ?? FormsLocked;
+
+        public IEnumerable<KeyValuePair<string, string>> BackFields => Query.Pairs();
 
         public string Href(AgentRunQuery query) => query.Href(BasePath, RunId);
     }

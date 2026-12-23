@@ -190,9 +190,36 @@ public sealed partial class PageSlowAgent
     }
 }
 
+[Effect("page.charge", Requires = ["page.charge"])]
+public sealed partial record PageCharge(long Cents) : IEffect<PageReceipt>;
+
+public sealed class PageChargeHandler : IEffectHandler<PageCharge, PageReceipt>
+{
+    public ValueTask<PageReceipt> DispatchAsync(PageCharge effect, EffectContext context, CancellationToken cancellationToken)
+        => ValueTask.FromResult(new PageReceipt("ch_0001"));
+}
+
+[Agent("page-spend", Requires = ["page.charge"])]
+public sealed partial class PageSpendAgent
+{
+    public const long Budget = 50_000;
+    public const long Spent = 46_000;
+
+    [AgentNode(Start = true)]
+    public NodeResult<PageState> Charge(PageState state) => Effect(state, new PageCharge(Spent), then: Next.Work);
+
+    [AgentNode]
+    public async Task<NodeResult<PageState>> Work(PageState state, AgentContext context)
+    {
+        await Task.Delay(Timeout.Infinite, context.CancellationToken);
+        return Complete(state);
+    }
+}
+
 [JsonSourceGenerationOptions(JsonSerializerDefaults.Web)]
 [JsonSerializable(typeof(PageState))]
 [JsonSerializable(typeof(Go))]
 [JsonSerializable(typeof(PageRefund))]
 [JsonSerializable(typeof(PageReceipt))]
+[JsonSerializable(typeof(PageCharge))]
 internal sealed partial class PageJson : JsonSerializerContext;

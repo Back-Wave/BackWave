@@ -13,7 +13,7 @@ else
         <h3 id="@(Action.Id)-title">@dialog.Title</h3>
         <form method="post" action="@dialog.Url">
             <input type="hidden" name="@Page.AntiforgeryField" value="@Page.AntiforgeryToken" />
-            @foreach (var (name, value) in Page.Query.Pairs())
+            @foreach (var (name, value) in Page.BackFields)
             {
                 <input type="hidden" name="@name" value="@value" />
             }
@@ -82,13 +82,13 @@ else
 }
 
 @code {
-    /// <summary>The run page model the button belongs to: its antiforgery token and its page-wide lock. Not consumer API.</summary>
+    /// <summary>The page model the button belongs to: its antiforgery token, its page-wide lock, and the fields that bring the redirect back. Not consumer API.</summary>
     [Parameter, EditorRequired] public object Model { get; set; } = null!;
 
     /// <summary>The button and its dialog. Not consumer API.</summary>
     [Parameter, EditorRequired] public object Button { get; set; } = null!;
 
-    private AgentRunPageModel.Shown Page => (AgentRunPageModel.Shown)Model;
+    private IActionForms Page => (IActionForms)Model;
 
     private ActionButton Action => (ActionButton)Button;
 

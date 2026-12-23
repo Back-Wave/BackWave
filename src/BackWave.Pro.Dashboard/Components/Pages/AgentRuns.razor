@@ -1,0 +1,241 @@
+@namespace BackWave.Pro.Dashboard
+@using BackWave.Pro.Agents
+@using static BackWave.Pro.Dashboard.AgentRunText
+<DashboardLayout BasePath="@Page.BasePath" Title="Agent runs" Active="@AgentsDashboardExtension.NavKey" ContentOnly="@ContentOnly" Live="@Live">
+    <div class="ag-run ag-runs" data-screen-label="Agent runs">
+        <header class="screen__head">
+            <div>
+                <h1 class="ag-run-title">Agent runs</h1>
+                <p class="ag-runs-lede">This list reads run summaries, which trail the runs by a few seconds. A run's page always reads the run live.</p>
+            </div>
+        </header>
+        @if (Page is AgentRunsPageModel.Denied denied)
+        {
+            <div class="ag-callout ag-callout--red">
+                <div class="ag-callout__icon">@AgentRunMarkup.Lock</div>
+                <div class="ag-callout__body">
+                    <p class="ag-callout__title">This page shows no runs.</p>
+                    @if (denied.Unset)
+                    {
+                        <p><code>@denied.Gate</code> is not set on this host, so it denies every request to list runs.</p>
+                    }
+                    else
+                    {
+                        <p><code>@denied.Gate</code> denied you the list of runs.</p>
+                    }
+                </div>
+            </div>
+        }
+        else if (Page is AgentRunsPageModel.Shown view)
+        {
+            @if (view.Notice is { } notice)
+            {
+                var changed = AgentRunNotices.Changed(notice);
+                <div class="ag-notice @(changed ? "" : "ag-notice--no")" role="status">@(changed ? AgentRunMarkup.Check : AgentRunMarkup.Lock)<span>@AgentRunNotices.Text(notice)</span></div>
+            }
+
+            <div class="ag-stats">
+                @foreach (var card in StatCards.Of(view.Counts))
+                {
+                    <a class="bw-card stat-card ag-stat" href="@view.Href(view.Query with { Tab = card.Tab, After = null })"><span class="annotation">@card.Label</span><span class="ag-stat__num@(card.Red ? " ag-is-red" : "")">@card.Value</span><span class="ag-stat__sub">@card.Sub</span></a>
+                }
+            </div>
+
+            <div class="bw-card ag-runs-card">
+                <div class="ag-runs-tools">
+                    <nav class="bw-tabs ag-runs-tabs" aria-label="Run filters">
+                        @foreach (var tab in AgentRunsTabs.All)
+                        {
+                            var active = view.Query.Tab == tab.Tab;
+                            <a class="bw-tab @(active ? "bw-tab--active" : "")" href="@view.Href(view.Query with { Tab = tab.Tab, After = null })" aria-current="@(active ? "page" : null)">@tab.Label@if (view.Counts is { } counts)
+                                {
+                                    <span class="bw-tab__count">@AgentRunsCounts.Text(counts.Tabs[tab.Tab])</span>
+                                }@(active ? AgentRunMarkup.Ink : default)</a>
+                        }
+                    </nav>
+                    <form class="ag-runs-filter" method="get" action="@AgentRunsQuery.ListPath(view.BasePath)" role="search" aria-label="Filter runs">
+                        @if (view.Query.Tab != AgentRunsTab.Attention)
+                        {
+                            <input type="hidden" name="tab" value="@AgentRunsTabs.Of(view.Query.Tab).Code" />
+                        }
+                        <div class="bw-select ag-runs-agent">
+                            <select name="agent" aria-label="Agent">
+                                <option value="">All agents</option>
+                                @foreach (var agent in view.Agents)
+                                {
+                                    <option value="@agent" selected="@(agent == view.Query.Agent)">@agent</option>
+                                }
+                            </select>
+                            @Chevron
+                        </div>
+                        <input class="bw-input ag-runs-attr" type="text" name="attr" value="@view.Query.Attr" placeholder="tenant=acme, region=eu" aria-label="Scope attributes, as key=value pairs" spellcheck="false" autocomplete="off" />
+                        <button type="submit" class="bw-btn bw-btn--sm">Filter</button>
+                    </form>
+                </div>
+
+                @switch (view.Scope)
+                {
+                    case RunsScope.Unparsed unparsed:
+                        <p class="ag-runs-note ag-runs-bad" role="alert">@AgentRunMarkup.Lock<span>@unparsed.Why</span></p>
+                        break;
+                    case RunsScope.Outside outside:
+                        <p class="ag-runs-note" role="status">@AgentRunMarkup.Lock<span>@outside.Why</span></p>
+                        break;
+                }
+
+                @if (view.Rows.Count == 0)
+                {
+                    @if (view.Scope is RunsScope.Listed)
+                    {
+                        <p class="ptable__empty">@EmptyText(view)</p>
+                    }
+                }
+                else
+                {
+                    <div class="ptable-scroll">
+                        <table class="ptable ag-runs-table">
+                            <thead><tr><th>run</th><th>status</th><th>why it needs you</th><th>chain</th><th class="num">nodes</th><th>run budget</th><th class="num">age</th></tr></thead>
+                            <tbody>
+                                @foreach (var row in view.Rows)
+                                {
+                                    var run = row.Run;
+                                    <tr data-run="@run.RunId.ToString("D")">
+                                        <td data-label="run">
+                                            <a class="ag-runs-subj" href="@AgentRunQuery.RunPath(view.BasePath, run.RunId)">@(run.Subject ?? run.Agent)</a>
+                                            <div class="annotation ag-runs-meta">@SubLine(run)</div>
+                                        </td>
+                                        <td data-label="status">
+                                            <span class="bw-badge bw-badge--@AgentRunMarkup.Tone(run.Status)"><span class="bw-badge__dot"></span>@run.Status</span>
+                                            @if (row.Why is null && run is { Status: AgentRunStatus.Waiting, Wait: { } wait })
+                                            {
+                                                <div class="annotation ag-runs-wait">@AgentRunMarkup.Words(wait.Reason)</div>
+                                            }
+                                        </td>
+                                        <td data-label="why it needs you">
+                                            @if (row.Why is { } why)
+                                            {
+                                                <span class="ag-why ag-why--@why.Tone">@why.Text</span>
+                                                @if (why.Sub is { } sub)
+                                                {
+                                                    <div class="ag-why__sub">@sub</div>
+                                                }
+                                            }
+                                            else
+                                            {
+                                                <span class="ag-muted">-</span>
+                                            }
+                                        </td>
+                                        <td data-label="chain">
+                                            @if (row.Glyph.Cells == 0)
+                                            {
+                                                <span class="ag-muted" title="@row.Glyph.Label">-</span>
+                                            }
+                                            else
+                                            {
+                                                <span class="ag-glyph" role="img" aria-label="@row.Glyph.Label" title="@row.Glyph.Label">@if (row.Glyph.More)
+                                                    {
+                                                        <i class="ag-glyph__more">…</i>
+                                                    }@for (var i = 0; i < row.Glyph.Cells; i++)
+                                                    {
+                                                        <i class="ag-glyph__c ag-glyph__c--@(i == row.Glyph.Cells - 1 ? row.Glyph.Tone : "green")"></i>
+                                                    }</span>
+                                            }
+                                        </td>
+                                        <td class="num" data-label="nodes">@AgentRunsRows.Number(run.NodeExecutions)</td>
+                                        <td data-label="run budget">
+                                            @switch (row.Spend)
+                                            {
+                                                case RunSpend.Shown { Meter: var meter }:
+                                                    <span class="ag-mini-meter" title="@MeterTitle(meter)"><span class="ag-mini-meter__bar"><span class="ag-meter__fill ag-meter__fill--@meter.Tone.ToString().ToLowerInvariant()" style="width:@Percent(meter.FillPercent)"></span></span><span class="mono">@Rounded(meter)</span></span>
+                                                    break;
+                                                case RunSpend.Denied spendDenied:
+                                                    <span class="ag-muted" title="@spendDenied.Why">-</span>
+                                                    break;
+                                                default:
+                                                    <span class="ag-muted" title="This run has no budget of its own.">-</span>
+                                                    break;
+                                            }
+                                        </td>
+                                        <td class="num nowrap" data-label="@(row.Ended ? "took" : "age")">@row.Age</td>
+                                    </tr>
+                                }
+                            </tbody>
+                        </table>
+                    </div>
+                }
+
+                @if (view.Query.After is not null || view.Next is not null)
+                {
+                    <div class="ag-runs-pager">
+                        @if (view.Query.After is not null)
+                        {
+                            <a class="bw-btn bw-btn--sm" href="@view.Href(view.Query with { After = null })">Newest</a>
+                        }
+                        @if (view.Next is { } next)
+                        {
+                            <a class="bw-btn bw-btn--sm" href="@view.Href(view.Query with { After = next })">Older</a>
+                        }
+                    </div>
+                }
+            </div>
+
+            var controls = view.Controls;
+            <div class="bw-card ag-runs-controls">
+                <div class="bw-card__header">
+                    <span class="bw-card__title">Active controls</span>
+                    <span class="bw-card__aside">@(controls.Shown ? $"ListControlsAsync · {controls.Lines.Count} active" : $"{controls.Gate} denies")</span>
+                </div>
+                @if (!controls.Shown)
+                {
+                    @if (controls.Unset)
+                    {
+                        <p class="ag-muted ag-pad"><code>@controls.Gate</code> is not set on this host, so it denies the list of controls.</p>
+                    }
+                    else
+                    {
+                        <p class="ag-muted ag-pad"><code>@controls.Gate</code> denies you the list of controls.</p>
+                    }
+                }
+                else if (controls.Lines.Count == 0)
+                {
+                    <p class="ag-muted ag-pad">@(controls.Hidden > 0 ? "No active control is on a scope inside your view." : "No control is active. Every run goes on.")</p>
+                }
+                else
+                {
+                    <div class="ptable-scroll">
+                        <table class="ptable">
+                            <thead><tr><th>verb</th><th>scope</th><th>actor · reason</th><th>applied</th><th class="num" title="Runs this control holds now: each run it stopped at a node start. A run that still waits for a signal, an approval, or a child run counts once that wait ends.">runs</th><th></th></tr></thead>
+                            <tbody>
+                                @foreach (var line in controls.Lines)
+                                {
+                                    var control = line.Control;
+                                    <tr>
+                                        <td data-label="verb"><span class="bw-badge bw-badge--@AgentRunMarkup.Tone(control.Verb)">@control.Verb</span></td>
+                                        <td class="mono nowrap" data-label="scope">@AgentRunWords.Scope(control.Scope)</td>
+                                        <td data-label="actor · reason"><span class="mono">@control.Actor</span><div class="ag-muted">@control.Reason</div></td>
+                                        <td class="mono nowrap" data-label="applied">@Ago(control.CreatedAt, view.Now)</td>
+                                        <td class="num" data-label="runs">@(line.Held ?? "-")</td>
+                                        <td class="nowrap" data-label="action">
+                                            @if (line.Button is { } button)
+                                            {
+                                                <AgentActionButton Model="view" Button="button" />
+                                            }
+                                            else
+                                            {
+                                                <span class="annotation">never lifted</span>
+                                            }
+                                        </td>
+                                    </tr>
+                                }
+                            </tbody>
+                        </table>
+                    </div>
+                }
+                @if (controls.Hidden > 0)
+                {
+                    <p class="ag-hint">@HiddenControls(controls.Hidden)</p>
+                }
+            </div>
+        }
+    </div>
+</DashboardLayout>

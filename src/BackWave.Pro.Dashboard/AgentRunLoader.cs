@@ -14,10 +14,6 @@ internal static class AgentRunLoader
 
     private const int HeldCap = 200;
 
-    // One page load mints its antiforgery tokens once. A live update reuses them, because a stream that has started
-    // can no longer set the antiforgery cookie.
-    private const string TokensKey = "BackWave.Pro.Dashboard.AgentRun.Antiforgery";
-
     private const string SegmentClosed = "This execution is in a segment the run rolled over from, so a rerun is refused.";
 
     private const string StateDenied = "Hidden: AuthorizeViewRunState denies state reads for this run.";
@@ -108,7 +104,8 @@ internal static class AgentRunLoader
             _sensitive = context.Actions.CanViewSensitiveData && context.Options.SensitiveDataExposureEnabled;
             _ended = _run.Status is AgentRunStatus.Completed or AgentRunStatus.Failed or AgentRunStatus.Cancelled or AgentRunStatus.Drained;
             _currentSegment = _run.Segments is [.., var last] ? last : _run.RunId;
-            _buttons = new AgentRunButtons(context.Http, agents, @operator, _run, context.Options.ResolveActor(context.Http), context.BasePath);
+            _buttons = new AgentRunButtons(
+                context.Http, agents, @operator, context.Options.ResolveActor(context.Http), AgentRunQuery.RunPath(context.BasePath, _run.RunId));
         }
 
         private HttpContext Http => _context.Http;
@@ -144,7 +141,8 @@ internal static class AgentRunLoader
                 foreach (var verb in Verbs)
                 {
                     header.Add(await _buttons.ApplyAsync(
-                        $"ag-dlg-run-{AgentRunButtons.Route(verb)}", verb, verb == ControlVerb.Cancel ? "Cancel run" : verb.ToString(), scopes, _ct).ConfigureAwait(false));
+                        $"ag-dlg-run-{AgentRunButtons.Route(verb)}", verb, verb == ControlVerb.Cancel ? "Cancel run" : verb.ToString(), scopes, RunId, _ct)
+                        .ConfigureAwait(false));
                 }
             }
 
@@ -289,8 +287,9 @@ internal static class AgentRunLoader
                 var end = hold is null || !_reach.Covers(hold.Scope)
                     ? null
                     : await _buttons.EndControlAsync(
-                        "ag-dlg-hold", hold, hold.Verb == ControlVerb.Quarantine ? "Release quarantine" : $"Lift {hold.Verb.ToString().ToLowerInvariant()}",
-                        "primary", _ct).ConfigureAwait(false);
+                        "ag-dlg-hold", hold.ControlId, hold.Verb, hold.Scope,
+                        hold.Verb == ControlVerb.Quarantine ? "Release quarantine" : $"Lift {hold.Verb.ToString().ToLowerInvariant()}", "primary", _ct)
+                        .ConfigureAwait(false);
                 holdCallout = new HoldCallout(
                     _run.Wait!.Reason, hold, controls?.FirstOrDefault(c => c.ControlId == hold?.ControlId), decision, explainGate, end);
             }
@@ -412,7 +411,7 @@ internal static class AgentRunLoader
                 foreach (var verb in (ControlVerb[])[ControlVerb.Cancel, ControlVerb.Disable, ControlVerb.Quarantine, ControlVerb.Drain])
                 {
                     buttons.Add(await _buttons.ApplyAsync(
-                        $"ag-dlg-exec-{AgentRunButtons.Route(verb)}", verb, verb.ToString(), scopes, _ct).ConfigureAwait(false));
+                        $"ag-dlg-exec-{AgentRunButtons.Route(verb)}", verb, verb.ToString(), scopes, RunId, _ct).ConfigureAwait(false));
                 }
             }
             if (slot.Kind == AgentSlotKind.Node && slot.IsVisit() && Rerunnable(slot))
@@ -553,7 +552,9 @@ internal static class AgentRunLoader
                         ? AgentRunText.HeldRuns(segments, segments.Count >= cap, _run, match)
                         : AgentRunText.HeldRuns([.. segments.Where(own.Contains)], false, _run, match);
                 }
-                var button = inReach ? await _buttons.EndControlAsync("ag-dlg-control", match, null, "", _ct).ConfigureAwait(false) : null;
+                var button = inReach
+                    ? await _buttons.EndControlAsync("ag-dlg-control", match.ControlId, match.Verb, match.Scope, null, "", _ct).ConfigureAwait(false)
+                    : null;
                 rows.Add(new ControlRow(match, controls?.FirstOrDefault(c => c.ControlId == match.ControlId), held, button));
             }
             return new ControlsView(explainGate, decision, rows, await GatesAsync(decision, budgets).ConfigureAwait(false));
@@ -621,20 +622,9 @@ internal static class AgentRunLoader
             {
                 return model;
             }
-            if (Http.Items[TokensKey] is not (string field, string token))
-            {
-                try
-                {
-                    var actions = _context.ActionsWithAntiforgery();
-                    (field, token) = (actions.AntiforgeryFieldName, actions.AntiforgeryToken);
-                    Http.Items[TokensKey] = (field, token);
-                }
-                catch (InvalidOperationException) when (Http.Response.HasStarted)
-                {
-                    return model with { FormsLocked = "Reload the page to act on this run." };
-                }
-            }
-            return model with { AntiforgeryField = field, AntiforgeryToken = token };
+            return AgentFormTokens.Of(_context) is var (field, token)
+                ? model with { AntiforgeryField = field, AntiforgeryToken = token }
+                : model with { FormsLocked = "Reload the page to act on this run." };
         }
 
         private string? OutsideView(IReadOnlyList<AgentBudgetView> hidden) => hidden.Count == 0
@@ -648,5 +638,32 @@ internal static class AgentRunLoader
         private string? Closed(AgentSlotView slot) => slot.Segment == _currentSegment ? null : SegmentClosed;
 
         private readonly record struct JsonParameters(JsonElement? Value, string? Hidden);
+    }
+}
+
+internal static class AgentFormTokens
+{
+    // One page load mints its antiforgery tokens once. A live update reuses them, because a stream that has started
+    // can no longer set the antiforgery cookie.
+    private const string TokensKey = "BackWave.Pro.Dashboard.AgentRun.Antiforgery";
+
+    /// <summary>The page's antiforgery field and token, or null when the response started before they were minted.</summary>
+    public static (string Field, string Token)? Of(DashboardPageContext context)
+    {
+        var http = context.Http;
+        if (http.Items[TokensKey] is (string field, string token))
+        {
+            return (field, token);
+        }
+        try
+        {
+            var actions = context.ActionsWithAntiforgery();
+            http.Items[TokensKey] = (actions.AntiforgeryFieldName, actions.AntiforgeryToken);
+            return (actions.AntiforgeryFieldName, actions.AntiforgeryToken);
+        }
+        catch (InvalidOperationException) when (http.Response.HasStarted)
+        {
+            return null;
+        }
     }
 }
