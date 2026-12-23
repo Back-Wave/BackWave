@@ -74,12 +74,26 @@ internal static class DashboardRenderer
         HashSet<string>? hidden = null;
         foreach (var entry in context.RequestServices.GetServices<IDashboardExtension>().SelectMany(e => e.NavEntries() ?? []))
         {
-            if (entry.Visible is { } visible && !await visible(context).ConfigureAwait(false))
+            if (entry.Visible is { } visible && !await ShowsAsync(context, entry.Key, visible).ConfigureAwait(false))
             {
                 (hidden ??= new HashSet<string>(StringComparer.Ordinal)).Add(entry.Key);
             }
         }
         return hidden is null ? DashboardHiddenNav.None : new DashboardHiddenNav(hidden);
+    }
+
+    private static async ValueTask<bool> ShowsAsync(HttpContext context, string key, Func<HttpContext, ValueTask<bool>> visible)
+    {
+        try
+        {
+            return await visible(context).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            context.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger(typeof(DashboardRenderer))
+                .LogWarning(exception, "The Visible check of dashboard nav entry {NavKey} threw, so the entry is hidden.", key);
+            return false;
+        }
     }
 }
 

@@ -1,3 +1,4 @@
+using System.Net;
 using BackWave.Monitor;
 using BackWave.Operations;
 using BackWave.Storage;
@@ -88,6 +89,27 @@ public sealed class ExtensionPointTests
             var shown = await response.Content.ReadAsStringAsync();
             Assert.Contains("href=\"/backwave/secret\"", shown);
             Assert.Contains("href=\"/backwave/metrics\"", shown);
+        }
+    }
+
+    [Fact]
+    public async Task ANavEntry_WhoseVisibleThrows_IsLeftOut_AndThePageStillRenders()
+    {
+        var (app, http) = await StartAsync(new StubExtension(
+        [
+            new DashboardNavEntry("secret", "Secret", "/secret")
+            {
+                Visible = _ => throw new InvalidOperationException("no role claim"),
+            },
+            new DashboardNavEntry("metrics", "Metrics", "/metrics"),
+        ], banner: null));
+        await using (app)
+        {
+            using var response = await http.GetAsync("/backwave/");
+            var html = await response.Content.ReadAsStringAsync();
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            Assert.DoesNotContain("href=\"/backwave/secret\"", html);
+            Assert.Contains("href=\"/backwave/metrics\"", html);
         }
     }
 

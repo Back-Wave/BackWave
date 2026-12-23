@@ -42,8 +42,9 @@ public sealed record DashboardNavEntry(string Key, string Label, string Href)
     /// Decides whether the entry shows in the sidebar for the caller of one request, for example from the
     /// signed-in user's role. The dashboard asks it once for each full page it renders, before the page
     /// renders, and leaves the entry out when it returns <see langword="false"/>. Hiding an entry hides only
-    /// the link: the pages it links to must still check the caller themselves. When
-    /// <see langword="null"/>, the entry shows for every caller.
+    /// the link: the pages it links to must still check the caller themselves. When it throws, the
+    /// dashboard logs a warning and leaves the entry out. When <see langword="null"/>, the entry shows for
+    /// every caller.
     /// </summary>
     /// <example>
     /// <code>
