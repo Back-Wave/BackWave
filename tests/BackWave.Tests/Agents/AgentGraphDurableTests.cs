@@ -589,7 +589,8 @@ public sealed class AgentGraphDurableTests
 
         Assert.Equal(
             [$"Position id '{prefix}/editor-review' of WaitFor<EditorReview>() is 65 characters. An id with the prefixes of its fragments and " +
-                "includes is at most 64 characters. Shorten its name, or the name of a fragment or include around it."],
+                "includes is at most 64 characters. Give it a shorter name with .WaitFor<EditorReview>(..., name: \"...\"), " +
+                "or shorten the name of a fragment or include around it."],
             refused.Problems);
     }
 

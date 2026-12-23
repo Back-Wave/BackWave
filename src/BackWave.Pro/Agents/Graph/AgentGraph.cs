@@ -205,7 +205,8 @@ public sealed class AgentGraph<TState> : AgentChain<TState, AgentGraph<TState>>
             "Give each its own name: .Use(fragment, name: \"...\") or .Include<TAgent>(\"...\")."));
         foreach (var shared in positions.GroupBy(p => p.Id, StringComparer.Ordinal))
         {
-            var rename = shared.LastOrDefault(p => p.Rename is not null)?.Rename ?? ".Then<TStep>(name: \"...\")";
+            var named = shared.LastOrDefault(p => p.Rename is not null)?.Rename;
+            var rename = named ?? ".Then<TStep>(name: \"...\")";
             if (compilation.IsMisnamed(shared.Key))
             {
                 problems.Add($"Position id '{shared.Key}' of {shared.First().Construct} is not valid. {PositionIds.Rule} Give it a name: {rename}.");
@@ -213,7 +214,8 @@ public sealed class AgentGraph<TState> : AgentChain<TState, AgentGraph<TState>>
             else if (shared.Key.Length > PositionIds.MaxLength)
             {
                 problems.Add($"Position id '{shared.Key}' of {shared.First().Construct} is {shared.Key.Length} characters. An id with the prefixes of " +
-                    $"its fragments and includes is at most {PositionIds.MaxLength} characters. Shorten its name, or the name of a fragment or include around it.");
+                    $"its fragments and includes is at most {PositionIds.MaxLength} characters. " +
+                    (named is null ? "Shorten its name" : $"Give it a shorter name with {named}") + ", or shorten the name of a fragment or include around it.");
             }
             if (shared.Count() > 1 && !clashes.Any(clash => shared.Key.StartsWith(clash[0].Id + PositionIds.Separator, StringComparison.Ordinal)))
             {
