@@ -79,6 +79,8 @@ public sealed class JobContext
     /// <summary>The workflow the running job is a member of, or null when it is not a workflow member.</summary>
     internal Guid? WorkflowId { get; init; }
 
+    internal bool UnderTestHarness { get; init; }
+
     private JobTags _bufferedTags = JobTags.Empty;
 
     /// <summary>

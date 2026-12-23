@@ -141,11 +141,12 @@ internal sealed class RegisteredAgent<TState>(AgentDefinition<TState> definition
         }
         context.Wake = wake;
         context.Json = state.Options;
+        context.Catalog = services.GetService(typeof(AgentCatalog)) as AgentCatalog;
+        context.Strict = strict;
         var input = JsonSerializer.Deserialize(bytes.Span, state)!;
         try
         {
-            return Lower(
-                await run(services, input, context).ConfigureAwait(false), clock.GetUtcNow(), context.Cursor, services.GetService(typeof(AgentCatalog)) as AgentCatalog);
+            return Lower(await run(services, input, context).ConfigureAwait(false), clock.GetUtcNow(), context.Cursor, context.Catalog);
         }
         catch (InvalidNodeResultException invalid)
         {

@@ -14,6 +14,6 @@ internal abstract partial record GraphRoute<TState>
 
         public override IEnumerable<GraphEdge> Edges(string from, string? label) => [new(from, WakeAt, label)];
 
-        public override string Subject(string position) => $"The child start of position '{position}'";
+        public override string Subject(string at) => $"The child start of {at}";
     }
 }

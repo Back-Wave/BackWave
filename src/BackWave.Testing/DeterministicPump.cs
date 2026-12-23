@@ -263,6 +263,7 @@ internal sealed class DeterministicPump(
                             Store = store,
                             Clock = _clock,
                             WorkflowId = execute.Job.WorkflowId,
+                            UnderTestHarness = true,
                         };
                         // Open the process span here, then restore the ambient Activity: the span is held
                         // open past handler return (settled on the outcome report), so it must not leak

@@ -195,7 +195,7 @@ public sealed class AgentGraph<TState> : AgentChain<TState, AgentGraph<TState>>
             var before = Constructs is [var leading, ..] ? $"before the first {leading.Name}" : "of a graph with no steps";
             compilation.Positions.Add(new GraphPosition<TState>(
                 start, null, $"the routing position {before}", entry,
-                (_, state, context) => ValueTask.FromResult(GraphRoutes.Route(PositionIds.Start, entry, new Committed<TState>(state, null), context.Cursor))));
+                (_, state, context) => ValueTask.FromResult(GraphRoutes.Route(PositionIds.Start, entry, new Committed<TState>(state, null), context))));
         }
 
         var (positions, unreached) = InRunOrder(start, compilation.Positions);
