@@ -34,6 +34,9 @@ internal static class SampleAgents
                     .Json(SampleAgentsJson.Default)
                     .Budget(RefundPolicy.Unit, BudgetMode.Hard, RefundPolicy.RunBudgetCents))
                 .Add<SupportIntakeAgent>(o => o.Json(SampleAgentsJson.Default))
+                .Add<ShipmentWatchAgent>(o => o
+                    .Json(SampleAgentsJson.Default)
+                    .Limits(l => { l.NodesPerSegment = ShipmentWatchAgent.NodesPerSegment; l.MaxNodeExecutions = ShipmentWatchAgent.MaxChecks + 1; }))
                 .UseGovernance(governance => governance
                     .Effect<IssueRefund, RefundReceipt, RefundHandler>()
                     .Policy<IssueRefund>(RefundPolicy.Name, RefundPolicy.Decide)
@@ -75,4 +78,5 @@ internal static class SampleAgents
 [JsonSerializable(typeof(IssueRefund))]
 [JsonSerializable(typeof(RefundReceipt))]
 [JsonSerializable(typeof(SupportTicket))]
+[JsonSerializable(typeof(ShipmentState))]
 internal sealed partial class SampleAgentsJson : JsonSerializerContext;

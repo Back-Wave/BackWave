@@ -188,6 +188,10 @@ The sample registers its BackWave Agents in `SampleAgents.cs`, and maps their en
   as an `[Agent]` class. Its steps classify a ticket, page on-call for an outage, draft a reply to a
   question, and close the ticket. Each step returns the ticket and never names what runs next: the
   graph's `Branch` decides, and a spam ticket fails the run.
+- **shipment-watch** (`ShipmentWatchAgent.cs`) checks a parcel's status with a scripted carrier.
+  While the parcel is not delivered and checks remain, each check delays the next one with `Delay`.
+  The parcel is delivered on the last check. A segment holds 10 node executions, so a long watch
+  rolls over into new segments.
 
 Every run starts with a principal (`?principal=`, default `carol`) and the scope attribute `tenant`
 (default `acme`), so a control on a tenant applies to all of its runs and refuses its new starts.
@@ -241,6 +245,21 @@ Open `/backwave/agents/runs/$RUN` to see the run on the dashboard: the graph, th
 one lane per source, and the retried `arxiv` lane. The sample opens every Agents dashboard
 permission (`SampleAgents.OpenEveryDashboardPermission`, sample only). Start the app with
 `BackWave__AgentsDashboard=false` to keep the default-deny permissions: the run page answers 404.
+
+Try the shipment-watch agent. The default watch makes 3 checks 40 s apart. Its run page's Timeline
+tab draws each wait as a hatched bar across a compressed gap:
+
+```bash
+RUN=$(curl -s -X POST "$B/agents/shipment-watch?parcel=PCL-1001" | jq -r .runId)
+until_status $RUN Completed                                          # about 80 s
+curl -s "$B/agents/runs/$RUN" | jq -c '.state.note'                 # "PCL-1001 is delivered after 3 checks"
+RUN=$(curl -s -X POST "$B/agents/shipment-watch?parcel=PCL-2002&checks=25&every=2" | jq -r .runId)
+until_status $RUN Completed
+curl -s "$B/agents/runs/$RUN" | jq -c '.segments | length'          # 3: the watch rolled over twice
+```
+
+Open `/backwave/agents/runs/$RUN?tab=timeline` to see each check, each delay, and a divider at each
+segment.
 
 Try the order follow-up agent. The approver reads the refund and its action hash, then answers
 that exact action. If the run proposes something else, the answer comes back `NotPending`.
