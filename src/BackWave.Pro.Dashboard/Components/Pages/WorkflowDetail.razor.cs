@@ -158,8 +158,11 @@ public partial class WorkflowDetail
                 pane.scrollTop = 0;
                 syncMini();
             }
+            var fitted = 0;
             function lockPaneHeightToFit() {
-                setScale(fitScale());
+                pane.style.height = '';
+                fitted = fitScale();
+                setScale(fitted);
                 pane.style.height = pane.offsetHeight + 'px';
             }
             function revealSelected() {
@@ -274,7 +277,10 @@ public partial class WorkflowDetail
             settle();
             window.addEventListener('load', settle);
             window.addEventListener('pagehide', saveState);
-            window.addEventListener('resize', syncMini);
+            window.addEventListener('resize', function () {
+                if (scale === fitted) lockPaneHeightToFit();
+                syncMini();
+            });
         })();
         </script>
         """;

@@ -1045,7 +1045,7 @@ code, .mono { font-family: var(--font-mono); }
 @keyframes bw-graph-spin { to { transform: rotate(360deg); } }
 
 /* zoom controls */
-.bw-graph__controls { display: none; gap: 4px; margin-top: var(--space-2); }
+.bw-graph__controls { position: sticky; bottom: var(--space-3); z-index: 4; display: none; gap: 4px; margin-top: var(--space-2); }
 .bw-graph.is-interactive .bw-graph__controls { display: flex; }
 .bw-graph__controls button {
   width: var(--control-sm); height: var(--control-sm);
