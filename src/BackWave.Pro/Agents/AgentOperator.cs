@@ -461,15 +461,18 @@ public sealed class AgentOperator
     internal bool ViewGovernanceSet => _catalog.Controls.AuthorizeViewGovernance is not null;
 
     internal async ValueTask<(string Gate, bool Set, bool Allows)> AskAsync(AgentOperatorRequest request, CancellationToken cancellationToken)
-    {
-        var asked = request switch
+        => await AskAsGivenAsync(request switch
         {
             AgentOperatorRequest.Lift lift => lift with { Control = await StoredAsync(lift.ControlId, cancellationToken).ConfigureAwait(false) },
             AgentOperatorRequest.Release release => release with { Control = await StoredAsync(release.ControlId, cancellationToken).ConfigureAwait(false) },
             _ => request,
-        };
-        var (gate, name) = _catalog.Controls.For(asked);
-        return (name, gate is not null, gate is not null && await gate(asked, cancellationToken).ConfigureAwait(false));
+        }, cancellationToken).ConfigureAwait(false);
+
+    // The gate sees a lift's or a release's Control as given, so pass only a control this request read from the store.
+    internal async ValueTask<(string Gate, bool Set, bool Allows)> AskAsGivenAsync(AgentOperatorRequest request, CancellationToken cancellationToken)
+    {
+        var (gate, name) = _catalog.Controls.For(request);
+        return (name, gate is not null, gate is not null && await gate(request, cancellationToken).ConfigureAwait(false));
     }
 
     private async ValueTask<AgentControl?> StoredAsync(Guid controlId, CancellationToken cancellationToken)

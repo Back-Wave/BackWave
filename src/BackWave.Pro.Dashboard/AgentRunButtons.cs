@@ -67,8 +67,16 @@ internal sealed class AgentRunButtons
         }));
     }
 
-    public async ValueTask<ActionButton?> EndControlAsync(
+    public ValueTask<ActionButton?> EndControlAsync(
         string prefix, Guid controlId, ControlVerb controlVerb, AgentControlScope scope, string? label, string tone, CancellationToken cancellationToken)
+        => EndAsync(prefix, controlId, controlVerb, scope, listed: null, label, tone, cancellationToken);
+
+    public ValueTask<ActionButton?> EndListedControlAsync(string prefix, AgentControl listed, CancellationToken cancellationToken)
+        => EndAsync(prefix, listed.ControlId, listed.Verb, listed.Scope, listed, null, "", cancellationToken);
+
+    private async ValueTask<ActionButton?> EndAsync(
+        string prefix, Guid controlId, ControlVerb controlVerb, AgentControlScope scope, AgentControl? listed, string? label, string tone,
+        CancellationToken cancellationToken)
     {
         if (controlVerb == ControlVerb.Revoke)
         {
@@ -76,9 +84,9 @@ internal sealed class AgentRunButtons
         }
         var release = controlVerb == ControlVerb.Quarantine;
         var (action, request, verb) = release
-            ? (AgentAction.Release, (AgentOperatorRequest)new AgentOperatorRequest.Release(controlId, null, _actor), "Release")
-            : (AgentAction.Lift, new AgentOperatorRequest.Lift(controlId, null, _actor), "Lift");
-        var locked = await LockAsync(action, request, cancellationToken).ConfigureAwait(false);
+            ? (AgentAction.Release, (AgentOperatorRequest)new AgentOperatorRequest.Release(controlId, listed, _actor), "Release")
+            : (AgentAction.Lift, new AgentOperatorRequest.Lift(controlId, listed, _actor), "Lift");
+        var locked = await LockAsync(action, request, cancellationToken, asGiven: listed is not null).ConfigureAwait(false);
         var blurb = release
             ? $"A release ends quarantine {Short(controlId)} on {AgentRunWords.Scope(scope)}. Every run it froze goes on, and takes the signals that wait in its inbox in order."
             : $"A lift ends {controlVerb.ToString().ToLowerInvariant()} {Short(controlId)} on {AgentRunWords.Scope(scope)}. Every run it paused goes on.";
@@ -171,10 +179,12 @@ internal sealed class AgentRunButtons
         return formId;
     }
 
-    private async ValueTask<string?> LockAsync(AgentAction action, AgentOperatorRequest request, CancellationToken cancellationToken)
+    private async ValueTask<string?> LockAsync(AgentAction action, AgentOperatorRequest request, CancellationToken cancellationToken, bool asGiven = false)
     {
         var dashboard = await DashboardAllowsAsync(action).ConfigureAwait(false);
-        var (gate, set, allows) = await _operator.AskAsync(request, cancellationToken).ConfigureAwait(false);
+        var (gate, set, allows) = asGiven
+            ? await _operator.AskAsGivenAsync(request, cancellationToken).ConfigureAwait(false)
+            : await _operator.AskAsync(request, cancellationToken).ConfigureAwait(false);
         return ActionLocks.Of(action.ToString(), dashboard, gate, set, allows);
     }
 
