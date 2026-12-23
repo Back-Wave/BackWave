@@ -12,9 +12,17 @@ namespace BackWave.Pro.Agents;
 internal sealed record GraphPosition<TState>(
     string Id, Type? Step, string Construct, GraphRoute<TState> Exit, AgentNode<TState> Run)
 {
+    public IReadOnlyList<GraphExit<TState>> Exits { get; init; } = [new(null, Exit)];
+
     /// <summary>The call that gives the position another id, such as <c>.Then&lt;PlanNode&gt;(name: "...")</c>, or null when no call names it.</summary>
     public string? Rename { get; init; }
+
+    public Type? ChildAgent { get; init; }
+
+    public IEnumerable<GraphEdge> Edges => Exits.SelectMany(exit => exit.Route.Edges(Id, exit.Label));
 }
+
+internal sealed record GraphExit<TState>(string? Label, GraphRoute<TState> Route);
 
 /// <summary>
 /// A prefix scope: a <c>Use</c> of a fragment or an <c>Include</c> of an agent class. <see cref="Id"/> is its
@@ -35,7 +43,7 @@ internal sealed record GraphModel<TState>(
     IReadOnlyList<string> Problems)
 {
     /// <summary>Every labeled edge, read from the positions' routes.</summary>
-    public IEnumerable<GraphEdge> Edges => Positions.SelectMany(p => p.Exit.Edges(p.Id, null));
+    public IEnumerable<GraphEdge> Edges => Positions.SelectMany(p => p.Edges);
 }
 
 /// <summary>A part of a chain: one <c>Then</c>, one <c>Branch</c>, and so on.</summary>
@@ -74,6 +82,8 @@ internal sealed class GraphCompilation<TState>
 
     /// <summary>The capabilities the included agent classes declare.</summary>
     public List<string> Capabilities { get; } = [];
+
+    public List<string> CompileProblems { get; } = [];
 
     /// <summary>
     /// The id of the position a construct names <paramref name="id"/>: the prefixes of the scopes the construct
@@ -187,9 +197,9 @@ internal sealed class BranchConstruct<TState>(IReadOnlyList<AgentBranchArm<TStat
     {
         var id = graph.NextChoiceId();
         var conditional = arms.Where(arm => arm.Condition is not null)
-            .Select(arm => new GraphRoute<TState>.Arm(arm.Condition!, arm.Label, graph.Sequence(arm.Constructs, arm.End ?? next)))
+            .Select(arm => new GraphRoute<TState>.Arm(arm.Condition!, arm.Label, arm.End.Compile(next, graph)))
             .ToList();
-        var otherwise = arms.FirstOrDefault(arm => arm.Condition is null) is { } other ? graph.Sequence(other.Constructs, other.End ?? next) : next;
+        var otherwise = arms.FirstOrDefault(arm => arm.Condition is null) is { } other ? other.End.Compile(next, graph) : next;
         return new GraphRoute<TState>.Choice(id, conditional, otherwise);
     }
 
@@ -203,14 +213,7 @@ internal sealed class BranchConstruct<TState>(IReadOnlyList<AgentBranchArm<TStat
         for (var i = 0; i < arms.Count; i++)
         {
             var arm = arms[i];
-            if (arm.Constructs.Count == 0 && arm.End is null)
-            {
-                problems.Add($"The arm {arm.Describe()} of a Branch is empty. Add a step to it, or end it with Complete() or Fail(...).");
-            }
-            if (arm.AddedAfterEnd)
-            {
-                problems.Add($"The arm {arm.Describe()} of a Branch has a step or a second end after its Complete() or Fail(...). Nothing after the end of an arm runs.");
-            }
+            arm.End.Check($"The arm {arm.Describe()} of a Branch", "an arm", problems);
             if (arm.Condition is null)
             {
                 if (otherwiseAt >= 0)

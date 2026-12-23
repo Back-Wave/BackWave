@@ -34,6 +34,10 @@ internal abstract partial record GraphRoute<TState>
     /// <summary>The edges from <paramref name="from"/> that this route can take, the first one labeled <paramref name="label"/>.</summary>
     public abstract IEnumerable<GraphEdge> Edges(string from, string? label);
 
+    public virtual string? NonPositionTarget => "something other than a position";
+
+    public virtual string Subject(string position) => $"The route after position '{position}'";
+
     /// <summary>Run <see cref="Position"/> next.</summary>
     public sealed record To(string Position) : GraphRoute<TState>
     {
@@ -41,6 +45,8 @@ internal abstract partial record GraphRoute<TState>
             => new NodeResult<TState>.Continue(Position, committed) { Cursor = cursor };
 
         public override IEnumerable<GraphEdge> Edges(string from, string? label) => [new(from, Position, label)];
+
+        public override string? NonPositionTarget => null;
     }
 
     /// <summary>End the run as completed.</summary>
@@ -49,6 +55,8 @@ internal abstract partial record GraphRoute<TState>
         public override NodeResult<TState> Take(Committed<TState> committed, RouteCursor cursor) => new NodeResult<TState>.Complete(committed);
 
         public override IEnumerable<GraphEdge> Edges(string from, string? label) => [new(from, GraphRoutes.Completed, label)];
+
+        public override string NonPositionTarget => "the end of the run";
     }
 
     /// <summary>End the run as failed, for the reason the state gives.</summary>
@@ -59,6 +67,8 @@ internal abstract partial record GraphRoute<TState>
         public override NodeResult<TState> Take(Committed<TState> committed, RouteCursor cursor) => new NodeResult<TState>.Fail(Reason(committed.State));
 
         public override IEnumerable<GraphEdge> Edges(string from, string? label) => [new(from, GraphRoutes.Failed, label)];
+
+        public override string NonPositionTarget => "a Fail(...) that ends the run";
     }
 
     /// <summary>
@@ -78,6 +88,8 @@ internal abstract partial record GraphRoute<TState>
             .. Arms.SelectMany(arm => arm.Then.Edges(Id, arm.Label)),
             .. Otherwise.Edges(Id, "otherwise"),
         ];
+
+        public override string? NonPositionTarget => Arms.Select(arm => arm.Then).Append(Otherwise).Select(then => then.NonPositionTarget).FirstOrDefault(what => what is not null);
 
         private GraphRoute<TState> Chosen(TState state)
         {
@@ -100,7 +112,7 @@ internal abstract partial record GraphRoute<TState>
 internal sealed record GraphEdge(string From, string To, string? Label);
 
 /// <summary>Takes a graph's routes over committed state, and reads their edges.</summary>
-internal static class GraphRoutes
+internal static partial class GraphRoutes
 {
     // Ids that are not positions. Each holds a character a position id cannot, so none collides with one.
     public const string Completed = "[complete]";
@@ -135,7 +147,7 @@ internal static class GraphRoutes
         catch (Exception e)
         {
             return new NodeResult<TState>.Fail(
-                $"The route after position '{position}' threw, and the run fails without a retry, because a route reads only the committed state. {e.GetType().Name}: {e.Message}");
+                $"{route.Subject(position)} threw, and the run fails without a retry, because a route reads only the committed state. {e.GetType().Name}: {e.Message}");
         }
     }
 

@@ -13,8 +13,15 @@ namespace BackWave.Pro.Agents;
 /// runs inside the same slot, over a fresh copy deserialized from the bytes the slot commits, and the slot
 /// commits the state and the route together. A step never names what runs after it, so one step can serve many
 /// graphs. A <see cref="AgentChain{TState, TChain}.Branch"/> after a step is part of that step's route and costs
-/// no slot, so such a graph runs the same number of slots as the same agent written as a class. A graph that
-/// starts with a Branch or a Parallel block spends one slot at a routing position named <c>start</c>.
+/// no slot, so such a graph runs the same number of slots as the same agent written as a class, and so does a
+/// <see cref="AgentChain{TState, TChain}.Delay"/>. A graph that starts with a Branch, a Parallel block, or a Delay
+/// spends one slot at a routing position named <c>start</c>.
+/// </para>
+/// <para>
+/// <see cref="AgentChain{TState, TChain}.WaitFor{TSignal}"/>, <see cref="AgentChain{TState, TChain}.Propose{TEffect, TResult}"/>,
+/// and <see cref="AgentChain{TState, TChain}.Child{TAgent, TChildState}"/> each add a position that waits durably: for a
+/// signal, for a governed effect's decision, or for a child run. The run enters the position again with what it
+/// waited for, and the position folds that into the state with a pure function before the route decides.
 /// </para>
 /// <para>
 /// A run stores the id of the position it waits at. A deploy can add positions and change any decision, and
@@ -105,9 +112,9 @@ public sealed class AgentGraph<TState> : AgentChain<TState, AgentGraph<TState>>
     /// Checks the whole graph and returns its definition: one node per position, the position a run starts
     /// at, the agent's name, version, and capabilities with those of the classes it includes, the moves of those
     /// classes, and the steps and included classes that <c>UseAgents</c> registers. A graph
-    /// that starts with a step starts at that step. A graph that starts with a branch or a parallel block starts
-    /// at a routing position named <c>start</c>, which runs no step and takes the branch or starts the block over
-    /// the run's initial state.
+    /// that starts with a position starts at that position. A graph that starts with a branch, a parallel block, or a
+    /// delay starts at a routing position named <c>start</c>, which runs no step and takes its route over the run's
+    /// initial state.
     /// </summary>
     /// <returns>The definition, for the agent class's static <c>Definition</c>.</returns>
     /// <exception cref="InvalidAgentGraphException">
@@ -117,8 +124,10 @@ public sealed class AgentGraph<TState> : AgentChain<TState, AgentGraph<TState>>
     /// under one prefix, an included graph agent, a graph that includes itself, an included class over another
     /// state type, or an included class's node name that breaks the id rule; a branch with no arms, an empty arm,
     /// an arm after <c>Otherwise()</c> or a second <c>Otherwise()</c>, or a step after an arm's end; a parallel
-    /// block with no branches or more than 15, with no join or a second one, or with a branch after its join; or
-    /// a position that no route reaches.
+    /// block with no branches or more than 15, with no join or a second one, or with a branch after its join; a
+    /// negative delay, or a delay that can be followed by something other than a position; a wait with a negative
+    /// timeout, for a reserved signal name, or with a timeout path that has no timeout, is empty, or has a step
+    /// after its end; or a position that no route reaches.
     /// </exception>
     /// <example>
     /// <code>
@@ -144,6 +153,7 @@ public sealed class AgentGraph<TState> : AgentChain<TState, AgentGraph<TState>>
         {
             Registrations = graph.Registrations,
             IsGraph = true,
+            Children = [.. graph.Positions.Where(p => p.ChildAgent is not null).Select(p => (p.Id, p.ChildAgent!))],
         };
     }
 
@@ -173,6 +183,7 @@ public sealed class AgentGraph<TState> : AgentChain<TState, AgentGraph<TState>>
 
         var compilation = new GraphCompilation<TState>();
         var entry = compilation.Sequence(Constructs, GraphRoute<TState>.End);
+        problems.AddRange(compilation.CompileProblems);
         string start;
         if (entry is GraphRoute<TState>.To first)
         {
@@ -194,7 +205,8 @@ public sealed class AgentGraph<TState> : AgentChain<TState, AgentGraph<TState>>
             "Give each its own name: .Use(fragment, name: \"...\") or .Include<TAgent>(\"...\")."));
         foreach (var shared in positions.GroupBy(p => p.Id, StringComparer.Ordinal))
         {
-            var rename = shared.LastOrDefault(p => p.Rename is not null)?.Rename ?? ".Then<TStep>(name: \"...\")";
+            var named = shared.LastOrDefault(p => p.Rename is not null)?.Rename;
+            var rename = named ?? ".Then<TStep>(name: \"...\")";
             if (compilation.IsMisnamed(shared.Key))
             {
                 problems.Add($"Position id '{shared.Key}' of {shared.First().Construct} is not valid. {PositionIds.Rule} Give it a name: {rename}.");
@@ -202,7 +214,8 @@ public sealed class AgentGraph<TState> : AgentChain<TState, AgentGraph<TState>>
             else if (shared.Key.Length > PositionIds.MaxLength)
             {
                 problems.Add($"Position id '{shared.Key}' of {shared.First().Construct} is {shared.Key.Length} characters. An id with the prefixes of " +
-                    $"its fragments and includes is at most {PositionIds.MaxLength} characters. Shorten its name, or the name of a fragment or include around it.");
+                    $"its fragments and includes is at most {PositionIds.MaxLength} characters. " +
+                    (named is null ? "Shorten its name" : $"Give it a shorter name with {named}") + ", or shorten the name of a fragment or include around it.");
             }
             if (shared.Count() > 1 && !clashes.Any(clash => shared.Key.StartsWith(clash[0].Id + PositionIds.Separator, StringComparison.Ordinal)))
             {
@@ -235,7 +248,7 @@ public sealed class AgentGraph<TState> : AgentChain<TState, AgentGraph<TState>>
     {
         var byId = positions.ToLookup(p => p.Id, StringComparer.Ordinal);
         var edges = positions
-            .SelectMany(p => p.Exit.Undeclared.Select(to => (From: p.Id, To: to)).Concat(p.Exit.Edges(p.Id, null).Select(e => (e.From, e.To))))
+            .SelectMany(p => p.Exit.Undeclared.Select(to => (From: p.Id, To: to)).Concat(p.Edges.Select(e => (e.From, e.To))))
             .ToLookup(e => e.From, e => e.To, StringComparer.Ordinal);
         var ordered = new List<GraphPosition<TState>>(positions.Count);
         var seen = new HashSet<string>(StringComparer.Ordinal) { start };

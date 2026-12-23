@@ -330,7 +330,7 @@ An agent written with `AgentGraph<TState>`: a chain of Agent Steps and decisions
 _Avoid_: Workflow (the job graph of one Segment), flow
 
 **Position**:
-One node of an agent, by its id: a key of the definition's nodes. A Position of an Agent Graph runs an Agent Step, an included `[Agent]` class's node, or only a Route. Its id comes from the step type, without one `Node` or `Step` suffix (`SearchNode` is `search`, `ThinkStep` is `think`), or from a name the author gives, after the prefix of each Agent Fragment or Include around it (`deep-search/search`, `triage/Classify`). A parked run stores the id of its next Position, so the id is a wire identity, like an agent name.
+One node of an agent, by its id: a key of the definition's nodes. A Position of an Agent Graph runs an Agent Step or an included `[Agent]` class's node, waits for a Signal, proposes a Governed Effect, starts a child run, or runs only a Route. Its id comes from the step, signal, effect, or agent type, without one `Node` or `Step` suffix (`SearchNode` is `search`, `ThinkStep` is `think`, `EditorReview` is `editor-review`), or from a name the author gives, after the prefix of each Agent Fragment or Include around it (`deep-search/search`, `triage/Classify`). A parked run stores the id of its next Position, so the id is a wire identity, like an agent name.
 _Avoid_: State (the agent's data), Agent Step (the code a Position runs)
 
 **Agent Step**:
@@ -348,6 +348,10 @@ _Avoid_: Subgraph (a Child Run is the other kind), Child Run (a separate run wit
 **Include**:
 The Positions of an `[Agent]` class inside an Agent Graph, under a prefix, with the class's own dynamic routing. The graph re-targets each result into the prefix, and the class's `Complete` takes the Route after the include.
 _Avoid_: Child Run (a separate run), embed
+
+**Fold**:
+The pure function by which a Position of an Agent Graph that waited takes in what it waited for: the Signal, the Governed Effect's outcome, or the child run's end. The Position runs it over the state it woke with, then its Route decides over the folded state.
+_Avoid_: Handler (an Effect Handler dispatches a Governed Effect), reducer
 
 **Rerun**:
 An Operator Action that cancels a Node Execution and runs the same node again from its last committed state, as a new Node Execution linked to the old one.

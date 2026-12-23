@@ -129,7 +129,7 @@ public sealed class AgentGraphUseIncludeTests
                 "Include an agent class over SupportState, or start MismatchedAgent as a child run.",
             $"Position id 'drafts/page/on-call' of Then<PageOnCallNode>(\"page/on-call\") is not valid. {rule} Give it a name: .Then<PageOnCallNode>(name: \"...\").",
             $"Position id '{longName}/finalize' of Then<FinalizeNode>() is 69 characters. An id with the prefixes of its fragments and includes is at most 64 " +
-                "characters. Shorten its name, or the name of a fragment or include around it.",
+                "characters. Give it a shorter name with .Then<FinalizeNode>(name: \"...\"), or shorten the name of a fragment or include around it.",
         ],
             refused.Problems);
     }
