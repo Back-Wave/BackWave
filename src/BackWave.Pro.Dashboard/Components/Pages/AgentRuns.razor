@@ -183,7 +183,7 @@
             <div class="bw-card ag-runs-controls">
                 <div class="bw-card__header">
                     <span class="bw-card__title">Active controls</span>
-                    <span class="bw-card__aside">@(controls.Shown ? $"ListControlsAsync · {controls.Lines.Count} active" : $"{controls.Gate} denies")</span>
+                    <span class="bw-card__aside">@(controls.Shown ? $"ListControlsAsync · {controls.Lines.Count + controls.More} active" : $"{controls.Gate} denies")</span>
                 </div>
                 @if (!controls.Shown)
                 {
@@ -198,7 +198,7 @@
                 }
                 else if (controls.Lines.Count == 0)
                 {
-                    <p class="ag-muted ag-pad">@(controls.Hidden > 0 ? "No active control is on a scope inside your view." : "No control is active. Every run goes on.")</p>
+                    <p class="ag-muted ag-pad">@(controls.Hidden ? "No active control shows here." : "No control is active. Every run goes on.")</p>
                 }
                 else
                 {
@@ -214,7 +214,7 @@
                                         <td class="mono nowrap" data-label="scope">@AgentRunWords.Scope(control.Scope)</td>
                                         <td data-label="actor · reason"><span class="mono">@control.Actor</span><div class="ag-muted">@control.Reason</div></td>
                                         <td class="mono nowrap" data-label="applied">@Ago(control.CreatedAt, view.Now)</td>
-                                        <td class="num" data-label="runs">@(line.Held ?? "-")</td>
+                                        <td class="num" data-label="runs" title="@line.HeldDenied">@(line.Held ?? "-")</td>
                                         <td class="nowrap" data-label="action">
                                             @if (line.Button is { } button)
                                             {
@@ -231,9 +231,13 @@
                         </table>
                     </div>
                 }
-                @if (controls.Hidden > 0)
+                @if (controls.More > 0)
                 {
-                    <p class="ag-hint">@HiddenControls(controls.Hidden)</p>
+                    <p class="ag-hint">@MoreControls(controls.More)</p>
+                }
+                @if (controls.Hidden)
+                {
+                    <p class="ag-hint">Only controls whose scope is your whole view show here. A control on one of your runs shows on that run's page.</p>
                 }
             </div>
         }

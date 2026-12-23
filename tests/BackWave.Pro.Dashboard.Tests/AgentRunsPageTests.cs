@@ -157,12 +157,148 @@ public sealed partial class AgentRunsPageTests
         Assert.Contains($"/backwave/agents/controls/{mine.ControlId:D}/lift", html);
         Assert.DoesNotContain("globex review", html);
         Assert.DoesNotContain(theirs.ControlId.ToString("D"), html);
-        Assert.Contains("1 more control is hidden: its scope reaches runs outside your view.", html);
+        Assert.Contains(HiddenHint, html);
 
         var other = await host.TextAsync($"{Runs}?tab=all&attr=tenant%3Dglobex");
         Assert.Empty(RowIds(other));
         Assert.Contains("tenant=globex is outside your view", other);
         Assert.Matches(Tab("All", "0"), other);
+    }
+
+    [Fact]
+    public async Task ATenantScopedViewer_SeesTheHiddenHintWithNoNumber_OnlyWhenAControlIsHidden_AndItsRunsControlShowsOnTheRunPage()
+    {
+        await using var host = await PageHost.StartAsync(new PageHostOptions { View = AgentViewAccess.Only(Acme) });
+        var waiting = await host.StartAsync<PageWaitAgent>(Acme);
+        await host.UntilAsync(waiting, r => r.Wait?.Reason == AgentWaitReason.Signal);
+        await host.Operator.ApplyControlAsync(new AgentControlRequest
+        {
+            Verb = ControlVerb.Disable, Scope = AgentControlScope.Attribute("tenant", "acme"), Actor = "dana", Reason = "acme hotfix",
+        });
+
+        var none = await host.TextAsync(Runs);
+        Assert.Contains(">acme hotfix<", none);
+        Assert.DoesNotContain(HiddenHint, none);
+
+        var own = await host.Operator.ApplyControlAsync(new AgentControlRequest
+        {
+            Verb = ControlVerb.Drain, Scope = AgentControlScope.Run(waiting), Actor = "dana", Reason = "own run drain",
+        });
+        await host.Operator.ApplyControlAsync(new AgentControlRequest
+        {
+            Verb = ControlVerb.Quarantine, Scope = AgentControlScope.Attribute("tenant", "globex"), Actor = "erin", Reason = "globex review",
+        });
+
+        var html = await host.TextAsync(Runs);
+        var card = ControlsCardOf(html);
+        Assert.Contains(HiddenHint, card);
+        Assert.DoesNotMatch("[0-9]+ more control", card);
+        Assert.DoesNotContain("own run drain", card);
+        Assert.DoesNotContain("globex review", card);
+        Assert.Contains("own run drain", await host.TextAsync($"{Runs}/{waiting:D}?tab=controls"));
+        Assert.Contains(own.ControlId.ToString("D"), await host.TextAsync($"{Runs}/{waiting:D}?tab=controls"));
+    }
+
+    [Fact]
+    public async Task TheControlsCard_ListsTheWideControlsAndTheNewestTenOnSingleRuns_AndItsGateWorkStaysBounded_AsRunControlsPileUp()
+    {
+        var lifts = 0;
+        var viewRuns = 0;
+        await using var host = await PageHost.StartAsync(new PageHostOptions
+        {
+            Gates = gates =>
+            {
+                gates.AuthorizeCancel = (request, _) =>
+                {
+                    if (request is AgentOperatorRequest.Lift)
+                    {
+                        Interlocked.Increment(ref lifts);
+                    }
+                    return ValueTask.FromResult(true);
+                };
+                gates.AuthorizeViewRuns = (_, _) =>
+                {
+                    Interlocked.Increment(ref viewRuns);
+                    return ValueTask.FromResult(true);
+                };
+            },
+        });
+        var ended = new List<Guid>();
+        for (var i = 0; i < 5; i++)
+        {
+            var run = await host.StartAsync<PageSkipAgent>(Acme);
+            await host.DoneAsync(run);
+            ended.Add(run);
+        }
+        var tenant = await host.Operator.ApplyControlAsync(new AgentControlRequest
+        {
+            Verb = ControlVerb.Disable, Scope = AgentControlScope.Attribute("tenant", "acme"), Actor = "dana", Reason = "acme hotfix",
+        });
+        var everyone = await host.Operator.ApplyControlAsync(new AgentControlRequest
+        {
+            Verb = ControlVerb.Quarantine, Scope = AgentControlScope.Global, Actor = "erin", Reason = "global review",
+        });
+        var single = new List<Guid>();
+        async Task PileUpAsync(int count)
+        {
+            for (var i = 0; i < count; i++)
+            {
+                single.Add((await host.Operator.ApplyControlAsync(new AgentControlRequest
+                {
+                    Verb = ControlVerb.Cancel, Scope = AgentControlScope.Run(ended[single.Count % ended.Count]), Actor = "ops", Reason = "stale cancel",
+                })).ControlId);
+            }
+        }
+
+        await PileUpAsync(300);
+        (lifts, viewRuns) = (0, 0);
+        var html = await host.TextAsync(Runs);
+        var (firstLifts, firstViewRuns) = (lifts, viewRuns);
+        var card = ControlsCardOf(html);
+        Assert.Equal(12, ControlRow().Matches(card).Count);
+        Assert.Equal("302", Regex.Match(card, "ListControlsAsync · ([0-9,]+) active").Groups[1].Value);
+        Assert.Contains(">acme hotfix<", card);
+        Assert.Contains(">global review<", card);
+        Assert.True(card.IndexOf("global review", StringComparison.Ordinal) < card.IndexOf("stale cancel", StringComparison.Ordinal),
+            "the wide controls come before the controls on single runs");
+        Assert.Contains($"/controls/{tenant.ControlId:D}/lift", card);
+        Assert.Contains($"/controls/{everyone.ControlId:D}/release", card);
+        foreach (var newest in single.TakeLast(10))
+        {
+            Assert.Contains($"/controls/{newest:D}/lift", card);
+        }
+        Assert.DoesNotContain($"/controls/{single[^11]:D}/lift", card);
+        Assert.Contains("290 more controls on single runs or executions.", card);
+        Assert.Equal(10, firstLifts);
+
+        await PileUpAsync(100);
+        (lifts, viewRuns) = (0, 0);
+        var more = ControlsCardOf(await host.TextAsync(Runs));
+        Assert.Contains("390 more controls on single runs or executions.", more);
+        Assert.Equal(12, ControlRow().Matches(more).Count);
+        Assert.Equal((firstLifts, firstViewRuns), (lifts, viewRuns));
+    }
+
+    [Fact]
+    public async Task AControlsRunCount_ShowsADashThatNamesTheGate_AndThePageStillLoads_WhenAuthorizeViewRunsDeniesItsFilter()
+    {
+        await using var host = await PageHost.StartAsync(new PageHostOptions
+        {
+            Gates = gates => gates.AuthorizeViewRuns = (request, _) =>
+                ValueTask.FromResult(request is not AgentOperatorRequest.ListRuns list || list.Filter.Attributes.ContainsKey("tenant")),
+        });
+        await host.Operator.ApplyControlAsync(new AgentControlRequest
+        {
+            Verb = ControlVerb.Disable, Scope = AgentControlScope.Global, Actor = "dana", Reason = "global hotfix",
+        });
+        await host.Operator.ApplyControlAsync(new AgentControlRequest
+        {
+            Verb = ControlVerb.Quarantine, Scope = AgentControlScope.Attribute("tenant", "globex"), Actor = "erin", Reason = "globex review",
+        });
+
+        var card = ControlsCardOf(await host.TextAsync($"{Runs}?attr=tenant%3Dacme"));
+        Assert.Contains("<td class=\"num\" data-label=\"runs\" title=\"AuthorizeViewRuns denies you this count.\">-</td>", card);
+        Assert.Contains("<td class=\"num\" data-label=\"runs\">0</td>", card);
     }
 
     [Fact]
@@ -310,6 +446,15 @@ public sealed partial class AgentRunsPageTests
         return html[start..html.IndexOf("</tr>", start, StringComparison.Ordinal)];
     }
 
+    private const string HiddenHint = "Only controls whose scope is your whole view show here. A control on one of your runs shows on that run's page.";
+
+    private static string ControlsCardOf(string html)
+    {
+        var start = html.IndexOf("<div class=\"bw-card ag-runs-controls\">", StringComparison.Ordinal);
+        Assert.True(start >= 0, "the page has no Active controls card");
+        return html[start..];
+    }
+
     private static string LastCellTone(string row)
         => GlyphCell().Matches(row).Last().Groups[1].Value;
 
@@ -320,6 +465,9 @@ public sealed partial class AgentRunsPageTests
 
     [GeneratedRegex("<i class=\"ag-glyph__c ag-glyph__c--([a-z]+)\"></i>")]
     private static partial Regex GlyphCell();
+
+    [GeneratedRegex("<td data-label=\"verb\">")]
+    private static partial Regex ControlRow();
 
     [GeneratedRegex("<a class=\"bw-btn bw-btn--sm\" href=\"([^\"]+)\">Older")]
     private static partial Regex OlderLink();

@@ -50,7 +50,7 @@ public partial class AgentRuns
 
     private static string Percent(double value) => value.ToString("0.##", CultureInfo.InvariantCulture) + "%";
 
-    private static string HiddenControls(int hidden) => hidden == 1
-        ? "1 more control is hidden: its scope reaches runs outside your view."
-        : $"{hidden} more controls are hidden: their scopes reach runs outside your view.";
+    private static string MoreControls(int more) => more == 1
+        ? "1 more control on a single run or execution."
+        : $"{AgentRunsRows.Number(more)} more controls on single runs or executions.";
 }

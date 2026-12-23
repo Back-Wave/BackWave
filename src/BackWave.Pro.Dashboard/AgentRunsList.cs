@@ -321,9 +321,35 @@ internal static class AgentRunsRows
     public static string Number(long value) => value.ToString("N0", CultureInfo.InvariantCulture);
 }
 
-internal sealed record ControlLine(AgentControl Control, string? Held, ActionButton? Button);
+internal sealed record ControlLine(AgentControl Control, string? Held, string? HeldDenied, ActionButton? Button);
 
-internal sealed record ControlsCard(string Gate, bool Unset, bool Shown, IReadOnlyList<ControlLine> Lines, int Hidden);
+internal sealed record ControlsCard(string Gate, bool Unset, bool Shown, IReadOnlyList<ControlLine> Lines, int More, bool Hidden)
+{
+    public static ControlsCard Denied(string gate, bool unset) => new(gate, unset, Shown: false, [], 0, Hidden: false);
+}
+
+// Controls on one run or one execution pile up, since nothing lifts them when the run ends, so the card lists only the
+// newest few of them. The other scopes are few: the app's attributes, definitions, deployments, and capabilities.
+internal sealed record ControlsPick(IReadOnlyList<AgentControl> Listed, int More, bool Hidden)
+{
+    public const int SingleRunsListed = 10;
+
+    public static ControlsPick Of(IReadOnlyList<AgentControl> controls, AgentViewReach reach)
+    {
+        var inView = controls.Where(c => reach.Covers(c.Scope)).ToList();
+        var single = inView.Where(OnSingleRun).ToList();
+        var more = Math.Max(0, single.Count - SingleRunsListed);
+        return new(
+            [.. inView.Where(c => !OnSingleRun(c)).OrderBy(c => !Wide(c)), .. single.Skip(more)],
+            more,
+            inView.Count < controls.Count);
+    }
+
+    private static bool Wide(AgentControl control) => control.Scope.Kind == ControlScopeKind.Attribute || control.Scope == AgentControlScope.Global;
+
+    private static bool OnSingleRun(AgentControl control)
+        => control.Scope is { Kind: ControlScopeKind.Level, Key: ControlLevels.Run or ControlLevels.Execution };
+}
 
 internal abstract record AgentRunsPageModel(string BasePath)
 {

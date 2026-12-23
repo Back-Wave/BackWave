@@ -69,7 +69,7 @@ internal static class AgentRunsLoader
             Rows = [.. page.Runs.Select(run => AgentRunsRows.Row(run, spends[run.RunId], now))],
             Next = page.Next,
             Agents = [.. catalog.AgentNames.Append(query.Agent).OfType<string>().Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)],
-            Controls = await ControlsAsync(monitor, @operator, buttons, AgentViewReach.Of(access), ct).ConfigureAwait(false),
+            Controls = await ControlsAsync(monitor, @operator, buttons, AgentViewReach.Of(access), gate, ct).ConfigureAwait(false),
         };
         if (!buttons.AnyLive)
         {
@@ -150,12 +150,12 @@ internal static class AgentRunsLoader
     }
 
     private static async Task<ControlsCard> ControlsAsync(
-        AgentMonitor monitor, AgentOperator @operator, AgentRunButtons buttons, AgentViewReach reach, CancellationToken ct)
+        AgentMonitor monitor, AgentOperator @operator, AgentRunButtons buttons, AgentViewReach reach, string runsGate, CancellationToken ct)
     {
         var (gate, set, allows) = await @operator.AskAsync(new AgentOperatorRequest.List(), ct).ConfigureAwait(false);
         if (!allows)
         {
-            return new ControlsCard(gate, !set, Shown: false, [], 0);
+            return ControlsCard.Denied(gate, !set);
         }
         IReadOnlyList<AgentControl> controls;
         try
@@ -164,17 +164,28 @@ internal static class AgentRunsLoader
         }
         catch (UnauthorizedAccessException)
         {
-            return new ControlsCard(gate, Unset: false, Shown: false, [], 0);
+            return ControlsCard.Denied(gate, unset: false);
         }
+        var pick = ControlsPick.Of(controls, reach);
         var lines = new List<ControlLine>();
-        foreach (var control in controls.Where(c => reach.Covers(c.Scope)))
+        foreach (var control in pick.Listed)
         {
-            var held = AgentRunsRows.HeldBy(control) is { } filter
-                ? AgentRunsCounts.Text(await monitor.CountRunsAsync(filter, ct).ConfigureAwait(false))
-                : null;
-            var button = await buttons.EndControlAsync("ag-dlg-ctl", control.ControlId, control.Verb, control.Scope, null, "", ct).ConfigureAwait(false);
-            lines.Add(new ControlLine(control, held, button));
+            var (held, denied) = AgentRunsRows.HeldBy(control) is { } filter ? await HeldAsync(monitor, filter, runsGate, ct).ConfigureAwait(false) : (null, null);
+            var button = await buttons.EndListedControlAsync("ag-dlg-ctl", control, ct).ConfigureAwait(false);
+            lines.Add(new ControlLine(control, held, denied, button));
         }
-        return new ControlsCard(gate, Unset: false, Shown: true, lines, controls.Count - lines.Count);
+        return new ControlsCard(gate, Unset: false, Shown: true, lines, pick.More, pick.Hidden);
+    }
+
+    private static async Task<(string? Held, string? Denied)> HeldAsync(AgentMonitor monitor, AgentRunFilter filter, string runsGate, CancellationToken ct)
+    {
+        try
+        {
+            return (AgentRunsCounts.Text(await monitor.CountRunsAsync(filter, ct).ConfigureAwait(false)), null);
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return (null, $"{runsGate} denies you this count.");
+        }
     }
 }
