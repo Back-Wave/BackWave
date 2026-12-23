@@ -116,7 +116,7 @@ public sealed class OutcomeAppliedHookTests
     {
         var store = new InMemoryJobStore();
         var log = new OutcomeHookLog();
-        await using var app = await StartAsync(store, log, group => group with { LeaseDuration = TimeSpan.FromMilliseconds(300) });
+        await using var app = await StartAsync(store, log, group => group with { LeaseDuration = TimeSpan.FromSeconds(2) });
         var client = app.Services.GetRequiredService<BackWaveClient>();
 
         var held = await client.EnqueueAsync(new OutputJob("held"), dueTime: DateTimeOffset.UtcNow);

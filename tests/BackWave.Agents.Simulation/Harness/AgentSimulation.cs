@@ -14,6 +14,7 @@ using BackWave.Storage.InMemory;
 using BackWave.Testing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
+using DeterministicRandom = BackWave.Tests.Simulation.DeterministicRandom;
 
 namespace BackWave.Agents.Simulation.Harness;
 
@@ -60,14 +61,17 @@ internal sealed class AgentSimulation : IDisposable
     private readonly Dictionary<ControlFault, Guid> _openControls = [];
     private readonly RunInvariants _invariants;
     private readonly AgentRunSummaryRefresher _refresher;
+    private readonly WalkAgreement _walks;
     private readonly bool _refreshEachStep;
+    private readonly DeterministicRandom? _purges;
     private long _sequence;
     private bool _settling;
     private Violation? _violation;
 
-    private AgentSimulation(AgentScenario scenario, FaultSource faults, Sabotage sabotage, bool keepTrace, bool refreshEachStep)
+    private AgentSimulation(AgentScenario scenario, FaultSource faults, Sabotage sabotage, bool keepTrace, bool refreshEachStep, bool purges)
     {
         _refreshEachStep = refreshEachStep;
+        _purges = purges ? new DeterministicRandom(scenario.Seed ^ PurgeStreamSalt) : null;
         _scenario = scenario;
         _faults = faults;
         Trace = new SimTrace(Start, keepTrace);
@@ -113,6 +117,7 @@ internal sealed class AgentSimulation : IDisposable
         var @operator = new SimProcess("operator", null);
         _operator = new BackWaveOperator(new FaultingAgentStore(_store, @operator, this), _clock).Agents(_services);
         _refresher = new AgentRunSummaryRefresher(_store, _services.GetRequiredService<AgentCatalog>(), _clock, NullLogger.Instance);
+        _walks = new WalkAgreement(_refresher);
     }
 
     public DateTimeOffset Now { get; private set; } = Start;
@@ -126,11 +131,13 @@ internal sealed class AgentSimulation : IDisposable
 
     public static Task<SimResult> ReplayAsync(
         AgentFaultPlan plan, Sabotage sabotage = Sabotage.None, bool keepTrace = false, bool refreshEachStep = false)
-        => RunAsync(plan.Scenario, FaultSource.Replay(plan), sabotage, keepTrace, refreshEachStep);
+        => RunAsync(plan.Scenario, FaultSource.Replay(plan), sabotage, keepTrace, refreshEachStep, purges: false);
 
-    /// <summary>Runs <paramref name="scenario"/>, drawing every fault from its seed. The result's plan replays the run.</summary>
     public static Task<SimResult> GenerateAsync(AgentScenario scenario, Sabotage sabotage = Sabotage.None, bool keepTrace = false)
-        => RunAsync(scenario, FaultSource.Generate(scenario), sabotage, keepTrace, refreshEachStep: false);
+        => RunAsync(scenario, FaultSource.Generate(scenario), sabotage, keepTrace, refreshEachStep: false, purges: false);
+
+    public static Task<SimResult> CheckWalksUnderPurgesAsync(AgentScenario scenario)
+        => RunAsync(scenario, FaultSource.Generate(scenario), Sabotage.None, keepTrace: false, refreshEachStep: true, purges: true);
 
     /// <summary>
     /// The smallest part of <paramref name="plan"/>'s Fault Map that ddmin finds still trips the invariant of
@@ -149,11 +156,12 @@ internal sealed class AgentSimulation : IDisposable
     // Off the caller's synchronization context, so every continuation of a handler runs inline when the
     // harness completes the call or gate it waits on. The invariant culture keeps the trace's text the same
     // on every machine.
-    private static Task<SimResult> RunAsync(AgentScenario scenario, FaultSource faults, Sabotage sabotage, bool keepTrace, bool refreshEachStep)
+    private static Task<SimResult> RunAsync(
+        AgentScenario scenario, FaultSource faults, Sabotage sabotage, bool keepTrace, bool refreshEachStep, bool purges)
         => Task.Run(async () =>
         {
             CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
-            using var simulation = new AgentSimulation(scenario, faults, sabotage, keepTrace, refreshEachStep);
+            using var simulation = new AgentSimulation(scenario, faults, sabotage, keepTrace, refreshEachStep, purges);
             return await simulation.RunAsync();
         });
 
@@ -206,9 +214,14 @@ internal sealed class AgentSimulation : IDisposable
             await HeartbeatAsync(steps);
             await PumpAsync(steps);
             GuardParked();
-            if (_violation is null && _invariants.After(await ObserveAsync(), Record) is { } finding)
+            await PurgeAsync();
+            if (_violation is null && RunsStayWhole && _invariants.After(await ObserveAsync(), Record) is { } finding)
             {
                 Violate(finding);
+            }
+            if (_violation is null && await WalksAgreeAsync() is { } disagreement)
+            {
+                Violate(disagreement);
             }
             if (_violation is null && _refreshEachStep)
             {
@@ -220,6 +233,15 @@ internal sealed class AgentSimulation : IDisposable
             _faults.Vetoes.Add($"{unused.Key}: the run never reached it");
         }
 
+        if (!RunsStayWhole)
+        {
+            return new SimResult(
+                new AgentFaultPlan(_scenario, [.. _faults.Realized]), Trace.Hash(), steps, _violation, _faults.Vetoes, [], [.. Trace.Tail], Trace.All)
+            {
+                Crashes = _crashes,
+                Record = Record,
+            };
+        }
         var observer = new BackWaveClient(_store, _registry, _clock).Agents(_services);
         var runs = new List<AgentRun?>();
         var waitingSince = new Dictionary<Guid, DateTimeOffset?>();
@@ -275,6 +297,43 @@ internal sealed class AgentSimulation : IDisposable
         catch (Exception exception)
         {
             Violate(new Finding(InvariantId.UnexpectedException, "refresher", $"the run summary refresher's pass threw {exception}"));
+        }
+    }
+
+    private const ulong PurgeStreamSalt = 0x9E7B_0000_0000_0000UL;
+
+    private static readonly TimeSpan PurgeRetention = AgentRunSummaryRefresher.MinRefreshInterval * 10;
+
+    private bool RunsStayWhole => _purges is null;
+
+    private async Task PurgeAsync()
+    {
+        if (_purges is not { } random || random.Next(3) != 0)
+        {
+            return;
+        }
+        var stateClass = random.Next(2) == 0 ? TerminalStateClass.SucceededOrCancelled : TerminalStateClass.DeadLetteredOrQuarantined;
+        var maxJobs = 1 + random.Next(4);
+        try
+        {
+            Trace.Line(Now, $"purge {stateClass} up to {maxJobs} deleted {await _store.PurgeTerminalAsync(stateClass, Now - PurgeRetention, maxJobs)}");
+        }
+        catch (Exception exception)
+        {
+            Violate(new Finding(InvariantId.UnexpectedException, "purge", $"the purge threw {exception}"));
+        }
+    }
+
+    private async Task<Finding?> WalksAgreeAsync()
+    {
+        try
+        {
+            var controls = await AgentControlSnapshot.For(_store).ReadAsync(_clock, fresh: true, CancellationToken.None);
+            return await _walks.CheckAsync(_entropy.Runs, controls.Active, Now);
+        }
+        catch (Exception exception)
+        {
+            return new Finding(InvariantId.UnexpectedException, "refresher", $"a read of the run summaries from their walk starts threw {exception}");
         }
     }
 

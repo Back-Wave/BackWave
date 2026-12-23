@@ -14,34 +14,42 @@ public sealed partial class SqliteJobStore : IAgentRunSummaryStore
         """;
 
     /// <inheritdoc/>
-    public async ValueTask<bool> WriteRunSummaryAsync(
-        RunSummaryValues summary, long version, DateTimeOffset? dueAt, DateTimeOffset now, CancellationToken cancellationToken = default)
+    public async ValueTask<IReadOnlyList<bool>> WriteRunSummariesAsync(
+        IReadOnlyList<RunSummaryWrite> writes, DateTimeOffset now, CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(summary);
-        summary.Validate(_options.Bounds);
-        ArgumentOutOfRangeException.ThrowIfLessThan(version, 1);
+        RunSummaryArguments.RequireValidWrites(writes, _options.Bounds);
+        if (writes.Count == 0)
+        {
+            return [];
+        }
         return await InWriteTransactionAsync(
             transaction: null,
             async (connection, transaction, _) =>
             {
-                await using var command = Cmd(
-                    """
-                    UPDATE backwave_agent_runs SET
-                        segment_id = $segment, agent = $agent, version = $agentVersion, principal = $principal, subject = $subject,
-                        parent_run_id = $parentRunId, status = $status, wait_reason = $waitReason, waiting_since = $waitingSince,
-                        attention = $attention, failure_reason = $failureReason, node_executions = $nodeExecutions,
-                        started_at = $startedAt, ended_at = $endedAt, clean_version = $version, refreshed_at = $now,
-                        stale_from = $staleFrom
-                    WHERE run_id = $runId AND (dirty_version = $version OR clean_version < $version) AND $version <= dirty_version
-                    """,
-                    connection, transaction);
-                AddSummaryParameters(command, summary);
-                command.Parameters.AddWithValue("$version", version);
-                command.Parameters.AddWithValue("$now", SqliteValueCodec.ToTicks(now));
-                command.Parameters.AddWithValue(
-                    "$staleFrom", RunSummaryArguments.StaleFrom(dueAt, now) is { } staleFrom ? SqliteValueCodec.ToTicks(staleFrom) : DBNull.Value);
-                var written = await command.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false) == 1;
-                return (written, written);
+                var accepted = new bool[writes.Count];
+                for (var i = 0; i < writes.Count; i++)
+                {
+                    var write = writes[i];
+                    await using var command = Cmd(
+                        """
+                        UPDATE backwave_agent_runs SET
+                            segment_id = $segment, agent = $agent, version = $agentVersion, principal = $principal, subject = $subject,
+                            parent_run_id = $parentRunId, status = $status, wait_reason = $waitReason, waiting_since = $waitingSince,
+                            attention = $attention, failure_reason = $failureReason, node_executions = $nodeExecutions,
+                            started_at = $startedAt, ended_at = $endedAt, clean_version = $version, refreshed_at = $now,
+                            stale_from = $staleFrom, walk_from = $walkFrom
+                        WHERE run_id = $runId AND (dirty_version = $version OR clean_version < $version) AND $version <= dirty_version
+                        """,
+                        connection, transaction);
+                    AddSummaryParameters(command, write.Summary);
+                    command.Parameters.AddWithValue("$version", write.Version);
+                    command.Parameters.AddWithValue("$now", SqliteValueCodec.ToTicks(now));
+                    command.Parameters.AddWithValue(
+                        "$staleFrom", RunSummaryArguments.StaleFrom(write.DueAt, now) is { } staleFrom ? SqliteValueCodec.ToTicks(staleFrom) : DBNull.Value);
+                    command.Parameters.AddWithValue("$walkFrom", IdOrNull(write.WalkFrom));
+                    accepted[i] = await command.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false) == 1;
+                }
+                return ((IReadOnlyList<bool>)accepted, accepted.Any(written => written));
             },
             cancellationToken).ConfigureAwait(false);
     }
@@ -77,6 +85,31 @@ public sealed partial class SqliteJobStore : IAgentRunSummaryStore
             reader => new RunMember(
                 SqliteValueCodec.ToGuid(reader.GetString(MemberColumnCount + 2)), ReadJob(reader), reader.GetInt64(MemberColumnCount) != 0,
                 reader.IsDBNull(MemberColumnCount + 1) ? (ReadOnlyMemory<byte>?)null : (byte[])reader[MemberColumnCount + 1]),
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc/>
+    public async ValueTask<IReadOnlyList<MemberRead>> ReadMembersAsync(IReadOnlyCollection<Guid> jobIds, CancellationToken cancellationToken = default)
+    {
+        var ids = RunSummaryArguments.MemberIds(jobIds, _options.Bounds);
+        if (ids.Length == 0)
+        {
+            return [];
+        }
+        await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
+        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        await using var command = Cmd(
+            $"""
+            SELECT {MemberColumns}, CASE WHEN j.state = {(int)JobState.Succeeded} THEN j.output END
+            FROM backwave_jobs j
+            WHERE j.job_id IN (SELECT value FROM json_each($ids)) AND j.workflow_id IS NOT NULL
+            """,
+            connection);
+        command.Parameters.AddWithValue("$ids", JsonIds(ids));
+        return await ReadAllAsync(
+            command,
+            reader => new MemberRead(
+                ReadJob(reader), reader.IsDBNull(MemberColumnCount) ? (ReadOnlyMemory<byte>?)null : (byte[])reader[MemberColumnCount]),
             cancellationToken).ConfigureAwait(false);
     }
 
@@ -154,15 +187,15 @@ public sealed partial class SqliteJobStore : IAgentRunSummaryStore
             {
                 await using var pick = Cmd(
                     $"""
-                    SELECT run_id, agent, dirty_version, stale FROM (
+                    SELECT run_id, agent, dirty_version, walk_from, stale FROM (
                         SELECT * FROM (
-                            SELECT s.run_id, s.agent, s.dirty_version, 0 AS stale, s.refreshed_at AS since FROM backwave_agent_runs s
+                            SELECT s.run_id, s.agent, s.dirty_version, s.walk_from, 0 AS stale, s.refreshed_at AS since FROM backwave_agent_runs s
                             WHERE s.dirty_version > s.clean_version AND s.refreshed_at < $refreshedBefore {agents}
                             ORDER BY s.refreshed_at, s.run_id
                             LIMIT $limit)
                         UNION ALL
                         SELECT * FROM (
-                            SELECT s.run_id, s.agent, s.dirty_version, 1 AS stale, s.stale_from AS since FROM backwave_agent_runs s
+                            SELECT s.run_id, s.agent, s.dirty_version, s.walk_from, 1 AS stale, s.stale_from AS since FROM backwave_agent_runs s
                             WHERE s.ended_at IS NULL AND s.dirty_version = s.clean_version AND s.stale_from IS NOT NULL
                               AND s.stale_from < $staleBefore {agents}
                             ORDER BY s.stale_from, s.run_id
@@ -173,15 +206,17 @@ public sealed partial class SqliteJobStore : IAgentRunSummaryStore
                     connection, transaction);
                 if (query.Agents is not null)
                 {
-                    pick.Parameters.AddWithValue("$agents", JsonSerializer.Serialize(query.Agents));
+                    pick.Parameters.AddWithValue("$agents", JsonSerializer.Serialize([.. query.Agents], StoreJson.Default.StringArray));
                 }
                 pick.Parameters.AddWithValue("$refreshedBefore", SqliteValueCodec.ToTicks(query.RefreshedBefore));
                 pick.Parameters.AddWithValue("$staleBefore", SqliteValueCodec.ToTicks(query.StaleBefore));
                 pick.Parameters.AddWithValue("$limit", limit);
                 var picked = await ReadAllAsync(
                     pick,
-                    reader => (Row: new DirtyRunSummary(SqliteValueCodec.ToGuid(reader.GetString(0)), reader.GetString(1), reader.GetInt64(2)),
-                        Stale: reader.GetInt32(3) == 1),
+                    reader => (Row: new DirtyRunSummary(
+                            SqliteValueCodec.ToGuid(reader.GetString(0)), reader.GetString(1), reader.GetInt64(2),
+                            reader.IsDBNull(3) ? null : SqliteValueCodec.ToGuid(reader.GetString(3))),
+                        Stale: reader.GetInt32(4) == 1),
                     cancellationToken).ConfigureAwait(false);
                 IReadOnlyList<DirtyRunSummary> claimed = [.. picked.Select(pick => pick.Row)];
                 if (claimed.Count == 0)

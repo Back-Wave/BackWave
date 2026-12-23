@@ -5,10 +5,10 @@ namespace BackWave.Conformance;
 public abstract partial class ConformanceSuite
 {
     private static async Task StartCleanRunAsync(
-        IRunIndexStore index, IAgentRunSummaryStore summaries, Guid runId, DateTimeOffset? dueAt, DateTimeOffset writtenAt)
+        IRunIndexStore index, IAgentRunSummaryStore summaries, Guid runId, DateTimeOffset? dueAt, DateTimeOffset writtenAt, Guid? walkFrom = null)
     {
         await StartSummarizedRunAsync(index, StartSummary(runId));
-        Assert.True(await summaries.WriteRunSummaryAsync(StartSummary(runId), 1, dueAt, writtenAt));
+        Assert.True(await WriteOneSummaryAsync(summaries, StartSummary(runId), 1, dueAt, writtenAt, walkFrom));
     }
 
     private static async Task<IReadOnlyList<DirtyRunSummary>> ClaimStaleRowsAsync(IAgentRunSummaryStore summaries, DateTimeOffset staleBefore, DateTimeOffset now)
@@ -16,9 +16,10 @@ public abstract partial class ConformanceSuite
 
     /// <summary>
     /// Certifies that a stale mark makes each named clean row with no end time stale at once: a claim returns it after
-    /// every dirty row and before every other stale row, at the version it had, and a write at that version cleans it
-    /// and leaves it out of the claims after. It certifies that the mark leaves a dirty row, a row with an end time,
-    /// and an id with no row as they are, takes exactly the cap, and rejects more ids or null while changing nothing.
+    /// every dirty row and before every other stale row, at the version it had and with the walk start of its last
+    /// write, and a write at that version cleans it and leaves it out of the claims after. It certifies that the mark
+    /// leaves a dirty row, a row with an end time, and an id with no row as they are, takes exactly the cap, and
+    /// rejects more ids or null while changing nothing.
     /// </summary>
     [Fact]
     public async Task Clause_5_22_RunSummary_AStaleMark_PutsACleanLiveRowFirstAmongTheStaleRows_AndLeavesEveryOtherRow()
@@ -28,14 +29,14 @@ public abstract partial class ConformanceSuite
         {
             return;
         }
-        var (idle, untouched, stale, dirty, ended) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
-        await StartCleanRunAsync(index, summaries, idle, null, T0);
+        var (idle, untouched, stale, dirty, ended, idleWalk) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+        await StartCleanRunAsync(index, summaries, idle, null, T0, idleWalk);
         await StartCleanRunAsync(index, summaries, untouched, null, T0);
         await StartCleanRunAsync(index, summaries, stale, T0, T0);
         await StartCleanRunAsync(index, summaries, dirty, null, T0);
         await summaries.MarkRunsDirtyAsync([dirty]);
         await StartSummarizedRunAsync(index, StartSummary(ended));
-        Assert.True(await summaries.WriteRunSummaryAsync(StartSummary(ended) with { Status = 2, EndedAt = T0 }, 1, null, T0));
+        Assert.True(await WriteOneSummaryAsync(summaries, StartSummary(ended) with { Status = 2, EndedAt = T0 }, 1, null, T0));
         var cap = store.Bounds.MaxMonitorPageSize;
 
         await Assert.ThrowsAsync<ArgumentNullException>(async () => await summaries.MarkRunsStaleAsync(null!));
@@ -45,9 +46,9 @@ public abstract partial class ConformanceSuite
         await summaries.MarkRunsStaleAsync([.. Enumerable.Range(0, cap - 3).Select(_ => Guid.NewGuid()), idle, dirty, ended]);
 
         Assert.Equal(
-            [new DirtyRunSummary(dirty, "triage", 2), new DirtyRunSummary(idle, "triage", 1), new DirtyRunSummary(stale, "triage", 1)],
+            [new DirtyRunSummary(dirty, "triage", 2, WalkFrom: null), new DirtyRunSummary(idle, "triage", 1, idleWalk), new DirtyRunSummary(stale, "triage", 1, WalkFrom: null)],
             await summaries.ClaimDirtyRunSummariesAsync(new() { RefreshedBefore = T0.AddMinutes(1), StaleBefore = T0.AddMinutes(1) }, T0.AddMinutes(2)));
-        Assert.True(await summaries.WriteRunSummaryAsync(StartSummary(idle) with { Status = 1 }, 1, null, T0.AddMinutes(3)));
+        Assert.True(await WriteOneSummaryAsync(summaries, StartSummary(idle) with { Status = 1 }, 1, null, T0.AddMinutes(3)));
         Assert.DoesNotContain(
             idle, (await ClaimStaleRowsAsync(summaries, DateTimeOffset.MaxValue, T0.AddHours(1))).Select(row => row.RunId));
     }
@@ -71,16 +72,16 @@ public abstract partial class ConformanceSuite
         await StartCleanRunAsync(index, summaries, waiting, dueAt: null, T0.AddSeconds(1));
         await StartCleanRunAsync(index, summaries, rewritten, DueBeforeEveryWrite, T0.AddSeconds(1));
         await StartCleanRunAsync(index, summaries, due, DueBeforeEveryWrite, T0.AddSeconds(1));
-        Assert.True(await summaries.WriteRunSummaryAsync(StartSummary(rewritten) with { Status = 2 }, 1, dueAt: null, T0.AddSeconds(2)));
+        Assert.True(await WriteOneSummaryAsync(summaries, StartSummary(rewritten) with { Status = 2 }, 1, dueAt: null, T0.AddSeconds(2)));
         Task<IReadOnlyList<DirtyRunSummary>> ClaimEveryRowAsync(DateTimeOffset now)
             => summaries.ClaimDirtyRunSummariesAsync(new() { RefreshedBefore = DateTimeOffset.MaxValue, StaleBefore = DateTimeOffset.MaxValue }, now).AsTask();
 
-        Assert.Equal([new DirtyRunSummary(due, "triage", 1)], await ClaimEveryRowAsync(T0.AddDays(1)));
+        Assert.Equal([new DirtyRunSummary(due, "triage", 1, WalkFrom: null)], await ClaimEveryRowAsync(T0.AddDays(1)));
 
         await summaries.MarkRunsDirtyAsync([waiting]);
-        Assert.Equal([new DirtyRunSummary(waiting, "triage", 2), new DirtyRunSummary(due, "triage", 1)], await ClaimEveryRowAsync(T0.AddDays(2)));
-        Assert.True(await summaries.WriteRunSummaryAsync(StartSummary(waiting) with { Status = 1 }, 2, dueAt: null, T0.AddDays(3)));
-        Assert.Equal([new DirtyRunSummary(due, "triage", 1)], await ClaimEveryRowAsync(T0.AddDays(4)));
+        Assert.Equal([new DirtyRunSummary(waiting, "triage", 2, WalkFrom: null), new DirtyRunSummary(due, "triage", 1, WalkFrom: null)], await ClaimEveryRowAsync(T0.AddDays(2)));
+        Assert.True(await WriteOneSummaryAsync(summaries, StartSummary(waiting) with { Status = 1 }, 2, dueAt: null, T0.AddDays(3)));
+        Assert.Equal([new DirtyRunSummary(due, "triage", 1, WalkFrom: null)], await ClaimEveryRowAsync(T0.AddDays(4)));
     }
 
     /// <summary>
@@ -102,13 +103,13 @@ public abstract partial class ConformanceSuite
         var dueAt = writtenAt.AddMinutes(10);
         await StartCleanRunAsync(index, summaries, dueLater, dueAt, writtenAt);
         await StartCleanRunAsync(index, summaries, dueEarlier, writtenAt.AddMinutes(-10), writtenAt);
-        Assert.False(await summaries.WriteRunSummaryAsync(StartSummary(dueLater) with { Status = 1 }, 2, DueBeforeEveryWrite, writtenAt.AddSeconds(1)));
+        Assert.False(await WriteOneSummaryAsync(summaries, StartSummary(dueLater) with { Status = 1 }, 2, DueBeforeEveryWrite, writtenAt.AddSeconds(1)));
         var afterEveryInstant = T0.AddHours(1);
 
         Assert.Empty(await ClaimStaleRowsAsync(summaries, writtenAt, afterEveryInstant));
-        Assert.Equal([new DirtyRunSummary(dueEarlier, "triage", 1)], await ClaimStaleRowsAsync(summaries, writtenAt.AddTicks(1), afterEveryInstant));
+        Assert.Equal([new DirtyRunSummary(dueEarlier, "triage", 1, WalkFrom: null)], await ClaimStaleRowsAsync(summaries, writtenAt.AddTicks(1), afterEveryInstant));
         Assert.Empty(await ClaimStaleRowsAsync(summaries, dueAt, afterEveryInstant));
-        Assert.Equal([new DirtyRunSummary(dueLater, "triage", 1)], await ClaimStaleRowsAsync(summaries, dueAt.AddTicks(1), afterEveryInstant));
+        Assert.Equal([new DirtyRunSummary(dueLater, "triage", 1, WalkFrom: null)], await ClaimStaleRowsAsync(summaries, dueAt.AddTicks(1), afterEveryInstant));
     }
 
     /// <summary>
@@ -157,10 +158,10 @@ public abstract partial class ConformanceSuite
         await StartCleanRunAsync(index, summaries, runId, DueBeforeEveryWrite, T0);
         var claimedAt = T0.AddMinutes(10);
 
-        Assert.Equal([new DirtyRunSummary(runId, "triage", 1)], await ClaimStaleRowsAsync(summaries, T0.AddMinutes(5), claimedAt));
+        Assert.Equal([new DirtyRunSummary(runId, "triage", 1, WalkFrom: null)], await ClaimStaleRowsAsync(summaries, T0.AddMinutes(5), claimedAt));
         Assert.Empty(await ClaimStaleRowsAsync(summaries, T0.AddMinutes(5), claimedAt.AddMinutes(1)));
         Assert.Empty(await ClaimStaleRowsAsync(summaries, claimedAt, claimedAt.AddMinutes(1)));
-        Assert.Equal([new DirtyRunSummary(runId, "triage", 1)], await ClaimStaleRowsAsync(summaries, claimedAt.AddTicks(1), claimedAt.AddMinutes(2)));
-        Assert.True(await summaries.WriteRunSummaryAsync(StartSummary(runId) with { Status = 1 }, 1, DueBeforeEveryWrite, claimedAt.AddMinutes(3)));
+        Assert.Equal([new DirtyRunSummary(runId, "triage", 1, WalkFrom: null)], await ClaimStaleRowsAsync(summaries, claimedAt.AddTicks(1), claimedAt.AddMinutes(2)));
+        Assert.True(await WriteOneSummaryAsync(summaries, StartSummary(runId) with { Status = 1 }, 1, DueBeforeEveryWrite, claimedAt.AddMinutes(3)));
     }
 }

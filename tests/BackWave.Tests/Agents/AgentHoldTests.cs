@@ -995,29 +995,79 @@ public sealed class AgentHoldTests
     /// so a test can commit a roll-over between the operator's read of the run and its set, a hook around every cancel
     /// mark, so a test can commit a roll-over between a sweep's read of the run's segments and its mark, a hook around
     /// every wait decision, so a test can commit a control just after a claim, a switch that fails every scan for the
-    /// holds of a control, a count of the run member reads it serves, a hook after every run member read, so a test can
-    /// end a slot between a refresher's read and its write, and a hook after every run summary claim, so a test can
-    /// take time or run another host's pass between a claim and its writes.
+    /// holds of a control, counts of the run member reads, the members read by id, and the summary writes it serves,
+    /// a map over every member it reads by id and a set of job ids it reads as absent, so a test can corrupt or purge
+    /// one run's slots, a store call it fails when the call serves a named run, a hook after every member read, so a
+    /// test can end a slot between a refresher's reads and its write, and a hook after every run summary claim, so a
+    /// test can take time or run another host's pass between a claim and its writes.
     /// </summary>
     internal sealed class HookedHoldStore(InMemoryJobStore inner)
         : DelegatingJobStore(inner), IJobStore, IStateBlobStore, IRunIndexStore, ISignalInboxStore, IAgentControlStore, IGovernanceAuditStore, IBudgetStore, IRunContinuationStore,
         IAgentRunSummaryStore
     {
-        public ValueTask<bool> WriteRunSummaryAsync(
-            RunSummaryValues summary, long version, DateTimeOffset? dueAt, DateTimeOffset now, CancellationToken cancellationToken = default)
-            => inner.WriteRunSummaryAsync(summary, version, dueAt, now, cancellationToken);
+        public ValueTask<IReadOnlyList<bool>> WriteRunSummariesAsync(
+            IReadOnlyList<RunSummaryWrite> writes, DateTimeOffset now, CancellationToken cancellationToken = default)
+        {
+            Interlocked.Increment(ref _writeCalls);
+            FailWhen(nameof(WriteRunSummariesAsync), writes.Select(write => write.Summary.RunId));
+            return inner.WriteRunSummariesAsync(writes, now, cancellationToken);
+        }
+
+        public (string Call, Guid RunId)? Fails { get; init; }
+
+        private void FailWhen(string call, IEnumerable<Guid> runIds)
+        {
+            if (Fails is { } fails && fails.Call == call && runIds.Contains(fails.RunId))
+            {
+                throw new InvalidOperationException($"The store failed {call} for run {fails.RunId}.");
+            }
+        }
+
+        public int WriteCalls => _writeCalls;
+
+        private int _writeCalls;
+
+        public Func<MemberRead, MemberRead>? MapMember { get; init; }
+
+        public IReadOnlySet<Guid> Purged { get; init; } = new HashSet<Guid>();
 
         public int ReadRunMembersCalls => _readRunMembersCalls;
 
+        public int ReadMembersCalls => _readMembersCalls;
+
+        public int MembersReadById => _membersReadById;
+
         private int _readRunMembersCalls;
 
-        public Func<ValueTask>? AfterReadRunMembers { get; set; }
+        private int _readMembersCalls;
+
+        private int _membersReadById;
+
+        public Func<ValueTask>? AfterReadMembers { get; set; }
 
         public async ValueTask<IReadOnlyList<RunMember>> ReadRunMembersAsync(IReadOnlyCollection<Guid> runIds, CancellationToken cancellationToken = default)
         {
             Interlocked.Increment(ref _readRunMembersCalls);
+            FailWhen(nameof(ReadRunMembersAsync), runIds);
             var members = await inner.ReadRunMembersAsync(runIds, cancellationToken);
-            if (AfterReadRunMembers is { } hook)
+            if (AfterReadMembers is { } hook)
+            {
+                await hook();
+            }
+            return members;
+        }
+
+        public async ValueTask<IReadOnlyList<MemberRead>> ReadMembersAsync(IReadOnlyCollection<Guid> jobIds, CancellationToken cancellationToken = default)
+        {
+            Interlocked.Increment(ref _readMembersCalls);
+            var members = (await inner.ReadMembersAsync(jobIds, cancellationToken)).Where(member => !Purged.Contains(member.Job.JobId)).ToList();
+            FailWhen(nameof(ReadMembersAsync), members.Select(member => member.Job.WorkflowId!.Value));
+            if (MapMember is { } map)
+            {
+                members = [.. members.Select(map)];
+            }
+            Interlocked.Add(ref _membersReadById, members.Count);
+            if (AfterReadMembers is { } hook)
             {
                 await hook();
             }

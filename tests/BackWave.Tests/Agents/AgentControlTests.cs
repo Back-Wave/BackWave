@@ -1207,12 +1207,15 @@ public sealed class AgentControlTests
         : DelegatingJobStore(inner), IStateBlobStore, IRunIndexStore, ISignalInboxStore, IAgentControlStore, IGovernanceAuditStore, IBudgetStore, IRunContinuationStore,
         IAgentRunSummaryStore
     {
-        public ValueTask<bool> WriteRunSummaryAsync(
-            RunSummaryValues summary, long version, DateTimeOffset? dueAt, DateTimeOffset now, CancellationToken cancellationToken = default)
-            => inner.WriteRunSummaryAsync(summary, version, dueAt, now, cancellationToken);
+        public ValueTask<IReadOnlyList<bool>> WriteRunSummariesAsync(
+            IReadOnlyList<RunSummaryWrite> writes, DateTimeOffset now, CancellationToken cancellationToken = default)
+            => inner.WriteRunSummariesAsync(writes, now, cancellationToken);
 
         public ValueTask<IReadOnlyList<RunMember>> ReadRunMembersAsync(IReadOnlyCollection<Guid> runIds, CancellationToken cancellationToken = default)
             => inner.ReadRunMembersAsync(runIds, cancellationToken);
+
+        public ValueTask<IReadOnlyList<MemberRead>> ReadMembersAsync(IReadOnlyCollection<Guid> jobIds, CancellationToken cancellationToken = default)
+            => inner.ReadMembersAsync(jobIds, cancellationToken);
 
         public ValueTask MarkRunsDirtyAsync(IReadOnlyCollection<Guid> runIds, CancellationToken cancellationToken = default)
             => inner.MarkRunsDirtyAsync(runIds, cancellationToken);

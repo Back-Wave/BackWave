@@ -1,7 +1,10 @@
+using System.Text;
+using System.Text.Json.Nodes;
 using BackWave.Core;
 using BackWave.Hosting;
 using BackWave.Jobs;
 using BackWave.Monitor;
+using BackWave.Pro;
 using BackWave.Pro.Agents;
 using BackWave.Storage;
 using BackWave.Storage.InMemory;
@@ -46,7 +49,8 @@ public sealed class AgentRunListTests
     }
 
     private static async Task<IReadOnlyList<AgentRunSummary>> ListAllAsync(AgentTestHost host, AgentRunFilter? filter = null)
-        => (await host.Monitor.ListRunsAsync(new AgentRunQuery { Filter = filter ?? new AgentRunFilter(), Limit = 200 })).Runs;
+        => (await host.Monitor.ListRunsAsync(
+            new AgentRunQuery { Filter = filter ?? new AgentRunFilter(), Limit = Math.Min(200, host.Harness.Store.Bounds.MaxMonitorPageSize) })).Runs;
 
     private static async Task<AgentRunSummary> RowAsync(AgentTestHost host, Guid runId)
         => Assert.Single(await ListAllAsync(host), run => run.RunId == runId);
@@ -688,7 +692,7 @@ public sealed class AgentRunListTests
         await host.Harness.AdvanceAsync(AgentRunSummaryRefresher.StaleAfter + TimeSpan.FromMinutes(1));
         var counting = new AgentHoldTests.HookedHoldStore(host.Harness.Store);
         await host.RefresherOver(counting).PassAsync(CancellationToken.None);
-        Assert.Equal(0, counting.ReadRunMembersCalls);
+        Assert.Equal((0, 0), (counting.ReadRunMembersCalls, counting.ReadMembersCalls));
 
         Assert.Equal(AgentSignalResult.Posted, await host.Agents.SignalAsync(runId, new Approve(true, "alice"), "a"));
         await host.DrainAsync();
@@ -734,9 +738,9 @@ public sealed class AgentRunListTests
         Assert.Equal(AgentSignalResult.Posted, await host.Agents.SignalAsync(runId, new Approve(true, "alice"), "a"));
         var attempt = await host.RunAttemptWithoutOutcomeAsync("w1");
         var store = new AgentHoldTests.HookedHoldStore(host.Harness.Store);
-        store.AfterReadRunMembers = async () =>
+        store.AfterReadMembers = async () =>
         {
-            store.AfterReadRunMembers = null;
+            store.AfterReadMembers = null;
             await host.Harness.AdvanceAsync(TimeSpan.FromSeconds(1));
             await host.Harness.Store.ReportOutcomeAsync(
                 attempt.Job.JobId, attempt.WorkerId, attempt.Job.Attempt, new JobOutcome.Success(), host.Harness.Now, output: attempt.Output);
@@ -919,6 +923,218 @@ public sealed class AgentRunListTests
         {
             Assert.Equal(AgentRunStatus.Completed, (await RowAsync(host, runId)).Status);
         }
+    }
+
+    [Fact]
+    public async Task ARefreshOfARunItReadBefore_ReadsTheSameSlotsByIdForARunOf20TicksAndOneOf400()
+    {
+        var shortRun = await SlotsReadByTheSecondRefreshAsync(ticks: 20);
+        var longRun = await SlotsReadByTheSecondRefreshAsync(ticks: 400);
+
+        Assert.Equal(shortRun, longRun);
+        Assert.Equal(0, longRun.Whole);
+        Assert.InRange(longRun.ById, 1, 16);
+    }
+
+    [Fact]
+    public async Task ARefreshOfARunItReadBefore_ThatRollsOverEvery7Nodes_ReadsAsFewSlotsByIdForARunOf400TicksAsOneOf20()
+    {
+        var shortRun = await SlotsReadByTheSecondRefreshAsync(ticks: 20, nodesPerSegment: 7);
+        var longRun = await SlotsReadByTheSecondRefreshAsync(ticks: 400, nodesPerSegment: 7);
+
+        Assert.Equal((0, 0), (shortRun.Whole, longRun.Whole));
+        Assert.InRange(shortRun.ById, 1, 16);
+        Assert.InRange(longRun.ById, 1, 16);
+    }
+
+    [Fact]
+    public async Task ARefreshOfFiveRunsItReadBefore_ReadsThemByIdInTheRoundsOfOneRun_AndWritesThemInOneCall()
+    {
+        var oneRun = await ReadsOfTheSecondRefreshAsync(runs: 1);
+        var fiveRuns = await ReadsOfTheSecondRefreshAsync(runs: 5);
+
+        Assert.Equal((0, 1), (fiveRuns.ReadRunMembersCalls, fiveRuns.WriteCalls));
+        Assert.Equal(oneRun.ReadMembersCalls, fiveRuns.ReadMembersCalls);
+        Assert.Equal(5 * oneRun.MembersReadById, fiveRuns.MembersReadById);
+    }
+
+    private static async Task<AgentHoldTests.HookedHoldStore> ReadsOfTheSecondRefreshAsync(int runs)
+    {
+        var host = new AgentTestHost(gates: AllowAll);
+        var runIds = new List<Guid>();
+        for (var i = 0; i < runs; i++)
+        {
+            runIds.Add(await host.Agents.StartAsync<TickerAgent, TickState>(new TickState(0, 20)));
+        }
+        await host.Harness.AdvanceAsync(TimeSpan.FromSeconds(10));
+        await host.RefreshAsync();
+        await host.Harness.AdvanceAsync(AgentTestHost.RefreshGap);
+        var counting = new AgentHoldTests.HookedHoldStore(host.Harness.Store);
+
+        await host.RefresherOver(counting).PassAsync(CancellationToken.None);
+
+        foreach (var runId in runIds)
+        {
+            Assert.Equal(15, (await RowAsync(host, runId)).NodeExecutions);
+        }
+        return counting;
+    }
+
+    [Theory]
+    [InlineData("payload")]
+    [InlineData("definition")]
+    [InlineData("subject")]
+    public async Task ARunThatCannotBeRefreshedById_IsLoggedAndLeftDirty_AndTheOtherRunsOfItsPageAreStillRefreshed(string corrupted)
+    {
+        var host = new AgentTestHost(gates: AllowAll);
+        var runs = await FiveRefreshedRunsMarkedDirtyAsync(host);
+        var broken = runs[2];
+        var tooLong = new string('s', host.Harness.Store.Bounds.MaxGovernanceTextLength + 1);
+        var corrupting = new AgentHoldTests.HookedHoldStore(host.Harness.Store)
+        {
+            MapMember = member => member.Job.WorkflowId != broken ? member : member with
+            {
+                Job = member.Job with
+                {
+                    Payload = corrupted switch
+                    {
+                        "payload" => "{"u8.ToArray(),
+                        "definition" => WithSeedValue(member.Job.Payload, "definition", null),
+                        _ => WithSeedValue(member.Job.Payload, "subject", tooLong),
+                    },
+                },
+            },
+        };
+        var capture = new LogCapture();
+
+        await RefresherLoggingTo(host, corrupting, capture).PassAsync(CancellationToken.None);
+
+        Assert.Equal([broken], DirtyRuns(host));
+        Assert.Contains(broken.ToString(), Assert.Single(capture.Records, record => record.EventId == 3116).Message);
+        Assert.Equal(0, corrupting.ReadRunMembersCalls);
+    }
+
+    [Theory]
+    [InlineData(nameof(IAgentRunSummaryStore.ReadMembersAsync))]
+    [InlineData(nameof(IAgentRunSummaryStore.ReadRunMembersAsync))]
+    [InlineData(nameof(IAgentRunSummaryStore.WriteRunSummariesAsync))]
+    public async Task AStoreCallOfAPageThatFailsForOneRun_FailsOnlyThatRun_AndTheOtherRunsOfThePageAreRefreshedAlone(string call)
+    {
+        var host = new AgentTestHost(gates: AllowAll);
+        var runs = await FiveRefreshedRunsMarkedDirtyAsync(host, refreshed: call != nameof(IAgentRunSummaryStore.ReadRunMembersAsync));
+        var broken = runs[2];
+        var failing = new AgentHoldTests.HookedHoldStore(host.Harness.Store) { Fails = (call, broken) };
+        var capture = new LogCapture();
+
+        await RefresherLoggingTo(host, failing, capture).PassAsync(CancellationToken.None);
+
+        Assert.Equal([broken], DirtyRuns(host));
+        Assert.Contains(broken.ToString(), Assert.Single(capture.Records, record => record.EventId == 3116).Message);
+        foreach (var runId in runs.Where(runId => runId != broken))
+        {
+            Assert.Equal(AgentRunStatus.Completed, (await RowAsync(host, runId)).Status);
+        }
+    }
+
+    [Fact]
+    public async Task ARefreshFromARerunWhoseOriginalSlotWasPurged_ReadsTheRunInFull()
+    {
+        var host = new AgentTestHost(maxAttempts: 1, gates: AllowAll);
+        var runId = await host.Agents.StartAsync<SlowSleeperAgent, RouteState>(new RouteState("start"));
+        await host.Harness.AdvanceAsync(TimeSpan.FromHours(2));
+        var wake = Assert.Single(await host.SlotsAsync(runId), slot => slot.State == JobState.DeadLettered).JobId;
+        Assert.Equal(AgentRerunOutcome.Requested, (await host.Operator.RerunAsync(wake, "alice", "the wake failed")).Outcome);
+        await host.RefreshAsync();
+        await host.Harness.Store.MarkRunsDirtyAsync([runId]);
+        await host.Harness.AdvanceAsync(AgentTestHost.RefreshGap);
+        var purging = new AgentHoldTests.HookedHoldStore(host.Harness.Store) { Purged = new HashSet<Guid> { wake } };
+        var capture = new LogCapture();
+
+        await RefresherLoggingTo(host, purging, capture).PassAsync(CancellationToken.None);
+
+        Assert.Empty(DirtyRuns(host));
+        Assert.DoesNotContain(capture.Records, record => record.EventId == 3116);
+        Assert.Equal(1, purging.ReadRunMembersCalls);
+        Assert.Equal((await host.Agents.GetRunAsync(runId))!.Status, (await RowAsync(host, runId)).Status);
+    }
+
+    private static async Task<List<Guid>> FiveRefreshedRunsMarkedDirtyAsync(AgentTestHost host, bool refreshed = true)
+    {
+        var runs = new List<Guid>();
+        for (var i = 0; i < 5; i++)
+        {
+            runs.Add(await host.Agents.StartAsync<RouteAgent, RouteState>(new RouteState("start")));
+        }
+        await host.DrainAsync();
+        if (refreshed)
+        {
+            await host.RefreshAsync();
+            await host.Harness.Store.MarkRunsDirtyAsync(runs);
+        }
+        await host.Harness.AdvanceAsync(AgentTestHost.RefreshGap);
+        return runs;
+    }
+
+    private static AgentRunSummaryRefresher RefresherLoggingTo(AgentTestHost host, IJobStore store, LogCapture capture)
+        => new(store, host.Services.GetRequiredService<AgentCatalog>(), host.Harness.Client.Clock, new CapturingLogger(capture));
+
+    private static IEnumerable<Guid> DirtyRuns(AgentTestHost host)
+        => host.Harness.Store.PeekDirtyRunSummaries(new() { RefreshedBefore = DateTimeOffset.MaxValue, StaleBefore = DateTimeOffset.MinValue, Limit = 100 })
+            .Select(row => row.RunId);
+
+    private static byte[] WithSeedValue(ReadOnlyMemory<byte> payload, string property, string? value)
+    {
+        var slot = JsonNode.Parse(payload.Span)!;
+        slot[WorkflowInputEnvelope.InputKey]![property] = value;
+        return Encoding.UTF8.GetBytes(slot.ToJsonString());
+    }
+
+    [Fact]
+    public async Task ARefreshOfARunThatWentOnPastWhatItsReadRoundsReach_ReadsTheRunInFull()
+    {
+        const int Ticks = 7_000;
+        var host = new AgentTestHost(gates: AllowAll);
+        var runId = await host.Agents.StartAsync<TickerAgent, TickState>(new TickState(0, Ticks));
+        await host.Harness.AdvanceAsync(AgentTestHost.RefreshGap);
+        await host.RefreshAsync();
+        Assert.Equal(AgentWaitReason.Delay, (await RowAsync(host, runId)).Wait?.Reason);
+        await host.Harness.AdvanceAsync(TimeSpan.FromSeconds(Ticks));
+        var counting = new AgentHoldTests.HookedHoldStore(host.Harness.Store);
+
+        await host.RefresherOver(counting).PassAsync(CancellationToken.None);
+
+        var row = await RowAsync(host, runId);
+        Assert.Equal((AgentRunStatus.Completed, Ticks + 1), (row.Status, row.NodeExecutions));
+        Assert.Equal(1, counting.ReadRunMembersCalls);
+        Assert.True(
+            counting.ReadMembersCalls >= AgentRunSummaryRefresher.MaxReadRounds,
+            $"The refresh read by id in {counting.ReadMembersCalls} calls, fewer than its {AgentRunSummaryRefresher.MaxReadRounds} rounds.");
+    }
+
+    [Fact]
+    public async Task ARefreshOfARunItReadBefore_OnAStoreThatReadsTwoIdsACall_ReadsTheSameSlotsById()
+        => Assert.Equal(
+            await SlotsReadByTheSecondRefreshAsync(ticks: 20),
+            await SlotsReadByTheSecondRefreshAsync(ticks: 20, bounds: new StoreBounds { MaxMonitorPageSize = 2 }));
+
+    private static async Task<(int Whole, int ById)> SlotsReadByTheSecondRefreshAsync(int ticks, int? nodesPerSegment = null, StoreBounds? bounds = null)
+    {
+        var host = new AgentTestHost(
+            gates: AllowAll,
+            bounds: bounds,
+            agentOptions: nodesPerSegment is { } nodes ? (_, options) => options.Limits(limits => limits.NodesPerSegment = nodes) : null);
+        var runId = await host.Agents.StartAsync<TickerAgent, TickState>(new TickState(0, ticks));
+        await host.Harness.AdvanceAsync(TimeSpan.FromSeconds(ticks - 3));
+        await host.RefreshAsync();
+        Assert.Equal(AgentWaitReason.Delay, (await RowAsync(host, runId)).Wait?.Reason);
+        await host.Harness.AdvanceAsync(TimeSpan.FromSeconds(4));
+        var counting = new AgentHoldTests.HookedHoldStore(host.Harness.Store);
+
+        await host.RefresherOver(counting).PassAsync(CancellationToken.None);
+
+        var row = await RowAsync(host, runId);
+        Assert.Equal((AgentRunStatus.Completed, ticks + 1), (row.Status, row.NodeExecutions));
+        return (counting.ReadRunMembersCalls, counting.MembersReadById);
     }
 
     [Fact]

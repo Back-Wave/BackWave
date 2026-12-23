@@ -126,7 +126,8 @@ BEGIN
         dirty_version   NUMBER(19) NOT NULL,
         clean_version   NUMBER(19) NOT NULL,
         refreshed_at    NUMBER(19) NOT NULL,
-        stale_from      NUMBER(19) NULL
+        stale_from      NUMBER(19) NULL,
+        walk_from       RAW(16) NULL
     )}');
 
     -- The dirty rows and the live clean rows with a stale instant are each an index on expressions that are NULL on

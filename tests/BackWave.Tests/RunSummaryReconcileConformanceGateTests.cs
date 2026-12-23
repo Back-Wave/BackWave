@@ -183,7 +183,7 @@ public sealed class RunSummaryReconcileConformanceGateTests
                 case Fault.AddsTheRowClean:
                     foreach (var row in added)
                     {
-                        await memory.WriteRunSummaryAsync(row.Summary, 1, null, row.RefreshedAt, cancellationToken);
+                        await memory.WriteRunSummariesAsync([new RunSummaryWrite(row.Summary, 1, null, WalkFrom: null)], row.RefreshedAt, cancellationToken);
                     }
                     break;
                 case Fault.AddsTheRowRefreshedNow:
@@ -252,13 +252,21 @@ public sealed class RunSummaryReconcileConformanceGateTests
             DirtyRunSummaryQuery query, DateTimeOffset now, CancellationToken cancellationToken = default)
             => [.. (await memory.ClaimDirtyRunSummariesAsync(query, now, cancellationToken)).Where(row => !_hidden.Contains(row.RunId) && !_unmarked.Contains(row.RunId))];
 
-        public ValueTask<bool> WriteRunSummaryAsync(
-            RunSummaryValues summary, long version, DateTimeOffset? dueAt, DateTimeOffset now, CancellationToken cancellationToken = default)
-            => memory.WriteRunSummaryAsync(
-                _addedStarts.TryGetValue(summary.RunId, out var startedAt) ? summary with { StartedAt = startedAt } : summary, version, dueAt, now, cancellationToken);
+        public ValueTask<IReadOnlyList<bool>> WriteRunSummariesAsync(
+            IReadOnlyList<RunSummaryWrite> writes, DateTimeOffset now, CancellationToken cancellationToken = default)
+            => memory.WriteRunSummariesAsync(
+                [
+                    .. writes.Select(write => _addedStarts.TryGetValue(write.Summary.RunId, out var startedAt)
+                        ? write with { Summary = write.Summary with { StartedAt = startedAt } }
+                        : write),
+                ],
+                now, cancellationToken);
 
         public ValueTask<IReadOnlyList<RunMember>> ReadRunMembersAsync(IReadOnlyCollection<Guid> runIds, CancellationToken cancellationToken = default)
             => memory.ReadRunMembersAsync(runIds, cancellationToken);
+
+        public ValueTask<IReadOnlyList<MemberRead>> ReadMembersAsync(IReadOnlyCollection<Guid> jobIds, CancellationToken cancellationToken = default)
+            => memory.ReadMembersAsync(jobIds, cancellationToken);
 
         public ValueTask MarkRunsDirtyAsync(IReadOnlyCollection<Guid> runIds, CancellationToken cancellationToken = default)
             => memory.MarkRunsDirtyAsync(runIds, cancellationToken);

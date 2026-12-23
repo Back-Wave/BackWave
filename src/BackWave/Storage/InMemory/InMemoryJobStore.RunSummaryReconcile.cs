@@ -33,7 +33,7 @@ public sealed partial class InMemoryJobStore
                 {
                     RunId = runId, Segment = newest.WorkflowId, Agent = newest.Name!, Version = 0, Status = 0, StartedAt = newest.CreatedAt,
                 };
-                _runSummaries[runId] = new SummaryRow(placeholder, DirtyVersion: 1, CleanVersion: 0, RefreshedAt: DateTimeOffset.MinValue, StaleFrom: null);
+                _runSummaries[runId] = new SummaryRow(placeholder, DirtyVersion: 1, CleanVersion: 0, RefreshedAt: DateTimeOffset.MinValue, StaleFrom: null, WalkFrom: null);
                 added++;
             }
             var changed = _runSummaries

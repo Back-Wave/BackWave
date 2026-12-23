@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Text.Json;
 using BackWave.Storage;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -65,11 +66,10 @@ internal sealed class AgentRunSummaryRefresher(IJobStore store, AgentCatalog cat
 
     public const int PagesPerPass = 20;
 
+    public const int MaxReadRounds = 32;
+
     private const int MaxLoggedFailures = 10_000;
 
-    private static readonly ILookup<Guid, RunMember> NoMembers = Array.Empty<RunMember>().ToLookup(member => member.RunId);
-
-    private readonly SettledSlots _settled = new();
     private readonly HashSet<Guid> _loggedFailures = [];
     private readonly IAgentRunSummaryStore _summaries
         = AgentCatalog.HasCapabilities(store) ? (IAgentRunSummaryStore)store : throw AgentCatalog.MissingCapability(store);
@@ -90,11 +90,7 @@ internal sealed class AgentRunSummaryRefresher(IJobStore store, AgentCatalog cat
                 new DirtyRunSummaryQuery { Agents = agents, RefreshedBefore = now - MinRefreshInterval, StaleBefore = now - StaleAfter, Limit = pageSize },
                 now, cancellationToken).ConfigureAwait(false);
             var untried = rows.Where(row => tried.Add(row.RunId)).ToList();
-            var members = await ReadMembersAsync(untried, cancellationToken).ConfigureAwait(false);
-            foreach (var row in untried)
-            {
-                await RefreshOrSetAsideAsync(row, members, controls.Active, now, cancellationToken).ConfigureAwait(false);
-            }
+            await RefreshPageAsync(untried, controls.Active, now, cancellationToken).ConfigureAwait(false);
             if (rows.Count == 0 || untried.Count == 0)
             {
                 return;
@@ -104,52 +100,253 @@ internal sealed class AgentRunSummaryRefresher(IJobStore store, AgentCatalog cat
 
     public ValueTask FlushMarksAsync(CancellationToken cancellationToken) => catalog.Marks.FlushAsync(store, cancellationToken);
 
-    private async ValueTask<ILookup<Guid, RunMember>> ReadMembersAsync(IReadOnlyList<DirtyRunSummary> rows, CancellationToken cancellationToken)
+    private async ValueTask RefreshPageAsync(
+        IReadOnlyList<DirtyRunSummary> rows, IReadOnlyCollection<ControlRow> active, DateTimeOffset readAt, CancellationToken cancellationToken)
     {
         if (rows.Count == 0)
         {
-            return NoMembers;
+            return;
         }
+        var walks = await ReadPageAsync(rows, active, readAt, cancellationToken).ConfigureAwait(false);
+        await WriteAsync(walks, readAt, cancellationToken).ConfigureAwait(false);
+        foreach (var walk in walks.Where(walk => walk.Outcome is WalkOutcome.RetryAlone))
+        {
+            await RefreshPageAsync([walk.Row], active, readAt, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    internal async ValueTask<IReadOnlyList<RunWalk>> ReadPageAsync(
+        IReadOnlyList<DirtyRunSummary> rows, IReadOnlyCollection<ControlRow> active, DateTimeOffset readAt, CancellationToken cancellationToken)
+    {
+        var walks = rows.Select(row => new RunWalk(row)).ToList();
+        var fromStarts = new List<(RunWalk Walk, Guid Start)>();
+        foreach (var walk in walks)
+        {
+            if (walk.Row.WalkFrom is { } start)
+            {
+                fromStarts.Add((walk, start));
+            }
+        }
+        await ReadFromWalkStartsAsync(fromStarts, active, readAt, cancellationToken).ConfigureAwait(false);
+        await ReadInFullAsync([.. walks.Where(walk => walk.Outcome is WalkOutcome.NeedsFullRead)], active, readAt, cancellationToken).ConfigureAwait(false);
+        return walks;
+    }
+
+    private async ValueTask ReadFromWalkStartsAsync(
+        IReadOnlyList<(RunWalk Walk, Guid Start)> walks, IReadOnlyCollection<ControlRow> active, DateTimeOffset readAt,
+        CancellationToken cancellationToken)
+    {
+        foreach (var (walk, start) in walks)
+        {
+            walk.WantChainFrom(start, maxSuccessors: SuccessorsToPrefetch(round: 0));
+        }
+        for (var round = 0; walks.Any(read => read.Walk.Outcome is WalkOutcome.Reading); round++)
+        {
+            var reading = walks.Where(read => read.Walk.Outcome is WalkOutcome.Reading).ToList();
+            if (round == MaxReadRounds)
+            {
+                reading.ForEach(read => read.Walk.Outcome = WalkOutcome.NeedsFullRead);
+                return;
+            }
+            try
+            {
+                await ReadWantedAsync([.. reading.Select(read => read.Walk)], cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
+            {
+                FailTogether([.. reading.Select(read => read.Walk)], exception);
+                return;
+            }
+            foreach (var (walk, start) in reading.Where(read => read.Walk.Outcome is WalkOutcome.Reading))
+            {
+                if (walk.ById.Find(start) is not { } startSlot)
+                {
+                    walk.Outcome = WalkOutcome.NeedsFullRead;
+                    continue;
+                }
+                try
+                {
+                    walk.Seed ??= JsonSerializer.Deserialize(AgentSlot.RawSeed(startSlot.Job.Payload), AgentJson.Default.AgentSeed)!;
+                    Walk(walk, walk.Seed, walk.ById, start, active, readAt);
+                }
+                catch (Exception exception)
+                {
+                    walk.Fail(exception);
+                    continue;
+                }
+                if (walk.Outcome is WalkOutcome.Reading)
+                {
+                    foreach (var id in walk.ById.Missed)
+                    {
+                        walk.WantChainFrom(id, maxSuccessors: SuccessorsToPrefetch(round + 1));
+                    }
+                }
+            }
+        }
+    }
+
+    private static int SuccessorsToPrefetch(int round) => 2 << Math.Min(round, 7);
+
+    private static void FailTogether(IReadOnlyList<RunWalk> walks, Exception exception)
+    {
+        foreach (var walk in walks)
+        {
+            if (walks.Count == 1)
+            {
+                walk.Fail(exception);
+            }
+            else
+            {
+                walk.Outcome = WalkOutcome.RetryAlone;
+            }
+        }
+    }
+
+    private async ValueTask ReadWantedAsync(IReadOnlyList<RunWalk> walks, CancellationToken cancellationToken)
+    {
+        var wanted = walks.SelectMany(walk => walk.TakeWanted().Select(id => (id, walk))).ToLookup(pair => pair.id, pair => pair.walk);
+        var ids = wanted.Select(group => group.Key).ToList();
+        var read = new Dictionary<Guid, MemberRead>();
+        for (var from = 0; from < ids.Count; from += store.Bounds.MaxMonitorPageSize)
+        {
+            foreach (var member in await _summaries.ReadMembersAsync(
+                         ids.GetRange(from, Math.Min(store.Bounds.MaxMonitorPageSize, ids.Count - from)), cancellationToken).ConfigureAwait(false))
+            {
+                read[member.Job.JobId] = member;
+            }
+        }
+        foreach (var group in wanted)
+        {
+            foreach (var walk in group.Where(walk => walk.Outcome is WalkOutcome.Reading))
+            {
+                try
+                {
+                    if (read.TryGetValue(group.Key, out var member) && member.Job.WireName == AgentSlot.WireName)
+                    {
+                        walk.ById.Add(await RunSegments.SlotOfAsync(store, member, cancellationToken).ConfigureAwait(false));
+                    }
+                    else
+                    {
+                        walk.ById.Absent(group.Key);
+                    }
+                }
+                catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
+                {
+                    walk.Fail(exception);
+                }
+            }
+        }
+    }
+
+    private async ValueTask ReadInFullAsync(
+        IReadOnlyList<RunWalk> walks, IReadOnlyCollection<ControlRow> active, DateTimeOffset readAt, CancellationToken cancellationToken)
+    {
+        if (walks.Count == 0)
+        {
+            return;
+        }
+        ILookup<Guid, RunMember> members;
         try
         {
-            return (await _summaries.ReadRunMembersAsync([.. rows.Select(row => row.RunId)], cancellationToken).ConfigureAwait(false))
+            members = (await _summaries.ReadRunMembersAsync([.. walks.Select(walk => walk.Row.RunId)], cancellationToken).ConfigureAwait(false))
                 .ToLookup(member => member.RunId);
         }
         catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
         {
-            foreach (var row in rows)
+            FailTogether(walks, exception);
+            return;
+        }
+        foreach (var walk in walks)
+        {
+            try
             {
-                LogRefreshFailedOncePerRun(exception, row.RunId);
+                if (await RunSegments.FromMembersAsync(store, walk.Row.RunId, [.. members[walk.Row.RunId]], cancellationToken).ConfigureAwait(false)
+                    is not { } run)
+                {
+                    walk.Outcome = WalkOutcome.Unreadable;
+                    continue;
+                }
+                Walk(walk, run.Seed, new WholeRunSlots(run.Slots), run.RootId, active, readAt);
             }
-            return NoMembers;
+            catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
+            {
+                walk.Fail(exception);
+            }
         }
     }
 
-    // A row left at the head of the dirty list would come back first on every page of every pass, so a row this
-    // pass cannot refresh goes behind the others, or goes away with its run.
-    private async ValueTask RefreshOrSetAsideAsync(
-        DirtyRunSummary row, ILookup<Guid, RunMember> members, IReadOnlyCollection<ControlRow> active, DateTimeOffset readAt,
-        CancellationToken cancellationToken)
+    private void Walk(RunWalk walk, AgentSeed seed, RunSlotView view, Guid from, IReadOnlyCollection<ControlRow> active, DateTimeOffset readAt)
     {
+        if (catalog.FindOrDefault(seed.Definition) is not { } agent)
+        {
+            walk.Outcome = WalkOutcome.Unreadable;
+            return;
+        }
+        view.BeginWalk();
+        RunProjection projection;
         try
         {
-            if (await RefreshAsync(row, [.. members[row.RunId]], active, readAt, cancellationToken).ConfigureAwait(false))
+            projection = AgentRuns.Project(seed, agent.Definition.StartNode, from, view, readAt, active);
+        }
+        catch (Exception) when (view.Missed.Count > 0)
+        {
+            return;
+        }
+        catch (Exception) when (view.LookedUpAnAbsentSlot)
+        {
+            walk.Outcome = WalkOutcome.NeedsFullRead;
+            return;
+        }
+        if (view.Missed.Count > 0)
+        {
+            return;
+        }
+        if (view.NeedsAFullRead(projection))
+        {
+            walk.Outcome = WalkOutcome.NeedsFullRead;
+            return;
+        }
+        var write = new RunSummaryWrite(
+            AgentRunSummaries.Of(seed, projection.Tip.WorkflowId!.Value, projection), walk.Row.Version,
+            AgentRunSummaries.DueAt(view.Touched, projection), projection.ResumeAt);
+        write.Summary.Validate(store.Bounds);
+        walk.Read(projection, write);
+    }
+
+    private async ValueTask WriteAsync(IReadOnlyList<RunWalk> walks, DateTimeOffset readAt, CancellationToken cancellationToken)
+    {
+        var read = walks.Where(walk => walk.Outcome is WalkOutcome.Read).ToList();
+        if (read.Count > 0)
+        {
+            try
             {
-                _loggedFailures.Remove(row.RunId);
-                return;
+                await _summaries.WriteRunSummariesAsync([.. read.Select(walk => walk.Write).OfType<RunSummaryWrite>()], readAt, cancellationToken).ConfigureAwait(false);
+                read.ForEach(walk => _loggedFailures.Remove(walk.Row.RunId));
+            }
+            catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
+            {
+                FailTogether(read, exception);
             }
         }
-        catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
+        await SetAsideAsync([.. walks.Where(walk => walk.Outcome is WalkOutcome.Failed or WalkOutcome.Unreadable)], cancellationToken).ConfigureAwait(false);
+    }
+
+    private async ValueTask SetAsideAsync(IReadOnlyList<RunWalk> walks, CancellationToken cancellationToken)
+    {
+        foreach (var walk in walks)
         {
-            LogRefreshFailedOncePerRun(exception, row.RunId);
-        }
-        try
-        {
-            await _summaries.SetAsideRunSummaryAsync(row.RunId, clock.GetUtcNow(), cancellationToken).ConfigureAwait(false);
-        }
-        catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
-        {
-            LogRefreshFailedOncePerRun(exception, row.RunId);
+            if (walk.Failure is { } failure)
+            {
+                LogRefreshFailedOncePerRun(failure, walk.Row.RunId);
+            }
+            try
+            {
+                await _summaries.SetAsideRunSummaryAsync(walk.Row.RunId, clock.GetUtcNow(), cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
+            {
+                LogRefreshFailedOncePerRun(exception, walk.Row.RunId);
+            }
         }
     }
 
@@ -163,27 +360,6 @@ internal sealed class AgentRunSummaryRefresher(IJobStore store, AgentCatalog cat
         {
             AgentLog.RunSummaryRefreshFailed(logger, exception, runId);
         }
-    }
-
-    private async ValueTask<bool> RefreshAsync(
-        DirtyRunSummary row, IReadOnlyList<RunMember> members, IReadOnlyCollection<ControlRow> active, DateTimeOffset readAt,
-        CancellationToken cancellationToken)
-    {
-        if (await RunSegments.FromMembersAsync(store, row.RunId, members, _settled, cancellationToken).ConfigureAwait(false) is not { } run
-            || catalog.FindOrDefault(run.Seed.Definition) is not { } agent)
-        {
-            _settled.Forget(row.RunId);
-            return false;
-        }
-        var projection = AgentRuns.Project(run.Seed, agent.Definition.StartNode, run.RootId, run.Slots, readAt, active);
-        if (projection.EndedAt is not null)
-        {
-            _settled.Forget(row.RunId);
-        }
-        await _summaries.WriteRunSummaryAsync(
-                AgentRunSummaries.Of(run.Seed, run.Current, projection), row.Version, AgentRunSummaries.DueAt(run, projection), readAt, cancellationToken)
-            .ConfigureAwait(false);
-        return true;
     }
 
     private async ValueTask MarkHoldChangesAsync(IReadOnlyList<ControlRow> active, CancellationToken cancellationToken)
@@ -286,6 +462,58 @@ internal sealed class AgentRunSummaryRefresher(IJobStore store, AgentCatalog cat
         Changed,
         MayHaveChanged,
     }
+}
+
+internal sealed class RunWalk(DirtyRunSummary row)
+{
+    private readonly HashSet<Guid> _wanted = [];
+
+    public DirtyRunSummary Row { get; } = row;
+
+    public SlotsReadById ById { get; } = new();
+
+    public AgentSeed? Seed { get; set; }
+
+    public WalkOutcome Outcome { get; set; } = row.WalkFrom is null ? WalkOutcome.NeedsFullRead : WalkOutcome.Reading;
+
+    public RunSummaryWrite? Write { get; private set; }
+
+    public RunProjection? Projection { get; private set; }
+
+    public Exception? Failure { get; private set; }
+
+    public void WantChainFrom(Guid id, int maxSuccessors)
+    {
+        if (!ById.Knows(id))
+        {
+            _wanted.Add(id);
+        }
+        for (var (next, left) = (AgentRuns.NextOf(id, null), maxSuccessors); left > 0 && !ById.Knows(next); (next, left) = (AgentRuns.NextOf(next, null), left - 1))
+        {
+            _wanted.Add(next);
+        }
+    }
+
+    public IReadOnlyCollection<Guid> TakeWanted()
+    {
+        Guid[] wanted = [.. _wanted];
+        _wanted.Clear();
+        return wanted;
+    }
+
+    public void Read(RunProjection projection, RunSummaryWrite write) => (Projection, Write, Outcome) = (projection, write, WalkOutcome.Read);
+
+    public void Fail(Exception exception) => (Failure, Outcome) = (exception, WalkOutcome.Failed);
+}
+
+internal enum WalkOutcome
+{
+    Reading,
+    NeedsFullRead,
+    Read,
+    Unreadable,
+    Failed,
+    RetryAlone,
 }
 
 internal sealed class AgentRunSummaryService(AgentRunSummaryRefresher refresher, ILogger logger)

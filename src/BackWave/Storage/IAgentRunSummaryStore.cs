@@ -1,3 +1,6 @@
+using System.Buffers;
+using System.Text;
+
 namespace BackWave.Storage;
 
 /// <summary>
@@ -6,9 +9,13 @@ namespace BackWave.Storage;
 /// count, and page runs by status without reading each run's slots. BackWave Agents writes the rows: a run start
 /// creates its row through <see cref="IRunIndexStore.StartRunAsync"/>, each change to the run marks the row dirty
 /// with <see cref="MarkRunsDirtyAsync"/>, and a refresher claims the rows that need a refresh with
-/// <see cref="ClaimDirtyRunSummariesAsync"/>, reads the runs of the claimed rows with <see cref="ReadRunMembersAsync"/>,
-/// and stores what it read with <see cref="WriteRunSummaryAsync"/>. A row whose run the refresher cannot read it sets
-/// aside with <see cref="SetAsideRunSummaryAsync"/>, so that row does not keep the rows behind it from a refresh.
+/// <see cref="ClaimDirtyRunSummariesAsync"/>, reads the runs of the claimed rows, and stores what it read with
+/// <see cref="WriteRunSummariesAsync"/>. A write also stores the slot the next read of the run starts from
+/// (<see cref="RunSummaryWrite.WalkFrom"/>), and a claim returns it, so the refresher reads only that slot and the
+/// slots after it with <see cref="ReadMembersAsync"/>: a read costs the slots that changed, not the run's length. A row
+/// with no such slot, for example a row a run start or a reconcile added, and a row whose slot a purge has taken, it
+/// reads in full with <see cref="ReadRunMembersAsync"/>. A row whose run the refresher cannot read it sets aside with
+/// <see cref="SetAsideRunSummaryAsync"/>, so that row does not keep the rows behind it from a refresh.
 /// <para>
 /// A row is a cache. It holds what the refresher last read, so a list lags the run itself. BackWave Agents makes a
 /// refresher pass every 2 seconds on each host. Through <see cref="DirtyRunSummaryQuery.RefreshedBefore"/>, a pass
@@ -46,38 +53,45 @@ namespace BackWave.Storage;
 public interface IAgentRunSummaryStore
 {
     /// <summary>
-    /// Stores <paramref name="summary"/> as the row of run <see cref="RunSummaryValues.RunId"/>, read at dirty version
-    /// <paramref name="version"/>, and sets its refresh time to <paramref name="now"/>. The write is refused, and
-    /// the row is left as it is, when the row already holds values read at <paramref name="version"/> or later and
-    /// has been marked since <paramref name="version"/>. It is also refused when <paramref name="version"/> is above
-    /// the row's dirty version, a version no read of the row returned, and when the run has no row: a write never
-    /// creates one. An accepted write sets the clean version to <paramref name="version"/>, so the row stays dirty
-    /// when a mark came after <paramref name="version"/> was read.
+    /// Stores each of <paramref name="writes"/> as the row of its run, read at its dirty version, and sets the row's
+    /// refresh time to <paramref name="now"/>. Each write is decided on its own. A write is refused, and its row is left
+    /// as it is, when the row already holds values read at the write's version or later and has been marked since that
+    /// version. It is also refused when its version is above the row's dirty version, a version no read of the row
+    /// returned, and when the run has no row: a write never creates one. An accepted write sets the clean version to the
+    /// write's version, so the row stays dirty when a mark came after that version was read.
     /// <para>
     /// An accepted write also sets the instant from which the clean row can go stale: the later of
-    /// <paramref name="dueAt"/> and <paramref name="now"/>, or none when <paramref name="dueAt"/> is null. A row with
-    /// no such instant is never stale, so only a mark brings its next refresh (see
-    /// <see cref="ClaimDirtyRunSummariesAsync"/>).
+    /// <see cref="RunSummaryWrite.DueAt"/> and <paramref name="now"/>, or none when the due time is null. A row with no
+    /// such instant is never stale, so only a mark brings its next refresh (see <see cref="ClaimDirtyRunSummariesAsync"/>).
+    /// It also stores <see cref="RunSummaryWrite.WalkFrom"/> as given, null included, and the next claim of the row
+    /// returns it.
+    /// </para>
+    /// <para>
+    /// The store may apply the writes in one transaction or each on its own, so a failure can leave some rows written and
+    /// not others. Each write is safe to apply alone, because the version check decides it.
     /// </para>
     /// </summary>
-    /// <param name="summary">What the refresher read. <see cref="RunSummaryValues.Validate"/> must accept it.</param>
-    /// <param name="version">The row's dirty version as <see cref="ClaimDirtyRunSummariesAsync"/> returned it.</param>
-    /// <param name="dueAt">
-    /// The earliest due time of the run's slots that are due or running, as the refresher read them, or null when the
-    /// run has none: it ended, or it waits with no due time. BackWave Agents does not count a slot due at
-    /// <see cref="DateTimeOffset.MaxValue"/>, the due time of a wait with no deadline.
+    /// <param name="writes">
+    /// What the refresher read, at most <see cref="StoreBounds.MaxMonitorPageSize"/> writes, each of a different run.
+    /// <see cref="RunSummaryValues.Validate"/> must accept each summary. Empty writes nothing.
     /// </param>
     /// <param name="now">
-    /// The refresh time. Give an instant no later than the read of <paramref name="summary"/>, so a member that ended
-    /// after the read also ended after the refresh time and <see cref="ReconcileRunSummariesAsync"/> can find it.
+    /// The refresh time. Give an instant no later than the reads of the summaries, so a member that ended after a read
+    /// also ended after the refresh time and <see cref="ReconcileRunSummariesAsync"/> can find it.
     /// </param>
     /// <param name="cancellationToken">Cancels the write.</param>
-    /// <returns>True when the row now holds <paramref name="summary"/>; false when the write was refused.</returns>
-    /// <exception cref="ArgumentNullException"><paramref name="summary"/> is null.</exception>
-    /// <exception cref="ArgumentException"><paramref name="summary"/> is not valid (see <see cref="RunSummaryValues.Validate"/>). Nothing is written.</exception>
-    /// <exception cref="ArgumentOutOfRangeException"><paramref name="version"/> is less than 1.</exception>
-    ValueTask<bool> WriteRunSummaryAsync(
-        RunSummaryValues summary, long version, DateTimeOffset? dueAt, DateTimeOffset now, CancellationToken cancellationToken = default);
+    /// <returns>
+    /// One value for each write, in the order of <paramref name="writes"/>: true when the row now holds the write's
+    /// values, false when the write was refused.
+    /// </returns>
+    /// <exception cref="ArgumentNullException"><paramref name="writes"/> or one of its writes is null.</exception>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="writes"/> holds more than <see cref="StoreBounds.MaxMonitorPageSize"/> writes or two writes of one
+    /// run, or a summary is not valid (see <see cref="RunSummaryValues.Validate"/>). Nothing is written.
+    /// </exception>
+    /// <exception cref="ArgumentOutOfRangeException">A write's version is less than 1. Nothing is written.</exception>
+    ValueTask<IReadOnlyList<bool>> WriteRunSummariesAsync(
+        IReadOnlyList<RunSummaryWrite> writes, DateTimeOffset now, CancellationToken cancellationToken = default);
 
     /// <summary>
     /// Reads in one statement the members of every workflow that holds the run index row
@@ -95,6 +109,21 @@ public interface IAgentRunSummaryStore
     /// <paramref name="runIds"/> holds more than <see cref="StoreBounds.MaxMonitorPageSize"/> ids. Nothing is read.
     /// </exception>
     ValueTask<IReadOnlyList<RunMember>> ReadRunMembersAsync(IReadOnlyCollection<Guid> runIds, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Reads in one statement the jobs with the ids in <paramref name="jobIds"/> that are members of a workflow: each job
+    /// as <see cref="IJobStore.GetJobAsync"/> returns it but with no tags and no output on the job, and its output when
+    /// it succeeded. An id with no job, and a job that is not a member of a workflow, read nothing. Jobs come in no set
+    /// order.
+    /// </summary>
+    /// <param name="jobIds">The jobs, at most <see cref="StoreBounds.MaxMonitorPageSize"/> ids. Empty reads nothing.</param>
+    /// <param name="cancellationToken">Cancels the read.</param>
+    /// <returns>The jobs that exist and are workflow members, each once.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="jobIds"/> is null.</exception>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="jobIds"/> holds more than <see cref="StoreBounds.MaxMonitorPageSize"/> ids. Nothing is read.
+    /// </exception>
+    ValueTask<IReadOnlyList<MemberRead>> ReadMembersAsync(IReadOnlyCollection<Guid> jobIds, CancellationToken cancellationToken = default);
 
     /// <summary>
     /// Marks the rows of <paramref name="runIds"/> dirty: it increments the dirty version of each row once, also when
@@ -186,7 +215,7 @@ public interface IAgentRunSummaryStore
     /// <see cref="DirtyRunSummaryQuery.RefreshedBefore"/>, the row refreshed longest ago first. Then it takes the stale
     /// rows: the live rows (<see cref="RunSummaryValues.EndedAt"/> null) that are clean and whose stale instant is
     /// before <see cref="DirtyRunSummaryQuery.StaleBefore"/>, the earliest stale instant first. An accepted
-    /// <see cref="WriteRunSummaryAsync"/> sets that instant, and a row whose last write gave no due time has none.
+    /// <see cref="WriteRunSummariesAsync"/> sets that instant, and a row whose last write gave no due time has none.
     /// A stale row comes back with a dirty version equal to its clean version, and a write at that version is
     /// accepted while no mark came after it.
     /// <para>
@@ -306,7 +335,8 @@ public sealed record RunSummaryValues
     /// <see cref="Agent"/> is empty or longer than <see cref="StoreBounds.MaxGovernanceTextLength"/>,
     /// <see cref="Principal"/> or <see cref="Subject"/> is longer than it, <see cref="FailureReason"/> is longer than
     /// <see cref="MaxFailureReasonLength"/>, <see cref="NodeExecutions"/> is negative, or a text value holds the NUL
-    /// character U+0000, which some databases cannot store in text.
+    /// character U+0000, which some databases cannot store in text, or an unpaired UTF-16 surrogate (a high surrogate
+    /// that no low surrogate follows, or a low surrogate that no high surrogate comes before), which has no UTF-8 form.
     /// </exception>
     public void Validate(StoreBounds bounds)
     {
@@ -316,9 +346,11 @@ public sealed record RunSummaryValues
         {
             throw new ArgumentException($"A run summary's agent must be 1 to {max} characters; got {Agent?.Length ?? 0}.", nameof(Agent));
         }
-        if (Agent.Contains('\0') || Principal?.Contains('\0') == true || Subject?.Contains('\0') == true || FailureReason?.Contains('\0') == true)
+        if (!IsStorable(Agent) || !IsStorable(Principal) || !IsStorable(Subject) || !IsStorable(FailureReason))
         {
-            throw new ArgumentException("A run summary's agent, principal, subject, and failure reason must not hold the NUL character.", nameof(Agent));
+            throw new ArgumentException(
+                "A run summary's agent, principal, subject, and failure reason must not hold the NUL character or an unpaired UTF-16 surrogate.",
+                nameof(Agent));
         }
         if (Principal?.Length > max || Subject?.Length > max)
         {
@@ -333,6 +365,20 @@ public sealed record RunSummaryValues
         {
             throw new ArgumentException($"A run summary's node executions must not be negative; got {NodeExecutions}.", nameof(NodeExecutions));
         }
+    }
+
+    private static bool IsStorable(string? text)
+    {
+        var rest = text.AsSpan();
+        while (!rest.IsEmpty)
+        {
+            if (Rune.DecodeFromUtf16(rest, out var rune, out var read) != OperationStatus.Done || rune.Value == 0)
+            {
+                return false;
+            }
+            rest = rest[read..];
+        }
+        return true;
     }
 }
 
@@ -353,11 +399,40 @@ public sealed record RunSummaryRow(RunSummaryValues Summary, DateTimeOffset Refr
 /// <param name="Output">The member's output when it is <see cref="JobState.Succeeded"/> and has one; else null.</param>
 public sealed record RunMember(Guid RunId, JobRecord Job, bool HasParent, ReadOnlyMemory<byte>? Output);
 
-/// <summary>One claimed row that needs a refresh: its run, its agent, and the dirty version a refresh writes at.</summary>
+/// <summary>
+/// One claimed row that needs a refresh: its run, its agent, the dirty version a refresh writes at, and the slot the
+/// refresh starts its read from.
+/// </summary>
 /// <param name="RunId">The run.</param>
 /// <param name="Agent">The run's agent.</param>
 /// <param name="Version">The row's dirty version when it was claimed.</param>
-public sealed record DirtyRunSummary(Guid RunId, string Agent, long Version);
+/// <param name="WalkFrom">
+/// The <see cref="RunSummaryWrite.WalkFrom"/> of the row's last accepted write, or null when no accepted write gave one,
+/// as for a row that a run start or a reconcile added.
+/// </param>
+public sealed record DirtyRunSummary(Guid RunId, string Agent, long Version, Guid? WalkFrom);
+
+/// <summary>One write of <see cref="IAgentRunSummaryStore.WriteRunSummariesAsync"/>: what a refresher read of one run.</summary>
+/// <param name="Summary">The run's values. The write is to the row of <see cref="RunSummaryValues.RunId"/>.</param>
+/// <param name="Version">The row's dirty version as <see cref="IAgentRunSummaryStore.ClaimDirtyRunSummariesAsync"/> returned it.</param>
+/// <param name="DueAt">
+/// The earliest due time of the run's slots that are due or running, as the refresher read them, or null when the run
+/// has none: it ended, or it waits with no due time. BackWave Agents does not count a slot due at
+/// <see cref="DateTimeOffset.MaxValue"/>, the due time of a wait with no deadline.
+/// </param>
+/// <param name="WalkFrom">
+/// The slot of the run that the next refresh starts its read from, or null for a refresh that reads every member of
+/// the run. The store keeps the id as given and does not check it.
+/// </param>
+public sealed record RunSummaryWrite(RunSummaryValues Summary, long Version, DateTimeOffset? DueAt, Guid? WalkFrom);
+
+/// <summary>One job as <see cref="IAgentRunSummaryStore.ReadMembersAsync"/> reads it.</summary>
+/// <param name="Job">
+/// The job as <see cref="IJobStore.GetJobAsync"/> returns it, except that its tags are empty and its
+/// <see cref="JobRecord.Output"/> is null: the output is in <paramref name="Output"/>.
+/// </param>
+/// <param name="Output">The job's output when it is <see cref="JobState.Succeeded"/> and has one; else null.</param>
+public sealed record MemberRead(JobRecord Job, ReadOnlyMemory<byte>? Output);
 
 /// <summary>Which rows <see cref="IAgentRunSummaryStore.ClaimDirtyRunSummariesAsync"/> claims.</summary>
 public sealed record DirtyRunSummaryQuery
@@ -489,6 +564,37 @@ internal static class RunSummaryArguments
     internal static Guid[] MarkIds(IReadOnlyCollection<Guid> runIds, StoreBounds bounds) => RunIds(runIds, bounds, "A mark");
 
     internal static Guid[] ReadIds(IReadOnlyCollection<Guid> runIds, StoreBounds bounds) => RunIds(runIds, bounds, "A read of run members");
+
+    internal static Guid[] MemberIds(IReadOnlyCollection<Guid> jobIds, StoreBounds bounds)
+    {
+        ArgumentNullException.ThrowIfNull(jobIds);
+        if (jobIds.Count > bounds.MaxMonitorPageSize)
+        {
+            throw new ArgumentException($"A read of members takes at most {bounds.MaxMonitorPageSize} job ids; got {jobIds.Count}.", nameof(jobIds));
+        }
+        return [.. jobIds.Distinct()];
+    }
+
+    internal static void RequireValidWrites(IReadOnlyList<RunSummaryWrite> writes, StoreBounds bounds)
+    {
+        ArgumentNullException.ThrowIfNull(writes);
+        if (writes.Count > bounds.MaxMonitorPageSize)
+        {
+            throw new ArgumentException($"A write of run summaries takes at most {bounds.MaxMonitorPageSize} writes; got {writes.Count}.", nameof(writes));
+        }
+        var runs = new HashSet<Guid>();
+        foreach (var write in writes)
+        {
+            ArgumentNullException.ThrowIfNull(write, nameof(writes));
+            ArgumentNullException.ThrowIfNull(write.Summary, nameof(writes));
+            write.Summary.Validate(bounds);
+            ArgumentOutOfRangeException.ThrowIfLessThan(write.Version, 1, nameof(writes));
+            if (!runs.Add(write.Summary.RunId))
+            {
+                throw new ArgumentException($"A write of run summaries holds run {write.Summary.RunId} twice.", nameof(writes));
+            }
+        }
+    }
 
     internal static DateTimeOffset? StaleFrom(DateTimeOffset? dueAt, DateTimeOffset now) => dueAt is { } due ? (due > now ? due : now) : null;
 

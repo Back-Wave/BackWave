@@ -99,12 +99,15 @@ internal abstract class ForwardingStore<TInner>(TInner inner)
     public virtual ValueTask<IReadOnlyDictionary<Guid, IReadOnlyList<JobTransition>>> GetJobHistoriesAsync(IReadOnlyCollection<Guid> jobIds, CancellationToken cancellationToken = default)
         => Call(nameof(GetJobHistoriesAsync), [jobIds], () => Inner.GetJobHistoriesAsync(jobIds, cancellationToken));
 
-    public virtual ValueTask<bool> WriteRunSummaryAsync(
-        RunSummaryValues summary, long version, DateTimeOffset? dueAt, DateTimeOffset now, CancellationToken cancellationToken = default)
-        => Call(nameof(WriteRunSummaryAsync), [summary, version, dueAt, now], () => Inner.WriteRunSummaryAsync(summary, version, dueAt, now, cancellationToken));
+    public virtual ValueTask<IReadOnlyList<bool>> WriteRunSummariesAsync(
+        IReadOnlyList<RunSummaryWrite> writes, DateTimeOffset now, CancellationToken cancellationToken = default)
+        => Call(nameof(WriteRunSummariesAsync), [writes, now], () => Inner.WriteRunSummariesAsync(writes, now, cancellationToken));
 
     public virtual ValueTask<IReadOnlyList<RunMember>> ReadRunMembersAsync(IReadOnlyCollection<Guid> runIds, CancellationToken cancellationToken = default)
         => Call(nameof(ReadRunMembersAsync), [runIds], () => Inner.ReadRunMembersAsync(runIds, cancellationToken));
+
+    public virtual ValueTask<IReadOnlyList<MemberRead>> ReadMembersAsync(IReadOnlyCollection<Guid> jobIds, CancellationToken cancellationToken = default)
+        => Call(nameof(ReadMembersAsync), [jobIds], () => Inner.ReadMembersAsync(jobIds, cancellationToken));
 
     public virtual ValueTask MarkRunsDirtyAsync(IReadOnlyCollection<Guid> runIds, CancellationToken cancellationToken = default)
         => Call(nameof(MarkRunsDirtyAsync), [runIds], () => Inner.MarkRunsDirtyAsync(runIds, cancellationToken));

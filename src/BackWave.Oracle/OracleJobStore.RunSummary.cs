@@ -18,14 +18,27 @@ public sealed partial class OracleJobStore : IAgentRunSummaryStore
         "CASE WHEN s.ended_at IS NULL AND s.dirty_version = s.clean_version AND s.stale_from IS NOT NULL THEN s.run_id END";
 
     /// <inheritdoc/>
-    public async ValueTask<bool> WriteRunSummaryAsync(
-        RunSummaryValues summary, long version, DateTimeOffset? dueAt, DateTimeOffset now, CancellationToken cancellationToken = default)
+    public async ValueTask<IReadOnlyList<bool>> WriteRunSummariesAsync(
+        IReadOnlyList<RunSummaryWrite> writes, DateTimeOffset now, CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(summary);
-        summary.Validate(options.Bounds);
-        ArgumentOutOfRangeException.ThrowIfLessThan(version, 1);
+        RunSummaryArguments.RequireValidWrites(writes, options.Bounds);
+        if (writes.Count == 0)
+        {
+            return [];
+        }
         await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        var accepted = new bool[writes.Count];
+        for (var i = 0; i < writes.Count; i++)
+        {
+            accepted[i] = await CommitOneWriteAsync(connection, writes[i], now, cancellationToken).ConfigureAwait(false);
+        }
+        return accepted;
+    }
+
+    private async ValueTask<bool> CommitOneWriteAsync(
+        OracleConnection connection, RunSummaryWrite write, DateTimeOffset now, CancellationToken cancellationToken)
+    {
         await using var command = Cmd(
             """
             UPDATE backwave.agent_runs
@@ -33,14 +46,15 @@ public sealed partial class OracleJobStore : IAgentRunSummaryStore
                 parent_run_id = :parent, status = :status, wait_reason = :waitReason, waiting_since = :waitingSince,
                 attention = :attention, failure_reason = :failureReason, node_executions = :nodeExecutions,
                 started_at = :startedAt, ended_at = :endedAt, clean_version = :readVersion, refreshed_at = :now,
-                stale_from = :staleFrom
+                stale_from = :staleFrom, walk_from = :walkFrom
             WHERE run_id = :runId AND (dirty_version = :readVersion OR clean_version < :readVersion) AND :readVersion <= dirty_version
             """,
             connection);
-        AddRunSummaryValues(command, summary);
-        command.Parameters.Add(Long("readVersion", version));
+        AddRunSummaryValues(command, write.Summary);
+        command.Parameters.Add(Long("readVersion", write.Version));
         command.Parameters.Add(Long("now", now.UtcTicks));
-        command.Parameters.Add(LongN("staleFrom", RunSummaryArguments.StaleFrom(dueAt, now)?.UtcTicks));
+        command.Parameters.Add(LongN("staleFrom", RunSummaryArguments.StaleFrom(write.DueAt, now)?.UtcTicks));
+        command.Parameters.Add(RawN("walkFrom", write.WalkFrom));
         return await command.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false) == 1;
     }
 
@@ -87,6 +101,43 @@ public sealed partial class OracleJobStore : IAgentRunSummaryStore
                 job.State != JobState.Succeeded || reader.IsDBNull(MemberColumnCount + 1)
                     ? (ReadOnlyMemory<byte>?)null
                     : ReadBytes(reader, MemberColumnCount + 1)));
+        }
+        return members;
+    }
+
+    /// <inheritdoc/>
+    public async ValueTask<IReadOnlyList<MemberRead>> ReadMembersAsync(IReadOnlyCollection<Guid> jobIds, CancellationToken cancellationToken = default)
+    {
+        var ids = RunSummaryArguments.MemberIds(jobIds, options.Bounds);
+        if (ids.Length == 0)
+        {
+            return [];
+        }
+        await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
+        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        // As in the read of a run's members, the output is read whatever the state and dropped below for a job that
+        // did not succeed, so the statement puts no BLOB in an expression.
+        await using var command = Cmd(
+            $"""
+             SELECT {MemberColumns}, j.output
+             FROM backwave.jobs j
+             WHERE {InList("j.job_id", "r", ids.Length)} AND j.workflow_id IS NOT NULL
+             """,
+            connection);
+        for (var i = 0; i < ids.Length; i++)
+        {
+            command.Parameters.Add(Raw($"r{i}", ids[i]));
+        }
+        var members = new List<MemberRead>();
+        await using var reader = await ExecuteLobReaderAsync(
+            command, Math.Max(options.Bounds.MaxPayloadBytes, options.Bounds.MaxOutputBytes), LobFetchWindowRows, cancellationToken)
+            .ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            var job = ReadJob(reader);
+            members.Add(new MemberRead(
+                job,
+                job.State != JobState.Succeeded || reader.IsDBNull(MemberColumnCount) ? (ReadOnlyMemory<byte>?)null : ReadBytes(reader, MemberColumnCount)));
         }
         return members;
     }
@@ -201,7 +252,7 @@ public sealed partial class OracleJobStore : IAgentRunSummaryStore
         var ofAgents = agents is null ? "" : $" AND {AgentIn(agents.Length)}";
         await using var command = Cmd(
             $"""
-             SELECT s.run_id, s.agent, s.dirty_version FROM backwave.agent_runs s
+             SELECT s.run_id, s.agent, s.dirty_version, s.walk_from FROM backwave.agent_runs s
              WHERE {since} < :cutoff AND s.run_id IN (
                  SELECT run_id FROM (
                      SELECT s.run_id FROM backwave.agent_runs s
@@ -225,7 +276,7 @@ public sealed partial class OracleJobStore : IAgentRunSummaryStore
         await using var reader = (OracleDataReader)await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
-            rows.Add(new DirtyRunSummary(ReadGuid(reader, 0), reader.GetString(1), reader.GetInt64(2)));
+            rows.Add(new DirtyRunSummary(ReadGuid(reader, 0), reader.GetString(1), reader.GetInt64(2), reader.IsDBNull(3) ? null : ReadGuid(reader, 3)));
         }
         return rows;
     }

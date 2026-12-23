@@ -29,10 +29,10 @@ internal static class AgentRunSummaries
         EndedAt = projection.EndedAt,
     };
 
-    public static DateTimeOffset? DueAt(RunGraph run, RunProjection projection)
+    public static DateTimeOffset? DueAt(IEnumerable<RunSlot> touched, RunProjection projection)
         => projection.EndedAt is not null
             ? null
-            : run.Slots.Values
+            : touched
                 .Select(slot => slot.Job)
                 .Where(job => job.State is JobState.Scheduled or JobState.Leased && job.DueTime != AgentRuns.NeverDue)
                 .Select(job => (DateTimeOffset?)job.DueTime)

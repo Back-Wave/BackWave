@@ -29,7 +29,7 @@ public sealed class OracleRunSummaryTests
         Assert.Equal(noTexts, Assert.Single(rows, row => row.Summary.RunId == absent).Summary);
 
         var rewritten = emptyTexts with { Principal = null, Subject = "", FailureReason = null };
-        Assert.True(await store.WriteRunSummaryAsync(rewritten, 1, null, T0.AddMinutes(1)));
+        Assert.True(Assert.Single(await store.WriteRunSummariesAsync([new RunSummaryWrite(rewritten, 1, null, WalkFrom: null)], T0.AddMinutes(1))));
         Assert.Equal(rewritten, Assert.Single(await store.ListRunSummariesAsync(new()), row => row.Summary.RunId == empty).Summary);
     }
 
@@ -54,11 +54,11 @@ public sealed class OracleRunSummaryTests
             Assert.Equal(1, await hold.ExecuteNonQueryAsync());
 
             Assert.Equal(
-                [new DirtyRunSummary(free, "triage", 1)], await ClaimAsync(store, DateTimeOffset.MaxValue, T0.AddSeconds(1)).WaitAsync(NoWait));
+                [new DirtyRunSummary(free, "triage", 1, WalkFrom: null)], await ClaimAsync(store, DateTimeOffset.MaxValue, T0.AddSeconds(1)).WaitAsync(NoWait));
             await transaction.RollbackAsync();
         }
 
-        Assert.Equal([new DirtyRunSummary(held, "triage", 1)], await ClaimAsync(store, T0.AddSeconds(1), T0.AddSeconds(2)));
+        Assert.Equal([new DirtyRunSummary(held, "triage", 1, WalkFrom: null)], await ClaimAsync(store, T0.AddSeconds(1), T0.AddSeconds(2)));
     }
 
     [Fact]

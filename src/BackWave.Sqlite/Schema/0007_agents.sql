@@ -274,7 +274,8 @@ CREATE TABLE IF NOT EXISTS backwave_agent_runs (
     dirty_version   INTEGER NOT NULL,
     clean_version   INTEGER NOT NULL,
     refreshed_at    INTEGER NOT NULL,
-    stale_from      INTEGER NULL
+    stale_from      INTEGER NULL,
+    walk_from       TEXT NULL
 );
 
 CREATE INDEX IF NOT EXISTS ix_backwave_agent_runs_started

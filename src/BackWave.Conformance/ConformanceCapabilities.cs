@@ -201,7 +201,8 @@ public enum ConformanceCapabilities
     /// <item><description>
     /// A run start writes its summary row dirty, with the start values and the start instant as its refresh time,
     /// together with the run or not at all, also in the caller's transaction. A start the store rejects, or whose
-    /// summary names another run or is not valid, writes no row, and a start over a row left behind replaces it.
+    /// summary names another run or is not valid, for example with a text that holds an unpaired UTF-16 surrogate,
+    /// writes no row, and a start over a row left behind replaces it.
     /// </description></item>
     /// <item><description>
     /// A mark makes each row it names dirty once per call, for up to <see cref="StoreBounds.MaxMonitorPageSize"/>
@@ -213,9 +214,21 @@ public enum ConformanceCapabilities
     /// <see cref="StoreBounds.MaxMonitorPageSize"/> ids; a larger stale mark is rejected and changes nothing.
     /// </description></item>
     /// <item><description>
-    /// A write at the version it read stores every value and its refresh time and cleans the row. A write after a
-    /// later mark stores them too and leaves the row dirty. A stale write, a write above the dirty version, and a
-    /// write for a run with no row are refused.
+    /// A write at the version it read stores every value as given, the longest text and a non-ASCII text with a
+    /// surrogate pair included, and its refresh time, and cleans the row. A write after a later mark stores them too
+    /// and leaves the row dirty. A stale write, a write above the dirty version, and a write for a run with no row are
+    /// refused.
+    /// </description></item>
+    /// <item><description>
+    /// A write of several runs decides each write on its own version and answers in the order of the writes, stores
+    /// each accepted write's values, due time, and walk start on its own row, and checks every write before it writes
+    /// any.
+    /// It takes up to <see cref="StoreBounds.MaxMonitorPageSize"/> writes; a larger write is rejected and writes none.
+    /// </description></item>
+    /// <item><description>
+    /// A claim returns the walk start of the row's last accepted write, also of a write that left the row dirty, and
+    /// an accepted write with another walk start replaces it. A refused write, a stale mark, and a set-aside leave the
+    /// walk start as it was, and a start over a row left behind clears it.
     /// </description></item>
     /// <item><description>
     /// A clean live row goes stale from the later of its last write's due time and that write's time, and a row
@@ -239,6 +252,11 @@ public enum ConformanceCapabilities
     /// for an unknown run or an empty list, and rejects more than <see cref="StoreBounds.MaxMonitorPageSize"/> ids.
     /// </description></item>
     /// <item><description>
+    /// A read of members by job id returns each workflow member it names once, as a job read returns it but with no
+    /// tags and no output, with the output of a member that succeeded. It reads nothing for a job outside a workflow,
+    /// an unknown id, or an empty list, and rejects null or more than <see cref="StoreBounds.MaxMonitorPageSize"/> ids.
+    /// </description></item>
+    /// <item><description>
     /// The list pages newest first with no duplicate and no gap, every filter matches exactly, the attributes on the
     /// run's current segment, and the count stops at its limit. A page size below 1 is rejected, and one above the
     /// cap is clamped.
@@ -250,8 +268,8 @@ public enum ConformanceCapabilities
     /// <item><description>
     /// A reconcile deletes the row of a run that is gone, adds a dirty row for an indexed run without one, and marks a
     /// clean live row whose segment has a member that ended after the row's refresh time and before the given cutoff,
-    /// each up to its limit, and leaves every other row as it is. Reconciles on several hosts at once all succeed and
-    /// change each row once.
+    /// each up to its limit, and leaves every other row as it is. Reconciles on several hosts at once all succeed, and
+    /// together they delete each gone run's row once and add each missing row once.
     /// </description></item>
     /// </list>
     /// A store that declares it also implements <see cref="IRunIndexStore"/>. A store that does not implement the

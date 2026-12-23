@@ -80,14 +80,14 @@ public abstract partial class ConformanceSuite
             new HashSet<Guid> { runId, other }.SetEquals(await RunIdsAsync(store, summaries)),
             "The reconcile added a row for a run whose workflows have no name.");
         Assert.Equal(
-            [new DirtyRunSummary(runId, "triage", 1)],
+            [new DirtyRunSummary(runId, "triage", 1, WalkFrom: null)],
             await summaries.ClaimDirtyRunSummariesAsync(new() { Agents = ["triage"], RefreshedBefore = DateTimeOffset.MaxValue, StaleBefore = T0, Limit = 1 }, T0.AddMinutes(4)));
         Assert.Equal(
-            [new DirtyRunSummary(other, "triage", 1), new DirtyRunSummary(runId, "triage", 1)],
+            [new DirtyRunSummary(other, "triage", 1, WalkFrom: null), new DirtyRunSummary(runId, "triage", 1, WalkFrom: null)],
             await ClaimDirtyRowsAsync(store, summaries, T0.AddMinutes(4)));
 
         var refreshed = StartSummary(runId) with { Segment = segment, Status = 1 };
-        Assert.True(await summaries.WriteRunSummaryAsync(refreshed, 1, DueBeforeEveryWrite, T0.AddMinutes(4).AddSeconds(30)));
+        Assert.True(await WriteOneSummaryAsync(summaries, refreshed, 1, DueBeforeEveryWrite, T0.AddMinutes(4).AddSeconds(30)));
         var written = Assert.Single(await AllRunSummariesAsync(store, summaries), row => row.Summary.RunId == runId);
         Assert.Equal((refreshed, T0.AddMinutes(4).AddSeconds(30)), (written.Summary, written.RefreshedAt));
         Assert.Equal([other], (await ClaimDirtyRowsAsync(store, summaries, T0.AddMinutes(5))).Select(dirty => dirty.RunId));
@@ -109,7 +109,8 @@ public abstract partial class ConformanceSuite
         }
         var (clean, dirty, continued, segment) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
         await StartSummarizedRunAsync(index, StartSummary(clean));
-        Assert.True(await summaries.WriteRunSummaryAsync(StartSummary(clean) with { Status = 2, NodeExecutions = 4 }, 1, DueBeforeEveryWrite, T0.AddMinutes(1)));
+        Assert.True(await WriteOneSummaryAsync(
+            summaries, StartSummary(clean) with { Status = 2, NodeExecutions = 4 }, 1, DueBeforeEveryWrite, T0.AddMinutes(1), Guid.NewGuid()));
         await StartSummarizedRunAsync(index, StartSummary(dirty), now: T0.AddSeconds(1));
         await summaries.MarkRunsDirtyAsync([dirty]);
         var queue = $"reconcile-{continued:N}";
@@ -178,19 +179,21 @@ public abstract partial class ConformanceSuite
         var (changed, alsoChanged, readAfter, ended, dirty, endsAtTheCutoff)
             = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
         var cutoff = T0.AddSeconds(90);
+        var walks = new Dictionary<Guid, Guid>();
         foreach (var runId in new[] { changed, alsoChanged, readAfter, ended, dirty, endsAtTheCutoff })
         {
+            walks[runId] = Guid.NewGuid();
             var queue = $"reconcile-{runId:N}";
             Assert.Equal(WorkflowEnqueueResult.Ok, await index.StartRunAsync(
                 Workflow(runId, [WorkflowMember(queue: queue)], name: "triage"), T0, BlobAddress(80), BlobContent(4), [RunRow(runId)],
                 summary: StartSummary(runId)));
-            Assert.True(await summaries.WriteRunSummaryAsync(
-                StartSummary(runId) with { EndedAt = runId == ended ? T0.AddSeconds(30) : null }, 1, null, T0.AddSeconds(30)));
+            Assert.True(await WriteOneSummaryAsync(
+                summaries, StartSummary(runId) with { EndedAt = runId == ended ? T0.AddSeconds(30) : null }, 1, null, T0.AddSeconds(30), walks[runId]));
             var endsAt = runId == endsAtTheCutoff ? cutoff : T0.AddMinutes(1);
             var claimed = Assert.Single(await ClaimAsync(store, endsAt, queue: queue));
             await store.ReportOutcomeAsync(claimed.JobId, "w1", claimed.Attempt, new JobOutcome.Success(), endsAt);
         }
-        Assert.True(await summaries.WriteRunSummaryAsync(StartSummary(readAfter) with { Status = 2 }, 1, null, T0.AddMinutes(2)));
+        Assert.True(await WriteOneSummaryAsync(summaries, StartSummary(readAfter) with { Status = 2 }, 1, null, T0.AddMinutes(2)));
         await summaries.MarkRunsDirtyAsync([dirty]);
 
         Assert.Equal(new RunSummaryReconcileResult(0, 0, 1), await summaries.ReconcileRunSummariesAsync(1, cutoff));
@@ -198,16 +201,16 @@ public abstract partial class ConformanceSuite
         Assert.Equal(new RunSummaryReconcileResult(0, 0, 0), await summaries.ReconcileRunSummariesAsync(1, cutoff));
 
         Assert.Equal(
-            new[] { changed, alsoChanged, dirty }.Select(runId => new DirtyRunSummary(runId, "triage", 2)).OrderBy(row => row.RunId),
+            new[] { changed, alsoChanged, dirty }.Select(runId => new DirtyRunSummary(runId, "triage", 2, walks[runId])).OrderBy(row => row.RunId),
             (await ClaimDirtyRowsAsync(store, summaries, T0.AddMinutes(3))).OrderBy(row => row.RunId));
         foreach (var runId in new[] { changed, alsoChanged, dirty })
         {
-            Assert.True(await summaries.WriteRunSummaryAsync(StartSummary(runId) with { Status = 2 }, 2, null, T0.AddMinutes(4)));
+            Assert.True(await WriteOneSummaryAsync(summaries, StartSummary(runId) with { Status = 2 }, 2, null, T0.AddMinutes(4)));
         }
         Assert.Equal(new RunSummaryReconcileResult(0, 0, 0), await summaries.ReconcileRunSummariesAsync(10, cutoff));
         Assert.Equal(new RunSummaryReconcileResult(0, 0, 1), await summaries.ReconcileRunSummariesAsync(10, cutoff.AddSeconds(1)));
         Assert.Equal(
-            new DirtyRunSummary(endsAtTheCutoff, "triage", 2), Assert.Single(await ClaimDirtyRowsAsync(store, summaries, T0.AddMinutes(5))));
+            new DirtyRunSummary(endsAtTheCutoff, "triage", 2, walks[endsAtTheCutoff]), Assert.Single(await ClaimDirtyRowsAsync(store, summaries, T0.AddMinutes(5))));
     }
 
     /// <summary>

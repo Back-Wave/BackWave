@@ -1,5 +1,6 @@
 using System.Data.Common;
 using System.Data.SqlTypes;
+using System.Text;
 using BackWave.Conformance;
 using BackWave.Storage;
 using BackWave.Storage.InMemory;
@@ -80,6 +81,49 @@ public sealed class RunSummaryConformanceGateTests
         StaleMarkTakesOnlyItsFirstId,
         IgnoresTheStaleMarkCap,
         RejectsAStaleMarkOfExactlyTheCap,
+        WriteDropsTheWalkStart,
+        WriteKeepsTheWalkStartWhenGivenNone,
+        ARefusedWriteStoresTheWalkStart,
+        DirtyClaimDropsTheWalkStart,
+        StaleClaimDropsTheWalkStart,
+        ClaimClearsTheWalkStart,
+        MarkClearsTheWalkStart,
+        StartKeepsTheWalkStartOfALeftoverRow,
+        ReturnsTheResultsInRunIdOrder,
+        MisalignsTheWalkStartsOfABatch,
+        MisalignsTheDueTimesOfABatch,
+        MisalignsTheVersionsOfABatch,
+        MisalignsAValueOfABatch,
+        KeepsTheWalkStartOfAWriteThatLeavesTheRowDirty,
+        StopsAtTheFirstRefusedWrite,
+        RejectsAnEmptyWrite,
+        AnEmptyWriteRefreshesEveryRow,
+        AWriteOfNullWritesNothing,
+        SkipsANullWrite,
+        AcceptsTwoWritesOfOneRun,
+        ChecksEachWriteAsItWrites,
+        IgnoresTheWriteCap,
+        RejectsAWriteOfExactlyTheCap,
+        SkipsAWriteOfExactlyTheCap,
+        MembersByIdKeepTheTags,
+        MembersByIdKeepTheOutputOnTheJob,
+        MembersByIdCarryTheOutputOfAFailedJob,
+        MembersByIdDropTheOutput,
+        MembersByIdTakeAJobOutsideAWorkflow,
+        MembersByIdReadARepeatedIdTwice,
+        MembersByIdReadOnlyTheFirstId,
+        MembersByIdReadEveryMemberOfTheirWorkflows,
+        IgnoresTheMembersByIdCap,
+        RejectsAMembersByIdReadOfExactlyTheCap,
+        AMembersByIdReadOfNullReadsNothing,
+        KeepsAnEarlierWalkStart,
+        KeepsTheWalkStartOfACleanRow,
+        StaleMarkClearsTheWalkStart,
+        SetAsideClearsTheWalkStart,
+        ReplacesAnUnpairedSurrogate,
+        WriteCutsTheLongestText,
+        WriteReplacesNonAsciiText,
+        WriteReplacesASurrogatePair,
     }
 
     private static readonly Dictionary<string, Func<ConformanceSuite, Task>> Clauses = new()
@@ -113,6 +157,13 @@ public sealed class RunSummaryConformanceGateTests
         ["members"] = s => s.Clause_5_22_RunSummary_AMemberRead_ReturnsEveryMemberOfEveryWorkflowThatHoldsTheRunsRow(),
         ["member read cap"] = s => s.Clause_5_22_RunSummary_AMemberRead_TakesUpToTheCap_AndRejectsMoreOrNull(),
         ["stale mark"] = s => s.Clause_5_22_RunSummary_AStaleMark_PutsACleanLiveRowFirstAmongTheStaleRows_AndLeavesEveryOtherRow(),
+        ["walk start"] = s => s.Clause_5_22_RunSummary_AClaim_ReturnsTheWalkStartOfTheLastAcceptedWrite(),
+        ["several runs"] = s => s.Clause_5_22_RunSummary_AWriteOfSeveralRuns_DecidesEachWriteOnItsOwn_InTheOrderOfTheWrites(),
+        ["several accepted"] = s => s.Clause_5_22_RunSummary_AWriteOfSeveralAcceptedRuns_StoresEachWriteOnItsOwnRow(),
+        ["write arguments"] = s => s.Clause_5_22_RunSummary_AWrite_ChecksEveryWriteBeforeItWritesAny(),
+        ["write cap"] = s => s.Clause_5_22_RunSummary_AWrite_TakesUpToTheCap_AndRejectsMore(),
+        ["members by id"] = s => s.Clause_5_22_RunSummary_AReadOfMembersByJobId_ReturnsEachWorkflowMemberItNamesOnce(),
+        ["members by id cap"] = s => s.Clause_5_22_RunSummary_AReadOfMembersByJobId_TakesUpToTheCap_AndRejectsMoreOrNull(),
     };
 
     public static TheoryData<Fault, string> PlantedFaults => new()
@@ -189,12 +240,61 @@ public sealed class RunSummaryConformanceGateTests
         { Fault.StaleMarkTakesOnlyItsFirstId, "stale mark" },
         { Fault.IgnoresTheStaleMarkCap, "stale mark" },
         { Fault.RejectsAStaleMarkOfExactlyTheCap, "stale mark" },
+        { Fault.WriteDropsTheWalkStart, "walk start" },
+        { Fault.WriteKeepsTheWalkStartWhenGivenNone, "walk start" },
+        { Fault.ARefusedWriteStoresTheWalkStart, "walk start" },
+        { Fault.DirtyClaimDropsTheWalkStart, "walk start" },
+        { Fault.StaleClaimDropsTheWalkStart, "walk start" },
+        { Fault.ClaimClearsTheWalkStart, "walk start" },
+        { Fault.MarkClearsTheWalkStart, "walk start" },
+        { Fault.StartKeepsTheWalkStartOfALeftoverRow, "leftover row" },
+        { Fault.ReturnsTheResultsInRunIdOrder, "several runs" },
+        { Fault.MisalignsTheWalkStartsOfABatch, "several accepted" },
+        { Fault.MisalignsTheDueTimesOfABatch, "several accepted" },
+        { Fault.KeepsTheWalkStartOfAWriteThatLeavesTheRowDirty, "several accepted" },
+        { Fault.StopsAtTheFirstRefusedWrite, "several runs" },
+        { Fault.AcceptsAStaleWrite, "several runs" },
+        { Fault.WriteCreatesAMissingRow, "several runs" },
+        { Fault.RejectsAnEmptyWrite, "several runs" },
+        { Fault.AnEmptyWriteRefreshesEveryRow, "several runs" },
+        { Fault.AWriteOfNullWritesNothing, "write arguments" },
+        { Fault.SkipsANullWrite, "write arguments" },
+        { Fault.AcceptsTwoWritesOfOneRun, "write arguments" },
+        { Fault.ChecksEachWriteAsItWrites, "write arguments" },
+        { Fault.IgnoresTheWriteCap, "write cap" },
+        { Fault.RejectsAWriteOfExactlyTheCap, "write cap" },
+        { Fault.SkipsAWriteOfExactlyTheCap, "write cap" },
+        { Fault.MembersByIdKeepTheTags, "members by id" },
+        { Fault.MembersByIdKeepTheOutputOnTheJob, "members by id" },
+        { Fault.MembersByIdCarryTheOutputOfAFailedJob, "members by id" },
+        { Fault.MembersByIdDropTheOutput, "members by id" },
+        { Fault.MembersByIdTakeAJobOutsideAWorkflow, "members by id" },
+        { Fault.MembersByIdReadARepeatedIdTwice, "members by id" },
+        { Fault.MembersByIdReadOnlyTheFirstId, "members by id" },
+        { Fault.MembersByIdReadEveryMemberOfTheirWorkflows, "members by id" },
+        { Fault.IgnoresTheMembersByIdCap, "members by id cap" },
+        { Fault.RejectsAMembersByIdReadOfExactlyTheCap, "members by id cap" },
+        { Fault.AMembersByIdReadOfNullReadsNothing, "members by id cap" },
+        { Fault.MisalignsTheVersionsOfABatch, "several runs" },
+        { Fault.MisalignsTheVersionsOfABatch, "several accepted" },
+        { Fault.KeepsAnEarlierWalkStart, "walk start" },
+        { Fault.KeepsTheWalkStartOfACleanRow, "walk start" },
+        { Fault.StaleMarkClearsTheWalkStart, "stale mark" },
+        { Fault.SetAsideClearsTheWalkStart, "set aside" },
+        { Fault.ReplacesAnUnpairedSurrogate, "wrong summary" },
+        { Fault.ReplacesAnUnpairedSurrogate, "write arguments" },
+        { Fault.WriteCutsTheLongestText, "write" },
+        { Fault.WriteReplacesNonAsciiText, "write" },
+        { Fault.WriteReplacesASurrogatePair, "write" },
     };
 
     public static TheoryData<string> EveryClause => [.. Clauses.Keys];
 
     public static TheoryData<string> EveryValueAWriteStores
         => [.. typeof(RunSummaryValues).GetProperties().Select(value => value.Name).Where(name => name != nameof(RunSummaryValues.RunId))];
+
+    public static TheoryData<string> EveryValueABatchCanMisalign
+        => [.. typeof(RunSummaryValues).GetProperties().Select(value => value.Name).Where(name => name is not (nameof(RunSummaryValues.RunId) or nameof(RunSummaryValues.Agent)))];
 
     [Theory]
     [MemberData(nameof(PlantedFaults))]
@@ -209,9 +309,17 @@ public sealed class RunSummaryConformanceGateTests
     [MemberData(nameof(EveryValueAWriteStores))]
     public async Task AWriteThatKeepsTheOldValueOfOneValue_TurnsTheWriteClauseRed(string value)
     {
-        var suite = new PlantedSuite(Fault.WriteKeepsAValue, keptValue: value);
+        var suite = new PlantedSuite(Fault.WriteKeepsAValue, faultedValue: value);
 
         await Assert.ThrowsAnyAsync<XunitException>(() => Clauses["write"](suite));
+    }
+
+    [Theory]
+    [MemberData(nameof(EveryValueABatchCanMisalign))]
+    public async Task AWriteThatMovesOneValueToAnotherRowOfItsBatch_TurnsTheBatchClausesRed(string value)
+    {
+        await Assert.ThrowsAnyAsync<XunitException>(() => Clauses["several runs"](new PlantedSuite(Fault.MisalignsAValueOfABatch, faultedValue: value)));
+        await Assert.ThrowsAnyAsync<XunitException>(() => Clauses["several accepted"](new PlantedSuite(Fault.MisalignsAValueOfABatch, faultedValue: value)));
     }
 
     [Theory]
@@ -272,7 +380,7 @@ public sealed class RunSummaryConformanceGateTests
     }
 
     private sealed class PlantedSuite(
-        Fault fault, ITestOutputHelper? output = null, ConformanceCapabilities? capabilities = null, bool sqlServerOrder = false, string? keptValue = null)
+        Fault fault, ITestOutputHelper? output = null, ConformanceCapabilities? capabilities = null, bool sqlServerOrder = false, string? faultedValue = null)
         : ConformanceSuite(output ?? new RecordingOutput())
     {
         protected override ConformanceCapabilities Capabilities
@@ -282,7 +390,7 @@ public sealed class RunSummaryConformanceGateTests
 
         protected override ValueTask<IJobStore> CreateStoreAsync(JobHistoryPolicy historyPolicy)
         {
-            _store = new PlantedSummaryStore(new InMemoryJobStore(historyPolicy: historyPolicy), fault, sqlServerOrder: sqlServerOrder, keptValue: keptValue);
+            _store = new PlantedSummaryStore(new InMemoryJobStore(historyPolicy: historyPolicy), fault, sqlServerOrder: sqlServerOrder, faultedValue: faultedValue);
             return ValueTask.FromResult<IJobStore>(_store);
         }
 
@@ -304,17 +412,22 @@ public sealed class RunSummaryConformanceGateTests
     /// <summary>
     /// With <paramref name="sqlServerOrder"/>, the list orders run ids of one start time the way SQL Server sorts a
     /// <c>uniqueidentifier</c>, which is not Guid order. With <see cref="Fault.WriteKeepsAValue"/>, a write keeps the
-    /// old value of the summary value <paramref name="keptValue"/> names.
+    /// old value of the summary value <paramref name="faultedValue"/> names, and with
+    /// <see cref="Fault.MisalignsAValueOfABatch"/>, a write of several runs stores that value of each write on the row of
+    /// the next.
     /// </summary>
     private sealed class PlantedSummaryStore(
         InMemoryJobStore memory, Fault fault, bool armed = false, bool sqlServerOrder = false, Dictionary<Guid, RunSummaryRow>? shadow = null,
-        string? keptValue = null)
+        string? faultedValue = null)
         : DelegatingJobStore(memory), IJobStore, IRunIndexStore, IStateBlobStore, IAgentRunSummaryStore
     {
         private readonly Dictionary<Guid, RunSummaryRow> _seen = [];
         private readonly Dictionary<Guid, DateTimeOffset> _lastDueAt = [];
         private readonly HashSet<Guid> _writtenWithNoDueTime = [];
         private readonly Dictionary<Guid, byte[]> _discardedOutputs = [];
+        private readonly Dictionary<Guid, Guid?> _lastWalkFrom = [];
+
+        private readonly Dictionary<Guid, Guid?> _faultedWalkFromUntilAcceptedWrite = [];
         private TaskCompletionSource? _firstReader;
 
         public InMemoryJobStore Memory => memory;
@@ -379,6 +492,15 @@ public sealed class RunSummaryConformanceGateTests
                 case Fault.StartKeepsALeftoverRow when summary is not null
                     && (await CandidatesAsync(new(), cancellationToken)).Any(row => row.Summary.RunId == summary.RunId):
                     return await Start(null, transaction);
+                case Fault.StartKeepsTheWalkStartOfALeftoverRow when summary is not null && _lastWalkFrom.TryGetValue(summary.RunId, out var leftover):
+                    var restarted = await Start(summary, transaction);
+                    if (restarted == WorkflowEnqueueResult.Ok)
+                    {
+                        _faultedWalkFromUntilAcceptedWrite[summary.RunId] = leftover;
+                    }
+                    return restarted;
+                case Fault.ReplacesAnUnpairedSurrogate when summary is not null:
+                    return await Start(WithEachText(summary, ThroughUtf8), transaction);
                 case Fault.KeepsTheRowAfterThePurge when summary is not null:
                     var kept = await Start(summary, transaction);
                     if (kept == WorkflowEnqueueResult.Ok)
@@ -390,23 +512,133 @@ public sealed class RunSummaryConformanceGateTests
             return await Start(summary, transaction);
         }
 
-        public async ValueTask<bool> WriteRunSummaryAsync(
-            RunSummaryValues summary, long version, DateTimeOffset? dueAt, DateTimeOffset now, CancellationToken cancellationToken = default)
+        public async ValueTask<IReadOnlyList<bool>> WriteRunSummariesAsync(
+            IReadOnlyList<RunSummaryWrite> writes, DateTimeOffset now, CancellationToken cancellationToken = default)
+        {
+            switch (fault)
+            {
+                case Fault.AWriteOfNullWritesNothing when writes is null:
+                    return [];
+                case Fault.RejectsAnEmptyWrite when writes is { Count: 0 }:
+                    throw new ArgumentException("A write of run summaries takes at least one write.", nameof(writes));
+                case Fault.AnEmptyWriteRefreshesEveryRow when writes is { Count: 0 }:
+                    foreach (var row in await CandidatesAsync(new(), cancellationToken))
+                    {
+                        await memory.SetAsideRunSummaryAsync(row.Summary.RunId, now, cancellationToken);
+                    }
+                    return [];
+                case Fault.RejectsAWriteOfExactlyTheCap when writes is not null && writes.Count == Cap:
+                    throw new ArgumentException($"A write of run summaries takes fewer than {Cap} writes.", nameof(writes));
+                case Fault.SkipsAWriteOfExactlyTheCap when writes is not null && writes.Count == Cap:
+                    RunSummaryArguments.RequireValidWrites(writes, memory.Bounds);
+                    return [.. writes.Select(_ => true)];
+                case Fault.IgnoresTheWriteCap:
+                    var chunked = new List<bool>();
+                    foreach (var chunk in writes.Chunk(Cap))
+                    {
+                        RunSummaryArguments.RequireValidWrites(chunk, memory.Bounds);
+                        chunked.AddRange(await WriteEachAsync(chunk, now, cancellationToken));
+                    }
+                    return chunked;
+                case Fault.SkipsANullWrite when writes is not null:
+                    RunSummaryArguments.RequireValidWrites([.. writes.Where(write => write is not null)], memory.Bounds);
+                    return await WriteEachAsync(writes, now, cancellationToken);
+                case Fault.AcceptsTwoWritesOfOneRun when writes is not null:
+                    foreach (var write in writes)
+                    {
+                        RunSummaryArguments.RequireValidWrites([write], memory.Bounds);
+                    }
+                    return await WriteEachAsync(writes, now, cancellationToken);
+                case Fault.MisalignsTheWalkStartsOfABatch or Fault.MisalignsTheDueTimesOfABatch or Fault.MisalignsTheVersionsOfABatch
+                    or Fault.MisalignsAValueOfABatch when writes is { Count: > 1 }:
+                    RunSummaryArguments.RequireValidWrites(writes, memory.Bounds);
+                    return await WriteEachAsync(
+                        [.. writes.Select((write, i) => Misaligned(write, writes[(i + writes.Count - 1) % writes.Count]))], now, cancellationToken);
+                case Fault.ReplacesAnUnpairedSurrogate when writes is not null:
+                    writes = [.. writes.Select(write => write is { Summary: not null } ? write with { Summary = WithEachText(write.Summary, ThroughUtf8) } : write)];
+                    break;
+                case Fault.ChecksEachWriteAsItWrites when writes is not null:
+                    var checkedSoFar = new List<bool>();
+                    for (var i = 0; i < writes.Count; i++)
+                    {
+                        RunSummaryArguments.RequireValidWrites([.. writes.Take(i + 1)], memory.Bounds);
+                        checkedSoFar.AddRange(await WriteEachAsync([writes[i]], now, cancellationToken));
+                    }
+                    return checkedSoFar;
+            }
+            ArgumentNullException.ThrowIfNull(writes);
+            RunSummaryArguments.RequireValidWrites(writes, memory.Bounds);
+            var written = await WriteEachAsync(writes, now, cancellationToken);
+            return fault == Fault.ReturnsTheResultsInRunIdOrder
+                ? [.. writes.Zip(written).OrderBy(pair => pair.First.Summary.RunId).Select(pair => pair.Second)]
+                : written;
+        }
+
+        private RunSummaryWrite Misaligned(RunSummaryWrite write, RunSummaryWrite before) => fault switch
+        {
+            Fault.MisalignsTheWalkStartsOfABatch => write with { WalkFrom = before.WalkFrom },
+            Fault.MisalignsTheDueTimesOfABatch => write with { DueAt = before.DueAt },
+            Fault.MisalignsTheVersionsOfABatch => write with { Version = before.Version },
+            _ => write with { Summary = WithTheValueOf(write.Summary, before.Summary, faultedValue!) },
+        };
+
+        private async ValueTask<List<bool>> WriteEachAsync(IReadOnlyList<RunSummaryWrite> writes, DateTimeOffset now, CancellationToken cancellationToken)
+        {
+            var written = new List<bool>();
+            foreach (var write in writes)
+            {
+                var stopped = fault == Fault.StopsAtTheFirstRefusedWrite && written.Contains(false);
+                written.Add(write is not null && !stopped
+                    && await WriteOneAsync(write.Summary, write.Version, write.DueAt, now, write.WalkFrom, cancellationToken));
+            }
+            return written;
+        }
+
+        private async ValueTask<bool> WriteOneAsync(
+            RunSummaryValues summary, long version, DateTimeOffset? dueAt, DateTimeOffset now, Guid? walkFrom, CancellationToken cancellationToken)
         {
             var before = (await CandidatesAsync(new(), cancellationToken)).FirstOrDefault(row => row.Summary.RunId == summary.RunId);
             if (fault == Fault.WriteKeepsAValue && before is not null)
             {
-                summary = WithTheOldValue(summary, before.Summary, keptValue!);
+                summary = WithTheValueOf(summary, before.Summary, faultedValue!);
             }
+            summary = fault switch
+            {
+                Fault.WriteCutsTheLongestText => WithEachText(summary, text => text?.Length == memory.Bounds.MaxGovernanceTextLength ? text[..^1] : text),
+                Fault.WriteReplacesNonAsciiText => WithEachText(summary, text => text is null ? null : new string([.. text.Select(c => char.IsAscii(c) ? c : '?')])),
+                Fault.WriteReplacesASurrogatePair
+                    => WithEachText(summary, text => text is null ? null : string.Concat(text.EnumerateRunes().Select(rune => rune.IsBmp ? rune.ToString() : "\uFFFD"))),
+                _ => summary,
+            };
             dueAt = fault switch
             {
                 Fault.WriteStalesEveryRowFromItsRefresh => DateTimeOffset.MinValue,
                 Fault.WriteKeepsTheLastDueTimeWhenGivenNone when dueAt is null && _lastDueAt.TryGetValue(summary.RunId, out var last) => last,
                 _ => dueAt,
             };
+            var leavesTheRowDirty = await DirtyVersionOfAsync(summary.RunId) > version;
+            var earlierWalk = walkFrom is null ? null : _lastWalkFrom.GetValueOrDefault(summary.RunId);
+            walkFrom = fault switch
+            {
+                Fault.KeepsAnEarlierWalkStart when earlierWalk is not null => earlierWalk,
+                Fault.KeepsTheWalkStartOfACleanRow when earlierWalk is not null && before is not null && !IsDirty(summary.RunId) => earlierWalk,
+                Fault.WriteDropsTheWalkStart => null,
+                Fault.KeepsTheWalkStartOfAWriteThatLeavesTheRowDirty when leavesTheRowDirty => _lastWalkFrom.GetValueOrDefault(summary.RunId),
+                Fault.WriteKeepsTheWalkStartWhenGivenNone when walkFrom is null && _lastWalkFrom.TryGetValue(summary.RunId, out var lastWalk) => lastWalk,
+                _ => walkFrom,
+            };
             var written = fault == Fault.StalesFromADueTimeBeforeTheWrite && dueAt < now
-                ? await WriteStaleFromTheDueTimeAsync(summary, version, dueAt.Value, now, cancellationToken)
-                : await memory.WriteRunSummaryAsync(summary, version, dueAt, now, cancellationToken);
+                ? await WriteStaleFromTheDueTimeAsync(summary, version, dueAt.Value, now, walkFrom, cancellationToken)
+                : await WriteToMemoryAsync(summary, version, dueAt, now, cancellationToken, walkFrom);
+            if (written)
+            {
+                _lastWalkFrom[summary.RunId] = walkFrom;
+                _faultedWalkFromUntilAcceptedWrite.Remove(summary.RunId);
+            }
+            else if (fault == Fault.ARefusedWriteStoresTheWalkStart && before is not null)
+            {
+                _faultedWalkFromUntilAcceptedWrite[summary.RunId] = walkFrom;
+            }
             if (written && dueAt is { } given)
             {
                 _lastDueAt[summary.RunId] = given;
@@ -419,7 +651,7 @@ public sealed class RunSummaryConformanceGateTests
             switch (fault)
             {
                 case Fault.ARefusedWriteSetsTheStaleInstant when !written && before is not null && await VersionOfACleanRowWithAStaleInstantAsync(summary.RunId) is { } clean:
-                    await memory.WriteRunSummaryAsync(before.Summary, clean, dueAt, now, cancellationToken);
+                    await WriteToMemoryAsync(before.Summary, clean, dueAt, now, cancellationToken, walkFrom);
                     await memory.SetAsideRunSummaryAsync(summary.RunId, before.RefreshedAt, cancellationToken);
                     break;
                 case Fault.WriteLeavesTheRefreshTimeOfARowItLeavesDirty
@@ -427,17 +659,75 @@ public sealed class RunSummaryConformanceGateTests
                     await memory.SetAsideRunSummaryAsync(summary.RunId, before.RefreshedAt, cancellationToken);
                     break;
                 case Fault.AcceptsAStaleWrite when !written && await DirtyVersionOfAsync(summary.RunId) is { } current:
-                    return await memory.WriteRunSummaryAsync(summary, current, dueAt, now, cancellationToken);
+                    return await WriteToMemoryAsync(summary, current, dueAt, now, cancellationToken, walkFrom);
                 case Fault.AcceptsAWriteAboveTheDirtyVersion when !written && await DirtyVersionOfAsync(summary.RunId) is { } below && version > below:
-                    return await memory.WriteRunSummaryAsync(summary, below, dueAt, now, cancellationToken);
+                    return await WriteToMemoryAsync(summary, below, dueAt, now, cancellationToken, walkFrom);
                 case Fault.WriteCreatesAMissingRow when !written && await DirtyVersionOfAsync(summary.RunId) is null:
                     Keep(summary, now);
                     return true;
                 case Fault.CleansTheRowOnEveryWrite when written && await DirtyVersionOfAsync(summary.RunId) is { } latest:
-                    await memory.WriteRunSummaryAsync(summary, latest, dueAt, now, cancellationToken);
+                    await WriteToMemoryAsync(summary, latest, dueAt, now, cancellationToken, walkFrom);
                     break;
             }
             return written;
+        }
+
+        public async ValueTask<IReadOnlyList<MemberRead>> ReadMembersAsync(IReadOnlyCollection<Guid> jobIds, CancellationToken cancellationToken = default)
+        {
+            switch (fault)
+            {
+                case Fault.AMembersByIdReadOfNullReadsNothing when jobIds is null:
+                    return [];
+                case Fault.RejectsAMembersByIdReadOfExactlyTheCap when jobIds.Count == Cap:
+                    throw new ArgumentException($"A read of members takes fewer than {Cap} ids.", nameof(jobIds));
+                case Fault.IgnoresTheMembersByIdCap:
+                case Fault.MembersByIdReadARepeatedIdTwice:
+                    var pieces = new List<MemberRead>();
+                    foreach (var chunk in jobIds.Chunk(fault == Fault.IgnoresTheMembersByIdCap ? Cap : 1))
+                    {
+                        pieces.AddRange(await memory.ReadMembersAsync(chunk, cancellationToken));
+                    }
+                    return pieces;
+                case Fault.MembersByIdReadOnlyTheFirstId:
+                    jobIds = [.. jobIds.Take(1)];
+                    break;
+                case Fault.MembersByIdReadEveryMemberOfTheirWorkflows:
+                    var everyMember = new HashSet<Guid>();
+                    foreach (var named in await memory.ReadMembersAsync(jobIds, cancellationToken))
+                    {
+                        everyMember.UnionWith((await memory.GetWorkflowAsync(named.Job.WorkflowId!.Value, cancellationToken))!.Members.Select(job => job.JobId));
+                    }
+                    jobIds = everyMember;
+                    break;
+            }
+            var read = await memory.ReadMembersAsync(jobIds, cancellationToken);
+            switch (fault)
+            {
+                case Fault.MembersByIdKeepTheTags:
+                    var tagged = new List<MemberRead>();
+                    foreach (var member in read)
+                    {
+                        tagged.Add(member with { Job = member.Job with { Tags = (await memory.GetJobAsync(member.Job.JobId, cancellationToken))!.Tags } });
+                    }
+                    return tagged;
+                case Fault.MembersByIdKeepTheOutputOnTheJob:
+                    return [.. read.Select(member => member with { Job = member.Job with { Output = member.Output } })];
+                case Fault.MembersByIdCarryTheOutputOfAFailedJob:
+                    return [.. read.Select(member => _discardedOutputs.TryGetValue(member.Job.JobId, out var discarded) ? member with { Output = discarded } : member)];
+                case Fault.MembersByIdDropTheOutput:
+                    return [.. read.Select(member => member with { Output = null })];
+                case Fault.MembersByIdTakeAJobOutsideAWorkflow:
+                    var outside = read.ToList();
+                    foreach (var id in jobIds.Distinct().Except(read.Select(member => member.Job.JobId)))
+                    {
+                        if (await memory.GetJobAsync(id, cancellationToken) is { } job)
+                        {
+                            outside.Add(new MemberRead(job with { Tags = JobTags.Empty, Output = null }, null));
+                        }
+                    }
+                    return outside;
+            }
+            return read;
         }
 
         public async ValueTask<IReadOnlyList<RunMember>> ReadRunMembersAsync(IReadOnlyCollection<Guid> runIds, CancellationToken cancellationToken = default)
@@ -502,31 +792,40 @@ public sealed class RunSummaryConformanceGateTests
             Guid jobId, string workerId, int attempt, JobOutcome outcome, DateTimeOffset now, string? failureDetail, JobTags? addedTags,
             ReadOnlyMemory<byte>? output, CancellationToken cancellationToken)
         {
-            if (fault == Fault.MembersCarryTheOutputOfAFailedMember && outcome is not JobOutcome.Success && output is { } discarded)
+            if (fault is Fault.MembersCarryTheOutputOfAFailedMember or Fault.MembersByIdCarryTheOutputOfAFailedJob
+                && outcome is not JobOutcome.Success && output is { } discarded)
             {
                 _discardedOutputs[jobId] = discarded.ToArray();
             }
             return memory.ReportOutcomeAsync(jobId, workerId, attempt, outcome, now, failureDetail, addedTags, output, cancellationToken);
         }
 
-        private static RunSummaryValues WithTheOldValue(RunSummaryValues summary, RunSummaryValues old, string value) => value switch
+        private static RunSummaryValues WithTheValueOf(RunSummaryValues summary, RunSummaryValues source, string value) => value switch
         {
-            nameof(RunSummaryValues.Segment) => summary with { Segment = old.Segment },
-            nameof(RunSummaryValues.Agent) => summary with { Agent = old.Agent },
-            nameof(RunSummaryValues.Version) => summary with { Version = old.Version },
-            nameof(RunSummaryValues.Principal) => summary with { Principal = old.Principal },
-            nameof(RunSummaryValues.Subject) => summary with { Subject = old.Subject },
-            nameof(RunSummaryValues.ParentRunId) => summary with { ParentRunId = old.ParentRunId },
-            nameof(RunSummaryValues.Status) => summary with { Status = old.Status },
-            nameof(RunSummaryValues.WaitReason) => summary with { WaitReason = old.WaitReason },
-            nameof(RunSummaryValues.WaitingSince) => summary with { WaitingSince = old.WaitingSince },
-            nameof(RunSummaryValues.Attention) => summary with { Attention = old.Attention },
-            nameof(RunSummaryValues.FailureReason) => summary with { FailureReason = old.FailureReason },
-            nameof(RunSummaryValues.NodeExecutions) => summary with { NodeExecutions = old.NodeExecutions },
-            nameof(RunSummaryValues.StartedAt) => summary with { StartedAt = old.StartedAt },
-            nameof(RunSummaryValues.EndedAt) => summary with { EndedAt = old.EndedAt },
-            _ => throw new ArgumentOutOfRangeException(nameof(value), value, "Add a case that keeps the old value of this summary value."),
+            nameof(RunSummaryValues.Segment) => summary with { Segment = source.Segment },
+            nameof(RunSummaryValues.Agent) => summary with { Agent = source.Agent },
+            nameof(RunSummaryValues.Version) => summary with { Version = source.Version },
+            nameof(RunSummaryValues.Principal) => summary with { Principal = source.Principal },
+            nameof(RunSummaryValues.Subject) => summary with { Subject = source.Subject },
+            nameof(RunSummaryValues.ParentRunId) => summary with { ParentRunId = source.ParentRunId },
+            nameof(RunSummaryValues.Status) => summary with { Status = source.Status },
+            nameof(RunSummaryValues.WaitReason) => summary with { WaitReason = source.WaitReason },
+            nameof(RunSummaryValues.WaitingSince) => summary with { WaitingSince = source.WaitingSince },
+            nameof(RunSummaryValues.Attention) => summary with { Attention = source.Attention },
+            nameof(RunSummaryValues.FailureReason) => summary with { FailureReason = source.FailureReason },
+            nameof(RunSummaryValues.NodeExecutions) => summary with { NodeExecutions = source.NodeExecutions },
+            nameof(RunSummaryValues.StartedAt) => summary with { StartedAt = source.StartedAt },
+            nameof(RunSummaryValues.EndedAt) => summary with { EndedAt = source.EndedAt },
+            _ => throw new ArgumentOutOfRangeException(nameof(value), value, "Add a case that takes this summary value from the source."),
         };
+
+        private static RunSummaryValues WithEachText(RunSummaryValues summary, Func<string?, string?> change) => summary with
+        {
+            Agent = change(summary.Agent)!, Principal = change(summary.Principal), Subject = change(summary.Subject), FailureReason = change(summary.FailureReason),
+        };
+
+        // Encoding.UTF8 replaces an unpaired surrogate with U+FFFD.
+        private static string? ThroughUtf8(string? text) => text is null ? null : Encoding.UTF8.GetString(Encoding.UTF8.GetBytes(text));
 
         public async ValueTask MarkRunsDirtyAsync(IReadOnlyCollection<Guid> runIds, CancellationToken cancellationToken = default)
         {
@@ -553,6 +852,13 @@ public sealed class RunSummaryConformanceGateTests
                     break;
             }
             await memory.MarkRunsDirtyAsync(runIds, cancellationToken);
+            if (fault == Fault.MarkClearsTheWalkStart)
+            {
+                foreach (var id in runIds)
+                {
+                    _faultedWalkFromUntilAcceptedWrite[id] = null;
+                }
+            }
         }
 
         public async ValueTask MarkRunsStaleAsync(IReadOnlyCollection<Guid> runIds, CancellationToken cancellationToken = default)
@@ -575,6 +881,13 @@ public sealed class RunSummaryConformanceGateTests
                     return;
                 case Fault.RejectsAStaleMarkOfExactlyTheCap when runIds.Count == Cap:
                     throw new ArgumentException($"A stale mark takes fewer than {Cap} ids.", nameof(runIds));
+                case Fault.StaleMarkClearsTheWalkStart:
+                    await memory.MarkRunsStaleAsync(runIds, cancellationToken);
+                    foreach (var id in runIds)
+                    {
+                        _faultedWalkFromUntilAcceptedWrite[id] = null;
+                    }
+                    return;
             }
             await memory.MarkRunsStaleAsync(runIds, cancellationToken);
         }
@@ -593,8 +906,11 @@ public sealed class RunSummaryConformanceGateTests
                 case Fault.SetAsideCleansTheRow when indexed && await DirtyVersionOfAsync(runId) is { } version:
                     var kept = await memory.SetAsideRunSummaryAsync(runId, now, cancellationToken);
                     var values = (await CandidatesAsync(new(), cancellationToken)).Single(row => row.Summary.RunId == runId).Summary;
-                    await memory.WriteRunSummaryAsync(values, version, null, now, cancellationToken);
+                    await WriteToMemoryAsync(values, version, null, now, cancellationToken);
                     return kept;
+                case Fault.SetAsideClearsTheWalkStart when indexed:
+                    _faultedWalkFromUntilAcceptedWrite[runId] = null;
+                    break;
             }
             return await memory.SetAsideRunSummaryAsync(runId, now, cancellationToken);
         }
@@ -687,7 +1003,7 @@ public sealed class RunSummaryConformanceGateTests
                     var values = (await CandidatesAsync(new(), cancellationToken)).ToDictionary(row => row.Summary.RunId, row => row.Summary);
                     foreach (var row in cleaned)
                     {
-                        await memory.WriteRunSummaryAsync(values[row.RunId], row.Version, null, now, cancellationToken);
+                        await WriteToMemoryAsync(values[row.RunId], row.Version, null, now, cancellationToken);
                     }
                     return cleaned;
                 case Fault.ClaimMarksTheRow:
@@ -711,7 +1027,26 @@ public sealed class RunSummaryConformanceGateTests
                     }
                     return read;
             }
-            return await memory.ClaimDirtyRunSummariesAsync(query, now, cancellationToken);
+            var dirtyGroup = fault is Fault.DirtyClaimDropsTheWalkStart or Fault.StaleClaimDropsTheWalkStart
+                ? memory.PeekDirtyRunSummaries(query with { StaleBefore = DateTimeOffset.MinValue, Limit = Cap }).Select(row => row.RunId).ToHashSet()
+                : [];
+            IReadOnlyList<DirtyRunSummary> claimedRows = [
+                .. (await memory.ClaimDirtyRunSummariesAsync(query, now, cancellationToken)).Select(row => fault switch
+                {
+                    Fault.DirtyClaimDropsTheWalkStart when dirtyGroup.Contains(row.RunId) => row with { WalkFrom = null },
+                    Fault.StaleClaimDropsTheWalkStart when !dirtyGroup.Contains(row.RunId) => row with { WalkFrom = null },
+                    _ when _faultedWalkFromUntilAcceptedWrite.TryGetValue(row.RunId, out var walkFrom) => row with { WalkFrom = walkFrom },
+                    _ => row,
+                }),
+            ];
+            if (fault == Fault.ClaimClearsTheWalkStart)
+            {
+                foreach (var row in claimedRows)
+                {
+                    _faultedWalkFromUntilAcceptedWrite[row.RunId] = null;
+                }
+            }
+            return claimedRows;
         }
 
         public async ValueTask<IReadOnlyList<RunSummaryRow>> ListRunSummariesAsync(RunSummaryQuery query, CancellationToken cancellationToken = default)
@@ -824,9 +1159,9 @@ public sealed class RunSummaryConformanceGateTests
         }
 
         private async ValueTask<bool> WriteStaleFromTheDueTimeAsync(
-            RunSummaryValues summary, long version, DateTimeOffset dueAt, DateTimeOffset now, CancellationToken cancellationToken)
+            RunSummaryValues summary, long version, DateTimeOffset dueAt, DateTimeOffset now, Guid? walkFrom, CancellationToken cancellationToken)
         {
-            var written = await memory.WriteRunSummaryAsync(summary, version, dueAt, dueAt, cancellationToken);
+            var written = await WriteToMemoryAsync(summary, version, dueAt, dueAt, cancellationToken, walkFrom);
             if (written)
             {
                 await memory.SetAsideRunSummaryAsync(summary.RunId, now, cancellationToken);
@@ -835,11 +1170,18 @@ public sealed class RunSummaryConformanceGateTests
         }
 
         private ValueTask<bool> RestampStaleRowAsync(RunSummaryValues summary, long version, DateTimeOffset now, CancellationToken cancellationToken)
-            => memory.WriteRunSummaryAsync(summary, version, now, now, cancellationToken);
+            => WriteToMemoryAsync(summary, version, now, now, cancellationToken);
+
+        private async ValueTask<bool> WriteToMemoryAsync(
+            RunSummaryValues summary, long version, DateTimeOffset? dueAt, DateTimeOffset now, CancellationToken cancellationToken, Guid? walkFrom = null)
+            => (await memory.WriteRunSummariesAsync([new RunSummaryWrite(summary, version, dueAt, walkFrom)], now, cancellationToken))[0];
 
         private async ValueTask<long?> VersionOfACleanRowWithAStaleInstantAsync(Guid runId)
+            => IsDirty(runId) ? null : await DirtyVersionOfAsync(runId);
+
+        private bool IsDirty(Guid runId)
             => memory.PeekDirtyRunSummaries(new() { RefreshedBefore = DateTimeOffset.MaxValue, StaleBefore = DateTimeOffset.MinValue, Limit = Cap })
-                .Any(row => row.RunId == runId) ? null : await DirtyVersionOfAsync(runId);
+                .Any(row => row.RunId == runId);
 
         private ValueTask<long?> DirtyVersionOfAsync(Guid runId)
             => ValueTask.FromResult(memory.PeekDirtyRunSummaries(new() { RefreshedBefore = DateTimeOffset.MaxValue, StaleBefore = DateTimeOffset.MaxValue, Limit = Cap })

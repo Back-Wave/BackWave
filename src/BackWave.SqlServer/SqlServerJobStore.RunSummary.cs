@@ -19,30 +19,106 @@ public sealed partial class SqlServerJobStore : IAgentRunSummaryStore
     private const string RunIndexRowsNow = "WITH (READCOMMITTEDLOCK, FORCESEEK)";
 
     /// <inheritdoc/>
-    public async ValueTask<bool> WriteRunSummaryAsync(
-        RunSummaryValues summary, long version, DateTimeOffset? dueAt, DateTimeOffset now, CancellationToken cancellationToken = default)
+    public async ValueTask<IReadOnlyList<bool>> WriteRunSummariesAsync(
+        IReadOnlyList<RunSummaryWrite> writes, DateTimeOffset now, CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(summary);
-        summary.Validate(options.Bounds);
-        ArgumentOutOfRangeException.ThrowIfLessThan(version, 1);
+        RunSummaryArguments.RequireValidWrites(writes, options.Bounds);
+        if (writes.Count == 0)
+        {
+            return [];
+        }
+        // One statement for every write, from a JSON array: a parameter per value would pass SQL Server's 2,100 at a
+        // full page. The writes go in the primary key's order and INNER LOOP JOIN pins one seek per write, so a write
+        // locks its rows in the order a mark does and the two never deadlock.
+        RunSummaryWrite[] sorted = [.. writes.OrderBy(write => new SqlGuid(write.Summary.RunId))];
         await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         await using var command = Cmd(
-            """
-            UPDATE backwave.agent_runs
-            SET segment_id = @segment, agent = @agent, version = @definitionVersion, principal = @principal, subject = @subject,
-                parent_run_id = @parent, status = @status, wait_reason = @waitReason, waiting_since = @waitingSince,
-                attention = @attention, failure_reason = @failureReason, node_executions = @nodeExecutions,
-                started_at = @startedAt, ended_at = @endedAt, clean_version = @readVersion, refreshed_at = @now,
-                stale_from = @staleFrom
-            WHERE run_id = @runId AND (dirty_version = @readVersion OR clean_version < @readVersion) AND @readVersion <= dirty_version
-            """,
+            $"""
+             UPDATE s
+             SET segment_id = w.segment_id, agent = w.agent, version = w.definition_version, principal = w.principal, subject = w.subject,
+                 parent_run_id = w.parent_run_id, status = w.status, wait_reason = w.wait_reason, waiting_since = w.waiting_since,
+                 attention = w.attention, failure_reason = w.failure_reason, node_executions = w.node_executions,
+                 started_at = w.started_at, ended_at = w.ended_at, clean_version = w.read_version, refreshed_at = @now,
+                 stale_from = w.stale_from, walk_from = w.walk_from
+             OUTPUT inserted.run_id
+             FROM OPENJSON(@writes) WITH (
+                 run_id uniqueidentifier '$.runId', segment_id uniqueidentifier '$.segment', agent nvarchar({GovernanceTextColumnLength}) '$.agent',
+                 definition_version int '$.version', principal nvarchar(max) '$.principal', subject nvarchar(max) '$.subject',
+                 parent_run_id uniqueidentifier '$.parentRunId', status int '$.status', wait_reason int '$.waitReason',
+                 waiting_since bigint '$.waitingSince', attention bit '$.attention', failure_reason nvarchar(max) '$.failureReason',
+                 node_executions int '$.nodeExecutions', started_at bigint '$.startedAt', ended_at bigint '$.endedAt',
+                 read_version bigint '$.readVersion', stale_from bigint '$.staleFrom', walk_from uniqueidentifier '$.walkFrom') w
+             INNER LOOP JOIN backwave.agent_runs s ON s.run_id = w.run_id
+             WHERE (s.dirty_version = w.read_version OR s.clean_version < w.read_version) AND w.read_version <= s.dirty_version
+             """,
             connection);
-        AddRunSummaryValues(command, summary);
-        command.Parameters.Add("readVersion", SqlDbType.BigInt).Value = version;
+        command.Parameters.Add("writes", SqlDbType.NVarChar, -1).Value = WritesJson(sorted, now);
         command.Parameters.Add("now", SqlDbType.BigInt).Value = now.UtcTicks;
-        command.Parameters.Add("staleFrom", SqlDbType.BigInt).Value = (object?)RunSummaryArguments.StaleFrom(dueAt, now)?.UtcTicks ?? DBNull.Value;
-        return await command.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false) == 1;
+        var accepted = new HashSet<Guid>();
+        await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
+        {
+            accepted.Add(reader.GetGuid(0));
+        }
+        return [.. writes.Select(write => accepted.Contains(write.Summary.RunId))];
+    }
+
+    private static string WritesJson(IReadOnlyList<RunSummaryWrite> writes, DateTimeOffset now)
+    {
+        var buffer = new System.Buffers.ArrayBufferWriter<byte>();
+        using (var json = new Utf8JsonWriter(buffer))
+        {
+            json.WriteStartArray();
+            foreach (var write in writes)
+            {
+                var summary = write.Summary;
+                json.WriteStartObject();
+                json.WriteString("runId", summary.RunId);
+                json.WriteString("segment", summary.Segment);
+                json.WriteString("agent", summary.Agent);
+                json.WriteNumber("version", summary.Version);
+                WriteStringOrNull(json, "principal", summary.Principal);
+                WriteStringOrNull(json, "subject", summary.Subject);
+                if (summary.ParentRunId is { } parent)
+                {
+                    json.WriteString("parentRunId", parent);
+                }
+                json.WriteNumber("status", summary.Status);
+                WriteNumberOrNull(json, "waitReason", summary.WaitReason);
+                WriteNumberOrNull(json, "waitingSince", summary.WaitingSince?.UtcTicks);
+                json.WriteBoolean("attention", summary.Attention);
+                WriteStringOrNull(json, "failureReason", summary.FailureReason);
+                json.WriteNumber("nodeExecutions", summary.NodeExecutions);
+                json.WriteNumber("startedAt", summary.StartedAt.UtcTicks);
+                WriteNumberOrNull(json, "endedAt", summary.EndedAt?.UtcTicks);
+                json.WriteNumber("readVersion", write.Version);
+                WriteNumberOrNull(json, "staleFrom", RunSummaryArguments.StaleFrom(write.DueAt, now)?.UtcTicks);
+                if (write.WalkFrom is { } walkFrom)
+                {
+                    json.WriteString("walkFrom", walkFrom);
+                }
+                json.WriteEndObject();
+            }
+            json.WriteEndArray();
+        }
+        return System.Text.Encoding.UTF8.GetString(buffer.WrittenSpan);
+
+        static void WriteStringOrNull(Utf8JsonWriter json, string name, string? value)
+        {
+            if (value is not null)
+            {
+                json.WriteString(name, value);
+            }
+        }
+
+        static void WriteNumberOrNull(Utf8JsonWriter json, string name, long? value)
+        {
+            if (value is { } number)
+            {
+                json.WriteNumber(name, number);
+            }
+        }
     }
 
     /// <inheritdoc/>
@@ -71,7 +147,7 @@ public sealed partial class SqlServerJobStore : IAgentRunSummaryStore
              ORDER BY j.workflow_id, j.[sequence]
              """,
             connection);
-        command.Parameters.Add("runs", SqlDbType.NVarChar, -1).Value = JsonSerializer.Serialize(ids);
+        command.Parameters.Add("runs", SqlDbType.NVarChar, -1).Value = JsonSerializer.Serialize(ids, StoreJson.Default.GuidArray);
         var members = new List<RunMember>();
         await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
         while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
@@ -79,6 +155,36 @@ public sealed partial class SqlServerJobStore : IAgentRunSummaryStore
             members.Add(new RunMember(
                 reader.GetGuid(MemberColumnCount + 2), ReadJob(reader), reader.GetBoolean(MemberColumnCount),
                 reader.IsDBNull(MemberColumnCount + 1) ? (ReadOnlyMemory<byte>?)null : reader.GetFieldValue<byte[]>(MemberColumnCount + 1)));
+        }
+        return members;
+    }
+
+    /// <inheritdoc/>
+    public async ValueTask<IReadOnlyList<MemberRead>> ReadMembersAsync(IReadOnlyCollection<Guid> jobIds, CancellationToken cancellationToken = default)
+    {
+        var ids = RunSummaryArguments.MemberIds(jobIds, options.Bounds);
+        if (ids.Length == 0)
+        {
+            return [];
+        }
+        await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
+        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        // OPENJSON gives the optimizer no row count, so INNER LOOP JOIN pins one primary-key seek per id.
+        await using var command = Cmd(
+            $"""
+             SELECT {MemberColumns}, CASE WHEN j.state = {(int)JobState.Succeeded} THEN j.output END
+             FROM OPENJSON(@ids) WITH (job_id uniqueidentifier '$') d
+             INNER LOOP JOIN backwave.jobs j ON j.job_id = d.job_id
+             WHERE j.workflow_id IS NOT NULL
+             """,
+            connection);
+        command.Parameters.Add("ids", SqlDbType.NVarChar, -1).Value = JsonSerializer.Serialize(ids, StoreJson.Default.GuidArray);
+        var members = new List<MemberRead>();
+        await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
+        {
+            members.Add(new MemberRead(
+                ReadJob(reader), reader.IsDBNull(MemberColumnCount) ? (ReadOnlyMemory<byte>?)null : reader.GetFieldValue<byte[]>(MemberColumnCount)));
         }
         return members;
     }
@@ -116,7 +222,7 @@ public sealed partial class SqlServerJobStore : IAgentRunSummaryStore
             INNER LOOP JOIN backwave.agent_runs s ON s.run_id = d.run_id{filter}
             """,
             connection);
-        command.Parameters.Add("ids", SqlDbType.NVarChar, -1).Value = JsonSerializer.Serialize(ids);
+        command.Parameters.Add("ids", SqlDbType.NVarChar, -1).Value = JsonSerializer.Serialize(ids, StoreJson.Default.GuidArray);
         await command.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
     }
 
@@ -172,26 +278,26 @@ public sealed partial class SqlServerJobStore : IAgentRunSummaryStore
             $"""
              DECLARE @bw_claimed TABLE (
                  grp int NOT NULL, run_id uniqueidentifier NOT NULL, agent nvarchar({GovernanceTextColumnLength}) NOT NULL,
-                 dirty_version bigint NOT NULL, since bigint NOT NULL);
+                 dirty_version bigint NOT NULL, walk_from uniqueidentifier NULL, since bigint NOT NULL);
              DECLARE @bw_left int;
              WITH bw_dirty AS (
-                 SELECT TOP (@take) s.run_id, s.agent, s.dirty_version, s.refreshed_at
+                 SELECT TOP (@take) s.run_id, s.agent, s.dirty_version, s.walk_from, s.refreshed_at
                  FROM backwave.agent_runs s WITH (UPDLOCK, READPAST, ROWLOCK)
                  WHERE s.dirty = 1 AND s.refreshed_at < @refreshedBefore {ofAgents}
                  ORDER BY s.refreshed_at, s.run_id)
              UPDATE bw_dirty SET refreshed_at = @now
-             OUTPUT 0, inserted.run_id, inserted.agent, inserted.dirty_version, deleted.refreshed_at
-             INTO @bw_claimed (grp, run_id, agent, dirty_version, since);
+             OUTPUT 0, inserted.run_id, inserted.agent, inserted.dirty_version, inserted.walk_from, deleted.refreshed_at
+             INTO @bw_claimed (grp, run_id, agent, dirty_version, walk_from, since);
              SET @bw_left = @take - @@ROWCOUNT;
              WITH bw_stale AS (
-                 SELECT TOP (@bw_left) s.run_id, s.agent, s.dirty_version, s.refreshed_at, s.stale_from
+                 SELECT TOP (@bw_left) s.run_id, s.agent, s.dirty_version, s.walk_from, s.refreshed_at, s.stale_from
                  FROM backwave.agent_runs s WITH (UPDLOCK, READPAST, ROWLOCK)
                  WHERE s.dirty = 0 AND s.ended_at IS NULL AND s.stale_from IS NOT NULL AND s.stale_from < @staleBefore {ofAgents}
                  ORDER BY s.stale_from, s.run_id)
              UPDATE bw_stale SET refreshed_at = @now, stale_from = @now
-             OUTPUT 1, inserted.run_id, inserted.agent, inserted.dirty_version, deleted.stale_from
-             INTO @bw_claimed (grp, run_id, agent, dirty_version, since);
-             SELECT run_id, agent, dirty_version FROM @bw_claimed ORDER BY grp, since, run_id;
+             OUTPUT 1, inserted.run_id, inserted.agent, inserted.dirty_version, inserted.walk_from, deleted.stale_from
+             INTO @bw_claimed (grp, run_id, agent, dirty_version, walk_from, since);
+             SELECT run_id, agent, dirty_version, walk_from FROM @bw_claimed ORDER BY grp, since, run_id;
              """,
             connection);
         command.Parameters.Add("take", SqlDbType.Int).Value = take;
@@ -200,13 +306,13 @@ public sealed partial class SqlServerJobStore : IAgentRunSummaryStore
         command.Parameters.Add("now", SqlDbType.BigInt).Value = now.UtcTicks;
         if (agents is not null)
         {
-            command.Parameters.Add("agents", SqlDbType.NVarChar, -1).Value = JsonSerializer.Serialize(agents);
+            command.Parameters.Add("agents", SqlDbType.NVarChar, -1).Value = JsonSerializer.Serialize(agents, StoreJson.Default.StringArray);
         }
         var rows = new List<DirtyRunSummary>();
         await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
         while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
         {
-            rows.Add(new DirtyRunSummary(reader.GetGuid(0), reader.GetString(1), reader.GetInt64(2)));
+            rows.Add(new DirtyRunSummary(reader.GetGuid(0), reader.GetString(1), reader.GetInt64(2), reader.IsDBNull(3) ? null : reader.GetGuid(3)));
         }
         return rows;
     }

@@ -79,6 +79,7 @@ IF OBJECT_ID(N'backwave.agent_runs', N'U') IS NULL
         clean_version   bigint NOT NULL,
         refreshed_at    bigint NOT NULL,
         stale_from      bigint NULL,
+        walk_from       uniqueidentifier NULL,
         dirty           AS CAST(CASE WHEN dirty_version > clean_version THEN 1 ELSE 0 END AS bit) PERSISTED NOT NULL
     );
 

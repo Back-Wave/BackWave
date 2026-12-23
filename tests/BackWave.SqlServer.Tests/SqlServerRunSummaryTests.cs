@@ -49,11 +49,11 @@ public sealed class SqlServerRunSummaryTests
             Assert.Equal(1, await hold.ExecuteNonQueryAsync());
 
             var claimed = await SqlServerLockWaits.WithoutWaitingOnAsync(holder, ClaimAsync(store, DateTimeOffset.MaxValue, T0.AddSeconds(1)));
-            Assert.Equal([new DirtyRunSummary(free, "triage", 1)], claimed);
+            Assert.Equal([new DirtyRunSummary(free, "triage", 1, WalkFrom: null)], claimed);
             await transaction.RollbackAsync();
         }
 
-        Assert.Equal([new DirtyRunSummary(held, "triage", 1)], await ClaimAsync(store, T0.AddSeconds(1), T0.AddSeconds(2)));
+        Assert.Equal([new DirtyRunSummary(held, "triage", 1, WalkFrom: null)], await ClaimAsync(store, T0.AddSeconds(1), T0.AddSeconds(2)));
     }
 
     [Fact]
@@ -100,7 +100,8 @@ public sealed class SqlServerRunSummaryTests
         await using var transaction = (SqlTransaction)await caller.BeginTransactionAsync(IsolationLevel.Serializable);
         await StartAsync(store, started, "triage", new RunAttribute("tenant", "acme"), transaction);
         var refreshed = new RunSummaryValues { RunId = next, Segment = next, Agent = "triage", Version = 1, Status = 1, StartedAt = T0 };
-        Assert.True(await SqlServerLockWaits.WithoutWaitingOnAsync(caller, store.WriteRunSummaryAsync(refreshed, 1, null, T0.AddMinutes(1)).AsTask()));
+        Assert.True(Assert.Single(await SqlServerLockWaits.WithoutWaitingOnAsync(
+            caller, store.WriteRunSummariesAsync([new RunSummaryWrite(refreshed, 1, null, WalkFrom: null)], T0.AddMinutes(1)).AsTask())));
         await transaction.CommitAsync();
 
         var rows = await store.ListRunSummariesAsync(new());

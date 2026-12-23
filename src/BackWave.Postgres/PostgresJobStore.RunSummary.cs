@@ -12,30 +12,66 @@ public sealed partial class PostgresJobStore : IAgentRunSummaryStore
         """;
 
     /// <inheritdoc/>
-    public async ValueTask<bool> WriteRunSummaryAsync(
-        RunSummaryValues summary, long version, DateTimeOffset? dueAt, DateTimeOffset now, CancellationToken cancellationToken = default)
+    public async ValueTask<IReadOnlyList<bool>> WriteRunSummariesAsync(
+        IReadOnlyList<RunSummaryWrite> writes, DateTimeOffset now, CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(summary);
-        summary.Validate(_options.Bounds);
-        ArgumentOutOfRangeException.ThrowIfLessThan(version, 1);
+        RunSummaryArguments.RequireValidWrites(writes, _options.Bounds);
+        if (writes.Count == 0)
+        {
+            return [];
+        }
         await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
         await using var connection = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using var command = Cmd(
-            """
-            UPDATE backwave.agent_runs SET
-                segment_id = @segment, agent = @agent, version = @agentVersion, principal = @principal, subject = @subject,
-                parent_run_id = @parentRunId, status = @status, wait_reason = @waitReason, waiting_since = @waitingSince,
-                attention = @attention, failure_reason = @failureReason, node_executions = @nodeExecutions,
-                started_at = @startedAt, ended_at = @endedAt, clean_version = @version, refreshed_at = @now,
-                stale_from = @staleFrom
-            WHERE run_id = @runId AND (dirty_version = @version OR clean_version < @version) AND @version <= dirty_version
+            $"""
+            WITH w AS (
+                SELECT * FROM unnest(
+                    @runIds, @segments, @agents, @agentVersions, @principals, @subjects, @parentRunIds, @statuses, @waitReasons,
+                    @waitingSinces, @attentions, @failureReasons, @nodeExecutions, @startedAts, @endedAts, @versions, @staleFroms,
+                    @walkFroms)
+                AS w(run_id, segment_id, agent, agent_version, principal, subject, parent_run_id, status, wait_reason,
+                     waiting_since, attention, failure_reason, node_executions, started_at, ended_at, version, stale_from,
+                     walk_from)),
+            {LockedInRunIdOrder("@runIds")}
+            UPDATE backwave.agent_runs s SET
+                segment_id = w.segment_id, agent = w.agent, version = w.agent_version, principal = w.principal, subject = w.subject,
+                parent_run_id = w.parent_run_id, status = w.status, wait_reason = w.wait_reason, waiting_since = w.waiting_since,
+                attention = w.attention, failure_reason = w.failure_reason, node_executions = w.node_executions,
+                started_at = w.started_at, ended_at = w.ended_at, clean_version = w.version, refreshed_at = @now,
+                stale_from = w.stale_from, walk_from = w.walk_from
+            FROM w JOIN locked l ON l.run_id = w.run_id
+            WHERE s.run_id = w.run_id AND (s.dirty_version = w.version OR s.clean_version < w.version) AND w.version <= s.dirty_version
+            RETURNING s.run_id
             """,
             connection);
-        AddSummaryParameters(command, summary);
-        command.Parameters.AddWithValue("version", version);
+        var summaries = writes.Select(write => write.Summary).ToArray();
+        command.Parameters.AddWithValue("runIds", summaries.Select(summary => summary.RunId).ToArray());
+        command.Parameters.AddWithValue("segments", summaries.Select(summary => summary.Segment).ToArray());
+        command.Parameters.AddWithValue("agents", summaries.Select(summary => summary.Agent).ToArray());
+        command.Parameters.AddWithValue("agentVersions", summaries.Select(summary => summary.Version).ToArray());
+        command.Parameters.AddWithValue("principals", NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Text, summaries.Select(summary => summary.Principal).ToArray());
+        command.Parameters.AddWithValue("subjects", NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Text, summaries.Select(summary => summary.Subject).ToArray());
+        command.Parameters.AddWithValue("parentRunIds", summaries.Select(summary => summary.ParentRunId).ToArray());
+        command.Parameters.AddWithValue("statuses", summaries.Select(summary => summary.Status).ToArray());
+        command.Parameters.AddWithValue("waitReasons", summaries.Select(summary => summary.WaitReason).ToArray());
+        command.Parameters.AddWithValue("waitingSinces", summaries.Select(summary => summary.WaitingSince?.UtcTicks).ToArray());
+        command.Parameters.AddWithValue("attentions", summaries.Select(summary => (short)(summary.Attention ? 1 : 0)).ToArray());
+        command.Parameters.AddWithValue(
+            "failureReasons", NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Text, summaries.Select(summary => summary.FailureReason).ToArray());
+        command.Parameters.AddWithValue("nodeExecutions", summaries.Select(summary => summary.NodeExecutions).ToArray());
+        command.Parameters.AddWithValue("startedAts", summaries.Select(summary => summary.StartedAt.UtcTicks).ToArray());
+        command.Parameters.AddWithValue("endedAts", summaries.Select(summary => summary.EndedAt?.UtcTicks).ToArray());
+        command.Parameters.AddWithValue("versions", writes.Select(write => write.Version).ToArray());
+        command.Parameters.AddWithValue("staleFroms", writes.Select(write => RunSummaryArguments.StaleFrom(write.DueAt, now)?.UtcTicks).ToArray());
+        command.Parameters.AddWithValue("walkFroms", writes.Select(write => write.WalkFrom).ToArray());
         command.Parameters.AddWithValue("now", now.UtcTicks);
-        command.Parameters.AddWithValue("staleFrom", (object?)RunSummaryArguments.StaleFrom(dueAt, now)?.UtcTicks ?? DBNull.Value);
-        return await command.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false) == 1;
+        var accepted = new HashSet<Guid>();
+        await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            accepted.Add(reader.GetGuid(0));
+        }
+        return [.. summaries.Select(summary => accepted.Contains(summary.RunId))];
     }
 
     /// <inheritdoc/>
@@ -76,6 +112,34 @@ public sealed partial class PostgresJobStore : IAgentRunSummaryStore
         return members;
     }
 
+    /// <inheritdoc/>
+    public async ValueTask<IReadOnlyList<MemberRead>> ReadMembersAsync(IReadOnlyCollection<Guid> jobIds, CancellationToken cancellationToken = default)
+    {
+        var ids = RunSummaryArguments.MemberIds(jobIds, _options.Bounds);
+        if (ids.Length == 0)
+        {
+            return [];
+        }
+        await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
+        await using var connection = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var command = Cmd(
+            $"""
+            SELECT {MemberColumns}, CASE WHEN j.state = {(int)JobState.Succeeded} THEN j.output END
+            FROM backwave.jobs j
+            WHERE j.job_id = ANY(@ids) AND j.workflow_id IS NOT NULL
+            """,
+            connection);
+        command.Parameters.AddWithValue("ids", ids);
+        var members = new List<MemberRead>();
+        await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            members.Add(new MemberRead(
+                ReadJob(reader), reader.IsDBNull(MemberColumnCount) ? (ReadOnlyMemory<byte>?)null : reader.GetFieldValue<byte[]>(MemberColumnCount)));
+        }
+        return members;
+    }
+
     private static readonly string MemberColumns = string.Join(", ", JobColumns.Split(',').Select(column => "j." + column.Trim()));
 
     private static readonly int MemberColumnCount = JobColumns.Split(',').Length;
@@ -98,13 +162,9 @@ public sealed partial class PostgresJobStore : IAgentRunSummaryStore
         }
         await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
         await using var connection = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        // The rows are locked in run id order before the update, so two marks that share rows wait for each other
-        // instead of each holding a row the other waits for. An update alone locks them in the order its plan
-        // meets them, which differs between plans.
         await using var command = Cmd(
             $"""
-            WITH locked AS MATERIALIZED (
-                SELECT run_id FROM backwave.agent_runs WHERE run_id = ANY(@ids){filter} ORDER BY run_id FOR UPDATE)
+            WITH {LockedInRunIdOrder("@ids", filter)}
             UPDATE backwave.agent_runs s SET {set}
             FROM locked
             WHERE s.run_id = locked.run_id
@@ -113,6 +173,12 @@ public sealed partial class PostgresJobStore : IAgentRunSummaryStore
         command.Parameters.AddWithValue("ids", ids);
         await command.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
     }
+
+    // The rows are locked in run id order before the update, so two statements that share rows wait for each other
+    // instead of each holding a row the other waits for. An update alone locks them in the order its plan
+    // meets them, which differs between plans.
+    private static string LockedInRunIdOrder(string ids, string filter = "")
+        => $"locked AS MATERIALIZED (SELECT run_id FROM backwave.agent_runs WHERE run_id = ANY({ids}){filter} ORDER BY run_id FOR UPDATE)";
 
     /// <inheritdoc/>
     public async ValueTask<bool> SetAsideRunSummaryAsync(Guid runId, DateTimeOffset now, CancellationToken cancellationToken = default)
@@ -151,7 +217,7 @@ public sealed partial class PostgresJobStore : IAgentRunSummaryStore
         await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
-            rows.Add(new DirtyRunSummary(reader.GetGuid(0), reader.GetString(1), reader.GetInt64(2)));
+            rows.Add(new DirtyRunSummary(reader.GetGuid(0), reader.GetString(1), reader.GetInt64(2), reader.IsDBNull(3) ? null : reader.GetGuid(3)));
         }
         return rows;
     }
@@ -224,8 +290,8 @@ public sealed partial class PostgresJobStore : IAgentRunSummaryStore
                 SET refreshed_at = @now, stale_from = CASE WHEN taken.stale = 1 THEN @now ELSE s.stale_from END
                 FROM taken
                 WHERE s.run_id = taken.run_id
-                RETURNING s.run_id, s.agent, s.dirty_version, taken.stale, taken.since)
-            SELECT run_id, agent, dirty_version FROM claimed
+                RETURNING s.run_id, s.agent, s.dirty_version, s.walk_from, taken.stale, taken.since)
+            SELECT run_id, agent, dirty_version, walk_from FROM claimed
             ORDER BY stale, since, run_id
             """,
             [.. parameters]);
@@ -305,7 +371,7 @@ public sealed partial class PostgresJobStore : IAgentRunSummaryStore
                 status = EXCLUDED.status, wait_reason = EXCLUDED.wait_reason, waiting_since = EXCLUDED.waiting_since,
                 attention = EXCLUDED.attention, failure_reason = EXCLUDED.failure_reason,
                 node_executions = EXCLUDED.node_executions, started_at = EXCLUDED.started_at, ended_at = EXCLUDED.ended_at,
-                dirty_version = 1, clean_version = 0, refreshed_at = EXCLUDED.refreshed_at
+                dirty_version = 1, clean_version = 0, refreshed_at = EXCLUDED.refreshed_at, walk_from = NULL
             """,
             connection, transaction);
         AddSummaryParameters(command, summary);

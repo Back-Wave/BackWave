@@ -532,7 +532,7 @@ internal static class AgentRuns
 
     /// <summary>
     /// The run's status, history, and latest state from its slots by id, each with its payload and committed
-    /// output. The walk follows the run's chain from the root: a fork's branches come after it, by their
+    /// output. The walk follows the run's chain from <paramref name="walkFrom"/>: a fork's branches come after it, by their
     /// committed order, and the chain goes on at its join. It goes on only from a slot whose committed output
     /// carries the run on, so a successor that a stale attempt appended is ignored. It also goes on from a roll-over
     /// slot to the root of the segment it created, committed or not. A slot that ended other than in success goes on
@@ -541,20 +541,25 @@ internal static class AgentRuns
     /// slot waits for the lift or the release instead.
     /// </summary>
     public static RunProjection Project(
-        AgentSeed seed, string startNode, Guid rootId, IReadOnlyDictionary<Guid, RunSlot> slots, DateTimeOffset now,
+        AgentSeed seed, string startNode, Guid walkFrom, IReadOnlyDictionary<Guid, RunSlot> slots, DateTimeOffset now,
         IReadOnlyCollection<ControlRow> active)
     {
         var history = new List<AgentNodeExecution>();
         var pending = new List<AgentNodeExecution>();
-        var current = slots[rootId];
+        var current = slots[walkFrom];
         var nodes = ParentOutputOf(slots, current)?.Nodes ?? 0;
         var state = (current.Continued is SlotOutput.RolledOver rolled ? ChangedStateOf(rolled.Resume) : null) ?? seed.Input;
-        var stateSlot = rootId;
+        var stateSlot = walkFrom;
         HoldReason? branchHold = null;
         DateTimeOffset? branchHeldSince = null;
         SlotWork work;
+        var (resumeAt, nothingBeforeCanChange, endsBeforeAPurgedSegment) = (walkFrom, true, false);
         while (true)
         {
+            if (nothingBeforeCanChange)
+            {
+                resumeAt = current.Job.JobId;
+            }
             var rerunOf = current.Payload.Reruns is [.., var of] ? of : (Guid?)null;
             var parent = ParentOutputOf(slots, current);
             work = Resolve(current.Job.JobId, current.Payload, seed, startNode, parent, rerunOf is { } gate ? slots[gate].Job.State : null);
@@ -591,17 +596,20 @@ internal static class AgentRuns
             {
                 (state, stateSlot) = (set, current.Job.JobId);
             }
+            var everyBranchEnded = true;
             if (current.Output is SlotOutput.Forked f)
             {
                 (branchHold, branchHeldSince) = (null, null);
                 foreach (var branch in f.Branches)
                 {
                     var id = LineageIds.Branch(current.Job.JobId, branch.Name);
+                    var branchEnded = false;
                     while (slots.TryGetValue(id, out var branchSlot))
                     {
                         Record(branchSlot, new AgentNodeExecution(id, branch.Node, branch.Name));
                         if (branchSlot.Output is not SlotOutput.Paused paused)
                         {
+                            branchEnded = branchSlot.Job.State.IsTerminal();
                             break;
                         }
                         id = NextOf(id, paused);
@@ -611,8 +619,10 @@ internal static class AgentRuns
                             (branchHold, branchHeldSince) = (paused.Reason, branchSlot.Job.TerminalAt);
                         }
                     }
+                    everyBranchEnded &= branchEnded;
                 }
             }
+            nothingBeforeCanChange &= current.Job.State.IsTerminal() && everyBranchEnded;
             if (current.Job.State is JobState.Cancelled or JobState.DeadLettered or JobState.Quarantined
                 && slots.TryGetValue(LineageIds.Rerun(current.Job.JobId), out var rerun))
             {
@@ -622,6 +632,7 @@ internal static class AgentRuns
             var next = NextOf(current.Job.JobId, current.Output);
             if (!slots.TryGetValue(next, out var successor) || !GoesOn(current.Output, successor.Payload))
             {
+                endsBeforeAPurgedSegment = successor is null && current.Output is SlotOutput.RolledOver;
                 break;
             }
             current = successor;
@@ -670,7 +681,13 @@ internal static class AgentRuns
             wait = wait with { Reason = HeldBy(hold.Reason).Reason, Until = null };
         }
         var endedAt = status is AgentRunStatus.Completed or AgentRunStatus.Failed or AgentRunStatus.Cancelled or AgentRunStatus.Drained ? last.TerminalAt : null;
-        return new RunProjection(status, reason, wait, state, stateSlot, history, pending, nodes, endedAt, waitingSince);
+        return new RunProjection(
+            status, reason, wait, state, stateSlot, history, pending, nodes, endedAt, waitingSince)
+        {
+            Tip = current.Job,
+            ResumeAt = resumeAt,
+            EndsBeforeAPurgedSegment = endsBeforeAPurgedSegment,
+        };
 
         void Record(RunSlot slot, AgentNodeExecution execution)
         {
@@ -778,4 +795,11 @@ internal static class ReservedKeys
 
 internal sealed record RunProjection(
     AgentRunStatus Status, string? FailureReason, AgentWait? Wait, StateAddress State, Guid StateSlot, IReadOnlyList<AgentNodeExecution> History,
-    IReadOnlyList<AgentNodeExecution> Pending, int Nodes, DateTimeOffset? EndedAt, DateTimeOffset? WaitingSince);
+    IReadOnlyList<AgentNodeExecution> Pending, int Nodes, DateTimeOffset? EndedAt, DateTimeOffset? WaitingSince)
+{
+    public required JobRecord Tip { get; init; }
+
+    public required Guid ResumeAt { get; init; }
+
+    public bool EndsBeforeAPurgedSegment { get; init; }
+}

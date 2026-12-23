@@ -128,4 +128,107 @@ public abstract partial class ConformanceSuite
         await Assert.ThrowsAsync<ArgumentException>(async () => await summaries.ReadRunMembersAsync([.. full, Guid.NewGuid()]));
         await Assert.ThrowsAsync<ArgumentNullException>(async () => await summaries.ReadRunMembersAsync(null!));
     }
+
+    private static async Task AssertMembersByIdAsync(IJobStore store, IReadOnlyList<MemberRead> read, IReadOnlyDictionary<Guid, byte[]?> expected)
+    {
+        var ids = read.Select(member => member.Job.JobId).ToList();
+        Assert.True(
+            ids.Count == ids.Distinct().Count() && expected.Keys.ToHashSet().SetEquals(ids),
+            $"The read of members by job id returned {ids.Count} jobs ({ids.Distinct().Count()} distinct), not exactly each of the {expected.Count} workflow members it names once.");
+        foreach (var member in read)
+        {
+            var name = member.Job.WireName;
+            Assert.True(member.Job.Tags.Count == 0, $"The read of members by job id returned {name} with {member.Job.Tags.Count} tags, not none.");
+            Assert.True(member.Job.Output is null, $"The read of members by job id returned {name} with an output on its job record, not in its member output.");
+            var job = (await store.GetJobAsync(member.Job.JobId))! with { Tags = JobTags.Empty, Output = null };
+            Assert.Equal(job with { Payload = default }, member.Job with { Payload = default });
+            Assert.Equal(job.Payload.ToArray(), member.Job.Payload.ToArray());
+            var output = expected[member.Job.JobId];
+            Assert.True(
+                output is null ? member.Output is null : member.Output is { } bytes && bytes.Span.SequenceEqual(output),
+                $"The read of members by job id returned {(member.Output is { } got ? $"{got.Length} bytes" : "no")} output for {name}, "
+                + $"not {(output is null ? "none" : $"its {output.Length} bytes")}.");
+        }
+    }
+
+    /// <summary>
+    /// Certifies that a read of members by job id returns one entry for each id it names that is a job in a workflow,
+    /// and no other: of a run's workflow with a member that succeeded with output, one that succeeded without output,
+    /// one that failed with output, and one that waits, and of a workflow that no run indexes, it returns all five. Each
+    /// comes as <see cref="IJobStore.GetJobAsync"/> returns it but with no tags and no output, and with its output only
+    /// when it succeeded with one. An id of no job and an id of a job outside any workflow read nothing, a repeated id
+    /// reads its job once, a read of one member returns only that member, and an empty list reads nothing.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_22_RunSummary_AReadOfMembersByJobId_ReturnsEachWorkflowMemberItNamesOnce()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesRunSummary(store, out var summaries, out var index))
+        {
+            return;
+        }
+        var runId = Guid.NewGuid();
+        var queue = $"members-by-id-{runId:N}";
+        var withOutput = WorkflowMember("with-output", queue: $"{queue}-output") with { Tags = JobTags.Empty.WithTag("tenant", "acme") };
+        var withoutOutput = WorkflowMember("without-output", queue: $"{queue}-plain");
+        var failed = WorkflowMember("failed", queue: $"{queue}-failed");
+        var waiting = WorkflowMember("waiting", queue: queue, dueTime: T0.AddDays(1));
+        var unindexed = WorkflowMember("unindexed", queue: queue, dueTime: T0.AddDays(1));
+        var standalone = Job("standalone", queue: queue, dueTime: T0.AddDays(1));
+        Assert.Equal(WorkflowEnqueueResult.Ok, await index.StartRunAsync(
+            Workflow(runId, [withOutput, withoutOutput, failed, waiting]), T0, BlobAddress(83), BlobContent(4), [RunRow(runId)], summary: StartSummary(runId)));
+        Assert.Equal(WorkflowEnqueueResult.Ok, await store.EnqueueWorkflowAsync(Workflow(Guid.NewGuid(), [unindexed]), T0));
+        Assert.Equal(EnqueueResult.Ok, await store.EnqueueAsync(standalone, now: T0));
+        async Task FinishAsync(NewJob member, JobOutcome outcome, ReadOnlyMemory<byte>? blob)
+        {
+            var claimed = Assert.Single(await ClaimAsync(store, T0, queue: member.Queue));
+            Assert.Equal(OutcomeResult.Applied, await store.ReportOutcomeAsync(claimed.JobId, "w1", claimed.Attempt, outcome, T0, output: blob));
+        }
+        var output = Output();
+        await FinishAsync(withOutput, new JobOutcome.Success(), output);
+        await FinishAsync(withoutOutput, new JobOutcome.Success(), null);
+        await FinishAsync(failed, new JobOutcome.Failure(null, "fatal"), Output(8));
+        Dictionary<Guid, byte[]?> every = new()
+        {
+            [withOutput.JobId] = output,
+            [withoutOutput.JobId] = null,
+            [failed.JobId] = null,
+            [waiting.JobId] = null,
+            [unindexed.JobId] = null,
+        };
+
+        await AssertMembersByIdAsync(
+            store,
+            await summaries.ReadMembersAsync(
+                [withOutput.JobId, withoutOutput.JobId, failed.JobId, waiting.JobId, unindexed.JobId, standalone.JobId, Guid.NewGuid(), withOutput.JobId]),
+            every);
+        await AssertMembersByIdAsync(store, await summaries.ReadMembersAsync([waiting.JobId]), new Dictionary<Guid, byte[]?> { [waiting.JobId] = null });
+        Assert.Empty(await summaries.ReadMembersAsync([standalone.JobId, Guid.NewGuid()]));
+        Assert.Empty(await summaries.ReadMembersAsync([]));
+    }
+
+    /// <summary>
+    /// Certifies that a read of members by job id of exactly <see cref="StoreBounds.MaxMonitorPageSize"/> ids is
+    /// accepted and returns the workflow members among them, that one of more ids throws an
+    /// <see cref="ArgumentException"/>, and that a null list throws an <see cref="ArgumentNullException"/>.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_22_RunSummary_AReadOfMembersByJobId_TakesUpToTheCap_AndRejectsMoreOrNull()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesRunSummary(store, out var summaries, out _))
+        {
+            return;
+        }
+        var member = WorkflowMember("member", dueTime: T0.AddDays(1));
+        Assert.Equal(WorkflowEnqueueResult.Ok, await store.EnqueueWorkflowAsync(Workflow(Guid.NewGuid(), [member]), T0));
+        Guid[] full = [member.JobId, .. Enumerable.Range(0, store.Bounds.MaxMonitorPageSize - 1).Select(_ => Guid.NewGuid())];
+
+        IReadOnlyList<MemberRead> read = [];
+        var thrown = await Record.ExceptionAsync(async () => read = await summaries.ReadMembersAsync(full));
+        Assert.True(thrown is null, $"A read of members by job id of exactly the cap threw {thrown?.GetType().Name}: {thrown?.Message}");
+        Assert.Equal([member.JobId], read.Select(found => found.Job.JobId));
+        await Assert.ThrowsAsync<ArgumentException>(async () => await summaries.ReadMembersAsync([.. full, Guid.NewGuid()]));
+        await Assert.ThrowsAsync<ArgumentNullException>(async () => await summaries.ReadMembersAsync(null!));
+    }
 }

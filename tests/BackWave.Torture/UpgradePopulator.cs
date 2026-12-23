@@ -51,6 +51,8 @@ internal sealed class UpgradePopulator(IUpgradeStore store, KeySpace keys)
 {
     private static readonly byte[] Payload = [0x0B, 0xAC, 0x40, 0xAE];
 
+    private const int PostgresVersionThatAddsRunSummaries = 8;
+
     // The set of fixture job ids the harness must find intact after the upgrade — the conservation
     // baseline. Seeded via the journal too, but tracked here for the optional sabotage deletion.
     public List<Guid> TerminalFixtureJobs { get; } = [];
@@ -229,7 +231,7 @@ internal sealed class UpgradePopulator(IUpgradeStore store, KeySpace keys)
             await InsertTerminalHistoryAsync(priorVersion, m1, finalState: 3, attempts: 1, now, cancellationToken);
         }
 
-        if (Has(priorVersion, FixtureFeature.AgentRun))
+        if (Has(priorVersion, FixtureFeature.AgentRun) && priorVersion < PostgresVersionThatAddsRunSummaries)
         {
             var (runId, segment, unnamed) = (FixtureGuid(30), FixtureGuid(31), FixtureGuid(32));
             var nowToTheSecond = new DateTimeOffset(now.UtcTicks - now.UtcTicks % TimeSpan.TicksPerSecond, TimeSpan.Zero);
@@ -270,7 +272,7 @@ internal sealed class UpgradePopulator(IUpgradeStore store, KeySpace keys)
             new() { Agents = [expected.Agent], RefreshedBefore = DateTimeOffset.MaxValue, StaleBefore = DateTimeOffset.MinValue, Limit = 10 },
             DateTimeOffset.UtcNow, cancellationToken);
         if (rows is [{ } row] && row.Summary == expected && row.RefreshedAt == DateTimeOffset.MinValue
-            && claimed is [{ } dirty] && dirty == new DirtyRunSummary(expected.RunId, expected.Agent, 1))
+            && claimed is [{ } dirty] && dirty == new DirtyRunSummary(expected.RunId, expected.Agent, 1, WalkFrom: null))
         {
             return [];
         }
@@ -280,7 +282,7 @@ internal sealed class UpgradePopulator(IUpgradeStore store, KeySpace keys)
                 "UpgradeBackfill",
                 $"The migration backfilled [{string.Join("; ", rows.Select(r => $"{r.Summary} refreshed {r.RefreshedAt:O}"))}] "
                 + $"claimed as [{string.Join("; ", claimed)}] for the agent run fixture; expected {expected} refreshed "
-                + $"{DateTimeOffset.MinValue:O}, dirty at version 1."),
+                + $"{DateTimeOffset.MinValue:O}, dirty at version 1 with no walk start."),
         ];
     }
 

@@ -150,7 +150,7 @@ public sealed class AgentRunSummaryReconcileTests
         var holder = new NewJob(Guid.NewGuid(), "w", "{}"u8.ToArray(), "q", later);
         Assert.Equal(WorkflowEnqueueResult.Ok, await store.StartRunAsync(
             new WorkflowDefinition { WorkflowId = runId, Name = "route", Members = [holder] }, later, new byte[32], "{}"u8.ToArray(), [], summary: row.Summary));
-        Assert.True(await store.WriteRunSummaryAsync(row.Summary, 1, null, row.RefreshedAt));
+        Assert.True(Assert.Single(await store.WriteRunSummariesAsync([new RunSummaryWrite(row.Summary, 1, null, WalkFrom: null)], row.RefreshedAt)));
         Assert.Equal(CancelResult.CancelledImmediately, await store.CancelJobAsync(holder.JobId, "test", later));
         Assert.Equal(1, await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, later.AddDays(30), 100));
         Assert.Null(await store.GetWorkflowAsync(runId));

@@ -24,7 +24,8 @@ BEGIN
             dirty_version   bigint NOT NULL,
             clean_version   bigint NOT NULL,
             refreshed_at    bigint NOT NULL,
-            stale_from      bigint NULL
+            stale_from      bigint NULL,
+            walk_from       uuid NULL
         );
 
         -- One dirty row per run, from its newest workflow with a name, as the reconcile adds it. A workflow with
