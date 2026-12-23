@@ -49,7 +49,7 @@
                                     <span class="mono" title="@Date(child.StartedAt)">@Ago(child.StartedAt, Page.Now)</span>
                                     @if (child.EndedAt is { } ended)
                                     {
-                                        <div class="ag-muted ag-children__sub">took @Duration(ended - child.StartedAt)</div>
+                                        <div class="mono ag-muted ag-children__sub">took @Duration(ended - child.StartedAt)</div>
                                     }
                                 </td>
                                 <td class="num mono" data-label="node executions">@Count(child.NodeExecutions)</td>
