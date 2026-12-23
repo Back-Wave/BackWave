@@ -153,6 +153,21 @@ public sealed partial class AgentRunAuditTests
     }
 
     [Fact]
+    public async Task TheTabLinks_OfALaterAuditPage_ComeInTabOrder_AndOpenEachTabAtItsFirstPage()
+    {
+        await using var host = await PageHost.StartAsync(new PageHostOptions());
+        var run = await ApprovedAsync(host, "bob");
+
+        var html = await host.TextAsync($"{Page(run)}?tab=audit&after=2");
+
+        var tabs = TabLinks().Matches(html).Select(m => (Label: m.Groups[2].Value, Href: m.Groups[1].Value.Replace("&amp;", "&", StringComparison.Ordinal))).ToList();
+        Assert.Equal(["Execution", "Timeline", "State", "Audit", "Controls"], tabs.Select(t => t.Label));
+        Assert.Equal(
+            [Page(run), $"{Page(run)}?tab=timeline", $"{Page(run)}?tab=state", $"{Page(run)}?tab=audit", $"{Page(run)}?tab=controls"],
+            tabs.Select(t => t.Href));
+    }
+
+    [Fact]
     public void ADetail_DecodesAsIndentedJson_AsText_OrNamesItsSizeWhenItIsNotText()
     {
         var json = AgentAuditText.Decode(Encoding.UTF8.GetBytes("""{"reason":"bob's approval","trace":["a"]}"""));
@@ -201,6 +216,9 @@ public sealed partial class AgentRunAuditTests
 
     [GeneratedRegex("""<td class="mono" data-label="seq">(\d+)</td>""")]
     private static partial Regex Sequences();
+
+    [GeneratedRegex("""<a class="bw-tab[^"]*" href="([^"]*)"[^>]*>(\w+)""")]
+    private static partial Regex TabLinks();
 
     [GeneratedRegex("""href="([^"]*after=\d+)">later records""")]
     private static partial Regex NextPage();
