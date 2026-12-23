@@ -55,7 +55,11 @@ public sealed record AgentSlotView
     /// <summary>What the slot was appended to do.</summary>
     public required AgentSlotKind Kind { get; init; }
 
-    /// <summary>For a node slot, the node it runs; null for a governed or a pass-through slot.</summary>
+    /// <summary>
+    /// For a node slot, the node it runs, by the name that the decision before it routed to; null for a governed or a
+    /// pass-through slot. A slot routed to the start node names, once it commits a decision of its node, the node that
+    /// its committed output records, so a run that an earlier version started shows where it started.
+    /// </summary>
     public string? Node { get; init; }
 
     /// <summary>The fan-out branch the slot runs in, or null on the run's main chain.</summary>
@@ -166,7 +170,8 @@ public sealed record AgentSlotStates(JsonElement? Input, JsonElement? Output);
 
 /// <summary>
 /// What a slot committed. A node slot commits its node's decision; a governed slot commits the effect's outcome or
-/// asks for an approval; a pass-through slot commits how it carried the run on. A decision holds no state and no effect
+/// asks for an approval; a pass-through slot commits how it carried the run on. A slot of any kind commits
+/// <see cref="Refuse"/> instead when its agent lacks the node its work names. A decision holds no state and no effect
 /// parameters: read the states with <see cref="AgentMonitor.GetSlotStatesAsync"/>, and the parameters of a pending
 /// approval in <see cref="AgentWait.Approval"/>. As JSON, the <c>kind</c> property names the decision.
 /// </summary>
@@ -174,6 +179,7 @@ public sealed record AgentSlotStates(JsonElement? Input, JsonElement? Output);
 [JsonDerivedType(typeof(Continue), nameof(Continue))]
 [JsonDerivedType(typeof(Complete), nameof(Complete))]
 [JsonDerivedType(typeof(Fail), nameof(Fail))]
+[JsonDerivedType(typeof(Refuse), nameof(Refuse))]
 [JsonDerivedType(typeof(FanOut), nameof(FanOut))]
 [JsonDerivedType(typeof(Delay), nameof(Delay))]
 [JsonDerivedType(typeof(Suspend), nameof(Suspend))]
@@ -203,6 +209,16 @@ public abstract record AgentSlotDecision
     /// <summary>The node failed the run, or its fan-out branch, for <paramref name="Reason"/>.</summary>
     /// <param name="Reason">Why the node failed.</param>
     public sealed record Fail(string Reason) : AgentSlotDecision;
+
+    /// <summary>
+    /// The slot did not do its work, because its work names node <paramref name="Node"/>, the agent on the host that
+    /// took the slot has no node by that name, and no move maps the name to one. The slot failed the run, or its fan-out
+    /// branch, for <paramref name="Reason"/>. A run reaches such a node when a deploy renamed or removed a node that an
+    /// earlier version routed the run to, or when a deploy added a node and did not raise the agent's version.
+    /// </summary>
+    /// <param name="Node">The node name that the agent lacks: the node the slot was to run, or the node after its work.</param>
+    /// <param name="Reason">Which node the agent lacks, the nodes it has, and how to fix the deploy.</param>
+    public sealed record Refuse(string Node, string Reason) : AgentSlotDecision;
 
     /// <summary>The node fanned out to <paramref name="Branches"/>, which node <paramref name="Join"/> joins.</summary>
     /// <param name="Branches">The branches, each with the node it runs.</param>
@@ -309,10 +325,14 @@ internal static class AgentSlots
             {
                 break;
             }
-            views.Add(View(segment, slot, work, slot.Continued ?? parent?.Output));
+            views.Add(View(segment, slot, work, slot.Continued ?? parent?.Output, startNode));
         }
         return views;
     }
+
+    public static AgentSlotView Timed(AgentSlotView slot, IReadOnlyList<JobTransition>? history) => history is [{ Ordinal: 0 } first, ..]
+        ? slot with { QueuedAt = first.Timestamp, StartedAt = history.FirstOrDefault(t => t.State == JobState.Leased)?.Timestamp }
+        : slot;
 
     public static SlotWork? WorkOf(RunSlot slot, RunSlot? parent, JobState? rerunOf, AgentSeed seed, string startNode)
     {
@@ -348,7 +368,7 @@ internal static class AgentSlots
         _ => null,
     };
 
-    private static AgentSlotView View(Guid segment, RunSlot slot, SlotWork work, SlotOutput? parentOutput)
+    private static AgentSlotView View(Guid segment, RunSlot slot, SlotWork work, SlotOutput? parentOutput, string startNode)
     {
         var (kind, node) = KindOf(work, slot.Output);
         return new AgentSlotView
@@ -356,7 +376,7 @@ internal static class AgentSlots
             ExecutionId = slot.Job.JobId,
             Segment = segment,
             Kind = kind,
-            Node = node,
+            Node = work is SlotWork.RunNode run && run.Node == startNode ? AgentRuns.NodeOf(slot.Output) ?? node : node,
             Branch = slot.Payload.Branch,
             Effect = work is SlotWork.Govern govern ? govern.Effect : null,
             RerunOf = slot.Payload.Reruns is [.., var of] ? of : SlotOutput.RerunAfter(parentOutput)?.Of,
@@ -396,6 +416,7 @@ internal static class AgentSlots
         null => null,
         SlotOutput.Continued continued => new AgentSlotDecision.Continue(continued.Next),
         SlotOutput.Completed => new AgentSlotDecision.Complete(),
+        SlotOutput.Failed { Refused: true } refused => new AgentSlotDecision.Refuse(refused.Node, refused.Reason),
         SlotOutput.Failed failed => new AgentSlotDecision.Fail(failed.Reason),
         SlotOutput.FannedOut fannedOut => new AgentSlotDecision.FanOut(Routes(fannedOut.Branches), fannedOut.Then.Node),
         SlotOutput.Delayed delayed => new AgentSlotDecision.Delay(delayed.Until, delayed.Then.Node),

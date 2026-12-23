@@ -568,11 +568,20 @@ internal sealed class AgentClient(
     }
 
     public async ValueTask<AgentRun?> GetRunAsync(Guid runId, CancellationToken cancellationToken = default)
+        => await RunSegments.ReadAsync(store, runId, cancellationToken).ConfigureAwait(false) is { } run
+            ? await ProjectAsync(store, clock, catalog, runId, run, cancellationToken).ConfigureAwait(false)
+            : null;
+
+    internal static async ValueTask<AgentRun> ProjectAsync(
+        IJobStore store, TimeProvider clock, AgentCatalog catalog, Guid runId, RunGraph run, CancellationToken cancellationToken)
     {
-        if (await RunSegments.ReadAsync(store, runId, cancellationToken).ConfigureAwait(false) is not { } run)
-        {
-            return null;
-        }
+        var (projected, state, _) = await ProjectWithoutStateAsync(store, clock, catalog, runId, run, cancellationToken).ConfigureAwait(false);
+        return projected with { State = await StateAsync(store, run.Seed, run.Current, state, cancellationToken).ConfigureAwait(false) };
+    }
+
+    internal static async ValueTask<(AgentRun Run, StateAddress State, Guid StateSlot)> ProjectWithoutStateAsync(
+        IJobStore store, TimeProvider clock, AgentCatalog catalog, Guid runId, RunGraph run, CancellationToken cancellationToken)
+    {
         var seed = run.Seed;
         var agent = catalog.Find(seed.Definition);
         var startNode = agent.Definition.StartNode;
@@ -580,13 +589,10 @@ internal sealed class AgentClient(
         var controlStore = store as IAgentControlStore ?? throw AgentCatalog.MissingCapability(store);
         var controls = await AgentControlSnapshot.For(controlStore).ReadAsync(clock, fresh: false, cancellationToken).ConfigureAwait(false);
         var projection = AgentRuns.Project(seed, startNode, run.RootId, run.Slots, clock.GetUtcNow(), controls.Active);
-        var blobs = store as IStateBlobStore ?? throw AgentCatalog.MissingCapability(store);
-        var state = await AgentSlotRunner.ReadStateAsync(blobs, seed, run.Current, projection.State, cancellationToken).ConfigureAwait(false);
         var units = catalog.Governance.Units.Union(agent.RunBudgets.Select(b => b.Unit), StringComparer.Ordinal).ToList();
         var spent = await ((IBudgetStore)store).GetBudgetsAsync([.. units.Select(unit => BudgetRules.RunKey(runId, unit))], cancellationToken)
             .ConfigureAwait(false);
-        using var document = JsonDocument.Parse(state);
-        return new AgentRun
+        return (new AgentRun
         {
             RunId = runId,
             Agent = seed.Definition,
@@ -597,7 +603,7 @@ internal sealed class AgentClient(
             Wait = projection.Wait,
             History = projection.History,
             Pending = projection.Pending,
-            State = document.RootElement.Clone(),
+            State = default,
             Totals = new AgentRunTotals(projection.Nodes, spent.ToDictionary(row => row.Unit, row => row.Consumed, StringComparer.Ordinal)),
             Segments = run.Segments,
             StartedAt = seed.StartedAt,
@@ -607,7 +613,14 @@ internal sealed class AgentClient(
             Deployment = seed.Deployment,
             ParentRunId = seed.Chain is [.., var parent] ? parent.RunId : null,
             MaxNodeExecutions = agent.Limits.MaxNodeExecutions,
-        };
+        }, projection.State, projection.StateSlot);
+    }
+
+    internal static async ValueTask<JsonElement> StateAsync(IJobStore store, AgentSeed seed, Guid segment, StateAddress address, CancellationToken cancellationToken)
+    {
+        var blobs = store as IStateBlobStore ?? throw AgentCatalog.MissingCapability(store);
+        using var document = JsonDocument.Parse(await AgentSlotRunner.ReadStateAsync(blobs, seed, segment, address, cancellationToken).ConfigureAwait(false));
+        return document.RootElement.Clone();
     }
 
     public async ValueTask<AgentSignalResult> SignalAsync<TSignal>(

@@ -1,7 +1,9 @@
 using System.Text.Json;
 using BackWave.Jobs;
+using BackWave.Monitor;
 using BackWave.Pro.Agents;
 using BackWave.Storage;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace BackWave.Tests.Agents;
 
@@ -343,6 +345,223 @@ public sealed class AgentMonitorTests
         }
     }
 
+    [Theory]
+    [InlineData("fan-out")]
+    [InlineData("approval")]
+    [InlineData("quarantine")]
+    [InlineData("rolled-over")]
+    [InlineData("rerun")]
+    [InlineData("mid-commit")]
+    public async Task ARunRead_IsTheRunGetRunAsyncShows_WithTheSlotsListSlotsAsyncListsInEveryKeptSegment(string scenario)
+    {
+        var (host, runId) = await StartAsync(scenario);
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        var listed = new List<AgentSlotView>();
+        foreach (var segment in run.Segments)
+        {
+            listed.AddRange(await ReadAllAsync(host, runId, segment, limit: 2));
+        }
+
+        var read = await ProjectedAsync(host.Monitor, runId);
+
+        Assert.Equal(JsonValueKind.Undefined, read.Run.State.ValueKind);
+        Assert.Equal(Json(run), Json(read.Run with { State = await host.Monitor.ReadRunStateAsync(read, CancellationToken.None) }));
+        Assert.Equal(Json(listed.Select(s => s with { QueuedAt = null, StartedAt = null })), Json(read.Slots));
+        Assert.Equal(Json(listed), Json(await host.Monitor.WithTimingAsync(read.Slots, CancellationToken.None)));
+        Assert.NotEmpty(read.Slots);
+        Assert.All(listed, s => Assert.NotNull(s.QueuedAt));
+    }
+
+    [Theory]
+    [InlineData("fan-out")]
+    [InlineData("approval")]
+    [InlineData("quarantine")]
+    [InlineData("rolled-over")]
+    [InlineData("rerun")]
+    [InlineData("mid-commit")]
+    public async Task TheBudgetsStatesAndExplanationOfARunRead_AreWhatTheReadsByIdReturn_FromOnlyTheBudgetAndStateReads(string scenario)
+    {
+        var (host, runId) = await StartAsync(scenario);
+        var calls = new List<string>();
+        var spied = new BackWaveMonitor(StoreSpy.Wrap(host.Harness.Store, calls.Add)).Agents(host.Services);
+        var read = await ProjectedAsync(host.Monitor, runId);
+
+        Assert.Equal(
+            await OutcomeAsync(() => host.Monitor.GetRunBudgetsAsync(runId).AsTask()),
+            await OutcomeAsync(() => spied.ReadRunBudgetsAsync(read, CancellationToken.None).AsTask()));
+        foreach (var slot in read.Slots)
+        {
+            Assert.Equal(
+                await OutcomeAsync(() => host.Monitor.GetSlotStatesAsync(runId, slot.ExecutionId).AsTask()),
+                await OutcomeAsync(() => spied.ReadSlotStatesAsync(read, slot.ExecutionId, CancellationToken.None).AsTask()));
+        }
+        Assert.Equal(
+            await OutcomeAsync(() => host.Operator.ExplainAsync(runId).AsTask()),
+            await OutcomeAsync(() => host.Operator.ExplainAsync(read, CancellationToken.None).AsTask()));
+        Assert.All(calls, call => Assert.Contains(call, new[] { nameof(IBudgetStore.GetBudgetsAsync), nameof(IStateBlobStore.GetStateBlobAsync) }));
+
+        static async Task<string> OutcomeAsync<T>(Func<Task<T>> read)
+        {
+            try
+            {
+                return Json(await read());
+            }
+            catch (InvalidOperationException e)
+            {
+                return e.GetType().Name;
+            }
+        }
+    }
+
+    [Fact]
+    public async Task TheTimingOfMoreSlotsThanTheStoresMonitorPage_IsReadOnePageAtATime()
+    {
+        var host = new AgentTestHost(gates: ViewRuns, bounds: new StoreBounds { MaxMonitorPageSize = 2 });
+        var runId = await host.Agents.StartAsync<CounterAgent, CountState>(new CountState(1, 5));
+        await host.DrainAsync();
+        var slots = (await ProjectedAsync(host.Monitor, runId)).Slots;
+        Assert.Equal(5, slots.Count);
+        await Assert.ThrowsAsync<ArgumentException>(async () => await host.Harness.Store.GetJobHistoriesAsync([.. slots.Select(s => s.ExecutionId)]));
+
+        var timed = await host.Monitor.WithTimingAsync(slots, CancellationToken.None);
+
+        Assert.Equal(Json(await ReadAllAsync(host, runId, limit: 2)), Json(timed));
+        foreach (var slot in timed)
+        {
+            var history = await host.Harness.Store.GetJobHistoryAsync(slot.ExecutionId);
+            Assert.Equal(
+                ((DateTimeOffset?)history[0].Timestamp, (DateTimeOffset?)history.First(t => t.State == JobState.Leased).Timestamp),
+                (slot.QueuedAt, slot.StartedAt));
+        }
+    }
+
+    [Fact]
+    public async Task ARunRead_ReadsEachKeptSegmentOnce_AndWhatGetRunAsyncReadsButTheStateBlob_WhichTheStateReadReadsAlone()
+    {
+        var host = new AgentTestHost(gates: ViewEverything, agentOptions: For<CounterAgent>(o => o.Limits(l => l.NodesPerSegment = 1)));
+        var runId = await host.Agents.StartAsync<CounterAgent, CountState>(new CountState(1, 3));
+        await host.DrainAsync();
+        var (getRun, readRun) = (new List<string>(), new List<string>());
+        var client = new BackWaveClient(StoreSpy.Wrap(host.Harness.Store, getRun.Add), host.Registry, host.Harness.Client.Clock).Agents(host.Services);
+        var monitor = new BackWaveMonitor(StoreSpy.Wrap(host.Harness.Store, readRun.Add)).Agents(host.Services);
+
+        await client.GetRunAsync(runId);
+        var read = await ProjectedAsync(monitor, runId);
+
+        var withoutState = Counts(getRun);
+        withoutState[nameof(IStateBlobStore.GetStateBlobAsync)]--;
+        Assert.Equal(withoutState, Counts(readRun));
+        Assert.Equal(3, read.Run.Segments.Count);
+        Assert.Equal(3, Counts(readRun)[nameof(IJobStore.GetWorkflowAsync)]);
+        Assert.False(Counts(readRun).ContainsKey(nameof(IJobStore.GetJobOutputAsync)));
+        Assert.Equal(
+            read.Slots.Where(s => s.Status == AgentSlotStatus.Committed).Select(s => s.Segment).Distinct().Count(),
+            Counts(readRun)[nameof(IJobOutputBatchStore.GetJobOutputsAsync)]);
+        readRun.Clear();
+        await monitor.ReadRunStateAsync(read, CancellationToken.None);
+        Assert.Equal([nameof(IStateBlobStore.GetStateBlobAsync)], readRun);
+
+        static Dictionary<string, int> Counts(List<string> calls) => calls.GroupBy(c => c).ToDictionary(g => g.Key, g => g.Count());
+    }
+
+    [Fact]
+    public async Task ARunRead_ReadsTheOutputsOfASegmentsCommittedSlots_OneStoreMonitorPageAtATime()
+    {
+        var host = new AgentTestHost(gates: ViewRuns, bounds: new StoreBounds { MaxMonitorPageSize = 2 });
+        var runId = await host.Agents.StartAsync<CounterAgent, CountState>(new CountState(1, 7));
+        await host.DrainAsync();
+        var committed = (await host.Harness.Store.GetWorkflowAsync(runId))!.Members
+            .Count(m => m.WireName == AgentSlot.WireName && m.State == JobState.Succeeded);
+        var (getRun, readRun, perSlot) = (new List<string>(), new List<string>(), new List<string>());
+        var client = new BackWaveClient(StoreSpy.Wrap(host.Harness.Store, getRun.Add), host.Registry, host.Harness.Client.Clock).Agents(host.Services);
+        var monitor = new BackWaveMonitor(StoreSpy.Wrap(host.Harness.Store, readRun.Add)).Agents(host.Services);
+        var perSlotMonitor = new BackWaveMonitor(
+            StoreSpy.Wrap<IAgentStoreSurfaceWithoutOutputBatch>(host.Harness.Store, perSlot.Add)).Agents(host.Services);
+
+        var run = (await client.GetRunAsync(runId))!;
+        var read = await ProjectedAsync(monitor, runId);
+        var readPerSlot = await ProjectedAsync(perSlotMonitor, runId);
+
+        Assert.Equal([runId], read.Run.Segments);
+        Assert.True(committed >= 5, $"The run committed {committed} slots; the test needs at least three pages of two.");
+        foreach (var calls in new[] { getRun, readRun })
+        {
+            Assert.Equal(0, calls.Count(c => c == nameof(IJobStore.GetJobOutputAsync)));
+            Assert.Equal((committed + 1) / 2, calls.Count(c => c == nameof(IJobOutputBatchStore.GetJobOutputsAsync)));
+        }
+        Assert.Equal(committed, perSlot.Count(c => c == nameof(IJobStore.GetJobOutputAsync)));
+        Assert.Equal(Json(run), Json(read.Run with { State = run.State }));
+        Assert.Equal(Json(run), Json(readPerSlot.Run with { State = run.State }));
+        Assert.Equal(Json(readPerSlot.Slots), Json(read.Slots));
+    }
+
+    private static async Task<(AgentTestHost Host, Guid RunId)> StartAsync(string scenario)
+    {
+        switch (scenario)
+        {
+            case "fan-out":
+            {
+                var host = new AgentTestHost(maxAttempts: 2, gates: ViewEverything);
+                var runId = await host.Agents.StartAsync<SurveyAgent, SurveyState>(new SurveyState("", []));
+                await host.DrainAsync();
+                return (host, runId);
+            }
+            case "approval":
+            {
+                var host = new AgentTestHost(gates: ViewEverything, governance: Approvals);
+                var runId = await host.Agents.StartAsync<RefundAgent, RefundState>(new RefundState("order-7", 500m));
+                await host.DrainAsync();
+                Assert.Equal(AgentWaitReason.Approval, (await host.Agents.GetRunAsync(runId))!.Wait!.Reason);
+                return (host, runId);
+            }
+            case "quarantine":
+            {
+                var host = new AgentTestHost(gates: ViewEverything);
+                var runId = await host.Agents.StartAsync<CounterAgent, CountState>(new CountState(1, 3));
+                var root = await host.RunAttemptWithoutOutcomeAsync("w1");
+                await host.Harness.Store.ReportOutcomeAsync(root.Job.JobId, root.WorkerId, root.Job.Attempt, new JobOutcome.Success(), host.Harness.Now, output: root.Output);
+                await host.Operator.ApplyControlAsync(Control(ControlVerb.Quarantine, AgentControlScope.Run(runId)));
+                await host.DrainAsync();
+                Assert.Equal(AgentWaitReason.Quarantined, (await host.Agents.GetRunAsync(runId))!.Wait!.Reason);
+                return (host, runId);
+            }
+            case "rolled-over":
+            {
+                var host = new AgentTestHost(gates: ViewEverything, agentOptions: For<CounterAgent>(o => o.Limits(l => l.NodesPerSegment = 1)));
+                var runId = await host.Agents.StartAsync<CounterAgent, CountState>(new CountState(1, 3));
+                await host.DrainAsync();
+                Assert.Equal(3, (await host.Agents.GetRunAsync(runId))!.Segments.Count);
+                return (host, runId);
+            }
+            case "rerun":
+            {
+                var host = new AgentTestHost(gates: ViewEverything);
+                host.Gate.HonorTheToken();
+                var runId = await host.Agents.StartAsync<RerunAgent, RerunState>(new RerunState(0));
+                var root = Assert.Single(await host.SlotsAsync(runId)).JobId;
+                await host.Harness.RunDueAsync();
+                await host.Operator.RerunAsync(root, "alice", "stuck");
+                await host.DrainAsync();
+                return (host, runId);
+            }
+            case "mid-commit":
+            {
+                var host = new AgentTestHost(gates: ViewEverything);
+                var runId = await host.Agents.StartAsync<CounterAgent, CountState>(new CountState(1, 3));
+                await host.RunAttemptWithoutOutcomeAsync("w1");
+                Assert.Equal(2, (await host.SlotsAsync(runId)).Count);
+                return (host, runId);
+            }
+            default:
+                throw new ArgumentOutOfRangeException(nameof(scenario), scenario, null);
+        }
+    }
+
+    private static async Task<AgentRunRead.Projected> ProjectedAsync(AgentMonitor monitor, Guid runId)
+        => Assert.IsType<AgentRunRead.Projected>(await monitor.ReadRunAsync(runId, CancellationToken.None));
+
+    private static string Json<T>(T value) => JsonSerializer.Serialize(value, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+
     [Fact]
     public async Task TheStatesOfANodesSlot_AreTheStateTheNodeReceived_AndTheStateItReturned()
     {
@@ -498,9 +717,11 @@ public sealed class AgentMonitorTests
             await DeniedAsync(() => monitor.GetDefinitionAsync("counter").AsTask(), nameof(AgentControlGates.AuthorizeViewRuns));
             await DeniedAsync(() => monitor.GetRunBudgetsAsync(runId).AsTask(), nameof(AgentControlGates.AuthorizeViewRuns));
             await DeniedAsync(() => monitor.ListSlotsAsync(runId).AsTask(), nameof(AgentControlGates.AuthorizeViewRuns));
+            await DeniedAsync(() => monitor.ReadRunAsync(runId, CancellationToken.None).AsTask(), nameof(AgentControlGates.AuthorizeViewRuns));
             await DeniedAsync(() => monitor.GetSlotStatesAsync(runId, slot).AsTask(), nameof(AgentControlGates.AuthorizeViewRunState));
             await DeniedAsync(() => monitor.GetDefinitionAsync("nobody").AsTask(), nameof(AgentControlGates.AuthorizeViewRuns));
             await DeniedAsync(() => monitor.ListSlotsAsync(Guid.NewGuid()).AsTask(), nameof(AgentControlGates.AuthorizeViewRuns));
+            await DeniedAsync(() => monitor.ReadRunAsync(Guid.NewGuid(), CancellationToken.None).AsTask(), nameof(AgentControlGates.AuthorizeViewRuns));
             await DeniedAsync(() => monitor.GetSlotStatesAsync(Guid.NewGuid(), Guid.NewGuid()).AsTask(), nameof(AgentControlGates.AuthorizeViewRunState));
         }
     }
@@ -542,11 +763,14 @@ public sealed class AgentMonitorTests
         });
         var runId = await host.Agents.StartAsync<CounterAgent, CountState>(new CountState(1, 2));
         await host.DrainAsync();
-        var slot = (await host.SlotsAsync(runId))[0].JobId;
+        var slots = await host.SlotsAsync(runId);
+        var slot = slots[0].JobId;
 
         await host.Monitor.GetDefinitionAsync("counter");
         await host.Monitor.GetRunBudgetsAsync(runId);
         await host.Monitor.ListSlotsAsync(runId);
+        var read = await ProjectedAsync(host.Monitor, runId);
+        await host.Monitor.ReadRunStateAsync(read, CancellationToken.None);
         await host.Monitor.GetSlotStatesAsync(runId, slot);
 
         Assert.Equal(
@@ -554,9 +778,36 @@ public sealed class AgentMonitorTests
                 new AgentOperatorRequest.ViewDefinition("counter"),
                 new AgentOperatorRequest.ViewBudgets(runId),
                 new AgentOperatorRequest.ViewSlots(runId),
+                new AgentOperatorRequest.ViewSlots(runId),
+                new AgentOperatorRequest.ViewSlotStates(runId, slots[^1].JobId),
                 new AgentOperatorRequest.ViewSlotStates(runId, slot),
             ],
             asked);
+    }
+
+    [Fact]
+    public async Task TheRunStateRead_AsksTheStateGateAboutTheSlotWhoseOutputSetTheState_NotTheLastBranchThatRan()
+    {
+        var asked = new List<AgentOperatorRequest>();
+        var host = new AgentTestHost(maxAttempts: 2, gates: gates =>
+        {
+            ViewEverything(gates);
+            gates.AuthorizeViewRunState = (request, _) =>
+            {
+                asked.Add(request);
+                return ValueTask.FromResult(true);
+            };
+        });
+        var runId = await host.Agents.StartAsync<SurveyAgent, SurveyState>(new SurveyState("", []));
+        await host.Harness.RunDueAsync();
+        var run = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal([("Plan", null), ("Search", "web"), ("Search", "docs")], run.History.Select(h => (h.Node, h.Branch)));
+        var read = await ProjectedAsync(host.Monitor, runId);
+
+        var state = await host.Monitor.ReadRunStateAsync(read, CancellationToken.None);
+
+        Assert.Equal([new AgentOperatorRequest.ViewSlotStates(runId, run.History[0].ExecutionId)], asked);
+        Assert.Equal(Json(run.State), Json(state));
     }
 
     [Fact]
@@ -568,8 +819,24 @@ public sealed class AgentMonitorTests
         var slot = (await host.SlotsAsync(runId))[0].JobId;
 
         Assert.Null(await host.Monitor.ListSlotsAsync(Guid.NewGuid()));
+        Assert.Null(await host.Monitor.ReadRunAsync(Guid.NewGuid(), CancellationToken.None));
         Assert.Null(await host.Monitor.GetRunBudgetsAsync(Guid.NewGuid()));
         Assert.Null(await host.Monitor.GetSlotStatesAsync(runId, Guid.NewGuid()));
         Assert.Null(await host.Monitor.GetSlotStatesAsync(Guid.NewGuid(), slot));
+    }
+
+    [Fact]
+    public async Task ARunRead_OfARunWhoseAgentThisHostDoesNotRegister_NamesTheAgentAndTheRunsAttributes_AndProjectsNothing()
+    {
+        var host = new AgentTestHost(gates: ViewRuns);
+        var tenant = ScopeAttributes.From([new("tenant", "acme")]);
+        var runId = await host.Agents.StartAsync<CounterAgent, CountState>(new CountState(1, 2), new AgentStartOptions { Attributes = tenant });
+        await host.DrainAsync();
+        var other = new ServiceCollection().UseAgents(agents => ViewRuns(agents.Controls)).BuildServiceProvider();
+
+        var read = await new BackWaveMonitor(host.Harness.Store).Agents(other).ReadRunAsync(runId, CancellationToken.None);
+
+        var unregistered = Assert.IsType<AgentRunRead.Unregistered>(read);
+        Assert.Equal((runId, "counter", "acme"), (unregistered.RunId, unregistered.Agent, unregistered.Attributes["tenant"]));
     }
 }

@@ -89,15 +89,25 @@ internal sealed class SabotageStore(InMemoryJobStore inner, Sabotage sabotage) :
     }
 
     public override async ValueTask<ReadOnlyMemory<byte>?> GetJobOutputAsync(Guid jobId, CancellationToken cancellationToken = default)
+        => await base.GetJobOutputAsync(jobId, cancellationToken) is { } stored ? await ReadAsync(jobId, stored, cancellationToken) : null;
+
+    public override async ValueTask<IReadOnlyDictionary<Guid, ReadOnlyMemory<byte>>> GetJobOutputsAsync(
+        IReadOnlyCollection<Guid> jobIds, CancellationToken cancellationToken = default)
     {
-        var stored = await base.GetJobOutputAsync(jobId, cancellationToken);
-        return stored is null ? null
-            : _overwritten.TryGetValue(jobId, out var overwritten) ? overwritten
+        var read = new Dictionary<Guid, ReadOnlyMemory<byte>>();
+        foreach (var (jobId, stored) in await base.GetJobOutputsAsync(jobIds, cancellationToken))
+        {
+            read[jobId] = await ReadAsync(jobId, stored, cancellationToken);
+        }
+        return read;
+    }
+
+    private async ValueTask<ReadOnlyMemory<byte>> ReadAsync(Guid jobId, ReadOnlyMemory<byte> stored, CancellationToken cancellationToken)
+        => _overwritten.TryGetValue(jobId, out var overwritten) ? overwritten
             : sabotage == Sabotage.StaleOutputRead && _firstReported.TryGetValue(jobId, out var first) ? first
             : sabotage == Sabotage.StaleBranchRead && HandlerRecord.Current is not null && _firstReported.TryGetValue(jobId, out var firstOfBranch)
               && await IsBranchAsync(jobId, cancellationToken) ? firstOfBranch
             : stored;
-    }
 
     public override async ValueTask<WorkflowEnqueueResult> EnqueueWorkflowAsync(
         WorkflowDefinition workflow, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)

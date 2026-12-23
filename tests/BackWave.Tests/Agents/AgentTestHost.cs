@@ -18,7 +18,9 @@ internal sealed class AgentTestHost
         TimeSpan? signalRetention = null, Action<GovernanceBuilder>? governance = null, Action<Type, AgentOptions>? agentOptions = null,
         int? maxReruns = null)
     {
+        BackWaveHarness? harness = null;
         var services = new ServiceCollection()
+            .AddSingleton<TimeProvider>(_ => harness!.Client.Clock)
             .AddSingleton<NodeLog>()
             .AddSingleton<SegmentProbe>()
             .AddSingleton<ManualClock>()
@@ -86,7 +88,7 @@ internal sealed class AgentTestHost
         });
         Services = services.BuildServiceProvider();
         Registry = new JobRegistry(Services.GetServices<JobRegistration>());
-        Harness = new BackWaveHarness(Registry, Services, new BackWaveHarnessOptions
+        Harness = harness = new BackWaveHarness(Registry, Services, new BackWaveHarnessOptions
         {
             RetryPolicy = new Core.RetryPolicy { MaxAttempts = maxAttempts },
             Bounds = bounds,

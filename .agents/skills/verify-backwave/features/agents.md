@@ -1,10 +1,10 @@
 # Agents
 
-The sample runs two BackWave Agents on the `agents` queue: `research` and `order-follow-up`. An operator starts a run, reads it, answers what it waits for, and applies and ends controls through the `/agents` HTTP endpoints. The run read shows the status, the wait, the history, the pending nodes, and the latest state. The slot read shows each step of one segment of the run: a node, a governed effect, or a pass-through, with its status and what it decided. Other reads show the state a slot received and committed, the budgets a run draws on, and an agent's definition. On the dashboard, each run segment is a workflow named after the agent, and each slot is an `agent-slot` job on the `agents` queue.
+The sample runs four BackWave Agents on the `agents` queue: `research`, `brief`, `order-follow-up`, and the graph agent `support-intake`. An operator starts a run, reads it, answers what it waits for, and applies and ends controls through the `/agents` HTTP endpoints. The run read shows the status, the wait, the history, the pending nodes, and the latest state. The slot read shows each step of one segment of the run: a node, a governed effect, or a pass-through, with its status and what it decided. Other reads show the state a slot received and committed, the budgets a run draws on, and an agent's definition. On the dashboard, the agent run page shows one run: its graph, its step list with one lane per fan-out branch, an inspector for one step, its state, and the controls that hold it, with forms to act on it. Each run segment is also a workflow named after the agent, and each slot is an `agent-slot` job on the `agents` queue.
 
 ## Sub-features
 
-- `agents-start` starts a `research` or an `order-follow-up` run, and refuses a start that a control blocks.
+- `agents-start` starts a `research`, a `brief`, or an `order-follow-up` run, and refuses a start that a control blocks.
 - `agents-run` reads a run: its status, wait, history, pending nodes, state, totals, segments, start and end times, and principal.
 - `agents-slots` lists the slots of one segment of a run, with each slot's kind, node or effect, status, attempts, and decision, one page at a time.
 - `agents-slot-states` reads the state a slot received and the state it committed.
@@ -14,10 +14,11 @@ The sample runs two BackWave Agents on the `agents` queue: `research` and `order
 - `agents-controls` applies a control to a run, a tenant, or one execution, lists the active controls, explains what holds a run, and ends a control.
 - `agents-rerun` reruns every in-flight node of a run, or one node execution.
 - `agents-audit` reads the governance audit trail, oldest first.
+- `agents-run-page` shows one run on the dashboard: the header, the hold callout, the graph, the step list with fan-out lanes, the inspector, the State and Controls tabs, and the action forms. It answers 404 when the host leaves the Agents dashboard options unset.
 
 ## How to get to it (user POV)
 
-- `POST /agents/research?objective=&tenant=&principal=` and `POST /agents/order-follow-up?orderId=&amount=&tenant=&principal=` start a run.
+- `POST /agents/research?objective=&tenant=&principal=`, `POST /agents/brief?subject=&tenant=&principal=`, and `POST /agents/order-follow-up?orderId=&amount=&tenant=&principal=` start a run.
 - `GET /agents/runs/{runId}` reads a run. `GET /agents/runs/{runId}/explain` explains what the active controls decide for it.
 - `GET /agents/runs/{runId}/slots?segment=&after=&limit=` lists the slots of a segment. `GET /agents/runs/{runId}/slots/{executionId}/states` reads one slot's states.
 - `GET /agents/runs/{runId}/budgets` reads a run's budgets. `GET /agents/definitions/{agent}` reads a definition.
@@ -26,13 +27,14 @@ The sample runs two BackWave Agents on the `agents` queue: `research` and `order
 - `POST /agents/runs/{runId}/rerun` and `POST /agents/executions/{executionId}/rerun` rerun nodes.
 - `GET /agents/audit?runId=&after=&limit=` reads the audit trail.
 - Swagger at `/swagger` lists every route under the `Agents` tag.
+- On the dashboard, open `/backwave/agents/runs/<runId>` by URL. The sidebar has no Agents entry until the runs list ships. The page takes `?tab=execution|state|controls`, `?sel=<executionId>` (the step the inspector shows), `?node=node:<node>` or `?node=gate:<effect>` (the graph node whose visits the step list shows), and `?itab=diff|in|out|attempts` (the inspector tab).
 - On the dashboard, choose `Workflows` in the sidebar: each run segment is a row named after the agent, with the run id as the workflow id. The Jobs list with the `agents` queue shows the `agent-slot` jobs.
 
 ## Driving it with bwv
 
 Preconditions:
 
-- `bwv launch` (SQLite), `bwv launch --store inmemory`, or `bwv launch --store postgres` printed `READY`, and `bwv doctor` passes.
+- `bwv launch` (SQLite), `--store inmemory`, `--store postgres`, or `--store oracle` printed `READY`, and `bwv doctor` passes.
 - No earlier recipe in this run used the names `agents-*`.
 
 - **Start a refund that needs an approval.** Start `order-follow-up` with a refund over 50.00. Run `bwv api POST '/agents/order-follow-up?orderId=ORD-480&amount=480' agents-start`. The response has `runId` and `"run": "/agents/runs/<runId>"`.
@@ -46,12 +48,38 @@ Preconditions:
 - **Run the graph agent.** Run `bwv api POST '/agents/support-intake?text=the%20checkout%20page%20is%20down' agents-graph-start`, read the run until `"status": "Completed"`, then `bwv api GET /agents/runs/<runId> agents-graph-run`. `history` names the positions `classify-ticket`, `page-on-call`, `close-ticket` in order. With `text=free%20money` the run ends `Failed` with `failureReason` `ticket T-1001 is spam` and `history` `classify-ticket` only.
 - **Proof of the errors.** `GET /agents/runs/<runId>/slots?limit=0` and `?after=<an id that is no slot of the segment>` answer 400. A run id or an agent name that does not exist answers 404. Run `bwv api GET /monitor/workflows agents-workflows`. It lists one workflow with the run id as `workflowId`, `name` `order-follow-up`, and `memberCount` equal to the number of slots.
 
+### Agent run page (`agents-run-page`)
+
+Preconditions:
+
+- A new `bwv launch` (SQLite), or `--store postgres` for the plan's Postgres lane, printed `READY`, and `bwv doctor` passes.
+- `BackWave__AgentsDashboard` is unset, so the sample opens every Agents dashboard permission.
+
+- **Start three runs.** Run `bwv api POST /agents/research agents-p4-research`, `bwv api POST '/agents/order-follow-up?amount=480' agents-p4-refund`, and `bwv api POST /agents/brief agents-p4-brief`. Read each run until it reaches its status, as in the recipe above. `research` reads `Waiting` with `wait.reason` `Signal`, `order-follow-up` reads `Waiting` with `wait.reason` `Approval`, and `brief` reads `Completed` within a few seconds.
+- **See the fan-out lanes.** Run `curl -s -o /dev/null -w '%{http_code}' "$(bwv url /backwave/agents/runs/<brief runId>)"`. It prints `200`. Run `bwv browser open /backwave/agents/runs/<brief runId>`, then `bwv shot agents-p4-brief`. The graph shows `Plan`, `Search`, `Evaluate`, and `Publish`. The step list shows two fan-outs of 3 lanes, `eu-oj`, `news`, and `arxiv`. The `arxiv` lane of the first fan-out shows 2 attempts. `bwv api GET /agents/runs/<brief runId>/slots agents-p4-brief-slots` gives its `executionId`: the `Search` slot with `branch` `arxiv` and `attempts` `2`.
+- **Inspect the retried step.** Run `bwv browser open '/backwave/agents/runs/<brief runId>?sel=<arxiv executionId>&itab=attempts'`, then `bwv shot agents-p4-attempts`. Attempt 1 failed with `arxiv did not answer in time`, and attempt 2 succeeded. `?node=node:Search` (a gate is `gate:<effect>`) keeps every step in the list and dims each step that is not one of the 6 `Search` visits: `Plan`, both `Evaluate` steps, and `Publish`. A `?node=` that names no graph node is dropped, and no step is dimmed. `?tab=state` shows the run's state with 6 `findings`, because the sample allows sensitive data.
+- **Quarantine tenant acme from the page.** Open `/backwave/agents/runs/<order-follow-up runId>`. List the forms with `bwv browser eval "() => [...document.querySelectorAll('form')].map(f => f.getAttribute('action'))"`. One action is `/backwave/agents/runs/<runId>/quarantine`. The form also has a hidden `controlId`. Click `Quarantine` in the header to open its dialog. In the `Scope` combobox, choose `AgentControlScope.Attribute("tenant", "acme")`. Type a reason in `Reason (recorded in the audit)`: the field is required. Click the dialog's `Quarantine` button. Take `bwv shot agents-p4-quarantined` after the click. The click lands with a 303 on the run page with `?notice=applied`.
+- **Check the hold callout.** Run `bwv api GET /agents/runs/<order-follow-up runId>/explain agents-p4-explain`. It has `mode` `Quarantine` and one entry in `matches`. `matches[0].controlId` is the `controlId` that the form carried. The header's wait line names the first 8 hex digits of that id, in `quarantined by <8 hex digits>`. The hold callout reads `Quarantine on tenant=acme by sample-operator, <age>: “<reason>”`, where the age reads `just now` at first and then, for example, `2m ago`. Its link to the Controls tab has the DOM text `control <8 hex digits> →`, and CSS shows it in capitals as `CONTROL <8 HEX DIGITS> →`, so compare the link text without case. `GET /agents/runs/<runId>` reads `Waiting` with `wait.reason` `Quarantined`. The research run reads the same, because it also has `tenant=acme`.
+- **Release from the callout.** Take a new `snapshot`, then click `Release quarantine` in the hold callout. The click opens a dialog with the heading `Release quarantine`. Its form action is `/backwave/agents/runs/<runId>/controls/<controlId>/release`. Take a new `snapshot`, then click the dialog's own `Release quarantine` button. Take `bwv shot agents-p4-released`. Pass: the click lands with a 303 on the run page with `?notice=released`, the callout is gone, `bwv api GET /agents/runs/<runId>/explain agents-p4-explain-after` has `mode` `Proceed` and `"matches": []`, `bwv api GET /agents/controls agents-p4-controls` does not list the control, and `GET /agents/runs/<runId>` reads the run's next live status: `Waiting` with `wait.reason` `Approval` for `order-follow-up`, and `Waiting` with `wait.reason` `Signal` for `research`. Neither run reads `Running`.
+- **Approve from the callout.** Open `/backwave/agents/runs/<order-follow-up runId>` while the run waits for its approval. Take a new `snapshot`, then click `Approve…` in the approval callout. The click opens a dialog with the heading `Approve payments.refund`. Take a new `snapshot`, then click the dialog's own `Approve` button. Take `bwv shot agents-p4-approved`. Pass: the click lands with a 303 on the run page with `?notice=approved`, and `GET /agents/runs/<runId>` reads `Completed` within a few seconds, with `history` ending at `Record`.
+- **Hold a run on its budget.** Run `bwv api POST '/agents/order-follow-up?orderId=ORD-600&amount=600' agents-p4-budget`. Read the run until it reads `Waiting` with `wait.reason` `Approval`, then approve it as `bob` with its `wait.approval.actionHash`, as in **Approve, then read the slots again**. Read the run until `wait.reason` is `BudgetExhausted`: the refund needs up to 60,000 usd-cents, and the run's budget is 50,000. Open `/backwave/agents/runs/<runId>`, then take `bwv shot agents-p4-budget`. Pass: the header badge reads `Budget exhausted`, the red callout reads `Budget exhausted: the run's usd-cents budget has 50,000 left; payments.refund needs up to 60,000`, and the `THIS RUN` meter shows `0 / 50,000` in red with the foot `usd-cents · Hard · 0% used · payments.refund needs up to 60,000`. The callout and the meter name the same budget and the same amounts.
+- **See the 303.** `app.log` has no request lines, so it does not show the redirect. After a form click, run `bwv browser eval "() => performance.getEntriesByType('navigation')[0].redirectCount"`. It prints `1`. The page URL ends with the `?notice=` code of the action, for example `?notice=approved`.
+- **Options unset.** Run `bwv cleanup`, then `BackWave__AgentsDashboard=false bwv launch`. Start a `brief` run and read it until it reads `Completed`. Pass: `curl -s -o /dev/null -w '%{http_code}' "$(bwv url /backwave/agents/runs/<runId>)"` prints `404`, where the same request printed `200` with the options set. `curl -s "$(bwv url /backwave/workflows/<runId>)"` answers `200` and has no `segment of agent run` link. The sidebar has no Agents entry in either launch.
+
 ## Gotchas
 
-- The sample turns Agents on for In-Memory, Postgres, and SQLite (the default store). On any other store every `/agents` route answers 409 with the reason, and `app.log` has the line `Agents are off on the <store> store: ...`.
+- Agents run on every `bwv` store: SQLite (the default), In-Memory, Postgres, and Oracle. The sample keeps them off on SQL Server, which `bwv` does not launch. There every `/agents` route answers 409 with the reason, and `app.log` has the line `Agents are off on the SqlServer store: ...`.
 - A run reaches each status a moment after the call returns. Read the run until it reaches the status you need. Do not use a fixed `sleep`.
 - The approval wait shows two committed `AwaitApproval` slots before the queued one. The slot after the first asks again at once, and the next slot waits for the deadline. Find the waiting slot by `wait.executionId`, not by its position.
 - `carol` starts each run by default, so `approver=carol` answers `Ineligible`. Approve as `bob`.
 - A budget scope names its key and value. A run's own budget has the reserved key `$run` and the run id, a definition budget has `$definition` and the agent name, the global budget has `$all` and `*`, and a tenant budget has `tenant` and the tenant.
 - `bwv api` writes its log line to stderr. Pipe only its stdout to `jq`.
 - Every Agents operator gate denies by default. The sample opens each gate its `/agents` endpoints use. A closed gate answers 403.
+- After a Release, a run that waited goes back to its wait at once: it reads `Waiting` with its earlier `wait.reason`, never `Running`. Only a run that was between nodes reads `Running`.
+- `BackWave__AgentsDashboard=false` reaches the app because `bwv launch` passes its environment to the app. Set it on the `launch` command, not on a later `bwv` command.
+- The `brief` run fails its `arxiv` search once and retries it, so it reads `Running` for a few seconds before `Completed`. Read it until it completes.
+- The run page refreshes live about every 4 to 5 s and replaces its elements. A click on a uid from an older snapshot can fail with `STALE_REF` or with "no longer exists". Take a new `snapshot` and click again. The refresh waits while a dialog is open.
+- `bwv shot` captures only the viewport. For a full page, run `bwv browser screenshot <absolute path> --full-page`.
+- The theme starts from the browser's colour preference. To change it, click `button "Toggle dark mode"`. The page keeps the choice for later navigations.
+- The headless Chrome of `bwv browser` reports a dark colour preference, so every page opens dark. Before you shoot the light theme, run `bwv browser eval "() => { localStorage.setItem('bw-theme', 'light'); location.reload(); return 1; }"`. Set `'dark'` the same way to go back.
+- The step list shows a held note (`held <age> by Quarantine ...`) only after the run tries its next node. A run that waits for a signal tries no node until the signal comes. After you quarantine a `research` run, send it its signal with `bwv api POST '/agents/runs/<runId>/scope?approved=true&by=alice' agents-p4-signal` to see the note. The run then reads `Waiting` with `wait.reason` `Quarantined`, and the wait line reads `quarantined by <8 hex digits> before its next node`.

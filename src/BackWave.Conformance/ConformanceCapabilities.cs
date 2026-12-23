@@ -183,4 +183,14 @@ public enum ConformanceCapabilities
     /// that does not implement the interface leaves it undeclared, and the clauses are skipped.
     /// </summary>
     JobHistoryBatch = 1 << 19,
+
+    /// <summary>
+    /// The store implements <see cref="IJobOutputBatchStore"/>. Declaring it proves the batch holds, for each job,
+    /// exactly what <see cref="IJobStore.GetJobOutputAsync"/> returns for it: the same bytes for a job with output,
+    /// an empty blob included, and no key for a job without output, one that did not succeed, an unknown one, or a
+    /// purged one; that each key appears once even when an id repeats; and that a batch of more than
+    /// <see cref="StoreBounds.MaxMonitorPageSize"/> ids is rejected. A store that does not implement the interface
+    /// leaves it undeclared, and the clauses are skipped.
+    /// </summary>
+    JobOutputBatch = 1 << 20,
 }

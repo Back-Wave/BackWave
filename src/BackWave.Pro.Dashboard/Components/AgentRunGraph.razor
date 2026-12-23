@@ -1,0 +1,105 @@
+@namespace BackWave.Pro.Dashboard
+<div class="bw-card ag-vc__graph">
+    <div class="bw-card__header">
+        <span class="bw-card__title">Graph</span>
+        <span class="bw-card__aside">
+            @if (Page.Query.Node is { } filter)
+            {
+                @($"showing visits of {filter.Label} · ")<a class="ag-link-sm" href="@Page.Href(Page.Query with { Node = null, Sel = Execution.Inspector?.Slot.ExecutionId })">show all</a>
+            }
+            else
+            {
+                @("click a node to filter its visits below")
+            }
+        </span>
+    </div>
+    <div class="ag-g-wrap">
+        <div class="ag-g-canvas" data-w="@Px(Graph.Width)" data-h="@Px(Graph.Height)" style="width:@(Px(Graph.Width))px;height:@(Px(Graph.Height))px">
+            @Edges()
+            @foreach (var placed in Graph.Nodes)
+            {
+                var node = placed.Node;
+                var selected = Execution.SelectedKey == node.Key;
+                switch (node.Key)
+                {
+                    case GraphKey.Start or GraphKey.End:
+                        <div class="ag-g-term" style="left:@(Px(placed.X))px;top:@(Px(placed.Y))px"></div>
+                        <div class="ag-g-term__label" style="left:@(Px(placed.CenterX - AgentGraph.TerminalLabelWidth / 2))px;top:@(Px(AgentGraph.TerminalLabelTop(placed)))px;width:@(Px(AgentGraph.TerminalLabelWidth))px">@node.Key.Label</div>
+                        break;
+                    case GraphKey.Gate gate:
+                        <a class="ag-g-gate ag-g-gate--@AgentRunMarkup.GateClass(node.State) @(node.Current ? "ag-is-current" : "") @(selected ? "ag-is-sel" : "")" href="@Href(node.Key)" style="left:@(Px(placed.X))px;top:@(Px(placed.Y))px" title="governed step: @gate.Effect" aria-label="governed step @gate.Effect"><span>@AgentRunMarkup.Gate</span></a>
+                        <div class="ag-g-gate__label" style="left:@(Px(placed.CenterX - AgentGraph.GateCaptionHalfWidth))px;top:@(Px(placed.Y + placed.Height + AgentGraph.GateCaptionGap))px;width:@(Px(2 * AgentGraph.GateCaptionHalfWidth))px">@gate.Effect<br /><span>@(node.Caption ?? "not reached")</span></div>
+                        break;
+                    default:
+                        <a title="@node.Key.Label" class="ag-g-node ag-g-node--@AgentRunMarkup.Tone(node.State) @(node.Current ? "ag-is-current" : "") @(node.Hold is not null ? "ag-is-held" : "") @(selected ? "ag-is-sel" : "") @(Page.Query.Node == node.Key ? "ag-is-filter" : "")" href="@Href(node.Key)" style="left:@(Px(placed.X))px;top:@(Px(placed.Y))px;width:@(Px(placed.Width))px;height:@(Px(placed.Height))px">
+                            <span class="ag-g-node__icon">@AgentRunMarkup.Icon(node.State)</span>
+                            <span class="ag-g-node__text"><b>@node.Key.Label</b><small>@Meta(node)</small></span>
+                            @if (node.Visits > 1)
+                            {
+                                <span class="ag-g-node__count">×@node.Visits</span>
+                            }
+                            @if (node.Failures > 0)
+                            {
+                                <span class="ag-g-node__fail" title="@node.Failures failed">@(node.Failures)✕</span>
+                            }
+                            @if (node.Hold is { } badge)
+                            {
+                                <span class="ag-g-node__hold">@(badge == HoldBadge.Quarantined ? AgentRunMarkup.Snow : AgentRunMarkup.Pause) @(badge == HoldBadge.Quarantined ? "quarantined" : "paused")</span>
+                            }
+                        </a>
+                        break;
+                }
+            }
+        </div>
+    </div>
+    @if (Execution.Model.NotVisited is { Count: > 0 } notVisited)
+    {
+        <p class="ag-g-hidden annotation">not visited:@for (var i = 0; i < notVisited.Count; i++)
+        {
+            @(" ")<span>@notVisited[i]@(i < notVisited.Count - 1 ? "," : "")</span>
+        }</p>
+    }
+</div>
+
+@code {
+    /// <summary>The run page model. Not consumer API.</summary>
+    [Parameter, EditorRequired] public object Model { get; set; } = null!;
+
+    private AgentRunPageModel.Shown Page => (AgentRunPageModel.Shown)Model;
+
+    private ExecutionView Execution => Page.Execution!;
+
+    private AgentGraphLayout Graph => Execution.Graph;
+
+    // The edges are one SVG string: Razor reads an SVG <text> element as its own text tag, so the markup is built here,
+    // with every label encoded.
+    private MarkupString Edges()
+    {
+        var (w, h) = (Px(Graph.Width), Px(Graph.Height));
+        var svg = new System.Text.StringBuilder()
+            .Append($"<svg class=\"ag-g-edges\" width=\"{w}\" height=\"{h}\" aria-hidden=\"true\"><defs>")
+            .Append("<marker id=\"ag-arr-n\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0 0 L10 5 L0 10 z\" class=\"ag-arrow\"/></marker>")
+            .Append("<marker id=\"ag-arr-pending\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0 0 L10 5 L0 10 z\" class=\"ag-arrow ag-arrow--pending\"/></marker>")
+            .Append("</defs>");
+        foreach (var edge in Graph.Edges)
+        {
+            var pending = edge.Edge.Kind == GraphEdgeKind.Pending;
+            svg.Append($"<path class=\"ag-edge {AgentRunMarkup.EdgeClass(edge)}\" d=\"{System.Net.WebUtility.HtmlEncode(edge.Path)}\" marker-end=\"url(#{(pending ? "ag-arr-pending" : "ag-arr-n")})\"/>");
+            if (edge.Edge.Label.Length > 0)
+            {
+                svg.Append($"<text class=\"ag-edge-label{(pending ? " ag-edge-label--pending" : "")}\" x=\"{Px(edge.LabelX)}\" y=\"{Px(edge.LabelY)}\" text-anchor=\"middle\">{System.Net.WebUtility.HtmlEncode(edge.Edge.Label)}</text>");
+            }
+        }
+        return new(svg.Append("</svg>").ToString());
+    }
+
+    private static string Px(double value) => Math.Round(value, 1).ToString(CultureInfo.InvariantCulture);
+
+    private string Href(GraphKey key) => Page.Href(Page.Query.Node == key
+        ? Page.Query with { Node = null, Sel = Execution.Inspector?.Slot.ExecutionId }
+        : Page.Query with { Node = key, Sel = null, ITab = null, Segment = null });
+
+    private string Meta(GraphNode node) => node.Caption ?? (node.State == GraphNodeState.Unvisited
+        ? Execution.Model.HistoryPurged ? "in purged segment" : "not visited"
+        : $"{node.Visits} visit{(node.Visits == 1 ? "" : "s")}");
+}

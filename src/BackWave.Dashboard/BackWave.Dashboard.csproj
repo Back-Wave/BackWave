@@ -23,6 +23,7 @@
   <ItemGroup>
     <!-- The design system is inlined into <head> at render time: zero static assets to host. -->
     <EmbeddedResource Include="Assets\design-system.css" />
+    <EmbeddedResource Include="Assets\agent-runs.css" />
   </ItemGroup>
 
   <!-- Deliberately NOT marked IsAotCompatible. The package's own code is trim/AOT-clean, but its

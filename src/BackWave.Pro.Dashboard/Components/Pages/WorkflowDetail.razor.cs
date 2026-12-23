@@ -25,6 +25,9 @@ public partial class WorkflowDetail
     /// <summary>The actions the viewer is permitted to take (gates the Cancel Workflow control).</summary>
     [Parameter, EditorRequired] public DashboardActions Actions { get; set; } = DashboardActions.None;
 
+    /// <summary>The agent run this Workflow is a segment of, when the viewer may view that run; null otherwise.</summary>
+    [Parameter] public Guid? AgentRunId { get; set; }
+
     /// <summary>Why the viewer may not cancel this Workflow, or null: an Agents run ends only by a Cancel control.</summary>
     [Parameter] public string? CancelRefusal { get; set; }
 

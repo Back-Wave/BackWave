@@ -52,6 +52,11 @@ internal static class AgentEndpoints
                 new ResearchState(objective, Round: 0, Findings: [], WideScope: false, Note: null), StartOptions(tenant, principal))))
             .WithSummary("Start the research agent. Round 2 needs a wider scope, so the run waits for POST /agents/runs/{runId}/scope.");
 
+        agents.MapPost("/brief", async (IAgentClient client, string subject = "EU AI Act GPAI obligations", string tenant = "acme", string principal = "carol") =>
+            Started(await client.StartAsync<BriefAgent, BriefState>(
+                new BriefState(subject, Round: 0, Source: null, Findings: [], Brief: null), StartOptions(tenant, principal) with { Subject = subject })))
+            .WithSummary("Start the brief agent. It searches three sources in parallel per round, and the arxiv search retries once in round 1.");
+
         agents.MapPost("/order-follow-up", async (IAgentClient client, string orderId = "ORD-1001", decimal amount = 120m, string tenant = "acme", string principal = "carol") =>
             Started(await client.StartAsync<OrderFollowUpAgent, FollowUpState>(
                 new FollowUpState(orderId, amount, Outcome: null), StartOptions(tenant, principal))))

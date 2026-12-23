@@ -9,8 +9,8 @@ namespace BackWave.Agents.Simulation.Harness;
 /// It declares every member, default ones too, so no call can skip a wrapper through an interface default.
 /// </summary>
 internal abstract class ForwardingStore<TInner>(TInner inner)
-    : IJobStore, IStateBlobStore, IRunIndexStore, ISignalInboxStore, IAgentControlStore, IGovernanceAuditStore, IBudgetStore, IRunContinuationStore, IJobHistoryBatchStore
-    where TInner : class, IJobStore, IStateBlobStore, IRunIndexStore, ISignalInboxStore, IAgentControlStore, IGovernanceAuditStore, IBudgetStore, IRunContinuationStore, IJobHistoryBatchStore
+    : IJobStore, IStateBlobStore, IRunIndexStore, ISignalInboxStore, IAgentControlStore, IGovernanceAuditStore, IBudgetStore, IRunContinuationStore, IJobHistoryBatchStore, IJobOutputBatchStore
+    where TInner : class, IJobStore, IStateBlobStore, IRunIndexStore, ISignalInboxStore, IAgentControlStore, IGovernanceAuditStore, IBudgetStore, IRunContinuationStore, IJobHistoryBatchStore, IJobOutputBatchStore
 {
     protected TInner Inner { get; } = inner;
 
@@ -89,6 +89,9 @@ internal abstract class ForwardingStore<TInner>(TInner inner)
 
     public virtual ValueTask<ReadOnlyMemory<byte>?> GetJobOutputAsync(Guid jobId, CancellationToken cancellationToken = default)
         => Call(nameof(GetJobOutputAsync), [jobId], () => Inner.GetJobOutputAsync(jobId, cancellationToken));
+
+    public virtual ValueTask<IReadOnlyDictionary<Guid, ReadOnlyMemory<byte>>> GetJobOutputsAsync(IReadOnlyCollection<Guid> jobIds, CancellationToken cancellationToken = default)
+        => Call(nameof(GetJobOutputsAsync), [jobIds], () => Inner.GetJobOutputsAsync(jobIds, cancellationToken));
 
     public virtual ValueTask<IReadOnlyList<JobTransition>> GetJobHistoryAsync(Guid jobId, CancellationToken cancellationToken = default)
         => Call(nameof(GetJobHistoryAsync), [jobId], () => Inner.GetJobHistoryAsync(jobId, cancellationToken));

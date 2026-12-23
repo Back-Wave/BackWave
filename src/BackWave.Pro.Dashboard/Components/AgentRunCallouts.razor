@@ -1,0 +1,198 @@
+@namespace BackWave.Pro.Dashboard
+@using BackWave.Pro.Agents
+@using static BackWave.Pro.Dashboard.AgentRunText
+@if (Callouts.Hold is { } hold)
+{
+    var quarantine = hold.Reason == AgentWaitReason.Quarantined;
+    <div class="ag-callout ag-callout--@(quarantine ? "red" : "amber")">
+        <div class="ag-callout__icon">@(quarantine ? AgentRunMarkup.Snow : AgentRunMarkup.Pause)</div>
+        <div class="ag-callout__body">
+            <p class="ag-callout__title">@(quarantine ? "Held by a quarantine. It froze the run before its next node." : "Paused by a disable. It paused the run before its next node.")</p>
+            @if (hold.Match is { } match)
+            {
+                <p>
+                    <b>@match.Verb</b> on <code>@AgentRunWords.Scope(match.Scope)</code> by <b class="ag-nobr">@match.Actor</b>@(hold.Control is { } control ? $", {Ago(control.CreatedAt, Page.Now)}" : ""): “@match.Reason”
+                </p>
+            }
+            else if (hold.Decision is null)
+            {
+                <p><code>@hold.ExplainGate</code> denies you the explain read, so the page cannot name the control that holds this run.</p>
+            }
+            else
+            {
+                <p>No active control holds this run now. It goes on at its next node start.</p>
+            }
+            <p class="ag-muted">
+                @switch (Page.Run.Wait)
+                {
+                    case { WaitKey: { } signal, Approval: null, ExecutionId: { } execution }:
+                        @("Underneath, the run still waits for signal ")<code>@signal</code>@(" (execution ")<code class="ag-code--end">@Short(execution)</code>@(").")
+                        break;
+                    case { WaitKey: { } signal, Approval: null }:
+                        @("Underneath, the run still waits for signal ")<code class="ag-code--end">@signal</code>@(".")
+                        break;
+                    case { Approval: { } pending }:
+                        @("Underneath, the run still waits for the approval of ")<code class="ag-code--end">@pending.Effect</code>@(".")
+                        break;
+                    case { ChildRunId: { } waited }:
+                        @("Underneath, the run still waits for child run ")<code class="ag-code--end">@Short(waited)</code>@(".")
+                        break;
+                    default:
+                        @("Underneath, the run waits for its next node.")
+                        break;
+                }
+            </p>
+            @if (hold.Decision is { } decision)
+            {
+                <details class="ag-explain">
+                    <summary>ExplainAsync: mode @decision.Mode, @decision.Reasons.Count @(decision.Reasons.Count == 1 ? "reason" : "reasons")</summary>
+                    @foreach (var reason in decision.Reasons)
+                    {
+                        <code class="ag-block">@reason</code>
+                    }
+                </details>
+            }
+        </div>
+        <div class="ag-callout__actions">
+            @if (hold.Button is { } button)
+            {
+                <AgentActionButton Model="Page" Button="button" />
+            }
+            @if (hold.Match is { } shown)
+            {
+                <a class="ag-link-sm" href="@Page.Href(AgentRunQuery.Default with { Tab = AgentRunTab.Controls })">control @Short(shown.ControlId) →</a>
+            }
+        </div>
+    </div>
+}
+@if (Callouts.Approval is { } approval)
+{
+    <div class="ag-callout ag-callout--amber">
+        <div class="ag-callout__icon">@AgentRunMarkup.Hand</div>
+        <div class="ag-callout__body">
+            <p class="ag-callout__title">Waiting for a person to approve <code>@approval.Approval.Effect</code></p>
+            <p>@Waiting(approval) Action hash <code class="ag-code--end" title="@approval.Approval.ActionHash" aria-hidden="true">@ShortHash(approval.Approval.ActionHash)</code><span class="ag-sr">@approval.Approval.ActionHash</span>.</p>
+            @if (approval.Approval.RequiredCapabilities.Count > 0)
+            {
+                <p>It needs <code class="ag-code--end">@string.Join(", ", approval.Approval.RequiredCapabilities)</code>.</p>
+            }
+        </div>
+        <div class="ag-callout__actions">
+            <AgentActionButton Model="Page" Button="approval.Approve" />
+            <AgentActionButton Model="Page" Button="approval.Reject" />
+        </div>
+    </div>
+}
+@if (Callouts.Child is { } child)
+{
+    <div class="ag-callout ag-callout--wave">
+        <div class="ag-callout__icon">@AgentRunMarkup.Child</div>
+        <div class="ag-callout__body">
+            <p class="ag-callout__title">Waiting for child run <code>@Short(child)</code></p>
+            <p class="ag-muted">The run goes on when the child ends. A control on the waiting execution also reaches the child and every run below it, except a drain.</p>
+        </div>
+        <div class="ag-callout__actions"><a class="bw-btn bw-btn--sm" href="@AgentRunQuery.RunPath(Page.BasePath, child)">Open child run</a></div>
+    </div>
+}
+@if (Callouts.Failed is { } failed)
+{
+    <div class="ag-callout ag-callout--red">
+        <div class="ag-callout__icon">@AgentRunMarkup.Cross</div>
+        <div class="ag-callout__body">
+            <p class="ag-callout__title">Failed: @(Page.Run.FailureReason ?? "the run failed")</p>
+            @switch (failed.Slot)
+            {
+                case { Status: AgentSlotStatus.Failed } dead:
+                    <p class="ag-muted">
+                        @switch (dead)
+                        {
+                            case { Kind: AgentSlotKind.Node, Node: { } node }:
+                                @("The slot of ")<b>@node</b>
+                                break;
+                            case { Kind: AgentSlotKind.Governed }:
+                                @("The governed step of effect ")<b>@(dead.Effect ?? "effect")</b>
+                                break;
+                            default:
+                                @("A system slot")
+                                break;
+                        }
+                        @($" failed after {dead.Attempts} {(dead.Attempts == 1 ? "attempt" : "attempts")}. No node committed a decision after it.")
+                        @if (failed.Rerun is not null)
+                        {
+                            @($" A rerun runs {dead.Node} again from its checkpoint with a fresh attempt budget.")
+                        }
+                    </p>
+                    break;
+                case { Decision: AgentSlotDecision.End } limited:
+                    <p class="ag-muted">
+                        @if (limited.Node is { } next)
+                        {
+                            @("A limit ended the run before ")<b>@next</b>@(" ran.")
+                        }
+                        else
+                        {
+                            @("A limit ended the run before its next step.")
+                        }
+                    </p>
+                    break;
+                case { Decision: AgentSlotDecision.Refuse refusal }:
+                    <p class="ag-muted"><b>@refusal.Node</b> did not run: the agent on the host that took this step has no node by that name.</p>
+                    break;
+                case { } decided:
+                    <p class="ag-muted"><b>@(decided.Node ?? decided.Effect)</b> decided to fail the run.</p>
+                    break;
+            }
+        </div>
+        @if (failed.Rerun is { } rerun)
+        {
+            <div class="ag-callout__actions"><AgentActionButton Model="Page" Button="rerun" /></div>
+        }
+    </div>
+}
+@if (Callouts.Budget is { } budget)
+{
+    <div class="ag-callout ag-callout--red">
+        <div class="ag-callout__icon">@AgentRunMarkup.Clock</div>
+        <div class="ag-callout__body">
+            <p class="ag-callout__title">@budget.Title</p>
+            <p class="ag-muted">Raising the budget resumes the run and tries the effect again. A cancel ends it.</p>
+            @if (budget.NoRaise is { } why)
+            {
+                <p class="ag-muted">@why</p>
+            }
+        </div>
+        @if (budget.Raise is { } raise)
+        {
+            <div class="ag-callout__actions"><AgentActionButton Model="Page" Button="raise" /></div>
+        }
+    </div>
+}
+@if (Callouts.DelayUntil is { } until)
+{
+    <div class="ag-callout ag-callout--quiet">
+        <div class="ag-callout__icon">@AgentRunMarkup.Clock</div>
+        <div class="ag-callout__body">
+            <p class="ag-callout__title">Waiting on a delay until @Clock(until)@(until > Page.Now ? $" (in {Remaining(until - Page.Now)})" : ""). No worker holds it.</p>
+        </div>
+    </div>
+}
+
+@code {
+    /// <summary>The run page model. Not consumer API.</summary>
+    [Parameter, EditorRequired] public object Model { get; set; } = null!;
+
+    private AgentRunPageModel.Shown Page => (AgentRunPageModel.Shown)Model;
+
+    private RunCallouts Callouts => Page.Callouts;
+
+    private string Waiting(ApprovalCallout approval)
+    {
+        var text = approval.Since is { } since ? $"Waiting {Elapsed(Page.Now - since)}" : "Waiting";
+        return text + Deadline(approval.Expires) switch
+        {
+            { } expires when expires <= Page.Now => "; the request expired.",
+            { } expires => $"; the request expires in {Remaining(expires - Page.Now)}.",
+            null => ".",
+        };
+    }
+}

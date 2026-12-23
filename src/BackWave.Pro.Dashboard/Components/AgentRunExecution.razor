@@ -1,0 +1,162 @@
+@namespace BackWave.Pro.Dashboard
+@using BackWave.Pro.Agents
+@using static BackWave.Pro.Dashboard.AgentRunText
+<div class="ag-vc">
+    <AgentRunGraph Model="Page" />
+    <div class="ag-vc__body">
+        <div class="bw-card ag-vc__list">
+            <div class="bw-card__header">
+                <span class="bw-card__title">Steps</span>
+                <span class="ag-tools">
+                    <span class="bw-card__aside">append-only chain · @Page.Run.Totals.NodeExecutions.ToString("N0", CultureInfo.InvariantCulture) node executions</span>
+                    <a class="bw-switch" href="@Page.Href(Page.Query with { System = !Page.Query.System })" role="switch" aria-checked="@(Page.Query.System ? "true" : "false")"><span class="bw-switch__track @(Page.Query.System ? "ag-switch--on" : "")"></span>system slots</a>
+                </span>
+            </div>
+            @if (Execution.Segments.Count > 1)
+            {
+                <div class="ag-st-seg">
+                    <span class="annotation">segment @SegmentNumber(Execution.Segment) of @Page.Run.Segments.Count · workflow @Short(Execution.Segment)@(Execution.Segment == Page.Run.Segments.LastOrDefault() ? " · current" : "")</span>
+                    @foreach (var segment in Execution.Segments.Where(s => s != Execution.Segment))
+                    {
+                        @(" · ")<a class="ag-link-sm" href="@Page.Href(Page.Query with { Segment = segment, Sel = null, Node = null, ITab = null, AllSteps = false })">segment @SegmentNumber(segment)</a>
+                    }
+                </div>
+            }
+            <div class="ag-steps">
+                @foreach (var entry in Execution.Steps)
+                {
+                    switch (entry)
+                    {
+                        case StepEntry.Step step:
+                            var look = AgentRunMarkup.Look(step.Slot);
+                            <a class="ag-st @Selected(step.Slot) @Dim(step.Slot)" href="@Select(step.Slot)">
+                                <span class="ag-st__dot ag-st__dot--@look.Tone">@look.Icon</span>
+                                <span class="ag-st__n mono">@step.Number</span>
+                                <span class="ag-st__name">
+                                    @if (step.Slot.Kind == AgentSlotKind.Governed)
+                                    {
+                                        <span class="ag-st__gate">@AgentRunMarkup.Gate</span>
+                                    }
+                                    <b>@Name(step.Slot)</b>
+                                    @if (step.Slot.Branch is { } branch)
+                                    {
+                                        <span class="ag-chip ag-chip--xs">@branch</span>
+                                    }
+                                </span>
+                                <span class="ag-st__dec">@Runs(AgentSlotText.Decision(step.Slot, Execution.Waiting, Page.Now))</span>
+                                <span class="ag-st__took mono">@AgentSlotText.Took(step.Slot, Page.Now)</span>
+                                <span class="ag-st__att mono" title="@(step.Slot.Attempts > 1 ? "attempts" : null)">@(step.Slot.Attempts > 1 ? $"{step.Slot.Attempts} att" : "")</span>
+                            </a>
+                            break;
+                        case StepEntry.FanOut fan:
+                            var widths = AgentSlotText.LaneWidths(fan, Page.Now);
+                            <div class="ag-fan @(fan.Lanes.All(l => l.Slots.All(s => AgentSteps.IsDimmed(Page.Query.Node, s.Slot))) ? "ag-is-dim" : "")">
+                                <div class="ag-fan__head">
+                                    <span>@AgentRunMarkup.Branch</span><b>fan-out ×@fan.Lanes.Count</b>
+                                    <span class="ag-muted">parallel · @AgentSlotText.Wall(fan, Page.Now) wall · join at @fan.Join</span>
+                                </div>
+                                <div class="ag-fan__lanes" style="grid-template-columns:repeat(@Math.Max(1, fan.Lanes.Count),minmax(0,1fr))">
+                                    @for (var l = 0; l < fan.Lanes.Count; l++)
+                                    {
+                                        var lane = fan.Lanes[l];
+                                        var last = lane.Slots.LastOrDefault(s => s.Slot.IsVisit() || s.Slot.Decision is AgentSlotDecision.End) ?? lane.Slots.LastOrDefault();
+                                        if (last is null)
+                                        {
+                                            continue;
+                                        }
+                                        var laneLook = AgentRunMarkup.Look(last.Slot);
+                                        var visits = lane.Slots.Count(s => s.Slot.IsVisit());
+                                        <a class="ag-lane @(lane.Slots.Any(s => s.Slot.ExecutionId == SelectedId) ? "ag-is-sel" : "") @(lane.Slots.All(s => AgentSteps.IsDimmed(Page.Query.Node, s.Slot)) ? "ag-is-dim" : "")" href="@Select(last.Slot)">
+                                            <span class="ag-lane__top"><span class="ag-tone-dot ag-tone-dot--@laneLook.Tone"></span><b>@lane.Branch</b><span class="mono ag-muted">@(lane is { Start: { } start, End: { } end } ? Duration(end - start) : "…")</span></span>
+                                            <span class="ag-lane__sub">@lane.Node · @laneLook.Label@(visits > 1 ? $" · {visits} steps" : "")@(last.Slot.Attempts > 1 ? $" · {last.Slot.Attempts} attempts" : "")</span>
+                                            <span class="ag-lane__bar"><span class="ag-lane__fill ag-lane__fill--@laneLook.Tone" style="width:@(widths[l].ToString("0.#", CultureInfo.InvariantCulture))%"></span></span>
+                                        </a>
+                                    }
+                                </div>
+                            </div>
+                            break;
+                        case StepEntry.ApprovalWait approval:
+                            <div class="ag-wait-row"><span class="ag-wait-row__line"></span><span>@AgentRunMarkup.Hand @AgentSlotText.ApprovalLine(approval, Page.Now)</span></div>
+                            break;
+                        case StepEntry.HoldNote hold:
+                            var match = Page.HoldMatch is { } held && held.ControlId == hold.ControlId ? held : null;
+                            <div class="ag-wait-row @(hold.Reason == AgentWaitReason.Paused ? "" : "ag-wait-row--red")"><span class="ag-wait-row__line"></span><span>@(hold.Reason == AgentWaitReason.Paused ? AgentRunMarkup.Pause : hold.Reason == AgentWaitReason.Quarantined ? AgentRunMarkup.Snow : AgentRunMarkup.Clock) @AgentSlotText.HoldLine(hold, match, Page.Now)</span></div>
+                            break;
+                        case StepEntry.ChildRun child:
+                            <div class="ag-child-row @Selected(child.Slot)">
+                                <span>@AgentRunMarkup.Child</span>
+                                <a class="ag-child-row__sel" href="@Select(child.Slot)"><b>@AgentSlotText.ChildLine(child)</b></a>
+                                <span class="ag-muted">@Short(child.ChildRunId)</span>
+                                <a class="ag-link-sm" href="@AgentRunQuery.RunPath(Page.BasePath, child.ChildRunId)">open →</a>
+                            </div>
+                            break;
+                        case StepEntry.DelayNote delay:
+                            <div class="ag-wait-row"><span class="ag-wait-row__line"></span><span>@AgentRunMarkup.Clock @AgentSlotText.DelayLine(delay, Page.Now)</span></div>
+                            break;
+                        case StepEntry.Earlier earlier:
+                            <div class="ag-st-seg">
+                                <span class="annotation">@earlier.Slots.ToString("N0", CultureInfo.InvariantCulture) earlier @(earlier.Slots == 1 ? "slot" : "slots") not shown · </span><a class="ag-link-sm" href="@Page.Href(Page.Query with { AllSteps = true, Segment = Execution.Segment })">show all</a>
+                            </div>
+                            break;
+                    }
+                }
+            </div>
+        </div>
+        <aside class="bw-card ag-vc__side" aria-label="Inspector">
+            @if (Execution.Inspector is not null)
+            {
+                <AgentRunInspector Model="Page" />
+            }
+            else
+            {
+                <div class="ag-insp ag-insp--empty"><p class="annotation">inspector</p><p>Select a node or a step to see its state, its diff, its attempts, and the actions you can take on it.</p></div>
+            }
+        </aside>
+    </div>
+</div>
+
+@code {
+    /// <summary>The run page model. Not consumer API.</summary>
+    [Parameter, EditorRequired] public object Model { get; set; } = null!;
+
+    private AgentRunPageModel.Shown Page => (AgentRunPageModel.Shown)Model;
+
+    private ExecutionView Execution => Page.Execution!;
+
+    private Guid? SelectedId => Execution.Inspector?.Slot.ExecutionId;
+
+    private string Selected(AgentSlotView slot) => slot.ExecutionId == SelectedId ? "ag-is-sel" : "";
+
+    private string Dim(AgentSlotView slot) => AgentSteps.IsDimmed(Page.Query.Node, slot) ? "ag-is-dim" : "";
+
+    private string Select(AgentSlotView slot) => Page.Href(Page.Query with { Sel = slot.ExecutionId, ITab = null, Segment = slot.Segment });
+
+    private int SegmentNumber(Guid segment)
+    {
+        var index = Page.Run.Segments.ToList().IndexOf(segment);
+        return index >= 0 ? index + 1 : 1;
+    }
+
+    internal static string Name(AgentSlotView slot) => slot.Kind switch
+    {
+        AgentSlotKind.Governed => slot.Effect ?? "effect",
+        _ => slot.Node ?? (slot.Decision as AgentSlotDecision.Refuse)?.Node ?? "system",
+    };
+
+    internal static RenderFragment Runs(IReadOnlyList<TextRun> runs) => builder =>
+    {
+        foreach (var run in runs)
+        {
+            if (run.Strong)
+            {
+                builder.OpenElement(0, "b");
+                builder.AddContent(1, run.Text);
+                builder.CloseElement();
+            }
+            else
+            {
+                builder.AddContent(2, run.Text);
+            }
+        }
+    };
+}

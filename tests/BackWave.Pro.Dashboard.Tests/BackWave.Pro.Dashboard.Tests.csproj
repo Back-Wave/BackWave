@@ -25,6 +25,10 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\BackWave.Pro.Dashboard\BackWave.Pro.Dashboard.csproj" />
+    <ProjectReference Include="..\..\src\BackWave.Hosting\BackWave.Hosting.csproj" />
+    <ProjectReference Include="..\..\src\BackWave.Postgres\BackWave.Postgres.csproj" />
+    <ProjectReference Include="..\..\src\BackWave.SourceGenerators\BackWave.SourceGenerators.csproj"
+                      OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
   </ItemGroup>
 
 </Project>

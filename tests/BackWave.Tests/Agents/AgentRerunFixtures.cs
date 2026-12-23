@@ -155,8 +155,11 @@ public partial class RerunSpawnerAgent(NodeLog log, RerunGate gate)
     }
 }
 
+public interface IAgentStoreSurfaceWithoutOutputBatch
+    : IJobStore, IStateBlobStore, IRunIndexStore, ISignalInboxStore, IAgentControlStore, IGovernanceAuditStore, IBudgetStore, IRunContinuationStore;
+
 /// <summary>Every store surface the agent operator uses, so that one proxy can stand in for the store.</summary>
-public interface IAgentStoreSurface : IJobStore, IStateBlobStore, IRunIndexStore, ISignalInboxStore, IAgentControlStore, IGovernanceAuditStore, IBudgetStore, IRunContinuationStore;
+public interface IAgentStoreSurface : IAgentStoreSurfaceWithoutOutputBatch, IJobOutputBatchStore;
 
 /// <summary>A store that calls a hook with the name of each method before it passes the call on, so a test can watch a call or fail it.</summary>
 public class StoreSpy : DispatchProxy
@@ -164,9 +167,12 @@ public class StoreSpy : DispatchProxy
     private object _inner = null!;
     private Action<string> _before = null!;
 
-    public static IAgentStoreSurface Wrap(IJobStore inner, Action<string> before)
+    public static IAgentStoreSurface Wrap(IJobStore inner, Action<string> before) => Wrap<IAgentStoreSurface>(inner, before);
+
+    public static TSurface Wrap<TSurface>(IJobStore inner, Action<string> before)
+        where TSurface : class, IJobStore
     {
-        var proxy = Create<IAgentStoreSurface, StoreSpy>();
+        var proxy = Create<TSurface, StoreSpy>();
         var spy = (StoreSpy)(object)proxy;
         (spy._inner, spy._before) = (inner, before);
         return proxy;

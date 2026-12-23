@@ -79,30 +79,20 @@ internal static class RunSegments
         return rows.FirstOrDefault(row => row.Key == ReservedKeys.Run) is { } run ? Guid.Parse(run.Value) : null;
     }
 
-    /// <summary>
-    /// Every slot of run <paramref name="runId"/> in the segments the store holds now, by id, with the seed and the
-    /// root slot of the first of them; null when it holds none.
-    /// </summary>
     public static async ValueTask<RunGraph?> ReadAsync(IJobStore store, Guid runId, CancellationToken cancellationToken)
     {
         var segments = await OfAsync(store, runId, cancellationToken).ConfigureAwait(false);
-        var slots = new Dictionary<Guid, RunSlot>();
-        (Guid RootId, AgentSeed Seed)? first = null;
-        var kept = new List<Guid>(segments.Count);
+        var kept = new List<SegmentSlots>(segments.Count);
         foreach (var segment in segments)
         {
-            if (await ReadSegmentAsync(store, segment, cancellationToken).ConfigureAwait(false) is not { } read)
+            if (await ReadSegmentAsync(store, segment, cancellationToken).ConfigureAwait(false) is { } read)
             {
-                continue;
-            }
-            first ??= (read.RootId, read.Seed);
-            kept.Add(segment);
-            foreach (var slot in read.Slots)
-            {
-                slots.Add(slot.Job.JobId, slot);
+                kept.Add(read);
             }
         }
-        return first is var (rootId, seed) ? new RunGraph(seed, rootId, kept, slots) : null;
+        return kept is [var first, ..]
+            ? new RunGraph(first.Seed, first.RootId, kept, kept.SelectMany(read => read.Slots).ToDictionary(slot => slot.Job.JobId))
+            : null;
     }
 
     public static async ValueTask<SegmentSlots?> ReadSegmentAsync(IJobStore store, Guid segment, CancellationToken cancellationToken)
@@ -113,25 +103,28 @@ internal static class RunSegments
         {
             return null;
         }
-        var slots = new List<RunSlot>(graph.Members.Count);
-        foreach (var member in graph.Members.Where(m => m.WireName == AgentSlot.WireName).OrderBy(m => m.Sequence))
+        var members = graph.Members.Where(m => m.WireName == AgentSlot.WireName).OrderBy(m => m.Sequence).ToList();
+        var outputs = await AgentSlotRunner.ReadOutputsAsync(store, members, cancellationToken).ConfigureAwait(false);
+        var slots = new List<RunSlot>(members.Count);
+        foreach (var member in members)
         {
             var payload = JsonSerializer.Deserialize(member.Payload.Span, AgentJson.Default.AgentSlot)!;
-            var output = await AgentSlotRunner.ReadOutputAsync(store, member, cancellationToken).ConfigureAwait(false);
+            var output = outputs.GetValueOrDefault(member.JobId);
             var continued = payload.Continues is { } address
                 ? await AgentSlotRunner.ReadOutputAtAsync(blobs, seed, segment, address, cancellationToken).ConfigureAwait(false)
                 : null;
             slots.Add(new RunSlot(member, payload, output, continued));
         }
-        return new SegmentSlots(root.JobId, seed, slots);
+        return new SegmentSlots(segment, root.JobId, seed, slots);
     }
 }
 
-/// <summary>A run as the store holds it now: its seed, its first kept root slot, its kept segments in order, and their slots by id.</summary>
-internal sealed record RunGraph(AgentSeed Seed, Guid RootId, IReadOnlyList<Guid> Segments, IReadOnlyDictionary<Guid, RunSlot> Slots)
+internal sealed record RunGraph(AgentSeed Seed, Guid RootId, IReadOnlyList<SegmentSlots> Kept, IReadOnlyDictionary<Guid, RunSlot> Slots)
 {
+    public IReadOnlyList<Guid> Segments => [.. Kept.Select(read => read.Segment)];
+
     /// <summary>The segment the run goes on in now.</summary>
-    public Guid Current => Segments[^1];
+    public Guid Current => Kept[^1].Segment;
 }
 
-internal sealed record SegmentSlots(Guid RootId, AgentSeed Seed, IReadOnlyList<RunSlot> Slots);
+internal sealed record SegmentSlots(Guid Segment, Guid RootId, AgentSeed Seed, IReadOnlyList<RunSlot> Slots);

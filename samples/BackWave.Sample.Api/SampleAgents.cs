@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using BackWave.Pro.Agents;
+using BackWave.Pro.Dashboard;
 using BackWave.Storage;
 
 namespace BackWave.Sample.Api;
@@ -12,7 +13,7 @@ internal static class SampleAgents
     public const string Queue = "agents";
 
     public static string OffReason(StoreKind store)
-        => $"Agents are off on the {store} store: the sample turns Agents on only for In-Memory, Postgres, and SQLite.";
+        => $"Agents are off on the {store} store: the sample runs Agents on In-Memory, Postgres, SQLite, and Oracle.";
 
     public static IServiceCollection AddSampleAgents(this IServiceCollection services)
     {
@@ -26,6 +27,9 @@ internal static class SampleAgents
                 .Add<ResearchAgent>(o => o
                     .Json(SampleAgentsJson.Default)
                     .Limits(l => { l.MaxNodeExecutions = 50; l.MaxDuration = TimeSpan.FromDays(3); }))
+                .Add<BriefAgent>(o => o
+                    .Json(SampleAgentsJson.Default)
+                    .Limits(l => l.MaxNodeExecutions = 20))
                 .Add<OrderFollowUpAgent>(o => o
                     .Json(SampleAgentsJson.Default)
                     .Budget(RefundPolicy.Unit, BudgetMode.Hard, RefundPolicy.RunBudgetCents))
@@ -40,22 +44,33 @@ internal static class SampleAgents
     }
 
     /// <summary>
-    /// SAMPLE ONLY. Every operator gate denies by default. This sample opens each gate the /agents endpoints use,
-    /// so they work without a sign-in. A real host checks who asks, in each gate, with its own authorization.
+    /// SAMPLE ONLY. Every operator gate denies by default. This sample opens each gate that the /agents endpoints and
+    /// the dashboard's agent run page use, so every endpoint and every form on the page works without a sign-in. A
+    /// real host checks who asks, in each gate, with its own authorization.
     /// </summary>
     private static void OpenEveryGate(AgentControlGates gates)
     {
         gates.AuthorizeCancel = gates.AuthorizeQuarantine = gates.AuthorizeDisable = gates.AuthorizeDrain =
-            gates.AuthorizeRevoke = gates.AuthorizeRelease = gates.AuthorizeRerun = gates.AuthorizeView =
+            gates.AuthorizeRevoke = gates.AuthorizeRelease = gates.AuthorizeRerun = gates.AuthorizeBudget = gates.AuthorizeView =
                 gates.AuthorizeViewRuns = gates.AuthorizeViewRunState = (_, _) => ValueTask.FromResult(true);
         gates.AuthorizeViewGovernance =
             (_, _) => ValueTask.FromResult<GovernanceAccess?>(GovernanceAccess.Everything with { ViewSensitiveData = true });
+    }
+
+    public static void OpenEveryDashboardPermission(BackWaveAgentsDashboardOptions agents)
+    {
+        agents.AuthorizeViewAgents = _ => ValueTask.FromResult<AgentViewAccess?>(AgentViewAccess.Everything);
+        agents.AuthorizeViewAgentGovernance =
+            _ => ValueTask.FromResult<GovernanceAccess?>(GovernanceAccess.Everything with { ViewSensitiveData = true });
+        agents.AuthorizeAgentAction = (_, _) => ValueTask.FromResult(true);
+        agents.AuthorizeApprove = (_, _) => ValueTask.FromResult(true);
     }
 }
 
 [JsonSourceGenerationOptions(JsonSerializerDefaults.Web)]
 [JsonSerializable(typeof(ResearchState))]
 [JsonSerializable(typeof(ApproveScope))]
+[JsonSerializable(typeof(BriefState))]
 [JsonSerializable(typeof(FollowUpState))]
 [JsonSerializable(typeof(IssueRefund))]
 [JsonSerializable(typeof(RefundReceipt))]

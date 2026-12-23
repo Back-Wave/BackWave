@@ -224,13 +224,13 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
                 return;
             case SlotWork.Refuse refuse when slot.Branch is not null:
                 await CommitAsync(
-                    blobs, seed, workflowId, context, refuse.Node, refuse.State, new NodeStep.Fail(refuse.Reason), nodesBefore, segmentStart, version, cancellationToken)
-                    .ConfigureAwait(false);
+                    blobs, seed, workflowId, context, refuse.Node, refuse.State, new NodeStep.Fail(refuse.Reason) { Refused = true }, nodesBefore, segmentStart,
+                    version, cancellationToken).ConfigureAwait(false);
                 return;
             case SlotWork.Refuse refuse:
                 await CommitAndContinueAsync(
-                    store, blobs, seed, rawSeed, tags, workflowId, context, refuse.Node, refuse.State, new NodeStep.Fail(refuse.Reason), nodesBefore, segmentStart, clock,
-                    cancellationToken).ConfigureAwait(false);
+                    store, blobs, seed, rawSeed, tags, workflowId, context, refuse.Node, refuse.State, new NodeStep.Fail(refuse.Reason) { Refused = true },
+                    nodesBefore, segmentStart, clock, cancellationToken).ConfigureAwait(false);
                 return;
             case SlotWork.Fork fork:
                 context.SetOutput(new SlotOutput.Forked(fork.Branches, fork.Then) { Nodes = nodesBefore, SegmentStart = segmentStart, RoutedBy = version }, AgentJson.Default.SlotOutput);
@@ -570,9 +570,42 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
 
     internal static async ValueTask<SlotOutput?> ReadOutputAsync(IJobStore store, JobRecord slot, CancellationToken cancellationToken)
         => slot.State == JobState.Succeeded
-           && await store.GetJobOutputAsync(slot.JobId, cancellationToken).ConfigureAwait(false) is { Length: > 0 } bytes
-            ? JsonSerializer.Deserialize(bytes.Span, AgentJson.Default.SlotOutput)
+            ? OutputOf(await store.GetJobOutputAsync(slot.JobId, cancellationToken).ConfigureAwait(false))
             : null;
+
+    internal static async ValueTask<IReadOnlyDictionary<Guid, SlotOutput>> ReadOutputsAsync(
+        IJobStore store, IEnumerable<JobRecord> slots, CancellationToken cancellationToken)
+    {
+        Guid[] committed = [.. slots.Where(slot => slot.State == JobState.Succeeded).Select(slot => slot.JobId)];
+        var outputs = new Dictionary<Guid, SlotOutput>(committed.Length);
+        if (store is not IJobOutputBatchStore batch)
+        {
+            foreach (var id in committed)
+            {
+                Add(id, await store.GetJobOutputAsync(id, cancellationToken).ConfigureAwait(false));
+            }
+            return outputs;
+        }
+        foreach (var page in committed.Chunk(store.Bounds.MaxMonitorPageSize))
+        {
+            foreach (var (id, bytes) in await batch.GetJobOutputsAsync(page, cancellationToken).ConfigureAwait(false))
+            {
+                Add(id, bytes);
+            }
+        }
+        return outputs;
+
+        void Add(Guid id, ReadOnlyMemory<byte>? bytes)
+        {
+            if (OutputOf(bytes) is { } output)
+            {
+                outputs[id] = output;
+            }
+        }
+    }
+
+    private static SlotOutput? OutputOf(ReadOnlyMemory<byte>? bytes)
+        => bytes is { Length: > 0 } read ? JsonSerializer.Deserialize(read.Span, AgentJson.Default.SlotOutput) : null;
 
     /// <summary>
     /// Appends <paramref name="members"/> to the run. When the run was cancelled first, the slot's output

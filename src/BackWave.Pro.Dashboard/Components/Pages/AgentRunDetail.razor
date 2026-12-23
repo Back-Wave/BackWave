@@ -1,0 +1,171 @@
+@namespace BackWave.Pro.Dashboard
+@using BackWave.Pro.Agents
+@using static BackWave.Pro.Dashboard.AgentRunText
+<DashboardLayout BasePath="@Page.BasePath" Title="@Title(Page)" Active="" ContentOnly="@ContentOnly" Live="@Live">
+    @if (Page is AgentRunPageModel.Denied denied)
+    {
+        <div class="ag-run" data-screen-label="Agent run">
+            <div class="ag-crumbs"><span>Agent runs</span> <span>/</span> <span class="mono">@Short(denied.RunId)</span></div>
+            <header class="screen__head ag-run-head">
+                <div class="ag-run-head__main"><h1 class="ag-run-title">Agent run @Short(denied.RunId)</h1></div>
+            </header>
+            <div class="ag-callout ag-callout--red">
+                <div class="ag-callout__icon">@AgentRunMarkup.Lock</div>
+                <div class="ag-callout__body">
+                    <p class="ag-callout__title">This page shows no run data.</p>
+                    @if (denied.Unset)
+                    {
+                        <p><code>@denied.Gate</code> is not set on this host, so it denies every request to read a run's steps.</p>
+                    }
+                    else
+                    {
+                        <p><code>@denied.Gate</code> denied you this run's steps.</p>
+                    }
+                </div>
+            </div>
+        </div>
+    }
+    else if (Page is AgentRunPageModel.Unregistered unregistered)
+    {
+        <div class="ag-run" data-screen-label="Agent run">
+            <div class="ag-crumbs"><span>Agent runs</span> <span>/</span> <span>@unregistered.Agent</span> <span>/</span> <span class="mono">@Short(unregistered.RunId)</span></div>
+            <header class="screen__head ag-run-head">
+                <div class="ag-run-head__main"><h1 class="ag-run-title">Agent run @Short(unregistered.RunId)</h1></div>
+            </header>
+            <div class="ag-callout ag-callout--quiet">
+                <div class="ag-callout__icon">@AgentRunMarkup.Gate</div>
+                <div class="ag-callout__body">
+                    <p class="ag-callout__title">This page shows no run data.</p>
+                    <p>This host does not register agent <code class="ag-code--end">@unregistered.Agent</code>, so it cannot show this run.</p>
+                </div>
+            </div>
+        </div>
+    }
+    else if (Page is AgentRunPageModel.Shown view)
+    {
+        var run = view.Run;
+        <div class="ag-run" data-screen-label="Agent run">
+            <div class="ag-crumbs"><span>Agent runs</span> <span>/</span> <span>@run.Agent</span> <span>/</span> <span class="mono">@Short(run.RunId)</span></div>
+
+            @if (view.Notice is { } notice)
+            {
+                var changed = AgentRunNotices.Changed(notice);
+                <div class="ag-notice @(changed ? "" : "ag-notice--no")" role="status">@(changed ? AgentRunMarkup.Check : AgentRunMarkup.Lock)<span>@AgentRunNotices.Text(notice, run)</span></div>
+            }
+
+            <header class="screen__head ag-run-head">
+                <div class="ag-run-head__main">
+                    <h1 class="ag-run-title">@(run.Subject ?? run.Agent)</h1>
+                    <div class="ag-run-sub">
+                        <span class="bw-badge bw-badge--@AgentRunMarkup.Tone(run.Status)"><span class="bw-badge__dot"></span>@run.Status</span>
+                        @if (run.Wait is { } wait && run.Status == AgentRunStatus.Waiting)
+                        {
+                            <span class="bw-badge bw-badge--@WaitTone(wait.Reason)">@AgentRunMarkup.Words(wait.Reason)</span>
+                        }
+                        <span class="ag-muted">@WaitLine(run, view.Current, view.HoldMatch, view.Now)</span>
+                    </div>
+                </div>
+                @if (view.HeaderButtons.Count > 0)
+                {
+                    <div class="ag-run-head__actions">
+                        @foreach (var button in view.HeaderButtons)
+                        {
+                            <AgentActionButton Model="view" Button="button" />
+                        }
+                    </div>
+                }
+            </header>
+
+            <div class="ag-facts">
+                <div><span class="annotation">agent</span><b class="mono">@run.Agent v@(run.Version)</b></div>
+                <div><span class="annotation">run id</span><b class="mono bw-codeblock ag-idcopy"><span title="@run.RunId.ToString("D")">@(Short(run.RunId))…</span><pre hidden>@run.RunId.ToString("D")</pre><CopyButton Label="run id" /></b></div>
+                <div><span class="annotation">principal</span><b class="mono">@(run.Principal ?? "-")</b></div>
+                <div>
+                    <span class="annotation">attributes</span>
+                    <b>
+                        @if (run.Attributes.Count == 0)
+                        {
+                            <span class="ag-muted">none</span>
+                        }
+                        @foreach (var (key, value) in run.Attributes)
+                        {
+                            <span class="ag-chip mono">@key=@value</span>
+                        }
+                    </b>
+                </div>
+                <div><span class="annotation">started</span><b class="mono">@Date(run.StartedAt)</b></div>
+                <div><span class="annotation">@(run.EndedAt is null ? "age" : "took")</span><b class="mono">@(run.EndedAt is { } ended ? Duration(ended - run.StartedAt) : Elapsed(view.Now - run.StartedAt))</b></div>
+                <div><span class="annotation">node executions</span><b class="mono">@Count(run.Totals.NodeExecutions)@(run.MaxNodeExecutions is { } max ? $" / {Count(max)}" : "")</b></div>
+                <div><span class="annotation">segments</span><b class="mono">@Math.Max(1, run.Segments.Count)</b></div>
+            </div>
+
+            <AgentRunCallouts Model="view" />
+
+            @if (view.Meters.Count > 0 || view.BudgetsHidden is not null)
+            {
+                <div class="ag-meters">
+                    @foreach (var meter in view.Meters)
+                    {
+                        var tone = meter.Tone.ToString().ToLowerInvariant();
+                        <div class="ag-meter">
+                            <div class="ag-meter__top">
+                                <span class="annotation">@meter.Label</span>
+                                <span class="mono ag-meter__num @(meter.Tone == MeterTone.Red ? "ag-is-red" : "")">@Count(meter.Consumed)@(meter.Limit is { } limit ? $" / {Count(limit)}" : "")</span>
+                            </div>
+                            <div class="ag-meter__bar">
+                                <span class="ag-meter__fill ag-meter__fill--@tone" style="width:@Percent(meter.FillPercent)"></span>
+                                @if (meter.ReservedPercent > 0)
+                                {
+                                    <span class="ag-meter__res" style="left:@Percent(meter.FillPercent);width:@Percent(meter.ReservedPercent)"></span>
+                                }
+                            </div>
+                            <div class="ag-meter__foot"><span class="mono">@meter.Unit</span> · @MeterFoot(meter)</div>
+                        </div>
+                    }
+                    @if (view.BudgetsHidden is { } hidden)
+                    {
+                        <div class="ag-meter ag-meter--hidden">@AgentRunMarkup.Lock<span>@hidden</span></div>
+                    }
+                </div>
+            }
+
+            <nav class="bw-tabs ag-page-tabs" aria-label="Run tabs">
+                @foreach (var tab in (AgentRunTab[])[AgentRunTab.Execution, AgentRunTab.State, AgentRunTab.Controls])
+                {
+                    var active = view.Query.Tab == tab;
+                    var query = tab == AgentRunTab.Execution
+                        ? view.Query with { Tab = tab }
+                        : AgentRunQuery.Default with { Tab = tab, Sel = view.Query.Sel };
+                    <a class="bw-tab @(active ? "bw-tab--active" : "")" href="@view.Href(query)" aria-current="@(active ? "page" : null)">@Tab(tab)@(active ? AgentRunMarkup.Ink : default)</a>
+                }
+            </nav>
+
+            @if (view.Execution is not null)
+            {
+                <AgentRunExecution Model="view" />
+            }
+            else if (view.Query.Tab == AgentRunTab.State)
+            {
+                <div class="bw-card">
+                    <div class="bw-card__header"><span class="bw-card__title">Latest committed state</span><span class="bw-card__aside">AgentRun.State</span></div>
+                    @if (view.State is { } state)
+                    {
+                        <div class="bw-codeblock"><pre class="ag-code bw-json">@AgentRunMarkup.Code(Json(state))</pre><CopyButton Label="state" /></div>
+                    }
+                    else
+                    {
+                        <p class="ag-muted ag-pad">@view.StateHidden</p>
+                    }
+                </div>
+            }
+            else if (view.Controls is not null)
+            {
+                <AgentRunControls Model="view" />
+            }
+        </div>
+    }
+    @if (!ContentOnly)
+    {
+        @((MarkupString)FitScript)
+    }
+</DashboardLayout>

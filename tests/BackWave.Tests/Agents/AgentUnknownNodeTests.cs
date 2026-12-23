@@ -1,3 +1,4 @@
+using System.Text.Json;
 using BackWave.Pro;
 using BackWave.Pro.Agents;
 using BackWave.Storage;
@@ -15,6 +16,8 @@ public sealed class AgentUnknownNodeTests
     private const int MaxAttempts = 3;
 
     public AgentUnknownNodeTests() => ShiftAgent.Reset();
+
+    private static void ViewRuns(AgentControlGates gates) => gates.AuthorizeViewRuns = (_, _) => ValueTask.FromResult(true);
 
     private static AgentControlRequest Control(ControlVerb verb, AgentControlScope scope)
         => new() { Verb = verb, Scope = scope, Actor = "alice", Reason = "incident" };
@@ -40,12 +43,13 @@ public sealed class AgentUnknownNodeTests
         Assert.Equal(MaxAttempts, Assert.Single(slots, slot => slot.Attempt > 1).Attempt);
         var run = (await host.Agents.GetRunAsync(runId))!;
         Assert.Equal((AgentRunStatus.Failed, Refusal(node, nodes)), (run.Status, run.FailureReason));
+        Assert.Equal(new AgentSlotDecision.Refuse(node, Refusal(node, nodes)), (await host.Monitor.ListSlotsAsync(runId))!.Slots[^1].Decision);
     }
 
     [Fact]
     public async Task ARunParkedAtAWait_WhoseNodeADeployRenamed_RetriesWhenItsSignalComes_AndFailsWithTheFixOnTheLastAttempt()
     {
-        var host = new AgentTestHost(maxAttempts: MaxAttempts);
+        var host = new AgentTestHost(maxAttempts: MaxAttempts, gates: ViewRuns);
         var runId = await host.Agents.StartAsync<ShiftAgent, ShiftState>(new ShiftState(ShiftScenario.Wait));
         await host.DrainAsync();
         Assert.Equal(AgentWaitReason.Signal, (await host.Agents.GetRunAsync(runId))!.Wait?.Reason);
@@ -61,7 +65,7 @@ public sealed class AgentUnknownNodeTests
     [Fact]
     public async Task ARunParkedAtADelay_WhoseNextNodeADeployRenamed_RetriesWhenTheDelayEnds_AndFailsWithTheFixOnTheLastAttempt()
     {
-        var host = new AgentTestHost(maxAttempts: MaxAttempts);
+        var host = new AgentTestHost(maxAttempts: MaxAttempts, gates: ViewRuns);
         var runId = await host.Agents.StartAsync<ShiftAgent, ShiftState>(new ShiftState(ShiftScenario.Delay));
         await host.DrainAsync();
         Assert.Equal(AgentWaitReason.Delay, (await host.Agents.GetRunAsync(runId))!.Wait?.Reason);
@@ -76,7 +80,7 @@ public sealed class AgentUnknownNodeTests
     [Fact]
     public async Task ARunParkedAtAnApproval_WhoseNextNodeADeployRenamed_DispatchesNothingOnAnyAttempt_AndFailsWithTheFix()
     {
-        var host = new AgentTestHost(maxAttempts: MaxAttempts, governance: governance => governance
+        var host = new AgentTestHost(maxAttempts: MaxAttempts, gates: ViewRuns, governance: governance => governance
             .Effect<IssueRefund, RefundReceipt, RefundHandler>()
             .Policy<IssueRefund>("refund-limit", r => r.Approver is null ? PolicyDecision.RequireApproval("every refund needs an approval") : PolicyDecision.Allow));
         var runId = await host.Agents.StartAsync<ShiftAgent, ShiftState>(new ShiftState(ShiftScenario.Approval));
@@ -96,7 +100,7 @@ public sealed class AgentUnknownNodeTests
     [Fact]
     public async Task AChildStart_WhoseNextNodeADeployRenamed_StartsNoChildOnAnyAttempt_AndFailsTheRunWithTheFix()
     {
-        var host = new AgentTestHost(maxAttempts: MaxAttempts);
+        var host = new AgentTestHost(maxAttempts: MaxAttempts, gates: ViewRuns);
         var runId = await host.Agents.StartAsync<ShiftAgent, ShiftState>(new ShiftState(ShiftScenario.Child));
         await StepAsync(host);
 
@@ -111,7 +115,7 @@ public sealed class AgentUnknownNodeTests
     [Fact]
     public async Task AFanOut_WhoseBranchNodeADeployRenamed_StartsNoBranchOnAnyAttempt_AndFailsTheRunWithTheFix()
     {
-        var host = new AgentTestHost(maxAttempts: MaxAttempts);
+        var host = new AgentTestHost(maxAttempts: MaxAttempts, gates: ViewRuns);
         var runId = await host.Agents.StartAsync<ShiftAgent, ShiftState>(new ShiftState(ShiftScenario.Fork));
         await StepAsync(host);
 
@@ -144,6 +148,43 @@ public sealed class AgentUnknownNodeTests
         Assert.Equal(
             [("docs", Refusal("Search", "Start, Review, Find")), ("web", Refusal("Search", "Start, Review, Find"))],
             ShiftAgent.FailedBranchesJoined);
+    }
+
+    [Fact]
+    public async Task ANodeThatFailedTheRun_StillListsAsAFailure_AfterADeployRenamedIt()
+    {
+        var host = new AgentTestHost(maxAttempts: MaxAttempts, gates: ViewRuns);
+        ShiftAgent.Nodes["Start"] = (_, _, _) => ValueTask.FromResult<NodeResult<ShiftState>>(new NodeResult<ShiftState>.Fail("no stock"));
+        var runId = await host.Agents.StartAsync<ShiftAgent, ShiftState>(new ShiftState(ShiftScenario.Wait));
+        await host.DrainAsync();
+
+        ShiftAgent.Rename("Start", "Begin");
+
+        var failed = Assert.Single((await host.Monitor.ListSlotsAsync(runId))!.Slots);
+        Assert.Equal(("Start", new AgentSlotDecision.Fail("no stock")), (failed.Node, failed.Decision));
+    }
+
+    [Fact]
+    public async Task AnOrdinaryFailure_StoresNoRefusedKey_AndARefusalStoresIt()
+    {
+        var failing = new AgentTestHost(maxAttempts: MaxAttempts);
+        ShiftAgent.Nodes["Start"] = (_, _, _) => ValueTask.FromResult<NodeResult<ShiftState>>(new NodeResult<ShiftState>.Fail("no stock"));
+        var failedRun = await failing.Agents.StartAsync<ShiftAgent, ShiftState>(new ShiftState(ShiftScenario.Wait));
+        await failing.DrainAsync();
+        ShiftAgent.Reset();
+        var refusing = new AgentTestHost(maxAttempts: MaxAttempts);
+        var refusedRun = await refusing.Agents.StartAsync<ShiftAgent, ShiftState>(new ShiftState(ShiftScenario.Wait));
+        await refusing.DrainAsync();
+        ShiftAgent.Rename("Review", "Approve");
+        Assert.Equal(AgentSignalResult.Posted, await refusing.Agents.SignalAsync(refusedRun, new Approve(true, "bob"), "approve-1"));
+        await refusing.DrainAsync();
+
+        Assert.Equal(AgentRunStatus.Failed, (await failing.Agents.GetRunAsync(failedRun))!.Status);
+        Assert.Equal(AgentRunStatus.Failed, (await refusing.Agents.GetRunAsync(refusedRun))!.Status);
+        Assert.False(StoredOutput(await failing.SlotsAsync(failedRun)).TryGetProperty("refused", out _));
+        Assert.True(StoredOutput(await refusing.SlotsAsync(refusedRun)).GetProperty("refused").GetBoolean());
+
+        static JsonElement StoredOutput(IReadOnlyList<JobRecord> slots) => JsonDocument.Parse(slots[^1].Output!.Value).RootElement;
     }
 
     [Fact]

@@ -351,6 +351,20 @@ public class DashboardTests
         }
     }
 
+    [NodeFact]
+    public async Task LiveView_SwapsInEachUpdate_UnlessTheReaderTypesSelectsOrHasAPopoverOpen_AndKeepsWhatTheReaderOpened()
+    {
+        var (app, _, http) = await StartAsync();
+        await using (app)
+        {
+            var results = await LiveScriptHarness.RunAsync(await http.GetStringAsync("/backwave/failures"));
+
+            Assert.Equal(
+                ["plain", "focusedLink", "field", "fieldCue", "popover", "popoverCue", "selection", "selectionCue", "kept", "prependedRow", "pauseBecameResume", "ambiguous"],
+                results.Where(r => r.Value.GetBoolean()).Select(r => r.Key));
+        }
+    }
+
     [Fact]
     public async Task PortedViews_RenderThroughTheDesignSystemSpine_AsStaticSsr()
     {
@@ -396,6 +410,51 @@ public class DashboardTests
                     Assert.DoesNotContain("new EventSource", html);           // static views never open the SSE live client
                 }
                 Assert.DoesNotContain("_framework/blazor", html);             // never a Blazor circuit/WASM
+            }
+        }
+    }
+
+    [Fact]
+    public async Task LiveViews_HoldNothingTheLiveSwapWaitsFor_SoEveryBuiltInRegionStillSwapsAtOnce()
+    {
+        var (app, store, http) = await StartAsync(new BackWaveDashboardOptions
+        {
+            AuthorizeRequeue = _ => ValueTask.FromResult(true),
+            AuthorizeCancel = _ => ValueTask.FromResult(true),
+            AuthorizePauseQueue = _ => ValueTask.FromResult(true),
+            AuthorizeTriggerSchedule = _ => ValueTask.FromResult(true),
+        });
+        await using (app)
+        {
+            await RunToTerminalAsync(store, Job(wireName: "kept-failing"), new JobOutcome.Failure(null, "exhausted"));
+            await store.EnqueueAsync(Job(queue: "emails"), now: T0);
+            await store.UpsertScheduleAsync(new ScheduleRecord
+            {
+                ScheduleId = "nightly-sync",
+                Cron = CronExpression.Parse("0 3 * * *").Canonical,
+                WireName = "sync-inventory",
+                Payload = "{}"u8.ToArray(),
+                Queue = "default",
+                Cursor = T0,
+            });
+
+            Assert.Contains("/requeue\"", await http.GetStringAsync("/backwave/failures"));
+
+            foreach (var path in (string[])["/backwave/", "/backwave/executing", "/backwave/pumps", "/backwave/queues",
+                         "/backwave/failures", "/backwave/observers", "/backwave/schedules"])
+            {
+                var html = await http.GetStringAsync(path);
+                var start = html.IndexOf("<div id=\"bw-live\">", StringComparison.Ordinal);
+                Assert.True(start >= 0, $"{path} renders a live region");
+                var region = html[start..];
+                Assert.DoesNotContain("<textarea", region);
+                Assert.DoesNotContain("<select", region);
+                Assert.DoesNotContain("<dialog", region);
+                Assert.DoesNotContain(" popover", region);
+                foreach (Match input in Regex.Matches(region, "<input[^>]*>"))
+                {
+                    Assert.Matches("type=\"(hidden|submit|button|checkbox|radio)\"", input.Value);
+                }
             }
         }
     }

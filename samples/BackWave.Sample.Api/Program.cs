@@ -135,9 +135,9 @@ builder.Services.AddBackWave(backwave =>
 // warning and everything runs in full. Set it (e.g. BackWave__ProLicense=<key>) to run licensed.
 builder.Services.AddBackWavePro(builder.Configuration["BackWave:ProLicense"]);
 
-// BackWave Agents (Pro): a research agent with a scripted search, a non-AI order follow-up whose refund
-// waits for an approval, and a support-intake agent written as a graph. The sample turns Agents on only for
-// the stores whose SupportsAgents is true.
+// BackWave Agents (Pro): a research agent with a scripted search, a brief agent that fans out one branch
+// per source, a non-AI order follow-up whose refund waits for an approval, and a support-intake agent written
+// as a graph. The sample turns Agents on only for the stores whose SupportsAgents is true.
 if (store.SupportsAgents)
 {
     builder.Services.AddSampleAgents();
@@ -146,7 +146,14 @@ if (store.SupportsAgents)
 // BackWave Pro dashboard surfaces: adds the Workflows tab/graph (and the unlicensed-Pro banner) to the
 // dashboard mounted below. The Workflows surface appears because this package is installed — the base
 // dashboard alone shows none. Registered after AddBackWavePro so the evaluated license is available.
-builder.Services.AddBackWaveProDashboard();
+if (store.SupportsAgents && builder.Configuration.GetValue("BackWave:AgentsDashboard", true))
+{
+    builder.Services.AddBackWaveProDashboard(SampleAgents.OpenEveryDashboardPermission);
+}
+else
+{
+    builder.Services.AddBackWaveProDashboard();
+}
 
 // ── OpenTelemetry - the copy-paste reference wiring ──────────────────────────
 // BackWave's Core and Hosting packages stay BCL-only: they emit their traces, metrics, and logs on
@@ -260,9 +267,10 @@ const string actor = "sample-operator";
 // Write-capable dashboard. View defaults to allow; the four Operator Actions are default-deny
 // (ADR 0010), so this dev sample opts into all of them to demo the controls. Production hosts
 // would delegate each to their own authorization. The actions are antiforgery-protected, so
-// the host registers antiforgery services (see AddAntiforgery above). The sample also opts into
-// ViewSensitiveData (also default-deny, dev-permissive here) so the Job-detail payload card and
-// the gated Failure Detail render (ExposeSensitiveData already defaults on).
+// the host registers antiforgery services (see AddAntiforgery above). The sample also grants
+// ViewSensitiveData, default-deny too, so payloads, Job Output, Failure Detail, and agent run
+// state render. Run state also needs AuthorizeViewRunState, granted in SampleAgents.cs.
+// ExposeSensitiveData already defaults to true.
 app.UseBackWaveDashboard("/backwave", new BackWaveDashboardOptions
 {
     AuthorizeView = _ => ValueTask.FromResult(true),

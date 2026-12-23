@@ -18,11 +18,13 @@ public sealed class AgentMonitor
 {
     private readonly IJobStore _store;
     private readonly AgentCatalog _catalog;
+    private readonly TimeProvider _clock;
 
-    internal AgentMonitor(IJobStore store, AgentCatalog catalog)
+    internal AgentMonitor(IJobStore store, AgentCatalog catalog, TimeProvider clock)
     {
         _store = AgentCatalog.HasCapabilities(store) ? store : throw AgentCatalog.MissingCapability(store);
         _catalog = catalog;
+        _clock = clock;
     }
 
     /// <summary>Reads the definition of an agent as this host registers it: its version, its nodes, its capabilities, and its limits.</summary>
@@ -89,6 +91,45 @@ public sealed class AgentMonitor
         {
             return null;
         }
+        return await BudgetsAsync(seed, segment, cancellationToken).ConfigureAwait(false);
+    }
+
+    internal async ValueTask<IReadOnlyList<AgentBudgetView>> ReadRunBudgetsAsync(AgentRunRead.Projected read, CancellationToken cancellationToken)
+    {
+        await _catalog.Controls.AuthorizeAsync(new AgentOperatorRequest.ViewBudgets(read.RunId), cancellationToken).ConfigureAwait(false);
+        var current = read.Graph.Kept[^1];
+        return await BudgetsAsync(current.Seed, current.Segment, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// The governed step a budget holds <paramref name="read"/>'s run at: its effect, the budget that holds it, and the
+    /// bound the effect asks that budget to reserve. Null when no budget holds the run. Ask
+    /// <see cref="ReadRunBudgetsAsync"/> first: this read names a budget and an amount, under the same gate.
+    /// </summary>
+    internal BudgetHold? BudgetHoldOf(AgentRunRead.Projected read)
+    {
+        if (read.Run.Wait?.Reason != AgentWaitReason.BudgetExhausted)
+        {
+            return null;
+        }
+        var (kept, held) = read.Graph.Kept.SelectMany(segment => segment.Slots.Select(slot => (segment, slot)))
+            .LastOrDefault(pair => pair.slot.Output is SlotOutput.Paused { Reason: HoldReason.BudgetExhausted });
+        var parent = held?.Payload.Parent is { } parentId ? read.Graph.Slots.GetValueOrDefault(parentId) : null;
+        if (held is not { Output: SlotOutput.Paused paused }
+            || AgentSlots.WorkOf(held, parent, null, kept.Seed, StartNodeOf(kept.Seed)) is not SlotWork.Govern govern
+            || _catalog.Governance.Find(govern.Effect) is not { Spend: { } spend } registration)
+        {
+            return null;
+        }
+        var agent = _catalog.Find(kept.Seed.Definition);
+        var line = BudgetRules.Draws(kept.Seed, kept.Segment, spend.Unit, agent.RunBudgets, _catalog.Governance.Budgets, [.. kept.Seed.Chain.Select(above => above.RunId)])
+            .FirstOrDefault(line => BudgetRules.HoldId(line.Terms.BudgetKey) == paused.ControlId);
+        var bound = registration.Parse(govern.Parameters, agent) is EffectParse.Parsed parsed ? spend.BoundOf(parsed.Effect).Bound : null;
+        return line is null ? null : new BudgetHold(govern.Effect, line.Scope, spend.Unit, bound);
+    }
+
+    private async ValueTask<IReadOnlyList<AgentBudgetView>> BudgetsAsync(AgentSeed seed, Guid segment, CancellationToken cancellationToken)
+    {
         var agent = _catalog.Find(seed.Definition);
         var governance = _catalog.Governance;
         var ancestors = seed.Chain.Select(above => above.RunId).ToList();
@@ -161,8 +202,7 @@ public sealed class AgentMonitor
         {
             return null;
         }
-        var startNode = _catalog.Find(read.Seed.Definition).Definition.StartNode;
-        var views = AgentSlots.List(segment, read.Slots, read.Seed, startNode);
+        var views = SlotsOf(read);
         var from = 0;
         if (query.After is { } after)
         {
@@ -176,20 +216,64 @@ public sealed class AgentMonitor
                 throw new ArgumentException($"Segment {segment} of run {runId} lists no slot {after} to read after.", nameof(query));
             }
         }
-        var slots = views.Skip(from).Take(Math.Min(query.Limit, _store.Bounds.MaxMonitorPageSize)).ToList();
-        if (_store is IJobHistoryBatchStore batch)
-        {
-            var histories = await batch.GetJobHistoriesAsync([.. slots.Select(slot => slot.ExecutionId)], cancellationToken).ConfigureAwait(false);
-            slots = [.. slots.Select(slot => histories.GetValueOrDefault(slot.ExecutionId) is [{ Ordinal: 0 } first, ..] history
-                ? slot with { QueuedAt = first.Timestamp, StartedAt = history.FirstOrDefault(t => t.State == JobState.Leased)?.Timestamp }
-                : slot)];
-        }
+        var slots = await WithTimingAsync([.. views.Skip(from).Take(Math.Min(query.Limit, _store.Bounds.MaxMonitorPageSize))], cancellationToken)
+            .ConfigureAwait(false);
         return new AgentSlotPage
         {
             Segment = segment,
             Slots = slots,
             Next = from + slots.Count < views.Count ? slots[^1].ExecutionId : null,
         };
+    }
+
+    internal async ValueTask<AgentRunRead?> ReadRunAsync(Guid runId, CancellationToken cancellationToken)
+    {
+        await _catalog.Controls.AuthorizeAsync(new AgentOperatorRequest.ViewSlots(runId), cancellationToken).ConfigureAwait(false);
+        if (await RunSegments.ReadAsync(_store, runId, cancellationToken).ConfigureAwait(false) is not { } graph || graph.Seed.RunId != runId)
+        {
+            return null;
+        }
+        if (_catalog.FindOrDefault(graph.Seed.Definition) is null)
+        {
+            return new AgentRunRead.Unregistered(runId, graph.Seed.Definition, ScopeAttributes.FromSeed(graph.Seed.Attributes));
+        }
+        var (run, state, stateSlot) = await AgentClient.ProjectWithoutStateAsync(_store, _clock, _catalog, runId, graph, cancellationToken)
+            .ConfigureAwait(false);
+        return new AgentRunRead.Projected(run, [.. graph.Kept.SelectMany(SlotsOf)], graph, state, stateSlot);
+    }
+
+    internal async ValueTask<JsonElement> ReadRunStateAsync(AgentRunRead.Projected read, CancellationToken cancellationToken)
+    {
+        await _catalog.Controls.AuthorizeAsync(new AgentOperatorRequest.ViewSlotStates(read.RunId, read.StateSlot), cancellationToken).ConfigureAwait(false);
+        return await AgentClient.StateAsync(_store, read.Graph.Seed, read.Graph.Current, read.State, cancellationToken).ConfigureAwait(false);
+    }
+
+    internal async ValueTask<(Guid RunId, IReadOnlyList<KeyValuePair<string, string>> Attributes)?> SegmentOfAsync(
+        Guid workflowId, CancellationToken cancellationToken)
+    {
+        if (_store is not IRunIndexStore index)
+        {
+            return null;
+        }
+        var rows = await index.GetRunAttributesAsync(workflowId, cancellationToken).ConfigureAwait(false);
+        return rows.FirstOrDefault(row => row.Key == ReservedKeys.Run) is { } run && Guid.TryParse(run.Value, out var runId)
+            ? (runId, [.. rows.Where(row => !row.Key.StartsWith('$')).Select(row => KeyValuePair.Create(row.Key, row.Value))])
+            : null;
+    }
+
+    internal async ValueTask<IReadOnlyList<AgentSlotView>> WithTimingAsync(IReadOnlyList<AgentSlotView> slots, CancellationToken cancellationToken)
+    {
+        if (_store is not IJobHistoryBatchStore batch)
+        {
+            return slots;
+        }
+        var timed = new List<AgentSlotView>(slots.Count);
+        foreach (var page in slots.Chunk(_store.Bounds.MaxMonitorPageSize))
+        {
+            var histories = await batch.GetJobHistoriesAsync([.. page.Select(slot => slot.ExecutionId)], cancellationToken).ConfigureAwait(false);
+            timed.AddRange(page.Select(slot => AgentSlots.Timed(slot, histories.GetValueOrDefault(slot.ExecutionId))));
+        }
+        return timed;
     }
 
     /// <summary>
@@ -216,22 +300,39 @@ public sealed class AgentMonitor
     public async ValueTask<AgentSlotStates?> GetSlotStatesAsync(Guid runId, Guid executionId, CancellationToken cancellationToken = default)
     {
         await _catalog.Controls.AuthorizeAsync(new AgentOperatorRequest.ViewSlotStates(runId, executionId), cancellationToken).ConfigureAwait(false);
-        if (await _store.GetJobAsync(executionId, cancellationToken).ConfigureAwait(false) is not { WireName: AgentSlot.WireName, WorkflowId: { } segment } job
+        return await SlotStatesAsync(runId, executionId, new Dictionary<Guid, RunSlot>(), cancellationToken).ConfigureAwait(false);
+    }
+
+    internal async ValueTask<AgentSlotStates?> ReadSlotStatesAsync(AgentRunRead.Projected read, Guid executionId, CancellationToken cancellationToken)
+    {
+        await _catalog.Controls.AuthorizeAsync(new AgentOperatorRequest.ViewSlotStates(read.RunId, executionId), cancellationToken).ConfigureAwait(false);
+        return await SlotStatesAsync(read.RunId, executionId, read.Graph.Slots, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async ValueTask<AgentSlotStates?> SlotStatesAsync(
+        Guid runId, Guid executionId, IReadOnlyDictionary<Guid, RunSlot> slots, CancellationToken cancellationToken)
+    {
+        if ((slots.TryGetValue(executionId, out var known) ? known.Job : await _store.GetJobAsync(executionId, cancellationToken).ConfigureAwait(false))
+                is not { WireName: AgentSlot.WireName, WorkflowId: { } segment } job
             || JsonSerializer.Deserialize(AgentSlot.RawSeed(job.Payload), AgentJson.Default.AgentSeed) is not { } seed
             || seed.RunId != runId)
         {
             return null;
         }
-        var startNode = _catalog.Find(seed.Definition).Definition.StartNode;
+        var startNode = StartNodeOf(seed);
         var blobs = (IStateBlobStore)_store;
-        var slot = await SlotAsync(job, cancellationToken).ConfigureAwait(false);
-        var continued = slot.Payload.Continues is { } address
+        var slot = known ?? await SlotAsync(job, cancellationToken).ConfigureAwait(false);
+        var continued = slot.Continued ?? (slot.Payload.Continues is { } address
             ? await AgentSlotRunner.ReadOutputAtAsync(blobs, seed, segment, address, cancellationToken).ConfigureAwait(false)
+            : null);
+        var parent = slot.Payload.Parent is { } parentId
+            ? slots.GetValueOrDefault(parentId) ?? (await _store.GetJobAsync(parentId, cancellationToken).ConfigureAwait(false) is { } parentJob
+                ? await SlotAsync(parentJob, cancellationToken).ConfigureAwait(false)
+                : null)
             : null;
-        var parent = slot.Payload.Parent is { } parentId && await _store.GetJobAsync(parentId, cancellationToken).ConfigureAwait(false) is { } parentJob
-            ? await SlotAsync(parentJob, cancellationToken).ConfigureAwait(false)
+        var rerunOf = slot.Payload.Reruns is [.., var of]
+            ? (slots.GetValueOrDefault(of)?.Job ?? await _store.GetJobAsync(of, cancellationToken).ConfigureAwait(false))?.State
             : null;
-        var rerunOf = slot.Payload.Reruns is [.., var of] ? (await _store.GetJobAsync(of, cancellationToken).ConfigureAwait(false))?.State : null;
         if (AgentSlots.WorkOf(slot with { Continued = continued }, parent, rerunOf, seed, startNode) is not { } work)
         {
             return new AgentSlotStates(null, null);
@@ -251,11 +352,26 @@ public sealed class AgentMonitor
         }
     }
 
+    private string StartNodeOf(AgentSeed seed) => _catalog.Find(seed.Definition).Definition.StartNode;
+
+    private IReadOnlyList<AgentSlotView> SlotsOf(SegmentSlots read) => AgentSlots.List(read.Segment, read.Slots, read.Seed, StartNodeOf(read.Seed));
+
     private async ValueTask<RunSlot> SlotAsync(JobRecord job, CancellationToken cancellationToken)
         => new(
             job,
             JsonSerializer.Deserialize(job.Payload.Span, AgentJson.Default.AgentSlot)!,
             await AgentSlotRunner.ReadOutputAsync(_store, job, cancellationToken).ConfigureAwait(false));
+}
+
+/// <summary>The governed step a budget holds a run at: effect <paramref name="Effect"/> asks the budget of <paramref name="Scope"/> in <paramref name="Unit"/> to reserve <paramref name="Bound"/>, null when its parameters no longer parse.</summary>
+internal sealed record BudgetHold(string Effect, AgentBudgetScope Scope, string Unit, long? Bound);
+
+internal abstract record AgentRunRead(Guid RunId, string Agent, ScopeAttributes Attributes)
+{
+    internal sealed record Projected(AgentRun Run, IReadOnlyList<AgentSlotView> Slots, RunGraph Graph, StateAddress State, Guid StateSlot)
+        : AgentRunRead(Run.RunId, Run.Agent, Run.Attributes);
+
+    internal sealed record Unregistered(Guid RunId, string Agent, ScopeAttributes Attributes) : AgentRunRead(RunId, Agent, Attributes);
 }
 
 /// <summary>An agent as this host registers it, as <see cref="AgentMonitor.GetDefinitionAsync"/> reads it.</summary>
@@ -316,7 +432,10 @@ public sealed record AgentBudgetView
 /// <summary>Gets the <see cref="AgentMonitor"/> of a monitor.</summary>
 public static class AgentMonitorExtensions
 {
-    /// <summary>The agent reads over this monitor's store, with the gates <c>UseAgents</c> set.</summary>
+    /// <summary>
+    /// The agent reads over this monitor's store, with the gates <c>UseAgents</c> set and the clock the host registers
+    /// as its <see cref="TimeProvider"/>, or the system clock when it registers none.
+    /// </summary>
     /// <param name="monitor">The monitor.</param>
     /// <param name="services">The service provider that <c>UseAgents</c> registered into.</param>
     /// <returns>The agent monitor.</returns>
@@ -332,5 +451,5 @@ public static class AgentMonitorExtensions
     /// </code>
     /// </example>
     public static AgentMonitor Agents(this BackWaveMonitor monitor, IServiceProvider services)
-        => new(monitor.Store, services.GetRequiredService<AgentCatalog>());
+        => new(monitor.Store, services.GetRequiredService<AgentCatalog>(), services.GetService<TimeProvider>() ?? TimeProvider.System);
 }

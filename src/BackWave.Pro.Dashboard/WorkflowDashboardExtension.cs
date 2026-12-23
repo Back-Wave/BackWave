@@ -1,6 +1,7 @@
 using BackWave.Dashboard;
 using BackWave.Monitor;
 using BackWave.Operations;
+using BackWave.Pro.Agents;
 using BackWave.Storage;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
@@ -85,6 +86,23 @@ public sealed class WorkflowDashboardExtension : IDashboardExtension
         };
     }
 
+    private static async Task<Guid?> AgentRunOfAsync(DashboardPageContext context, Guid workflowId)
+    {
+        var services = context.Http.RequestServices;
+        if (services.GetService<AgentMonitor>() is not { } agents
+            || await agents.SegmentOfAsync(workflowId, context.Http.RequestAborted).ConfigureAwait(false) is not { } segment)
+        {
+            return null;
+        }
+        return services.GetService<BackWaveAgentsDashboardOptions>() is { } options
+            && await options.AuthorizeViewAgents(context.Http).ConfigureAwait(false) is { } access
+            && AgentRunVisibility.Allows(access, segment.Attributes)
+            && services.GetService<AgentOperator>() is { } @operator
+            && (await @operator.AskAsync(new AgentOperatorRequest.ViewSlots(segment.RunId), context.Http.RequestAborted).ConfigureAwait(false)).Allows
+            ? segment.RunId
+            : null;
+    }
+
     // The full graph: members as JobSnapshots, the immutable structural edges, and the derived status,
     // through the Pro monitor surface. A non-Guid id or an unknown Workflow returns null, so the
     // dashboard renders its Not Found page.
@@ -109,6 +127,7 @@ public sealed class WorkflowDashboardExtension : IDashboardExtension
                 ? await context.Http.RequestServices.GetRequiredService<BackWaveOperator>().CancelRefusalAsync(workflowId, context.Http.RequestAborted)
                     .ConfigureAwait(false)
                 : null,
+            ["AgentRunId"] = await AgentRunOfAsync(context, workflowId).ConfigureAwait(false),
         };
 
         // In-place member selection (?member=): when the query names a member of THIS Workflow, fetch
