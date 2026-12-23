@@ -47,6 +47,9 @@ public sealed class AgentLoop<TState> : AgentChain<TState, AgentLoop<TState>>
     /// state. It reads a fresh copy of the state the run commits, like a branch condition, and a condition that
     /// throws fails the run at once. Under <c>BackWaveHarness</c>, each time it runs, it runs twice, over two fresh
     /// copies, and two different answers fail the run.
+    /// The BackWave analyzer checks it as a route, as <see cref="AgentRouteAttribute"/> describes, so the build
+    /// fails when it captures a value, reads a source of change, writes, blocks, or calls code that the analyzer
+    /// cannot see is pure.
     /// </param>
     /// <param name="label">
     /// The exit's name on its edge in the agent's topology chart, as written, before the loop's cap, as in
@@ -66,7 +69,7 @@ public sealed class AgentLoop<TState> : AgentChain<TState, AgentLoop<TState>>
     /// </code>
     /// </example>
     public AgentLoop<TState> Until(
-        Func<TState, bool> condition, string? label = null, [CallerArgumentExpression(nameof(condition))] string? conditionText = null)
+        [AgentRoute] Func<TState, bool> condition, string? label = null, [CallerArgumentExpression(nameof(condition))] string? conditionText = null)
     {
         ArgumentNullException.ThrowIfNull(condition);
         Set(nameof(Until), Condition is not null);

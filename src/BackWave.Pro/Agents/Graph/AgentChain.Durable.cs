@@ -67,7 +67,12 @@ public abstract partial class AgentChain<TState, TChain>
     /// <param name="timeout">
     /// How long to wait, zero or more, from the moment the run starts to wait. Null waits until the signal comes.
     /// </param>
-    /// <param name="onSignal">Folds the signal into the state: a pure function of the two that returns the new state.</param>
+    /// <param name="onSignal">
+    /// Folds the signal into the state: a pure function of the two that returns the new state.
+    /// The BackWave analyzer checks it as a route, as <see cref="AgentRouteAttribute"/> describes, so the build
+    /// fails when it captures a value, reads a source of change, writes, blocks, or calls code that the analyzer
+    /// cannot see is pure.
+    /// </param>
     /// <param name="onTimeout">Adds the steps of the timeout path, or null to go on after the wait when the timeout passes.</param>
     /// <param name="name">The position's id, or null for the id the signal type gives.</param>
     /// <returns>This chain.</returns>
@@ -90,7 +95,7 @@ public abstract partial class AgentChain<TState, TChain>
     /// </code>
     /// </example>
     public TChain WaitFor<TSignal>(
-        TimeSpan? timeout, Func<TState, TSignal, TState> onSignal, Action<AgentTimeoutPath<TState>>? onTimeout = null, string? name = null)
+        TimeSpan? timeout, [AgentRoute] Func<TState, TSignal, TState> onSignal, Action<AgentTimeoutPath<TState>>? onTimeout = null, string? name = null)
         where TSignal : class, IAgentSignal
     {
         ArgumentNullException.ThrowIfNull(onSignal);
@@ -139,8 +144,18 @@ public abstract partial class AgentChain<TState, TChain>
     /// </remarks>
     /// <typeparam name="TEffect">An <see cref="EffectAttribute"/> record whose dispatch returns <typeparamref name="TResult"/>.</typeparam>
     /// <typeparam name="TResult">What the effect's handler returns, which <paramref name="onOutcome"/> reads when the effect succeeds.</typeparam>
-    /// <param name="effect">Builds the effect from the state.</param>
-    /// <param name="onOutcome">Folds the outcome into the state: a pure function of the two that returns the new state.</param>
+    /// <param name="effect">
+    /// Builds the effect from the state: a pure function of the state.
+    /// The BackWave analyzer checks it as a route, as <see cref="AgentRouteAttribute"/> describes, so the build
+    /// fails when it captures a value, reads a source of change, writes, blocks, or calls code that the analyzer
+    /// cannot see is pure.
+    /// </param>
+    /// <param name="onOutcome">
+    /// Folds the outcome into the state: a pure function of the two that returns the new state.
+    /// The BackWave analyzer checks it as a route, as <see cref="AgentRouteAttribute"/> describes, so the build
+    /// fails when it captures a value, reads a source of change, writes, blocks, or calls code that the analyzer
+    /// cannot see is pure.
+    /// </param>
     /// <param name="name">The position's id, or null for the id the effect type gives.</param>
     /// <returns>This chain.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="effect"/> or <paramref name="onOutcome"/> is null.</exception>
@@ -162,7 +177,7 @@ public abstract partial class AgentChain<TState, TChain>
     /// </code>
     /// </example>
     public TChain Propose<TEffect, TResult>(
-        Func<TState, TEffect> effect, Func<TState, EffectOutcome<TResult>, TState> onOutcome, string? name = null)
+        [AgentRoute] Func<TState, TEffect> effect, [AgentRoute] Func<TState, EffectOutcome<TResult>, TState> onOutcome, string? name = null)
         where TEffect : class, IEffect<TResult>, IEffectContract
     {
         ArgumentNullException.ThrowIfNull(effect);
@@ -206,10 +221,18 @@ public abstract partial class AgentChain<TState, TChain>
     /// </remarks>
     /// <typeparam name="TAgent">A registered agent class, either an <see cref="AgentAttribute"/> class or a graph agent.</typeparam>
     /// <typeparam name="TChildState">The child agent's state type.</typeparam>
-    /// <param name="start">Builds the child's initial state from this run's state.</param>
+    /// <param name="start">
+    /// Builds the child's initial state from this run's state: a pure function of the state.
+    /// The BackWave analyzer checks it as a route, as <see cref="AgentRouteAttribute"/> describes, so the build
+    /// fails when it captures a value, reads a source of change, writes, blocks, or calls code that the analyzer
+    /// cannot see is pure.
+    /// </param>
     /// <param name="onEnd">
     /// Folds how the child ended into the state: completed with its final state, failed, or cancelled. A pure
     /// function of the two that returns the new state.
+    /// The BackWave analyzer checks it as a route, as <see cref="AgentRouteAttribute"/> describes, so the build
+    /// fails when it captures a value, reads a source of change, writes, blocks, or calls code that the analyzer
+    /// cannot see is pure.
     /// </param>
     /// <param name="name">The position's id, or null for the id the agent type gives.</param>
     /// <returns>This chain.</returns>
@@ -229,7 +252,7 @@ public abstract partial class AgentChain<TState, TChain>
     /// </code>
     /// </example>
     public TChain Child<TAgent, TChildState>(
-        Func<TState, TChildState> start, Func<TState, ChildOutcome<TChildState>, TState> onEnd, string? name = null)
+        [AgentRoute] Func<TState, TChildState> start, [AgentRoute] Func<TState, ChildOutcome<TChildState>, TState> onEnd, string? name = null)
         where TAgent : IAgent<TChildState>
     {
         ArgumentNullException.ThrowIfNull(start);

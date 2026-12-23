@@ -121,8 +121,11 @@ public sealed class AgentGraphManifestTests : IDisposable
         Assert.StartsWith(
             "The positions of agent 'press-release' changed, and its version is still 3 (added: review, publish; removed: editor-review). "
                 + "A rolling deploy needs a raised version for each added, renamed, or removed position, so a host of the old version does not take a run "
-                + "routed to a position it lacks. Raise the graph's Version(...) to 4. "
-                + "For each renamed or removed id a run may wait at, add .Moved(\"<old id>\", \"<new id>\"): editor-review. "
+                + "routed to a position it lacks. Raise the Version(...) of graph 'press-release', or the Version in its [Agent] attribute "
+                + "when agent 'press-release' is an [Agent] class, to 4. "
+                + "For each renamed or removed id a run may wait at, add .Moved(\"<old id>\", \"<new id>\") to the graph: editor-review. "
+                + "When an [Agent] class renamed one of its nodes, add [AgentNode(MovedFrom = [\"<old node name>\"])] to the node that replaces it instead, "
+                + "with the class's own node name, without the prefix of an include. "
                 + $"Then rerun with BACKWAVE_UPDATE_MANIFESTS=1 to write {path}.\n--- {path}\n",
             failed.Message);
         Assert.Equal(Chart(3, "draft", "editor-review"), File.ReadAllText(path));

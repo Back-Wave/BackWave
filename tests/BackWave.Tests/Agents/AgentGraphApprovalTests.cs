@@ -165,6 +165,46 @@ public sealed class AgentGraphApprovalTests
     }
 
     [Fact]
+    public async Task ARefundOf120_InEachPassOfALoop_WaitsForItsOwnApproval_AndDispatchesOncePerPass()
+    {
+        var host = new ApprovalHost();
+        var runId = await host.StartAsync<LoopedRefundApprovalGraph>(Case(120m));
+
+        var hashes = new List<string>();
+        for (var pass = 1; pass <= 2; pass++)
+        {
+            var waiting = await RunAsync(host, runId);
+            Assert.Equal((AgentRunStatus.Waiting, AgentWaitReason.Approval), (waiting.Status, waiting.Wait?.Reason));
+            Assert.Equal(pass - 1, host.Ledger.Calls.Count);
+            hashes.Add(waiting.Wait!.Approval!.ActionHash);
+            Assert.Equal(AgentApprovalResult.Posted, await host.Agents.ApproveAsync(runId, waiting.Wait.Approval.ActionHash, "bob"));
+            await host.DrainAsync();
+        }
+
+        var run = await RunAsync(host, runId);
+        Assert.Equal(AgentRunStatus.Completed, run.Status);
+        Assert.Equal(["fold", "fold", "resolve"], CaseOf(run).Trail);
+        Assert.Equal(2, host.Ledger.Calls.Count);
+        Assert.Equal(2, hashes.Distinct().Count());
+        Assert.Equal(
+            [GovernanceDecision.RequireApproval, GovernanceDecision.Allow, GovernanceDecision.RequireApproval, GovernanceDecision.Allow],
+            (await DecisionsAsync(host, runId)).Select(d => d.Decision!.Value));
+    }
+
+    [Fact]
+    public async Task ARefundOf20_InEachPassOfALoop_IsAllowedWithNoApproval()
+    {
+        var host = new ApprovalHost();
+        var runId = await host.StartAsync<LoopedRefundApprovalGraph>(Case(20m));
+
+        var run = await RunAsync(host, runId);
+        Assert.Equal(AgentRunStatus.Completed, run.Status);
+        Assert.Equal(["fold", "fold", "resolve"], CaseOf(run).Trail);
+        Assert.Equal(2, host.Ledger.Calls.Count);
+        Assert.All(await DecisionsAsync(host, runId), d => Assert.Equal(GovernanceDecision.Allow, d.Decision!.Value));
+    }
+
+    [Fact]
     public async Task APredicateThatThrows_DeniesTheEffectPolicyThrew_ForItsGraphOnly()
     {
         var host = new ApprovalHost();
@@ -260,6 +300,7 @@ public sealed class AgentGraphApprovalTests
                 .Add<BrittleSupportGraph>(o => o.Json(GraphApprovalTestJson.Default))
                 .Add<IncludedRefundApprovalGraph>(o => o.Json(AgentTestJson.Default))
                 .Add<FragmentRefundApprovalGraph>(o => o.Json(GraphApprovalTestJson.Default))
+                .Add<LoopedRefundApprovalGraph>(o => o.Json(GraphApprovalTestJson.Default))
                 .Add<RefundAgent>(o => (refunder ?? (_ => { }))(o.Json(AgentTestJson.Default)))
                 .UseGovernance(g => g
                     .Effect<IssueRefund, RefundReceipt, RefundHandler>()

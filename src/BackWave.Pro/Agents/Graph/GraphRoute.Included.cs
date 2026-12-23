@@ -19,5 +19,7 @@ internal abstract partial record GraphRoute<TState>
         public override NodeResult<TState> Take(Committed<TState> committed, RouteCursor cursor) => Then.Take(committed, cursor);
 
         public override IEnumerable<GraphEdge> Edges(string from, string? label) => Then.Edges(from, label);
+
+        public override string Subject(string at) => Then.Subject(at);
     }
 }

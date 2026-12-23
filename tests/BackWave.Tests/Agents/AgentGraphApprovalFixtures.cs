@@ -104,6 +104,20 @@ public sealed class IncludedRefundApprovalGraph : IAgent<RefundState>
         .Build();
 }
 
+/// <summary>Proposes a refund on each of two passes of a loop, so each pass is decided on its own.</summary>
+public sealed class LoopedRefundApprovalGraph : IAgent<SupportCase>
+{
+    public static AgentDefinition Definition { get; } = AgentGraph<SupportCase>
+        .Create("looped-support")
+        .Requires("payments.refund")
+        .RequireApproval<IssueRefund>(refund => refund.Amount > 50m, reason: "a refund over 50.00 needs a person")
+        .Repeat(loop => loop
+            .Propose<IssueRefund, RefundReceipt>(s => new IssueRefund(s.Order, s.Amount), onOutcome: (s, outcome) => s.Fold(outcome))
+            .MaxIterations(2))
+        .Then<ResolveCaseNode>()
+        .Build();
+}
+
 public static class SupportFragments
 {
     public static readonly AgentFragment<SupportCase> Refund = AgentFragment<SupportCase>.Create("refund", f => f

@@ -14,7 +14,10 @@ namespace BackWave.Testing;
 /// A run that waits stores the id of its next position. A deploy that renames or removes a position strands the
 /// runs parked at it, and a rolling deploy can route a run to a position that a host of the old version lacks.
 /// So the test fails when the chart's positions change and its version does not: raise the graph's
-/// <c>Version(...)</c> in the same change, and map each renamed or removed id with <c>.Moved(old, new)</c>.
+/// <c>Version(...)</c> in the same change, and map each renamed or removed id with <c>.Moved(old, new)</c>. For an
+/// <c>[Agent]</c> class, raise <c>Version</c> in its <c>[Agent]</c> attribute, and map each renamed or removed node
+/// with <c>MovedFrom</c> in the <c>[AgentNode]</c> attribute of the node that replaces it. <c>MovedFrom</c> takes the
+/// class's own node name, also when a graph includes the class under a prefix.
 /// </para>
 /// <para>
 /// To accept a change, run the tests with the environment variable <c>BACKWAVE_UPDATE_MANIFESTS</c> set to
@@ -155,11 +158,13 @@ internal static partial class ManifestCheck
         {
             var added = current.Positions.Where(p => !before.Positions.Contains(p)).ToList();
             var removed = before.Positions.Where(p => !current.Positions.Contains(p)).ToList();
-            var moves = removed.Count == 0 ? "" : $" For each renamed or removed id a run may wait at, add .Moved(\"<old id>\", \"<new id>\"): {string.Join(", ", removed)}.";
+            var moves = removed.Count == 0 ? "" : $" For each renamed or removed id a run may wait at, add .Moved(\"<old id>\", \"<new id>\") to the graph: {string.Join(", ", removed)}. " +
+                "When an [Agent] class renamed one of its nodes, add [AgentNode(MovedFrom = [\"<old node name>\"])] to the node that replaces it instead, " +
+                "with the class's own node name, without the prefix of an include.";
             return new Verdict.Fail(
                 $"The positions of agent '{current.Agent}' changed, and its version is still {current.Version}" +
                 $" (added: {Listed(added)}; removed: {Listed(removed)}). A rolling deploy needs a raised version for each added, renamed, or removed position, " +
-                $"so a host of the old version does not take a run routed to a position it lacks. Raise the graph's Version(...) to {current.Version + 1}.{moves} " +
+                $"so a host of the old version does not take a run routed to a position it lacks. Raise the Version(...) of graph '{current.Agent}', or the Version in its [Agent] attribute when agent '{current.Agent}' is an [Agent] class, to {current.Version + 1}.{moves} " +
                 $"Then rerun with {AgentGraphManifest.UpdateVariable}=1 to write {file}.\n{diff}");
         }
         if (update)

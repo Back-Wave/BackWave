@@ -136,8 +136,10 @@ public sealed class AgentGraph<TState> : AgentChain<TState, AgentGraph<TState>>
     /// <see cref="AgentOptions.Policy{TEffect}"/> and of <see cref="GovernanceBuilder.Policy{TEffect}"/>. Any
     /// policy that denies wins over its ask and its Allow. The predicate runs in the governed step, over the effect
     /// parsed from the proposal, and again after an approval comes, before the dispatch; any approver's approval
-    /// meets its ask. It must be pure: it reads only the effect and never does I/O. When it throws, the effect is
-    /// denied with reason code <c>policy-threw</c>, for this agent only.
+    /// meets its ask. It must not do I/O. It is a policy, not a route: the decision record keeps each answer, so the
+    /// BackWave analyzer does not check it as it checks a route, and it may read a value that the code around it
+    /// captures, such as a limit from configuration. When it throws, the effect is denied with reason code
+    /// <c>policy-threw</c>, for this agent only.
     /// </para>
     /// <para>
     /// Decision records and their trace name the policy <c>RequireApproval&lt;TEffect&gt; of graph &lt;name&gt; version
@@ -344,7 +346,9 @@ public sealed class AgentGraph<TState> : AgentChain<TState, AgentGraph<TState>>
             {
                 problems.Add($"Position id '{shared.Key}' of {shared.First().Construct} is {shared.Key.Length} characters. An id with the prefixes of " +
                     $"its fragments and includes is at most {PositionIds.MaxLength} characters. " +
-                    (named is null ? "Shorten its name" : $"Give it a shorter name with {named}") + ", or shorten the name of a fragment or include around it.");
+                    (named is null
+                        ? "Shorten the prefix of the include or the name of a fragment around it, or rename the node in its agent class."
+                        : $"Give it a shorter name with {named}, or shorten the name of a fragment or include around it."));
             }
             if (shared.Count() > 1 && !clashes.Any(clash => shared.Key.StartsWith(clash[0].Id + PositionIds.Separator, StringComparison.Ordinal)))
             {
