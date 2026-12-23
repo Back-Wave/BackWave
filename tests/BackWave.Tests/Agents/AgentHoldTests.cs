@@ -1112,6 +1112,10 @@ public sealed class AgentHoldTests
         public ValueTask<long> CountRunSummariesAsync(RunSummaryFilter filter, long limit, CancellationToken cancellationToken = default)
             => inner.CountRunSummariesAsync(filter, limit, cancellationToken);
 
+        public ValueTask<IReadOnlyList<RunSummaryGroupCount>> CountRunSummaryGroupsAsync(
+            RunSummaryFilter filter, long limit, CancellationToken cancellationToken = default)
+            => inner.CountRunSummaryGroupsAsync(filter, limit, cancellationToken);
+
         public ValueTask<BudgetReserveResult> ReserveAsync(
             BudgetReservation reservation, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
             => inner.ReserveAsync(reservation, now, transaction, cancellationToken);

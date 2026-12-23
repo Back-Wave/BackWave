@@ -53,6 +53,19 @@ internal static class AgentRunSummaries
         Attributes = [.. filter.Attributes.Select(pair => new RunAttribute(pair.Key, pair.Value))],
     };
 
+    public static AgentRunCounts Counts(IReadOnlyList<RunSummaryGroupCount> groups, long maxCount, long maxRead)
+    {
+        var read = groups.Sum(group => group.Count);
+        var cut = read > maxRead;
+        AgentRunCount Count(long count) => new(Math.Min(count, maxCount), cut || count > maxCount);
+        return new AgentRunCounts(
+            Count(read),
+            Count(groups.Where(group => group.Attention).Sum(group => group.Count)),
+            Enum.GetValues<AgentRunStatus>().ToDictionary(status => status, status => Count(groups.Where(group => group.Status == (int)status).Sum(group => group.Count))),
+            Enum.GetValues<AgentWaitReason>().ToDictionary(
+                reason => reason, reason => Count(groups.Where(group => group.WaitReason == (int)reason).Sum(group => group.Count))));
+    }
+
     public static AgentRunSummary View(RunSummaryRow row)
     {
         var summary = row.Summary;

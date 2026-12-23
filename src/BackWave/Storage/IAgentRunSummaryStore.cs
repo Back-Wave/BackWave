@@ -262,7 +262,30 @@ public interface IAgentRunSummaryStore
     /// <exception cref="ArgumentNullException"><paramref name="filter"/> is null.</exception>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="limit"/> is less than 1.</exception>
     ValueTask<long> CountRunSummariesAsync(RunSummaryFilter filter, long limit, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Counts the rows that match <paramref name="filter"/> in groups, one group for each set of
+    /// <see cref="RunSummaryValues.Status"/>, <see cref="RunSummaryValues.WaitReason"/>, and
+    /// <see cref="RunSummaryValues.Attention"/> that a matching row holds. It reads at most <paramref name="limit"/>
+    /// matching rows, in no set order: when more rows match, the groups count <paramref name="limit"/> of them, so their
+    /// counts add up to <paramref name="limit"/>.
+    /// </summary>
+    /// <param name="filter">The rows to count.</param>
+    /// <param name="limit">The most rows to read, at least 1.</param>
+    /// <param name="cancellationToken">Cancels the read.</param>
+    /// <returns>One group for each set of values that a counted row holds, in no set order; empty when no row matches.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="filter"/> is null.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="limit"/> is less than 1.</exception>
+    ValueTask<IReadOnlyList<RunSummaryGroupCount>> CountRunSummaryGroupsAsync(
+        RunSummaryFilter filter, long limit, CancellationToken cancellationToken = default);
 }
+
+/// <summary>One group of <see cref="IAgentRunSummaryStore.CountRunSummaryGroupsAsync"/>: the values its rows share, and how many it counted.</summary>
+/// <param name="Status">The <see cref="RunSummaryValues.Status"/> code of the group's rows.</param>
+/// <param name="WaitReason">The <see cref="RunSummaryValues.WaitReason"/> code of the group's rows, or null when they hold none.</param>
+/// <param name="Attention">The <see cref="RunSummaryValues.Attention"/> of the group's rows.</param>
+/// <param name="Count">The rows of the group that were counted, at least 1.</param>
+public readonly record struct RunSummaryGroupCount(int Status, int? WaitReason, bool Attention, long Count);
 
 /// <summary>What one <see cref="IAgentRunSummaryStore.ReconcileRunSummariesAsync"/> call changed.</summary>
 /// <param name="Deleted">The rows it deleted because their run was gone.</param>

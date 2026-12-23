@@ -251,6 +251,25 @@ public sealed partial class PostgresJobStore : IAgentRunSummaryStore
         return (long)(await command.ExecuteScalarCountedAsync(cancellationToken).ConfigureAwait(false))!;
     }
 
+    /// <inheritdoc/>
+    public async ValueTask<IReadOnlyList<RunSummaryGroupCount>> CountRunSummaryGroupsAsync(
+        RunSummaryFilter filter, long limit, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(filter);
+        ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
+        var statement = GroupCountStatement(filter, limit);
+        await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
+        await using var connection = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var command = Cmd(statement, connection);
+        var groups = new List<RunSummaryGroupCount>();
+        await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            groups.Add(new(reader.GetInt32(0), reader.IsDBNull(1) ? null : reader.GetInt32(1), reader.GetInt16(2) == 1, reader.GetInt64(3)));
+        }
+        return groups;
+    }
+
     internal readonly record struct SummaryStatement(string Sql, NpgsqlParameter[] Parameters);
 
     internal static SummaryStatement ClaimStatement(DirtyRunSummaryQuery query, int limit, DateTimeOffset now)
@@ -325,11 +344,28 @@ public sealed partial class PostgresJobStore : IAgentRunSummaryStore
     /// </summary>
     internal static SummaryStatement CountStatement(RunSummaryFilter filter, long limit)
     {
+        var matched = MatchedStatement(filter, limit, "1");
+        return matched with { Sql = $"SELECT count(*) FROM ({matched.Sql}) AS matched" };
+    }
+
+    internal static SummaryStatement GroupCountStatement(RunSummaryFilter filter, long limit)
+    {
+        var matched = MatchedStatement(filter, limit, "s.status, s.wait_reason, s.attention");
+        return matched with
+        {
+            Sql = $"SELECT status, wait_reason, attention, count(*) FROM ({matched.Sql}) AS matched GROUP BY status, wait_reason, attention",
+        };
+    }
+
+    // At most `limit` matching rows, each with `columns` of its agent_runs row. With an attribute in the filter, the
+    // first attribute's index rows drive the read and each probes agent_runs by its segment.
+    private static SummaryStatement MatchedStatement(RunSummaryFilter filter, long limit, string columns)
+    {
         List<NpgsqlParameter> parameters = [new("limit", limit)];
         if (filter.Attributes.Count == 0)
         {
             var where = FilterConditions(filter, parameters);
-            return new($"SELECT count(*) FROM (SELECT 1 FROM backwave.agent_runs s {WhereClause(where)} LIMIT @limit) AS matched", [.. parameters]);
+            return new($"SELECT {columns} FROM backwave.agent_runs s {WhereClause(where)} LIMIT @limit", [.. parameters]);
         }
         var driver = filter.Attributes[0];
         var probe = FilterConditions(filter with { Attributes = [.. filter.Attributes.Skip(1)] }, parameters);
@@ -338,11 +374,10 @@ public sealed partial class PostgresJobStore : IAgentRunSummaryStore
         parameters.Add(new("driverValue", driver.Value));
         return new(
             $"""
-            SELECT count(*) FROM (
-                SELECT 1 FROM backwave.agent_run_attributes d
-                CROSS JOIN LATERAL (SELECT 1 FROM backwave.agent_runs s {WhereClause(probe)} LIMIT 1) AS matching
-                WHERE d.key = @driverKey AND d.value = @driverValue
-                LIMIT @limit) AS matched
+            SELECT m.* FROM backwave.agent_run_attributes d
+            CROSS JOIN LATERAL (SELECT {columns} FROM backwave.agent_runs s {WhereClause(probe)} LIMIT 1) AS m
+            WHERE d.key = @driverKey AND d.value = @driverValue
+            LIMIT @limit
             """,
             [.. parameters]);
     }

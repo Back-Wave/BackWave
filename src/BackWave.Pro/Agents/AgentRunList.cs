@@ -1,8 +1,9 @@
 namespace BackWave.Pro.Agents;
 
 /// <summary>
-/// Which runs <see cref="AgentMonitor.ListRunsAsync"/> lists and <see cref="AgentMonitor.CountRunsAsync"/> counts. A run
-/// matches when it matches every value that is set; the default filter matches every run.
+/// Which runs <see cref="AgentMonitor.ListRunsAsync"/> lists and <see cref="AgentMonitor.CountRunsAsync"/> and
+/// <see cref="AgentMonitor.CountRunsByStatusAsync"/> count. A run matches when it matches every value that is set; the
+/// default filter matches every run.
 /// </summary>
 public sealed record AgentRunFilter
 {
@@ -36,7 +37,7 @@ public sealed record AgentRunFilter
 }
 
 /// <summary>Which page of runs <see cref="AgentMonitor.ListRunsAsync"/> reads.</summary>
-public sealed record AgentRunQuery
+public sealed record AgentRunListQuery
 {
     /// <summary>The runs to list. Defaults to every run, and null lists every run too.</summary>
     public AgentRunFilter Filter { get; init; } = new();
@@ -59,8 +60,8 @@ public readonly record struct AgentRunCursor(DateTimeOffset StartedAt, Guid RunI
 /// Oracle compare ids as their native id types, so that order can differ from <see cref="Guid.CompareTo(Guid)"/>.
 /// </param>
 /// <param name="Next">
-/// The <see cref="AgentRunQuery.After"/> of the next page when this page is full, or null when it is not. A full page
-/// can be the last one, and the page after it is then empty.
+/// The <see cref="AgentRunListQuery.After"/> of the next page, or null when this page is the last. A run that starts or
+/// a change that the refresher reads after this page can still add a run to the next page or take one from it.
 /// </param>
 public sealed record AgentRunPage(IReadOnlyList<AgentRunSummary> Runs, AgentRunCursor? Next);
 
@@ -68,6 +69,29 @@ public sealed record AgentRunPage(IReadOnlyList<AgentRunSummary> Runs, AgentRunC
 /// <param name="Count">The runs that match, at most <see cref="AgentMonitor.MaxCount"/>.</param>
 /// <param name="AtLeast">True when the count stopped at <see cref="AgentMonitor.MaxCount"/>, so more runs may match.</param>
 public readonly record struct AgentRunCount(long Count, bool AtLeast);
+
+/// <summary>
+/// How many runs that match a filter have each status and each wait reason, and how many need a person, as
+/// <see cref="AgentMonitor.CountRunsByStatusAsync"/> counts them. Each count stops at <see cref="AgentMonitor.MaxCount"/>,
+/// as a <see cref="AgentMonitor.CountRunsAsync"/> count does.
+/// </summary>
+/// <param name="All">Every run that matches: the count that <see cref="AgentMonitor.CountRunsAsync"/> gives for the same filter.</param>
+/// <param name="NeedsAttention">
+/// The runs that need a person: the count that <see cref="AgentMonitor.CountRunsAsync"/> gives for the filter with
+/// <see cref="AgentRunFilter.NeedsAttention"/> set.
+/// </param>
+/// <param name="ByStatus">
+/// The runs with each status, with every <see cref="AgentRunStatus"/> as a key; a status that no run has counts 0.
+/// </param>
+/// <param name="ByWaitReason">
+/// The waiting runs that wait for each reason, with every <see cref="AgentWaitReason"/> as a key; a reason that no run
+/// waits for counts 0.
+/// </param>
+public sealed record AgentRunCounts(
+    AgentRunCount All,
+    AgentRunCount NeedsAttention,
+    IReadOnlyDictionary<AgentRunStatus, AgentRunCount> ByStatus,
+    IReadOnlyDictionary<AgentWaitReason, AgentRunCount> ByWaitReason);
 
 /// <summary>What a waiting run waits for, as its summary shows it.</summary>
 /// <param name="Reason">Why it waits.</param>

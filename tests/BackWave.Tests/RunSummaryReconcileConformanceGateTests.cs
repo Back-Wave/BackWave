@@ -287,6 +287,10 @@ public sealed class RunSummaryReconcileConformanceGateTests
         public ValueTask<long> CountRunSummariesAsync(RunSummaryFilter filter, long limit, CancellationToken cancellationToken = default)
             => memory.CountRunSummariesAsync(filter, limit, cancellationToken);
 
+        public ValueTask<IReadOnlyList<RunSummaryGroupCount>> CountRunSummaryGroupsAsync(
+            RunSummaryFilter filter, long limit, CancellationToken cancellationToken = default)
+            => memory.CountRunSummaryGroupsAsync(filter, limit, cancellationToken);
+
         private async ValueTask<Dictionary<Guid, RunSummaryRow>> StoredRowsAsync(CancellationToken cancellationToken)
         {
             var rows = new Dictionary<Guid, RunSummaryRow>();

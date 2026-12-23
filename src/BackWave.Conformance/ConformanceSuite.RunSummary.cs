@@ -846,7 +846,8 @@ public abstract partial class ConformanceSuite
     /// Certifies that every filter of the list and the count matches exactly: the agent ordinally and
     /// case-sensitively with no trimming, the status, the wait reason, attention, the parent run, one attribute, and
     /// two attributes that must both be rows of the run, and the values together. The count of each filter equals the
-    /// number of rows its list returns.
+    /// number of rows its list returns, and its grouped count holds one group for each set of status, wait reason, and
+    /// attention of those rows, with the number of rows that hold it.
     /// </summary>
     [Fact]
     public async Task Clause_5_22_RunSummary_EveryFilter_MatchesExactly()
@@ -891,11 +892,15 @@ public abstract partial class ConformanceSuite
             (new() { ParentRunId = parent, WaitReason = 3, Attributes = [new("tenant", "acme")] }, [a2]),
         ];
 
+        var rows = (await AllRunSummariesAsync(store, summaries)).ToDictionary(row => row.Summary.RunId, row => row.Summary);
         foreach (var (filter, expected) in cases)
         {
             var listed = await RunIdsAsync(store, summaries, filter);
             Assert.True(listed.SetEquals(expected), $"The filter {Describe(filter)} listed {listed.Count} runs, not exactly the {expected.Length} it matches.");
             Assert.Equal(expected.Length, await summaries.CountRunSummariesAsync(filter, 100));
+            Assert.Equal(
+                Groups(expected.Select(id => rows[id])),
+                Ordered(await summaries.CountRunSummaryGroupsAsync(filter, 100)));
         }
 
         static string Describe(RunSummaryFilter filter)
@@ -964,6 +969,62 @@ public abstract partial class ConformanceSuite
         Assert.Equal(4, await summaries.CountRunSummariesAsync(new() { Agent = "a" }, 4));
         Assert.Equal(0, await summaries.CountRunSummariesAsync(new() { Agent = "c" }, 5));
     }
+
+    /// <summary>
+    /// Certifies that the grouped count holds one group for each set of status, wait reason, and attention that a
+    /// matching row holds: rows that differ only in their wait reason, a wait reason of none included, or only in
+    /// attention fall in groups of their own. It reads at most its limit of matching rows, so below the number that
+    /// match, its groups add up to the limit and none counts more rows than hold its values; at or above it, the groups
+    /// are exact. No matching row gives no group.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_22_RunSummary_TheGroupedCount_CountsEachSetOfValues_AndReadsAtMostItsLimit()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesRunSummary(store, out var summaries, out var index))
+        {
+            return;
+        }
+        RunSummaryValues[] started =
+        [
+            StartSummary(Guid.NewGuid()) with { Status = 0 },
+            StartSummary(Guid.NewGuid()) with { Status = 0 },
+            StartSummary(Guid.NewGuid()) with { Status = 0 },
+            StartSummary(Guid.NewGuid()) with { Status = 1, WaitReason = 3, Attention = true },
+            StartSummary(Guid.NewGuid()) with { Status = 1, WaitReason = 3, Attention = true },
+            StartSummary(Guid.NewGuid()) with { Status = 1, WaitReason = 4, Attention = true },
+            StartSummary(Guid.NewGuid()) with { Status = 1, WaitReason = 4 },
+            StartSummary(Guid.NewGuid()) with { Status = 1 },
+            StartSummary(Guid.NewGuid(), agent: "other") with { Status = 3, Attention = true },
+        ];
+        foreach (var summary in started)
+        {
+            await StartSummarizedRunAsync(index, summary);
+        }
+        var every = Groups(started);
+
+        Assert.Equal(6, every.Count);
+        Assert.Equal(every, Ordered(await summaries.CountRunSummaryGroupsAsync(new(), started.Length)));
+        Assert.Equal(every, Ordered(await summaries.CountRunSummaryGroupsAsync(new(), long.MaxValue)));
+        Assert.Equal(Groups(started[..^1]), Ordered(await summaries.CountRunSummaryGroupsAsync(new() { Agent = "triage" }, 100)));
+        Assert.Empty(await summaries.CountRunSummaryGroupsAsync(new() { Agent = "none" }, 100));
+        foreach (var limit in new long[] { 1, 4, started.Length - 1 })
+        {
+            var cut = await summaries.CountRunSummaryGroupsAsync(new(), limit);
+            Assert.Equal(limit, cut.Sum(group => group.Count));
+            Assert.All(cut, group => Assert.InRange(group.Count, 1, every.Single(g => Key(g) == Key(group)).Count));
+        }
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(async () => await summaries.CountRunSummaryGroupsAsync(new(), 0));
+
+        static (int, int?, bool) Key(RunSummaryGroupCount group) => (group.Status, group.WaitReason, group.Attention);
+    }
+
+    private static List<RunSummaryGroupCount> Groups(IEnumerable<RunSummaryValues> rows)
+        => Ordered(rows.GroupBy(row => (row.Status, row.WaitReason, row.Attention))
+            .Select(group => new RunSummaryGroupCount(group.Key.Status, group.Key.WaitReason, group.Key.Attention, group.LongCount())));
+
+    private static List<RunSummaryGroupCount> Ordered(IEnumerable<RunSummaryGroupCount> groups)
+        => [.. groups.OrderBy(group => group.Status).ThenBy(group => group.WaitReason ?? -1).ThenBy(group => group.Attention)];
 
     /// <summary>
     /// Certifies that a limit below 1 is rejected with an <see cref="ArgumentOutOfRangeException"/> by the list, the

@@ -166,6 +166,11 @@ public sealed class PostgresRunSummaryTests(ITestOutputHelper output)
             ("count, one attribute", PostgresJobStore.CountStatement(new() { Attributes = [new("tenant", "t-42")] }, 10_001)),
             ("count, one common attribute", PostgresJobStore.CountStatement(new() { Attributes = [new("region", "r-3")] }, 10_001)),
             ("count, two attributes", PostgresJobStore.CountStatement(new() { Attributes = [new("region", "r-3"), new("tenant", "t-43")] }, 10_001)),
+            ("grouped count, agent", PostgresJobStore.GroupCountStatement(new() { Agent = "agent-7" }, 100_001)),
+            ("grouped count, one attribute", PostgresJobStore.GroupCountStatement(new() { Attributes = [new("tenant", "t-42")] }, 100_001)),
+            ("grouped count, one common attribute", PostgresJobStore.GroupCountStatement(new() { Attributes = [new("region", "r-3")] }, 100_001)),
+            ("grouped count, agent and attribute", PostgresJobStore.GroupCountStatement(
+                new() { Agent = "agent-7", Attributes = [new("tenant", "t-42")] }, 100_001)),
             ("claim", PostgresJobStore.ClaimStatement(
                 new() { RefreshedBefore = T0.AddSeconds(15_000), StaleBefore = T0.AddSeconds(10_000), Limit = 25 }, 25, T0.AddSeconds(20_000))),
             ("claim, agents", PostgresJobStore.ClaimStatement(

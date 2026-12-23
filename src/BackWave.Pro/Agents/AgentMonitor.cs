@@ -7,7 +7,7 @@ using Microsoft.Extensions.DependencyInjection;
 namespace BackWave.Pro.Agents;
 
 /// <summary>
-/// The reads of BackWave Agents for an operator's console: a filtered list and count of runs, an agent's definition,
+/// The reads of BackWave Agents for an operator's console: a filtered list and counts of runs, an agent's definition,
 /// the budgets a run draws on, the slots of a run with what each one decided, and the states a slot received and
 /// committed. It only reads. Every read first asks its gate in <see cref="AgentsBuilder.Controls"/>, before it reads
 /// the store: <see cref="AgentControlGates.AuthorizeViewRuns"/> for runs, a definition, budgets, and slots, and
@@ -18,6 +18,12 @@ public sealed class AgentMonitor
 {
     /// <summary>The most runs <see cref="CountRunsAsync"/> counts. A count that reaches it stops there and reports <see cref="AgentRunCount.AtLeast"/>.</summary>
     public const int MaxCount = 10_000;
+
+    /// <summary>
+    /// The most matching runs <see cref="CountRunsByStatusAsync"/> reads. When more match, every count it gives reports
+    /// <see cref="AgentRunCount.AtLeast"/>.
+    /// </summary>
+    public const int MaxRunsCountedByStatus = 100_000;
 
     private readonly IJobStore _store;
     private readonly AgentCatalog _catalog;
@@ -31,7 +37,7 @@ public sealed class AgentMonitor
     }
 
     /// <summary>
-    /// Reads one page of the runs that match <see cref="AgentRunQuery.Filter"/>, newest first: by start time
+    /// Reads one page of the runs that match <see cref="AgentRunListQuery.Filter"/>, newest first: by start time
     /// descending, then by run id descending. Run ids compare in the store's own order. On SQL Server and Oracle they
     /// compare as their native id types, so runs that started at the same instant can come in an order other than the
     /// one <see cref="Guid.CompareTo(Guid)"/> gives.
@@ -79,11 +85,11 @@ public sealed class AgentMonitor
     /// <param name="query">The filter, the position, and the page size, or null for the first 50 runs of every run.</param>
     /// <param name="cancellationToken">Cancels the request.</param>
     /// <returns>
-    /// The page. Paging from a null <see cref="AgentRunQuery.After"/> with each page's <see cref="AgentRunPage.Next"/>
+    /// The page. Paging from a null <see cref="AgentRunListQuery.After"/> with each page's <see cref="AgentRunPage.Next"/>
     /// until it is null lists each matching run once.
     /// </returns>
     /// <exception cref="ArgumentOutOfRangeException">
-    /// <see cref="AgentRunQuery.Limit"/> is less than 1, or more than the store's <see cref="StoreBounds.MaxMonitorPageSize"/>.
+    /// <see cref="AgentRunListQuery.Limit"/> is less than 1, or more than the store's <see cref="StoreBounds.MaxMonitorPageSize"/>.
     /// </exception>
     /// <exception cref="ArgumentException">The filter's <see cref="AgentRunFilter.Agent"/> holds the NUL character (U+0000).</exception>
     /// <exception cref="UnauthorizedAccessException">
@@ -93,7 +99,7 @@ public sealed class AgentMonitor
     /// <example>
     /// <code>
     /// var monitor = services.GetRequiredService&lt;AgentMonitor&gt;();
-    /// var query = new AgentRunQuery { Filter = new AgentRunFilter { NeedsAttention = true } };
+    /// var query = new AgentRunListQuery { Filter = new AgentRunFilter { NeedsAttention = true } };
     /// var page = await monitor.ListRunsAsync(query);
     /// while (true)
     /// {
@@ -109,9 +115,9 @@ public sealed class AgentMonitor
     /// }
     /// </code>
     /// </example>
-    public async ValueTask<AgentRunPage> ListRunsAsync(AgentRunQuery? query = null, CancellationToken cancellationToken = default)
+    public async ValueTask<AgentRunPage> ListRunsAsync(AgentRunListQuery? query = null, CancellationToken cancellationToken = default)
     {
-        query ??= new AgentRunQuery();
+        query ??= new AgentRunListQuery();
         if (query.Limit < 1 || query.Limit > _store.Bounds.MaxMonitorPageSize)
         {
             throw new ArgumentOutOfRangeException(
@@ -119,16 +125,29 @@ public sealed class AgentMonitor
         }
         var filter = query.Filter ?? new AgentRunFilter();
         await _catalog.Controls.AuthorizeAsync(new AgentOperatorRequest.ListRuns(filter), cancellationToken).ConfigureAwait(false);
-        var rows = await ((IAgentRunSummaryStore)_store).ListRunSummariesAsync(
+        var summaries = (IAgentRunSummaryStore)_store;
+        var storeFilter = AgentRunSummaries.Filter(filter);
+        // One row past the page shows whether a next page exists. The store caps a page at its MaxMonitorPageSize, so
+        // a page of that size asks for the row after it apart.
+        var rows = await summaries.ListRunSummariesAsync(
             new RunSummaryQuery
             {
-                Filter = AgentRunSummaries.Filter(filter),
+                Filter = storeFilter,
                 After = query.After is { } after ? new RunSummaryCursor(after.StartedAt, after.RunId) : null,
-                Limit = query.Limit,
+                Limit = query.Limit + 1,
             },
             cancellationToken).ConfigureAwait(false);
-        var runs = rows.Select(AgentRunSummaries.View).ToList();
-        return new AgentRunPage(runs, runs.Count == query.Limit ? new AgentRunCursor(runs[^1].StartedAt, runs[^1].RunId) : null);
+        var runs = rows.Take(query.Limit).Select(AgentRunSummaries.View).ToList();
+        if (runs.Count < query.Limit)
+        {
+            return new AgentRunPage(runs, null);
+        }
+        var next = new AgentRunCursor(runs[^1].StartedAt, runs[^1].RunId);
+        var more = rows.Count > query.Limit
+            || (await summaries.ListRunSummariesAsync(
+                new RunSummaryQuery { Filter = storeFilter, After = new RunSummaryCursor(next.StartedAt, next.RunId), Limit = 1 },
+                cancellationToken).ConfigureAwait(false)).Count > 0;
+        return new AgentRunPage(runs, more ? next : null);
     }
 
     /// <summary>
@@ -159,6 +178,53 @@ public sealed class AgentMonitor
         var counted = await ((IAgentRunSummaryStore)_store).CountRunSummariesAsync(AgentRunSummaries.Filter(filter), MaxCount + 1, cancellationToken)
             .ConfigureAwait(false);
         return counted > MaxCount ? new AgentRunCount(MaxCount, AtLeast: true) : new AgentRunCount(counted, AtLeast: false);
+    }
+
+    /// <summary>
+    /// Counts the runs that match <paramref name="filter"/> by status and by wait reason, and the runs among them that
+    /// need a person, in one read of the store. Each count stops at <see cref="MaxCount"/> and then reports
+    /// <see cref="AgentRunCount.AtLeast"/>, as <see cref="CountRunsAsync"/> does, so a runs list can show every tab's
+    /// count from one call. It counts the same summary rows <see cref="ListRunsAsync"/> lists, so it lags the runs as
+    /// the list does.
+    /// <para>
+    /// The read stops after <see cref="MaxRunsCountedByStatus"/> matching runs, so its cost does not grow past that many rows.
+    /// When more runs match, it counts that many of them, in no set order, and every count reports
+    /// <see cref="AgentRunCount.AtLeast"/>, also a count below <see cref="MaxCount"/> or of 0. Narrow the filter, for
+    /// example by agent or by an attribute, for exact counts.
+    /// </para>
+    /// </summary>
+    /// <param name="filter">
+    /// The runs to count, or null for every run. A filter that sets <see cref="AgentRunFilter.Status"/>,
+    /// <see cref="AgentRunFilter.WaitReason"/>, or <see cref="AgentRunFilter.NeedsAttention"/> counts only the runs that
+    /// match it too, so the other groups count 0.
+    /// </param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>
+    /// The counts. <see cref="AgentRunCounts.ByStatus"/> and <see cref="AgentRunCounts.ByWaitReason"/> hold every value
+    /// of their enum as a key.
+    /// </returns>
+    /// <exception cref="ArgumentException"><paramref name="filter"/>'s <see cref="AgentRunFilter.Agent"/> holds the NUL character (U+0000).</exception>
+    /// <exception cref="UnauthorizedAccessException">
+    /// The <see cref="AgentControlGates.AuthorizeViewRuns"/> gate denied the request, which it sees as an
+    /// <see cref="AgentOperatorRequest.ListRuns"/> with the filter, or the gate is not set.
+    /// </exception>
+    /// <example>
+    /// <code>
+    /// var monitor = services.GetRequiredService&lt;AgentMonitor&gt;();
+    /// var counts = await monitor.CountRunsByStatusAsync(new AgentRunFilter { Agent = "triage" });
+    /// string Text(AgentRunCount count) => count.AtLeast ? $"{count.Count}+" : $"{count.Count}";
+    /// Console.WriteLine($"needs attention {Text(counts.NeedsAttention)} of {Text(counts.All)}");
+    /// Console.WriteLine($"running {Text(counts.ByStatus[AgentRunStatus.Running])}, failed {Text(counts.ByStatus[AgentRunStatus.Failed])}");
+    /// Console.WriteLine($"waiting for an approval {Text(counts.ByWaitReason[AgentWaitReason.Approval])}");
+    /// </code>
+    /// </example>
+    public async ValueTask<AgentRunCounts> CountRunsByStatusAsync(AgentRunFilter? filter = null, CancellationToken cancellationToken = default)
+    {
+        filter ??= new AgentRunFilter();
+        await _catalog.Controls.AuthorizeAsync(new AgentOperatorRequest.ListRuns(filter), cancellationToken).ConfigureAwait(false);
+        var groups = await ((IAgentRunSummaryStore)_store).CountRunSummaryGroupsAsync(
+            AgentRunSummaries.Filter(filter), MaxRunsCountedByStatus + 1, cancellationToken).ConfigureAwait(false);
+        return AgentRunSummaries.Counts(groups, MaxCount, MaxRunsCountedByStatus);
     }
 
     /// <summary>Reads the definition of an agent as this host registers it: its version, its nodes, its capabilities, and its limits.</summary>

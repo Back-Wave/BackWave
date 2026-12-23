@@ -51,6 +51,11 @@ public sealed class RunSummaryConformanceGateTests
         CountIgnoresTheFilter,
         MatchesTheAttributesOfTheFirstSegment,
         CountIgnoresItsLimit,
+        GroupCountIgnoresTheFilter,
+        GroupCountIgnoresItsLimit,
+        GroupCountMergesTheWaitReasons,
+        GroupCountMergesAttention,
+        GroupCountAcceptsALimitOfZero,
         AcceptsAPageSizeOfZero,
         IgnoresThePageCap,
         KeepsTheRowAfterThePurge,
@@ -147,6 +152,7 @@ public sealed class RunSummaryConformanceGateTests
         ["filters"] = s => s.Clause_5_22_RunSummary_EveryFilter_MatchesExactly(),
         ["current segment"] = s => s.Clause_5_22_RunSummary_AnAttributeFilter_MatchesTheRowsCurrentSegment(),
         ["count limit"] = s => s.Clause_5_22_RunSummary_TheCount_StopsAtItsLimit(),
+        ["grouped count"] = s => s.Clause_5_22_RunSummary_TheGroupedCount_CountsEachSetOfValues_AndReadsAtMostItsLimit(),
         ["page size"] = s => s.Clause_5_22_RunSummary_ALimitBelowOne_IsRejected_AndOneAboveTheCap_IsClamped(),
         ["purge"] = s => s.Clause_5_22_RunSummary_TheRowIsDeletedWithTheRunsLastSegment(),
         ["leftover row"] = s => s.Clause_5_22_RunSummary_AStartOverALeftoverRow_ReplacesIt(),
@@ -206,6 +212,12 @@ public sealed class RunSummaryConformanceGateTests
         { Fault.CountIgnoresTheFilter, "filters" },
         { Fault.MatchesTheAttributesOfTheFirstSegment, "current segment" },
         { Fault.CountIgnoresItsLimit, "count limit" },
+        { Fault.GroupCountIgnoresTheFilter, "filters" },
+        { Fault.GroupCountIgnoresTheFilter, "grouped count" },
+        { Fault.GroupCountIgnoresItsLimit, "grouped count" },
+        { Fault.GroupCountMergesTheWaitReasons, "grouped count" },
+        { Fault.GroupCountMergesAttention, "grouped count" },
+        { Fault.GroupCountAcceptsALimitOfZero, "grouped count" },
         { Fault.AcceptsAPageSizeOfZero, "page size" },
         { Fault.IgnoresThePageCap, "page size" },
         { Fault.KeepsTheRowAfterThePurge, "purge" },
@@ -1112,6 +1124,33 @@ public sealed class RunSummaryConformanceGateTests
                 return Math.Min(limit, (await CandidatesAsync(filter, cancellationToken)).Count);
             }
             return await memory.CountRunSummariesAsync(filter, limit, cancellationToken);
+        }
+
+        public async ValueTask<IReadOnlyList<RunSummaryGroupCount>> CountRunSummaryGroupsAsync(
+            RunSummaryFilter filter, long limit, CancellationToken cancellationToken = default)
+        {
+            switch (fault)
+            {
+                case Fault.GroupCountIgnoresTheFilter:
+                    filter = new();
+                    break;
+                case Fault.GroupCountIgnoresItsLimit:
+                    limit = long.MaxValue;
+                    break;
+                case Fault.GroupCountAcceptsALimitOfZero:
+                    limit = Math.Max(limit, 1);
+                    break;
+            }
+            var groups = await memory.CountRunSummaryGroupsAsync(filter, limit, cancellationToken);
+            return fault switch
+            {
+                Fault.GroupCountMergesTheWaitReasons => Merge(groups, group => group with { WaitReason = null }),
+                Fault.GroupCountMergesAttention => Merge(groups, group => group with { Attention = false }),
+                _ => groups,
+            };
+
+            static RunSummaryGroupCount[] Merge(IEnumerable<RunSummaryGroupCount> groups, Func<RunSummaryGroupCount, RunSummaryGroupCount> key)
+                => [.. groups.GroupBy(group => key(group with { Count = 0 })).Select(merged => merged.Key with { Count = merged.Sum(group => group.Count) })];
         }
 
         private async ValueTask<IReadOnlyList<RunSummaryRow>> ListInProcessAsync(

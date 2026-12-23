@@ -972,8 +972,8 @@ public abstract record AgentOperatorRequest
     public sealed record RemoveExporter(string ExporterId, string Actor) : AgentOperatorRequest;
 
     /// <summary>
-    /// A list or a count of the runs that match <paramref name="Filter"/>, through <see cref="AgentMonitor.ListRunsAsync"/>
-    /// or <see cref="AgentMonitor.CountRunsAsync"/>.
+    /// A list or a count of the runs that match <paramref name="Filter"/>, through <see cref="AgentMonitor.ListRunsAsync"/>,
+    /// <see cref="AgentMonitor.CountRunsAsync"/>, or <see cref="AgentMonitor.CountRunsByStatusAsync"/>.
     /// </summary>
     /// <param name="Filter">The filter the read was given.</param>
     public sealed record ListRuns(AgentRunFilter Filter) : AgentOperatorRequest;

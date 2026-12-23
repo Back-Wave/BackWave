@@ -89,7 +89,7 @@ public sealed class AgentRunSummaryRefresherTests
         Assert.Equal([25, 25], pages.Take(2).Select(page => page.Length));
         Assert.Empty(pages[1].Intersect(takenByTheOtherHost));
         Assert.Equal(10, takenByTheOtherHost.Count);
-        var refreshedAt = (await host.Monitor.ListRunsAsync(new AgentRunQuery { Limit = 100 })).Runs.ToDictionary(run => run.RunId, run => run.RefreshedAt);
+        var refreshedAt = (await host.Monitor.ListRunsAsync(new AgentRunListQuery { Limit = 100 })).Runs.ToDictionary(run => run.RunId, run => run.RefreshedAt);
         Assert.All(pages[0], runId => Assert.Equal(start, refreshedAt[runId]));
         Assert.All(pages[1], runId => Assert.Equal(start + TimeSpan.FromSeconds(2), refreshedAt[runId]));
         Assert.Equal(new AgentRunCount(60, AtLeast: false), await CompletedAsync(host));

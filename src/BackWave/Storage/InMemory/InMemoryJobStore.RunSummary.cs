@@ -203,6 +203,24 @@ public sealed partial class InMemoryJobStore : IAgentRunSummaryStore
         }
     }
 
+    /// <inheritdoc/>
+    public ValueTask<IReadOnlyList<RunSummaryGroupCount>> CountRunSummaryGroupsAsync(
+        RunSummaryFilter filter, long limit, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(filter);
+        ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
+        lock (_gate)
+        {
+            return ValueTask.FromResult<IReadOnlyList<RunSummaryGroupCount>>([
+                .. _runSummaries.Values
+                    .Where(row => MatchesLocked(row.Summary, filter))
+                    .Take((int)Math.Min(limit, int.MaxValue))
+                    .GroupBy(row => (row.Summary.Status, row.Summary.WaitReason, row.Summary.Attention))
+                    .Select(group => new RunSummaryGroupCount(group.Key.Status, group.Key.WaitReason, group.Key.Attention, group.LongCount())),
+            ]);
+        }
+    }
+
     private void StartRunSummaryLocked(RunSummaryValues? summary, DateTimeOffset now)
     {
         if (summary is not null)

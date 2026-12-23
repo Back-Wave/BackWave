@@ -50,7 +50,7 @@ public sealed class AgentRunListTests
 
     private static async Task<IReadOnlyList<AgentRunSummary>> ListAllAsync(AgentTestHost host, AgentRunFilter? filter = null)
         => (await host.Monitor.ListRunsAsync(
-            new AgentRunQuery { Filter = filter ?? new AgentRunFilter(), Limit = Math.Min(200, host.Harness.Store.Bounds.MaxMonitorPageSize) })).Runs;
+            new AgentRunListQuery { Filter = filter ?? new AgentRunFilter(), Limit = Math.Min(200, host.Harness.Store.Bounds.MaxMonitorPageSize) })).Runs;
 
     private static async Task<AgentRunSummary> RowAsync(AgentTestHost host, Guid runId)
         => Assert.Single(await ListAllAsync(host), run => run.RunId == runId);
@@ -231,6 +231,58 @@ public sealed class AgentRunListTests
     }
 
     [Fact]
+    public async Task TheCountsByStatus_EqualTheCountOfEachStatusWaitReasonAndNeedsAttention_ForEveryRunAndForAFilter()
+    {
+        var (host, runs) = await EveryKindOfRunAsync();
+
+        foreach (var filter in new[] { new AgentRunFilter(), new AgentRunFilter { Agent = "refund" }, new AgentRunFilter { Status = AgentRunStatus.Waiting } })
+        {
+            var counts = await host.Monitor.CountRunsByStatusAsync(filter);
+
+            Assert.Equal(await host.Monitor.CountRunsAsync(filter), counts.All);
+            Assert.Equal(await host.Monitor.CountRunsAsync(filter with { NeedsAttention = true }), counts.NeedsAttention);
+            Assert.Equal(Enum.GetValues<AgentRunStatus>().ToHashSet(), counts.ByStatus.Keys.ToHashSet());
+            Assert.Equal(Enum.GetValues<AgentWaitReason>().ToHashSet(), counts.ByWaitReason.Keys.ToHashSet());
+            foreach (var status in Enum.GetValues<AgentRunStatus>())
+            {
+                var expected = filter.Status is { } only && only != status
+                    ? new AgentRunCount(0, AtLeast: false)
+                    : await host.Monitor.CountRunsAsync(filter with { Status = status });
+                Assert.Equal(expected, counts.ByStatus[status]);
+            }
+            foreach (var reason in Enum.GetValues<AgentWaitReason>())
+            {
+                Assert.Equal(await host.Monitor.CountRunsAsync(filter with { WaitReason = reason }), counts.ByWaitReason[reason]);
+            }
+        }
+        var every = await host.Monitor.CountRunsByStatusAsync();
+        Assert.Equal(new AgentRunCount(runs.Count, AtLeast: false), every.All);
+        Assert.Equal(new AgentRunCount(6, AtLeast: false), every.NeedsAttention);
+        Assert.Equal(new AgentRunCount(2, AtLeast: false), every.ByWaitReason[AgentWaitReason.Paused]);
+    }
+
+    [Fact]
+    public async Task TheCountsByStatus_OfMoreRunsThanTheyRead_SayEveryCountIsAtLeast()
+    {
+        RunSummaryGroupCount[] groups =
+        [
+            new((int)AgentRunStatus.Completed, null, false, 89_999),
+            new((int)AgentRunStatus.Waiting, (int)AgentWaitReason.Approval, true, 10_001),
+        ];
+
+        var read = AgentRunSummaries.Counts(groups, AgentMonitor.MaxCount, AgentMonitor.MaxRunsCountedByStatus);
+        var cut = AgentRunSummaries.Counts([.. groups, new((int)AgentRunStatus.Failed, null, true, 1)], AgentMonitor.MaxCount, AgentMonitor.MaxRunsCountedByStatus);
+
+        Assert.Equal(
+            (new AgentRunCount(AgentMonitor.MaxCount, true), new AgentRunCount(AgentMonitor.MaxCount, true), new AgentRunCount(0, false), new AgentRunCount(0, false)),
+            (read.All, read.ByStatus[AgentRunStatus.Completed], read.ByStatus[AgentRunStatus.Failed], read.ByWaitReason[AgentWaitReason.Signal]));
+        Assert.Equal(new AgentRunCount(AgentMonitor.MaxCount, true), read.NeedsAttention);
+        Assert.Equal(
+            (new AgentRunCount(1, true), new AgentRunCount(0, true), new AgentRunCount(AgentMonitor.MaxCount, true)),
+            (cut.ByStatus[AgentRunStatus.Failed], cut.ByWaitReason[AgentWaitReason.Signal], cut.All));
+    }
+
+    [Fact]
     public async Task EachFilter_ListsAndCountsExactlyTheRunsThatMatchIt()
     {
         var host = new AgentTestHost(gates: AllowAll);
@@ -287,7 +339,7 @@ public sealed class AgentRunListTests
         AgentRunCursor? after = null;
         do
         {
-            var page = await host.Monitor.ListRunsAsync(new AgentRunQuery { After = after, Limit = 50 });
+            var page = await host.Monitor.ListRunsAsync(new AgentRunListQuery { After = after, Limit = 50 });
             pages.Add(page);
             after = page.Next;
         }
@@ -300,9 +352,36 @@ public sealed class AgentRunListTests
         Assert.Equal(120, listed.Select(run => run.RunId).Distinct().Count());
         Assert.Equal(listed.Select(run => run.StartedAt).OrderDescending(), listed.Select(run => run.StartedAt));
         Assert.Equal((await ListAllAsync(host)).Select(run => run.RunId), listed.Select(run => run.RunId));
-        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(async () => await host.Monitor.ListRunsAsync(new AgentRunQuery { Limit = 0 }));
+        Assert.Null((await host.Monitor.ListRunsAsync(new AgentRunListQuery { After = pages[0].Next, Limit = 70 })).Next);
+        Assert.NotNull((await host.Monitor.ListRunsAsync(new AgentRunListQuery { After = pages[0].Next, Limit = 69 })).Next);
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(async () => await host.Monitor.ListRunsAsync(new AgentRunListQuery { Limit = 0 }));
         await Assert.ThrowsAsync<ArgumentOutOfRangeException>(
-            async () => await host.Monitor.ListRunsAsync(new AgentRunQuery { Limit = host.Harness.Store.Bounds.MaxMonitorPageSize + 1 }));
+            async () => await host.Monitor.ListRunsAsync(new AgentRunListQuery { Limit = host.Harness.Store.Bounds.MaxMonitorPageSize + 1 }));
+    }
+
+    [Fact]
+    public async Task APageOfTheStoresLargestSize_HasANextOnlyWhenARunComesAfterIt()
+    {
+        var host = new AgentTestHost(gates: AllowAll);
+        var max = host.Harness.Store.Bounds.MaxMonitorPageSize;
+        for (var i = 0; i < max; i++)
+        {
+            await host.Agents.StartAsync<BigAgent, BigState>(new BigState(""));
+        }
+
+        var only = await host.Monitor.ListRunsAsync(new AgentRunListQuery { Limit = max });
+        await host.Harness.AdvanceAsync(TimeSpan.FromSeconds(1));
+        await host.Agents.StartAsync<RouteAgent, RouteState>(new RouteState("start"));
+        var bigOnly = await host.Monitor.ListRunsAsync(new AgentRunListQuery { Filter = new AgentRunFilter { Agent = "big" }, Limit = max });
+        var every = await host.Monitor.ListRunsAsync(new AgentRunListQuery { Limit = max });
+        var rest = await host.Monitor.ListRunsAsync(new AgentRunListQuery { After = every.Next, Limit = max });
+
+        Assert.Equal((max, (AgentRunCursor?)null), (only.Runs.Count, only.Next));
+        Assert.Equal((max, (AgentRunCursor?)null), (bigOnly.Runs.Count, bigOnly.Next));
+        Assert.Equal(max, every.Runs.Count);
+        Assert.NotNull(every.Next);
+        Assert.Equal(only.Runs[^1].RunId, Assert.Single(rest.Runs).RunId);
+        Assert.Null(rest.Next);
     }
 
     [Fact]
@@ -311,8 +390,9 @@ public sealed class AgentRunListTests
         var host = new AgentTestHost(gates: AllowAll);
         var filter = new AgentRunFilter { Agent = "route\0" };
 
-        await Assert.ThrowsAsync<ArgumentException>(async () => await host.Monitor.ListRunsAsync(new AgentRunQuery { Filter = filter }));
+        await Assert.ThrowsAsync<ArgumentException>(async () => await host.Monitor.ListRunsAsync(new AgentRunListQuery { Filter = filter }));
         await Assert.ThrowsAsync<ArgumentException>(async () => await host.Monitor.CountRunsAsync(filter));
+        await Assert.ThrowsAsync<ArgumentException>(async () => await host.Monitor.CountRunsByStatusAsync(filter));
     }
 
     [Fact]
@@ -326,7 +406,7 @@ public sealed class AgentRunListTests
         });
         var runId = await host.Agents.StartAsync<RouteAgent, RouteState>(new RouteState("start"));
 
-        var page = await host.Monitor.ListRunsAsync(new AgentRunQuery { Filter = null! });
+        var page = await host.Monitor.ListRunsAsync(new AgentRunListQuery { Filter = null! });
 
         Assert.Equal(runId, Assert.Single(page.Runs).RunId);
         Assert.Equal([new AgentOperatorRequest.ListRuns(new AgentRunFilter())], asked);
@@ -344,6 +424,10 @@ public sealed class AgentRunListTests
         Assert.Equal(new AgentRunCount(AgentMonitor.MaxCount, AtLeast: false), await host.Monitor.CountRunsAsync());
         await host.Agents.StartAsync<BigAgent, BigState>(new BigState(""));
         Assert.Equal(new AgentRunCount(AgentMonitor.MaxCount, AtLeast: true), await host.Monitor.CountRunsAsync());
+        var counts = await host.Monitor.CountRunsByStatusAsync();
+        Assert.Equal(new AgentRunCount(AgentMonitor.MaxCount, AtLeast: true), counts.All);
+        Assert.Equal(new AgentRunCount(AgentMonitor.MaxCount, AtLeast: true), counts.ByStatus[AgentRunStatus.Running]);
+        Assert.Equal(new AgentRunCount(0, AtLeast: false), counts.ByStatus[AgentRunStatus.Failed]);
         Assert.Equal(new AgentRunCount(0, AtLeast: false), await host.Monitor.CountRunsAsync(new AgentRunFilter { Agent = "route" }));
     }
 
@@ -390,6 +474,7 @@ public sealed class AgentRunListTests
         var unset = new AgentTestHost(gates: AgentTestHost.AllowEverything);
         await Assert.ThrowsAsync<UnauthorizedAccessException>(async () => await unset.Monitor.ListRunsAsync());
         await Assert.ThrowsAsync<UnauthorizedAccessException>(async () => await unset.Monitor.CountRunsAsync());
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(async () => await unset.Monitor.CountRunsByStatusAsync());
 
         var asked = new List<AgentOperatorRequest>();
         var host = new AgentTestHost(gates: g => g.AuthorizeViewRuns = (request, _) =>
@@ -400,12 +485,17 @@ public sealed class AgentRunListTests
         var routes = new AgentRunFilter { Agent = "route" };
         var others = new AgentRunFilter { Agent = "big" };
 
-        Assert.Empty((await host.Monitor.ListRunsAsync(new AgentRunQuery { Filter = routes })).Runs);
+        Assert.Empty((await host.Monitor.ListRunsAsync(new AgentRunListQuery { Filter = routes })).Runs);
         Assert.Equal(new AgentRunCount(0, AtLeast: false), await host.Monitor.CountRunsAsync(routes));
-        await Assert.ThrowsAsync<UnauthorizedAccessException>(async () => await host.Monitor.ListRunsAsync(new AgentRunQuery { Filter = others }));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(async () => await host.Monitor.ListRunsAsync(new AgentRunListQuery { Filter = others }));
         await Assert.ThrowsAsync<UnauthorizedAccessException>(async () => await host.Monitor.CountRunsAsync(others));
+        Assert.Equal(new AgentRunCount(0, AtLeast: false), (await host.Monitor.CountRunsByStatusAsync(routes)).All);
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(async () => await host.Monitor.CountRunsByStatusAsync(others));
         Assert.Equal(
-            [new AgentOperatorRequest.ListRuns(routes), new AgentOperatorRequest.ListRuns(routes), new AgentOperatorRequest.ListRuns(others), new AgentOperatorRequest.ListRuns(others)],
+            [
+                new AgentOperatorRequest.ListRuns(routes), new AgentOperatorRequest.ListRuns(routes), new AgentOperatorRequest.ListRuns(others),
+                new AgentOperatorRequest.ListRuns(others), new AgentOperatorRequest.ListRuns(routes), new AgentOperatorRequest.ListRuns(others),
+            ],
             asked);
     }
 
@@ -469,7 +559,7 @@ public sealed class AgentRunListTests
         Assert.Equal(AgentSignalResult.Posted, await agents.SignalAsync(approval, new Approve(true, "alice"), "a"));
         await harness.RunDueAsync();
 
-        var answered = Assert.Single((await monitor.ListRunsAsync(new AgentRunQuery { Filter = new AgentRunFilter { Agent = "approver" } })).Runs);
+        var answered = Assert.Single((await monitor.ListRunsAsync(new AgentRunListQuery { Filter = new AgentRunFilter { Agent = "approver" } })).Runs);
         Assert.Equal((AgentRunStatus.Completed, harness.Now), (answered.Status, answered.RefreshedAt));
         Assert.Equal(new AgentRunCount(2, AtLeast: false), await monitor.CountRunsAsync(new AgentRunFilter { Status = AgentRunStatus.Completed }));
     }
@@ -1199,7 +1289,7 @@ public sealed class AgentRunListTests
 
         await host.RefresherOver(counting).PassAsync(CancellationToken.None);
 
-        var row = Assert.Single((await host.Monitor.ListRunsAsync(new AgentRunQuery { Limit = PageSize })).Runs);
+        var row = Assert.Single((await host.Monitor.ListRunsAsync(new AgentRunListQuery { Limit = PageSize })).Runs);
         Assert.Equal((AgentRunStatus.Completed, nodes), (live.Status, live.Totals.NodeExecutions));
         Assert.True(live.Segments.Count > PageSize, $"The run has {live.Segments.Count} segments.");
         Assert.Equal((live.Status, live.Totals.NodeExecutions, live.EndedAt), (row.Status, row.NodeExecutions, row.EndedAt));

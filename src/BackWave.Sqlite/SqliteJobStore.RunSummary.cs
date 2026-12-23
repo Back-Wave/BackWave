@@ -281,6 +281,33 @@ public sealed partial class SqliteJobStore : IAgentRunSummaryStore
         return (long)(await command.ExecuteScalarCountedAsync(cancellationToken).ConfigureAwait(false))!;
     }
 
+    /// <inheritdoc/>
+    public async ValueTask<IReadOnlyList<RunSummaryGroupCount>> CountRunSummaryGroupsAsync(
+        RunSummaryFilter filter, long limit, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(filter);
+        ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
+        List<SqliteParameter> parameters = [new("$limit", limit)];
+        var where = FilterConditions(filter, parameters);
+        await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
+        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        await using var command = Cmd(
+            $"""
+             SELECT status, wait_reason, attention, count(*) FROM (
+                 SELECT s.status, s.wait_reason, s.attention FROM backwave_agent_runs s {WhereClause(where)} LIMIT $limit)
+             GROUP BY status, wait_reason, attention
+             """,
+            connection);
+        command.Parameters.AddRange(parameters);
+        var groups = new List<RunSummaryGroupCount>();
+        await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            groups.Add(new(reader.GetInt32(0), reader.IsDBNull(1) ? null : reader.GetInt32(1), reader.GetInt64(2) == 1, reader.GetInt64(3)));
+        }
+        return groups;
+    }
+
     private async ValueTask UpsertStartSummaryAsync(
         SqliteConnection connection, SqliteTransaction transaction, RunSummaryValues summary, DateTimeOffset now, CancellationToken cancellationToken)
     {

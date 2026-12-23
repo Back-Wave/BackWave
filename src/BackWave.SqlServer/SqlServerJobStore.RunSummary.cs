@@ -367,24 +367,53 @@ public sealed partial class SqlServerJobStore : IAgentRunSummaryStore
         return (long)(await command.ExecuteScalarCountedAsync(cancellationToken).ConfigureAwait(false))!;
     }
 
-    // A count with attributes reads the first attribute's index rows and probes the summary row of each one's segment,
-    // so it costs the rows it reads up to the limit. Written as a semi-join, the optimizer can read the whole table
-    // into a hash join once the attribute is common.
+    /// <inheritdoc/>
+    public async ValueTask<IReadOnlyList<RunSummaryGroupCount>> CountRunSummaryGroupsAsync(
+        RunSummaryFilter filter, long limit, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(filter);
+        ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
+        await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
+        var (matched, parameters) = MatchedStatement(filter, "s.status, s.wait_reason, s.attention");
+        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        await using var command = Cmd(
+            $"SELECT c.status, c.wait_reason, c.attention, COUNT_BIG(*) FROM ({matched}) c GROUP BY c.status, c.wait_reason, c.attention",
+            connection);
+        command.Parameters.AddRange(parameters);
+        command.Parameters.Add("limit", SqlDbType.BigInt).Value = limit;
+        var groups = new List<RunSummaryGroupCount>();
+        await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
+        {
+            groups.Add(new(reader.GetInt32(0), reader.IsDBNull(1) ? null : reader.GetInt32(1), reader.GetBoolean(2), reader.GetInt64(3)));
+        }
+        return groups;
+    }
+
     private static (string Sql, SqlParameter[] Parameters) CountStatement(RunSummaryFilter filter)
+    {
+        var (matched, parameters) = MatchedStatement(filter, "1 AS one");
+        return ($"SELECT COUNT_BIG(*) FROM ({matched}) c", parameters);
+    }
+
+    // At most @limit matching rows, each with `columns` of its agent_runs row. With attributes, the read takes the first
+    // attribute's index rows and probes the summary row of each one's segment, so it costs the rows it reads up to the
+    // limit. Written as a semi-join, the optimizer can read the whole table into a hash join once the attribute is
+    // common.
+    private static (string Sql, SqlParameter[] Parameters) MatchedStatement(RunSummaryFilter filter, string columns)
     {
         if (filter.Attributes.Count == 0)
         {
             var (where, parameters) = RunSummaryWhere(filter);
-            return ($"SELECT COUNT_BIG(*) FROM (SELECT TOP (@limit) 1 AS one FROM backwave.agent_runs s WHERE {where}) c", parameters);
+            return ($"SELECT TOP (@limit) {columns} FROM backwave.agent_runs s WHERE {where}", parameters);
         }
         var driver = filter.Attributes[0];
         var (probe, probeParameters) = RunSummaryWhere(filter with { Attributes = [.. filter.Attributes.Skip(1)] });
         return (
             $"""
-             SELECT COUNT_BIG(*) FROM (
-                 SELECT TOP (@limit) 1 AS one FROM backwave.agent_run_attributes d
-                 CROSS APPLY (SELECT TOP (1) 1 AS one FROM backwave.agent_runs s WHERE s.segment_id = d.workflow_id AND {probe}) m
-                 WHERE {SameText("d.[key]", "@dk")} AND {SameText("d.[value]", "@dv")}) c
+             SELECT TOP (@limit) m.* FROM backwave.agent_run_attributes d
+             CROSS APPLY (SELECT TOP (1) {columns} FROM backwave.agent_runs s WHERE s.segment_id = d.workflow_id AND {probe}) m
+             WHERE {SameText("d.[key]", "@dk")} AND {SameText("d.[value]", "@dv")}
              """,
             [
                 .. probeParameters,

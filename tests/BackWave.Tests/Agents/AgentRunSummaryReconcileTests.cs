@@ -22,7 +22,7 @@ public sealed class AgentRunSummaryReconcileTests
     }
 
     private static async Task<IReadOnlyList<AgentRunSummary>> ListAllAsync(AgentTestHost host)
-        => (await host.Monitor.ListRunsAsync(new AgentRunQuery { Limit = 200 })).Runs;
+        => (await host.Monitor.ListRunsAsync(new AgentRunListQuery { Limit = 200 })).Runs;
 
     private static async Task<IReadOnlyList<RunSummaryRow>> StoredRowsAsync(AgentTestHost host)
         => await host.Harness.Store.ListRunSummariesAsync(new RunSummaryQuery { Limit = host.Harness.Store.Bounds.MaxMonitorPageSize });

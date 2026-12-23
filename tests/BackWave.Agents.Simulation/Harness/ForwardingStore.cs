@@ -132,6 +132,10 @@ internal abstract class ForwardingStore<TInner>(TInner inner)
     public virtual ValueTask<long> CountRunSummariesAsync(RunSummaryFilter filter, long limit, CancellationToken cancellationToken = default)
         => Call(nameof(CountRunSummariesAsync), [filter, limit], () => Inner.CountRunSummariesAsync(filter, limit, cancellationToken));
 
+    public virtual ValueTask<IReadOnlyList<RunSummaryGroupCount>> CountRunSummaryGroupsAsync(
+        RunSummaryFilter filter, long limit, CancellationToken cancellationToken = default)
+        => Call(nameof(CountRunSummaryGroupsAsync), [filter, limit], () => Inner.CountRunSummaryGroupsAsync(filter, limit, cancellationToken));
+
     public virtual ValueTask<IReadOnlyList<JobRecord>> ListJobsAsync(JobQuery query, CancellationToken cancellationToken = default)
         => Call(nameof(ListJobsAsync), [query], () => Inner.ListJobsAsync(query, cancellationToken));
 
