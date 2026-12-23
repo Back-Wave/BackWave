@@ -56,12 +56,6 @@
             </table>
         </div>
 
-        @* The DAG canvas: members in layers by dependency depth (parents before children), drawn
-           over an SVG edge overlay. Edges are the immutable structural WorkflowEdges — total for the
-           Workflow's whole life — dashed while the child is still Awaiting Parent (gate not yet
-           released), solid once it has been let through. The whole canvas pans/zooms; zoom controls
-           sit under it, and a minimap rides on top while it overflows. Nodes are emitted in
-           dependency order, so the markup reads parents-before-children regardless of pixel position. *@
         <div class="bw-card">
             <div class="bw-card__header">
                 <span class="bw-card__title">Member graph</span>

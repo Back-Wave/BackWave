@@ -52,17 +52,17 @@ public partial class WorkflowDetail
     /// <summary>Pixels, invariant-formatted — never the ambient culture's decimal comma in a style or SVG path.</summary>
     private static string Px(double value) => value.ToString("0.##", CultureInfo.InvariantCulture);
 
-    /// <summary>One structural edge as a cubic bezier from the parent's anchor to the child's anchor (the
-    /// React-Flow look), leaving and entering along the flow, with a minimum control reach so short hops still curve.</summary>
+    private const double MinControlReach = 28;
+
     private static string EdgePath(WorkflowGraphLayout.Edge e, bool flowsDown)
     {
         if (flowsDown)
         {
-            var dy = Math.Max(28, (e.Y2 - e.Y1) / 2);
+            var dy = Math.Max(MinControlReach, (e.Y2 - e.Y1) / 2);
             return string.Create(CultureInfo.InvariantCulture,
                 $"M {e.X1} {e.Y1} C {e.X1} {e.Y1 + dy} {e.X2} {e.Y2 - dy} {e.X2} {e.Y2}");
         }
-        var dx = Math.Max(28, (e.X2 - e.X1) / 2);
+        var dx = Math.Max(MinControlReach, (e.X2 - e.X1) / 2);
         return string.Create(CultureInfo.InvariantCulture,
             $"M {e.X1} {e.Y1} C {e.X1 + dx} {e.Y1} {e.X2 - dx} {e.Y2} {e.X2} {e.Y2}");
     }
@@ -158,8 +158,7 @@ public partial class WorkflowDetail
                 pane.scrollTop = 0;
                 syncMini();
             }
-            // The pane takes the height of the fitted canvas, then holds it, so a zoom scrolls inside the frame.
-            function frame() {
+            function lockPaneHeightToFit() {
                 setScale(fitScale());
                 pane.style.height = pane.offsetHeight + 'px';
             }
@@ -270,7 +269,7 @@ public partial class WorkflowDetail
                 revealSelected();
             }
 
-            frame();
+            lockPaneHeightToFit();
             if (!restoreState()) fit();
             settle();
             window.addEventListener('load', settle);

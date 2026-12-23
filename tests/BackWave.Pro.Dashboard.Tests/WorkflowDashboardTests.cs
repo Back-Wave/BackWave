@@ -546,7 +546,6 @@ public sealed class WorkflowDashboardTests
         }
     }
 
-    /// <summary>The pixel origin of each graph node, in the rendered (dependency) order.</summary>
     private static List<(double Left, double Top)> NodeOrigins(string html) =>
         [.. Regex.Matches(html, "<div class=\"bw-gnode [^\"]*\"\\s+style=\"left:([0-9.]+)px;top:([0-9.]+)px;")
             .Select(m => (double.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture), double.Parse(m.Groups[2].Value, CultureInfo.InvariantCulture)))];
