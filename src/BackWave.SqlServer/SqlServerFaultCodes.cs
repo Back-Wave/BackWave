@@ -28,19 +28,25 @@ namespace BackWave.SqlServer;
 // 10060, which are Windows codes, so they match only through an inner exception (IsConnectionLoss). The same
 // holds for 121, 233, 258, 10053, 10054 and 11001: as a bare number each one is also a SQL Server message for a
 // programming or data error (sys.messages, severity 15 or 16).
-// 4060 also answers a mistyped database name. Such a mistake degrades the group and never halts it.
+// 4060 also answers a mistyped database name and a login with no access to the database. Such a mistake
+// degrades the group and never halts it.
+// 4014 and 17900 are left out: the server writes them to its own log when the network fails under an
+// established connection, and the client sees its own network fault instead (none of the measured drops
+// carried either number).
 //
 // SqlClient's own faults (IsTransient):
 //   An inner SqlException is SqlClient's reconnect failure, which wraps the last attempt, so that attempt decides.
 //   No inner exception, number 0 and class 20 or more: SqlClient found the open connection broken. The measured
 //   cases are a KILL between two statements ("transport-level error", "Connection was terminated", "The
-//   connection is broken and recovery is not possible") and a network drop. A server-sent error never has
-//   number 0 and never has an inner exception.
-//   Accepted residual: SqlClient raises the same shape for a few faults while it opens a connection (a routing
-//   error, a prelogin error, an Azure managed identity failure, a user instance failure, and MultiSubnetFailover
-//   together with a failover partner). Only the message text tells them from a broken connection, and the text
-//   of a prelogin error also covers a server that is too busy or out of connections. So they degrade the group
-//   instead of halting it, the same as a misconfigured Data Source does.
+//   connection is broken and recovery is not possible") and a network drop. An error token that the server
+//   sends never has number 0, so a server-sent fatal error such as RAISERROR at severity 20 stays terminal.
+//   Accepted residual: SqlClient raises the same shape for a few other faults. While it opens a connection:
+//   a Data Source it cannot parse, a routing error, a prelogin error, an Azure managed identity failure, a user
+//   instance failure, and MultiSubnetFailover together with a failover partner. After it: a statement that the
+//   server ends with its done-with-server-error flag and no error token, which SqlClient reports as "A severe
+//   error occurred on the current command" and the server follows by closing the connection. Only the message
+//   text tells them from a broken connection, and the text of a prelogin error also covers a server that is too
+//   busy or out of connections. So they degrade the group instead of halting it.
 //
 // Inner exceptions (IsConnectionLoss):
 //   SocketException: the managed layer on Linux reports a refused connect and an unknown instance name with
@@ -57,7 +63,8 @@ namespace BackWave.SqlServer;
 //   degrade the group and never halt it.
 //   An AuthenticationException anywhere in the chain is a failed TLS handshake (an untrusted certificate or a
 //   host name mismatch), which a retry cannot fix. An IOException with no socket error under it, as when the
-//   server ends a TLS handshake, stays terminal too.
+//   server ends a TLS handshake, stays terminal too. On Windows, a TLS protocol mismatch at prelogin can come
+//   back as a connection reset (10054) instead, and then it degrades the group.
 internal static class SqlServerFaultCodes
 {
     internal static bool IsTransient(SqlException fault) =>
