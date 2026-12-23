@@ -27,6 +27,6 @@ public interface IAgentStep<TState>
     /// <summary>Runs the step over <paramref name="state"/> and returns the agent's new state.</summary>
     /// <param name="state">The state the run committed before this step.</param>
     /// <param name="context">The run, the node execution, the attempt, and the cancellation token of this attempt.</param>
-    /// <returns>The new state. The run commits it, and the graph routes over the committed copy. A null return fails the run.</returns>
+    /// <returns>The new state. The run commits it, and the graph routes over the committed copy. A null return fails the run, or only its branch when the step runs as a branch of a parallel block.</returns>
     ValueTask<TState> RunAsync(TState state, AgentContext context);
 }

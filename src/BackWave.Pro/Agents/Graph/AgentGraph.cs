@@ -14,7 +14,7 @@ namespace BackWave.Pro.Agents;
 /// commits the state and the route together. A step never names what runs after it, so one step can serve many
 /// graphs. A <see cref="AgentChain{TState, TChain}.Branch"/> after a step is part of that step's route and costs
 /// no slot, so such a graph runs the same number of slots as the same agent written as a class. A graph that
-/// starts with a Branch spends one slot at a routing position named <c>start</c>.
+/// starts with a Branch or a Parallel block spends one slot at a routing position named <c>start</c>.
 /// </para>
 /// <para>
 /// A run stores the id of the position it waits at. A deploy can add positions and change any decision, and
@@ -104,15 +104,17 @@ public sealed class AgentGraph<TState> : AgentChain<TState, AgentGraph<TState>>
     /// <summary>
     /// Checks the whole graph and returns its definition: one node per position, the position a run starts
     /// at, the agent's name, version, and capabilities, and the steps that <c>UseAgents</c> registers. A graph
-    /// that starts with a step starts at that step. A graph that starts with a branch starts at a routing
-    /// position named <c>start</c>, which runs no step and takes the branch over the run's initial state.
+    /// that starts with a step starts at that step. A graph that starts with a branch or a parallel block starts
+    /// at a routing position named <c>start</c>, which runs no step and takes the branch or starts the block over
+    /// the run's initial state.
     /// </summary>
     /// <returns>The definition, for the agent class's static <c>Definition</c>.</returns>
     /// <exception cref="InvalidAgentGraphException">
     /// The graph has problems, all listed: an invalid name, version, or capability; no steps; a position id
     /// that breaks the id rule, or one that two positions share; a branch with no arms, an empty arm, an arm
-    /// after <c>Otherwise()</c> or a second <c>Otherwise()</c>, or a step after an arm's end; or a position that
-    /// no route reaches.
+    /// after <c>Otherwise()</c> or a second <c>Otherwise()</c>, or a step after an arm's end; a parallel block
+    /// with no branches or more than 15, with no join or a second one, or with a branch after its join; or a
+    /// position that no route reaches.
     /// </exception>
     /// <example>
     /// <code>

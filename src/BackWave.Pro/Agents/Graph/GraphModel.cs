@@ -48,6 +48,7 @@ internal abstract class GraphConstruct<TState>
 internal sealed class GraphCompilation<TState>
 {
     private int _choices;
+    private int _forks;
 
     public List<GraphPosition<TState>> Positions { get; } = [];
 
@@ -62,6 +63,9 @@ internal sealed class GraphCompilation<TState>
 
     /// <summary>A new id for a choice point. It holds <c>#</c>, which a position id cannot.</summary>
     public string NextChoiceId() => $"branch#{++_choices}";
+
+    /// <summary>A new id for the fork of a parallel block.</summary>
+    public string NextForkId() => $"parallel#{++_forks}";
 
     /// <summary>Compiles <paramref name="constructs"/> in order, followed by <paramref name="next"/>, and returns the route that enters them.</summary>
     public GraphRoute<TState> Sequence(IReadOnlyList<GraphConstruct<TState>> constructs, GraphRoute<TState> next)
@@ -88,7 +92,10 @@ internal abstract class PositionConstruct<TState>(PositionCall call) : GraphCons
     public abstract string Position(GraphRoute<TState> next, GraphCompilation<TState> graph);
 }
 
-/// <summary><c>Then&lt;TStep&gt;()</c>: a position that runs <typeparamref name="TStep"/>, then routes over the state it returns.</summary>
+/// <summary>
+/// <c>Then&lt;TStep&gt;()</c>, or a parallel block's <c>Branch&lt;TStep&gt;()</c>: a position that runs
+/// <typeparamref name="TStep"/>, then routes over the state it returns.
+/// </summary>
 internal sealed class StepConstruct<TState, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TStep>(PositionCall call)
     : PositionConstruct<TState>(call)
     where TStep : class, IAgentStep<TState>
@@ -102,6 +109,13 @@ internal sealed class StepConstruct<TState, [DynamicallyAccessedMembers(Dynamica
 
         async ValueTask<NodeResult<TState>> Run(IServiceProvider services, TState state, AgentContext context)
         {
+            if (next is GraphRoute<TState>.BranchEnd && context.Branch is null)
+            {
+                return new NodeResult<TState>.Fail(
+                    $"Position '{id}' is a branch of a Parallel block, and the run reached it outside the block's fan-out, " +
+                    "because a deploy moved the position into the block while the run waited at it. " +
+                    "To move a position into a Parallel block, give the branch a new id, and keep the old position until no run waits at it.");
+            }
             var step = services.GetService(typeof(TStep)) as TStep ?? throw new InvalidOperationException(
                 $"Step {typeof(TStep).Name} of position '{id}' is not registered. Add its agent with UseAgents(a => a.Add<TAgent>(...)).");
             var returned = await step.RunAsync(state, context).ConfigureAwait(false);

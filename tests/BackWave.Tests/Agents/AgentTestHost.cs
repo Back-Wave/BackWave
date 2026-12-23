@@ -72,6 +72,13 @@ internal sealed class AgentTestHost
                 .Add<IgnoredFlagGraph>(o => Configure<IgnoredFlagGraph>(o.Json(GraphTestJson.Default)))
                 .Add<NullStepGraph>(o => Configure<NullStepGraph>(o.Json(GraphTestJson.Default)))
                 .Add<FlakyGraph>(o => Configure<FlakyGraph>(o.Json(GraphTestJson.Default)))
+                .Add<ResearchParallelGraph>(o => Configure<ResearchParallelGraph>(o.Json(ParallelTestJson.Default)))
+                .Add<ResearchParallelClass>(o => Configure<ResearchParallelClass>(o.Json(ParallelTestJson.Default)))
+                .Add<ParallelFirstGraph>(o => Configure<ParallelFirstGraph>(o.Json(ParallelTestJson.Default)))
+                .Add<OneBranchGraph>(o => Configure<OneBranchGraph>(o.Json(ParallelTestJson.Default)))
+                .Add<WidestParallelGraph>(o => Configure<WidestParallelGraph>(o.Json(ParallelTestJson.Default)))
+                .Add<NullJoinGraph>(o => Configure<NullJoinGraph>(o.Json(ParallelTestJson.Default)))
+                .Add<NullBranchGraph>(o => Configure<NullBranchGraph>(o.Json(ParallelTestJson.Default)))
                 .Add<ShiftAgent>(o => Configure<ShiftAgent>(o.Json(AgentTestJson.Default)))
                 .UseGovernance(governance ?? DefaultGovernance);
 

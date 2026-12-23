@@ -45,6 +45,9 @@ public sealed class AgentContext(Guid runId, Guid executionId, int attempt, stri
     /// <summary>The loop passes the route to this node committed.</summary>
     internal RouteCursor Cursor { get; init; }
 
+    /// <summary>The fan-out branch this node runs as, or null when it runs outside a fan-out.</summary>
+    internal string? Branch { get; init; }
+
     /// <summary>
     /// True when the node runs again after a <see cref="NodeResult{TState}.Suspend"/> whose timeout passed
     /// before its signal came.
