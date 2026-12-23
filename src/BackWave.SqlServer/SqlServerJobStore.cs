@@ -297,8 +297,8 @@ public sealed partial class SqlServerJobStore(SqlServerStoreOptions options) : I
 
     // Classifies a store fault for the backwave.store.faults metric tag, mirroring the host's own
     // transient/terminal split: DbException.IsTransient, a bare TimeoutException, and this adapter's
-    // IsTransientFault, which adds the deadlock victim that SqlClient leaves IsTransient false on. This is
-    // emit-only - the host still makes the real retry/fail-stop decision from the rethrown exception.
+    // IsTransientFault, which classifies the SQL Server faults that SqlClient leaves IsTransient false on.
+    // This is emit-only - the host still makes the real retry/fail-stop decision from the rethrown exception.
     private bool IsTransientStoreFault(Exception exception)
         => exception is DbException { IsTransient: true } or TimeoutException || IsTransientFault(exception);
 
@@ -325,8 +325,54 @@ public sealed partial class SqlServerJobStore(SqlServerStoreOptions options) : I
     // retry it on the next poll instead of fail-stopping the group.
     private const int DeadlockVictim = 1205;
 
-    /// <inheritdoc/>
-    public bool IsTransientFault(Exception exception) => exception is SqlException { Number: DeadlockVictim };
+    /// <summary>
+    /// Tells the host whether a fault this store raised is transient. On a transient fault the Worker Group
+    /// degrades and its pump retries the call later. Any other fault is unclassified, and by default the group
+    /// halts on it (<c>WorkerGroupOptions.UnclassifiedStoreFaults</c> can make the group degrade instead). SqlClient
+    /// leaves <c>DbException.IsTransient</c> false on every <see cref="SqlException"/>, so this store classifies SQL
+    /// Server faults itself.
+    /// </summary>
+    /// <param name="exception">The exception that a call to this store threw.</param>
+    /// <returns>
+    /// <c>true</c> when <paramref name="exception"/> is a <see cref="SqlException"/> for a transient SQL Server
+    /// fault. <c>false</c> for every other exception, which the host then treats as unclassified unless its own
+    /// rules read it as transient (<c>DbException.IsTransient</c> set, or a <see cref="TimeoutException"/>).
+    /// </returns>
+    /// <remarks>
+    /// <para>
+    /// Transient: a connection that breaks, is killed, or is reset while the store uses it, also a session killed
+    /// while its statement runs (error 596); a connect that is refused, times out, or cannot find the host, as in a
+    /// network drop or a failover; a command timeout (-2); a deadlock victim (1205) and the lock errors 1204 and
+    /// 1222; and the errors that SQL Server and Azure SQL return while a database fails over, starts, is busy, or
+    /// is out of resources, such as 4060, 40197, 40501, 40613, 10928 and 10929.
+    /// </para>
+    /// <para>
+    /// Not transient: a TLS failure (an untrusted certificate, a host name mismatch, an encryption mismatch), a
+    /// failed login (18456), a constraint violation (such as 2627, 2601, 547 or 515), a syntax or programming error,
+    /// and an error that the server itself sends at a fatal severity, such as a <c>RAISERROR</c> at severity 20, a
+    /// corruption error, or a version error.
+    /// </para>
+    /// <para>
+    /// A mistyped database name (4060), a login with no access to the database (also 4060), and a mistyped host
+    /// name, port, or instance name also read as transient, because SQL Server and SqlClient report them the same way as a
+    /// database or host that is failing over. So do a Data Source that SqlClient cannot parse, a few faults that
+    /// SqlClient raises while it opens a connection, such as a prelogin or routing error, and a statement that the
+    /// server ends with "A severe error occurred on the current command" and no other error, because SqlClient
+    /// reports them the same way as a broken connection. On Windows, a TLS protocol mismatch can come back as a
+    /// connection reset and read as transient too, and a statement that always runs past its command timeout (-2)
+    /// keeps failing as transient. Such a fault leaves the group degraded and retrying instead of halted. The group's
+    /// degraded health entry names the fault.
+    /// </para>
+    /// <para>
+    /// A connection that SqlClient finds broken while it reads or writes asynchronously can, rarely, reach the host
+    /// as an <see cref="InvalidOperationException"/> ("Invalid operation. The connection is closed.") from the
+    /// store's own transaction instead of the <see cref="SqlException"/>. That fault is not classified here, so by
+    /// default the group halts on it. Set <c>WorkerGroupOptions.UnclassifiedStoreFaults</c> to <c>Degrade</c> to
+    /// retry it as well.
+    /// </para>
+    /// </remarks>
+    public bool IsTransientFault(Exception exception)
+        => exception is SqlException fault && SqlServerFaultCodes.IsTransient(fault);
 
     private static async ValueTask<T> RetryOnDeadlockAsync<T>(
         Func<ValueTask<T>> operation, CancellationToken cancellationToken)
