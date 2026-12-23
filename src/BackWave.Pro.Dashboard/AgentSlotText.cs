@@ -39,6 +39,8 @@ internal static class AgentSlotText
         AgentSlotDecision.Complete => [new("Complete: ended the run")],
         AgentSlotDecision.Fail f when slot.Branch is not null => [new($"branch Failed: {f.Reason}")],
         AgentSlotDecision.Fail f => [new($"Fail: {f.Reason}")],
+        AgentSlotDecision.Refuse r when slot.Branch is not null => [new($"branch Refused: {r.Reason}")],
+        AgentSlotDecision.Refuse r => [new($"Refused: {r.Reason}")],
         AgentSlotDecision.FanOut f =>
         [
             new("FanOut → "), new(string.Join(", ", f.Branches.Select(b => b.Node).Distinct(StringComparer.Ordinal)), true),
@@ -121,6 +123,7 @@ internal static class AgentSlotText
             { Decision: AgentSlotDecision.Govern { Outcome: AgentEffectOutcome.Succeeded } } => "approved",
             { Decision: AgentSlotDecision.Govern { Outcome: AgentEffectOutcome.Denied } } => "denied",
             { Decision: AgentSlotDecision.Govern } => "outcome unknown",
+            { Decision: AgentSlotDecision.Refuse } => "refused: node missing",
             { Status: AgentSlotStatus.Running or AgentSlotStatus.Retrying } => "deciding",
             { } outcome => Stopped(outcome),
             null => wait.Decider?.Decision is AgentSlotDecision.Hold hold ? Held(hold.Reason) : null,

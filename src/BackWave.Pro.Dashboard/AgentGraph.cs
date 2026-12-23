@@ -183,7 +183,7 @@ internal static partial class AgentGraph
                 case AgentSlotDecision.Govern g:
                     graph.Add(key, new GraphKey.Node(g.Next), GraphEdgeKind.Next);
                     break;
-                case AgentSlotDecision.Complete or AgentSlotDecision.Fail:
+                case AgentSlotDecision.Complete or AgentSlotDecision.Fail or AgentSlotDecision.Refuse:
                     graph.Add(key, new GraphKey.End(), GraphEdgeKind.End);
                     break;
             }
@@ -213,7 +213,7 @@ internal static partial class AgentGraph
         _ => null,
     };
 
-    private static bool EndsBranch(AgentSlotView slot) => slot.Decision is AgentSlotDecision.Complete or AgentSlotDecision.Fail
+    private static bool EndsBranch(AgentSlotView slot) => slot.Decision is AgentSlotDecision.Complete or AgentSlotDecision.Fail or AgentSlotDecision.Refuse
         || slot.Status is AgentSlotStatus.Failed or AgentSlotStatus.Cancelled;
 
     private static int LastIndex(IReadOnlyList<AgentSlotView> slots, Func<AgentSlotView, bool> match)
@@ -240,8 +240,10 @@ internal static partial class AgentGraph
             visits = [cancelled];
         }
         var hold = current ? HoldOf(run.Wait) : null;
-        var failures = visits.Count(v => v.Status == AgentSlotStatus.Failed || v.Decision is AgentSlotDecision.Fail);
-        var caption = key is GraphKey.Gate ? GateCaption(visits, slots) : null;
+        var failures = visits.Count(v => v.Status == AgentSlotStatus.Failed || v.Decision is AgentSlotDecision.Fail or AgentSlotDecision.Refuse);
+        var caption = visits is [.., { Branch: null, Decision: AgentSlotDecision.Refuse }] ? "refused"
+            : key is GraphKey.Gate ? GateCaption(visits, slots)
+            : null;
         return new GraphNode(key, StateOf(visits, run, current, hold), visits.Count, failures, current, hold, caption);
     }
 
@@ -274,7 +276,7 @@ internal static partial class AgentGraph
         return last switch
         {
             { Status: AgentSlotStatus.Cancelled } => GraphNodeState.Cancelled,
-            { Branch: null, Decision: AgentSlotDecision.Fail } => GraphNodeState.Failed,
+            { Branch: null, Decision: AgentSlotDecision.Fail or AgentSlotDecision.Refuse } => GraphNodeState.Failed,
             _ => GraphNodeState.Succeeded,
         };
     }

@@ -63,6 +63,7 @@ internal static class AgentRunMarkup
     public static SlotLook Look(AgentSlotView slot) => slot.Status switch
     {
         AgentSlotStatus.Committed when slot.Decision is AgentSlotDecision.Fail => new("red", "Failed the run", Cross),
+        AgentSlotStatus.Committed when slot.Decision is AgentSlotDecision.Refuse => new("red", "Refused: node missing", Cross),
         AgentSlotStatus.Committed when slot.Decision is AgentSlotDecision.Govern { Outcome: AgentEffectOutcome.Denied } => new("red", "Denied", Cross),
         AgentSlotStatus.Committed when slot.Decision is AgentSlotDecision.End { Status: AgentRunStatus.Failed } => new("red", "Ended the run", Cross),
         AgentSlotStatus.Committed when slot.Decision is AgentSlotDecision.End end => new("navy", $"Ended the run {end.Status}", Cross),

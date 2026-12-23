@@ -267,6 +267,7 @@
     private static string NoChange(AgentSlotView slot, StatesView states) => slot switch
     {
         { Kind: AgentSlotKind.Governed } => "No state change: a governed step runs no node and keeps the state.",
+        { Decision: AgentSlotDecision.Refuse } => "No state change: the node did not run.",
         _ when states.Output is null => NotCommitted(slot, "state change"),
         _ => "No state change.",
     };

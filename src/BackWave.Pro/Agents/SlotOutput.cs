@@ -69,7 +69,11 @@ internal abstract record SlotOutput
     public sealed record Completed(string Node, StateAddress State) : SlotOutput;
 
     /// <summary><paramref name="Node"/> failed the run, or its branch, for <paramref name="Reason"/>. <paramref name="State"/> is the state it received.</summary>
-    public sealed record Failed(string Node, StateAddress State, string Reason) : SlotOutput;
+    public sealed record Failed(string Node, StateAddress State, string Reason) : SlotOutput
+    {
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public bool Refused { get; init; }
+    }
 
     /// <summary><paramref name="Node"/> fanned out to <paramref name="Branches"/>, joined at <paramref name="Then"/>.</summary>
     public sealed record FannedOut(string Node, IReadOnlyList<BranchRoute> Branches, Route Then) : SlotOutput;

@@ -239,6 +239,7 @@ public sealed class AgentGraphTests
     [InlineData("approved, then held by a disable at dispatch", "Held", "paused", "waiting")]
     [InlineData("approved, then quarantined at node start", "Held", "quarantined", "waiting")]
     [InlineData("cancelled while it waited", "Cancelled", "cancelled", "cancelled")]
+    [InlineData("approved, then refused its next node", "Failed", "refused", "failed")]
     public void AGateAfterAnApproval_SaysWhatItWaitsForNow(string story, string state, string caption, string look)
     {
         var chain = new SlotChain();
@@ -252,6 +253,7 @@ public sealed class AgentGraphTests
             "approved, then held by a disable at dispatch" => (AgentRunStatus.Waiting, AgentWaitReason.Paused),
             "approved, then quarantined at node start" => (AgentRunStatus.Waiting, AgentWaitReason.Quarantined),
             "cancelled while it waited" => (AgentRunStatus.Cancelled, (AgentWaitReason?)null),
+            "approved, then refused its next node" => (AgentRunStatus.Failed, null),
             _ => (AgentRunStatus.Running, null),
         };
         switch (story)
@@ -277,6 +279,9 @@ public sealed class AgentGraphTests
             case "approved, then quarantined at node start":
                 chain.Governed("publish-article", new Decide.Hold(AgentWaitReason.Quarantined, null));
                 chain.Governed("publish-article", null, AgentSlotStatus.Queued);
+                break;
+            case "approved, then refused its next node":
+                chain.Governed("publish-article", new Decide.Refuse("Publish", "Its next position 'Publish' is not in agent 'press' (version 2)."));
                 break;
             default:
                 chain.Governed("publish-article", null, AgentSlotStatus.Cancelled, attempts: 0);

@@ -85,7 +85,7 @@ internal static class AgentSteps
                 AgentSlotDecision.Release release => new StepEntry.DelayNote(
                     slot, release.Until, release.Next, Before(i, s => s.Branch == slot.Branch && s.Decision is AgentSlotDecision.Delay),
                     Next(i, s => s.Branch == slot.Branch)),
-                _ when slot.PassesThrough() && !showSystem => null,
+                _ when slot.PassesThrough() && !showSystem && slot.Decision is not AgentSlotDecision.Refuse => null,
                 _ => new StepEntry.Step(++number, slot),
             };
             if (entry is not null)
@@ -122,7 +122,7 @@ internal static class AgentSteps
             var outcome = Next(first, s => s.Kind == AgentSlotKind.Governed && s.Effect == effect && s.Decision switch
             {
                 AgentSlotDecision.Govern govern => govern.ActionId == asked.ActionId,
-                AgentSlotDecision.End => true,
+                AgentSlotDecision.End or AgentSlotDecision.Refuse => true,
                 null => s.Status is AgentSlotStatus.Running or AgentSlotStatus.Retrying or AgentSlotStatus.Failed or AgentSlotStatus.Cancelled,
                 _ => false,
             });
@@ -338,6 +338,7 @@ internal static class AgentSteps
     {
         { Decision: AgentSlotDecision.Complete } => new(route.Name, route.Node, BranchEnd.Completed, null, slot),
         { Decision: AgentSlotDecision.Fail fail } => new(route.Name, route.Node, BranchEnd.Failed, fail.Reason, slot),
+        { Decision: AgentSlotDecision.Refuse refuse } => new(route.Name, route.Node, BranchEnd.Failed, refuse.Reason, slot),
         { Decision: AgentSlotDecision.End end } => new(route.Name, route.Node, BranchEnd.Skipped, $"run {end.Status.ToString().ToLowerInvariant()}", slot),
         { Status: AgentSlotStatus.Failed } => new(route.Name, route.Node, BranchEnd.Failed, null, slot),
         { Status: AgentSlotStatus.Cancelled } => new(route.Name, route.Node, BranchEnd.Skipped, "cancelled", slot),

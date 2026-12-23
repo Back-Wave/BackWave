@@ -99,7 +99,7 @@
         ? Page.Query with { Node = null, Sel = Execution.Inspector?.Slot.ExecutionId }
         : Page.Query with { Node = key, Sel = null, ITab = null, Segment = null });
 
-    private string Meta(GraphNode node) => node.State == GraphNodeState.Unvisited
+    private string Meta(GraphNode node) => node.Caption ?? (node.State == GraphNodeState.Unvisited
         ? Execution.Model.HistoryPurged ? "in purged segment" : "not visited"
-        : $"{node.Visits} visit{(node.Visits == 1 ? "" : "s")}";
+        : $"{node.Visits} visit{(node.Visits == 1 ? "" : "s")}");
 }
