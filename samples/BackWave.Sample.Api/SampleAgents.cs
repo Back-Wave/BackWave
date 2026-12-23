@@ -38,6 +38,9 @@ internal static class SampleAgents
                 .Add<ShipmentWatchAgent>(o => o
                     .Json(SampleAgentsJson.Default)
                     .Limits(l => { l.NodesPerSegment = ShipmentWatchAgent.NodesPerSegment; l.MaxNodeExecutions = ShipmentWatchAgent.MaxChecks + 1; }))
+                .Add<OnboardingAgent>(o => o.Json(SampleAgentsJson.Default))
+                .Add<ProvisionWorkspaceAgent>(o => o.Json(SampleAgentsJson.Default))
+                .Add<CreateTenantDbAgent>(o => o.Json(SampleAgentsJson.Default))
                 .UseGovernance(governance => governance
                     .Effect<IssueRefund, RefundReceipt, RefundHandler>()
                     .Policy<IssueRefund>(RefundPolicy.Name, RefundPolicy.Decide)
@@ -99,4 +102,5 @@ internal static class SampleAgents
 [JsonSerializable(typeof(RefundReceipt))]
 [JsonSerializable(typeof(SupportTicket))]
 [JsonSerializable(typeof(ShipmentState))]
+[JsonSerializable(typeof(OnboardingState))]
 internal sealed partial class SampleAgentsJson : JsonSerializerContext;

@@ -189,6 +189,10 @@ The sample registers its BackWave Agents in `SampleAgents.cs`, and maps their en
   While the parcel is not delivered and checks remain, each check delays the next one with `Delay`.
   The parcel is delivered on the last check. A segment holds 10 node executions, so a long watch
   rolls over into new segments.
+- **onboarding** (`OnboardingAgent.cs`) starts a `provision-workspace` child run, which starts a
+  `create-tenant-db` child run. That run waits `?databaseSeconds=` (default 20) on a delay, then
+  each run ends in turn. A child keeps its parent's scope attributes, and the onboarding run adds
+  `plan=enterprise` to its child. On the dashboard, each run's Child runs tab lists its direct child.
 
 Every run starts with a principal (`?principal=`, default `carol`) and the scope attribute `tenant`
 (default `acme`), so a control on a tenant applies to all of its runs and refuses its new starts.
