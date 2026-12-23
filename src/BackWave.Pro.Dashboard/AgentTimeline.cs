@@ -155,7 +155,7 @@ internal static class AgentTimeline
                 var slot = slots[i];
                 _index[slot.ExecutionId] = i;
                 if (last.TryGetValue(slot.Branch ?? "", out var before)
-                    && (IsWaitSlot(before) || before.Decision is AgentSlotDecision.AwaitApproval))
+                    && (IsWaitSlot(before) || before.Decision is AgentSlotDecision.AwaitApproval or AgentSlotDecision.Fork))
                 {
                     _queuedBehindWait.Add(slot.ExecutionId);
                 }
@@ -225,11 +225,7 @@ internal static class AgentTimeline
                         approval.AnsweredAt);
                     break;
                 case StepEntry.HoldNote note:
-                    var match = _hold is { } held && held.ControlId == note.ControlId ? held : null;
-                    AddWait(
-                        note.Slot.Segment, AgentSlotText.HoldLine(note, match, _now),
-                        note.Reason switch { AgentWaitReason.Paused => LineIcon.Pause, AgentWaitReason.Quarantined => LineIcon.Snow, _ => LineIcon.Clock },
-                        note.Reason == AgentWaitReason.Paused ? "amber" : "red", note.Slot.EndedAt, Resumed(note.Resumed));
+                    AddHold(note, 0);
                     break;
                 case StepEntry.ChildRun child:
                     AddChild(child);
@@ -281,11 +277,28 @@ internal static class AgentTimeline
             _rows.Add((line, fan.Fork.Segment, marks));
             foreach (var lane in fan.Lanes)
             {
-                foreach (var laneSlot in lane.Slots.Where(s => _showSystem || !s.Slot.PassesThrough()))
+                for (var i = 0; i < lane.Slots.Count; i++)
                 {
-                    AddSlot(laneSlot.Slot, 1);
+                    var slot = lane.Slots[i].Slot;
+                    if (_showSystem || !slot.PassesThrough())
+                    {
+                        AddSlot(slot, 1);
+                    }
+                    if (slot.Decision is AgentSlotDecision.Hold hold)
+                    {
+                        AddHold(new StepEntry.HoldNote(slot, hold.Reason, hold.ControlId, i + 1 < lane.Slots.Count ? lane.Slots[i + 1].Slot : null), 1);
+                    }
                 }
             }
+        }
+
+        private void AddHold(StepEntry.HoldNote note, int depth)
+        {
+            var match = _hold is { } held && held.ControlId == note.ControlId ? held : null;
+            AddWait(
+                note.Slot.Segment, AgentSlotText.HoldLine(note, match, _now),
+                note.Reason switch { AgentWaitReason.Paused => LineIcon.Pause, AgentWaitReason.Quarantined => LineIcon.Snow, _ => LineIcon.Clock },
+                note.Reason == AgentWaitReason.Paused ? "amber" : "red", note.Slot.EndedAt, Resumed(note.Resumed), depth);
         }
 
         private void AddChild(StepEntry.ChildRun child)
@@ -328,9 +341,9 @@ internal static class AgentTimeline
             AddWait(suspended.Segment, AgentSlotText.SignalLine(signal, from, to, _now), LineIcon.Clock, "amber", from, to);
         }
 
-        private void AddWait(Guid segment, string label, LineIcon icon, string tone, DateTimeOffset? from, DateTimeOffset? to)
+        private void AddWait(Guid segment, string label, LineIcon icon, string tone, DateTimeOffset? from, DateTimeOffset? to, int depth = 0)
         {
-            var line = new TimelineRow.Line(LineKind.Wait, label, 0)
+            var line = new TimelineRow.Line(LineKind.Wait, label, depth)
             {
                 Took = WaitTook(from, to),
                 Tone = tone,

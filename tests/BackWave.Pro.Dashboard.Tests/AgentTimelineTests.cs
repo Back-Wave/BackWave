@@ -110,6 +110,36 @@ public sealed class AgentTimelineTests
     }
 
     [Fact]
+    public void AFanOutLaneHeldFor10Minutes_GetsAnIndentedWaitRow_AndACompressedBreak()
+    {
+        var chain = new SlotChain();
+        chain.FanOut("Plan", "Merge", ("web", "Search"), ("docs", "Search"));
+        var forked = chain.Clock;
+        chain.Node("Search", new Decide.Complete(), seconds: 2, branch: "docs");
+        var held = chain.Node("Search", new Decide.Hold(AgentWaitReason.Paused, Fixtures.DisableId), seconds: 0.02, branch: "web");
+        chain.Pause(TimeSpan.FromMinutes(10));
+        var resumed = chain.Node("Search", new Decide.Complete(), seconds: 2, branch: "web");
+        var join = chain.Node("Merge", new Decide.Complete());
+        var slots = chain.Slots.Select(s => s.ExecutionId == join.ExecutionId ? s with { QueuedAt = forked } : s).ToList();
+
+        var view = Build(Fixtures.Run(chain, AgentRunStatus.Completed), slots, chain.Clock);
+
+        var lines = Lines(view);
+        var wait = Assert.Single(Waits(view));
+        Assert.Equal(1, wait.Depth);
+        Assert.StartsWith("paused 10m", wait.Name, StringComparison.Ordinal);
+        Assert.Equal((resumed.ExecutionId, 1), (lines[lines.IndexOf(wait) + 1].Select, lines[lines.IndexOf(wait) + 1].Depth));
+        var gap = Assert.Single(view.Scale.Breaks);
+        Assert.InRange(held.EndedAt!.Value, gap.From, gap.To);
+        Assert.Equal(resumed.StartedAt, gap.To);
+        var bar = Assert.Single(wait.Marks);
+        Assert.InRange(bar.Left, gap.X, gap.X + gap.Width);
+        Assert.Equal(gap.X + gap.Width, bar.Left + bar.Width, 6);
+        Assert.True(Lines(view).Single(l => l.Name == "Merge").Marks.Single(m => m.Kind == MarkKind.Run).Left > gap.X + gap.Width);
+        AssertInRange(view);
+    }
+
+    [Fact]
     public void AChildRunRow_SelectsItsSlot_AndLinksTheChild()
     {
         var scenario = Fixtures.Child();
