@@ -117,9 +117,9 @@ internal static class AgentEndpoints
             ApplyAsync(op, verb, AgentControlScope.Attribute("tenant", tenant), reason, capability, actor))
             .WithSummary("Apply a control to every run started with tenant={tenant}: Cancel, Quarantine, Disable, Drain, or Revoke. It also refuses new starts for that tenant.");
 
-        agents.MapPost("/executions/{executionId:guid}/controls/{verb}", (AgentOperator op, Guid executionId, ControlVerb verb, string reason = DefaultReason, string? capability = null) =>
-            ApplyAsync(op, verb, AgentControlScope.Execution(executionId), reason, capability, actor))
-            .WithSummary("Apply a control to one node execution, such as the wait.executionId of a run that waits: Cancel, Quarantine, Disable, Drain, or Revoke.");
+        agents.MapPost("/executions/{executionId:guid}/controls/{verb}", (AgentOperator op, Guid executionId, ControlVerb verb, Guid? runId, string reason = DefaultReason, string? capability = null) =>
+            ApplyAsync(op, verb, AgentControlScope.Execution(executionId), reason, capability, actor, runId))
+            .WithSummary("Apply a control to one node execution, such as the wait.executionId of a run that waits: Cancel, Quarantine, Disable, Drain, or Revoke. An execution that has no job yet, such as a fan-out branch or join that the run lists as pending, needs ?runId= with its run.");
 
         agents.MapGet("/controls", async (AgentOperator op) => Results.Json(await op.ListControlsAsync(), Json))
             .WithSummary("List the active controls.");
@@ -151,12 +151,13 @@ internal static class AgentEndpoints
     private static IResult Started(Guid runId) => Results.Ok(new { runId, run = $"/agents/runs/{runId}" });
 
     private static async Task<IResult> ApplyAsync(
-        AgentOperator op, ControlVerb verb, AgentControlScope scope, string reason, string? capability, string actor)
+        AgentOperator op, ControlVerb verb, AgentControlScope scope, string reason, string? capability, string actor, Guid? runId = null)
         => Results.Json(await op.ApplyControlAsync(new AgentControlRequest
         {
             Verb = verb,
             Scope = scope,
             Capability = capability,
+            RunId = runId,
             Actor = actor,
             Reason = reason,
         }), Json);
