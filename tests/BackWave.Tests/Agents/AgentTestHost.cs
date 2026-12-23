@@ -122,6 +122,15 @@ internal sealed class AgentTestHost
                 .Add<CountingBeforeParallelGraph>(o => Configure<CountingBeforeParallelGraph>(o.Json(ParallelTestJson.Default)))
                 .Add<CountingAfterParallelGraph>(o => Configure<CountingAfterParallelGraph>(o.Json(ParallelTestJson.Default)))
                 .Add<ShiftAgent>(o => Configure<ShiftAgent>(o.Json(AgentTestJson.Default)))
+                .Add<Repeating.ResearchLoopGraph>(o => Configure<Repeating.ResearchLoopGraph>(o.Json(Repeating.RepeatTestJson.Default)))
+                .Add<Repeating.ShipmentWatchGraph>(o => Configure<Repeating.ShipmentWatchGraph>(o.Json(Repeating.RepeatTestJson.Default)))
+                .Add<Repeating.RevisionLoopGraph>(o => Configure<Repeating.RevisionLoopGraph>(o.Json(GraphDurableTestJson.Default)))
+                .Add<Repeating.RefundLoopGraph>(o => Configure<Repeating.RefundLoopGraph>(o.Json(GraphDurableTestJson.Default)))
+                .Add<Repeating.ChildLoopGraph>(o => Configure<Repeating.ChildLoopGraph>(o.Json(GraphDurableTestJson.Default)))
+                .Add<Repeating.ParallelLoopGraph>(o => Configure<Repeating.ParallelLoopGraph>(o.Json(ParallelTestJson.Default)))
+                .Add<Repeating.FlakyLoopGraph>(o => Configure<Repeating.FlakyLoopGraph>(o.Json(Repeating.RepeatTestJson.Default)))
+                .Add<Repeating.NestedLoopGraph>(o => Configure<Repeating.NestedLoopGraph>(o.Json(Repeating.RepeatTestJson.Default)))
+                .Add<Repeating.FragmentLoopGraph>(o => Configure<Repeating.FragmentLoopGraph>(o.Json(Repeating.RepeatTestJson.Default)))
                 .UseGovernance(governance ?? DefaultGovernance);
 
             void Configure<TAgent>(AgentOptions options) => agentOptions?.Invoke(typeof(TAgent), options);
