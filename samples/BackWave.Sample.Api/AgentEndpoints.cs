@@ -67,7 +67,7 @@ internal static class AgentEndpoints
             .WithSummary($"Start the shipment-watch agent. It checks the parcel's status every `every` seconds, up to `checks` times (1 to {ShipmentWatchAgent.MaxChecks}), and the parcel is delivered on the last check. It rolls over into a new segment every {ShipmentWatchAgent.NodesPerSegment} node executions.");
         agents.MapPost("/onboarding", async (IAgentClient client, string company = "Contoso Ltd", int databaseSeconds = 20, string tenant = "acme", string principal = "carol") =>
             Started(await client.StartAsync<OnboardingAgent, OnboardingState>(
-                new OnboardingState(company, databaseSeconds, Note: null), StartOptions(tenant, principal) with { Subject = $"workspace for {company}" })))
+                new OnboardingState(company, Math.Max(0, databaseSeconds), Note: null), StartOptions(tenant, principal) with { Subject = $"workspace for {company}" })))
             .WithSummary("Start the onboarding agent. It starts a provision-workspace child run, which starts a create-tenant-db child run that waits databaseSeconds before it ends.");
 
         agents.MapGet("/runs/{runId:guid}", async (IAgentClient client, Guid runId) =>

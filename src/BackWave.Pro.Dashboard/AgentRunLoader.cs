@@ -207,7 +207,7 @@ internal static class AgentRunLoader
                 return _query.Tab == AgentRunTab.Children
                     ? new ChildRunsView.Listed(
                         count,
-                        await _monitor.ListRunsAsync(new AgentRunListQuery { Filter = filter, After = _query.ChildrenAfter, Limit = ChildPage }, _ct).ConfigureAwait(false))
+                        await _monitor.ListRunsAsync(new AgentRunListQuery { Filter = filter, After = _query.ChildrenAfter, Limit = Math.Min(ChildPage, Http.RequestServices.GetRequiredService<BackWaveMonitor>().MaxMonitorPageSize) }, _ct).ConfigureAwait(false))
                     : new ChildRunsView.Counted(count);
             }
             catch (UnauthorizedAccessException)

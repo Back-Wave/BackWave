@@ -22,6 +22,12 @@
     case ChildRunsView.Listed { Page: { Runs.Count: 0 } } when Page.Query.ChildrenAfter is null:
         <div class="bw-card"><p class="ag-muted ag-pad">This run started no child runs.</p></div>
         break;
+    case ChildRunsView.Listed { Page: { Runs.Count: 0 } }:
+        <div class="bw-card">
+            <p class="ag-muted ag-pad">No older child runs.</p>
+            <div class="ag-children__pager"><a class="bw-btn bw-btn--sm" href="@Page.Href(Page.Query with { ChildrenAfter = null })">Newest</a></div>
+        </div>
+        break;
     case ChildRunsView.Listed { Page: { } page }:
         <div class="bw-card">
             <div class="bw-card__header">

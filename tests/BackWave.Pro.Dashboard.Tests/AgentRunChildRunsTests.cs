@@ -48,11 +48,24 @@ public sealed partial class AgentRunChildRunsTests
     }
 
     [Fact]
-    public async Task ATenantScopedViewer_SeesNoChildRunOfAnotherTenantsTree_AndThatTreesRootIsNotFound()
+    public async Task ATenantScopedViewer_ListsAndCountsChildRunsOnlyWithinItsTenant()
     {
-        await using var host = await PageHost.StartAsync(new PageHostOptions { View = AgentViewAccess.Only(Acme) });
+        var asked = new System.Collections.Concurrent.ConcurrentBag<ScopeAttributes>();
+        await using var host = await PageHost.StartAsync(new PageHostOptions
+        {
+            View = AgentViewAccess.Only(Acme),
+            Gates = gates => gates.AuthorizeViewRuns = (request, _) =>
+            {
+                if (request is AgentOperatorRequest.ListRuns { Filter.ParentRunId: not null } list)
+                {
+                    asked.Add(list.Filter.Attributes);
+                }
+                return ValueTask.FromResult(true);
+            },
+        });
         var (acme, acmeChild, _) = await TreeAsync(host, Acme);
         var (globex, globexChild, _) = await TreeAsync(host, Globex);
+        asked.Clear();
 
         var tab = await host.TextAsync($"{Page(acme)}?tab=children");
         Assert.Equal([acmeChild], Listed(tab));
@@ -60,6 +73,8 @@ public sealed partial class AgentRunChildRunsTests
         Assert.DoesNotContain(globexChild.ToString("D"), tab);
         using var hidden = await host.Http.GetAsync($"{Page(globex)}?tab=children");
         Assert.Equal(HttpStatusCode.NotFound, hidden.StatusCode);
+        Assert.NotEmpty(asked);
+        Assert.All(asked, attributes => Assert.Equal(Acme, attributes));
     }
 
     [Fact]
