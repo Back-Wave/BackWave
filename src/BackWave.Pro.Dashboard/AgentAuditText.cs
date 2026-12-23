@@ -25,6 +25,8 @@ internal sealed record AuditView
     public long? Next { get; init; }
 
     public bool Paged { get; init; }
+
+    public int TextLimit { get; init; } = int.MaxValue;
 }
 
 internal static class AgentAuditText
@@ -50,6 +52,7 @@ internal static class AgentAuditText
             _ => "amber",
         },
         GovernanceRecordKind.Outcome => "green",
+        GovernanceRecordKind.ControlChange when record.Outcome == "Lifted" => "green",
         GovernanceRecordKind.OutcomeUnknown or GovernanceRecordKind.ControlChange => "red",
         GovernanceRecordKind.BudgetEvent => "wave",
         GovernanceRecordKind.SignalDecision when record.Decision == GovernanceDecision.Deny => "red",

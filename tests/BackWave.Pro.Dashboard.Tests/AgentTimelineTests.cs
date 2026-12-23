@@ -167,14 +167,31 @@ public sealed class AgentTimelineTests
         Assert.True(running.Open);
         Assert.Equal(100, running.Left + running.Width, 6);
         Assert.Equal(now, view.Scale.End);
-        Assert.Equal("6.3 s…", view.Root.Took);
-        Assert.Equal("5.1 s…", Lines(view).Single(l => l.Name == "Match").Took);
+        Assert.Equal("under 1m…", view.Root.Took);
+        Assert.Equal("under 1m…", Lines(view).Single(l => l.Name == "Match").Took);
 
         var queued = new SlotChain();
         queued.Node("Fetch", new Decide.Continue("Match"));
         queued.Node("Match", null, Status.Queued);
-        var waiting = Build(Fixtures.Run(queued, AgentRunStatus.Running), queued.Slots, queued.Clock.AddSeconds(43));
-        Assert.Equal("43 s…", Lines(waiting).Single(l => l.Name == "Match").Took);
+        var waiting = Build(Fixtures.Run(queued, AgentRunStatus.Running), queued.Slots, queued.Clock.AddSeconds(67));
+        Assert.Equal("1m…", Lines(waiting).Single(l => l.Name == "Match").Took);
+    }
+
+    [Theory]
+    [InlineData(24, Status.Queued, "under 1m…")]
+    [InlineData(67, Status.Queued, "1m…")]
+    [InlineData(24, Status.Running, "under 1m…")]
+    [InlineData(185, Status.Running, "3m…")]
+    public void AnOpenStep_ReadsTheSameTook_InItsTimelineRow_AsInTheInspectorAndTheStepsList(double seconds, Status status, string took)
+    {
+        var chain = new SlotChain();
+        chain.Node("Fetch", new Decide.Continue("Match"));
+        var open = chain.Node("Match", null, status);
+        var now = (open.StartedAt ?? open.QueuedAt!.Value).AddSeconds(seconds);
+
+        var row = Lines(Build(Fixtures.Run(chain, AgentRunStatus.Running), chain.Slots, now)).Single(l => l.Name == "Match");
+
+        Assert.Equal((took, took), (row.Took, AgentSlotText.Took(open, now)));
     }
 
     [Fact]

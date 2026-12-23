@@ -271,15 +271,36 @@ public sealed class WorkflowDashboardTests
 
             var controls = Regex.Match(html, "<div class=\"bw-graph__controls\"[^>]*>(.*?)</div>", RegexOptions.Singleline);
             Assert.True(controls.Success, "The member graph card renders its zoom controls.");
-            Assert.Matches(
-                "<button type=\"button\" class=\"bw-graph__minimap-toggle\" data-graph-minimap-toggle aria-pressed=\"true\" title=\"Hide minimap\" aria-label=\"Minimap\">",
-                controls.Groups[1].Value);
+            var toggle = Regex.Match(controls.Groups[1].Value, "<button\\b[^>]*\\bdata-graph-minimap-toggle\\b[^>]*>");
+            Assert.True(toggle.Success, "The zoom controls hold the minimap toggle.");
+            foreach (var attribute in (string[])["type=\"button\"", "class=\"bw-graph__minimap-toggle\"", "aria-pressed=\"true\"", "aria-label=\"Minimap\""])
+            {
+                Assert.Contains(attribute, toggle.Value);
+            }
             var rules = CssRules(html);
             Assert.Contains(rules, r => r.AtRules.Count == 0 && r.Selector == ".bw-graph__controls .bw-graph__minimap-toggle"
                 && Regex.IsMatch(r.Declarations, @"display\s*:\s*none"));
             var shows = rules.Where(r => Displays(r, ".bw-graph__minimap-toggle")).ToList();
             Assert.NotEmpty(shows);
             Assert.All(shows, rule => Assert.True(MinContentWidth(rule) > 800, $"`{rule.Selector}` shows the toggle in a frame of 800 px or less."));
+        }
+    }
+
+    [Fact]
+    public async Task WorkflowDetail_MinimapToggle_ChangesOnHoverWhilePressed_AndReadsUnpressedWhileItIsDisabled()
+    {
+        var (app, store, http) = await StartAsync();
+        await using (app)
+        {
+            var (workflowId, _, _) = await EnqueueLinearWorkflowAsync(store);
+
+            var rules = CssRules(await http.GetStringAsync($"/backwave/workflows/{workflowId}"));
+
+            var pressed = rules.Where(r => r.Selector.Contains(".bw-graph__minimap-toggle[aria-pressed=\"true\"]", StringComparison.Ordinal)).ToList();
+            Assert.NotEmpty(pressed);
+            Assert.All(pressed, r => Assert.Contains(":enabled", r.Selector));
+            Assert.Contains(pressed, r => r.Selector.EndsWith(":hover", StringComparison.Ordinal) && Regex.IsMatch(r.Declarations, @"background\s*:"));
+            Assert.Contains(rules, r => r.Selector == ".bw-graph__controls .bw-graph__minimap-toggle:disabled" && Regex.IsMatch(r.Declarations, @"cursor\s*:\s*default"));
         }
     }
 

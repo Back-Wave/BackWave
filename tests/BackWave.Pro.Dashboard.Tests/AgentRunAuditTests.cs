@@ -91,6 +91,8 @@ public sealed partial class AgentRunAuditTests
         Assert.DoesNotContain("tab=audit", html);
         Assert.DoesNotContain("Governance audit", html);
         Assert.DoesNotContain("bob", html);
+        var tabs = Regex.Match(html, "<nav class=\"bw-tabs ag-page-tabs\".*?</nav>", RegexOptions.Singleline).Value;
+        Assert.Equal(["Execution", "Timeline", "State", "Controls"], TabLinks().Matches(tabs).Select(m => m.Groups[2].Value));
     }
 
     [Theory]
@@ -153,6 +155,57 @@ public sealed partial class AgentRunAuditTests
     }
 
     [Fact]
+    public async Task APageOfExactly100Records_OffersNoLaterRecords_UntilARecordFollows()
+    {
+        await using var host = await PageHost.StartAsync(new PageHostOptions());
+        var run = await ApprovedAsync(host, "bob");
+        var stored = (await host.Operator.ListGovernanceRecordsAsync(new AgentGovernanceQuery { RunId = run, Limit = 500 })).Count;
+        await AppendAsync(host, run, 100 - stored);
+
+        var full = await host.TextAsync($"{Page(run)}?tab=audit");
+        await AppendAsync(host, run, 1);
+        var more = await host.TextAsync($"{Page(run)}?tab=audit");
+
+        Assert.Equal(100, Sequences().Matches(full).Count);
+        Assert.DoesNotMatch(NextPage(), full);
+        Assert.Equal(100, Sequences().Matches(more).Count);
+        Assert.Matches(NextPage(), more);
+    }
+
+    [Fact]
+    public async Task ANameAtTheStoresTextLimit_IsMarked_AsMaybeCut()
+    {
+        await using var host = await PageHost.StartAsync(new PageHostOptions());
+        var run = await ApprovedAsync(host, "bob");
+        var limit = host.Store.Bounds.MaxGovernanceTextLength;
+        await ((IGovernanceAuditStore)host.Store).AppendGovernanceRecordsAsync(
+            [
+                new GovernanceRecord
+                {
+                    RecordId = Guid.NewGuid(), Kind = GovernanceRecordKind.EffectDecision, RunId = run, ActorKind = GovernanceActorKind.Agent,
+                    Actor = new string('a', limit - 1), Approver = new string('b', limit), Decision = GovernanceDecision.Allow,
+                },
+            ],
+            DateTimeOffset.UtcNow);
+
+        var html = await host.TextAsync($"{Page(run)}?tab=audit");
+
+        Assert.Single(Regex.Matches(html, $">{limit}-character limit<"));
+        Assert.Matches($"data-label=\"approver\"><span[^>]*>{new string('b', limit)}</span><div class=\"annotation ag-audit__cut\"", html);
+    }
+
+    [Fact]
+    public void ALiftedControl_ReadsGreen_AndAnAppliedOneRed()
+    {
+        GovernanceRecord Change(string outcome) => new()
+        {
+            RecordId = Guid.NewGuid(), Kind = GovernanceRecordKind.ControlChange, ReasonCode = "Disable", Outcome = outcome, Resource = "run",
+        };
+
+        Assert.Equal(("red", "green"), (AgentAuditText.Tone(Change("Applied")), AgentAuditText.Tone(Change("Lifted"))));
+    }
+
+    [Fact]
     public async Task TheTabLinks_OfALaterAuditPage_ComeInTabOrder_AndOpenEachTabAtItsFirstPage()
     {
         await using var host = await PageHost.StartAsync(new PageHostOptions());
@@ -207,11 +260,23 @@ public sealed partial class AgentRunAuditTests
         return run;
     }
 
+    private static async Task AppendAsync(PageHost host, Guid run, int count) => await ((IGovernanceAuditStore)host.Store).AppendGovernanceRecordsAsync(
+        [.. Enumerable.Range(0, count).Select(i => new GovernanceRecord
+        {
+            RecordId = Guid.NewGuid(),
+            Kind = GovernanceRecordKind.RerunRequested,
+            RunId = run,
+            ActorKind = GovernanceActorKind.Operator,
+            Actor = $"op-{i:D3}",
+            Outcome = "Pending",
+        })],
+        DateTimeOffset.UtcNow);
+
     private static string WebUtilityDecode(string html) => System.Net.WebUtility.HtmlDecode(html);
 
     private static string Page(Guid runId) => $"/backwave/agents/runs/{runId:D}";
 
-    [GeneratedRegex("""data-label="approver">\s*([^<\s][^<]*?)\s*</td>""")]
+    [GeneratedRegex("""data-label="approver"><span class="[^"]*\bag-audit__name\b[^"]*"[^>]*>([^<]*)</span>""")]
     private static partial Regex Approvers();
 
     [GeneratedRegex("""<td class="mono" data-label="seq">(\d+)</td>""")]

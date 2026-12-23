@@ -1071,7 +1071,9 @@ code, .mono { font-family: var(--font-mono); }
   overflow: hidden; cursor: pointer;
 }
 .bw-graph__controls .bw-graph__minimap-toggle { display: none; }
-.bw-graph__controls .bw-graph__minimap-toggle[aria-pressed="true"] { color: var(--text-accent); border-color: var(--text-accent); background: var(--wave-100); }
+.bw-graph__controls .bw-graph__minimap-toggle[aria-pressed="true"]:enabled { color: var(--text-accent); border-color: var(--text-accent); background: var(--wave-100); }
+.bw-graph__controls .bw-graph__minimap-toggle[aria-pressed="true"]:enabled:hover { background: color-mix(in srgb, var(--wave-100), var(--wave-300) 45%); }
+.bw-graph__controls .bw-graph__minimap-toggle:disabled { color: var(--text-muted); border-color: var(--line-soft); background: var(--surface-card); cursor: default; }
 @container content (min-width: 801px) {
   .bw-graph.is-interactive.is-overflowing:not(.is-minimap-off) .bw-graph__minimap { display: block; }
   .bw-graph__controls .bw-graph__minimap-toggle { display: inline-flex; }

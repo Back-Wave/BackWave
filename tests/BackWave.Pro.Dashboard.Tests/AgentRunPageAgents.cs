@@ -160,6 +160,25 @@ public sealed partial class PageRollAgent
         => state.Found.Count == 4 ? Complete(state) : Next.Tick(state with { Found = [.. state.Found, $"tick {state.Found.Count + 1}"] });
 }
 
+[Agent("page-lane-wait")]
+public sealed partial class PageLaneWaitAgent
+{
+    [AgentNode(Start = true)]
+    public NodeResult<PageState> Plan(PageState state)
+        => FanOut(Next.Merge(state), ("nap", Next.Nap(state with { Branch = "nap" })), ("ask", Next.Ask(state with { Branch = "ask" })));
+
+    [AgentNode]
+    public NodeResult<PageState> Nap(PageState state)
+        => state.Note is null ? Delay(TimeSpan.FromDays(1), Next.Nap(state with { Note = "rested" })) : Complete(state);
+
+    [AgentNode]
+    public NodeResult<PageState> Ask(PageState state, AgentContext context)
+        => context.Signal<Go>() is { } go ? Complete(state with { Note = $"{go.By} said go" }) : Suspend.For<Go>(state, TimeSpan.FromDays(1));
+
+    [AgentNode]
+    public NodeResult<PageState> Merge(PageState state) => Complete(state);
+}
+
 [Agent("page-slow")]
 public sealed partial class PageSlowAgent
 {

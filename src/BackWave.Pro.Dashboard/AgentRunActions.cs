@@ -242,7 +242,7 @@ internal static class AgentRunActions
             return (null, $"{page}?notice={AgentRunNotices.Code(AgentRunNotice.GateDenied)}");
         }
         return read is AgentRunRead.Projected projected && AgentRunVisibility.Allows(access, read.Attributes)
-            ? (new Target(page, projected.Run, projected.Slots, AgentRunReach.Of(access, runId, projected.Slots), agents, monitor, @operator), page)
+            ? (new Target(context.BasePath, projected.Run, projected.Slots, AgentRunReach.Of(access, runId, projected.Slots), agents, monitor, @operator), page)
             : (null, page);
     }
 
@@ -250,29 +250,13 @@ internal static class AgentRunActions
         => form[key] is [{ } value] && !string.IsNullOrWhiteSpace(value) ? value.Trim() : null;
 
     private sealed record Target(
-        string Page, AgentRun Run, IReadOnlyList<AgentSlotView> Slots, AgentRunReach Reach, BackWaveAgentsDashboardOptions Agents,
+        string BasePath, AgentRun Run, IReadOnlyList<AgentSlotView> Slots, AgentRunReach Reach, BackWaveAgentsDashboardOptions Agents,
         AgentMonitor Monitor, AgentOperator Operator)
     {
         public Func<AgentRunNotice, string> Back(IFormCollection form, Guid? selected = null) => notice =>
         {
-            var query = $"notice={AgentRunNotices.Code(notice)}";
-            if (form["tab"] is [var tab and ("timeline" or "state" or "audit" or "controls")])
-            {
-                query += $"&tab={tab}";
-            }
-            if (form["tab"] is ["audit"] && long.TryParse(Text(form, "after"), NumberStyles.None, CultureInfo.InvariantCulture, out var after) && after > 0)
-            {
-                query += $"&after={after}";
-            }
-            if (form["compress"] is ["0"])
-            {
-                query += "&compress=0";
-            }
-            if ((selected ?? (Guid.TryParse(Text(form, "sel"), out var sel) ? sel : null)) is { } id)
-            {
-                query += $"&sel={id:D}";
-            }
-            return $"{Page}?{query}";
+            var query = AgentRunQuery.Parse(key => Text(form, key));
+            return (selected is { } id ? query with { Sel = id } : query).Trim().Href(BasePath, Run.RunId, AgentRunNotices.Code(notice));
         };
     }
 }

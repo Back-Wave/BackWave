@@ -67,46 +67,61 @@ internal sealed record AgentRunQuery(
         Compress = get("compress") != "0",
     };
 
-    public string Href(string basePath, Guid runId)
+    // Each tab reads only some parameters. A tab link and an action's redirect keep those and drop the rest.
+    public AgentRunQuery Trim() => Tab switch
     {
-        var query = new List<string>();
+        AgentRunTab.Execution => Default with { Sel = Sel, Node = Node, ITab = ITab, System = System, Segment = Segment, AllSteps = AllSteps },
+        AgentRunTab.Timeline => Default with { Tab = Tab, Sel = Sel, ITab = ITab, System = System, AllSteps = AllSteps, Compress = Compress },
+        AgentRunTab.Audit => Default with { Tab = Tab, After = After },
+        AgentRunTab.Controls => Default with { Tab = Tab, Sel = Sel },
+        _ => Default with { Tab = Tab },
+    };
+
+    public IEnumerable<KeyValuePair<string, string>> Pairs()
+    {
         if (Tab != AgentRunTab.Execution)
         {
-            query.Add("tab=" + Tab.ToString().ToLowerInvariant());
+            yield return new("tab", Tab.ToString().ToLowerInvariant());
         }
         if (Sel is { } sel)
         {
-            query.Add("sel=" + sel.ToString("D"));
+            yield return new("sel", sel.ToString("D"));
         }
         if (Node is { } node)
         {
-            query.Add("node=" + Uri.EscapeDataString(node.Id));
+            yield return new("node", node.Id);
         }
         if (ITab is { } itab)
         {
-            query.Add("itab=" + itab.ToString().ToLowerInvariant());
+            yield return new("itab", itab.ToString().ToLowerInvariant());
         }
         if (System)
         {
-            query.Add("system=1");
+            yield return new("system", "1");
         }
         if (Segment is { } segment)
         {
-            query.Add("segment=" + segment.ToString("D"));
+            yield return new("segment", segment.ToString("D"));
         }
         if (AllSteps)
         {
-            query.Add("steps=all");
+            yield return new("steps", "all");
         }
         if (After > 0)
         {
-            query.Add("after=" + After.ToString(CultureInfo.InvariantCulture));
+            yield return new("after", After.ToString(CultureInfo.InvariantCulture));
         }
         if (!Compress)
         {
-            query.Add("compress=0");
+            yield return new("compress", "0");
         }
-        return RunPath(basePath, runId) + (query.Count == 0 ? "" : "?" + string.Join("&", query));
+    }
+
+    public string Href(string basePath, Guid runId, string? notice = null)
+    {
+        IEnumerable<KeyValuePair<string, string>> pairs = notice is null ? Pairs() : [new("notice", notice), .. Pairs()];
+        var query = string.Join("&", pairs.Select(p => $"{p.Key}={Uri.EscapeDataString(p.Value)}"));
+        return RunPath(basePath, runId) + (query.Length == 0 ? "" : "?" + query);
     }
 
     public static string RunPath(string basePath, Guid runId) => $"{basePath}/agents/runs/{runId:D}";

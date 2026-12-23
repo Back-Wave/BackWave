@@ -44,7 +44,7 @@
                                     }
                                 </span>
                                 <span class="ag-st__dec">@Runs(AgentSlotText.Decision(step.Slot, Execution.Waiting, Page.Now))</span>
-                                <span class="ag-st__took mono">@AgentSlotText.Took(step.Slot, Page.Now)</span>
+                                <span class="ag-st__took mono">@AgentSlotText.Took(step.Slot, Page.Run.EndedAt ?? Page.Now)</span>
                                 <span class="ag-st__att mono" title="@(step.Slot.Attempts > 1 ? "attempts" : null)">@(step.Slot.Attempts > 1 ? $"{step.Slot.Attempts} att" : "")</span>
                             </a>
                             break;

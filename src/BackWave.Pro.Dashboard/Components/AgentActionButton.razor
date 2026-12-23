@@ -13,21 +13,9 @@ else
         <h3 id="@(Action.Id)-title">@dialog.Title</h3>
         <form method="post" action="@dialog.Url">
             <input type="hidden" name="@Page.AntiforgeryField" value="@Page.AntiforgeryToken" />
-            @if (Page.Query.Tab != AgentRunTab.Execution)
+            @foreach (var (name, value) in Page.Query.Trim().Pairs())
             {
-                <input type="hidden" name="tab" value="@Page.Query.Tab.ToString().ToLowerInvariant()" />
-            }
-            @if (Page.Query.Tab == AgentRunTab.Audit && Page.Query.After > 0)
-            {
-                <input type="hidden" name="after" value="@Page.Query.After.ToString(CultureInfo.InvariantCulture)" />
-            }
-            @if (!Page.Query.Compress)
-            {
-                <input type="hidden" name="compress" value="0" />
-            }
-            @if (Page.Query.Sel is { } sel)
-            {
-                <input type="hidden" name="sel" value="@sel.ToString("D")" />
+                <input type="hidden" name="@name" value="@value" />
             }
             @foreach (var (name, value) in dialog.Hidden)
             {

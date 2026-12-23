@@ -2,11 +2,18 @@ namespace BackWave.Pro.Dashboard;
 
 internal readonly record struct TimeSpanOf(DateTimeOffset From, DateTimeOffset To);
 
-internal sealed record TimeBreak(DateTimeOffset From, DateTimeOffset To, double X, double Width);
+internal sealed record TimeBreak(DateTimeOffset From, DateTimeOffset To, double X, double Width)
+{
+    public bool Open { get; init; }
+}
 
 internal sealed class AgentTimeScale
 {
     public static readonly TimeSpan IdleGap = TimeSpan.FromSeconds(30);
+
+    // The idle tail of a run that still waits is compressed once it is longer than this, so it never stretches over
+    // most of the track, and does not jump from a wide span to a break at IdleGap.
+    public static readonly TimeSpan OpenIdleGap = TimeSpan.FromSeconds(1);
 
     public const double BreakWidth = 5;
 
@@ -28,11 +35,14 @@ internal sealed class AgentTimeScale
 
     public IReadOnlyList<TimeBreak> Breaks { get; }
 
-    public static AgentTimeScale Of(DateTimeOffset start, DateTimeOffset end, IEnumerable<TimeSpanOf> busy, bool compress)
+    // More breaks than fit at BreakWidth share MaxBreakShare, too narrow for the dashed edges of each break to read.
+    public bool Dense => Breaks is [var first, ..] && first.Width < BreakWidth;
+
+    public static AgentTimeScale Of(DateTimeOffset start, DateTimeOffset end, IEnumerable<TimeSpanOf> busy, bool compress, bool openEnd = false)
     {
         end = end < start ? start : end;
         var total = (end - start).Ticks;
-        var gaps = compress ? Gaps(start, end, busy) : [];
+        var gaps = compress ? Gaps(start, end, busy, openEnd) : [];
         if (total == 0)
         {
             return new AgentTimeScale(start, end, [], 0);
@@ -50,7 +60,7 @@ internal sealed class AgentTimeScale
         foreach (var gap in gaps)
         {
             x += (gap.From - cursor).Ticks * perTick;
-            breaks.Add(new TimeBreak(gap.From, gap.To, x, width));
+            breaks.Add(new TimeBreak(gap.From, gap.To, x, width) { Open = openEnd && gap.To == end });
             x += width;
             cursor = gap.To;
         }
@@ -87,7 +97,7 @@ internal sealed class AgentTimeScale
 
     public double Width(DateTimeOffset from, DateTimeOffset to) => Math.Max(0, X(to) - X(from));
 
-    private static List<TimeSpanOf> Gaps(DateTimeOffset start, DateTimeOffset end, IEnumerable<TimeSpanOf> busy)
+    private static List<TimeSpanOf> Gaps(DateTimeOffset start, DateTimeOffset end, IEnumerable<TimeSpanOf> busy, bool openEnd)
     {
         var merged = new List<TimeSpanOf>();
         foreach (var span in busy
@@ -108,7 +118,7 @@ internal sealed class AgentTimeScale
         var cursor = start;
         foreach (var span in merged.Append(new TimeSpanOf(end, end)))
         {
-            if (span.From - cursor > IdleGap)
+            if (span.From - cursor > (openEnd && span.From == end ? OpenIdleGap : IdleGap))
             {
                 gaps.Add(new TimeSpanOf(cursor, span.From));
             }

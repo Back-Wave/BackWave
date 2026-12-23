@@ -245,20 +245,21 @@ public sealed class AgentRunPageActionTests
     }
 
     [Theory]
-    [InlineData("execution", "")]
-    [InlineData("timeline", "&tab=timeline")]
+    [InlineData("execution", "&node=start&itab=in&system=1&steps=all")]
+    [InlineData("timeline", "&tab=timeline&itab=in&system=1&steps=all&compress=0")]
     [InlineData("state", "&tab=state")]
     [InlineData("audit", "&tab=audit&after=2")]
     [InlineData("controls", "&tab=controls")]
-    public async Task AnActionPostedFromEachTab_ReturnsToThatTab_KeepingTheAuditPageAndTheCompressSwitch(string tab, string back)
+    public async Task AnActionPostedFromEachTab_ReturnsToThatTab_KeepingEveryViewParameterThatTabReads(string tab, string back)
     {
         await using var host = await PageHost.StartAsync(new PageHostOptions());
         var run = await WaitingAsync(host);
-        var form = await host.FormAsync($"{Page(run)}?tab={tab}&after=2&compress=0", $"{Page(run)}/quarantine");
+        var form = await host.FormAsync(
+            $"{Page(run)}?tab={tab}&node=start&itab=in&system=1&steps=all&after=2&compress=0", $"{Page(run)}/quarantine");
 
         using var posted = await host.PostFormAsync(form, ("scope", "run"), ("reason", "looks wrong"));
 
-        AssertRedirect(posted, $"{Page(run)}?notice=applied{back}&compress=0");
+        AssertRedirect(posted, $"{Page(run)}?notice=applied{back}");
     }
 
     [Fact]
