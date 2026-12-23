@@ -431,8 +431,9 @@ public partial class DashboardLayout
                 if (!region || pending === null) return;
                 var why = held(region), cue = document.getElementById('bw-live-held');
                 if (cue) {
+                    var label = cue.querySelector('[data-why]'), text = 'Live updates paused ' + (why || '');
                     cue.hidden = !why;
-                    if (why) cue.querySelector('[data-why]').textContent = 'Live updates paused ' + why;
+                    if (why && label.textContent !== text) label.textContent = text;
                 }
                 if (why) return;
                 // Swapping the region's innerHTML momentarily shrinks the document, so a page
