@@ -39,8 +39,12 @@ EOF
   props=(-p:EntryPackage="$package" -p:BackWavePackageVersion="$version" -p:WithAgents="$agents")
 
   if dotnet build "$consumer" -c Release -nologo "${props[@]}" >"$consumer/build.log" 2>&1; then
-    dotnet "$consumer/bin/Release/net10.0/BackWave.PackageConsumer.dll"
-    echo "PASS $package: the generator ran in a consumer that installs only $package"
+    if dotnet "$consumer/bin/Release/net10.0/BackWave.PackageConsumer.dll"; then
+      echo "PASS $package: the generator ran in a consumer that installs only $package"
+    else
+      echo "FAIL $package: a consumer that installs only $package fails at run time" >&2
+      failed=1
+    fi
   else
     grep -E 'error' "$consumer/build.log" | sort -u >&2 || true
     echo "FAIL $package: a consumer that installs only $package does not build" >&2
