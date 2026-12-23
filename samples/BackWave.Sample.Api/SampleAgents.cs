@@ -12,7 +12,12 @@ internal static class SampleAgents
     /// <summary>The queue the agents run on, which the sample's "agents" Worker Group serves.</summary>
     public const string Queue = "agents";
 
-    public static IServiceCollection AddSampleAgents(this IServiceCollection services)
+    /// <summary>
+    /// Adds the sample's agents. With <paramref name="viewRuns"/> false, for example from
+    /// <c>--BackWave:SampleViewRuns=false</c>, the sample leaves AuthorizeViewRuns unset, to show what the dashboard
+    /// shows to a host that has not set it.
+    /// </summary>
+    public static IServiceCollection AddSampleAgents(this IServiceCollection services, bool viewRuns = true)
     {
         services.AddSingleton<IResearcher, ScriptedResearcher>();
         services.AddSingleton<FakePaymentGateway>();
@@ -20,6 +25,10 @@ internal static class SampleAgents
         {
             agents.Queue = Queue;
             OpenEveryGate(agents.Controls);
+            if (!viewRuns)
+            {
+                agents.Controls.AuthorizeViewRuns = null;
+            }
             agents
                 .Add<ResearchAgent>(o => o
                     .Json(SampleAgentsJson.Default)

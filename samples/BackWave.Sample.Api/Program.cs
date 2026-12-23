@@ -135,7 +135,7 @@ builder.Services.AddBackWavePro(builder.Configuration["BackWave:ProLicense"]);
 // BackWave Agents (Pro): a research agent with a scripted search, a brief agent that fans out one branch
 // per source, a non-AI order follow-up whose refund waits for an approval, and a support-intake agent written
 // as a graph, and a shipment-watch agent that delays between carrier checks and rolls over on a long watch.
-builder.Services.AddSampleAgents();
+builder.Services.AddSampleAgents(builder.Configuration.GetValue("BackWave:SampleViewRuns", true));
 
 // BackWave Pro dashboard surfaces: adds the Workflows and Agents pages (and the unlicensed-Pro banner) to the
 // dashboard mounted below. The base dashboard alone shows neither. The sample opens every Agents dashboard
