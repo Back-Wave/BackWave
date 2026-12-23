@@ -10,7 +10,6 @@ internal static class AgentRunsLoader
 {
     private const int PageSize = 50;
 
-
     public static async Task<Dictionary<string, object?>?> LoadAsync(DashboardPageContext context)
         => await ModelAsync(context).ConfigureAwait(false) is { } model
             ? new Dictionary<string, object?> { ["Model"] = model }
@@ -81,7 +80,6 @@ internal static class AgentRunsLoader
             : model with { FormsLocked = "Reload the page to act on a control." };
     }
 
-    // Each count once: the tabs, then the wait reasons the stat cards add. The cards reuse the tab counts.
     // Reads one run past the page, so the list links to older runs only when one exists. A store whose page bound is
     // below that pages by its own bound.
     private static async Task<AgentRunPage> PageAsync(AgentMonitor monitor, AgentRunFilter filter, AgentRunCursor? after, int max, CancellationToken ct)
@@ -97,6 +95,7 @@ internal static class AgentRunsLoader
             : new AgentRunPage(page.Runs, null);
     }
 
+    // Each count once: the tabs, then the wait reasons the stat cards add. The cards reuse the tab counts.
     private static async Task<AgentRunsCounts> CountAsync(AgentMonitor monitor, RunsScope.Listed scope, CancellationToken ct)
     {
         var tabs = new Dictionary<AgentRunsTab, AgentRunCount>();
@@ -158,18 +157,18 @@ internal static class AgentRunsLoader
         AgentMonitor monitor, AgentOperator @operator, AgentRunButtons buttons, AgentRunReach reach, CancellationToken ct)
     {
         var (gate, set, allows) = await @operator.AskAsync(new AgentOperatorRequest.List(), ct).ConfigureAwait(false);
+        if (!allows)
+        {
+            return new ControlsCard(gate, !set, Shown: false, [], 0);
+        }
         IReadOnlyList<AgentControl> controls;
         try
         {
-            controls = allows ? await @operator.ListControlsAsync(ct).ConfigureAwait(false) : [];
+            controls = await @operator.ListControlsAsync(ct).ConfigureAwait(false);
         }
         catch (UnauthorizedAccessException)
         {
             return new ControlsCard(gate, Unset: false, Shown: false, [], 0);
-        }
-        if (!allows)
-        {
-            return new ControlsCard(gate, !set, Shown: false, [], 0);
         }
         var lines = new List<ControlLine>();
         foreach (var control in controls.Where(c => reach.Covers(c.Scope)))
