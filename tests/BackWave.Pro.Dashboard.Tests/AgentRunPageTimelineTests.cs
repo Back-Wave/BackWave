@@ -83,6 +83,22 @@ public sealed partial class AgentRunPageTimelineTests
     }
 
     [Fact]
+    public async Task AnActionPostedFromTheTimelineTab_RedirectsBackToTheTimelineTab_WithItsSelectionAndCompressSwitch()
+    {
+        await using var host = await PageHost.StartAsync(new PageHostOptions());
+        var run = await host.StartAsync<PageWaitAgent>(Acme);
+        await host.UntilAsync(run, r => r.Wait?.Reason == AgentWaitReason.Signal);
+        var sel = (await host.SlotAsync(run, s => s.Node == "Ask" && s.Decision is AgentSlotDecision.Suspend)).ExecutionId;
+        var form = await host.FormAsync($"{Page(run)}?tab=timeline&sel={sel:D}&compress=0", $"{Page(run)}/quarantine");
+
+        using var posted = await host.PostFormAsync(form, ("scope", "run"), ("reason", "looks wrong"));
+
+        Assert.Equal(
+            $"SeeOther {Page(run)}?notice=applied&tab=timeline&compress=0&sel={sel:D}",
+            $"{posted.StatusCode} {posted.Headers.Location?.OriginalString}");
+    }
+
+    [Fact]
     public async Task ADeniedView_StaysDenied_OnTheTimelineTab()
     {
         await using var host = await PageHost.StartAsync(new PageHostOptions { Gates = gates => gates.AuthorizeViewRuns = null });

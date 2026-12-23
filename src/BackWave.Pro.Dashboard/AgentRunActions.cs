@@ -256,13 +256,17 @@ internal static class AgentRunActions
         public Func<AgentRunNotice, string> Back(IFormCollection form, Guid? selected = null) => notice =>
         {
             var query = $"notice={AgentRunNotices.Code(notice)}";
-            if (form["tab"] is [var tab and ("state" or "audit" or "controls")])
+            if (form["tab"] is [var tab and ("timeline" or "state" or "audit" or "controls")])
             {
                 query += $"&tab={tab}";
             }
             if (form["tab"] is ["audit"] && long.TryParse(Text(form, "after"), NumberStyles.None, CultureInfo.InvariantCulture, out var after) && after > 0)
             {
                 query += $"&after={after}";
+            }
+            if (form["compress"] is ["0"])
+            {
+                query += "&compress=0";
             }
             if ((selected ?? (Guid.TryParse(Text(form, "sel"), out var sel) ? sel : null)) is { } id)
             {
