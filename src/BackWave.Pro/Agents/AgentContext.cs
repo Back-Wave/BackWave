@@ -42,6 +42,12 @@ public sealed class AgentContext(Guid runId, Guid executionId, int attempt, stri
 
     internal ChildEnd? ChildEnded { get; set; }
 
+    internal bool RunsRoutesTwice { get; init; }
+
+    internal AgentCatalog? Catalog { get; set; }
+
+    internal JsonSerializerOptions? Strict { get; set; }
+
     /// <summary>The loop passes the route to this node committed.</summary>
     internal RouteCursor Cursor { get; init; }
 

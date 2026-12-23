@@ -20,7 +20,7 @@ internal sealed class ProposeConstruct<TState, TEffect, TResult>(
 
         ValueTask<NodeResult<TState>> Run(IServiceProvider services, TState state, AgentContext context)
             => ValueTask.FromResult(context.Outcome<TResult>() is { } outcome
-                ? GraphRoutes.Fold(id, onOutcome, state, outcome, next, context)
+                ? GraphRoutes.Fold(id, onOutcome, state, outcome, () => context.Outcome<TResult>()!, next, context)
                 : GraphRoutes.After(id, propose, state, context));
     }
 }

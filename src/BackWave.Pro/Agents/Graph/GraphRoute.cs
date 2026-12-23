@@ -36,7 +36,7 @@ internal abstract partial record GraphRoute<TState>
 
     public virtual string? NonPositionTarget => "something other than a position";
 
-    public virtual string Subject(string position) => $"The route after position '{position}'";
+    public virtual string Subject(string at) => $"The route after {at}";
 
     /// <summary>Run <see cref="Position"/> next.</summary>
     public sealed record To(string Position) : GraphRoute<TState>
@@ -131,14 +131,29 @@ internal static partial class GraphRoutes
         }
         var json = TypeInfo<TState>(context);
         var bytes = JsonSerializer.SerializeToUtf8Bytes(state, json);
-        return Route(position, route, new Committed<TState>(JsonSerializer.Deserialize(bytes, json)!, bytes), context.Cursor);
+        return Route(position, route, new Committed<TState>(JsonSerializer.Deserialize(bytes, json)!, bytes), context);
     }
 
-    /// <summary>
-    /// Takes <paramref name="route"/> over <paramref name="committed"/> and <paramref name="cursor"/>. A route that
-    /// throws fails the run at once: a condition reads only the committed state, and a retry does not change it.
-    /// </summary>
-    public static NodeResult<TState> Route<TState>(string position, GraphRoute<TState> route, Committed<TState> committed, RouteCursor cursor)
+    // Under the test harness, the first take is a worker's one take, and the second reads a copy made before the first.
+    // The first answer is written down before the second take, so a second take that changes what the first returned
+    // shows as a difference instead of reaching the commit.
+    public static NodeResult<TState> Route<TState>(string position, GraphRoute<TState> route, Committed<TState> committed, AgentContext context)
+    {
+        if (!context.RunsRoutesTwice || !route.ReadsState)
+        {
+            return Take(position, route, committed, context.Cursor);
+        }
+        var json = TypeInfo<TState>(context);
+        var copy = JsonSerializer.Deserialize(committed.Bytes ?? JsonSerializer.SerializeToUtf8Bytes(committed.State, json), json)!;
+        var first = Take(position, route, committed, context.Cursor);
+        var firstAnswer = Answer(first, context);
+        var second = Take(position, route, committed with { State = copy }, context.Cursor);
+        return Disagreement(route.Subject($"'{position}'"), firstAnswer, Answer(second, context)) is { } reason
+            ? new NodeResult<TState>.Fail(reason)
+            : first;
+    }
+
+    private static NodeResult<TState> Take<TState>(string position, GraphRoute<TState> route, Committed<TState> committed, RouteCursor cursor)
     {
         try
         {
@@ -147,7 +162,7 @@ internal static partial class GraphRoutes
         catch (Exception e)
         {
             return new NodeResult<TState>.Fail(
-                $"{route.Subject(position)} threw, and the run fails without a retry, because a route reads only the committed state. {e.GetType().Name}: {e.Message}");
+                $"{route.Subject($"position '{position}'")} threw, and the run fails without a retry, because a route reads only the committed state. {e.GetType().Name}: {e.Message}");
         }
     }
 

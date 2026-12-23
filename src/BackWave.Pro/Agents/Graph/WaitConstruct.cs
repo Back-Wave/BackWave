@@ -23,7 +23,7 @@ internal sealed class WaitConstruct<TState, TSignal>(
 
         ValueTask<NodeResult<TState>> Run(IServiceProvider services, TState state, AgentContext context)
             => ValueTask.FromResult(
-                context.Signal<TSignal>() is { } signal ? GraphRoutes.Fold(id, onSignal, state, signal, next, context)
+                context.Signal<TSignal>() is { } signal ? GraphRoutes.Fold(id, onSignal, state, signal, () => context.Signal<TSignal>()!, next, context)
                 : context.TimedOut ? GraphRoutes.After(id, timedOut, state, context)
                 : NodeResult<TState>.Suspend.For<TSignal>(state, timeout));
     }

@@ -497,6 +497,7 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
             ChildEnded = child,
             Cursor = cursor,
             Branch = branch,
+            RunsRoutesTwice = context.UnderTestHarness,
         };
         if (after is not null)
         {

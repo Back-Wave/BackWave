@@ -21,7 +21,7 @@ internal sealed class ChildConstruct<TState, TAgent, TChildState>(
 
         ValueTask<NodeResult<TState>> Run(IServiceProvider services, TState state, AgentContext context)
             => ValueTask.FromResult(context.Child<TChildState>() is { } ended
-                ? GraphRoutes.Fold(id, onEnd, state, ended, next, context)
+                ? GraphRoutes.Fold(id, onEnd, state, ended, () => context.Child<TChildState>()!, next, context)
                 : GraphRoutes.After(id, startChild, state, context));
     }
 }

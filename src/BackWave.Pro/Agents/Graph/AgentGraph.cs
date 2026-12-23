@@ -4,7 +4,7 @@ namespace BackWave.Pro.Agents;
 /// Writes an agent as a graph: a chain of steps and decisions over reusable <see cref="IAgentStep{TState}"/>
 /// classes. <see cref="Build"/> returns the same kind of <see cref="AgentDefinition{TState}"/> that an
 /// <see cref="AgentAttribute"/> class gets, so a graph agent registers, starts, takes controls,
-/// and runs on <c>BackWaveHarness</c> exactly like any other agent.
+/// and runs on <c>BackWaveHarness</c> like any other agent.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -22,6 +22,13 @@ namespace BackWave.Pro.Agents;
 /// and <see cref="AgentChain{TState, TChain}.Child{TAgent, TChildState}"/> each add a position that waits durably: for a
 /// signal, for a governed effect's decision, or for a child run. The run enters the position again with what it
 /// waited for, and the position folds that into the state with a pure function before the route decides.
+/// </para>
+/// <para>
+/// Under <c>BackWaveHarness</c>, each route, fold, effect factory, and child start runs twice, each time over its own
+/// fresh copy of the state, and a run whose two answers differ fails at once with both answers. So a test catches a
+/// function that reads anything else that changes between its two runs, such as a static counter. A function that
+/// reads a clock or a random number is caught only when its two runs happen to differ. A worker host runs each one
+/// once.
 /// </para>
 /// <para>
 /// A run stores the id of the position it waits at. A deploy can add positions and change any decision, and
@@ -266,7 +273,7 @@ public sealed class AgentGraph<TState> : AgentChain<TState, AgentGraph<TState>>
             var before = Constructs is [var leading, ..] ? $"before the first {leading.Name}" : "of a graph with no steps";
             compilation.Positions.Add(new GraphPosition<TState>(
                 start, null, $"the routing position {before}", entry,
-                (_, state, context) => ValueTask.FromResult(GraphRoutes.Route(PositionIds.Start, entry, new Committed<TState>(state, null), context.Cursor))));
+                (_, state, context) => ValueTask.FromResult(GraphRoutes.Route(PositionIds.Start, entry, new Committed<TState>(state, null), context))));
         }
 
         var (positions, unreached) = InRunOrder(start, compilation.Positions);
