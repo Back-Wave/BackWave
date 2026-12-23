@@ -103,7 +103,9 @@ internal static class AgentRunText
     public static string Ago(DateTimeOffset at, DateTimeOffset now) => now - at < TimeSpan.FromMinutes(1) ? "just now" : Elapsed(now - at) + " ago";
 
     public static string Elapsed(TimeSpan span)
-        => span < TimeSpan.FromMinutes(1) ? "under 1m" : Duration(TimeSpan.FromMinutes(Math.Floor(span.TotalMinutes)));
+        => span < TimeSpan.FromMinutes(1)
+            ? Seconds(Math.Floor(Math.Max(0, span.TotalSeconds)))
+            : Duration(TimeSpan.FromMinutes(Math.Floor(span.TotalMinutes)));
 
     public static string RequestedRounded(TimeSpan span)
     {
@@ -123,7 +125,11 @@ internal static class AgentRunText
         return Duration(TimeSpan.FromSeconds(seconds));
     }
 
-    public static string Remaining(TimeSpan span) => Duration(TimeSpan.FromMinutes(Math.Max(1, Math.Ceiling(span.TotalMinutes))));
+    public static string Remaining(TimeSpan span) => Math.Max(1, Math.Ceiling(span.TotalSeconds)) is var seconds and < 60
+        ? Seconds(seconds)
+        : Duration(TimeSpan.FromMinutes(Math.Round(span.TotalMinutes, MidpointRounding.AwayFromZero)));
+
+    private static string Seconds(double whole) => $"{whole.ToString(CultureInfo.InvariantCulture)} s";
 
     public static DateTimeOffset? Deadline(DateTimeOffset? at) => at is { } t && t.UtcDateTime.Year < 9999 ? t : null;
 

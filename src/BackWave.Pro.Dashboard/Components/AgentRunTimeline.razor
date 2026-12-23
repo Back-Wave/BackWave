@@ -137,7 +137,7 @@
                             <span class="ag-tl-bar ag-tl-bar--@mark.Tone @(mark.Open ? "ag-tl-bar--open" : "")" style="left:@P(mark.Left);width:@P(mark.Width)"></span>
                             break;
                         case MarkKind.Wait:
-                            <span class="ag-tl-bar ag-tl-wait ag-tl-wait--@mark.Tone @(mark.Open ? "ag-tl-bar--open" : "")" style="left:@P(mark.Left);width:@P(mark.Width)"></span>
+                            <span class="ag-tl-bar ag-tl-wait ag-tl-wait--@mark.Tone @(mark.FillsBreak ? "ag-tl-wait--fills-break" : "") @(mark.Open ? "ag-tl-bar--open" : "")" style="left:@P(mark.Left);width:@P(mark.Width)"></span>
                             break;
                         case MarkKind.Span:
                             <span class="ag-tl-span @(line.Kind == LineKind.Root ? "ag-tl-span--root" : "")" style="left:@P(mark.Left);width:@P(mark.Width)"></span>

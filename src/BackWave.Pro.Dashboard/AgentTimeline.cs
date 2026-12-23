@@ -233,7 +233,10 @@ internal static class AgentTimeline
         }
 
         private static TimelineMark Place(AgentTimeScale scale, TimeMark mark)
-            => new(mark.Kind, scale.X(mark.From), mark.Kind == MarkKind.Tick ? 0 : scale.Width(mark.From, mark.To), mark.Tone, mark.Open);
+            => new(mark.Kind, scale.X(mark.From), mark.Kind == MarkKind.Tick ? 0 : scale.Width(mark.From, mark.To), mark.Tone, mark.Open)
+            {
+                FillsBreak = mark.Kind == MarkKind.Wait && scale.Breaks.Any(b => 2 * (Earlier(b.To, mark.To) - Later(b.From, mark.From)) >= b.To - b.From),
+            };
 
         private void Add(StepEntry entry)
         {
@@ -473,6 +476,8 @@ internal static class AgentTimeline
         }
 
         private static DateTimeOffset Later(DateTimeOffset from, DateTimeOffset to) => to < from ? from : to;
+
+        private static DateTimeOffset Earlier(DateTimeOffset a, DateTimeOffset b) => a < b ? a : b;
 
         private string Title(AgentSlotView slot)
         {

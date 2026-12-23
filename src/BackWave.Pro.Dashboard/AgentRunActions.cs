@@ -256,7 +256,7 @@ internal static class AgentRunActions
         public Func<AgentRunNotice, string> Back(IFormCollection form, Guid? selected = null) => notice =>
         {
             var query = AgentRunQuery.Parse(key => Text(form, key));
-            return (selected is { } id ? query with { Sel = id } : query).Trim().Href(BasePath, Run.RunId, AgentRunNotices.Code(notice));
+            return (selected is { } id ? query with { Sel = id } : query).Href(BasePath, Run.RunId, AgentRunNotices.Code(notice));
         };
     }
 }

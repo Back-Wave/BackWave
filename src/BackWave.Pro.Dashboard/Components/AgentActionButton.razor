@@ -13,7 +13,7 @@ else
         <h3 id="@(Action.Id)-title">@dialog.Title</h3>
         <form method="post" action="@dialog.Url">
             <input type="hidden" name="@Page.AntiforgeryField" value="@Page.AntiforgeryToken" />
-            @foreach (var (name, value) in Page.Query.Trim().Pairs())
+            @foreach (var (name, value) in Page.Query.Pairs())
             {
                 <input type="hidden" name="@name" value="@value" />
             }

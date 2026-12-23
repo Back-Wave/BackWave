@@ -60,7 +60,7 @@
             }
             @if (hold.Match is { } shown)
             {
-                <a class="ag-link-sm" href="@Page.Href(AgentRunQuery.Default with { Tab = AgentRunTab.Controls })">control @Short(shown.ControlId) →</a>
+                <a class="ag-link-sm" href="@Page.Href(Page.Query with { Tab = AgentRunTab.Controls })">control @Short(shown.ControlId) →</a>
             }
         </div>
     </div>
