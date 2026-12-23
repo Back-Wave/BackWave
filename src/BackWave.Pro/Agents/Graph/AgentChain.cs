@@ -69,7 +69,9 @@ public abstract partial class AgentChain<TState, TChain>
     /// state always gives the same answer. It runs over a fresh copy deserialized from the bytes the run
     /// commits, so it sees exactly what the stored state holds, and a member the serializer skips reads as its
     /// default. A condition that throws fails the run at once, because a retry over the same state would throw
-    /// again. A graph that starts with a branch starts at a routing position named <c>start</c>, which runs no step.
+    /// again. Under <c>BackWaveHarness</c>, the route runs twice, over two fresh copies, and two different answers fail
+    /// the run, so a test catches a condition whose two runs disagree. A graph that starts with a branch starts at a
+    /// routing position named <c>start</c>, which runs no step.
     /// A step added before that branch removes the <c>start</c> position, so add one only when no live run can be at it.
     /// </remarks>
     /// <param name="branch">Adds the arms, in the order they are tried.</param>

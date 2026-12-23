@@ -22,7 +22,10 @@ namespace BackWave.Testing;
 /// The workflow is always the same: build the harness from your job registry and DI services,
 /// enqueue real jobs, advance virtual time, then assert through <see cref="Monitor"/>. Because
 /// the clock is virtual, you test time-dependent behavior (retries, schedules, retention)
-/// directly instead of waiting for real time to pass.
+/// directly instead of waiting for real time to pass. An agent graph from BackWave.Pro runs each
+/// route, fold, effect factory, and child start twice under the harness, each time over a fresh
+/// copy of its state, and a run whose two answers differ fails, so a test catches one whose two
+/// runs disagree. A worker host runs each one once.
 /// </remarks>
 /// <example>
 /// Enqueue a job, advance virtual time past its due instant, and assert the outcome:

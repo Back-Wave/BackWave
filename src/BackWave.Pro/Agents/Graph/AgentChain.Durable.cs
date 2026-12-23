@@ -53,6 +53,8 @@ public abstract partial class AgentChain<TState, TChain>
     /// state. It runs over a fresh copy of the state the run committed, and the route after the wait reads a fresh
     /// copy of the state the fold returns. A fold that throws or returns null fails the run at once, because a
     /// retry over the same state and signal gets the same answer.
+    /// Under <c>BackWaveHarness</c>, the fold runs twice, each time over fresh copies of the state and the signal, and
+    /// two different answers fail the run.
     /// </para>
     /// <para>
     /// The timeout path is a chain, and every construct works in it. It goes on after the wait when it ends, unless
@@ -131,6 +133,8 @@ public abstract partial class AgentChain<TState, TChain>
     /// copy of the state the run committed, and <paramref name="onOutcome"/> over a fresh copy of the state the run
     /// committed with the proposal. A function that throws fails the run at once, and so does a fold that returns
     /// null, because a retry over the same values gets the same answer.
+    /// Under <c>BackWaveHarness</c>, each function runs twice, each time over fresh copies of the state and the
+    /// outcome, and two different answers fail the run.
     /// </para>
     /// </remarks>
     /// <typeparam name="TEffect">An <see cref="EffectAttribute"/> record whose dispatch returns <typeparamref name="TResult"/>.</typeparam>
@@ -196,6 +200,8 @@ public abstract partial class AgentChain<TState, TChain>
     /// copy of the state the run committed, and <paramref name="onEnd"/> over a fresh copy of the state the run
     /// committed with the child start. A function that throws fails the run at once, and so does a start or a
     /// fold that returns null, because a retry over the same values gets the same answer.
+    /// Under <c>BackWaveHarness</c>, each function runs twice, each time over fresh copies of the state and the
+    /// child's end, and two different answers fail the run.
     /// </para>
     /// </remarks>
     /// <typeparam name="TAgent">A registered agent class, either an <see cref="AgentAttribute"/> class or a graph agent.</typeparam>
