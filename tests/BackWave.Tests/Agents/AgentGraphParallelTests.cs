@@ -65,6 +65,23 @@ public sealed class AgentGraphParallelTests
     }
 
     [Fact]
+    public async Task AParallelBlockInAFragment_RunsUnderItsPrefix_AndTheJoinReadsEachBranchByItsPrefixedId()
+    {
+        var host = new AgentTestHost();
+
+        var (run, state) = await RunAsync<FragmentParallelGraph>(host, Objective());
+
+        Assert.Equal(AgentRunStatus.Completed, run.Status);
+        Assert.Equal(
+            [("plan", null), ("first/search-web", "first/search-web"), ("first/search-documents", "first/search-documents"),
+                ("first/merge-findings", null), ("evaluate", null)],
+            run.History.Select(h => (h.Node, h.Branch)));
+        Assert.Equal(
+            ["first/search-documents: completed with documents on durable agents", "first/search-web: completed with web on durable agents"],
+            state!.Findings);
+    }
+
+    [Fact]
     public async Task TheJoin_ReadsAFailedBranchAndACancelledBranch_AndTheRunGoesOn()
     {
         var host = new AgentTestHost(maxAttempts: 2, gates: AgentTestHost.AllowEverything);

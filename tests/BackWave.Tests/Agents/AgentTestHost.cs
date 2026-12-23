@@ -81,6 +81,15 @@ internal sealed class AgentTestHost
                 .Add<WidestParallelGraph>(o => Configure<WidestParallelGraph>(o.Json(ParallelTestJson.Default)))
                 .Add<NullJoinGraph>(o => Configure<NullJoinGraph>(o.Json(ParallelTestJson.Default)))
                 .Add<NullBranchGraph>(o => Configure<NullBranchGraph>(o.Json(ParallelTestJson.Default)))
+                .Add<FragmentParallelGraph>(o => Configure<FragmentParallelGraph>(o.Json(ParallelTestJson.Default)))
+                .Add<UseAndInclude.DeepResearchGraph>(o => Configure<UseAndInclude.DeepResearchGraph>(o.Json(AgentTestJson.Default)))
+                .Add<UseAndInclude.TriagedIntakeGraph>(o => Configure<UseAndInclude.TriagedIntakeGraph>(o.Json(GraphTestJson.Default)))
+                .Add<UseAndInclude.TwiceTriagedGraph>(o => Configure<UseAndInclude.TwiceTriagedGraph>(o.Json(GraphTestJson.Default)))
+                .Add<UseAndInclude.RefundDeskGraph>(o => Configure<UseAndInclude.RefundDeskGraph>(o.Json(AgentTestJson.Default)))
+                .Add<UseAndInclude.GuardianDeskGraph>(o => Configure<UseAndInclude.GuardianDeskGraph>(o.Json(ChildTestJson.Default)))
+                .Add<UseAndInclude.SurveyDeskGraph>(o => Configure<UseAndInclude.SurveyDeskGraph>(o.Json(AgentTestJson.Default)))
+                .Add<UseAndInclude.SleeperDeskGraph>(o => Configure<UseAndInclude.SleeperDeskGraph>(o.Json(AgentTestJson.Default)))
+                .Add<UseAndInclude.ShapesGraph>(o => Configure<UseAndInclude.ShapesGraph>(o.Json(GraphTestJson.Default)))
                 .Add<ShiftAgent>(o => Configure<ShiftAgent>(o.Json(AgentTestJson.Default)))
                 .UseGovernance(governance ?? DefaultGovernance);
 

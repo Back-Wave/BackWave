@@ -330,7 +330,7 @@ An agent written with `AgentGraph<TState>`: a chain of Agent Steps and decisions
 _Avoid_: Workflow (the job graph of one Segment), flow
 
 **Position**:
-One node of an agent, by its id: a key of the definition's nodes. A Position of an Agent Graph runs an Agent Step, or only a Route. Its id comes from the step type, without one `Node` or `Step` suffix (`SearchNode` is `search`, `ThinkStep` is `think`), or from a name the author gives. A parked run stores the id of its next Position, so the id is a wire identity, like an agent name.
+One node of an agent, by its id: a key of the definition's nodes. A Position of an Agent Graph runs an Agent Step, an included `[Agent]` class's node, or only a Route. Its id comes from the step type, without one `Node` or `Step` suffix (`SearchNode` is `search`, `ThinkStep` is `think`), or from a name the author gives, after the prefix of each Agent Fragment or Include around it (`deep-search/search`, `triage/Classify`). A parked run stores the id of its next Position, so the id is a wire identity, like an agent name.
 _Avoid_: State (the agent's data), Agent Step (the code a Position runs)
 
 **Agent Step**:
@@ -340,6 +340,14 @@ _Avoid_: Step (a Workflows v2 term), Node Execution (one run of a Position)
 **Route**:
 The decision an Agent Graph makes after a Position, a pure function of the committed state. It runs in the Slot of the Position that just ran, over a fresh copy of the state that Slot commits, and commits with it.
 _Avoid_: Edge (one target a Route can take), transition
+
+**Agent Fragment**:
+A named, reusable chain of an Agent Graph (`AgentFragment<TState>`). `Use` inlines its Positions into the graph's own run, under the prefix `name/`, so one fragment can run twice in one graph under two names.
+_Avoid_: Subgraph (a Child Run is the other kind), Child Run (a separate run with its own state type)
+
+**Include**:
+The Positions of an `[Agent]` class inside an Agent Graph, under a prefix, with the class's own dynamic routing. The graph re-targets each result into the prefix, and the class's `Complete` takes the Route after the include.
+_Avoid_: Child Run (a separate run), embed
 
 **Rerun**:
 An Operator Action that cancels a Node Execution and runs the same node again from its last committed state, as a new Node Execution linked to the old one.
