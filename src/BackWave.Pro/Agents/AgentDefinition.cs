@@ -124,7 +124,7 @@ public abstract class AgentDefinition
 /// <typeparam name="TState">The agent's state type.</typeparam>
 public sealed class AgentDefinition<TState> : AgentDefinition
 {
-    /// <summary>Creates a definition. The source generator and <see cref="AgentGraph{TState}.Build"/> call this; you do not.</summary>
+    /// <summary>Creates a definition. The source generator calls this; you do not.</summary>
     /// <param name="name">The agent's stable identity in storage.</param>
     /// <param name="version">The definition version, 1 or more.</param>
     /// <param name="startNode">The name of the node a new run starts at; one of <paramref name="nodes"/>.</param>
@@ -146,7 +146,7 @@ public sealed class AgentDefinition<TState> : AgentDefinition
         : base(name, version, startNode, [.. nodes.Keys], capabilities ?? [], moved ?? new Dictionary<string, string>())
         => Nodes = nodes;
 
-    /// <summary>Creates a definition with no moves. The source generator calls this for an agent that declares no move.</summary>
+    /// <summary>Creates a definition with no moves. The source generator calls this for an agent that declares no move, and <see cref="AgentGraph{TState}.Build"/> calls it for a graph.</summary>
     /// <param name="name">The agent's stable identity in storage.</param>
     /// <param name="version">The definition version, 1 or more.</param>
     /// <param name="startNode">The name of the node a new run starts at; one of <paramref name="nodes"/>.</param>

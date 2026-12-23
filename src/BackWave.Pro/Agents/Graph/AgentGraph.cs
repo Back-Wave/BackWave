@@ -74,7 +74,9 @@ public sealed class AgentGraph<TState> : AgentChain<TState, AgentGraph<TState>>
 
     /// <summary>
     /// Sets the definition version every new run records. Defaults to 1. A run does not pin to it: after a
-    /// deploy, every run takes the graph the host has.
+    /// deploy, every run takes the graph the host has. Raise it in a deploy that adds, renames, or removes a
+    /// position. Then a run that an older version routed to a position this graph lacks fails at once, with the
+    /// fix in its reason. Without the raise, it fails only after the step's retries.
     /// </summary>
     /// <param name="version">The version, 1 or more.</param>
     /// <returns>This graph.</returns>
