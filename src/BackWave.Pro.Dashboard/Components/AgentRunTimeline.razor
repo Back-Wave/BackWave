@@ -31,7 +31,7 @@
                     <span class="annotation ag-tl-axis__r">@Clock(Timeline.Scale.End)</span>
                     @foreach (var gap in Timeline.Named)
                     {
-                        <span class="ag-tl-axis__gap" style="left:@P(gap.X + gap.Width / 2)" title="@Duration(gap.To - gap.From) idle, compressed">@Duration(gap.To - gap.From)</span>
+                        <span class="ag-tl-axis__gap" style="@GapLabel(gap)" title="@Duration(gap.To - gap.From) idle, compressed">@Duration(gap.To - gap.From)</span>
                     }
                 </span>
             </div>
@@ -82,6 +82,15 @@
     private Guid? SelectedId => Timeline.Inspector?.Slot.ExecutionId;
 
     private static string P(double percent) => percent.ToString("0.###", CultureInfo.InvariantCulture) + "%";
+
+    // A gap label is wider than its break. Near either end of the track it aligns with the break's outer edge
+    // instead of its centre, so it never runs past the track.
+    private static string GapLabel(TimeBreak gap) => (gap.X + gap.Width / 2) switch
+    {
+        < 10 => $"left:{P(gap.X)}",
+        > 90 => $"right:{P(100 - gap.X - gap.Width)}",
+        var centre => $"left:{P(centre)};transform:translateX(-50%)",
+    };
 
     private RenderFragment Row(TimelineRow.Line line) => __builder =>
     {

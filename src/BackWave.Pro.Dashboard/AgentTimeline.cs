@@ -106,7 +106,7 @@ internal sealed record TimelineView(AgentTimeScale Scale, TimelineRow.Line Root,
 
 internal static class AgentTimeline
 {
-    public const double MinLabelGap = 8;
+    public const double MinLabelGap = 16;
 
     public static IReadOnlyList<TimeBreak> Named(IReadOnlyList<TimeBreak> breaks)
     {
