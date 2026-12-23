@@ -14,7 +14,7 @@ namespace BackWave.Pro.Agents;
 /// commits the state and the route together. A step never names what runs after it, so one step can serve many
 /// graphs. A <see cref="AgentChain{TState, TChain}.Branch"/> after a step is part of that step's route and costs
 /// no slot, so such a graph runs the same number of slots as the same agent written as a class. A graph that
-/// starts with a Branch spends one slot at a routing position named <c>start</c>.
+/// starts with a Branch or a Parallel block spends one slot at a routing position named <c>start</c>.
 /// </para>
 /// <para>
 /// A run stores the id of the position it waits at. A deploy can add positions and change any decision, and
@@ -104,15 +104,17 @@ public sealed class AgentGraph<TState> : AgentChain<TState, AgentGraph<TState>>
     /// <summary>
     /// Checks the whole graph and returns its definition: one node per position, the position a run starts
     /// at, the agent's name, version, and capabilities, and the steps that <c>UseAgents</c> registers. A graph
-    /// that starts with a step starts at that step. A graph that starts with a branch starts at a routing
-    /// position named <c>start</c>, which runs no step and takes the branch over the run's initial state.
+    /// that starts with a step starts at that step. A graph that starts with a branch or a parallel block starts
+    /// at a routing position named <c>start</c>, which runs no step and takes the branch or starts the block over
+    /// the run's initial state.
     /// </summary>
     /// <returns>The definition, for the agent class's static <c>Definition</c>.</returns>
     /// <exception cref="InvalidAgentGraphException">
     /// The graph has problems, all listed: an invalid name, version, or capability; no steps; a position id
     /// that breaks the id rule, or one that two positions share; a branch with no arms, an empty arm, an arm
-    /// after <c>Otherwise()</c> or a second <c>Otherwise()</c>, or a step after an arm's end; or a position that
-    /// no route reaches.
+    /// after <c>Otherwise()</c> or a second <c>Otherwise()</c>, or a step after an arm's end; a parallel block
+    /// with no branches or more than 15, with no join or a second one, or with a branch after its join; or a
+    /// position that no route reaches.
     /// </exception>
     /// <example>
     /// <code>
@@ -175,23 +177,24 @@ public sealed class AgentGraph<TState> : AgentChain<TState, AgentGraph<TState>>
         else
         {
             start = PositionIds.Start;
+            var before = Constructs is [var leading, ..] ? $"before the first {leading.Name}" : "of a graph with no steps";
             compilation.Positions.Add(new GraphPosition<TState>(
-                start, null, "the routing position before the first Branch", entry,
-                (_, state, _) => ValueTask.FromResult(GraphRoutes.Route(PositionIds.Start, entry, new Committed<TState>(state, null)))));
+                start, null, $"the routing position {before}", entry,
+                (_, state, context) => ValueTask.FromResult(GraphRoutes.Route(PositionIds.Start, entry, new Committed<TState>(state, null), context.Cursor))));
         }
 
         var (positions, unreached) = InRunOrder(start, compilation.Positions);
         foreach (var shared in positions.GroupBy(p => p.Id, StringComparer.Ordinal))
         {
-            var step = shared.LastOrDefault(p => p.Step is not null)?.Step?.Name ?? "TStep";
+            var rename = shared.LastOrDefault(p => p.Rename is not null)?.Rename ?? ".Then<TStep>(name: \"...\")";
             if (!PositionIds.IsValid(shared.Key))
             {
-                problems.Add($"Position id '{shared.Key}' of {shared.First().Construct} is not valid. {PositionIds.Rule} Give it a name: .Then<{step}>(name: \"...\").");
+                problems.Add($"Position id '{shared.Key}' of {shared.First().Construct} is not valid. {PositionIds.Rule} Give it a name: {rename}.");
             }
             if (shared.Count() > 1)
             {
                 problems.Add($"{shared.Count()} positions have the id '{shared.Key}': {string.Join(", ", shared.Select(p => p.Construct))}. " +
-                    $"Give one a name: .Then<{step}>(name: \"...\").");
+                    $"Give one a name: {rename}.");
             }
         }
         problems.AddRange(unreached.Select(lost =>
@@ -207,7 +210,7 @@ public sealed class AgentGraph<TState> : AgentChain<TState, AgentGraph<TState>>
         string start, List<GraphPosition<TState>> positions)
     {
         var byId = positions.ToLookup(p => p.Id, StringComparer.Ordinal);
-        var edges = positions.SelectMany(p => GraphRoutes.Edges(p.Id, p.Exit)).ToLookup(e => e.From, StringComparer.Ordinal);
+        var edges = positions.SelectMany(p => p.Exit.Edges(p.Id, null)).ToLookup(e => e.From, StringComparer.Ordinal);
         var ordered = new List<GraphPosition<TState>>(positions.Count);
         var seen = new HashSet<string>(StringComparer.Ordinal) { start };
         var queue = new Queue<string>([start]);

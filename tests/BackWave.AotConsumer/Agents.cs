@@ -21,6 +21,7 @@ public sealed partial record Pay(string Order, int Cents) : IEffect<PayReceipt>;
 [JsonSerializable(typeof(Pay))]
 [JsonSerializable(typeof(PayReceipt))]
 [JsonSerializable(typeof(Ticket))]
+[JsonSerializable(typeof(Research))]
 public partial class AgentJsonContext : JsonSerializerContext;
 
 [Agent("aot-counter")]
@@ -78,5 +79,62 @@ public sealed class TicketGraph : IAgent<Ticket>
             .When(t => t.Urgent)
                 .Then<PageNode>())
         .Then<CloseNode>()
+        .Build();
+}
+
+public sealed record Research(string Topic, List<string> Findings, List<string> Log);
+
+public sealed class PlanNode : IAgentStep<Research>
+{
+    public ValueTask<Research> RunAsync(Research state, AgentContext context) => ValueTask.FromResult(state with { Log = [.. state.Log, "plan"] });
+}
+
+public sealed class SearchWebNode : IAgentStep<Research>
+{
+    public ValueTask<Research> RunAsync(Research state, AgentContext context) => ValueTask.FromResult(state with { Findings = ["web"] });
+}
+
+public sealed class SearchDocumentsNode : IAgentStep<Research>
+{
+    public ValueTask<Research> RunAsync(Research state, AgentContext context) => ValueTask.FromResult(state with { Findings = ["documents"] });
+}
+
+public sealed class SearchDatabaseNode : IAgentStep<Research>
+{
+    public ValueTask<Research> RunAsync(Research state, AgentContext context) => ValueTask.FromResult(state with { Findings = ["database"] });
+}
+
+public sealed class MergeFindingsNode : IAgentJoin<Research>
+{
+    public ValueTask<Research> JoinAsync(Research state, IReadOnlyDictionary<string, BranchOutcome<Research>> branches, AgentContext context)
+        => ValueTask.FromResult(state with
+        {
+            Findings = [.. branches.Values.OfType<BranchOutcome<Research>.Completed>().SelectMany(b => b.State.Findings).Order(StringComparer.Ordinal)],
+            Log = [.. state.Log, "merge"],
+        });
+}
+
+public sealed class EvaluateNode : IAgentStep<Research>
+{
+    public ValueTask<Research> RunAsync(Research state, AgentContext context) => ValueTask.FromResult(state with { Log = [.. state.Log, "evaluate"] });
+}
+
+public sealed class GenerateReportNode : IAgentStep<Research>
+{
+    public ValueTask<Research> RunAsync(Research state, AgentContext context) => ValueTask.FromResult(state with { Log = [.. state.Log, "report"] });
+}
+
+public sealed class ResearchGraph : IAgent<Research>
+{
+    public static AgentDefinition Definition { get; } = AgentGraph<Research>
+        .Create("aot-research")
+        .Then<PlanNode>()
+        .Parallel(parallel => parallel
+            .Branch<SearchWebNode>()
+            .Branch<SearchDocumentsNode>()
+            .Branch<SearchDatabaseNode>()
+            .Join<MergeFindingsNode>())
+        .Then<EvaluateNode>()
+        .Then<GenerateReportNode>()
         .Build();
 }

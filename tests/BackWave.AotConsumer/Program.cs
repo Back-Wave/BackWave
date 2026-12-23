@@ -60,6 +60,7 @@ services.UseAgents(agents => agents
     .Add<CountAgent>(o => o.Json(AgentJsonContext.Default))
     .Add<PayAgent>(o => o.Json(AgentJsonContext.Default))
     .Add<TicketGraph>(o => o.Json(AgentJsonContext.Default))
+    .Add<ResearchGraph>(o => o.Json(AgentJsonContext.Default))
     .UseGovernance(g => g
         .Effect<Pay, PayReceipt, PayHandler>()
         .Policy<Pay>("small-payments", r => r.Effect.Cents <= 1000 ? PolicyDecision.Allow : PolicyDecision.Deny("over 1000 cents"))));
@@ -95,6 +96,19 @@ Require(
 Require(
     string.Join(",", ticket.State.Deserialize(AgentJsonContext.Default.Ticket)!.Log) == "triage,page,close",
     "The graph agent's steps did not each add to its state");
+
+var researchId = await agentClient.StartAsync<ResearchGraph, Research>(new Research("durable agents", [], []));
+await harness.AdvanceAsync(TimeSpan.FromMinutes(1));
+var research = await agentClient.GetRunAsync(researchId);
+Require(research?.Status == AgentRunStatus.Completed, $"The parallel graph agent run ended {research?.Status} ({research?.FailureReason}), not Completed");
+Require(
+    string.Join(",", research!.History.Select(h => h.Node)) == "plan,search-web,search-documents,search-database,merge-findings,evaluate,generate-report",
+    $"The parallel graph agent ran {string.Join(",", research.History.Select(h => h.Node))}, not its plan, three branches, join, evaluate, and report");
+var researched = research.State.Deserialize(AgentJsonContext.Default.Research)!;
+Require(
+    string.Join(",", researched.Findings) == "database,documents,web" && string.Join(",", researched.Log) == "plan,merge,evaluate,report",
+    "The parallel graph agent's join did not read every branch's state");
+Console.WriteLine("A graph agent ran a parallel block of three branches, and its join read every branch.");
 
 Console.WriteLine(
     "Every job round-tripped through its generated codec, an agent ran to completion through a signal, a governed effect was dispatched, " +

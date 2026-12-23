@@ -9,7 +9,7 @@ namespace BackWave.Pro.Agents;
 /// </summary>
 /// <typeparam name="TState">The agent's state type.</typeparam>
 /// <typeparam name="TChain">The chain type itself, which each method returns.</typeparam>
-public abstract class AgentChain<TState, TChain>
+public abstract partial class AgentChain<TState, TChain>
     where TChain : AgentChain<TState, TChain>
 {
     private readonly List<GraphConstruct<TState>> _constructs = [];
@@ -53,8 +53,7 @@ public abstract class AgentChain<TState, TChain>
     public TChain Then<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TStep>(string? name = null)
         where TStep : class, IAgentStep<TState>
     {
-        var construct = name is null ? $"Then<{typeof(TStep).Name}>()" : $"Then<{typeof(TStep).Name}>(\"{name}\")";
-        Add(new StepConstruct<TState, TStep>(name ?? PositionIds.Of(typeof(TStep)), construct));
+        Add(new StepConstruct<TState, TStep>(new PositionCall("Then", typeof(TStep), name)));
         return (TChain)this;
     }
 

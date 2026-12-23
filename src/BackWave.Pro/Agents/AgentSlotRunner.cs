@@ -341,7 +341,8 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
                 return;
             case SlotWork.RunBranch branch:
                 var branchStep = await RunNodeAsync(
-                    services, agent, blobs, seed, workflowId, context, new Route(branch.Node, branch.State), null, revoked, clock, cancellationToken)
+                    services, agent, blobs, seed, workflowId, context, new Route(branch.Node, branch.State), null, revoked, clock, cancellationToken,
+                    branch: branch.Branch)
                     .ConfigureAwait(false);
                 await CommitAsync(
                     blobs, seed, workflowId, context, branch.Node, branch.State, AgentRuns.InBranch(branch.Node, branchStep), nodesBefore + 1, segmentStart, version,
@@ -485,7 +486,8 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
     private static async ValueTask<NodeStep> RunNodeAsync(
         IServiceProvider services, RegisteredAgent agent, IStateBlobStore blobs, AgentSeed seed, Guid workflowId, JobContext context,
         Route route, IReadOnlyDictionary<string, (BranchResult, ReadOnlyMemory<byte>)>? joined, IReadOnlyList<string> revoked,
-        TimeProvider clock, CancellationToken cancellationToken, AgentWake? wake = null, SlotOutput.Governed? after = null, ChildEnd? child = null)
+        TimeProvider clock, CancellationToken cancellationToken, AgentWake? wake = null, SlotOutput.Governed? after = null, ChildEnd? child = null,
+        string? branch = null)
     {
         var (node, input, cursor) = route;
         var state = await ReadStateAsync(blobs, seed, workflowId, input, cancellationToken).ConfigureAwait(false);
@@ -494,6 +496,7 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
             Revoked = revoked,
             ChildEnded = child,
             Cursor = cursor,
+            Branch = branch,
         };
         if (after is not null)
         {
