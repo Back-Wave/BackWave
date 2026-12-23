@@ -29,46 +29,70 @@ internal static class AgentEdgeScan
             scan.ReadNode(node);
         }
 
-        var plain = new HashSet<string>(scan.Edges.Where(e => !e.From.StartsWith(ForkPrefix, StringComparison.Ordinal)).Select(e => e.To), StringComparer.Ordinal)
+        var plain = new HashSet<string>(StringComparer.Ordinal) { start };
+        var branches = new HashSet<string>(scan.BranchStarts, StringComparer.Ordinal);
+        if (!scan.ReadsAll && SweepFanOuts(declarations, names, scan.ReadFanOuts, plain, cancellationToken))
         {
-            start,
-        };
-        var branches = new List<string>(scan.BranchStarts);
-        if (!scan.ReadsAll)
-        {
-            foreach (var declaration in declarations)
-            {
-                SweepFanOuts(declaration, names, branches, plain, cancellationToken);
-            }
+            branches.UnionWith(names);
         }
-        var branchOnly = new HashSet<string>(branches.Where(n => !plain.Contains(n)), StringComparer.Ordinal);
-        var edges = scan.Edges.Where(e => !branchOnly.Contains(e.From)).Concat(scan.BranchEnds).Distinct().ToImmutableArray();
+        FollowTheRun(plain, scan, names);
+        branches.ExceptWith(plain);
+        var edges = scan.Edges.Where(e => !branches.Contains(e.From)).Concat(scan.BranchEnds).Distinct().ToImmutableArray();
         return new AgentTopologyModel(new EquatableArray<AgentEdgeModel>(edges), new EquatableArray<string>(scan.Forks.ToImmutableArray()), scan.ReadsAll);
     }
 
-    private static void SweepFanOuts(
-        SyntaxNode declaration, HashSet<string> nodes, List<string> branches, HashSet<string> plain, CancellationToken cancellationToken)
+    private static void FollowTheRun(HashSet<string> plain, Scan scan, HashSet<string> nodes)
     {
-        foreach (var call in declaration.DescendantNodes().OfType<InvocationExpressionSyntax>())
+        var from = scan.Edges.ToLookup(e => e.From, e => e.To, StringComparer.Ordinal);
+        var pending = new Stack<string>(plain);
+        while (pending.Count > 0)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (call.Expression is not IdentifierNameSyntax { Identifier.ValueText: "FanOut" })
+            foreach (var to in from[pending.Pop()])
             {
-                continue;
-            }
-            var then = call.ArgumentList.Arguments.FirstOrDefault(a => a.NameColon?.Name.Identifier.ValueText == "then")
-                ?? call.ArgumentList.Arguments.FirstOrDefault();
-            foreach (var arg in call.ArgumentList.Arguments)
-            {
-                foreach (var target in arg.DescendantNodes().OfType<MemberAccessExpressionSyntax>())
+                foreach (var next in scan.Joins.TryGetValue(to, out var joins) ? joins : [to])
                 {
-                    if (target is { Expression: IdentifierNameSyntax { Identifier.ValueText: "Next" }, Name: IdentifierNameSyntax name } && nodes.Contains(name.Identifier.ValueText))
+                    if (nodes.Contains(next) && plain.Add(next))
                     {
-                        (arg == then ? (ICollection<string>)plain : branches).Add(name.Identifier.ValueText);
+                        pending.Push(next);
                     }
                 }
             }
         }
+    }
+
+    private static bool SweepFanOuts(
+        IEnumerable<SyntaxNode> declarations, HashSet<string> nodes, HashSet<ArgumentListSyntax> read, HashSet<string> plain,
+        CancellationToken cancellationToken)
+    {
+        var unread = false;
+        foreach (var name in declarations.SelectMany(d => d.DescendantNodes()).OfType<IdentifierNameSyntax>())
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (name.Identifier.ValueText != "FanOut")
+            {
+                continue;
+            }
+            if (name.Parent is not InvocationExpressionSyntax call || call.Expression != name)
+            {
+                unread = true;
+                continue;
+            }
+            if (read.Contains(call.ArgumentList))
+            {
+                continue;
+            }
+            unread = true;
+            var then = call.ArgumentList.Arguments.FirstOrDefault(a => a.NameColon?.Name.Identifier.ValueText == "then")
+                ?? call.ArgumentList.Arguments.FirstOrDefault();
+            foreach (var target in then?.DescendantNodes().OfType<MemberAccessExpressionSyntax>() ?? [])
+            {
+                if (target is { Expression: IdentifierNameSyntax { Identifier.ValueText: "Next" }, Name: IdentifierNameSyntax next } && nodes.Contains(next.Identifier.ValueText))
+                {
+                    plain.Add(next.Identifier.ValueText);
+                }
+            }
+        }
+        return unread;
     }
 
     public static string Describe(TimeSpan span)
@@ -99,6 +123,10 @@ internal static class AgentEdgeScan
         public List<string> BranchStarts { get; } = [];
 
         public List<string> Forks { get; } = [];
+
+        public Dictionary<string, IReadOnlyList<string>> Joins { get; } = new(StringComparer.Ordinal);
+
+        public HashSet<ArgumentListSyntax> ReadFanOuts { get; } = [];
 
         public bool ReadsAll { get; private set; } = true;
 
@@ -230,6 +258,8 @@ internal static class AgentEdgeScan
             }
             var fork = $"{ForkPrefix}{Forks.Count + 1}";
             Forks.Add(fork);
+            Joins[fork] = join;
+            ReadFanOuts.Add(args);
             Edge(fork, null);
             foreach (var (name, starts) in branches)
             {

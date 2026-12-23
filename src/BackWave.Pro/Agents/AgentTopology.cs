@@ -19,9 +19,10 @@ namespace BackWave.Pro.Agents;
 /// each branch's node to the join node. The generator reads a result in a <c>return</c>, an expression body, either
 /// side of <c>?:</c>, and each arm of a <c>switch</c> expression. A result that a node builds any other way, such
 /// as in a helper method, in a local variable, or from a service, makes the coverage
-/// <see cref="AgentEdgeCoverage.Partial"/>. A branch's result ends the branch, not the run, so when the class has a
-/// <c>FanOut(...)</c> the generator cannot read, each node that fan-out names gets no edges of its own. A fan-out
-/// built outside the class with <see cref="NodeResult{TState}.FanOut"/> is one the generator does not see.
+/// <see cref="AgentEdgeCoverage.Partial"/>. A branch's result ends the branch, not the run, so a node that runs only
+/// as a branch has no edges of its own, only its edge to the join. When the class builds a fan-out the generator
+/// cannot read, any node that no read edge of the run reaches can be a branch of it, so that node gets no edges of
+/// its own. A fan-out that a service or another class builds is one the generator does not see.
 /// </para>
 /// <para>
 /// A definition built by hand has the edges it passes to the <see cref="AgentDefinition{TState}"/> constructor,

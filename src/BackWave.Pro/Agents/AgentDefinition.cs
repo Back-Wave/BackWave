@@ -153,7 +153,10 @@ public abstract class AgentDefinition
 /// <typeparam name="TState">The agent's state type.</typeparam>
 public sealed class AgentDefinition<TState> : AgentDefinition
 {
-    /// <summary>Creates a definition. The source generator calls this; you do not.</summary>
+    /// <summary>
+    /// Creates a definition. The source generator calls this for each <see cref="AgentAttribute"/> class, with the
+    /// edges it reads from the class. Call it yourself only for a definition you build by hand.
+    /// </summary>
     /// <param name="name">The agent's stable identity in storage.</param>
     /// <param name="version">The definition version, 1 or more.</param>
     /// <param name="startNode">The name of the node a new run starts at; one of <paramref name="nodes"/>.</param>

@@ -249,6 +249,62 @@ public sealed class AgentDeclaredEdgesTests
     }
 
     [Fact]
+    public void AJoinThatRunsAsABranchOfAnotherFanOut_KeepsItsOwnEdges_SinceAsTheJoinItEndsTheRun()
+    {
+        var topology = Topology("""
+            [Agent("join-and-branch")]
+            public partial class DemoAgent
+            {
+                [AgentNode(Start = true)]
+                public NodeResult<S> Plan(S state) => state.N > 0 ? FanOut(Next.Summarize(state), ("a", Next.Search(state))) : Next.Wide(state);
+
+                [AgentNode]
+                public NodeResult<S> Wide(S state) => FanOut(Next.Done(state), ("s", Next.Summarize(state)), ("t", Next.Search(state)));
+
+                [AgentNode]
+                public NodeResult<S> Search(S state) => Complete(state);
+
+                [AgentNode]
+                public NodeResult<S> Summarize(S state) => state.N > 5 ? Complete(state) : Fail("too few");
+
+                [AgentNode]
+                public NodeResult<S> Done(S state) => Complete(state);
+            }
+            """);
+
+        Assert.Equal(AgentEdgeCoverage.Complete, topology.EdgeCoverage);
+        Assert.Contains(Edge("Summarize", AgentTopology.Completed), topology.Edges);
+        Assert.Contains(Edge("Summarize", AgentTopology.Failed), topology.Edges);
+        Assert.Contains(Edge("Summarize", "Done"), topology.Edges);
+        Assert.DoesNotContain(Edge("Search", AgentTopology.Completed), topology.Edges);
+    }
+
+    [Fact]
+    public void ANodeOnlyABranchReturns_IsNoPlainNode_SoAsABranchItHasNoEdgesOfItsOwn()
+    {
+        var topology = Topology("""
+            [Agent("branch-to-branch")]
+            public partial class DemoAgent
+            {
+                [AgentNode(Start = true)]
+                public NodeResult<S> Plan(S state) => FanOut(Next.Merge(state), ("a", Next.A(state)), ("b", Next.B(state)));
+
+                [AgentNode]
+                public NodeResult<S> A(S state) => state.N > 0 ? Complete(state) : Next.B(state);
+
+                [AgentNode]
+                public NodeResult<S> B(S state) => Complete(state);
+
+                [AgentNode]
+                public NodeResult<S> Merge(S state) => Complete(state);
+            }
+            """);
+
+        Assert.Equal(AgentEdgeCoverage.Complete, topology.EdgeCoverage);
+        Assert.DoesNotContain(topology.Edges, e => e.To == AgentTopology.Completed && e.From != "Merge");
+    }
+
+    [Fact]
     public void TheScanFollowsReturns_ConditionalsSwitchesAndTasks_SoAClassItReadsInFullIsComplete()
     {
         var topology = Topology("""
@@ -351,9 +407,12 @@ public sealed class AgentDeclaredEdgesTests
     }
 
     [Theory]
-    [InlineData("=> FanOut(Next.Merge(state), [.. Enumerable.Range(0, state.N).Select(i => ($\"b{i}\", Next.Search(state)))]);")]
-    [InlineData("=> Spread(state);")]
-    public void AFanOutTheScanCannotRead_LeavesItsBranchNodesWithoutEdges_SinceABranchsResultEndsOnlyTheBranch(string plan)
+    [InlineData("=> FanOut(Next.Merge(state), [.. Enumerable.Range(0, state.N).Select(i => ($\"b{i}\", Next.Search(state)))]);", "")]
+    [InlineData("=> Spread(state);", "private static NodeResult<S> Spread(S state) => FanOut(Next.Merge(state), (\"a\", Next.Search(state)));")]
+    [InlineData("{ var branches = Enumerable.Range(0, state.N).Select(i => ($\"b{i}\", Next.Search(state))).ToArray(); return FanOut(Next.Merge(state), branches); }", "")]
+    [InlineData("=> FanOut(Next.Merge(state), Branches(state));", "private static (string, NodeResult<S>)[] Branches(S state) => [(\"a\", Next.Search(state))];")]
+    [InlineData("=> new NodeResult<S>.FanOut([(\"a\", new NodeResult<S>.Continue(nameof(Search), state))], new NodeResult<S>.Continue(nameof(Merge), state));", "")]
+    public void AFanOutTheScanCannotRead_LeavesItsBranchNodesWithoutEdges_SinceABranchsResultEndsOnlyTheBranch(string plan, string helper)
     {
         var topology = Topology($$"""
             [Agent("unread-fan-out")]
@@ -368,12 +427,12 @@ public sealed class AgentDeclaredEdgesTests
                 [AgentNode]
                 public NodeResult<S> Merge(S state) => Complete(state);
 
-                private static NodeResult<S> Spread(S state) => FanOut(Next.Merge(state), ("a", Next.Search(state)));
+                {{helper}}
             }
             """, "using System.Linq;\n");
 
         Assert.Equal(AgentEdgeCoverage.Partial, topology.EdgeCoverage);
-        Assert.Equal([Edge("Merge", AgentTopology.Completed)], topology.Edges);
+        Assert.All(topology.Edges, e => Assert.Equal(Edge("Merge", AgentTopology.Completed), e));
     }
 
     [Fact]
