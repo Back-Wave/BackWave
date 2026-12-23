@@ -63,7 +63,7 @@
                     <span class="bw-card__aside">@Workflow.Members.Count members · @Workflow.Edges.Count edges</span>
                     @if (Workflow.Members.Count > 0)
                     {
-                        <div class="bw-graph__controls" data-graph-controls hidden aria-hidden="true">
+                        <div class="bw-graph__controls" data-graph-controls hidden role="group" aria-label="Graph zoom">
                             <button type="button" data-graph-zoom="in" title="Zoom in" aria-label="Zoom in">+</button>
                             <button type="button" data-graph-zoom="out" title="Zoom out" aria-label="Zoom out">−</button>
                             <button type="button" data-graph-zoom="fit" title="Fit to view" aria-label="Fit to view">⤢</button>

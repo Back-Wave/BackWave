@@ -227,6 +227,7 @@ public sealed class WorkflowDashboardTests
             var drawing = html.IndexOf("<div class=\"bw-graph\" data-graph>", StringComparison.Ordinal);
             Assert.True(header >= 0 && drawing > header, "The member graph card renders its header, then the drawing.");
             var headerToDrawing = html[header..drawing];
+            Assert.Matches("<div class=\"bw-graph__controls\" data-graph-controls hidden\\b", headerToDrawing);
             foreach (var kind in (string[])["in", "out", "fit"])
             {
                 Assert.Contains($"data-graph-zoom=\"{kind}\"", headerToDrawing);

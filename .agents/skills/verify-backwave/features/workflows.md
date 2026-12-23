@@ -38,7 +38,7 @@ Preconditions:
 - A member's job page has no link back to its workflow. Go back with `bwv browser open /backwave/workflows/<workflowId>`.
 - A Cancelled member has `ATTEMPT 0` and `TERMINAL CAUSE parent-failure:DeadLettered`.
 - A paused `critical` queue stalls `validate-order`, `charge-payment`, and `pack-shipment`. Then the workflow stays in progress.
-- The graph keeps its zoom and scroll per workflow in `sessionStorage` (`bw-graph-scroll:<path>`) across member clicks. A click on a node that is already in view does not move the view. Run `sessionStorage.clear()` before a check that needs the first-load framing.
+- The graph keeps its scroll per workflow in `sessionStorage` (`bw-graph-scroll:<path>`) across member clicks. A zoomed view keeps its zoom; a fitted view fits again at the current width. A page reload or navigation saves the current state on `pagehide`, so `sessionStorage.clear()` alone does not reset a zoomed view: press `⤢` first. A click on a node that is already in view does not move the view. Run `sessionStorage.clear()` before a check that needs the first-load framing.
 - Headless Chrome draws overlay scrollbars, so a screenshot does not show the pane scrollbar. Read `scrollWidth` and `clientWidth` of `[data-graph-pane]` instead.
 - `order-notification` also makes the sample's Slack observer write a `slack-observer:` line to `app.log`.
 - The sample has more workflow endpoints: `/workflows/fan-out-fan-in`, `/workflows/job-output`, `/workflows/checkout`, and `/workflows/escape-hatches/*`. This recipe covers only `order-fulfillment`.
