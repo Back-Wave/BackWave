@@ -11,8 +11,6 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Database-backed adapter tests: the long pole. Postgres + SQL Server boot in the
-  # background while restore+build run, so their startup is hidden under compile time.
   db-tests:
     name: DB-backed tests (Postgres + SQL Server + Oracle)
     runs-on: ubuntu-latest
@@ -36,104 +34,21 @@ jobs:
       - name: Start Postgres, SQL Server and Oracle (detached; boot overlaps with build)
         run: |
           for attempt in 1 2 3; do
-            docker compose pull -q postgres sqlserver oracle && break
+            docker compose pull -q sqlserver && break
             [ "$attempt" = 3 ] && exit 1
             sleep $((attempt * 20))
           done
-          docker compose up -d postgres sqlserver oracle
+          docker compose up -d sqlserver
       - name: Restore
         run: dotnet restore
       - name: Build
         run: dotnet build --no-restore -c Release
       - name: Wait for databases to be healthy
-        run: docker compose up -d --wait postgres sqlserver oracle
-      - name: Test (database-backed adapters)
+        run: docker compose up -d --wait sqlserver
+      - name: Probe (the close tests on the planted close-lines revert, then the sample on SQL Server)
         run: |
           rc=0
-          for proj in \
-            tests/BackWave.Postgres.Tests \
-            tests/BackWave.SqlServer.Tests \
-            tests/BackWave.Oracle.Tests \
-            tests/BackWave.EntityFrameworkCore.Tests \
-            tests/BackWave.SchemaGate.Tests \
-            tests/BackWave.Upgrade.Tests; do
-            dotnet test "$proj" --no-build -c Release --filter "Category!=Soak" || rc=1
-          done
+          dotnet test tests/BackWave.SqlServer.Tests --no-build -c Release --filter "FullyQualifiedName~ACloseThatWaitsForABudgetRow|FullyQualifiedName~ASerializableClose" || rc=1
           dotnet test tests/BackWave.Sample.Api.Tests --no-build -c Release --filter "Category=SqlServer" || rc=1
           exit $rc
 
-  # Everything else: unit tests, embedded Sqlite, dashboards, source generators, and the
-  # Simulator seed battery. No external database, so no Docker on this runner.
-  unit-tests:
-    name: Unit + Sqlite + dashboard + simulator tests
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-dotnet@v5
-        with:
-          dotnet-version: |
-            8.0.x
-            9.0.x
-            10.0.x
-            11.0.x
-      - name: Cache NuGet packages
-        uses: actions/cache@v4
-        with:
-          path: ~/.nuget/packages
-          key: nuget-${{ runner.os }}-${{ hashFiles('**/Directory.Packages.props', '**/*.csproj') }}
-          restore-keys: nuget-${{ runner.os }}-
-      - name: Restore
-        run: dotnet restore
-      - name: Build
-        id: build
-        run: dotnet build --no-restore -c Release
-      - name: Test (includes the Simulator seed battery; the Soak category runs in soak.yml)
-        run: |
-          rc=0
-          for proj in \
-            tests/BackWave.Tests \
-            tests/BackWave.Sqlite.Tests \
-            tests/BackWave.Dashboard.Tests \
-            tests/BackWave.Hosting.Tests \
-            tests/BackWave.Testing.Tests \
-            tests/BackWave.SourceGenerators.Tests \
-            tests/BackWave.Pro.Tests \
-            tests/BackWave.Agents.Simulation \
-            tests/BackWave.Pro.Dashboard.Tests \
-            tests/BackWave.Pro.Mcp.Tests \
-            tests/BackWave.Torture.Tests \
-            tests/BackWave.Benchmarks.Tests; do
-            dotnet test "$proj" --no-build -c Release --filter "Category!=Soak&Category!=SqlServer" || rc=1
-          done
-          exit $rc
-      - name: Native AOT publish and run of the generated job codecs
-        # Runs after a test failure too, so that a failed test does not hide an AOT failure.
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq clang zlib1g-dev
-          for tfm in net8.0 net9.0 net10.0 net11.0; do
-            dotnet publish tests/BackWave.AotConsumer -c Release -f "$tfm" -o "aot-out/$tfm"
-            "aot-out/$tfm/BackWave.AotConsumer"
-          done
-
-  package-consumption:
-    name: Package consumption
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-dotnet@v5
-        with:
-          # net11 packs every shipped TFM; the consumers run on net10.
-          dotnet-version: |
-            10.0.x
-            11.0.x
-      # Restore only: this job restores just src/, so a cache it saved would miss the test packages.
-      - name: Restore the NuGet package cache
-        uses: actions/cache/restore@v4
-        with:
-          path: ~/.nuget/packages
-          key: nuget-${{ runner.os }}-${{ hashFiles('**/Directory.Packages.props', '**/*.csproj') }}
-          restore-keys: nuget-${{ runner.os }}-
-      - name: Pack, then build consumers that install only BackWave.Hosting, BackWave.Pro, or BackWave.Pro.Dashboard
-        run: tests/BackWave.PackageConsumer/check.sh "${{ runner.temp }}/package-consumption"

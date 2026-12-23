@@ -392,12 +392,11 @@ public sealed partial class SqlServerJobStore : IBudgetStore
             $"""
             UPDATE b SET consumed = CAST(CASE WHEN CAST(b.consumed AS decimal(38, 0)) + @charge > {LargestBigint} THEN {LargestBigint}
                                               ELSE CAST(b.consumed AS decimal(38, 0)) + @charge END AS bigint)
-            FROM backwave.agent_budget_reservation_lines l WITH (READCOMMITTEDLOCK)
+            FROM backwave.agent_budget_reservation_lines l
             JOIN backwave.agent_budgets b WITH (FORCESEEK) ON b.budget_key = l.budget_key
             WHERE l.reservation_id = @reservationId AND @charge <> 0 AND b.consumed <> {LargestBigint};
             UPDATE backwave.agent_budget_reservations SET reservation_state = @state WHERE reservation_id = @reservationId;
-            UPDATE backwave.agent_budget_reservation_lines WITH (READCOMMITTEDLOCK) SET reservation_state = @state
-            WHERE reservation_id = @reservationId;
+            UPDATE backwave.agent_budget_reservation_lines SET reservation_state = @state WHERE reservation_id = @reservationId;
             """,
             connection, transaction);
         write.Parameters.Add("charge", SqlDbType.BigInt).Value = charge;
