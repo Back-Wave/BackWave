@@ -63,4 +63,20 @@ internal static partial class AgentLog
     [LoggerMessage(EventId = 3114, Level = LogLevel.Warning,
         Message = "BackWave Agents run {RunId} decided an effect before an approver's answer to it was stored, and the answer could not be expired; it expires when the run's step expires it or at its retention.")]
     internal static partial void LateAnswerNotExpired(ILogger logger, Exception exception, Guid runId);
+
+    [LoggerMessage(EventId = 3115, Level = LogLevel.Warning,
+        Message = "BackWave Agents could not refresh the run summaries in this pass; the next pass tries again, so the runs list lags until then.")]
+    internal static partial void RunSummaryPassFailed(ILogger logger, Exception exception);
+
+    [LoggerMessage(EventId = 3116, Level = LogLevel.Warning,
+        Message = "BackWave Agents could not refresh the summary of run {RunId}; it stays as it was until a later pass reads the run. This host logs it once for the run until a refresh of it succeeds.")]
+    internal static partial void RunSummaryRefreshFailed(ILogger logger, Exception exception, Guid runId);
+
+    [LoggerMessage(EventId = 3117, Level = LogLevel.Warning,
+        Message = "BackWave Agents could not reconcile the run summaries with the runs; it tries again in an hour, and until then the runs list can miss a run that a node of an earlier version started, or keep one it deleted.")]
+    internal static partial void RunSummaryReconcileFailed(ILogger logger, Exception exception);
+
+    [LoggerMessage(EventId = 3118, Level = LogLevel.Warning,
+        Message = "BackWave Agents could not write the last run changes of this host for the runs list as the host stopped; those runs list as they were until their summaries go stale or, for a change that ended a slot, until the hourly reconcile finds them.")]
+    internal static partial void RunMarksAtStopNotWritten(ILogger logger, Exception exception);
 }

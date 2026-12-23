@@ -380,14 +380,14 @@ public sealed class RunContinuationConformanceGateTests
 
         public async ValueTask<WorkflowEnqueueResult> StartRunAsync(
             WorkflowDefinition workflow, DateTimeOffset now, ReadOnlyMemory<byte> stateAddress, ReadOnlyMemory<byte> state,
-            IReadOnlyCollection<RunAttribute> attributes, IReadOnlyCollection<NewBudget>? budgets = null, DbTransaction? transaction = null,
-            CancellationToken cancellationToken = default)
+            IReadOnlyCollection<RunAttribute> attributes, IReadOnlyCollection<NewBudget>? budgets = null, RunSummaryValues? summary = null,
+            DbTransaction? transaction = null, CancellationToken cancellationToken = default)
         {
             foreach (var budget in budgets ?? [])
             {
                 _runBudgets[budget.BudgetKey] = workflow.WorkflowId;
             }
-            return await memory.StartRunAsync(workflow, now, stateAddress, state, attributes, budgets, transaction, cancellationToken);
+            return await memory.StartRunAsync(workflow, now, stateAddress, state, attributes, budgets, summary, transaction, cancellationToken);
         }
 
         public async ValueTask<IReadOnlyList<BudgetRow>> GetBudgetsAsync(IReadOnlyCollection<string> budgetKeys, CancellationToken cancellationToken = default)

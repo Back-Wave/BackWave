@@ -493,11 +493,11 @@ public sealed class BudgetsConformanceGateTests
 
         public async ValueTask<WorkflowEnqueueResult> StartRunAsync(
             WorkflowDefinition workflow, DateTimeOffset now, ReadOnlyMemory<byte> stateAddress, ReadOnlyMemory<byte> state,
-            IReadOnlyCollection<RunAttribute> attributes, IReadOnlyCollection<NewBudget>? budgets = null, DbTransaction? transaction = null,
-            CancellationToken cancellationToken = default)
+            IReadOnlyCollection<RunAttribute> attributes, IReadOnlyCollection<NewBudget>? budgets = null, RunSummaryValues? summary = null,
+            DbTransaction? transaction = null, CancellationToken cancellationToken = default)
         {
             var started = await memory.StartRunAsync(
-                workflow, now, stateAddress, state, attributes, fault == Fault.StartsARunWithoutItsBudgets ? null : budgets, transaction, cancellationToken);
+                workflow, now, stateAddress, state, attributes, fault == Fault.StartsARunWithoutItsBudgets ? null : budgets, summary, transaction, cancellationToken);
             if (fault == Fault.WritesTheBudgetsOfARejectedStart && started != WorkflowEnqueueResult.Ok)
             {
                 foreach (var budget in budgets ?? [])

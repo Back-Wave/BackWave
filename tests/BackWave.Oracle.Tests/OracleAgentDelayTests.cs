@@ -208,7 +208,11 @@ internal sealed class OracleAgentHost : TimeProvider
         {
             await registration.Execute(scope.ServiceProvider, registration.Deserialize(job.Payload), context, CancellationToken.None);
         }
-        await _store.ReportOutcomeAsync(job.JobId, "oracle-agents-step", job.Attempt, new JobOutcome.Success(), Now, output: context.BufferedOutput);
+        if (await _store.ReportOutcomeAsync(job.JobId, "oracle-agents-step", job.Attempt, new JobOutcome.Success(), Now, output: context.BufferedOutput)
+            is not OutcomeResult.StaleLease)
+        {
+            context.OnOutcomeApplied?.Invoke();
+        }
     }
 
     /// <summary>Runs what is due at <see cref="Now"/>, and waits for each handler's store calls, so the clock never moves under one.</summary>

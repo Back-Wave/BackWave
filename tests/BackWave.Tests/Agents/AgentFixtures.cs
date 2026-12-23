@@ -199,6 +199,25 @@ public partial class BigAgent
     public NodeResult<BigState> Grow(BigState state) => Complete(new BigState(state.Text + "!"));
 }
 
+public sealed class NodeLatch
+{
+    public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+}
+
+[Agent("latched")]
+public partial class LatchedAgent(NodeLatch latch)
+{
+    [AgentNode(Start = true)]
+    public async Task<NodeResult<RouteState>> Work(RouteState state, AgentContext context)
+    {
+        latch.Entered.TrySetResult();
+        await latch.Release.Task.WaitAsync(context.CancellationToken);
+        return Complete(state);
+    }
+}
+
 /// <summary>Fails the run with a reason.</summary>
 [Agent("refuse")]
 public partial class RefuseAgent

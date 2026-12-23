@@ -11,6 +11,8 @@ namespace BackWave.Torture;
 /// The vN+ marks below are the default gates, which the Postgres run uses. SQLite's and Oracle's
 /// consolidated v1 has every fixture table, so they get them all from v1. SQL Server's v1 has every
 /// fixture table but pumps (v5), and only the SQL Server run fills the observer delivery and pump tables.
+/// Only the Postgres run gets the agent run: every other adapter adds its run index and its run summaries
+/// in one version, so no prior version of it holds a run without a summary row.
 /// The current-build store cannot help here: it speaks only the current schema and fail-stops on any older
 /// one, so every fixture row is written with raw parameterized SQL.
 ///
@@ -40,6 +42,10 @@ namespace BackWave.Torture;
 ///   TAGS (backwave.job_tags, v6+)                — tag rows on a fixture job; the tag-durability oracle
 ///                                                  confirms they survive the migration.
 ///   WORKFLOW GRAPH (backwave.workflows/_edges, v7+) — a workflow with members and immutable edges.
+///   AGENT RUN (backwave.workflows + agent_run_attributes, Postgres v7) - an agent run of three segments, the
+///                                                  newest with no name, and no summary row; the v8 backfill
+///                                                  writes its row from its newest named segment, and
+///                                                  CheckBackfilledAgentRunAsync reads that row back.
 /// </summary>
 internal sealed class UpgradePopulator(IUpgradeStore store, KeySpace keys)
 {
@@ -58,6 +64,8 @@ internal sealed class UpgradePopulator(IUpgradeStore store, KeySpace keys)
     private readonly List<LiveFixture> _liveFixtures = [];
 
     private sealed record LiveFixture(Guid JobId, int State, int Attempt);
+
+    private RunSummaryValues? _agentRun;
 
     public async Task PopulateAsync(int priorVersion, Journal journal, CancellationToken cancellationToken)
     {
@@ -220,6 +228,60 @@ internal sealed class UpgradePopulator(IUpgradeStore store, KeySpace keys)
             TerminalFixtureJobs.Add(m1);
             await InsertTerminalHistoryAsync(priorVersion, m1, finalState: 3, attempts: 1, now, cancellationToken);
         }
+
+        if (Has(priorVersion, FixtureFeature.AgentRun))
+        {
+            var (runId, segment, unnamed) = (FixtureGuid(30), FixtureGuid(31), FixtureGuid(32));
+            var nowToTheSecond = new DateTimeOffset(now.UtcTicks - now.UtcTicks % TimeSpan.TicksPerSecond, TimeSpan.Zero);
+            foreach (var (workflowId, name, createdAt) in new[]
+                     {
+                         (runId, "fixture-agent", nowToTheSecond.AddMinutes(-3)), (segment, "fixture-agent", nowToTheSecond.AddMinutes(-2)),
+                         (unnamed, (string?)null, nowToTheSecond.AddMinutes(-1)),
+                     })
+            {
+                await store.ExecuteAsync(
+                    "INSERT INTO backwave.workflows (workflow_id, name, created_at) VALUES (@p0, @p1, @p2)",
+                    [workflowId, name, createdAt], cancellationToken);
+                await store.ExecuteAsync(
+                    $"INSERT INTO backwave.agent_run_attributes ({store.Quote("key")}, {store.Quote("value")}, workflow_id) VALUES (@p0, @p1, @p2)",
+                    [RunAttribute.RunKey, runId.ToString("D"), workflowId], cancellationToken);
+            }
+            _agentRun = new RunSummaryValues
+            {
+                RunId = runId, Segment = segment, Agent = "fixture-agent", Version = 0, Status = 0, StartedAt = nowToTheSecond.AddMinutes(-2),
+            };
+        }
+    }
+
+    /// <summary>
+    /// Reads back the summary row the migration backfilled for the agent run fixture: dirty at dirty version 1, with
+    /// the refresh time <see cref="DateTimeOffset.MinValue"/> and the name, id, and creation time of the run's newest
+    /// named segment. Empty when the prior version got no agent run fixture.
+    /// </summary>
+    public async Task<IReadOnlyList<TortureViolation>> CheckBackfilledAgentRunAsync(IJobStore current, CancellationToken cancellationToken)
+    {
+        if (_agentRun is not { } expected)
+        {
+            return [];
+        }
+        var summaries = (IAgentRunSummaryStore)current;
+        var rows = await summaries.ListRunSummariesAsync(new() { Filter = new() { Agent = expected.Agent }, Limit = 10 }, cancellationToken);
+        var claimed = await summaries.ClaimDirtyRunSummariesAsync(
+            new() { Agents = [expected.Agent], RefreshedBefore = DateTimeOffset.MaxValue, StaleBefore = DateTimeOffset.MinValue, Limit = 10 },
+            DateTimeOffset.UtcNow, cancellationToken);
+        if (rows is [{ } row] && row.Summary == expected && row.RefreshedAt == DateTimeOffset.MinValue
+            && claimed is [{ } dirty] && dirty == new DirtyRunSummary(expected.RunId, expected.Agent, 1))
+        {
+            return [];
+        }
+        return
+        [
+            new TortureViolation(
+                "UpgradeBackfill",
+                $"The migration backfilled [{string.Join("; ", rows.Select(r => $"{r.Summary} refreshed {r.RefreshedAt:O}"))}] "
+                + $"claimed as [{string.Join("; ", claimed)}] for the agent run fixture; expected {expected} refreshed "
+                + $"{DateTimeOffset.MinValue:O}, dirty at version 1."),
+        ];
     }
 
     // Inserts one job row using only the v1 columns, plus workflow_id for a workflow member.
@@ -340,4 +402,5 @@ internal enum FixtureFeature
     Workflows,
     ObserverDeliveries,
     PumpStatus,
+    AgentRun,
 }

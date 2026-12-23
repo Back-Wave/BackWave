@@ -156,7 +156,8 @@ public partial class RerunSpawnerAgent(NodeLog log, RerunGate gate)
 }
 
 public interface IAgentStoreSurfaceWithoutOutputBatch
-    : IJobStore, IStateBlobStore, IRunIndexStore, ISignalInboxStore, IAgentControlStore, IGovernanceAuditStore, IBudgetStore, IRunContinuationStore;
+    : IJobStore, IStateBlobStore, IRunIndexStore, ISignalInboxStore, IAgentControlStore, IGovernanceAuditStore, IBudgetStore, IRunContinuationStore,
+    IAgentRunSummaryStore;
 
 /// <summary>Every store surface the agent operator uses, so that one proxy can stand in for the store.</summary>
 public interface IAgentStoreSurface : IAgentStoreSurfaceWithoutOutputBatch, IJobOutputBatchStore;

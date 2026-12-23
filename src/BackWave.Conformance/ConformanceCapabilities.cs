@@ -103,9 +103,10 @@ public enum ConformanceCapabilities
     /// <summary>
     /// The store implements <see cref="IRunIndexStore"/>. Declaring it proves a run start writes its
     /// workflow, initial state blob, and index rows together or not at all, the lookup by key and value is
-    /// exact and pages in order with no duplicate and no gap, and the rows are deleted with the workflow's
-    /// last member. A store that does not implement the interface leaves it undeclared, and the clauses are
-    /// skipped.
+    /// exact and pages in order with no duplicate and no gap, the rows are deleted with the workflow's
+    /// last member, and a start with a summary row on a store that keeps no run summaries throws a
+    /// <see cref="NotSupportedException"/> and writes nothing. A store that does not implement the interface
+    /// leaves it undeclared, and the clauses are skipped.
     /// </summary>
     RunIndex = 1 << 12,
 
@@ -193,4 +194,68 @@ public enum ConformanceCapabilities
     /// leaves it undeclared, and the clauses are skipped.
     /// </summary>
     JobOutputBatch = 1 << 20,
+
+    /// <summary>
+    /// The store implements <see cref="IAgentRunSummaryStore"/>. Declaring it proves that:
+    /// <list type="bullet">
+    /// <item><description>
+    /// A run start writes its summary row dirty, with the start values and the start instant as its refresh time,
+    /// together with the run or not at all, also in the caller's transaction. A start the store rejects, or whose
+    /// summary names another run or is not valid, writes no row, and a start over a row left behind replaces it.
+    /// </description></item>
+    /// <item><description>
+    /// A mark makes each row it names dirty once per call, for up to <see cref="StoreBounds.MaxMonitorPageSize"/>
+    /// ids; a larger mark is rejected and marks nothing.
+    /// </description></item>
+    /// <item><description>
+    /// A stale mark makes each clean row with no end time that it names stale at once, so a claim takes it after
+    /// every dirty row and before every other stale row, and leaves every other row as it is, for up to
+    /// <see cref="StoreBounds.MaxMonitorPageSize"/> ids; a larger stale mark is rejected and changes nothing.
+    /// </description></item>
+    /// <item><description>
+    /// A write at the version it read stores every value and its refresh time and cleans the row. A write after a
+    /// later mark stores them too and leaves the row dirty. A stale write, a write above the dirty version, and a
+    /// write for a run with no row are refused.
+    /// </description></item>
+    /// <item><description>
+    /// A clean live row goes stale from the later of its last write's due time and that write's time, and a row
+    /// whose last write gave no due time never goes stale; a mark still makes it dirty. A refused write leaves the
+    /// instant as it was.
+    /// </description></item>
+    /// <item><description>
+    /// A set-aside deletes the row of a run that no workflow indexes, and of any other row sets only the refresh time.
+    /// </description></item>
+    /// <item><description>
+    /// A claim takes dirty rows before stale ones, the dirty rows oldest refresh first and the stale rows earliest
+    /// stale instant first, within its agents, its refresh and stale instants, and its limit. It sets the refresh
+    /// time of each row it returns and the stale instant of each stale row it returns, and changes nothing else.
+    /// Claims made at once, or one after another within the refresh interval, take disjoint rows, and together they
+    /// take every row that needs a refresh.
+    /// </description></item>
+    /// <item><description>
+    /// A member read returns, in one call, every member of every workflow that holds the <c>$run</c> row of a run it
+    /// names, as a job read returns it but with no tags and no output, with whether an edge ends at it and the output
+    /// of a member that succeeded, each workflow's members in enqueue order. It reads each run once, reads nothing
+    /// for an unknown run or an empty list, and rejects more than <see cref="StoreBounds.MaxMonitorPageSize"/> ids.
+    /// </description></item>
+    /// <item><description>
+    /// The list pages newest first with no duplicate and no gap, every filter matches exactly, the attributes on the
+    /// run's current segment, and the count stops at its limit. A page size below 1 is rejected, and one above the
+    /// cap is clamped.
+    /// </description></item>
+    /// <item><description>
+    /// The retention sweep deletes the row with the run's last segment, also when one sweep deletes every segment of
+    /// the run. A workflow whose <c>$run</c> value is not the run id in canonical lowercase form is no segment of it.
+    /// </description></item>
+    /// <item><description>
+    /// A reconcile deletes the row of a run that is gone, adds a dirty row for an indexed run without one, and marks a
+    /// clean live row whose segment has a member that ended after the row's refresh time and before the given cutoff,
+    /// each up to its limit, and leaves every other row as it is. Reconciles on several hosts at once all succeed and
+    /// change each row once.
+    /// </description></item>
+    /// </list>
+    /// A store that declares it also implements <see cref="IRunIndexStore"/>. A store that does not implement the
+    /// interface leaves it undeclared, and the clauses are skipped.
+    /// </summary>
+    RunSummary = 1 << 21,
 }

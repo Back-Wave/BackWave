@@ -13,6 +13,7 @@ using BackWave.Storage;
 using BackWave.Storage.InMemory;
 using BackWave.Testing;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace BackWave.Agents.Simulation.Harness;
 
@@ -58,12 +59,15 @@ internal sealed class AgentSimulation : IDisposable
     private readonly List<RealizedCrash> _crashes = [];
     private readonly Dictionary<ControlFault, Guid> _openControls = [];
     private readonly RunInvariants _invariants;
+    private readonly AgentRunSummaryRefresher _refresher;
+    private readonly bool _refreshEachStep;
     private long _sequence;
     private bool _settling;
     private Violation? _violation;
 
-    private AgentSimulation(AgentScenario scenario, FaultSource faults, Sabotage sabotage, bool keepTrace)
+    private AgentSimulation(AgentScenario scenario, FaultSource faults, Sabotage sabotage, bool keepTrace, bool refreshEachStep)
     {
+        _refreshEachStep = refreshEachStep;
         _scenario = scenario;
         _faults = faults;
         Trace = new SimTrace(Start, keepTrace);
@@ -108,6 +112,7 @@ internal sealed class AgentSimulation : IDisposable
         _client = new BackWaveClient(new FaultingAgentStore(_store, client, this), _registry, _clock).Agents(_services);
         var @operator = new SimProcess("operator", null);
         _operator = new BackWaveOperator(new FaultingAgentStore(_store, @operator, this), _clock).Agents(_services);
+        _refresher = new AgentRunSummaryRefresher(_store, _services.GetRequiredService<AgentCatalog>(), _clock, NullLogger.Instance);
     }
 
     public DateTimeOffset Now { get; private set; } = Start;
@@ -119,13 +124,13 @@ internal sealed class AgentSimulation : IDisposable
 
     public SimRecord Record { get; } = new();
 
-    /// <summary>Replays <paramref name="plan"/>: every consult reads only its Fault Map.</summary>
-    public static Task<SimResult> ReplayAsync(AgentFaultPlan plan, Sabotage sabotage = Sabotage.None, bool keepTrace = false)
-        => RunAsync(plan.Scenario, FaultSource.Replay(plan), sabotage, keepTrace);
+    public static Task<SimResult> ReplayAsync(
+        AgentFaultPlan plan, Sabotage sabotage = Sabotage.None, bool keepTrace = false, bool refreshEachStep = false)
+        => RunAsync(plan.Scenario, FaultSource.Replay(plan), sabotage, keepTrace, refreshEachStep);
 
     /// <summary>Runs <paramref name="scenario"/>, drawing every fault from its seed. The result's plan replays the run.</summary>
     public static Task<SimResult> GenerateAsync(AgentScenario scenario, Sabotage sabotage = Sabotage.None, bool keepTrace = false)
-        => RunAsync(scenario, FaultSource.Generate(scenario), sabotage, keepTrace);
+        => RunAsync(scenario, FaultSource.Generate(scenario), sabotage, keepTrace, refreshEachStep: false);
 
     /// <summary>
     /// The smallest part of <paramref name="plan"/>'s Fault Map that ddmin finds still trips the invariant of
@@ -144,11 +149,11 @@ internal sealed class AgentSimulation : IDisposable
     // Off the caller's synchronization context, so every continuation of a handler runs inline when the
     // harness completes the call or gate it waits on. The invariant culture keeps the trace's text the same
     // on every machine.
-    private static Task<SimResult> RunAsync(AgentScenario scenario, FaultSource faults, Sabotage sabotage, bool keepTrace)
+    private static Task<SimResult> RunAsync(AgentScenario scenario, FaultSource faults, Sabotage sabotage, bool keepTrace, bool refreshEachStep)
         => Task.Run(async () =>
         {
             CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
-            using var simulation = new AgentSimulation(scenario, faults, sabotage, keepTrace);
+            using var simulation = new AgentSimulation(scenario, faults, sabotage, keepTrace, refreshEachStep);
             return await simulation.RunAsync();
         });
 
@@ -205,6 +210,10 @@ internal sealed class AgentSimulation : IDisposable
             {
                 Violate(finding);
             }
+            if (_violation is null && _refreshEachStep)
+            {
+                await RefreshSummariesAsync();
+            }
         }
         foreach (var unused in _faults.Unused)
         {
@@ -213,11 +222,13 @@ internal sealed class AgentSimulation : IDisposable
 
         var observer = new BackWaveClient(_store, _registry, _clock).Agents(_services);
         var runs = new List<AgentRun?>();
+        var waitingSince = new Dictionary<Guid, DateTimeOffset?>();
         foreach (var (runId, index) in _entropy.Runs.Select((runId, index) => (runId, index)))
         {
             try
             {
                 runs.Add(await observer.GetRunAsync(runId));
+                waitingSince[runId] = await WaitingSinceAsync(runId);
             }
             catch (Exception exception)
             {
@@ -240,13 +251,81 @@ internal sealed class AgentSimulation : IDisposable
         {
             Violate(new Finding(InvariantId.UnexpectedException, "monitor", $"the monitor's slot read threw {exception}"));
         }
+        var final = await ObserveAsync();
+        var atQuiescence = await SummariesAsync();
+        var summaries = await SummariesAfterTheStaleWindowAsync(observer);
         return new SimResult(
             new AgentFaultPlan(_scenario, [.. _faults.Realized]), Trace.Hash(), steps, _violation, _faults.Vetoes, runs, [.. Trace.Tail], Trace.All)
         {
             Crashes = _crashes,
-            Final = await ObserveAsync(),
+            Final = final,
             Record = Record,
+            SummariesAtQuiescence = atQuiescence,
+            WaitingSinceAtQuiescence = waitingSince,
+            Summaries = summaries,
         };
+    }
+
+    private async Task RefreshSummariesAsync()
+    {
+        try
+        {
+            await _refresher.PassAsync(CancellationToken.None);
+        }
+        catch (Exception exception)
+        {
+            Violate(new Finding(InvariantId.UnexpectedException, "refresher", $"the run summary refresher's pass threw {exception}"));
+        }
+    }
+
+    private async Task<IReadOnlyDictionary<Guid, RunSummaryValues>> SummariesAfterTheStaleWindowAsync(IAgentClient observer)
+    {
+        Now += AgentRunSummaryRefresher.StaleAfter + TimeSpan.FromSeconds(1);
+        await RefreshSummariesAsync();
+        var summaries = await SummariesAsync();
+        foreach (var (runId, index) in _entropy.Runs.Select((runId, index) => (runId, index)))
+        {
+            try
+            {
+                if (_violation is null
+                    && await observer.GetRunAsync(runId) is { } run
+                    && SummaryAgreement.Check(index, run, await WaitingSinceAsync(runId), summaries.GetValueOrDefault(runId)) is { } finding)
+                {
+                    Violate(finding);
+                }
+            }
+            catch (Exception exception)
+            {
+                Violate(new Finding(InvariantId.UnexpectedException, $"r{index}", $"the observer's read of r{index} after the stale window threw {exception}"));
+            }
+        }
+        return summaries;
+    }
+
+    private async Task<DateTimeOffset?> WaitingSinceAsync(Guid runId)
+    {
+        if (await RunSegments.ReadAsync(_store, runId, CancellationToken.None) is not { } run)
+        {
+            return null;
+        }
+        var startNode = _services.GetRequiredService<AgentCatalog>().Find(run.Seed.Definition).Definition.StartNode;
+        var controls = await AgentControlSnapshot.For(_store).ReadAsync(_clock, fresh: false, CancellationToken.None);
+        return AgentRuns.Project(run.Seed, startNode, run.RootId, run.Slots, Now, controls.Active).WaitingSince;
+    }
+
+    private async Task<IReadOnlyDictionary<Guid, RunSummaryValues>> SummariesAsync()
+    {
+        var summaries = new Dictionary<Guid, RunSummaryValues>();
+        RunSummaryCursor? after = null;
+        while (await ((IAgentRunSummaryStore)_store).ListRunSummariesAsync(new RunSummaryQuery { After = after, Limit = 200 }) is { Count: > 0 } page)
+        {
+            foreach (var row in page)
+            {
+                summaries[row.Summary.RunId] = row.Summary;
+            }
+            after = new RunSummaryCursor(page[^1].Summary.StartedAt, page[^1].Summary.RunId);
+        }
+        return summaries;
     }
 
     private async Task<Finding?> SlotsAgreeAsync(IReadOnlyList<AgentRun?> runs)
@@ -319,7 +398,10 @@ internal sealed class AgentSimulation : IDisposable
     {
         foreach (var (start, index) in _scenario.Runs.Select((start, index) => (start, index)))
         {
-            var options = new AgentStartOptions { Attributes = ScopeAttributes.Empty.With(TeamKey, TeamOf(index)) };
+            var options = new AgentStartOptions
+            {
+                Attributes = ScopeAttributes.Empty.With(TeamKey, TeamOf(index)), Principal = $"user-{index}", Subject = $"case-{index}",
+            };
             var runId = start.Agent switch
             {
                 SimAgentKind.Loop => await _client.StartAsync<LoopAgent, LoopState>(new LoopState(0, start.Size, []), options),

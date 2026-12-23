@@ -9,8 +9,8 @@ public sealed partial class OracleJobStore : IRunIndexStore
     /// <inheritdoc/>
     public async ValueTask<WorkflowEnqueueResult> StartRunAsync(
         WorkflowDefinition workflow, DateTimeOffset now, ReadOnlyMemory<byte> stateAddress, ReadOnlyMemory<byte> state,
-        IReadOnlyCollection<RunAttribute> attributes, IReadOnlyCollection<NewBudget>? budgets = null, DbTransaction? transaction = null,
-        CancellationToken cancellationToken = default)
+        IReadOnlyCollection<RunAttribute> attributes, IReadOnlyCollection<NewBudget>? budgets = null, RunSummaryValues? summary = null,
+        DbTransaction? transaction = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(workflow);
         ArgumentNullException.ThrowIfNull(attributes);
@@ -28,6 +28,10 @@ public sealed partial class OracleJobStore : IRunIndexStore
         {
             throw new ArgumentException("A run's attributes hold a null.", nameof(attributes));
         }
+        if (summary is not null)
+        {
+            RunSummaryArguments.RequireStartOf(summary, workflow.WorkflowId, options.Bounds);
+        }
         var owned = NewBudget.RunBudgets(workflow.WorkflowId, budgets);
         workflow = workflow.WithDistinctParents();
         await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
@@ -39,7 +43,7 @@ public sealed partial class OracleJobStore : IRunIndexStore
                 async (connection, callerTransaction) =>
                 {
                     var enlisted = await StartRunCoreAsync(
-                        connection, callerTransaction, workflow, now, stateAddress, state, rows, owned, cancellationToken)
+                        connection, callerTransaction, workflow, now, stateAddress, state, rows, owned, summary, cancellationToken)
                         .ConfigureAwait(false);
                     return (enlisted, enlisted == WorkflowEnqueueResult.Ok);
                 }).ConfigureAwait(false);
@@ -48,7 +52,7 @@ public sealed partial class OracleJobStore : IRunIndexStore
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         await using var ownTransaction = await BeginAsync(connection, cancellationToken).ConfigureAwait(false);
         var result = await StartRunCoreAsync(
-            connection, ownTransaction, workflow, now, stateAddress, state, rows, owned, cancellationToken).ConfigureAwait(false);
+            connection, ownTransaction, workflow, now, stateAddress, state, rows, owned, summary, cancellationToken).ConfigureAwait(false);
         if (result != WorkflowEnqueueResult.Ok)
         {
             await ownTransaction.RollbackAsync(cancellationToken).ConfigureAwait(false);
@@ -61,7 +65,7 @@ public sealed partial class OracleJobStore : IRunIndexStore
 
     private async ValueTask<WorkflowEnqueueResult> StartRunCoreAsync(
         OracleConnection connection, OracleTransaction transaction, WorkflowDefinition workflow, DateTimeOffset now,
-        ReadOnlyMemory<byte> stateAddress, ReadOnlyMemory<byte> state, RunAttribute[] rows, NewBudget[] owned,
+        ReadOnlyMemory<byte> stateAddress, ReadOnlyMemory<byte> state, RunAttribute[] rows, NewBudget[] owned, RunSummaryValues? summary,
         CancellationToken cancellationToken)
     {
         var result = await EnqueueWorkflowCoreAsync(connection, transaction, workflow, now, cancellationToken)
@@ -76,6 +80,10 @@ public sealed partial class OracleJobStore : IRunIndexStore
         if (owned.Length > 0)
         {
             await CreateRunBudgetsAsync(connection, transaction, workflow.WorkflowId, owned, cancellationToken).ConfigureAwait(false);
+        }
+        if (summary is not null)
+        {
+            await ReplaceRunSummaryAsync(connection, transaction, summary, now, cancellationToken).ConfigureAwait(false);
         }
         return result;
     }

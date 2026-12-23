@@ -3771,6 +3771,11 @@ public sealed partial class SqlServerJobStore(SqlServerStoreOptions options) : I
                 WHERE NOT EXISTS (SELECT 1 FROM backwave.agent_run_attributes a
                                   WHERE a.run_id = t.run_id AND a.workflow_id NOT IN ({ids}))
                   AND NOT EXISTS (SELECT 1 FROM backwave.agent_signals s WHERE s.run_id = t.run_id AND s.workflow_id NOT IN ({ids}));
+                DELETE u FROM backwave.agent_runs u WITH (FORCESEEK)
+                JOIN (SELECT a.run_id FROM backwave.agent_run_attributes a WHERE a.workflow_id IN ({ids}) AND a.run_id IS NOT NULL) r
+                    ON r.run_id = u.run_id
+                WHERE NOT EXISTS (SELECT 1 FROM backwave.agent_run_attributes a
+                                  WHERE a.run_id = u.run_id AND a.workflow_id NOT IN ({ids}));
                 DELETE w FROM backwave.workflows w WITH (FORCESEEK) WHERE w.workflow_id IN ({ids});
                 """,
                 connection, transaction);

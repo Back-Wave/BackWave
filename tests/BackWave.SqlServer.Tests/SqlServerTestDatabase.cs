@@ -69,7 +69,7 @@ public static class SqlServerTestDatabase
     public static string Wipe(string schema) =>
         $"""
          DELETE FROM {schema}.state_blobs; DELETE FROM {schema}.agent_run_attributes;
-         DELETE FROM {schema}.agent_run_continuations; DELETE FROM {schema}.agent_signals;
+         DELETE FROM {schema}.agent_run_continuations; DELETE FROM {schema}.agent_runs; DELETE FROM {schema}.agent_signals;
          DELETE FROM {schema}.agent_holds; DELETE FROM {schema}.agent_timeouts; DELETE FROM {schema}.agent_inboxes;
          DELETE FROM {schema}.agent_taken_keys; DELETE FROM {schema}.agent_controls; DELETE FROM {schema}.agent_audit;
          DELETE FROM {schema}.agent_audit_run_attributes; DELETE FROM {schema}.agent_audit_approvals;

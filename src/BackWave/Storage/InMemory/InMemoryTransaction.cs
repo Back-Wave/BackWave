@@ -218,7 +218,7 @@ internal readonly record struct PendingReschedule(
 internal readonly record struct PendingStateBlob(Guid WorkflowId, string Address, byte[] Content);
 
 /// <summary>One run's index rows buffered in an <see cref="InMemoryTransaction"/> until it commits.</summary>
-internal readonly record struct PendingRunIndex(Guid WorkflowId, RunAttribute[] Attributes);
+internal readonly record struct PendingRunIndex(Guid WorkflowId, RunAttribute[] Attributes, RunSummaryValues? Summary, DateTimeOffset Now);
 
 /// <summary>
 /// One signal post buffered in an <see cref="InMemoryTransaction"/> until it commits, with what it decided,

@@ -46,15 +46,20 @@ internal static class RunSegments
     public static async ValueTask<IReadOnlyList<Guid>> OfAsync(IJobStore store, Guid runId, CancellationToken cancellationToken)
     {
         var index = store as IRunIndexStore ?? throw AgentCatalog.MissingCapability(store);
+        // The store clamps a page to its MaxMonitorPageSize, and a page shorter than the clamped size is the last.
+        var pageSize = Math.Min(PageSize, store.Bounds.MaxMonitorPageSize);
         var kept = new List<Guid>();
         Guid? after = null;
-        while (await index.FindRunsAsync(ReservedKeys.Run, runId.ToString("D"), after, PageSize, cancellationToken).ConfigureAwait(false)
-               is { Count: > 0 } page)
+        while (true)
         {
+            var page = await index.FindRunsAsync(ReservedKeys.Run, runId.ToString("D"), after, pageSize, cancellationToken).ConfigureAwait(false);
             kept.AddRange(page);
+            if (page.Count < pageSize)
+            {
+                return kept.Count == 0 ? [runId] : Order(runId, kept);
+            }
             after = page[^1];
         }
-        return kept.Count == 0 ? [runId] : Order(runId, kept);
     }
 
     /// <summary>True when the run index finds a segment of run <paramref name="runId"/>, also when the purge deleted its first.</summary>
@@ -90,32 +95,72 @@ internal static class RunSegments
                 kept.Add(read);
             }
         }
-        return kept is [var first, ..]
-            ? new RunGraph(first.Seed, first.RootId, kept, kept.SelectMany(read => read.Slots).ToDictionary(slot => slot.Job.JobId))
-            : null;
+        return Graph(kept);
     }
 
     public static async ValueTask<SegmentSlots?> ReadSegmentAsync(IJobStore store, Guid segment, CancellationToken cancellationToken)
     {
-        var blobs = store as IStateBlobStore ?? throw AgentCatalog.MissingCapability(store);
         if (await store.GetWorkflowAsync(segment, cancellationToken).ConfigureAwait(false) is not { } graph
             || AgentRuns.Root(graph) is not var (root, seed))
         {
             return null;
         }
-        var members = graph.Members.Where(m => m.WireName == AgentSlot.WireName).OrderBy(m => m.Sequence).ToList();
-        var outputs = await AgentSlotRunner.ReadOutputsAsync(store, members, cancellationToken).ConfigureAwait(false);
-        var slots = new List<RunSlot>(members.Count);
-        foreach (var member in members)
+        var outputs = await AgentSlotRunner.ReadOutputsAsync(store, graph.Members.Where(m => m.WireName == AgentSlot.WireName), cancellationToken)
+            .ConfigureAwait(false);
+        var slots = await SlotsAsync(store, segment, seed, graph.Members, member => outputs.GetValueOrDefault(member.JobId), null, cancellationToken)
+            .ConfigureAwait(false);
+        return new SegmentSlots(segment, root.JobId, seed, slots);
+    }
+
+    public static async ValueTask<RunGraph?> FromMembersAsync(
+        IJobStore store, Guid runId, IReadOnlyList<RunMember> members, SettledSlots settled, CancellationToken cancellationToken)
+    {
+        var bySegment = members.Where(member => member.Job.WorkflowId is not null).GroupBy(member => member.Job.WorkflowId!.Value)
+            .ToDictionary(group => group.Key, group => group.ToList());
+        var kept = new List<SegmentSlots>(bySegment.Count);
+        foreach (var segment in Order(runId, bySegment.Keys))
         {
+            var ofSegment = bySegment[segment];
+            var jobs = ofSegment.Select(member => member.Job).ToList();
+            if (AgentRuns.Root(jobs, ofSegment.Where(member => member.HasParent).Select(member => member.Job.JobId).ToHashSet()) is not var (root, seed))
+            {
+                continue;
+            }
+            var outputs = ofSegment.ToDictionary(member => member.Job.JobId, member => member.Output);
+            var slots = await SlotsAsync(store, segment, seed, jobs, member => AgentSlotRunner.OutputOf(outputs[member.JobId]), settled, cancellationToken)
+                .ConfigureAwait(false);
+            kept.Add(new SegmentSlots(segment, root.JobId, seed, slots));
+        }
+        return Graph(kept);
+    }
+
+    private static RunGraph? Graph(List<SegmentSlots> kept)
+        => kept is [var first, ..]
+            ? new RunGraph(first.Seed, first.RootId, kept, kept.SelectMany(read => read.Slots).ToDictionary(slot => slot.Job.JobId))
+            : null;
+
+    private static async ValueTask<IReadOnlyList<RunSlot>> SlotsAsync(
+        IJobStore store, Guid segment, AgentSeed seed, IReadOnlyList<JobRecord> members, Func<JobRecord, SlotOutput?> outputOf,
+        SettledSlots? settled, CancellationToken cancellationToken)
+    {
+        var blobs = store as IStateBlobStore ?? throw AgentCatalog.MissingCapability(store);
+        var slots = new List<RunSlot>(members.Count);
+        foreach (var member in members.Where(m => m.WireName == AgentSlot.WireName).OrderBy(m => m.Sequence))
+        {
+            if (settled?.Find(seed.RunId, member) is { } known)
+            {
+                slots.Add(known);
+                continue;
+            }
             var payload = JsonSerializer.Deserialize(member.Payload.Span, AgentJson.Default.AgentSlot)!;
-            var output = outputs.GetValueOrDefault(member.JobId);
             var continued = payload.Continues is { } address
                 ? await AgentSlotRunner.ReadOutputAtAsync(blobs, seed, segment, address, cancellationToken).ConfigureAwait(false)
                 : null;
-            slots.Add(new RunSlot(member, payload, output, continued));
+            var slot = new RunSlot(member, payload, outputOf(member), continued);
+            settled?.Keep(seed.RunId, slot);
+            slots.Add(slot);
         }
-        return new SegmentSlots(segment, root.JobId, seed, slots);
+        return slots;
     }
 }
 
@@ -128,3 +173,45 @@ internal sealed record RunGraph(AgentSeed Seed, Guid RootId, IReadOnlyList<Segme
 }
 
 internal sealed record SegmentSlots(Guid Segment, Guid RootId, AgentSeed Seed, IReadOnlyList<RunSlot> Slots);
+
+internal sealed class SettledSlots
+{
+    public const int Capacity = 100_000;
+
+    private readonly Dictionary<Guid, Dictionary<Guid, (AgentSlot Payload, SlotOutput? Output, SlotOutput? Continued)>> _byRun = [];
+    private int _count;
+
+    public RunSlot? Find(Guid runId, JobRecord member)
+        => _byRun.GetValueOrDefault(runId)?.TryGetValue(member.JobId, out var kept) == true
+            ? new RunSlot(member, kept.Payload, kept.Output, kept.Continued)
+            : null;
+
+    public void Keep(Guid runId, RunSlot slot)
+    {
+        if (slot.Job.State != JobState.Succeeded)
+        {
+            return;
+        }
+        if (_count == Capacity)
+        {
+            _byRun.Clear();
+            _count = 0;
+        }
+        if (!_byRun.TryGetValue(runId, out var slots))
+        {
+            _byRun[runId] = slots = [];
+        }
+        if (slots.TryAdd(slot.Job.JobId, (slot.Payload, slot.Output, slot.Continued)))
+        {
+            _count++;
+        }
+    }
+
+    public void Forget(Guid runId)
+    {
+        if (_byRun.Remove(runId, out var slots))
+        {
+            _count -= slots.Count;
+        }
+    }
+}

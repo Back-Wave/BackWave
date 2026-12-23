@@ -170,12 +170,11 @@ internal static class ChildReports
             }
             report = report with { State = copy };
         }
-        return await DeliverAsync(store, parent, child, report, clock, cancellationToken).ConfigureAwait(false);
+        return await DeliverAsync(store, catalog.Marks, parent, child, report, clock, cancellationToken).ConfigureAwait(false);
     }
 
-    /// <summary>Posts <paramref name="report"/> of child run <paramref name="child"/> to the segment run <paramref name="parent"/> goes on in.</summary>
     public static async ValueTask<ChildReportResult> DeliverAsync(
-        IJobStore store, Guid parent, Guid child, ChildReport report, TimeProvider clock, CancellationToken cancellationToken)
+        IJobStore store, AgentRunMarks marks, Guid parent, Guid child, ChildReport report, TimeProvider clock, CancellationToken cancellationToken)
     {
         var segment = await RunSegments.CurrentAsync(store, parent, cancellationToken).ConfigureAwait(false);
         var now = clock.GetUtcNow();
@@ -190,6 +189,7 @@ internal static class ChildReports
                 Payload = JsonSerializer.SerializeToUtf8Bytes(report, AgentJson.Default.ChildReport),
             },
             now, cancellationToken: cancellationToken).ConfigureAwait(false);
+        marks.MarkIfRoom(parent);
         return posted switch
         {
             SignalPostResult.InboxFull => ChildReportResult.InboxFull,
@@ -268,7 +268,7 @@ internal sealed record AgentChildWatch(Guid Child, Guid Parent, int Check, bool 
         var result = await ChildReports.PostAsync(store, catalog, Child, clock, cancellationToken).ConfigureAwait(false);
         if (result == ChildReportResult.Gone)
         {
-            result = await ChildReports.DeliverAsync(store, Parent, Child, ChildReports.Purged, clock, cancellationToken).ConfigureAwait(false);
+            result = await ChildReports.DeliverAsync(store, catalog.Marks, Parent, Child, ChildReports.Purged, clock, cancellationToken).ConfigureAwait(false);
         }
         if (result == ChildReportResult.Delivered || Probe
             || await store.GetWorkflowAsync(await RunSegments.CurrentAsync(store, Parent, cancellationToken).ConfigureAwait(false), cancellationToken)

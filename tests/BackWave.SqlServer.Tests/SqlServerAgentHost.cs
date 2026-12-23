@@ -105,11 +105,21 @@ internal sealed class SqlServerAgentHost : TimeProvider
 
     public async Task RunOneAsync()
     {
-        var (job, output) = await RunOneWithoutOutcomeAsync();
-        await _store.ReportOutcomeAsync(job.JobId, "sqlserver-agents-step", job.Attempt, new JobOutcome.Success(), Now, output: output);
+        var (job, context) = await RunAttemptAsync();
+        if (await _store.ReportOutcomeAsync(job.JobId, "sqlserver-agents-step", job.Attempt, new JobOutcome.Success(), Now, output: context.BufferedOutput)
+            is not OutcomeResult.StaleLease)
+        {
+            context.OnOutcomeApplied?.Invoke();
+        }
     }
 
     public async Task<(JobRecord Job, ReadOnlyMemory<byte>? Output)> RunOneWithoutOutcomeAsync()
+    {
+        var (job, context) = await RunAttemptAsync();
+        return (job, context.BufferedOutput);
+    }
+
+    private async Task<(JobRecord Job, JobContext Context)> RunAttemptAsync()
     {
         var job = Assert.Single(await _store.ClaimAsync(
             new ClaimRequest("sqlserver-agents-step", [.. _registry.Registrations.Select(r => r.Queue).Distinct()], 1, Lease, Now)));
@@ -130,7 +140,7 @@ internal sealed class SqlServerAgentHost : TimeProvider
         {
             await registration.Execute(scope.ServiceProvider, registration.Deserialize(job.Payload), context, CancellationToken.None);
         }
-        return (job, context.BufferedOutput);
+        return (job, context);
     }
 
     private async Task RunDueAsync()

@@ -1,6 +1,7 @@
 using BackWave.Agents.Simulation.Invariants;
 using BackWave.Agents.Simulation.Plan;
 using BackWave.Pro.Agents;
+using BackWave.Storage;
 
 namespace BackWave.Agents.Simulation.Harness;
 
@@ -27,6 +28,8 @@ internal enum InvariantId
 
     /// <summary>A run that went quiet reads a node execution count other than the executions its history lists.</summary>
     NodeCountMatchesHistory,
+
+    SummaryAgreesWithRun,
 
     /// <summary>After a step, a handler was neither done nor parked on a call or gate the harness owns.</summary>
     HandlerNotParked,
@@ -66,6 +69,13 @@ internal sealed record SimResult(
     public Snapshot? Final { get; init; }
 
     public SimRecord Record { get; init; } = new();
+
+    public IReadOnlyDictionary<Guid, RunSummaryValues> SummariesAtQuiescence { get; init; } = new Dictionary<Guid, RunSummaryValues>();
+
+    /// <summary>When each run began its wait at quiescence, as its live projection reads it, or null when it did not wait.</summary>
+    public IReadOnlyDictionary<Guid, DateTimeOffset?> WaitingSinceAtQuiescence { get; init; } = new Dictionary<Guid, DateTimeOffset?>();
+
+    public IReadOnlyDictionary<Guid, RunSummaryValues> Summaries { get; init; } = new Dictionary<Guid, RunSummaryValues>();
 
     public override string ToString()
         => $"{Violation?.ToString() ?? "green"} after {Steps} steps, {Realized.FaultMap.Count} faults, hash {Hash[..12]}"

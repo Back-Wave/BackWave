@@ -22,9 +22,10 @@ public interface IRunIndexStore
 {
     /// <summary>
     /// Creates <paramref name="workflow"/>, stores <paramref name="state"/> under
-    /// <paramref name="stateAddress"/> in it, writes its <paramref name="attributes"/> as index rows, and
-    /// creates its <paramref name="budgets"/>, all in one transaction. When the workflow is rejected, nothing is
-    /// written: no workflow, no blob, no index row, and no budget.
+    /// <paramref name="stateAddress"/> in it, writes its <paramref name="attributes"/> as index rows,
+    /// creates its <paramref name="budgets"/>, and writes its <paramref name="summary"/> row, all in one
+    /// transaction. When the workflow is rejected, nothing is written: no workflow, no blob, no index row, no
+    /// budget, and no summary row.
     /// </summary>
     /// <param name="workflow">The new workflow with its root members. Must not be an append.</param>
     /// <param name="now">The enqueue instant of the workflow's members.</param>
@@ -37,6 +38,14 @@ public interface IRunIndexStore
     /// Optional. The run's own budgets, each naming <paramref name="workflow"/> and created with consumed 0, so a
     /// run with a budget has its row from its start (see <see cref="IBudgetStore"/>). A store that does not
     /// implement <see cref="IBudgetStore"/> rejects a collection that is not empty.
+    /// </param>
+    /// <param name="summary">
+    /// Optional. The run's summary row (see <see cref="IAgentRunSummaryStore"/>), written dirty, so a refresher reads
+    /// the run and the run lists from its start. Its <see cref="RunSummaryValues.RunId"/> and
+    /// <see cref="RunSummaryValues.Segment"/> are the id of <paramref name="workflow"/>. A row the run id already has,
+    /// which a retention sweep of a store version that kept no summaries can leave behind, is replaced: the start
+    /// writes its values and versions as for a new row. A store that does not implement
+    /// <see cref="IAgentRunSummaryStore"/> rejects a summary that is not null.
     /// </param>
     /// <param name="transaction">
     /// Optional. When supplied, everything commits or rolls back with the caller's transaction, and the
@@ -53,27 +62,29 @@ public interface IRunIndexStore
     /// <exception cref="ArgumentException">
     /// <paramref name="workflow"/> is an append, <paramref name="stateAddress"/> is not 32 bytes,
     /// <paramref name="attributes"/> holds a null, a budget's terms are not valid (see <see cref="NewBudget"/>),
-    /// a budget names another workflow, two budgets have one key, or <paramref name="transaction"/> is not a
+    /// a budget names another workflow, two budgets have one key, <paramref name="summary"/> names another run or
+    /// segment or is not valid (see <see cref="RunSummaryValues.Validate"/>), or <paramref name="transaction"/> is not a
     /// transaction of this store. Nothing is written.
     /// </exception>
     /// <exception cref="NotSupportedException">
-    /// A <paramref name="transaction"/> was supplied to a store that does not support transactional writes, or
-    /// <paramref name="budgets"/> is not empty and the store does not keep budgets.
+    /// A <paramref name="transaction"/> was supplied to a store that does not support transactional writes,
+    /// <paramref name="budgets"/> is not empty and the store does not keep budgets, or <paramref name="summary"/> is
+    /// not null and the store does not keep run summaries.
     /// </exception>
     /// <exception cref="StateBlobTooLargeException">
     /// <paramref name="state"/> is larger than <see cref="StoreBounds.MaxStateBlobBytes"/>. Nothing is written.
     /// </exception>
     ValueTask<WorkflowEnqueueResult> StartRunAsync(
         WorkflowDefinition workflow, DateTimeOffset now, ReadOnlyMemory<byte> stateAddress, ReadOnlyMemory<byte> state,
-        IReadOnlyCollection<RunAttribute> attributes, IReadOnlyCollection<NewBudget>? budgets = null, DbTransaction? transaction = null,
-        CancellationToken cancellationToken = default);
+        IReadOnlyCollection<RunAttribute> attributes, IReadOnlyCollection<NewBudget>? budgets = null, RunSummaryValues? summary = null,
+        DbTransaction? transaction = null, CancellationToken cancellationToken = default);
 
     /// <summary>
     /// Reads one page of the workflows indexed under <paramref name="key"/> = <paramref name="value"/>, in a
     /// total order on the workflow id that the store defines and keeps the same across pages. It is the
-    /// store's native sort order of the id, which need not be <see cref="Guid.CompareTo(Guid)"/>. Paging
-    /// from null to an empty page returns every indexed workflow once. Keys and values match ordinally and
-    /// case-sensitively.
+    /// store's native sort order of the id, which need not be <see cref="Guid.CompareTo(Guid)"/>. A page
+    /// shorter than <paramref name="limit"/>, after the clamp, is the last, so paging from null to a short or
+    /// empty page returns every indexed workflow once. Keys and values match ordinally and case-sensitively.
     /// </summary>
     /// <param name="key">The attribute key.</param>
     /// <param name="value">The attribute value.</param>
@@ -86,7 +97,10 @@ public interface IRunIndexStore
     /// is clamped down to it.
     /// </param>
     /// <param name="cancellationToken">Cancels the request.</param>
-    /// <returns>Up to <paramref name="limit"/> workflow ids after <paramref name="after"/>; empty past the last.</returns>
+    /// <returns>
+    /// Up to <paramref name="limit"/> workflow ids after <paramref name="after"/>, fewer only when no more follow;
+    /// empty past the last.
+    /// </returns>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="limit"/> is less than 1.</exception>
     ValueTask<IReadOnlyList<Guid>> FindRunsAsync(
         string key, string value, Guid? after, int limit, CancellationToken cancellationToken = default);

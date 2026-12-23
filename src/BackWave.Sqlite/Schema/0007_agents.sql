@@ -255,4 +255,51 @@ CREATE TABLE IF NOT EXISTS backwave_agent_budget_reservation_lines (
 CREATE INDEX IF NOT EXISTS ix_backwave_agent_budget_reservation_lines_live
     ON backwave_agent_budget_reservation_lines (budget_key, reservation_state);
 
+CREATE TABLE IF NOT EXISTS backwave_agent_runs (
+    run_id          TEXT PRIMARY KEY,
+    segment_id      TEXT NOT NULL,
+    agent           TEXT NOT NULL,
+    version         INTEGER NOT NULL,
+    principal       TEXT NULL,
+    subject         TEXT NULL,
+    parent_run_id   TEXT NULL,
+    status          INTEGER NOT NULL,
+    wait_reason     INTEGER NULL,
+    waiting_since   INTEGER NULL,
+    attention       INTEGER NOT NULL,
+    failure_reason  TEXT NULL,
+    node_executions INTEGER NOT NULL,
+    started_at      INTEGER NOT NULL,
+    ended_at        INTEGER NULL,
+    dirty_version   INTEGER NOT NULL,
+    clean_version   INTEGER NOT NULL,
+    refreshed_at    INTEGER NOT NULL,
+    stale_from      INTEGER NULL
+);
+
+CREATE INDEX IF NOT EXISTS ix_backwave_agent_runs_started
+    ON backwave_agent_runs (started_at DESC, run_id DESC);
+
+CREATE INDEX IF NOT EXISTS ix_backwave_agent_runs_status
+    ON backwave_agent_runs (status, started_at DESC, run_id DESC);
+
+CREATE INDEX IF NOT EXISTS ix_backwave_agent_runs_agent
+    ON backwave_agent_runs (agent, started_at DESC, run_id DESC);
+
+CREATE INDEX IF NOT EXISTS ix_backwave_agent_runs_wait
+    ON backwave_agent_runs (wait_reason, started_at DESC, run_id DESC) WHERE wait_reason IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS ix_backwave_agent_runs_attention
+    ON backwave_agent_runs (started_at DESC, run_id DESC) WHERE attention = 1;
+
+CREATE INDEX IF NOT EXISTS ix_backwave_agent_runs_parent
+    ON backwave_agent_runs (parent_run_id, started_at DESC, run_id DESC) WHERE parent_run_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS ix_backwave_agent_runs_dirty
+    ON backwave_agent_runs (refreshed_at, run_id) WHERE dirty_version > clean_version;
+
+CREATE INDEX IF NOT EXISTS ix_backwave_agent_runs_live
+    ON backwave_agent_runs (stale_from, run_id)
+    WHERE ended_at IS NULL AND dirty_version = clean_version AND stale_from IS NOT NULL;
+
 UPDATE backwave_schema_version SET version = 7 WHERE version < 7;

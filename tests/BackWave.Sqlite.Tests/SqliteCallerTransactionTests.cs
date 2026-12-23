@@ -88,7 +88,7 @@ public sealed class SqliteCallerTransactionTests
         var budget = Counting with { WorkflowId = runId };
         return Task.FromResult<Op>(new(
             FailLastStatement: FailBefore("INSERT", "backwave_agent_budgets"),
-            Run: transaction => store.StartRunAsync(start, T0, Address(), "state"u8.ToArray(), [new("tenant", "acme")], [budget], transaction).AsTask()));
+            Run: transaction => store.StartRunAsync(start, T0, Address(), "state"u8.ToArray(), [new("tenant", "acme")], [budget], transaction: transaction).AsTask()));
     }
 
     private static async Task<Op> PostSignalAsync(SqliteJobStore store)

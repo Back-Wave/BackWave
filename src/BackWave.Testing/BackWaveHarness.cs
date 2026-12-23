@@ -61,6 +61,7 @@ public sealed class BackWaveHarness
     private readonly DeterministicPump _pump;
     private readonly DateTimeOffset _startTime;
     private readonly TimeSpan _heartbeatInterval;
+    private readonly IReadOnlyList<Func<CancellationToken, ValueTask>> _passes;
 
     /// <summary>
     /// Creates a harness over a fresh in-memory store and a virtual clock that starts at
@@ -106,6 +107,8 @@ public sealed class BackWaveHarness
         // execute edge measures virtual elapsed rather than wall-clock. Without this the pump falls back
         // to TimeProvider.System and records nondeterministic wall-clock noise under the harness.
         _pump = new DeterministicPump(driver, Store, registry, services, clock);
+        var passes = services.GetService(typeof(IEnumerable<HarnessPass>)) as IEnumerable<HarnessPass> ?? [];
+        _passes = [.. passes.Select(pass => pass.Bind(Store, clock))];
     }
 
     /// <summary>
@@ -234,15 +237,30 @@ public sealed class BackWaveHarness
     /// <summary>
     /// Runs everything that is due at the current instant without moving the clock — an "advance by
     /// zero". Useful to drain jobs you just enqueued due-now before asserting.
+    /// <para>
+    /// When the service provider the harness was built with came from a collection that called <c>UseAgents</c>, it
+    /// then makes one pass of the agent run summary refresher at the current instant, as a host does every 2
+    /// seconds, so <c>AgentMonitor.ListRunsAsync</c> and <c>AgentMonitor.CountRunsAsync</c> show the changes to the
+    /// runs. A pass reads a changed run again only when more than 3 seconds of virtual time have passed since it last
+    /// read that run, and a run's start counts as a read. So a run that ends at the instant it started, or less than 3
+    /// seconds after its previous read, lists as it was until a later call: advance 4 seconds or more before you
+    /// assert the list.
+    /// </para>
     /// </summary>
     /// <returns>A task that completes once all work due at the current instant has been processed.</returns>
-    public Task RunDueAsync() => _pump.PumpAsync(Now);
+    public async Task RunDueAsync()
+    {
+        await _pump.PumpAsync(Now).ConfigureAwait(false);
+        await RunPassesAsync().ConfigureAwait(false);
+    }
 
     /// <summary>
     /// Advances virtual time by <paramref name="duration"/>, stopping at every instant in between
     /// where anything becomes due (a recurring tick, a retry backoff, a lease expiry, a released
     /// dependency, a lease heartbeat while a handler still runs) and fully processing it before
     /// moving on. Time-based effects (such as retention purges) at the final instant are applied too.
+    /// At the final instant it then makes the one pass of the agent run summary refresher that
+    /// <see cref="RunDueAsync"/> describes, when the services registered BackWave Agents.
     /// </summary>
     /// <param name="duration">How far to advance. Must be zero or positive — virtual time only moves forward.</param>
     /// <returns>A task that completes once the clock has reached the target instant and all intervening work has run.</returns>
@@ -264,6 +282,15 @@ public sealed class BackWaveHarness
         }
         Now = target;
         await _pump.PumpAsync(Now).ConfigureAwait(false); // time-based effects (e.g. retention) at the target instant
+        await RunPassesAsync().ConfigureAwait(false);
+    }
+
+    private async Task RunPassesAsync()
+    {
+        foreach (var pass in _passes)
+        {
+            await pass(CancellationToken.None).ConfigureAwait(false);
+        }
     }
 
     // Heartbeat ticks, every third of the lease as in a Worker Group, count only while a handler runs,

@@ -324,7 +324,7 @@ public sealed class AgentOperator
         if (await _store.GetJobAsync(rerunId, cancellationToken).ConfigureAwait(false) is not null)
         {
             var again = await RecordRequestAsync(seed, workflowId, executionId, rerunId, actor, reason, cancellationToken).ConfigureAwait(false);
-            return await CancelAsync(again, executionId, rerunId, cancellationToken).ConfigureAwait(false);
+            return await CancelAsync(again, seed.RunId, executionId, rerunId, cancellationToken).ConfigureAwait(false);
         }
 
         var slot = JsonSerializer.Deserialize(target.Payload.Span, AgentJson.Default.AgentSlot)!;
@@ -363,7 +363,7 @@ public sealed class AgentOperator
                 return appended switch
                 {
                     WorkflowEnqueueResult.Ok or WorkflowEnqueueResult.DuplicateMember
-                        => await CancelAsync(request, executionId, rerunId, cancellationToken).ConfigureAwait(false),
+                        => await CancelAsync(request, seed.RunId, executionId, rerunId, cancellationToken).ConfigureAwait(false),
                     WorkflowEnqueueResult.WorkflowCancelled => await RefusedAsync(
                         request, new AgentRerunResult(executionId, AgentRerunOutcome.Cancelled, Reason: $"Run {seed.RunId} was cancelled."),
                         cancellationToken).ConfigureAwait(false),
@@ -390,10 +390,12 @@ public sealed class AgentOperator
     }
 
     /// <summary>Cancels the execution, then completes the pending request with what the cancel did. Both are idempotent.</summary>
-    private async ValueTask<AgentRerunResult> CancelAsync(GovernanceRecord request, Guid executionId, Guid rerunId, CancellationToken cancellationToken)
+    private async ValueTask<AgentRerunResult> CancelAsync(
+        GovernanceRecord request, Guid runId, Guid executionId, Guid rerunId, CancellationToken cancellationToken)
     {
         var now = _clock.GetUtcNow();
         var cancel = await _store.CancelJobAsync(executionId, RerunRules.CancelActor, now, cancellationToken).ConfigureAwait(false);
+        _catalog.Marks.MarkIfRoom(runId);
         await _audit.AppendGovernanceRecordsAsync([AgentGovernance.RerunRequestOutcome(request, cancel.ToString())], now, cancellationToken: cancellationToken)
             .ConfigureAwait(false);
         return new AgentRerunResult(executionId, AgentRerunOutcome.Requested, rerunId);
@@ -861,8 +863,10 @@ public sealed class AgentControlGates
     public Func<AgentOperatorRequest, CancellationToken, ValueTask<bool>>? AuthorizeView { get; set; }
 
     /// <summary>
-    /// Decides whether <see cref="AgentMonitor"/> may read an agent's definition, the budgets a run draws on, or
-    /// the slots of a run with what each one decided. It never opens the states a slot received and committed;
+    /// Decides whether <see cref="AgentMonitor"/> may list and count runs, or read an agent's definition, the budgets
+    /// a run draws on, or the slots of a run with what each one decided. A list or a count asks with the filter it
+    /// was given, so a gate that serves one tenant can allow only a filter that names that tenant's attribute. It
+    /// never opens the states a slot received and committed;
     /// <see cref="AuthorizeViewRunState"/> decides those. A run's budgets include those of the runs above it and the
     /// budgets the host sets for the agent, an attribute, or every run, which count the spend of other runs too, so a
     /// gate that allows one tenant's runs also shows that tenant those totals.
@@ -894,8 +898,8 @@ public sealed class AgentControlGates
         AgentOperatorRequest.RemoveExporter => (AuthorizeRemoveExporter, nameof(AuthorizeRemoveExporter)),
         AgentOperatorRequest.Lift or AgentOperatorRequest.List or AgentOperatorRequest.Explain or AgentOperatorRequest.DrainStatus
             or AgentOperatorRequest.ListExporters => (AuthorizeView, nameof(AuthorizeView)),
-        AgentOperatorRequest.ViewDefinition or AgentOperatorRequest.ViewBudgets or AgentOperatorRequest.ViewSlots
-            => (AuthorizeViewRuns, nameof(AuthorizeViewRuns)),
+        AgentOperatorRequest.ListRuns or AgentOperatorRequest.ViewDefinition or AgentOperatorRequest.ViewBudgets
+            or AgentOperatorRequest.ViewSlots => (AuthorizeViewRuns, nameof(AuthorizeViewRuns)),
         AgentOperatorRequest.ViewSlotStates => (AuthorizeViewRunState, nameof(AuthorizeViewRunState)),
         _ => throw new UnreachableException($"No gate decides a {request.GetType().Name} request."),
     };
@@ -966,6 +970,13 @@ public abstract record AgentOperatorRequest
 
     /// <summary>A removal of governance audit exporter <paramref name="ExporterId"/> by <paramref name="Actor"/>.</summary>
     public sealed record RemoveExporter(string ExporterId, string Actor) : AgentOperatorRequest;
+
+    /// <summary>
+    /// A list or a count of the runs that match <paramref name="Filter"/>, through <see cref="AgentMonitor.ListRunsAsync"/>
+    /// or <see cref="AgentMonitor.CountRunsAsync"/>.
+    /// </summary>
+    /// <param name="Filter">The filter the read was given.</param>
+    public sealed record ListRuns(AgentRunFilter Filter) : AgentOperatorRequest;
 
     /// <summary>A read of the definition of agent <paramref name="Agent"/> through <see cref="AgentMonitor.GetDefinitionAsync"/>.</summary>
     /// <param name="Agent">The agent's name.</param>

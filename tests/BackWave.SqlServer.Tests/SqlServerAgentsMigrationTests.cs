@@ -12,7 +12,7 @@ public sealed class SqlServerAgentsMigrationTests : IAsyncLifetime
         "agent_audit", "agent_audit_approvals", "agent_audit_exporters", "agent_audit_holds", "agent_audit_horizon",
         "agent_audit_run_attributes", "agent_budget_reservation_lines", "agent_budget_reservations", "agent_budgets",
         "agent_control_epoch", "agent_controls", "agent_holds", "agent_inboxes", "agent_run_attributes",
-        "agent_run_continuations", "agent_signals", "agent_taken_keys", "agent_timeouts", "state_blobs",
+        "agent_run_continuations", "agent_runs", "agent_signals", "agent_taken_keys", "agent_timeouts", "state_blobs",
     ];
 
     [Fact]

@@ -69,6 +69,7 @@ internal interface IUpgradeStore : IAsyncDisposable
         FixtureFeature.Observers => 5,
         FixtureFeature.Tags => 6,
         FixtureFeature.Workflows => 7,
+        FixtureFeature.AgentRun => 7,
         FixtureFeature.ObserverDeliveries or FixtureFeature.PumpStatus => int.MaxValue,
         _ => throw new ArgumentOutOfRangeException(nameof(feature)),
     };
@@ -363,7 +364,12 @@ internal sealed class SqlServerUpgradeStore : IUpgradeStore
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    public int FirstVersionWith(FixtureFeature feature) => feature == FixtureFeature.PumpStatus ? 5 : 1;
+    public int FirstVersionWith(FixtureFeature feature) => feature switch
+    {
+        FixtureFeature.PumpStatus => 5,
+        FixtureFeature.AgentRun => int.MaxValue,
+        _ => 1,
+    };
 
     public bool CountsTableRows => true;
 
@@ -509,7 +515,7 @@ internal sealed class SqliteUpgradeStore : IUpgradeStore
     }
 
     public int FirstVersionWith(FixtureFeature feature)
-        => feature is FixtureFeature.ObserverDeliveries or FixtureFeature.PumpStatus ? int.MaxValue : 1;
+        => feature is FixtureFeature.ObserverDeliveries or FixtureFeature.PumpStatus or FixtureFeature.AgentRun ? int.MaxValue : 1;
 
     public string Quote(string identifier) => $"\"{identifier}\"";
 
@@ -723,7 +729,7 @@ internal sealed partial class OracleUpgradeStore : IUpgradeStore
     private static string ToSchema(string sql) => sql.Replace("backwave.", Schema + ".", StringComparison.Ordinal);
 
     public int FirstVersionWith(FixtureFeature feature)
-        => feature is FixtureFeature.ObserverDeliveries or FixtureFeature.PumpStatus ? int.MaxValue : 1;
+        => feature is FixtureFeature.ObserverDeliveries or FixtureFeature.PumpStatus or FixtureFeature.AgentRun ? int.MaxValue : 1;
 
     // Oracle reads KEY, VALUE, and CURSOR as plain column names; quoting one would make it case-sensitive.
     public string Quote(string identifier) => identifier;

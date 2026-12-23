@@ -286,6 +286,8 @@ public sealed class SignalInboxConformanceGateTests
     {
         public InMemoryTransaction Inner => inner;
 
+        public List<Func<Task>> BeforeCommit { get; } = [];
+
         public List<Func<Task>> AfterCommit { get; } = [];
 
         public override IsolationLevel IsolationLevel => inner.IsolationLevel;
@@ -294,6 +296,10 @@ public sealed class SignalInboxConformanceGateTests
 
         public override void Commit()
         {
+            foreach (var action in BeforeCommit)
+            {
+                action().GetAwaiter().GetResult();
+            }
             inner.Commit();
             foreach (var action in AfterCommit)
             {
@@ -335,6 +341,7 @@ public sealed class SignalInboxConformanceGateTests
         private bool _purged;
         private readonly TaskCompletionSource _twoRacersRead = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private int _racersThatRead;
+        private readonly TaskCompletionSource _racerDecided = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public InMemoryJobStore Memory => memory;
 
@@ -417,6 +424,7 @@ public sealed class SignalInboxConformanceGateTests
                     return woke;
                 case Fault.WakesOnlyTheHoldsItSawAtTheCall when transaction is PlantedTransaction planted:
                     var seen = (await memory.ListHoldsAsync(signal.WorkflowId, cancellationToken)).Select(h => h.DecidingSlotId).ToHashSet();
+                    planted.BeforeCommit.Add(() => _racerDecided.Task.WaitAsync(TimeSpan.FromSeconds(30), cancellationToken));
                     planted.AfterCommit.Add(async () =>
                     {
                         var unseen = (await DueTimesAsync(signal.WorkflowId, cancellationToken)).Where(d => !seen.Contains(d.Slot)).ToList();
@@ -458,6 +466,10 @@ public sealed class SignalInboxConformanceGateTests
             }
 
             var decided = await memory.DecideAsync(request, now, cancellationToken);
+            if (fault == Fault.WakesOnlyTheHoldsItSawAtTheCall)
+            {
+                _racerDecided.TrySetResult();
+            }
             if (decided is WaitDecision.TimedOut)
             {
                 lock (_shadowSignals)

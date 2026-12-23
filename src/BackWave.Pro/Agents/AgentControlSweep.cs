@@ -86,7 +86,7 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
         var row = await ((IAgentControlStore)store).GetControlAsync(ControlId, cancellationToken).ConfigureAwait(false);
         if (Resume)
         {
-            await ResumeAsync(@operator, row?.LiftedBy ?? WireName, cancellationToken).ConfigureAwait(false);
+            await ResumeAsync(@operator, catalog, row?.LiftedBy ?? WireName, cancellationToken).ConfigureAwait(false);
             return;
         }
         if (row is not { } control || control is { LiftedAt: not null, Verb: not ControlVerb.Cancel })
@@ -131,6 +131,7 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
                         ended |= await CancelWithDescendantsAsync(@operator, catalog, logger, child, control.Actor, cancellationToken).ConfigureAwait(false);
                     }
                 }
+                catalog.Marks.MarkIfRoom(run);
             }
         }
         else
@@ -144,8 +145,16 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
                 {
                     if (control.Verb == ControlVerb.Drain)
                     {
-                        if (await store.GetWorkflowAsync(segment, cancellationToken).ConfigureAwait(false) is { } graph
-                            && !await WakeAsync(@operator, graph.Members, control.Actor, cancellationToken).ConfigureAwait(false))
+                        if (await store.GetWorkflowAsync(segment, cancellationToken).ConfigureAwait(false) is not { } graph)
+                        {
+                            continue;
+                        }
+                        var draining = await WakeAsync(@operator, graph.Members, control.Actor, cancellationToken).ConfigureAwait(false);
+                        if (AgentRuns.Root(graph) is (_, { } seed))
+                        {
+                            catalog.Marks.MarkIfRoom(seed.RunId);
+                        }
+                        if (!draining)
                         {
                             return;
                         }
@@ -184,11 +193,16 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
     {
         var segments = await RunSegments.OfAsync(@operator.Store, run, cancellationToken).ConfigureAwait(false);
         var ended = await CancelWhileActiveAsync(@operator, segments, actor, cancellationToken).ConfigureAwait(false);
+        catalog.Marks.MarkIfRoom(run);
         Guid? after = null;
         while (await ((IRunIndexStore)@operator.Store).FindRunsAsync(ReservedKeys.Ancestor, run.ToString("D"), after, PageSize, cancellationToken)
                    .ConfigureAwait(false) is { Count: > 0 } page)
         {
             ended |= await CancelWhileActiveAsync(@operator, page, actor, cancellationToken).ConfigureAwait(false);
+            foreach (var segment in page)
+            {
+                catalog.Marks.MarkIfRoom(await RunSegments.RunOfAsync(@operator.Store, segment, cancellationToken).ConfigureAwait(false) ?? segment);
+            }
             after = page[^1];
         }
         try
@@ -233,7 +247,7 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
     }
 
     /// <summary>Moves to now the held slot of every run that the control holds.</summary>
-    private async ValueTask ResumeAsync(BackWaveOperator @operator, string actor, CancellationToken cancellationToken)
+    private async ValueTask ResumeAsync(BackWaveOperator @operator, AgentCatalog catalog, string actor, CancellationToken cancellationToken)
     {
         var inbox = (ISignalInboxStore)@operator.Store;
         Guid? after = null;
@@ -244,6 +258,7 @@ internal sealed record AgentControlSweep(Guid ControlId, int Pass, bool Resume =
             {
                 var now = @operator.Clock.GetUtcNow();
                 await @operator.Store.RescheduleAsync(hold.SuccessorJobId, now, actor, now, cancellationToken: cancellationToken).ConfigureAwait(false);
+                catalog.Marks.MarkIfRoom(await RunSegments.RunOfAsync(@operator.Store, hold.WorkflowId, cancellationToken).ConfigureAwait(false) ?? hold.WorkflowId);
             }
             after = page[^1].DecidingSlotId;
         }

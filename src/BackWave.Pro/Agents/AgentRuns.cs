@@ -88,6 +88,9 @@ internal sealed record ApprovalWait(string ActionHash, DateTimeOffset Deadline, 
 /// <summary>The decisions of an agent run, as pure functions of committed data.</summary>
 internal static class AgentRuns
 {
+    /// <summary>The due time of a slot that waits with no deadline: it runs only when a signal, a decision, or a release moves it.</summary>
+    public static readonly DateTimeOffset NeverDue = DateTimeOffset.MaxValue;
+
     /// <summary>
     /// What slot <paramref name="slotId"/> does, from its payload, the seed, and its parent's committed output.
     /// A slot that output does not carry the run on to does nothing. A rerun slot does what the execution it
@@ -489,12 +492,12 @@ internal static class AgentRuns
 
     /// <summary>The root slot of <paramref name="graph"/> and the seed of its run, or null when the workflow is not an agent run.</summary>
     public static (JobRecord Root, AgentSeed Seed)? Root(WorkflowGraph graph)
-    {
-        var gated = graph.Edges.Select(e => e.Child).ToHashSet();
-        return graph.Members.FirstOrDefault(m => m.WireName == AgentSlot.WireName && !gated.Contains(m.JobId)) is { } root
+        => Root(graph.Members, graph.Edges.Select(e => e.Child).ToHashSet());
+
+    public static (JobRecord Root, AgentSeed Seed)? Root(IEnumerable<JobRecord> members, IReadOnlySet<Guid> gated)
+        => members.Where(m => m.WireName == AgentSlot.WireName && !gated.Contains(m.JobId)).MinBy(m => m.Sequence) is { } root
             ? (root, JsonSerializer.Deserialize(AgentSlot.RawSeed(root.Payload), AgentJson.Default.AgentSeed)!)
             : null;
-    }
 
     /// <summary>
     /// The run's index rows: its scope attributes and the reserved keys that find it by run, deployment,
@@ -548,6 +551,7 @@ internal static class AgentRuns
         var state = (current.Continued is SlotOutput.RolledOver rolled ? ChangedStateOf(rolled.Resume) : null) ?? seed.Input;
         var stateSlot = rootId;
         HoldReason? branchHold = null;
+        DateTimeOffset? branchHeldSince = null;
         SlotWork work;
         while (true)
         {
@@ -589,7 +593,7 @@ internal static class AgentRuns
             }
             if (current.Output is SlotOutput.Forked f)
             {
-                branchHold = null;
+                (branchHold, branchHeldSince) = (null, null);
                 foreach (var branch in f.Branches)
                 {
                     var id = LineageIds.Branch(current.Job.JobId, branch.Name);
@@ -601,9 +605,10 @@ internal static class AgentRuns
                             break;
                         }
                         id = NextOf(id, paused);
-                        if (slots.TryGetValue(id, out var resumes) && resumes.Job is { State: JobState.Scheduled, Attempt: 0 } && resumes.Job.DueTime > now)
+                        if (branchHold is null && slots.TryGetValue(id, out var resumes) && resumes.Job is { State: JobState.Scheduled, Attempt: 0 }
+                            && resumes.Job.DueTime > now)
                         {
-                            branchHold ??= paused.Reason;
+                            (branchHold, branchHeldSince) = (paused.Reason, branchSlot.Job.TerminalAt);
                         }
                     }
                 }
@@ -650,9 +655,10 @@ internal static class AgentRuns
                 }),
             _ => (AgentRunStatus.Running, null, null),
         };
+        var waitingSince = wait is not null && current.Payload.Parent is { } putInWait && slots.TryGetValue(putInWait, out var from) ? from.Job.TerminalAt : null;
         if (status == AgentRunStatus.Running && branchHold is { } heldBranch)
         {
-            (status, wait) = (AgentRunStatus.Waiting, HeldBy(heldBranch));
+            (status, wait, waitingSince) = (AgentRunStatus.Waiting, HeldBy(heldBranch), branchHeldSince);
         }
         if (wait is { Reason: AgentWaitReason.Signal or AgentWaitReason.Approval or AgentWaitReason.Child }
             && AgentControlRules.HoldOf(
@@ -664,7 +670,7 @@ internal static class AgentRuns
             wait = wait with { Reason = HeldBy(hold.Reason).Reason, Until = null };
         }
         var endedAt = status is AgentRunStatus.Completed or AgentRunStatus.Failed or AgentRunStatus.Cancelled or AgentRunStatus.Drained ? last.TerminalAt : null;
-        return new RunProjection(status, reason, wait, state, stateSlot, history, pending, nodes, endedAt);
+        return new RunProjection(status, reason, wait, state, stateSlot, history, pending, nodes, endedAt, waitingSince);
 
         void Record(RunSlot slot, AgentNodeExecution execution)
         {
@@ -772,4 +778,4 @@ internal static class ReservedKeys
 
 internal sealed record RunProjection(
     AgentRunStatus Status, string? FailureReason, AgentWait? Wait, StateAddress State, Guid StateSlot, IReadOnlyList<AgentNodeExecution> History,
-    IReadOnlyList<AgentNodeExecution> Pending, int Nodes, DateTimeOffset? EndedAt);
+    IReadOnlyList<AgentNodeExecution> Pending, int Nodes, DateTimeOffset? EndedAt, DateTimeOffset? WaitingSince);

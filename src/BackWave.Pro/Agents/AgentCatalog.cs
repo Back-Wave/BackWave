@@ -74,6 +74,8 @@ internal sealed class AgentCatalog
     /// <summary>How many times one execution's lineage may be rerun.</summary>
     public int MaxReruns { get; init; } = 3;
 
+    public AgentRunMarks Marks { get; } = new();
+
     public RegisteredAgent Find(string name) => _byName.TryGetValue(name, out var agent)
         ? agent
         : throw new InvalidOperationException($"No agent named '{name}' is registered in this host. Register it with UseAgents.");
@@ -89,7 +91,7 @@ internal sealed class AgentCatalog
 
     public static bool HasCapabilities(IJobStore store)
         => store is IStateBlobStore and IRunIndexStore and ISignalInboxStore and IAgentControlStore and IGovernanceAuditStore and IBudgetStore
-            and IRunContinuationStore;
+            and IRunContinuationStore and IAgentRunSummaryStore;
 
     public static InvalidOperationException MissingCapability(IJobStore store)
     {
@@ -102,10 +104,12 @@ internal sealed class AgentCatalog
             store is IGovernanceAuditStore ? null : nameof(IGovernanceAuditStore),
             store is IBudgetStore ? null : nameof(IBudgetStore),
             store is IRunContinuationStore ? null : nameof(IRunContinuationStore),
+            store is IAgentRunSummaryStore ? null : nameof(IAgentRunSummaryStore),
         ];
         return new(
             $"BackWave Agents needs a store that keeps state blobs, indexes runs, keeps a signal inbox, keeps controls, keeps a governance audit trail, " +
-            $"keeps budgets, and continues runs, and {store.GetType().Name} does not implement {string.Join(" or ", missing.OfType<string>())}. Use a store that implements all seven.");
+            $"keeps budgets, continues runs, and keeps run summaries, and {store.GetType().Name} does not implement {string.Join(" or ", missing.OfType<string>())}. " +
+            "Use a store that implements all eight.");
     }
 
     private static void RequireIndexValue(string value, string what)

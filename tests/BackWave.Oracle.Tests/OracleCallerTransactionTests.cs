@@ -19,6 +19,7 @@ public sealed class OracleCallerTransactionTests
     [InlineData("reserve a budget")]
     [InlineData("post a signal that wakes a successor")]
     [InlineData("start a run")]
+    [InlineData("start a run with its summary")]
     [InlineData("continue a run")]
     [InlineData("record a decision")]
     [InlineData("append governance records")]
@@ -294,6 +295,15 @@ public sealed class OracleCallerTransactionTests
                 return ("agent_run_attributes", async transaction => await store.StartRunAsync(
                     new WorkflowDefinition { WorkflowId = runId, Members = [Job($"run-{runId:N}")] },
                     T0, Address(1), "state"u8.ToArray(), [new RunAttribute(RunAttribute.RunKey, runId.ToString("D"))], transaction: transaction));
+            }
+            case "start a run with its summary":
+            {
+                var runId = Guid.NewGuid();
+                var summary = new RunSummaryValues { RunId = runId, Segment = runId, Agent = "triage", Version = 1, Status = 0, StartedAt = T0 };
+                return ("agent_runs", async transaction => await store.StartRunAsync(
+                    new WorkflowDefinition { WorkflowId = runId, Members = [Job($"run-{runId:N}")] },
+                    T0, Address(1), "state"u8.ToArray(), [new RunAttribute(RunAttribute.RunKey, runId.ToString("D"))], summary: summary,
+                    transaction: transaction));
             }
             case "continue a run":
             {

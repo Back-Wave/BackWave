@@ -1,3 +1,4 @@
+using System.Data;
 using System.Data.Common;
 using BackWave.Storage;
 using Npgsql;
@@ -9,8 +10,8 @@ public sealed partial class PostgresJobStore : IRunIndexStore
     /// <inheritdoc/>
     public async ValueTask<WorkflowEnqueueResult> StartRunAsync(
         WorkflowDefinition workflow, DateTimeOffset now, ReadOnlyMemory<byte> stateAddress, ReadOnlyMemory<byte> state,
-        IReadOnlyCollection<RunAttribute> attributes, IReadOnlyCollection<NewBudget>? budgets = null, DbTransaction? transaction = null,
-        CancellationToken cancellationToken = default)
+        IReadOnlyCollection<RunAttribute> attributes, IReadOnlyCollection<NewBudget>? budgets = null, RunSummaryValues? summary = null,
+        DbTransaction? transaction = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(workflow);
         ArgumentNullException.ThrowIfNull(attributes);
@@ -28,6 +29,10 @@ public sealed partial class PostgresJobStore : IRunIndexStore
         {
             throw new ArgumentException("A run's attributes hold a null.", nameof(attributes));
         }
+        if (summary is not null)
+        {
+            RunSummaryArguments.RequireStartOf(summary, workflow.WorkflowId, _options.Bounds);
+        }
         var owned = NewBudget.RunBudgets(workflow.WorkflowId, budgets);
         workflow = workflow.WithDistinctParents();
         await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
@@ -39,9 +44,22 @@ public sealed partial class PostgresJobStore : IRunIndexStore
             // A rejection can come after the first member insert, so a savepoint takes the caller's
             // transaction back to where the start began.
             await callerTransaction.SaveAsync("run_start", cancellationToken).ConfigureAwait(false);
-            var enlisted = await StartRunCoreAsync(
-                callerConnection, callerTransaction, workflow, now, stateAddress, state, rows, owned, hintQueues, cancellationToken)
-                .ConfigureAwait(false);
+            WorkflowEnqueueResult enlisted;
+            try
+            {
+                enlisted = await StartRunCoreAsync(
+                    callerConnection, callerTransaction, workflow, now, stateAddress, state, rows, owned, summary, hintQueues,
+                    cancellationToken).ConfigureAwait(false);
+            }
+            catch when (callerConnection.FullState.HasFlag(ConnectionState.Broken))
+            {
+                throw;
+            }
+            catch
+            {
+                await RollBackIgnoringItsOwnFaultAsync(callerTransaction, "run_start").ConfigureAwait(false);
+                throw;
+            }
             if (enlisted != WorkflowEnqueueResult.Ok)
             {
                 await callerTransaction.RollbackAsync("run_start", cancellationToken).ConfigureAwait(false);
@@ -58,7 +76,8 @@ public sealed partial class PostgresJobStore : IRunIndexStore
         await using var connection = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using var ownTransaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
         var result = await StartRunCoreAsync(
-            connection, ownTransaction, workflow, now, stateAddress, state, rows, owned, hintQueues, cancellationToken).ConfigureAwait(false);
+            connection, ownTransaction, workflow, now, stateAddress, state, rows, owned, summary, hintQueues, cancellationToken)
+            .ConfigureAwait(false);
         if (result != WorkflowEnqueueResult.Ok)
         {
             await ownTransaction.RollbackAsync(cancellationToken).ConfigureAwait(false);
@@ -73,10 +92,22 @@ public sealed partial class PostgresJobStore : IRunIndexStore
         return result;
     }
 
+    // The caller needs the fault that ended the start, not one from the rollback after it.
+    private static async ValueTask RollBackIgnoringItsOwnFaultAsync(NpgsqlTransaction transaction, string savepoint)
+    {
+        try
+        {
+            await transaction.RollbackAsync(savepoint, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+        }
+    }
+
     private async ValueTask<WorkflowEnqueueResult> StartRunCoreAsync(
         NpgsqlConnection connection, NpgsqlTransaction transaction, WorkflowDefinition workflow, DateTimeOffset now,
-        ReadOnlyMemory<byte> stateAddress, ReadOnlyMemory<byte> state, RunAttribute[] rows, NewBudget[] owned, HashSet<string> hintQueues,
-        CancellationToken cancellationToken)
+        ReadOnlyMemory<byte> stateAddress, ReadOnlyMemory<byte> state, RunAttribute[] rows, NewBudget[] owned, RunSummaryValues? summary,
+        HashSet<string> hintQueues, CancellationToken cancellationToken)
     {
         var result = await EnqueueWorkflowCoreAsync(connection, transaction, workflow, now, hintQueues, cancellationToken)
             .ConfigureAwait(false);
@@ -118,6 +149,10 @@ public sealed partial class PostgresJobStore : IRunIndexStore
             create.Parameters.AddWithValue("units", owned.Select(b => b.Unit).ToArray());
             create.Parameters.AddWithValue("limits", owned.Select(b => b.Limit).ToArray());
             await create.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
+        }
+        if (summary is not null)
+        {
+            await UpsertStartSummaryAsync(connection, transaction, summary, now, cancellationToken).ConfigureAwait(false);
         }
         return result;
     }

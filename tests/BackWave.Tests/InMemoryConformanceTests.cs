@@ -22,7 +22,8 @@ public sealed class InMemoryConformanceTests(ITestOutputHelper output) : Conform
         | ConformanceCapabilities.Budgets
         | ConformanceCapabilities.RunContinuation
         | ConformanceCapabilities.JobHistoryBatch
-        | ConformanceCapabilities.JobOutputBatch;
+        | ConformanceCapabilities.JobOutputBatch
+        | ConformanceCapabilities.RunSummary;
 
     protected override ValueTask<IJobStore> CreateStoreAsync(JobHistoryPolicy historyPolicy)
         => ValueTask.FromResult<IJobStore>(new InMemoryJobStore(historyPolicy: historyPolicy));

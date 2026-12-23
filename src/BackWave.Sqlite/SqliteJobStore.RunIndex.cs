@@ -11,8 +11,8 @@ public sealed partial class SqliteJobStore : IRunIndexStore
     /// <inheritdoc/>
     public async ValueTask<WorkflowEnqueueResult> StartRunAsync(
         WorkflowDefinition workflow, DateTimeOffset now, ReadOnlyMemory<byte> stateAddress, ReadOnlyMemory<byte> state,
-        IReadOnlyCollection<RunAttribute> attributes, IReadOnlyCollection<NewBudget>? budgets = null, DbTransaction? transaction = null,
-        CancellationToken cancellationToken = default)
+        IReadOnlyCollection<RunAttribute> attributes, IReadOnlyCollection<NewBudget>? budgets = null, RunSummaryValues? summary = null,
+        DbTransaction? transaction = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(workflow);
         ArgumentNullException.ThrowIfNull(attributes);
@@ -30,6 +30,10 @@ public sealed partial class SqliteJobStore : IRunIndexStore
         {
             throw new ArgumentException("A run's attributes hold a null.", nameof(attributes));
         }
+        if (summary is not null)
+        {
+            RunSummaryArguments.RequireStartOf(summary, workflow.WorkflowId, _options.Bounds);
+        }
         var owned = NewBudget.RunBudgets(workflow.WorkflowId, budgets);
         workflow = workflow.WithDistinctParents();
         await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
@@ -41,7 +45,7 @@ public sealed partial class SqliteJobStore : IRunIndexStore
                 async (callerConnection, callerTransaction) =>
                 {
                     var (enlisted, _) = await StartRunCoreAsync(
-                        callerConnection, callerTransaction, workflow, now, stateAddress, state, rows, owned, cancellationToken)
+                        callerConnection, callerTransaction, workflow, now, stateAddress, state, rows, owned, summary, cancellationToken)
                         .ConfigureAwait(false);
                     return (enlisted, enlisted == WorkflowEnqueueResult.Ok);
                 },
@@ -51,7 +55,7 @@ public sealed partial class SqliteJobStore : IRunIndexStore
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         await using var ownTransaction = connection.BeginWriteCancellable(cancellationToken);
         var (result, hintQueues) = await StartRunCoreAsync(
-            connection, ownTransaction, workflow, now, stateAddress, state, rows, owned, cancellationToken).ConfigureAwait(false);
+            connection, ownTransaction, workflow, now, stateAddress, state, rows, owned, summary, cancellationToken).ConfigureAwait(false);
         if (result != WorkflowEnqueueResult.Ok)
         {
             await ownTransaction.RollbackAsync(cancellationToken).ConfigureAwait(false);
@@ -68,7 +72,7 @@ public sealed partial class SqliteJobStore : IRunIndexStore
 
     private async ValueTask<(WorkflowEnqueueResult Result, List<string> HintQueues)> StartRunCoreAsync(
         SqliteConnection connection, SqliteTransaction transaction, WorkflowDefinition workflow, DateTimeOffset now,
-        ReadOnlyMemory<byte> stateAddress, ReadOnlyMemory<byte> state, RunAttribute[] rows, NewBudget[] owned,
+        ReadOnlyMemory<byte> stateAddress, ReadOnlyMemory<byte> state, RunAttribute[] rows, NewBudget[] owned, RunSummaryValues? summary,
         CancellationToken cancellationToken)
     {
         var enqueued = await EnqueueWorkflowCoreAsync(connection, transaction, workflow, now, cancellationToken)
@@ -108,6 +112,10 @@ public sealed partial class SqliteJobStore : IRunIndexStore
             create.Parameters.AddWithValue(
                 "$budgets", JsonSerializer.Serialize(owned.Select(b => new object?[] { b.BudgetKey, (int)b.Mode, b.Unit, b.Limit })));
             await create.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
+        }
+        if (summary is not null)
+        {
+            await UpsertStartSummaryAsync(connection, transaction, summary, now, cancellationToken).ConfigureAwait(false);
         }
         return enqueued;
     }
