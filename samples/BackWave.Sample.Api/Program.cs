@@ -297,6 +297,10 @@ demo.MapPost("/seed", async (
         client, store, op, actor, completed, inFlight, scheduled, failures, quarantine, workflows, limited)))
     .WithSummary("Seed a realistic, busy dashboard for marketing screenshots — enqueues a large, varied workload across every panel. Tune the counts via query params; re-run to top up the in-flight pool.");
 
+demo.MapPost("/agents", async (BackWave.Pro.Agents.IAgentClient client, BackWave.Pro.Agents.AgentOperator op, CancellationToken ct, int runs = 120) =>
+    Results.Ok(await AgentDemoSeed.RunAsync(client, op, actor, runs, ct)))
+    .WithSummary("Seed about 120 agent runs in every state the Agent runs list shows. It quarantines tenant=globex and disables tenant=initech, so call it on a fresh store.");
+
 // ── Enqueue scenarios ────────────────────────────────────────────────────────
 var jobs = app.MapGroup("/jobs").WithTags("Enqueue");
 

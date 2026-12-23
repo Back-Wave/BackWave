@@ -57,9 +57,31 @@ internal static class SampleAgents
             (_, _) => ValueTask.FromResult<GovernanceAccess?>(GovernanceAccess.Everything with { ViewSensitiveData = true });
     }
 
+    /// <summary>
+    /// SAMPLE ONLY. A request with this cookie, for example <c>sample-tenant=acme</c>, sees only that tenant's agent
+    /// runs, to show a tenant-scoped viewer. A real host takes the tenant from the signed-in user.
+    /// </summary>
+    public const string TenantCookie = "sample-tenant";
+
+    private static AgentViewAccess? ViewOf(string? tenant)
+    {
+        if (string.IsNullOrEmpty(tenant))
+        {
+            return AgentViewAccess.Everything;
+        }
+        try
+        {
+            return AgentViewAccess.Only(ScopeAttributes.Empty.With("tenant", tenant));
+        }
+        catch (ArgumentException)
+        {
+            return null;
+        }
+    }
+
     public static void OpenEveryDashboardPermission(BackWaveAgentsDashboardOptions agents)
     {
-        agents.AuthorizeViewAgents = _ => ValueTask.FromResult<AgentViewAccess?>(AgentViewAccess.Everything);
+        agents.AuthorizeViewAgents = http => ValueTask.FromResult(ViewOf(http.Request.Cookies[TenantCookie]));
         agents.AuthorizeViewAgentGovernance =
             _ => ValueTask.FromResult<GovernanceAccess?>(GovernanceAccess.Everything with { ViewSensitiveData = true });
         agents.AuthorizeAgentAction = (_, _) => ValueTask.FromResult(true);
