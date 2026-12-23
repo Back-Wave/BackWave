@@ -1044,9 +1044,10 @@ code, .mono { font-family: var(--font-mono); }
 .bw-gnode__spin { animation: bw-graph-spin 1.1s linear infinite; transform-origin: center; }
 @keyframes bw-graph-spin { to { transform: rotate(360deg); } }
 
-/* zoom controls */
-.bw-graph__controls { position: sticky; bottom: var(--space-3); z-index: 4; display: none; gap: 4px; width: max-content; margin-top: var(--space-2); }
-.bw-graph.is-interactive .bw-graph__controls { display: flex; }
+/* toolbar */
+.bw-graph__toolbar { display: flex; align-items: center; gap: var(--space-3); }
+.bw-graph__controls { display: flex; gap: 4px; }
+.bw-graph__controls[hidden] { display: none; }
 .bw-graph__controls button {
   width: var(--control-sm); height: var(--control-sm);
   display: inline-flex; align-items: center; justify-content: center;

@@ -59,7 +59,17 @@
         <div class="bw-card">
             <div class="bw-card__header">
                 <span class="bw-card__title">Member graph</span>
-                <span class="bw-card__aside">@Workflow.Members.Count members · @Workflow.Edges.Count edges</span>
+                <div class="bw-graph__toolbar">
+                    <span class="bw-card__aside">@Workflow.Members.Count members · @Workflow.Edges.Count edges</span>
+                    @if (Workflow.Members.Count > 0)
+                    {
+                        <div class="bw-graph__controls" data-graph-controls hidden aria-hidden="true">
+                            <button type="button" data-graph-zoom="in" title="Zoom in" aria-label="Zoom in">+</button>
+                            <button type="button" data-graph-zoom="out" title="Zoom out" aria-label="Zoom out">−</button>
+                            <button type="button" data-graph-zoom="fit" title="Fit to view" aria-label="Fit to view">⤢</button>
+                        </div>
+                    }
+                </div>
             </div>
             @if (Workflow.Members.Count == 0)
             {
@@ -101,11 +111,6 @@
                                 </div>
                             }
                         </div>
-                    </div>
-                    <div class="bw-graph__controls" aria-hidden="true">
-                        <button type="button" data-graph-zoom="in" title="Zoom in" aria-label="Zoom in">+</button>
-                        <button type="button" data-graph-zoom="out" title="Zoom out" aria-label="Zoom out">−</button>
-                        <button type="button" data-graph-zoom="fit" title="Fit to view" aria-label="Fit to view">⤢</button>
                     </div>
                     <div class="bw-graph__minimap" data-graph-minimap aria-hidden="true">
                         <svg viewBox="0 0 @Px(layout.Width) @Px(layout.Height)" preserveAspectRatio="xMidYMid meet">

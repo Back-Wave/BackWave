@@ -95,6 +95,7 @@ public partial class WorkflowDetail
             if (!pane || !canvas) return;
             var mini = root.querySelector('[data-graph-minimap]');
             var miniView = root.querySelector('[data-graph-view]');
+            var controls = document.querySelector('[data-graph-controls]');
             var cw = parseFloat(canvas.getAttribute('data-w')) || canvas.offsetWidth;
             var ch = parseFloat(canvas.getAttribute('data-h')) || canvas.offsetHeight;
             var scale = 1, minS = 0.2, maxS = 2.5;
@@ -186,6 +187,7 @@ public partial class WorkflowDetail
             }
 
             root.classList.add('is-interactive');
+            controls.hidden = false;
 
             pane.addEventListener('wheel', function (e) {
                 // Pinch on a trackpad arrives as a wheel with ctrlKey.
@@ -227,7 +229,7 @@ public partial class WorkflowDetail
                 if (moved) { e.preventDefault(); e.stopPropagation(); moved = false; }
             }, true);
 
-            root.querySelectorAll('[data-graph-zoom]').forEach(function (btn) {
+            controls.querySelectorAll('[data-graph-zoom]').forEach(function (btn) {
                 btn.addEventListener('click', function () {
                     var v = paneClientBox(), kind = btn.getAttribute('data-graph-zoom');
                     if (kind === 'fit') fit();

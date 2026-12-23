@@ -214,6 +214,28 @@ public sealed class WorkflowDashboardTests
     }
 
     [Fact]
+    public async Task WorkflowDetail_ZoomControls_SitInTheCardHeader_OutsideTheDrawing()
+    {
+        var (app, store, http) = await StartAsync();
+        await using (app)
+        {
+            var (workflowId, _, _) = await EnqueueLinearWorkflowAsync(store);
+
+            var html = await http.GetStringAsync($"/backwave/workflows/{workflowId}");
+
+            var header = html.IndexOf("<span class=\"bw-card__title\">Member graph</span>", StringComparison.Ordinal);
+            var drawing = html.IndexOf("<div class=\"bw-graph\" data-graph>", StringComparison.Ordinal);
+            Assert.True(header >= 0 && drawing > header, "The member graph card renders its header, then the drawing.");
+            var headerToDrawing = html[header..drawing];
+            foreach (var kind in (string[])["in", "out", "fit"])
+            {
+                Assert.Contains($"data-graph-zoom=\"{kind}\"", headerToDrawing);
+                Assert.Single(Regex.Matches(html, $"data-graph-zoom=\"{kind}\""));
+            }
+        }
+    }
+
+    [Fact]
     public async Task WorkflowDetail_SelectingAMember_RendersItsJobDetailPanelInline()
     {
         var (app, store, http) = await StartAsync();
