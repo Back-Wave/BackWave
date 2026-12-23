@@ -52,10 +52,16 @@ public partial class WorkflowDetail
     /// <summary>Pixels, invariant-formatted — never the ambient culture's decimal comma in a style or SVG path.</summary>
     private static string Px(double value) => value.ToString("0.##", CultureInfo.InvariantCulture);
 
-    /// <summary>One structural edge as a horizontal cubic bezier from the parent's right anchor to the
-    /// child's left anchor (the React-Flow look), with a minimum control reach so short hops still curve.</summary>
-    private static string EdgePath(WorkflowGraphLayout.Edge e)
+    /// <summary>One structural edge as a cubic bezier from the parent's anchor to the child's anchor (the
+    /// React-Flow look), leaving and entering along the flow, with a minimum control reach so short hops still curve.</summary>
+    private static string EdgePath(WorkflowGraphLayout.Edge e, bool flowsDown)
     {
+        if (flowsDown)
+        {
+            var dy = Math.Max(28, (e.Y2 - e.Y1) / 2);
+            return string.Create(CultureInfo.InvariantCulture,
+                $"M {e.X1} {e.Y1} C {e.X1} {e.Y1 + dy} {e.X2} {e.Y2 - dy} {e.X2} {e.Y2}");
+        }
         var dx = Math.Max(28, (e.X2 - e.X1) / 2);
         return string.Create(CultureInfo.InvariantCulture,
             $"M {e.X1} {e.Y1} C {e.X1 + dx} {e.Y1} {e.X2 - dx} {e.Y2} {e.X2} {e.Y2}");
@@ -106,6 +112,7 @@ public partial class WorkflowDetail
                 miniView.setAttribute('y', vy);
                 miniView.setAttribute('width', Math.min(cw - vx, pane.clientWidth / scale));
                 miniView.setAttribute('height', Math.min(ch - vy, pane.clientHeight / scale));
+                root.classList.toggle('is-overflowing', pane.scrollWidth > pane.clientWidth + 1 || pane.scrollHeight > pane.clientHeight + 1);
             }
             function onScrollbar(e) {
                 var v = paneClientBox();
@@ -143,12 +150,18 @@ public partial class WorkflowDetail
                 pane.scrollTop = v.top + o.y + p.y * ns - y;
                 syncMini();
             }
-            var minReadableScale = 0.85;
+            var minReadableScale = 0.7;
+            function fitScale() { return Math.max(minReadableScale, Math.min(1, pane.clientWidth / cw)); }
             function fit() {
-                setScale(Math.max(minReadableScale, clamp(Math.min(pane.clientWidth / cw, pane.clientHeight / ch) * 0.92)));
+                setScale(fitScale());
                 pane.scrollLeft = 0;
                 pane.scrollTop = 0;
                 syncMini();
+            }
+            // The pane takes the height of the fitted canvas, then holds it, so a zoom scrolls inside the frame.
+            function frame() {
+                setScale(fitScale());
+                pane.style.height = pane.offsetHeight + 'px';
             }
             function revealSelected() {
                 var node = canvas.querySelector('.bw-gnode.is-selected');
@@ -257,6 +270,7 @@ public partial class WorkflowDetail
                 revealSelected();
             }
 
+            frame();
             if (!restoreState()) fit();
             settle();
             window.addEventListener('load', settle);

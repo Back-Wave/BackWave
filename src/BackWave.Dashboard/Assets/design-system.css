@@ -980,8 +980,6 @@ code, .mono { font-family: var(--font-mono); }
 .bw-graph__pane {
   position: relative;
   width: 100%;
-  height: 460px;
-  max-height: min(460px, 70vh);   /* cap to viewport so a tall DAG stays on-screen */
   overflow: auto;
   border: var(--stroke-hair) solid var(--line-soft);
   border-radius: var(--radius-sketch-sm);
@@ -1044,10 +1042,7 @@ code, .mono { font-family: var(--font-mono); }
 @keyframes bw-graph-spin { to { transform: rotate(360deg); } }
 
 /* zoom controls */
-.bw-graph__controls {
-  position: absolute; left: var(--space-3); bottom: var(--space-3); z-index: 4;
-  display: none; flex-direction: column; gap: 4px;
-}
+.bw-graph__controls { display: none; gap: 4px; margin-top: var(--space-2); }
 .bw-graph.is-interactive .bw-graph__controls { display: flex; }
 .bw-graph__controls button {
   width: var(--control-sm); height: var(--control-sm);
@@ -1061,7 +1056,7 @@ code, .mono { font-family: var(--font-mono); }
 
 /* minimap */
 .bw-graph__minimap {
-  position: absolute; right: var(--space-3); bottom: var(--space-3); z-index: 4;
+  position: absolute; right: var(--space-3); top: var(--space-3); z-index: 4;
   width: 168px; height: 108px;
   display: none;
   border: var(--stroke-pen) solid var(--line-strong);
@@ -1069,7 +1064,7 @@ code, .mono { font-family: var(--font-mono); }
   background: var(--surface-card);
   overflow: hidden; cursor: pointer;
 }
-.bw-graph.is-interactive .bw-graph__minimap { display: block; }
+.bw-graph.is-interactive.is-overflowing .bw-graph__minimap { display: block; }
 .bw-graph__minimap svg { width: 100%; height: 100%; display: block; }
 .bw-graph__minimap-node { opacity: 0.85; fill: var(--ink-300); }
 .bw-graph__minimap-node.is-green { fill: var(--pen-green); }

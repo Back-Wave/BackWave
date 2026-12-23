@@ -28,7 +28,7 @@
                             <th>Status</th>
                             <th class="num">Members</th>
                             <th>Created</th>
-                            <th>Restarted from</th>
+                            <th class="nowrap">Restarted from</th>
                         </tr>
                     </thead>
                     <tbody>
@@ -38,14 +38,14 @@
                                 <td data-label="Workflow">
                                     <a class="mono" href="@($"{BasePath}/workflows/{workflow.WorkflowId}")">@(workflow.WorkflowId.ToString()[..8])…</a>
                                 </td>
-                                <td data-label="Name">@(workflow.Name ?? "—")</td>
+                                <td class="nowrap" data-label="Name">@(workflow.Name ?? "—")</td>
                                 <td data-label="Status">
                                     <span class="bw-badge bw-badge--@DashboardGlossary.WorkflowStatusTone(workflow.Status)">
                                         <span class="bw-badge__dot"></span>@DashboardGlossary.WorkflowStatusName(workflow.Status)
                                     </span>
                                 </td>
                                 <td class="num" data-label="Members">@workflow.MemberCount</td>
-                                <td class="mono" data-label="Created">@DashboardGlossary.Instant(workflow.CreatedAt)</td>
+                                <td class="mono nowrap" data-label="Created">@DashboardGlossary.Instant(workflow.CreatedAt)</td>
                                 <td data-label="Restarted from">
                                     @if (workflow.RestartedFrom is { } from)
                                     {
