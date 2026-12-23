@@ -916,8 +916,6 @@ code, .mono { font-family: var(--font-mono); }
 .bw-json__str  { color: var(--pen-green); }
 .bw-json__num  { color: var(--wave-600); }
 .bw-json__bool { color: var(--pen-amber); }
-.bw-json__null { color: var(--text-muted); }
-.bw-json__punc { color: var(--text-muted); }
 
 /* ---- Copyable code block (payload, etc.): a copy button floated over a <pre> ---- */
 .bw-codeblock { position: relative; }
