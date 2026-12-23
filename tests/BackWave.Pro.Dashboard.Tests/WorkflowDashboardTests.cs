@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Text.RegularExpressions;
 using BackWave.Dashboard;
@@ -267,6 +268,58 @@ public sealed class WorkflowDashboardTests
     }
 
     [Fact]
+    public async Task WorkflowDetail_ADeepChainFlowsDown_AndAWideFanOutFlowsRight()
+    {
+        var (app, store, http) = await StartAsync();
+        await using (app)
+        {
+            var chainId = Guid.NewGuid();
+            Guid[] chain = [Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()];
+            await store.EnqueueWorkflowAsync(new WorkflowDefinition
+            {
+                WorkflowId = chainId,
+                Members = [.. chain.Select((id, i) => Member(id, $"step-{i}", parents: i == 0 ? [] : [chain[i - 1]]))],
+            }, T0);
+            var fanOutId = Guid.NewGuid();
+            var root = Guid.NewGuid();
+            Guid[] leaves = [Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()];
+            await store.EnqueueWorkflowAsync(new WorkflowDefinition
+            {
+                WorkflowId = fanOutId,
+                Members = [Member(root, "root"), .. leaves.Select((id, i) => Member(id, $"leaf-{i}", parents: [root]))],
+            }, T0);
+
+            var down = NodeOrigins(await http.GetStringAsync($"/backwave/workflows/{chainId}"));
+            Assert.Equal(4, down.Count);
+            Assert.All(down, n => Assert.Equal(down[0].Left, n.Left));
+            Assert.True(down.Zip(down.Skip(1)).All(p => p.First.Top < p.Second.Top), "Each step sits below its parent.");
+
+            var right = NodeOrigins(await http.GetStringAsync($"/backwave/workflows/{fanOutId}"));
+            Assert.Equal(5, right.Count);
+            Assert.All(right.Skip(1), n => Assert.True(n.Left > right[0].Left, "Each leaf sits right of the root."));
+            Assert.Equal(4, right.Skip(1).Select(n => n.Top).Distinct().Count());
+        }
+    }
+
+    [Fact]
+    public async Task Workflows_NameAndCreatedCells_NeverWrap()
+    {
+        var (app, store, http) = await StartAsync();
+        await using (app)
+        {
+            await EnqueueLinearWorkflowAsync(store, "order-fulfillment ORD-9");
+
+            var html = await http.GetStringAsync("/backwave/workflows");
+
+            foreach (var label in (string[])["Name", "Created"])
+            {
+                var cell = Assert.Single(Regex.Matches(html, $"<td\\b[^>]*data-label=\"{label}\"[^>]*>"));
+                Assert.Matches("class=\"[^\"]*\\bnowrap\\b", cell.Value);
+            }
+        }
+    }
+
+    [Fact]
     public async Task WorkflowDetail_MemberNotInThisWorkflow_SelectsNothing()
     {
         var (app, store, http) = await StartAsync();
@@ -492,6 +545,11 @@ public sealed class WorkflowDashboardTests
                 $"Job {jobIds[i - 1]} should appear before {jobIds[i]}.");
         }
     }
+
+    /// <summary>The pixel origin of each graph node, in the rendered (dependency) order.</summary>
+    private static List<(double Left, double Top)> NodeOrigins(string html) =>
+        [.. Regex.Matches(html, "<div class=\"bw-gnode [^\"]*\"\\s+style=\"left:([0-9.]+)px;top:([0-9.]+)px;")
+            .Select(m => (double.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture), double.Parse(m.Groups[2].Value, CultureInfo.InvariantCulture)))];
 
     private static async Task<(string Cookie, string Token)> AntiforgeryAsync(HttpClient http, string getPath)
     {
