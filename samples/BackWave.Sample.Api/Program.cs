@@ -267,7 +267,10 @@ const string actor = "sample-operator";
 // Write-capable dashboard. View defaults to allow; the four Operator Actions are default-deny
 // (ADR 0010), so this dev sample opts into all of them to demo the controls. Production hosts
 // would delegate each to their own authorization. The actions are antiforgery-protected, so
-// the host registers antiforgery services (see AddAntiforgery above).
+// the host registers antiforgery services (see AddAntiforgery above). The sample also grants
+// ViewSensitiveData, default-deny too, so payloads, Job Output, Failure Detail, and agent run
+// state render. Run state also needs AuthorizeViewRunState, granted in SampleAgents.cs.
+// ExposeSensitiveData already defaults to true.
 app.UseBackWaveDashboard("/backwave", new BackWaveDashboardOptions
 {
     AuthorizeView = _ => ValueTask.FromResult(true),
