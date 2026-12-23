@@ -48,7 +48,8 @@ public abstract class AgentDefinition
 {
     private protected AgentDefinition(
         string name, int version, string startNode, IReadOnlyCollection<string> nodes, IReadOnlyList<string> capabilities,
-        IReadOnlyDictionary<string, string> moved)
+        IReadOnlyDictionary<string, string> moved, IReadOnlyList<AgentTopologyEdge> edges, IReadOnlyList<AgentTopologyPoint> points,
+        AgentEdgeCoverage edgeCoverage)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
         ArgumentOutOfRangeException.ThrowIfLessThan(version, 1);
@@ -76,7 +77,7 @@ public abstract class AgentDefinition
         Capabilities = [.. capabilities.Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)];
         NodeNames = [.. nodes.Order(StringComparer.Ordinal)];
         Moved = new Dictionary<string, string>(moved, StringComparer.Ordinal);
-        Topology = AgentTopology.Undeclared(name, version, startNode, NodeNames);
+        Topology = AgentTopology.OfNodes(name, version, startNode, NodeNames, Moved, edges, points, edgeCoverage);
     }
 
     /// <summary>The agent's stable identity in storage.</summary>
@@ -106,8 +107,10 @@ public abstract class AgentDefinition
 
     /// <summary>
     /// The agent's shape: its positions, its start, and the edges and groups it declares. A graph agent declares
-    /// every edge, except between the nodes of an agent class it includes. An agent class routes in code, so its
-    /// topology has its nodes and its start, and no edges. <see cref="AgentTopology.ToMermaid"/> writes it as a chart.
+    /// every edge, except between the nodes of an agent class it includes. An agent class routes in code, and the
+    /// source generator reads the edges from that code: its topology has its nodes, its start, and each edge the
+    /// nodes' results name, with <see cref="AgentTopology.EdgeCoverage"/> saying whether that is every edge.
+    /// <see cref="AgentTopology.ToMermaid"/> writes it as a chart.
     /// </summary>
     /// <example>
     /// <code>
@@ -160,16 +163,33 @@ public sealed class AgentDefinition<TState> : AgentDefinition
     /// The agent's moves, or null for none: each maps a node name an earlier version had to the node of
     /// <paramref name="nodes"/> that replaces it.
     /// </param>
+    /// <param name="edges">
+    /// The edges the nodes' code can take, for <see cref="AgentDefinition.Topology"/>, or null for none. Each edge
+    /// leaves a node or a point and enters a node, a point, <see cref="AgentTopology.Completed"/>, or
+    /// <see cref="AgentTopology.Failed"/>. A moved name is not a node, so no edge names one.
+    /// </param>
+    /// <param name="points">The points of <paramref name="edges"/>, each fan-out's fork, or null for none.</param>
+    /// <param name="edgeCoverage">
+    /// Whether <paramref name="edges"/> holds every edge the nodes can take (<see cref="AgentEdgeCoverage.Complete"/>)
+    /// or some of them (<see cref="AgentEdgeCoverage.Partial"/>). <see cref="AgentEdgeCoverage.None"/>, the default,
+    /// goes with no edges and no points.
+    /// </param>
     /// <exception cref="ArgumentNullException"><paramref name="name"/> is null.</exception>
     /// <exception cref="ArgumentException">
     /// <paramref name="name"/> is empty or white space, <paramref name="startNode"/> is not one of <paramref name="nodes"/>, or a
     /// move of <paramref name="moved"/> maps a name that is one of <paramref name="nodes"/>, or maps to a name that is not one.
+    /// Or <paramref name="edgeCoverage"/> is <see cref="AgentEdgeCoverage.None"/> with an edge or a point; a point is null,
+    /// has no id, has a group, or has the id of a node, of another point, or of an end; or an edge is null, leaves no
+    /// node or point, or enters no node, point, or end.
     /// </exception>
-    /// <exception cref="ArgumentOutOfRangeException"><paramref name="version"/> is less than 1.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">
+    /// <paramref name="version"/> is less than 1, or <paramref name="edgeCoverage"/> is not a value of <see cref="AgentEdgeCoverage"/>.
+    /// </exception>
     public AgentDefinition(
         string name, int version, string startNode, IReadOnlyDictionary<string, AgentNode<TState>> nodes, IReadOnlyList<string>? capabilities = null,
-        IReadOnlyDictionary<string, string>? moved = null)
-        : base(name, version, startNode, [.. nodes.Keys], capabilities ?? [], moved ?? new Dictionary<string, string>())
+        IReadOnlyDictionary<string, string>? moved = null, IReadOnlyList<AgentTopologyEdge>? edges = null, IReadOnlyList<AgentTopologyPoint>? points = null,
+        AgentEdgeCoverage edgeCoverage = AgentEdgeCoverage.None)
+        : base(name, version, startNode, [.. nodes.Keys], capabilities ?? [], moved ?? new Dictionary<string, string>(), edges ?? [], points ?? [], edgeCoverage)
         => Nodes = nodes;
 
     /// <summary>Creates a definition with no moves. The source generator calls this for an agent that declares no move, and <see cref="AgentGraph{TState}.Build"/> calls it for a graph.</summary>
