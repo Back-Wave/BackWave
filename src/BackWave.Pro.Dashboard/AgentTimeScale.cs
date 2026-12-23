@@ -10,7 +10,7 @@ internal sealed class AgentTimeScale
 {
     public static readonly TimeSpan IdleGap = TimeSpan.FromSeconds(30);
 
-    public const double BreakWidth = 2.5;
+    public const double BreakWidth = 5;
 
     public const double MaxBreakShare = 35;
 

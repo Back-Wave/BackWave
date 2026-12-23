@@ -352,7 +352,7 @@ a.ag-g-node:focus-visible, a.ag-g-gate:focus-visible, a.ag-st:focus-visible, a.a
 .ag-tl-bar--amber { background: var(--pen-amber); }
 .ag-tl-bar--navy { background: var(--ink-500); }
 .ag-tl-bar--open { border-right: 2px dashed var(--text-secondary); border-top-right-radius: 0; border-bottom-right-radius: 0; }
-.ag-tl-wait { height: 12px; margin-top: -6px; background-color: var(--pen-amber-tint); background-image: var(--hatch-amber); border: 1.5px solid var(--pen-amber); }
+.ag-tl-wait { height: 12px; margin-top: -6px; min-width: 12px; background-color: var(--pen-amber-tint); background-image: var(--hatch-amber); border: 1.5px solid var(--pen-amber); }
 .ag-tl-wait--red { background-color: var(--pen-red-tint); background-image: var(--hatch-red); border-color: var(--pen-red); }
 .ag-tl-wait.ag-tl-bar--open { border-right: 2px dashed var(--pen-amber); }
 .ag-tl-wait--red.ag-tl-bar--open { border-right-color: var(--pen-red); }
