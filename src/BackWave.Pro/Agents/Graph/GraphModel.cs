@@ -10,7 +10,11 @@ namespace BackWave.Pro.Agents;
 /// holds for it.
 /// </summary>
 internal sealed record GraphPosition<TState>(
-    string Id, Type? Step, string Construct, GraphRoute<TState> Exit, AgentNode<TState> Run);
+    string Id, Type? Step, string Construct, GraphRoute<TState> Exit, AgentNode<TState> Run)
+{
+    /// <summary>The call that gives the position another id, such as <c>.Then&lt;PlanNode&gt;(name: "...")</c>, or null when no call names it.</summary>
+    public string? Rename { get; init; }
+}
 
 /// <summary>
 /// A compiled graph: the position a run starts at, every position, the DI registrations of its steps, and every
@@ -26,6 +30,9 @@ internal sealed record GraphModel<TState>(
 /// <summary>A part of a chain: one <c>Then</c>, one <c>Branch</c>, and so on.</summary>
 internal abstract class GraphConstruct<TState>
 {
+    /// <summary>The method that adds the construct, such as <c>Then</c> or <c>Branch</c>, for messages.</summary>
+    public abstract string Name { get; }
+
     /// <summary>
     /// Adds the construct's positions to <paramref name="graph"/> and returns the route that enters it.
     /// <paramref name="next"/> is the route that follows it, so a chain compiles from its end to its start.
@@ -67,17 +74,31 @@ internal sealed class GraphCompilation<TState>
     }
 }
 
+/// <summary>A construct that is one position, such as a step, so a construct around it can add it and read its id.</summary>
+internal abstract class PositionConstruct<TState>(PositionCall call) : GraphConstruct<TState>
+{
+    public PositionCall Call => call;
+
+    public sealed override string Name => call.Method;
+
+    public sealed override GraphRoute<TState> Compile(GraphRoute<TState> next, GraphCompilation<TState> graph)
+        => new GraphRoute<TState>.To(Position(next, graph));
+
+    /// <summary>Adds the position, followed by <paramref name="next"/>, to <paramref name="graph"/>, and returns its id.</summary>
+    public abstract string Position(GraphRoute<TState> next, GraphCompilation<TState> graph);
+}
+
 /// <summary><c>Then&lt;TStep&gt;()</c>: a position that runs <typeparamref name="TStep"/>, then routes over the state it returns.</summary>
-internal sealed class StepConstruct<TState, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TStep>(string name, string construct)
-    : GraphConstruct<TState>
+internal sealed class StepConstruct<TState, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TStep>(PositionCall call)
+    : PositionConstruct<TState>(call)
     where TStep : class, IAgentStep<TState>
 {
-    public override GraphRoute<TState> Compile(GraphRoute<TState> next, GraphCompilation<TState> graph)
+    public override string Position(GraphRoute<TState> next, GraphCompilation<TState> graph)
     {
-        var id = graph.Qualify(name);
+        var id = graph.Qualify(Call.Id);
         graph.Registrations.Add(static services => services.TryAddScoped<TStep>());
-        graph.Positions.Add(new GraphPosition<TState>(id, typeof(TStep), construct, next, Run));
-        return new GraphRoute<TState>.To(id);
+        graph.Positions.Add(new GraphPosition<TState>(id, typeof(TStep), Call.ToString(), next, Run) { Rename = Call.Rename });
+        return id;
 
         async ValueTask<NodeResult<TState>> Run(IServiceProvider services, TState state, AgentContext context)
         {
@@ -94,6 +115,8 @@ internal sealed class StepConstruct<TState, [DynamicallyAccessedMembers(Dynamica
 /// <summary><c>Branch(...)</c>: a choice point in the route of the position before it.</summary>
 internal sealed class BranchConstruct<TState>(IReadOnlyList<AgentBranchArm<TState>> arms) : GraphConstruct<TState>
 {
+    public override string Name => "Branch";
+
     public override GraphRoute<TState> Compile(GraphRoute<TState> next, GraphCompilation<TState> graph)
     {
         var id = graph.NextChoiceId();

@@ -175,23 +175,24 @@ public sealed class AgentGraph<TState> : AgentChain<TState, AgentGraph<TState>>
         else
         {
             start = PositionIds.Start;
+            var before = Constructs is [var leading, ..] ? $"before the first {leading.Name}" : "of a graph with no steps";
             compilation.Positions.Add(new GraphPosition<TState>(
-                start, null, "the routing position before the first Branch", entry,
+                start, null, $"the routing position {before}", entry,
                 (_, state, context) => ValueTask.FromResult(GraphRoutes.Route(PositionIds.Start, entry, new Committed<TState>(state, null), context.Cursor))));
         }
 
         var (positions, unreached) = InRunOrder(start, compilation.Positions);
         foreach (var shared in positions.GroupBy(p => p.Id, StringComparer.Ordinal))
         {
-            var step = shared.LastOrDefault(p => p.Step is not null)?.Step?.Name ?? "TStep";
+            var rename = shared.LastOrDefault(p => p.Rename is not null)?.Rename ?? ".Then<TStep>(name: \"...\")";
             if (!PositionIds.IsValid(shared.Key))
             {
-                problems.Add($"Position id '{shared.Key}' of {shared.First().Construct} is not valid. {PositionIds.Rule} Give it a name: .Then<{step}>(name: \"...\").");
+                problems.Add($"Position id '{shared.Key}' of {shared.First().Construct} is not valid. {PositionIds.Rule} Give it a name: {rename}.");
             }
             if (shared.Count() > 1)
             {
                 problems.Add($"{shared.Count()} positions have the id '{shared.Key}': {string.Join(", ", shared.Select(p => p.Construct))}. " +
-                    $"Give one a name: .Then<{step}>(name: \"...\").");
+                    $"Give one a name: {rename}.");
             }
         }
         problems.AddRange(unreached.Select(lost =>

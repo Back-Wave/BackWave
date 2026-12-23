@@ -53,8 +53,7 @@ public abstract partial class AgentChain<TState, TChain>
     public TChain Then<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TStep>(string? name = null)
         where TStep : class, IAgentStep<TState>
     {
-        var construct = name is null ? $"Then<{typeof(TStep).Name}>()" : $"Then<{typeof(TStep).Name}>(\"{name}\")";
-        Add(new StepConstruct<TState, TStep>(name ?? PositionIds.Of(typeof(TStep)), construct));
+        Add(new StepConstruct<TState, TStep>(new PositionCall("Then", typeof(TStep), name)));
         return (TChain)this;
     }
 
