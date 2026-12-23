@@ -1,5 +1,5 @@
--- BackWave schema v8 (Postgres dialect). Idempotent: safe to run on every deploy.
--- v7 -> v8: the run summaries of BackWave Agents. Only new objects, so an N-1 node that neither reads nor
+-- BackWave schema v9 (Postgres dialect). Idempotent: safe to run on every deploy.
+-- v8 -> v9: the run summaries of BackWave Agents. Only new objects, so an N-1 node that neither reads nor
 -- writes them keeps working.
 
 DO $$
@@ -77,4 +77,4 @@ CREATE INDEX IF NOT EXISTS ix_agent_runs_live
     WHERE ended_at IS NULL AND dirty_version = clean_version AND stale_from IS NOT NULL;
 
 -- v1 seeds the row with an INSERT guarded by WHERE NOT EXISTS, so every later version stamps by UPDATE.
-UPDATE backwave.schema_version SET version = 8;
+UPDATE backwave.schema_version SET version = 9;

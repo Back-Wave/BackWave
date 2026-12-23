@@ -40,7 +40,7 @@ public sealed class PostgresAuditApproverMigrationTests
         Assert.Equal(
             [(before, "carol", null), (after, "carol", null), (approved.RecordId, "svc:support", "bob")],
             rows.Select(r => (r.Record.RecordId, r.Record.Actor, r.Record.Approver)));
-        Assert.Equal(8, await ScalarAsync(dataSource, $"SELECT version FROM {Schema}.schema_version"));
+        Assert.Equal(PostgresMigrator.ExpectedSchemaVersion, await ScalarAsync(dataSource, $"SELECT version FROM {Schema}.schema_version"));
         await ExecuteAsync(dataSource, $"DROP SCHEMA {Schema} CASCADE");
     }
 

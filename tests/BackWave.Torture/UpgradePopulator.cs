@@ -43,7 +43,7 @@ namespace BackWave.Torture;
 ///                                                  confirms they survive the migration.
 ///   WORKFLOW GRAPH (backwave.workflows/_edges, v7+) — a workflow with members and immutable edges.
 ///   AGENT RUN (backwave.workflows + agent_run_attributes, Postgres v7) - an agent run of three segments, the
-///                                                  newest with no name, and no summary row; the v8 backfill
+///                                                  newest with no name, and no summary row; the v9 backfill
 ///                                                  writes its row from its newest named segment, and
 ///                                                  CheckBackfilledAgentRunAsync reads that row back.
 /// </summary>

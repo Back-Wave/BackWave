@@ -12,7 +12,7 @@ public sealed class PostgresRunSummaryTests(ITestOutputHelper output)
     private static readonly DateTimeOffset T0 = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
 
     [Fact]
-    public async Task TheV8Migration_BackfillsOneDirtyRowPerExistingRun_FromItsNewestNamedSegment_AndARerunBackfillsNothing()
+    public async Task TheV9Migration_BackfillsOneDirtyRowPerExistingRun_FromItsNewestNamedSegment_AndARerunBackfillsNothing()
     {
         const string Schema = "bw_run_summary_backfill";
         await using var dataSource = NpgsqlDataSource.Create(PostgresTestDatabase.ConnectionString);
