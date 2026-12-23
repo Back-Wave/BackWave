@@ -183,7 +183,9 @@ public sealed class SqlServerCallerTransactionTests
     }
 
     // Another session kills the caller's session partway. The server rolls back the whole transaction, so the
-    // rollback to the savepoint fails too.
+    // rollback to the savepoint fails too. The test does not dispose the transaction: SqlTransaction.Dispose sends a
+    // rollback, and it throws if SqlClient has marked the connection closed but has not yet ended the transaction.
+    // Whether it has done that at dispose time is a race. Closing the connection ends the transaction in both cases.
     [Theory]
     [InlineData("enqueue")]
     [InlineData("signal-post")]
@@ -211,7 +213,7 @@ public sealed class SqlServerCallerTransactionTests
         {
             await connection.OpenAsync();
             session = connection.ServerProcessId;
-            await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
+            var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
             await Assert.ThrowsAsync<SqlException>(async () =>
             {
                 if (failpoint == "enqueue")
