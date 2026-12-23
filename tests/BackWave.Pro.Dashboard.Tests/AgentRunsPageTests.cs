@@ -370,7 +370,6 @@ internal sealed partial class PageHost
         return every;
     }
 
-    /// <summary>Waits until the runs list reads each run's status and wait reason as the run reads them now.</summary>
     public async Task SettledAsync(params Guid[] runs)
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));

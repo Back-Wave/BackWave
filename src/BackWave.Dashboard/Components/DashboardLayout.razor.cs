@@ -37,7 +37,6 @@ public partial class DashboardLayout
     // installed (IEnumerable<T> resolves to none), so the shell renders byte-identically then.
     [Inject] private IEnumerable<IDashboardExtension> Extensions { get; set; } = [];
 
-    // The contributed entries the caller does not see, which the renderer decided before this render.
     [CascadingParameter] private DashboardHiddenNav? HiddenNav { get; set; }
 
     // The built-in entries followed by the contributed ones, each contributed entry inserted right

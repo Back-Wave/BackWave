@@ -647,7 +647,6 @@ internal static class AgentFormTokens
     // can no longer set the antiforgery cookie.
     private const string TokensKey = "BackWave.Pro.Dashboard.AgentRun.Antiforgery";
 
-    /// <summary>The page's antiforgery field and token, or null when the response started before they were minted.</summary>
     public static (string Field, string Token)? Of(DashboardPageContext context)
     {
         var http = context.Http;

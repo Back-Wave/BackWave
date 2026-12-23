@@ -12,11 +12,6 @@ internal static class SampleAgents
     /// <summary>The queue the agents run on, which the sample's "agents" Worker Group serves.</summary>
     public const string Queue = "agents";
 
-    /// <summary>
-    /// Adds the sample's agents. With <paramref name="viewRuns"/> false, for example from
-    /// <c>--BackWave:SampleViewRuns=false</c>, the sample leaves AuthorizeViewRuns unset, to show what the dashboard
-    /// shows to a host that has not set it.
-    /// </summary>
     public static IServiceCollection AddSampleAgents(this IServiceCollection services, bool viewRuns = true)
     {
         services.AddSingleton<IResearcher, ScriptedResearcher>();
@@ -66,10 +61,6 @@ internal static class SampleAgents
             (_, _) => ValueTask.FromResult<GovernanceAccess?>(GovernanceAccess.Everything with { ViewSensitiveData = true });
     }
 
-    /// <summary>
-    /// SAMPLE ONLY. A request with this cookie, for example <c>sample-tenant=acme</c>, sees only that tenant's agent
-    /// runs, to show a tenant-scoped viewer. A real host takes the tenant from the signed-in user.
-    /// </summary>
     public const string TenantCookie = "sample-tenant";
 
     private static AgentViewAccess? ViewOf(string? tenant)

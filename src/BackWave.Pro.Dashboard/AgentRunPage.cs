@@ -256,8 +256,6 @@ internal sealed record AgentRunReach(ScopeAttributes Filter, Guid RunId, IReadOn
     public static AgentRunReach Of(AgentViewAccess access, Guid runId, IEnumerable<AgentSlotView> slots)
         => new(access.Filter, runId, slots.Select(s => s.ExecutionId).ToHashSet());
 
-    // The reach of a view with no run in hand, as on the runs list: it covers only the scope attribute of a filter
-    // that names exactly one, or every scope when the view has no filter.
     public static AgentRunReach OfView(AgentViewAccess access) => new(access.Filter, Guid.Empty, new HashSet<Guid>());
 
     public bool Covers(AgentControlScope scope) => Filter.Count == 0 || scope switch
@@ -383,7 +381,6 @@ internal sealed record DialogAnswer(string Verb, string ActionHash, string Actor
 
 internal sealed record ActionButton(string Id, string Label, string Tone, string? Locked, ActionDialog Dialog);
 
-/// <summary>What a page gives each action form it renders: the antiforgery token, the page-wide lock, and the fields that bring the redirect back to this view.</summary>
 internal interface IActionForms
 {
     string AntiforgeryField { get; }

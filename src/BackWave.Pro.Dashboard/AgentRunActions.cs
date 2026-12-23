@@ -77,8 +77,6 @@ internal static class AgentRunActions
         }).ConfigureAwait(false));
     }
 
-    // A lift or a release from the runs list's Active controls card: the control is found in the active list, not
-    // among the matches of one run, and the redirect goes back to the list's view.
     public static async Task<string> EndListedControlAsync(DashboardActionContext context, bool release)
     {
         var services = context.Http.RequestServices;

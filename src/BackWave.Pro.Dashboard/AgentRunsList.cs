@@ -5,9 +5,6 @@ using static BackWave.Pro.Dashboard.AgentRunText;
 
 namespace BackWave.Pro.Dashboard;
 
-// A runs-list tab maps to exactly one AgentRunFilter. There is no "Ended" tab: a filter takes one status, so an
-// Ended tab would merge four keyset lists in memory, and run ids compare in the store's own order on some stores,
-// so that merge could repeat or skip runs that started in the same tick.
 internal enum AgentRunsTab
 {
     Attention,
@@ -48,7 +45,6 @@ internal static class AgentRunsTabs
     public static AgentRunsTab Parse(string? code) => All.FirstOrDefault(t => t.Code == code)?.Tab ?? AgentRunsTab.Attention;
 }
 
-/// <summary>The runs list's query string. Parsing is total: a malformed value selects its default.</summary>
 internal sealed record AgentRunsQuery(AgentRunsTab Tab, string? Agent, string? Attr, AgentRunCursor? After)
 {
     public static AgentRunsQuery Parse(Func<string, string?> get)
@@ -65,7 +61,6 @@ internal sealed record AgentRunsQuery(AgentRunsTab Tab, string? Agent, string? A
 
     public static string ListPath(string basePath) => $"{basePath}/agents/runs";
 
-    /// <summary>The query's fields with a value, in query-string order: what a form carries to come back to this view.</summary>
     public IReadOnlyList<KeyValuePair<string, string>> Fields()
     {
         var fields = new List<KeyValuePair<string, string>>();
@@ -102,23 +97,19 @@ internal sealed record AgentRunsQuery(AgentRunsTab Tab, string? Agent, string? A
     private static string? Text(string? value) => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
 }
 
-/// <summary>Which runs the list reads, from the typed filter and the viewer's own filter.</summary>
 internal abstract record RunsScope
 {
     private RunsScope()
     {
     }
 
-    /// <summary>The runs of <paramref name="Agent"/> (or every agent) that carry every one of <paramref name="Attributes"/>.</summary>
     public sealed record Listed(string? Agent, ScopeAttributes Attributes) : RunsScope
     {
         public AgentRunFilter Filter(AgentRunFilter of) => of with { Agent = Agent, Attributes = Attributes };
     }
 
-    /// <summary>No visible run can match: a typed attribute gives a key of the viewer's filter another value.</summary>
     public sealed record Outside(string Why) : RunsScope;
 
-    /// <summary>The attribute text does not parse.</summary>
     public sealed record Unparsed(string Why) : RunsScope;
 
     public static RunsScope Of(string? agent, string? attr, ScopeAttributes view)
@@ -212,10 +203,8 @@ internal static class StatCards
     };
 }
 
-/// <summary>Why a row needs a person, or why it is close to.</summary>
 internal sealed record RunWhy(string Tone, string Text, string? Sub);
 
-/// <summary>A row's run-budget meter.</summary>
 internal abstract record RunSpend
 {
     private RunSpend()
@@ -224,19 +213,13 @@ internal abstract record RunSpend
 
     public static RunSpend None { get; } = new Absent();
 
-    /// <summary>The run has no own budget with a limit, or this page could not read it.</summary>
     public sealed record Absent : RunSpend;
 
-    /// <summary>The Agents gate denies the caller this run's budgets.</summary>
     public sealed record Denied(string Why) : RunSpend;
 
     public sealed record Shown(Meter Meter) : RunSpend;
 }
 
-/// <summary>
-/// The chain glyph: up to <see cref="AgentRunsRows.GlyphCells"/> cells, one per node execution, the last one toned by
-/// where the run is now. The summary has no slots, so the glyph draws only the count and the state.
-/// </summary>
 internal sealed record RunGlyph(bool More, int Cells, string Tone, string Label);
 
 internal sealed record RunRow(AgentRunSummary Run, RunWhy? Why, RunGlyph Glyph, RunSpend Spend, string Age, bool Ended);
@@ -282,11 +265,6 @@ internal static class AgentRunsRows
             : null;
     }
 
-    /// <summary>
-    /// The tone and word of where a run is now. The reason label and the chain glyph's last cell both read it, so they
-    /// never disagree: red for a run that failed or that a quarantine or an exhausted budget holds, amber for every
-    /// other wait, blue running, green completed, grey cancelled or drained.
-    /// </summary>
     public static (string Tone, string Word) State(AgentRunSummary run) => (run.Status, run.Wait?.Reason) switch
     {
         (AgentRunStatus.Running, _) => ("wave", "running"),
@@ -311,10 +289,6 @@ internal static class AgentRunsRows
     public static string Age(AgentRunSummary run, DateTimeOffset now)
         => run.EndedAt is { } ended ? $"took {Duration(ended - run.StartedAt)}" : Elapsed(now - run.StartedAt);
 
-    /// <summary>
-    /// The meter of a run's own budget: of the run's own budgets that have a limit, the one it has used most of.
-    /// <paramref name="budgets"/> are the run's own budget rows, by unit.
-    /// </summary>
     public static RunSpend Spend(Guid runId, IEnumerable<AgentBudgetView> budgets)
     {
         var meters = budgets.Where(b => b.Limit is not null).Select(b => BudgetMeter(b, runId)).ToList();
@@ -323,10 +297,6 @@ internal static class AgentRunsRows
             : new RunSpend.Shown(meters.OrderByDescending(m => m.Over).ThenByDescending(m => m.Percent ?? 0).First());
     }
 
-    /// <summary>
-    /// The filter that finds the runs a quarantine or a disable holds: the waiting runs whose wait it names, inside its
-    /// scope. Null for another verb, and for a scope that no filter can name, such as one run or one execution.
-    /// </summary>
     public static AgentRunFilter? HeldBy(AgentControl control)
     {
         AgentWaitReason? reason = control.Verb switch

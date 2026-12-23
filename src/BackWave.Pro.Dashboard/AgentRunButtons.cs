@@ -18,7 +18,6 @@ internal sealed class AgentRunButtons
     private readonly List<ActionButton> _built = [];
     private bool? _approves;
 
-    // actionPath is the path the action routes hang off: a run page's own path, or the runs list's agents path.
     public AgentRunButtons(HttpContext http, BackWaveAgentsDashboardOptions agents, AgentOperator @operator, string actor, string actionPath)
     {
         _http = http;

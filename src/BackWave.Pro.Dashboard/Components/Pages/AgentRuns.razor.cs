@@ -27,8 +27,6 @@ public partial class AgentRuns
 
     private static string SubLine(AgentRunSummary run)
     {
-        // A no-break space keeps each separator on the line of the part before it, so a narrow column never
-        // starts a line with a dot.
         var line = run.Version > 0 ? $"{run.Agent} v{run.Version}" : run.Agent;
         line += $"\u00A0· {AgentRunText.Short(run.RunId)}";
         return run.Principal is { } principal ? $"{line}\u00A0· {principal}" : line;

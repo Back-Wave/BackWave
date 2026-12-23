@@ -407,7 +407,6 @@ a.ag-stat:focus-visible { outline: 2.5px solid var(--wave-500); outline-offset: 
 .ag-glyph__c--red { background: var(--pen-red); }
 .ag-glyph__c--amber { background: var(--pen-amber); }
 .ag-glyph__c--wave { background: var(--wave-500); }
-/* Cancelled and drained read as neutral grey; the ink scale is tinted blue, so it would read as running. */
 .ag-glyph__c--grey { background: #9A9EA5; }
 [data-theme="dark"] .ag-glyph__c--grey { background: #858A92; }
 .ag-glyph__more { font-style: normal; color: var(--text-muted); font-size: 11px; margin-right: 2px; }
@@ -418,8 +417,6 @@ a.ag-stat:focus-visible { outline: 2.5px solid var(--wave-500); outline-offset: 
 @media (max-width: 1100px) {
   .ag-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
-/* A narrow runs list stays dense: the run on top, then status and why, chain and nodes, budget and age
-   side by side, with no divider between fields. */
 @container card-mode (min-width: 0px) {
   .ptable.ag-runs-table tbody tr { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: var(--space-2) var(--space-4); }
   .ptable.ag-runs-table td { min-width: 0; padding: 0; border-bottom: none; }

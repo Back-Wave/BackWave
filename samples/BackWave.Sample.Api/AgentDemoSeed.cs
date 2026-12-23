@@ -3,13 +3,6 @@ using BackWave.Storage;
 
 namespace BackWave.Sample.Api;
 
-/// <summary>
-/// Fills the dashboard's Agent runs list with about 120 runs of the sample's four agents, in every state the list
-/// shows: completed, failed, running, waiting for a signal or an approval, quarantined, paused, held by a budget,
-/// cancelled, and drained. It starts each run as a client would, and holds runs with real controls: a quarantine on
-/// tenant=globex, a disable on tenant=initech, and a cancel and a drain on single runs. It returns the run ids by the
-/// state it drove each run to.
-/// </summary>
 internal static class AgentDemoSeed
 {
     private const string Globex = "globex";
@@ -25,7 +18,6 @@ internal static class AgentDemoSeed
 
     public static async Task<object> RunAsync(IAgentClient client, AgentOperator op, string actor, int runs, CancellationToken ct)
     {
-        // The share of each state, of 120 runs.
         var scale = Math.Max(1, runs) / 120d;
         int Of(int share) => Math.Max(1, (int)Math.Round(share * scale));
         var (tenants, people) = (0, 0);
@@ -84,7 +76,6 @@ internal static class AgentDemoSeed
             Add("brief", await BriefAsync(client, $"Brief {i + 1}: EU AI Act GPAI obligations", Tenant(), Person(), ct));
         }
 
-        // A refund over the run's 50,000-cent budget waits for its approval first. Once approved, the budget holds it.
         foreach (var runId in budget)
         {
             var run = await UntilAsync(client, runId, r => r.Wait?.Approval is not null, ct);

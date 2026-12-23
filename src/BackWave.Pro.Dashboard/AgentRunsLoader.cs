@@ -80,8 +80,6 @@ internal static class AgentRunsLoader
             : model with { FormsLocked = "Reload the page to act on a control." };
     }
 
-    // Reads one run past the page, so the list links to older runs only when one exists. A store whose page bound is
-    // below that pages by its own bound.
     private static async Task<AgentRunPage> PageAsync(AgentMonitor monitor, AgentRunFilter filter, AgentRunCursor? after, int max, CancellationToken ct)
     {
         var limit = Math.Min(PageSize + 1, max);
@@ -95,7 +93,6 @@ internal static class AgentRunsLoader
             : new AgentRunPage(page.Runs, null);
     }
 
-    // Each count once: the tabs, then the wait reasons the stat cards add. The cards reuse the tab counts.
     private static async Task<AgentRunsCounts> CountAsync(AgentMonitor monitor, RunsScope.Listed scope, CancellationToken ct)
     {
         var tabs = new Dictionary<AgentRunsTab, AgentRunCount>();
@@ -111,8 +108,6 @@ internal static class AgentRunsLoader
         return new AgentRunsCounts(tabs, waits);
     }
 
-    // One budget read for the whole page: the own budget of each row's run, in each unit the run's agent or the
-    // governed effects spend. A row whose budgets the Agents gate denies the caller shows no meter.
     private static async Task<Dictionary<Guid, RunSpend>> SpendsAsync(
         IServiceProvider services, AgentCatalog catalog, AgentOperator @operator, IReadOnlyList<AgentRunSummary> runs, CancellationToken ct)
     {

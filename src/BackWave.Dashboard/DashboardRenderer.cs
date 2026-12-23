@@ -39,8 +39,6 @@ internal static class DashboardRenderer
         var services = context.RequestServices;
         var loggerFactory = services.GetRequiredService<ILoggerFactory>();
 
-        // A full document draws the sidebar, so it asks each contributed nav entry's Visible once, before the render,
-        // and hands the answer to the layout as a cascading value. A live fragment draws no sidebar and asks nothing.
         var hidden = document ? await HiddenNavAsync(context).ConfigureAwait(false) : DashboardHiddenNav.None;
         RenderFragment page = builder =>
         {
@@ -85,7 +83,6 @@ internal static class DashboardRenderer
     }
 }
 
-/// <summary>The keys of the contributed nav entries the caller of one request does not see.</summary>
 internal sealed record DashboardHiddenNav(IReadOnlySet<string> Keys)
 {
     public static DashboardHiddenNav None { get; } = new(new HashSet<string>());
