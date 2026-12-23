@@ -787,6 +787,8 @@ public sealed class AgentGraphTopologyTests
                 .When(s => s.Ticket == "b", label: "isDirection  lr")
                     .Complete()
                 .When(s => s.Ticket == "c", label: "direction\u00A0TB")
+                    .Complete()
+                .When(s => s.Ticket == "d", label: "&lt;b&gt; & co")
                     .Complete())
             .Build()
             .Topology
@@ -795,6 +797,7 @@ public sealed class AgentGraphTopologyTests
         Assert.Contains("    branch_1 --> [*] : a#58; #34;b#34;#59; #35;c #123;d#125; #60;e> #91;f#93; 100#37; #92;g\n", chart);
         Assert.Contains("    branch_1 --> [*] : isDirection#32;#32;lr\n", chart);
         Assert.Contains("    branch_1 --> [*] : direction#160;TB\n", chart);
+        Assert.Contains("    branch_1 --> [*] : #38;lt#59;b#38;gt#59; #38; co\n", chart);
     }
 
     [Fact]
@@ -892,6 +895,22 @@ public sealed class AgentGraphTopologyTests
                 "    state \"state\" as state_",
                 "    [*] --> state_"),
             definition.Topology.ToMermaid());
+    }
+
+    [Fact]
+    public void AChartStateId_IsNeverTheChartsOwnKeyword_InAnyCase()
+    {
+        var chart = AgentGraph<SupportState>
+            .Create("diagram-names")
+            .Then<AnalyzeTicketNode>(name: "stateDiagram")
+            .Then<FinalizeNode>(name: "STATEDIAGRAM")
+            .Build()
+            .Topology
+            .ToMermaid();
+
+        Assert.Contains("    state \"stateDiagram\" as stateDiagram_\n", chart);
+        Assert.Contains("    state \"STATEDIAGRAM\" as STATEDIAGRAM__2\n", chart);
+        Assert.Contains("    stateDiagram_ --> STATEDIAGRAM__2\n", chart);
     }
 
     [Fact]

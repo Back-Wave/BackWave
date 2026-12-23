@@ -15,6 +15,7 @@ internal static partial class TopologyChart
     private static readonly HashSet<string> Reserved = new(StringComparer.OrdinalIgnoreCase)
     {
         "root", "state", "note", "class", "classDef", "style", "default", "click", "scale", "direction", "end", "as", "hide", "href", "accTitle", "accDescr",
+        "stateDiagram",
     };
 
     public static string Write(AgentTopology topology)
@@ -49,15 +50,16 @@ internal static partial class TopologyChart
 
     /// <summary>
     /// <paramref name="label"/> with each character that Mermaid reads as syntax written as an entity code, such as
-    /// <c>#59;</c> for <c>;</c>, so any label parses and shows as written. Mermaid reads <c>direction LR</c> as a
-    /// statement anywhere in a line, so the white space in such a phrase is entity codes too.
+    /// <c>#59;</c> for <c>;</c>, so any label parses and shows as written. An <c>&amp;</c> is one too, so an entity in a
+    /// label, such as <c>&amp;lt;</c>, shows as written and not as the character it names. Mermaid reads
+    /// <c>direction LR</c> as a statement anywhere in a line, so the white space in such a phrase is entity codes too.
     /// </summary>
     public static string Escape(string label)
     {
         var escaped = new StringBuilder(label.Length);
         foreach (var rune in label.EnumerateRunes())
         {
-            if (Rune.IsControl(rune) || rune.Value is '#' or ';' or ':' or '"' or '{' or '}' or '<' or '%' or '[' or ']' or '\\')
+            if (Rune.IsControl(rune) || rune.Value is '#' or ';' or ':' or '"' or '{' or '}' or '<' or '%' or '[' or ']' or '\\' or '&')
             {
                 escaped.Append('#').Append(rune.Value).Append(';');
             }
