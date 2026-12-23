@@ -574,6 +574,13 @@ public sealed class AgentOperator
         AgentGovernanceQuery query, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(query);
+        return (await ReadGovernanceRecordsAsync(query, cancellationToken).ConfigureAwait(false)).Rows;
+    }
+
+    // The read of ListGovernanceRecordsAsync, with the access the gate gave it, so the dashboard can say why a detail is missing.
+    internal async ValueTask<(IReadOnlyList<GovernanceRecordRow> Rows, GovernanceAccess Access)> ReadGovernanceRecordsAsync(
+        AgentGovernanceQuery query, CancellationToken cancellationToken)
+    {
         var gate = _catalog.Controls.AuthorizeViewGovernance;
         var access = gate is null ? null : await gate(query, cancellationToken).ConfigureAwait(false);
         if (access is null)
@@ -591,7 +598,7 @@ public sealed class AgentOperator
                 Attributes = [.. query.Attributes.Concat(access.Filter).Select(pair => new RunAttribute(pair.Key, pair.Value))],
             },
             cancellationToken).ConfigureAwait(false);
-        return access.ViewSensitiveData ? rows : [.. rows.Select(row => row with { Record = row.Record with { Detail = null } })];
+        return (access.ViewSensitiveData ? rows : [.. rows.Select(row => row with { Record = row.Record with { Detail = null } })], access);
     }
 
     /// <summary>

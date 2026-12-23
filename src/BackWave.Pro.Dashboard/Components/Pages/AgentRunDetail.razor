@@ -130,11 +130,11 @@
             }
 
             <nav class="bw-tabs ag-page-tabs" aria-label="Run tabs">
-                @foreach (var tab in (AgentRunTab[])[AgentRunTab.Execution, AgentRunTab.State, AgentRunTab.Controls])
+                @foreach (var tab in Tabs(view))
                 {
                     var active = view.Query.Tab == tab;
                     var query = tab == AgentRunTab.Execution
-                        ? view.Query with { Tab = tab }
+                        ? view.Query with { Tab = tab, After = 0 }
                         : AgentRunQuery.Default with { Tab = tab, Sel = view.Query.Sel };
                     <a class="bw-tab @(active ? "bw-tab--active" : "")" href="@view.Href(query)" aria-current="@(active ? "page" : null)">@Tab(tab)@(active ? AgentRunMarkup.Ink : default)</a>
                 }
@@ -157,6 +157,10 @@
                         <p class="ag-muted ag-pad">@view.StateHidden</p>
                     }
                 </div>
+            }
+            else if (view.Audit is not null)
+            {
+                <AgentRunAudit Model="view" />
             }
             else if (view.Controls is not null)
             {

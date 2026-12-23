@@ -679,6 +679,8 @@ internal sealed record PageHostOptions
 
     public bool Sensitive { get; init; } = true;
 
+    public GovernanceAccess? Audit { get; init; } = GovernanceAccess.Everything with { ViewSensitiveData = true };
+
     public Action<AgentControlGates>? Gates { get; init; }
 
     public TimeSpan LiveRefresh { get; init; } = TimeSpan.FromSeconds(2);
@@ -751,6 +753,7 @@ internal sealed partial class PageHost : IAsyncDisposable
             gates.AuthorizeCancel = gates.AuthorizeQuarantine = gates.AuthorizeDisable = gates.AuthorizeDrain =
                 gates.AuthorizeRevoke = gates.AuthorizeRelease = gates.AuthorizeBudget = gates.AuthorizeRerun = gates.AuthorizeView =
                     gates.AuthorizeViewRuns = gates.AuthorizeViewRunState = (_, _) => ValueTask.FromResult(true);
+            gates.AuthorizeViewGovernance = (_, _) => ValueTask.FromResult<GovernanceAccess?>(GovernanceAccess.Everything with { ViewSensitiveData = true });
             options.Gates?.Invoke(gates);
             if (options.FanAgent)
             {
@@ -795,6 +798,7 @@ internal sealed partial class PageHost : IAsyncDisposable
                 agents.AuthorizeViewAgents = _ => ValueTask.FromResult<AgentViewAccess?>(options.View);
                 agents.AuthorizeAgentAction = (_, action) => ValueTask.FromResult(options.Action(action));
                 agents.AuthorizeApprove = (_, _) => ValueTask.FromResult(options.Approve);
+                agents.AuthorizeViewAgentGovernance = _ => ValueTask.FromResult(options.Audit);
             });
         }
         else
