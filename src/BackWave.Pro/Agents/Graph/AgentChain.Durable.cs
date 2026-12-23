@@ -12,7 +12,8 @@ public abstract partial class AgentChain<TState, TChain>
     /// The route decides before the wait, over the state that the position before it committed, and nothing changes
     /// that state while the run waits. So a delay must end at a position on every path:
     /// <see cref="AgentGraph{TState}.Build"/> refuses a delay at the end of the graph, before a branch arm that ends
-    /// the run, or before another delay.
+    /// the run, before another delay, or right before a <c>Parallel(...)</c> block, which fans out without a position
+    /// of its own. Put a position, such as a <c>Then&lt;TStep&gt;()</c>, between the delay and what follows.
     /// </remarks>
     /// <param name="delay">How long to wait, zero or more. It counts from the end of the position before it.</param>
     /// <returns>This chain.</returns>
@@ -41,10 +42,11 @@ public abstract partial class AgentChain<TState, TChain>
     /// <remarks>
     /// <para>
     /// The position's id is <paramref name="name"/>, or else the signal type's name in kebab case without one
-    /// <c>Node</c> or <c>Step</c> suffix: a wait for <c>EditorReview</c> is at <c>editor-review</c>. A run that
-    /// waits stores the id, so treat it like an agent name. A graph that waits twice for one signal type needs a
-    /// name at one of the waits. The wait is a position of its own, so the run's history names it twice: once when it
-    /// starts to wait, and once when it folds the signal or takes the timeout. Neither run is a step.
+    /// <c>Node</c> or <c>Step</c> suffix: a wait for <c>EditorReview</c> is at <c>editor-review</c>. Inside a
+    /// fragment, the graph puts the fragment's prefix and a <c>/</c> before the id, and the whole id is at most 64
+    /// characters. A run that waits stores the id, so treat it like an agent name. A graph that waits twice for one
+    /// signal type needs a name at one of the waits. The wait is a position of its own, so the run's history names it
+    /// twice: once when it starts to wait, and once when it folds the signal or takes the timeout. Neither run is a step.
     /// </para>
     /// <para>
     /// The fold must be a pure function: it reads only the state and the signal it is given, and returns the new
@@ -112,10 +114,12 @@ public abstract partial class AgentChain<TState, TChain>
     /// <remarks>
     /// <para>
     /// The position's id is <paramref name="name"/>, or else the effect type's name in kebab case without one
-    /// <c>Node</c> or <c>Step</c> suffix: a proposal of <c>IssueRefund</c> is at <c>issue-refund</c>. A run that
-    /// waits for the decision stores the id, so treat it like an agent name. A graph that proposes one effect type
-    /// twice needs a name at one of the proposals. The proposal is a position of its own, so the run's history
-    /// names it twice: once when it proposes the effect, and once when it folds the outcome. Neither run is a step.
+    /// <c>Node</c> or <c>Step</c> suffix: a proposal of <c>IssueRefund</c> is at <c>issue-refund</c>. Inside a
+    /// fragment, the graph puts the fragment's prefix and a <c>/</c> before the id, and the whole id is at most 64
+    /// characters. A run that waits for the decision stores the id, so treat it like an agent name. A graph that
+    /// proposes one effect type twice needs a name at one of the proposals. The proposal is a position of its own, so
+    /// the run's history names it twice: once when it proposes the effect, and once when it folds the outcome. Neither
+    /// run is a step.
     /// </para>
     /// <para>
     /// Register the effect, its handler, and its policies with <c>UseGovernance(g =&gt; g.Effect&lt;TEffect, TResult, THandler&gt;())</c>,
@@ -175,10 +179,11 @@ public abstract partial class AgentChain<TState, TChain>
     /// <remarks>
     /// <para>
     /// The position's id is <paramref name="name"/>, or else the agent type's name in kebab case without one
-    /// <c>Node</c> or <c>Step</c> suffix: a child of <c>RefundAgent</c> is at <c>refund-agent</c>. A run that waits
-    /// for its child stores the id, so treat it like an agent name. The child start is a position of its own, so
-    /// the run's history names it twice: once when it starts the child, and once when it folds how the child ended.
-    /// Neither run is a step.
+    /// <c>Node</c> or <c>Step</c> suffix: a child of <c>RefundAgent</c> is at <c>refund-agent</c>. Inside a
+    /// fragment, the graph puts the fragment's prefix and a <c>/</c> before the id, and the whole id is at most 64
+    /// characters. A run that waits for its child stores the id, so treat it like an agent name. The child start is a
+    /// position of its own, so the run's history names it twice: once when it starts the child, and once when it folds
+    /// how the child ended. Neither run is a step.
     /// </para>
     /// <para>
     /// Add <typeparamref name="TAgent"/> in the same <c>UseAgents</c> call: it refuses a graph whose child agent it
