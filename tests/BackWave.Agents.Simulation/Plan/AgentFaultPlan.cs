@@ -45,6 +45,7 @@ internal sealed record AgentScenario(ulong Seed, int Nodes, int PoolSize, TimeSp
                 new RunStart(SimAgentKind.FanOut, FanOutWidth(random)),
                 new RunStart(SimAgentKind.CollectWithDeadline, 2),
                 new RunStart(SimAgentKind.CollectWithoutDeadline, 2),
+                new RunStart(SimAgentKind.Graph, 1),
             ],
             DrawNodesPerSegment(seed));
     }
@@ -67,7 +68,10 @@ internal sealed record AgentScenario(ulong Seed, int Nodes, int PoolSize, TimeSp
     }
 }
 
-/// <summary>A run the scenario starts. <paramref name="Size"/> is the loop's steps, the fan-out's branches, or the signals a collector wants.</summary>
+/// <summary>
+/// A run the scenario starts. <paramref name="Size"/> is the loop's steps, the fan-out's branches, or the signals a
+/// collector wants. The graph does not read it.
+/// </summary>
 internal sealed record RunStart(SimAgentKind Agent, int Size);
 
 internal enum SimAgentKind
@@ -76,6 +80,9 @@ internal enum SimAgentKind
     FanOut,
     CollectWithDeadline,
     CollectWithoutDeadline,
+
+    /// <summary>The agent graph: a step, a branch with an arm that ends the run, and a step under a second name.</summary>
+    Graph,
 
     /// <summary>Breaks the first determinism guard: its node awaits a task the harness does not own.</summary>
     ForeignAwait,

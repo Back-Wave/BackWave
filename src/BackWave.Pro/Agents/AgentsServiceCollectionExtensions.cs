@@ -1,4 +1,5 @@
 using System.Diagnostics.CodeAnalysis;
+using System.Runtime.ExceptionServices;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using BackWave.Jobs;
@@ -193,11 +194,16 @@ public sealed class AgentsBuilder
     /// </summary>
     public AgentControlGates Controls { get; } = new();
 
-    /// <summary>Adds an agent class. Its constructor dependencies resolve from DI, once per node attempt.</summary>
-    /// <typeparam name="TAgent">An <see cref="AgentAttribute"/> class.</typeparam>
+    /// <summary>
+    /// Adds an agent class. Its constructor dependencies resolve from DI, once per node attempt. For a graph
+    /// agent, it also adds each step of the graph as scoped, unless the app registered the step first, and each
+    /// step's constructor dependencies resolve the same way.
+    /// </summary>
+    /// <typeparam name="TAgent">An <see cref="AgentAttribute"/> class, or a class whose <c>Definition</c> an <see cref="AgentGraph{TState}"/> builds.</typeparam>
     /// <param name="configure">Sets the agent's state serializer.</param>
     /// <returns>This builder.</returns>
     /// <exception cref="InvalidOperationException">No serializer was set, or it does not list the state type.</exception>
+    /// <exception cref="InvalidAgentGraphException">The agent's graph has problems, all listed.</exception>
     public AgentsBuilder Add<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TAgent>(
         Action<AgentOptions> configure)
         where TAgent : class, IAgent
@@ -207,14 +213,36 @@ public sealed class AgentsBuilder
         configure(options);
         var json = options.JsonContext ?? throw new InvalidOperationException(
             $"Agent {typeof(TAgent).Name} has no state serializer. Call o.Json(yourJsonSerializerContext).");
-        var agent = TAgent.Definition.Bind(json);
+        var agent = DefinitionOf<TAgent>().Bind(json);
         options.LimitSettings.Validate(agent.Definition.Name);
         agent.Limits = options.LimitSettings;
         agent.RunBudgets = options.RunBudgets;
         _governance.AddScoped(agent.Definition.Name, options.Policies);
         _agents.Add((typeof(TAgent), agent));
         _services.TryAddScoped<TAgent>();
+        foreach (var register in agent.Definition.Registrations)
+        {
+            register(_services);
+        }
         return this;
+    }
+
+    /// <summary>
+    /// The agent's definition. A graph agent builds it in its static initializer, so a graph with problems
+    /// throws here as itself rather than inside a <see cref="TypeInitializationException"/>.
+    /// </summary>
+    private static AgentDefinition DefinitionOf<TAgent>()
+        where TAgent : IAgent
+    {
+        try
+        {
+            return TAgent.Definition;
+        }
+        catch (TypeInitializationException e) when (e.InnerException is InvalidAgentGraphException invalid)
+        {
+            ExceptionDispatchInfo.Throw(invalid);
+            throw;
+        }
     }
 
     /// <summary>

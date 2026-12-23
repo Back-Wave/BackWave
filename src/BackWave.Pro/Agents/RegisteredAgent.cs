@@ -157,11 +157,11 @@ internal sealed class RegisteredAgent<TState>(AgentDefinition<TState> definition
     /// </summary>
     internal NodeStep Lower(NodeResult<TState>? result, DateTimeOffset now, RouteCursor ranWith, AgentCatalog? catalog = null) => result switch
     {
-        NodeResult<TState>.Continue c => new NodeStep.Continue(Known(c.Node), Serialize(c.State), c.Cursor),
+        NodeResult<TState>.Continue c => new NodeStep.Continue(Known(c.Node), c.Serialized ?? Serialize(c.State), c.Cursor),
         NodeResult<TState>.FanOut f => new NodeStep.FanOut(
             [.. f.Branches.Select(b => (b.Key, Known(b.Value.Node), Serialize(b.Value.State)))], Known(f.Then.Node), Serialize(f.Then.State), f.Then.Cursor),
         NodeResult<TState>.Delay d => new NodeStep.Delay(d.DueAt(now), Known(d.Then.Node), Serialize(d.Then.State), d.Then.Cursor),
-        NodeResult<TState>.Complete c => new NodeStep.Complete(Serialize(c.State)),
+        NodeResult<TState>.Complete c => new NodeStep.Complete(c.Serialized ?? Serialize(c.State)),
         NodeResult<TState>.Fail f => new NodeStep.Fail(f.Reason),
         NodeResult<TState>.Suspend s => new NodeStep.Suspend(s.WaitKey, s.DeadlineAt(now), Serialize(s.State), ranWith),
         NodeResult<TState>.Effect e => new NodeStep.Effect(e.Name, e.Parameters(strict), Known(e.Then.Node), Serialize(e.Then.State), e.Then.Cursor),

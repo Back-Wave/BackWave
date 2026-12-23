@@ -32,7 +32,7 @@ The sample runs two BackWave Agents on the `agents` queue: `research` and `order
 
 Preconditions:
 
-- `bwv launch --store inmemory` or `bwv launch --store postgres` printed `READY`, and `bwv doctor` passes.
+- `bwv launch` (SQLite), `bwv launch --store inmemory`, or `bwv launch --store postgres` printed `READY`, and `bwv doctor` passes.
 - No earlier recipe in this run used the names `agents-*`.
 
 - **Start a refund that needs an approval.** Start `order-follow-up` with a refund over 50.00. Run `bwv api POST '/agents/order-follow-up?orderId=ORD-480&amount=480' agents-start`. The response has `runId` and `"run": "/agents/runs/<runId>"`.
@@ -43,11 +43,12 @@ Preconditions:
 - **Read a slot's states.** Run `bwv api GET /agents/runs/<runId>/slots/<ProposeRefund executionId>/states agents-states-propose`. `input` and `output` are both the run's state, with `orderId` `ORD-480` and `refundAmount` `480`. The states of a `Governed` slot are `"input": null` and `"output": null`.
 - **Read the budgets and the definition.** Run `bwv api GET /agents/runs/<runId>/budgets agents-budgets`. It lists one budget: `scope` `{"key": "$run", "value": "<runId>"}`, `unit` `usd-cents`, `mode` `Hard`, `limit` `50000`, `consumed` `0`, `reserved` `0`. Run `bwv api GET /agents/definitions/order-follow-up agents-definition`. It has `startNode` `ProposeRefund`, `nodes` `["ProposeRefund", "Record"]`, `capabilities` `["payments.refund"]`, and `nodesPerSegment` `1000`.
 - **Approve, then read the slots again.** Run `bwv api POST '/agents/runs/<runId>/approve?approver=bob&actionHash=<actionHash>' agents-approve`. It returns `"result": "Posted"`. Read the run until `"status": "Completed"`, then run `bwv api GET /agents/runs/<runId>/slots agents-slots-completed`. The last two slots are a `Governed` slot with decision `Govern`, `outcome` `Succeeded`, `next` `Record`, and the `Record` node with decision `Complete`. The budgets read shows `consumed` `48000`. The run has `endedAt` set.
+- **Run the graph agent.** Run `bwv api POST '/agents/support-intake?text=the%20checkout%20page%20is%20down' agents-graph-start`, read the run until `"status": "Completed"`, then `bwv api GET /agents/runs/<runId> agents-graph-run`. `history` names the positions `classify-ticket`, `page-on-call`, `close-ticket` in order. With `text=free%20money` the run ends `Failed` with `failureReason` `ticket T-1001 is spam` and `history` `classify-ticket` only.
 - **Proof of the errors.** `GET /agents/runs/<runId>/slots?limit=0` and `?after=<an id that is no slot of the segment>` answer 400. A run id or an agent name that does not exist answers 404. Run `bwv api GET /monitor/workflows agents-workflows`. It lists one workflow with the run id as `workflowId`, `name` `order-follow-up`, and `memberCount` equal to the number of slots.
 
 ## Gotchas
 
-- The default store is SQLite, and Agents run only on In-Memory and Postgres. On any other store every `/agents` route answers 409 with the reason, and `app.log` has the line `Agents are off on the <store> store: ...`.
+- The sample turns Agents on for In-Memory, Postgres, and SQLite (the default store). On any other store every `/agents` route answers 409 with the reason, and `app.log` has the line `Agents are off on the <store> store: ...`.
 - A run reaches each status a moment after the call returns. Read the run until it reaches the status you need. Do not use a fixed `sleep`.
 - The approval wait shows two committed `AwaitApproval` slots before the queued one. The slot after the first asks again at once, and the next slot waits for the deadline. Find the waiting slot by `wait.executionId`, not by its position.
 - `carol` starts each run by default, so `approver=carol` answers `Ineligible`. Approve as `bob`.

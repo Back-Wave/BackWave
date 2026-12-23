@@ -8,6 +8,24 @@ namespace BackWave.Agents.Simulation;
 public sealed class SimulationTests
 {
     [Fact]
+    public async Task TheGraphRun_TakesEveryRouteOfItsGraph_AcrossTheBattery()
+    {
+        var routes = new HashSet<string>();
+        foreach (var seed in Battery.Seeds.Take(32))
+        {
+            var scenario = AgentScenario.Generate(seed);
+            var graph = scenario.Runs.Index().Single(r => r.Item.Agent == SimAgentKind.Graph).Index;
+            var run = (await AgentSimulation.GenerateAsync(scenario)).Runs[graph]!;
+            if (run.Status == AgentRunStatus.Completed)
+            {
+                routes.Add(string.Join(",", run.History.Select(h => h.Node)));
+            }
+        }
+
+        Assert.Superset(new HashSet<string> { "think", "think,report", "think,act,act-again,report" }, routes);
+    }
+
+    [Fact]
     public async Task APlanWithNoFaults_RunsEveryRunToItsEnd()
     {
         var scenario = AgentScenario.Generate(1);

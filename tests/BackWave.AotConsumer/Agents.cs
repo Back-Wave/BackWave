@@ -20,6 +20,7 @@ public sealed partial record Pay(string Order, int Cents) : IEffect<PayReceipt>;
 [JsonSerializable(typeof(Payment))]
 [JsonSerializable(typeof(Pay))]
 [JsonSerializable(typeof(PayReceipt))]
+[JsonSerializable(typeof(Ticket))]
 public partial class AgentJsonContext : JsonSerializerContext;
 
 [Agent("aot-counter")]
@@ -47,4 +48,35 @@ public partial class PayAgent
     [AgentNode]
     public NodeResult<Payment> Settle(Payment state, AgentContext context)
         => context.Outcome<PayReceipt>() is EffectOutcome<PayReceipt>.Succeeded paid ? Complete(state with { Receipt = paid.Result.Id }) : Fail("not paid");
+}
+
+public sealed record Ticket(string Text, bool Urgent, List<string> Log);
+
+public sealed class TriageNode : IAgentStep<Ticket>
+{
+    public ValueTask<Ticket> RunAsync(Ticket state, AgentContext context)
+        => ValueTask.FromResult(state with { Urgent = state.Text.Contains("down"), Log = [.. state.Log, "triage"] });
+}
+
+public sealed class PageNode : IAgentStep<Ticket>
+{
+    public ValueTask<Ticket> RunAsync(Ticket state, AgentContext context) => ValueTask.FromResult(state with { Log = [.. state.Log, "page"] });
+}
+
+public sealed class CloseNode : IAgentStep<Ticket>
+{
+    public ValueTask<Ticket> RunAsync(Ticket state, AgentContext context) => ValueTask.FromResult(state with { Log = [.. state.Log, "close"] });
+}
+
+/// <summary>An agent written as a graph: its steps resolve from DI, and its branch routes over the committed state.</summary>
+public sealed class TicketGraph : IAgent<Ticket>
+{
+    public static AgentDefinition Definition { get; } = AgentGraph<Ticket>
+        .Create("aot-ticket")
+        .Then<TriageNode>()
+        .Branch(branch => branch
+            .When(t => t.Urgent)
+                .Then<PageNode>())
+        .Then<CloseNode>()
+        .Build();
 }

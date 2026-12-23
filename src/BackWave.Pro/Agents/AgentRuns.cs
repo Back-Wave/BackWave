@@ -157,6 +157,7 @@ internal static class AgentRuns
             }
             var missing = $"Its next position '{node}' is not in agent '{definition.Name}' (version {definition.Version})";
             var nodes = $"The agent has: {string.Join(", ", definition.DeclaredNodeNames)}.";
+            var keepId = $"the position that replaces it the id '{node}': .Then<TStep>(name: \"{node}\")";
             var move = $"[AgentNode(MovedFrom = [\"{node}\"])] to the node that replaces it";
             var mapByHand = $"map '{node}' to that node in its moved parameter";
             if (routedBy > definition.Version)
@@ -166,7 +167,9 @@ internal static class AgentRuns
             }
             if (routedBy < definition.Version)
             {
-                refused ??= new SlotWork.Refuse(node, state, $"{missing}. {nodes} Add {move}. In an AgentDefinition built by hand, {mapByHand}.");
+                refused ??= new SlotWork.Refuse(node, state, definition.IsGraph
+                    ? $"{missing}. {nodes} Give {keepId}."
+                    : $"{missing}. {nodes} Add {move}. In an AgentDefinition built by hand, {mapByHand}.");
                 return node;
             }
             if (maxAttempts is not { } ceiling || attempt < ceiling)
@@ -176,9 +179,10 @@ internal static class AgentRuns
             }
             refused ??= new SlotWork.Refuse(
                 node, state,
-                $"{missing}, and the step has used its {attempt} attempts. {nodes} "
-                + $"If a deploy added '{node}', raise [Agent(Version)] in that deploy. "
-                + $"If a deploy renamed or removed it, add {move}. In an AgentDefinition built by hand, raise its version, or {mapByHand}.");
+                $"{missing}, and the step has used its {attempt} attempts. {nodes} " + (definition.IsGraph
+                    ? $"If a deploy added '{node}', raise the graph's Version(...) in that deploy. If a deploy renamed or removed it, give {keepId}."
+                    : $"If a deploy added '{node}', raise [Agent(Version)] in that deploy. "
+                        + $"If a deploy renamed or removed it, add {move}. In an AgentDefinition built by hand, raise its version, or {mapByHand}."));
             return node;
         }
     }

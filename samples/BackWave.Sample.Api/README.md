@@ -32,13 +32,13 @@ Storage is chosen by the `BackWave:Store` config key: `InMemory` (default), `Sql
 | Store             | Infra needed           | Transactional Enqueue (`POST /tx`)         | Agents (`/agents`) |
 | ----------------- | ---------------------- | ------------------------------------------ | ------------------ |
 | `InMemory`        | none — F5-and-go       | returns **409** with guidance              | ✅                 |
-| `Sqlite`          | none — a local file    | ✅ commits/rolls back atomically (co-resident) | returns **409**    |
-| `SqliteDedicated` | none — a local file    | returns **409** (BackWave on its own file) | returns **409**    |
+| `Sqlite`          | none — a local file    | ✅ commits/rolls back atomically (co-resident) | ✅                 |
+| `SqliteDedicated` | none — a local file    | returns **409** (BackWave on its own file) | ✅                 |
 | `Postgres`        | `docker compose up -d` | ✅ commits/rolls back atomically           | ✅                 |
 | `SqlServer`       | `docker compose up -d` | ✅ commits/rolls back atomically           | returns **409**    |
 | `Oracle`          | `docker compose up -d` | returns **409** (no business table)        | returns **409**    |
 
-The Agents prerelease runs on In-Memory and Postgres only. On any other store the sample skips
+The sample turns Agents on for In-Memory, Postgres, and SQLite. On any other store it skips
 `UseAgents`, logs `Agents are off on the <store> store: ...` at startup, and every `/agents` route
 answers 409 with the same reason. See [Agents (BackWave Pro)](#agents-backwave-pro).
 
@@ -166,7 +166,7 @@ enqueued atomically (ADR 0023). Each renders as a graph at `/backwave/workflows/
 
 ## Agents (BackWave Pro)
 
-The sample registers two BackWave Agents in `SampleAgents.cs`, and maps their endpoints in
+The sample registers its BackWave Agents in `SampleAgents.cs`, and maps their endpoints in
 `AgentEndpoints.cs`. The Agents code references no AI package.
 
 - **research** (`ResearchAgent.cs`) loops Plan, Search, Evaluate over a scripted, in-process
@@ -179,6 +179,10 @@ The sample registers two BackWave Agents in `SampleAgents.cs`, and maps their en
   policy lets a refund of up to 50.00 go out at once. A larger refund waits for a person's approval,
   and no one may approve a refund on a run they started (`CheckApprover`). Each run has a Hard budget
   of 50,000 `usd-cents`.
+- **support-intake** (`SupportIntakeAgent.cs`) is written as a graph with `AgentGraph<TState>`, not
+  as an `[Agent]` class. Its steps classify a ticket, page on-call for an outage, draft a reply to a
+  question, and close the ticket. Each step returns the ticket and never names what runs next: the
+  graph's `Branch` decides, and a spam ticket fails the run.
 
 Every run starts with a principal (`?principal=`, default `carol`) and the scope attribute `tenant`
 (default `acme`), so a control on a tenant applies to all of its runs and refuses its new starts.
@@ -191,7 +195,7 @@ The agents run on their own `agents` queue, which the sample's `agents` Worker G
 > checks who asks, in each gate. A closed gate answers 403.
 
 The worker runs each node a moment after a call returns, so the commands below read a run again
-until it reaches the status they need. They work on In-Memory and on Postgres. Set up once (needs `jq`):
+until it reaches the status they need. They work on In-Memory, Postgres, and SQLite. Set up once (needs `jq`):
 
 ```bash
 B=http://localhost:5283
@@ -207,6 +211,17 @@ curl -s "$B/agents/runs/$RUN" | jq -c '{status, wait}'              # reason Sig
 curl -s -X POST "$B/agents/runs/$RUN/scope?approved=true&by=alice"; echo   # approved=false ends it with what it has
 until_status $RUN Completed
 curl -s "$B/agents/runs/$RUN" | jq -c '{status, state}'             # 6 findings
+```
+
+Try the support-intake graph agent. Its history names each position of the graph:
+
+```bash
+RUN=$(curl -s -X POST "$B/agents/support-intake?text=the%20checkout%20page%20is%20down" | jq -r .runId)
+until_status $RUN Completed
+curl -s "$B/agents/runs/$RUN" | jq -c '[.history[].node]'           # ["classify-ticket","page-on-call","close-ticket"]
+RUN=$(curl -s -X POST "$B/agents/support-intake?text=free%20money" | jq -r .runId)
+until_status $RUN Failed
+curl -s "$B/agents/runs/$RUN" | jq -c '.failureReason'              # "ticket T-1001 is spam"
 ```
 
 Try the order follow-up agent. The approver reads the refund and its action hash, then answers
