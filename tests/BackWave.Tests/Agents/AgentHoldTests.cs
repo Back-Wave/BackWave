@@ -1112,9 +1112,12 @@ public sealed class AgentHoldTests
         public ValueTask<long> CountRunSummariesAsync(RunSummaryFilter filter, long limit, CancellationToken cancellationToken = default)
             => inner.CountRunSummariesAsync(filter, limit, cancellationToken);
 
+        /// <summary>The groups the grouped count returns for its limit, in place of the store's, when set.</summary>
+        public Func<long, IReadOnlyList<RunSummaryGroupCount>>? GroupsOf { get; init; }
+
         public ValueTask<IReadOnlyList<RunSummaryGroupCount>> CountRunSummaryGroupsAsync(
             RunSummaryFilter filter, long limit, CancellationToken cancellationToken = default)
-            => inner.CountRunSummaryGroupsAsync(filter, limit, cancellationToken);
+            => GroupsOf is { } groups ? ValueTask.FromResult(groups(limit)) : inner.CountRunSummaryGroupsAsync(filter, limit, cancellationToken);
 
         public ValueTask<BudgetReserveResult> ReserveAsync(
             BudgetReservation reservation, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)

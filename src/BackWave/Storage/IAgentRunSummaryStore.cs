@@ -266,7 +266,7 @@ public interface IAgentRunSummaryStore
     /// <summary>
     /// Counts the rows that match <paramref name="filter"/> in groups, one group for each set of
     /// <see cref="RunSummaryValues.Status"/>, <see cref="RunSummaryValues.WaitReason"/>, and
-    /// <see cref="RunSummaryValues.Attention"/> that a matching row holds. It reads at most <paramref name="limit"/>
+    /// <see cref="RunSummaryValues.Attention"/> that a counted row holds. It reads at most <paramref name="limit"/>
     /// matching rows, in no set order: when more rows match, the groups count <paramref name="limit"/> of them, so their
     /// counts add up to <paramref name="limit"/>.
     /// </summary>

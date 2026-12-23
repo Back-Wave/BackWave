@@ -195,6 +195,9 @@ internal sealed class AgentTestHost
 
     public AgentMonitor Monitor => Harness.Monitor.Agents(Services);
 
+    /// <summary>A monitor of this host's runs that reads them through <paramref name="store"/>.</summary>
+    public AgentMonitor MonitorOver(IJobStore store) => new(store, Services.GetRequiredService<AgentCatalog>(), Harness.Client.Clock);
+
     public AgentRunSummaryRefresher Refresher => _refresher ??= RefresherOver(Harness.Store);
 
     /// <summary>A refresher of this host's runs that reads and writes them through <paramref name="store"/>.</summary>

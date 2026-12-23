@@ -41,7 +41,9 @@ public interface IRunIndexStore
     /// </param>
     /// <param name="summary">
     /// Optional. The run's summary row (see <see cref="IAgentRunSummaryStore"/>), written dirty, so a refresher reads
-    /// the run and the run lists from its start. Its <see cref="RunSummaryValues.RunId"/> and
+    /// the run and the run lists from its start. The new row is at dirty version 1 and clean version 0, its refresh time
+    /// is <paramref name="now"/>, and it has no walk start and no stale instant, so it is not stale until a write gives
+    /// it a due time. Its <see cref="RunSummaryValues.RunId"/> and
     /// <see cref="RunSummaryValues.Segment"/> are the id of <paramref name="workflow"/>. A row the run id already has,
     /// which a retention sweep of a store version that kept no summaries can leave behind, is replaced: the start
     /// writes its values and versions as for a new row. A store that does not implement

@@ -16,7 +16,7 @@ namespace BackWave.Pro.Agents;
 /// </summary>
 public sealed class AgentMonitor
 {
-    /// <summary>The most runs <see cref="CountRunsAsync"/> counts. A count that reaches it stops there and reports <see cref="AgentRunCount.AtLeast"/>.</summary>
+    /// <summary>The most runs <see cref="CountRunsAsync"/> counts. When more runs match, the count is <see cref="MaxCount"/> and reports <see cref="AgentRunCount.AtLeast"/>.</summary>
     public const int MaxCount = 10_000;
 
     /// <summary>
@@ -53,7 +53,8 @@ public sealed class AgentMonitor
     /// A run is stale when it had a slot due or running at its last refresh, and 5 minutes have passed since the later
     /// of that refresh and the slot's due time. Some changes show only once the run is stale: a change on a host that
     /// died before it noted the change, a change by a node of an earlier BackWave version during a rolling deploy,
-    /// which notes none, and a change on a host that already holds 100,000 notes it has not written. A run that waits
+    /// which notes none, a change on a host that already holds 100,000 notes it has not written, and a node that runs out of attempts when the
+    /// lease of a host that died expires. A run that waits
     /// with no due time, for example for a signal or a child run with no deadline, is never stale, so it
     /// costs the refresher nothing while it waits. Every host also reconciles the summaries when it starts and then
     /// once an hour, and notes each run that has a slot in its current segment that ended after the run's last
@@ -141,7 +142,10 @@ public sealed class AgentMonitor
             return new AgentRunPage(runs, null);
         }
         var next = new AgentRunCursor(runs[^1].StartedAt, runs[^1].RunId);
-        var more = rows.Count > query.Limit || await AnyRunAfterAsync(summaries, storeFilter, next, cancellationToken).ConfigureAwait(false);
+        var storeReadOnePastThePage = query.Limit < _store.Bounds.MaxMonitorPageSize;
+        var more = storeReadOnePastThePage
+            ? rows.Count > query.Limit
+            : await AnyRunAfterAsync(summaries, storeFilter, next, cancellationToken).ConfigureAwait(false);
         return new AgentRunPage(runs, more ? next : null);
     }
 
@@ -183,13 +187,13 @@ public sealed class AgentMonitor
 
     /// <summary>
     /// Counts the runs that match <paramref name="filter"/> by status and by wait reason, and the runs among them that
-    /// need a person, in one read of the store. Each count stops at <see cref="MaxCount"/> and then reports
-    /// <see cref="AgentRunCount.AtLeast"/>, as <see cref="CountRunsAsync"/> does, so a runs list can show every tab's
+    /// need a person, in one read of the store. A count of more than <see cref="MaxCount"/> runs is <see cref="MaxCount"/> and
+    /// reports <see cref="AgentRunCount.AtLeast"/>, as <see cref="CountRunsAsync"/> does, so a runs list can show every tab's
     /// count from one call. It counts the same summary rows <see cref="ListRunsAsync"/> lists, so it lags the runs as
     /// the list does.
     /// <para>
     /// The read stops after <see cref="MaxRunsCountedByStatus"/> matching runs, so its cost does not grow past that many rows.
-    /// When more runs match, it counts that many of them, in no set order, and every count reports
+    /// When more runs match, it counts only some of them, in no set order, and every count reports
     /// <see cref="AgentRunCount.AtLeast"/>, even a count below <see cref="MaxCount"/> or of 0. Narrow the filter, for
     /// example by agent or by an attribute, for exact counts.
     /// </para>

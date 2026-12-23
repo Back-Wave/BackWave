@@ -67,7 +67,10 @@ public sealed record AgentRunPage(IReadOnlyList<AgentRunSummary> Runs, AgentRunC
 
 /// <summary>How many runs match a filter, as <see cref="AgentMonitor.CountRunsAsync"/> counts them.</summary>
 /// <param name="Count">The runs that match, at most <see cref="AgentMonitor.MaxCount"/>.</param>
-/// <param name="AtLeast">True when the count stopped at <see cref="AgentMonitor.MaxCount"/>, so more runs may match.</param>
+/// <param name="AtLeast">
+/// True when more runs may match than <paramref name="Count"/>: more than <see cref="AgentMonitor.MaxCount"/> matched, or
+/// <see cref="AgentMonitor.CountRunsByStatusAsync"/> read <see cref="AgentMonitor.MaxRunsCountedByStatus"/> runs and stopped.
+/// </param>
 public readonly record struct AgentRunCount(long Count, bool AtLeast);
 
 /// <summary>

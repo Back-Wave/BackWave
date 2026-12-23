@@ -279,7 +279,7 @@ public sealed class PostgresRunSummaryTests(ITestOutputHelper output)
             : store.WriteRunSummariesAsync([.. ids.Select(id => new RunSummaryWrite(Summary(id), 1, null, null))], T0).AsTask();
         var waiting = Stopwatch.StartNew();
         while (await ScalarAsync<long>(
-            dataSource, "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%agent_runs%' AND pid <> pg_backend_pid()") == 0)
+            dataSource, "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%agent_runs%' AND pid <> pg_backend_pid()") == 0)
         {
             Assert.True(waiting.Elapsed < TimeSpan.FromSeconds(10), $"The {call} did not wait for the held row.");
             Assert.False(locking.IsCompleted, $"The {call} did not wait for the held row.");

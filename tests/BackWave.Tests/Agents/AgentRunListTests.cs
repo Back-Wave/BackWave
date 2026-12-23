@@ -283,6 +283,27 @@ public sealed class AgentRunListTests
     }
 
     [Fact]
+    public async Task TheCountsByStatus_OfAStoreWithMoreMatchingRunsThanTheMonitorReads_SayEveryCountIsAtLeast()
+    {
+        var host = new AgentTestHost(gates: AllowAll);
+        var everyRowItReads = new AgentHoldTests.HookedHoldStore(host.Harness.Store) { GroupsOf = limit => [new((int)AgentRunStatus.Completed, null, false, limit)] };
+        var exactlyTheMost = new AgentHoldTests.HookedHoldStore(host.Harness.Store)
+        {
+            GroupsOf = _ => [new((int)AgentRunStatus.Completed, null, false, AgentMonitor.MaxRunsCountedByStatus)],
+        };
+
+        var cut = await host.MonitorOver(everyRowItReads).CountRunsByStatusAsync();
+        var whole = await host.MonitorOver(exactlyTheMost).CountRunsByStatusAsync();
+
+        Assert.Equal(
+            (new AgentRunCount(AgentMonitor.MaxCount, true), new AgentRunCount(0, true), new AgentRunCount(0, true)),
+            (cut.All, cut.ByStatus[AgentRunStatus.Failed], cut.NeedsAttention));
+        Assert.Equal(
+            (new AgentRunCount(AgentMonitor.MaxCount, true), new AgentRunCount(0, false), new AgentRunCount(0, false)),
+            (whole.All, whole.ByStatus[AgentRunStatus.Failed], whole.NeedsAttention));
+    }
+
+    [Fact]
     public async Task EachFilter_ListsAndCountsExactlyTheRunsThatMatchIt()
     {
         var host = new AgentTestHost(gates: AllowAll);
@@ -360,28 +381,29 @@ public sealed class AgentRunListTests
     }
 
     [Fact]
-    public async Task APageOfTheStoresLargestSize_HasANextOnlyWhenARunComesAfterIt()
+    public async Task APageOfTheStoresLargestSize_HasANextOnlyWhenARunThatMatchesComesAfterIt()
     {
         var host = new AgentTestHost(gates: AllowAll);
         var max = host.Harness.Store.Bounds.MaxMonitorPageSize;
+        var oldest = await host.Agents.StartAsync<RouteAgent, RouteState>(new RouteState("start"));
+        await host.Harness.AdvanceAsync(TimeSpan.FromSeconds(1));
         for (var i = 0; i < max; i++)
         {
             await host.Agents.StartAsync<BigAgent, BigState>(new BigState(""));
         }
 
-        var only = await host.Monitor.ListRunsAsync(new AgentRunListQuery { Limit = max });
-        await host.Harness.AdvanceAsync(TimeSpan.FromSeconds(1));
-        await host.Agents.StartAsync<RouteAgent, RouteState>(new RouteState("start"));
         var bigOnly = await host.Monitor.ListRunsAsync(new AgentRunListQuery { Filter = new AgentRunFilter { Agent = "big" }, Limit = max });
         var every = await host.Monitor.ListRunsAsync(new AgentRunListQuery { Limit = max });
         var rest = await host.Monitor.ListRunsAsync(new AgentRunListQuery { After = every.Next, Limit = max });
+        var afterTheNewest = new AgentRunCursor(every.Runs[0].StartedAt, every.Runs[0].RunId);
+        var fullLast = await host.Monitor.ListRunsAsync(new AgentRunListQuery { After = afterTheNewest, Limit = max });
 
-        Assert.Equal((max, (AgentRunCursor?)null), (only.Runs.Count, only.Next));
         Assert.Equal((max, (AgentRunCursor?)null), (bigOnly.Runs.Count, bigOnly.Next));
         Assert.Equal(max, every.Runs.Count);
         Assert.NotNull(every.Next);
-        Assert.Equal(only.Runs[^1].RunId, Assert.Single(rest.Runs).RunId);
+        Assert.Equal(oldest, Assert.Single(rest.Runs).RunId);
         Assert.Null(rest.Next);
+        Assert.Equal((max, oldest, (AgentRunCursor?)null), (fullLast.Runs.Count, fullLast.Runs[^1].RunId, fullLast.Next));
     }
 
     [Fact]
@@ -1147,6 +1169,33 @@ public sealed class AgentRunListTests
         Assert.DoesNotContain(capture.Records, record => record.EventId == 3116);
         Assert.Equal(1, purging.ReadRunMembersCalls);
         Assert.Equal((await host.Agents.GetRunAsync(runId))!.Status, (await RowAsync(host, runId)).Status);
+    }
+
+    [Fact]
+    public async Task ARefreshAfterADeadLetterAndARerun_CountsTheNodeExecutionsTheRunHas()
+    {
+        var host = new AgentTestHost(maxAttempts: 1, gates: AllowAll);
+        var runId = await host.Agents.StartAsync<SlowSleeperAgent, RouteState>(new RouteState("start"));
+        await host.Harness.AdvanceAsync(TimeSpan.FromHours(2));
+        var wake = Assert.Single(await host.SlotsAsync(runId), slot => slot.State == JobState.DeadLettered).JobId;
+        Assert.Equal(AgentRerunOutcome.Requested, (await host.Operator.RerunAsync(wake, "alice", "the wake failed")).Outcome);
+        await host.RefreshAsync();
+        await host.Harness.Store.MarkRunsDirtyAsync([runId]);
+        var beforeTheRerunRuns = new AgentRunSummaryRefresher(
+            host.Harness.Store, host.Services.GetRequiredService<AgentCatalog>(), new FixedClock(host.Harness.Now + AgentTestHost.RefreshGap),
+            NullLogger.Instance);
+
+        await beforeTheRerunRuns.PassAsync(CancellationToken.None);
+
+        Assert.Empty(DirtyRuns(host));
+        var live = (await host.Agents.GetRunAsync(runId))!;
+        Assert.Equal(2, live.Totals.NodeExecutions);
+        Assert.Equal(live.Totals.NodeExecutions, (await RowAsync(host, runId)).NodeExecutions);
+    }
+
+    private sealed class FixedClock(DateTimeOffset now) : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => now;
     }
 
     [Fact]
