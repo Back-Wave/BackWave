@@ -49,9 +49,12 @@ public sealed class AgentLoop<TState> : AgentChain<TState, AgentLoop<TState>>
     /// copies, and two different answers fail the run.
     /// </param>
     /// <param name="label">
-    /// The exit's name in the graph's edges. The compiler fills it with the text of
-    /// <paramref name="condition"/>; pass a short name instead when the condition is long.
+    /// The exit's name on its edge in the agent's topology chart, as written, before the loop's cap, as in
+    /// <c>approved, or pass 3</c>. Null for the text of <paramref name="condition"/>, with each run of white space as
+    /// one space, so reindenting the code does not change the chart. Pass a short name when the condition is long,
+    /// or to keep the chart fixed.
     /// </param>
+    /// <param name="conditionText">The text of <paramref name="condition"/>. The compiler fills it; do not pass it.</param>
     /// <returns>This loop.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="condition"/> is null.</exception>
     /// <example>
@@ -62,12 +65,13 @@ public sealed class AgentLoop<TState> : AgentChain<TState, AgentLoop<TState>>
     ///     .MaxIterations(24))
     /// </code>
     /// </example>
-    public AgentLoop<TState> Until(Func<TState, bool> condition, [CallerArgumentExpression(nameof(condition))] string? label = null)
+    public AgentLoop<TState> Until(
+        Func<TState, bool> condition, string? label = null, [CallerArgumentExpression(nameof(condition))] string? conditionText = null)
     {
         ArgumentNullException.ThrowIfNull(condition);
         Set(nameof(Until), Condition is not null);
         Condition = condition;
-        ConditionLabel = string.IsNullOrWhiteSpace(label) ? "until" : label;
+        ConditionLabel = !string.IsNullOrWhiteSpace(label) ? label : GraphRoutes.OneLine(conditionText) is { Length: > 0 } text ? text : "until";
         return this;
     }
 

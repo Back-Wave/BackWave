@@ -27,8 +27,8 @@ internal static partial class TopologyChart
         }
 
         var text = new StringBuilder()
-            .Append("%% agent ").Append(OneLine(topology.Agent)).Append(", version ").Append(topology.Version).Append('\n')
-            .Append("%% positions: ").Append(OneLine(string.Join(", ", topology.Positions.Select(p => p.Id)))).Append('\n')
+            .Append("%% agent ").Append(GraphRoutes.OneLine(topology.Agent)).Append(", version ").Append(topology.Version).Append('\n')
+            .Append("%% positions: ").Append(GraphRoutes.OneLine(string.Join(", ", topology.Positions.Select(p => p.Id)))).Append('\n')
             .Append("stateDiagram-v2\n")
             .Append("    direction LR\n");
         switch (topology.EdgeCoverage)
@@ -69,8 +69,6 @@ internal static partial class TopologyChart
 
     [GeneratedRegex(@"(direction)(\s+)(tb|bt|lr|rl)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex DirectionPhrase();
-
-    private static string OneLine(string text) => string.Join(' ', text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
 
     private sealed class Chart
     {
@@ -161,7 +159,7 @@ internal static partial class TopologyChart
                 }
                 if (chain.Count == depth - 1)
                 {
-                    text.Append(indent).Append($"state \"{Escape(Local(position.Id, position.Group) + Shows(position))}\" as {_ids[position.Id]}\n");
+                    text.Append(indent).Append($"state \"{Escape(WithoutGroupPrefix(position.Id, position.Group) + Shows(position))}\" as {_ids[position.Id]}\n");
                 }
                 else if (written.Add(chain[depth - 1]))
                 {
@@ -186,8 +184,13 @@ internal static partial class TopologyChart
         private void WriteGroup(StringBuilder text, AgentTopologyGroup group, int depth)
         {
             var indent = new string(' ', depth * 4);
-            var local = Local(group.Id, group.Parent);
-            var shows = group.Kind == AgentGroupKind.Include ? $" (include {group.Name})" : local == group.Name ? " (fragment)" : $" (fragment {group.Name})";
+            var local = WithoutGroupPrefix(group.Id, group.Parent);
+            var shows = group.Kind switch
+            {
+                AgentGroupKind.Include => $" (include {group.Name})",
+                AgentGroupKind.Loop => " (loop)",
+                _ => local == group.Name ? " (fragment)" : $" (fragment {group.Name})",
+            };
             text.Append(indent).Append($"state \"{Escape(local + shows)}\" as {_groupIds[group.Id]} {{\n");
             WriteScope(text, group.Id, depth + 1);
             text.Append(indent).Append("}\n");
@@ -223,8 +226,17 @@ internal static partial class TopologyChart
 
         private static string Label(string? label) => label is null ? "" : $" : {Escape(label)}";
 
-        private static string Local(string id, string? group)
-            => group is not null && id.StartsWith(group + PositionIds.Separator, StringComparison.Ordinal) ? id[(group.Length + 1)..] : id;
+        private string WithoutGroupPrefix(string id, string? group)
+        {
+            for (; group is not null; group = _parentOf[group])
+            {
+                if (id.StartsWith(group + PositionIds.Separator, StringComparison.Ordinal))
+                {
+                    return id[(group.Length + 1)..];
+                }
+            }
+            return id;
+        }
 
         private static string Shows(AgentTopologyPosition position) => position.Kind switch
         {
@@ -236,7 +248,6 @@ internal static partial class TopologyChart
             _ => "",
         };
 
-        /// <summary>A Mermaid state id for <paramref name="id"/>: its letters, digits, and <c>_</c>, with each other character as <c>_</c>, that no other state has.</summary>
         private static string Unique(string id, HashSet<string> taken)
         {
             var name = new string([.. id.Select(c => char.IsAsciiLetterOrDigit(c) ? c : '_')]);
@@ -244,7 +255,9 @@ internal static partial class TopologyChart
             {
                 name = "s_" + name;
             }
-            if (Reserved.Contains(name))
+            // Mermaid names the [*] start and end of the chart, and of each group, by the group's id and _start or _end.
+            if (Reserved.Contains(name) || name.EndsWith("_start", StringComparison.OrdinalIgnoreCase)
+                || name.EndsWith("_end", StringComparison.OrdinalIgnoreCase))
             {
                 name += "_";
             }

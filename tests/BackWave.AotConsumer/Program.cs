@@ -192,6 +192,12 @@ File.Delete(manifest);
 var moved = AgentGraph<Errand>.Create("aot-moved").Version(2).Then<FinishNode>(name: "done").Moved("finish", "done").Build();
 Require(moved.Moved.GetValueOrDefault("finish") == "done", "The graph's move did not reach its definition");
 Console.WriteLine($"A graph agent charted {ErrandGraph.Definition.Topology.Edges.Count} edges, matched its manifest, and moved a renamed position.");
+var loopChart = ParcelWatchGraph.Definition.Topology.ToMermaid();
+Require(
+    loopChart.Contains("    state \"check-parcel-loop (loop)\" as check_parcel_loop {\n", StringComparison.Ordinal)
+        && loopChart.Contains("        check_parcel_loop_until --> check_parcel : again, delay 1 minute\n", StringComparison.Ordinal),
+    $"The looping graph's chart lacks its loop group or its edge back:\n{loopChart}");
+Console.WriteLine("A looping graph agent charted its loop as a group, with a choice at its end that exits or goes back.");
 
 Console.WriteLine(
     "Every job round-tripped through its generated codec, an agent ran to completion through a signal, a governed effect was dispatched, " +

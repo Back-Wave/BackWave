@@ -36,10 +36,26 @@ internal sealed record GraphExit<TState>(string? Label, GraphRoute<TState> Route
 internal sealed record GraphScope(string Id, string Construct);
 
 /// <summary>A group of a graph's topology, which holds the positions and points its construct compiles.</summary>
-internal sealed record GraphGroup(string Id, AgentGroupKind Kind, string Name);
+internal sealed class GraphGroup(AgentGroupKind kind)
+{
+    public GraphGroup(AgentGroupKind kind, string id, string name)
+        : this(kind) => Close(id, name);
+
+    public AgentGroupKind Kind => kind;
+
+    public string Id { get; private set; } = "";
+
+    public string Name { get; private set; } = "";
+
+    public void Close(string id, string name)
+    {
+        Id = id;
+        Name = name;
+    }
+}
 
 /// <summary>A choice or a fork, which is no position. <see cref="GraphCompilation{TState}.NumberPoints"/> sets its id once the whole graph has compiled.</summary>
-internal sealed class GraphPoint(AgentPointKind kind, string prefix, IReadOnlyList<int> key, string? group)
+internal sealed class GraphPoint(AgentPointKind kind, string prefix, IReadOnlyList<int> key, GraphGroup? group)
 {
     public AgentPointKind Kind => kind;
 
@@ -47,7 +63,7 @@ internal sealed class GraphPoint(AgentPointKind kind, string prefix, IReadOnlyLi
 
     public IReadOnlyList<int> Key => key;
 
-    public string? Group => group;
+    public GraphGroup? Group => group;
 
     public string Id { get; private set; } = "";
 
@@ -68,14 +84,14 @@ internal sealed record GraphModel<TState>(
     /// <summary>Every labeled edge, read from the positions' routes, each once.</summary>
     public IEnumerable<GraphEdge> Edges => Positions.SelectMany(p => p.Edges).Distinct();
 
-    /// <summary>Every choice and fork.</summary>
-    public IReadOnlyList<GraphPoint> Points { get; init; } = [];
+    public IReadOnlyList<GraphPoint> NumberedPoints { get; init; } = [];
 
-    /// <summary>Every group, each with the id of the group around it.</summary>
-    public IReadOnlyList<(GraphGroup Group, string? Parent)> Groups { get; init; } = [];
+    public IReadOnlyList<GraphLoop<TState>> Loops { get; init; } = [];
+
+    public IReadOnlyList<(GraphGroup Group, GraphGroup? Parent)> Groups { get; init; } = [];
 
     /// <summary>The innermost group of each position in a group, by position id.</summary>
-    public IReadOnlyDictionary<string, string> GroupOf { get; init; } = new Dictionary<string, string>();
+    public IReadOnlyDictionary<string, GraphGroup> GroupOf { get; init; } = new Dictionary<string, GraphGroup>();
 }
 
 /// <summary>A part of a chain: one <c>Then</c>, one <c>Branch</c>, and so on.</summary>
@@ -102,7 +118,7 @@ internal sealed class GraphCompilation<TState>
     private readonly List<int> _path = [];
     private readonly List<int> _chains = [0];
     private string? _scope;
-    private string? _group;
+    private GraphGroup? _group;
 
     public List<GraphPosition<TState>> Positions { get; } = [];
 
@@ -110,10 +126,10 @@ internal sealed class GraphCompilation<TState>
 
     public List<GraphPoint> Points { get; } = [];
 
-    public List<(GraphGroup Group, string? Parent)> Groups { get; } = [];
+    public List<(GraphGroup Group, GraphGroup? Parent)> Groups { get; } = [];
 
     /// <summary>The innermost group of each position in a group, by position id.</summary>
-    public Dictionary<string, string> GroupOf { get; } = new(StringComparer.Ordinal);
+    public Dictionary<string, GraphGroup> GroupOf { get; } = new(StringComparer.Ordinal);
 
     public List<Action<IServiceCollection>> Registrations { get; } = [];
 
@@ -155,7 +171,7 @@ internal sealed class GraphCompilation<TState>
         var outer = _scope;
         _scope = InScope(name);
         Scopes.Add(new GraphScope(_scope, construct));
-        var entry = Grouped(new GraphGroup(_scope, kind, of), compile);
+        var entry = Grouped(new GraphGroup(kind, _scope, of), compile);
         _scope = outer;
         return entry;
     }
@@ -168,12 +184,12 @@ internal sealed class GraphCompilation<TState>
     {
         Groups.Add((group, _group));
         var outer = _group;
-        _group = group.Id;
+        _group = group;
         var first = Positions.Count;
         var entry = compile();
         foreach (var position in Positions.Skip(first))
         {
-            GroupOf.TryAdd(position.Id, group.Id);
+            GroupOf.TryAdd(position.Id, group);
         }
         _group = outer;
         return entry;

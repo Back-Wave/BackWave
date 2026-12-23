@@ -1,5 +1,7 @@
 using BackWave.Pro.Agents;
 using BackWave.Testing;
+using Charting = BackWave.Tests.Agents.Charting;
+using Repeating = BackWave.Tests.Agents.Repeating;
 using UseAndInclude = BackWave.Tests.Agents.UseAndInclude;
 
 namespace BackWave.Tests.Agents;
@@ -13,30 +15,47 @@ public sealed class AgentGraphTopologyTests
     private static AgentTopologyEdge Edge(string from, string to, string? label = null) => new() { From = from, To = to, Label = label };
 
     [Fact]
-    public void ThePressReleaseGraph_ChartsLikeTheFollowup_WithoutItsLoop()
+    public void ThePressReleaseGraph_ChartsLikeTheFollowup_ItsLoopAGroupWithAChoiceAtItsEnd()
     {
+        var topology = Charting.PressReleaseAgent.Definition.Topology;
+
         Assert.Equal(
             Chart(
                 "%% agent press-release, version 1",
                 "%% positions: write-draft, editor-review, escalate, publish, archive",
                 "stateDiagram-v2",
                 "    direction LR",
-                "    state \"write-draft\" as write_draft",
-                "    state \"editor-review (wait for EditorReview)\" as editor_review",
-                "    state \"escalate\" as escalate",
+                "    state \"write-draft-loop (loop)\" as write_draft_loop {",
+                "        state \"write-draft\" as write_draft",
+                "        state \"editor-review (wait for EditorReview)\" as editor_review",
+                "        state \"escalate\" as escalate",
+                "        state write_draft_loop_until <<choice>>",
+                "        [*] --> write_draft",
+                "        write_draft --> editor_review",
+                "        editor_review --> write_draft_loop_until : EditorReview",
+                "        write_draft_loop_until --> [*] : s => s.Approved || s.Escalated, or pass 3",
+                "        write_draft_loop_until --> write_draft : again",
+                "        editor_review --> escalate : after 2 days",
+                "        escalate --> write_draft_loop_until",
+                "    }",
                 "    state \"publish\" as publish",
                 "    state \"archive\" as archive",
                 "    state branch_1 <<choice>>",
-                "    [*] --> write_draft",
-                "    write_draft --> editor_review",
-                "    editor_review --> branch_1 : EditorReview",
+                "    [*] --> write_draft_loop",
+                "    write_draft_loop --> branch_1 : s => s.Approved || s.Escalated, or pass 3",
                 "    branch_1 --> publish : s => s.Approved",
                 "    branch_1 --> archive : otherwise",
-                "    editor_review --> escalate : after 2 days",
-                "    escalate --> branch_1",
                 "    publish --> [*]",
                 "    archive --> [*]"),
-            PressReleaseGraph.Definition.Topology.ToMermaid());
+            topology.ToMermaid());
+        Assert.Equal([new AgentTopologyGroup { Id = "write-draft-loop", Kind = AgentGroupKind.Loop, Name = "write-draft-loop" }], topology.Groups);
+        Assert.Equal(
+            [new() { Id = "write-draft-loop#until", Kind = AgentPointKind.Choice, Group = "write-draft-loop" },
+                new AgentTopologyPoint { Id = "branch#1", Kind = AgentPointKind.Choice }],
+            topology.Points);
+        Assert.Equal(
+            ["write-draft-loop", "write-draft-loop", "write-draft-loop", null, null],
+            topology.Positions.Select(p => p.Group));
     }
 
     [Fact]
@@ -316,6 +335,284 @@ public sealed class AgentGraphTopologyTests
                 "    state \"Page\" as Page",
                 "    [*] --> Analyze"),
             topology.ToMermaid());
+    }
+
+    [Fact]
+    public void Repeat_ChartsAGroupAroundItsBody_AndAChoiceAtItsEnd_ThatExitsWithTheUntilAndTheCap_OrGoesBack()
+    {
+        Assert.Equal(
+            Chart(
+                "%% agent research-loop, version 1",
+                "%% positions: plan, search, evaluate, generate-report",
+                "stateDiagram-v2",
+                "    direction LR",
+                "    state \"plan\" as plan",
+                "    state \"search-loop (loop)\" as search_loop {",
+                "        state \"search\" as search",
+                "        state \"evaluate\" as evaluate",
+                "        state search_loop_until <<choice>>",
+                "        [*] --> search",
+                "        search --> evaluate",
+                "        evaluate --> search_loop_until",
+                "        search_loop_until --> [*] : s => s.IsSufficient, or pass 3",
+                "        search_loop_until --> search : again",
+                "    }",
+                "    state \"generate-report\" as generate_report",
+                "    [*] --> plan",
+                "    plan --> search_loop",
+                "    search_loop --> generate_report : s => s.IsSufficient, or pass 3",
+                "    generate_report --> [*]"),
+            Repeating.ResearchLoopGraph.Definition.Topology.ToMermaid());
+    }
+
+    [Fact]
+    public void Repeat_WithEvery_ChartsTheWaitOnTheEdgeBack()
+    {
+        Assert.Equal(
+            Chart(
+                "%% agent shipment-watch, version 1",
+                "%% positions: check-shipment",
+                "stateDiagram-v2",
+                "    direction LR",
+                "    state \"check-shipment-loop (loop)\" as check_shipment_loop {",
+                "        state \"check-shipment\" as check_shipment",
+                "        state check_shipment_loop_until <<choice>>",
+                "        [*] --> check_shipment",
+                "        check_shipment --> check_shipment_loop_until",
+                "        check_shipment_loop_until --> [*] : s => s.Status == #34;delivered#34;, or pass 24",
+                "        check_shipment_loop_until --> check_shipment : again, delay 1 hour",
+                "    }",
+                "    state branch_1 <<choice>>",
+                "    [*] --> check_shipment_loop",
+                "    check_shipment_loop --> branch_1 : s => s.Status == #34;delivered#34;, or pass 24",
+                "    branch_1 --> [*] : s => s.Status != #34;delivered#34;, fail",
+                "    branch_1 --> [*] : otherwise"),
+            Repeating.ShipmentWatchGraph.Definition.Topology.ToMermaid());
+    }
+
+    [Fact]
+    public void Repeat_InsideARepeat_NestsTheGroups_AndListsLoopsAndChoicesInChainOrder()
+    {
+        var topology = Repeating.NestedLoopGraph.Definition.Topology;
+
+        Assert.Equal(
+            Chart(
+                "%% agent nested-loop, version 1",
+                "%% positions: plan, search, evaluate, generate-report",
+                "stateDiagram-v2",
+                "    direction LR",
+                "    state \"plan-loop (loop)\" as plan_loop {",
+                "        state \"plan\" as plan",
+                "        state \"search-loop (loop)\" as search_loop {",
+                "            state \"search\" as search",
+                "            state search_loop_until <<choice>>",
+                "            [*] --> search",
+                "            search --> search_loop_until",
+                "            search_loop_until --> [*] : pass 2",
+                "            search_loop_until --> search : again",
+                "        }",
+                "        state \"evaluate\" as evaluate",
+                "        state plan_loop_until <<choice>>",
+                "        [*] --> plan",
+                "        plan --> search_loop",
+                "        search_loop --> evaluate : pass 2",
+                "        evaluate --> plan_loop_until",
+                "        plan_loop_until --> [*] : pass 2",
+                "        plan_loop_until --> plan : again",
+                "    }",
+                "    state \"generate-report\" as generate_report",
+                "    [*] --> plan_loop",
+                "    plan_loop --> generate_report : pass 2",
+                "    generate_report --> [*]"),
+            topology.ToMermaid());
+        Assert.Equal(
+            [new() { Id = "plan-loop", Kind = AgentGroupKind.Loop, Name = "plan-loop" },
+                new AgentTopologyGroup { Id = "search-loop", Kind = AgentGroupKind.Loop, Name = "search-loop", Parent = "plan-loop" }],
+            topology.Groups);
+        Assert.Equal(
+            [new() { Id = "search-loop#until", Kind = AgentPointKind.Choice, Group = "search-loop" },
+                new AgentTopologyPoint { Id = "plan-loop#until", Kind = AgentPointKind.Choice, Group = "plan-loop" }],
+            topology.Points);
+    }
+
+    [Fact]
+    public void Repeat_InsideAFragment_IsAGroupInsideTheFragmentsGroup_UnderItsPrefix()
+    {
+        var topology = Repeating.FragmentLoopGraph.Definition.Topology;
+
+        Assert.Equal(
+            Chart(
+                "%% agent fragment-loop, version 1",
+                "%% positions: plan, first/search, first/evaluate, second/search, second/evaluate, generate-report",
+                "stateDiagram-v2",
+                "    direction LR",
+                "    state \"plan\" as plan",
+                "    state \"first (fragment deep-search)\" as first {",
+                "        state \"search-loop (loop)\" as first_search_loop {",
+                "            state \"search\" as first_search",
+                "            state \"evaluate\" as first_evaluate",
+                "            state first_search_loop_until <<choice>>",
+                "            [*] --> first_search",
+                "            first_search --> first_evaluate",
+                "            first_evaluate --> first_search_loop_until",
+                "            first_search_loop_until --> [*] : s => s.IsSufficient, or pass 2",
+                "            first_search_loop_until --> first_search : again",
+                "        }",
+                "        [*] --> first_search_loop",
+                "        first_search_loop --> [*] : s => s.IsSufficient, or pass 2",
+                "    }",
+                "    state \"second (fragment deep-search)\" as second {",
+                "        state \"search-loop (loop)\" as second_search_loop {",
+                "            state \"search\" as second_search",
+                "            state \"evaluate\" as second_evaluate",
+                "            state second_search_loop_until <<choice>>",
+                "            [*] --> second_search",
+                "            second_search --> second_evaluate",
+                "            second_evaluate --> second_search_loop_until",
+                "            second_search_loop_until --> [*] : s => s.IsSufficient, or pass 2",
+                "            second_search_loop_until --> second_search : again",
+                "        }",
+                "        [*] --> second_search_loop",
+                "        second_search_loop --> [*] : s => s.IsSufficient, or pass 2",
+                "    }",
+                "    state \"generate-report\" as generate_report",
+                "    [*] --> plan",
+                "    plan --> first",
+                "    first --> second : s => s.IsSufficient, or pass 2",
+                "    second --> generate_report : s => s.IsSufficient, or pass 2",
+                "    generate_report --> [*]"),
+            topology.ToMermaid());
+        Assert.Equal(
+            [new() { Id = "first", Kind = AgentGroupKind.Fragment, Name = "deep-search" },
+                new AgentTopologyGroup { Id = "first/search-loop", Kind = AgentGroupKind.Loop, Name = "search-loop", Parent = "first" },
+                new AgentTopologyGroup { Id = "second", Kind = AgentGroupKind.Fragment, Name = "deep-search" },
+                new AgentTopologyGroup { Id = "second/search-loop", Kind = AgentGroupKind.Loop, Name = "search-loop", Parent = "second" }],
+            topology.Groups);
+        Assert.Equal("first/search-loop", topology.Positions.Single(p => p.Id == "first/evaluate").Group);
+    }
+
+    [Fact]
+    public void Repeat_HoldingAWaitAndAParallelBlock_ChartsBothInsideTheLoop()
+    {
+        var topology = AgentGraph<FindingsState>
+            .Create("reviewed-loop")
+            .Repeat(loop => loop
+                .Then<PlanNode>()
+                .WaitFor<EditorReview>(TimeSpan.FromHours(6), (s, review) => s.With("reviewed"), late => late.Then<EvaluateNode>())
+                .Parallel(parallel => parallel
+                    .Branch<SearchWebNode>()
+                    .Branch<SearchDocumentsNode>()
+                    .Join<MergeFindingsNode>())
+                .Until(s => s.Findings.Count >= 4)
+                .MaxIterations(3))
+            .Then<GenerateReportNode>()
+            .Build()
+            .Topology;
+
+        Assert.Equal(
+            Chart(
+                "%% agent reviewed-loop, version 1",
+                "%% positions: plan, editor-review, evaluate, search-web, search-documents, merge-findings, generate-report",
+                "stateDiagram-v2",
+                "    direction LR",
+                "    state \"plan-loop (loop)\" as plan_loop {",
+                "        state \"plan\" as plan",
+                "        state \"editor-review (wait for EditorReview)\" as editor_review",
+                "        state \"evaluate\" as evaluate",
+                "        state \"search-web\" as search_web",
+                "        state \"search-documents\" as search_documents",
+                "        state \"merge-findings (join)\" as merge_findings",
+                "        state parallel_1 <<fork>>",
+                "        state plan_loop_until <<choice>>",
+                "        [*] --> plan",
+                "        plan --> editor_review",
+                "        editor_review --> parallel_1 : EditorReview",
+                "        parallel_1 --> search_web",
+                "        parallel_1 --> search_documents",
+                "        editor_review --> evaluate : after 6 hours",
+                "        evaluate --> parallel_1",
+                "        search_web --> merge_findings",
+                "        search_documents --> merge_findings",
+                "        merge_findings --> plan_loop_until",
+                "        plan_loop_until --> [*] : s => s.Findings.Count >= 4, or pass 3",
+                "        plan_loop_until --> plan : again",
+                "    }",
+                "    state \"generate-report\" as generate_report",
+                "    [*] --> plan_loop",
+                "    plan_loop --> generate_report : s => s.Findings.Count >= 4, or pass 3",
+                "    generate_report --> [*]"),
+            topology.ToMermaid());
+        Assert.Equal(
+            [new() { Id = "parallel#1", Kind = AgentPointKind.Fork, Group = "plan-loop" },
+                new AgentTopologyPoint { Id = "plan-loop#until", Kind = AgentPointKind.Choice, Group = "plan-loop" }],
+            topology.Points);
+    }
+
+    [Fact]
+    public void AnUntilLabel_IsTheConditionsTextOnOneLine_AndAnExplicitLabelStaysAsWritten()
+    {
+        var edges = AgentGraph<Repeating.InquiryState>
+            .Create("until-labels")
+            .Repeat(loop => loop
+                .Then<Repeating.SearchNode>()
+                .Until(s =>
+                    s.IsSufficient
+                        && s.Searches > 1)
+                .MaxIterations(2))
+            .Repeat(
+                loop => loop
+                    .Then<Repeating.EvaluateNode>()
+                    .Until(s => s.IsSufficient, label: "enough  said")
+                    .MaxIterations(2))
+            .Build()
+            .Topology
+            .Edges;
+
+        Assert.Equal(
+            ["s => s.IsSufficient && s.Searches > 1, or pass 2", "enough  said, or pass 2"],
+            edges.Where(e => e.From.EndsWith("#until", StringComparison.Ordinal) && e.Label != "again").Select(e => e.Label));
+    }
+
+    [Fact]
+    public void Build_RefusesALoopNamedLikeTheGroupOfAUse()
+    {
+        var refused = Assert.Throws<InvalidAgentGraphException>(() => AgentGraph<Repeating.InquiryState>
+            .Create("loop-like-a-use")
+            .Use(Repeating.InquiryFragments.DeepSearch, name: "first")
+            .Repeat(loop => loop.Then<Repeating.PlanNode>().MaxIterations(2), name: "first")
+            .Build());
+
+        Assert.Equal(
+            ["Loop 'first' of Repeat(..., name: \"first\") has the prefix of Use(fragment 'deep-search', name: \"first\"), and the agent's chart " +
+                "draws each as a group with that id. Give the loop another name: .Repeat(..., name: \"...\")."],
+            refused.Problems);
+    }
+
+    [Fact]
+    public void AChartStateId_NeverEndsInStartOrEnd_WhichMermaidGivesTheStartAndEndOfAGroup()
+    {
+        Assert.Equal(
+            Chart(
+                "%% agent suffix, version 1",
+                "%% positions: deep/analyze-ticket, deep-end",
+                "stateDiagram-v2",
+                "    direction LR",
+                "    state \"deep (fragment)\" as deep {",
+                "        state \"analyze-ticket\" as deep_analyze_ticket",
+                "        [*] --> deep_analyze_ticket",
+                "        deep_analyze_ticket --> [*]",
+                "    }",
+                "    state \"deep-end\" as deep_end_",
+                "    [*] --> deep",
+                "    deep --> deep_end_",
+                "    deep_end_ --> [*]"),
+            AgentGraph<SupportState>
+                .Create("suffix")
+                .Use(AgentFragment<SupportState>.Create("deep", f => f.Then<AnalyzeTicketNode>()))
+                .Then<FinalizeNode>(name: "deep-end")
+                .Build()
+                .Topology
+                .ToMermaid());
     }
 
     [Fact]

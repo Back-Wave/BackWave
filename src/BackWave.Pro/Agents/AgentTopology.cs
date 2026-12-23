@@ -50,7 +50,8 @@ public sealed class AgentTopology
 
     /// <summary>
     /// The points where a route decides or fans out without a position of its own: the choice of each
-    /// <c>Branch</c> and the fork of each <c>Parallel</c> block, in the order the edges first reach them.
+    /// <c>Branch</c>, the choice at the end of each <c>Repeat</c> loop, and the fork of each <c>Parallel</c> block,
+    /// in the order the edges first reach them.
     /// </summary>
     public IReadOnlyList<AgentTopologyPoint> Points { get; }
 
@@ -61,8 +62,8 @@ public sealed class AgentTopology
     public IReadOnlyList<AgentTopologyEdge> Edges { get; }
 
     /// <summary>
-    /// The groups that hold positions and points: each use of a fragment and each include of an agent class that
-    /// holds one. A fragment of only a delay holds none, so it has no group.
+    /// The groups that hold positions and points: each use of a fragment, each include of an agent class, and each
+    /// loop, that holds one. A fragment of only a delay holds none, so it has no group.
     /// </summary>
     public IReadOnlyList<AgentTopologyGroup> Groups { get; }
 
@@ -90,9 +91,13 @@ public sealed class AgentTopology
     /// // %% positions: write-draft, editor-review, escalate, publish, archive
     /// // stateDiagram-v2
     /// //     direction LR
-    /// //     state "write-draft" as write_draft
+    /// //     state "write-draft-loop (loop)" as write_draft_loop {
+    /// //         state "write-draft" as write_draft
+    /// //         ...
+    /// //         write_draft_loop_until --> write_draft : again
+    /// //     }
     /// //     ...
-    /// //     [*] --> write_draft
+    /// //     [*] --> write_draft_loop
     /// //     ...
     /// </code>
     /// </example>
@@ -153,8 +158,9 @@ public sealed record AgentTopologyPoint
 {
     /// <summary>
     /// The point's id, such as <c>branch#1</c> or <c>parallel#1</c>, numbered in the order the chain is written,
-    /// with the prefix of each fragment or include around it. It holds <c>#</c>, which a position id cannot.
-    /// A run never stores it, so a new number in a deploy moves no run.
+    /// with the prefix of each fragment or include around it. The end of a loop is the loop's name and
+    /// <c>#until</c>, such as <c>search-loop#until</c>. It holds <c>#</c>, which a position id cannot. A run never
+    /// stores it, so a new number in a deploy moves no run.
     /// </summary>
     public required string Id { get; init; }
 
@@ -168,7 +174,10 @@ public sealed record AgentTopologyPoint
 /// <summary>What a route does at a point.</summary>
 public enum AgentPointKind
 {
-    /// <summary>Takes one of its edges, the first whose condition holds: a <c>Branch</c>.</summary>
+    /// <summary>
+    /// Takes one of its edges, the first whose condition holds: a <c>Branch</c>, or the end of a loop, which exits
+    /// or goes back to the loop's first position.
+    /// </summary>
     Choice,
 
     /// <summary>Takes every edge at once and runs each branch: a <c>Parallel</c> block.</summary>
@@ -195,16 +204,20 @@ public sealed record AgentTopologyEdge
     public string? Label { get; init; }
 }
 
-/// <summary>A group of positions and points: a use of a fragment or an include of an agent class.</summary>
+/// <summary>A group of positions and points: a use of a fragment, an include of an agent class, or a loop.</summary>
 public sealed record AgentTopologyGroup
 {
-    /// <summary>The group's prefix, with the prefixes of the groups around it. Every position in it starts with it and a <c>/</c>.</summary>
+    /// <summary>
+    /// The group's prefix, with the prefixes of the groups around it, so every position in it starts with it and a
+    /// <c>/</c>. A loop adds no prefix: its id is the loop's name, with the prefix of each fragment or include
+    /// around it, and its positions keep their ids.
+    /// </summary>
     public required string Id { get; init; }
 
     /// <summary>What made the group.</summary>
     public required AgentGroupKind Kind { get; init; }
 
-    /// <summary>The name of the fragment, or of the included agent class.</summary>
+    /// <summary>The name of the fragment, of the included agent class, or of the loop without a prefix.</summary>
     public required string Name { get; init; }
 
     /// <summary>The id of the group around this one, or null when none is.</summary>
@@ -219,6 +232,12 @@ public enum AgentGroupKind
 
     /// <summary>An <c>Include</c> of an <see cref="AgentAttribute"/> class.</summary>
     Include,
+
+    /// <summary>
+    /// A <c>Repeat</c> loop: its body, and the choice at its end, which exits the loop or goes back to its first
+    /// position.
+    /// </summary>
+    Loop,
 }
 
 /// <summary>How many of an agent's edges its topology declares.</summary>

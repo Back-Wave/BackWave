@@ -185,6 +185,8 @@ internal static partial class GraphRoutes
         return span == TimeSpan.Zero ? "0 seconds" : span.ToString("c", System.Globalization.CultureInfo.InvariantCulture);
     }
 
+    public static string OneLine(string? text) => string.Join(' ', (text ?? "").Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+
     private static JsonTypeInfo<TState> TypeInfo<TState>(AgentContext context)
         => (JsonTypeInfo<TState>)context.Json!.GetTypeInfo(typeof(TState));
 }

@@ -41,7 +41,7 @@ public sealed class AgentBranchBuilder<TState>
         Func<TState, bool> condition, string? label = null, [CallerArgumentExpression(nameof(condition))] string? conditionText = null)
     {
         ArgumentNullException.ThrowIfNull(condition);
-        return Start(condition, !string.IsNullOrWhiteSpace(label) ? label : OneLine(conditionText) is { Length: > 0 } text ? text : "when");
+        return Start(condition, !string.IsNullOrWhiteSpace(label) ? label : GraphRoutes.OneLine(conditionText) is { Length: > 0 } text ? text : "when");
     }
 
     /// <summary>
@@ -50,8 +50,6 @@ public sealed class AgentBranchBuilder<TState>
     /// </summary>
     /// <returns>The new arm, to add steps to.</returns>
     public AgentBranchArm<TState> Otherwise() => Start(null, "otherwise");
-
-    private static string OneLine(string? text) => string.Join(' ', (text ?? "").Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
 
     private AgentBranchArm<TState> Start(Func<TState, bool>? condition, string label)
     {

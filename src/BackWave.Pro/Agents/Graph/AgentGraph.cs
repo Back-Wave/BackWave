@@ -246,8 +246,9 @@ public sealed class AgentGraph<TState> : AgentChain<TState, AgentGraph<TState>>
     /// step after its end; a loop with no <c>MaxIterations</c>, a cap below 1, an <c>Every</c> of zero or less, an
     /// empty body, a body that does not start with a position, a step after its <c>Until</c>, <c>MaxIterations</c>,
     /// or <c>Every</c>, one of those set twice, or a name that breaks the id rule, is longer than 64 characters with
-    /// its prefixes, or that a position or another loop has; a position that no route reaches; or a move from a
-    /// position the graph has, to a position it lacks, or from an id that another move maps.
+    /// its prefixes, that a position or another loop has, or that is the prefix of a <c>Use</c> or <c>Include</c>; a
+    /// position that no route reaches; or a move from a position the graph has, to a position it lacks, or from an id
+    /// that another move maps.
     /// </exception>
     /// <example>
     /// <code>
@@ -359,7 +360,8 @@ public sealed class AgentGraph<TState> : AgentChain<TState, AgentGraph<TState>>
         return new GraphModel<TState>(
             start, positions, compilation.Scopes, compilation.Registrations, moved, [.. _capabilities, .. compilation.Capabilities], problems)
         {
-            Points = compilation.Points,
+            NumberedPoints = compilation.Points,
+            Loops = compilation.Loops,
             Groups = compilation.Groups,
             GroupOf = compilation.GroupOf,
         };
