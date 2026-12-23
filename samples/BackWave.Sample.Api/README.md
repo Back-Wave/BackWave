@@ -35,13 +35,10 @@ Storage is chosen by the `BackWave:Store` config key: `InMemory` (default), `Sql
 | `Sqlite`          | none — a local file    | ✅ commits/rolls back atomically (co-resident) | ✅                 |
 | `SqliteDedicated` | none — a local file    | returns **409** (BackWave on its own file) | ✅                 |
 | `Postgres`        | `docker compose up -d` | ✅ commits/rolls back atomically           | ✅                 |
-| `SqlServer`       | `docker compose up -d` | ✅ commits/rolls back atomically           | returns **409**    |
+| `SqlServer`       | `docker compose up -d` | ✅ commits/rolls back atomically           | ✅                 |
 | `Oracle`          | `docker compose up -d` | returns **409** (no business table)        | ✅                 |
 
-The sample runs Agents on In-Memory, Postgres, SQLite, and Oracle. It keeps them off on SQL Server,
-which has no `bwv` lane to verify them. There the sample skips `UseAgents`, logs
-`Agents are off on the SqlServer store: ...` at startup, and every `/agents` route answers 409 with
-the same reason. See [Agents (BackWave Pro)](#agents-backwave-pro).
+The sample runs Agents on every store. See [Agents (BackWave Pro)](#agents-backwave-pro).
 
 The **SQLite Embedded Adapter** needs no server — just a local `.db` file (written under the content
 root). Two deployments demonstrate the spectrum:
