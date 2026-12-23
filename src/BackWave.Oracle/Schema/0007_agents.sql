@@ -262,7 +262,7 @@ BEGIN
         capability         VARCHAR2(1000 CHAR) NULL,
         effect             VARCHAR2(1000 CHAR) NULL,
         resource_name      VARCHAR2(1000 CHAR) NULL,
-        policy_version     VARCHAR2(1000 CHAR) NULL,
+        approver           VARCHAR2(1000 CHAR) NULL,
         decision           NUMBER(10) NULL,
         outcome            VARCHAR2(1000 CHAR) NULL,
         reason_code        VARCHAR2(1000 CHAR) NULL,

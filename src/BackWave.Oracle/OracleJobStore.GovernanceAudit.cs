@@ -11,7 +11,7 @@ public sealed partial class OracleJobStore : IGovernanceAuditStore
     private const string RecordColumns =
         "a.sequence, a.recorded_at, a.record_id, a.kind, a.run_id, a.segment_id, a.execution_id, a.attempt, a.action_id, "
         + "a.related_id, a.actor_kind, a.actor, a.subject, a.agent, a.definition_version, a.deployment, a.capability, a.effect, "
-        + "a.resource_name, a.policy_version, a.decision, a.outcome, a.reason_code, a.action_hash, a.approval_id, a.control_epoch, "
+        + "a.resource_name, a.approver, a.decision, a.outcome, a.reason_code, a.action_hash, a.approval_id, a.control_epoch, "
         + "a.detail";
 
     private const string GovernanceHoldColumns =
@@ -273,10 +273,10 @@ public sealed partial class OracleJobStore : IGovernanceAuditStore
             """
             INSERT INTO backwave.agent_audit
                 (record_id, kind, recorded_at, run_id, segment_id, execution_id, attempt, action_id, related_id, actor_kind,
-                 actor, subject, agent, definition_version, deployment, capability, effect, resource_name, policy_version,
+                 actor, subject, agent, definition_version, deployment, capability, effect, resource_name, approver,
                  decision, outcome, reason_code, action_hash, approval_id, control_epoch, detail)
             VALUES (:recordId, :kind, :recordedAt, :runId, :segmentId, :executionId, :attempt, :actionId, :relatedId, :actorKind,
-                    :actor, :subject, :agent, :definitionVersion, :deployment, :capability, :effect, :resourceName, :policyVersion,
+                    :actor, :subject, :agent, :definitionVersion, :deployment, :capability, :effect, :resourceName, :approver,
                     :decision, :outcome, :reasonCode, :actionHash, :approvalId, :controlEpoch, :detail)
             """,
             connection, transaction);
@@ -298,7 +298,7 @@ public sealed partial class OracleJobStore : IGovernanceAuditStore
         insert.Parameters.Add(StrN("capability", EncodeText(record.Capability)));
         insert.Parameters.Add(StrN("effect", EncodeText(record.Effect)));
         insert.Parameters.Add(StrN("resourceName", EncodeText(record.Resource)));
-        insert.Parameters.Add(StrN("policyVersion", EncodeText(record.PolicyVersion)));
+        insert.Parameters.Add(StrN("approver", EncodeText(record.Approver)));
         insert.Parameters.Add(IntN("decision", (int?)record.Decision));
         insert.Parameters.Add(StrN("outcome", EncodeText(record.Outcome)));
         insert.Parameters.Add(StrN("reasonCode", EncodeText(record.ReasonCode)));
@@ -653,7 +653,7 @@ public sealed partial class OracleJobStore : IGovernanceAuditStore
             Capability = Text(16),
             Effect = Text(17),
             Resource = Text(18),
-            PolicyVersion = Text(19),
+            Approver = Text(19),
             Decision = (GovernanceDecision?)Number(20),
             Outcome = Text(21),
             ReasonCode = Text(22),
@@ -706,7 +706,7 @@ public sealed partial class OracleJobStore : IGovernanceAuditStore
                 nameof(record));
         }
         if (new[] { record.Actor, record.Subject, record.Agent, record.Deployment, record.Capability, record.Effect, record.Resource,
-                record.PolicyVersion, record.Outcome, record.ReasonCode, record.ActionHash }.FirstOrDefault(t => t?.Length > bounds.MaxGovernanceTextLength) is { } text)
+                record.Approver, record.Outcome, record.ReasonCode, record.ActionHash }.FirstOrDefault(t => t?.Length > bounds.MaxGovernanceTextLength) is { } text)
         {
             throw new ArgumentException(
                 $"Governance record {record.RecordId} has a text field of {text.Length} characters, more than the MaxGovernanceTextLength bound of {bounds.MaxGovernanceTextLength}.",

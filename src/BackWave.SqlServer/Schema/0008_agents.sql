@@ -214,7 +214,7 @@ IF OBJECT_ID(N'backwave.agent_audit', N'U') IS NULL
         capability         nvarchar(450) COLLATE Latin1_General_100_BIN2 NULL,
         effect             nvarchar(max) NULL,
         [resource]         nvarchar(max) NULL,
-        policy_version     nvarchar(max) NULL,
+        approver           nvarchar(max) NULL,
         decision           int NULL,
         outcome            nvarchar(max) NULL,
         reason_code        nvarchar(max) NULL,

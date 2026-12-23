@@ -12,7 +12,7 @@ public sealed partial class SqlServerJobStore : IGovernanceAuditStore
     private const string RecordColumns =
         "a.[sequence], a.recorded_at, a.record_id, a.kind, a.run_id, a.segment_id, a.execution_id, a.attempt, a.action_id, "
         + "a.related_id, a.actor_kind, a.actor, a.subject, a.agent, a.definition_version, a.deployment, a.capability, a.effect, "
-        + "a.[resource], a.policy_version, a.decision, a.outcome, a.reason_code, a.action_hash, a.approval_id, a.control_epoch, "
+        + "a.[resource], a.approver, a.decision, a.outcome, a.reason_code, a.action_hash, a.approval_id, a.control_epoch, "
         + "a.detail";
 
     private const string GovernanceHoldColumns =
@@ -50,10 +50,10 @@ public sealed partial class SqlServerJobStore : IGovernanceAuditStore
         {RegisterAuditWriter}
         INSERT INTO backwave.agent_audit
             (record_id, kind, recorded_at, run_id, segment_id, execution_id, attempt, action_id, related_id, actor_kind,
-             actor, subject, agent, definition_version, deployment, capability, effect, [resource], policy_version,
+             actor, subject, agent, definition_version, deployment, capability, effect, [resource], approver,
              decision, outcome, reason_code, action_hash, approval_id, control_epoch, detail)
         VALUES (@recordId, @kind, @recordedAt, @runId, @segmentId, @executionId, @attempt, @actionId, @relatedId, @actorKind,
-                @actor, @subject, @agent, @definitionVersion, @deployment, @capability, @effect, @resource, @policyVersion,
+                @actor, @subject, @agent, @definitionVersion, @deployment, @capability, @effect, @resource, @approver,
                 @decision, @outcome, @reasonCode, @actionHash, @approvalId, @controlEpoch, @detail);
         """;
 
@@ -268,7 +268,7 @@ public sealed partial class SqlServerJobStore : IGovernanceAuditStore
         parameters.Add("capability", SqlDbType.NVarChar, GovernanceTextColumnLength).Value = (object?)record.Capability ?? DBNull.Value;
         parameters.Add("effect", SqlDbType.NVarChar, -1).Value = (object?)record.Effect ?? DBNull.Value;
         parameters.Add("resource", SqlDbType.NVarChar, -1).Value = (object?)record.Resource ?? DBNull.Value;
-        parameters.Add("policyVersion", SqlDbType.NVarChar, -1).Value = (object?)record.PolicyVersion ?? DBNull.Value;
+        parameters.Add("approver", SqlDbType.NVarChar, -1).Value = (object?)record.Approver ?? DBNull.Value;
         parameters.Add("decision", SqlDbType.Int).Value = (object?)(int?)record.Decision ?? DBNull.Value;
         parameters.Add("outcome", SqlDbType.NVarChar, -1).Value = (object?)record.Outcome ?? DBNull.Value;
         parameters.Add("reasonCode", SqlDbType.NVarChar, -1).Value = (object?)record.ReasonCode ?? DBNull.Value;
@@ -628,7 +628,7 @@ public sealed partial class SqlServerJobStore : IGovernanceAuditStore
             Capability = Text(16),
             Effect = Text(17),
             Resource = Text(18),
-            PolicyVersion = Text(19),
+            Approver = Text(19),
             Decision = (GovernanceDecision?)Number(20),
             Outcome = Text(21),
             ReasonCode = Text(22),
@@ -673,7 +673,7 @@ public sealed partial class SqlServerJobStore : IGovernanceAuditStore
                 nameof(record));
         }
         if (new[] { record.Actor, record.Subject, record.Agent, record.Deployment, record.Capability, record.Effect, record.Resource,
-                record.PolicyVersion, record.Outcome, record.ReasonCode, record.ActionHash }.FirstOrDefault(t => t?.Length > bounds.MaxGovernanceTextLength) is { } text)
+                record.Approver, record.Outcome, record.ReasonCode, record.ActionHash }.FirstOrDefault(t => t?.Length > bounds.MaxGovernanceTextLength) is { } text)
         {
             throw new ArgumentException(
                 $"Governance record {record.RecordId} has a text field of {text.Length} characters, more than the MaxGovernanceTextLength bound of {bounds.MaxGovernanceTextLength}.",
