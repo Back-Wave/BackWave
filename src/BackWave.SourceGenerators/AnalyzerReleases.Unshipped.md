@@ -21,3 +21,8 @@ BW0023  | BackWave | Error    | [AgentNode] outside an [Agent] class
 BW0024  | BackWave | Error    | Invalid [AgentSignal] record
 BW0025  | BackWave | Warning  | Two [AgentSignal] records share a signal name
 BW0026  | BackWave | Error    | Invalid [Effect] record
+BW0027  | BackWave | Error    | A route captures nothing
+BW0028  | BackWave | Error    | A route reads no source of change
+BW0029  | BackWave | Error    | A route writes nothing
+BW0030  | BackWave | Error    | A route blocks on nothing
+BW0031  | BackWave | Error    | A route calls only code that the analyzer can see is pure
