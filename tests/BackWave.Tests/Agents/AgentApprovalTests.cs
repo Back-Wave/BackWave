@@ -174,6 +174,9 @@ public sealed class AgentApprovalTests
         var decisions = await DecisionsAsync(host, runId);
         Assert.Equal([GovernanceDecision.RequireApproval, GovernanceDecision.Allow], decisions.Select(d => d.Decision!.Value));
         Assert.Equal((signal.SignalId, approval.ActionHash, approval.ActionId), (decisions[1].ApprovalId!.Value, decisions[1].ActionHash!, decisions[1].ActionId!.Value));
+        Assert.Equal([null, "bob"], decisions.Select(d => d.Approver));
+        var outcome = Assert.Single(await host.Harness.Store.ListGovernanceRecordsAsync(new GovernanceRecordQuery { RunId = runId, Kind = GovernanceRecordKind.Outcome }));
+        Assert.Null(outcome.Record.Approver);
         Assert.Equal(approval.ActionId.ToString("D"), Assert.Single(host.Ledger.Calls).Key);
         Assert.Empty(host.Ledger.Undecided);
         Assert.Equal(AgentApprovalResult.AlreadyPresent, await host.Agents.ApproveAsync(runId, approval.ActionHash, "bob"));
@@ -293,6 +296,22 @@ public sealed class AgentApprovalTests
     }
 
     [Fact]
+    public void AnApproverLongerThanTheStoreBound_IsCut_SoTheDecisionStillFitsTheStore()
+    {
+        var bounds = new StoreBounds { MaxGovernanceTextLength = 4 };
+        var seed = new AgentSeed(
+            Guid.NewGuid(), "a", 1, "d", "a", null, null, new Dictionary<string, string>(), 0, DateTimeOffset.UnixEpoch, new byte[32],
+            StateAddress.Of(new byte[32], [1]));
+        var verdict = new PolicyVerdict(GovernanceDecision.Allow, "allowed", "allowed", null, null, [], ApprovalId: Guid.NewGuid());
+
+        var decision = AgentGovernance.EffectDecision(
+            seed, Guid.NewGuid(), Guid.NewGuid(), 1, Guid.NewGuid(), "e", "h", 0, verdict,
+            new ApprovalEvidence.Approved(verdict.ApprovalId!.Value, "h", "bartholomew", ApproverChecked: false), bounds);
+
+        Assert.Equal("bart", decision.Approver);
+    }
+
+    [Fact]
     public async Task ARevokeAfterTheApproval_AndBeforeTheDispatch_Denies()
     {
         var host = new AgentTestHost(gates: AgentTestHost.AllowEverything, governance: g => Approvals(g));
@@ -306,8 +325,8 @@ public sealed class AgentApprovalTests
         Assert.Contains("revoked", OutcomeOf(run));
         var decisions = await DecisionsAsync(host, runId);
         Assert.Equal(
-            [(GovernanceDecision.RequireApproval, "approval-required"), (GovernanceDecision.Deny, "revoked")],
-            decisions.Select(d => (d.Decision!.Value, d.ReasonCode!)));
+            [(GovernanceDecision.RequireApproval, "approval-required", null), (GovernanceDecision.Deny, "revoked", null)],
+            decisions.Select(d => (d.Decision!.Value, d.ReasonCode!, d.Approver)));
         Assert.Empty(host.Ledger.Calls);
     }
 
@@ -502,7 +521,7 @@ public sealed class AgentApprovalTests
         Assert.Contains("the order shipped", OutcomeOf(run));
         Assert.Contains("carol", OutcomeOf(run));
         var decision = (await DecisionsAsync(host, runId))[^1];
-        Assert.Equal((GovernanceDecision.Deny, "approval-rejected"), (decision.Decision!.Value, decision.ReasonCode!));
+        Assert.Equal((GovernanceDecision.Deny, "approval-rejected", "carol"), (decision.Decision!.Value, decision.ReasonCode!, decision.Approver));
         Assert.Empty(host.Ledger.Calls);
     }
 
@@ -749,6 +768,7 @@ public sealed class AgentApprovalTests
 
         Assert.Empty(host.Ledger.Calls);
         Assert.DoesNotContain(await DecisionsAsync(host, runId), d => d.Decision == GovernanceDecision.Allow);
+        Assert.All(await DecisionsAsync(host, runId), d => Assert.Null(d.Approver));
         switch (verb)
         {
             case ControlVerb.Revoke:
@@ -831,7 +851,7 @@ public sealed class AgentApprovalTests
             [(GovernanceDecision.RequireApproval, "approval-required"), (GovernanceDecision.RequireApproval, "approval-insufficient")],
             decisions.Select(d => (d.Decision!.Value, d.ReasonCode!)));
         var bob = Assert.Single(await SignalsAsync(host, runId));
-        Assert.Equal((null, bob.SignalId), (decisions[1].ApprovalId, decisions[1].RelatedId));
+        Assert.Equal((null, bob.SignalId, "bob"), (decisions[1].ApprovalId, decisions[1].RelatedId, decisions[1].Approver));
 
         Assert.Equal(AgentApprovalResult.Posted, await host.Agents.ApproveAsync(runId, approval.ActionHash, "carol"));
         var run = await FinishAsync(host, runId);
@@ -839,7 +859,7 @@ public sealed class AgentApprovalTests
         Assert.Equal("succeeded refund-1", OutcomeOf(run));
         var carol = (await SignalsAsync(host, runId)).Single(s => s.Sender == "carol");
         var allowed = (await DecisionsAsync(host, runId))[^1];
-        Assert.Equal((GovernanceDecision.Allow, carol.SignalId), (allowed.Decision!.Value, allowed.ApprovalId!.Value));
+        Assert.Equal((GovernanceDecision.Allow, carol.SignalId, "carol"), (allowed.Decision!.Value, allowed.ApprovalId!.Value, allowed.Approver));
         Assert.Single(host.Ledger.Calls);
     }
 

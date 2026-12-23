@@ -445,6 +445,8 @@ public sealed class AgentOperator
         return (await AskAsync(request, cancellationToken).ConfigureAwait(false)).Allows;
     }
 
+    internal bool ViewGovernanceSet => _catalog.Controls.AuthorizeViewGovernance is not null;
+
     internal async ValueTask<(string Gate, bool Set, bool Allows)> AskAsync(AgentOperatorRequest request, CancellationToken cancellationToken)
     {
         var asked = request switch
