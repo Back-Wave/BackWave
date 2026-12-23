@@ -46,14 +46,8 @@ internal static class AgentRunsLoader
         {
             (counts, page) = scope switch
             {
-                RunsScope.Listed shown => (await CountAsync(monitor, shown, ct).ConfigureAwait(false), await monitor.ListRunsAsync(
-                    new AgentRunListQuery
-                    {
-                        Filter = shown.Filter(tab),
-                        After = query.After,
-                        Limit = Math.Min(PageSize, services.GetRequiredService<BackWaveMonitor>().MaxMonitorPageSize),
-                    },
-                    ct).ConfigureAwait(false)),
+                RunsScope.Listed shown => (await CountAsync(monitor, shown, ct).ConfigureAwait(false), await PageAsync(
+                    monitor, shown.Filter(tab), query.After, services.GetRequiredService<BackWaveMonitor>().MaxMonitorPageSize, ct).ConfigureAwait(false)),
                 RunsScope.Outside => (AgentRunsCounts.Zero, new AgentRunPage([], null)),
                 _ => (null, new AgentRunPage([], null)),
             };
@@ -89,6 +83,21 @@ internal static class AgentRunsLoader
     }
 
     // Each count once: the tabs, then the wait reasons the stat cards add. The cards reuse the tab counts.
+    // Reads one run past the page, so the list links to older runs only when one exists. A store whose page bound is
+    // below that pages by its own bound.
+    private static async Task<AgentRunPage> PageAsync(AgentMonitor monitor, AgentRunFilter filter, AgentRunCursor? after, int max, CancellationToken ct)
+    {
+        var limit = Math.Min(PageSize + 1, max);
+        var page = await monitor.ListRunsAsync(new AgentRunListQuery { Filter = filter, After = after, Limit = limit }, ct).ConfigureAwait(false);
+        if (limit <= PageSize)
+        {
+            return page;
+        }
+        return page.Runs.Count > PageSize
+            ? new AgentRunPage([.. page.Runs.Take(PageSize)], new AgentRunCursor(page.Runs[PageSize - 1].StartedAt, page.Runs[PageSize - 1].RunId))
+            : new AgentRunPage(page.Runs, null);
+    }
+
     private static async Task<AgentRunsCounts> CountAsync(AgentMonitor monitor, RunsScope.Listed scope, CancellationToken ct)
     {
         var tabs = new Dictionary<AgentRunsTab, AgentRunCount>();

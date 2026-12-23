@@ -166,7 +166,16 @@ public sealed partial class AgentRunsPageTests
     {
         await using var host = await PageHost.StartAsync(new PageHostOptions());
         var started = new List<Guid>();
-        for (var i = 0; i < 55; i++)
+        for (var i = 0; i < 50; i++)
+        {
+            started.Add(await host.StartAsync<PageSkipAgent>(Acme));
+        }
+
+        var full = await host.TextAsync($"{Runs}?tab=all");
+        Assert.Equal(50, RowIds(full).Count);
+        Assert.DoesNotMatch(OlderLink(), full);
+
+        for (var i = 0; i < 5; i++)
         {
             started.Add(await host.StartAsync<PageSkipAgent>(Acme));
         }
