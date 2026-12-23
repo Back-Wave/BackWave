@@ -793,6 +793,46 @@ public sealed class AgentBudgetTests
     }
 
     [Fact]
+    public async Task TheSameBudgetChangeTwice_EnqueuesOneResumePass_AndTwoChangesEnqueueTwo()
+    {
+        var host = new AgentTestHost(gates: AllowBudgets, governance: Spending(budgets: g => g.Budget(AgentBudgetScope.Global, Cents, BudgetMode.Hard, 3_000)));
+        var change = Request(AgentBudgetScope.Global, limit: 6_000);
+
+        Assert.Equal(AgentBudgetSetResult.Created, await host.Operator.SetBudgetAsync(change));
+        Assert.Equal(AgentBudgetSetResult.Unchanged, await host.Operator.SetBudgetAsync(change));
+        Assert.Equal(1, await PassesAsync(host));
+
+        Assert.Equal(AgentBudgetSetResult.Changed, await host.Operator.SetBudgetAsync(Request(AgentBudgetScope.Global, limit: 7_000)));
+        Assert.Equal(2, await PassesAsync(host));
+    }
+
+    [Fact]
+    public async Task AChangeAppliedAgainAfterAnotherChange_ResumesTheRunsTheOtherChangeHeld()
+    {
+        var host = new AgentTestHost(gates: AllowBudgets, governance: Spending(budgets: g => g.Budget(AgentBudgetScope.Global, Cents, BudgetMode.Hard, 3_000)));
+        var raise = Request(AgentBudgetScope.Global, limit: 10_000);
+        var first = await host.Agents.StartAsync<RefundAgent, RefundState>(Refund40);
+        await host.DrainAsync();
+        Assert.Equal(AgentWaitReason.BudgetExhausted, (await host.Agents.GetRunAsync(first))!.Wait!.Reason);
+        Assert.Equal(AgentBudgetSetResult.Created, await host.Operator.SetBudgetAsync(raise));
+        await host.DrainAsync();
+        Assert.Equal("succeeded refund-1", OutcomeOf((await host.Agents.GetRunAsync(first))!));
+
+        Assert.Equal(AgentBudgetSetResult.Changed, await host.Operator.SetBudgetAsync(Request(AgentBudgetScope.Global, limit: 5_000)));
+        var second = await host.Agents.StartAsync<RefundAgent, RefundState>(Refund40 with { Order = "order-8" });
+        await host.DrainAsync();
+        Assert.Equal(AgentWaitReason.BudgetExhausted, (await host.Agents.GetRunAsync(second))!.Wait!.Reason);
+
+        Assert.Equal(AgentBudgetSetResult.Changed, await host.Operator.SetBudgetAsync(raise));
+        await host.DrainAsync();
+
+        Assert.Equal("succeeded refund-2", OutcomeOf((await host.Agents.GetRunAsync(second))!));
+    }
+
+    private static async Task<int> PassesAsync(AgentTestHost host)
+        => (await host.Harness.Store.ListJobsAsync(new JobQuery())).Count(j => j.WireName == AgentControlSweep.WireName);
+
+    [Fact]
     public void AChildRunsSpend_DrawsOnEveryAncestorRunsBudget()
     {
         var parent = Guid.NewGuid();

@@ -314,6 +314,10 @@ internal static class AgentSlots
         return views;
     }
 
+    public static AgentSlotView Timed(AgentSlotView slot, IReadOnlyList<JobTransition>? history) => history is [{ Ordinal: 0 } first, ..]
+        ? slot with { QueuedAt = first.Timestamp, StartedAt = history.FirstOrDefault(t => t.State == JobState.Leased)?.Timestamp }
+        : slot;
+
     public static SlotWork? WorkOf(RunSlot slot, RunSlot? parent, JobState? rerunOf, AgentSeed seed, string startNode)
     {
         if ((slot.Continued is null && parent is { Job.State: var parentState } && !parentState.IsTerminal())

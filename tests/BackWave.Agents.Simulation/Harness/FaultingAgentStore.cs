@@ -15,6 +15,7 @@ internal sealed class FaultingAgentStore(SabotageStore inner, SimProcess process
     internal static readonly Dictionary<string, (FaultPoint? Before, FaultPoint? After)> Points = new()
     {
         [nameof(GetJobOutputAsync)] = (null, FaultPoint.AfterParentRead),
+        [nameof(GetJobOutputsAsync)] = (null, FaultPoint.AfterParentRead),
         [nameof(ReadControlEpochAsync)] = (null, FaultPoint.AfterControlRead),
         [nameof(ReadControlsAsync)] = (null, FaultPoint.AfterControlRead),
         [nameof(DecideAsync)] = (null, FaultPoint.AfterInboxDecision),
@@ -52,7 +53,7 @@ internal sealed class FaultingAgentStore(SabotageStore inner, SimProcess process
         {
             await simulation.ConsultAsync(handler, after);
         }
-        if (handler is not null && method is nameof(GetJobOutputAsync) or nameof(GetStateBlobAsync))
+        if (handler is not null && method is nameof(GetJobOutputAsync) or nameof(GetJobOutputsAsync) or nameof(GetStateBlobAsync))
         {
             handler.PastParentRead = true;
         }

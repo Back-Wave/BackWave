@@ -436,17 +436,27 @@ public sealed class AgentOperator
     public async ValueTask<bool> CanAsync(AgentOperatorRequest request, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(request);
+        return (await AskAsync(request, cancellationToken).ConfigureAwait(false)).Allows;
+    }
+
+    internal async ValueTask<(string Gate, bool Set, bool Allows)> AskAsync(AgentOperatorRequest request, CancellationToken cancellationToken)
+    {
         var asked = request switch
         {
             AgentOperatorRequest.Lift lift => lift with { Control = await StoredAsync(lift.ControlId, cancellationToken).ConfigureAwait(false) },
             AgentOperatorRequest.Release release => release with { Control = await StoredAsync(release.ControlId, cancellationToken).ConfigureAwait(false) },
             _ => request,
         };
-        return await _catalog.Controls.AllowsAsync(asked, cancellationToken).ConfigureAwait(false);
+        var (gate, name) = _catalog.Controls.For(asked);
+        return (name, gate is not null, gate is not null && await gate(asked, cancellationToken).ConfigureAwait(false));
     }
 
     private async ValueTask<AgentControl?> StoredAsync(Guid controlId, CancellationToken cancellationToken)
         => await _controls.GetControlAsync(controlId, cancellationToken).ConfigureAwait(false) is { } row ? AgentControl.Of(row) : null;
+
+    internal async ValueTask<IReadOnlyList<Guid>> HoldSegmentsAsync(Guid controlId, int limit, CancellationToken cancellationToken)
+        => [.. (await ((ISignalInboxStore)_store).FindControlHoldsAsync(controlId, _clock.GetUtcNow(), null, limit, cancellationToken).ConfigureAwait(false))
+            .Select(hold => hold.WorkflowId)];
 
     /// <summary>Reads every active control.</summary>
     /// <param name="cancellationToken">Cancels the request.</param>
@@ -481,8 +491,22 @@ public sealed class AgentOperator
             ? null
             : await AgentSlotRunner.LineageAsync(
                 _store, live.JobId, JsonSerializer.Deserialize(live.Payload.Span, AgentJson.Default.AgentSlot)!, live.State, cancellationToken).ConfigureAwait(false);
+        return await DecideAsync(seed, live?.JobId, lineage, cancellationToken).ConfigureAwait(false);
+    }
+
+    internal async ValueTask<AgentControlDecision> ExplainAsync(AgentRunRead.Projected read, CancellationToken cancellationToken)
+    {
+        await _catalog.Controls.AuthorizeAsync(new AgentOperatorRequest.Explain(read.RunId), cancellationToken).ConfigureAwait(false);
+        var current = read.Graph.Kept[^1];
+        var live = current.Slots.FirstOrDefault(slot => !slot.Job.State.IsTerminal());
+        var lineage = live is null ? null : AgentRuns.LineageOf(live.Job.JobId, live.Payload, live.Job.State, read.Graph.Slots);
+        return await DecideAsync(current.Seed, live?.Job.JobId, lineage, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async ValueTask<AgentControlDecision> DecideAsync(AgentSeed seed, Guid? live, SlotLineage? lineage, CancellationToken cancellationToken)
+    {
         var controls = await _controls.ReadControlsAsync(cancellationToken).ConfigureAwait(false);
-        var subject = await AgentSlotRunner.SubjectAsync(_store, seed, live?.JobId, lineage, controls.Active, cancellationToken).ConfigureAwait(false);
+        var subject = await AgentSlotRunner.SubjectAsync(_store, seed, live, lineage, controls.Active, cancellationToken).ConfigureAwait(false);
         return AgentControlRules.Decide(ControlPoint.NodeStart, subject, controls.Active);
     }
 
@@ -849,9 +873,6 @@ public sealed class AgentControlGates
         AgentOperatorRequest.ViewSlotStates => (AuthorizeViewRunState, nameof(AuthorizeViewRunState)),
         _ => throw new UnreachableException($"No gate decides a {request.GetType().Name} request."),
     };
-
-    internal async ValueTask<bool> AllowsAsync(AgentOperatorRequest request, CancellationToken cancellationToken)
-        => For(request).Gate is { } gate && await gate(request, cancellationToken).ConfigureAwait(false);
 
     internal async ValueTask AuthorizeAsync(AgentOperatorRequest request, CancellationToken cancellationToken)
     {

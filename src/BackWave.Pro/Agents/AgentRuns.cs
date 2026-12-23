@@ -542,7 +542,8 @@ internal static class AgentRuns
         var history = new List<AgentNodeExecution>();
         var pending = new List<AgentNodeExecution>();
         var current = slots[rootId];
-        var state = current.Continued is SlotOutput.RolledOver rolled ? StateAfter(rolled.Resume, seed.Input) : seed.Input;
+        var state = (current.Continued is SlotOutput.RolledOver rolled ? ChangedStateOf(rolled.Resume) : null) ?? seed.Input;
+        var stateSlot = rootId;
         HoldReason? branchHold = null;
         SlotWork work;
         while (true)
@@ -575,7 +576,10 @@ internal static class AgentRuns
             {
                 pending.Add(new AgentNodeExecution(LineageIds.Derive(current.Job.JobId, LineageIds.Next), release.Then.Node));
             }
-            state = StateAfter(current.Output, state);
+            if (ChangedStateOf(current.Output) is { } set)
+            {
+                (state, stateSlot) = (set, current.Job.JobId);
+            }
             if (current.Output is SlotOutput.Forked f)
             {
                 branchHold = null;
@@ -653,7 +657,7 @@ internal static class AgentRuns
             wait = wait with { Reason = HeldBy(hold.Reason).Reason, Until = null };
         }
         var endedAt = status is AgentRunStatus.Completed or AgentRunStatus.Failed or AgentRunStatus.Cancelled or AgentRunStatus.Drained ? last.TerminalAt : null;
-        return new RunProjection(status, reason, wait, state, history, pending, current.Output?.Nodes ?? parentOutput?.Nodes ?? 0, endedAt);
+        return new RunProjection(status, reason, wait, state, stateSlot, history, pending, current.Output?.Nodes ?? parentOutput?.Nodes ?? 0, endedAt);
 
         void Record(RunSlot slot, AgentNodeExecution execution)
         {
@@ -685,8 +689,7 @@ internal static class AgentRuns
         _ => null,
     };
 
-    /// <summary>The state the run holds after a slot committed <paramref name="output"/>, which was <paramref name="state"/> before it.</summary>
-    private static StateAddress StateAfter(SlotOutput? output, StateAddress state) => output switch
+    private static StateAddress? ChangedStateOf(SlotOutput? output) => output switch
     {
         SlotOutput.Continued c => c.State,
         SlotOutput.Completed c => c.State,
@@ -697,7 +700,7 @@ internal static class AgentRuns
         SlotOutput.Governed g => g.Then.State,
         SlotOutput.AwaitingApproval a => a.Then.State,
         SlotOutput.Spawning c => c.Then.State,
-        _ => state,
+        _ => null,
     };
 
     /// <summary>
@@ -717,7 +720,7 @@ internal static class AgentRuns
     };
 
     /// <summary>The lineage of slot <paramref name="id"/> from every committed slot of its kept segments: a slot they lack was purged.</summary>
-    private static SlotLineage LineageOf(Guid id, AgentSlot slot, JobState state, IReadOnlyDictionary<Guid, RunSlot> slots)
+    public static SlotLineage LineageOf(Guid id, AgentSlot slot, JobState state, IReadOnlyDictionary<Guid, RunSlot> slots)
         => ((LineageWalk.Known)SlotLineage.Walk(id, slot, state, slots, purged: _ => true)).Lineage;
 }
 
@@ -750,5 +753,5 @@ internal static class ReservedKeys
 }
 
 internal sealed record RunProjection(
-    AgentRunStatus Status, string? FailureReason, AgentWait? Wait, StateAddress State, IReadOnlyList<AgentNodeExecution> History,
+    AgentRunStatus Status, string? FailureReason, AgentWait? Wait, StateAddress State, Guid StateSlot, IReadOnlyList<AgentNodeExecution> History,
     IReadOnlyList<AgentNodeExecution> Pending, int Nodes, DateTimeOffset? EndedAt);

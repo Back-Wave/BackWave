@@ -46,6 +46,7 @@ internal sealed class SimTrace(DateTimeOffset start, bool keepAll) : IDisposable
         string text => text,
         DateTimeOffset instant => instant.UtcTicks.ToString(CultureInfo.InvariantCulture),
         ReadOnlyMemory<byte> bytes => Bytes(bytes.Span),
+        KeyValuePair<Guid, ReadOnlyMemory<byte>> output => $"{output.Key:N} {Bytes(output.Value.Span)}",
         byte[] bytes => Bytes(bytes),
         JobRecord job => string.Create(
             CultureInfo.InvariantCulture,
