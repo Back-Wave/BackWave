@@ -201,7 +201,7 @@ internal static class AgentTimeline
             var root = new TimelineRow.Line(LineKind.Root, _run.Agent, 0)
             {
                 Sub = $"run {Short(_run.RunId)}",
-                Took = _run.EndedAt is { } ended ? Duration(ended - _run.StartedAt) : Elapsed(_now - _run.StartedAt) + "…",
+                Took = _run.EndedAt is { } ended ? Duration(ended - _run.StartedAt) : Duration(_now - _run.StartedAt) + "…",
                 Tone = AgentRunMarkup.Tone(_run.Status),
                 Marks = [new TimelineMark(MarkKind.Span, 0, 100, "", Open: !_ended)],
                 Title = $"{_run.Agent} · run {_run.RunId:D} · started {Clock(_run.StartedAt)} · ended {(_run.EndedAt is { } closed ? Clock(closed) : "not yet")}",
@@ -355,7 +355,7 @@ internal static class AgentTimeline
         private string WaitTook(DateTimeOffset? from, DateTimeOffset? to) => (from, to) switch
         {
             ({ } start, { } end) => Duration(end - start),
-            ({ } start, null) => _ended ? Duration(_open - start) : Elapsed(_now - start) + "…",
+            ({ } start, null) => _ended ? Duration(_open - start) : Duration(_now - start) + "…",
             _ => "-",
         };
 

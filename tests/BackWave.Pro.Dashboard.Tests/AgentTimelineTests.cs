@@ -137,6 +137,7 @@ public sealed class AgentTimelineTests
         Assert.True(running.Open);
         Assert.Equal(100, running.Left + running.Width, 6);
         Assert.Equal(now, view.Scale.End);
+        Assert.Equal("6.3 s…", view.Root.Took);
     }
 
     [Fact]
