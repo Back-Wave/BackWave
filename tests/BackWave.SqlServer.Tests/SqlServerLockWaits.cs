@@ -110,6 +110,19 @@ internal static class SqlServerLockWaits
         }
     }
 
+    // A transaction whose connection still runs a call cannot roll back: SqlClient throws "The connection does not
+    // support MultipleActiveResultSets", and when that happens in the test's disposal it replaces the test's first
+    // fault. A failed test calls this before it rethrows. Rolling back the transactions whose calls ended releases the
+    // locks the other calls wait for, and once every call ends, the disposal rolls back the rest.
+    public static async Task UnwindAsync(params (SqlTransaction Transaction, Task Call)[] sessions)
+    {
+        foreach (var (transaction, _) in sessions.Where(session => session.Call.IsCompleted && session.Transaction.Connection is not null))
+        {
+            await transaction.RollbackAsync();
+        }
+        await Task.WhenAny(Task.WhenAll(sessions.Select(session => session.Call)), Task.Delay(Timeout));
+    }
+
     private static async Task<string?> WaitOnAsync(SqlConnection probe, SqlConnection holder)
     {
         await using var command = new SqlCommand(

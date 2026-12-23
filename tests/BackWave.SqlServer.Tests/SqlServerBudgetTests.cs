@@ -595,12 +595,23 @@ public sealed class SqlServerBudgetTests
         await using var closing = (SqlTransaction)await closer.BeginTransactionAsync(level);
 
         var settle = Task.Run(async () => await store.SettleAsync(reservation.ReservationId, 4, closing));
-        await SqlServerLockWaits.UntilBlockedByAsync(holder, settle);
-        Assert.Equal(BudgetCloseResult.Closed, await store.ReleaseAsync(reservation.ReservationId, holding).AsTask().WaitAsync(NoWait));
-        await holding.CommitAsync();
+        Task release = Task.CompletedTask;
+        try
+        {
+            await SqlServerLockWaits.UntilBlockedByAsync(holder, settle);
+            var releasing = store.ReleaseAsync(reservation.ReservationId, holding).AsTask();
+            release = releasing;
+            Assert.Equal(BudgetCloseResult.Closed, await releasing.WaitAsync(NoWait));
+            await holding.CommitAsync();
 
-        Assert.Equal(BudgetCloseResult.AlreadyClosed, await settle.WaitAsync(NoWait));
-        await closing.CommitAsync();
+            Assert.Equal(BudgetCloseResult.AlreadyClosed, await settle.WaitAsync(NoWait));
+            await closing.CommitAsync();
+        }
+        catch
+        {
+            await SqlServerLockWaits.UnwindAsync((closing, settle), (holding, release));
+            throw;
+        }
     }
 
     // A close's write reads and updates its reservation's lines. Under SERIALIZABLE a plain read or update of them
@@ -627,13 +638,23 @@ public sealed class SqlServerBudgetTests
         await using var closing = (SqlTransaction)await closer.BeginTransactionAsync(IsolationLevel.Serializable);
 
         var settle = Task.Run(async () => await store.SettleAsync(reservation.ReservationId, 4, closing));
-        await SqlServerLockWaits.UntilDoneOrBlockedByAsync(holder, settle);
-        var release = Task.Run(async () => await store.ReleaseAsync(reservation.ReservationId, holding));
+        Task release = Task.CompletedTask;
+        try
+        {
+            await SqlServerLockWaits.UntilDoneOrBlockedByAsync(holder, settle);
+            var releasing = Task.Run(async () => await store.ReleaseAsync(reservation.ReservationId, holding));
+            release = releasing;
 
-        Assert.Equal(BudgetCloseResult.Closed, await settle.WaitAsync(NoWait));
-        await closing.CommitAsync();
-        Assert.Equal(BudgetCloseResult.AlreadyClosed, await release.WaitAsync(NoWait));
-        await holding.CommitAsync();
+            Assert.Equal(BudgetCloseResult.Closed, await settle.WaitAsync(NoWait));
+            await closing.CommitAsync();
+            Assert.Equal(BudgetCloseResult.AlreadyClosed, await releasing.WaitAsync(NoWait));
+            await holding.CommitAsync();
+        }
+        catch
+        {
+            await SqlServerLockWaits.UnwindAsync((closing, settle), (holding, release));
+            throw;
+        }
         Assert.Equal(4, Assert.Single(await store.GetBudgetsAsync([closed.BudgetKey])).Consumed);
     }
 
