@@ -24,23 +24,26 @@ internal enum AgentRunsTab
     Drained,
 }
 
-internal sealed record AgentRunsTabInfo(AgentRunsTab Tab, string Code, string Label, AgentRunFilter Filter);
+internal sealed record AgentRunsTabInfo(AgentRunsTab Tab, string Code, string Label, AgentRunFilter Filter, Func<AgentRunCounts, AgentRunCount> Count);
 
 internal static class AgentRunsTabs
 {
     public static IReadOnlyList<AgentRunsTabInfo> All { get; } =
     [
-        new(AgentRunsTab.Attention, "attention", "Needs attention", new() { NeedsAttention = true }),
-        new(AgentRunsTab.All, "all", "All", new()),
-        new(AgentRunsTab.Running, "running", "Running", new() { Status = AgentRunStatus.Running }),
-        new(AgentRunsTab.Waiting, "waiting", "Waiting", new() { Status = AgentRunStatus.Waiting }),
-        new(AgentRunsTab.Completed, "completed", "Completed", new() { Status = AgentRunStatus.Completed }),
-        new(AgentRunsTab.Failed, "failed", "Failed", new() { Status = AgentRunStatus.Failed }),
-        new(AgentRunsTab.Cancelled, "cancelled", "Cancelled", new() { Status = AgentRunStatus.Cancelled }),
-        new(AgentRunsTab.Drained, "drained", "Drained", new() { Status = AgentRunStatus.Drained }),
+        new(AgentRunsTab.Attention, "attention", "Needs attention", new() { NeedsAttention = true }, c => c.NeedsAttention),
+        new(AgentRunsTab.All, "all", "All", new(), c => c.All),
+        Status(AgentRunsTab.Running, "running", "Running", AgentRunStatus.Running),
+        Status(AgentRunsTab.Waiting, "waiting", "Waiting", AgentRunStatus.Waiting),
+        Status(AgentRunsTab.Completed, "completed", "Completed", AgentRunStatus.Completed),
+        Status(AgentRunsTab.Failed, "failed", "Failed", AgentRunStatus.Failed),
+        Status(AgentRunsTab.Cancelled, "cancelled", "Cancelled", AgentRunStatus.Cancelled),
+        Status(AgentRunsTab.Drained, "drained", "Drained", AgentRunStatus.Drained),
     ];
 
     public static AgentRunsTabInfo Of(AgentRunsTab tab) => All[(int)tab];
+
+    private static AgentRunsTabInfo Status(AgentRunsTab tab, string code, string label, AgentRunStatus status)
+        => new(tab, code, label, new() { Status = status }, c => c.ByStatus[status]);
 
     public static AgentRunsTab Parse(string? code) => All.FirstOrDefault(t => t.Code == code)?.Tab ?? AgentRunsTab.Attention;
 }
@@ -148,15 +151,15 @@ internal abstract record RunsScope
     }
 }
 
-internal sealed record AgentRunsCounts(IReadOnlyDictionary<AgentRunsTab, AgentRunCount> Tabs, IReadOnlyDictionary<AgentWaitReason, AgentRunCount> Waits)
+internal static class AgentRunsCounts
 {
     public static IReadOnlyList<AgentWaitReason> Held { get; } = [AgentWaitReason.Quarantined, AgentWaitReason.Paused, AgentWaitReason.BudgetExhausted];
 
-    public static IReadOnlyList<AgentWaitReason> Counted { get; } = [AgentWaitReason.Approval, .. Held];
-
-    public static AgentRunsCounts Zero { get; } = new(
-        AgentRunsTabs.All.ToDictionary(t => t.Tab, _ => new AgentRunCount(0, false)),
-        Counted.ToDictionary(r => r, _ => new AgentRunCount(0, false)));
+    public static AgentRunCounts Zero { get; } = new(
+        default,
+        default,
+        Enum.GetValues<AgentRunStatus>().ToDictionary(s => s, _ => default(AgentRunCount)),
+        Enum.GetValues<AgentWaitReason>().ToDictionary(r => r, _ => default(AgentRunCount)));
 
     public static string Text(AgentRunCount count) => count.Count.ToString("N0", CultureInfo.InvariantCulture) + (count.AtLeast ? "+" : "");
 }
@@ -165,7 +168,7 @@ internal sealed record StatCard(string Label, string Value, string Sub, bool Red
 
 internal static class StatCards
 {
-    public static IReadOnlyList<StatCard> Of(AgentRunsCounts? counts)
+    public static IReadOnlyList<StatCard> Of(AgentRunCounts? counts)
     {
         if (counts is null)
         {
@@ -177,17 +180,17 @@ internal static class StatCards
                 new("failed", "-", "runs that ended as failed", false, AgentRunsTab.Failed),
             ];
         }
-        var held = AgentRunsCounts.Held.Select(r => (Reason: r, Count: counts.Waits[r])).ToList();
+        var held = AgentRunsCounts.Held.Select(r => (Reason: r, Count: counts.ByWaitReason[r])).ToList();
         var heldTotal = new AgentRunCount(held.Sum(h => h.Count.Count), held.Any(h => h.Count.AtLeast));
         var parts = held.Where(h => h.Count.Count > 0).Select(h => $"{AgentRunsCounts.Text(h.Count)} {HeldWord(h.Reason)}").ToList();
-        var failed = counts.Tabs[AgentRunsTab.Failed];
+        var failed = counts.ByStatus[AgentRunStatus.Failed];
         return
         [
-            new("needs a person", AgentRunsCounts.Text(counts.Waits[AgentWaitReason.Approval]), "runs that wait for an approval", false, AgentRunsTab.Attention),
+            new("needs a person", AgentRunsCounts.Text(counts.ByWaitReason[AgentWaitReason.Approval]), "runs that wait for an approval", false, AgentRunsTab.Attention),
             new("held", AgentRunsCounts.Text(heldTotal), parts.Count == 0 ? "no run is held" : string.Join(" · ", parts), false, AgentRunsTab.Attention),
             new(
                 "running · waiting",
-                $"{AgentRunsCounts.Text(counts.Tabs[AgentRunsTab.Running])} · {AgentRunsCounts.Text(counts.Tabs[AgentRunsTab.Waiting])}",
+                $"{AgentRunsCounts.Text(counts.ByStatus[AgentRunStatus.Running])} · {AgentRunsCounts.Text(counts.ByStatus[AgentRunStatus.Waiting])}",
                 "waiting runs hold no worker",
                 false,
                 AgentRunsTab.Running),
@@ -370,7 +373,7 @@ internal abstract record AgentRunsPageModel(string BasePath)
 
         public AgentRunNotice? Notice { get; init; }
 
-        public AgentRunsCounts? Counts { get; init; }
+        public AgentRunCounts? Counts { get; init; }
 
         public required IReadOnlyList<RunRow> Rows { get; init; }
 

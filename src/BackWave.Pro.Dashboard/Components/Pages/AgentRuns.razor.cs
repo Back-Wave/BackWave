@@ -37,7 +37,7 @@ public partial class AgentRuns
     private static string EmptyText(AgentRunsPageModel.Shown view) => view switch
     {
         { Query.After: not null } => "No older runs match.",
-        { Counts.Tabs: var tabs } when tabs[AgentRunsTab.All].Count == 0 && view.Query is { Agent: null, Attr: null }
+        { Counts.All.Count: 0, Query: { Agent: null, Attr: null } }
             => "No agent run yet. A run shows here a few seconds after it starts.",
         { Query: { Agent: null, Attr: null } } => $"No run matches {AgentRunsTabs.Of(view.Query.Tab).Label}.",
         _ => $"No run matches {AgentRunsTabs.Of(view.Query.Tab).Label} with these filters.",

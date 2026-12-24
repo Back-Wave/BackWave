@@ -38,14 +38,22 @@ internal static class AgentRunsLoader
             return new AgentRunsPageModel.Denied(context.BasePath, gate, !set);
         }
 
-        AgentRunsCounts? counts;
+        AgentRunCounts? counts;
         AgentRunPage page;
         try
         {
             (counts, page) = scope switch
             {
-                RunsScope.Listed shown => (await CountAsync(monitor, shown, ct).ConfigureAwait(false), await PageAsync(
-                    monitor, shown.Filter(tab), query.After, services.GetRequiredService<BackWaveMonitor>().MaxMonitorPageSize, ct).ConfigureAwait(false)),
+                RunsScope.Listed shown => (
+                    await monitor.CountRunsByStatusAsync(shown.Filter(new AgentRunFilter()), ct).ConfigureAwait(false),
+                    await monitor.ListRunsAsync(
+                        new AgentRunListQuery
+                        {
+                            Filter = shown.Filter(tab),
+                            After = query.After,
+                            Limit = Math.Min(PageSize, services.GetRequiredService<BackWaveMonitor>().MaxMonitorPageSize),
+                        },
+                        ct).ConfigureAwait(false)),
                 RunsScope.Outside => (AgentRunsCounts.Zero, new AgentRunPage([], null)),
                 _ => (null, new AgentRunPage([], null)),
             };
@@ -78,35 +86,6 @@ internal static class AgentRunsLoader
         return AgentFormTokens.Of(context) is var (field, token)
             ? model with { AntiforgeryField = field, AntiforgeryToken = token }
             : model with { FormsLocked = "Reload the page to act on a control." };
-    }
-
-    private static async Task<AgentRunPage> PageAsync(AgentMonitor monitor, AgentRunFilter filter, AgentRunCursor? after, int max, CancellationToken ct)
-    {
-        var pagedByStoreBound = max <= PageSize;
-        var limit = pagedByStoreBound ? max : PageSize + 1;
-        var page = await monitor.ListRunsAsync(new AgentRunListQuery { Filter = filter, After = after, Limit = limit }, ct).ConfigureAwait(false);
-        if (pagedByStoreBound)
-        {
-            return page;
-        }
-        return page.Runs.Count > PageSize
-            ? new AgentRunPage([.. page.Runs.Take(PageSize)], new AgentRunCursor(page.Runs[PageSize - 1].StartedAt, page.Runs[PageSize - 1].RunId))
-            : new AgentRunPage(page.Runs, null);
-    }
-
-    private static async Task<AgentRunsCounts> CountAsync(AgentMonitor monitor, RunsScope.Listed scope, CancellationToken ct)
-    {
-        var tabs = new Dictionary<AgentRunsTab, AgentRunCount>();
-        foreach (var tab in AgentRunsTabs.All)
-        {
-            tabs[tab.Tab] = await monitor.CountRunsAsync(scope.Filter(tab.Filter), ct).ConfigureAwait(false);
-        }
-        var waits = new Dictionary<AgentWaitReason, AgentRunCount>();
-        foreach (var reason in AgentRunsCounts.Counted)
-        {
-            waits[reason] = await monitor.CountRunsAsync(scope.Filter(new AgentRunFilter { WaitReason = reason }), ct).ConfigureAwait(false);
-        }
-        return new AgentRunsCounts(tabs, waits);
     }
 
     private static async Task<Dictionary<Guid, RunSpend>> SpendsAsync(

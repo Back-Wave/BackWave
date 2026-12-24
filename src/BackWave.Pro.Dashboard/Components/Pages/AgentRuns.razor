@@ -49,7 +49,7 @@
                             var active = view.Query.Tab == tab.Tab;
                             <a class="bw-tab @(active ? "bw-tab--active" : "")" href="@view.Href(view.Query with { Tab = tab.Tab, After = null })" aria-current="@(active ? "page" : null)">@tab.Label@if (view.Counts is { } counts)
                                 {
-                                    <span class="bw-tab__count">@AgentRunsCounts.Text(counts.Tabs[tab.Tab])</span>
+                                    <span class="bw-tab__count">@AgentRunsCounts.Text(tab.Count(counts))</span>
                                 }@(active ? AgentRunMarkup.Ink : default)</a>
                         }
                     </nav>
