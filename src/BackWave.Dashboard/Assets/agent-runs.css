@@ -34,7 +34,7 @@ code.ag-code--end { padding-right: 1px; }
 .ag-facts .ag-chip { display: inline-block; max-width: 100%; min-width: 0; white-space: normal; overflow-wrap: anywhere; border-radius: var(--radius-sketch-sm); line-height: 1.3; }
 .ag-copy { appearance: none; border: none; background: none; color: var(--text-secondary); cursor: pointer; padding: 0; display: inline-flex; }
 @media (max-width: 1380px) {
-  .ag-facts { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--space-3) var(--space-5); }
+  .ag-facts { grid-template-columns: repeat(4, auto); gap: var(--space-3) var(--space-5); }
 }
 
 .ag-callout { display: grid; grid-template-columns: 32px minmax(0, 1fr) auto; gap: var(--space-3); align-items: start; padding: var(--space-3) var(--space-4); border: var(--stroke-pen) solid var(--line-strong); border-radius: var(--radius-sketch-sm); background: var(--surface-card); }
