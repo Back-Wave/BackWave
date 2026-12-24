@@ -148,9 +148,41 @@ public sealed partial class AgentRunPageShapeTests
         Assert.Contains("<a title=\"Send\" class=\"ag-g-node ag-g-node--navy ", page);
         Assert.Contains("<b>Send</b><small>drained before it ran</small>", page);
         Assert.Matches("<span class=\"ag-tone-dot ag-tone-dot--navy\"></span>\\s*<a class=\"ag-tl-sel\"[^>]*><b>Send</b>", await host.TextAsync($"{Page(run)}?system=1&tab=timeline"));
-        Assert.Matches("<a title=\"Send\" class=\"ag-g-node [^\"]*\" href=\"[^\"]*system=1", page);
-        Assert.Contains($"title=\"{send.ExecutionId:D}\">exec {send.ExecutionId:D}</span>", await host.TextAsync($"{Page(run)}?node=node:Send&system=1"));
+        Assert.DoesNotContain("system=1", NodeHref(page, "Send"));
+        Assert.Contains($"title=\"{send.ExecutionId:D}\">exec {send.ExecutionId:D}</span>", await host.TextAsync(NodeHref(page, "Send")));
     }
+
+    [Fact]
+    public async Task ANodeDrainedOnItsSecondVisit_ReadsItsVisitAndTheDrain_AndItsClickShowsTheDrainWithoutTurningOnSystemSlots()
+    {
+        await using var host = await PageHost.StartAsync(new PageHostOptions { Agents = a => a.Add<PageAgainAgent>(o => o.Json(PageJson.Default)) });
+        var run = await host.StartAsync<PageAgainAgent>(Acme);
+        await host.UntilAsync(run, r => r.Wait?.Reason == AgentWaitReason.Delay);
+        await host.Operator.ApplyControlAsync(new AgentControlRequest
+        {
+            Verb = ControlVerb.Drain, Scope = AgentControlScope.Run(run), Actor = "dana", Reason = "shutting down",
+        });
+        Assert.Equal(AgentRunStatus.Drained, (await host.DoneAsync(run)).Status);
+        var drained = await host.SlotAsync(run, s => s.Decision is AgentSlotDecision.End);
+
+        var page = await host.TextAsync(Page(run));
+        Assert.Contains("<b>Watch</b><small>1 visit, then drained</small>", page);
+        Assert.Contains("aria-label=\"Watch, stopped, 1 visit, then drained\"", page);
+        Assert.DoesNotContain($"exec {drained.ExecutionId:D}", page);
+
+        var click = NodeHref(page, "Watch");
+        Assert.DoesNotContain("system=1", click);
+        var clicked = await host.TextAsync(click);
+        Assert.Contains($"title=\"{drained.ExecutionId:D}\">exec {drained.ExecutionId:D}</span>", clicked);
+        Assert.Contains("aria-label=\"Watch, stopped, 1 visit, then drained, showing its visits\"", clicked);
+
+        var cleared = await host.TextAsync(NodeHref(clicked, "Watch"));
+        Assert.DoesNotContain("system=1", NodeHref(clicked, "Watch"));
+        Assert.Contains("aria-checked=\"false\"><span class=\"bw-switch__track \"></span>system slots", cleared);
+    }
+
+    private static string NodeHref(string page, string node)
+        => System.Net.WebUtility.HtmlDecode(Regex.Match(page, $"<a title=\"{node}\"[^>]*href=\"([^\"]*)\"").Groups[1].Value);
 
     [Fact]
     public async Task ALimitThatEndedTheRun_ShowsInTheGraph_AsAFailureOfTheNodeItStopped()
@@ -163,8 +195,7 @@ public sealed partial class AgentRunPageShapeTests
         var page = await host.TextAsync(Page(run));
 
         Assert.Contains($"<a title=\"{ended.Node}\" class=\"ag-g-node ag-g-node--red ", page);
-        Assert.Matches($"<a title=\"{ended.Node}\" class=\"ag-g-node [^\"]*\" href=\"[^\"]*system=1", page);
-        Assert.Contains($"title=\"{ended.ExecutionId:D}\">exec {ended.ExecutionId:D}</span>", await host.TextAsync($"{Page(run)}?node=node:{ended.Node}&system=1"));
+        Assert.Contains($"title=\"{ended.ExecutionId:D}\">exec {ended.ExecutionId:D}</span>", await host.TextAsync(NodeHref(page, ended.Node!)));
     }
 
     [Fact]
@@ -217,6 +248,13 @@ public sealed class PageLoopAgent : IAgent<PageState>
             },
             ["Done"] = (_, state, _) => ValueTask.FromResult<NodeResult<PageState>>(new NodeResult<PageState>.Complete(state)),
         });
+}
+
+[Agent("page-again")]
+public sealed partial class PageAgainAgent
+{
+    [AgentNode(Start = true)]
+    public NodeResult<PageState> Watch(PageState state) => Delay(TimeSpan.FromDays(1), Next.Watch(state));
 }
 
 public sealed class PageShiftV1 : IAgent<PageState>
