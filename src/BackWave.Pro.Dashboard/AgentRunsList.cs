@@ -172,6 +172,13 @@ internal static class AgentRunsCounts
             ByWaitReason = counts.ByWaitReason.ToDictionary(p => p.Key, p => waits.GetValueOrDefault(p.Key, p.Value)),
         };
 
+    public static AgentRunCounts WithExact(AgentRunCounts counts, AgentRunCounts needs)
+        => WithExact(
+            counts,
+            needs.NeedsAttention,
+            needs.ByStatus[AgentRunStatus.Failed],
+            ActedOn.ToDictionary(reason => reason, reason => needs.ByWaitReason[reason]));
+
     public static AgentRunCounts Zero { get; } = new(
         default,
         default,

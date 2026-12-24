@@ -2,6 +2,7 @@ using System.Net;
 using System.Text.RegularExpressions;
 using BackWave.Pro.Agents;
 using BackWave.Storage;
+using BackWave.Storage.InMemory;
 
 namespace BackWave.Pro.Dashboard.Tests;
 
@@ -193,6 +194,73 @@ public sealed partial class AgentRunsPageTests
         Assert.Matches(Tab("Failed", "1"), html);
         Assert.Contains("failed</span><span class=\"ag-stat__num ag-is-red\">1</span>", html);
         Assert.Equal(1 + 1 + 1 + heldCounts, listRuns);
+    }
+
+    [Fact]
+    public async Task PastTheGroupedCountsReadCap_TheCardsAndTheAttentionTab_ReadExact_FromOneMoreGroupedCount()
+    {
+        var store = new InMemoryJobStore();
+        var started = DateTimeOffset.UtcNow.AddHours(-1);
+        (int Status, AgentWaitReason? Wait, int Runs)[] kinds =
+        [
+            ((int)AgentRunStatus.Failed, null, 6),
+            ((int)AgentRunStatus.Waiting, AgentWaitReason.Approval, 4),
+            ((int)AgentRunStatus.Waiting, AgentWaitReason.Quarantined, 3),
+            ((int)AgentRunStatus.Waiting, AgentWaitReason.Paused, 2),
+            ((int)AgentRunStatus.Waiting, AgentWaitReason.BudgetExhausted, 1),
+            ((int)AgentRunStatus.Waiting, AgentWaitReason.Signal, 5),
+            ((int)AgentRunStatus.Completed, null, AgentMonitor.MaxRunsCountedByStatus + 1 - 21),
+        ];
+        var summaries = kinds.SelectMany(kind => Enumerable.Range(0, kind.Runs).Select(i => (Id: Guid.NewGuid(), Kind: kind, I: i))).Select(run => new RunSummaryValues
+        {
+            RunId = run.Id,
+            Segment = run.Id,
+            Agent = "seeded",
+            Version = 1,
+            Status = run.Kind.Status,
+            WaitReason = (int?)run.Kind.Wait,
+            Attention = AgentRunSummaries.NeedsAttention((AgentRunStatus)run.Kind.Status, run.Kind.Wait),
+            StartedAt = started.AddTicks(run.I),
+        }).ToList();
+        foreach (var batch in summaries.Chunk(store.Bounds.MaxMonitorPageSize))
+        {
+            foreach (var summary in batch)
+            {
+                Assert.Equal(WorkflowEnqueueResult.Ok, await store.StartRunAsync(
+                    new WorkflowDefinition
+                    {
+                        WorkflowId = summary.RunId, Members = [new NewJob(Guid.NewGuid(), "seeded", "{}"u8.ToArray(), "seeded", started.AddDays(1))],
+                    },
+                    started, new byte[StateBlobAddress.Length], "{}"u8.ToArray(), [new(RunAttribute.RunKey, summary.RunId.ToString("D"))],
+                    summary: summary));
+            }
+            Assert.All(await store.WriteRunSummariesAsync([.. batch.Select(summary => new RunSummaryWrite(summary, 1, DueAt: null, WalkFrom: null))], started), Assert.True);
+        }
+        var listRuns = 0;
+        await using var host = await PageHost.StartAsync(new PageHostOptions
+        {
+            Store = store,
+            Gates = gates => gates.AuthorizeViewRuns = (request, _) =>
+            {
+                if (request is AgentOperatorRequest.ListRuns)
+                {
+                    Interlocked.Increment(ref listRuns);
+                }
+                return ValueTask.FromResult(true);
+            },
+        });
+
+        Interlocked.Exchange(ref listRuns, 0);
+        var html = await host.TextAsync(Runs);
+
+        Assert.Matches(Tab("Needs attention", "16", active: true), html);
+        Assert.Matches(Tab("All", Regex.Escape("10,000+")), html);
+        Assert.Matches(Tab("Failed", "6"), html);
+        Assert.Contains("needs a person</span><span class=\"ag-stat__num\">4</span>", html);
+        Assert.Contains("held</span><span class=\"ag-stat__num\">6</span><span class=\"ag-stat__sub\">3 quarantined · 2 paused · 1 budget exhausted</span>", html);
+        Assert.Contains("failed</span><span class=\"ag-stat__num ag-is-red\">6</span>", html);
+        Assert.Equal(16, RowIds(html).Count);
+        Assert.Equal(1 + 1 + 1 + 1, listRuns);
     }
 
     [Fact]
