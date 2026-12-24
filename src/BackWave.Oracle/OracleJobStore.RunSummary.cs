@@ -476,10 +476,12 @@ public sealed partial class OracleJobStore : IAgentRunSummaryStore
             clauses.Add("s.parent_run_id = :parent");
             parameters.Add(Raw("parent", parent));
         }
+        // Unnested, the probe becomes a hash join over every attribute row of the tenant, though a parent has few children.
+        var probe = filter.ParentRunId is null ? "SELECT" : "SELECT /*+ NO_UNNEST */";
         for (var i = 0; i < filter.Attributes.Count; i++)
         {
             clauses.Add(
-                $"EXISTS (SELECT 1 FROM backwave.agent_run_attributes a WHERE a.key = :k{i} AND a.value = :v{i} " +
+                $"EXISTS ({probe} 1 FROM backwave.agent_run_attributes a WHERE a.key = :k{i} AND a.value = :v{i} " +
                 "AND a.workflow_id = s.segment_id)");
             parameters.Add(Str($"k{i}", filter.Attributes[i].Key));
             parameters.Add(Str($"v{i}", filter.Attributes[i].Value));
