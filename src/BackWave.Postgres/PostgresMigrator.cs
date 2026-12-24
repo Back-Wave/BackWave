@@ -32,14 +32,16 @@ public static class PostgresMigrator
     /// Applies, in version order, each schema script newer than the version the database is stamped at,
     /// creating or upgrading the job-store tables. Idempotent: safe to run on every deploy and harmless
     /// against an already-current database. Because it runs only the scripts the database lacks, it locks
-    /// only the tables those scripts change, so it can run during a rolling deploy while nodes of the
-    /// previous release keep working. Migration is coordinated across a cold-booting fleet: exactly one
-    /// caller applies the schema while the rest block, re-check, and no-op, and the whole migration is
-    /// atomic (all-or-nothing).
+    /// only the tables those scripts change. From schema 5 (BackWave 1.9) or later that is at most one table
+    /// a node of the previous release writes, so it can run during a rolling deploy while those nodes keep
+    /// working. From an older schema it changes several such tables in one transaction and can deadlock
+    /// with live nodes: stop them before you migrate. Migration is coordinated across a cold-booting fleet:
+    /// exactly one caller applies the schema while the rest block, re-check, and no-op, and the whole
+    /// migration is atomic (all-or-nothing).
     /// </summary>
     /// <param name="dataSource">An open data source for the target database. Not disposed here.</param>
     /// <param name="cancellationToken">Cancels the migration.</param>
-    /// <returns>A task that completes once every script has run.</returns>
+    /// <returns>A task that completes once every script the database lacked has run.</returns>
     /// <exception cref="OperationCanceledException">The token was cancelled.</exception>
     public static Task MigrateAsync(NpgsqlDataSource dataSource, CancellationToken cancellationToken = default)
         => MigrateAsync(dataSource, SchemaRewriter.DefaultSchema, coordinate: true, cancellationToken);
@@ -49,7 +51,8 @@ public static class PostgresMigrator
     /// under a custom schema, creating or upgrading the job-store tables. Use this when the store is
     /// configured with a non-default schema name so the out-of-band migration provisions the same schema
     /// the store expects. Idempotent: safe to run on every deploy and harmless against an already-current
-    /// database, and safe to run while nodes of the previous release keep working.
+    /// database. From schema 5 (BackWave 1.9) or later it can run while nodes of the previous release keep
+    /// working. From an older schema, stop the nodes before you migrate.
     /// </summary>
     /// <param name="dataSource">An open data source for the target database. Not disposed here.</param>
     /// <param name="schemaName">
@@ -67,7 +70,7 @@ public static class PostgresMigrator
     /// before the rest).
     /// </param>
     /// <param name="cancellationToken">Cancels the migration.</param>
-    /// <returns>A task that completes once every script has run.</returns>
+    /// <returns>A task that completes once every script the database lacked has run.</returns>
     /// <exception cref="ArgumentException"><paramref name="schemaName"/> is not a valid identifier.</exception>
     /// <exception cref="OperationCanceledException">The token was cancelled.</exception>
     public static async Task MigrateAsync(
