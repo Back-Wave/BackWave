@@ -117,7 +117,7 @@
                                                 <span class="ag-why ag-why--@why.Tone">@why.Text</span>
                                                 @if (why.Sub is { } sub)
                                                 {
-                                                    <div class="ag-why__sub">@sub</div>
+                                                    <div class="ag-why__sub" data-bw-text>@sub</div>
                                                 }
                                             }
                                             else
@@ -156,7 +156,7 @@
                                                     break;
                                             }
                                         </td>
-                                        <td class="num nowrap" data-label="age">@row.Age</td>
+                                        <td class="num nowrap" data-label="age" data-bw-text>@row.Age</td>
                                     </tr>
                                 }
                             </tbody>
@@ -213,7 +213,7 @@
                                         <td data-label="verb"><span class="bw-badge bw-badge--@AgentRunMarkup.Tone(control.Verb)">@control.Verb</span></td>
                                         <td class="mono nowrap" data-label="scope">@AgentRunWords.Scope(control.Scope)</td>
                                         <td data-label="actor · reason"><span class="mono">@control.Actor</span><div class="ag-muted">@control.Reason</div></td>
-                                        <td class="mono nowrap" data-label="applied">@Ago(control.CreatedAt, view.Now)</td>
+                                        <td class="mono nowrap" data-label="applied" data-bw-text>@Ago(control.CreatedAt, view.Now)</td>
                                         <td class="num" data-label="runs" title="@line.HeldDenied">@(line.Held ?? "-")</td>
                                         <td class="nowrap" data-label="action">
                                             @if (line.Button is { } button)

@@ -634,7 +634,7 @@ public sealed class AgentRunPageActionTests
         Assert.Contains("append-only chain · 1 node execution</span>", page);
     }
 
-    private static async Task<(string Name, string Data)> NextEventAsync(StreamReader reader, CancellationToken cancellationToken)
+    internal static async Task<(string Name, string Data)> NextEventAsync(StreamReader reader, CancellationToken cancellationToken)
     {
         string? name = null;
         var data = new List<string>();

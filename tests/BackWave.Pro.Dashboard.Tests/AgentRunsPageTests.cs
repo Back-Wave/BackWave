@@ -166,6 +166,35 @@ public sealed partial class AgentRunsPageTests
     }
 
     [Fact]
+    public async Task UnderAMinute_ALiveTickThatOnlyMovesTheClock_SendsTheTimes_NotTheList()
+    {
+        await using var host = await PageHost.StartAsync(new PageHostOptions { LiveRefresh = TimeSpan.FromMilliseconds(1100) });
+        var paused = await host.StartAsync<PageWaitAgent>(Acme);
+        await host.UntilAsync(paused, r => r.Wait?.Reason == AgentWaitReason.Signal);
+        await host.Operator.ApplyControlAsync(new AgentControlRequest
+        {
+            Verb = ControlVerb.Disable, Scope = AgentControlScope.Attribute("tenant", "acme"), Actor = "dana", Reason = "acme hotfix",
+        });
+        await host.UntilAsync(paused, r => r.Wait?.Reason == AgentWaitReason.Paused);
+        await host.SettledAsync(paused);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        using var response = await host.Http.GetAsync($"{Runs}?live=1&tab=all", HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+        using var reader = new StreamReader(await response.Content.ReadAsStreamAsync(timeout.Token));
+
+        var events = new List<(string Name, string Data)>();
+        while (events.Count < 4)
+        {
+            events.Add(await AgentRunPageActionTests.NextEventAsync(reader, timeout.Token));
+        }
+
+        Assert.Equal("update", events[0].Name);
+        Assert.Contains("acme hotfix", events[0].Data);
+        Assert.All(events.Skip(1), e => Assert.Equal("text", e.Name));
+        Assert.All(events.Skip(1), e => Assert.True(e.Data.Length < 2_000, $"{e.Data.Length} bytes"));
+        Assert.Contains(events.Skip(1), e => Regex.IsMatch(e.Data, @"^for \d+ s$", RegexOptions.Multiline));
+    }
+
+    [Fact]
     public async Task ATenantScopedViewer_SeesTheHiddenHintWithNoNumber_OnlyWhenAControlIsHidden_AndItsRunsControlShowsOnTheRunPage()
     {
         await using var host = await PageHost.StartAsync(new PageHostOptions { View = AgentViewAccess.Only(Acme) });
