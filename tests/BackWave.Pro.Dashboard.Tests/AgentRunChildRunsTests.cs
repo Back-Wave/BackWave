@@ -68,6 +68,18 @@ public sealed partial class AgentRunChildRunsTests
     }
 
     [Fact]
+    public async Task AChildStartedSecondsAgo_ReadsItsAgeInSeconds_AsTheRunsOwnAgeDoes()
+    {
+        await using var host = await PageHost.StartAsync(new PageHostOptions());
+        var (root, _, _) = await TreeAsync(host, Acme);
+
+        var tab = await host.TextAsync($"{Page(root)}?tab=children");
+        Assert.Matches("<span class=\"annotation\">age</span><b class=\"mono\" data-bw-text>[0-9.]+ s</b>", tab);
+        Assert.Matches("data-bw-text>[0-9.]+ s ago</span>", tab);
+        Assert.DoesNotContain("just now", tab);
+    }
+
+    [Fact]
     public async Task ATenantScopedViewer_ListsAndCountsChildRunsOnlyWithinItsTenant()
     {
         var asked = new System.Collections.Concurrent.ConcurrentBag<ScopeAttributes>();

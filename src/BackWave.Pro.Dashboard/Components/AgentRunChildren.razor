@@ -52,7 +52,7 @@
                                     </span>
                                 </td>
                                 <td class="nowrap" data-label="started">
-                                    <span class="mono" title="@Date(child.StartedAt)" data-bw-text>@Ago(child.StartedAt, Page.Now)</span>
+                                    <span class="mono" title="@Date(child.StartedAt)" data-bw-text>@Elapsed(Page.Now - child.StartedAt) ago</span>
                                     @if (child.EndedAt is { } ended)
                                     {
                                         <div class="mono ag-muted ag-children__sub">took @Duration(ended - child.StartedAt)</div>
