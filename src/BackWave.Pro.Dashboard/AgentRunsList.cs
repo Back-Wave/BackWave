@@ -331,8 +331,6 @@ internal sealed record ControlsCard(string Gate, bool Unset, bool Shown, IReadOn
     public static ControlsCard Denied(string gate, bool unset) => new(gate, unset, Shown: false, [], 0, Hidden: false);
 }
 
-// Controls on one run or one execution pile up, since nothing lifts them when the run ends, so the card lists only the
-// newest few of them. The other scopes are few: the app's attributes, definitions, deployments, and capabilities.
 internal sealed record ControlsPick(IReadOnlyList<AgentControl> Listed, int More, bool Hidden)
 {
     public const int SingleRunsListed = 10;

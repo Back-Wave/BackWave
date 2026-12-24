@@ -468,7 +468,6 @@ public sealed class AgentOperator
             _ => request,
         }, cancellationToken).ConfigureAwait(false);
 
-    // The gate sees a lift's or a release's Control as given, so pass only a control this request read from the store.
     internal async ValueTask<(string Gate, bool Set, bool Allows)> AskAsGivenAsync(AgentOperatorRequest request, CancellationToken cancellationToken)
     {
         var (gate, name) = _catalog.Controls.For(request);
