@@ -3602,11 +3602,16 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         // "is DeadLettered or Quarantined") puts every member in the DeadLetteredOrQuarantined class
         // whatever its own state, so the graph purges whole at that cutoff, never half-present. Oracle has
         // no WITH before DELETE, so the CTE lives inside the IN subquery, and the ORDER BY-then-ROWNUM
-        // inline view caps the batch after the ordering is applied.
+        // inline view caps the batch after the ordering is applied. Oracle has no multi-row RETURNING in SQL, so a
+        // block collects the deleted rows' workflow ids into a SQL collection and returns them as a cursor. The batch
+        // is the prune's, so the prune checks every workflow the purge touched.
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         await using var transaction = await BeginAsync(connection, cancellationToken).ConfigureAwait(false);
         await using var command = Cmd(
             """
+            DECLARE
+                deleted sys.odcirawlist;
+            BEGIN
             DELETE FROM backwave.jobs
             WHERE job_id IN (
                 WITH drained AS (
@@ -3627,6 +3632,9 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
                     ORDER BY j.terminal_at, j.sequence
                 ) WHERE ROWNUM <= :max
             )
+            RETURNING workflow_id BULK COLLECT INTO deleted;
+            OPEN :purged FOR SELECT column_value FROM TABLE(deleted);
+            END;
             """,
             connection, transaction);
         var (stateA, stateB) = stateClass == TerminalStateClass.SucceededOrCancelled
@@ -3636,11 +3644,26 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         command.Parameters.Add(Int("stateB", (int)stateB));
         command.Parameters.Add(Tstz("before", terminalBefore));
         command.Parameters.Add(Int("dead", stateClass == TerminalStateClass.DeadLetteredOrQuarantined ? 1 : 0));
-        command.Parameters.Add(Int("max", Math.Min(maxJobs, options.Bounds.MaxPurgeBatch)));
-        var purged = await command.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
+        command.Parameters.Add(Int("max", Math.Min(maxJobs, PruneBatch)));
+        var cursor = command.Parameters.Add(new OracleParameter("purged", OracleDbType.RefCursor, ParameterDirection.Output));
+        await command.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
+        var purged = 0;
+        var touched = new HashSet<Guid>();
+        using var refCursor = (OracleRefCursor)cursor.Value;
+        await using (var reader = refCursor.GetDataReader())
+        {
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                purged++;
+                if (!reader.IsDBNull(0))
+                {
+                    touched.Add(ReadGuid(reader, 0));
+                }
+            }
+        }
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
 
-        await PruneEmptyWorkflowsAsync(connection, cancellationToken).ConfigureAwait(false);
+        await PruneEmptyWorkflowsAsync(connection, touched, cancellationToken).ConfigureAwait(false);
         return purged;
     }
 
@@ -3652,8 +3675,15 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
     // an append is filling, and a later append waits for this one and then finds no row. The job check
     // runs as its own statement after the lock, so its snapshot sees every append that committed before
     // it. In one DELETE, the check reads as of the statement start and deletes a row an append just
-    // committed a job into. Each sweep takes at most MaxPurgeBatch rows, and later sweeps take the rest
-    // of a backlog.
+    // committed a job into.
+    //
+    // A call reads a bounded set of rows whatever the size of the store. It checks the workflows its purge touched,
+    // and a window of the next workflows rows in key order. The window finds a row that an earlier call left empty: a
+    // crash between the purge and this transaction, a row the lock skipped, or a run whose inbox row another
+    // transaction held. The window takes what the touched workflows leave of the batch, but never less than a tenth of
+    // it, so it moves on while every purge is full, and it starts over at the first key once it reads the last row.
+    // So a call deletes at most a batch of empty rows and a tenth more. A second window of the same size finds the
+    // inbox rows of runs that have no workflow at all.
     //
     // An agent run's inbox row comes first, as in every inbox op. The sweep takes the inbox rows of the runs that
     // have an empty workflow or no workflow at all, SKIP LOCKED, and then only a workflows row whose run's inbox
@@ -3670,31 +3700,46 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
     // closed reservation, and charges a Reserved one of it at its bound as the reclaim would. A segment with only
     // Reserved ones waits for the reclaim. A job outside any workflow reserves under its own id, which has no
     // workflows row, so its budgets and reservations stay while the job does.
-    private async Task PruneEmptyWorkflowsAsync(OracleConnection connection, CancellationToken cancellationToken)
+    private async Task PruneEmptyWorkflowsAsync(
+        OracleConnection connection, IReadOnlyCollection<Guid> touched, CancellationToken cancellationToken)
     {
+        var batch = PruneBatch;
+        var from = _pruneFrom;
+        List<Guid> touchedList = [.. touched];
+        var windowSize = PruneWindow.Size(batch, touchedList.Count);
         await using var transaction = await BeginAsync(connection, cancellationToken).ConfigureAwait(false);
+        var workflowKeys = await ReadKeysFromAsync(
+            "SELECT workflow_id FROM (SELECT w.workflow_id FROM backwave.workflows w WHERE w.workflow_id >= :keyFrom ORDER BY w.workflow_id) WHERE ROWNUM <= :keyCount",
+            from.Workflows, windowSize + 1, connection, transaction, cancellationToken).ConfigureAwait(false);
+        var inboxKeys = await ReadKeysFromAsync(
+            "SELECT run_id FROM (SELECT i.run_id FROM backwave.agent_inboxes i WHERE i.run_id >= :keyFrom ORDER BY i.run_id) WHERE ROWNUM <= :keyCount",
+            from.Inboxes, windowSize + 1, connection, transaction, cancellationToken).ConfigureAwait(false);
+        var (workflows, nextWorkflow) = PruneWindow.Take(workflowKeys, windowSize);
+        var (orphanInboxes, nextInbox) = PruneWindow.Take(inboxKeys, windowSize);
+        var next = new PruneWindow(nextWorkflow, nextInbox);
+        List<Guid> candidates = [.. touchedList.Union(workflows)];
+        var candidateIds = candidates.Count == 0 ? "NULL" : ParameterList("c", candidates.Count);
+        var orphanIds = orphanInboxes.Count == 0 ? "NULL" : ParameterList("o", orphanInboxes.Count);
+
         var inboxes = new List<Guid>();
         await using (var lockInboxes = Cmd(
-            """
+            $"""
             SELECT i.run_id FROM backwave.agent_inboxes i
             WHERE i.run_id IN (
-                SELECT run_id FROM (
-                    SELECT c.run_id FROM backwave.agent_inboxes c
-                    WHERE EXISTS (SELECT 1 FROM backwave.workflows w
-                                  WHERE w.workflow_id = c.run_id
-                                    AND NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id))
-                       OR EXISTS (SELECT 1 FROM backwave.agent_run_attributes a
-                                  WHERE a.run_id = c.run_id
-                                    AND NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = a.workflow_id))
-                       OR NOT EXISTS (SELECT 1 FROM backwave.workflows w WHERE w.workflow_id = c.run_id)
-                          AND NOT EXISTS (SELECT 1 FROM backwave.agent_run_attributes a WHERE a.run_id = c.run_id))
-                WHERE ROWNUM <= :max)
+                SELECT {RunOf("w.workflow_id")} FROM backwave.workflows w
+                WHERE w.workflow_id IN ({candidateIds})
+                  AND NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id)
+                UNION ALL
+                SELECT c.run_id FROM backwave.agent_inboxes c
+                WHERE c.run_id IN ({orphanIds})
+                  AND NOT EXISTS (SELECT 1 FROM backwave.workflows w WHERE w.workflow_id = c.run_id)
+                  AND NOT EXISTS (SELECT 1 FROM backwave.agent_run_attributes a WHERE a.run_id = c.run_id))
             FOR UPDATE SKIP LOCKED
             """,
             connection, transaction))
         {
-            // One IN list holds them all, so every later statement names the taken rows in one list.
-            lockInboxes.Parameters.Add(Int("max", Math.Min(options.Bounds.MaxPurgeBatch, MaxInListIds)));
+            AddIdList(lockInboxes, "c", candidates);
+            AddIdList(lockInboxes, "o", orphanInboxes);
             await using var reader = (OracleDataReader)await lockInboxes.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
@@ -3703,32 +3748,32 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         }
         var taken = inboxes.Count == 0 ? "NULL" : ParameterList("run", inboxes.Count);
 
-        var candidates = new List<Guid>();
+        var locked = new List<Guid>();
         await using (var lockEmpty = Cmd(
             $"""
             SELECT w.workflow_id FROM backwave.workflows w
             WHERE w.workflow_id IN (
                 SELECT workflow_id FROM (
                     SELECT c.workflow_id, {RunOf("c.workflow_id")} AS run_id FROM backwave.workflows c
-                    WHERE NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = c.workflow_id)) r
-                WHERE (r.run_id IN ({taken}) OR NOT EXISTS (SELECT 1 FROM backwave.agent_inboxes i WHERE i.run_id = r.run_id))
-                  AND ROWNUM <= :max)
+                    WHERE c.workflow_id IN ({candidateIds})
+                      AND NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = c.workflow_id)) r
+                WHERE r.run_id IN ({taken}) OR NOT EXISTS (SELECT 1 FROM backwave.agent_inboxes i WHERE i.run_id = r.run_id))
               AND NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id)
             FOR UPDATE SKIP LOCKED
             """,
             connection, transaction))
         {
+            AddIdList(lockEmpty, "c", candidates);
             AddIdList(lockEmpty, "run", inboxes);
-            lockEmpty.Parameters.Add(Int("max", options.Bounds.MaxPurgeBatch));
             await using var reader = (OracleDataReader)await lockEmpty.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
-                candidates.Add(ReadGuid(reader, 0));
+                locked.Add(ReadGuid(reader, 0));
             }
         }
 
         var empty = new List<Guid>();
-        foreach (var slice in candidates.Chunk(MaxInListIds))
+        foreach (var slice in locked.Chunk(MaxInListIds))
         {
             await using var check = Cmd(
                 $"""
@@ -3822,7 +3867,45 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         }
         await FailpointAsync("workflow-prune", cancellationToken).ConfigureAwait(false);
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        _pruneFrom = next;
     }
+    // The keys the prune sweep's next windows start from, as one immutable reference, so a concurrent call never
+    // reads a torn pair. A lost update between two calls only moves a window again or once less.
+    private PruneWindow _pruneFrom = PruneWindow.Start;
+
+    // The purge's and the prune's batch. Every id list the prune binds is an IN list, and the inbox rows it takes come
+    // to at most two batches, so half of one list's bound keeps each list under it.
+    private int PruneBatch => Math.Min(options.Bounds.MaxPurgeBatch, MaxInListIds / 2);
+
+    private sealed record PruneWindow(Guid Workflows, Guid Inboxes)
+    {
+        public static readonly PruneWindow Start = new(Guid.Empty, Guid.Empty);
+
+        // What the touched workflows leave of the batch, and at least a tenth of it.
+        public static int Size(int batch, int touched) => Math.Max(batch - touched, Math.Max(1, batch / 10));
+
+        // The first size keys of a read of at most size + 1 keys, and the key the next window starts from: the key
+        // after them, or the first key of the table when the read reached its end.
+        public static (List<Guid> Window, Guid Next) Take(List<Guid> keys, int size) =>
+            keys.Count > size ? (keys[..size], keys[size]) : (keys, Guid.Empty);
+    }
+
+    private async Task<List<Guid>> ReadKeysFromAsync(
+        string sql, Guid keyFrom, int keyCount, OracleConnection connection, OracleTransaction transaction,
+        CancellationToken cancellationToken)
+    {
+        var keys = new List<Guid>();
+        await using var command = Cmd(sql, connection, transaction);
+        command.Parameters.Add(Raw("keyFrom", keyFrom));
+        command.Parameters.Add(Int("keyCount", keyCount));
+        await using var reader = (OracleDataReader)await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            keys.Add(ReadGuid(reader, 0));
+        }
+        return keys;
+    }
+
     // ── §5.13 Observer-delivery capability ────────────────────────────────────────
     //
     // The leaderless, at-least-once walk of the Transition Log, mirroring the In-Memory reference. The
