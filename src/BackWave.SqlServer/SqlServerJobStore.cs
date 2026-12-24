@@ -50,6 +50,14 @@ namespace BackWave.SqlServer;
 /// SNAPSHOT transaction whose snapshot began before the cancel.
 /// </para>
 /// <para>
+/// A pooled connection keeps the last isolation level set on it, for example by a SERIALIZABLE transaction that your
+/// app ran on the same connection string. A statement that the store runs outside a transaction runs at READ
+/// COMMITTED whatever level the connection kept. A transaction that the store begins runs at READ COMMITTED, the level
+/// that SqlClient uses for a transaction begun with no level, so the connection goes back to the pool at READ
+/// COMMITTED. In your transaction, the store runs at your isolation level and does not change it. While an ambient
+/// System.Transactions transaction is active, the store does not change the isolation level of any statement.
+/// </para>
+/// <para>
 /// This store sends no wake-up hint. A signal post that wakes a waiting agent slot makes the slot's successor due
 /// at once, and a worker claims it at its next poll, so the wait after the post is at most the worker's poll
 /// interval.
