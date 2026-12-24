@@ -779,8 +779,8 @@ public interface IJobStore
     /// less where the store caps its batch) may leave more eligible jobs, so a caller that drains a
     /// backlog calls again.
     /// An implementation may also bound what one call reads, so that its cost does not grow with the
-    /// store. It must never delete a job that is not eligible, and later calls to the same store
-    /// instance must reach every eligible job that a call passes over.
+    /// store. It must never delete a job that is not eligible, and later calls against the same
+    /// database, from any store instance or node, must reach every eligible job that a call passes over.
     /// A workflow's members are retained as a unit: none is eligible until every member is terminal,
     /// the clock starts at that drain instant, and the whole workflow takes the class of its worst
     /// member (dead-lettered-or-quarantined when any member is, succeeded-or-cancelled otherwise),

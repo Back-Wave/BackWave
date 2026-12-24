@@ -152,8 +152,6 @@ public sealed partial class SqliteJobStore
 
     private (string Budgets, string Reservations) _ownersFrom = (SqliteValueCodec.ToText(Guid.Empty), SqliteValueCodec.ToText(Guid.Empty));
 
-    private readonly PurgeWindows _purgeFrom = new();
-
     // A call reads a bounded set of rows whatever the size of the store. It checks the workflows its purge touched,
     // and a window of the next workflows rows in key order. The window finds a row that an earlier call left empty, as
     // a crash between the purge and this transaction does. The window takes what the touched workflows leave of

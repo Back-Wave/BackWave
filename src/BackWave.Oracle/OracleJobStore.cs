@@ -3612,11 +3612,12 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         {
             return 0;
         }
-        var from = _purgeFrom.From(stateClass);
         var (stateA, stateB) = stateClass == TerminalStateClass.SucceededOrCancelled
             ? (JobState.Succeeded, JobState.Cancelled)
             : (JobState.DeadLettered, JobState.Quarantined);
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        var walk = await ReadPurgeWalkAsync(connection, stateClass, cancellationToken).ConfigureAwait(false);
+        var from = walk.From;
         PurgeWindow? movingEnd = null;
         await using (var readMovingEnd = Cmd(
             """
@@ -3767,9 +3768,66 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         }
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
 
-        _purgeFrom.Move(stateClass, terminalBefore, from, movingEnd, batchFilled: purged >= max);
+        await SavePurgeWalkAsync(
+            connection, stateClass, walk, walk.Next(terminalBefore, movingEnd, batchFilled: purged >= max), cancellationToken)
+            .ConfigureAwait(false);
         await PruneEmptyWorkflowsAsync(connection, touched, purgedOutsideWorkflows, cancellationToken).ConfigureAwait(false);
         return purged;
+    }
+
+    private async Task<PurgeWalk> ReadPurgeWalkAsync(
+        OracleConnection connection, TerminalStateClass stateClass, CancellationToken cancellationToken)
+    {
+        await using var command = Cmd(
+            "SELECT terminal_at, sequence, latest_cutoff, stalls FROM backwave.purge_walks WHERE state_class = :class",
+            connection);
+        command.Parameters.Add(Int("class", (int)stateClass));
+        await using var reader = (OracleDataReader)await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            return PurgeWalk.Initial;
+        }
+        return new PurgeWalk(new PurgeWindow(ReadTstz(reader, 0), reader.GetInt64(1)), ReadTstz(reader, 2), reader.GetInt32(3));
+    }
+
+    // Moves the walk only if no other call moved it since this one read it, so a call that overlaps another never
+    // moves it back. A call that loses only leaves the move to the next call, also when two calls insert the first row.
+    private async Task SavePurgeWalkAsync(
+        OracleConnection connection, TerminalStateClass stateClass, PurgeWalk read, PurgeWalk next,
+        CancellationToken cancellationToken)
+    {
+        if (next == read)
+        {
+            return;
+        }
+        await using var command = Cmd(
+            """
+            MERGE INTO backwave.purge_walks w
+            USING (SELECT :class AS state_class FROM dual) c ON (w.state_class = c.state_class)
+            WHEN MATCHED THEN UPDATE
+                SET w.terminal_at = :toAt, w.sequence = :toSequence, w.latest_cutoff = :toLatest, w.stalls = :toStalls
+                WHERE w.terminal_at = :fromAt AND w.sequence = :fromSequence
+                  AND w.latest_cutoff = :fromLatest AND w.stalls = :fromStalls
+            WHEN NOT MATCHED THEN INSERT (state_class, terminal_at, sequence, latest_cutoff, stalls)
+                VALUES (:class, :toAt, :toSequence, :toLatest, :toStalls)
+            """,
+            connection);
+        command.Parameters.Add(Int("class", (int)stateClass));
+        command.Parameters.Add(Tstz("fromAt", read.From.TerminalAt));
+        command.Parameters.Add(Long("fromSequence", read.From.Sequence));
+        command.Parameters.Add(Tstz("fromLatest", read.LatestCutoff));
+        command.Parameters.Add(Int("fromStalls", read.Stalls));
+        command.Parameters.Add(Tstz("toAt", next.From.TerminalAt));
+        command.Parameters.Add(Long("toSequence", next.From.Sequence));
+        command.Parameters.Add(Tstz("toLatest", next.LatestCutoff));
+        command.Parameters.Add(Int("toStalls", next.Stalls));
+        try
+        {
+            await command.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OracleException exception) when (IsDuplicate(exception))
+        {
+        }
     }
 
     // When a Workflow's last member is purged, drop its now-orphaned identity row (structural edges
@@ -3991,8 +4049,6 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
     // The keys the prune sweep's next windows start from, as one immutable reference, so a concurrent call never
     // reads a torn pair. A lost update between two calls only moves a window again or once less.
     private PruneWindow _pruneFrom = PruneWindow.Start;
-
-    private readonly PurgeWindows _purgeFrom = new();
 
     // The purge's and the prune's batch. Every id list the prune binds is an IN list, and the inbox rows it takes come
     // to at most two batches, so half of one list's bound keeps each list under it.

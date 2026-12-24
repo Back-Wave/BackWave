@@ -85,6 +85,7 @@ public static class OracleTestDatabase
             DELETE FROM backwave.queue_locks;
             DELETE FROM backwave.operator_audit;
             DELETE FROM backwave.pumps;
+            DELETE FROM backwave.purge_walks;
         END;
         """;
 

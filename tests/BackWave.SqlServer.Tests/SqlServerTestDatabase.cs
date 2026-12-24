@@ -82,7 +82,7 @@ public static class SqlServerTestDatabase
          DELETE FROM {schema}.jobs; DELETE FROM {schema}.workflows; DELETE FROM {schema}.schedules;
          DELETE FROM {schema}.queue_limits; DELETE FROM {schema}.operator_audit; DELETE FROM {schema}.observers;
          DELETE FROM {schema}.observer_deliveries; DELETE FROM {schema}.observer_dead_letters;
-         DELETE FROM {schema}.pumps;
+         DELETE FROM {schema}.pumps; DELETE FROM {schema}.purge_walks;
          """;
 
     public static async Task<SqlConnection> OpenAsync()

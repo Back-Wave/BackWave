@@ -64,11 +64,20 @@ public sealed record StoreBounds
     /// workflows. A due job that neither window holds goes once the moving window reaches it. Each call that deletes
     /// fewer jobs than it may moves that window on by one batch, so the job goes within the number of jobs past the
     /// cutoff divided by the batch the store uses, plus two, such calls of its class, if no more jobs pass the cutoff
-    /// meanwhile. The window's position is kept in memory by each store instance, so a restart starts it over. Only a
-    /// call whose cutoff is the latest that the store instance has seen for the class starts the window over, so the
-    /// bound counts only those calls: with worker groups that keep a class for different periods, the calls of the
-    /// group with the shortest period. The call's cleanup deletes at most this many emptied workflow rows, and a
-    /// tenth more (at least one) for rows that earlier calls left empty.
+    /// meanwhile. The store keeps the window's position in the database, one row for each class, so a restart or a
+    /// deploy goes on from where the last call left it, and calls from every node move the same window. A call reads
+    /// and writes that row, one key lookup each.
+    /// </para>
+    /// <para>
+    /// With worker groups that keep a class for different periods, a call moves the window only up to its own cutoff,
+    /// and only a call with the latest cutoff starts it over, so the bound counts the calls of the group with the
+    /// shortest period. If that group stops sweeping the class, the window waits at the other groups' cutoff until 1,000
+    /// calls in a row could not move it, and then the next call takes the lead with its own cutoff. While a class has
+    /// more due jobs than one batch on each call, the calls fill their batch and the window does not move.
+    /// </para>
+    /// <para>
+    /// The call's cleanup deletes at most this many emptied workflow rows, and a tenth more (at least one) for rows
+    /// that earlier calls left empty.
     /// </para>
     /// <para>
     /// The SQL Server store uses at most 1,000 and the Oracle store at most 500 for the job purge and its cleanup,

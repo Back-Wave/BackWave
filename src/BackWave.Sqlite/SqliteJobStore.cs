@@ -2433,11 +2433,12 @@ public sealed partial class SqliteJobStore : IJobStore, IWakeUpHintSource, IStor
         {
             return 0;
         }
-        var from = _purgeFrom.From(stateClass);
         var (stateA, stateB) = stateClass == TerminalStateClass.SucceededOrCancelled
             ? (JobState.Succeeded, JobState.Cancelled)
             : (JobState.DeadLettered, JobState.Quarantined);
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        var walk = await ReadPurgeWalkAsync(connection, stateClass, cancellationToken).ConfigureAwait(false);
+        var from = walk.From;
         PurgeWindow? movingEnd = null;
         await using (var readMovingEnd = Cmd(
             """
@@ -2541,10 +2542,62 @@ public sealed partial class SqliteJobStore : IJobStore, IWakeUpHintSource, IStor
                     }
                 }
             }
-            _purgeFrom.Move(stateClass, terminalBefore, from, movingEnd, batchFilled: purged >= max);
+            await SavePurgeWalkAsync(
+                connection, stateClass, walk, walk.Next(terminalBefore, movingEnd, batchFilled: purged >= max), cancellationToken)
+                .ConfigureAwait(false);
             await PruneEmptyWorkflowsAsync(connection, touched, purgedOutsideWorkflows, cancellationToken).ConfigureAwait(false);
             return purged;
         }
+    }
+
+    private async Task<PurgeWalk> ReadPurgeWalkAsync(
+        SqliteConnection connection, TerminalStateClass stateClass, CancellationToken cancellationToken)
+    {
+        await using var command = Cmd(
+            "SELECT terminal_at, sequence, latest_cutoff, stalls FROM backwave_purge_walks WHERE state_class = $class",
+            connection);
+        command.Parameters.AddWithValue("$class", (int)stateClass);
+        await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            return PurgeWalk.Initial;
+        }
+        return new PurgeWalk(
+            new PurgeWindow(SqliteValueCodec.FromTicks(reader.GetInt64(0)), reader.GetInt64(1)),
+            SqliteValueCodec.FromTicks(reader.GetInt64(2)),
+            reader.GetInt32(3));
+    }
+
+    // Moves the walk only if no other call moved it since this one read it, so a call that overlaps another never
+    // moves it back. A call that loses only leaves the move to the next call.
+    private async Task SavePurgeWalkAsync(
+        SqliteConnection connection, TerminalStateClass stateClass, PurgeWalk read, PurgeWalk next,
+        CancellationToken cancellationToken)
+    {
+        if (next == read)
+        {
+            return;
+        }
+        await using var command = Cmd(
+            """
+            INSERT INTO backwave_purge_walks (state_class, terminal_at, sequence, latest_cutoff, stalls)
+            VALUES ($class, $toAt, $toSequence, $toLatest, $toStalls)
+            ON CONFLICT (state_class) DO UPDATE
+            SET terminal_at = excluded.terminal_at, sequence = excluded.sequence,
+                latest_cutoff = excluded.latest_cutoff, stalls = excluded.stalls
+            WHERE terminal_at = $fromAt AND sequence = $fromSequence AND latest_cutoff = $fromLatest AND stalls = $fromStalls
+            """,
+            connection);
+        command.Parameters.AddWithValue("$class", (int)stateClass);
+        command.Parameters.AddWithValue("$fromAt", SqliteValueCodec.ToTicks(read.From.TerminalAt));
+        command.Parameters.AddWithValue("$fromSequence", read.From.Sequence);
+        command.Parameters.AddWithValue("$fromLatest", SqliteValueCodec.ToTicks(read.LatestCutoff));
+        command.Parameters.AddWithValue("$fromStalls", read.Stalls);
+        command.Parameters.AddWithValue("$toAt", SqliteValueCodec.ToTicks(next.From.TerminalAt));
+        command.Parameters.AddWithValue("$toSequence", next.From.Sequence);
+        command.Parameters.AddWithValue("$toLatest", SqliteValueCodec.ToTicks(next.LatestCutoff));
+        command.Parameters.AddWithValue("$toStalls", next.Stalls);
+        await command.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
     }
 
     // ── Workflows (ADR 0023) ─────────────────────────────────────────────────────

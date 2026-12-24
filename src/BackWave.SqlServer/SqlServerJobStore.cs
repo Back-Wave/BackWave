@@ -3525,11 +3525,12 @@ public sealed partial class SqlServerJobStore(SqlServerStoreOptions options) : I
         {
             return 0;
         }
-        var from = _purgeFrom.From(stateClass);
         var (stateA, stateB) = stateClass == TerminalStateClass.SucceededOrCancelled
             ? (JobState.Succeeded, JobState.Cancelled)
             : (JobState.DeadLettered, JobState.Quarantined);
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        var walk = await ReadPurgeWalkAsync(connection, stateClass, cancellationToken).ConfigureAwait(false);
+        var from = walk.From;
         PurgeWindow? movingEnd = null;
         await using (var readMovingEnd = Cmd(
             """
@@ -3647,9 +3648,64 @@ public sealed partial class SqlServerJobStore(SqlServerStoreOptions options) : I
             },
             cancellationToken).ConfigureAwait(false);
 
-        _purgeFrom.Move(stateClass, terminalBefore, from, movingEnd, batchFilled: purged >= max);
+        await SavePurgeWalkAsync(
+            connection, stateClass, walk, walk.Next(terminalBefore, movingEnd, batchFilled: purged >= max), cancellationToken)
+            .ConfigureAwait(false);
         await PruneEmptyWorkflowsAsync(connection, touched, purgedOutsideWorkflows, cancellationToken).ConfigureAwait(false);
         return purged;
+    }
+
+    private async Task<PurgeWalk> ReadPurgeWalkAsync(
+        SqlConnection connection, TerminalStateClass stateClass, CancellationToken cancellationToken)
+    {
+        await using var command = Cmd(
+            "SELECT terminal_at, [sequence], latest_cutoff, stalls FROM backwave.purge_walks WHERE state_class = @class",
+            connection);
+        command.Parameters.AddWithValue("class", (int)stateClass);
+        await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+        if (!await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
+        {
+            return PurgeWalk.Initial;
+        }
+        return new PurgeWalk(
+            new PurgeWindow(reader.GetFieldValue<DateTimeOffset>(0), reader.GetInt64(1)),
+            reader.GetFieldValue<DateTimeOffset>(2),
+            reader.GetInt32(3));
+    }
+
+    // Moves the walk only if no other call moved it since this one read it, so a call that overlaps another never
+    // moves it back. A call that loses only leaves the move to the next call. The first row goes in under a key-range
+    // lock, so two calls that both find no row insert it once.
+    private async Task SavePurgeWalkAsync(
+        SqlConnection connection, TerminalStateClass stateClass, PurgeWalk read, PurgeWalk next,
+        CancellationToken cancellationToken)
+    {
+        if (next == read)
+        {
+            return;
+        }
+        await using var command = Cmd(
+            """
+            UPDATE backwave.purge_walks
+            SET terminal_at = @toAt, [sequence] = @toSequence, latest_cutoff = @toLatest, stalls = @toStalls
+            WHERE state_class = @class AND terminal_at = @fromAt AND [sequence] = @fromSequence
+              AND latest_cutoff = @fromLatest AND stalls = @fromStalls;
+            IF @@ROWCOUNT = 0
+                INSERT INTO backwave.purge_walks (state_class, terminal_at, [sequence], latest_cutoff, stalls)
+                SELECT @class, @toAt, @toSequence, @toLatest, @toStalls
+                WHERE NOT EXISTS (SELECT 1 FROM backwave.purge_walks WITH (UPDLOCK, HOLDLOCK) WHERE state_class = @class);
+            """,
+            connection);
+        command.Parameters.AddWithValue("class", (int)stateClass);
+        command.Parameters.AddWithValue("fromAt", read.From.TerminalAt);
+        command.Parameters.AddWithValue("fromSequence", read.From.Sequence);
+        command.Parameters.AddWithValue("fromLatest", read.LatestCutoff);
+        command.Parameters.AddWithValue("fromStalls", read.Stalls);
+        command.Parameters.AddWithValue("toAt", next.From.TerminalAt);
+        command.Parameters.AddWithValue("toSequence", next.From.Sequence);
+        command.Parameters.AddWithValue("toLatest", next.LatestCutoff);
+        command.Parameters.AddWithValue("toStalls", next.Stalls);
+        await command.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
     }
 
     // When a Workflow's last member is purged, drop its now-orphaned identity row (structural edges
@@ -3719,8 +3775,6 @@ public sealed partial class SqlServerJobStore(SqlServerStoreOptions options) : I
     // The keys the prune sweep's next windows start from, as one immutable reference, so a concurrent call never
     // reads a torn pair. A lost update between two calls only moves a window again or once less.
     private PruneWindow _pruneFrom = PruneWindow.Start;
-
-    private readonly PurgeWindows _purgeFrom = new();
 
     private sealed record PruneWindow(Guid Workflows, Guid Inboxes, Guid Budgets, Guid Reservations)
     {

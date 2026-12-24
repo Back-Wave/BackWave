@@ -196,6 +196,125 @@ public sealed class SqliteWorkflowPruneTests
         await AssertKeptAsync(store, [.. early, .. late]);
     }
 
+    // Each life is a new store instance on the same database, as after a restart or a deploy. The newest window holds
+    // the 2 late jobs, and the moving window needs 6 calls to reach the due job, more than one life makes.
+    [Theory]
+    [InlineData(3, 10)]
+    [InlineData(100, 1)]
+    public async Task A_due_job_behind_more_blocked_jobs_than_one_life_walks_goes_across_restarts(int callsPerLife, int lives)
+    {
+        await using var temp = TempSqliteStore.Create();
+        var store = temp.Store;
+        var blocked = await RunningWorkflowsAsync(store, "walk-early", 10, T0, new JobOutcome.Success());
+        var due = await StandaloneAsync(store, "walk-due", T0.AddHours(1), new JobOutcome.Success());
+        var late = await RunningWorkflowsAsync(store, "walk-late", 2, T0.AddHours(2), new JobOutcome.Success());
+
+        for (var life = 0; life < lives; life++)
+        {
+            await using var process = Capped(temp);
+            for (var call = 0; call < callsPerLife; call++)
+            {
+                await process.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0.AddHours(3), 32);
+            }
+        }
+
+        Assert.Null(await store.GetJobAsync(due));
+        await AssertKeptAsync(store, [.. blocked, .. late]);
+    }
+
+    // A dead workflow larger than the batch: the first dead call takes the dead member and the oldest succeeded one.
+    // The 2 members left are then in the succeeded class, far behind its newest window, so only the walk finds them.
+    [Theory]
+    [InlineData(3, 10)]
+    [InlineData(100, 1)]
+    public async Task The_rest_of_a_dead_workflow_the_batch_split_goes_across_restarts(int callsPerLife, int lives)
+    {
+        await using var temp = TempSqliteStore.Create();
+        var store = temp.Store;
+        var blocked = await RunningWorkflowsAsync(store, "split-early", 10, T0, new JobOutcome.Success());
+        var workflow = Guid.NewGuid();
+        Guid[] rest = [Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()];
+        await store.EnqueueWorkflowAsync(new WorkflowDefinition
+        {
+            WorkflowId = workflow,
+            Members =
+            [
+                new NewJob(Guid.NewGuid(), "prune-test", "{}"u8.ToArray(), "split-first", T0),
+                .. rest.Select(id => new NewJob(id, "prune-test", "{}"u8.ToArray(), "split-rest", T0)),
+            ],
+        }, T0);
+        await FinishAsync(store, "split-first", T0.AddHours(1), new JobOutcome.Failure(null, "boom"));
+        await FinishAsync(store, "split-rest", T0.AddHours(2), new JobOutcome.Success());
+        var late = await RunningWorkflowsAsync(store, "split-late", 2, T0.AddHours(5), new JobOutcome.Success());
+
+        for (var life = 0; life < lives; life++)
+        {
+            await using var process = Capped(temp);
+            for (var call = 0; call < callsPerLife; call++)
+            {
+                await process.PurgeTerminalAsync(TerminalStateClass.DeadLetteredOrQuarantined, T0.AddHours(6), 32);
+                await process.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0.AddHours(6), 32);
+            }
+        }
+
+        foreach (var member in rest)
+        {
+            Assert.Null(await store.GetJobAsync(member));
+        }
+        Assert.DoesNotContain(workflow, (await store.ListWorkflowsAsync()).Select(w => w.WorkflowId));
+        await AssertKeptAsync(store, [.. blocked, .. late]);
+    }
+
+    // Two nodes sweep the same store in turn, 3 calls each. The moving window reaches the due job on the 6th call only
+    // if each node goes on from where the other left it.
+    [Fact]
+    public async Task Two_nodes_move_one_walk()
+    {
+        await using var temp = TempSqliteStore.Create();
+        var store = temp.Store;
+        var blocked = await RunningWorkflowsAsync(store, "nodes-early", 10, T0, new JobOutcome.Success());
+        var due = await StandaloneAsync(store, "nodes-due", T0.AddHours(1), new JobOutcome.Success());
+        var late = await RunningWorkflowsAsync(store, "nodes-late", 2, T0.AddHours(2), new JobOutcome.Success());
+
+        await using var first = Capped(temp);
+        await using var second = Capped(temp);
+        for (var round = 0; round < 3; round++)
+        {
+            await first.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0.AddHours(3), 32);
+            await second.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0.AddHours(3).AddSeconds(1), 32);
+        }
+
+        Assert.Null(await store.GetJobAsync(due));
+        await AssertKeptAsync(store, [.. blocked, .. late]);
+    }
+
+    // The worker group with the shorter retention moved the walk past the other group's cutoff and then stopped
+    // sweeping. The other group finds the walk stalled, takes the lead after PurgeWalk.MaxStalls calls, and starts it
+    // over within its own cutoff, where a job that is due for it waits behind the blocked jobs.
+    [Fact]
+    public async Task A_walk_whose_lead_stopped_sweeping_goes_on_with_the_cutoff_of_the_group_left()
+    {
+        await using var temp = TempSqliteStore.Create();
+        var store = temp.Store;
+        var blocked = await RunningWorkflowsAsync(store, "lead-early", 10, T0, new JobOutcome.Success());
+        var late = await RunningWorkflowsAsync(store, "lead-late", 2, T0.AddHours(2), new JobOutcome.Success());
+        var beyond = await RunningWorkflowsAsync(store, "lead-beyond", 4, T0.AddHours(10), new JobOutcome.Success());
+        await using var process = Capped(temp);
+        for (var call = 0; call < 7; call++)
+        {
+            await process.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0.AddHours(20), 32);
+        }
+        var due = await StandaloneAsync(store, "lead-due", T0.AddHours(1), new JobOutcome.Success());
+
+        for (var call = 0; call < PurgeWalk.MaxStalls + 7; call++)
+        {
+            await process.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0.AddHours(3), 32);
+        }
+
+        Assert.Null(await store.GetJobAsync(due));
+        await AssertKeptAsync(store, [.. blocked, .. late, .. beyond]);
+    }
+
     [Fact]
     public async Task The_closed_reservations_of_a_purged_job_outside_any_workflow_go_in_the_same_call()
     {

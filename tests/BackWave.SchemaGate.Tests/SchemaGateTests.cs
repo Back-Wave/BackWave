@@ -86,8 +86,8 @@ public sealed partial class SchemaGateTests
     {
         // SQLite's real vN-1 -> vN steps since its schema was consolidated into v1: 0002 adds the
         // transition-position high-water mark, 0003 adds the retry cause, 0004 adds the audit detail,
-        // 0005 adds the Pump status table, 0006 adds the workflow cancel mark and 0007 adds the Agents
-        // tables. The script count is the version the adapter requires and the last step stamps that same
+        // 0005 adds the Pump status table, 0006 adds the workflow cancel mark, 0007 adds the Agents
+        // tables and 0008 adds the retention purge's walk. The script count is the version the adapter requires and the last step stamps that same
         // version, so the two cannot drift apart unnoticed; the gate above polices each step's DDL like any
         // other adapter's.
         var scripts = SchemaScripts.Load(typeof(SqliteMigrator).Assembly);
@@ -117,12 +117,17 @@ public sealed partial class SchemaGateTests
         Assert.Contains("ADD COLUMN cancelled_at INTEGER NULL", workflowCancel.Sql, StringComparison.Ordinal);
         Assert.Contains("UPDATE backwave_schema_version SET version = 6;", workflowCancel.Sql, StringComparison.Ordinal);
 
-        var agents = scripts[^1];
+        var agents = scripts[6];
         Assert.EndsWith("0007_agents.sql", agents.ResourceName, StringComparison.Ordinal);
         Assert.Contains("CREATE TABLE IF NOT EXISTS backwave_agent_audit", agents.Sql, StringComparison.Ordinal);
+        Assert.Contains("UPDATE backwave_schema_version SET version = 7 WHERE version < 7;", agents.Sql, StringComparison.Ordinal);
+
+        var purgeWalks = scripts[^1];
+        Assert.EndsWith("0008_purge_walks.sql", purgeWalks.ResourceName, StringComparison.Ordinal);
+        Assert.Contains("CREATE TABLE IF NOT EXISTS backwave_purge_walks", purgeWalks.Sql, StringComparison.Ordinal);
         Assert.Contains(
             $"UPDATE backwave_schema_version SET version = {SqliteMigrator.ExpectedSchemaVersion} WHERE version < {SqliteMigrator.ExpectedSchemaVersion};",
-            agents.Sql, StringComparison.Ordinal);
+            purgeWalks.Sql, StringComparison.Ordinal);
     }
 
     // ---- Sabotage self-tests: prove the gate turns RED on a synthetic non-additive migration. ----

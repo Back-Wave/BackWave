@@ -123,7 +123,7 @@ public sealed partial class SqliteAgentsSchemaTests
 
     private static async Task AssertRunAndEpochKeptAsync(SqliteJobStore store, SqliteConnection connection, Guid runId, byte[] address)
     {
-        Assert.Equal(7L, await ScalarAsync(connection, $"SELECT version FROM {Prefix}_schema_version"));
+        Assert.Equal((long)SqliteMigrator.ExpectedSchemaVersion, await ScalarAsync(connection, $"SELECT version FROM {Prefix}_schema_version"));
         Assert.Equal(41L, await ScalarAsync(connection, $"SELECT epoch FROM {Prefix}_agent_control_epoch"));
         Assert.Equal(1L, await ScalarAsync(connection, $"SELECT count(*) FROM {Prefix}_agent_control_epoch"));
         Assert.Equal(1L, await ScalarAsync(connection, $"SELECT count(*) FROM {Prefix}_agent_budgets"));
