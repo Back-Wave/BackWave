@@ -163,7 +163,6 @@ public sealed partial class SqliteJobStore
             }
         }
         var (windowKeys, next) = keys.Count > windowSize ? (keys[..windowSize], keys[windowSize]) : (keys, Guid.Empty);
-        _pruneFrom = SqliteValueCodec.ToText(next);
         var empty = new List<Guid>();
         await using (var check = Cmd(
             """
@@ -214,6 +213,7 @@ public sealed partial class SqliteJobStore
         }
         await FailpointAsync("workflow-prune", cancellationToken).ConfigureAwait(false);
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        _pruneFrom = SqliteValueCodec.ToText(next);
     }
 
     private Task<List<Guid>> ReadSegmentsPrunedWithoutTheirBudgetsAsync(SqliteConnection connection, CancellationToken cancellationToken)

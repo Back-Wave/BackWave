@@ -3546,7 +3546,7 @@ public sealed partial class SqlServerJobStore(SqlServerStoreOptions options) : I
         command.Parameters.AddWithValue("stateB", (int)stateB);
         command.Parameters.AddWithValue("dead", stateClass == TerminalStateClass.DeadLetteredOrQuarantined ? 1 : 0);
         command.Parameters.AddWithValue("before", terminalBefore);
-        command.Parameters.AddWithValue("max", Math.Min(maxJobs, options.Bounds.MaxPurgeBatch));
+        command.Parameters.AddWithValue("max", Math.Min(maxJobs, PruneBatch));
         var (purged, touched) = await RetryOnDeadlockAsync(
             async () =>
             {
@@ -3597,19 +3597,17 @@ public sealed partial class SqlServerJobStore(SqlServerStoreOptions options) : I
     private async Task PruneEmptyWorkflowsAsync(
         SqlConnection connection, IReadOnlyCollection<Guid> touched, CancellationToken cancellationToken)
     {
-        // Each id list is one parameter per id. The touched workflows and the two windows come to at most two batches,
-        // so a batch of half MaxIdsPerCommand keeps them under it. A workflow the purge touched past the batch waits for
-        // the window.
-        var batch = Math.Min(options.Bounds.MaxPurgeBatch, MaxIdsPerCommand / 2);
+        var batch = PruneBatch;
         var from = _pruneFrom;
+        var next = from;
         await RetryOnDeadlockAsync(
             async () =>
             {
                 await using var transaction = (SqlTransaction)await connection
                     .BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-                List<Guid> touchedFirst = [.. touched.Take(batch)];
-                var (candidates, orphanInboxes) = await ReadPruneWindowsAsync(
-                    connection, transaction, from, touchedFirst, batch, cancellationToken).ConfigureAwait(false);
+                List<Guid> touchedList = [.. touched];
+                (var candidates, var orphanInboxes, next) = await ReadPruneWindowsAsync(
+                    connection, transaction, from, touchedList, batch, cancellationToken).ConfigureAwait(false);
                 var (inboxes, empty) = await LockEmptyWorkflowsAsync(
                     connection, transaction, candidates, orphanInboxes, cancellationToken).ConfigureAwait(false);
                 var orphaned = await FindOrphanedBudgetOwnersAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
@@ -3625,7 +3623,12 @@ public sealed partial class SqlServerJobStore(SqlServerStoreOptions options) : I
                 return true;
             },
             cancellationToken).ConfigureAwait(false);
+        _pruneFrom = next;
     }
+
+    // The purge's and the prune's batch. Each id list the prune binds is one parameter per id, and the touched
+    // workflows and the two windows come to at most two batches, so half of MaxIdsPerCommand keeps them under it.
+    private int PruneBatch => Math.Min(options.Bounds.MaxPurgeBatch, MaxIdsPerCommand / 2);
 
     // The keys the prune sweep's next windows start from, as one immutable reference, so a concurrent call never
     // reads a torn pair. A lost update between two calls only moves a window again or once less.
@@ -3644,9 +3647,9 @@ public sealed partial class SqlServerJobStore(SqlServerStoreOptions options) : I
             keys.Count > size ? (keys[..size], keys[size]) : (keys, Guid.Empty);
     }
 
-    // Reads the workflows window and the inbox window from the given keys, and moves the next call's windows on.
-    // Returns the workflows to check, the touched ones first, and the inbox rows to check for a run with no workflow.
-    private async ValueTask<(List<Guid> Candidates, List<Guid> OrphanInboxes)> ReadPruneWindowsAsync(
+    // Reads the workflows window and the inbox window from the given keys. Returns the workflows to check, the touched
+    // ones first, the inbox rows to check for a run with no workflow, and where the next call's windows start.
+    private async ValueTask<(List<Guid> Candidates, List<Guid> OrphanInboxes, PruneWindow Next)> ReadPruneWindowsAsync(
         SqlConnection connection, SqlTransaction transaction, PruneWindow from, List<Guid> touched, int batch,
         CancellationToken cancellationToken)
     {
@@ -3677,8 +3680,7 @@ public sealed partial class SqlServerJobStore(SqlServerStoreOptions options) : I
         }
         var (workflows, nextWorkflow) = PruneWindow.Take(workflowKeys, windowSize);
         var (orphanInboxes, nextInbox) = PruneWindow.Take(inboxKeys, windowSize);
-        _pruneFrom = new PruneWindow(nextWorkflow, nextInbox);
-        return ([.. touched.Union(workflows)], orphanInboxes);
+        return ([.. touched.Union(workflows)], orphanInboxes, new PruneWindow(nextWorkflow, nextInbox));
     }
 
     private const string TakenOrNoInbox =

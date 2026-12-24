@@ -3603,7 +3603,8 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         // whatever its own state, so the graph purges whole at that cutoff, never half-present. Oracle has
         // no WITH before DELETE, so the CTE lives inside the IN subquery, and the ORDER BY-then-ROWNUM
         // inline view caps the batch after the ordering is applied. Oracle has no multi-row RETURNING in SQL, so a
-        // block collects the deleted rows' workflow ids into a SQL collection and returns them as a cursor.
+        // block collects the deleted rows' workflow ids into a SQL collection and returns them as a cursor. The batch
+        // is the prune's, so the prune checks every workflow the purge touched.
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         await using var transaction = await BeginAsync(connection, cancellationToken).ConfigureAwait(false);
         await using var command = Cmd(
@@ -3643,12 +3644,13 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         command.Parameters.Add(Int("stateB", (int)stateB));
         command.Parameters.Add(Tstz("before", terminalBefore));
         command.Parameters.Add(Int("dead", stateClass == TerminalStateClass.DeadLetteredOrQuarantined ? 1 : 0));
-        command.Parameters.Add(Int("max", Math.Min(Math.Min(maxJobs, options.Bounds.MaxPurgeBatch), MaxRawListElements)));
+        command.Parameters.Add(Int("max", Math.Min(maxJobs, PruneBatch)));
         var cursor = command.Parameters.Add(new OracleParameter("purged", OracleDbType.RefCursor, ParameterDirection.Output));
         await command.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
         var purged = 0;
         var touched = new HashSet<Guid>();
-        await using (var reader = ((OracleRefCursor)cursor.Value).GetDataReader())
+        using var refCursor = (OracleRefCursor)cursor.Value;
+        await using (var reader = refCursor.GetDataReader())
         {
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
@@ -3681,8 +3683,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
     // transaction held. The window takes what the touched workflows leave of the batch, but never less than a tenth of
     // it, so it moves on while every purge is full, and it starts over at the first key once it reads the last row.
     // So a call deletes at most a batch of empty rows and a tenth more. A second window of the same size finds the
-    // inbox rows of runs that have no workflow at all. Each id list is an IN list. A batch of half one list's bound
-    // keeps every list under it, the inbox rows the sweep takes included, which come to at most two batches.
+    // inbox rows of runs that have no workflow at all.
     //
     // An agent run's inbox row comes first, as in every inbox op. The sweep takes the inbox rows of the runs that
     // have an empty workflow or no workflow at all, SKIP LOCKED, and then only a workflows row whose run's inbox
@@ -3702,10 +3703,10 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
     private async Task PruneEmptyWorkflowsAsync(
         OracleConnection connection, IReadOnlyCollection<Guid> touched, CancellationToken cancellationToken)
     {
-        var batch = Math.Min(options.Bounds.MaxPurgeBatch, MaxInListIds / 2);
+        var batch = PruneBatch;
         var from = _pruneFrom;
-        List<Guid> touchedFirst = [.. touched.Take(batch)];
-        var windowSize = PruneWindow.Size(batch, touchedFirst.Count);
+        List<Guid> touchedList = [.. touched];
+        var windowSize = PruneWindow.Size(batch, touchedList.Count);
         await using var transaction = await BeginAsync(connection, cancellationToken).ConfigureAwait(false);
         var workflowKeys = await ReadKeysFromAsync(
             "SELECT workflow_id FROM (SELECT w.workflow_id FROM backwave.workflows w WHERE w.workflow_id >= :keyFrom ORDER BY w.workflow_id) WHERE ROWNUM <= :keyCount",
@@ -3715,8 +3716,8 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
             from.Inboxes, windowSize + 1, connection, transaction, cancellationToken).ConfigureAwait(false);
         var (workflows, nextWorkflow) = PruneWindow.Take(workflowKeys, windowSize);
         var (orphanInboxes, nextInbox) = PruneWindow.Take(inboxKeys, windowSize);
-        _pruneFrom = new PruneWindow(nextWorkflow, nextInbox);
-        List<Guid> candidates = [.. touchedFirst.Union(workflows)];
+        var next = new PruneWindow(nextWorkflow, nextInbox);
+        List<Guid> candidates = [.. touchedList.Union(workflows)];
         var candidateIds = candidates.Count == 0 ? "NULL" : ParameterList("c", candidates.Count);
         var orphanIds = orphanInboxes.Count == 0 ? "NULL" : ParameterList("o", orphanInboxes.Count);
 
@@ -3866,13 +3867,15 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         }
         await FailpointAsync("workflow-prune", cancellationToken).ConfigureAwait(false);
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        _pruneFrom = next;
     }
     // The keys the prune sweep's next windows start from, as one immutable reference, so a concurrent call never
     // reads a torn pair. A lost update between two calls only moves a window again or once less.
     private PruneWindow _pruneFrom = PruneWindow.Start;
 
-    // The most elements sys.odcirawlist, the VARRAY the purge collects its deleted rows' workflow ids into, holds.
-    private const int MaxRawListElements = 32_767;
+    // The purge's and the prune's batch. Every id list the prune binds is an IN list, and the inbox rows it takes come
+    // to at most two batches, so half of one list's bound keeps each list under it.
+    private int PruneBatch => Math.Min(options.Bounds.MaxPurgeBatch, MaxInListIds / 2);
 
     private sealed record PruneWindow(Guid Workflows, Guid Inboxes)
     {

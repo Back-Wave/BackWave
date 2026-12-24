@@ -3380,7 +3380,7 @@ public sealed partial class PostgresJobStore : IJobStore, IWakeUpHintSource, IAs
         }
         var (workflows, nextWorkflow) = PruneWindow.Take(workflowKeys, windowSize);
         var (orphanInboxes, nextInbox) = PruneWindow.Take(inboxKeys, windowSize);
-        _pruneFrom = new PruneWindow(nextWorkflow, nextInbox);
+        var next = new PruneWindow(nextWorkflow, nextInbox);
         Guid[] candidates = [.. touched.Union(workflows)];
 
         var inboxes = new List<Guid>();
@@ -3516,6 +3516,7 @@ public sealed partial class PostgresJobStore : IJobStore, IWakeUpHintSource, IAs
         }
         await FailpointAsync("workflow-prune", cancellationToken).ConfigureAwait(false);
         await transaction.CommitCountedAsync(cancellationToken).ConfigureAwait(false);
+        _pruneFrom = next;
     }
 
     private sealed record PruneWindow(Guid Workflows, Guid Inboxes)

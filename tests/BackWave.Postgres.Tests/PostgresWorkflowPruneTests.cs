@@ -284,6 +284,31 @@ public sealed class PostgresWorkflowPruneTests
         Assert.Equal(live.Order(), (await store.ListWorkflowsAsync()).Select(w => w.WorkflowId).Order());
     }
 
+    [Fact]
+    public async Task Inbox_rows_of_runs_with_no_workflow_clear_within_one_pass_of_the_inbox_window()
+    {
+        await PostgresTestDatabase.CreateFreshStoreAsync();
+        await using (var connection = new NpgsqlConnection(PostgresTestDatabase.ConnectionString))
+        {
+            await connection.OpenAsync();
+            await using var insert = new NpgsqlCommand("INSERT INTO backwave.agent_inboxes (run_id) SELECT unnest(@runs)", connection);
+            insert.Parameters.AddWithValue("runs", NewIds(5));
+            await insert.ExecuteNonQueryAsync();
+        }
+
+        // A sweep checks the next 2 of the 5 inbox rows in key order, so 3 sweeps pass over every row.
+        var capped = Capped();
+        for (var sweep = 0; sweep < 3; sweep++)
+        {
+            await capped.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0, 32);
+        }
+
+        await using var check = new NpgsqlConnection(PostgresTestDatabase.ConnectionString);
+        await check.OpenAsync();
+        await using var count = new NpgsqlCommand("SELECT count(*) FROM backwave.agent_inboxes", check);
+        Assert.Equal(0L, await count.ExecuteScalarAsync());
+    }
+
     private static PostgresJobStore Capped() => new(new PostgresStoreOptions
     {
         ConnectionString = PostgresTestDatabase.ConnectionString,
