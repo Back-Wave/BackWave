@@ -2427,63 +2427,122 @@ public sealed partial class SqliteJobStore : IJobStore, IWakeUpHintSource, IStor
 
         // Workflow-aware retention (ADR 0023, §5.11), byte-equivalent to InMemoryJobStore: a NON-workflow
         // job keeps the per-job rule (terminal_at <= before); a Workflow member is eligible only once the
-        // WHOLE Workflow has drained AND the drain instant — max member terminal_at — is <= before. The
-        // drained CTE folds both: a non-NULL drain_at means drained. Postgres's bool_and becomes
-        // MIN(state IN terminal) here. A drained Workflow takes the class of its WORST member: has_dead
-        // (MAX over "is DeadLettered or Quarantined") puts every member in the DeadLetteredOrQuarantined
-        // class whatever its own state, so the graph purges whole at that cutoff, never half-present.
-        var (states, stateParams) = StatePlaceholders(stateClass == TerminalStateClass.SucceededOrCancelled
-            ? [JobState.Succeeded, JobState.Cancelled]
-            : [JobState.DeadLettered, JobState.Quarantined]);
-
+        // WHOLE Workflow has drained AND the drain instant - max member terminal_at - is <= before.
+        var window = _options.Bounds.MaxPurgeBatch;
+        if (window < 1 || maxJobs < 1)
+        {
+            return 0;
+        }
+        var from = _purgeFrom.From(stateClass);
+        var (stateA, stateB) = stateClass == TerminalStateClass.SucceededOrCancelled
+            ? (JobState.Succeeded, JobState.Cancelled)
+            : (JobState.DeadLettered, JobState.Quarantined);
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        PurgeWindow? movingEnd = null;
+        await using (var readMovingEnd = Cmd(
+            """
+            SELECT terminal_at, sequence FROM (
+                SELECT * FROM (SELECT terminal_at, sequence FROM backwave_jobs
+                               WHERE state = $stateA AND terminal_at <= $before AND (terminal_at, sequence) > ($fromAt, $fromSequence)
+                               ORDER BY terminal_at, sequence LIMIT $window)
+                UNION ALL
+                SELECT * FROM (SELECT terminal_at, sequence FROM backwave_jobs
+                               WHERE state = $stateB AND terminal_at <= $before AND (terminal_at, sequence) > ($fromAt, $fromSequence)
+                               ORDER BY terminal_at, sequence LIMIT $window))
+            ORDER BY terminal_at, sequence
+            LIMIT 1 OFFSET $window - 1
+            """,
+            connection))
+        {
+            readMovingEnd.Parameters.AddWithValue("$stateA", (int)stateA);
+            readMovingEnd.Parameters.AddWithValue("$stateB", (int)stateB);
+            readMovingEnd.Parameters.AddWithValue("$before", SqliteValueCodec.ToTicks(terminalBefore));
+            readMovingEnd.Parameters.AddWithValue("$fromAt", SqliteValueCodec.ToTicks(from.TerminalAt));
+            readMovingEnd.Parameters.AddWithValue("$fromSequence", from.Sequence);
+            readMovingEnd.Parameters.AddWithValue("$window", window);
+            await using var reader = await readMovingEnd.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+            if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                movingEnd = new PurgeWindow(SqliteValueCodec.FromTicks(reader.GetInt64(0)), reader.GetInt64(1));
+            }
+        }
+        var to = movingEnd ?? new PurgeWindow(terminalBefore, long.MaxValue);
         await using (var command = Cmd(
             $"""
-            WITH drained AS (
-                SELECT workflow_id,
-                       CASE WHEN MIN(CASE WHEN state IN ({(int)JobState.Succeeded}, {(int)JobState.Cancelled}, {(int)JobState.DeadLettered}, {(int)JobState.Quarantined}) THEN 1 ELSE 0 END) = 1
-                            THEN MAX(terminal_at) END AS drain_at,
-                       MAX(CASE WHEN state IN ({(int)JobState.DeadLettered}, {(int)JobState.Quarantined}) THEN 1 ELSE 0 END) AS has_dead
-                FROM backwave_jobs
-                WHERE workflow_id IS NOT NULL
-                GROUP BY workflow_id
+            WITH newest AS (
+                SELECT * FROM (SELECT job_id, workflow_id FROM backwave_jobs
+                               WHERE state = $stateA AND terminal_at <= $before
+                               ORDER BY terminal_at DESC, sequence DESC LIMIT $window)
+                UNION ALL
+                SELECT * FROM (SELECT job_id, workflow_id FROM backwave_jobs
+                               WHERE state = $stateB AND terminal_at <= $before
+                               ORDER BY terminal_at DESC, sequence DESC LIMIT $window)
+            ), moving AS (
+                SELECT * FROM (SELECT job_id, workflow_id FROM backwave_jobs
+                               WHERE state = $stateA AND terminal_at <= $toAt AND (terminal_at, sequence) > ($fromAt, $fromSequence)
+                                 AND (terminal_at, sequence) <= ($toAt, $toSequence)
+                               ORDER BY terminal_at, sequence LIMIT $window)
+                UNION ALL
+                SELECT * FROM (SELECT job_id, workflow_id FROM backwave_jobs
+                               WHERE state = $stateB AND terminal_at <= $toAt AND (terminal_at, sequence) > ($fromAt, $fromSequence)
+                                 AND (terminal_at, sequence) <= ($toAt, $toSequence)
+                               ORDER BY terminal_at, sequence LIMIT $window)
+            ), region AS (
+                SELECT job_id, workflow_id FROM newest
+                UNION
+                SELECT job_id, workflow_id FROM moving
+            ), drained AS (
+                SELECT m.workflow_id FROM backwave_jobs m
+                WHERE m.workflow_id IN (SELECT workflow_id FROM region)
+                GROUP BY m.workflow_id
+                HAVING MIN(CASE WHEN m.state IN ({(int)JobState.Succeeded}, {(int)JobState.Cancelled}, {(int)JobState.DeadLettered}, {(int)JobState.Quarantined}) THEN 1 ELSE 0 END) = 1
+                   AND MAX(m.terminal_at) <= $before
+                   AND MAX(CASE WHEN m.state IN ({(int)JobState.DeadLettered}, {(int)JobState.Quarantined}) THEN 1 ELSE 0 END) = $dead
             )
             DELETE FROM backwave_jobs
             WHERE job_id IN (
                 SELECT j.job_id FROM backwave_jobs j
-                LEFT JOIN drained d ON d.workflow_id = j.workflow_id
-                WHERE CASE
-                        WHEN j.workflow_id IS NULL THEN j.state IN ({states}) AND j.terminal_at <= $before
-                        ELSE d.drain_at IS NOT NULL AND d.drain_at <= $before AND d.has_dead = $dead
-                      END
+                WHERE j.job_id IN (SELECT job_id FROM region WHERE workflow_id IS NULL
+                                   UNION ALL
+                                   SELECT m.job_id FROM backwave_jobs m WHERE m.workflow_id IN (SELECT workflow_id FROM drained))
                 ORDER BY j.terminal_at, j.sequence
                 LIMIT $max
             )
-            RETURNING workflow_id
+            RETURNING workflow_id, job_id
             """,
             connection))
         {
+            command.Parameters.AddWithValue("$stateA", (int)stateA);
+            command.Parameters.AddWithValue("$stateB", (int)stateB);
             command.Parameters.AddWithValue("$before", SqliteValueCodec.ToTicks(terminalBefore));
+            command.Parameters.AddWithValue("$fromAt", SqliteValueCodec.ToTicks(from.TerminalAt));
+            command.Parameters.AddWithValue("$fromSequence", from.Sequence);
+            command.Parameters.AddWithValue("$toAt", SqliteValueCodec.ToTicks(to.TerminalAt));
+            command.Parameters.AddWithValue("$toSequence", to.Sequence);
+            command.Parameters.AddWithValue("$window", window);
             command.Parameters.AddWithValue("$dead", stateClass == TerminalStateClass.DeadLetteredOrQuarantined ? 1 : 0);
-            command.Parameters.AddWithValue("$max", Math.Min(maxJobs, _options.Bounds.MaxPurgeBatch));
-            foreach (var (name, value) in stateParams)
-            {
-                command.Parameters.AddWithValue(name, value);
-            }
+            var max = Math.Min(maxJobs, _options.Bounds.MaxPurgeBatch);
+            command.Parameters.AddWithValue("$max", max);
             var purged = 0;
             var touched = new HashSet<Guid>();
+            var purgedOutsideWorkflows = new List<Guid>();
             await using (var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false))
             {
                 while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
                 {
                     purged++;
-                    if (!reader.IsDBNull(0))
+                    if (reader.IsDBNull(0))
+                    {
+                        purgedOutsideWorkflows.Add(SqliteValueCodec.ToGuid(reader.GetString(1)));
+                    }
+                    else
                     {
                         touched.Add(SqliteValueCodec.ToGuid(reader.GetString(0)));
                     }
                 }
             }
-            await PruneEmptyWorkflowsAsync(connection, touched, cancellationToken).ConfigureAwait(false);
+            _purgeFrom.Move(stateClass, terminalBefore, from, movingEnd, batchFilled: purged >= max);
+            await PruneEmptyWorkflowsAsync(connection, touched, purgedOutsideWorkflows, cancellationToken).ConfigureAwait(false);
             return purged;
         }
     }

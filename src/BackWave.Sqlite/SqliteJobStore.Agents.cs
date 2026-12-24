@@ -150,18 +150,23 @@ public sealed partial class SqliteJobStore
     // The key the prune's next window starts from.
     private string _pruneFrom = SqliteValueCodec.ToText(Guid.Empty);
 
+    private (string Budgets, string Reservations) _ownersFrom = (SqliteValueCodec.ToText(Guid.Empty), SqliteValueCodec.ToText(Guid.Empty));
+
+    private readonly PurgeWindows _purgeFrom = new();
+
     // A call reads a bounded set of rows whatever the size of the store. It checks the workflows its purge touched,
     // and a window of the next workflows rows in key order. The window finds a row that an earlier call left empty, as
     // a crash between the purge and this transaction does. The window takes what the touched workflows leave of
     // MaxPurgeBatch, but never less than a tenth of it, so it moves on while every purge is full, and it starts over at
     // the first key once it reads the last row. So a call deletes at most MaxPurgeBatch empty rows and a tenth more.
     private async Task PruneEmptyWorkflowsAsync(
-        SqliteConnection connection, IReadOnlyCollection<Guid> touched, CancellationToken cancellationToken)
+        SqliteConnection connection, IReadOnlyCollection<Guid> touched, IReadOnlyCollection<Guid> purgedOutsideWorkflows,
+        CancellationToken cancellationToken)
     {
-        var orphaned = await ReadSegmentsPrunedWithoutTheirBudgetsAsync(connection, cancellationToken).ConfigureAwait(false);
-        await using var transaction = connection.BeginWriteCancellable(cancellationToken);
         var max = _options.Bounds.MaxPurgeBatch;
         var windowSize = Math.Max(max - touched.Count, Math.Max(1, max / 10));
+        var (orphaned, ownersNext) = await FindOrphanedBudgetOwnersAsync(connection, purgedOutsideWorkflows, windowSize, cancellationToken).ConfigureAwait(false);
+        await using var transaction = connection.BeginWriteCancellable(cancellationToken);
         List<Guid> keys;
         await using (var window = Cmd(
             "SELECT workflow_id FROM backwave_workflows WHERE workflow_id >= $from ORDER BY workflow_id LIMIT $size + 1",
@@ -236,36 +241,53 @@ public sealed partial class SqliteJobStore
         await FailpointAsync("workflow-prune", cancellationToken).ConfigureAwait(false);
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         _pruneFrom = SqliteValueCodec.ToText(next);
+        _ownersFrom = ownersNext;
     }
 
-    private Task<List<Guid>> ReadSegmentsPrunedWithoutTheirBudgetsAsync(SqliteConnection connection, CancellationToken cancellationToken)
-        => ReadIdsAsync(
-            """
-            SELECT b.workflow_id FROM backwave_agent_budgets b
-            WHERE b.workflow_id IS NOT NULL
-              AND NOT EXISTS (SELECT 1 FROM backwave_workflows w WHERE w.workflow_id = b.workflow_id)
-              AND NOT EXISTS (SELECT 1 FROM backwave_jobs j WHERE j.job_id = b.workflow_id)
-            UNION
-            SELECT r.workflow_id FROM backwave_agent_budget_reservations r
-            WHERE r.reservation_state <> 0
-              AND NOT EXISTS (SELECT 1 FROM backwave_workflows w WHERE w.workflow_id = r.workflow_id)
-              AND NOT EXISTS (SELECT 1 FROM backwave_jobs j WHERE j.job_id = r.workflow_id)
-            LIMIT $max
-            """,
-            connection, transaction: null, cancellationToken);
-
-    private async Task<List<Guid>> ReadIdsAsync(
-        string sql, SqliteConnection connection, SqliteTransaction? transaction, CancellationToken cancellationToken)
+    private async Task<(List<Guid> Owners, (string Budgets, string Reservations) Next)> FindOrphanedBudgetOwnersAsync(
+        SqliteConnection connection, IReadOnlyCollection<Guid> purgedOutsideWorkflows, int windowSize, CancellationToken cancellationToken)
     {
-        var ids = new List<Guid>();
-        await using var command = Cmd(sql, connection, transaction);
-        command.Parameters.AddWithValue("$max", _options.Bounds.MaxPurgeBatch);
+        var (budgets, nextBudget) = await ReadOwnerWindowAsync(
+            "SELECT DISTINCT workflow_id FROM backwave_agent_budgets WHERE workflow_id >= $from ORDER BY workflow_id LIMIT $size + 1",
+            connection, _ownersFrom.Budgets, windowSize, cancellationToken).ConfigureAwait(false);
+        var (reservations, nextReservation) = await ReadOwnerWindowAsync(
+            "SELECT DISTINCT workflow_id FROM backwave_agent_budget_reservations WHERE workflow_id >= $from ORDER BY workflow_id LIMIT $size + 1",
+            connection, _ownersFrom.Reservations, windowSize, cancellationToken).ConfigureAwait(false);
+        var orphaned = new List<Guid>();
+        await using (var find = Cmd(
+            """
+            SELECT DISTINCT c.value FROM json_each($owners) c
+            WHERE (EXISTS (SELECT 1 FROM backwave_agent_budgets b WHERE b.workflow_id = c.value)
+                   OR EXISTS (SELECT 1 FROM backwave_agent_budget_reservations r
+                              WHERE r.workflow_id = c.value AND r.reservation_state <> 0))
+              AND NOT EXISTS (SELECT 1 FROM backwave_workflows w WHERE w.workflow_id = c.value)
+              AND NOT EXISTS (SELECT 1 FROM backwave_jobs j WHERE j.job_id = c.value)
+            """,
+            connection))
+        {
+            find.Parameters.AddWithValue("$owners", JsonIds([.. purgedOutsideWorkflows, .. budgets, .. reservations]));
+            await using var reader = await find.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                orphaned.Add(SqliteValueCodec.ToGuid(reader.GetString(0)));
+            }
+        }
+        return (orphaned, (SqliteValueCodec.ToText(nextBudget), SqliteValueCodec.ToText(nextReservation)));
+    }
+
+    private async Task<(List<Guid> Owners, Guid Next)> ReadOwnerWindowAsync(
+        string sql, SqliteConnection connection, string from, int size, CancellationToken cancellationToken)
+    {
+        var keys = new List<Guid>();
+        await using var command = Cmd(sql, connection);
+        command.Parameters.AddWithValue("$from", from);
+        command.Parameters.AddWithValue("$size", size);
         await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
-            ids.Add(SqliteValueCodec.ToGuid(reader.GetString(0)));
+            keys.Add(SqliteValueCodec.ToGuid(reader.GetString(0)));
         }
-        return ids;
+        return keys.Count > size ? (keys[..size], keys[size]) : (keys, Guid.Empty);
     }
 
     private async Task ChargeReservedBoundsAndPurgeSegmentBudgetsAsync(
