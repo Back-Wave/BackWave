@@ -20,14 +20,14 @@ public sealed class AgentTimeScaleTests
     }
 
     [Fact]
-    public void OneGapOver30Seconds_BecomesOneBreakOfTheFixedWidth_AndTheRestStaysLinear()
+    public void OneGapOver30Seconds_IsDrawnAtTheGeometricMeanOfItsLengthAndTheLongestStepShorterThanIt_AndTheRestStaysLinear()
     {
         var scale = AgentTimeScale.Of(At(0), At(65), [Busy(0, 10), Busy(55, 65)], compress: true);
 
         var gap = Assert.Single(scale.Breaks);
         Assert.Equal((At(10), At(55)), (gap.From, gap.To));
-        Assert.Equal(AgentTimeScale.BreakWidth, gap.Width, 6);
-        var perSecond = (100 - AgentTimeScale.BreakWidth) / 20;
+        var perSecond = 100d / (20 + Math.Sqrt(45 * 10));
+        Assert.Equal(Math.Sqrt(45 * 10) * perSecond, gap.Width, 6);
         Assert.Equal(10 * perSecond, gap.X, 6);
         Assert.Equal(5 * perSecond, scale.X(At(5)), 6);
         Assert.Equal(gap.X + gap.Width, scale.X(At(55)), 6);
@@ -67,7 +67,9 @@ public sealed class AgentTimeScaleTests
 
         var tail = Assert.Single(scale.Breaks);
         Assert.Equal((At(2), At(2 + waited), true), (tail.From, tail.To, tail.Open));
-        Assert.Equal(100 - AgentTimeScale.BreakWidth, tail.X, 6);
+        var drawn = Math.Sqrt(waited * 2);
+        Assert.Equal(100 * 2 / (2 + drawn), tail.X, 6);
+        Assert.Equal(100 * drawn / (2 + drawn), tail.Width, 6);
     }
 
     [Fact]
@@ -133,15 +135,85 @@ public sealed class AgentTimeScaleTests
     }
 
     [Fact]
-    public void ManyGaps_NeverTakeMoreThanTheCappedShareOfTheWidth()
+    public void ManyGaps_EachDrawAtTheGeometricMeanOfItsLengthAndTheStepBeforeIt_AndAreDense()
     {
         var busy = Enumerable.Range(0, 41).Select(i => Busy(i * 3600, i * 3600 + 1)).ToList();
         var scale = AgentTimeScale.Of(At(0), At(40 * 3600 + 1), busy, compress: true);
 
         Assert.Equal(40, scale.Breaks.Count);
-        Assert.Equal(AgentTimeScale.MaxBreakShare, scale.Breaks.Sum(b => b.Width), 6);
-        Assert.All(scale.Breaks, b => Assert.Equal(AgentTimeScale.MaxBreakShare / 40, b.Width, 6));
-        Assert.Equal(100 - AgentTimeScale.MaxBreakShare, busy.Sum(b => scale.Width(b.From, b.To)), 6);
+        Assert.True(scale.Dense);
+        var perSecond = 100d / (41 + 40 * Math.Sqrt(3599));
+        Assert.All(scale.Breaks, b => Assert.Equal(Math.Sqrt(3599) * perSecond, b.Width, 6));
+        Assert.All(busy, b => Assert.Equal(perSecond, scale.Width(b.From, b.To), 6));
+    }
+
+    [Fact]
+    public void ManyGapsBehindALongStep_KeepTheFloorWidth_AndTheStepsTakeTheRest()
+    {
+        var busy = Enumerable.Range(0, 41).Select(i => Busy(i * 3600, i * 3600 + (i == 0 ? 60 : 1))).ToList();
+        var scale = AgentTimeScale.Of(At(0), At(40 * 3600 + 1), busy, compress: true);
+
+        Assert.All(scale.Breaks, b => Assert.True(b.Width >= AgentTimeScale.MaxBreakShare / 40 - 1e-9, $"{b.Width}"));
+        Assert.Equal(100, scale.Breaks.Sum(b => b.Width) + busy.Sum(b => scale.Width(b.From, b.To)), 6);
+    }
+
+    [Fact]
+    public void AShortFirstStepBeforeLongWaits_IsDrawnNoWiderThanAnyWait()
+    {
+        var busy = new[] { Busy(0, 0.154), Busy(40.154, 40.158), Busy(110.158, 110.162) };
+        var scale = AgentTimeScale.Of(At(0), At(121), busy, compress: true, openEnd: true);
+
+        Assert.Equal(3, scale.Breaks.Count);
+        var check = scale.Width(At(0), At(0.154));
+        Assert.All(scale.Breaks, b => Assert.True(check <= b.Width + 1e-9, $"a 154 ms step is {check:0.##}% wide, a {(b.To - b.From).TotalSeconds:0} s wait {b.Width:0.##}%"));
+    }
+
+    [Fact]
+    public void AnHourLongWait_IsDrawnWiderThanAShorterWait_ButFarNarrowerThanItsTrueLength()
+    {
+        var busy = new[] { Busy(0, 20), Busy(60, 60.1), Busy(3660.1, 3660.2) };
+        var scale = AgentTimeScale.Of(At(0), At(3660.2), busy, compress: true);
+
+        var step = scale.Width(At(0), At(20));
+        Assert.True(step < scale.Breaks[0].Width && scale.Breaks[0].Width < scale.Breaks[1].Width);
+        Assert.Equal(Math.Sqrt(3600d / 20), scale.Breaks[1].Width / step, 6);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(4)]
+    [InlineData(5)]
+    public void NoStretchOfLiveTime_IsDrawnWiderThanABreakForALongerGap(int seed)
+    {
+        var random = new Random(seed);
+        for (var layout = 0; layout < 200; layout++)
+        {
+            var busy = new List<TimeSpanOf>();
+            var at = 0d;
+            for (var step = random.Next(1, 12); step > 0; step--)
+            {
+                var length = Math.Pow(10, random.NextDouble() * 5 - 3);
+                busy.Add(Busy(at, at + length));
+                at += length + (random.Next(3) == 0 ? random.NextDouble() * 7200 : random.NextDouble() * 5);
+            }
+            var scale = AgentTimeScale.Of(At(0), At(at), busy, compress: true, openEnd: random.Next(2) == 0);
+
+            foreach (var span in busy)
+            {
+                var drawn = scale.Width(span.From, span.To);
+                foreach (var gap in scale.Breaks.Where(b => b.To - b.From >= span.To - span.From))
+                {
+                    Assert.True(drawn <= gap.Width + 1e-6, $"layout {layout}: a {(span.To - span.From).TotalSeconds:0.###} s step is {drawn:0.###}% wide, a {(gap.To - gap.From).TotalSeconds:0.#} s gap {gap.Width:0.###}%");
+                }
+            }
+            foreach (var (shorter, longer) in scale.Breaks.SelectMany(a => scale.Breaks.Where(b => b.To - b.From > a.To - a.From).Select(b => (a, b))))
+            {
+                Assert.True(shorter.Width <= longer.Width + 1e-6, $"layout {layout}: a longer gap is drawn narrower than a shorter one");
+            }
+            Assert.Equal(100, scale.X(At(at)), 6);
+        }
     }
 
     [Fact]
