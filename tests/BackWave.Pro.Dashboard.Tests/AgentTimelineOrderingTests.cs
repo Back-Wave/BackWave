@@ -130,7 +130,6 @@ public sealed class AgentTimelineOrderingTests
         Assert.All(spans.Where(s => s.Span.Kind == MarkKind.Run), s => Assert.True(s.Drawn > 5, $"a {Seconds(s.Span)} run is drawn {s.Drawn:0.##}% wide"));
     }
 
-    // Issue 0427: Plan fans out to web and docs. Lane web is paused while lane docs works, then Merge delays after the join.
     [Theory]
     [InlineData(3600, "1 s step, 1800 s delay, 1 s step", 7200)]
     [InlineData(600, "30 s step", 3600)]
@@ -156,11 +155,10 @@ public sealed class AgentTimelineOrderingTests
         fan.Step(1);
         var view = fan.Build();
 
-        var waits = fan.DrawnWaits(view);
+        var waits = fan.DrawnWaitsInRowOrder(view);
         var pause = waits.Single(w => w.Length < delayed).Drawn;
         var delay = waits.Single(w => w.Length == delayed).Drawn;
         Assert.True(delay >= pause - Tolerance, $"the {delayed} s delay is {delay:0.##}% wide, the {paused} s pause {pause:0.##}%");
-        // The pause holds live work, so the floors already put the waits past the cap; the delay widens only to the pause.
         Assert.Equal(pause, delay, 6);
     }
 
@@ -178,7 +176,7 @@ public sealed class AgentTimelineOrderingTests
         {
             var fan = FanTimeline.Generate(random);
             var view = fan.Build();
-            var waits = fan.DrawnWaits(view);
+            var waits = fan.DrawnWaitsInRowOrder(view);
 
             foreach (var (longer, wide) in waits)
             {
@@ -267,7 +265,6 @@ public sealed class AgentTimelineOrderingTests
             var seconds => seconds,
         };
 
-        // Each retry is a backoff after the attempt before it, then another attempt that ran.
         public void Step(double queued, double ran, Then then, double waited = 0, double held = 0, (double Backoff, double Ran)[]? retries = null)
         {
             retries ??= [];
@@ -382,7 +379,6 @@ public sealed class AgentTimelineOrderingTests
 
         public override string ToString() => string.Join(" | ", _rows.Select(r => string.Join(" + ", r.Select(s => $"{s.Kind} {s.Length:0.###}s"))));
     }
-    // A run that fans out: steps before, one fan-out whose lanes run side by side with holds and delays, then steps after the join.
     private sealed class FanTimeline
     {
         private readonly Guid _segment = Guid.NewGuid();
@@ -506,8 +502,7 @@ public sealed class AgentTimelineOrderingTests
             return AgentTimeline.Build(run, _slots, AgentSteps.Build(_slots, showSystem: false, limit: null), NoAttempts, null, _clock, compress: true, showSystem: false);
         }
 
-        // The waits in row order: each lane's holds, lane by lane, then the delays and holds after the join.
-        public List<(double Length, double Drawn)> DrawnWaits(TimelineView view)
+        public List<(double Length, double Drawn)> DrawnWaitsInRowOrder(TimelineView view)
         {
             var drawn = view.Rows.OfType<TimelineRow.Line>().Where(l => l.Kind == LineKind.Wait).Select(l => Assert.Single(l.Marks).Width).ToList();
             Assert.Equal(_waits.Count, drawn.Count);

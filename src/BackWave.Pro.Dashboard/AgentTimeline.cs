@@ -496,14 +496,7 @@ internal static class AgentTimeline
                     _busy.Add(new TimeSpanOf(start, end));
                     return;
                 }
-                // A backoff between attempts is a wait, not work: the queue, the first attempt and each later attempt are busy.
-                var next = start;
-                for (var i = 0; i < tries.Count; i++)
-                {
-                    var to = i + 1 < tries.Count ? Later(next, tries[i].Ended ?? end) : end;
-                    _busy.Add(new TimeSpanOf(next, to));
-                    next = i + 1 < tries.Count ? Later(to, tries[i + 1].Started) : to;
-                }
+                _busy.AddRange(AttemptsWithoutBackoffs(start, end, tries));
             }
             else if (slot.EndedAt is { } ended)
             {
@@ -513,6 +506,17 @@ internal static class AgentTimeline
 
         private IReadOnlyList<AttemptRow>? Tries(AgentSlotView slot)
             => slot.Attempts > 1 && _attempts.TryGetValue(slot.ExecutionId, out var tries) && tries.Count > 0 ? tries : null;
+
+        private static IEnumerable<TimeSpanOf> AttemptsWithoutBackoffs(DateTimeOffset start, DateTimeOffset end, IReadOnlyList<AttemptRow> tries)
+        {
+            var next = start;
+            for (var i = 0; i < tries.Count; i++)
+            {
+                var to = i + 1 < tries.Count ? Later(next, tries[i].Ended ?? end) : end;
+                yield return new TimeSpanOf(next, to);
+                next = i + 1 < tries.Count ? Later(to, tries[i + 1].Started) : to;
+            }
+        }
 
         private static DateTimeOffset Later(DateTimeOffset from, DateTimeOffset to) => to < from ? from : to;
 

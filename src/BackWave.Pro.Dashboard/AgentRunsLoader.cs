@@ -153,7 +153,6 @@ internal static class AgentRunsLoader
         return spends;
     }
 
-    // Only a held run pays for this read, so the meter can name the budget that holds it, as the run page does.
     private static async Task<BudgetHold?> BudgetHoldAsync(AgentMonitor monitor, Guid runId, CancellationToken ct)
     {
         try

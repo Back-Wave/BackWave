@@ -95,7 +95,6 @@ internal static class AgentSteps
         }
         return limit is { } keep ? Trim(entries, slots.Count, keep) : [.. entries.Select(e => e.Entry)];
 
-        // A node filter shows the system slot that ended the run at that node, which is where its graph state comes from.
         static bool EndsTheRunAt(GraphKey? node, AgentSlotView slot) => node is not null && slot.Decision is AgentSlotDecision.End && GraphKey.Of(slot) == node;
 
         StepEntry FanOutOf(AgentSlotView fork, AgentSlotDecision.Fork decision, IReadOnlyDictionary<string, List<int>> members)
