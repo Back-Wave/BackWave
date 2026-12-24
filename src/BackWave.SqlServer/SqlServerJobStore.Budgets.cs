@@ -622,28 +622,31 @@ public sealed partial class SqlServerJobStore : IBudgetStore
     // node deleted, and jobs outside any workflow that are gone. Such an id with only Reserved reservations waits for
     // the reclaim, which closes them.
     private async ValueTask<List<Guid>> FindOrphanedBudgetOwnersAsync(
-        SqlConnection connection, SqlTransaction transaction, CancellationToken cancellationToken)
+        SqlConnection connection, SqlTransaction transaction, List<Guid> owners, CancellationToken cancellationToken)
     {
-        await using var find = Cmd(
-            """
-            SELECT TOP (@max) o.workflow_id FROM (
+        var orphaned = new List<Guid>();
+        foreach (var slice in owners.Chunk(MaxIdsPerCommand))
+        {
+            var ids = ParameterList("o", slice.Length);
+            await using var find = Cmd(
+                $"""
                 SELECT b.workflow_id FROM backwave.agent_budgets b
-                WHERE b.workflow_id IS NOT NULL
+                WHERE b.workflow_id IN ({ids})
                   AND NOT EXISTS (SELECT 1 FROM backwave.workflows w WHERE w.workflow_id = b.workflow_id)
                   AND NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.job_id = b.workflow_id)
                 UNION
                 SELECT r.workflow_id FROM backwave.agent_budget_reservations r
-                WHERE r.reservation_state <> 0
+                WHERE r.workflow_id IN ({ids}) AND r.reservation_state <> 0
                   AND NOT EXISTS (SELECT 1 FROM backwave.workflows w WHERE w.workflow_id = r.workflow_id)
-                  AND NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.job_id = r.workflow_id)) o
-            """,
-            connection, transaction);
-        find.Parameters.Add("max", SqlDbType.Int).Value = options.Bounds.MaxPurgeBatch;
-        var orphaned = new List<Guid>();
-        await using var reader = await find.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
-        {
-            orphaned.Add(reader.GetGuid(0));
+                  AND NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.job_id = r.workflow_id)
+                """,
+                connection, transaction);
+            AddIdList(find, "o", slice);
+            await using var reader = await find.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
+            {
+                orphaned.Add(reader.GetGuid(0));
+            }
         }
         return orphaned;
     }
