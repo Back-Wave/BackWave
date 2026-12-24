@@ -377,8 +377,11 @@ public sealed class BackWaveBuilder
                 sp.GetRequiredService<JobRegistry>()));
         services.AddSingleton<BackWaveHealth>();
         services.AddSingleton<BackWaveHealthCheck>();
-        services.AddSingleton<Microsoft.Extensions.Hosting.IHostedService>(sp =>
-            new BackWaveMetricsService(sp.GetRequiredService<IJobStore>()));
+        services.AddSingleton(PurgeRetention.Shortest(_workerGroups.Select(group => group.Retention)));
+        services.AddSingleton<Microsoft.Extensions.Hosting.IHostedService>(sp => new BackWaveMetricsService(
+            sp.GetRequiredService<IJobStore>(),
+            sp.GetRequiredService<PurgeRetention>(),
+            sp.GetService<TimeProvider>() ?? TimeProvider.System));
         services.AddSingleton<Microsoft.Extensions.Hosting.IHostedService>(sp => new PumpStatusWriter(
             sp.GetRequiredService<IJobStore>(),
             sp.GetRequiredService<BackWaveHealth>(),

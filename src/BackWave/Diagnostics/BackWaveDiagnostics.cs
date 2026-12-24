@@ -191,10 +191,10 @@ public static class BackWaveDiagnostics
         "Observer deliveries that exhausted their ceiling and were dead-lettered (§0077).");
 
 #if NET9_0_OR_GREATER
-    private static readonly System.Threading.Lock DepthGate = new();
+    private static readonly System.Threading.Lock SourceGate = new();
 #else
     // System.Threading.Lock is net9+; on net8 a plain object gives the same lock-statement semantics.
-    private static readonly object DepthGate = new();
+    private static readonly object SourceGate = new();
 #endif
     private static readonly List<Func<IReadOnlyList<QueueStateCount>>> DepthSources = [];
 
@@ -206,6 +206,9 @@ public static class BackWaveDiagnostics
     // otherwise collapse to a single 20 and read as saturated at a quarter of the real capacity.
     private static readonly Dictionary<string, int> SlotCapacities = [];
 
+    private static readonly List<Func<IEnumerable<(TerminalStateClass StateClass, TimeSpan SinceWrap)>>> PurgeWalkSources = [];
+    private const string RetentionClassKey = "backwave.retention.class";
+
     static BackWaveDiagnostics()
     {
         Meter.CreateObservableGauge(
@@ -214,6 +217,10 @@ public static class BackWaveDiagnostics
         Meter.CreateObservableGauge(
             "backwave.worker.slots.capacity", ObserveSlotCapacities, "{slot}",
             "Configured pool size - the max concurrent executions - of each worker group in this process.");
+        Meter.CreateObservableGauge(
+            "backwave.retention.purge_walk.since_wrap", ObservePurgeWalks, "s",
+            "Seconds since the retention purge walk of each terminal state class last wrapped, measured against the "
+            + "shortest retention for the class in this process.");
     }
 
     /// <summary>
@@ -226,7 +233,7 @@ public static class BackWaveDiagnostics
     /// <returns>A handle that, when disposed, removes the source so it no longer contributes to the gauge.</returns>
     public static IDisposable RegisterQueueDepthSource(Func<IReadOnlyList<QueueStateCount>> source)
     {
-        lock (DepthGate)
+        lock (SourceGate)
         {
             DepthSources.Add(source);
         }
@@ -236,7 +243,7 @@ public static class BackWaveDiagnostics
     private static IEnumerable<Measurement<long>> ObserveQueueDepths()
     {
         Func<IReadOnlyList<QueueStateCount>>[] sources;
-        lock (DepthGate)
+        lock (SourceGate)
         {
             sources = [.. DepthSources];
         }
@@ -256,9 +263,47 @@ public static class BackWaveDiagnostics
     {
         public void Dispose()
         {
-            lock (DepthGate)
+            lock (SourceGate)
             {
                 DepthSources.Remove(source);
+            }
+        }
+    }
+
+    internal static IDisposable RegisterPurgeWalkSource(Func<IEnumerable<(TerminalStateClass StateClass, TimeSpan SinceWrap)>> source)
+    {
+        lock (SourceGate)
+        {
+            PurgeWalkSources.Add(source);
+        }
+        return new PurgeWalkRegistration(source);
+    }
+
+    private static IEnumerable<Measurement<double>> ObservePurgeWalks()
+    {
+        Func<IEnumerable<(TerminalStateClass StateClass, TimeSpan SinceWrap)>>[] sources;
+        lock (SourceGate)
+        {
+            sources = [.. PurgeWalkSources];
+        }
+        foreach (var source in sources)
+        {
+            foreach (var (stateClass, sinceWrap) in source())
+            {
+                yield return new Measurement<double>(
+                    sinceWrap.TotalSeconds, new KeyValuePair<string, object?>(RetentionClassKey, stateClass.ToString()));
+            }
+        }
+    }
+
+    private sealed class PurgeWalkRegistration(Func<IEnumerable<(TerminalStateClass StateClass, TimeSpan SinceWrap)>> source)
+        : IDisposable
+    {
+        public void Dispose()
+        {
+            lock (SourceGate)
+            {
+                PurgeWalkSources.Remove(source);
             }
         }
     }
@@ -271,7 +316,7 @@ public static class BackWaveDiagnostics
     // once its last pump stops. The deterministic harness has no fixed pool cap, so it registers none.
     internal static IDisposable RegisterWorkerSlotCapacity(string consumerGroup, int capacity)
     {
-        lock (DepthGate)
+        lock (SourceGate)
         {
             SlotCapacities[consumerGroup] = SlotCapacities.GetValueOrDefault(consumerGroup) + capacity;
         }
@@ -283,7 +328,7 @@ public static class BackWaveDiagnostics
     internal static IEnumerable<Measurement<long>> ObserveSlotCapacities()
     {
         KeyValuePair<string, int>[] entries;
-        lock (DepthGate)
+        lock (SourceGate)
         {
             entries = [.. SlotCapacities];
         }
@@ -298,7 +343,7 @@ public static class BackWaveDiagnostics
     {
         public void Dispose()
         {
-            lock (DepthGate)
+            lock (SourceGate)
             {
                 // Subtract this pump's contribution; the group leaves the gauge entirely once its last
                 // pump stops, rather than lingering at a stale capacity.

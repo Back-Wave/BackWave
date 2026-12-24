@@ -45,4 +45,35 @@ public class PurgeWalkStatusTests
         Assert.Equal(TimeSpan.FromMinutes(1), PurgeWalkStatus.BehindThreshold(TimeSpan.FromSeconds(30)));
         Assert.Equal(TimeSpan.FromHours(2.4), PurgeWalkStatus.BehindThreshold(Day));
     }
+
+    [Fact]
+    public void The_reader_measures_each_class_against_the_shortest_retention_of_its_groups()
+    {
+        var retention = PurgeRetention.Shortest(
+        [
+            new RetentionPolicy { KeepSucceeded = TimeSpan.FromHours(2), KeepDeadLettered = TimeSpan.FromDays(3) },
+            null,
+            new RetentionPolicy { KeepSucceeded = TimeSpan.FromHours(1), KeepDeadLettered = TimeSpan.FromDays(9) },
+        ]);
+
+        Assert.Equal(new PurgeRetention(TimeSpan.FromHours(1), TimeSpan.FromDays(3)), retention);
+        Assert.Equal(PurgeRetention.None, PurgeRetention.Shortest([null]));
+        Assert.True(PurgeRetention.None.IsEmpty);
+    }
+
+    [Fact]
+    public void The_reader_reports_only_the_classes_it_has_a_retention_and_a_wrap_for()
+    {
+        var retention = new PurgeRetention(TimeSpan.FromHours(1), null);
+        PurgeWalkStatus[] walks =
+        [
+            Wrapped(Now - TimeSpan.FromHours(1) - TimeSpan.FromSeconds(90)),
+            new() { StateClass = TerminalStateClass.DeadLetteredOrQuarantined, WrappedCutoff = Now - Day },
+        ];
+
+        Assert.Equal(
+            [(TerminalStateClass.SucceededOrCancelled, TimeSpan.FromSeconds(90))],
+            retention.SinceWrap(walks, Now).ToList());
+        Assert.Empty(retention.SinceWrap([Wrapped(null)], Now));
+    }
 }
