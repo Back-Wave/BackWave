@@ -125,9 +125,15 @@ internal static class AgentRunText
         return Duration(TimeSpan.FromSeconds(seconds));
     }
 
-    public static string Remaining(TimeSpan span) => Math.Max(1, Math.Ceiling(span.TotalSeconds)) is var seconds and < 60
-        ? Seconds(seconds)
-        : Duration(TimeSpan.FromMinutes(Math.Round(span.TotalMinutes, MidpointRounding.AwayFromZero)));
+    public static string Remaining(TimeSpan span)
+    {
+        if (Math.Max(1, Math.Ceiling(span.TotalSeconds)) is var seconds and < 60)
+        {
+            return Seconds(seconds);
+        }
+        var minutes = Math.Round(span.TotalMinutes, MidpointRounding.AwayFromZero);
+        return Duration(minutes < 48 * 60 ? TimeSpan.FromMinutes(minutes) : TimeSpan.FromHours(Math.Round(span.TotalHours, MidpointRounding.AwayFromZero)));
+    }
 
     private static string Seconds(double whole) => $"{whole.ToString(CultureInfo.InvariantCulture)} s";
 

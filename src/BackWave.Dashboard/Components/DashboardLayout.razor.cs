@@ -357,10 +357,6 @@ public partial class DashboardLayout
         </script>
         """;
 
-    // The dashboard's one client-side script: open a single SSE connection to this same URL
-    // (?live=1) and swap #bw-live with each pushed fragment. Progressive enhancement — absent
-    // EventSource (or JS), the server-rendered page stands on its own.
-    //
     // The stream is closed on pagehide. An open EventSource holds an HTTP/1.1 socket, and the
     // dashboard navigates between sections as full-page loads; a stream left dangling across a
     // navigation lingers in the ~6-per-origin connection pool, so the next section's document GET
@@ -375,6 +371,7 @@ public partial class DashboardLayout
             url.searchParams.set('live', '1');
             var es = null;
             var pending = null;
+            var texts = null;
             function selecting(region) {
                 var selection = window.getSelection && window.getSelection();
                 return !!(selection && !selection.isCollapsed && selection.rangeCount > 0
@@ -428,7 +425,7 @@ public partial class DashboardLayout
             }
             function swap() {
                 var region = document.getElementById('bw-live');
-                if (!region || pending === null) return;
+                if (!region || (pending === null && texts === null)) return;
                 var why = held(region), cue = document.getElementById('bw-live-held');
                 if (cue) {
                     var label = cue.querySelector('[data-why]'), text = 'Live updates paused ' + (why || '');
@@ -440,12 +437,21 @@ public partial class DashboardLayout
                 // scrolled past the new (smaller) height gets clamped to the top mid-swap. Only
                 // bites where the page is tall enough to scroll (narrow viewports). Capture the
                 // offset and restore it after the swap so a live tick never yanks the reader up.
-                var x = window.scrollX, y = window.scrollY;
-                var state = capture(region);
-                region.innerHTML = pending;
-                pending = null;
-                restore(region, state);
-                if (window.scrollX !== x || window.scrollY !== y) window.scrollTo(x, y);
+                if (pending !== null) {
+                    var x = window.scrollX, y = window.scrollY;
+                    var state = capture(region);
+                    region.innerHTML = pending;
+                    pending = null;
+                    restore(region, state);
+                    if (window.scrollX !== x || window.scrollY !== y) window.scrollTo(x, y);
+                }
+                if (texts !== null) {
+                    var marked = region.querySelectorAll('[data-bw-text]');
+                    if (marked.length === texts.length) {
+                        marked.forEach(function (el, i) { if (el.textContent !== texts[i]) el.textContent = texts[i]; });
+                    }
+                    texts = null;
+                }
             }
             function later() { setTimeout(swap, 0); }
             document.addEventListener('focusout', later, true);
@@ -456,6 +462,11 @@ public partial class DashboardLayout
                 es = new EventSource(url.toString());
                 es.addEventListener('update', function (e) {
                     pending = e.data;
+                    texts = null;
+                    swap();
+                });
+                es.addEventListener('text', function (e) {
+                    texts = e.data.split('\n');
                     swap();
                 });
             }

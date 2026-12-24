@@ -18,7 +18,7 @@ internal enum MarkKind
 
 internal sealed record TimelineMark(MarkKind Kind, double Left, double Width, string Tone, bool Open)
 {
-    public bool FillsBreak { get; init; }
+    public double Room { get; init; } = Width;
 }
 
 internal enum LineKind
@@ -139,6 +139,18 @@ internal static class AgentTimeline
         return new BreakLabel(from, to, text, $"{cluster.Count} idle gaps, compressed: {string.Join(", ", durations)}");
     }
 
+    public static double RoomOf(TimelineMark wait, IEnumerable<TimelineMark> waits, IReadOnlyList<TimeBreak> breaks)
+    {
+        const double Tolerance = 1e-9;
+        const double Now = 100;
+        var end = wait.Left + wait.Width;
+        var laterWaitStarts = waits.Where(w => w.Left > wait.Left && w.Left >= end - Tolerance).Select(w => w.Left);
+        var laterBreakStarts = breaks.Where(b => b.X >= end - Tolerance).Select(b => b.X);
+        var touchedBreakEnds = breaks.Where(b => b.X + b.Width > wait.Left + Tolerance).Select(b => b.X + b.Width);
+        var stop = laterWaitStarts.Concat(laterBreakStarts).Concat(touchedBreakEnds).Append(Now).Min();
+        return Math.Max(wait.Width, stop - wait.Left);
+    }
+
     public static string? HistoryNote(bool recordingDisabled, bool storeReadsHistory) => (recordingDisabled, storeReadsHistory) switch
     {
         (true, _) => "Start times are unknown: this host records no job history, so each step shows only when it ended.",
@@ -209,16 +221,21 @@ internal static class AgentTimeline
             var end = known.Append(_open).Max();
             var scale = AgentTimeScale.Of(start, end, _busy, compress, openEnd: !_ended);
 
+            var placed = _rows.Select(r => r.Marks.Select(m => Place(scale, m)).ToList()).ToList();
+            var waits = placed.SelectMany(m => m).Where(m => m.Kind == MarkKind.Wait).ToList();
             var rows = new List<TimelineRow>(_rows.Count);
             Guid? segment = null;
-            foreach (var (row, rowSegment, marks) in _rows)
+            for (var i = 0; i < _rows.Count; i++)
             {
+                var (row, rowSegment, _) = _rows[i];
                 if (_run.Segments.Count > 1 && rowSegment is { } at && at != segment)
                 {
                     segment = at;
                     rows.Add(new TimelineRow.Segment(SegmentNumber(at), at));
                 }
-                rows.Add(row is TimelineRow.Line line ? line with { Marks = [.. marks.Select(m => Place(scale, m))] } : row);
+                rows.Add(row is TimelineRow.Line line
+                    ? line with { Marks = [.. placed[i].Select(m => m.Kind == MarkKind.Wait ? m with { Room = RoomOf(m, waits, scale.Breaks) } : m)] }
+                    : row);
             }
 
             var root = new TimelineRow.Line(LineKind.Root, _run.Agent, 0)
@@ -233,10 +250,7 @@ internal static class AgentTimeline
         }
 
         private static TimelineMark Place(AgentTimeScale scale, TimeMark mark)
-            => new(mark.Kind, scale.X(mark.From), mark.Kind == MarkKind.Tick ? 0 : scale.Width(mark.From, mark.To), mark.Tone, mark.Open)
-            {
-                FillsBreak = mark.Kind == MarkKind.Wait && scale.Breaks.Any(b => 2 * (Earlier(b.To, mark.To) - Later(b.From, mark.From)) >= b.To - b.From),
-            };
+            => new(mark.Kind, scale.X(mark.From), mark.Kind == MarkKind.Tick ? 0 : scale.Width(mark.From, mark.To), mark.Tone, mark.Open);
 
         private void Add(StepEntry entry)
         {
@@ -476,8 +490,6 @@ internal static class AgentTimeline
         }
 
         private static DateTimeOffset Later(DateTimeOffset from, DateTimeOffset to) => to < from ? from : to;
-
-        private static DateTimeOffset Earlier(DateTimeOffset a, DateTimeOffset b) => a < b ? a : b;
 
         private string Title(AgentSlotView slot)
         {

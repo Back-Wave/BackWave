@@ -90,7 +90,7 @@ public sealed class AgentSlotTextTests
             ("asked for an approval of **issue-refund**, expires after 24h", "waited 24h for approval · expired"),
             (Text(expiring), AgentSlotText.ApprovalLine(wait, refund.Now.AddDays(3))));
         Assert.Equal(
-            ("Delay → **Check** after 1m 30s", "delayed 1m 30s"),
+            ("Delay → **Check** after 1m 30s", "delay 1m 30s requested"),
             (Text(delaying with { Decision = new AgentSlotDecision.Delay(until, "Check") }), AgentSlotText.DelayLine(delay, until.AddHours(1))));
     }
 

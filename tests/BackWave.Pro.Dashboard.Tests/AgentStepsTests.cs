@@ -215,7 +215,7 @@ public sealed class AgentStepsTests
         var delay = AgentSteps.Build(chain.Slots, false, null).OfType<StepEntry.DelayNote>().Single();
         var cancelled = next with { Status = AgentSlotStatus.Cancelled, EndedAt = asked.EndedAt.Value.AddMinutes(12) };
 
-        Assert.Equal("delayed 30m", AgentSlotText.DelayLine(delay, until.AddHours(1)));
+        Assert.Equal("delay 30m requested", AgentSlotText.DelayLine(delay, until.AddHours(1)));
         Assert.Equal("delayed until " + AgentRunText.Clock(until) + " (in 10m)", AgentSlotText.DelayLine(delay, until.AddMinutes(-10)));
         Assert.Equal("delayed 12m · cancelled", AgentSlotText.DelayLine(delay with { Resumed = cancelled }, until.AddMinutes(-10)));
     }
@@ -298,7 +298,7 @@ public sealed class AgentStepsTests
         var entries = AgentSteps.Build(delay.Slots, false, null);
 
         Assert.Equal(["1 Check", "delay", "2 Check", "delay", "3 Check"], entries.Select(Describe));
-        Assert.Equal("delayed 1h", AgentSlotText.DelayLine(entries.OfType<StepEntry.DelayNote>().First(), delay.Now));
+        Assert.Equal("delay 1h requested", AgentSlotText.DelayLine(entries.OfType<StepEntry.DelayNote>().First(), delay.Now));
         var last = entries.OfType<StepEntry.DelayNote>().Last();
         Assert.Equal("delayed until 11:00:01Z (in 48m)", AgentSlotText.DelayLine(last, last.Until.AddMinutes(-48)));
     }

@@ -28,7 +28,7 @@
   /* --- Ink (text + strokes) — navy pen --- */
   --ink-900: #0E2546;          /* headings, primary text */
   --ink-700: #1B4079;          /* brand navy — strokes, emphasis, links */
-  --ink-500: #566F92;          /* secondary text, captions */
+  --ink-500: #4F6889;          /* secondary text, captions */
   --ink-300: #98ABC8;          /* placeholders, disabled */
   --ink-150: #C8D5E8;          /* faint construction lines */
 
@@ -924,7 +924,7 @@ code, .mono { font-family: var(--font-mono); }
 /* ---- JSON payload highlighting (best-effort, server-rendered spans) ---- */
 .bw-json { white-space: pre; overflow: auto; max-height: min(480px, 60vh); margin: 0; }
 .bw-json__key  { color: var(--ink-700); }
-.bw-json__str  { color: var(--pen-green); }
+.bw-json__str  { color: var(--pen-green-ink); }
 .bw-json__num  { color: var(--wave-600); }
 .bw-json__bool { color: var(--pen-amber); }
 
@@ -1077,7 +1077,7 @@ code, .mono { font-family: var(--font-mono); }
   overflow: hidden; cursor: pointer;
 }
 .bw-graph__controls .bw-graph__minimap-toggle { display: none; }
-.bw-graph__controls .bw-graph__minimap-toggle[aria-pressed="true"]:enabled { color: var(--text-accent); border-color: var(--text-accent); background: var(--wave-100); }
+.bw-graph__controls .bw-graph__minimap-toggle[aria-pressed="true"]:enabled { color: var(--wave-600); border-color: var(--wave-600); background: var(--wave-100); }
 .bw-graph__controls .bw-graph__minimap-toggle[aria-pressed="true"]:enabled:hover { background: color-mix(in srgb, var(--wave-100), var(--wave-300) 45%); }
 .bw-graph__controls .bw-graph__minimap-toggle:disabled { color: var(--text-muted); border-color: var(--line-soft); background: var(--surface-card); cursor: default; }
 @container content (min-width: 801px) {

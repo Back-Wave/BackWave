@@ -62,7 +62,7 @@
                         {
                             <span class="bw-badge bw-badge--@WaitTone(wait.Reason)">@AgentRunMarkup.Words(wait.Reason)</span>
                         }
-                        <span class="ag-muted">@WaitLine(run, view.Current, view.HoldMatch, view.Now)</span>
+                        <span class="ag-muted" data-bw-text>@WaitLine(run, view.Current, view.HoldMatch, view.Now)</span>
                     </div>
                 </div>
                 @if (view.HeaderButtons.Count > 0)
@@ -89,12 +89,12 @@
                         }
                         @foreach (var (key, value) in run.Attributes)
                         {
-                            <span class="ag-chip mono">@key=@value</span>
+                            <span class="ag-chip mono" title="@key=@value">@key=@value</span>
                         }
                     </b>
                 </div>
                 <div><span class="annotation">started</span><b class="mono">@Date(run.StartedAt)</b></div>
-                <div><span class="annotation">@(run.EndedAt is null ? "age" : "took")</span><b class="mono">@(run.EndedAt is { } ended ? Duration(ended - run.StartedAt) : Elapsed(view.Now - run.StartedAt))</b></div>
+                <div><span class="annotation">@(run.EndedAt is null ? "age" : "took")</span><b class="mono" data-bw-text>@(run.EndedAt is { } ended ? Duration(ended - run.StartedAt) : Elapsed(view.Now - run.StartedAt))</b></div>
                 <div><span class="annotation">node executions</span><b class="mono">@Count(run.Totals.NodeExecutions)@(run.MaxNodeExecutions is { } max ? $" / {Count(max)}" : "")</b></div>
                 <div><span class="annotation">segments</span><b class="mono">@Math.Max(1, run.Segments.Count)</b></div>
             </div>

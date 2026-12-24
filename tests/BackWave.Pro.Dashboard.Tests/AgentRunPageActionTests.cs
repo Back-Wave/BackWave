@@ -596,6 +596,66 @@ public sealed class AgentRunPageActionTests
         Assert.Contains("name=\"__RequestVerificationToken\"", frame);
     }
 
+    [Theory]
+    [InlineData("")]
+    [InlineData("&tab=state")]
+    [InlineData("&tab=audit")]
+    [InlineData("&tab=controls")]
+    public async Task UnderAMinute_ALiveTickThatOnlyMovesTheClock_SendsTheTimes_NotTheRegion(string tab)
+    {
+        await using var host = await PageHost.StartAsync(new PageHostOptions { LiveRefresh = TimeSpan.FromMilliseconds(1100) });
+        var run = await WaitingAsync(host);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        using var response = await host.Http.GetAsync($"{Page(run)}?live=1{tab}", HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+        using var reader = new StreamReader(await response.Content.ReadAsStreamAsync(timeout.Token));
+
+        var events = new List<(string Name, string Data)>();
+        while (events.Count < 4)
+        {
+            events.Add(await NextEventAsync(reader, timeout.Token));
+        }
+
+        Assert.Equal("update", events[0].Name);
+        Assert.All(events.Skip(1), e => Assert.Equal("text", e.Name));
+        Assert.All(events.Skip(1), e => Assert.True(e.Data.Length < 2_000, $"{e.Data.Length} bytes"));
+        Assert.Contains(events.Skip(1), e => Regex.IsMatch(e.Data, @"^\d+ s$", RegexOptions.Multiline));
+    }
+
+    [Fact]
+    public async Task TheStepsHeading_CountsOneNodeExecutionInTheSingular()
+    {
+        await using var host = await PageHost.StartAsync(new PageHostOptions());
+        var run = await host.StartAsync<PageRefundAgent>(Acme);
+        var waiting = await host.UntilAsync(run, r => r.Wait?.Reason == AgentWaitReason.Approval);
+
+        var page = await host.TextAsync(Page(run));
+
+        Assert.Equal(1, waiting.Totals.NodeExecutions);
+        Assert.Contains("append-only chain · 1 node execution</span>", page);
+    }
+
+    private static async Task<(string Name, string Data)> NextEventAsync(StreamReader reader, CancellationToken cancellationToken)
+    {
+        string? name = null;
+        var data = new List<string>();
+        while (await reader.ReadLineAsync(cancellationToken) is { } line)
+        {
+            if (line.StartsWith("event: ", StringComparison.Ordinal))
+            {
+                name = line["event: ".Length..];
+            }
+            else if (name is not null && line.StartsWith("data: ", StringComparison.Ordinal))
+            {
+                data.Add(line["data: ".Length..]);
+            }
+            else if (name is not null && line.Length == 0)
+            {
+                return (name, string.Join('\n', data));
+            }
+        }
+        throw new InvalidOperationException("The live stream ended.");
+    }
+
     private static async Task<string> NextFrameAsync(StreamReader reader, CancellationToken cancellationToken)
     {
         var data = new List<string>();

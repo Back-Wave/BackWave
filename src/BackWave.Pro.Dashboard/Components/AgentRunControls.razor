@@ -26,7 +26,7 @@
                             <td data-label="verb"><span class="bw-badge bw-badge--@AgentRunMarkup.Tone(row.Match.Verb)">@row.Match.Verb</span></td>
                             <td class="mono nowrap" data-label="scope">@AgentRunWords.Scope(row.Match.Scope)</td>
                             <td data-label="actor · reason"><span class="mono">@row.Match.Actor</span><div class="ag-muted">@row.Match.Reason</div></td>
-                            <td class="mono nowrap" data-label="applied">@(row.Control is { } control ? Ago(control.CreatedAt, Page.Now) : "-")</td>
+                            <td class="mono nowrap" data-label="applied" data-bw-text>@(row.Control is { } control ? Ago(control.CreatedAt, Page.Now) : "-")</td>
                             <td class="num" data-label="runs">@(row.Held ?? "-")</td>
                             <td class="nowrap" data-label="action">
                                 @if (row.Button is { } button)

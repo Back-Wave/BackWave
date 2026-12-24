@@ -3,6 +3,7 @@
 @using static BackWave.Pro.Dashboard.AgentRunText
 @{
     var slot = Inspector.Slot;
+    var decision = AgentSlotText.Decision(slot, Waiting, Page.Now);
     var look = AgentRunMarkup.Look(slot);
     var visit = Inspector.Visits.ToList().FindIndex(v => v.ExecutionId == slot.ExecutionId);
 }
@@ -58,10 +59,10 @@
     <div class="ag-timing">
         <div><span class="annotation">queued</span><b>@Clock(slot.QueuedAt)</b></div>
         <div><span class="annotation">started</span><b>@Clock(slot.StartedAt)</b></div>
-        <div><span class="annotation">@(slot.Kind == AgentSlotKind.Governed ? "waited" : "took")</span><b>@AgentSlotText.Took(slot, Page.Run, Page.Now)</b></div>
+        <div><span class="annotation">@(slot.Kind == AgentSlotKind.Governed ? "waited" : "took")</span><b data-bw-text>@AgentSlotText.Took(slot, Page.Run, Page.Now)</b></div>
         <div><span class="annotation">segment</span><b>@Inspector.SegmentNumber</b></div>
     </div>
-    <div class="ag-insp__block"><p class="annotation">decision</p><p class="ag-decision">@AgentRunExecution.Runs(AgentSlotText.Decision(slot, Waiting, Page.Now))</p></div>
+    <div class="ag-insp__block"><p class="annotation">decision</p><p class="ag-decision" data-bw-text="@AgentRunExecution.PlainText(decision)">@AgentRunExecution.Runs(decision)</p></div>
     @if (Inspector.Hold is { } hold)
     {
         <div class="ag-insp__hold">@(hold.Verb == ControlVerb.Quarantine ? AgentRunMarkup.Snow : AgentRunMarkup.Pause)<span><b>@hold.Verb</b> @AgentRunWords.Scope(hold.Scope) holds this wait. The run waits at this execution, so a control on it acts on the wait.</span></div>

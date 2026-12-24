@@ -155,6 +155,17 @@ public sealed class AgentRunTextTests
         Assert.Equal((elapsed, remaining, ago), (AgentRunText.Elapsed(span), AgentRunText.Remaining(span), AgentRunText.Ago(Fixtures.T0, Fixtures.T0 + span)));
     }
 
+    [Theory]
+    [InlineData("1.23:30:00", "47h 30m")]
+    [InlineData("1.23:59:20", "47h 59m")]
+    [InlineData("1.23:59:50", "2d")]
+    [InlineData("2.00:29:00", "2d")]
+    [InlineData("2.00:31:00", "2d 1h")]
+    [InlineData("6.23:55:00", "7d")]
+    [InlineData("6.23:25:00", "6d 23h")]
+    public void TimeLeft_RoundsToTheLastUnitItShows(string span, string remaining)
+        => Assert.Equal(remaining, AgentRunText.Remaining(TimeSpan.Parse(span, System.Globalization.CultureInfo.InvariantCulture)));
+
     [Fact]
     public void ABudgetWithAZeroLimit_ShowsWhatItOverran()
     {
