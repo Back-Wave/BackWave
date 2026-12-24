@@ -68,6 +68,7 @@ public sealed class AgentTimelineOrderingTests
                 Assert.Equal(Fixed(first), Fixed(next));
                 Assert.Equal(first.Scale.Breaks.SkipLast(1).Select(b => (b.X, b.Width)), next.Scale.Breaks.SkipLast(1).Select(b => (b.X, b.Width)));
                 Assert.Equal(first.Scale.Breaks[^1].X, next.Scale.Breaks[^1].X, 9);
+                Assert.Equal(first.BreakLabels.Select(l => (Math.Round(l.From, 9), Math.Round(l.To, 9))), next.BreakLabels.Select(l => (Math.Round(l.From, 9), Math.Round(l.To, 9))));
                 Assert.True(next.Scale.Breaks[^1].Width >= first.Scale.Breaks[^1].Width - Tolerance);
             }
         }

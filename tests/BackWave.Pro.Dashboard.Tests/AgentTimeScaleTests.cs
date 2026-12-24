@@ -226,6 +226,17 @@ public sealed class AgentTimeScaleTests
     }
 
     [Fact]
+    public void AWaitThatSpansAnotherLanesWork_DoesNotSplitTheIdleGapItEndsIn()
+    {
+        var busy = new[] { Busy(0, 1), Busy(100, 101), Busy(200, 201) };
+        var held = Busy(1, 150);
+
+        var scale = AgentTimeScale.Of(At(0), At(201), busy, compress: true, drawn: [.. busy, held]);
+
+        Assert.Equal(new[] { (At(1), At(100)), (At(101), At(200)) }, scale.Breaks.Select(b => (b.From, b.To)).ToArray());
+    }
+
+    [Fact]
     public void CompressionOff_IsLinear_WithNoBreaks()
     {
         var scale = AgentTimeScale.Of(At(0), At(100), [Busy(0, 10), Busy(90, 100)], compress: false);

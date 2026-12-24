@@ -28,7 +28,7 @@
                 <span class="ag-tl-took annotation">took</span>
                 <span class="ag-tl-track ag-tl-axis">
                     <span class="annotation ag-tl-axis__l">@Clock(Timeline.Scale.Start)</span>
-                    <span class="annotation ag-tl-axis__r">@Clock(Timeline.Scale.End)</span>
+                    <span class="annotation ag-tl-axis__r" style="right:@P(100 - Timeline.Scale.EndX)">@Clock(Timeline.Scale.End)</span>
                     @foreach (var label in Timeline.BreakLabels)
                     {
                         <span class="ag-tl-axis__gap" style="@GapLabel(label)" title="@label.Title">@label.Text</span>

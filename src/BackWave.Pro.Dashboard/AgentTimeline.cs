@@ -122,13 +122,15 @@ internal static class AgentTimeline
         }
         return [.. clusters.Select(LabelOf)];
 
-        static double Centre(TimeBreak gap) => gap.X + gap.Width / 2;
+        static double Centre(TimeBreak gap) => (gap.X + Right(gap)) / 2;
     }
+
+    private static double Right(TimeBreak gap) => gap.Open ? 100 : gap.X + gap.Width;
 
     private static BreakLabel LabelOf(List<TimeBreak> cluster)
     {
         var durations = cluster.Select(g => g.Open ? Elapsed(g.To - g.From) + "…" : Duration(g.To - g.From)).ToList();
-        var (from, to) = (cluster[0].X, cluster[^1].X + cluster[^1].Width);
+        var (from, to) = (cluster[0].X, Right(cluster[^1]));
         if (cluster.Count == 1)
         {
             return new BreakLabel(from, to, durations[0], $"{durations[0]} idle, compressed");

@@ -185,7 +185,8 @@ internal sealed class AgentTimeScale
     private static IEnumerable<TimeSpanOf> SplitAtDrawnEdges(TimeSpanOf idle, List<TimeSpanOf> drawn)
     {
         var from = idle.From;
-        foreach (var edge in drawn.SelectMany(d => (DateTimeOffset[])[d.From, d.To]).Where(t => t > idle.From && t < idle.To).Distinct().Order().Append(idle.To))
+        var inside = drawn.Where(d => d.From >= idle.From && d.To <= idle.To);
+        foreach (var edge in inside.SelectMany(d => (DateTimeOffset[])[d.From, d.To]).Where(t => t > idle.From && t < idle.To).Distinct().Order().Append(idle.To))
         {
             yield return new TimeSpanOf(from, edge);
             from = edge;
