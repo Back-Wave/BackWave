@@ -3536,13 +3536,13 @@ public sealed partial class SqlServerJobStore(SqlServerStoreOptions options) : I
             """
             SELECT k.terminal_at, k.[sequence] FROM (
                 SELECT a.terminal_at, a.[sequence] FROM (
-                    SELECT TOP (@window) terminal_at, [sequence] FROM backwave.jobs WITH (READUNCOMMITTED)
+                    SELECT TOP (@window) terminal_at, [sequence] FROM backwave.jobs
                     WHERE state = @stateA AND terminal_at <= @before
                       AND terminal_at >= @fromAt AND (terminal_at > @fromAt OR [sequence] > @fromSequence)
                     ORDER BY terminal_at, [sequence]) a
                 UNION ALL
                 SELECT b.terminal_at, b.[sequence] FROM (
-                    SELECT TOP (@window) terminal_at, [sequence] FROM backwave.jobs WITH (READUNCOMMITTED)
+                    SELECT TOP (@window) terminal_at, [sequence] FROM backwave.jobs
                     WHERE state = @stateB AND terminal_at <= @before
                       AND terminal_at >= @fromAt AND (terminal_at > @fromAt OR [sequence] > @fromSequence)
                     ORDER BY terminal_at, [sequence]) b

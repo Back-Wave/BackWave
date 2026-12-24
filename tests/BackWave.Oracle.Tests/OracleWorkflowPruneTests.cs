@@ -480,6 +480,44 @@ public sealed class OracleWorkflowPruneTests
         await AssertKeptAsync(store, [.. blocked, .. late]);
     }
 
+    // A window over the budget or reservation owners must stop reading the workflow_id index after the window, so its
+    // cost does not grow with the table. The plan must read the index in key order and sort nothing.
+    [Theory]
+    [InlineData(OracleJobStore.BudgetOwnersWindowSql, "IX_BW_AGENT_BUDGETS_WORKFLOW")]
+    [InlineData(OracleJobStore.ReservationOwnersWindowSql, "IX_BW_AGENT_BUDGET_RESERVATIONS_WORKFLOW")]
+    public async Task An_owner_window_stops_its_index_scan_at_the_window(string sql, string index)
+    {
+        await OracleTestDatabase.CreateFreshStoreAsync();
+        var statementId = $"bw{Guid.NewGuid():N}"[..30];
+        var plan = new List<string>();
+        await using (var connection = new OracleConnection(OracleTestDatabase.ConnectionString))
+        {
+            await connection.OpenAsync();
+            await using (var explain = new OracleCommand(
+                $"EXPLAIN PLAN SET STATEMENT_ID = '{statementId}' FOR " +
+                sql.Replace(":keyFrom", "HEXTORAW('00000000000000000000000000000000')", StringComparison.Ordinal)
+                    .Replace(":keyCount", "501", StringComparison.Ordinal),
+                connection))
+            {
+                await explain.ExecuteNonQueryAsync();
+            }
+            await using var read = new OracleCommand(
+                $"SELECT TRIM(operation || ' ' || options || ' ' || object_name) FROM plan_table WHERE statement_id = '{statementId}' ORDER BY id",
+                connection);
+            await using var reader = await read.ExecuteReaderAsync();
+            while (await reader.ReadAsync())
+            {
+                plan.Add(reader.GetString(0));
+            }
+        }
+
+        var shown = string.Join(" | ", plan);
+        Assert.True(plan.Contains("COUNT STOPKEY"), shown);
+        Assert.True(plan.Contains($"INDEX RANGE SCAN {index}"), shown);
+        Assert.True(!plan.Any(step => step.StartsWith("HASH", StringComparison.Ordinal)
+            || (step.StartsWith("SORT", StringComparison.Ordinal) && !step.EndsWith("NOSORT", StringComparison.Ordinal))), shown);
+    }
+
     [Fact]
     public async Task The_closed_reservations_of_a_purged_job_outside_any_workflow_go_in_the_same_call()
     {

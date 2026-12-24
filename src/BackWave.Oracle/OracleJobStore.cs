@@ -3879,11 +3879,10 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
             "SELECT run_id FROM (SELECT i.run_id FROM backwave.agent_inboxes i WHERE i.run_id >= :keyFrom ORDER BY i.run_id) WHERE ROWNUM <= :keyCount",
             from.Inboxes, windowSize + 1, connection, transaction, cancellationToken).ConfigureAwait(false);
         var budgetKeys = await ReadKeysFromAsync(
-            "SELECT workflow_id FROM (SELECT DISTINCT b.workflow_id FROM backwave.agent_budgets b WHERE b.workflow_id >= :keyFrom ORDER BY b.workflow_id) WHERE ROWNUM <= :keyCount",
-            from.Budgets, windowSize + 1, connection, transaction, cancellationToken).ConfigureAwait(false);
+            BudgetOwnersWindowSql, from.Budgets, windowSize + 1, connection, transaction, cancellationToken).ConfigureAwait(false);
         var reservationKeys = await ReadKeysFromAsync(
-            "SELECT workflow_id FROM (SELECT DISTINCT r.workflow_id FROM backwave.agent_budget_reservations r WHERE r.workflow_id >= :keyFrom ORDER BY r.workflow_id) WHERE ROWNUM <= :keyCount",
-            from.Reservations, windowSize + 1, connection, transaction, cancellationToken).ConfigureAwait(false);
+            ReservationOwnersWindowSql, from.Reservations, windowSize + 1, connection, transaction, cancellationToken)
+            .ConfigureAwait(false);
         var (workflows, nextWorkflow) = PruneWindow.Take(workflowKeys, windowSize);
         var (orphanInboxes, nextInbox) = PruneWindow.Take(inboxKeys, windowSize);
         var (budgetOwners, nextBudget) = PruneWindow.Take(budgetKeys, windowSize);
@@ -4066,6 +4065,14 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         public static (List<Guid> Window, Guid Next) Take(List<Guid> keys, int size) =>
             keys.Count > size ? (keys[..size], keys[size]) : (keys, Guid.Empty);
     }
+
+    // The owner windows read the workflow_id index in key order, so the DISTINCT needs no sort and the ROWNUM limit
+    // stops the scan after the window. Without the hint the planner may hash the whole index and sort it.
+    internal const string BudgetOwnersWindowSql =
+        "SELECT workflow_id FROM (SELECT /*+ INDEX_ASC(b ix_bw_agent_budgets_workflow) */ DISTINCT b.workflow_id FROM backwave.agent_budgets b WHERE b.workflow_id >= :keyFrom ORDER BY b.workflow_id) WHERE ROWNUM <= :keyCount";
+
+    internal const string ReservationOwnersWindowSql =
+        "SELECT workflow_id FROM (SELECT /*+ INDEX_ASC(r ix_bw_agent_budget_reservations_workflow) */ DISTINCT r.workflow_id FROM backwave.agent_budget_reservations r WHERE r.workflow_id >= :keyFrom ORDER BY r.workflow_id) WHERE ROWNUM <= :keyCount";
 
     private async Task<List<Guid>> ReadKeysFromAsync(
         string sql, Guid keyFrom, int keyCount, OracleConnection connection, OracleTransaction transaction,
