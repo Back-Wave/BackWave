@@ -222,7 +222,8 @@ internal static class AgentTimeline
                 : known.Count > 0 ? known.Min() : _run.StartedAt;
             var end = known.Append(_open).Max();
             var drawn = _rows.SelectMany(r => r.Marks).Where(m => m.Kind == MarkKind.Wait).Select(m => new TimeSpanOf(m.From, m.To)).Concat(_drawn);
-            var scale = AgentTimeScale.Of(start, end, _busy, compress, openEnd: !_ended, drawn);
+            var openWait = !_ended && _rows.SelectMany(r => r.Marks).Any(m => m.Kind == MarkKind.Wait && m.Open);
+            var scale = AgentTimeScale.Of(start, end, _busy, compress, openEnd: !_ended, drawn, openWait);
 
             var placed = _rows.Select(r => r.Marks.Select(m => Place(scale, m)).ToList()).ToList();
             var waits = placed.SelectMany(m => m).Where(m => m.Kind == MarkKind.Wait).ToList();

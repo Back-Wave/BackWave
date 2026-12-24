@@ -231,13 +231,24 @@ public sealed class AgentTimeScaleTests
     public void AnOpenWait_KeepsItsRoomFromItsFirstInstant_SoTheStepsDoNotMoveWhenItPassesASecond(double waited)
     {
         var busy = new[] { Busy(0, 3), Busy(100, 130) };
-        AgentTimeScale ScaleAt(double now) => AgentTimeScale.Of(At(0), At(now), busy, compress: true, openEnd: true, drawn: [.. busy, Busy(130, now)]);
+        AgentTimeScale ScaleAt(double now) => AgentTimeScale.Of(At(0), At(now), busy, compress: true, openEnd: true, drawn: [.. busy, Busy(130, now)], openWait: true);
 
         var (early, late) = (ScaleAt(130 + waited), ScaleAt(131.5));
 
         Assert.Equal(late.X(At(100)), early.X(At(100)), 9);
         Assert.Equal(late.Width(At(100), At(130)), early.Width(At(100), At(130)), 9);
         Assert.True(early.Breaks[^1].Open);
+    }
+
+    [Fact]
+    public void AClosedWaitThatEndsAtTheLatestStamp_OfARunThatRuns_IsNoOpenBreak()
+    {
+        var busy = new[] { Busy(0, 3), Busy(3.5, 3.5) };
+
+        var scale = AgentTimeScale.Of(At(0), At(3.5), busy, compress: true, openEnd: true, drawn: [.. busy, Busy(3, 3.5)]);
+
+        Assert.Empty(scale.Breaks);
+        Assert.Equal(100, scale.EndX);
     }
 
     [Fact]

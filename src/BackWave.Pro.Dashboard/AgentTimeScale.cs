@@ -42,13 +42,14 @@ internal sealed class AgentTimeScale
     public bool Dense => Breaks.Count * BreakWidth > MaxBreakShare;
 
     public static AgentTimeScale Of(
-        DateTimeOffset start, DateTimeOffset end, IEnumerable<TimeSpanOf> busy, bool compress, bool openEnd = false, IEnumerable<TimeSpanOf>? drawn = null)
+        DateTimeOffset start, DateTimeOffset end, IEnumerable<TimeSpanOf> busy, bool compress, bool openEnd = false, IEnumerable<TimeSpanOf>? drawn = null,
+        bool openWait = false)
     {
         end = end < start ? start : end;
         var total = (end - start).Ticks;
         var busySpans = Clip(busy, start, end);
         var drawnSpans = drawn is null ? busySpans : Clip(drawn, start, end);
-        var gaps = compress ? Cut(start, end, busySpans, drawnSpans, openEnd) : [];
+        var gaps = compress ? Cut(start, end, busySpans, drawnSpans, openEnd, openWait) : [];
         if (total == 0)
         {
             return new AgentTimeScale(start, end, [], 0, 0);
@@ -153,7 +154,7 @@ internal sealed class AgentTimeScale
     private static List<TimeSpanOf> Clip(IEnumerable<TimeSpanOf> spans, DateTimeOffset start, DateTimeOffset end)
         => [.. spans.Select(b => new TimeSpanOf(Max(b.From, start), Min(b.To, end))).Where(b => b.From <= b.To).OrderBy(b => b.From)];
 
-    private static List<TimeSpanOf> Cut(DateTimeOffset start, DateTimeOffset end, List<TimeSpanOf> busy, List<TimeSpanOf> drawn, bool openEnd)
+    private static List<TimeSpanOf> Cut(DateTimeOffset start, DateTimeOffset end, List<TimeSpanOf> busy, List<TimeSpanOf> drawn, bool openEnd, bool openWait)
     {
         var merged = new List<TimeSpanOf>();
         foreach (var span in busy)
@@ -180,7 +181,7 @@ internal sealed class AgentTimeScale
         return gaps;
 
         TimeSpan Threshold(DateTimeOffset at) => !openEnd || at != end ? IdleGap
-            : drawn.Any(d => d.To == end && d.From < end) ? TimeSpan.Zero
+            : openWait ? TimeSpan.Zero
             : OpenIdleGap;
     }
 

@@ -252,7 +252,7 @@ internal static partial class AgentGraph
             : null;
         return new GraphNode(key, StateOf(visits, latest, run, current, hold), visits.Count, failures, current, hold, caption)
         {
-            EndedInASystemSlot = latest is not null && latest.PassesThrough(),
+            EndedInASystemSlot = latest is { Branch: null } && latest.PassesThrough(),
         };
     }
 

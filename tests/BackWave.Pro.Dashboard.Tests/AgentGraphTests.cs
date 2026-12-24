@@ -328,4 +328,19 @@ public sealed class AgentGraphTests
         using var reader = new StreamReader(stream);
         return reader.ReadToEnd();
     }
+
+    [Fact]
+    public void ANodeAnEndBeforeItRanColours_OpensWithSystemSlots_OnlyWhenTheStepListHidesThatEnd()
+    {
+        var chain = new SlotChain();
+        chain.FanOut("Plan", "Merge", ("a", "Search"));
+        chain.Branches(("a", "Search", new AgentSlotDecision.End(AgentRunStatus.Drained, ["Drain run"]), AgentSlotStatus.Committed, 0, 0.02));
+        var lane = AgentGraph.Observe("Plan", ["Plan", "Search", "Merge"], chain.Slots, Fixtures.Run(chain, AgentRunStatus.Drained));
+        var line = new SlotChain();
+        line.Node("Plan", new AgentSlotDecision.Continue("Search"));
+        line.Node("Search", new AgentSlotDecision.End(AgentRunStatus.Drained, ["Drain run"]), attempts: 0, seconds: 0.02);
+
+        Assert.False(lane.Nodes.Single(n => n.Key.Id == "node:Search").EndedInASystemSlot);
+        Assert.True(Assert.Single(AgentGraph.Observe("Plan", ["Plan", "Search"], line.Slots, Fixtures.Run(line, AgentRunStatus.Drained)).Nodes, n => n.EndedInASystemSlot).Key is GraphKey.Node);
+    }
 }
