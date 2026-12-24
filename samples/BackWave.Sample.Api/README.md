@@ -201,7 +201,7 @@ The agents run on their own `agents` queue, which the sample's `agents` Worker G
 > checks who asks, in each gate. A closed gate answers 403.
 
 The worker runs each node a moment after a call returns, so the commands below read a run again
-until it reaches the status they need. They work on every store that runs Agents. Set up once (needs `jq`):
+until it reaches the status they need. They work on every store. Set up once (needs `jq`):
 
 ```bash
 B=http://localhost:5283

@@ -16,17 +16,8 @@ internal static class AgentEndpoints
 
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { Converters = { new JsonStringEnumConverter() } };
 
-    public static void MapAgents(this WebApplication app, StoreKind store, string actor)
+    public static void MapAgents(this WebApplication app, string actor)
     {
-        if (!store.SupportsAgents)
-        {
-            var reason = SampleAgents.OffReason(store);
-            app.Map("/agents/{**path}", () => Results.Conflict(new { error = reason }))
-                .WithTags("Agents")
-                .WithSummary("Answers 409: the sample does not run Agents on this store.");
-            return;
-        }
-
         var agents = app.MapGroup("/agents").WithTags("Agents").AddEndpointFilter(async (context, next) =>
         {
             try

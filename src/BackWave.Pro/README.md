@@ -1,8 +1,9 @@
 # BackWave.Pro
 
-Revenue-gated add-on features for [BackWave](https://backwave.app). v1 adds **Workflows**: durable DAGs
-of jobs with fan-out, fan-in, dependencies, and failure propagation, orchestrated on the same engine and
-storage as your regular jobs.
+Revenue-gated add-on features for [BackWave](https://backwave.app). **Workflows** are durable DAGs of
+jobs with fan-out, fan-in, dependencies, and failure propagation. **Agents** are durable, governed agent
+runs: each node returns what comes next, and every governed effect passes your policies before it
+dispatches. Both run on the same engine and storage as your regular jobs.
 
 > **Licensing.** BackWave Pro is free to use for organizations under **$1M USD in annual revenue**. Above
 > that, a license is required. Pro always soft-fails: without a valid license it still runs in full and

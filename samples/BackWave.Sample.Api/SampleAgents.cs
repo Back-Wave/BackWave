@@ -12,9 +12,6 @@ internal static class SampleAgents
     /// <summary>The queue the agents run on, which the sample's "agents" Worker Group serves.</summary>
     public const string Queue = "agents";
 
-    public static string OffReason(StoreKind store)
-        => $"Agents are off on the {store} store: the sample runs Agents on In-Memory, Postgres, SQLite, and Oracle.";
-
     public static IServiceCollection AddSampleAgents(this IServiceCollection services)
     {
         services.AddSingleton<IResearcher, ScriptedResearcher>();
