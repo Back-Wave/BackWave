@@ -42,6 +42,8 @@ namespace BackWave.Torture;
 ///   TAGS (backwave.job_tags, v6+)                — tag rows on a fixture job; the tag-durability oracle
 ///                                                  confirms they survive the migration.
 ///   WORKFLOW GRAPH (backwave.workflows/_edges, v7+) — a workflow with members and immutable edges.
+///   AGENT TABLES (every agent table, SQL Server v8) - one row in each, on the workflow fixture, so the row
+///                                                  count audit sees a row the migration loses there.
 ///   AGENT RUN (backwave.workflows + agent_run_attributes, Postgres v7) - an agent run of three segments, the
 ///                                                  newest with no name, and no summary row; the v9 backfill
 ///                                                  writes its row from its newest named segment, and
@@ -231,6 +233,11 @@ internal sealed class UpgradePopulator(IUpgradeStore store, KeySpace keys)
             await InsertTerminalHistoryAsync(priorVersion, m1, finalState: 3, attempts: 1, now, cancellationToken);
         }
 
+        if (Has(priorVersion, FixtureFeature.AgentTables))
+        {
+            await InsertAgentTableRowsAsync(FixtureGuid(20), now, cancellationToken);
+        }
+
         if (Has(priorVersion, FixtureFeature.AgentRun) && priorVersion < PostgresVersionThatAddsRunSummaries)
         {
             var (runId, segment, unnamed) = (FixtureGuid(30), FixtureGuid(31), FixtureGuid(32));
@@ -284,6 +291,46 @@ internal sealed class UpgradePopulator(IUpgradeStore store, KeySpace keys)
                 + $"claimed as [{string.Join("; ", claimed)}] for the agent run fixture; expected {expected} refreshed "
                 + $"{DateTimeOffset.MinValue:O}, dirty at version 1 with no walk start."),
         ];
+    }
+
+    // One row in each agent table, on the workflow fixture. Only the SQL Server run gets it, so the SQL is in its dialect.
+    private async Task InsertAgentTableRowsAsync(Guid workflowId, DateTimeOffset now, CancellationToken cancellationToken)
+    {
+        var (runId, signalId, slotId, controlId, recordId) = (FixtureGuid(40), FixtureGuid(41), FixtureGuid(42), FixtureGuid(43), FixtureGuid(44));
+        var (reservationId, holdId, approvalId) = (FixtureGuid(45), FixtureGuid(46), FixtureGuid(47));
+        var at = now.ToUnixTimeMilliseconds();
+        var hash = new byte[32];
+        string[] rows =
+        [
+            "INSERT INTO backwave.state_blobs (workflow_id, address, content) VALUES (@p0, @p6, @p7)",
+            $"INSERT INTO backwave.agent_run_attributes ([key], [value], workflow_id) VALUES (N'{RunAttribute.RunKey}', @p8, @p0)",
+            "INSERT INTO backwave.agent_run_continuations (workflow_id, continued_in) VALUES (@p0, @p1)",
+            "INSERT INTO backwave.agent_runs (run_id, segment_id, agent, version, status, attention, node_executions, started_at, "
+            + "dirty_version, clean_version, refreshed_at) VALUES (@p1, @p0, N'fixture-agent', 1, 0, 0, 1, @p5, 1, 1, @p5)",
+            "INSERT INTO backwave.agent_inboxes (run_id, takes) VALUES (@p1, 1)",
+            "INSERT INTO backwave.agent_signals (workflow_id, run_id, signal_id, wait_key, dedupe_key, payload_hash, payload, received_at) "
+            + "VALUES (@p0, @p1, @p2, N'fixture-wait', N'fixture-signal', @p6, @p7, @p5)",
+            "INSERT INTO backwave.agent_taken_keys (run_id, dedupe_key, wait_key, payload_hash) VALUES (@p1, N'fixture-taken', N'fixture-wait', @p6)",
+            "INSERT INTO backwave.agent_holds (workflow_id, deciding_slot_id, successor_job_id, reason, decided_at) VALUES (@p0, @p3, @p3, 0, @p5)",
+            "INSERT INTO backwave.agent_timeouts (workflow_id, slot_id) VALUES (@p0, @p3)",
+            "INSERT INTO backwave.agent_controls (control_id, scope_kind, scope_key, scope_value, verb, actor, reason, created_at, epoch) "
+            + "VALUES (@p4, 0, N'agent', N'fixture-agent', 0, N'fixture-operator', N'fixture', @p5, 1)",
+            "INSERT INTO backwave.agent_audit (record_id, kind, recorded_at, run_id) VALUES (@p9, 0, @p5, @p1)",
+            "INSERT INTO backwave.agent_audit_run_attributes (run_id, [key], [value]) VALUES (@p1, N'tenant', N'1')",
+            "INSERT INTO backwave.agent_audit_approvals (approval_id, action_id) VALUES (@p11, NULL)",
+            "INSERT INTO backwave.agent_audit_holds (hold_id, scope_kind, scope_key, actor, reason, placed_at) "
+            + "VALUES (@p10, 0, N'agent', N'fixture-operator', N'fixture', @p5)",
+            "INSERT INTO backwave.agent_audit_exporters (exporter_id, cursor_pos, lease_owner, lease_expiry) VALUES (N'fixture-exporter', 0, N'fixture', @p5)",
+            "INSERT INTO backwave.agent_budgets (budget_key, mode, unit, limit_value, consumed, workflow_id) VALUES ('fixture-budget', 0, 'tokens', 100, 1, @p0)",
+            "INSERT INTO backwave.agent_budget_reservations (reservation_id, workflow_id, job_id, attempt, bound, reservation_state) "
+            + "VALUES (@p12, @p0, @p3, 1, 10, 0)",
+            "INSERT INTO backwave.agent_budget_reservation_lines (reservation_id, budget_key, reservation_state) VALUES (@p12, 'fixture-budget', 0)",
+        ];
+        object?[] parameters = [workflowId, runId, signalId, slotId, controlId, at, hash, Payload, runId.ToString("D"), recordId, holdId, approvalId, reservationId];
+        foreach (var row in rows)
+        {
+            await store.ExecuteAsync(row, parameters, cancellationToken);
+        }
     }
 
     // Inserts one job row using only the v1 columns, plus workflow_id for a workflow member.
@@ -405,4 +452,5 @@ internal enum FixtureFeature
     ObserverDeliveries,
     PumpStatus,
     AgentRun,
+    AgentTables,
 }
