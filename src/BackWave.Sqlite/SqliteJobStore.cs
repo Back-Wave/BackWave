@@ -2542,7 +2542,7 @@ public sealed partial class SqliteJobStore : IJobStore, IWakeUpHintSource, IStor
                     }
                 }
             }
-            await SavePurgeWalkAsync(
+            await TryMovePurgeWalkAsync(
                 connection, stateClass, walk, walk.Next(terminalBefore, movingEnd, batchFilled: purged >= max), cancellationToken)
                 .ConfigureAwait(false);
             await PruneEmptyWorkflowsAsync(connection, touched, purgedOutsideWorkflows, cancellationToken).ConfigureAwait(false);
@@ -2568,9 +2568,7 @@ public sealed partial class SqliteJobStore : IJobStore, IWakeUpHintSource, IStor
             reader.GetInt32(3));
     }
 
-    // Moves the walk only if no other call moved it since this one read it, so a call that overlaps another never
-    // moves it back. A call that loses only leaves the move to the next call.
-    private async Task SavePurgeWalkAsync(
+    private async Task TryMovePurgeWalkAsync(
         SqliteConnection connection, TerminalStateClass stateClass, PurgeWalk read, PurgeWalk next,
         CancellationToken cancellationToken)
     {

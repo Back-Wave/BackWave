@@ -39,10 +39,10 @@ public class PurgeWalkTests
     }
 
     [Fact]
-    public void A_call_with_an_earlier_cutoff_takes_the_lead_once_the_walk_has_stalled_for_MaxStalls_calls()
+    public void A_call_with_an_earlier_cutoff_takes_the_lead_once_the_walk_has_stalled_long_enough()
     {
         var walk = new PurgeWalk(At, T0.AddDays(30), 0);
-        for (var call = 0; call < PurgeWalk.MaxStalls; call++)
+        for (var call = 0; call < PurgeWalk.StalledCallsBeforeTakeover; call++)
         {
             Assert.False(walk.Leads(T0));
             walk = walk.Next(T0, movingEnd: null, batchFilled: false);

@@ -3648,7 +3648,7 @@ public sealed partial class SqlServerJobStore(SqlServerStoreOptions options) : I
             },
             cancellationToken).ConfigureAwait(false);
 
-        await SavePurgeWalkAsync(
+        await TryMovePurgeWalkAsync(
             connection, stateClass, walk, walk.Next(terminalBefore, movingEnd, batchFilled: purged >= max), cancellationToken)
             .ConfigureAwait(false);
         await PruneEmptyWorkflowsAsync(connection, touched, purgedOutsideWorkflows, cancellationToken).ConfigureAwait(false);
@@ -3673,10 +3673,8 @@ public sealed partial class SqlServerJobStore(SqlServerStoreOptions options) : I
             reader.GetInt32(3));
     }
 
-    // Moves the walk only if no other call moved it since this one read it, so a call that overlaps another never
-    // moves it back. A call that loses only leaves the move to the next call. The first row goes in under a key-range
-    // lock, so two calls that both find no row insert it once.
-    private async Task SavePurgeWalkAsync(
+    // HOLDLOCK takes a key-range lock on the missing key, so two calls that both find no row insert it once.
+    private async Task TryMovePurgeWalkAsync(
         SqlConnection connection, TerminalStateClass stateClass, PurgeWalk read, PurgeWalk next,
         CancellationToken cancellationToken)
     {

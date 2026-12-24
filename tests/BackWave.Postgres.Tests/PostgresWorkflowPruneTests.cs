@@ -417,8 +417,6 @@ public sealed class PostgresWorkflowPruneTests
         await AssertKeptAsync(store, [.. early, .. late]);
     }
 
-    // Each life is a new store instance on the same database, as after a restart or a deploy. The newest window holds
-    // the 2 late jobs, and the moving window needs 6 calls to reach the due job, more than one life makes.
     [Theory]
     [InlineData(3, 10)]
     [InlineData(100, 1)]
@@ -442,8 +440,6 @@ public sealed class PostgresWorkflowPruneTests
         await AssertKeptAsync(store, [.. blocked, .. late]);
     }
 
-    // A dead workflow larger than the batch: the first dead call takes the dead member and the oldest succeeded one.
-    // The 2 members left are then in the succeeded class, far behind its newest window, so only the walk finds them.
     [Theory]
     [InlineData(3, 10)]
     [InlineData(100, 1)]
@@ -484,8 +480,6 @@ public sealed class PostgresWorkflowPruneTests
         await AssertKeptAsync(store, [.. blocked, .. late]);
     }
 
-    // Two nodes sweep the same store in turn, 3 calls each. The moving window reaches the due job on the 6th call only
-    // if each node goes on from where the other left it.
     [Fact]
     public async Task Two_nodes_move_one_walk()
     {
@@ -506,9 +500,6 @@ public sealed class PostgresWorkflowPruneTests
         await AssertKeptAsync(store, [.. blocked, .. late]);
     }
 
-    // The worker group with the shorter retention moved the walk past the other group's cutoff and then stopped
-    // sweeping. The other group finds the walk stalled, takes the lead after PurgeWalk.MaxStalls calls, and starts it
-    // over within its own cutoff, where a job that is due for it waits behind the blocked jobs.
     [Fact]
     public async Task A_walk_whose_lead_stopped_sweeping_goes_on_with_the_cutoff_of_the_group_left()
     {
@@ -523,7 +514,7 @@ public sealed class PostgresWorkflowPruneTests
         }
         var due = await StandaloneAsync(store, "lead-due", T0.AddHours(1), new JobOutcome.Success());
 
-        for (var call = 0; call < PurgeWalk.MaxStalls + 7; call++)
+        for (var call = 0; call < PurgeWalk.StalledCallsBeforeTakeover + 7; call++)
         {
             await process.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0.AddHours(3), 32);
         }

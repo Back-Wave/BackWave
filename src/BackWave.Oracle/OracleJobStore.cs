@@ -3768,7 +3768,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         }
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
 
-        await SavePurgeWalkAsync(
+        await TryMovePurgeWalkAsync(
             connection, stateClass, walk, walk.Next(terminalBefore, movingEnd, batchFilled: purged >= max), cancellationToken)
             .ConfigureAwait(false);
         await PruneEmptyWorkflowsAsync(connection, touched, purgedOutsideWorkflows, cancellationToken).ConfigureAwait(false);
@@ -3790,9 +3790,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         return new PurgeWalk(new PurgeWindow(ReadTstz(reader, 0), reader.GetInt64(1)), ReadTstz(reader, 2), reader.GetInt32(3));
     }
 
-    // Moves the walk only if no other call moved it since this one read it, so a call that overlaps another never
-    // moves it back. A call that loses only leaves the move to the next call, also when two calls insert the first row.
-    private async Task SavePurgeWalkAsync(
+    private async Task TryMovePurgeWalkAsync(
         OracleConnection connection, TerminalStateClass stateClass, PurgeWalk read, PurgeWalk next,
         CancellationToken cancellationToken)
     {
@@ -4066,8 +4064,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
             keys.Count > size ? (keys[..size], keys[size]) : (keys, Guid.Empty);
     }
 
-    // The owner windows read the workflow_id index in key order, so the DISTINCT needs no sort and the ROWNUM limit
-    // stops the scan after the window. Without the hint the planner may hash the whole index and sort it.
+    // Without INDEX_ASC the optimizer may hash the whole index for the DISTINCT and sort it, so ROWNUM stops no scan.
     internal const string BudgetOwnersWindowSql =
         "SELECT workflow_id FROM (SELECT /*+ INDEX_ASC(b ix_bw_agent_budgets_workflow) */ DISTINCT b.workflow_id FROM backwave.agent_budgets b WHERE b.workflow_id >= :keyFrom ORDER BY b.workflow_id) WHERE ROWNUM <= :keyCount";
 

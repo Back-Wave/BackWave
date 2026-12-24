@@ -391,8 +391,6 @@ public sealed class OracleWorkflowPruneTests
         await AssertKeptAsync(store, [.. early, .. late]);
     }
 
-    // Each life is a new store instance on the same database, as after a restart or a deploy. The newest window holds
-    // the 2 late jobs, and the moving window needs 6 calls to reach the due job, more than one life makes.
     [Theory]
     [InlineData(3, 10)]
     [InlineData(100, 1)]
@@ -416,8 +414,6 @@ public sealed class OracleWorkflowPruneTests
         await AssertKeptAsync(store, [.. blocked, .. late]);
     }
 
-    // A dead workflow larger than the batch: the first dead call takes the dead member and the oldest succeeded one.
-    // The 2 members left are then in the succeeded class, far behind its newest window, so only the walk finds them.
     [Theory]
     [InlineData(3, 10)]
     [InlineData(100, 1)]
@@ -458,8 +454,6 @@ public sealed class OracleWorkflowPruneTests
         await AssertKeptAsync(store, [.. blocked, .. late]);
     }
 
-    // Two nodes sweep the same store in turn, 3 calls each. The moving window reaches the due job on the 6th call only
-    // if each node goes on from where the other left it.
     [Fact]
     public async Task Two_nodes_move_one_walk()
     {
@@ -480,8 +474,6 @@ public sealed class OracleWorkflowPruneTests
         await AssertKeptAsync(store, [.. blocked, .. late]);
     }
 
-    // A window over the budget or reservation owners must stop reading the workflow_id index after the window, so its
-    // cost does not grow with the table. The plan must read the index in key order and sort nothing.
     [Theory]
     [InlineData(OracleJobStore.BudgetOwnersWindowSql, "IX_BW_AGENT_BUDGETS_WORKFLOW")]
     [InlineData(OracleJobStore.ReservationOwnersWindowSql, "IX_BW_AGENT_BUDGET_RESERVATIONS_WORKFLOW")]

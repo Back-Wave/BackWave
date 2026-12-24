@@ -84,12 +84,6 @@ public sealed partial class SchemaGateTests
     [Fact]
     public void Sqlite_ShipsOneIncrementalStepPerVersion_InVersionOrder()
     {
-        // SQLite's real vN-1 -> vN steps since its schema was consolidated into v1: 0002 adds the
-        // transition-position high-water mark, 0003 adds the retry cause, 0004 adds the audit detail,
-        // 0005 adds the Pump status table, 0006 adds the workflow cancel mark, 0007 adds the Agents
-        // tables and 0008 adds the retention purge's walk. The script count is the version the adapter requires and the last step stamps that same
-        // version, so the two cannot drift apart unnoticed; the gate above polices each step's DDL like any
-        // other adapter's.
         var scripts = SchemaScripts.Load(typeof(SqliteMigrator).Assembly);
         Assert.Equal(SqliteMigrator.ExpectedSchemaVersion, scripts.Count);
 
