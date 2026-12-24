@@ -475,6 +475,23 @@ public sealed partial class AgentRunsPageTests
     }
 
     [Fact]
+    public async Task AReleaseOfADisableFromTheList_SaysTheFormIsStale_AndLeavesTheControlActive()
+    {
+        await using var host = await PageHost.StartAsync(new PageHostOptions());
+        var disable = await host.Operator.ApplyControlAsync(new AgentControlRequest
+        {
+            Verb = ControlVerb.Disable, Scope = AgentControlScope.Attribute("tenant", "acme"), Actor = "dana", Reason = "hold",
+        });
+
+        var liftForm = await host.FormAsync(Runs, $"/backwave/agents/controls/{disable.ControlId:D}/lift");
+        using var posted = await host.PostFormAsync(liftForm with { Action = $"/backwave/agents/controls/{disable.ControlId:D}/release" });
+
+        Assert.Equal(HttpStatusCode.SeeOther, posted.StatusCode);
+        Assert.Equal($"{Runs}?notice=form", posted.Headers.Location!.OriginalString);
+        Assert.Equal([disable.ControlId], (await host.Operator.ListControlsAsync()).Select(c => c.ControlId));
+    }
+
+    [Fact]
     public async Task TheSidebarEntry_ShowsOnlyToACallerTheViewPermissionAllows_AndIsActiveOnTheListAndARunPage()
     {
         await using var host = await PageHost.StartAsync(new PageHostOptions
