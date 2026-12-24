@@ -53,8 +53,8 @@ public sealed class AgentMonitor
     /// A run is stale when it had a slot due or running at its last refresh, and 5 minutes have passed since the later
     /// of that refresh and the slot's due time. Some changes show only once the run is stale: a change on a host that
     /// died before it noted the change, a change by a node of an earlier BackWave version during a rolling deploy,
-    /// which notes none, a change on a host that already holds 100,000 notes it has not written, and a node that runs out of attempts when the
-    /// lease of a host that died expires. A run that waits
+    /// which notes none, a change on a host that already holds 100,000 notes it has not written, and the dead letter of a node
+    /// that runs out of attempts when the lease of a host that died expires. A run that waits
     /// with no due time, for example for a signal or a child run with no deadline, is never stale, so it
     /// costs the refresher nothing while it waits. Every host also reconciles the summaries when it starts and then
     /// once an hour, and notes each run that has a slot in its current segment that ended after the run's last
