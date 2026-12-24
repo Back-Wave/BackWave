@@ -154,6 +154,12 @@ public sealed class RunSummaryConformanceGateTests
         ClaimAcceptsANullQuery,
         CountAcceptsANullFilter,
         GroupCountAcceptsANullFilter,
+        ParentCountIgnoresTheAttributes,
+        ParentGroupCountIgnoresTheAttributes,
+        ParentCountMatchesTheFirstSegment,
+        ParentGroupCountMatchesTheFirstSegment,
+        ParentCountLimitsBeforeTheAttributeFilter,
+        ParentGroupCountLimitsBeforeTheAttributeFilter,
     }
 
     private static readonly Dictionary<string, Func<ConformanceSuite, Task>> Clauses = new()
@@ -178,6 +184,7 @@ public sealed class RunSummaryConformanceGateTests
         ["current segment"] = s => s.Clause_5_22_RunSummary_AnAttributeFilter_MatchesTheRowsCurrentSegment(),
         ["count limit"] = s => s.Clause_5_22_RunSummary_TheCount_StopsAtItsLimit(),
         ["grouped count"] = s => s.Clause_5_22_RunSummary_TheGroupedCount_CountsEachSetOfValues_AndReadsAtMostItsLimit(),
+        ["parent and attribute"] = s => s.Clause_5_22_RunSummary_AParentAndAttributeFilter_MatchesTheChildrenWhoseCurrentSegmentHoldsTheAttribute(),
         ["page size"] = s => s.Clause_5_22_RunSummary_ALimitBelowOne_IsRejected_AndOneAboveTheCap_IsClamped(),
         ["null arguments"] = s => s.Clause_5_22_RunSummary_ANullQueryOrFilter_IsRejected(),
         ["purge"] = s => s.Clause_5_22_RunSummary_TheRowIsDeletedWithTheRunsLastSegment(),
@@ -351,6 +358,12 @@ public sealed class RunSummaryConformanceGateTests
         { Fault.ClaimAcceptsANullQuery, "null arguments" },
         { Fault.CountAcceptsANullFilter, "null arguments" },
         { Fault.GroupCountAcceptsANullFilter, "null arguments" },
+        { Fault.ParentCountIgnoresTheAttributes, "parent and attribute" },
+        { Fault.ParentGroupCountIgnoresTheAttributes, "parent and attribute" },
+        { Fault.ParentCountMatchesTheFirstSegment, "parent and attribute" },
+        { Fault.ParentGroupCountMatchesTheFirstSegment, "parent and attribute" },
+        { Fault.ParentCountLimitsBeforeTheAttributeFilter, "parent and attribute" },
+        { Fault.ParentGroupCountLimitsBeforeTheAttributeFilter, "parent and attribute" },
     };
 
     public static TheoryData<string> EveryClause => [.. Clauses.Keys];
@@ -1241,6 +1254,13 @@ public sealed class RunSummaryConformanceGateTests
                     return (await ProbeTheAttributeRowsAsync(filter, limit, cancellationToken)).Count;
                 case Fault.CountMatchesAnySegment when filter.Attributes.Count > 0:
                     return Math.Min(limit, (await MatchAnySegmentAsync(filter, cancellationToken)).Count);
+                case Fault.ParentCountIgnoresTheAttributes when filter is { ParentRunId: not null, Attributes.Count: > 0 }:
+                    filter = filter with { Attributes = [] };
+                    break;
+                case Fault.ParentCountMatchesTheFirstSegment when filter is { ParentRunId: not null, Attributes.Count: > 0 }:
+                    return (await ReadTheChildrenAsync(filter, limit, firstSegment: true, limitFirst: false, cancellationToken)).Count;
+                case Fault.ParentCountLimitsBeforeTheAttributeFilter when filter is { ParentRunId: not null, Attributes.Count: > 0 }:
+                    return (await ReadTheChildrenAsync(filter, limit, firstSegment: false, limitFirst: true, cancellationToken)).Count;
             }
             if (Shadow.Count > 0 && IsEveryRow(filter))
             {
@@ -1274,6 +1294,13 @@ public sealed class RunSummaryConformanceGateTests
                     return GroupsOf(await ProbeTheAttributeRowsAsync(filter, limit, cancellationToken));
                 case Fault.GroupCountMatchesAnySegment when filter.Attributes.Count > 0:
                     return GroupsOf((await MatchAnySegmentAsync(filter, cancellationToken)).Take((int)Math.Min(limit, int.MaxValue)));
+                case Fault.ParentGroupCountIgnoresTheAttributes when filter is { ParentRunId: not null, Attributes.Count: > 0 }:
+                    filter = filter with { Attributes = [] };
+                    break;
+                case Fault.ParentGroupCountMatchesTheFirstSegment when filter is { ParentRunId: not null, Attributes.Count: > 0 }:
+                    return GroupsOf(await ReadTheChildrenAsync(filter, limit, firstSegment: true, limitFirst: false, cancellationToken));
+                case Fault.ParentGroupCountLimitsBeforeTheAttributeFilter when filter is { ParentRunId: not null, Attributes.Count: > 0 }:
+                    return GroupsOf(await ReadTheChildrenAsync(filter, limit, firstSegment: false, limitFirst: true, cancellationToken));
             }
             var groups = await memory.CountRunSummaryGroupsAsync(filter, limit, cancellationToken);
             return fault switch
@@ -1314,6 +1341,24 @@ public sealed class RunSummaryConformanceGateTests
                 }
             }
             return matched;
+        }
+
+        private async ValueTask<List<RunSummaryValues>> ReadTheChildrenAsync(
+            RunSummaryFilter filter, long limit, bool firstSegment, bool limitFirst, CancellationToken cancellationToken)
+        {
+            var children = await CandidatesAsync(filter with { Attributes = [] }, cancellationToken);
+            children.Sort((x, y) => Compare(Cursor(y), Cursor(x)));
+            var take = (int)Math.Min(limit, int.MaxValue);
+            var matched = new List<RunSummaryValues>();
+            foreach (var row in limitFirst ? children.Take(take) : children)
+            {
+                var segment = firstSegment ? row.Summary.RunId : row.Summary.Segment;
+                if (filter.Attributes.All((await memory.GetRunAttributesAsync(segment, cancellationToken)).Contains))
+                {
+                    matched.Add(row.Summary);
+                }
+            }
+            return [.. matched.Take(take)];
         }
 
         private async ValueTask<List<RunSummaryValues>> MatchAnySegmentAsync(RunSummaryFilter filter, CancellationToken cancellationToken)

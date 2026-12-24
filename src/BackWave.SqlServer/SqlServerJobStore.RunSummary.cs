@@ -374,11 +374,9 @@ public sealed partial class SqlServerJobStore : IAgentRunSummaryStore
         ArgumentNullException.ThrowIfNull(filter);
         ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
         await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
-        var (matched, parameters) = MatchedStatement(filter, "s.status, s.wait_reason, s.attention");
+        var (sql, parameters) = GroupCountStatement(filter);
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        await using var command = Cmd(
-            $"SELECT c.status, c.wait_reason, c.attention, COUNT_BIG(*) FROM ({matched}) c GROUP BY c.status, c.wait_reason, c.attention",
-            connection);
+        await using var command = Cmd(sql, connection);
         command.Parameters.AddRange(parameters);
         command.Parameters.Add("limit", SqlDbType.BigInt).Value = limit;
         var groups = new List<RunSummaryGroupCount>();
@@ -390,17 +388,25 @@ public sealed partial class SqlServerJobStore : IAgentRunSummaryStore
         return groups;
     }
 
-    private static (string Sql, SqlParameter[] Parameters) CountStatement(RunSummaryFilter filter)
+    internal static (string Sql, SqlParameter[] Parameters) CountStatement(RunSummaryFilter filter)
     {
         var (matched, parameters) = MatchedStatement(filter, "1 AS one");
         return ($"SELECT COUNT_BIG(*) FROM ({matched}) c", parameters);
     }
 
+    internal static (string Sql, SqlParameter[] Parameters) GroupCountStatement(RunSummaryFilter filter)
+    {
+        var (matched, parameters) = MatchedStatement(filter, "s.status, s.wait_reason, s.attention");
+        return ($"SELECT c.status, c.wait_reason, c.attention, COUNT_BIG(*) FROM ({matched}) c GROUP BY c.status, c.wait_reason, c.attention", parameters);
+    }
+
+    private static bool ReadsTheSummariesFirst(RunSummaryFilter filter) => filter.Attributes.Count == 0 || filter.ParentRunId is not null;
+
     // Not a semi-join: SQL Server can run a semi-join as a hash match, which reads the whole table once the attribute
     // is common. CROSS APPLY with TOP (1) keeps the read at the attribute rows it takes, up to @limit.
     private static (string Sql, SqlParameter[] Parameters) MatchedStatement(RunSummaryFilter filter, string columns)
     {
-        if (filter.Attributes.Count == 0)
+        if (ReadsTheSummariesFirst(filter))
         {
             var (where, parameters) = RunSummaryWhere(filter);
             return ($"SELECT TOP (@limit) {columns} FROM backwave.agent_runs s WHERE {where}", parameters);

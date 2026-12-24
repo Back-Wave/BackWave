@@ -956,7 +956,8 @@ public abstract partial class ConformanceSuite
     /// the caller's, so a store that takes the attribute's index rows up to the limit before it checks each row's
     /// current segment takes some of them and counts fewer rows than the limit.
     /// </summary>
-    private static async Task StartRunsMovedOffAsync(IRunIndexStore index, IAgentRunSummaryStore summaries, RunAttribute attribute)
+    private static async Task StartRunsMovedOffAsync(
+        IRunIndexStore index, IAgentRunSummaryStore summaries, RunAttribute attribute, Guid? parentRunId = null)
     {
         foreach (var edge in new byte[] { 0x00, 0xFF, 0x00, 0xFF })
         {
@@ -964,7 +965,7 @@ public abstract partial class ConformanceSuite
             Array.Fill(bytes, edge);
             Random.Shared.NextBytes(bytes.AsSpan(6, 4));
             var (runId, segment) = (new Guid(bytes), Guid.NewGuid());
-            var moved = StartSummary(runId) with { Status = 5 };
+            var moved = StartSummary(runId) with { Status = 5, ParentRunId = parentRunId };
             await StartSummarizedRunAsync(index, moved, attributes: [attribute]);
             Assert.Equal(WorkflowEnqueueResult.Ok, await index.StartRunAsync(
                 Workflow(segment, [WorkflowMember(dueTime: T0.AddDays(1))]), T0, BlobAddress(77), BlobContent(4), [RunRow(runId)]));
@@ -1091,6 +1092,73 @@ public abstract partial class ConformanceSuite
         }
         Assert.Equal(exact, Ordered(await summaries.CountRunSummaryGroupsAsync(byTenant, matching.Length)));
         Assert.Equal(exact, Ordered(await summaries.CountRunSummaryGroupsAsync(byTenant, long.MaxValue)));
+
+        static (int, int?, bool) Key(RunSummaryGroupCount group) => (group.Status, group.WaitReason, group.Attention);
+    }
+
+    /// <summary>
+    /// Certifies that a parent run filter together with an attribute filter matches exactly the parent's children whose
+    /// current segment holds every attribute, in the list, the count, and the grouped count alike. A child in another
+    /// tenant, a child whose first segment holds the attribute but whose current segment does not, a run of the tenant
+    /// with no parent, and a run of the tenant with another parent do not match; a child whose current segment holds
+    /// the attribute and whose first segment does not matches. The count and the grouped count read at most their limit
+    /// of matching rows: with a limit below the number of matching rows, the count returns the limit and the groups add
+    /// up to it; with a limit at or above that number, up to <see cref="long.MaxValue"/>, both are exact.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_22_RunSummary_AParentAndAttributeFilter_MatchesTheChildrenWhoseCurrentSegmentHoldsTheAttribute()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesRunSummary(store, out var summaries, out var index))
+        {
+            return;
+        }
+        var parent = Guid.NewGuid();
+        RunAttribute tenant = new("tenant", "children");
+        RunAttribute elsewhere = new("tenant", "elsewhere");
+        await StartRunsMovedOffAsync(index, summaries, tenant, parent);
+        RunSummaryValues[] children =
+        [
+            StartSummary(Guid.NewGuid()) with { ParentRunId = parent, Status = 0 },
+            StartSummary(Guid.NewGuid()) with { ParentRunId = parent, Status = 0 },
+            StartSummary(Guid.NewGuid()) with { ParentRunId = parent, Status = 0 },
+            StartSummary(Guid.NewGuid()) with { ParentRunId = parent, Status = 1, WaitReason = 3, Attention = true },
+            StartSummary(Guid.NewGuid()) with { ParentRunId = parent, Status = 1, WaitReason = 3, Attention = true },
+        ];
+        foreach (var child in children)
+        {
+            await StartSummarizedRunAsync(index, child, attributes: [tenant]);
+        }
+        var movedOn = StartSummary(Guid.NewGuid()) with { ParentRunId = parent, Status = 2 };
+        await StartSummarizedRunAsync(index, movedOn, attributes: [elsewhere]);
+        var segment = Guid.NewGuid();
+        Assert.Equal(WorkflowEnqueueResult.Ok, await index.StartRunAsync(
+            Workflow(segment, [WorkflowMember(dueTime: T0.AddDays(1))]), T0, BlobAddress(78), BlobContent(4), [RunRow(movedOn.RunId), tenant]));
+        movedOn = movedOn with { Segment = segment };
+        Assert.True(await WriteOneSummaryAsync(summaries, movedOn, 1, DueBeforeEveryWrite, T0.AddMinutes(1)));
+        await StartSummarizedRunAsync(index, StartSummary(Guid.NewGuid()) with { ParentRunId = parent }, attributes: [elsewhere]);
+        await StartSummarizedRunAsync(index, StartSummary(Guid.NewGuid()), attributes: [tenant]);
+        await StartSummarizedRunAsync(index, StartSummary(Guid.NewGuid()) with { ParentRunId = Guid.NewGuid() }, attributes: [tenant]);
+        RunSummaryValues[] matching = [.. children, movedOn];
+        RunSummaryFilter filter = new() { ParentRunId = parent, Attributes = [tenant] };
+        var exact = Groups(matching);
+
+        var listed = await RunIdsAsync(store, summaries, filter);
+        Assert.True(
+            listed.SetEquals(matching.Select(row => row.RunId)),
+            $"The parent and attribute filter listed {listed.Count} runs, not exactly the {matching.Length} children it matches.");
+        foreach (var limit in new long[] { 1, 3, matching.Length - 1 })
+        {
+            Assert.Equal(limit, await summaries.CountRunSummariesAsync(filter, limit));
+            var cut = await summaries.CountRunSummaryGroupsAsync(filter, limit);
+            Assert.Equal(limit, cut.Sum(group => group.Count));
+            Assert.All(cut, group => Assert.InRange(group.Count, 1, exact.FirstOrDefault(g => Key(g) == Key(group)).Count));
+        }
+        foreach (var limit in new long[] { matching.Length, matching.Length + 1, long.MaxValue })
+        {
+            Assert.Equal(matching.Length, await summaries.CountRunSummariesAsync(filter, limit));
+            Assert.Equal(exact, Ordered(await summaries.CountRunSummaryGroupsAsync(filter, limit)));
+        }
 
         static (int, int?, bool) Key(RunSummaryGroupCount group) => (group.Status, group.WaitReason, group.Attention);
     }
