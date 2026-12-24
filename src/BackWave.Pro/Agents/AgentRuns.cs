@@ -680,23 +680,30 @@ internal static class AgentRuns
         }
     }
 
+    /// <summary>
+    /// Whether the slot of <paramref name="job"/> ran its node: it ended after an attempt, with no committed output, as a
+    /// dead letter or a cancel between attempts, or with <paramref name="output"/> naming the node it ran.
+    /// </summary>
     public static bool RanNode(JobRecord job, SlotOutput? output)
-        => job.State.IsTerminal() && job.Attempt > 0 && output is not (SlotOutput.Ended or SlotOutput.Paused);
+        => job.State.IsTerminal() && job.Attempt > 0 && (output is null || NodeOf(output) is not null);
 
     /// <summary>
-    /// The node that a slot which committed <paramref name="output"/> ran, or null for an output that records none. A
-    /// slot that a move placed ran the node the move maps to, not the name its parent's route committed.
+    /// The node that a slot which committed <paramref name="output"/> ran, or null for an output that records none: a
+    /// pass-through, a hold, a refusal, or an end before the node ran. A slot that a move placed ran the node the move
+    /// maps to, not the name its parent's route committed.
     /// </summary>
     public static string? NodeOf(SlotOutput? output) => output switch
     {
         SlotOutput.Continued c => c.Node,
         SlotOutput.Completed c => c.Node,
+        SlotOutput.Failed { Refused: true } => null,
         SlotOutput.Failed f => f.Node,
         SlotOutput.FannedOut f => f.Node,
         SlotOutput.Delayed d => d.Node,
         SlotOutput.Suspended w => w.Node,
         SlotOutput.Proposed p => p.Node,
         SlotOutput.Spawning s => s.Node,
+        SlotOutput.Ended e => e.Node,
         _ => null,
     };
 

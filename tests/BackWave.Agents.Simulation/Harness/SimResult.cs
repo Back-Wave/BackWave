@@ -25,6 +25,9 @@ internal enum InvariantId
     /// </summary>
     SlotsAgreeWithRun,
 
+    /// <summary>A run that went quiet reads a node execution count other than the executions its history lists.</summary>
+    NodeCountMatchesHistory,
+
     /// <summary>After a step, a handler was neither done nor parked on a call or gate the harness owns.</summary>
     HandlerNotParked,
 

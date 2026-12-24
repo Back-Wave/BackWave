@@ -155,6 +155,46 @@ public sealed class OracleWorkflowPruneTests
         Assert.Equal((6L, 0L), (budget.Consumed, budget.Reserved));
     }
 
+    [Fact]
+    public async Task A_purge_deletes_the_workflow_it_empties_while_more_workflows_than_the_batch_cap_stay()
+    {
+        var store = await OracleTestDatabase.CreateFreshStoreAsync();
+        // The emptied workflow holds the last key, so a window from the first key reaches it last.
+        var live = await EnqueueWorkflowsAsync(store, "prune-live", NewIds(6));
+        await EnqueueWorkflowsAsync(store, "prune-done", new Guid("ffffffff-ffff-ffff-ffff-ffffffffffff"));
+        await SucceedAllAsync(store, "prune-done");
+
+        Assert.Equal(1, await Capped().PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0, 32));
+
+        Assert.Equal(live.Order(), (await store.ListWorkflowsAsync()).Select(w => w.WorkflowId).Order());
+    }
+
+    [Fact]
+    public async Task Empty_workflows_an_earlier_sweep_left_among_live_ones_clear_within_one_pass_over_the_rows()
+    {
+        var store = await OracleTestDatabase.CreateFreshStoreAsync();
+        var live = await EnqueueWorkflowsAsync(store, "prune-live", NewIds(6));
+        await EnqueueWorkflowsAsync(store, "prune-done", NewIds(5));
+        await SucceedAllAsync(store, "prune-done");
+        var crashing = new OracleJobStore(new OracleStoreOptions
+        {
+            ConnectionString = OracleTestDatabase.ConnectionString,
+            FaultHook = (name, _) => name == "workflow-prune" ? throw new FaultInjectedException(name) : Task.CompletedTask,
+        });
+        await Assert.ThrowsAsync<FaultInjectedException>(
+            async () => await crashing.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0, 32));
+        Assert.Equal(11, (await store.ListWorkflowsAsync()).Count);
+
+        // A sweep checks the next 2 of the 11 rows in key order, so 6 sweeps pass over every row.
+        var capped = Capped();
+        for (var sweep = 0; sweep < 6; sweep++)
+        {
+            await capped.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0, 32);
+        }
+
+        Assert.Equal(live.Order(), (await store.ListWorkflowsAsync()).Select(w => w.WorkflowId).Order());
+    }
+
     private static BudgetReservation Reservation((Guid WorkflowId, JobRecord Slot) segment, params NewBudget[] lines) => new()
     {
         ReservationId = Guid.NewGuid(),
@@ -213,5 +253,59 @@ public sealed class OracleWorkflowPruneTests
             runs.Add(new Guid((byte[])reader.GetValue(0)));
         }
         return runs;
+    }
+
+    [Fact]
+    public async Task The_window_keeps_moving_while_every_purge_fills_the_batch()
+    {
+        var store = await OracleTestDatabase.CreateFreshStoreAsync();
+        var live = await EnqueueWorkflowsAsync(store, "prune-live", NewIds(6));
+        await EnqueueWorkflowsAsync(store, "prune-done", NewIds(3));
+        await SucceedAllAsync(store, "prune-done");
+        var crashing = new OracleJobStore(new OracleStoreOptions
+        {
+            ConnectionString = OracleTestDatabase.ConnectionString,
+            FaultHook = (name, _) => name == "workflow-prune" ? throw new FaultInjectedException(name) : Task.CompletedTask,
+        });
+        await Assert.ThrowsAsync<FaultInjectedException>(
+            async () => await crashing.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0, 32));
+
+        // Each sweep purges two finished workflows, a full batch, so the window gets its floor of one row a sweep. It
+        // walks the 9 rows and any finished one it meets before the sweep deletes it, so 27 sweeps leave it room.
+        var capped = Capped();
+        for (var sweep = 0; sweep < 27 && (await store.ListWorkflowsAsync()).Count > live.Length; sweep++)
+        {
+            await EnqueueWorkflowsAsync(store, "prune-full", NewIds(2));
+            await SucceedAllAsync(store, "prune-full");
+            Assert.Equal(2, await capped.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0, 32));
+        }
+
+        Assert.Equal(live.Order(), (await store.ListWorkflowsAsync()).Select(w => w.WorkflowId).Order());
+    }
+
+    private static OracleJobStore Capped() => new(new OracleStoreOptions
+    {
+        ConnectionString = OracleTestDatabase.ConnectionString,
+        Bounds = StoreBounds.Default with { MaxPurgeBatch = 2 },
+    });
+
+    private static Guid[] NewIds(int count) => [.. Enumerable.Range(0, count).Select(_ => Guid.NewGuid())];
+
+    private static async Task<Guid[]> EnqueueWorkflowsAsync(IJobStore store, string queue, params Guid[] workflowIds)
+    {
+        foreach (var workflowId in workflowIds)
+        {
+            var member = new NewJob(Guid.NewGuid(), "prune-test", "{}"u8.ToArray(), queue, T0);
+            await store.EnqueueWorkflowAsync(new WorkflowDefinition { WorkflowId = workflowId, Members = [member] }, T0);
+        }
+        return workflowIds;
+    }
+
+    private static async Task SucceedAllAsync(IJobStore store, string queue)
+    {
+        foreach (var claimed in await store.ClaimAsync(new ClaimRequest("w1", [queue], 32, TimeSpan.FromMinutes(5), T0)))
+        {
+            await store.ReportOutcomeAsync(claimed.JobId, "w1", claimed.Attempt, new JobOutcome.Success(), T0);
+        }
     }
 }

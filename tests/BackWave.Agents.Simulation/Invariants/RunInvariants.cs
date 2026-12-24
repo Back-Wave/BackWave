@@ -35,6 +35,7 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
     /// <list type="bullet">
     /// <item>NoSilentStuck: every run has ended, or waits for a signal with no deadline and no unconsumed signal on
     /// its key. A run still running, or waiting for anything else, is stuck.</item>
+    /// <item>NodeCountMatchesHistory: every run reads as many node executions as its history lists.</item>
     /// <item>MarkedRunKeepsNoLiveSlot: a segment that a cancel marked refuses every signal and append, so it keeps no
     /// live slot, also when the cancel was lifted after the mark. A run whose current segment is marked, or that has a
     /// mark and a cancel still open, does not read Waiting or Running. A marked segment refuses the roll-over too, so no
@@ -53,6 +54,14 @@ internal sealed class RunInvariants(DateTimeOffset never, Func<Guid, string> pat
             if (!settled)
             {
                 return new(InvariantId.NoSilentStuck, $"r{view.Index}", $"r{view.Index} is {run?.Status.ToString() ?? "gone"} {run?.Wait} with nothing left to run");
+            }
+        }
+        foreach (var view in snapshot.Runs)
+        {
+            if (runs[view.Index] is { } read && read.Totals.NodeExecutions != read.History.Count)
+            {
+                return new(InvariantId.NodeCountMatchesHistory, $"r{view.Index}",
+                    $"r{view.Index} is {read.Status} with {read.Totals.NodeExecutions} node executions, and its history lists {read.History.Count}");
             }
         }
         foreach (var view in snapshot.Runs)

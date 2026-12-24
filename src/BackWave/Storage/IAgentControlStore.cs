@@ -22,6 +22,10 @@ namespace BackWave.Storage;
 /// control's id, and the lift releases it.
 /// </para>
 /// </summary>
+/// <remarks>
+/// Like every Agents store interface, this interface can change in a minor release of BackWave. A custom store
+/// that implements it can need changes when you upgrade.
+/// </remarks>
 public interface IAgentControlStore
 {
     /// <summary>

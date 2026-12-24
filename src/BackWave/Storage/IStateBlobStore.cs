@@ -13,6 +13,10 @@ namespace BackWave.Storage;
 /// a workflow's blobs go away only when the workflow itself is deleted with its last member.
 /// </para>
 /// </summary>
+/// <remarks>
+/// Like every Agents store interface, this interface can change in a minor release of BackWave. A custom store
+/// that implements it can need changes when you upgrade.
+/// </remarks>
 public interface IStateBlobStore
 {
     /// <summary>

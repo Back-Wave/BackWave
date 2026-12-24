@@ -13,6 +13,10 @@ namespace BackWave.Storage;
 /// continuation writes or moves.
 /// </para>
 /// </summary>
+/// <remarks>
+/// Like every Agents store interface, this interface can change in a minor release of BackWave. A custom store
+/// that implements it can need changes when you upgrade.
+/// </remarks>
 public interface IRunContinuationStore
 {
     /// <summary>
