@@ -19,7 +19,7 @@ public sealed class AgentTimelineOrderingTests
     [InlineData(6)]
     [InlineData(7)]
     [InlineData(8)]
-    public void InAnyTimeline_ALongerSpanIsNeverDrawnNarrower_WaitsKeepToTheirCap_AndEveryMarkHasWidth(int seed)
+    public void InAnySequentialTimeline_ALongerSpanIsNeverDrawnNarrower_WaitsKeepToTheirCap_AndEveryMarkHasWidth(int seed)
     {
         var random = new Random(seed);
         for (var layout = 0; layout < 250; layout++)
@@ -43,7 +43,7 @@ public sealed class AgentTimelineOrderingTests
             }
 
             var share = view.Scale.Breaks.Sum(b => b.Width);
-            var floor = timeline.ShareTheOrderingNeeds(view);
+            var floor = timeline.ShareTheOrderingNeeds();
             Assert.True(
                 share <= Math.Max(AgentTimeScale.MaxBreakShare, floor) + 1e-6,
                 $"layout {layout} (seed {seed}): waits take {share:0.#########}% of the track, the cap is {AgentTimeScale.MaxBreakShare}% and the ordering needs {floor:0.#########}%\n{timeline}");
@@ -219,9 +219,9 @@ public sealed class AgentTimelineOrderingTests
 
         public void Wait(double waited)
         {
-            Step(0, 0.001, Then.Delay, waited: Math.Max(waited, 2));
-            _openFrom = Plus(Clock, -Math.Max(waited, 2));
-            _rows[^1] = [new(MarkKind.Wait, Math.Max(waited, 2)) { Open = true }];
+            Step(0, 0.001, Then.Delay, waited: waited);
+            _openFrom = Plus(Clock, -waited);
+            _rows[^1] = [new(MarkKind.Wait, waited) { Open = true }];
             _slots.Add(Slot(Status.Queued, null, Clock, null, null));
             _rows.Add([]);
             _waiting = true;
@@ -251,17 +251,17 @@ public sealed class AgentTimelineOrderingTests
             return spans;
         }
 
-        public double ShareTheOrderingNeeds(TimelineView view)
+        // The least share the waits can take and still keep a longer span drawn no narrower: each compressed wait at the
+        // longest span in live time that is no longer than it (or at its own length when none is), an open wait at the longest
+        // span of all. Computed from the generated lengths alone, not from the drawn view.
+        public double ShareTheOrderingNeeds()
         {
-            var spans = DrawnSpans(view);
-            var (live, drawn) = spans.Where(s => s.Span.Kind != MarkKind.Wait && s.Span.Length > 0).MaxBy(s => s.Span.Length);
-            var perSecond = drawn / live.Length;
-            var inLiveTime = spans.Where(s => s.Span.Kind != MarkKind.Wait || (!s.Span.Open && s.Span.Length <= AgentTimeScale.IdleGap.TotalSeconds)).Select(s => s.Span.Length).ToList();
-            return view.Scale.Breaks.Sum(b =>
-            {
-                var gap = b.Open ? double.PositiveInfinity : (b.To - b.From).TotalSeconds;
-                return perSecond * inLiveTime.Where(l => l <= gap).DefaultIfEmpty(gap).Max();
-            });
+            var spans = _rows.SelectMany(r => r).ToList();
+            var live = spans.Where(s => s.Kind != MarkKind.Wait || (!s.Open && s.Length <= AgentTimeScale.IdleGap.TotalSeconds)).Select(s => s.Length).ToList();
+            var floors = spans.Where(s => s.Kind == MarkKind.Wait && (s.Open || s.Length > AgentTimeScale.IdleGap.TotalSeconds))
+                .Select(s => s.Open ? live.Max() : live.Where(l => l <= s.Length).DefaultIfEmpty(s.Length).Max())
+                .Sum();
+            return floors == 0 ? 0 : 100 * floors / (live.Sum() + floors);
         }
 
         private AgentSlotView Slot(Status status, Decide? decision, DateTimeOffset queued, DateTimeOffset? started, DateTimeOffset? ended) => new()

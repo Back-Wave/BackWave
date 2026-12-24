@@ -144,10 +144,11 @@ public sealed class AgentTimelineTests
         var now = chain.Clock.AddSeconds(age);
         var run = Fixtures.Run(chain, AgentRunStatus.Waiting, new AgentWait(AgentWaitReason.Delay, until), nodes: 2);
 
-        var wait = Assert.Single(Assert.Single(Waits(Build(run, chain.Slots, now, compress))).Marks);
+        var view = Build(run, chain.Slots, now, compress);
+        var wait = Assert.Single(Assert.Single(Waits(view)).Marks);
 
         Assert.True(wait.Open);
-        Assert.Equal(100, wait.Left + wait.Width, 6);
+        Assert.Equal(view.Scale.EndX, wait.Left + wait.Width, 6);
         Assert.Equal(wait.Width, wait.Room, 6);
     }
 
@@ -200,6 +201,32 @@ public sealed class AgentTimelineTests
 
     private static TimelineMark WaitMark(TimelineView view, string prefix)
         => Assert.Single(Waits(view).Single(w => w.Name.StartsWith(prefix, StringComparison.Ordinal)).Marks);
+
+    [Fact]
+    public void AWaitsOwnSystemSlot_InsideItsWait_DoesNotSplitTheWait_SoALongerWaitStillDrawsWider()
+    {
+        var chain = new SlotChain();
+        var first = chain.Clock.AddSeconds(2000);
+        chain.Node("Check", new Decide.Delay(first, "Check"));
+        chain.Pause(TimeSpan.FromSeconds(1000));
+        chain.Pass(new Decide.Release(first, "Check"));
+        chain.Pause(first - chain.Clock);
+        var second = chain.Clock.AddSeconds(3000);
+        chain.Node("Check", new Decide.Delay(second, "Check"));
+        chain.Pass(new Decide.Release(second, "Check"));
+        chain.Pause(second - chain.Clock);
+        chain.Node("Check", new Decide.Complete());
+        var slots = chain.Slots;
+
+        var view = AgentTimeline.Build(
+            Fixtures.Run(chain, AgentRunStatus.Completed), slots, AgentSteps.Build(slots, showSystem: true, null), NoAttempts, null, chain.Clock,
+            compress: true, showSystem: true);
+
+        var waits = Waits(view).Select(w => Assert.Single(w.Marks)).ToList();
+        Assert.Equal(2, waits.Count);
+        Assert.True(waits[0].Width <= waits[1].Width + 1e-9, $"{waits[0].Width} > {waits[1].Width}");
+        Assert.Equal(2, view.Scale.Breaks.Count);
+    }
 
     [Fact]
     public void SignalApprovalHoldAndChildWaits_EachDrawAWaitMark()

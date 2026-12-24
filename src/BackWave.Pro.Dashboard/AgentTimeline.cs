@@ -180,6 +180,7 @@ internal static class AgentTimeline
         private readonly HashSet<Guid> _queuedBehindWait = [];
         private readonly List<(TimelineRow Row, Guid? Segment, IReadOnlyList<TimeMark> Marks)> _rows = [];
         private readonly List<TimeSpanOf> _busy = [];
+        private readonly List<TimeSpanOf> _drawn = [];
 
         public Builder(
             AgentRun run, IReadOnlyList<AgentSlotView> slots, IReadOnlyDictionary<Guid, IReadOnlyList<AttemptRow>> attempts, AgentControlMatch? hold,
@@ -220,7 +221,7 @@ internal static class AgentTimeline
                 ? known.Append(_run.StartedAt).Min()
                 : known.Count > 0 ? known.Min() : _run.StartedAt;
             var end = known.Append(_open).Max();
-            var drawn = _rows.SelectMany(r => r.Marks).Where(m => m.Kind is MarkKind.Queue or MarkKind.Run or MarkKind.Wait).Select(m => new TimeSpanOf(m.From, m.To));
+            var drawn = _rows.SelectMany(r => r.Marks).Where(m => m.Kind == MarkKind.Wait).Select(m => new TimeSpanOf(m.From, m.To)).Concat(_drawn);
             var scale = AgentTimeScale.Of(start, end, _busy, compress, openEnd: !_ended, drawn);
 
             var placed = _rows.Select(r => r.Marks.Select(m => Place(scale, m)).ToList()).ToList();
@@ -306,7 +307,12 @@ internal static class AgentTimeline
                 NoTiming = slot is { QueuedAt: null, StartedAt: null, EndedAt: null },
             };
             Busy(slot);
-            _rows.Add((line, slot.Segment, Marks(slot)));
+            var marks = Marks(slot);
+            if (!IsWaitSlot(slot))
+            {
+                _drawn.AddRange(marks.Where(m => m.Kind is MarkKind.Queue or MarkKind.Run).Select(m => new TimeSpanOf(m.From, m.To)));
+            }
+            _rows.Add((line, slot.Segment, marks));
         }
 
         private void AddFanOut(StepEntry.FanOut fan)

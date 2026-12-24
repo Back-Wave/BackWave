@@ -108,7 +108,10 @@ internal enum GraphEdgeKind
     End,
 }
 
-internal sealed record GraphNode(GraphKey Key, GraphNodeState State, int Visits, int Failures, bool Current, HoldBadge? Hold, string? Caption);
+internal sealed record GraphNode(GraphKey Key, GraphNodeState State, int Visits, int Failures, bool Current, HoldBadge? Hold, string? Caption)
+{
+    public bool EndedInASystemSlot { get; init; }
+}
 
 internal sealed record GraphEdge(GraphKey From, GraphKey To, GraphEdgeKind Kind, int Count, int? FanOut, string Label);
 
@@ -247,7 +250,10 @@ internal static partial class AgentGraph
             : key is GraphKey.Gate ? GateCaption(visits, slots)
             : visits.Count == 0 && latest?.Decision is AgentSlotDecision.End end ? $"{end.Status.ToString().ToLowerInvariant()} before it ran"
             : null;
-        return new GraphNode(key, StateOf(visits, latest, run, current, hold), visits.Count, failures, current, hold, caption);
+        return new GraphNode(key, StateOf(visits, latest, run, current, hold), visits.Count, failures, current, hold, caption)
+        {
+            EndedInASystemSlot = latest is not null && latest.PassesThrough(),
+        };
     }
 
     private static HoldBadge? HoldOf(AgentWait? wait) => wait?.Reason switch

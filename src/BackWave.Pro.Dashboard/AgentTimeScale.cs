@@ -179,7 +179,9 @@ internal sealed class AgentTimeScale
         }
         return gaps;
 
-        TimeSpan Threshold(DateTimeOffset at) => openEnd && at == end ? OpenIdleGap : IdleGap;
+        TimeSpan Threshold(DateTimeOffset at) => !openEnd || at != end ? IdleGap
+            : drawn.Any(d => d.To == end && d.From < end) ? TimeSpan.Zero
+            : OpenIdleGap;
     }
 
     private static IEnumerable<TimeSpanOf> SplitAtDrawnEdges(TimeSpanOf idle, List<TimeSpanOf> drawn)
