@@ -40,7 +40,7 @@ internal sealed record AgentRunQuery(
 
     public bool Compress { get; init; } = true;
 
-    public static AgentRunQuery Parse(Func<string, string?> get) => new(
+    public static AgentRunQuery Parse(Func<string, string?> get) => new AgentRunQuery(
         get("tab") switch
         {
             "timeline" => AgentRunTab.Timeline,
@@ -65,52 +65,52 @@ internal sealed record AgentRunQuery(
     {
         After = long.TryParse(get("after"), NumberStyles.None, CultureInfo.InvariantCulture, out var after) ? after : 0,
         Compress = get("compress") != "0",
-    };
+    }.Trim();
 
-    public AgentRunQuery Trim() => Tab switch
+    private AgentRunQuery Trim() => Tab switch
     {
         AgentRunTab.Execution => Default with { Sel = Sel, Node = Node, ITab = ITab, System = System, Segment = Segment, AllSteps = AllSteps },
         AgentRunTab.Timeline => Default with { Tab = Tab, Sel = Sel, ITab = ITab, System = System, AllSteps = AllSteps, Compress = Compress },
-        AgentRunTab.Audit => Default with { Tab = Tab, After = After },
-        AgentRunTab.Controls => Default with { Tab = Tab, Sel = Sel },
-        _ => Default with { Tab = Tab },
+        AgentRunTab.Audit => Default with { Tab = Tab, Sel = Sel, After = After },
+        _ => Default with { Tab = Tab, Sel = Sel },
     };
 
     public IEnumerable<KeyValuePair<string, string>> Pairs()
     {
-        if (Tab != AgentRunTab.Execution)
+        var kept = Trim();
+        if (kept.Tab != AgentRunTab.Execution)
         {
-            yield return new("tab", Tab.ToString().ToLowerInvariant());
+            yield return new("tab", kept.Tab.ToString().ToLowerInvariant());
         }
-        if (Sel is { } sel)
+        if (kept.Sel is { } sel)
         {
             yield return new("sel", sel.ToString("D"));
         }
-        if (Node is { } node)
+        if (kept.Node is { } node)
         {
             yield return new("node", node.Id);
         }
-        if (ITab is { } itab)
+        if (kept.ITab is { } itab)
         {
             yield return new("itab", itab.ToString().ToLowerInvariant());
         }
-        if (System)
+        if (kept.System)
         {
             yield return new("system", "1");
         }
-        if (Segment is { } segment)
+        if (kept.Segment is { } segment)
         {
             yield return new("segment", segment.ToString("D"));
         }
-        if (AllSteps)
+        if (kept.AllSteps)
         {
             yield return new("steps", "all");
         }
-        if (After > 0)
+        if (kept.After > 0)
         {
-            yield return new("after", After.ToString(CultureInfo.InvariantCulture));
+            yield return new("after", kept.After.ToString(CultureInfo.InvariantCulture));
         }
-        if (!Compress)
+        if (!kept.Compress)
         {
             yield return new("compress", "0");
         }

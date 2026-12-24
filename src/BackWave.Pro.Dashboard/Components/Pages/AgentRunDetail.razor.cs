@@ -34,7 +34,7 @@ public partial class AgentRunDetail
         ? [AgentRunTab.Execution, AgentRunTab.Timeline, AgentRunTab.State, AgentRunTab.Audit, AgentRunTab.Controls]
         : [AgentRunTab.Execution, AgentRunTab.Timeline, AgentRunTab.State, AgentRunTab.Controls];
 
-    private static AgentRunQuery TabQuery(AgentRunQuery query, AgentRunTab tab) => (query with { Tab = tab, After = 0 }).Trim();
+    private static AgentRunQuery TabQuery(AgentRunQuery query, AgentRunTab tab) => query with { Tab = tab, After = 0 };
 
     private static string Tab(AgentRunTab tab) => tab switch
     {

@@ -71,11 +71,11 @@
             <span class="ag-audit__pages">
                 @if (Audit.Paged)
                 {
-                    <a class="ag-link-sm" href="@Page.Href(AgentRunQuery.Default with { Tab = AgentRunTab.Audit })">first records</a>
+                    <a class="ag-link-sm" href="@Page.Href(Page.Query with { After = 0 })">first records</a>
                 }
                 @if (Audit.Next is { } next)
                 {
-                    <a class="ag-link-sm" href="@Page.Href(AgentRunQuery.Default with { Tab = AgentRunTab.Audit, After = next })">later records →</a>
+                    <a class="ag-link-sm" href="@Page.Href(Page.Query with { After = next })">later records →</a>
                 }
             </span>
         </div>

@@ -469,10 +469,6 @@ internal static class DashboardRequestHandler
         await WriteAsync(context, html).ConfigureAwait(false);
     }
 
-    /// <summary>Holds the response open and pushes the re-rendered #bw-live fragment as Server-Sent
-    /// Events, every <paramref name="interval"/>, but only when the markup changed since the last
-    /// push (a comment heartbeat keeps the connection warm otherwise). Ends when the browser
-    /// disconnects or the application starts to stop.</summary>
     private static async Task StreamAsync(
         HttpContext context, LiveView view, TimeSpan interval, Dictionary<string, object?>? seed)
     {
@@ -519,8 +515,9 @@ internal static class DashboardRequestHandler
                 }
                 else
                 {
+                    var texts = last is null ? null : LiveText.MarkedTextsIfOnlyTheyChanged(last, fragment);
                     last = fragment;
-                    await context.Response.WriteAsync(ToEventData("update", fragment), ct).ConfigureAwait(false);
+                    await context.Response.WriteAsync(texts is null ? ToEventData("update", fragment) : ToEventData("text", string.Join('\n', texts)), ct).ConfigureAwait(false);
                 }
                 await context.Response.Body.FlushAsync(ct).ConfigureAwait(false);
                 await Task.Delay(interval, ct).ConfigureAwait(false);

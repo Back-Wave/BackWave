@@ -27,7 +27,7 @@ public sealed partial class AgentRunPageHoldTests
         });
 
         var page = await host.TextAsync(Page(run));
-        Assert.Matches("by <b class=\"ag-nobr\">dana</b>[^<]*: “applied first”", page);
+        Assert.Matches("by <b class=\"ag-nobr\">dana</b><span data-bw-text>, [^<]*</span>: “applied first”", page);
         Assert.DoesNotContain("by <b class=\"ag-nobr\">erin</b>", page);
         Assert.Contains($"action=\"{Page(run)}/controls/{older:D}/release\"", page);
         Assert.DoesNotContain($"/controls/{newer:D}/", page);

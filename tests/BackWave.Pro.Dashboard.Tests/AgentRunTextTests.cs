@@ -138,17 +138,33 @@ public sealed class AgentRunTextTests
     }
 
     [Theory]
-    [InlineData(0d, "under 1m", "1m", "just now")]
-    [InlineData(59_999d, "under 1m", "1m", "just now")]
+    [InlineData(0d, "0 s", "1 s", "just now")]
+    [InlineData(5_400d, "5 s", "6 s", "just now")]
+    [InlineData(8_000d, "8 s", "8 s", "just now")]
+    [InlineData(55_000d, "55 s", "55 s", "just now")]
+    [InlineData(59_999d, "59 s", "1m", "just now")]
     [InlineData(60_000d, "1m", "1m", "1m ago")]
-    [InlineData(185_000d, "3m", "4m", "3m ago")]
+    [InlineData(89_000d, "1m", "1m", "1m ago")]
+    [InlineData(90_000d, "1m", "2m", "1m ago")]
+    [InlineData(185_000d, "3m", "3m", "3m ago")]
     [InlineData(7_259_000d, "2h", "2h 1m", "2h ago")]
-    public void ALiveDuration_ReadsInWholeMinutes_SoItHoldsStillBetweenRefreshes(double milliseconds, string elapsed, string remaining, string ago)
+    public void ALiveDuration_ReadsWholeSecondsUnderAMinute_ThenWholeMinutes(double milliseconds, string elapsed, string remaining, string ago)
     {
         var span = TimeSpan.FromMilliseconds(milliseconds);
 
         Assert.Equal((elapsed, remaining, ago), (AgentRunText.Elapsed(span), AgentRunText.Remaining(span), AgentRunText.Ago(Fixtures.T0, Fixtures.T0 + span)));
     }
+
+    [Theory]
+    [InlineData("1.23:30:00", "47h 30m")]
+    [InlineData("1.23:59:20", "47h 59m")]
+    [InlineData("1.23:59:50", "2d")]
+    [InlineData("2.00:29:00", "2d")]
+    [InlineData("2.00:31:00", "2d 1h")]
+    [InlineData("6.23:55:00", "7d")]
+    [InlineData("6.23:25:00", "6d 23h")]
+    public void TimeLeft_RoundsToTheLastUnitItShows(string span, string remaining)
+        => Assert.Equal(remaining, AgentRunText.Remaining(TimeSpan.Parse(span, System.Globalization.CultureInfo.InvariantCulture)));
 
     [Fact]
     public void ABudgetWithAZeroLimit_ShowsWhatItOverran()

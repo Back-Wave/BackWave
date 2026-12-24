@@ -63,7 +63,7 @@ internal static class AgentSlotText
             new("asked for an approval of "), new(a.Effect, true),
             new(Asked(slot, a.Deadline) is { } expires ? $", expires after {expires}" : $", until {Date(a.Deadline)}"),
         ],
-        AgentSlotDecision.Fork f => [new($"pass-through slot appended {f.Branches.Count} branches and the join")],
+        AgentSlotDecision.Fork f => [new($"pass-through slot appended {f.Branches.Count} {(f.Branches.Count == 1 ? "branch" : "branches")} and the join")],
         AgentSlotDecision.Release r => [new("released the delay: "), new(r.Next, true), new($" runs at {Date(r.Until)}")],
         AgentSlotDecision.WaitOn { ChildRunId: { } child } => [new("waits for child run "), new(Short(child), true)],
         AgentSlotDecision.WaitOn w => [new("waits for signal "), new(w.Signal ?? "", true)],
@@ -159,7 +159,7 @@ internal static class AgentSlotText
         {
             return $"delayed until {Clock(delay.Until)} (in {Remaining(delay.Until - now)})";
         }
-        return from is { } asked ? $"delayed {RequestedRounded(delay.Until - asked)}" : "delayed";
+        return from is { } asked ? $"delay {RequestedRounded(delay.Until - asked)} requested" : "delayed";
     }
 
     private static string? Stopped(AgentSlotView slot) => slot switch

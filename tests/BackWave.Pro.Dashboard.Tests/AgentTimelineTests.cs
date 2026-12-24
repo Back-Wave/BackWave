@@ -88,8 +88,114 @@ public sealed class AgentTimelineTests
         var view = Build(Fixtures.Run(chain, AgentRunStatus.Completed), chain.Slots, chain.Clock);
 
         Assert.Empty(view.Scale.Breaks);
-        Assert.Single(Waits(view));
     }
+
+    [Fact]
+    public void ADelayThatAHoldFollows_SharesTheHoldsBreak_AndHasNoRoomPastTheHoldsStart()
+    {
+        var chain = new SlotChain();
+        var until = chain.Clock.AddSeconds(40);
+        chain.Node("Check", new Decide.Delay(until, "Check"));
+        chain.Pass(new Decide.Release(until, "Check"));
+        chain.Pause(until - chain.Clock);
+        chain.Node("Check", new Decide.Hold(AgentWaitReason.Quarantined, Fixtures.DisableId), seconds: 0.02);
+        chain.Pause(TimeSpan.FromSeconds(98));
+        chain.Node("Check", new Decide.Complete());
+        var view = Build(Fixtures.Run(chain, AgentRunStatus.Completed), chain.Slots, chain.Clock);
+
+        var gap = Assert.Single(view.Scale.Breaks);
+        var delay = WaitMark(view, "delay");
+        var hold = WaitMark(view, "held");
+        Assert.Equal(hold.Left, delay.Left + delay.Room, 6);
+        Assert.True(delay.Width < hold.Width);
+        Assert.Equal(hold.Width, hold.Room, 6);
+        Assert.InRange(hold.Left + hold.Room, gap.X, gap.X + gap.Width + 1e-6);
+    }
+
+    [Fact]
+    public void InADenseRun_EveryWaitHasNoRoomPastItsBand_SoIdenticalDelaysDrawAlike()
+    {
+        var view = Build(Fixtures.DelayLoop(checks: 16));
+
+        Assert.True(view.Scale.Dense);
+        var waits = Waits(view).Select(w => Assert.Single(w.Marks)).ToList();
+        Assert.Equal(15, waits.Count);
+        Assert.All(waits, w => Assert.Equal(w.Width, w.Room, 6));
+        Assert.All(waits.SkipLast(1), w => Assert.Equal(waits[0].Width, w.Width, 3));
+    }
+
+    [Theory]
+    [InlineData(true, 30)]
+    [InlineData(false, 30)]
+    [InlineData(true, 0.4)]
+    [InlineData(false, 0.4)]
+    public void AnOpenWaitAtNow_HasNoRoomPastNow(bool compress, double age)
+    {
+        var chain = new SlotChain();
+        chain.Node("Check", new Decide.Continue("Check"), seconds: 20);
+        var until = chain.Clock.AddSeconds(40);
+        chain.Node("Check", new Decide.Delay(until, "Check"));
+        chain.Pass(new Decide.Release(until, "Check"));
+        chain.Node("Check", null, Status.Queued, due: until);
+        var now = chain.Clock.AddSeconds(age);
+        var run = Fixtures.Run(chain, AgentRunStatus.Waiting, new AgentWait(AgentWaitReason.Delay, until), nodes: 2);
+
+        var wait = Assert.Single(Assert.Single(Waits(Build(run, chain.Slots, now, compress))).Marks);
+
+        Assert.True(wait.Open);
+        Assert.Equal(100, wait.Left + wait.Width, 6);
+        Assert.Equal(wait.Width, wait.Room, 6);
+    }
+
+    [Fact]
+    public void AShortWaitBetweenTwoSteps_HasRoomToGrowUpToTheNextWait()
+    {
+        var chain = new SlotChain();
+        chain.Node("Check", new Decide.Delay(chain.Clock.AddSeconds(1), "Check"), seconds: 20);
+        var until = chain.Clock.AddMilliseconds(999);
+        chain.Pass(new Decide.Release(until, "Check"));
+        chain.Pause(until - chain.Clock);
+        chain.Node("Check", new Decide.Delay(chain.Clock.AddSeconds(20), "Check"), seconds: 20);
+        var next = chain.Clock.AddSeconds(1);
+        chain.Pass(new Decide.Release(next, "Check"));
+        chain.Pause(next - chain.Clock);
+        chain.Node("Check", new Decide.Complete(), seconds: 20);
+        var view = Build(Fixtures.Run(chain, AgentRunStatus.Completed), chain.Slots, chain.Clock);
+
+        Assert.Empty(view.Scale.Breaks);
+        var (first, second) = (Waits(view)[0].Marks.Single(), Waits(view)[1].Marks.Single());
+        Assert.Equal(second.Left, first.Left + first.Room, 6);
+        Assert.True(first.Room > 10 * first.Width);
+        Assert.Equal(100, second.Left + second.Room, 6);
+    }
+
+    [Fact]
+    public void NoWaitHasRoomPastAnotherWaitsStart_ABandEdge_OrNow()
+    {
+        foreach (var scenario in (IEnumerable<Scenario>)[Fixtures.DelayLoop(), Fixtures.MixedKinds(), Fixtures.Quarantined(), Fixtures.Paused(), Fixtures.Child()])
+        {
+            foreach (var compress in (bool[])[true, false])
+            {
+                var view = Build(scenario, compress);
+                var waits = Lines(view).SelectMany(l => l.Marks).Where(m => m.Kind == MarkKind.Wait).ToList();
+                foreach (var wait in waits)
+                {
+                    var reach = wait.Left + wait.Room;
+                    Assert.True(wait.Room >= wait.Width);
+                    Assert.True(reach <= 100 + 1e-9);
+                    if (wait.Room > wait.Width + 1e-9)
+                    {
+                        Assert.DoesNotContain(waits, other => other.Left > wait.Left && other.Left >= wait.Left + wait.Width && other.Left < reach - 1e-9);
+                        Assert.DoesNotContain(view.Scale.Breaks, b => b.X + b.Width > wait.Left && b.X + b.Width < reach - 1e-9);
+                        Assert.DoesNotContain(view.Scale.Breaks, b => b.X >= wait.Left + wait.Width && b.X < reach - 1e-9);
+                    }
+                }
+            }
+        }
+    }
+
+    private static TimelineMark WaitMark(TimelineView view, string prefix)
+        => Assert.Single(Waits(view).Single(w => w.Name.StartsWith(prefix, StringComparison.Ordinal)).Marks);
 
     [Fact]
     public void SignalApprovalHoldAndChildWaits_EachDrawAWaitMark()
@@ -167,8 +273,8 @@ public sealed class AgentTimelineTests
         Assert.True(running.Open);
         Assert.Equal(100, running.Left + running.Width, 6);
         Assert.Equal(now, view.Scale.End);
-        Assert.Equal("under 1m…", view.Root.Took);
-        Assert.Equal("under 1m…", Lines(view).Single(l => l.Name == "Match").Took);
+        Assert.Equal("6 s…", view.Root.Took);
+        Assert.Equal("5 s…", Lines(view).Single(l => l.Name == "Match").Took);
 
         var queued = new SlotChain();
         queued.Node("Fetch", new Decide.Continue("Match"));
@@ -178,9 +284,10 @@ public sealed class AgentTimelineTests
     }
 
     [Theory]
-    [InlineData(24, Status.Queued, "under 1m…")]
+    [InlineData(5, Status.Queued, "5 s…")]
+    [InlineData(55, Status.Queued, "55 s…")]
     [InlineData(67, Status.Queued, "1m…")]
-    [InlineData(24, Status.Running, "under 1m…")]
+    [InlineData(24, Status.Running, "24 s…")]
     [InlineData(185, Status.Running, "3m…")]
     public void AnOpenStep_ReadsTheSameTook_InItsTimelineRow_AsInTheInspectorAndTheStepsList(double seconds, Status status, string took)
     {

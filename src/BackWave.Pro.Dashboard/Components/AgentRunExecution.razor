@@ -8,7 +8,7 @@
             <div class="bw-card__header">
                 <span class="bw-card__title">Steps</span>
                 <span class="ag-tools">
-                    <span class="bw-card__aside">append-only chain · @Page.Run.Totals.NodeExecutions.ToString("N0", CultureInfo.InvariantCulture) node executions</span>
+                    <span class="bw-card__aside">append-only chain · @Page.Run.Totals.NodeExecutions.ToString("N0", CultureInfo.InvariantCulture) node @(Page.Run.Totals.NodeExecutions == 1 ? "execution" : "executions")</span>
                     <a class="bw-switch" href="@Page.Href(Page.Query with { System = !Page.Query.System })" role="switch" aria-checked="@(Page.Query.System ? "true" : "false")"><span class="bw-switch__track @(Page.Query.System ? "ag-switch--on" : "")"></span>system slots</a>
                 </span>
             </div>
@@ -29,6 +29,7 @@
                     {
                         case StepEntry.Step step:
                             var look = AgentRunMarkup.Look(step.Slot);
+                            var decision = AgentSlotText.Decision(step.Slot, Execution.Waiting, Page.Now);
                             <a class="ag-st @Selected(step.Slot) @Dim(step.Slot)" href="@Select(step.Slot)">
                                 <span class="ag-st__dot ag-st__dot--@look.Tone">@look.Icon</span>
                                 <span class="ag-st__n mono">@step.Number</span>
@@ -43,8 +44,8 @@
                                         <span class="ag-chip ag-chip--xs">@branch</span>
                                     }
                                 </span>
-                                <span class="ag-st__dec">@Runs(AgentSlotText.Decision(step.Slot, Execution.Waiting, Page.Now))</span>
-                                <span class="ag-st__took mono">@AgentSlotText.Took(step.Slot, Page.Run, Page.Now)</span>
+                                <span class="ag-st__dec" data-bw-text="@PlainText(decision)">@Runs(decision)</span>
+                                <span class="ag-st__took mono" data-bw-text>@AgentSlotText.Took(step.Slot, Page.Run, Page.Now)</span>
                                 <span class="ag-st__att mono" title="@(step.Slot.Attempts > 1 ? "attempts" : null)">@(step.Slot.Attempts > 1 ? $"{step.Slot.Attempts} att" : "")</span>
                             </a>
                             break;
@@ -53,7 +54,7 @@
                             <div class="ag-fan @(fan.Lanes.All(l => l.Slots.All(s => AgentSteps.IsDimmed(Page.Query.Node, s.Slot))) ? "ag-is-dim" : "")">
                                 <div class="ag-fan__head">
                                     <span>@AgentRunMarkup.Branch</span><b>fan-out ×@fan.Lanes.Count</b>
-                                    <span class="ag-muted">parallel · @AgentSlotText.Wall(fan, Page.Now) wall · join at @fan.Join</span>
+                                    <span class="ag-muted" data-bw-text>parallel · @AgentSlotText.Wall(fan, Page.Now) wall · join at @fan.Join</span>
                                 </div>
                                 <div class="ag-fan__lanes" style="grid-template-columns:repeat(@Math.Max(1, fan.Lanes.Count),minmax(0,1fr))">
                                     @for (var l = 0; l < fan.Lanes.Count; l++)
@@ -76,11 +77,11 @@
                             </div>
                             break;
                         case StepEntry.ApprovalWait approval:
-                            <div class="ag-wait-row"><span class="ag-wait-row__line"></span><span>@AgentRunMarkup.Hand @AgentSlotText.ApprovalLine(approval, Page.Now)</span></div>
+                            <div class="ag-wait-row"><span class="ag-wait-row__line"></span><span>@AgentRunMarkup.Hand <span data-bw-text>@AgentSlotText.ApprovalLine(approval, Page.Now)</span></span></div>
                             break;
                         case StepEntry.HoldNote hold:
                             var match = Page.HoldMatch is { } held && held.ControlId == hold.ControlId ? held : null;
-                            <div class="ag-wait-row @(hold.Reason == AgentWaitReason.Paused ? "" : "ag-wait-row--red")"><span class="ag-wait-row__line"></span><span>@(hold.Reason == AgentWaitReason.Paused ? AgentRunMarkup.Pause : hold.Reason == AgentWaitReason.Quarantined ? AgentRunMarkup.Snow : AgentRunMarkup.Clock) @AgentSlotText.HoldLine(hold, match, Page.Now)</span></div>
+                            <div class="ag-wait-row @(hold.Reason == AgentWaitReason.Paused ? "" : "ag-wait-row--red")"><span class="ag-wait-row__line"></span><span>@(hold.Reason == AgentWaitReason.Paused ? AgentRunMarkup.Pause : hold.Reason == AgentWaitReason.Quarantined ? AgentRunMarkup.Snow : AgentRunMarkup.Clock) <span data-bw-text>@AgentSlotText.HoldLine(hold, match, Page.Now)</span></span></div>
                             break;
                         case StepEntry.ChildRun child:
                             <div class="ag-child-row @Selected(child.Slot)">
@@ -91,7 +92,7 @@
                             </div>
                             break;
                         case StepEntry.DelayNote delay:
-                            <div class="ag-wait-row"><span class="ag-wait-row__line"></span><span>@AgentRunMarkup.Clock @AgentSlotText.DelayLine(delay, Page.Now)</span></div>
+                            <div class="ag-wait-row"><span class="ag-wait-row__line"></span><span>@AgentRunMarkup.Clock <span data-bw-text>@AgentSlotText.DelayLine(delay, Page.Now)</span></span></div>
                             break;
                         case StepEntry.Earlier earlier:
                             <div class="ag-st-seg">
@@ -142,6 +143,8 @@
         AgentSlotKind.Governed => slot.Effect ?? "effect",
         _ => slot.Node ?? (slot.Decision as AgentSlotDecision.Refuse)?.Node ?? "system",
     };
+
+    internal static string? PlainText(IReadOnlyList<TextRun> runs) => runs is [{ Strong: false }] ? "" : null;
 
     internal static RenderFragment Runs(IReadOnlyList<TextRun> runs) => builder =>
     {

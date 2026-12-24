@@ -77,7 +77,7 @@ public sealed partial class AgentRunPageShapeTests
         Assert.DoesNotContain("decided to fail the run", page);
     }
 
-    [GeneratedRegex("""<span class="ag-st__name"><b>([^<]+)</b></span>\s*<span class="ag-st__dec">(.*?)</span>\s*<span class="ag-st__took""", RegexOptions.Singleline)]
+    [GeneratedRegex("""<span class="ag-st__name"><b>([^<]+)</b></span>\s*<span class="ag-st__dec"[^>]*>(.*?)</span>\s*<span class="ag-st__took""", RegexOptions.Singleline)]
     private static partial Regex StepRow();
 
     [GeneratedRegex("<[^>]+>")]

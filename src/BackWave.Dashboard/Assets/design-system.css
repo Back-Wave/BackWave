@@ -28,7 +28,7 @@
   /* --- Ink (text + strokes) — navy pen --- */
   --ink-900: #0E2546;          /* headings, primary text */
   --ink-700: #1B4079;          /* brand navy — strokes, emphasis, links */
-  --ink-500: #566F92;          /* secondary text, captions */
+  --ink-500: #4F6889;          /* secondary text, captions */
   --ink-300: #98ABC8;          /* placeholders, disabled */
   --ink-150: #C8D5E8;          /* faint construction lines */
 
@@ -45,6 +45,9 @@
   --pen-amber-tint: #F6EBD3;
   --pen-green: #1E9466;        /* success / succeeded */
   --pen-green-tint: #D7F0E4;
+  --pen-red-ink: #AF3D33;
+  --pen-amber-ink: #875F18;
+  --pen-green-ink: #17724F;
 
   /* --- Lines --- */
   --line-strong: var(--ink-700);   /* component borders — the pen line */
@@ -95,6 +98,9 @@
   --pen-amber-tint: #392F1F;
   --pen-green: #4FC795;
   --pen-green-tint: #103A2C;
+  --pen-red-ink: var(--pen-red);
+  --pen-amber-ink: var(--pen-amber);
+  --pen-green-ink: var(--pen-green);
 
   --line-strong: var(--ink-700);
   --line-soft: #284568;
@@ -545,11 +551,11 @@ textarea.bw-input { height: auto; padding: var(--space-2) var(--space-3); resize
 .bw-badge--wave .bw-badge__dot { background: var(--wave-500); }
 .bw-badge--navy { border-color: var(--ink-700); color: var(--ink-700); }
 .bw-badge--navy .bw-badge__dot { background: var(--ink-700); }
-.bw-badge--green { border-color: var(--pen-green); color: var(--pen-green); background: var(--pen-green-tint); }
+.bw-badge--green { border-color: var(--pen-green); color: var(--pen-green-ink); background: var(--pen-green-tint); }
 .bw-badge--green .bw-badge__dot { background: var(--pen-green); }
-.bw-badge--red { border-color: var(--pen-red); color: var(--pen-red); background: var(--pen-red-tint); }
+.bw-badge--red { border-color: var(--pen-red); color: var(--pen-red-ink); background: var(--pen-red-tint); }
 .bw-badge--red .bw-badge__dot { background: var(--pen-red); }
-.bw-badge--amber { border-color: var(--pen-amber); color: var(--pen-amber); background: var(--pen-amber-tint); }
+.bw-badge--amber { border-color: var(--pen-amber); color: var(--pen-amber-ink); background: var(--pen-amber-tint); }
 .bw-badge--amber .bw-badge__dot { background: var(--pen-amber); }
 
 /* ---------- Tag pill (ADR 0022) ---------- */
@@ -918,9 +924,9 @@ code, .mono { font-family: var(--font-mono); }
 /* ---- JSON payload highlighting (best-effort, server-rendered spans) ---- */
 .bw-json { white-space: pre; overflow: auto; max-height: min(480px, 60vh); margin: 0; }
 .bw-json__key  { color: var(--ink-700); }
-.bw-json__str  { color: var(--pen-green); }
+.bw-json__str  { color: var(--pen-green-ink); }
 .bw-json__num  { color: var(--wave-600); }
-.bw-json__bool { color: var(--pen-amber); }
+.bw-json__bool { color: var(--pen-amber-ink); }
 
 /* ---- Copyable code block (payload, etc.): a copy button floated over a <pre> ---- */
 .bw-codeblock { position: relative; }
@@ -1071,7 +1077,7 @@ code, .mono { font-family: var(--font-mono); }
   overflow: hidden; cursor: pointer;
 }
 .bw-graph__controls .bw-graph__minimap-toggle { display: none; }
-.bw-graph__controls .bw-graph__minimap-toggle[aria-pressed="true"]:enabled { color: var(--text-accent); border-color: var(--text-accent); background: var(--wave-100); }
+.bw-graph__controls .bw-graph__minimap-toggle[aria-pressed="true"]:enabled { color: var(--wave-600); border-color: var(--wave-600); background: var(--wave-100); }
 .bw-graph__controls .bw-graph__minimap-toggle[aria-pressed="true"]:enabled:hover { background: color-mix(in srgb, var(--wave-100), var(--wave-300) 45%); }
 .bw-graph__controls .bw-graph__minimap-toggle:disabled { color: var(--text-muted); border-color: var(--line-soft); background: var(--surface-card); cursor: default; }
 @container content (min-width: 801px) {
