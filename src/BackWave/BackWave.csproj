@@ -33,6 +33,7 @@
     <InternalsVisibleTo Include="BackWave.EntityFrameworkCore" />
     <InternalsVisibleTo Include="BackWave.Testing" />
     <InternalsVisibleTo Include="BackWave.Dashboard" />
+    <InternalsVisibleTo Include="BackWave.Dashboard.Tests" />
     <InternalsVisibleTo Include="BackWave.Tests" />
     <InternalsVisibleTo Include="BackWave.Hosting.Tests" />
     <InternalsVisibleTo Include="BackWave.Conformance" />
