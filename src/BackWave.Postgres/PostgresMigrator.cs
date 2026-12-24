@@ -29,23 +29,30 @@ public static class PostgresMigrator
     internal const int MigrationLockClassId = 0x42574D31;
 
     /// <summary>
-    /// Applies every schema script in version order, creating or upgrading the job-store tables.
-    /// Idempotent: safe to run on every deploy and harmless against an already-current database.
-    /// Migration is coordinated across a cold-booting fleet: exactly one caller applies the schema
-    /// while the rest block, re-check, and no-op, and the whole migration is atomic (all-or-nothing).
+    /// Applies, in version order, each schema script newer than the version the database is stamped at,
+    /// creating or upgrading the job-store tables. Idempotent: safe to run on every deploy and harmless
+    /// against an already-current database. Because it runs only the scripts the database lacks, it locks
+    /// only the tables those scripts change. From schema 5 (BackWave 1.9) or later that is at most one table
+    /// a node of the previous release writes, so it can run during a rolling deploy while those nodes keep
+    /// working. From an older schema it changes several such tables in one transaction and can deadlock
+    /// with live nodes: stop them before you migrate. Migration is coordinated across a cold-booting fleet:
+    /// exactly one caller applies the schema while the rest block, re-check, and no-op, and the whole
+    /// migration is atomic (all-or-nothing).
     /// </summary>
     /// <param name="dataSource">An open data source for the target database. Not disposed here.</param>
     /// <param name="cancellationToken">Cancels the migration.</param>
-    /// <returns>A task that completes once every script has run.</returns>
+    /// <returns>A task that completes once every script the database lacked has run.</returns>
     /// <exception cref="OperationCanceledException">The token was cancelled.</exception>
     public static Task MigrateAsync(NpgsqlDataSource dataSource, CancellationToken cancellationToken = default)
         => MigrateAsync(dataSource, SchemaRewriter.DefaultSchema, coordinate: true, cancellationToken);
 
     /// <summary>
-    /// Applies every schema script in version order under a custom schema, creating or upgrading the
-    /// job-store tables. Use this when the store is configured with a non-default schema name so the
-    /// out-of-band migration provisions the same schema the store expects. Idempotent: safe to run on
-    /// every deploy and harmless against an already-current database.
+    /// Applies, in version order, each schema script newer than the version the database is stamped at,
+    /// under a custom schema, creating or upgrading the job-store tables. Use this when the store is
+    /// configured with a non-default schema name so the out-of-band migration provisions the same schema
+    /// the store expects. Idempotent: safe to run on every deploy and harmless against an already-current
+    /// database. From schema 5 (BackWave 1.9) or later it can run while nodes of the previous release keep
+    /// working. From an older schema, stop the nodes before you migrate.
     /// </summary>
     /// <param name="dataSource">An open data source for the target database. Not disposed here.</param>
     /// <param name="schemaName">
@@ -63,7 +70,7 @@ public static class PostgresMigrator
     /// before the rest).
     /// </param>
     /// <param name="cancellationToken">Cancels the migration.</param>
-    /// <returns>A task that completes once every script has run.</returns>
+    /// <returns>A task that completes once every script the database lacked has run.</returns>
     /// <exception cref="ArgumentException"><paramref name="schemaName"/> is not a valid identifier.</exception>
     /// <exception cref="OperationCanceledException">The token was cancelled.</exception>
     public static async Task MigrateAsync(
@@ -76,13 +83,15 @@ public static class PostgresMigrator
 
         if (!coordinate)
         {
-            await ApplyScriptsAsync(connection, transaction: null, rewriter, cancellationToken).ConfigureAwait(false);
+            var current = await ReadDeployedVersionAsync(connection, transaction: null, rewriter, cancellationToken).ConfigureAwait(false);
+            await ApplyScriptsAsync(connection, transaction: null, rewriter, current, cancellationToken).ConfigureAwait(false);
             return;
         }
 
         // Check-before-lock (ADR 0046): an already-current schema skips the lock entirely, so the
         // migration lock is contended only during a genuine first-boot migration window.
-        if (await IsSchemaCurrentAsync(connection, transaction: null, rewriter, cancellationToken).ConfigureAwait(false))
+        if (await ReadDeployedVersionAsync(connection, transaction: null, rewriter, cancellationToken).ConfigureAwait(false)
+            >= ExpectedSchemaVersion)
         {
             return;
         }
@@ -107,11 +116,12 @@ public static class PostgresMigrator
             await lockCommand.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        // Double-checked locking: re-verify inside the lock so a waiter that queued behind the actual
+        // Double-checked locking: re-read inside the lock so a waiter that queued behind the actual
         // migrator finds the schema current and no-ops instead of re-running the scripts.
-        if (!await IsSchemaCurrentAsync(connection, transaction, rewriter, cancellationToken).ConfigureAwait(false))
+        var deployed = await ReadDeployedVersionAsync(connection, transaction, rewriter, cancellationToken).ConfigureAwait(false);
+        if (deployed < ExpectedSchemaVersion)
         {
-            await ApplyScriptsAsync(connection, transaction, rewriter, cancellationToken).ConfigureAwait(false);
+            await ApplyScriptsAsync(connection, transaction, rewriter, deployed, cancellationToken).ConfigureAwait(false);
         }
 
         // uncounted round trip: the commit that ends the migration transaction, uncounted for the same
@@ -119,16 +129,22 @@ public static class PostgresMigrator
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    // Runs every embedded schema script in version order on the given connection, optionally inside a
-    // transaction. Shared by the coordinated (in-transaction) and opt-out (autocommit) paths.
+    // Runs the embedded schema scripts after the deployed version, in version order, on the given
+    // connection, optionally inside a transaction. Shared by the coordinated (in-transaction) and opt-out
+    // (autocommit) paths. Script N stamps version N, which the schema gate tests pin, so the first
+    // `deployed` scripts are applied already. Running one again changes no object but still takes its
+    // locks: CREATE INDEX IF NOT EXISTS takes a ShareLock and ALTER TABLE ... IF NOT EXISTS an
+    // AccessExclusiveLock, held to commit. On a table that live nodes read and then write, that pair
+    // deadlocks with them during a rolling deploy (issue 0426).
     private static async Task ApplyScriptsAsync(
-        NpgsqlConnection connection, NpgsqlTransaction? transaction, SchemaRewriter rewriter,
+        NpgsqlConnection connection, NpgsqlTransaction? transaction, SchemaRewriter rewriter, int deployed,
         CancellationToken cancellationToken)
     {
         var assembly = typeof(PostgresMigrator).Assembly;
         var scripts = assembly.GetManifestResourceNames()
             .Where(name => name.EndsWith(".sql", StringComparison.Ordinal))
-            .OrderBy(name => name, StringComparer.Ordinal);
+            .OrderBy(name => name, StringComparer.Ordinal)
+            .Skip(deployed);
 
         foreach (var script in scripts)
         {
@@ -144,17 +160,16 @@ public static class PostgresMigrator
         }
     }
 
-    // True when the deployed schema is at ExpectedSchemaVersion or newer. Probes the catalog for the
-    // table WITHOUT raising: a missing-table error inside the migration transaction would poison it
-    // (Postgres aborts a transaction on the first error), so the in-lock re-check must never throw for
-    // a not-yet-created schema. Returns false for both a missing and a stale schema - either needs the
-    // (idempotent) scripts run. A newer schema is current for this build: every script it ships is
-    // already applied, and re-running them would stamp the version back down under the nodes that need it.
+    // The version the schema is stamped at, or 0 when it has no schema_version table or row. A stamp past
+    // ExpectedSchemaVersion counts as current: re-running this build's scripts would stamp it back down
+    // under the nodes that need it. Probes the catalog for the table WITHOUT raising: a missing-table
+    // error inside the migration transaction would poison it (Postgres aborts a transaction on the first
+    // error), so the in-lock re-read must never throw for a not-yet-created schema.
     //
     // to_regclass looks the name up with NoLock and never applies pending catalog invalidations, so it
     // can miss a schema committed while this transaction waited on the advisory lock. A pg_class query
     // reads through the statement's snapshot and sees it.
-    private static async Task<bool> IsSchemaCurrentAsync(
+    private static async Task<int> ReadDeployedVersionAsync(
         NpgsqlConnection connection, NpgsqlTransaction? transaction, SchemaRewriter rewriter,
         CancellationToken cancellationToken)
     {
@@ -172,16 +187,15 @@ public static class PostgresMigrator
             // through it.
             if (await probe.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not true)
             {
-                return false;
+                return 0;
             }
         }
 
         await using var command = new NpgsqlCommand(
             rewriter.Rewrite("SELECT version FROM backwave.schema_version LIMIT 1"), connection, transaction);
-        // uncounted round trip: the second half of the same schema-current probe, on the migrator's
+        // uncounted round trip: the second half of the same deployed-version probe, on the migrator's
         // own connection inside the migration transaction.
-        var version = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
-        return version is int deployed && deployed >= ExpectedSchemaVersion;
+        return await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is int deployed ? deployed : 0;
     }
 
     /// <summary>
