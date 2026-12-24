@@ -25,6 +25,8 @@ internal sealed class AgentTimeScale
 
     public const double MaxBreakShare = 35;
 
+    public const double MaxEnvelopeShare = 75;
+
     private const int MaxEnvelopeRounds = 32;
 
     private readonly double _perTick;
@@ -94,13 +96,21 @@ internal sealed class AgentTimeScale
         var budget = live * MaxBreakShare / (100 - MaxBreakShare);
         int[] byLength = [.. Enumerable.Range(0, closed).OrderBy(j => gaps[j].Ticks)];
         var level = Level(Total, budget, ideals.Take(closed).Append(budget).Append(longest).Max());
+        if (crossing.Count > 0 && Total(level) > Math.Max(live * MaxEnvelopeShare / (100 - MaxEnvelopeShare), PlainTotal(PlainLevel())))
+        {
+            var plain = PlainLevel();
+            return (Plain(plain), open ? Math.Max(longest, plain) : 0);
+        }
         return (Raised(level), open ? Math.Max(longest, level) : 0);
 
         double Total(double at) => Raised(at).Take(closed).Sum() + (open ? Math.Max(longest, at) : 0);
+        double[] Plain(double at) => [.. gaps.Select((_, i) => Math.Min(ideals[i], Math.Max(floors[i], at)))];
+        double PlainTotal(double at) => Plain(at).Take(closed).Sum() + (open ? Math.Max(longest, at) : 0);
+        double PlainLevel() => Level(PlainTotal, budget, ideals.Take(closed).Append(budget).Append(longest).Max());
 
         double[] Raised(double at)
         {
-            double[] targets = [.. gaps.Select((_, i) => Math.Min(ideals[i], Math.Max(floors[i], at)))];
+            var targets = Plain(at);
             var changed = crossing.Count > 0;
             for (var round = 0; changed && round < MaxEnvelopeRounds; round++)
             {
@@ -163,8 +173,9 @@ internal sealed class AgentTimeScale
             return changed;
         }
 
-        static bool Widen(double[] targets, int at, double to)
+        bool Widen(double[] targets, int at, double to)
         {
+            to = Math.Min(to, gaps[at].Ticks);
             if (targets[at] >= to)
             {
                 return false;

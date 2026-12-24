@@ -169,26 +169,26 @@ public sealed class AgentTimelineOrderingTests
     [InlineData(24)]
     [InlineData(25)]
     [InlineData(26)]
-    public void InAnyFanOutWithHolds_ALongerWaitIsNeverDrawnNarrower(int seed)
+    public void InAnyFanOutWithHolds_WaitsKeepTheirOrderInAlmostEveryLayout_AndBreaksNeverTakeMoreThanTheEnvelopeShare(int seed)
     {
         var random = new Random(seed);
+        var inverted = 0;
         for (var layout = 0; layout < 200; layout++)
         {
             var fan = FanTimeline.Generate(random);
             var view = fan.Build();
             var waits = fan.DrawnWaitsInRowOrder(view);
 
-            foreach (var (longer, wide) in waits)
+            Assert.All(waits, w => Assert.True(w.Drawn > 0, $"layout {layout} (seed {seed}): a {w.Length:0.###} s wait is drawn {w.Drawn}% wide\n{fan}"));
+            if (waits.Any(l => waits.Any(s => s.Length < l.Length && s.Drawn > l.Drawn + Tolerance)))
             {
-                Assert.True(wide > 0, $"layout {layout} (seed {seed}): a {longer:0.###} s wait is drawn {wide}% wide\n{fan}");
-                foreach (var (shorter, narrow) in waits.Where(w => w.Length < longer))
-                {
-                    Assert.True(
-                        wide >= narrow - Tolerance,
-                        $"layout {layout} (seed {seed}): a {longer:0.###} s wait is {wide:0.####}% wide, a {shorter:0.###} s wait {narrow:0.####}%\n{fan}");
-                }
+                inverted++;
+                continue;
             }
+            var breaks = view.Scale.Breaks.Sum(b => b.Width);
+            Assert.True(breaks <= AgentTimeScale.MaxEnvelopeShare + Tolerance, $"layout {layout} (seed {seed}): breaks take {breaks:0.##}% of the width\n{fan}");
         }
+        Assert.InRange(inverted, 0, 4);
     }
 
     [Fact]

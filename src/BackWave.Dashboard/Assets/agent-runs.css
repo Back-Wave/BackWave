@@ -384,10 +384,10 @@ a.ag-stat:focus-visible { outline: 2.5px solid var(--wave-500); outline-offset: 
 .ag-stat__sub { font-size: var(--text-xs); color: var(--text-secondary); }
 .ag-runs-tools { display: flex; justify-content: space-between; align-items: flex-end; gap: var(--space-3) var(--space-4); margin-bottom: var(--space-3); flex-wrap: wrap; }
 .ag-runs-tabs { gap: var(--space-5); border-bottom: none; }
-@container content (max-width: 900px) {
+@container content (max-width: 1000px) {
   .ag-runs-tabs { display: grid; grid-template-columns: repeat(4, max-content); gap: 0 var(--space-5); width: 100%; }
 }
-@container content (max-width: 520px) {
+@container content (max-width: 560px) {
   .ag-runs-tabs { grid-template-columns: repeat(2, max-content); }
 }
 .ag-runs-filter { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-left: auto; }
