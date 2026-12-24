@@ -67,6 +67,8 @@ public sealed partial class PenTintContrastTests
         { ".bw-json__num", "--surface-sunken" },
         { ".bw-json__bool", "--surface-sunken" },
         { ".bw-graph__controls .bw-graph__minimap-toggle[aria-pressed=\"true\"]:enabled", "--wave-100" },
+        { ".bw-tab__count", "--surface-app" },
+        { ".bw-tab__count", "--surface-card" },
         { ".ag-runs-lede", "--surface-app" },
         { ".ag-stat__num.ag-is-red", "--surface-card" },
         { ".ag-stat__sub", "--surface-card" },
