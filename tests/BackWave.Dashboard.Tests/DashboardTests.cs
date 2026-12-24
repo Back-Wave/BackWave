@@ -1354,6 +1354,9 @@ public class DashboardTests
                 Cursor = T0,
             });
 
+            // A row action is an outlined button: a borderless one reads like plain text in a card.
+            Assert.Contains("<button class=\"bw-btn bw-btn--sm\" type=\"submit\">Trigger now</button>", await http.GetStringAsync("/backwave/schedules"));
+
             var (cookie, token) = await AntiforgeryAsync(http, "/backwave/schedules");
             var resp = await PostActionAsync(http, "/backwave/schedules/nightly-sync/trigger", cookie, token);
             Assert.Equal(HttpStatusCode.SeeOther, resp.StatusCode);
