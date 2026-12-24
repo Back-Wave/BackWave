@@ -106,6 +106,29 @@ public sealed partial class AgentRunPageShapeTests
         Assert.Matches("<span class=\"ag-tone-dot ag-tone-dot--navy\"></span>\\s*<a class=\"ag-tl-sel\"[^>]*><b>Work</b>", timeline);
     }
 
+    [Fact]
+    public async Task ALongScopeAttribute_WrapsInFullInTheHeader_SoNoKeyboardOrPointerIsNeededToReadIt()
+    {
+        const string Value = "a-tenant-name-long-enough-to-run-past-the-header-cell-0123456789";
+        await using var host = await PageHost.StartAsync(new PageHostOptions());
+        var run = await host.StartAsync<PageWaitAgent>(ScopeAttributes.From([new("tenant", Value)]));
+        await host.UntilAsync(run, r => r.Wait?.Reason == AgentWaitReason.Signal);
+
+        var page = await host.TextAsync(Page(run));
+
+        Assert.Contains($"<span class=\"ag-chip mono\">tenant={Value}</span>", page);
+        var assembly = typeof(BackWave.Dashboard.BackWaveDashboardOptions).Assembly;
+        using var css = new StreamReader(assembly.GetManifestResourceStream(
+            assembly.GetManifestResourceNames().Single(n => n.EndsWith("agent-runs.css", StringComparison.Ordinal)))!);
+        var rule = FactsChip().Match(await css.ReadToEndAsync()).Groups[1].Value;
+        Assert.Contains("white-space: normal", rule);
+        Assert.Contains("overflow-wrap: anywhere", rule);
+        Assert.DoesNotContain("ellipsis", rule);
+    }
+
+    [GeneratedRegex(@"\.ag-facts \.ag-chip \{([^}]*)\}")]
+    private static partial Regex FactsChip();
+
     [GeneratedRegex("""<span class="ag-st__name"><b>([^<]+)</b></span>\s*<span class="ag-st__dec"[^>]*>(.*?)</span>\s*<span class="ag-st__took""", RegexOptions.Singleline)]
     private static partial Regex StepRow();
 
