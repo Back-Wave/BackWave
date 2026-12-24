@@ -21,7 +21,7 @@ public sealed class OracleAgentsMigrationTests : IAsyncLifetime
         }.ConnectionString;
 
     [Fact]
-    public async Task AV6Schema_MigratesInPlaceToV7_AndARerunChangesNothing()
+    public async Task AV6Schema_MigratesInPlaceToCurrent_AndARerunChangesNothing()
     {
         await OracleTestDatabase.ResetUserAsync(Schema);
         await ApplyScriptsThroughAsync(version: 6);
@@ -32,7 +32,7 @@ public sealed class OracleAgentsMigrationTests : IAsyncLifetime
 
         await OracleMigrator.MigrateAsync(ConnectionString, Schema);
 
-        Assert.Equal(7, await ScalarAsync($"SELECT version FROM {Schema}.schema_version"));
+        Assert.Equal(OracleMigrator.ExpectedSchemaVersion, await ScalarAsync($"SELECT version FROM {Schema}.schema_version"));
         Assert.Equal(1, await ScalarAsync($"SELECT count(*) FROM {Schema}.workflows"));
         Assert.Equal(2, await ScalarAsync(
             """

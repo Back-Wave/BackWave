@@ -49,7 +49,46 @@ public sealed record StoreBounds
     /// </summary>
     public int MaxMonitorPageSize { get; init; } = 200;
 
-    /// <summary>The most jobs a single purge call removes; later calls take the rest. A larger request is clamped down to this. The call's cleanup deletes at most this many emptied workflow rows, and a tenth more (at least one) for rows that earlier calls left empty. The SQL Server store uses at most 1,000 and the Oracle store at most 500, whatever this value.</summary>
+    /// <summary>
+    /// The batch of each retention purge: the most jobs one <see cref="IJobStore.PurgeTerminalAsync"/> call removes, the
+    /// most reservations one <see cref="IBudgetStore.ReclaimAsync"/> call reclaims, and the most records
+    /// one <see cref="IGovernanceAuditStore.PurgeGovernanceRecordsAsync"/> call deletes. A larger request is clamped down
+    /// to this, and later calls take the rest. Defaults to 500.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// A job purge call on the SQL stores reads at most this many jobs past the cutoff for each terminal state in each of
+    /// two windows: the jobs that ended last before the cutoff, and a window that moves on from call to call and starts
+    /// over after the last one. It also reads every member of each workflow that has a job in those windows. So the
+    /// call's cost does not grow with the number of jobs in the store, only with this value and the size of those
+    /// workflows. A due job that neither window holds goes once the moving window reaches it. Each call that deletes
+    /// fewer jobs than it may moves that window on by one batch, so the job goes within the number of jobs past the
+    /// cutoff divided by the batch the store uses, plus two, such calls of its class, if no more jobs pass the cutoff
+    /// meanwhile. Only a call that moves the window counts: when calls from several nodes read the window at once, one
+    /// of them moves it. A due job that another call held locked while the window passed it waits for the next pass. The
+    /// store keeps the window's position in the database, one row for each class, so a restart or a deploy goes on from
+    /// where the last call left it, and calls from every node move the same window. A call reads that row with one key
+    /// lookup, and writes it when the window changes.
+    /// </para>
+    /// <para>
+    /// With worker groups that keep a class for different periods, a call moves the window only up to its own cutoff,
+    /// and only a call with the latest cutoff starts it over, so the bound counts the calls of the group with the
+    /// shortest period. If 1,000 calls in a row with other cutoffs cannot move the window, the next call takes the lead
+    /// with its own cutoff. So when the group with the shortest period stops sweeping, the others go on after 1,000 such
+    /// calls. A group whose sweeps come more than 1,000 such calls apart, for example a long maintenance interval
+    /// against many nodes of another group, keeps losing the lead, and a job only it finds waits until the other
+    /// groups' cutoff passes it. While a class has more due jobs than one batch on each call, the calls fill their batch
+    /// and the window does not move.
+    /// </para>
+    /// <para>
+    /// The call's cleanup deletes at most this many emptied workflow rows, and a tenth more (at least one) for rows
+    /// that earlier calls left empty.
+    /// </para>
+    /// <para>
+    /// The SQL Server store uses at most 1,000 and the Oracle store at most 500 for the job purge and its cleanup,
+    /// whatever this value. The reclaim and the governance purge take this value as it is on every store.
+    /// </para>
+    /// </remarks>
     public int MaxPurgeBatch { get; init; } = 500;
 
     /// <summary>

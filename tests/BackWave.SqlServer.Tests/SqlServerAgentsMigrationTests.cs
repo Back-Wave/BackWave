@@ -16,7 +16,7 @@ public sealed class SqlServerAgentsMigrationTests : IAsyncLifetime
     ];
 
     [Fact]
-    public async Task AV7Schema_MigratesInPlaceToV8_AndARerunChangesNothing()
+    public async Task AV7Schema_MigratesInPlaceToCurrent_AndARerunOfTheAgentsScriptChangesNothing()
     {
         await ApplyScriptsThroughAsync(version: 7);
         Assert.Equal(7, await ScalarAsync($"SELECT version FROM {Schema}.schema_version"));
@@ -26,7 +26,7 @@ public sealed class SqlServerAgentsMigrationTests : IAsyncLifetime
 
         await SqlServerMigrator.MigrateAsync(SqlServerTestDatabase.ConnectionString, Schema);
 
-        Assert.Equal(8, await ScalarAsync($"SELECT version FROM {Schema}.schema_version"));
+        Assert.Equal(SqlServerMigrator.ExpectedSchemaVersion, await ScalarAsync($"SELECT version FROM {Schema}.schema_version"));
         Assert.Equal(1, await ScalarAsync($"SELECT count(*) FROM {Schema}.workflows"));
         Assert.Equal(0, await ScalarAsync($"SELECT epoch FROM {Schema}.agent_control_epoch WHERE id = 1"));
         Assert.Equal(1, await ScalarAsync(
@@ -39,7 +39,7 @@ public sealed class SqlServerAgentsMigrationTests : IAsyncLifetime
 
         Assert.Equal(before, await ObjectsAsync(Schema));
         Assert.Equal(1, await ScalarAsync($"SELECT count(*) FROM {Schema}.schema_version"));
-        Assert.Equal(8, await ScalarAsync($"SELECT version FROM {Schema}.schema_version"));
+        Assert.Equal(SqlServerMigrator.ExpectedSchemaVersion, await ScalarAsync($"SELECT version FROM {Schema}.schema_version"));
         Assert.Equal(1, await ScalarAsync($"SELECT count(*) FROM {Schema}.agent_control_epoch"));
         Assert.Equal(1, await ScalarAsync($"SELECT count(*) FROM {Schema}.agent_audit_horizon"));
         Assert.Equal(1, await ScalarAsync($"SELECT count(*) FROM {Schema}.state_blobs"));
@@ -49,11 +49,11 @@ public sealed class SqlServerAgentsMigrationTests : IAsyncLifetime
     public async Task TheV8Script_NeverStampsALaterVersionBackDown()
     {
         await SqlServerMigrator.MigrateAsync(SqlServerTestDatabase.ConnectionString, Schema);
-        await ExecuteAsync($"UPDATE {Schema}.schema_version SET version = 9");
+        await ExecuteAsync($"UPDATE {Schema}.schema_version SET version = {SqlServerMigrator.ExpectedSchemaVersion + 1}");
 
         await ApplyScriptAsync("0008_agents.sql");
 
-        Assert.Equal(9, await ScalarAsync($"SELECT version FROM {Schema}.schema_version"));
+        Assert.Equal(SqlServerMigrator.ExpectedSchemaVersion + 1, await ScalarAsync($"SELECT version FROM {Schema}.schema_version"));
     }
 
     [Fact]

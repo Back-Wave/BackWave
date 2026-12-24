@@ -3597,55 +3597,151 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         // per-job rule (terminal_at <= :before); a Workflow member is eligible only once the WHOLE Workflow
         // has drained (no member still non-terminal) AND the DRAIN instant - max member terminal_at - is
         // <= :before, so the window starts at the drain point and the graph stays coherent for the
-        // Workflow's whole life. The drained CTE folds both: a non-NULL drain_at means drained, NULL means
-        // a live member exists. A drained Workflow takes the class of its WORST member: has_dead (MAX over
-        // "is DeadLettered or Quarantined") puts every member in the DeadLetteredOrQuarantined class
-        // whatever its own state, so the graph purges whole at that cutoff, never half-present. Oracle has
-        // no WITH before DELETE, so the CTE lives inside the IN subquery, and the ORDER BY-then-ROWNUM
-        // inline view caps the batch after the ordering is applied. Oracle has no multi-row RETURNING in SQL, so a
-        // block collects the deleted rows' workflow ids into a SQL collection and returns them as a cursor. The batch
-        // is the prune's, so the prune checks every workflow the purge touched.
+        // Workflow's whole life. Oracle has no WITH before DELETE, so the CTEs live inside the IN subquery,
+        // and the ORDER BY-then-ROWNUM inline view caps the batch after the ordering is applied. Oracle has no
+        // multi-row RETURNING in SQL, so a block collects the deleted rows' workflow ids, and the ids of those
+        // outside a workflow, into SQL collections and returns them as cursors. The batch is the prune's, so the
+        // prune checks every workflow the purge touched.
+        //
+        // Oracle has no row-value comparison, so each key bound is written as a range on terminal_at with a
+        // tie-break on sequence, which keeps the range scan on (state, terminal_at, sequence).
+        // The DELETE checks the state and terminal_at of a job outside a workflow on the row itself, so a job that
+        // left the class after the statement's snapshot restarts the statement instead of going.
+        var window = PruneBatch;
+        if (window < 1 || maxJobs < 1)
+        {
+            return 0;
+        }
+        var (stateA, stateB) = stateClass == TerminalStateClass.SucceededOrCancelled
+            ? (JobState.Succeeded, JobState.Cancelled)
+            : (JobState.DeadLettered, JobState.Quarantined);
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        var walk = await ReadPurgeWalkAsync(connection, stateClass, cancellationToken).ConfigureAwait(false);
+        var from = walk.From;
+        PurgeWindow? movingEnd = null;
+        await using (var readMovingEnd = Cmd(
+            """
+            SELECT terminal_at, sequence FROM (
+                SELECT k.terminal_at, k.sequence, ROWNUM AS n FROM (
+                    SELECT terminal_at, sequence FROM (
+                        SELECT terminal_at, sequence FROM backwave.jobs
+                        WHERE state = :stateA AND terminal_at <= :before
+                          AND terminal_at >= :fromAt AND (terminal_at > :fromAt OR sequence > :fromSequence)
+                        ORDER BY terminal_at, sequence)
+                    WHERE ROWNUM <= :window
+                    UNION ALL
+                    SELECT terminal_at, sequence FROM (
+                        SELECT terminal_at, sequence FROM backwave.jobs
+                        WHERE state = :stateB AND terminal_at <= :before
+                          AND terminal_at >= :fromAt AND (terminal_at > :fromAt OR sequence > :fromSequence)
+                        ORDER BY terminal_at, sequence)
+                    WHERE ROWNUM <= :window
+                    ORDER BY terminal_at, sequence
+                ) k
+                WHERE ROWNUM <= :window
+            ) WHERE n = :window
+            """,
+            connection))
+        {
+            readMovingEnd.Parameters.Add(Int("stateA", (int)stateA));
+            readMovingEnd.Parameters.Add(Int("stateB", (int)stateB));
+            readMovingEnd.Parameters.Add(Tstz("before", terminalBefore));
+            readMovingEnd.Parameters.Add(Tstz("fromAt", from.TerminalAt));
+            readMovingEnd.Parameters.Add(Long("fromSequence", from.Sequence));
+            readMovingEnd.Parameters.Add(Int("window", window));
+            await using var reader = (OracleDataReader)await readMovingEnd.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+            if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                movingEnd = new PurgeWindow(ReadTstz(reader, 0), reader.GetInt64(1));
+            }
+        }
+        var to = movingEnd ?? new PurgeWindow(terminalBefore, long.MaxValue);
         await using var transaction = await BeginAsync(connection, cancellationToken).ConfigureAwait(false);
         await using var command = Cmd(
             """
             DECLARE
                 deleted sys.odcirawlist;
+                deleted_jobs sys.odcirawlist;
+                standalone sys.odcirawlist := sys.odcirawlist();
             BEGIN
             DELETE FROM backwave.jobs
             WHERE job_id IN (
-                WITH drained AS (
-                    SELECT workflow_id,
-                           CASE WHEN MIN(CASE WHEN state IN (3, 4, 5, 6) THEN 1 ELSE 0 END) = 1
-                                THEN MAX(terminal_at) END AS drain_at,
-                           MAX(CASE WHEN state IN (5, 6) THEN 1 ELSE 0 END) AS has_dead
-                    FROM backwave.jobs
-                    WHERE workflow_id IS NOT NULL
-                    GROUP BY workflow_id
+                WITH newest AS (
+                    SELECT job_id, workflow_id FROM (
+                        SELECT job_id, workflow_id FROM backwave.jobs
+                        WHERE state = :stateA AND terminal_at <= :before
+                        ORDER BY terminal_at DESC, sequence DESC)
+                    WHERE ROWNUM <= :window
+                    UNION ALL
+                    SELECT job_id, workflow_id FROM (
+                        SELECT job_id, workflow_id FROM backwave.jobs
+                        WHERE state = :stateB AND terminal_at <= :before
+                        ORDER BY terminal_at DESC, sequence DESC)
+                    WHERE ROWNUM <= :window
+                ), moving AS (
+                    SELECT job_id, workflow_id FROM (
+                        SELECT job_id, workflow_id FROM backwave.jobs
+                        WHERE state = :stateA
+                          AND terminal_at >= :fromAt AND (terminal_at > :fromAt OR sequence > :fromSequence)
+                          AND terminal_at <= :toAt AND (terminal_at < :toAt OR sequence <= :toSequence)
+                        ORDER BY terminal_at, sequence)
+                    WHERE ROWNUM <= :window
+                    UNION ALL
+                    SELECT job_id, workflow_id FROM (
+                        SELECT job_id, workflow_id FROM backwave.jobs
+                        WHERE state = :stateB
+                          AND terminal_at >= :fromAt AND (terminal_at > :fromAt OR sequence > :fromSequence)
+                          AND terminal_at <= :toAt AND (terminal_at < :toAt OR sequence <= :toSequence)
+                        ORDER BY terminal_at, sequence)
+                    WHERE ROWNUM <= :window
+                ), region AS (
+                    SELECT job_id, workflow_id FROM newest
+                    UNION
+                    SELECT job_id, workflow_id FROM moving
+                ), drained AS (
+                    SELECT m.workflow_id FROM backwave.jobs m
+                    WHERE m.workflow_id IN (SELECT workflow_id FROM region)
+                    GROUP BY m.workflow_id
+                    HAVING MIN(CASE WHEN m.state IN (3, 4, 5, 6) THEN 1 ELSE 0 END) = 1 AND MAX(m.terminal_at) <= :before
+                       AND MAX(CASE WHEN m.state IN (5, 6) THEN 1 ELSE 0 END) = :dead
+                ), due AS (
+                    SELECT job_id FROM region WHERE workflow_id IS NULL
+                    UNION ALL
+                    SELECT m.job_id FROM backwave.jobs m WHERE m.workflow_id IN (SELECT workflow_id FROM drained)
                 )
                 SELECT job_id FROM (
                     SELECT j.job_id
                     FROM backwave.jobs j
-                    LEFT JOIN drained d ON d.workflow_id = j.workflow_id
-                    WHERE (j.workflow_id IS NULL AND j.state IN (:stateA, :stateB) AND j.terminal_at <= :before)
-                       OR (j.workflow_id IS NOT NULL AND d.drain_at IS NOT NULL AND d.drain_at <= :before AND d.has_dead = :dead)
+                    WHERE j.job_id IN (SELECT job_id FROM due)
                     ORDER BY j.terminal_at, j.sequence
                 ) WHERE ROWNUM <= :max
             )
-            RETURNING workflow_id BULK COLLECT INTO deleted;
+              AND (workflow_id IS NOT NULL OR (state IN (:stateA, :stateB) AND terminal_at <= :before))
+            RETURNING workflow_id, job_id BULK COLLECT INTO deleted, deleted_jobs;
+            FOR i IN 1 .. deleted.COUNT LOOP
+                IF deleted(i) IS NULL THEN
+                    standalone.EXTEND;
+                    standalone(standalone.COUNT) := deleted_jobs(i);
+                END IF;
+            END LOOP;
             OPEN :purged FOR SELECT column_value FROM TABLE(deleted);
+            OPEN :standalone FOR SELECT column_value FROM TABLE(standalone);
             END;
             """,
             connection, transaction);
-        var (stateA, stateB) = stateClass == TerminalStateClass.SucceededOrCancelled
-            ? (JobState.Succeeded, JobState.Cancelled)
-            : (JobState.DeadLettered, JobState.Quarantined);
         command.Parameters.Add(Int("stateA", (int)stateA));
         command.Parameters.Add(Int("stateB", (int)stateB));
         command.Parameters.Add(Tstz("before", terminalBefore));
         command.Parameters.Add(Int("dead", stateClass == TerminalStateClass.DeadLetteredOrQuarantined ? 1 : 0));
-        command.Parameters.Add(Int("max", Math.Min(maxJobs, PruneBatch)));
+        command.Parameters.Add(Tstz("fromAt", from.TerminalAt));
+        command.Parameters.Add(Long("fromSequence", from.Sequence));
+        command.Parameters.Add(Tstz("toAt", to.TerminalAt));
+        command.Parameters.Add(Long("toSequence", to.Sequence));
+        command.Parameters.Add(Int("window", window));
+        var max = Math.Min(maxJobs, PruneBatch);
+        command.Parameters.Add(Int("max", max));
         var cursor = command.Parameters.Add(new OracleParameter("purged", OracleDbType.RefCursor, ParameterDirection.Output));
+        var standaloneCursor = command.Parameters.Add(new OracleParameter("standalone", OracleDbType.RefCursor, ParameterDirection.Output));
         await command.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
         var purged = 0;
         var touched = new HashSet<Guid>();
@@ -3661,10 +3757,75 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
                 }
             }
         }
+        var purgedOutsideWorkflows = new List<Guid>();
+        using var standaloneRefCursor = (OracleRefCursor)standaloneCursor.Value;
+        await using (var reader = standaloneRefCursor.GetDataReader())
+        {
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                purgedOutsideWorkflows.Add(ReadGuid(reader, 0));
+            }
+        }
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
 
-        await PruneEmptyWorkflowsAsync(connection, touched, cancellationToken).ConfigureAwait(false);
+        await PruneEmptyWorkflowsAsync(connection, touched, purgedOutsideWorkflows, cancellationToken).ConfigureAwait(false);
+        await TryMovePurgeWalkAsync(
+            connection, stateClass, walk, walk.Next(terminalBefore, movingEnd, batchFilled: purged >= max), cancellationToken)
+            .ConfigureAwait(false);
         return purged;
+    }
+
+    private async Task<PurgeWalk> ReadPurgeWalkAsync(
+        OracleConnection connection, TerminalStateClass stateClass, CancellationToken cancellationToken)
+    {
+        await using var command = Cmd(
+            "SELECT terminal_at, sequence, latest_cutoff, stalls FROM backwave.purge_walks WHERE state_class = :class",
+            connection);
+        command.Parameters.Add(Int("class", (int)stateClass));
+        await using var reader = (OracleDataReader)await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            return PurgeWalk.Initial;
+        }
+        return new PurgeWalk(new PurgeWindow(ReadTstz(reader, 0), reader.GetInt64(1)), ReadTstz(reader, 2), reader.GetInt32(3));
+    }
+
+    private async Task TryMovePurgeWalkAsync(
+        OracleConnection connection, TerminalStateClass stateClass, PurgeWalk read, PurgeWalk next,
+        CancellationToken cancellationToken)
+    {
+        if (next == read)
+        {
+            return;
+        }
+        await using var command = Cmd(
+            """
+            MERGE INTO backwave.purge_walks w
+            USING (SELECT :class AS state_class FROM dual) c ON (w.state_class = c.state_class)
+            WHEN MATCHED THEN UPDATE
+                SET w.terminal_at = :toAt, w.sequence = :toSequence, w.latest_cutoff = :toLatest, w.stalls = :toStalls
+                WHERE w.terminal_at = :fromAt AND w.sequence = :fromSequence
+                  AND w.latest_cutoff = :fromLatest AND w.stalls = :fromStalls
+            WHEN NOT MATCHED THEN INSERT (state_class, terminal_at, sequence, latest_cutoff, stalls)
+                VALUES (:class, :toAt, :toSequence, :toLatest, :toStalls)
+            """,
+            connection);
+        command.Parameters.Add(Int("class", (int)stateClass));
+        command.Parameters.Add(Tstz("fromAt", read.From.TerminalAt));
+        command.Parameters.Add(Long("fromSequence", read.From.Sequence));
+        command.Parameters.Add(Tstz("fromLatest", read.LatestCutoff));
+        command.Parameters.Add(Int("fromStalls", read.Stalls));
+        command.Parameters.Add(Tstz("toAt", next.From.TerminalAt));
+        command.Parameters.Add(Long("toSequence", next.From.Sequence));
+        command.Parameters.Add(Tstz("toLatest", next.LatestCutoff));
+        command.Parameters.Add(Int("toStalls", next.Stalls));
+        try
+        {
+            await command.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OracleException exception) when (IsDuplicate(exception))
+        {
+        }
     }
 
     // When a Workflow's last member is purged, drop its now-orphaned identity row (structural edges
@@ -3701,7 +3862,8 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
     // Reserved ones waits for the reclaim. A job outside any workflow reserves under its own id, which has no
     // workflows row, so its budgets and reservations stay while the job does.
     private async Task PruneEmptyWorkflowsAsync(
-        OracleConnection connection, IReadOnlyCollection<Guid> touched, CancellationToken cancellationToken)
+        OracleConnection connection, IReadOnlyCollection<Guid> touched, IReadOnlyCollection<Guid> purgedOutsideWorkflows,
+        CancellationToken cancellationToken)
     {
         var batch = PruneBatch;
         var from = _pruneFrom;
@@ -3714,9 +3876,16 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         var inboxKeys = await ReadKeysFromAsync(
             "SELECT run_id FROM (SELECT i.run_id FROM backwave.agent_inboxes i WHERE i.run_id >= :keyFrom ORDER BY i.run_id) WHERE ROWNUM <= :keyCount",
             from.Inboxes, windowSize + 1, connection, transaction, cancellationToken).ConfigureAwait(false);
+        var budgetKeys = await ReadKeysFromAsync(
+            BudgetOwnersWindowSql, from.Budgets, windowSize + 1, connection, transaction, cancellationToken).ConfigureAwait(false);
+        var reservationKeys = await ReadKeysFromAsync(
+            ReservationOwnersWindowSql, from.Reservations, windowSize + 1, connection, transaction, cancellationToken)
+            .ConfigureAwait(false);
         var (workflows, nextWorkflow) = PruneWindow.Take(workflowKeys, windowSize);
         var (orphanInboxes, nextInbox) = PruneWindow.Take(inboxKeys, windowSize);
-        var next = new PruneWindow(nextWorkflow, nextInbox);
+        var (budgetOwners, nextBudget) = PruneWindow.Take(budgetKeys, windowSize);
+        var (reservationOwners, nextReservation) = PruneWindow.Take(reservationKeys, windowSize);
+        var next = new PruneWindow(nextWorkflow, nextInbox, nextBudget, nextReservation);
         List<Guid> candidates = [.. touchedList.Union(workflows)];
         var candidateIds = candidates.Count == 0 ? "NULL" : ParameterList("c", candidates.Count);
         var orphanIds = orphanInboxes.Count == 0 ? "NULL" : ParameterList("o", orphanInboxes.Count);
@@ -3794,23 +3963,23 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         }
 
         var orphaned = new List<Guid>();
-        await using (var findOrphaned = Cmd(
-            """
-            SELECT workflow_id FROM (
+        foreach (var slice in purgedOutsideWorkflows.Union(budgetOwners).Union(reservationOwners).Chunk(MaxInListIds))
+        {
+            var owners = ParameterList("b", slice.Length);
+            await using var findOrphaned = Cmd(
+                $"""
                 SELECT b.workflow_id FROM backwave.agent_budgets b
-                WHERE b.workflow_id IS NOT NULL
+                WHERE b.workflow_id IN ({owners})
                   AND NOT EXISTS (SELECT 1 FROM backwave.workflows w WHERE w.workflow_id = b.workflow_id)
                   AND NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.job_id = b.workflow_id)
                 UNION
                 SELECT r.workflow_id FROM backwave.agent_budget_reservations r
-                WHERE r.reservation_state <> 0
+                WHERE r.workflow_id IN ({owners}) AND r.reservation_state <> 0
                   AND NOT EXISTS (SELECT 1 FROM backwave.workflows w WHERE w.workflow_id = r.workflow_id)
-                  AND NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.job_id = r.workflow_id))
-            WHERE ROWNUM <= :max
-            """,
-            connection, transaction))
-        {
-            findOrphaned.Parameters.Add(Int("max", options.Bounds.MaxPurgeBatch));
+                  AND NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.job_id = r.workflow_id)
+                """,
+                connection, transaction);
+            AddIdList(findOrphaned, "b", slice);
             await using var reader = (OracleDataReader)await findOrphaned.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
@@ -3882,9 +4051,9 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
     // to at most two batches, so half of one list's bound keeps each list under it.
     private int PruneBatch => Math.Min(options.Bounds.MaxPurgeBatch, MaxInListIds / 2);
 
-    private sealed record PruneWindow(Guid Workflows, Guid Inboxes)
+    private sealed record PruneWindow(Guid Workflows, Guid Inboxes, Guid Budgets, Guid Reservations)
     {
-        public static readonly PruneWindow Start = new(Guid.Empty, Guid.Empty);
+        public static readonly PruneWindow Start = new(Guid.Empty, Guid.Empty, Guid.Empty, Guid.Empty);
 
         // What the touched workflows leave of the batch, and at least a tenth of it.
         public static int Size(int batch, int touched) => Math.Max(batch - touched, Math.Max(1, batch / 10));
@@ -3894,6 +4063,13 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         public static (List<Guid> Window, Guid Next) Take(List<Guid> keys, int size) =>
             keys.Count > size ? (keys[..size], keys[size]) : (keys, Guid.Empty);
     }
+
+    // Without INDEX_ASC the optimizer may hash the whole index for the DISTINCT and sort it, so ROWNUM stops no scan.
+    internal const string BudgetOwnersWindowSql =
+        "SELECT workflow_id FROM (SELECT /*+ INDEX_ASC(b ix_bw_agent_budgets_workflow) */ DISTINCT b.workflow_id FROM backwave.agent_budgets b WHERE b.workflow_id >= :keyFrom ORDER BY b.workflow_id) WHERE ROWNUM <= :keyCount";
+
+    internal const string ReservationOwnersWindowSql =
+        "SELECT workflow_id FROM (SELECT /*+ INDEX_ASC(r ix_bw_agent_budget_reservations_workflow) */ DISTINCT r.workflow_id FROM backwave.agent_budget_reservations r WHERE r.workflow_id >= :keyFrom ORDER BY r.workflow_id) WHERE ROWNUM <= :keyCount";
 
     private async Task<List<Guid>> ReadKeysFromAsync(
         string sql, Guid keyFrom, int keyCount, OracleConnection connection, OracleTransaction transaction,
