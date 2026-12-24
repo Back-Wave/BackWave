@@ -22,6 +22,7 @@ concurrency:
 
 env:
   ADB_IMAGE: container-registry.oracle.com/database/adb-free:26.11.3.1
+  # Throwaway credentials for a database that lives only inside this job, published on 127.0.0.1.
   ADB_ADMIN_PASSWORD: Backwave_19c_ci1
   STORE_PASSWORD: Bw_Store_19c_1
   SCHEMA_PASSWORD: Bw_Schema_19c_1
