@@ -147,7 +147,7 @@ internal static partial class LiveScriptHarness
           const [details, pre, link] = p.region.children;
           results.kept = p.region.swaps === 1 && details.open && pre.scrollTop === 120 && p.doc.activeElement === link;
 
-          const requeue = job => ({ tag: 'button', class: 'bw-btn bw-btn--ghost', action: `/backwave/jobs/${job}/requeue`, text: 'Requeue', job });
+          const requeue = job => ({ tag: 'button', class: 'bw-btn bw-btn--sm', action: `/backwave/jobs/${job}/requeue`, text: 'Requeue', job });
           p = page([requeue('J2'), requeue('J1')]);
           p.doc.activeElement = p.region.children[1];
           p.push([requeue('J3'), requeue('J2'), requeue('J1')]);
@@ -155,7 +155,7 @@ internal static partial class LiveScriptHarness
 
           const toggle = (queue, paused) => paused
             ? { tag: 'button', class: 'bw-btn bw-btn--primary', action: `/backwave/queues/${queue}/resume`, text: 'Resume', queue }
-            : { tag: 'button', class: 'bw-btn bw-btn--ghost', action: `/backwave/queues/${queue}/pause`, text: 'Pause', queue };
+            : { tag: 'button', class: 'bw-btn bw-btn--sm', action: `/backwave/queues/${queue}/pause`, text: 'Pause', queue };
           p = page([toggle('a', false), toggle('b', false)]);
           p.doc.activeElement = p.region.children[0];
           p.push([toggle('a', true), toggle('b', false)]);
