@@ -65,8 +65,24 @@ public static class BackWaveProDashboardServiceCollectionExtensions
     /// <see cref="AgentControlGates.AuthorizeViewRunState"/> gate allows the read.
     /// </para>
     /// <para>
-    /// A control action (cancel, quarantine, disable, drain, lift, release, rerun, or a budget change) works only when
-    /// each of these allows it: <see cref="BackWaveAgentsDashboardOptions.AuthorizeViewAgents"/>, with the run inside
+    /// The Agent runs list at <c>{dashboard path}/agents/runs</c> and its sidebar entry show when
+    /// <see cref="BackWaveAgentsDashboardOptions.AuthorizeViewAgents"/> returns an access; otherwise the list answers
+    /// Not Found and the sidebar has no entry. The dashboard asks it on every full dashboard page to decide the entry.
+    /// The list shows runs, their counts, and their budget meters only when the
+    /// <see cref="AgentControlGates.AuthorizeViewRuns"/> gate allows the list of runs; otherwise it names the gate and
+    /// shows no run and no Active controls card. A caller whose access has a filter sees only the runs inside it. When the
+    /// list shows, the Active controls card shows the active controls if the <see cref="AgentControlGates.AuthorizeView"/>
+    /// gate allows their list, and a caller whose access has a filter sees there only the controls on the scope
+    /// attribute of a filter that names exactly one. A lift or a release from the card needs <see cref="BackWaveAgentsDashboardOptions.AuthorizeViewAgents"/>, the
+    /// <see cref="AgentControlGates.AuthorizeView"/> gate, the permission
+    /// <see cref="BackWaveAgentsDashboardOptions.AuthorizeAgentAction"/> for the action, and the Agents gate of the
+    /// action; a caller whose access has a filter can end only a control on the scope attribute of a filter that names
+    /// exactly one. The action reads no run, so the <see cref="AgentControlGates.AuthorizeViewRuns"/> gate does not
+    /// decide it.
+    /// </para>
+    /// <para>
+    /// On the run page, a control action (cancel, quarantine, disable, drain, lift, release, rerun, or a budget change)
+    /// works only when each of these allows it: <see cref="BackWaveAgentsDashboardOptions.AuthorizeViewAgents"/>, with the run inside
     /// its filter; the <see cref="AgentControlGates.AuthorizeViewRuns"/> gate; for a lift or a release, the
     /// <see cref="AgentControlGates.AuthorizeView"/> gate, because the page reads the controls that match the run again
     /// before it ends one; the permission <see cref="BackWaveAgentsDashboardOptions.AuthorizeAgentAction"/> for the

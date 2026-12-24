@@ -37,6 +37,8 @@ public partial class DashboardLayout
     // installed (IEnumerable<T> resolves to none), so the shell renders byte-identically then.
     [Inject] private IEnumerable<IDashboardExtension> Extensions { get; set; } = [];
 
+    [CascadingParameter] private DashboardHiddenNav? HiddenNav { get; set; }
+
     // The built-in entries followed by the contributed ones, each contributed entry inserted right
     // after the built-in whose Key matches its After anchor (appended when null/unmatched). Skips a
     // null an extension might return so one misbehaving extension can't break the sidebar.
@@ -45,6 +47,10 @@ public partial class DashboardLayout
         var merged = NavItems.Select(i => new NavLink(i.Key, i.Label, i.Href, Icon(i.Key))).ToList();
         foreach (var entry in Extensions.SelectMany(e => e.NavEntries() ?? []))
         {
+            if (HiddenNav?.Keys.Contains(entry.Key) == true)
+            {
+                continue;
+            }
             var link = new NavLink(entry.Key, entry.Label, entry.Href,
                 entry.Icon is { } svg ? (MarkupString)svg : default);
             var anchor = entry.After is { } after ? merged.FindIndex(n => n.Key == after) : -1;

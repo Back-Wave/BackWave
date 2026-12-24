@@ -9,6 +9,7 @@ using BackWave.Storage;
 using BackWave.Storage.InMemory;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -673,6 +674,8 @@ internal sealed record PageHostOptions
 
     public AgentViewAccess View { get; init; } = AgentViewAccess.Everything;
 
+    public Func<HttpContext, AgentViewAccess?>? ViewFor { get; init; }
+
     public Func<AgentAction, bool> Action { get; init; } = _ => true;
 
     public bool Approve { get; init; } = true;
@@ -796,7 +799,7 @@ internal sealed partial class PageHost : IAsyncDisposable
         {
             builder.Services.AddBackWaveProDashboard(agents =>
             {
-                agents.AuthorizeViewAgents = _ => ValueTask.FromResult<AgentViewAccess?>(options.View);
+                agents.AuthorizeViewAgents = http => ValueTask.FromResult(options.ViewFor is { } viewFor ? viewFor(http) : options.View);
                 agents.AuthorizeAgentAction = (_, action) => ValueTask.FromResult(options.Action(action));
                 agents.AuthorizeApprove = (_, _) => ValueTask.FromResult(options.Approve);
                 agents.AuthorizeViewAgentGovernance = _ => ValueTask.FromResult(options.Audit);

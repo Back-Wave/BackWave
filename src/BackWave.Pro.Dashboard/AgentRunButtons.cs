@@ -12,21 +12,19 @@ internal sealed class AgentRunButtons
     private readonly HttpContext _http;
     private readonly BackWaveAgentsDashboardOptions _agents;
     private readonly AgentOperator _operator;
-    private readonly AgentRun _run;
     private readonly string _actor;
-    private readonly string _runPath;
+    private readonly string _actionPath;
     private readonly Dictionary<AgentAction, bool> _dashboard = [];
     private readonly List<ActionButton> _built = [];
     private bool? _approves;
 
-    public AgentRunButtons(HttpContext http, BackWaveAgentsDashboardOptions agents, AgentOperator @operator, AgentRun run, string actor, string basePath)
+    public AgentRunButtons(HttpContext http, BackWaveAgentsDashboardOptions agents, AgentOperator @operator, string actor, string actionPath)
     {
         _http = http;
         _agents = agents;
         _operator = @operator;
-        _run = run;
         _actor = actor;
-        _runPath = AgentRunQuery.RunPath(basePath, run.RunId);
+        _actionPath = actionPath;
     }
 
     public bool AnyLive => _built.Any(b => b.Locked is null);
@@ -40,7 +38,8 @@ internal sealed class AgentRunButtons
         return allows;
     }
 
-    public async ValueTask<ActionButton> ApplyAsync(string prefix, ControlVerb verb, string label, IReadOnlyList<ScopeOffer> scopes, CancellationToken cancellationToken)
+    public async ValueTask<ActionButton> ApplyAsync(
+        string prefix, ControlVerb verb, string label, IReadOnlyList<ScopeOffer> scopes, Guid runId, CancellationToken cancellationToken)
     {
         var scope = scopes[0].Scope;
         var id = TargetDialogId(prefix, scope.Value ?? scope.Key);
@@ -50,14 +49,14 @@ internal sealed class AgentRunButtons
             ControlId = controlId,
             Verb = verb,
             Scope = scope,
-            RunId = scope.Kind == ControlScopeKind.Level && scope.Key == "execution" ? _run.RunId : null,
+            RunId = scope.Kind == ControlScopeKind.Level && scope.Key == "execution" ? runId : null,
             Actor = _actor,
             Reason = "",
         };
         var action = ActionOf(verb);
         var locked = await LockAsync(action, new AgentOperatorRequest.Apply(request), cancellationToken).ConfigureAwait(false);
         var tone = verb == ControlVerb.Cancel ? "danger" : "";
-        return Built(new ActionButton(id, label, tone, locked, new ActionDialog(verb.ToString(), $"{_runPath}/{Route(verb)}", verb.ToString(), Blurb(verb))
+        return Built(new ActionButton(id, label, tone, locked, new ActionDialog(verb.ToString(), $"{_actionPath}/{Route(verb)}", verb.ToString(), Blurb(verb))
         {
             Scopes = scopes,
             Hidden = [KeyValuePair.Create("controlId", controlId.ToString("D"))],
@@ -68,24 +67,32 @@ internal sealed class AgentRunButtons
         }));
     }
 
-    public async ValueTask<ActionButton?> EndControlAsync(
-        string prefix, AgentControlMatch match, string? label, string tone, CancellationToken cancellationToken)
+    public ValueTask<ActionButton?> EndControlAsync(
+        string prefix, Guid controlId, ControlVerb controlVerb, AgentControlScope scope, string? label, string tone, CancellationToken cancellationToken)
+        => EndAsync(prefix, controlId, controlVerb, scope, listed: null, label, tone, cancellationToken);
+
+    public ValueTask<ActionButton?> EndListedControlAsync(string prefix, AgentControl listed, CancellationToken cancellationToken)
+        => EndAsync(prefix, listed.ControlId, listed.Verb, listed.Scope, listed, null, "", cancellationToken);
+
+    private async ValueTask<ActionButton?> EndAsync(
+        string prefix, Guid controlId, ControlVerb controlVerb, AgentControlScope scope, AgentControl? listed, string? label, string tone,
+        CancellationToken cancellationToken)
     {
-        if (match.Verb == ControlVerb.Revoke)
+        if (controlVerb == ControlVerb.Revoke)
         {
             return null;
         }
-        var release = match.Verb == ControlVerb.Quarantine;
+        var release = controlVerb == ControlVerb.Quarantine;
         var (action, request, verb) = release
-            ? (AgentAction.Release, (AgentOperatorRequest)new AgentOperatorRequest.Release(match.ControlId, null, _actor), "Release")
-            : (AgentAction.Lift, new AgentOperatorRequest.Lift(match.ControlId, null, _actor), "Lift");
-        var locked = await LockAsync(action, request, cancellationToken).ConfigureAwait(false);
+            ? (AgentAction.Release, (AgentOperatorRequest)new AgentOperatorRequest.Release(controlId, listed, _actor), "Release")
+            : (AgentAction.Lift, new AgentOperatorRequest.Lift(controlId, listed, _actor), "Lift");
+        var locked = await LockAsync(action, request, cancellationToken, asGiven: listed is not null).ConfigureAwait(false);
         var blurb = release
-            ? $"A release ends quarantine {Short(match.ControlId)} on {AgentRunWords.Scope(match.Scope)}. Every run it froze goes on, and takes the signals that wait in its inbox in order."
-            : $"A lift ends {match.Verb.ToString().ToLowerInvariant()} {Short(match.ControlId)} on {AgentRunWords.Scope(match.Scope)}. Every run it paused goes on.";
-        var title = release ? "Release quarantine" : $"Lift {match.Verb.ToString().ToLowerInvariant()}";
-        return Built(new ActionButton(TargetDialogId(prefix, match.ControlId.ToString("D")), label ?? verb, tone, locked,
-            new ActionDialog(title, $"{_runPath}/controls/{match.ControlId:D}/{verb.ToLowerInvariant()}", title, blurb)));
+            ? $"A release ends quarantine {Short(controlId)} on {AgentRunWords.Scope(scope)}. Every run it froze goes on, and takes the signals that wait in its inbox in order."
+            : $"A lift ends {controlVerb.ToString().ToLowerInvariant()} {Short(controlId)} on {AgentRunWords.Scope(scope)}. Every run it paused goes on.";
+        var title = release ? "Release quarantine" : $"Lift {controlVerb.ToString().ToLowerInvariant()}";
+        return Built(new ActionButton(TargetDialogId(prefix, controlId.ToString("D")), label ?? verb, tone, locked,
+            new ActionDialog(title, $"{_actionPath}/controls/{controlId:D}/{verb.ToLowerInvariant()}", title, blurb)));
     }
 
     public async ValueTask<ActionButton> RerunAsync(string prefix, AgentSlotView slot, string label, string tone, string? refused, CancellationToken cancellationToken)
@@ -94,7 +101,7 @@ internal sealed class AgentRunButtons
             .ConfigureAwait(false);
         locked = refused is null ? locked : locked is null ? refused : $"{refused} {locked}";
         return Built(new ActionButton(TargetDialogId(prefix, slot.ExecutionId.ToString("D")), label, tone, locked, new ActionDialog(
-            $"Rerun {slot.Node}", $"{_runPath}/executions/{slot.ExecutionId:D}/rerun", "Rerun",
+            $"Rerun {slot.Node}", $"{_actionPath}/executions/{slot.ExecutionId:D}/rerun", "Rerun",
             $"A rerun runs {slot.Node} again from the same checkpoint as execution {Short(slot.ExecutionId)}, as a new execution with a fresh attempt budget.")
         {
             AsksReason = true,
@@ -108,13 +115,13 @@ internal sealed class AgentRunButtons
         KeyValuePair<string, string>[] hidden = [KeyValuePair.Create("actionHash", approval.ActionHash)];
         var id = TargetDialogId(prefix, approval.ActionHash);
         var approve = new ActionButton($"{id}-approve", "Approve…", "accent", locked, new ActionDialog(
-            $"Approve {approval.Effect}", $"{_runPath}/approve", "Approve", "The app's approver check still decides whether it accepts you.")
+            $"Approve {approval.Effect}", $"{_actionPath}/approve", "Approve", "The app's approver check still decides whether it accepts you.")
         {
             Hidden = hidden,
             Answer = new("approve", approval.ActionHash, _actor),
         });
         var reject = new ActionButton($"{id}-reject", "Reject…", "danger", locked, new ActionDialog(
-            $"Reject {approval.Effect}", $"{_runPath}/reject", "Reject", "The run goes on without the effect.")
+            $"Reject {approval.Effect}", $"{_actionPath}/reject", "Reject", "The run goes on without the effect.")
         {
             Hidden = hidden,
             Answer = new("reject", approval.ActionHash, _actor),
@@ -147,7 +154,7 @@ internal sealed class AgentRunButtons
         var locked = await LockAsync(AgentAction.SetBudget, new AgentOperatorRequest.SetBudget(request), cancellationToken).ConfigureAwait(false);
         var id = TargetDialogId(prefix, first.Token);
         return Built(new ActionButton(id, "Raise budget…", "primary", locked, new ActionDialog(
-            "Raise budget", $"{_runPath}/budget", "Set limit",
+            "Raise budget", $"{_actionPath}/budget", "Set limit",
             "A new limit lets the runs a budget held spend again, and they try the effect again. The budget keeps its mode.")
         {
             Budgets = offers,
@@ -172,10 +179,12 @@ internal sealed class AgentRunButtons
         return formId;
     }
 
-    private async ValueTask<string?> LockAsync(AgentAction action, AgentOperatorRequest request, CancellationToken cancellationToken)
+    private async ValueTask<string?> LockAsync(AgentAction action, AgentOperatorRequest request, CancellationToken cancellationToken, bool asGiven = false)
     {
         var dashboard = await DashboardAllowsAsync(action).ConfigureAwait(false);
-        var (gate, set, allows) = await _operator.AskAsync(request, cancellationToken).ConfigureAwait(false);
+        var (gate, set, allows) = asGiven
+            ? await _operator.AskAsGivenAsync(request, cancellationToken).ConfigureAwait(false)
+            : await _operator.AskAsync(request, cancellationToken).ConfigureAwait(false);
         return ActionLocks.Of(action.ToString(), dashboard, gate, set, allows);
     }
 

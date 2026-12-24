@@ -12,7 +12,7 @@ internal static class SampleAgents
     /// <summary>The queue the agents run on, which the sample's "agents" Worker Group serves.</summary>
     public const string Queue = "agents";
 
-    public static IServiceCollection AddSampleAgents(this IServiceCollection services)
+    public static IServiceCollection AddSampleAgents(this IServiceCollection services, bool viewRuns = true)
     {
         services.AddSingleton<IResearcher, ScriptedResearcher>();
         services.AddSingleton<FakePaymentGateway>();
@@ -20,6 +20,10 @@ internal static class SampleAgents
         {
             agents.Queue = Queue;
             OpenEveryGate(agents.Controls);
+            if (!viewRuns)
+            {
+                agents.Controls.AuthorizeViewRuns = null;
+            }
             agents
                 .Add<ResearchAgent>(o => o
                     .Json(SampleAgentsJson.Default)
@@ -57,9 +61,28 @@ internal static class SampleAgents
             (_, _) => ValueTask.FromResult<GovernanceAccess?>(GovernanceAccess.Everything with { ViewSensitiveData = true });
     }
 
+    public const string UnauthenticatedDemoTenantCookie = "sample-tenant";
+
+    private static AgentViewAccess? ViewOf(string? tenant)
+    {
+        if (string.IsNullOrEmpty(tenant))
+        {
+            return AgentViewAccess.Everything;
+        }
+        try
+        {
+            return AgentViewAccess.Only(ScopeAttributes.Empty.With("tenant", tenant));
+        }
+        catch (ArgumentException)
+        {
+            return null;
+        }
+    }
+
     public static void OpenEveryDashboardPermission(BackWaveAgentsDashboardOptions agents)
     {
-        agents.AuthorizeViewAgents = _ => ValueTask.FromResult<AgentViewAccess?>(AgentViewAccess.Everything);
+        // Demo only: any caller can set this cookie. A real host takes the tenant from its authenticated user.
+        agents.AuthorizeViewAgents = http => ValueTask.FromResult(ViewOf(http.Request.Cookies[UnauthenticatedDemoTenantCookie]));
         agents.AuthorizeViewAgentGovernance =
             _ => ValueTask.FromResult<GovernanceAccess?>(GovernanceAccess.Everything with { ViewSensitiveData = true });
         agents.AuthorizeAgentAction = (_, _) => ValueTask.FromResult(true);

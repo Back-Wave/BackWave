@@ -661,7 +661,7 @@ textarea.bw-input { height: auto; padding: var(--space-2) var(--space-3); resize
   height: 8px;
   background: var(--stroke-underline-wave) bottom left / 100% 8px no-repeat;
 }
-.bw-tab__count { font: var(--weight-medium) var(--text-2xs)/1 var(--font-mono); color: var(--text-muted); margin-left: 6px; }
+.bw-tab__count { font: var(--weight-medium) var(--text-2xs)/1 var(--font-mono); color: var(--text-secondary); margin-left: 6px; }
 
 /* ---------- SideNav ---------- */
 .bw-sidenav { display: flex; flex-direction: column; gap: 2px; }

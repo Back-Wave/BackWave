@@ -39,11 +39,27 @@ internal static class DashboardRenderer
         var services = context.RequestServices;
         var loggerFactory = services.GetRequiredService<ILoggerFactory>();
 
+        var hidden = document ? await HiddenNavAsync(context).ConfigureAwait(false) : DashboardHiddenNav.None;
+        RenderFragment page = builder =>
+        {
+            builder.OpenComponent(0, componentType);
+            foreach (var (name, value) in parameters)
+            {
+                builder.AddComponentParameter(1, name, value);
+            }
+            builder.CloseComponent();
+        };
+
         await using var renderer = new HtmlRenderer(services, loggerFactory);
         var markup = await renderer.Dispatcher.InvokeAsync(async () =>
         {
             var output = await renderer
-                .RenderComponentAsync(componentType, ParameterView.FromDictionary(new Dictionary<string, object?>(parameters)))
+                .RenderComponentAsync<CascadingValue<DashboardHiddenNav>>(ParameterView.FromDictionary(new Dictionary<string, object?>
+                {
+                    [nameof(CascadingValue<DashboardHiddenNav>.Value)] = hidden,
+                    [nameof(CascadingValue<DashboardHiddenNav>.IsFixed)] = true,
+                    [nameof(CascadingValue<DashboardHiddenNav>.ChildContent)] = page,
+                }))
                 .ConfigureAwait(false);
             return output.ToHtmlString();
         }).ConfigureAwait(false);
@@ -52,4 +68,36 @@ internal static class DashboardRenderer
         // component, so it is prepended here for full-document renders.
         return document ? "<!DOCTYPE html>\n" + markup : markup;
     }
+
+    private static async Task<DashboardHiddenNav> HiddenNavAsync(HttpContext context)
+    {
+        HashSet<string>? hidden = null;
+        foreach (var entry in context.RequestServices.GetServices<IDashboardExtension>().SelectMany(e => e.NavEntries() ?? []))
+        {
+            if (entry.Visible is { } visible && !await ShowsAsync(context, entry.Key, visible).ConfigureAwait(false))
+            {
+                (hidden ??= new HashSet<string>(StringComparer.Ordinal)).Add(entry.Key);
+            }
+        }
+        return hidden is null ? DashboardHiddenNav.None : new DashboardHiddenNav(hidden);
+    }
+
+    private static async ValueTask<bool> ShowsAsync(HttpContext context, string key, Func<HttpContext, ValueTask<bool>> visible)
+    {
+        try
+        {
+            return await visible(context).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            context.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger(typeof(DashboardRenderer))
+                .LogWarning(exception, "The Visible check of dashboard nav entry {NavKey} threw, so the entry is hidden.", key);
+            return false;
+        }
+    }
+}
+
+internal sealed record DashboardHiddenNav(IReadOnlySet<string> Keys)
+{
+    public static DashboardHiddenNav None { get; } = new(new HashSet<string>());
 }

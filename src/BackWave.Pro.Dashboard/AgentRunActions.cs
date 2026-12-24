@@ -70,25 +70,57 @@ internal static class AgentRunActions
         return to(await AttemptAsync(async () =>
         {
             var decision = await target.Operator.ExplainAsync(target.Run.RunId, ct).ConfigureAwait(false);
-            if (decision?.Matches.FirstOrDefault(m => m.ControlId == controlId) is not { } match
-                || release != (match.Verb == ControlVerb.Quarantine))
-            {
-                return AgentRunNotice.ControlNotMatching;
-            }
-            if (!target.Reach.Covers(match.Scope))
-            {
-                return AgentRunNotice.ControlOutsideView;
-            }
-            var ended = release
-                ? await target.Operator.ReleaseQuarantineAsync(controlId, context.Actor, ct).ConfigureAwait(false)
-                : await target.Operator.LiftControlAsync(controlId, context.Actor, ct).ConfigureAwait(false);
-            return ended switch
-            {
-                ControlLiftResult.Lifted => release ? AgentRunNotice.Released : AgentRunNotice.Lifted,
-                ControlLiftResult.AlreadyLifted => AgentRunNotice.AlreadyLifted,
-                _ => AgentRunNotice.ControlGone,
-            };
+            return decision?.Matches.FirstOrDefault(m => m.ControlId == controlId) is { } match
+                ? await EndAsync(target.Operator, controlId, match.Verb, release, target.Reach.Covers(match.Scope), AgentRunNotice.ControlNotMatching, context.Actor, ct)
+                    .ConfigureAwait(false)
+                : AgentRunNotice.ControlNotMatching;
         }).ConfigureAwait(false));
+    }
+
+    public static async Task<string> EndListedControlAsync(DashboardActionContext context, bool release)
+    {
+        var services = context.Http.RequestServices;
+        var form = await context.Http.Request.ReadFormAsync(context.Http.RequestAborted).ConfigureAwait(false);
+        var back = AgentRunsQuery.Parse(key => Text(form, key));
+        if (await services.GetRequiredService<BackWaveAgentsDashboardOptions>().AuthorizeViewAgents(context.Http).ConfigureAwait(false) is not { } access
+            || services.GetService<AgentOperator>() is not { } @operator)
+        {
+            return back.Href(context.BasePath);
+        }
+        var ct = context.Http.RequestAborted;
+        return back.Href(context.BasePath, AgentRunNotices.Code(await AttemptAsync(async () =>
+        {
+            if (!Guid.TryParse(context.RouteValues["control"], out var controlId)
+                || (await @operator.ListControlsAsync(ct).ConfigureAwait(false)).FirstOrDefault(c => c.ControlId == controlId) is not { } control)
+            {
+                return AgentRunNotice.ControlGone;
+            }
+            return await EndAsync(@operator, controlId, control.Verb, release, AgentViewReach.Of(access).Covers(control.Scope), AgentRunNotice.FormStale, context.Actor, ct)
+                .ConfigureAwait(false);
+        }).ConfigureAwait(false)));
+    }
+
+    private static async Task<AgentRunNotice> EndAsync(
+        AgentOperator @operator, Guid controlId, ControlVerb verb, bool release, bool inView, AgentRunNotice wrongVerb,
+        string actor, CancellationToken ct)
+    {
+        if (release != (verb == ControlVerb.Quarantine))
+        {
+            return wrongVerb;
+        }
+        if (!inView)
+        {
+            return AgentRunNotice.ControlOutsideView;
+        }
+        var ended = release
+            ? await @operator.ReleaseQuarantineAsync(controlId, actor, ct).ConfigureAwait(false)
+            : await @operator.LiftControlAsync(controlId, actor, ct).ConfigureAwait(false);
+        return ended switch
+        {
+            ControlLiftResult.Lifted => release ? AgentRunNotice.Released : AgentRunNotice.Lifted,
+            ControlLiftResult.AlreadyLifted => AgentRunNotice.AlreadyLifted,
+            _ => AgentRunNotice.ControlGone,
+        };
     }
 
     public static async Task<string> RerunAsync(DashboardActionContext context)

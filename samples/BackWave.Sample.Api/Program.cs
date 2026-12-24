@@ -135,7 +135,7 @@ builder.Services.AddBackWavePro(builder.Configuration["BackWave:ProLicense"]);
 // BackWave Agents (Pro): a research agent with a scripted search, a brief agent that fans out one branch
 // per source, a non-AI order follow-up whose refund waits for an approval, and a support-intake agent written
 // as a graph, and a shipment-watch agent that delays between carrier checks and rolls over on a long watch.
-builder.Services.AddSampleAgents();
+builder.Services.AddSampleAgents(builder.Configuration.GetValue("BackWave:SampleViewRuns", true));
 
 // BackWave Pro dashboard surfaces: adds the Workflows and Agents pages (and the unlicensed-Pro banner) to the
 // dashboard mounted below. The base dashboard alone shows neither. The sample opens every Agents dashboard
@@ -296,6 +296,10 @@ demo.MapPost("/seed", async (
     Results.Ok(await DemoSeed.RunAsync(
         client, store, op, actor, completed, inFlight, scheduled, failures, quarantine, workflows, limited)))
     .WithSummary("Seed a realistic, busy dashboard for marketing screenshots — enqueues a large, varied workload across every panel. Tune the counts via query params; re-run to top up the in-flight pool.");
+
+demo.MapPost("/agents", async (BackWave.Pro.Agents.IAgentClient client, BackWave.Pro.Agents.AgentOperator op, CancellationToken ct, int runs = 120) =>
+    Results.Ok(await AgentDemoSeed.RunAsync(client, op, actor, runs, ct)))
+    .WithSummary("Seed about 120 agent runs in every state the Agent runs list shows. It quarantines tenant=globex and disables tenant=initech, so call it on a fresh store.");
 
 // ── Enqueue scenarios ────────────────────────────────────────────────────────
 var jobs = app.MapGroup("/jobs").WithTags("Enqueue");
