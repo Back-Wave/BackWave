@@ -98,6 +98,7 @@ public sealed class OracleRunSummaryTests(ITestOutputHelper output)
             Assert.True(
                 read <= 4 * AllChildren,
                 $"The {shape} of a parent's {AllChildren} children read {read} rows of agent_runs and agent_run_attributes.");
+            Assert.DoesNotContain(plan, step => step.Text.TrimStart().StartsWith("TABLE ACCESS FULL", StringComparison.Ordinal));
         }
     }
 
