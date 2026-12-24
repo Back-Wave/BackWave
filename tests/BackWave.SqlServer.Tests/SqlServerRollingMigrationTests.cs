@@ -142,11 +142,32 @@ public sealed class SqlServerRollingMigrationTests
                     waiting.Table, waiting.Mode,
                     [.. locks.Where(l => l.Session == waiting.Session && l.Granted).Select(l => (l.Table, l.Mode))]);
             }
-            Assert.True(DateTime.UtcNow < deadline, "the migration neither waited nor finished");
+            if (DateTime.UtcNow >= deadline)
+            {
+                Assert.Fail($"the migration neither waited on a table nor finished. Waits: {await WaitsAsync(connection)}");
+            }
             await Task.Delay(10);
         }
         await migration;
         return null;
+    }
+
+    private static async Task<string> WaitsAsync(SqlConnection connection)
+    {
+        await using var command = new SqlCommand(
+            """
+            SELECT CONCAT(t.session_id, ' ', t.wait_type, ' ', t.wait_duration_ms, 'ms on ', t.resource_description,
+                          ' blocked by ', t.blocking_session_id)
+            FROM sys.dm_os_waiting_tasks t JOIN sys.dm_exec_sessions s ON s.session_id = t.session_id
+            WHERE s.is_user_process = 1
+            """, connection);
+        var waits = new List<string>();
+        await using var reader = await command.ExecuteReaderAsync();
+        while (await reader.ReadAsync())
+        {
+            waits.Add(reader.GetString(0));
+        }
+        return string.Join("; ", waits);
     }
 
     private static async Task ExecuteAsync(string sql)
