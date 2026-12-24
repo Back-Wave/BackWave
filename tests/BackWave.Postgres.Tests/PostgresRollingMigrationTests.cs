@@ -15,8 +15,11 @@ public sealed class PostgresRollingMigrationTests
     // The lock modes that a node's write, a RowExclusiveLock, waits for.
     private static readonly string[] WriteBlockingModes = ["ShareLock", "ShareRowExclusiveLock", "ExclusiveLock", "AccessExclusiveLock"];
 
-    // 5 is the schema of 1.9.0 and 1.10, the oldest release a rolling deploy to this one starts from.
-    public static TheoryData<int> EarlierVersions => [.. Enumerable.Range(5, PostgresMigrator.ExpectedSchemaVersion - 5)];
+    // The oldest release a rolling deploy to this one starts from.
+    private const int SchemaOf1_9 = 5;
+
+    public static TheoryData<int> EarlierVersions =>
+        [.. Enumerable.Range(SchemaOf1_9, PostgresMigrator.ExpectedSchemaVersion - SchemaOf1_9)];
 
     [Theory]
     [MemberData(nameof(EarlierVersions))]
@@ -37,11 +40,9 @@ public sealed class PostgresRollingMigrationTests
         Assert.Equal(PostgresMigrator.ExpectedSchemaVersion, await VersionAsync(dataSource));
     }
 
-    // Each wait of the migration is a chance to deadlock with a node that holds the lock the migration waits for.
-    // A node's transaction can wait for any lock the migration holds that conflicts with a write, so while the
-    // migration waits, it must hold none on a relation that a node of the earlier version uses. Every relation is
-    // held by a node transaction that writes it, and then by one that only reads it, and each is let go only after
-    // the migration has waited on it, so the test sees every wait the migration makes.
+    // A deadlock needs the migration to wait while it holds a lock that a node's write waits for. Each table is
+    // held by a writer and then by a reader, each let go only once the migration waits on it, so the test sees
+    // every wait the migration makes on a table, including a wait to upgrade a lock it already holds.
     [Theory]
     [MemberData(nameof(EarlierVersions))]
     public async Task WhileTheMigrationWaitsForALock_ItHoldsNoLockThatANodeWriteWaitsFor(int from)
@@ -70,9 +71,16 @@ public sealed class PostgresRollingMigrationTests
             {
                 violations.AddRange(wait.Held.Where(h => existing.Contains(h.Relation) && WriteBlockingModes.Contains(h.Mode))
                     .Select(h => $"waits for {wait.Mode} on {wait.Relation} while it holds {h.Mode} on {h.Relation}"));
-                var (connection, transaction) = holders[wait.Relation].Pop();
-                await transaction.CommitAsync();
-                await connection.DisposeAsync();
+                // A wait that outlives its holders is the one this loop just let go, not yet granted.
+                if (holders[wait.Relation].TryPop(out var holder))
+                {
+                    await holder.Transaction.CommitAsync();
+                    await holder.Connection.DisposeAsync();
+                }
+                else
+                {
+                    await Task.Delay(10);
+                }
             }
             await migration.WaitAsync(TimeSpan.FromSeconds(30));
         }
@@ -88,8 +96,6 @@ public sealed class PostgresRollingMigrationTests
         Assert.Equal(PostgresMigrator.ExpectedSchemaVersion, await VersionAsync(dataSource));
     }
 
-    // A fresh schema stamped at the given version, made by the embedded scripts up to it, as the release that
-    // shipped that version left it.
     private static async Task<NpgsqlDataSource> SchemaAtAsync(int version)
     {
         var dataSource = NpgsqlDataSource.Create(PostgresTestDatabase.ConnectionString);
