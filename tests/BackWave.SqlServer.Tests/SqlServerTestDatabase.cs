@@ -47,6 +47,9 @@ public static class SqlServerTestDatabase
                 _migrated = true;
             }
 
+            // A pooled connection keeps the isolation level of the last transaction on it, so a test's SERIALIZABLE
+            // transaction would reach the store calls of a later test.
+            SqlConnection.ClearAllPools();
             await using var connection = new SqlConnection(ConnectionString);
             await connection.OpenAsync();
             await using var wipe = new SqlCommand(Wipe("backwave"), connection);
