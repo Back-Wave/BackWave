@@ -137,7 +137,7 @@ internal static class AgentRunsLoader
         var rows = await ((IBudgetStore)services.GetRequiredService<IJobStore>()).GetBudgetsAsync(keys.Keys, ct).ConfigureAwait(false);
         foreach (var byRun in rows.Where(r => keys.ContainsKey(r.BudgetKey)).GroupBy(r => keys[r.BudgetKey].RunId))
         {
-            var held = runs.First(run => run.RunId == byRun.Key).Wait?.Reason == AgentWaitReason.BudgetExhausted
+            var held = runs.First(run => run.RunId == byRun.Key).Wait?.Reason == AgentWaitReason.BudgetExhausted && byRun.Any(CanHold)
                 ? await BudgetHoldAsync(monitor, byRun.Key, ct).ConfigureAwait(false)
                 : null;
             spends[byRun.Key] = AgentRunsRows.Spend(byRun.Key, held, byRun.Select(row => new AgentBudgetView
@@ -152,6 +152,8 @@ internal static class AgentRunsLoader
         }
         return spends;
     }
+
+    private static bool CanHold(BudgetRow row) => row.Mode == BudgetMode.Hard || row.Consumed >= row.Limit;
 
     private static async Task<BudgetHold?> BudgetHoldAsync(AgentMonitor monitor, Guid runId, CancellationToken ct)
     {
