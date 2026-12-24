@@ -70,13 +70,15 @@ public static class BackWaveProDashboardServiceCollectionExtensions
     /// Not Found and the sidebar has no entry. The dashboard asks it on every full dashboard page to decide the entry.
     /// The list shows runs, their counts, and their budget meters only when the
     /// <see cref="AgentControlGates.AuthorizeViewRuns"/> gate allows the list of runs; otherwise it names the gate and
-    /// shows no run. A caller whose access has a filter sees only the runs inside it. The Active controls card shows the
-    /// active controls when the <see cref="AgentControlGates.AuthorizeView"/> gate allows their list, and a caller whose
-    /// access has a filter sees there only the controls on the scope attribute of a filter that names exactly one. A
-    /// lift or a release from the card needs <see cref="BackWaveAgentsDashboardOptions.AuthorizeViewAgents"/>, the
+    /// shows no run and no Active controls card. A caller whose access has a filter sees only the runs inside it. When the
+    /// list shows, the Active controls card shows the active controls if the <see cref="AgentControlGates.AuthorizeView"/>
+    /// gate allows their list, and a caller whose access has a filter sees there only the controls on the scope
+    /// attribute of a filter that names exactly one. A lift or a release from the card needs <see cref="BackWaveAgentsDashboardOptions.AuthorizeViewAgents"/>, the
     /// <see cref="AgentControlGates.AuthorizeView"/> gate, the permission
     /// <see cref="BackWaveAgentsDashboardOptions.AuthorizeAgentAction"/> for the action, and the Agents gate of the
-    /// action. It reads no run, so the <see cref="AgentControlGates.AuthorizeViewRuns"/> gate does not decide it.
+    /// action; a caller whose access has a filter can end only a control on the scope attribute of a filter that names
+    /// exactly one. The action reads no run, so the <see cref="AgentControlGates.AuthorizeViewRuns"/> gate does not
+    /// decide it.
     /// </para>
     /// <para>
     /// On the run page, a control action (cancel, quarantine, disable, drain, lift, release, rerun, or a budget change)

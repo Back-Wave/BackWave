@@ -244,8 +244,8 @@ permission (`SampleAgents.OpenEveryDashboardPermission`, sample only). Start the
 `BackWave__AgentsDashboard=false` to keep the default-deny permissions: the run page answers 404.
 
 The **Agent runs** sidebar entry opens the runs list at `/backwave/agents/runs`. `POST
-/demo/agents?runs=120` seeds one run of each kind so the list has every tab, card, and control to
-show. A `sample-tenant=acme` cookie narrows the view to runs whose `tenant` attribute is `acme`
+/demo/agents?runs=120` seeds about 120 runs in every state the list shows, and its controls. Call it
+on a fresh store. A `sample-tenant=acme` cookie narrows the view to runs whose `tenant` attribute is `acme`
 (sample only). Start the app with `BackWave__SampleViewRuns=false` to unset `AuthorizeViewRuns`: the
 list names the gate and shows no run.
 
