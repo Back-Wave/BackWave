@@ -417,9 +417,9 @@ public sealed class BackWaveMonitor(
     /// <see cref="PurgeWalkStatus.IsBehindAt"/>. A walk that stays behind means a due job that only the walk can
     /// reach may stay past its retention window.
     /// <para>
-    /// A class is missing until a purge call walks it, and a store that keeps no walk lists none. Nodes of a
-    /// BackWave version that records no wrap leave <see cref="PurgeWalkStatus.WrappedCutoff"/> as it was, so
-    /// during a rolling deploy the time since the wrap can only grow too high, never too low.
+    /// A class is missing until a purge call walks it, and a store that keeps no walk lists none. While no wrap is
+    /// recorded, the time since the wrap counts from the first purge call that leads the walk, so a walk that was
+    /// already stuck before that call reads as behind only once that time passes the threshold.
     /// </para>
     /// </summary>
     /// <param name="cancellationToken">Cancels the read.</param>

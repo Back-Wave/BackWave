@@ -929,9 +929,11 @@ public interface IJobStore
     /// with a moving window that wraps keeps this state. It MUST set <see cref="PurgeWalkStatus.WrappedCutoff"/> to
     /// the cutoff of the last call that started the walk over: a call that reached the end of its class without
     /// filling its batch and moved the walk back to the start. Before the first such call, it holds the cutoff of
-    /// the first call that moved the walk. Only a call whose write of the walk wins over concurrent calls may
-    /// change it. A store that reads its whole class on every call may count every call that does not fill its
-    /// batch as a wrap.
+    /// the first call that led the walk while no wrap was recorded. Only a call whose write of the walk wins over
+    /// concurrent calls may change it. A call leads the walk when its cutoff is no earlier than that of every call
+    /// before it, and a store may also hand the lead to a call after a long run of calls that could not move the
+    /// walk. A store that reads its whole class on every call may count every call that does not fill its batch as
+    /// a wrap.
     /// <para>
     /// The default returns an empty list, which a reader shows as a walk it cannot measure.
     /// </para>

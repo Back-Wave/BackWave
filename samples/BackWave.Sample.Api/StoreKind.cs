@@ -96,7 +96,7 @@ internal abstract class StoreKind
         public override bool SupportsTransactionalEnqueue => false;
         // No schema and no migration, so no LoggerFactory to hand it.
         public override IJobStore CreateStore(IConfiguration configuration, ILoggerFactory loggerFactory)
-            => new InMemoryJobStore();
+            => new InMemoryJobStore(Bounds(configuration));
     }
 
     private abstract class RelationalStore : StoreKind

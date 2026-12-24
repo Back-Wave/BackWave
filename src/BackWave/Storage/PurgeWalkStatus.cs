@@ -29,8 +29,8 @@ public sealed record PurgeWalkStatus
 
     /// <summary>
     /// The cutoff of the purge call that started the current lap: the last call that wrapped the walk, or the
-    /// first call that led a walk that has not wrapped yet. <see langword="null"/> while only nodes of a BackWave
-    /// version that records no wrap have written the walk, for example during a rolling deploy.
+    /// first call that led a walk that has not wrapped yet. <see langword="null"/> when the store has not recorded
+    /// one.
     /// </summary>
     public DateTimeOffset? WrappedCutoff { get; init; }
 
