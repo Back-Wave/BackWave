@@ -75,6 +75,8 @@ public sealed partial class PostgresJobStore : IJobStore, IWakeUpHintSource, IAs
     // reads a torn pair. A lost update between two calls only moves a window again or once less.
     private PruneWindow _pruneFrom = PruneWindow.Start;
 
+    private readonly PurgeWindows _purgeFrom = new();
+
     // One immutable stamp per cached Queue, read as a single atomic reference (never a torn multi-field
     // struct read): the config generation observed before the read, and the tick the stamp was taken.
     private sealed record QueueConfigStamp(long Generation, long Ticks);
@@ -3274,58 +3276,128 @@ public sealed partial class PostgresJobStore : IJobStore, IWakeUpHintSource, IAs
         // WHOLE Workflow has drained (no member still non-terminal) AND the DRAIN instant — max member
         // terminal_at — is <= @before, so the window starts at the drain point and the graph stays coherent
         // (and materialized for Restart) for the Workflow's whole life. workflow_id is read here at
-        // retention time only, never the scheduling hot path. The drained-workflows CTE folds both: a
-        // non-NULL drain_at means drained, NULL means a live member still exists. A drained Workflow
-        // takes the class of its WORST member: has_dead (bool_or over "is DeadLettered or Quarantined")
-        // puts every member in the DeadLetteredOrQuarantined class whatever its own state, so the graph
-        // purges whole at that cutoff, never half-present.
+        // retention time only, never the scheduling hot path.
+        //
+        // The lock checks the state and terminal_at of a job outside a workflow again on the row it locks, so a
+        // job that a retry took out of the class after the statement's snapshot stays.
+        var window = _options.Bounds.MaxPurgeBatch;
+        if (window < 1 || maxJobs < 1)
+        {
+            return 0;
+        }
+        var from = _purgeFrom.From(stateClass);
+        var (stateA, stateB) = stateClass == TerminalStateClass.SucceededOrCancelled
+            ? (JobState.Succeeded, JobState.Cancelled)
+            : (JobState.DeadLettered, JobState.Quarantined);
         await using var connection = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        PurgeWindow? movingEnd = null;
+        await using (var readMovingEnd = Cmd(
+            """
+            SELECT k.terminal_at, k.sequence FROM (
+                (SELECT terminal_at, sequence FROM backwave.jobs
+                 WHERE state = @stateA AND terminal_at <= @before AND (terminal_at, sequence) > (@fromAt, @fromSequence)
+                 ORDER BY terminal_at, sequence LIMIT @window)
+                UNION ALL
+                (SELECT terminal_at, sequence FROM backwave.jobs
+                 WHERE state = @stateB AND terminal_at <= @before AND (terminal_at, sequence) > (@fromAt, @fromSequence)
+                 ORDER BY terminal_at, sequence LIMIT @window)
+            ) k
+            ORDER BY k.terminal_at, k.sequence
+            OFFSET @window - 1 LIMIT 1
+            """,
+            connection))
+        {
+            readMovingEnd.Parameters.AddWithValue("stateA", (int)stateA);
+            readMovingEnd.Parameters.AddWithValue("stateB", (int)stateB);
+            readMovingEnd.Parameters.AddWithValue("before", terminalBefore.ToUniversalTime());
+            readMovingEnd.Parameters.AddWithValue("fromAt", from.TerminalAt.ToUniversalTime());
+            readMovingEnd.Parameters.AddWithValue("fromSequence", from.Sequence);
+            readMovingEnd.Parameters.AddWithValue("window", window);
+            await using var reader = await readMovingEnd.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+            if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                movingEnd = new PurgeWindow(reader.GetFieldValue<DateTimeOffset>(0), reader.GetInt64(1));
+            }
+        }
+        var to = movingEnd ?? new PurgeWindow(terminalBefore, long.MaxValue);
         await using var command = Cmd(
             """
-            WITH drained AS (
-                SELECT workflow_id,
-                       CASE WHEN bool_and(state IN (3, 4, 5, 6)) THEN max(terminal_at) END AS drain_at,
-                       bool_or(state IN (5, 6)) AS has_dead
-                FROM backwave.jobs
-                WHERE workflow_id IS NOT NULL
-                GROUP BY workflow_id
+            WITH newest AS (
+                (SELECT job_id, workflow_id FROM backwave.jobs
+                 WHERE state = @stateA AND terminal_at <= @before
+                 ORDER BY terminal_at DESC, sequence DESC LIMIT @window)
+                UNION ALL
+                (SELECT job_id, workflow_id FROM backwave.jobs
+                 WHERE state = @stateB AND terminal_at <= @before
+                 ORDER BY terminal_at DESC, sequence DESC LIMIT @window)
+            ), moving AS (
+                (SELECT job_id, workflow_id FROM backwave.jobs
+                 WHERE state = @stateA AND terminal_at <= @toAt AND (terminal_at, sequence) > (@fromAt, @fromSequence)
+                   AND (terminal_at, sequence) <= (@toAt, @toSequence)
+                 ORDER BY terminal_at, sequence LIMIT @window)
+                UNION ALL
+                (SELECT job_id, workflow_id FROM backwave.jobs
+                 WHERE state = @stateB AND terminal_at <= @toAt AND (terminal_at, sequence) > (@fromAt, @fromSequence)
+                   AND (terminal_at, sequence) <= (@toAt, @toSequence)
+                 ORDER BY terminal_at, sequence LIMIT @window)
+            ), region AS MATERIALIZED (
+                SELECT job_id, workflow_id FROM newest
+                UNION
+                SELECT job_id, workflow_id FROM moving
+            ), drained AS (
+                SELECT m.workflow_id FROM backwave.jobs m
+                WHERE m.workflow_id IN (SELECT workflow_id FROM region)
+                GROUP BY m.workflow_id
+                HAVING bool_and(m.state IN (3, 4, 5, 6)) AND max(m.terminal_at) <= @before AND bool_or(m.state IN (5, 6)) = @dead
+            ), due AS (
+                SELECT job_id FROM region WHERE workflow_id IS NULL
+                UNION ALL
+                SELECT m.job_id FROM backwave.jobs m WHERE m.workflow_id IN (SELECT workflow_id FROM drained)
             )
             DELETE FROM backwave.jobs
             WHERE job_id IN (
                 SELECT j.job_id FROM backwave.jobs j
-                LEFT JOIN drained d ON d.workflow_id = j.workflow_id
-                WHERE CASE
-                        WHEN j.workflow_id IS NULL THEN j.state = ANY(@states) AND j.terminal_at <= @before
-                        ELSE d.drain_at IS NOT NULL AND d.drain_at <= @before AND d.has_dead = @dead
-                      END
+                WHERE j.job_id IN (SELECT job_id FROM due)
+                  AND (j.workflow_id IS NOT NULL OR (j.state IN (@stateA, @stateB) AND j.terminal_at <= @before))
                 ORDER BY j.terminal_at, j.sequence
                 LIMIT @max
                 FOR UPDATE OF j SKIP LOCKED
             )
-            RETURNING workflow_id
+            RETURNING workflow_id, job_id
             """,
             connection);
-        command.Parameters.AddWithValue("states", stateClass == TerminalStateClass.SucceededOrCancelled
-            ? new[] { (int)JobState.Succeeded, (int)JobState.Cancelled }
-            : new[] { (int)JobState.DeadLettered, (int)JobState.Quarantined });
+        command.Parameters.AddWithValue("stateA", (int)stateA);
+        command.Parameters.AddWithValue("stateB", (int)stateB);
         command.Parameters.AddWithValue("dead", stateClass == TerminalStateClass.DeadLetteredOrQuarantined);
         command.Parameters.AddWithValue("before", terminalBefore.ToUniversalTime());
-        command.Parameters.AddWithValue("max", Math.Min(maxJobs, _options.Bounds.MaxPurgeBatch));
+        command.Parameters.AddWithValue("fromAt", from.TerminalAt.ToUniversalTime());
+        command.Parameters.AddWithValue("fromSequence", from.Sequence);
+        command.Parameters.AddWithValue("toAt", to.TerminalAt.ToUniversalTime());
+        command.Parameters.AddWithValue("toSequence", to.Sequence);
+        command.Parameters.AddWithValue("window", window);
+        var max = Math.Min(maxJobs, _options.Bounds.MaxPurgeBatch);
+        command.Parameters.AddWithValue("max", max);
         var purged = 0;
         var touched = new HashSet<Guid>();
+        var purgedOutsideWorkflows = new List<Guid>();
         await using (var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false))
         {
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
                 purged++;
-                if (!reader.IsDBNull(0))
+                if (reader.IsDBNull(0))
+                {
+                    purgedOutsideWorkflows.Add(reader.GetGuid(1));
+                }
+                else
                 {
                     touched.Add(reader.GetGuid(0));
                 }
             }
         }
 
-        await PruneEmptyWorkflowsAsync(connection, touched, cancellationToken).ConfigureAwait(false);
+        _purgeFrom.Move(stateClass, terminalBefore, from, movingEnd, batchFilled: purged >= max);
+        await PruneEmptyWorkflowsAsync(connection, touched, purgedOutsideWorkflows, cancellationToken).ConfigureAwait(false);
         return purged;
     }
 
@@ -3354,33 +3426,44 @@ public sealed partial class PostgresJobStore : IJobStore, IWakeUpHintSource, IAs
     // and that hold a run budget or a closed reservation, as it does for the segments it deletes, and deletes the taken
     // keys with the inbox row of a run that has nothing left.
     private async Task PruneEmptyWorkflowsAsync(
-        NpgsqlConnection connection, IReadOnlyCollection<Guid> touched, CancellationToken cancellationToken)
+        NpgsqlConnection connection, IReadOnlyCollection<Guid> touched, IReadOnlyCollection<Guid> purgedOutsideWorkflows,
+        CancellationToken cancellationToken)
     {
         var max = _options.Bounds.MaxPurgeBatch;
         var from = _pruneFrom;
         var windowSize = PruneWindow.Size(max, touched.Count);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-        Guid[] workflowKeys, inboxKeys;
+        Guid[] workflowKeys, inboxKeys, budgetKeys, reservationKeys;
         await using (var window = Cmd(
             """
             SELECT ARRAY(SELECT w.workflow_id FROM backwave.workflows w
                          WHERE w.workflow_id >= @workflowsFrom ORDER BY w.workflow_id LIMIT @windowSize + 1),
                    ARRAY(SELECT i.run_id FROM backwave.agent_inboxes i
-                         WHERE i.run_id >= @inboxesFrom ORDER BY i.run_id LIMIT @windowSize + 1)
+                         WHERE i.run_id >= @inboxesFrom ORDER BY i.run_id LIMIT @windowSize + 1),
+                   ARRAY(SELECT DISTINCT b.workflow_id FROM backwave.agent_budgets b
+                         WHERE b.workflow_id >= @budgetsFrom ORDER BY b.workflow_id LIMIT @windowSize + 1),
+                   ARRAY(SELECT DISTINCT r.workflow_id FROM backwave.agent_budget_reservations r
+                         WHERE r.workflow_id >= @reservationsFrom ORDER BY r.workflow_id LIMIT @windowSize + 1)
             """,
             connection, transaction))
         {
             window.Parameters.AddWithValue("workflowsFrom", from.Workflows);
             window.Parameters.AddWithValue("windowSize", windowSize);
             window.Parameters.AddWithValue("inboxesFrom", from.Inboxes);
+            window.Parameters.AddWithValue("budgetsFrom", from.Budgets);
+            window.Parameters.AddWithValue("reservationsFrom", from.Reservations);
             await using var reader = await window.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
             await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
             workflowKeys = reader.GetFieldValue<Guid[]>(0);
             inboxKeys = reader.GetFieldValue<Guid[]>(1);
+            budgetKeys = reader.GetFieldValue<Guid[]>(2);
+            reservationKeys = reader.GetFieldValue<Guid[]>(3);
         }
         var (workflows, nextWorkflow) = PruneWindow.Take(workflowKeys, windowSize);
         var (orphanInboxes, nextInbox) = PruneWindow.Take(inboxKeys, windowSize);
-        var next = new PruneWindow(nextWorkflow, nextInbox);
+        var (budgetOwners, nextBudget) = PruneWindow.Take(budgetKeys, windowSize);
+        var (reservationOwners, nextReservation) = PruneWindow.Take(reservationKeys, windowSize);
+        var next = new PruneWindow(nextWorkflow, nextInbox, nextBudget, nextReservation);
         Guid[] candidates = [.. touched.Union(workflows)];
 
         var inboxes = new List<Guid>();
@@ -3450,20 +3533,16 @@ public sealed partial class PostgresJobStore : IJobStore, IWakeUpHintSource, IAs
         var orphaned = new List<Guid>();
         await using (var findOrphaned = Cmd(
             """
-            SELECT b.workflow_id FROM backwave.agent_budgets b
-            WHERE b.workflow_id IS NOT NULL
-              AND NOT EXISTS (SELECT 1 FROM backwave.workflows w WHERE w.workflow_id = b.workflow_id)
-              AND NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.job_id = b.workflow_id)
-            UNION
-            SELECT r.workflow_id FROM backwave.agent_budget_reservations r
-            WHERE r.reservation_state <> 0
-              AND NOT EXISTS (SELECT 1 FROM backwave.workflows w WHERE w.workflow_id = r.workflow_id)
-              AND NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.job_id = r.workflow_id)
-            LIMIT @max
+            SELECT o.owner FROM (SELECT DISTINCT owner FROM unnest(@owners::uuid[]) AS c(owner)) o
+            WHERE (EXISTS (SELECT 1 FROM backwave.agent_budgets b WHERE b.workflow_id = o.owner)
+                   OR EXISTS (SELECT 1 FROM backwave.agent_budget_reservations r
+                              WHERE r.workflow_id = o.owner AND r.reservation_state <> 0))
+              AND NOT EXISTS (SELECT 1 FROM backwave.workflows w WHERE w.workflow_id = o.owner)
+              AND NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.job_id = o.owner)
             """,
             connection, transaction))
         {
-            findOrphaned.Parameters.AddWithValue("max", _options.Bounds.MaxPurgeBatch);
+            findOrphaned.Parameters.AddWithValue("owners", (Guid[])[.. purgedOutsideWorkflows, .. budgetOwners, .. reservationOwners]);
             await using var reader = await findOrphaned.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
@@ -3525,9 +3604,9 @@ public sealed partial class PostgresJobStore : IJobStore, IWakeUpHintSource, IAs
         _pruneFrom = next;
     }
 
-    private sealed record PruneWindow(Guid Workflows, Guid Inboxes)
+    private sealed record PruneWindow(Guid Workflows, Guid Inboxes, Guid Budgets, Guid Reservations)
     {
-        public static readonly PruneWindow Start = new(Guid.Empty, Guid.Empty);
+        public static readonly PruneWindow Start = new(Guid.Empty, Guid.Empty, Guid.Empty, Guid.Empty);
 
         // What the touched workflows leave of the batch, and at least a tenth of it.
         public static int Size(int batch, int touched) => Math.Max(batch - touched, Math.Max(1, batch / 10));
