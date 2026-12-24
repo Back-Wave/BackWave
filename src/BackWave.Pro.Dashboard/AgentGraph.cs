@@ -246,7 +246,7 @@ internal static partial class AgentGraph
         var caption = visits is [.., { Branch: null, Decision: AgentSlotDecision.Refuse }] ? "refused"
             : key is GraphKey.Gate ? GateCaption(visits, slots)
             : latest is { Decision: AgentSlotDecision.End end } && !visits.Contains(latest)
-                ? visits.Count == 0 ? $"{end.Status.ToString().ToLowerInvariant()} before it ran" : $"{Visits(visits.Count)}, then {end.Status.ToString().ToLowerInvariant()}"
+                ? EndedCaption(visits.Count, end.Status)
             : null;
         return new GraphNode(key, StateOf(visits, latest, run, current, hold), visits.Count, failures, current, hold, caption);
     }
@@ -283,6 +283,29 @@ internal static partial class AgentGraph
     }
 
     public static string Visits(int count) => $"{count} visit{(count == 1 ? "" : "s")}";
+
+    public static string EndedCaption(int visits, AgentRunStatus ending)
+        => visits == 0 ? $"{Word(ending)} before it ran" : $"{Visits(visits)}, then {Word(ending)}";
+
+    private static string Word(AgentRunStatus status) => status.ToString().ToLowerInvariant();
+
+    public static string NodeMeta(GraphNode node, bool historyPurged) => node.Caption ?? node switch
+    {
+        { State: GraphNodeState.Unvisited } => historyPurged ? "in purged segment" : "not visited",
+        { Visits: 0, State: GraphNodeState.Cancelled } => EndedCaption(0, AgentRunStatus.Cancelled),
+        { Visits: 0, State: GraphNodeState.Failed } => EndedCaption(0, AgentRunStatus.Failed),
+        _ => Visits(node.Visits),
+    };
+
+    public static IReadOnlyList<string> CaptionLines(string caption)
+    {
+        if (caption.Length <= NodeCaptionChars || !caption.Contains(' '))
+        {
+            return [caption];
+        }
+        var cut = Enumerable.Range(0, caption.Length).Where(i => caption[i] == ' ').MinBy(i => Math.Max(i, caption.Length - i - 1));
+        return [caption[..cut], caption[(cut + 1)..]];
+    }
 
     public static AgentSlotView? LatestOf(GraphKey key, IReadOnlyList<AgentSlotView> slots)
         => slots.LastOrDefault(s => GraphKey.Of(s) == key

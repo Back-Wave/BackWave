@@ -123,7 +123,7 @@ public sealed partial class AgentRunPageShapeTests
         var page = await host.TextAsync(Page(run));
 
         Assert.Contains("<a title=\"Send\" class=\"ag-g-node ag-g-node--navy ", page);
-        Assert.Contains("<b>Send</b><small>cancelled before it ran</small>", page);
+        Assert.Contains("<b>Send</b><small>cancelled<br />before it ran</small>", page);
 
         var clicked = await host.TextAsync($"{Page(run)}?node=node:Send");
         Assert.Contains($"<span class=\"mono ag-id\" title=\"{send.ExecutionId:D}\">exec {send.ExecutionId:D}</span>", clicked);
@@ -146,7 +146,7 @@ public sealed partial class AgentRunPageShapeTests
         var page = await host.TextAsync(Page(run));
 
         Assert.Contains("<a title=\"Send\" class=\"ag-g-node ag-g-node--navy ", page);
-        Assert.Contains("<b>Send</b><small>drained before it ran</small>", page);
+        Assert.Contains("<b>Send</b><small>drained<br />before it ran</small>", page);
         Assert.Matches("<span class=\"ag-tone-dot ag-tone-dot--navy\"></span>\\s*<a class=\"ag-tl-sel\"[^>]*><b>Send</b>", await host.TextAsync($"{Page(run)}?system=1&tab=timeline"));
         Assert.DoesNotContain("system=1", NodeHref(page, "Send"));
         Assert.Contains($"title=\"{send.ExecutionId:D}\">exec {send.ExecutionId:D}</span>", await host.TextAsync(NodeHref(page, "Send")));
@@ -166,7 +166,7 @@ public sealed partial class AgentRunPageShapeTests
         var drained = await host.SlotAsync(run, s => s.Decision is AgentSlotDecision.End);
 
         var page = await host.TextAsync(Page(run));
-        Assert.Contains("<b>Watch</b><small>1 visit, then drained</small>", page);
+        Assert.Contains("<b>Watch</b><small>1 visit,<br />then drained</small>", page);
         Assert.Contains("aria-label=\"Watch, stopped, 1 visit, then drained\"", page);
         Assert.DoesNotContain($"exec {drained.ExecutionId:D}", page);
 

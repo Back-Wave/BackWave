@@ -16,6 +16,7 @@ internal sealed record AgentGraphLayout(double Width, double Height, IReadOnlyLi
 internal static partial class AgentGraph
 {
     private const double NodeWidth = 150;
+    public const int NodeCaptionChars = 14;
     private const double NodeHeight = 58;
     private const double GateSize = 44;
     private const double TerminalSize = 28;
