@@ -123,6 +123,11 @@ internal static class AgentRunsLoader
                 spends[run.RunId] = new RunSpend.Denied(set ? $"{gate} denies you this run's budgets." : $"{gate} is not set on this host, so it denies this run's budgets.");
                 continue;
             }
+            if (run.Wait?.Reason == AgentWaitReason.BudgetExhausted)
+            {
+                spends[run.RunId] = new RunSpend.HeldByUnnamedBudget();
+                continue;
+            }
             spends[run.RunId] = RunSpend.None;
             var own = catalog.FindOrDefault(run.Agent)?.RunBudgets.Select(b => b.Unit) ?? [];
             foreach (var unit in catalog.Governance.Units.Concat(own).Distinct(StringComparer.Ordinal))

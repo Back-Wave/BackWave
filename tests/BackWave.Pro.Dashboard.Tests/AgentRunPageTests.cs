@@ -688,7 +688,9 @@ internal sealed record PageHostOptions
 
     public TimeSpan LiveRefresh { get; init; } = TimeSpan.FromSeconds(2);
 
-    public InMemoryJobStore? Store { get; init; }
+    public IJobStore? Store { get; init; }
+
+    public bool PreserveExecutionContext { get; init; }
 
     public bool FanAgent { get; init; } = true;
 
@@ -732,7 +734,7 @@ internal sealed partial class PageHost : IAsyncDisposable
     public static async Task<PageHost> StartAsync(PageHostOptions options)
     {
         var builder = WebApplication.CreateBuilder();
-        builder.WebHost.UseTestServer();
+        builder.WebHost.UseTestServer(server => server.PreserveExecutionContext = options.PreserveExecutionContext);
         builder.Services.AddAntiforgery();
         var store = options.Store ?? new InMemoryJobStore();
         var approvers = new ConcurrentQueue<string>();

@@ -108,10 +108,7 @@ internal enum GraphEdgeKind
     End,
 }
 
-internal sealed record GraphNode(GraphKey Key, GraphNodeState State, int Visits, int Failures, bool Current, HoldBadge? Hold, string? Caption)
-{
-    public bool EndedInASystemSlot { get; init; }
-}
+internal sealed record GraphNode(GraphKey Key, GraphNodeState State, int Visits, int Failures, bool Current, HoldBadge? Hold, string? Caption);
 
 internal sealed record GraphEdge(GraphKey From, GraphKey To, GraphEdgeKind Kind, int Count, int? FanOut, string Label);
 
@@ -248,12 +245,10 @@ internal static partial class AgentGraph
             + (latest is not null && !visits.Contains(latest) && Ending(latest) == GraphNodeState.Failed ? 1 : 0);
         var caption = visits is [.., { Branch: null, Decision: AgentSlotDecision.Refuse }] ? "refused"
             : key is GraphKey.Gate ? GateCaption(visits, slots)
-            : visits.Count == 0 && latest?.Decision is AgentSlotDecision.End end ? $"{end.Status.ToString().ToLowerInvariant()} before it ran"
+            : latest is { Decision: AgentSlotDecision.End end } && !visits.Contains(latest)
+                ? EndedCaption(visits.Count, end.Status)
             : null;
-        return new GraphNode(key, StateOf(visits, latest, run, current, hold), visits.Count, failures, current, hold, caption)
-        {
-            EndedInASystemSlot = latest is { Branch: null } && latest.PassesThrough(),
-        };
+        return new GraphNode(key, StateOf(visits, latest, run, current, hold), visits.Count, failures, current, hold, caption);
     }
 
     private static HoldBadge? HoldOf(AgentWait? wait) => wait?.Reason switch
@@ -285,6 +280,31 @@ internal static partial class AgentGraph
         return Ending(latest ?? last) ?? ((latest ?? last) is { Branch: null, Decision: AgentSlotDecision.Fail or AgentSlotDecision.Refuse }
             ? GraphNodeState.Failed
             : GraphNodeState.Succeeded);
+    }
+
+    public static string Visits(int count) => $"{count} visit{(count == 1 ? "" : "s")}";
+
+    public static string EndedCaption(int visits, AgentRunStatus ending)
+        => visits == 0 ? $"{Word(ending)} before it ran" : $"{Visits(visits)}, then {Word(ending)}";
+
+    private static string Word(AgentRunStatus status) => status.ToString().ToLowerInvariant();
+
+    public static string NodeMeta(GraphNode node, bool historyPurged) => node.Caption ?? node switch
+    {
+        { State: GraphNodeState.Unvisited } => historyPurged ? "in purged segment" : "not visited",
+        { Visits: 0, State: GraphNodeState.Cancelled } => EndedCaption(0, AgentRunStatus.Cancelled),
+        { Visits: 0, State: GraphNodeState.Failed } => EndedCaption(0, AgentRunStatus.Failed),
+        _ => Visits(node.Visits),
+    };
+
+    public static IReadOnlyList<string> CaptionLines(string caption)
+    {
+        if (caption.Length <= NodeCaptionChars || !caption.Contains(' '))
+        {
+            return [caption];
+        }
+        var cut = Enumerable.Range(0, caption.Length).Where(i => caption[i] == ' ').MinBy(i => Math.Max(i, caption.Length - i - 1));
+        return [caption[..cut], caption[(cut + 1)..]];
     }
 
     public static AgentSlotView? LatestOf(GraphKey key, IReadOnlyList<AgentSlotView> slots)

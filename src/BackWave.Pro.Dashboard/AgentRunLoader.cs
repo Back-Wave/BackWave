@@ -366,7 +366,7 @@ internal static class AgentRunLoader
             var shown = asked ?? selected?.Segment ?? (segments is [.., var last] ? last : _currentSegment);
             var limit = _query.AllSteps ? (int?)null : StepWindow;
 
-            var draft = AgentSteps.Build([.. all.Where(s => s.Segment == shown)], _query.System, limit);
+            var draft = AgentSteps.Build([.. all.Where(s => s.Segment == shown)], _query.System, limit, _query.Node);
             var rendered = AgentSteps.SlotsOf(draft).ToHashSet();
             if (selected is not null)
             {
@@ -382,7 +382,7 @@ internal static class AgentRunLoader
                 Graph = AgentGraph.Layout(graph),
                 Model = graph,
                 SelectedKey = selected is null ? null : GraphKey.Of(selected),
-                Steps = AgentSteps.Build([.. all.Where(s => s.Segment == shown)], _query.System, limit),
+                Steps = AgentSteps.Build([.. all.Where(s => s.Segment == shown)], _query.System, limit, _query.Node),
                 Waiting = AgentSteps.WaitOf(_run, all),
                 Segment = shown,
                 Segments = segments,

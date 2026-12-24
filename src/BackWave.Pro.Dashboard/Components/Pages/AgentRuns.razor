@@ -94,7 +94,7 @@
                 {
                     <div class="ptable-scroll">
                         <table class="ptable ag-runs-table">
-                            <thead><tr><th>run</th><th>status</th><th>why it needs you</th><th>chain</th><th class="num">nodes</th><th>run budget</th><th class="num">age</th></tr></thead>
+                            <thead><tr><th>run</th><th>status</th><th>why it needs you</th><th>chain</th><th class="num">nodes</th><th>run budget</th><th class="num">started</th></tr></thead>
                             <tbody>
                                 @foreach (var row in view.Rows)
                                 {
@@ -146,7 +146,10 @@
                                             @switch (row.Spend)
                                             {
                                                 case RunSpend.Shown { Meter: var meter }:
-                                                    <span class="ag-mini-meter" title="@MeterTitle(meter)"><span class="ag-mini-meter__bar"><span class="ag-meter__fill ag-meter__fill--@meter.Tone.ToString().ToLowerInvariant()" style="width:@Percent(meter.FillPercent)"></span></span><span class="mono">@Rounded(meter)</span></span>
+                                                    <span class="ag-mini-meter" title="@MeterTitle(meter)"><span class="ag-mini-meter__bar"><span class="ag-meter__fill ag-meter__fill--@meter.Tone.ToString().ToLowerInvariant()" style="width:@Percent(meter.FillPercent)"></span></span><span class="mono@(meter.Tone == MeterTone.Red ? " ag-is-red" : "")">@Rounded(meter)</span></span>
+                                                    break;
+                                                case RunSpend.HeldByUnnamedBudget:
+                                                    <span class="ag-muted" title="A budget holds this run. Open the run page for its budgets.">-</span>
                                                     break;
                                                 case RunSpend.Denied spendDenied:
                                                     <span class="ag-muted" title="@spendDenied.Why">-</span>
@@ -156,7 +159,7 @@
                                                     break;
                                             }
                                         </td>
-                                        <td class="num nowrap" data-label="age" data-bw-text>@row.Age</td>
+                                        <td class="num nowrap" data-label="started"><span data-bw-text>@row.Started</span>@if (row.Took is { } took){<div class="ag-why__sub">@took</div>}</td>
                                     </tr>
                                 }
                             </tbody>
@@ -183,7 +186,7 @@
             <div class="bw-card ag-runs-controls">
                 <div class="bw-card__header">
                     <span class="bw-card__title">Active controls</span>
-                    <span class="bw-card__aside">@(controls.Shown ? $"ListControlsAsync · {controls.Lines.Count + controls.More} active" : $"{controls.Gate} denies")</span>
+                    <span class="bw-card__aside">@(controls.Shown ? $"{controls.Lines.Count + controls.More} active" : $"{controls.Gate} denies")</span>
                 </div>
                 @if (!controls.Shown)
                 {

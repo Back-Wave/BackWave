@@ -3,8 +3,8 @@
   <PropertyGroup>
     <TargetFramework></TargetFramework>
     <TargetFrameworks>$(ShipTfms)</TargetFrameworks>
-    <Description>BackWave Pro dashboard surfaces that contribute to the free BackWave dashboard through its extension points. Free to use under $1M annual revenue; a license is required above that.</Description>
-    <PackageTags>$(PackageTags);workflows;dashboard;monitoring;pro</PackageTags>
+    <Description>BackWave Pro dashboard surfaces for Workflows and Agent runs, added to the free BackWave dashboard through its extension points. Free to use under $1M annual revenue; a license is required above that.</Description>
+    <PackageTags>$(PackageTags);workflows;agents;dashboard;monitoring;pro</PackageTags>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <!-- Pro ships under the commercial EULA; the free packages default to LICENSE.md. Require explicit
          license acceptance at install for the commercial terms (the free packages leave it off). -->

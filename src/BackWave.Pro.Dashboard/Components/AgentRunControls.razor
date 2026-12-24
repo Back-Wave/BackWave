@@ -4,7 +4,7 @@
 <div class="bw-card">
     <div class="bw-card__header">
         <span class="bw-card__title">Controls that match this run</span>
-        <span class="bw-card__aside">@(Controls.Decision is { } decision ? $"ExplainAsync: {decision.Mode}" : $"{Controls.ExplainGate} denies")</span>
+        <span class="bw-card__aside">@(Controls.Decision is { } decision ? $"decision: {decision.Mode}" : $"{Controls.ExplainGate} denies")</span>
     </div>
     @if (Controls.Decision is null)
     {
@@ -12,7 +12,7 @@
     }
     else if (Controls.Rows.Count == 0)
     {
-        <p class="ag-muted ag-pad">No active control matches this run. ExplainAsync returns Proceed.</p>
+        <p class="ag-muted ag-pad">No active control matches this run, so the decision is Proceed.</p>
     }
     else
     {

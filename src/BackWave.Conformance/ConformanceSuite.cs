@@ -86,10 +86,10 @@ public abstract partial class ConformanceSuite
         => CreateStoreAsync(JobHistoryPolicy.TransitionsAndFailureDetail);
 
     /// <summary>
-    /// The store factory every test calls, and the only member you must override to run the suite:
-    /// returns a fresh, empty store honoring <paramref name="historyPolicy"/>. Each call must yield
-    /// a store with no residual state (an empty database, schema, or file) — every test assumes a
-    /// clean slate.
+    /// The store factory every test calls, and one of the two members you must override to run the suite,
+    /// with <see cref="Capabilities"/>: returns a fresh, empty store honoring <paramref name="historyPolicy"/>.
+    /// Each call must yield a store with no residual state (an empty database, schema, or file), because
+    /// every test assumes a clean slate.
     /// </summary>
     /// <param name="historyPolicy">How much per-job history the returned store must record; the store under test must honor it.</param>
     /// <returns>A fresh, empty store honoring the given history policy.</returns>

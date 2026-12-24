@@ -1,9 +1,11 @@
+using System.Globalization;
+using System.Text.RegularExpressions;
 using BackWave.Pro.Agents;
 using Decide = BackWave.Pro.Agents.AgentSlotDecision;
 
 namespace BackWave.Pro.Dashboard.Tests;
 
-public sealed class AgentGraphTests
+public sealed partial class AgentGraphTests
 {
     [Fact]
     public void AGraphKeysId_ReadsBackAsTheSameKey_AndANodeNamedStart_IsNotTheStartTerminal()
@@ -330,17 +332,75 @@ public sealed class AgentGraphTests
     }
 
     [Fact]
-    public void ANodeAnEndBeforeItRanColours_OpensWithSystemSlots_OnlyWhenTheStepListHidesThatEnd()
+    public void AFilterOnTheNodeAnEndColours_ShowsThatEnd_WhichTheStepListOtherwiseHides()
     {
-        var chain = new SlotChain();
-        chain.FanOut("Plan", "Merge", ("a", "Search"));
-        chain.Branches(("a", "Search", new AgentSlotDecision.End(AgentRunStatus.Drained, ["Drain run"]), AgentSlotStatus.Committed, 0, 0.02));
-        var lane = AgentGraph.Observe("Plan", ["Plan", "Search", "Merge"], chain.Slots, Fixtures.Run(chain, AgentRunStatus.Drained));
         var line = new SlotChain();
         line.Node("Plan", new AgentSlotDecision.Continue("Search"));
         line.Node("Search", new AgentSlotDecision.End(AgentRunStatus.Drained, ["Drain run"]), attempts: 0, seconds: 0.02);
+        var end = line.Slots[^1];
 
-        Assert.False(lane.Nodes.Single(n => n.Key.Id == "node:Search").EndedInASystemSlot);
-        Assert.True(Assert.Single(AgentGraph.Observe("Plan", ["Plan", "Search"], line.Slots, Fixtures.Run(line, AgentRunStatus.Drained)).Nodes, n => n.EndedInASystemSlot).Key is GraphKey.Node);
+        Assert.DoesNotContain(end.ExecutionId, AgentSteps.SlotsOf(AgentSteps.Build(line.Slots, showSystem: false, limit: null)));
+        Assert.DoesNotContain(end.ExecutionId, AgentSteps.SlotsOf(AgentSteps.Build(line.Slots, showSystem: false, limit: null, new GraphKey.Node("Plan"))));
+        Assert.Contains(end.ExecutionId, AgentSteps.SlotsOf(AgentSteps.Build(line.Slots, showSystem: false, limit: null, new GraphKey.Node("Search"))));
     }
+
+    [Fact]
+    public void EveryCaptionANodeCanShow_FitsItsCaptionBoxInAtMostTwoLines_AndKeepsEveryWord()
+    {
+        int[] visits = [0, 1, 2, 99, 1_000, 99_999];
+        var captions = Enum.GetValues<AgentRunStatus>().SelectMany(ending => visits.Select(v => AgentGraph.EndedCaption(v, ending)))
+            .Append("refused")
+            .Concat(Enum.GetValues<GraphNodeState>().SelectMany(state => visits.SelectMany(v => new[] { false, true }.Select(purged =>
+                AgentGraph.NodeMeta(new GraphNode(new GraphKey.Node("Check"), state, v, 0, false, null, null), purged)))))
+            .Distinct()
+            .ToList();
+
+        Assert.Contains("99 visits, then cancelled", captions);
+        Assert.Contains("cancelled before it ran", captions);
+        Assert.Contains("in purged segment", captions);
+        Assert.All(captions, caption =>
+        {
+            var lines = AgentGraph.CaptionLines(caption);
+            Assert.InRange(lines.Count, 1, 2);
+            Assert.All(lines, line => Assert.True(line.Length <= AgentGraph.NodeCaptionChars, $"\"{line}\" of \"{caption}\" is over {AgentGraph.NodeCaptionChars} characters"));
+            Assert.Equal(caption, string.Join(" ", lines));
+        });
+        Assert.Equal(["1 visit,", "then drained"], AgentGraph.CaptionLines("1 visit, then drained"));
+        Assert.Equal(["2 visits,", "then completed"], AgentGraph.CaptionLines("2 visits, then completed"));
+        Assert.Equal(["drained", "before it ran"], AgentGraph.CaptionLines("drained before it ran"));
+        Assert.Equal(["in purged", "segment"], AgentGraph.CaptionLines("in purged segment"));
+    }
+
+    [Fact]
+    public void NodeCaptionChars_FitTheCaptionBoxTheStylesheetLeavesBesideANodesIcon()
+    {
+        // Chrome draws 21 characters of the dashboard's 10.5 px mono font in 133 px: 0.603 em each.
+        const double monoAdvance = 0.61;
+        var css = Stylesheet("agent-runs.css");
+        var node = Rule(css, ".ag-g-node");
+        var nodeWidth = AgentGraph.Layout(Fixtures.Research().Graph()).Nodes.Single(n => n.Node.Key.Id == "node:Plan").Width;
+        var box = nodeWidth
+            - Px(node, @"border-left-width:\s*([\d.]+)px")
+            - Px(Stylesheet("design-system.css"), @"--stroke-pen:\s*([\d.]+)px")
+            - 2 * Px(node, @"padding:\s*0 ([\d.]+)px")
+            - Px(Rule(css, ".ag-g-node__icon"), @"(?<![-\w])width:\s*([\d.]+)px")
+            - Px(node, @"(?<![-\w])gap:\s*([\d.]+)px");
+        var character = monoAdvance * Px(Rule(css, ".ag-g-node__text small"), @"font:\s*\d+ ([\d.]+)px");
+
+        Assert.True(AgentGraph.NodeCaptionChars * character <= box, $"{AgentGraph.NodeCaptionChars} characters take {AgentGraph.NodeCaptionChars * character:F1} px; the caption box is {box:F1} px");
+    }
+
+    private static string Stylesheet(string name)
+    {
+        var assembly = typeof(BackWave.Dashboard.BackWaveDashboardOptions).Assembly;
+        using var css = new StreamReader(assembly.GetManifestResourceStream(
+            assembly.GetManifestResourceNames().Single(n => n.EndsWith(name, StringComparison.Ordinal)))!);
+        return css.ReadToEnd();
+    }
+
+    private static string Rule(string css, string selector)
+        => Assert.Single(Regex.Matches(css, $@"(?m)^{Regex.Escape(selector)} \{{([^}}]*)\}}")).Groups[1].Value;
+
+    private static double Px(string css, string pattern)
+        => double.Parse(Assert.Single(Regex.Matches(css, pattern)).Groups[1].Value, CultureInfo.InvariantCulture);
 }

@@ -84,6 +84,13 @@ public sealed partial class AgentRunsPageTests
         Assert.Contains("<span class=\"ag-why ag-why--amber\">Paused</span>", Row(all, runs.Paused));
         Assert.Equal("amber", LastCellTone(Row(all, runs.Paused)));
         Assert.Equal("red", LastCellTone(Row(all, runs.Quarantined)));
+        Assert.Contains("<th class=\"num\">started</th>", all);
+        Assert.Matches("data-label=\"started\"><span data-bw-text>(just now|[0-9]+[smh] ago)</span><div class=\"ag-why__sub\">took [^<]+</div></td>", Row(all, runs.Failed));
+        Assert.Matches("data-label=\"started\"><span data-bw-text>(just now|[0-9]+[smh] ago)</span></td>", Row(all, runs.Paused));
+        var held = Row(all, runs.Budget);
+        Assert.Contains("<span class=\"ag-why ag-why--red\">Budget exhausted</span>", held);
+        Assert.DoesNotContain("ag-mini-meter", held);
+        Assert.Contains("title=\"A budget holds this run. Open the run page for its budgets.\">-</span>", held);
 
         Assert.Equal(Ids(runs.Failed), Ids([.. RowIds(await host.TextAsync($"{Runs}?tab=failed"))]));
         Assert.Equal(Ids(runs.Completed), Ids([.. RowIds(await host.TextAsync($"{Runs}?tab=completed"))]));
@@ -383,7 +390,7 @@ public sealed partial class AgentRunsPageTests
         var (firstLifts, firstViewRuns) = (lifts, viewRuns);
         var card = ControlsCardOf(html);
         Assert.Equal(12, ControlRow().Matches(card).Count);
-        Assert.Equal("302", Regex.Match(card, "ListControlsAsync · ([0-9,]+) active").Groups[1].Value);
+        Assert.Equal("302", Regex.Match(card, ">([0-9,]+) active<").Groups[1].Value);
         Assert.Contains(">acme hotfix<", card);
         Assert.Contains(">global review<", card);
         Assert.True(card.IndexOf("global review", StringComparison.Ordinal) < card.IndexOf("stale cancel", StringComparison.Ordinal),

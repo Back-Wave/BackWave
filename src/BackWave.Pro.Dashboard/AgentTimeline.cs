@@ -221,9 +221,9 @@ internal static class AgentTimeline
                 ? known.Append(_run.StartedAt).Min()
                 : known.Count > 0 ? known.Min() : _run.StartedAt;
             var end = known.Append(_open).Max();
-            var drawn = _rows.SelectMany(r => r.Marks).Where(m => m.Kind == MarkKind.Wait).Select(m => new TimeSpanOf(m.From, m.To)).Concat(_drawn);
+            var waitSpans = _rows.SelectMany(r => r.Marks).Where(m => m.Kind == MarkKind.Wait).Select(m => new TimeSpanOf(m.From, m.To)).ToList();
             var openWait = !_ended && _rows.SelectMany(r => r.Marks).Any(m => m.Kind == MarkKind.Wait && m.Open);
-            var scale = AgentTimeScale.Of(start, end, _busy, compress, openEnd: !_ended, drawn, openWait);
+            var scale = AgentTimeScale.Of(start, end, _busy, compress, openEnd: !_ended, waitSpans.Concat(_drawn), openWait, waitSpans);
 
             var placed = _rows.Select(r => r.Marks.Select(m => Place(scale, m)).ToList()).ToList();
             var waits = placed.SelectMany(m => m).Where(m => m.Kind == MarkKind.Wait).ToList();
@@ -461,10 +461,15 @@ internal static class AgentTimeline
             {
                 marks.Add(new TimeMark(MarkKind.Queue, since, started, "", Open: false));
             }
-            if (slot.Attempts > 1 && _attempts.TryGetValue(slot.ExecutionId, out var tries) && tries.Count > 0)
+            if (Tries(slot) is { } tries)
             {
-                foreach (var attempt in tries)
+                for (var i = 0; i < tries.Count; i++)
                 {
+                    var attempt = tries[i];
+                    if (i > 0 && tries[i - 1].Ended is { } backoff && backoff < attempt.Started)
+                    {
+                        marks.Add(new TimeMark(MarkKind.Wait, backoff, attempt.Started, "amber", Open: false));
+                    }
                     var tone = attempt.Outcome == AttemptOutcome.Succeeded ? AgentRunMarkup.Look(slot).Tone : AgentRunMarkup.Tone(attempt.Outcome);
                     marks.Add(new TimeMark(
                         MarkKind.Run, attempt.Started, Later(attempt.Started, attempt.Ended ?? _open), tone, Open: attempt.Ended is null && !_ended));
@@ -485,11 +490,31 @@ internal static class AgentTimeline
             var from = _queuedBehindWait.Contains(slot.ExecutionId) ? slot.StartedAt : slot.QueuedAt ?? slot.StartedAt;
             if (from is { } start)
             {
-                _busy.Add(new TimeSpanOf(start, Later(start, slot.EndedAt ?? (slot.IsOpen() ? _open : start))));
+                var end = Later(start, slot.EndedAt ?? (slot.IsOpen() ? _open : start));
+                if (Tries(slot) is not { } tries)
+                {
+                    _busy.Add(new TimeSpanOf(start, end));
+                    return;
+                }
+                _busy.AddRange(AttemptsWithoutBackoffs(start, end, tries));
             }
             else if (slot.EndedAt is { } ended)
             {
                 _busy.Add(new TimeSpanOf(ended, ended));
+            }
+        }
+
+        private IReadOnlyList<AttemptRow>? Tries(AgentSlotView slot)
+            => slot.Attempts > 1 && _attempts.TryGetValue(slot.ExecutionId, out var tries) && tries.Count > 0 ? tries : null;
+
+        private static IEnumerable<TimeSpanOf> AttemptsWithoutBackoffs(DateTimeOffset start, DateTimeOffset end, IReadOnlyList<AttemptRow> tries)
+        {
+            var next = start;
+            for (var i = 0; i < tries.Count; i++)
+            {
+                var to = i + 1 < tries.Count ? Later(next, tries[i].Ended ?? end) : end;
+                yield return new TimeSpanOf(next, to);
+                next = i + 1 < tries.Count ? Later(to, tries[i + 1].Started) : to;
             }
         }
 

@@ -94,7 +94,7 @@
             @if (effect.Approve is { } approve && effect.Reject is { } reject)
             {
                 <div class="ag-btnrow"><AgentActionButton Model="Page" Button="approve" /><AgentActionButton Model="Page" Button="reject" /></div>
-                <p class="ag-hint">Calls IAgentClient.ApproveAsync or RejectAsync with this action hash, as you.</p>
+                <p class="ag-hint">Approves or rejects this exact action, matched by its hash, in your name.</p>
             }
         </div>
     }

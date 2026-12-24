@@ -45,7 +45,7 @@
             @if (hold.Decision is { } decision)
             {
                 <details class="ag-explain">
-                    <summary>ExplainAsync: mode @decision.Mode, @decision.Reasons.Count @(decision.Reasons.Count == 1 ? "reason" : "reasons")</summary>
+                    <summary>Decision @decision.Mode, @decision.Reasons.Count @(decision.Reasons.Count == 1 ? "reason" : "reasons")</summary>
                     @foreach (var reason in decision.Reasons)
                     {
                         <code class="ag-block">@reason</code>

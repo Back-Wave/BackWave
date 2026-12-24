@@ -244,12 +244,14 @@ internal abstract record RunSpend
 
     public sealed record Denied(string Why) : RunSpend;
 
+    public sealed record HeldByUnnamedBudget : RunSpend;
+
     public sealed record Shown(Meter Meter) : RunSpend;
 }
 
 internal sealed record RunGlyph(bool More, int Cells, string Tone, string Label);
 
-internal sealed record RunRow(AgentRunSummary Run, RunWhy? Why, RunGlyph Glyph, RunSpend Spend, string Age, bool Ended);
+internal sealed record RunRow(AgentRunSummary Run, RunWhy? Why, RunGlyph Glyph, RunSpend Spend, string Started, string? Took, bool Ended);
 
 internal static class AgentRunsRows
 {
@@ -261,7 +263,7 @@ internal static class AgentRunsRows
     {
         var ended = run.EndedAt is not null;
         var near = !ended && spend is RunSpend.Shown { Meter: var meter } && (meter.Over || meter.Percent >= NearBudgetPercent) ? meter : null;
-        return new RunRow(run, Why(run, near, now), Glyph(run), spend, Age(run, now), ended);
+        return new RunRow(run, Why(run, near, now), Glyph(run), spend, Ago(run.StartedAt, now), Took(run), ended);
     }
 
     public static RunWhy? Why(AgentRunSummary run, Meter? nearBudget, DateTimeOffset now)
@@ -313,8 +315,7 @@ internal static class AgentRunsRows
         return new RunGlyph(count > GlyphCells, Math.Min(count, GlyphCells), tone, $"{Number(count)} node {(count == 1 ? "execution" : "executions")}, {state}");
     }
 
-    public static string Age(AgentRunSummary run, DateTimeOffset now)
-        => run.EndedAt is { } ended ? $"took {Duration(ended - run.StartedAt)}" : Elapsed(now - run.StartedAt);
+    public static string? Took(AgentRunSummary run) => run.EndedAt is { } ended ? $"took {Duration(ended - run.StartedAt)}" : null;
 
     public static RunSpend Spend(Guid runId, IEnumerable<AgentBudgetView> budgets)
     {
