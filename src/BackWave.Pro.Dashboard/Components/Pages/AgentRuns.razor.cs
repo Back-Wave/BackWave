@@ -44,7 +44,8 @@ public partial class AgentRuns
     };
 
     private static string MeterTitle(Meter meter)
-        => $"{meter.Label} · {meter.Unit} {AgentRunsRows.Number(meter.Consumed)} / {AgentRunsRows.Number(meter.Limit ?? 0)} · {meter.Mode}";
+        => $"{meter.Label} · {meter.Unit} {AgentRunsRows.Number(meter.Consumed)} / {AgentRunsRows.Number(meter.Limit ?? 0)} · {meter.Mode}"
+            + (meter.Holds is { } holds ? $" · {holds}" : "");
 
     private static string Rounded(Meter meter) => Math.Round(meter.Percent ?? 0).ToString(CultureInfo.InvariantCulture) + "%";
 

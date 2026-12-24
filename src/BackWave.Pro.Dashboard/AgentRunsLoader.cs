@@ -65,7 +65,7 @@ internal static class AgentRunsLoader
 
         var now = (services.GetService<TimeProvider>() ?? TimeProvider.System).GetUtcNow();
         var catalog = services.GetRequiredService<AgentCatalog>();
-        var spends = await SpendsAsync(services, catalog, @operator, page.Runs, ct).ConfigureAwait(false);
+        var spends = await SpendsAsync(services, catalog, monitor, @operator, page.Runs, ct).ConfigureAwait(false);
         var buttons = new AgentRunButtons(http, agents, @operator, context.Options.ResolveActor(http), $"{context.BasePath}/agents");
         var model = new AgentRunsPageModel.Shown(context.BasePath)
         {
@@ -111,7 +111,7 @@ internal static class AgentRunsLoader
     }
 
     private static async Task<Dictionary<Guid, RunSpend>> SpendsAsync(
-        IServiceProvider services, AgentCatalog catalog, AgentOperator @operator, IReadOnlyList<AgentRunSummary> runs, CancellationToken ct)
+        IServiceProvider services, AgentCatalog catalog, AgentMonitor monitor, AgentOperator @operator, IReadOnlyList<AgentRunSummary> runs, CancellationToken ct)
     {
         var spends = new Dictionary<Guid, RunSpend>();
         var keys = new Dictionary<string, (Guid RunId, string Unit)>(StringComparer.Ordinal);
@@ -137,7 +137,10 @@ internal static class AgentRunsLoader
         var rows = await ((IBudgetStore)services.GetRequiredService<IJobStore>()).GetBudgetsAsync(keys.Keys, ct).ConfigureAwait(false);
         foreach (var byRun in rows.Where(r => keys.ContainsKey(r.BudgetKey)).GroupBy(r => keys[r.BudgetKey].RunId))
         {
-            spends[byRun.Key] = AgentRunsRows.Spend(byRun.Key, byRun.Select(row => new AgentBudgetView
+            var held = runs.First(run => run.RunId == byRun.Key).Wait?.Reason == AgentWaitReason.BudgetExhausted
+                ? await BudgetHoldAsync(monitor, byRun.Key, ct).ConfigureAwait(false)
+                : null;
+            spends[byRun.Key] = AgentRunsRows.Spend(byRun.Key, held, byRun.Select(row => new AgentBudgetView
             {
                 Scope = AgentBudgetScope.Run(byRun.Key),
                 Unit = row.Unit,
@@ -148,6 +151,19 @@ internal static class AgentRunsLoader
             }));
         }
         return spends;
+    }
+
+    // Only a held run pays for this read, so the meter can name the budget that holds it, as the run page does.
+    private static async Task<BudgetHold?> BudgetHoldAsync(AgentMonitor monitor, Guid runId, CancellationToken ct)
+    {
+        try
+        {
+            return await monitor.ReadRunAsync(runId, ct).ConfigureAwait(false) is AgentRunRead.Projected read ? monitor.BudgetHoldOf(read) : null;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return null;
+        }
     }
 
     private static async Task<ControlsCard> ControlsAsync(
