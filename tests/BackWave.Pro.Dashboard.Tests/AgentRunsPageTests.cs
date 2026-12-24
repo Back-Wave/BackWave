@@ -90,7 +90,7 @@ public sealed partial class AgentRunsPageTests
         var held = Row(all, runs.Budget);
         Assert.Contains("<span class=\"ag-why ag-why--red\">Budget exhausted</span>", held);
         Assert.DoesNotContain("ag-mini-meter", held);
-        Assert.Contains("title=\"A budget holds this run. Its run page shows which budget, and what the next effect needs.\">-</span>", held);
+        Assert.Contains("title=\"A budget holds this run. Open the run page for its budgets.\">-</span>", held);
 
         Assert.Equal(Ids(runs.Failed), Ids([.. RowIds(await host.TextAsync($"{Runs}?tab=failed"))]));
         Assert.Equal(Ids(runs.Completed), Ids([.. RowIds(await host.TextAsync($"{Runs}?tab=completed"))]));

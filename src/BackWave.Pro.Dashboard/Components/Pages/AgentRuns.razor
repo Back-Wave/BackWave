@@ -149,7 +149,7 @@
                                                     <span class="ag-mini-meter" title="@MeterTitle(meter)"><span class="ag-mini-meter__bar"><span class="ag-meter__fill ag-meter__fill--@meter.Tone.ToString().ToLowerInvariant()" style="width:@Percent(meter.FillPercent)"></span></span><span class="mono@(meter.Tone == MeterTone.Red ? " ag-is-red" : "")">@Rounded(meter)</span></span>
                                                     break;
                                                 case RunSpend.HeldByUnnamedBudget:
-                                                    <span class="ag-muted" title="A budget holds this run. Its run page shows which budget, and what the next effect needs.">-</span>
+                                                    <span class="ag-muted" title="A budget holds this run. Open the run page for its budgets.">-</span>
                                                     break;
                                                 case RunSpend.Denied spendDenied:
                                                     <span class="ag-muted" title="@spendDenied.Why">-</span>
