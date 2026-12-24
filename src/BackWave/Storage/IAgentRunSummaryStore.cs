@@ -50,6 +50,10 @@ namespace BackWave.Storage;
 /// earlier version or a host that died made it with no mark.
 /// </para>
 /// </summary>
+/// <remarks>
+/// Like every Agents store interface, this interface can change in a minor release of BackWave. A custom store
+/// that implements it can need changes when you upgrade.
+/// </remarks>
 public interface IAgentRunSummaryStore
 {
     /// <summary>
