@@ -81,21 +81,21 @@ internal static class SqliteStatementCounts
         this SqliteCommand command, CancellationToken cancellationToken)
     {
         CountStatement();
-        return CancellableAsync(command.ExecuteNonQueryAsync(cancellationToken), cancellationToken);
+        return CancellableAsync(() => command.ExecuteNonQueryAsync(cancellationToken), cancellationToken);
     }
 
     internal static Task<SqliteDataReader> ExecuteReaderCountedAsync(
         this SqliteCommand command, CancellationToken cancellationToken)
     {
         CountStatement();
-        return CancellableAsync(command.ExecuteReaderAsync(cancellationToken), cancellationToken);
+        return CancellableAsync(() => command.ExecuteReaderAsync(cancellationToken), cancellationToken);
     }
 
     internal static Task<object?> ExecuteScalarCountedAsync(
         this SqliteCommand command, CancellationToken cancellationToken)
     {
         CountStatement();
-        return CancellableAsync(command.ExecuteScalarAsync(cancellationToken), cancellationToken);
+        return CancellableAsync(() => command.ExecuteScalarAsync(cancellationToken), cancellationToken);
     }
 
     // BEGIN IMMEDIATE takes the write lock, so this is where one writer waits on another.
@@ -116,11 +116,12 @@ internal static class SqliteStatementCounts
     // short: it waits out the busy timeout and throws a SqliteException. Every caller reads
     // OperationCanceledException as the stop and anything else as a store fault, so the cancel leaves here as
     // the former, with the provider error kept as its inner exception.
-    private static async Task<T> CancellableAsync<T>(Task<T> call, CancellationToken cancellationToken)
+    // The call starts inside the try, because the driver can throw before it returns a task.
+    private static async Task<T> CancellableAsync<T>(Func<Task<T>> call, CancellationToken cancellationToken)
     {
         try
         {
-            return await call.ConfigureAwait(false);
+            return await call().ConfigureAwait(false);
         }
         catch (SqliteException exception) when (cancellationToken.IsCancellationRequested)
         {
