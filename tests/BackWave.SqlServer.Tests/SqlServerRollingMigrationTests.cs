@@ -1,5 +1,3 @@
-using System.Globalization;
-using System.Text.RegularExpressions;
 using Microsoft.Data.SqlClient;
 
 namespace BackWave.SqlServer.Tests;
@@ -10,7 +8,7 @@ namespace BackWave.SqlServer.Tests;
 /// fails the node's operation.
 /// </summary>
 [Collection("sqlserver")]
-public sealed partial class SqlServerRollingMigrationTests
+public sealed class SqlServerRollingMigrationTests
 {
     private const string Schema = "bw_rolling";
 
@@ -35,14 +33,19 @@ public sealed partial class SqlServerRollingMigrationTests
         await SchemaAtAsync(from);
         var tables = await TablesAsync();
         var holders = new Dictionary<string, (SqlConnection Connection, SqlTransaction Transaction)>();
+        var holderSessions = new Dictionary<int, string>();
         foreach (var table in tables.Values)
         {
             var connection = new SqlConnection(SqlServerTestDatabase.ConnectionString);
             await connection.OpenAsync();
             var transaction = connection.BeginTransaction();
-            await using (var command = new SqlCommand($"SELECT COUNT(*) FROM {Schema}.{table} WITH (TABLOCKX, HOLDLOCK)", connection, transaction))
+            await using (var command = new SqlCommand(
+                $"SELECT COUNT(*) FROM {Schema}.{table} WITH (TABLOCKX, HOLDLOCK); SELECT @@SPID;", connection, transaction))
             {
-                await command.ExecuteScalarAsync();
+                await using var reader = await command.ExecuteReaderAsync();
+                await reader.NextResultAsync();
+                await reader.ReadAsync();
+                holderSessions[reader.GetInt16(0)] = table;
             }
             holders[table] = (connection, transaction);
         }
@@ -52,7 +55,7 @@ public sealed partial class SqlServerRollingMigrationTests
         var migration = SqlServerMigrator.MigrateAsync(SqlServerTestDatabase.ConnectionString, Schema);
         try
         {
-            while (await WaitingOrDoneAsync(migration, tables) is { } wait)
+            while (await WaitingOrDoneAsync(migration, tables, holderSessions) is { } wait)
             {
                 heldWhileWaiting += wait.Held.Count;
                 violations.AddRange(wait.Held.Where(h => WriteBlockingModes.Contains(h.Mode))
@@ -117,9 +120,10 @@ public sealed partial class SqlServerRollingMigrationTests
         return tables;
     }
 
-    // Null once the migration is done, or the lock it waits for on one of the tables, with the locks it holds on them.
-    // The wait comes from sys.dm_os_waiting_tasks: sys.dm_tran_locks did not list a Sch-M wait that it reports.
-    private static async Task<Wait?> WaitingOrDoneAsync(Task migration, IReadOnlyDictionary<long, string> tables)
+    // Null once the migration is done, or the table of the holder it waits for, with the locks it holds on the tables.
+    // A wait is told by the session that blocks it: the object id of a Sch-M wait on a held table is not the table's.
+    private static async Task<Wait?> WaitingOrDoneAsync(
+        Task migration, IReadOnlyDictionary<long, string> tables, IReadOnlyDictionary<int, string> holderSessions)
     {
         var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(60);
         await using var connection = new SqlConnection(SqlServerTestDatabase.ConnectionString);
@@ -128,8 +132,8 @@ public sealed partial class SqlServerRollingMigrationTests
         {
             await using (var command = new SqlCommand(
                 """
-                SELECT session_id, wait_type, resource_description FROM sys.dm_os_waiting_tasks
-                WHERE wait_type LIKE 'LCK[_]M[_]%' AND resource_description LIKE 'objectlock %'
+                SELECT session_id, wait_type, blocking_session_id FROM sys.dm_os_waiting_tasks
+                WHERE wait_type LIKE 'LCK[_]M[_]%' AND blocking_session_id IS NOT NULL
                 """, connection))
             {
                 (int Session, string Table, string Mode)? waiting = null;
@@ -137,8 +141,7 @@ public sealed partial class SqlServerRollingMigrationTests
                 {
                     while (waiting is null && await reader.ReadAsync())
                     {
-                        var id = long.Parse(ObjectId().Match(reader.GetString(2)).Groups[1].Value, CultureInfo.InvariantCulture);
-                        if (tables.TryGetValue(id, out var table))
+                        if (holderSessions.TryGetValue(reader.GetInt16(2), out var table))
                         {
                             waiting = ((int)reader.GetInt16(0), table, reader.GetString(1)["LCK_M_".Length..]);
                         }
@@ -180,9 +183,6 @@ public sealed partial class SqlServerRollingMigrationTests
         }
         return held;
     }
-
-    [GeneratedRegex(@"objid=(\d+)")]
-    private static partial Regex ObjectId();
 
     private static async Task<string> WaitsAsync(SqlConnection connection)
     {
