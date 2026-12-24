@@ -151,7 +151,7 @@ public sealed partial class SqlServerRollingMigrationTests
             }
             if (DateTime.UtcNow >= deadline)
             {
-                Assert.Fail($"the migration neither waited on a table nor finished. Waits: {await WaitsAsync(connection)}");
+                Assert.Fail($"the migration neither waited on a table nor finished. Tables: {string.Join(",", tables.Select(t => $"{t.Value}={t.Key}"))}. Waits: {await WaitsAsync(connection)}");
             }
             await Task.Delay(10);
         }
@@ -189,8 +189,15 @@ public sealed partial class SqlServerRollingMigrationTests
         await using var command = new SqlCommand(
             """
             SELECT CONCAT(t.session_id, ' ', t.wait_type, ' ', t.wait_duration_ms, 'ms on ', t.resource_description,
-                          ' blocked by ', t.blocking_session_id)
+                          ' (', OBJECT_SCHEMA_NAME(TRY_CAST(SUBSTRING(t.resource_description,
+                              CHARINDEX('objid=', t.resource_description) + 6, 10) AS int)), '.',
+                          OBJECT_NAME(TRY_CAST(SUBSTRING(t.resource_description,
+                              CHARINDEX('objid=', t.resource_description) + 6, 10) AS int)), ')',
+                          ' blocked by ', t.blocking_session_id, ' running: ', b.event_info,
+                          ' | waiter running: ', w.event_info)
             FROM sys.dm_os_waiting_tasks t JOIN sys.dm_exec_sessions s ON s.session_id = t.session_id
+            OUTER APPLY sys.dm_exec_input_buffer(t.blocking_session_id, NULL) b
+            OUTER APPLY sys.dm_exec_input_buffer(t.session_id, NULL) w
             WHERE s.is_user_process = 1
             """, connection);
         var waits = new List<string>();
