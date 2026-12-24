@@ -160,7 +160,8 @@ public sealed class AgentTimelineOrderingTests
         var pause = waits.Single(w => w.Length < delayed).Drawn;
         var delay = waits.Single(w => w.Length == delayed).Drawn;
         Assert.True(delay >= pause - Tolerance, $"the {delayed} s delay is {delay:0.##}% wide, the {paused} s pause {pause:0.##}%");
-        Assert.InRange(view.Scale.Breaks.Sum(b => b.Width), 0, AgentTimeScale.MaxBreakShare + 1e-6);
+        // The pause holds live work, so the floors already put the waits past the cap; the delay widens only to the pause.
+        Assert.Equal(pause, delay, 6);
     }
 
     [Theory]

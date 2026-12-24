@@ -5,6 +5,12 @@ internal readonly record struct TimeSpanOf(DateTimeOffset From, DateTimeOffset T
     public long Ticks => (To - From).Ticks;
 }
 
+// A wait that is not exactly one gap: it is drawn as its live time plus the share it covers of each gap it overlaps.
+internal sealed record CrossingWait(long Ticks, IReadOnlyDictionary<int, double> Gaps, long Live)
+{
+    public double Drawn(double[] targets) => Live + Gaps.Sum(g => g.Value * targets[g.Key]);
+}
+
 internal sealed record TimeBreak(DateTimeOffset From, DateTimeOffset To, double X, double Width)
 {
     public bool Open { get; init; }
@@ -19,6 +25,8 @@ internal sealed class AgentTimeScale
     public const double BreakWidth = 5;
 
     public const double MaxBreakShare = 35;
+
+    private const int MaxEnvelopeRounds = 32;
 
     private readonly double _perTick;
 
@@ -43,7 +51,7 @@ internal sealed class AgentTimeScale
 
     public static AgentTimeScale Of(
         DateTimeOffset start, DateTimeOffset end, IEnumerable<TimeSpanOf> busy, bool compress, bool openEnd = false, IEnumerable<TimeSpanOf>? drawn = null,
-        bool openWait = false)
+        bool openWait = false, IEnumerable<TimeSpanOf>? waits = null)
     {
         end = end < start ? start : end;
         var total = (end - start).Ticks;
@@ -62,7 +70,7 @@ internal sealed class AgentTimeScale
         var open = openEnd && gaps[^1].To == end;
         var (targets, reserve) = live == 0
             ? ([.. gaps.Select(_ => 1d)], open ? 1d : 0)
-            : Targets(gaps, InLiveTime(drawnSpans, gaps), live, open);
+            : Targets(gaps, InLiveTime(drawnSpans, gaps), live, open, Crossing(waits is null ? [] : Clip(waits, start, end), gaps, openEnd ? end : null));
         var perTick = 100 / (live + (open ? targets.SkipLast(1).Sum() + reserve : targets.Sum()));
         var breaks = new List<TimeBreak>(gaps.Count);
         var x = 0d;
@@ -77,7 +85,7 @@ internal sealed class AgentTimeScale
         return new AgentTimeScale(start, end, breaks, perTick, open ? Math.Min(100, x) : 100);
     }
 
-    private static (double[] Targets, double Reserve) Targets(List<TimeSpanOf> gaps, List<long> stretches, long live, bool open)
+    private static (double[] Targets, double Reserve) Targets(List<TimeSpanOf> gaps, List<long> stretches, long live, bool open, List<CrossingWait> crossing)
     {
         var shorter = gaps.Select(g => (double)LongestUpTo(stretches, g.Ticks)).ToArray();
         var ideals = gaps.Select((g, i) => Math.Sqrt(g.Ticks * (shorter[i] > 0 ? shorter[i] : g.Ticks))).ToArray();
@@ -85,11 +93,99 @@ internal sealed class AgentTimeScale
         var longest = stretches.Count > 0 ? stretches[^1] : 0d;
         var closed = open ? gaps.Count - 1 : gaps.Count;
         var budget = live * MaxBreakShare / (100 - MaxBreakShare);
+        int[] byLength = [.. Enumerable.Range(0, closed).OrderBy(j => gaps[j].Ticks)];
         var level = Level(Total, budget, ideals.Take(closed).Append(budget).Append(longest).Max());
-        double[] targets = [.. gaps.Select((_, i) => Math.Min(ideals[i], Math.Max(floors[i], level)))];
-        return (targets, open ? Math.Max(longest, level) : 0);
+        return (Raised(level), open ? Math.Max(longest, level) : 0);
 
-        double Total(double at) => Enumerable.Range(0, closed).Sum(i => Math.Min(ideals[i], Math.Max(floors[i], at))) + (open ? Math.Max(longest, at) : 0);
+        double Total(double at) => Raised(at).Take(closed).Sum() + (open ? Math.Max(longest, at) : 0);
+
+        // The monotone envelope, to a fixpoint: single gaps keep their order by length; a closed gap at least as long as a
+        // crossing wait is drawn at least as wide as it; and a crossing wait drawn narrower than a shorter wait or live span
+        // widens one of its own gaps to match. Every step only widens; MaxEnvelopeRounds bounds the loop.
+        double[] Raised(double at)
+        {
+            double[] targets = [.. gaps.Select((_, i) => Math.Min(ideals[i], Math.Max(floors[i], at)))];
+            var changed = crossing.Count > 0;
+            for (var round = 0; changed && round < MaxEnvelopeRounds; round++)
+            {
+                changed = false;
+                var running = 0d;
+                foreach (var j in byLength)
+                {
+                    running = Math.Max(running, targets[j]);
+                    changed |= Widen(targets, j, running);
+                }
+                CrossingWait? widest = null;
+                foreach (var wait in crossing)
+                {
+                    var single = Enumerable.Range(0, closed).Where(j => gaps[j].Ticks <= wait.Ticks && !wait.Gaps.ContainsKey(j)).DefaultIfEmpty(-1).MaxBy(j => j < 0 ? 0 : targets[j]);
+                    var fromSingle = single < 0 ? 0 : targets[single];
+                    var fromLive = (double)LongestUpTo(stretches, wait.Ticks);
+                    var fromWait = widest?.Drawn(targets) ?? 0;
+                    var shorter = Math.Max(fromLive, Math.Max(fromSingle, fromWait));
+                    var drawn = wait.Drawn(targets);
+                    if (drawn < shorter)
+                    {
+                        // Widen the gap that gains this wait the most over what it must match.
+                        IReadOnlyDictionary<int, double> rival = fromLive >= shorter ? new Dictionary<int, double>()
+                            : widest is not null && fromWait >= fromSingle ? widest.Gaps
+                            : new Dictionary<int, double> { [single] = 1 };
+                        var (gap, gain) = wait.Gaps.Where(g => g.Key < closed)
+                            .Select(g => (g.Key, Gain: g.Value - rival.GetValueOrDefault(g.Key)))
+                            .OrderByDescending(g => g.Gain).ThenByDescending(g => gaps[g.Key].Ticks).FirstOrDefault();
+                        if (gain > 0)
+                        {
+                            changed |= Widen(targets, gap, targets[gap] + (shorter - drawn) / gain);
+                            drawn = wait.Drawn(targets);
+                        }
+                    }
+                    widest = widest is null || drawn >= widest.Drawn(targets) ? wait : widest;
+                    for (var j = 0; j < closed; j++)
+                    {
+                        if (gaps[j].Ticks >= wait.Ticks && !wait.Gaps.ContainsKey(j))
+                        {
+                            changed |= Widen(targets, j, drawn);
+                        }
+                    }
+                }
+            }
+            return targets;
+        }
+
+        static bool Widen(double[] targets, int at, double to)
+        {
+            if (targets[at] >= to)
+            {
+                return false;
+            }
+            targets[at] = to;
+            return true;
+        }
+    }
+
+    private static List<CrossingWait> Crossing(List<TimeSpanOf> waits, List<TimeSpanOf> gaps, DateTimeOffset? openEnd)
+    {
+        var crossing = new List<CrossingWait>();
+        foreach (var wait in waits.Where(w => w.Ticks > 0 && w.To != openEnd))
+        {
+            var covered = new Dictionary<int, double>();
+            var idle = 0L;
+            for (var i = 0; i < gaps.Count; i++)
+            {
+                var overlap = (Min(gaps[i].To, wait.To) - Max(gaps[i].From, wait.From)).Ticks;
+                if (overlap > 0)
+                {
+                    covered[i] = overlap / (double)gaps[i].Ticks;
+                    idle += overlap;
+                }
+            }
+            if (covered.Count == 0 || (covered.Count == 1 && idle == wait.Ticks && covered.Values.Single() == 1))
+            {
+                continue;
+            }
+            crossing.Add(new CrossingWait(wait.Ticks, covered, wait.Ticks - idle));
+        }
+        return [.. crossing.OrderBy(w => w.Ticks)];
     }
 
     private static double Level(Func<double, double> total, double budget, double high)
