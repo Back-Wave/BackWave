@@ -84,6 +84,14 @@ public sealed partial class AgentRunsPageTests
         Assert.Contains("<span class=\"ag-why ag-why--amber\">Paused</span>", Row(all, runs.Paused));
         Assert.Equal("amber", LastCellTone(Row(all, runs.Paused)));
         Assert.Equal("red", LastCellTone(Row(all, runs.Quarantined)));
+        Assert.Contains("<th class=\"num\">started</th>", all);
+        Assert.Matches("data-label=\"started\"><span data-bw-text>(just now|[0-9]+[smh] ago)</span><div class=\"ag-why__sub\">took [^<]+</div></td>", Row(all, runs.Failed));
+        Assert.Matches("data-label=\"started\"><span data-bw-text>(just now|[0-9]+[smh] ago)</span></td>", Row(all, runs.Paused));
+        var held = Row(all, runs.Budget);
+        Assert.Contains("<span class=\"ag-why ag-why--red\">Budget exhausted</span>", held);
+        Assert.Contains("ag-meter__fill--red", held);
+        Assert.Contains("<span class=\"mono ag-is-red\">", held);
+        Assert.Contains("needs up to", held);
 
         Assert.Equal(Ids(runs.Failed), Ids([.. RowIds(await host.TextAsync($"{Runs}?tab=failed"))]));
         Assert.Equal(Ids(runs.Completed), Ids([.. RowIds(await host.TextAsync($"{Runs}?tab=completed"))]));
