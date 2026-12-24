@@ -17,8 +17,8 @@ public sealed class AgentRunEndingTests
         { "quarantined before its first visit", "red" },
         { "cancelled while it ran", "navy" },
         { "cancelled at append", "navy" },
-        { "drained", "green" },
-        { "limit exceeded", "green" },
+        { "drained", "navy" },
+        { "limit exceeded", "red" },
         { "refused", "red" },
     };
 
@@ -28,11 +28,11 @@ public sealed class AgentRunEndingTests
     {
         var (chain, status) = Ended(ending);
         var run = Fixtures.Run(chain, status);
-        var entries = AgentSteps.Build(chain.Slots, showSystem: false, limit: null);
-        var last = entries.OfType<StepEntry.Step>().Last().Slot;
+        var entries = AgentSteps.Build(chain.Slots, showSystem: true, limit: null);
+        var last = chain.Slots[^1];
 
         var node = AgentGraph.Observe("A", ["A", "B"], chain.Slots, run).Nodes.Single(n => n.Key == GraphKey.Of(last));
-        var row = AgentTimeline.Build(run, chain.Slots, entries, new Dictionary<Guid, IReadOnlyList<AttemptRow>>(), null, chain.Clock, compress: true, showSystem: false)
+        var row = AgentTimeline.Build(run, chain.Slots, entries, new Dictionary<Guid, IReadOnlyList<AttemptRow>>(), null, chain.Clock, compress: true, showSystem: true)
             .Rows.OfType<TimelineRow.Line>().Single(l => l.Select == last.ExecutionId);
         var look = AgentRunMarkup.Look(last);
 

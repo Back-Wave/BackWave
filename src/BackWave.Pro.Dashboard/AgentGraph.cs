@@ -240,11 +240,12 @@ internal static partial class AgentGraph
             visits = [cancelled];
         }
         var hold = current ? HoldOf(run.Wait) : null;
-        var latest = slots.LastOrDefault(s => GraphKey.Of(s) == key && !s.PassesThrough() && s.Decision is not AgentSlotDecision.AwaitApproval);
+        var latest = LatestOf(key, slots);
         var failures = visits.Count(v => v.Status == AgentSlotStatus.Failed || v.Decision is AgentSlotDecision.Fail or AgentSlotDecision.Refuse)
-            + (latest is { Status: AgentSlotStatus.Failed } && !visits.Contains(latest) ? 1 : 0);
+            + (latest is not null && !visits.Contains(latest) && Ending(latest) == GraphNodeState.Failed ? 1 : 0);
         var caption = visits is [.., { Branch: null, Decision: AgentSlotDecision.Refuse }] ? "refused"
             : key is GraphKey.Gate ? GateCaption(visits, slots)
+            : visits.Count == 0 && latest?.Decision is AgentSlotDecision.End end ? $"{end.Status.ToString().ToLowerInvariant()} before it ran"
             : null;
         return new GraphNode(key, StateOf(visits, latest, run, current, hold), visits.Count, failures, current, hold, caption);
     }
@@ -264,12 +265,7 @@ internal static partial class AgentGraph
         }
         if (visits.Count == 0)
         {
-            return latest?.Status switch
-            {
-                AgentSlotStatus.Cancelled => GraphNodeState.Cancelled,
-                AgentSlotStatus.Failed => GraphNodeState.Failed,
-                _ => GraphNodeState.Unvisited,
-            };
+            return (latest is null ? null : Ending(latest)) ?? GraphNodeState.Unvisited;
         }
         var last = visits[^1];
         if (last.IsOpen())
@@ -280,14 +276,22 @@ internal static partial class AgentGraph
         {
             return GraphNodeState.Failed;
         }
-        return (latest ?? last) switch
-        {
-            { Status: AgentSlotStatus.Failed } => GraphNodeState.Failed,
-            { Status: AgentSlotStatus.Cancelled } or { Decision: AgentSlotDecision.End } => GraphNodeState.Cancelled,
-            { Branch: null, Decision: AgentSlotDecision.Fail or AgentSlotDecision.Refuse } => GraphNodeState.Failed,
-            _ => GraphNodeState.Succeeded,
-        };
+        return Ending(latest ?? last) ?? ((latest ?? last) is { Branch: null, Decision: AgentSlotDecision.Fail or AgentSlotDecision.Refuse }
+            ? GraphNodeState.Failed
+            : GraphNodeState.Succeeded);
     }
+
+    public static AgentSlotView? LatestOf(GraphKey key, IReadOnlyList<AgentSlotView> slots)
+        => slots.LastOrDefault(s => GraphKey.Of(s) == key
+            && (!s.PassesThrough() || s.Decision is AgentSlotDecision.End)
+            && s.Decision is not AgentSlotDecision.AwaitApproval);
+
+    private static GraphNodeState? Ending(AgentSlotView slot) => slot switch
+    {
+        { Status: AgentSlotStatus.Failed } or { Decision: AgentSlotDecision.End { Status: AgentRunStatus.Failed } } => GraphNodeState.Failed,
+        { Status: AgentSlotStatus.Cancelled } or { Decision: AgentSlotDecision.End } => GraphNodeState.Cancelled,
+        _ => null,
+    };
 
     private static string GateCaption(IReadOnlyList<AgentSlotView> visits, IReadOnlyList<AgentSlotView> slots)
     {

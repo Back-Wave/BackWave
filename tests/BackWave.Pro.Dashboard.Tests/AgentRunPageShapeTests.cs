@@ -124,6 +124,45 @@ public sealed partial class AgentRunPageShapeTests
 
         Assert.Contains("<a title=\"Send\" class=\"ag-g-node ag-g-node--navy ", page);
         Assert.Contains("<b>Send</b><small>cancelled before it ran</small>", page);
+
+        var clicked = await host.TextAsync($"{Page(run)}?node=node:Send");
+        Assert.Contains($"<span class=\"mono ag-id\" title=\"{send.ExecutionId:D}\">exec {send.ExecutionId:D}</span>", clicked);
+    }
+
+    [Fact]
+    public async Task ADrainThatEndedTheRunBeforeANodeRan_ShowsInTheGraph_AsTheStepListShowsIt()
+    {
+        await using var host = await PageHost.StartAsync(new PageHostOptions());
+        var run = await host.StartAsync<PageLaterAgent>(Acme);
+        await host.UntilAsync(run, r => r.Wait?.Reason == AgentWaitReason.Delay);
+        await host.Operator.ApplyControlAsync(new AgentControlRequest
+        {
+            Verb = ControlVerb.Drain, Scope = AgentControlScope.Run(run), Actor = "dana", Reason = "shutting down",
+        });
+        Assert.Equal(AgentRunStatus.Drained, (await host.DoneAsync(run)).Status);
+        var send = await host.SlotAsync(run, s => s.Node == "Send");
+        Assert.IsType<AgentSlotDecision.End>(send.Decision);
+
+        var page = await host.TextAsync($"{Page(run)}?system=1");
+
+        Assert.Contains("<a title=\"Send\" class=\"ag-g-node ag-g-node--navy ", page);
+        Assert.Contains("<b>Send</b><small>drained before it ran</small>", page);
+        Assert.Matches("<span class=\"ag-tone-dot ag-tone-dot--navy\"></span>\\s*<a class=\"ag-tl-sel\"[^>]*><b>Send</b>", await host.TextAsync($"{Page(run)}?system=1&tab=timeline"));
+        Assert.Contains($"title=\"{send.ExecutionId:D}\">exec {send.ExecutionId:D}</span>", await host.TextAsync($"{Page(run)}?node=node:Send"));
+    }
+
+    [Fact]
+    public async Task ALimitThatEndedTheRun_ShowsInTheGraph_AsAFailureOfTheNodeItStopped()
+    {
+        await using var host = await PageHost.StartAsync(new PageHostOptions());
+        var run = await host.StartAsync<PageLimitAgent>(Acme);
+        Assert.StartsWith("LimitExceeded", (await host.DoneAsync(run)).FailureReason);
+        var ended = await host.SlotAsync(run, s => s.Decision is AgentSlotDecision.End);
+
+        var page = await host.TextAsync(Page(run));
+
+        Assert.Contains($"<a title=\"{ended.Node}\" class=\"ag-g-node ag-g-node--red ", page);
+        Assert.Contains($"title=\"{ended.ExecutionId:D}\">exec {ended.ExecutionId:D}</span>", await host.TextAsync($"{Page(run)}?node=node:{ended.Node}"));
     }
 
     [Fact]
