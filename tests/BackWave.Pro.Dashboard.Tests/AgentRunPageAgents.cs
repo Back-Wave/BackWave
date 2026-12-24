@@ -216,6 +216,16 @@ public sealed partial class PageSpendAgent
     }
 }
 
+[Agent("page-later")]
+public sealed partial class PageLaterAgent
+{
+    [AgentNode(Start = true)]
+    public NodeResult<PageState> Plan(PageState state) => Delay(TimeSpan.FromDays(1), Next.Send(state));
+
+    [AgentNode]
+    public NodeResult<PageState> Send(PageState state) => Complete(state);
+}
+
 [Agent("page-stubborn")]
 public sealed partial class PageStubbornAgent
 {

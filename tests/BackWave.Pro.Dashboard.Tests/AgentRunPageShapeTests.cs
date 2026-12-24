@@ -107,6 +107,26 @@ public sealed partial class AgentRunPageShapeTests
     }
 
     [Fact]
+    public async Task ANodeCancelledBeforeItRan_IsCancelledInTheGraph_AndSaysItNeverRan()
+    {
+        await using var host = await PageHost.StartAsync(new PageHostOptions());
+        var run = await host.StartAsync<PageLaterAgent>(Acme);
+        await host.UntilAsync(run, r => r.Wait?.Reason == AgentWaitReason.Delay);
+        await host.Operator.ApplyControlAsync(new AgentControlRequest
+        {
+            Verb = ControlVerb.Cancel, Scope = AgentControlScope.Run(run), Actor = "dana", Reason = "not needed",
+        });
+        Assert.Equal(AgentRunStatus.Cancelled, (await host.DoneAsync(run)).Status);
+        var send = await host.SlotAsync(run, s => s.Node == "Send");
+        Assert.Equal((AgentSlotStatus.Cancelled, 0), (send.Status, send.Attempts));
+
+        var page = await host.TextAsync(Page(run));
+
+        Assert.Contains("<a title=\"Send\" class=\"ag-g-node ag-g-node--navy ", page);
+        Assert.Contains("<b>Send</b><small>cancelled before it ran</small>", page);
+    }
+
+    [Fact]
     public async Task ALongScopeAttribute_WrapsInFullInTheHeader_SoNoKeyboardOrPointerIsNeededToReadIt()
     {
         const string Value = "a-tenant-name-long-enough-to-run-past-the-header-cell-0123456789";
