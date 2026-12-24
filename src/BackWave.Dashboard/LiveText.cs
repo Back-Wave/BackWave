@@ -16,6 +16,6 @@ internal static partial class LiveText
         return texts.Any(t => t.Contains('\n') || t.Contains('\r')) ? null : texts;
     }
 
-    [GeneratedRegex(@"(<[a-z][^<>]*?\sdata-bw-text(?:=""[^""]*"")?(?=[\s/>])[^<>]*>)([^<]*)(?=<)", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"(<[a-z][\w-]*(?:\s+[^\s=<>""]+(?:=""[^""]*"")?)*?\s+data-bw-text(?:=""[^""]*"")?(?:\s+[^\s=<>""]+(?:=""[^""]*"")?)*\s*>)([^<]*)(?=<)", RegexOptions.CultureInvariant)]
     private static partial Regex Marked();
 }

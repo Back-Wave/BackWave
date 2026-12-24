@@ -64,6 +64,8 @@ public sealed partial class PenTintContrastTests
         { ".ag-edge-label", "--surface-sunken" },
         { ".ag-edge-label--pending", "--surface-sunken" },
         { ".bw-json__str", "--surface-sunken" },
+        { ".bw-json__num", "--surface-sunken" },
+        { ".bw-json__bool", "--surface-sunken" },
         { ".bw-graph__controls .bw-graph__minimap-toggle[aria-pressed=\"true\"]:enabled", "--wave-100" },
     };
 

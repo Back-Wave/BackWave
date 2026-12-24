@@ -15,6 +15,7 @@ public sealed class LiveTextTests
     [InlineData("<p><span data-bw-text>4 s</span><b>Check</b></p>", "<p><span data-bw-text>8 s</span><b>Notify</b></p>")]
     [InlineData("<p><span data-bw-text>4 s</span></p>", "<p><span data-bw-text>4 s</span><span data-bw-text>1 s</span></p>")]
     [InlineData("<p><span>4 s</span></p>", "<p><span>8 s</span></p>")]
+    [InlineData("<p><span title=\"a data-bw-text b\">4 s</span></p>", "<p><span title=\"a data-bw-text b\">8 s</span></p>")]
     [InlineData("<p><span data-bw-text>4 s</span></p>", "<p><span data-bw-text>two\nlines</span></p>")]
     public void AnyOtherChange_ReturnsNull_SoTheWholeRegionIsSent(string before, string after)
         => Assert.Null(LiveText.MarkedTextsIfOnlyTheyChanged(before, after));

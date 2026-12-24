@@ -359,7 +359,7 @@ a.ag-g-node:focus-visible, a.ag-g-gate:focus-visible, a.ag-st:focus-visible, a.a
 .ag-tl-bar--amber { background: var(--pen-amber); }
 .ag-tl-bar--navy { background: var(--ink-500); }
 .ag-tl-bar--open { border-right: 2px dashed var(--text-secondary); border-top-right-radius: 0; border-bottom-right-radius: 0; }
-.ag-tl-wait { --wait-ink: var(--pen-amber); height: 12px; margin-top: -6px; min-width: 0; width: max(var(--w), min(12px, var(--room))); background-color: var(--pen-amber-tint); background-image: var(--hatch-amber); box-shadow: inset 1.5px 0 var(--wait-ink), inset 0 1.5px var(--wait-ink), inset 0 -1.5px var(--wait-ink), inset -1.5px 0 var(--wait-ink); }
+.ag-tl-wait { --wait-ink: var(--pen-amber); height: 12px; margin-top: -6px; min-width: 0; width: max(var(--w), min(12px, var(--room)), 3px); margin-left: min(0px, var(--room) - 3px); background-color: var(--pen-amber-tint); background-image: var(--hatch-amber); box-shadow: inset 1.5px 0 var(--wait-ink), inset 0 1.5px var(--wait-ink), inset 0 -1.5px var(--wait-ink), inset -1.5px 0 var(--wait-ink); }
 .ag-tl-wait--red { --wait-ink: var(--pen-red); background-color: var(--pen-red-tint); background-image: var(--hatch-red); }
 .ag-tl-wait.ag-tl-bar--open { border-right: 0; box-shadow: inset 1.5px 0 var(--wait-ink), inset 0 1.5px var(--wait-ink), inset 0 -1.5px var(--wait-ink); }
 .ag-tl-wait.ag-tl-bar--open::after { content: ""; position: absolute; top: 0; bottom: 0; right: 0; border-right: 2px dashed var(--wait-ink); }

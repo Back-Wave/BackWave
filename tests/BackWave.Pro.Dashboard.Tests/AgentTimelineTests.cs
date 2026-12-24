@@ -91,7 +91,7 @@ public sealed class AgentTimelineTests
     }
 
     [Fact]
-    public void ADelayCutShortByAQuarantine_SharesTheHoldsBreak_AndHasNoRoomPastTheHoldsStart()
+    public void ADelayThatAHoldFollows_SharesTheHoldsBreak_AndHasNoRoomPastTheHoldsStart()
     {
         var chain = new SlotChain();
         var until = chain.Clock.AddSeconds(40);
