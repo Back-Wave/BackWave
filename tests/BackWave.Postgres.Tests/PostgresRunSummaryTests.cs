@@ -192,6 +192,83 @@ public sealed class PostgresRunSummaryTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public async Task AParentAndTenantCount_ReadsTheChildren_NotTheTenant()
+    {
+        await using var store = await PostgresTestDatabase.CreateFreshStoreAsync();
+        await using var dataSource = NpgsqlDataSource.Create(PostgresTestDatabase.ConnectionString);
+        var parent = await SeedTenantWithChildrenAsync(dataSource);
+        RunSummaryFilter children = new() { ParentRunId = parent, Attributes = [new("tenant", "beta")] };
+        (string Shape, PostgresJobStore.SummaryStatement Statement)[] shapes =
+        [
+            ("count", PostgresJobStore.CountStatement(children, 10_001)),
+            ("grouped count", PostgresJobStore.GroupCountStatement(children, 100_001)),
+            ("grouped count, no limit", PostgresJobStore.GroupCountStatement(children, long.MaxValue)),
+        ];
+
+        Assert.Equal(TenantChildren, await store.CountRunSummariesAsync(children, 10_001));
+        Assert.Equal(TenantChildren, (await store.CountRunSummaryGroupsAsync(children, 100_001)).Sum(group => group.Count));
+        foreach (var (shape, statement) in shapes)
+        {
+            var (text, json) = await ExplainAsync(dataSource, statement, analyze: true);
+            output.WriteLine($"-- {shape}{Environment.NewLine}{text}{Environment.NewLine}");
+            var read = RowsRead(JsonDocument.Parse(json).RootElement);
+            Assert.True(
+                read <= 4 * AllChildren,
+                $"The {shape} of a parent's {AllChildren} children read {read} rows of agent_runs and agent_run_attributes.");
+        }
+    }
+
+    private const int TenantChildren = 12;
+
+    private const int AllChildren = 14;
+
+    private static async Task<Guid> SeedTenantWithChildrenAsync(NpgsqlDataSource dataSource)
+    {
+        var parent = Guid.NewGuid();
+        await ExecuteAsync(
+            dataSource,
+            $"""
+            INSERT INTO backwave.workflows (workflow_id, name, created_at)
+            SELECT md5('run' || i)::uuid, 'agent', '2026-01-01T00:00:00Z'::timestamptz FROM generate_series(1, 60000) AS i;
+            INSERT INTO backwave.agent_run_attributes (key, value, workflow_id)
+            SELECT '$run', md5('run' || i)::uuid::text, md5('run' || i)::uuid FROM generate_series(1, 60000) AS i
+            UNION ALL
+            SELECT 'tenant', CASE WHEN i % 6 = 0 THEN 'acme' ELSE 'beta' END, md5('run' || i)::uuid FROM generate_series(1, 60000) AS i;
+            INSERT INTO backwave.agent_runs (
+                run_id, segment_id, agent, version, parent_run_id, status, attention, node_executions, started_at,
+                dirty_version, clean_version, refreshed_at)
+            SELECT md5('run' || i)::uuid, md5('run' || i)::uuid, 'agent', 1,
+                   CASE WHEN i <= {AllChildren} THEN '{parent}'::uuid WHEN i % 10 = 0 THEN md5('parent' || (i % 1000))::uuid END,
+                   i % 5, 0, 3, {T0.UtcTicks} + i::bigint * 10000000, 1, 1, {T0.UtcTicks}
+            FROM generate_series(1, 60000) AS i;
+            ANALYZE backwave.workflows;
+            ANALYZE backwave.agent_run_attributes;
+            ANALYZE backwave.agent_runs;
+            """);
+        return parent;
+    }
+
+    private static long RowsRead(JsonElement node)
+    {
+        if (node.ValueKind == JsonValueKind.Array)
+        {
+            return node.EnumerateArray().Sum(RowsRead);
+        }
+        if (node.ValueKind != JsonValueKind.Object)
+        {
+            return 0;
+        }
+        long here = 0;
+        if (node.TryGetProperty("Relation Name", out var relation) && relation.GetString() is "agent_runs" or "agent_run_attributes")
+        {
+            var perLoop = node.GetProperty("Actual Rows").GetInt64()
+                + (node.TryGetProperty("Rows Removed by Filter", out var removed) ? removed.GetInt64() : 0);
+            here = perLoop * node.GetProperty("Actual Loops").GetInt64();
+        }
+        return here + node.EnumerateObject().Sum(property => RowsRead(property.Value));
+    }
+
+    [Fact]
     public async Task AClaim_ReadsOnlyItsPage_WhenEveryRowSharesOneRefreshTime()
     {
         const string Schema = "bw_run_summary_dirty_ties";

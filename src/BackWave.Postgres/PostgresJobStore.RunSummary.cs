@@ -352,12 +352,14 @@ public sealed partial class PostgresJobStore : IAgentRunSummaryStore
         };
     }
 
+    private static bool ReadsTheSummariesFirst(RunSummaryFilter filter) => filter.Attributes.Count == 0 || filter.ParentRunId is not null;
+
     // Not a semi-join: written as one, the planner reads the whole table into a hash join once the attribute is common.
     // The lateral probe keeps the read at the attribute rows it takes, up to the limit.
     private static SummaryStatement MatchedStatement(RunSummaryFilter filter, long limit, string columns)
     {
         List<NpgsqlParameter> parameters = [new("limit", limit)];
-        if (filter.Attributes.Count == 0)
+        if (ReadsTheSummariesFirst(filter))
         {
             var where = FilterConditions(filter, parameters);
             return new($"SELECT {columns} FROM backwave.agent_runs s {WhereClause(where)} LIMIT @limit", [.. parameters]);

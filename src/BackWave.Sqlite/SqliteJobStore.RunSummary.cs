@@ -271,12 +271,10 @@ public sealed partial class SqliteJobStore : IAgentRunSummaryStore
     {
         ArgumentNullException.ThrowIfNull(filter);
         ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
-        List<SqliteParameter> parameters = [new("$limit", limit)];
-        var where = FilterConditions(filter, parameters);
+        var (sql, parameters) = CountStatement(filter, limit);
         await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        await using var command = Cmd(
-            $"SELECT count(*) FROM (SELECT 1 FROM backwave_agent_runs s {WhereClause(where)} LIMIT $limit)", connection);
+        await using var command = Cmd(sql, connection);
         command.Parameters.AddRange(parameters);
         return (long)(await command.ExecuteScalarCountedAsync(cancellationToken).ConfigureAwait(false))!;
     }
@@ -287,17 +285,10 @@ public sealed partial class SqliteJobStore : IAgentRunSummaryStore
     {
         ArgumentNullException.ThrowIfNull(filter);
         ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
-        List<SqliteParameter> parameters = [new("$limit", limit)];
-        var where = FilterConditions(filter, parameters);
+        var (sql, parameters) = GroupCountStatement(filter, limit);
         await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        await using var command = Cmd(
-            $"""
-             SELECT status, wait_reason, attention, count(*) FROM (
-                 SELECT s.status, s.wait_reason, s.attention FROM backwave_agent_runs s {WhereClause(where)} LIMIT $limit)
-             GROUP BY status, wait_reason, attention
-             """,
-            connection);
+        await using var command = Cmd(sql, connection);
         command.Parameters.AddRange(parameters);
         var groups = new List<RunSummaryGroupCount>();
         await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
@@ -306,6 +297,26 @@ public sealed partial class SqliteJobStore : IAgentRunSummaryStore
             groups.Add(new(reader.GetInt32(0), reader.IsDBNull(1) ? null : reader.GetInt32(1), reader.GetInt64(2) == 1, reader.GetInt64(3)));
         }
         return groups;
+    }
+
+    internal static (string Sql, SqliteParameter[] Parameters) CountStatement(RunSummaryFilter filter, long limit)
+    {
+        List<SqliteParameter> parameters = [new("$limit", limit)];
+        var where = FilterConditions(filter, parameters);
+        return ($"SELECT count(*) FROM (SELECT 1 FROM backwave_agent_runs s {WhereClause(where)} LIMIT $limit)", [.. parameters]);
+    }
+
+    internal static (string Sql, SqliteParameter[] Parameters) GroupCountStatement(RunSummaryFilter filter, long limit)
+    {
+        List<SqliteParameter> parameters = [new("$limit", limit)];
+        var where = FilterConditions(filter, parameters);
+        return (
+            $"""
+             SELECT status, wait_reason, attention, count(*) FROM (
+                 SELECT s.status, s.wait_reason, s.attention FROM backwave_agent_runs s {WhereClause(where)} LIMIT $limit)
+             GROUP BY status, wait_reason, attention
+             """,
+            [.. parameters]);
     }
 
     private async ValueTask UpsertStartSummaryAsync(

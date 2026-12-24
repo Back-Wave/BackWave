@@ -95,6 +95,11 @@ internal static class AgentRunsLoader
         {
             return counts;
         }
+        var needs = await monitor.CountRunsByStatusAsync(filter with { NeedsAttention = true }, ct).ConfigureAwait(false);
+        if (!AgentRunsCounts.IsCut(needs))
+        {
+            return AgentRunsCounts.WithExact(counts, needs);
+        }
         var attention = await monitor.CountRunsAsync(filter with { NeedsAttention = true }, ct).ConfigureAwait(false);
         var failed = await monitor.CountRunsAsync(filter with { Status = AgentRunStatus.Failed }, ct).ConfigureAwait(false);
         var waits = new Dictionary<AgentWaitReason, AgentRunCount>();

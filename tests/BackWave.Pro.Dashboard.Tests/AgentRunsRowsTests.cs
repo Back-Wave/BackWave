@@ -27,6 +27,20 @@ public sealed class AgentRunsRowsTests
     }
 
     [Fact]
+    public void TheRunsThatNeedAPerson_AreExactlyTheFailedRuns_AndTheWaitingRunsOfTheActedOnReasons()
+    {
+        foreach (var status in Enum.GetValues<AgentRunStatus>())
+        {
+            foreach (var reason in Enum.GetValues<AgentWaitReason>().Select(r => (AgentWaitReason?)r).Append(null))
+            {
+                Assert.Equal(
+                    status == AgentRunStatus.Failed || (status == AgentRunStatus.Waiting && reason is { } r && AgentRunsCounts.ActedOn.Contains(r)),
+                    AgentRunSummaries.NeedsAttention(status, reason));
+            }
+        }
+    }
+
+    [Fact]
     public void AGroupedCountBelowItsReadCap_IsNotCut_EvenWhenAllPassesTheCountLimit()
         => Assert.False(AgentRunsCounts.IsCut(Counts(new AgentRunCount(40, false), all: new AgentRunCount(AgentMonitor.MaxCount, AtLeast: true))));
 

@@ -71,6 +71,75 @@ public sealed class SqliteRunSummaryTests
         Assert.Empty(await temp.Store.GetRunAttributesAsync(runId));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AParentAndTenantCount_FindsTheChildrenByTheParentIndex_NotByAScan(bool analyzed)
+    {
+        await using var temp = TempSqliteStore.Create();
+        await SqliteMigrator.MigrateAsync($"Data Source={temp.Path}");
+        await using var connection = new SqliteConnection($"Data Source={temp.Path}");
+        await connection.OpenAsync();
+        var parent = Guid.NewGuid();
+        await SeedTenantWithChildrenAsync(connection, parent, analyzed);
+        RunSummaryFilter children = new() { ParentRunId = parent, Attributes = [new("tenant", "beta")] };
+        (string Shape, (string Sql, SqliteParameter[] Parameters) Statement)[] shapes =
+        [
+            ("count", SqliteJobStore.CountStatement(children, 10_001)),
+            ("grouped count", SqliteJobStore.GroupCountStatement(children, 100_001)),
+        ];
+
+        Assert.Equal(12, await temp.Store.CountRunSummariesAsync(children, 10_001));
+        Assert.Equal(12, (await temp.Store.CountRunSummaryGroupsAsync(children, 100_001)).Sum(group => group.Count));
+        foreach (var (shape, (sql, parameters)) in shapes)
+        {
+            await using var explain = connection.CreateCommand();
+            explain.CommandText = "EXPLAIN QUERY PLAN " + sql;
+            explain.Parameters.AddRange(parameters.Select(parameter => new SqliteParameter(parameter.ParameterName, parameter.Value)));
+            var steps = new List<string>();
+            await using (var reader = await explain.ExecuteReaderAsync())
+            {
+                while (await reader.ReadAsync())
+                {
+                    steps.Add(reader.GetString(3));
+                }
+            }
+            var plan = string.Join(" | ", steps);
+            Assert.True(steps.Any(step => step.StartsWith("SEARCH s USING", StringComparison.Ordinal)
+                && step.Contains("INDEX ix_backwave_agent_runs_parent (parent_run_id=?)", StringComparison.Ordinal)), $"{shape}: {plan}");
+            Assert.True(steps.Any(step => step.StartsWith("SEARCH a ", StringComparison.Ordinal)
+                && step.Contains("(key=? AND value=? AND workflow_id=?)", StringComparison.Ordinal)), $"{shape}: {plan}");
+            Assert.True(!steps.Any(step => step.StartsWith("SCAN s", StringComparison.Ordinal) || step.StartsWith("SCAN a", StringComparison.Ordinal)), $"{shape}: {plan}");
+        }
+    }
+
+    private static async Task SeedTenantWithChildrenAsync(SqliteConnection connection, Guid parent, bool analyzed)
+    {
+        await using var seed = connection.CreateCommand();
+        seed.CommandText =
+            $"""
+             CREATE TEMP TABLE runs AS
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 60000)
+             SELECT i, printf('%08x-0000-4000-8000-000000000000', i) AS id FROM n;
+             INSERT INTO backwave_workflows (workflow_id, name, created_at) SELECT id, 'agent', 0 FROM runs;
+             INSERT INTO backwave_agent_run_attributes (key, value, workflow_id)
+             SELECT '$run', id, id FROM runs
+             UNION ALL
+             SELECT 'tenant', CASE WHEN i % 6 = 0 THEN 'acme' ELSE 'beta' END, id FROM runs;
+             INSERT INTO backwave_agent_runs (
+                 run_id, segment_id, agent, version, parent_run_id, status, attention, node_executions, started_at,
+                 dirty_version, clean_version, refreshed_at)
+             SELECT id, id, 'agent', 1,
+                    CASE WHEN i <= 14 THEN $parent WHEN i % 10 = 0 THEN printf('ffffffff-0000-4000-8000-%012x', i % 1000) END,
+                    i % 5, 0, 3, {T0.UtcTicks} + i * 10000000, 1, 1, {T0.UtcTicks}
+             FROM runs;
+             DROP TABLE runs;
+             {(analyzed ? "ANALYZE;" : "")}
+             """;
+        seed.Parameters.AddWithValue("$parent", parent.ToString("D"));
+        await seed.ExecuteNonQueryAsync();
+    }
+
     private static Task<WorkflowEnqueueResult> StartAsync(SqliteJobStore store, Guid runId, SqliteTransaction transaction)
         => store.StartRunAsync(
             new WorkflowDefinition { WorkflowId = runId, Members = [new NewJob(Guid.NewGuid(), "root", "{}"u8.ToArray(), "default", T0)] },
