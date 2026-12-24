@@ -2550,25 +2550,41 @@ public sealed partial class SqliteJobStore : IJobStore, IWakeUpHintSource, IStor
         }
     }
 
-    private async Task<PurgeWalk> ReadPurgeWalkAsync(
+    /// <inheritdoc/>
+    public async ValueTask<IReadOnlyList<PurgeWalkStatus>> ListPurgeWalksAsync(CancellationToken cancellationToken = default)
+    {
+        await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
+        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        await using var command = Cmd(
+            "SELECT state_class, terminal_at, sequence, latest_cutoff, stalls, wrapped_cutoff FROM backwave_purge_walks",
+            connection);
+        await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+        var walks = new List<PurgeWalkStatus>();
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            walks.Add(ReadPurgeWalk(reader, 1).ToStatus((TerminalStateClass)reader.GetInt32(0)));
+        }
+        return walks;
+    }
+
+    internal async Task<PurgeWalk> ReadPurgeWalkAsync(
         SqliteConnection connection, TerminalStateClass stateClass, CancellationToken cancellationToken)
     {
         await using var command = Cmd(
-            "SELECT terminal_at, sequence, latest_cutoff, stalls FROM backwave_purge_walks WHERE state_class = $class",
+            "SELECT terminal_at, sequence, latest_cutoff, stalls, wrapped_cutoff FROM backwave_purge_walks WHERE state_class = $class",
             connection);
         command.Parameters.AddWithValue("$class", (int)stateClass);
         await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-        {
-            return PurgeWalk.Initial;
-        }
-        return new PurgeWalk(
-            new PurgeWindow(SqliteValueCodec.FromTicks(reader.GetInt64(0)), reader.GetInt64(1)),
-            SqliteValueCodec.FromTicks(reader.GetInt64(2)),
-            reader.GetInt32(3));
+        return await reader.ReadAsync(cancellationToken).ConfigureAwait(false) ? ReadPurgeWalk(reader, 0) : PurgeWalk.Initial;
     }
 
-    private async Task TryMovePurgeWalkAsync(
+    private static PurgeWalk ReadPurgeWalk(SqliteDataReader reader, int first) => new(
+        new PurgeWindow(SqliteValueCodec.FromTicks(reader.GetInt64(first)), reader.GetInt64(first + 1)),
+        SqliteValueCodec.FromTicks(reader.GetInt64(first + 2)),
+        reader.GetInt32(first + 3),
+        reader.IsDBNull(first + 4) ? null : SqliteValueCodec.FromTicks(reader.GetInt64(first + 4)));
+
+    internal async Task TryMovePurgeWalkAsync(
         SqliteConnection connection, TerminalStateClass stateClass, PurgeWalk read, PurgeWalk next,
         CancellationToken cancellationToken)
     {
@@ -2578,12 +2594,13 @@ public sealed partial class SqliteJobStore : IJobStore, IWakeUpHintSource, IStor
         }
         await using var command = Cmd(
             """
-            INSERT INTO backwave_purge_walks (state_class, terminal_at, sequence, latest_cutoff, stalls)
-            VALUES ($class, $toAt, $toSequence, $toLatest, $toStalls)
+            INSERT INTO backwave_purge_walks (state_class, terminal_at, sequence, latest_cutoff, stalls, wrapped_cutoff)
+            VALUES ($class, $toAt, $toSequence, $toLatest, $toStalls, $toWrapped)
             ON CONFLICT (state_class) DO UPDATE
             SET terminal_at = excluded.terminal_at, sequence = excluded.sequence,
-                latest_cutoff = excluded.latest_cutoff, stalls = excluded.stalls
+                latest_cutoff = excluded.latest_cutoff, stalls = excluded.stalls, wrapped_cutoff = excluded.wrapped_cutoff
             WHERE terminal_at = $fromAt AND sequence = $fromSequence AND latest_cutoff = $fromLatest AND stalls = $fromStalls
+              AND wrapped_cutoff IS $fromWrapped
             """,
             connection);
         command.Parameters.AddWithValue("$class", (int)stateClass);
@@ -2595,6 +2612,10 @@ public sealed partial class SqliteJobStore : IJobStore, IWakeUpHintSource, IStor
         command.Parameters.AddWithValue("$toSequence", next.From.Sequence);
         command.Parameters.AddWithValue("$toLatest", SqliteValueCodec.ToTicks(next.LatestCutoff));
         command.Parameters.AddWithValue("$toStalls", next.Stalls);
+        command.Parameters.AddWithValue(
+            "$fromWrapped", read.WrappedCutoff is { } fromWrapped ? SqliteValueCodec.ToTicks(fromWrapped) : DBNull.Value);
+        command.Parameters.AddWithValue(
+            "$toWrapped", next.WrappedCutoff is { } toWrapped ? SqliteValueCodec.ToTicks(toWrapped) : DBNull.Value);
         await command.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
     }
 

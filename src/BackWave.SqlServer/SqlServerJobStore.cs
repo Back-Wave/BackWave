@@ -3663,26 +3663,44 @@ public sealed partial class SqlServerJobStore(SqlServerStoreOptions options) : I
         return purged;
     }
 
-    private async Task<PurgeWalk> ReadPurgeWalkAsync(
+    /// <inheritdoc/>
+    public async ValueTask<IReadOnlyList<PurgeWalkStatus>> ListPurgeWalksAsync(CancellationToken cancellationToken = default)
+    {
+        await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
+        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        await using var command = Cmd(
+            "SELECT state_class, terminal_at, [sequence], latest_cutoff, stalls, wrapped_cutoff FROM backwave.purge_walks",
+            connection);
+        await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+        var walks = new List<PurgeWalkStatus>();
+        while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
+        {
+            walks.Add(ReadPurgeWalk(reader, 1).ToStatus((TerminalStateClass)reader.GetInt32(0)));
+        }
+        return walks;
+    }
+
+    internal async Task<PurgeWalk> ReadPurgeWalkAsync(
         SqlConnection connection, TerminalStateClass stateClass, CancellationToken cancellationToken)
     {
         await using var command = Cmd(
-            "SELECT terminal_at, [sequence], latest_cutoff, stalls FROM backwave.purge_walks WHERE state_class = @class",
+            "SELECT terminal_at, [sequence], latest_cutoff, stalls, wrapped_cutoff FROM backwave.purge_walks WHERE state_class = @class",
             connection);
         command.Parameters.AddWithValue("class", (int)stateClass);
         await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-        if (!await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
-        {
-            return PurgeWalk.Initial;
-        }
-        return new PurgeWalk(
-            new PurgeWindow(reader.GetFieldValue<DateTimeOffset>(0), reader.GetInt64(1)),
-            reader.GetFieldValue<DateTimeOffset>(2),
-            reader.GetInt32(3));
+        return await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false)
+            ? ReadPurgeWalk(reader, 0)
+            : PurgeWalk.Initial;
     }
 
+    private static PurgeWalk ReadPurgeWalk(SqlDataReader reader, int first) => new(
+        new PurgeWindow(reader.GetFieldValue<DateTimeOffset>(first), reader.GetInt64(first + 1)),
+        reader.GetFieldValue<DateTimeOffset>(first + 2),
+        reader.GetInt32(first + 3),
+        reader.IsDBNull(first + 4) ? null : reader.GetFieldValue<DateTimeOffset>(first + 4));
+
     // HOLDLOCK takes a key-range lock on the missing key, so two calls that both find no row insert it once.
-    private async Task TryMovePurgeWalkAsync(
+    internal async Task TryMovePurgeWalkAsync(
         SqlConnection connection, TerminalStateClass stateClass, PurgeWalk read, PurgeWalk next,
         CancellationToken cancellationToken)
     {
@@ -3693,12 +3711,14 @@ public sealed partial class SqlServerJobStore(SqlServerStoreOptions options) : I
         await using var command = Cmd(
             """
             UPDATE backwave.purge_walks
-            SET terminal_at = @toAt, [sequence] = @toSequence, latest_cutoff = @toLatest, stalls = @toStalls
+            SET terminal_at = @toAt, [sequence] = @toSequence, latest_cutoff = @toLatest, stalls = @toStalls,
+                wrapped_cutoff = @toWrapped
             WHERE state_class = @class AND terminal_at = @fromAt AND [sequence] = @fromSequence
-              AND latest_cutoff = @fromLatest AND stalls = @fromStalls;
+              AND latest_cutoff = @fromLatest AND stalls = @fromStalls
+              AND (wrapped_cutoff = @fromWrapped OR (wrapped_cutoff IS NULL AND @fromWrapped IS NULL));
             IF @@ROWCOUNT = 0
-                INSERT INTO backwave.purge_walks (state_class, terminal_at, [sequence], latest_cutoff, stalls)
-                SELECT @class, @toAt, @toSequence, @toLatest, @toStalls
+                INSERT INTO backwave.purge_walks (state_class, terminal_at, [sequence], latest_cutoff, stalls, wrapped_cutoff)
+                SELECT @class, @toAt, @toSequence, @toLatest, @toStalls, @toWrapped
                 WHERE NOT EXISTS (SELECT 1 FROM backwave.purge_walks WITH (UPDLOCK, HOLDLOCK) WHERE state_class = @class);
             """,
             connection);
@@ -3711,6 +3731,8 @@ public sealed partial class SqlServerJobStore(SqlServerStoreOptions options) : I
         command.Parameters.AddWithValue("toSequence", next.From.Sequence);
         command.Parameters.AddWithValue("toLatest", next.LatestCutoff);
         command.Parameters.AddWithValue("toStalls", next.Stalls);
+        command.Parameters.Add("fromWrapped", SqlDbType.DateTimeOffset).Value = (object?)read.WrappedCutoff ?? DBNull.Value;
+        command.Parameters.Add("toWrapped", SqlDbType.DateTimeOffset).Value = (object?)next.WrappedCutoff ?? DBNull.Value;
         await command.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
     }
 

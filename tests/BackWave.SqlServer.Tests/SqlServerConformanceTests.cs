@@ -27,6 +27,7 @@ public sealed class SqlServerConformanceTests(ITestOutputHelper output) : Confor
         | ConformanceCapabilities.ConcurrentEdgeInsert
         | ConformanceCapabilities.OutOfBandStateWrite
         | ConformanceCapabilities.PumpStatuses
+        | ConformanceCapabilities.PurgeWalks
         | ConformanceCapabilities.StateBlobs
         | ConformanceCapabilities.RunIndex
         | ConformanceCapabilities.SignalInbox

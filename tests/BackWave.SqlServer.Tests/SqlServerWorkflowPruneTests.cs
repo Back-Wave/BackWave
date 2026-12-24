@@ -473,6 +473,38 @@ public sealed class SqlServerWorkflowPruneTests
     }
 
     [Fact]
+    public async Task A_wrap_records_its_cutoff_and_only_the_winning_write_of_the_walk_records_it()
+    {
+        var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
+        var blocked = await RunningWorkflowsAsync(store, "wrap-blocked", 3, T0, new JobOutcome.Success());
+        var process = Capped();
+
+        await process.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0.AddHours(1), 32);
+        var walk = Assert.Single(await process.ListPurgeWalksAsync());
+        Assert.Equal(T0.AddHours(1), walk.WrappedCutoff);
+        Assert.Equal(T0, walk.Position);
+        await process.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0.AddHours(2), 32);
+        walk = Assert.Single(await process.ListPurgeWalksAsync());
+        Assert.Equal(T0.AddHours(2), walk.WrappedCutoff);
+        Assert.Null(walk.Position);
+
+        await using var connection = new SqlConnection(SqlServerTestDatabase.ConnectionString);
+        await connection.OpenAsync();
+        var read = await process.ReadPurgeWalkAsync(connection, TerminalStateClass.SucceededOrCancelled, default);
+        await process.TryMovePurgeWalkAsync(
+            connection, TerminalStateClass.SucceededOrCancelled, read, read.Next(T0.AddHours(3), null, batchFilled: false), default);
+        await process.TryMovePurgeWalkAsync(
+            connection, TerminalStateClass.SucceededOrCancelled, read, read.Next(T0.AddHours(4), null, batchFilled: false), default);
+        var won = await process.ReadPurgeWalkAsync(connection, TerminalStateClass.SucceededOrCancelled, default);
+        await process.TryMovePurgeWalkAsync(
+            connection, TerminalStateClass.SucceededOrCancelled, won with { WrappedCutoff = T0 },
+            won.Next(T0.AddHours(5), null, batchFilled: false), default);
+
+        Assert.Equal(T0.AddHours(3), Assert.Single(await process.ListPurgeWalksAsync()).WrappedCutoff);
+        await AssertKeptAsync(store, blocked);
+    }
+
+    [Fact]
     public async Task A_walk_whose_lead_stopped_sweeping_goes_on_with_the_cutoff_of_the_group_left()
     {
         var store = await SqlServerTestDatabase.CreateFreshStoreAsync();

@@ -28,6 +28,7 @@ public sealed class PostgresConformanceTests(ITestOutputHelper output) : Conform
         | ConformanceCapabilities.ConcurrentEdgeInsert
         | ConformanceCapabilities.OutOfBandStateWrite
         | ConformanceCapabilities.PumpStatuses
+        | ConformanceCapabilities.PurgeWalks
         | ConformanceCapabilities.StateBlobs
         | ConformanceCapabilities.RunIndex
         | ConformanceCapabilities.SignalInbox

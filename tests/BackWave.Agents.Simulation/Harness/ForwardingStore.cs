@@ -199,6 +199,9 @@ internal abstract class ForwardingStore<TInner>(TInner inner)
     public virtual ValueTask<IReadOnlyList<PumpStatus>> ListPumpStatusesAsync(CancellationToken cancellationToken = default)
         => Call(nameof(ListPumpStatusesAsync), [], () => Inner.ListPumpStatusesAsync(cancellationToken));
 
+    public virtual ValueTask<IReadOnlyList<PurgeWalkStatus>> ListPurgeWalksAsync(CancellationToken cancellationToken = default)
+        => Call(nameof(ListPurgeWalksAsync), [], () => Inner.ListPurgeWalksAsync(cancellationToken));
+
     public virtual ValueTask<StateBlobPutResult> PutStateBlobAsync(Guid workflowId, ReadOnlyMemory<byte> address, ReadOnlyMemory<byte> content, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
         => Call(nameof(PutStateBlobAsync), [workflowId, address, content, transaction], () => Inner.PutStateBlobAsync(workflowId, address, content, transaction, cancellationToken));
 

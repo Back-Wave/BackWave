@@ -25,6 +25,7 @@ public sealed class OracleConformanceTests(ITestOutputHelper output) : Conforman
         | ConformanceCapabilities.ConcurrentEdgeInsert
         | ConformanceCapabilities.OutOfBandStateWrite
         | ConformanceCapabilities.PumpStatuses
+        | ConformanceCapabilities.PurgeWalks
         | ConformanceCapabilities.StateBlobs
         | ConformanceCapabilities.RunIndex
         | ConformanceCapabilities.SignalInbox

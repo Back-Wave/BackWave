@@ -922,6 +922,24 @@ public interface IJobStore
     /// <returns>Every stored Pump status; empty when no process has written one.</returns>
     ValueTask<IReadOnlyList<PumpStatus>> ListPumpStatusesAsync(CancellationToken cancellationToken = default)
         => ValueTask.FromResult<IReadOnlyList<PumpStatus>>([]);
+
+    /// <summary>
+    /// Where the retention purge walk of each terminal state class stands: one entry per class that a purge call
+    /// has walked, in no particular order. A store that bounds what one <see cref="PurgeTerminalAsync"/> call reads
+    /// with a moving window that wraps keeps this state. It MUST set <see cref="PurgeWalkStatus.WrappedCutoff"/> to
+    /// the cutoff of the last call that started the walk over: a call that reached the end of its class without
+    /// filling its batch and moved the walk back to the start. Before the first such call, it holds the cutoff of
+    /// the first call that moved the walk. Only a call whose write of the walk wins over concurrent calls may
+    /// change it. A store that reads its whole class on every call may count every call that does not fill its
+    /// batch as a wrap.
+    /// <para>
+    /// The default returns an empty list, which a reader shows as a walk it cannot measure.
+    /// </para>
+    /// </summary>
+    /// <param name="cancellationToken">Cancels the read.</param>
+    /// <returns>The walk of each class a purge call has walked; empty when no purge call has run.</returns>
+    ValueTask<IReadOnlyList<PurgeWalkStatus>> ListPurgeWalksAsync(CancellationToken cancellationToken = default)
+        => ValueTask.FromResult<IReadOnlyList<PurgeWalkStatus>>([]);
 }
 
 /// <summary>The two retention classes for terminal jobs, each purged on its own keep window.</summary>

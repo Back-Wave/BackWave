@@ -42,6 +42,9 @@ internal class DelegatingJobStore(IJobStore inner) : IJobStore
     public ValueTask<IReadOnlyList<PumpStatus>> ListPumpStatusesAsync(CancellationToken cancellationToken = default)
         => inner.ListPumpStatusesAsync(cancellationToken);
 
+    public ValueTask<IReadOnlyList<PurgeWalkStatus>> ListPurgeWalksAsync(CancellationToken cancellationToken = default)
+        => inner.ListPurgeWalksAsync(cancellationToken);
+
     public virtual bool SupportsTransactionalEnqueue => inner.SupportsTransactionalEnqueue;
 
     public ValueTask<EnqueueResult> EnqueueAsync(
