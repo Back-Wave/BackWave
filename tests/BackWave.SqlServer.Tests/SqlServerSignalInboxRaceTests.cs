@@ -167,10 +167,17 @@ public sealed class SqlServerSignalInboxRaceTests(ITestOutputHelper output)
 
     // Under SERIALIZABLE a plain read locks the key range it read to the commit, so two posts to two runs whose reads
     // cover one range would each wait at the insert for the other's range.
-    [Theory]
-    [InlineData(IsolationLevel.RepeatableRead)]
-    [InlineData(IsolationLevel.Serializable)]
-    public async Task TwoPostsToTwoRunsInCallersTransactions_ThatBothReadBeforeEitherInserts_BothCommit(IsolationLevel level)
+    [Fact]
+    public Task TwoPostsToTwoRunsInSerializableCallersTransactions_ThatBothReadBeforeEitherInserts_BothCommit()
+        => TwoPostsToTwoRunsThatBothReadBeforeEitherInserts_BothCommitAsync(IsolationLevel.Serializable);
+
+    // A guard, not a red test: REPEATABLE READ locks no key range, so this passes also when the post's reads take
+    // locks.
+    [Fact]
+    public Task TwoPostsToTwoRunsInRepeatableReadCallersTransactions_ThatBothReadBeforeEitherInserts_BothCommit()
+        => TwoPostsToTwoRunsThatBothReadBeforeEitherInserts_BothCommitAsync(IsolationLevel.RepeatableRead);
+
+    private static async Task TwoPostsToTwoRunsThatBothReadBeforeEitherInserts_BothCommitAsync(IsolationLevel level)
     {
         var setup = await SqlServerTestDatabase.CreateFreshStoreAsync();
         var (first, _) = await LeaseSlotAsync(setup);

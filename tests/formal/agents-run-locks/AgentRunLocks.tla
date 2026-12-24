@@ -1083,12 +1083,12 @@ MarkActiveCommit(s) ==
    row before the parents. *)
 SetInbox(s) ==
     /\ S(s).pc = "b_inbox"
-    /\ Ask(s, [S(s) EXCEPT !.pc = "b_seg", !.w = CurrentSeg], "I", RunLock, TRUE)
+    /\ Ask(s, [S(s) EXCEPT !.pc = "b_seg"], "I", RunLock, TRUE)
     /\ UNCHANGED <<dbv, opsLeft>>
 
 SetSeg(s) ==
     /\ S(s).pc = "b_seg"
-    /\ Ask(s, [S(s) EXCEPT !.pc = "b_check"], S(s).w, "S", TRUE)
+    /\ LET cur == CurrentSeg IN Ask(s, [S(s) EXCEPT !.pc = "b_check", !.w = cur], cur, "S", TRUE)
     /\ UNCHANGED <<dbv, opsLeft>>
 
 SetCheck(s) ==

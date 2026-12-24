@@ -143,7 +143,7 @@ internal abstract class StoreKind
             "Server=localhost,14331;Database=backwave_sample;User Id=sa;Password=BackWave!Passw0rd;TrustServerCertificate=true";
 
         public override string Name => "SqlServer";
-        public override bool SupportsAgents => false;
+        public override bool SupportsAgents => true;
 
         public override IJobStore CreateStore(IConfiguration configuration, ILoggerFactory loggerFactory)
             => new SqlServerJobStore(new SqlServerStoreOptions

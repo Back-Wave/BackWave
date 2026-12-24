@@ -59,6 +59,7 @@ jobs:
             tests/BackWave.Upgrade.Tests; do
             dotnet test "$proj" --no-build -c Release --filter "Category!=Soak" || rc=1
           done
+          dotnet test tests/BackWave.Sample.Api.Tests --no-build -c Release --filter "Category=SqlServer" || rc=1
           exit $rc
 
   # Everything else: unit tests, embedded Sqlite, dashboards, source generators, and the
@@ -103,7 +104,7 @@ jobs:
             tests/BackWave.Sample.Api.Tests \
             tests/BackWave.Torture.Tests \
             tests/BackWave.Benchmarks.Tests; do
-            dotnet test "$proj" --no-build -c Release --filter "Category!=Soak" || rc=1
+            dotnet test "$proj" --no-build -c Release --filter "Category!=Soak&Category!=SqlServer" || rc=1
           done
           exit $rc
       - name: Native AOT publish and run of the generated job codecs

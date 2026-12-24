@@ -86,7 +86,7 @@ Preconditions:
 
 ## Gotchas
 
-- Agents run on every `bwv` store: SQLite (the default), In-Memory, Postgres, and Oracle. The sample keeps them off on SQL Server, which `bwv` does not launch. There every `/agents` route answers 409 with the reason, and `app.log` has the line `Agents are off on the SqlServer store: ...`.
+- Agents run on every `bwv` store: SQLite (the default), In-Memory, Postgres, and Oracle. The sample also runs them on SQL Server, which `bwv` does not launch. CI runs the sample's agents on SQL Server in `tests/BackWave.Sample.Api.Tests`.
 - A run reaches each status a moment after the call returns. Read the run until it reaches the status you need. Do not use a fixed `sleep`.
 - The approval wait shows two committed `AwaitApproval` slots before the queued one. The slot after the first asks again at once, and the next slot waits for the deadline. Find the waiting slot by `wait.executionId`, not by its position.
 - `carol` starts each run by default, so `approver=carol` answers `Ineligible`. Approve as `bob`.
