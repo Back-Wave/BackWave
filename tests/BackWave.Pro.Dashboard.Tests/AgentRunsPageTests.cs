@@ -153,6 +153,7 @@ public sealed partial class AgentRunsPageTests
         Assert.Equal(Ids(acme, waiting), Ids([.. RowIds(html)]));
         Assert.Matches(Tab("All", "2"), html);
         Assert.Matches(Tab("Failed", "1"), html);
+        Assert.Contains("failed</span><span class=\"ag-stat__num ag-is-red\">1</span>", html);
         Assert.Contains(">acme hotfix<", html);
         Assert.Contains($"/backwave/agents/controls/{mine.ControlId:D}/lift", html);
         Assert.DoesNotContain("globex review", html);
@@ -163,6 +164,35 @@ public sealed partial class AgentRunsPageTests
         Assert.Empty(RowIds(other));
         Assert.Contains("tenant=globex is outside your view", other);
         Assert.Matches(Tab("All", "0"), other);
+    }
+
+    [Fact]
+    public async Task ARender_ReadsEveryTabCountAndStatCard_FromOneGroupedCount_AndThePageFromOneList()
+    {
+        var listRuns = 0;
+        await using var host = await PageHost.StartAsync(new PageHostOptions
+        {
+            Agents = AddSpend,
+            Governance = AddCharge,
+            Gates = gates => gates.AuthorizeViewRuns = (request, _) =>
+            {
+                if (request is AgentOperatorRequest.ListRuns)
+                {
+                    Interlocked.Increment(ref listRuns);
+                }
+                return ValueTask.FromResult(true);
+            },
+        });
+        await host.StartEveryKindAsync();
+        var heldCounts = (await host.Operator.ListControlsAsync())
+            .Count(c => AgentRunsRows.HeldBy(c) is not null);
+
+        Interlocked.Exchange(ref listRuns, 0);
+        var html = await host.TextAsync($"{Runs}?tab=failed");
+
+        Assert.Matches(Tab("Failed", "1"), html);
+        Assert.Contains("failed</span><span class=\"ag-stat__num ag-is-red\">1</span>", html);
+        Assert.Equal(1 + 1 + 1 + heldCounts, listRuns);
     }
 
     [Fact]
