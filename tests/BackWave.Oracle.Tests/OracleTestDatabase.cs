@@ -37,6 +37,11 @@ public static class OracleTestDatabase
     // The account the store connects as. DBMS_ALERT is granted to it, and the wake-hint tests revoke from it.
     public static readonly string AppUser = new OracleConnectionStringBuilder(ConnectionString).UserID;
 
+    // Oracle Free accepts the schema's own name as its password. A database whose password profile rejects
+    // that (the Oracle 19c Autonomous image in oracle-19c.yml) sets one that passes.
+    public static string SchemaPassword(string schema) =>
+        Environment.GetEnvironmentVariable("BACKWAVE_ORACLE_SCHEMA_PASSWORD") ?? schema;
+
     private static readonly SemaphoreSlim Gate = new(1, 1);
     private static bool _migrated;
 
@@ -218,7 +223,7 @@ public static class OracleTestDatabase
 
         await using (var create = admin.CreateCommand())
         {
-            create.CommandText = $"CREATE USER {schema} IDENTIFIED BY {schema}";
+            create.CommandText = $"CREATE USER {schema} IDENTIFIED BY \"{SchemaPassword(schema)}\"";
             await create.ExecuteNonQueryAsync();
         }
 

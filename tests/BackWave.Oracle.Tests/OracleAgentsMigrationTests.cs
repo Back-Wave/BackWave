@@ -16,7 +16,7 @@ public sealed class OracleAgentsMigrationTests : IAsyncLifetime
         new OracleConnectionStringBuilder(OracleTestDatabase.ConnectionString)
         {
             UserID = Schema,
-            Password = Schema,
+            Password = OracleTestDatabase.SchemaPassword(Schema),
             Pooling = false,
         }.ConnectionString;
 

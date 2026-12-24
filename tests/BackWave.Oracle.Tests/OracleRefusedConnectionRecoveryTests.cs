@@ -36,7 +36,7 @@ public sealed class OracleRefusedConnectionRecoveryTests(Xunit.Abstractions.ITes
         new OracleConnectionStringBuilder(OracleTestDatabase.ConnectionString)
         {
             UserID = Schema,
-            Password = Schema,
+            Password = OracleTestDatabase.SchemaPassword(Schema),
             DataSource = $"127.0.0.1:{Port}/{Upstream.Service}",
             MinPoolSize = 0,
             ConnectionTimeout = 3,

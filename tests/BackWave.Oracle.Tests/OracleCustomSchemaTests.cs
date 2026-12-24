@@ -26,7 +26,7 @@ public sealed class OracleCustomSchemaTests : IAsyncLifetime
         new OracleConnectionStringBuilder(BaseConnectionString)
         {
             UserID = Schema,
-            Password = Schema,
+            Password = OracleTestDatabase.SchemaPassword(Schema),
             Pooling = false,
         }.ConnectionString;
 

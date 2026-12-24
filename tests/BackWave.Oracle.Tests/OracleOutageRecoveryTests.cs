@@ -28,7 +28,7 @@ public sealed class OracleOutageRecoveryTests(Xunit.Abstractions.ITestOutputHelp
         new OracleConnectionStringBuilder(OracleTestDatabase.ConnectionString)
         {
             UserID = Schema,
-            Password = Schema,
+            Password = OracleTestDatabase.SchemaPassword(Schema),
             MinPoolSize = 0,
         }.ConnectionString;
 
