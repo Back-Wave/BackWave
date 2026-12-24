@@ -35,7 +35,7 @@ public sealed class OracleCoordinatedMigrationTests : IAsyncLifetime
         new OracleConnectionStringBuilder(BaseConnectionString)
         {
             UserID = Schema,
-            Password = Schema,
+            Password = OracleTestDatabase.SchemaPassword(Schema),
             Pooling = false,
         }.ConnectionString;
 
