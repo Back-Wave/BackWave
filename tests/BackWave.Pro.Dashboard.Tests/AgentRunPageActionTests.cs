@@ -601,6 +601,7 @@ public sealed class AgentRunPageActionTests
     [InlineData("&tab=state")]
     [InlineData("&tab=audit")]
     [InlineData("&tab=controls")]
+    [InlineData("&tab=children")]
     public async Task UnderAMinute_ALiveTickThatOnlyMovesTheClock_SendsTheTimes_NotTheRegion(string tab)
     {
         await using var host = await PageHost.StartAsync(new PageHostOptions { LiveRefresh = TimeSpan.FromMilliseconds(1100) });

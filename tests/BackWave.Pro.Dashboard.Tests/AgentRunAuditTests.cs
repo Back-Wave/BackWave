@@ -93,7 +93,7 @@ public sealed partial class AgentRunAuditTests
         Assert.DoesNotContain("Governance audit", html);
         Assert.DoesNotContain("bob", html);
         var tabs = Regex.Match(html, "<nav class=\"bw-tabs ag-page-tabs\".*?</nav>", RegexOptions.Singleline).Value;
-        Assert.Equal(["Execution", "Timeline", "State", "Controls"], TabLinks().Matches(tabs).Select(m => m.Groups[2].Value));
+        Assert.Equal(["Execution", "Timeline", "State", "Controls", "Child"], TabLinks().Matches(tabs).Select(m => m.Groups[2].Value));
     }
 
     [Theory]
@@ -230,9 +230,9 @@ public sealed partial class AgentRunAuditTests
         var html = await host.TextAsync($"{Page(run)}?tab=audit&after=2");
 
         var tabs = TabLinks().Matches(html).Select(m => (Label: m.Groups[2].Value, Href: m.Groups[1].Value.Replace("&amp;", "&", StringComparison.Ordinal))).ToList();
-        Assert.Equal(["Execution", "Timeline", "State", "Audit", "Controls"], tabs.Select(t => t.Label));
+        Assert.Equal(["Execution", "Timeline", "State", "Audit", "Controls", "Child"], tabs.Select(t => t.Label));
         Assert.Equal(
-            [Page(run), $"{Page(run)}?tab=timeline", $"{Page(run)}?tab=state", $"{Page(run)}?tab=audit", $"{Page(run)}?tab=controls"],
+            [Page(run), $"{Page(run)}?tab=timeline", $"{Page(run)}?tab=state", $"{Page(run)}?tab=audit", $"{Page(run)}?tab=controls", $"{Page(run)}?tab=children"],
             tabs.Select(t => t.Href));
     }
 

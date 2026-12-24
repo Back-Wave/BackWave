@@ -18,6 +18,8 @@ internal enum AgentRunTab
     Audit,
 
     Controls,
+
+    Children,
 }
 
 internal enum InspectorTab
@@ -40,6 +42,8 @@ internal sealed record AgentRunQuery(
 
     public bool Compress { get; init; } = true;
 
+    public AgentRunCursor? ChildrenAfter { get; init; }
+
     public static AgentRunQuery Parse(Func<string, string?> get) => new AgentRunQuery(
         get("tab") switch
         {
@@ -47,6 +51,7 @@ internal sealed record AgentRunQuery(
             "state" => AgentRunTab.State,
             "audit" => AgentRunTab.Audit,
             "controls" => AgentRunTab.Controls,
+            "children" => AgentRunTab.Children,
             _ => AgentRunTab.Execution,
         },
         Guid.TryParse(get("sel"), out var sel) ? sel : null,
@@ -65,13 +70,24 @@ internal sealed record AgentRunQuery(
     {
         After = long.TryParse(get("after"), NumberStyles.None, CultureInfo.InvariantCulture, out var after) ? after : 0,
         Compress = get("compress") != "0",
+        ChildrenAfter = ParseCursor(get("after")),
     }.Trim();
+
+    private static string CursorText(AgentRunCursor cursor) => FormattableString.Invariant($"{cursor.StartedAt.UtcTicks}_{cursor.RunId:N}");
+
+    private static AgentRunCursor? ParseCursor(string? value)
+        => value?.Split('_') is [var ticks, var id]
+            && long.TryParse(ticks, NumberStyles.None, CultureInfo.InvariantCulture, out var at) && at <= DateTimeOffset.MaxValue.UtcTicks
+            && Guid.TryParse(id, out var runId)
+            ? new AgentRunCursor(new DateTimeOffset(at, TimeSpan.Zero), runId)
+            : null;
 
     private AgentRunQuery Trim() => Tab switch
     {
         AgentRunTab.Execution => Default with { Sel = Sel, Node = Node, ITab = ITab, System = System, Segment = Segment, AllSteps = AllSteps },
         AgentRunTab.Timeline => Default with { Tab = Tab, Sel = Sel, ITab = ITab, System = System, AllSteps = AllSteps, Compress = Compress },
         AgentRunTab.Audit => Default with { Tab = Tab, Sel = Sel, After = After },
+        AgentRunTab.Children => Default with { Tab = Tab, Sel = Sel, ChildrenAfter = ChildrenAfter },
         _ => Default with { Tab = Tab, Sel = Sel },
     };
 
@@ -113,6 +129,10 @@ internal sealed record AgentRunQuery(
         if (!kept.Compress)
         {
             yield return new("compress", "0");
+        }
+        if (kept.ChildrenAfter is { } older)
+        {
+            yield return new("after", CursorText(older));
         }
     }
 
@@ -476,6 +496,15 @@ internal sealed record ControlRow(AgentControlMatch Match, AgentControl? Control
 
 internal sealed record GatePill(string Label, bool Allows, string? Note, bool Asked = true);
 
+internal abstract record ChildRunsView
+{
+    public sealed record Denied(string Gate, bool Unset) : ChildRunsView;
+
+    public sealed record Counted(AgentRunCount Count) : ChildRunsView;
+
+    public sealed record Listed(AgentRunCount Count, AgentRunPage Page) : ChildRunsView;
+}
+
 internal sealed record ControlsView(string ExplainGate, AgentControlDecision? Decision, IReadOnlyList<ControlRow> Rows, IReadOnlyList<GatePill> Gates);
 
 internal abstract record AgentRunPageModel(string BasePath, Guid RunId)
@@ -524,6 +553,8 @@ internal abstract record AgentRunPageModel(string BasePath, Guid RunId)
         public bool AuditShown { get; init; }
 
         public AuditView? Audit { get; init; }
+
+        public required ChildRunsView Children { get; init; }
 
         public string AntiforgeryField { get; init; } = "";
 

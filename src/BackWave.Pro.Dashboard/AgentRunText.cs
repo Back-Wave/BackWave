@@ -270,7 +270,9 @@ internal static class AgentRunText
         var key => $"the {key}={scope.Value ?? "*"}",
     };
 
-    private static string Count(long value) => value.ToString("N0", CultureInfo.InvariantCulture);
+    public static string Count(long value) => value.ToString("N0", CultureInfo.InvariantCulture);
+
+    public static string Count(AgentRunCount count) => Count(count.Count) + (count.AtLeast ? "+" : "");
 
     public static Meter? NodeExecutionsMeter(AgentRun run) => run.MaxNodeExecutions is { } limit
         ? MeterOf("node executions", "MaxNodeExecutions", "run limit", run.Totals.NodeExecutions, limit, 0)

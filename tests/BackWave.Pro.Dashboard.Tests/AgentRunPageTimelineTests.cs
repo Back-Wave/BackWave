@@ -13,7 +13,7 @@ public sealed partial class AgentRunPageTimelineTests
 
     private static string Page(Guid runId) => $"/backwave/agents/runs/{runId:D}";
 
-    private static AgentRunQuery Parse(string query)
+    internal static AgentRunQuery Parse(string query)
     {
         var pairs = query.Split('&', StringSplitOptions.RemoveEmptyEntries).Select(p => p.Split('=', 2)).ToDictionary(p => p[0], p => p[1]);
         return AgentRunQuery.Parse(key => pairs.GetValueOrDefault(key));
