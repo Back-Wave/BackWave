@@ -77,16 +77,13 @@ builder.Services.AddBackWave(backwave =>
     });
 
     // The agents run on their own queue, so they get their own Worker Group (see SampleAgents.cs).
-    if (store.SupportsAgents)
+    backwave.AddWorkerGroup(new WorkerGroupOptions
     {
-        backwave.AddWorkerGroup(new WorkerGroupOptions
-        {
-            Name = "agents",
-            UnclassifiedStoreFaults = unclassifiedStoreFaults,
-            Policy = new DispatchPolicy.Strict([SampleAgents.Queue]),
-            PollInterval = TimeSpan.FromMilliseconds(250),
-        });
-    }
+        Name = "agents",
+        UnclassifiedStoreFaults = unclassifiedStoreFaults,
+        Policy = new DispatchPolicy.Strict([SampleAgents.Queue]),
+        PollInterval = TimeSpan.FromMilliseconds(250),
+    });
 
     // A Transition Observer hosted in-process alongside the Worker Groups — single `dotnet run`,
     // no separate host. The dummy SlackObserver pretends to post to Slack but really logs one
@@ -129,24 +126,21 @@ builder.Services.AddBackWave(backwave =>
     });
 });
 
-// BackWave Pro: unlocks the Workflow feature this sample exercises (Workflow / EnqueueAsync /
-// CancelWorkflow). The license is read from config (BackWave:ProLicense); when it's absent the value is
-// null — the realistic free-use default for a small org — so startup logs the one-line unlicensed
-// warning and everything runs in full. Set it (e.g. BackWave__ProLicense=<key>) to run licensed.
+// BackWave Pro: unlocks the Workflows and Agents features this sample exercises. The license is read
+// from config (BackWave:ProLicense); when it's absent the value is null (the realistic free-use default
+// for a small org), so startup logs the one-line unlicensed warning and everything runs in full. Set it
+// (e.g. BackWave__ProLicense=<key>) to run licensed.
 builder.Services.AddBackWavePro(builder.Configuration["BackWave:ProLicense"]);
 
 // BackWave Agents (Pro): a research agent with a scripted search, a brief agent that fans out one branch
 // per source, a non-AI order follow-up whose refund waits for an approval, and a support-intake agent written
-// as a graph, and a shipment-watch agent that delays between carrier checks and rolls over on a long watch. The sample turns Agents on only for the stores whose SupportsAgents is true.
-if (store.SupportsAgents)
-{
-    builder.Services.AddSampleAgents();
-}
+// as a graph, and a shipment-watch agent that delays between carrier checks and rolls over on a long watch.
+builder.Services.AddSampleAgents();
 
-// BackWave Pro dashboard surfaces: adds the Workflows tab/graph (and the unlicensed-Pro banner) to the
-// dashboard mounted below. The Workflows surface appears because this package is installed — the base
-// dashboard alone shows none. Registered after AddBackWavePro so the evaluated license is available.
-if (store.SupportsAgents && builder.Configuration.GetValue("BackWave:AgentsDashboard", true))
+// BackWave Pro dashboard surfaces: adds the Workflows and Agents pages (and the unlicensed-Pro banner) to the
+// dashboard mounted below. The base dashboard alone shows neither. The sample opens every Agents dashboard
+// permission; BackWave__AgentsDashboard=false keeps the default-deny permissions.
+if (builder.Configuration.GetValue("BackWave:AgentsDashboard", true))
 {
     builder.Services.AddBackWaveProDashboard(SampleAgents.OpenEveryDashboardPermission);
 }
@@ -243,10 +237,6 @@ builder.Services.AddAntiforgery();
 var app = builder.Build();
 
 app.Logger.LogInformation("BackWave sample starting on the {Store} store.", store);
-if (!store.SupportsAgents)
-{
-    app.Logger.LogWarning("{Reason}", SampleAgents.OffReason(store));
-}
 
 // ── Startup schema bootstrap ─────────────────────────────────────────────────
 // Relational stores create the business table before the store migrates (see StoreKind);
@@ -760,8 +750,7 @@ monitor.MapGet("/facet", async (BackWaveMonitor m, string key = "") =>
     .WithSummary("Facet jobs by one tag dimension: ?key=tenant for per-tenant counts (or amount-band), or ?key= (empty) to facet Labels.");
 
 // ── Agents (Pro) ─────────────────────────────────────────────────────────────
-// On a store without Agents, every /agents route answers 409 with the reason.
-app.MapAgents(store, actor);
+app.MapAgents(actor);
 
 // ── Transactional Enqueue ────────────────────────────────────────────────────
 app.MapPost("/tx", async (IServiceProvider sp, BackWaveClient client, bool fail) =>
