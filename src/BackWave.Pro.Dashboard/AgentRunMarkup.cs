@@ -98,6 +98,17 @@ internal static class AgentRunMarkup
         _ => default,
     };
 
+    public static string StateWord(GraphNodeState state) => state switch
+    {
+        GraphNodeState.Succeeded => "succeeded",
+        GraphNodeState.Failed => "failed",
+        GraphNodeState.Running => "running",
+        GraphNodeState.Waiting => "waiting",
+        GraphNodeState.Held => "held",
+        GraphNodeState.Cancelled => "stopped",
+        _ => "not visited",
+    };
+
     public static string GateClass(GraphNodeState state) => state switch
     {
         GraphNodeState.Succeeded => "ok",

@@ -60,7 +60,7 @@ internal sealed record SlotWait(Guid ExecutionId, AgentWait Wait);
 
 internal static class AgentSteps
 {
-    public static IReadOnlyList<StepEntry> Build(IReadOnlyList<AgentSlotView> slots, bool showSystem, int? limit)
+    public static IReadOnlyList<StepEntry> Build(IReadOnlyList<AgentSlotView> slots, bool showSystem, int? limit, GraphKey? node = null)
     {
         var lanes = LanesOf(slots);
         var shown = new bool[slots.Count];
@@ -85,7 +85,7 @@ internal static class AgentSteps
                 AgentSlotDecision.Release release => new StepEntry.DelayNote(
                     slot, release.Until, release.Next, Before(i, s => s.Branch == slot.Branch && s.Decision is AgentSlotDecision.Delay),
                     Next(i, s => s.Branch == slot.Branch)),
-                _ when slot.PassesThrough() && !showSystem && slot.Decision is not AgentSlotDecision.Refuse => null,
+                _ when slot.PassesThrough() && !showSystem && slot.Decision is not AgentSlotDecision.Refuse && !EndsTheRunAt(node, slot) => null,
                 _ => new StepEntry.Step(++number, slot),
             };
             if (entry is not null)
@@ -94,6 +94,9 @@ internal static class AgentSteps
             }
         }
         return limit is { } keep ? Trim(entries, slots.Count, keep) : [.. entries.Select(e => e.Entry)];
+
+        // A node filter shows the system slot that ended the run at that node, which is where its graph state comes from.
+        static bool EndsTheRunAt(GraphKey? node, AgentSlotView slot) => node is not null && slot.Decision is AgentSlotDecision.End && GraphKey.Of(slot) == node;
 
         StepEntry FanOutOf(AgentSlotView fork, AgentSlotDecision.Fork decision, IReadOnlyDictionary<string, List<int>> members)
         {
