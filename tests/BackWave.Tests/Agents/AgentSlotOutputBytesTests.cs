@@ -17,7 +17,7 @@ public sealed class AgentSlotOutputBytesTests
     {
         { "research", "completed,continued,rolledOver", "B7122F5C83DCB55ABC66EABE225CC46C8BDFDB0058A24ABEC4C9531472217E65" },
         { "survey", "completed,continued,fannedOut,forked", "B875A5FE5A6E735CAFF9A490D18DCD80DF5997B8F2EC3E07FE889E9B168E510C" },
-        { "ticker", "completed,delayed,paused,released", "69A2CBA757ECD4251F09A7CFB69840D2D6D5973D60FC4E6DF990BF4BBD076DEF" },
+        { "ticker", "completed,delayed,paused,released", "F7659B87CFABF512A731B55EA8CF976EB84C23974F577E4EBD3D5B9129FFF587" },
         { "collector", "completed,held,suspended", "DD9C5237B8050A1F6C7BF20DBC32364690632AAC9BB64F2CF4C6B0F19168ED41" },
         { "refund", "awaitingApproval,completed,governed,proposed", "EA4C4D6EAB8C7B2CCC7C4A8F9E3F9FE89DDC69B06F77DE2B828D3F1EF33550A4" },
     };
@@ -71,6 +71,26 @@ public sealed class AgentSlotOutputBytesTests
         var committed = """{"kind":"ended","end":0,"reasons":["The run was cancelled."],"nodes":1,"segmentStart":0,"node":"Tick"}"""u8.ToArray();
 
         Assert.Equal("Tick", WrittenBack(committed).GetProperty("node").GetString());
+    }
+
+    [Fact]
+    public void ADelayedOutputCommittedBefore_ReadsWithNoDuration_AndWritesNoneBack()
+    {
+        var committed = """{"kind":"delayed","node":"Tick","until":"2026-01-01T00:00:01+00:00","then":{"node":"Tick","state":"BC85EC919161F6E0829094DA8B63CE674DA307190DDD23FD2F499FC63DC2A32D"},"nodes":1,"segmentStart":0}"""u8.ToArray();
+
+        var delayed = Assert.IsType<SlotOutput.Delayed>(JsonSerializer.Deserialize(committed, AgentJson.Default.SlotOutput));
+
+        Assert.Null(delayed.For);
+        Assert.False(WrittenBack(committed).TryGetProperty("for", out _));
+    }
+
+    [Fact]
+    public void ADelayedOutputOfADuration_KeepsTheDurationTheNodeGave()
+    {
+        var committed = """{"kind":"delayed","node":"Tick","until":"2026-01-01T00:00:01+00:00","then":{"node":"Tick","state":"BC85EC919161F6E0829094DA8B63CE674DA307190DDD23FD2F499FC63DC2A32D"},"for":"00:00:01.5000000","nodes":1,"segmentStart":0}"""u8.ToArray();
+
+        Assert.Equal(TimeSpan.FromMilliseconds(1500), Assert.IsType<SlotOutput.Delayed>(JsonSerializer.Deserialize(committed, AgentJson.Default.SlotOutput)).For);
+        Assert.Equal("00:00:01.5000000", WrittenBack(committed).GetProperty("for").GetString());
     }
 
     private static JsonElement WrittenBack(byte[] committed)

@@ -79,7 +79,11 @@ internal abstract record SlotOutput
     public sealed record FannedOut(string Node, IReadOnlyList<BranchRoute> Branches, Route Then) : SlotOutput;
 
     /// <summary><paramref name="Node"/> delayed the run until <paramref name="Until"/>, then <paramref name="Then"/>.</summary>
-    public sealed record Delayed(string Node, DateTimeOffset Until, Route Then) : SlotOutput;
+    public sealed record Delayed(string Node, DateTimeOffset Until, Route Then) : SlotOutput
+    {
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public TimeSpan? For { get; init; }
+    }
 
     /// <summary>A pass-through slot appended the branches and the join of a fan-out.</summary>
     public sealed record Forked(IReadOnlyList<BranchRoute> Branches, Route Then) : SlotOutput;

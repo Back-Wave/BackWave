@@ -408,7 +408,11 @@ public sealed record AgentRun
 
     /// <summary>
     /// Every node execution that ran and ended, first to last. A fan-out's branches come before its join
-    /// node. A node that is due, runs, or waits is in <see cref="Pending"/> until it ends.
+    /// node. A node that is due, runs, or waits is in <see cref="Pending"/> until it ends. An execution listed here ran
+    /// its node, but it kept no state when it failed the run, when it failed until its attempts ran out, when a cancel
+    /// stopped it during or between its attempts, or when a cancel ended the run while its node ran. <see cref="State"/>
+    /// then does not hold its result. On a run that ended <see cref="AgentRunStatus.Cancelled"/> or
+    /// <see cref="AgentRunStatus.Failed"/>, the last execution listed is often such an execution.
     /// </summary>
     public required IReadOnlyList<AgentNodeExecution> History { get; init; }
 
@@ -424,7 +428,12 @@ public sealed record AgentRun
     /// </summary>
     public required IReadOnlyList<AgentNodeExecution> Pending { get; init; }
 
-    /// <summary>The latest committed state, as JSON. Deserialize it with the agent's state type.</summary>
+    /// <summary>
+    /// The latest committed state, as JSON. Deserialize it with the agent's state type. A node execution that kept no
+    /// state does not change it, so on a run that ended <see cref="AgentRunStatus.Cancelled"/> or
+    /// <see cref="AgentRunStatus.Failed"/>, the state can come from an execution before the last one in
+    /// <see cref="History"/>.
+    /// </summary>
     public required JsonElement State { get; init; }
 
     /// <summary>The node executions the run started and what it spent, kept apart from the run's jobs.</summary>

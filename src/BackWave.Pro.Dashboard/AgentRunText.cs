@@ -107,6 +107,29 @@ internal static class AgentRunText
             ? Seconds(Math.Floor(Math.Max(0, span.TotalSeconds)))
             : Duration(TimeSpan.FromMinutes(Math.Floor(span.TotalMinutes)));
 
+    public static string Requested(TimeSpan span)
+    {
+        if (span < TimeSpan.FromSeconds(1))
+        {
+            return $"{Exact(span.Ticks, TimeSpan.TicksPerMillisecond)} ms";
+        }
+        if (span < TimeSpan.FromMinutes(1))
+        {
+            return $"{Exact(span.Ticks, TimeSpan.TicksPerSecond)} s";
+        }
+        var seconds = span.Ticks % TimeSpan.TicksPerMinute;
+        string?[] parts =
+        [
+            span.Days > 0 ? $"{span.Days}d" : null,
+            span.Hours > 0 ? $"{span.Hours}h" : null,
+            span.Minutes > 0 ? $"{span.Minutes}m" : null,
+            seconds > 0 ? $"{Exact(seconds, TimeSpan.TicksPerSecond)}s" : null,
+        ];
+        return string.Join(" ", parts.OfType<string>());
+    }
+
+    private static string Exact(long ticks, long perUnit) => ((decimal)ticks / perUnit).ToString("0.#######", CultureInfo.InvariantCulture);
+
     public static string RequestedRounded(TimeSpan span)
     {
         if (span < TimeSpan.FromSeconds(1))

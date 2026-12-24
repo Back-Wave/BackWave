@@ -339,7 +339,7 @@ internal static class AgentRunLoader
             Guid? asked = _query.Segment is { } segment && segments.Contains(segment) ? segment : null;
             IReadOnlyList<AgentSlotView> pool = asked is { } only ? [.. all.Where(s => s.Segment == only)] : all;
             var selected = (_query.Sel is { } sel ? all.FirstOrDefault(s => s.ExecutionId == sel) : null)
-                ?? (_query.Node is { } node ? AgentSteps.VisitsOf(node, pool).LastOrDefault() : null)
+                ?? (_query.Node is { } node ? AgentGraph.LatestOf(node, pool) : null)
                 ?? (AgentSteps.DefaultSelection(_run, pool) is { } fallback ? all.First(s => s.ExecutionId == fallback) : null);
             var shown = asked ?? selected?.Segment ?? (segments is [.., var last] ? last : _currentSegment);
             var limit = _query.AllSteps ? (int?)null : StepWindow;

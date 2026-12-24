@@ -46,6 +46,7 @@ internal static class AgentSlotText
             new("FanOut → "), new(string.Join(", ", f.Branches.Select(b => b.Node).Distinct(StringComparer.Ordinal)), true),
             new($" ×{f.Branches.Count} ({string.Join(", ", f.Branches.Select(b => b.Name))}), join at "), new(f.Join, true),
         ],
+        AgentSlotDecision.Delay { For: { } asked } d => [new("Delay → "), new(d.Next, true), new($" after {Requested(asked)}")],
         AgentSlotDecision.Delay d => [new("Delay → "), new(d.Next, true), new(Asked(slot, d.Until) is { } after ? $" after {after}" : $" at {Date(d.Until)}")],
         AgentSlotDecision.Suspend s when Deadline(s.Deadline) is { } t =>
         [
@@ -70,6 +71,7 @@ internal static class AgentSlotText
         AgentSlotDecision.Hold { Reason: AgentWaitReason.Quarantined } => [new("held by a quarantine before its work started")],
         AgentSlotDecision.Hold { Reason: AgentWaitReason.Paused } => [new("paused by a disable before its work started")],
         AgentSlotDecision.Hold => [new("held: a budget is too low for the effect")],
+        AgentSlotDecision.End { NodeRan: true } e => [new($"ran, {NotKept(e)}")],
         AgentSlotDecision.End e => [new($"ended the run {e.Status}: {string.Join(" ", e.Reasons)}")],
         AgentSlotDecision.RollOver r => [new("rolled over into segment "), new(Short(r.Segment), true)],
         _ => slot.Status switch
@@ -82,6 +84,8 @@ internal static class AgentSlotText
             _ => [new("-")],
         },
     };
+
+    public static string NotKept(AgentSlotDecision.End end) => $"but the run was {end.Status.ToString().ToLowerInvariant()}, so its result was not kept";
 
     private static string? Asked(AgentSlotView slot, DateTimeOffset deadline)
     {
@@ -159,7 +163,12 @@ internal static class AgentSlotText
         {
             return $"delayed until {Clock(delay.Until)} (in {Remaining(delay.Until - now)})";
         }
-        return from is { } asked ? $"delay {RequestedRounded(delay.Until - asked)} requested" : "delayed";
+        return (delay.Asked?.Decision, from) switch
+        {
+            (AgentSlotDecision.Delay { For: { } given }, _) => $"delay {Requested(given)} requested",
+            (_, { } asked) => $"delay {RequestedRounded(delay.Until - asked)} requested",
+            _ => "delayed",
+        };
     }
 
     private static string? Stopped(AgentSlotView slot) => slot switch

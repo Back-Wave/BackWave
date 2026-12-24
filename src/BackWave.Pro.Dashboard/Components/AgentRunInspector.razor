@@ -284,6 +284,7 @@
 
     private static string NotCommitted(AgentSlotView slot, string what) => slot.Status switch
     {
+        AgentSlotStatus.Committed when slot.Decision is AgentSlotDecision.End { NodeRan: true } end => $"No {what}: the node ran, {AgentSlotText.NotKept(end)}.",
         AgentSlotStatus.Committed => $"No {what}: this step committed no state.",
         AgentSlotStatus.Failed => $"No {what}: this execution failed before it committed.",
         AgentSlotStatus.Cancelled => $"No {what}: this execution was cancelled before it committed.",

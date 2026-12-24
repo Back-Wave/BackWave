@@ -122,13 +122,15 @@ internal static class AgentTimeline
         }
         return [.. clusters.Select(LabelOf)];
 
-        static double Centre(TimeBreak gap) => gap.X + gap.Width / 2;
+        static double Centre(TimeBreak gap) => (gap.X + Right(gap)) / 2;
     }
+
+    private static double Right(TimeBreak gap) => gap.Open ? 100 : gap.X + gap.Width;
 
     private static BreakLabel LabelOf(List<TimeBreak> cluster)
     {
         var durations = cluster.Select(g => g.Open ? Elapsed(g.To - g.From) + "…" : Duration(g.To - g.From)).ToList();
-        var (from, to) = (cluster[0].X, cluster[^1].X + cluster[^1].Width);
+        var (from, to) = (cluster[0].X, Right(cluster[^1]));
         if (cluster.Count == 1)
         {
             return new BreakLabel(from, to, durations[0], $"{durations[0]} idle, compressed");
@@ -139,15 +141,14 @@ internal static class AgentTimeline
         return new BreakLabel(from, to, text, $"{cluster.Count} idle gaps, compressed: {string.Join(", ", durations)}");
     }
 
-    public static double RoomOf(TimelineMark wait, IEnumerable<TimelineMark> waits, IReadOnlyList<TimeBreak> breaks)
+    public static double RoomOf(TimelineMark wait, IEnumerable<TimelineMark> waits, IReadOnlyList<TimeBreak> breaks, double now)
     {
         const double Tolerance = 1e-9;
-        const double Now = 100;
         var end = wait.Left + wait.Width;
         var laterWaitStarts = waits.Where(w => w.Left > wait.Left && w.Left >= end - Tolerance).Select(w => w.Left);
         var laterBreakStarts = breaks.Where(b => b.X >= end - Tolerance).Select(b => b.X);
         var touchedBreakEnds = breaks.Where(b => b.X + b.Width > wait.Left + Tolerance).Select(b => b.X + b.Width);
-        var stop = laterWaitStarts.Concat(laterBreakStarts).Concat(touchedBreakEnds).Append(Now).Min();
+        var stop = laterWaitStarts.Concat(laterBreakStarts).Concat(touchedBreakEnds).Append(now).Min();
         return Math.Max(wait.Width, stop - wait.Left);
     }
 
@@ -179,6 +180,7 @@ internal static class AgentTimeline
         private readonly HashSet<Guid> _queuedBehindWait = [];
         private readonly List<(TimelineRow Row, Guid? Segment, IReadOnlyList<TimeMark> Marks)> _rows = [];
         private readonly List<TimeSpanOf> _busy = [];
+        private readonly List<TimeSpanOf> _drawn = [];
 
         public Builder(
             AgentRun run, IReadOnlyList<AgentSlotView> slots, IReadOnlyDictionary<Guid, IReadOnlyList<AttemptRow>> attempts, AgentControlMatch? hold,
@@ -219,7 +221,9 @@ internal static class AgentTimeline
                 ? known.Append(_run.StartedAt).Min()
                 : known.Count > 0 ? known.Min() : _run.StartedAt;
             var end = known.Append(_open).Max();
-            var scale = AgentTimeScale.Of(start, end, _busy, compress, openEnd: !_ended);
+            var drawn = _rows.SelectMany(r => r.Marks).Where(m => m.Kind == MarkKind.Wait).Select(m => new TimeSpanOf(m.From, m.To)).Concat(_drawn);
+            var openWait = !_ended && _rows.SelectMany(r => r.Marks).Any(m => m.Kind == MarkKind.Wait && m.Open);
+            var scale = AgentTimeScale.Of(start, end, _busy, compress, openEnd: !_ended, drawn, openWait);
 
             var placed = _rows.Select(r => r.Marks.Select(m => Place(scale, m)).ToList()).ToList();
             var waits = placed.SelectMany(m => m).Where(m => m.Kind == MarkKind.Wait).ToList();
@@ -234,7 +238,7 @@ internal static class AgentTimeline
                     rows.Add(new TimelineRow.Segment(SegmentNumber(at), at));
                 }
                 rows.Add(row is TimelineRow.Line line
-                    ? line with { Marks = [.. placed[i].Select(m => m.Kind == MarkKind.Wait ? m with { Room = RoomOf(m, waits, scale.Breaks) } : m)] }
+                    ? line with { Marks = [.. placed[i].Select(m => m.Kind == MarkKind.Wait ? m with { Room = RoomOf(m, waits, scale.Breaks, scale.EndX) } : m)] }
                     : row);
             }
 
@@ -243,7 +247,7 @@ internal static class AgentTimeline
                 Sub = $"run {Short(_run.RunId)}",
                 Took = _run.EndedAt is { } ended ? Duration(ended - _run.StartedAt) : Elapsed(_now - _run.StartedAt) + "…",
                 Tone = AgentRunMarkup.Tone(_run.Status),
-                Marks = [new TimelineMark(MarkKind.Span, 0, 100, "", Open: !_ended)],
+                Marks = [new TimelineMark(MarkKind.Span, 0, scale.EndX, "", Open: !_ended)],
                 Title = $"{_run.Agent} · run {_run.RunId:D} · started {Clock(_run.StartedAt)} · ended {(_run.EndedAt is { } closed ? Clock(closed) : "not yet")}",
             };
             return new TimelineView(scale, root, rows) { Purged = Purged(), BreakLabels = BreakLabelsOf(scale.Breaks) };
@@ -304,7 +308,12 @@ internal static class AgentTimeline
                 NoTiming = slot is { QueuedAt: null, StartedAt: null, EndedAt: null },
             };
             Busy(slot);
-            _rows.Add((line, slot.Segment, Marks(slot)));
+            var marks = Marks(slot);
+            if (!IsWaitSlot(slot))
+            {
+                _drawn.AddRange(marks.Where(m => m.Kind is MarkKind.Queue or MarkKind.Run).Select(m => new TimeSpanOf(m.From, m.To)));
+            }
+            _rows.Add((line, slot.Segment, marks));
         }
 
         private void AddFanOut(StepEntry.FanOut fan)
@@ -456,12 +465,7 @@ internal static class AgentTimeline
             {
                 foreach (var attempt in tries)
                 {
-                    var tone = attempt.Outcome switch
-                    {
-                        AttemptOutcome.Succeeded => "green",
-                        AttemptOutcome.Running => "wave",
-                        _ => "red",
-                    };
+                    var tone = attempt.Outcome == AttemptOutcome.Succeeded ? AgentRunMarkup.Look(slot).Tone : AgentRunMarkup.Tone(attempt.Outcome);
                     marks.Add(new TimeMark(
                         MarkKind.Run, attempt.Started, Later(attempt.Started, attempt.Ended ?? _open), tone, Open: attempt.Ended is null && !_ended));
                 }

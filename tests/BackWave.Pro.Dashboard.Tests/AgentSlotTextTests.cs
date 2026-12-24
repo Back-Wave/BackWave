@@ -94,6 +94,32 @@ public sealed class AgentSlotTextTests
             (Text(delaying with { Decision = new AgentSlotDecision.Delay(until, "Check") }), AgentSlotText.DelayLine(delay, until.AddHours(1))));
     }
 
+    [Theory]
+    [InlineData(1_000, "1 s")]
+    [InlineData(1_500, "1.5 s")]
+    [InlineData(250, "250 ms")]
+    [InlineData(40_000, "40 s")]
+    [InlineData(90_000, "1m 30s")]
+    [InlineData(90_500, "1m 30.5s")]
+    [InlineData(3_645_000, "1h 45s")]
+    [InlineData(174_600_000, "2d 30m")]
+    [InlineData(119_999, "1m 59.999s")]
+    public void ADelayTheNodeGaveAsADuration_ReadsTheDurationItGave_NotTheTimeLeftAfterItsSlotCommitted(int ms, string asked)
+    {
+        var chain = new SlotChain();
+        var given = TimeSpan.FromMilliseconds(ms);
+        var returned = chain.Clock.AddMilliseconds(40);
+        var delaying = chain.Node("Check", new AgentSlotDecision.Delay(returned + given, "Check") { For = given });
+        Assert.True(returned + given - delaying.EndedAt!.Value < given);
+        chain.Pass(new AgentSlotDecision.Release(returned + given, "Check"));
+        chain.Node("Check", null, AgentSlotStatus.Queued, due: returned + given);
+        var delay = AgentSteps.Build(chain.Slots, false, null).OfType<StepEntry.DelayNote>().Single();
+
+        Assert.Equal(
+            ($"Delay → **Check** after {asked}", $"delay {asked} requested"),
+            (Text(delaying), AgentSlotText.DelayLine(delay, returned.AddDays(3))));
+    }
+
     [Fact]
     public void ADeadlineAtTheEndOfTime_IsNoDeadline_AndOneThatPassed_ReadsExpired()
     {

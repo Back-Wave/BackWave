@@ -41,7 +41,7 @@
                 </div>
                 <div class="bw-card stat-card">
                     <div class="bw-card__aside">Dead-lettered</div>
-                    <div style="font:var(--type-display);color:@(deadLettered > 0 ? "var(--pen-red)" : "inherit");">@deadLettered</div>
+                    <div style="font:var(--type-display);color:@(deadLettered > 0 ? "var(--pen-red-ink)" : "inherit");">@deadLettered</div>
                     <div style="color:var(--text-secondary);">across @degraded observer@(degraded == 1 ? "" : "s")</div>
                 </div>
             </div>
@@ -106,7 +106,7 @@
                     <td>
                         @if (observer.Lag.Pending == 0)
                         {
-                            <span style="color:var(--pen-green);">Caught up</span>
+                            <span style="color:var(--pen-green-ink);">Caught up</span>
                         }
                         else
                         {

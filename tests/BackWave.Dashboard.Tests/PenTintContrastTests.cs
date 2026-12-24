@@ -29,6 +29,70 @@ public sealed partial class PenTintContrastTests
         Assert.Empty(failing);
     }
 
+    private static readonly string[] PageSurfaces = ["--surface-app", "--surface-card", "--surface-sunken", "--surface-input", "--wave-100"];
+
+    // Graphics, not text: an icon needs 3:1 against what it sits on (WCAG 1.4.11), not 4.5:1.
+    private static readonly HashSet<string> Icons =
+    [
+        ".ag-callout--amber .ag-callout__icon", ".ag-callout--red .ag-callout__icon", ".ag-callout--wave .ag-callout__icon",
+        ".ag-g-gate--failed span", ".ag-g-gate--ok span", ".ag-g-gate--running span", ".ag-g-gate--waiting span",
+        ".ag-g-node--amber .ag-g-node__icon", ".ag-g-node--green .ag-g-node__icon", ".ag-g-node--red .ag-g-node__icon", ".ag-g-node--wave .ag-g-node__icon",
+        ".ag-notice svg", ".ag-notice--no svg",
+        ".ag-st__dot--amber", ".ag-st__dot--green", ".ag-st__dot--red", ".ag-st__dot--wave",
+        ".ag-tl-row--wait .ag-tl-icon", ".bw-copy.is-copied",
+        ".bw-gnode--amber .bw-gnode__icon", ".bw-gnode--green .bw-gnode__icon", ".bw-gnode--red .bw-gnode__icon", ".bw-gnode--wave .bw-gnode__icon",
+    ];
+
+    [Fact]
+    public void EveryTextColourOfTheDesignSystem_ReadsAtLeast4_5To1_OnItsOwnFillOrEveryPageSurface_InBothThemes()
+    {
+        var css = Comment().Replace(DesignSystem.Css, "");
+        var (light, dark) = Themes(css);
+
+        var rules = Rule().Matches(css)
+            .Select(m => (Selector: m.Groups[1].Value.Trim(), Body: m.Groups[2].Value))
+            .Select(r => (r.Selector, Text: TextColor().Match(r.Body), Fill: OwnFill().Match(r.Body)))
+            .Where(r => r.Text.Success && Paint().IsMatch(r.Text.Groups[1].Value.Trim()))
+            .Where(r => !r.Selector.Contains(":disabled", StringComparison.Ordinal))
+            .ToList();
+        Assert.True(rules.Count > 100, $"only {rules.Count} rules set a text colour");
+
+        var failing = rules
+            .SelectMany(r => (r.Fill.Success ? [r.Fill.Groups[1].Value] : PageSurfaces.Select(s => $"var({s})"))
+                .SelectMany(surface => new[] { ("light", light), ("dark", dark) }.Select(theme =>
+                    (r.Selector, surface, Theme: theme.Item1, Need: Icons.Contains(r.Selector) ? 3 : AaText,
+                        Ratio: Contrast(Resolve(r.Text.Groups[1].Value, theme.Item2), Resolve(surface, theme.Item2))))))
+            .Where(p => p.Ratio < p.Need)
+            .Select(p => $"{p.Selector} on {p.surface} ({p.Theme}) {p.Ratio.ToString("0.00", CultureInfo.InvariantCulture)}:1")
+            .ToList();
+        Assert.Empty(failing);
+    }
+
+    [Fact]
+    public void EveryInlineTextColour_ReadsAtLeast4_5To1_OnEveryPageSurface_InBothThemes()
+    {
+        var (light, dark) = Themes(Comment().Replace(DesignSystem.Css, ""));
+        var inline = new[] { "BackWave.Dashboard", "BackWave.Pro.Dashboard" }
+            .SelectMany(project => Directory.EnumerateFiles(Path.Combine(SourceDirectory(), project), "*.*", SearchOption.AllDirectories))
+            .Where(path => path.EndsWith(".razor", StringComparison.Ordinal) || path.EndsWith(".cs", StringComparison.Ordinal))
+            .SelectMany(path => InlineColor().Matches(File.ReadAllText(path)).Select(m => (File: Path.GetFileName(path), Value: m.Groups[1].Value)))
+            .ToList();
+        Assert.Contains(inline, i => i.Value == "var(--text-secondary)");
+        Assert.All(inline, i => Assert.True(
+            TokenUse().IsMatch(i.Value) && !Unresolvable().IsMatch(i.Value),
+            $"{i.File}: inline color {i.Value} names no design token this test can resolve"));
+
+        var failing = inline
+            .SelectMany(i => TokenUse().Matches(i.Value).Select(t => (i.File, Token: t.Groups[1].Value)))
+            .Distinct()
+            .SelectMany(i => PageSurfaces.SelectMany(surface => new[] { ("light", light), ("dark", dark) }.Select(theme =>
+                (i.File, i.Token, surface, Theme: theme.Item1, Ratio: Contrast(Resolve($"var({i.Token})", theme.Item2), Resolve($"var({surface})", theme.Item2))))))
+            .Where(p => p.Ratio < AaText)
+            .Select(p => $"{p.File}: {p.Token} on {p.surface} ({p.Theme}) {p.Ratio.ToString("0.00", CultureInfo.InvariantCulture)}:1")
+            .ToList();
+        Assert.Empty(failing);
+    }
+
     public static TheoryData<string, string> RunPageText => new()
     {
         { ".ag-diff__row--add span, .ag-diff__row--add code", "--pen-green-tint" },
@@ -99,6 +163,19 @@ public sealed partial class PenTintContrastTests
         Assert.Empty(ratios);
     }
 
+    private static string SourceDirectory()
+    {
+        for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
+        {
+            var source = Path.Combine(dir.FullName, "src");
+            if (Directory.Exists(Path.Combine(source, "BackWave.Dashboard")))
+            {
+                return source;
+            }
+        }
+        throw new DirectoryNotFoundException($"No directory above {AppContext.BaseDirectory} holds src/BackWave.Dashboard.");
+    }
+
     private static (Dictionary<string, string> Light, Dictionary<string, string> Dark) Themes(string css)
     {
         var light = Tokens(css, @":root");
@@ -165,6 +242,21 @@ public sealed partial class PenTintContrastTests
 
     [GeneratedRegex(@"background(?:-color)?\s*:\s*(var\(--pen-[a-z]+-tint\))\s*(?:;|$)")]
     private static partial Regex TintFill();
+
+    [GeneratedRegex(@"background(?:-color)?\s*:\s*(var\(--[\w-]+\)|#[0-9A-Fa-f]{6})\s*(?:;|$)")]
+    private static partial Regex OwnFill();
+
+    [GeneratedRegex(@"^(?:var\(--[\w-]+\)|#[0-9A-Fa-f]{6})$")]
+    private static partial Regex Paint();
+
+    [GeneratedRegex(@"[""; ]color:\s*(@\((?:[^()]|\([^()]*\))*\)|[^;""]+)")]
+    private static partial Regex InlineColor();
+
+    [GeneratedRegex(@"var\((--[\w-]+)\)")]
+    private static partial Regex TokenUse();
+
+    [GeneratedRegex(@"#[0-9A-Fa-f]{3,8}\b|var\(--[\w-]*@|rgb|hsl")]
+    private static partial Regex Unresolvable();
 
     [GeneratedRegex(@"^var\((--[\w-]+)\)$")]
     private static partial Regex Var();

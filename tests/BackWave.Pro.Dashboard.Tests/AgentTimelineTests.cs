@@ -91,7 +91,7 @@ public sealed class AgentTimelineTests
     }
 
     [Fact]
-    public void ADelayThatAHoldFollows_SharesTheHoldsBreak_AndHasNoRoomPastTheHoldsStart()
+    public void ADelayThatAHoldFollows_GetsABreakOfItsOwn_NoWiderThanTheLongerHold_AndHasNoRoomPastIt()
     {
         var chain = new SlotChain();
         var until = chain.Clock.AddSeconds(40);
@@ -103,13 +103,17 @@ public sealed class AgentTimelineTests
         chain.Node("Check", new Decide.Complete());
         var view = Build(Fixtures.Run(chain, AgentRunStatus.Completed), chain.Slots, chain.Clock);
 
-        var gap = Assert.Single(view.Scale.Breaks);
+        Assert.Equal(2, view.Scale.Breaks.Count);
+        var (delayGap, holdGap) = (view.Scale.Breaks[0], view.Scale.Breaks[1]);
         var delay = WaitMark(view, "delay");
         var hold = WaitMark(view, "held");
-        Assert.Equal(hold.Left, delay.Left + delay.Room, 6);
-        Assert.True(delay.Width < hold.Width);
+        Assert.Equal(delayGap.X, delay.Left, 6);
+        Assert.Equal(delayGap.Width, delay.Width, 6);
+        Assert.Equal(holdGap.X, hold.Left, 6);
+        Assert.Equal(holdGap.X + holdGap.Width, hold.Left + hold.Width, 6);
+        Assert.True(delay.Width <= hold.Width);
+        Assert.Equal(delay.Width, delay.Room, 6);
         Assert.Equal(hold.Width, hold.Room, 6);
-        Assert.InRange(hold.Left + hold.Room, gap.X, gap.X + gap.Width + 1e-6);
     }
 
     [Fact]
@@ -140,10 +144,11 @@ public sealed class AgentTimelineTests
         var now = chain.Clock.AddSeconds(age);
         var run = Fixtures.Run(chain, AgentRunStatus.Waiting, new AgentWait(AgentWaitReason.Delay, until), nodes: 2);
 
-        var wait = Assert.Single(Assert.Single(Waits(Build(run, chain.Slots, now, compress))).Marks);
+        var view = Build(run, chain.Slots, now, compress);
+        var wait = Assert.Single(Assert.Single(Waits(view)).Marks);
 
         Assert.True(wait.Open);
-        Assert.Equal(100, wait.Left + wait.Width, 6);
+        Assert.Equal(view.Scale.EndX, wait.Left + wait.Width, 6);
         Assert.Equal(wait.Width, wait.Room, 6);
     }
 
@@ -196,6 +201,32 @@ public sealed class AgentTimelineTests
 
     private static TimelineMark WaitMark(TimelineView view, string prefix)
         => Assert.Single(Waits(view).Single(w => w.Name.StartsWith(prefix, StringComparison.Ordinal)).Marks);
+
+    [Fact]
+    public void AWaitsOwnSystemSlot_InsideItsWait_DoesNotSplitTheWait_SoALongerWaitStillDrawsWider()
+    {
+        var chain = new SlotChain();
+        var first = chain.Clock.AddSeconds(2000);
+        chain.Node("Check", new Decide.Delay(first, "Check"));
+        chain.Pause(TimeSpan.FromSeconds(1000));
+        chain.Pass(new Decide.Release(first, "Check"));
+        chain.Pause(first - chain.Clock);
+        var second = chain.Clock.AddSeconds(3000);
+        chain.Node("Check", new Decide.Delay(second, "Check"));
+        chain.Pass(new Decide.Release(second, "Check"));
+        chain.Pause(second - chain.Clock);
+        chain.Node("Check", new Decide.Complete());
+        var slots = chain.Slots;
+
+        var view = AgentTimeline.Build(
+            Fixtures.Run(chain, AgentRunStatus.Completed), slots, AgentSteps.Build(slots, showSystem: true, null), NoAttempts, null, chain.Clock,
+            compress: true, showSystem: true);
+
+        var waits = Waits(view).Select(w => Assert.Single(w.Marks)).ToList();
+        Assert.Equal(2, waits.Count);
+        Assert.True(waits[0].Width <= waits[1].Width + 1e-9, $"{waits[0].Width} > {waits[1].Width}");
+        Assert.Equal(2, view.Scale.Breaks.Count);
+    }
 
     [Fact]
     public void SignalApprovalHoldAndChildWaits_EachDrawAWaitMark()
@@ -300,6 +331,35 @@ public sealed class AgentTimelineTests
         var row = Lines(Build(run, chain.Slots, now)).Single(l => l.Name == "Match");
 
         Assert.Equal((took, took), (row.Took, AgentSlotText.Took(open, run, now)));
+    }
+
+    [Theory]
+    [InlineData("completed", "green")]
+    [InlineData("cancelled at append", "navy")]
+    [InlineData("cancelled during a retry", "navy")]
+    public void TheLastAttemptOfARetriedSlot_TakesTheToneTheStepShows(string ending, string tone)
+    {
+        var chain = new SlotChain();
+        var (decision, status, outcome) = ending switch
+        {
+            "completed" => ((Decide?)new Decide.Complete(), Status.Committed, AttemptOutcome.Succeeded),
+            "cancelled at append" => (new Decide.End(AgentRunStatus.Cancelled, ["The run was cancelled."]) { NodeRan = true }, Status.Committed, AttemptOutcome.Succeeded),
+            _ => (null, Status.Cancelled, AttemptOutcome.Cancelled),
+        };
+        var slot = chain.Node("Match", decision, status, attempts: 2, seconds: 10);
+        var started = slot.StartedAt!.Value;
+        var attempts = new Dictionary<Guid, IReadOnlyList<AttemptRow>>
+        {
+            [slot.ExecutionId] =
+            [
+                new AttemptRow(1, AttemptOutcome.Failed, started, started.AddSeconds(2), "boom"),
+                new AttemptRow(2, outcome, started.AddSeconds(6), slot.EndedAt, null),
+            ],
+        };
+        var view = Build(Fixtures.Run(chain, tone == "green" ? AgentRunStatus.Completed : AgentRunStatus.Cancelled), chain.Slots, chain.Clock, attempts: attempts);
+
+        var line = Lines(view).Single();
+        Assert.Equal((tone, tone), (line.Tone, line.Marks.Last(m => m.Kind == MarkKind.Run).Tone));
     }
 
     [Fact]

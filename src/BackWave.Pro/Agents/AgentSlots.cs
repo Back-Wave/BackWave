@@ -228,7 +228,15 @@ public abstract record AgentSlotDecision
     /// <summary>The node delayed the run until <paramref name="Until"/>, when node <paramref name="Next"/> runs.</summary>
     /// <param name="Until">When the delay ends.</param>
     /// <param name="Next">The node that runs then.</param>
-    public sealed record Delay(DateTimeOffset Until, string Next) : AgentSlotDecision;
+    public sealed record Delay(DateTimeOffset Until, string Next) : AgentSlotDecision
+    {
+        /// <summary>
+        /// How long the node asked to wait, exactly as it gave it, when it gave the delay as a duration. Null when it gave
+        /// an instant, and for a delay that an earlier BackWave version committed. <see cref="Until"/> counts this duration
+        /// from the moment the node returned, which is a little before the slot ended.
+        /// </summary>
+        public TimeSpan? For { get; init; }
+    }
 
     /// <summary>The node suspended the run until signal <paramref name="Signal"/> comes or <paramref name="Deadline"/> passes, and then runs again.</summary>
     /// <param name="Signal">The name of the signal it waits for.</param>
@@ -426,7 +434,7 @@ internal static class AgentSlots
         SlotOutput.Failed { Refused: true } refused => new AgentSlotDecision.Refuse(refused.Node, refused.Reason),
         SlotOutput.Failed failed => new AgentSlotDecision.Fail(failed.Reason),
         SlotOutput.FannedOut fannedOut => new AgentSlotDecision.FanOut(Routes(fannedOut.Branches), fannedOut.Then.Node),
-        SlotOutput.Delayed delayed => new AgentSlotDecision.Delay(delayed.Until, delayed.Then.Node),
+        SlotOutput.Delayed delayed => new AgentSlotDecision.Delay(delayed.Until, delayed.Then.Node) { For = delayed.For },
         SlotOutput.Suspended suspended => new AgentSlotDecision.Suspend(suspended.WaitKey, suspended.Deadline),
         SlotOutput.Proposed proposed => new AgentSlotDecision.Propose(proposed.Effect, proposed.Then.Node),
         SlotOutput.Spawning spawning => new AgentSlotDecision.StartChild(spawning.Child.Definition, spawning.Then.Node),

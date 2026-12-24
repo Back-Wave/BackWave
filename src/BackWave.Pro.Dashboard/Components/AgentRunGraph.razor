@@ -27,11 +27,11 @@
                         <div class="ag-g-term__label" style="left:@(Px(placed.CenterX - AgentGraph.TerminalLabelWidth / 2))px;top:@(Px(AgentGraph.TerminalLabelTop(placed)))px;width:@(Px(AgentGraph.TerminalLabelWidth))px">@node.Key.Label</div>
                         break;
                     case GraphKey.Gate gate:
-                        <a class="ag-g-gate ag-g-gate--@AgentRunMarkup.GateClass(node.State) @(node.Current ? "ag-is-current" : "") @(selected ? "ag-is-sel" : "")" href="@Href(node.Key)" style="left:@(Px(placed.X))px;top:@(Px(placed.Y))px" title="governed step: @gate.Effect" aria-label="governed step @gate.Effect"><span>@AgentRunMarkup.Gate</span></a>
+                        <a class="ag-g-gate ag-g-gate--@AgentRunMarkup.GateClass(node.State) @(node.Current ? "ag-is-current" : "") @(selected ? "ag-is-sel" : "")" href="@Href(node)" style="left:@(Px(placed.X))px;top:@(Px(placed.Y))px" title="governed step: @gate.Effect" aria-label="governed step @gate.Effect"><span>@AgentRunMarkup.Gate</span></a>
                         <div class="ag-g-gate__label" style="left:@(Px(placed.CenterX - AgentGraph.GateCaptionHalfWidth))px;top:@(Px(placed.Y + placed.Height + AgentGraph.GateCaptionGap))px;width:@(Px(2 * AgentGraph.GateCaptionHalfWidth))px">@gate.Effect<br /><span>@(node.Caption ?? "not reached")</span></div>
                         break;
                     default:
-                        <a title="@node.Key.Label" class="ag-g-node ag-g-node--@AgentRunMarkup.Tone(node.State) @(node.Current ? "ag-is-current" : "") @(node.Hold is not null ? "ag-is-held" : "") @(selected ? "ag-is-sel" : "") @(Page.Query.Node == node.Key ? "ag-is-filter" : "")" href="@Href(node.Key)" style="left:@(Px(placed.X))px;top:@(Px(placed.Y))px;width:@(Px(placed.Width))px;height:@(Px(placed.Height))px">
+                        <a title="@node.Key.Label" class="ag-g-node ag-g-node--@AgentRunMarkup.Tone(node.State) @(node.Current ? "ag-is-current" : "") @(node.Hold is not null ? "ag-is-held" : "") @(selected ? "ag-is-sel" : "") @(Page.Query.Node == node.Key ? "ag-is-filter" : "")" href="@Href(node)" style="left:@(Px(placed.X))px;top:@(Px(placed.Y))px;width:@(Px(placed.Width))px;height:@(Px(placed.Height))px">
                             <span class="ag-g-node__icon">@AgentRunMarkup.Icon(node.State)</span>
                             <span class="ag-g-node__text"><b>@node.Key.Label</b><small>@Meta(node)</small></span>
                             @if (node.Visits > 1)
@@ -95,11 +95,15 @@
 
     private static string Px(double value) => Math.Round(value, 1).ToString(CultureInfo.InvariantCulture);
 
-    private string Href(GraphKey key) => Page.Href(Page.Query.Node == key
+    private string Href(GraphNode node) => Page.Href(Page.Query.Node == node.Key
         ? Page.Query with { Node = null, Sel = Execution.Inspector?.Slot.ExecutionId }
-        : Page.Query with { Node = key, Sel = null, ITab = null, Segment = null });
+        : Page.Query with { Node = node.Key, Sel = null, ITab = null, Segment = null, System = Page.Query.System || node.EndedInASystemSlot });
 
-    private string Meta(GraphNode node) => node.Caption ?? (node.State == GraphNodeState.Unvisited
-        ? Execution.Model.HistoryPurged ? "in purged segment" : "not visited"
-        : $"{node.Visits} visit{(node.Visits == 1 ? "" : "s")}");
+    private string Meta(GraphNode node) => node.Caption ?? node switch
+    {
+        { State: GraphNodeState.Unvisited } => Execution.Model.HistoryPurged ? "in purged segment" : "not visited",
+        { Visits: 0, State: GraphNodeState.Cancelled } => "cancelled before it ran",
+        { Visits: 0, State: GraphNodeState.Failed } => "failed before it ran",
+        _ => $"{node.Visits} visit{(node.Visits == 1 ? "" : "s")}",
+    };
 }

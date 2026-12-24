@@ -216,6 +216,41 @@ public sealed partial class PageSpendAgent
     }
 }
 
+[Agent("page-later")]
+public sealed partial class PageLaterAgent
+{
+    [AgentNode(Start = true)]
+    public NodeResult<PageState> Plan(PageState state) => Delay(TimeSpan.FromDays(1), Next.Send(state));
+
+    [AgentNode]
+    public NodeResult<PageState> Send(PageState state) => Complete(state);
+}
+
+[Agent("page-stubborn")]
+public sealed partial class PageStubbornAgent
+{
+    public static readonly ConcurrentDictionary<Guid, TaskCompletionSource> Entered = new();
+
+    public static readonly ConcurrentDictionary<Guid, TaskCompletionSource> Stopped = new();
+
+    public static readonly ConcurrentDictionary<Guid, TaskCompletionSource> Gates = new();
+
+    public static TaskCompletionSource Of(ConcurrentDictionary<Guid, TaskCompletionSource> signals, Guid runId)
+        => signals.GetOrAdd(runId, _ => new(TaskCreationOptions.RunContinuationsAsynchronously));
+
+    [AgentNode(Start = true)]
+    public async Task<NodeResult<PageState>> Work(PageState state, AgentContext context)
+    {
+        Of(Entered, context.RunId).TrySetResult();
+        using var stop = context.CancellationToken.Register(() => Of(Stopped, context.RunId).TrySetResult());
+        await Of(Gates, context.RunId).Task;
+        return Next.Done(state with { Note = "worked" });
+    }
+
+    [AgentNode]
+    public NodeResult<PageState> Done(PageState state) => Complete(state);
+}
+
 [JsonSourceGenerationOptions(JsonSerializerDefaults.Web)]
 [JsonSerializable(typeof(PageState))]
 [JsonSerializable(typeof(Go))]
