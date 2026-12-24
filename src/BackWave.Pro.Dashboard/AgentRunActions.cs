@@ -95,7 +95,7 @@ internal static class AgentRunActions
             {
                 return AgentRunNotice.ControlGone;
             }
-            return await EndAsync(@operator, controlId, control.Verb, release, AgentViewReach.Of(access).Covers(control.Scope), AgentRunNotice.Refused, context.Actor, ct)
+            return await EndAsync(@operator, controlId, control.Verb, release, AgentViewReach.Of(access).Covers(control.Scope), AgentRunNotice.FormStale, context.Actor, ct)
                 .ConfigureAwait(false);
         }).ConfigureAwait(false)));
     }
