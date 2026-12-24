@@ -45,7 +45,7 @@ internal static class AgentRunsLoader
             (counts, page) = scope switch
             {
                 RunsScope.Listed shown => (
-                    await monitor.CountRunsByStatusAsync(shown.Filter(new AgentRunFilter()), ct).ConfigureAwait(false),
+                    await CountAsync(monitor, shown.Filter(new AgentRunFilter()), ct).ConfigureAwait(false),
                     await monitor.ListRunsAsync(
                         new AgentRunListQuery
                         {
@@ -86,6 +86,23 @@ internal static class AgentRunsLoader
         return AgentFormTokens.Of(context) is var (field, token)
             ? model with { AntiforgeryField = field, AntiforgeryToken = token }
             : model with { FormsLocked = "Reload the page to act on a control." };
+    }
+
+    private static async Task<AgentRunCounts> CountAsync(AgentMonitor monitor, AgentRunFilter filter, CancellationToken ct)
+    {
+        var counts = await monitor.CountRunsByStatusAsync(filter, ct).ConfigureAwait(false);
+        if (!AgentRunsCounts.IsCut(counts))
+        {
+            return counts;
+        }
+        var attention = await monitor.CountRunsAsync(filter with { NeedsAttention = true }, ct).ConfigureAwait(false);
+        var failed = await monitor.CountRunsAsync(filter with { Status = AgentRunStatus.Failed }, ct).ConfigureAwait(false);
+        var waits = new Dictionary<AgentWaitReason, AgentRunCount>();
+        foreach (var reason in AgentRunsCounts.ActedOn)
+        {
+            waits[reason] = await monitor.CountRunsAsync(filter with { WaitReason = reason }, ct).ConfigureAwait(false);
+        }
+        return AgentRunsCounts.WithExact(counts, attention, failed, waits);
     }
 
     private static async Task<Dictionary<Guid, RunSpend>> SpendsAsync(

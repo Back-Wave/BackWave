@@ -6,6 +6,36 @@ public sealed class AgentRunsRowsTests
 {
     private static readonly DateTimeOffset Now = new(2026, 12, 1, 12, 0, 0, TimeSpan.Zero);
 
+    [Fact]
+    public void PastTheGroupedCountsReadCap_TheCardsAnOperatorActsOn_ShowTheExactCounts_NotZeroPlus()
+    {
+        var cut = Counts(new AgentRunCount(0, AtLeast: true), all: new AgentRunCount(AgentMonitor.MaxCount, AtLeast: true));
+        Assert.True(AgentRunsCounts.IsCut(cut));
+
+        var exact = AgentRunsCounts.WithExact(
+            cut,
+            attention: new AgentRunCount(9, false),
+            failed: new AgentRunCount(3, false),
+            waits: AgentRunsCounts.ActedOn.ToDictionary(r => r, r => new AgentRunCount(r == AgentWaitReason.Approval ? 2 : 1, false)));
+        var cards = StatCards.Of(exact).ToDictionary(c => c.Label);
+
+        Assert.Equal("2", cards["needs a person"].Value);
+        Assert.Equal("3", cards["held"].Value);
+        Assert.Equal(("3", true), (cards["failed"].Value, cards["failed"].Red));
+        Assert.Equal("9", AgentRunsTabs.Of(AgentRunsTab.Attention).Count(exact).Count.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        Assert.Equal("0+ · 0+", cards["running · waiting"].Value);
+    }
+
+    [Fact]
+    public void AGroupedCountBelowItsReadCap_IsNotCut_EvenWhenAllPassesTheCountLimit()
+        => Assert.False(AgentRunsCounts.IsCut(Counts(new AgentRunCount(40, false), all: new AgentRunCount(AgentMonitor.MaxCount, AtLeast: true))));
+
+    private static AgentRunCounts Counts(AgentRunCount each, AgentRunCount all) => new(
+        all,
+        each,
+        Enum.GetValues<AgentRunStatus>().ToDictionary(s => s, _ => each),
+        Enum.GetValues<AgentWaitReason>().ToDictionary(r => r, _ => each));
+
     [Theory]
     [InlineData(AgentRunStatus.Waiting, AgentWaitReason.Paused, "amber")]
     [InlineData(AgentRunStatus.Waiting, AgentWaitReason.Approval, "amber")]

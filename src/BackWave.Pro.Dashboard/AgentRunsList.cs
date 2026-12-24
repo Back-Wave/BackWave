@@ -155,6 +155,23 @@ internal static class AgentRunsCounts
 {
     public static IReadOnlyList<AgentWaitReason> Held { get; } = [AgentWaitReason.Quarantined, AgentWaitReason.Paused, AgentWaitReason.BudgetExhausted];
 
+    public static IReadOnlyList<AgentWaitReason> ActedOn { get; } = [AgentWaitReason.Approval, .. Held];
+
+    // Past AgentMonitor.MaxRunsCountedByStatus matching runs every grouped count is a partial lower bound, which can
+    // read 0+ for runs that need a person; only then does a count report AtLeast below AgentMonitor.MaxCount.
+    public static bool IsCut(AgentRunCounts counts)
+        => counts.ByStatus.Values.Concat(counts.ByWaitReason.Values).Append(counts.NeedsAttention)
+            .Any(c => c.AtLeast && c.Count < AgentMonitor.MaxCount);
+
+    public static AgentRunCounts WithExact(
+        AgentRunCounts counts, AgentRunCount attention, AgentRunCount failed, IReadOnlyDictionary<AgentWaitReason, AgentRunCount> waits)
+        => counts with
+        {
+            NeedsAttention = attention,
+            ByStatus = new Dictionary<AgentRunStatus, AgentRunCount>(counts.ByStatus) { [AgentRunStatus.Failed] = failed },
+            ByWaitReason = counts.ByWaitReason.ToDictionary(p => p.Key, p => waits.GetValueOrDefault(p.Key, p.Value)),
+        };
+
     public static AgentRunCounts Zero { get; } = new(
         default,
         default,
