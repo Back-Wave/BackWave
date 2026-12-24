@@ -46,7 +46,7 @@ internal abstract class StoreKind
     /// <summary>Whether <c>POST /tx</c> can run here, or must answer 409.</summary>
     public abstract bool SupportsTransactionalEnqueue { get; }
 
-    /// <summary>Whether the Agents prerelease runs here, or the /agents endpoints must answer 409.</summary>
+    /// <summary>Whether the sample runs Agents here, or the /agents endpoints must answer 409.</summary>
     public abstract bool SupportsAgents { get; }
 
     /// <summary>

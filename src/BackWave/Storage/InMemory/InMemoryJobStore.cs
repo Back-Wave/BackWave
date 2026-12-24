@@ -2073,9 +2073,13 @@ public sealed partial class InMemoryJobStore(
             }
             // When a Workflow's last member is purged, drop its now-orphaned identity + structural
             // edges so the maps do not leak rows for Workflows that no longer have any jobs.
+            var kept = _jobs.Values
+                .Where(j => j.WorkflowId is { } wf && touchedWorkflows.Contains(wf))
+                .Select(j => j.WorkflowId!.Value)
+                .ToHashSet();
             foreach (var wf in touchedWorkflows)
             {
-                if (!_jobs.Values.Any(j => j.WorkflowId == wf))
+                if (!kept.Contains(wf))
                 {
                     var runs = RunsOfInboxLocked(wf);
                     _workflows.Remove(wf);

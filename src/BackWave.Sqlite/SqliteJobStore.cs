@@ -2459,6 +2459,7 @@ public sealed partial class SqliteJobStore : IJobStore, IWakeUpHintSource, IStor
                 ORDER BY j.terminal_at, j.sequence
                 LIMIT $max
             )
+            RETURNING workflow_id
             """,
             connection))
         {
@@ -2469,8 +2470,20 @@ public sealed partial class SqliteJobStore : IJobStore, IWakeUpHintSource, IStor
             {
                 command.Parameters.AddWithValue(name, value);
             }
-            var purged = await command.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
-            await PruneEmptyWorkflowsAsync(connection, cancellationToken).ConfigureAwait(false);
+            var purged = 0;
+            var touched = new HashSet<Guid>();
+            await using (var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false))
+            {
+                while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    purged++;
+                    if (!reader.IsDBNull(0))
+                    {
+                        touched.Add(SqliteValueCodec.ToGuid(reader.GetString(0)));
+                    }
+                }
+            }
+            await PruneEmptyWorkflowsAsync(connection, touched, cancellationToken).ConfigureAwait(false);
             return purged;
         }
     }

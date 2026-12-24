@@ -133,17 +133,52 @@ public sealed partial class SqliteJobStore
         return rows;
     }
 
-    private async Task PruneEmptyWorkflowsAsync(SqliteConnection connection, CancellationToken cancellationToken)
+    // The key the prune's next window starts from.
+    private string _pruneFrom = SqliteValueCodec.ToText(Guid.Empty);
+
+    // A call reads a bounded set of rows whatever the size of the store. It checks the workflows its purge touched,
+    // and a window of the next workflows rows in key order. The window finds a row that an earlier call left empty, as
+    // a crash between the purge and this transaction does. The window takes what the touched workflows leave of
+    // MaxPurgeBatch, but never less than a tenth of it, so it moves on while every purge is full, and it starts over at
+    // the first key once it reads the last row. So a call deletes at most MaxPurgeBatch empty rows and a tenth more.
+    private async Task PruneEmptyWorkflowsAsync(
+        SqliteConnection connection, IReadOnlyCollection<Guid> touched, CancellationToken cancellationToken)
     {
         var orphaned = await ReadSegmentsPrunedWithoutTheirBudgetsAsync(connection, cancellationToken).ConfigureAwait(false);
         await using var transaction = connection.BeginWriteCancellable(cancellationToken);
-        var empty = await ReadIdsAsync(
+        var max = _options.Bounds.MaxPurgeBatch;
+        var windowSize = Math.Max(max - touched.Count, Math.Max(1, max / 10));
+        List<Guid> keys;
+        await using (var window = Cmd(
+            "SELECT workflow_id FROM backwave_workflows WHERE workflow_id >= $from ORDER BY workflow_id LIMIT $size + 1",
+            connection, transaction))
+        {
+            window.Parameters.AddWithValue("$from", _pruneFrom);
+            window.Parameters.AddWithValue("$size", windowSize);
+            keys = [];
+            await using var reader = await window.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                keys.Add(SqliteValueCodec.ToGuid(reader.GetString(0)));
+            }
+        }
+        var (windowKeys, next) = keys.Count > windowSize ? (keys[..windowSize], keys[windowSize]) : (keys, Guid.Empty);
+        var empty = new List<Guid>();
+        await using (var check = Cmd(
             """
-            SELECT w.workflow_id FROM backwave_workflows w
-            WHERE NOT EXISTS (SELECT 1 FROM backwave_jobs j WHERE j.workflow_id = w.workflow_id)
-            LIMIT $max
+            SELECT c.value FROM json_each($candidates) c
+            JOIN backwave_workflows w ON w.workflow_id = c.value
+            WHERE NOT EXISTS (SELECT 1 FROM backwave_jobs j WHERE j.workflow_id = c.value)
             """,
-            connection, transaction, cancellationToken).ConfigureAwait(false);
+            connection, transaction))
+        {
+            check.Parameters.AddWithValue("$candidates", JsonIds(touched.Union(windowKeys)));
+            await using var reader = await check.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                empty.Add(SqliteValueCodec.ToGuid(reader.GetString(0)));
+            }
+        }
         if (empty.Count + orphaned.Count > 0)
         {
             var segments = JsonIds([.. empty, .. orphaned]);
@@ -178,6 +213,7 @@ public sealed partial class SqliteJobStore
         }
         await FailpointAsync("workflow-prune", cancellationToken).ConfigureAwait(false);
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        _pruneFrom = SqliteValueCodec.ToText(next);
     }
 
     private Task<List<Guid>> ReadSegmentsPrunedWithoutTheirBudgetsAsync(SqliteConnection connection, CancellationToken cancellationToken)
