@@ -947,7 +947,7 @@ public abstract partial class ConformanceSuite
         }
         var index = Assert.IsAssignableFrom<IRunIndexStore>(store);
         async Task<WorkflowEnqueueResult> StartAsync(Guid run, IReadOnlyCollection<NewBudget> owned, DbTransaction? transaction = null)
-            => await index.StartRunAsync(Workflow(run, [WorkflowMember(queue: $"budget-{run:N}")]), T0, BlobAddress(30), BlobContent(4), [], owned, transaction);
+            => await index.StartRunAsync(Workflow(run, [WorkflowMember(queue: $"budget-{run:N}")]), T0, BlobAddress(30), BlobContent(4), [], owned, transaction: transaction);
 
         var run = Guid.NewGuid();
         var (tokens, cents) = (Budget($"run:{run:N}/tokens", limit: 50, workflowId: run), Budget($"run:{run:N}/cents", BudgetMode.Soft, limit: 9, unit: "cents", workflowId: run));

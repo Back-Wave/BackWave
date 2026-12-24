@@ -51,7 +51,7 @@ public static class PostgresTestDatabase
                 "backwave.observer_dead_letters, backwave.workflows, backwave.workflow_edges, backwave.pumps, backwave.agent_inboxes, " +
                 "backwave.agent_controls, backwave.agent_audit, backwave.agent_audit_run_attributes, backwave.agent_audit_approvals, " +
                 "backwave.agent_audit_holds, backwave.agent_audit_exporters, backwave.agent_budgets, backwave.agent_budget_reservations, " +
-                "backwave.agent_budget_reservation_lines, backwave.agent_taken_keys RESTART IDENTITY CASCADE; " +
+                "backwave.agent_budget_reservation_lines, backwave.agent_taken_keys, backwave.agent_runs RESTART IDENTITY CASCADE; " +
                 "UPDATE backwave.agent_control_epoch SET epoch = 0; " +
                 "UPDATE backwave.agent_audit_horizon SET epoch = 0, candidate_pos = NULL, horizon_pos = 0");
             await truncate.ExecuteNonQueryAsync();

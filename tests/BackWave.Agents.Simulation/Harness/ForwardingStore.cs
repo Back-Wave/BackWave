@@ -9,8 +9,8 @@ namespace BackWave.Agents.Simulation.Harness;
 /// It declares every member, default ones too, so no call can skip a wrapper through an interface default.
 /// </summary>
 internal abstract class ForwardingStore<TInner>(TInner inner)
-    : IJobStore, IStateBlobStore, IRunIndexStore, ISignalInboxStore, IAgentControlStore, IGovernanceAuditStore, IBudgetStore, IRunContinuationStore, IJobHistoryBatchStore, IJobOutputBatchStore
-    where TInner : class, IJobStore, IStateBlobStore, IRunIndexStore, ISignalInboxStore, IAgentControlStore, IGovernanceAuditStore, IBudgetStore, IRunContinuationStore, IJobHistoryBatchStore, IJobOutputBatchStore
+    : IJobStore, IStateBlobStore, IRunIndexStore, ISignalInboxStore, IAgentControlStore, IGovernanceAuditStore, IBudgetStore, IRunContinuationStore, IJobHistoryBatchStore, IJobOutputBatchStore, IAgentRunSummaryStore
+    where TInner : class, IJobStore, IStateBlobStore, IRunIndexStore, ISignalInboxStore, IAgentControlStore, IGovernanceAuditStore, IBudgetStore, IRunContinuationStore, IJobHistoryBatchStore, IJobOutputBatchStore, IAgentRunSummaryStore
 {
     protected TInner Inner { get; } = inner;
 
@@ -99,6 +99,43 @@ internal abstract class ForwardingStore<TInner>(TInner inner)
     public virtual ValueTask<IReadOnlyDictionary<Guid, IReadOnlyList<JobTransition>>> GetJobHistoriesAsync(IReadOnlyCollection<Guid> jobIds, CancellationToken cancellationToken = default)
         => Call(nameof(GetJobHistoriesAsync), [jobIds], () => Inner.GetJobHistoriesAsync(jobIds, cancellationToken));
 
+    public virtual ValueTask<IReadOnlyList<bool>> WriteRunSummariesAsync(
+        IReadOnlyList<RunSummaryWrite> writes, DateTimeOffset now, CancellationToken cancellationToken = default)
+        => Call(nameof(WriteRunSummariesAsync), [writes, now], () => Inner.WriteRunSummariesAsync(writes, now, cancellationToken));
+
+    public virtual ValueTask<IReadOnlyList<RunMember>> ReadRunMembersAsync(IReadOnlyCollection<Guid> runIds, CancellationToken cancellationToken = default)
+        => Call(nameof(ReadRunMembersAsync), [runIds], () => Inner.ReadRunMembersAsync(runIds, cancellationToken));
+
+    public virtual ValueTask<IReadOnlyList<MemberRead>> ReadMembersAsync(IReadOnlyCollection<Guid> jobIds, CancellationToken cancellationToken = default)
+        => Call(nameof(ReadMembersAsync), [jobIds], () => Inner.ReadMembersAsync(jobIds, cancellationToken));
+
+    public virtual ValueTask MarkRunsDirtyAsync(IReadOnlyCollection<Guid> runIds, CancellationToken cancellationToken = default)
+        => Call(nameof(MarkRunsDirtyAsync), [runIds], () => Inner.MarkRunsDirtyAsync(runIds, cancellationToken));
+
+    public virtual ValueTask MarkRunsStaleAsync(IReadOnlyCollection<Guid> runIds, CancellationToken cancellationToken = default)
+        => Call(nameof(MarkRunsStaleAsync), [runIds], () => Inner.MarkRunsStaleAsync(runIds, cancellationToken));
+
+    public virtual ValueTask<bool> SetAsideRunSummaryAsync(Guid runId, DateTimeOffset now, CancellationToken cancellationToken = default)
+        => Call(nameof(SetAsideRunSummaryAsync), [runId, now], () => Inner.SetAsideRunSummaryAsync(runId, now, cancellationToken));
+
+    public virtual ValueTask<RunSummaryReconcileResult> ReconcileRunSummariesAsync(
+        int limit, DateTimeOffset endedBefore, CancellationToken cancellationToken = default)
+        => Call(nameof(ReconcileRunSummariesAsync), [limit, endedBefore], () => Inner.ReconcileRunSummariesAsync(limit, endedBefore, cancellationToken));
+
+    public virtual ValueTask<IReadOnlyList<DirtyRunSummary>> ClaimDirtyRunSummariesAsync(
+        DirtyRunSummaryQuery query, DateTimeOffset now, CancellationToken cancellationToken = default)
+        => Call(nameof(ClaimDirtyRunSummariesAsync), [query, now], () => Inner.ClaimDirtyRunSummariesAsync(query, now, cancellationToken));
+
+    public virtual ValueTask<IReadOnlyList<RunSummaryRow>> ListRunSummariesAsync(RunSummaryQuery query, CancellationToken cancellationToken = default)
+        => Call(nameof(ListRunSummariesAsync), [query], () => Inner.ListRunSummariesAsync(query, cancellationToken));
+
+    public virtual ValueTask<long> CountRunSummariesAsync(RunSummaryFilter filter, long limit, CancellationToken cancellationToken = default)
+        => Call(nameof(CountRunSummariesAsync), [filter, limit], () => Inner.CountRunSummariesAsync(filter, limit, cancellationToken));
+
+    public virtual ValueTask<IReadOnlyList<RunSummaryGroupCount>> CountRunSummaryGroupsAsync(
+        RunSummaryFilter filter, long limit, CancellationToken cancellationToken = default)
+        => Call(nameof(CountRunSummaryGroupsAsync), [filter, limit], () => Inner.CountRunSummaryGroupsAsync(filter, limit, cancellationToken));
+
     public virtual ValueTask<IReadOnlyList<JobRecord>> ListJobsAsync(JobQuery query, CancellationToken cancellationToken = default)
         => Call(nameof(ListJobsAsync), [query], () => Inner.ListJobsAsync(query, cancellationToken));
 
@@ -168,8 +205,8 @@ internal abstract class ForwardingStore<TInner>(TInner inner)
     public virtual ValueTask<ReadOnlyMemory<byte>?> GetStateBlobAsync(Guid workflowId, ReadOnlyMemory<byte> address, CancellationToken cancellationToken = default)
         => Call(nameof(GetStateBlobAsync), [workflowId, address], () => Inner.GetStateBlobAsync(workflowId, address, cancellationToken));
 
-    public virtual ValueTask<WorkflowEnqueueResult> StartRunAsync(WorkflowDefinition workflow, DateTimeOffset now, ReadOnlyMemory<byte> stateAddress, ReadOnlyMemory<byte> state, IReadOnlyCollection<RunAttribute> attributes, IReadOnlyCollection<NewBudget>? budgets = null, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
-        => Call(nameof(StartRunAsync), [workflow, now, stateAddress, state, attributes, budgets, transaction], () => Inner.StartRunAsync(workflow, now, stateAddress, state, attributes, budgets, transaction, cancellationToken));
+    public virtual ValueTask<WorkflowEnqueueResult> StartRunAsync(WorkflowDefinition workflow, DateTimeOffset now, ReadOnlyMemory<byte> stateAddress, ReadOnlyMemory<byte> state, IReadOnlyCollection<RunAttribute> attributes, IReadOnlyCollection<NewBudget>? budgets = null, RunSummaryValues? summary = null, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+        => Call(nameof(StartRunAsync), [workflow, now, stateAddress, state, attributes, budgets, summary, transaction], () => Inner.StartRunAsync(workflow, now, stateAddress, state, attributes, budgets, summary, transaction, cancellationToken));
 
     public virtual ValueTask<IReadOnlyList<Guid>> FindRunsAsync(string key, string value, Guid? after, int limit, CancellationToken cancellationToken = default)
         => Call(nameof(FindRunsAsync), [key, value, after, limit], () => Inner.FindRunsAsync(key, value, after, limit, cancellationToken));

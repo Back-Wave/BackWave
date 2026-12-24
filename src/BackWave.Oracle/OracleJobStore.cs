@@ -3837,6 +3837,11 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
                       AND NOT EXISTS (SELECT 1 FROM backwave.agent_run_attributes a
                                       WHERE a.run_id = t.run_id AND a.workflow_id NOT IN ({ids}))
                       AND NOT EXISTS (SELECT 1 FROM backwave.agent_signals s WHERE s.run_id = t.run_id AND s.workflow_id NOT IN ({ids}));
+                    DELETE FROM backwave.agent_runs u
+                    WHERE u.run_id IN (
+                            SELECT a.run_id FROM backwave.agent_run_attributes a WHERE a.workflow_id IN ({ids}) AND a.run_id IS NOT NULL)
+                      AND NOT EXISTS (SELECT 1 FROM backwave.agent_run_attributes a
+                                      WHERE a.run_id = u.run_id AND a.workflow_id NOT IN ({ids}));
                     DELETE FROM backwave.workflows WHERE workflow_id IN ({ids});
                 END;
                 """,

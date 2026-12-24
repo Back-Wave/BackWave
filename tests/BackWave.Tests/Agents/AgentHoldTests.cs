@@ -992,14 +992,133 @@ public sealed class AgentHoldTests
     /// a hook around every signal expiry, so a test can fail it or open a later round of an approval just before it,
     /// a hook around every append, so a test can run a retry before a stale attempt appends, a hook around every run
     /// continuation, so a test can kill a roll-over on either side of its commit, a hook around every budget set,
-    /// so a test can commit a roll-over between the operator's read of the run and its set, a hook around every
-    /// cancel mark, so a test can commit a roll-over between a sweep's read of the run's segments and its mark, a
-    /// hook around every wait decision, so a test can commit a control just after a claim, and a switch that fails
-    /// every scan for the holds of a control.
+    /// so a test can commit a roll-over between the operator's read of the run and its set, a hook around every cancel
+    /// mark, so a test can commit a roll-over between a sweep's read of the run's segments and its mark, a hook around
+    /// every wait decision, so a test can commit a control just after a claim, a switch that fails every scan for the
+    /// holds of a control, counts of the run member reads, the members read by id, and the summary writes it serves,
+    /// a map over every member it reads by id and a set of job ids it reads as absent, so a test can corrupt or purge
+    /// one run's slots, a store call it fails when the call serves a named run, a hook after every member read, so a
+    /// test can end a slot between a refresher's reads and its write, and a hook after every run summary claim, so a
+    /// test can take time or run another host's pass between a claim and its writes.
     /// </summary>
     internal sealed class HookedHoldStore(InMemoryJobStore inner)
-        : DelegatingJobStore(inner), IJobStore, IStateBlobStore, IRunIndexStore, ISignalInboxStore, IAgentControlStore, IGovernanceAuditStore, IBudgetStore, IRunContinuationStore
+        : DelegatingJobStore(inner), IJobStore, IStateBlobStore, IRunIndexStore, ISignalInboxStore, IAgentControlStore, IGovernanceAuditStore, IBudgetStore, IRunContinuationStore,
+        IAgentRunSummaryStore
     {
+        public ValueTask<IReadOnlyList<bool>> WriteRunSummariesAsync(
+            IReadOnlyList<RunSummaryWrite> writes, DateTimeOffset now, CancellationToken cancellationToken = default)
+        {
+            Interlocked.Increment(ref _writeCalls);
+            FailWhen(nameof(WriteRunSummariesAsync), writes.Select(write => write.Summary.RunId));
+            return inner.WriteRunSummariesAsync(writes, now, cancellationToken);
+        }
+
+        public (string Call, Guid RunId)? Fails { get; init; }
+
+        private void FailWhen(string call, IEnumerable<Guid> runIds)
+        {
+            if (Fails is { } fails && fails.Call == call && runIds.Contains(fails.RunId))
+            {
+                throw new InvalidOperationException($"The store failed {call} for run {fails.RunId}.");
+            }
+        }
+
+        public int WriteCalls => _writeCalls;
+
+        private int _writeCalls;
+
+        public Func<MemberRead, MemberRead>? MapMember { get; init; }
+
+        public IReadOnlySet<Guid> Purged { get; init; } = new HashSet<Guid>();
+
+        public int ReadRunMembersCalls => _readRunMembersCalls;
+
+        public int ReadMembersCalls => _readMembersCalls;
+
+        public int MembersReadById => _membersReadById;
+
+        private int _readRunMembersCalls;
+
+        private int _readMembersCalls;
+
+        private int _membersReadById;
+
+        public Func<ValueTask>? AfterReadMembers { get; set; }
+
+        public async ValueTask<IReadOnlyList<RunMember>> ReadRunMembersAsync(IReadOnlyCollection<Guid> runIds, CancellationToken cancellationToken = default)
+        {
+            Interlocked.Increment(ref _readRunMembersCalls);
+            FailWhen(nameof(ReadRunMembersAsync), runIds);
+            var members = await inner.ReadRunMembersAsync(runIds, cancellationToken);
+            if (AfterReadMembers is { } hook)
+            {
+                await hook();
+            }
+            return members;
+        }
+
+        public async ValueTask<IReadOnlyList<MemberRead>> ReadMembersAsync(IReadOnlyCollection<Guid> jobIds, CancellationToken cancellationToken = default)
+        {
+            Interlocked.Increment(ref _readMembersCalls);
+            var members = (await inner.ReadMembersAsync(jobIds, cancellationToken)).Where(member => !Purged.Contains(member.Job.JobId)).ToList();
+            FailWhen(nameof(ReadMembersAsync), members.Select(member => member.Job.WorkflowId!.Value));
+            if (MapMember is { } map)
+            {
+                members = [.. members.Select(map)];
+            }
+            Interlocked.Add(ref _membersReadById, members.Count);
+            if (AfterReadMembers is { } hook)
+            {
+                await hook();
+            }
+            return members;
+        }
+
+        public bool DropsMarks { get; init; }
+
+        public ValueTask MarkRunsDirtyAsync(IReadOnlyCollection<Guid> runIds, CancellationToken cancellationToken = default)
+            => DropsMarks ? ValueTask.CompletedTask : inner.MarkRunsDirtyAsync(runIds, cancellationToken);
+
+        public ValueTask MarkRunsStaleAsync(IReadOnlyCollection<Guid> runIds, CancellationToken cancellationToken = default)
+            => inner.MarkRunsStaleAsync(runIds, cancellationToken);
+
+        public ValueTask<bool> SetAsideRunSummaryAsync(Guid runId, DateTimeOffset now, CancellationToken cancellationToken = default)
+            => inner.SetAsideRunSummaryAsync(runId, now, cancellationToken);
+
+        public Func<int, DateTimeOffset, RunSummaryReconcileResult>? Reconcile { get; init; }
+
+        public ValueTask<RunSummaryReconcileResult> ReconcileRunSummariesAsync(
+            int limit, DateTimeOffset endedBefore, CancellationToken cancellationToken = default)
+            => Reconcile is { } reconcile
+                ? ValueTask.FromResult(reconcile(limit, endedBefore))
+                : inner.ReconcileRunSummariesAsync(limit, endedBefore, cancellationToken);
+
+        public Func<DirtyRunSummaryQuery, IReadOnlyList<DirtyRunSummary>, ValueTask>? AfterClaim { get; set; }
+
+        public async ValueTask<IReadOnlyList<DirtyRunSummary>> ClaimDirtyRunSummariesAsync(
+            DirtyRunSummaryQuery query, DateTimeOffset now, CancellationToken cancellationToken = default)
+        {
+            var claimed = await inner.ClaimDirtyRunSummariesAsync(query, now, cancellationToken);
+            if (AfterClaim is { } hook)
+            {
+                await hook(query, claimed);
+            }
+            return claimed;
+        }
+
+        public ValueTask<IReadOnlyList<RunSummaryRow>> ListRunSummariesAsync(RunSummaryQuery query, CancellationToken cancellationToken = default)
+            => inner.ListRunSummariesAsync(query, cancellationToken);
+
+        public ValueTask<long> CountRunSummariesAsync(RunSummaryFilter filter, long limit, CancellationToken cancellationToken = default)
+            => inner.CountRunSummariesAsync(filter, limit, cancellationToken);
+
+        /// <summary>The groups the grouped count returns for its limit, in place of the store's, when set.</summary>
+        public Func<long, IReadOnlyList<RunSummaryGroupCount>>? GroupsOf { get; init; }
+
+        public ValueTask<IReadOnlyList<RunSummaryGroupCount>> CountRunSummaryGroupsAsync(
+            RunSummaryFilter filter, long limit, CancellationToken cancellationToken = default)
+            => GroupsOf is { } groups ? ValueTask.FromResult(groups(limit)) : inner.CountRunSummaryGroupsAsync(filter, limit, cancellationToken);
+
         public ValueTask<BudgetReserveResult> ReserveAsync(
             BudgetReservation reservation, DateTimeOffset now, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
             => inner.ReserveAsync(reservation, now, transaction, cancellationToken);
@@ -1108,8 +1227,8 @@ public sealed class AgentHoldTests
 
         public ValueTask<WorkflowEnqueueResult> StartRunAsync(
             WorkflowDefinition workflow, DateTimeOffset now, ReadOnlyMemory<byte> stateAddress, ReadOnlyMemory<byte> state,
-            IReadOnlyCollection<RunAttribute> attributes, IReadOnlyCollection<NewBudget>? budgets = null, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
-            => inner.StartRunAsync(workflow, now, stateAddress, state, attributes, budgets, transaction, cancellationToken);
+            IReadOnlyCollection<RunAttribute> attributes, IReadOnlyCollection<NewBudget>? budgets = null, RunSummaryValues? summary = null, DbTransaction? transaction = null, CancellationToken cancellationToken = default)
+            => inner.StartRunAsync(workflow, now, stateAddress, state, attributes, budgets, summary, transaction, cancellationToken);
 
         public ValueTask<IReadOnlyList<Guid>> FindRunsAsync(string key, string value, Guid? after, int limit, CancellationToken cancellationToken = default)
             => inner.FindRunsAsync(key, value, after, limit, cancellationToken);

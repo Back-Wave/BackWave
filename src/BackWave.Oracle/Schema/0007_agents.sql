@@ -107,6 +107,47 @@ BEGIN
         continued_in RAW(16) NOT NULL
     )}');
 
+    ddl(q'{CREATE TABLE backwave.agent_runs (
+        run_id          RAW(16) NOT NULL PRIMARY KEY,
+        segment_id      RAW(16) NOT NULL,
+        agent           VARCHAR2(1000 CHAR) NOT NULL,
+        version         NUMBER(10) NOT NULL,
+        principal       VARCHAR2(1000 CHAR) NULL,
+        subject         VARCHAR2(1000 CHAR) NULL,
+        parent_run_id   RAW(16) NULL,
+        status          NUMBER(10) NOT NULL,
+        wait_reason     NUMBER(10) NULL,
+        waiting_since   NUMBER(19) NULL,
+        attention       NUMBER(1) NOT NULL,
+        failure_reason  VARCHAR2(512 CHAR) NULL,
+        node_executions NUMBER(10) NOT NULL,
+        started_at      NUMBER(19) NOT NULL,
+        ended_at        NUMBER(19) NULL,
+        dirty_version   NUMBER(19) NOT NULL,
+        clean_version   NUMBER(19) NOT NULL,
+        refreshed_at    NUMBER(19) NOT NULL,
+        stale_from      NUMBER(19) NULL,
+        walk_from       RAW(16) NULL
+    )}');
+
+    -- The dirty rows and the live clean rows with a stale instant are each an index on expressions that are NULL on
+    -- every other row, so the index holds only those rows: the dirty ones in refresh order and the live ones in stale
+    -- order, each then in run id order; the store's query repeats the expressions exactly.
+    ddl(q'{CREATE INDEX backwave.ix_bw_agent_runs_started ON backwave.agent_runs (started_at, run_id)}');
+    ddl(q'{CREATE INDEX backwave.ix_bw_agent_runs_status ON backwave.agent_runs (status, started_at, run_id)}');
+    ddl(q'{CREATE INDEX backwave.ix_bw_agent_runs_agent ON backwave.agent_runs (agent, started_at, run_id)}');
+    ddl(q'{CREATE INDEX backwave.ix_bw_agent_runs_wait ON backwave.agent_runs (wait_reason, started_at, run_id)}');
+    ddl(q'{CREATE INDEX backwave.ix_bw_agent_runs_attention ON backwave.agent_runs (attention, started_at, run_id)}');
+    ddl(q'{CREATE INDEX backwave.ix_bw_agent_runs_parent ON backwave.agent_runs (parent_run_id, started_at, run_id)}');
+    -- A count with attributes probes the summary row of each attribute row's segment.
+    ddl(q'{CREATE INDEX backwave.ix_bw_agent_runs_segment ON backwave.agent_runs (segment_id)}');
+    ddl(q'{CREATE INDEX backwave.ix_bw_agent_runs_dirty ON backwave.agent_runs (
+        CASE WHEN dirty_version > clean_version THEN refreshed_at END,
+        CASE WHEN dirty_version > clean_version THEN run_id END)}');
+    ddl(q'{CREATE INDEX backwave.ix_bw_agent_runs_live ON backwave.agent_runs (
+        CASE WHEN ended_at IS NULL AND dirty_version = clean_version AND stale_from IS NOT NULL THEN stale_from END,
+        CASE WHEN ended_at IS NULL AND dirty_version = clean_version AND stale_from IS NOT NULL THEN run_id END)}');
+
     -- The signal inbox. Its instants are UTC ticks (100 ns), not timestamps: a wait counts a signal
     -- received at its deadline and not one received a tick after it.
     --

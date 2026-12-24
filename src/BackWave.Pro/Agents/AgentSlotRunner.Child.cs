@@ -50,7 +50,8 @@ internal sealed partial class AgentSlotRunner
             var started = await ((IRunIndexStore)store).StartRunAsync(
                 new WorkflowDefinition { WorkflowId = child, Name = definition.Name, Members = [root] },
                 now, childSeed.Input.Bytes, state, AgentRuns.IndexRows(childSeed),
-                [.. agent.RunBudgets.Select(budget => BudgetRules.Own(child, child, budget))], cancellationToken: cancellationToken).ConfigureAwait(false);
+                [.. agent.RunBudgets.Select(budget => BudgetRules.Own(child, child, budget))], AgentRunSummaries.Started(childSeed),
+                cancellationToken: cancellationToken).ConfigureAwait(false);
             if (started is not (WorkflowEnqueueResult.Ok or WorkflowEnqueueResult.DuplicateWorkflow))
             {
                 throw new InvalidOperationException($"Agent run {seed.RunId}: starting child run {child} returned {started}.");

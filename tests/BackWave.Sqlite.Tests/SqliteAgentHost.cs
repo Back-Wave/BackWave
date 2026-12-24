@@ -112,8 +112,12 @@ internal sealed class SqliteAgentHost : TimeProvider, IAsyncDisposable
 
     public async Task RunOneAsync()
     {
-        var (job, output) = await RunOneWithoutOutcomeAsync();
-        await Store.ReportOutcomeAsync(job.JobId, "sqlite-agents-step", job.Attempt, new JobOutcome.Success(), Now, output: output);
+        var (job, context) = await RunAttemptAsync();
+        if (await Store.ReportOutcomeAsync(job.JobId, "sqlite-agents-step", job.Attempt, new JobOutcome.Success(), Now, output: context.BufferedOutput)
+            is not OutcomeResult.StaleLease)
+        {
+            context.OnOutcomeApplied?.Invoke();
+        }
     }
 
     /// <summary>
@@ -121,6 +125,12 @@ internal sealed class SqliteAgentHost : TimeProvider, IAsyncDisposable
     /// and writes through <paramref name="store"/>, or through the host's store when it is null.
     /// </summary>
     public async Task<(JobRecord Job, ReadOnlyMemory<byte>? Output)> RunOneWithoutOutcomeAsync(IJobStore? store = null)
+    {
+        var (job, context) = await RunAttemptAsync(store);
+        return (job, context.BufferedOutput);
+    }
+
+    private async Task<(JobRecord Job, JobContext Context)> RunAttemptAsync(IJobStore? store = null)
     {
         var job = Assert.Single(await Store.ClaimAsync(
             new ClaimRequest("sqlite-agents-step", [.. _registry.Registrations.Select(r => r.Queue).Distinct()], 1, Lease, Now)));
@@ -141,7 +151,7 @@ internal sealed class SqliteAgentHost : TimeProvider, IAsyncDisposable
         {
             await registration.Execute(scope.ServiceProvider, registration.Deserialize(job.Payload), context, CancellationToken.None);
         }
-        return (job, context.BufferedOutput);
+        return (job, context);
     }
 
     public async Task<IReadOnlyList<IReadOnlyList<JobRecord>>> MembersAsync(AgentRun run)

@@ -202,8 +202,12 @@ internal sealed class PostgresAgentHost : TimeProvider
     /// <summary>Claims one job due at <see cref="Now"/> as another worker, runs its handler, and reports its success with its output.</summary>
     public async Task RunOneAsync()
     {
-        var (job, output) = await RunOneWithoutOutcomeAsync();
-        await _store.ReportOutcomeAsync(job.JobId, "postgres-agents-step", job.Attempt, new JobOutcome.Success(), Now, output: output);
+        var (job, context) = await RunAttemptAsync();
+        if (await _store.ReportOutcomeAsync(job.JobId, "postgres-agents-step", job.Attempt, new JobOutcome.Success(), Now, output: context.BufferedOutput)
+            is not OutcomeResult.StaleLease)
+        {
+            context.OnOutcomeApplied?.Invoke();
+        }
     }
 
     /// <summary>
@@ -211,6 +215,12 @@ internal sealed class PostgresAgentHost : TimeProvider
     /// the worker was killed. The job stays leased until its lease expires.
     /// </summary>
     public async Task<(JobRecord Job, ReadOnlyMemory<byte>? Output)> RunOneWithoutOutcomeAsync()
+    {
+        var (job, context) = await RunAttemptAsync();
+        return (job, context.BufferedOutput);
+    }
+
+    private async Task<(JobRecord Job, JobContext Context)> RunAttemptAsync()
     {
         var job = Assert.Single(await _store.ClaimAsync(
             new ClaimRequest("postgres-agents-step", [.. _registry.Registrations.Select(r => r.Queue).Distinct()], 1, Lease, Now)));
@@ -231,7 +241,7 @@ internal sealed class PostgresAgentHost : TimeProvider
         {
             await registration.Execute(scope.ServiceProvider, registration.Deserialize(job.Payload), context, CancellationToken.None);
         }
-        return (job, context.BufferedOutput);
+        return (job, context);
     }
 
     /// <summary>Runs what is due at <see cref="Now"/>, and waits for each handler's store calls, so the clock never moves under one.</summary>

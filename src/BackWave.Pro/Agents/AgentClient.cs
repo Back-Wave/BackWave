@@ -284,42 +284,48 @@ public sealed record AgentStartOptions
     public ScopeAttributes Attributes { get; init; } = ScopeAttributes.Empty;
 }
 
-/// <summary>Where a run is.</summary>
+/// <summary>
+/// Where a run is. The store keeps each run's status as this number in its run summary row, so a value never
+/// changes once released and a new status takes a new number.
+/// </summary>
 public enum AgentRunStatus
 {
     /// <summary>A node is due or running.</summary>
-    Running,
+    Running = 0,
 
     /// <summary>The run waits, for the reason in <see cref="AgentRun.Wait"/>, and needs no worker until then.</summary>
-    Waiting,
+    Waiting = 1,
 
     /// <summary>A node completed the run.</summary>
-    Completed,
+    Completed = 2,
 
     /// <summary>A node failed the run, a node kept failing until its attempts ran out, or the run passed one of its limits.</summary>
-    Failed,
+    Failed = 3,
 
     /// <summary>A node of the run was cancelled, or a cancel control ended the run.</summary>
-    Cancelled,
+    Cancelled = 4,
 
     /// <summary>A drain control ended the run before its next node.</summary>
-    Drained,
+    Drained = 5,
 }
 
-/// <summary>Why a run waits.</summary>
+/// <summary>
+/// Why a run waits. The store keeps each waiting run's reason as this number in its run summary row, so a value
+/// never changes once released and a new reason takes a new number.
+/// </summary>
 public enum AgentWaitReason
 {
     /// <summary>A node delayed the run.</summary>
-    Delay,
+    Delay = 0,
 
     /// <summary>A node suspended the run until a signal comes.</summary>
-    Signal,
+    Signal = 1,
 
     /// <summary>
     /// A disable control paused the run before its next node. Lifting the disable resumes it. When the run also waits
     /// for a signal, an approval, or a child run, <see cref="AgentRun.Wait"/> still shows what it waits for.
     /// </summary>
-    Paused,
+    Paused = 2,
 
     /// <summary>
     /// A quarantine control froze the run before its next node. Only <see cref="AgentOperator.ReleaseQuarantineAsync"/>
@@ -327,19 +333,19 @@ public enum AgentWaitReason
     /// When the run also waits for a signal, an approval, or a child run, <see cref="AgentRun.Wait"/> still shows what
     /// it waits for.
     /// </summary>
-    Quarantined,
+    Quarantined = 3,
 
     /// <summary>A governed effect waits for a person to approve it, as <see cref="AgentWait.Approval"/> shows.</summary>
-    Approval,
+    Approval = 4,
 
     /// <summary>
     /// A budget had too little left for the run's next governed effect. Raising it with
     /// <see cref="AgentOperator.SetBudgetAsync"/> resumes the run, which tries the effect again; a cancel ends it.
     /// </summary>
-    BudgetExhausted,
+    BudgetExhausted = 5,
 
     /// <summary>A node started a child run, and the run waits for it to end, as <see cref="AgentWait.ChildRunId"/> names it.</summary>
-    Child,
+    Child = 6,
 }
 
 /// <summary>What a waiting run waits for.</summary>
@@ -505,7 +511,8 @@ internal sealed class AgentClient(
         var started = await index.StartRunAsync(
             new WorkflowDefinition { WorkflowId = runId, Name = definition.Name, Members = [root] },
             now, seed.Input.Bytes, stateBytes, AgentRuns.IndexRows(seed),
-            [.. agent.RunBudgets.Select(budget => BudgetRules.Own(runId, runId, budget))], transaction, cancellationToken).ConfigureAwait(false);
+            [.. agent.RunBudgets.Select(budget => BudgetRules.Own(runId, runId, budget))], AgentRunSummaries.Started(seed), transaction,
+            cancellationToken).ConfigureAwait(false);
         if (started is not WorkflowEnqueueResult.Ok)
         {
             throw new InvalidOperationException($"Starting agent run {runId} returned {started}.");
@@ -564,6 +571,7 @@ internal sealed class AgentClient(
         {
             await new BackWaveOperator(store, clock).MarkWhileActiveThenCancelAsync(cancel.ControlId, seed.RunId, cancel.Actor, CancellationToken.None)
                 .ConfigureAwait(false);
+            catalog.Marks.MarkIfRoom(seed.RunId);
         }
     }
 
@@ -678,6 +686,7 @@ internal sealed class AgentClient(
                 ExpiresAt = now + catalog.SignalRetention,
             },
             now, cancellationToken: cancellationToken).ConfigureAwait(false);
+        catalog.Marks.MarkIfRoom(runId);
         return posted switch
         {
             SignalPostResult.Posted => AgentSignalResult.Posted,
@@ -784,6 +793,7 @@ internal sealed class AgentClient(
                 ExpiresAt = now + catalog.SignalRetention,
             },
             now, cancellationToken: cancellationToken).ConfigureAwait(false);
+        catalog.Marks.MarkIfRoom(runId);
         if (posted is SignalPostResult.Posted or SignalPostResult.AlreadyPresent)
         {
             var after = Approvals.StageOf(await RunDecisionsAsync(runId, cancellationToken).ConfigureAwait(false), actionHash);

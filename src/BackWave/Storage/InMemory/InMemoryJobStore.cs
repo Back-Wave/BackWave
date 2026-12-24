@@ -311,6 +311,7 @@ public sealed partial class InMemoryJobStore(
             foreach (var run in pendingRunIndexes)
             {
                 IndexRunLocked(run.WorkflowId, run.Attributes);
+                StartRunSummaryLocked(run.Summary, run.Now);
             }
 
             foreach (var signal in pendingSignals)
@@ -589,8 +590,8 @@ public sealed partial class InMemoryJobStore(
     /// <inheritdoc/>
     public ValueTask<WorkflowEnqueueResult> StartRunAsync(
         WorkflowDefinition workflow, DateTimeOffset now, ReadOnlyMemory<byte> stateAddress, ReadOnlyMemory<byte> state,
-        IReadOnlyCollection<RunAttribute> attributes, IReadOnlyCollection<NewBudget>? budgets = null, DbTransaction? transaction = null,
-        CancellationToken cancellationToken = default)
+        IReadOnlyCollection<RunAttribute> attributes, IReadOnlyCollection<NewBudget>? budgets = null, RunSummaryValues? summary = null,
+        DbTransaction? transaction = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(workflow);
         ArgumentNullException.ThrowIfNull(attributes);
@@ -607,6 +608,10 @@ public sealed partial class InMemoryJobStore(
         if (rows.Any(a => a is null))
         {
             throw new ArgumentException("A run's attributes hold a null.", nameof(attributes));
+        }
+        if (summary is not null)
+        {
+            RunSummaryArguments.RequireStartOf(summary, workflow.WorkflowId, _bounds);
         }
         var owned = NewBudget.RunBudgets(workflow.WorkflowId, budgets);
         workflow = workflow.WithDistinctParents();
@@ -632,7 +637,7 @@ public sealed partial class InMemoryJobStore(
                 {
                     memoryTransaction.AddPendingWorkflow(workflow, now);
                     memoryTransaction.AddPendingStateBlob(new PendingStateBlob(workflow.WorkflowId, address, state.ToArray()));
-                    memoryTransaction.AddPendingRunIndex(new PendingRunIndex(workflow.WorkflowId, rows));
+                    memoryTransaction.AddPendingRunIndex(new PendingRunIndex(workflow.WorkflowId, rows, summary, now));
                     foreach (var budget in owned)
                     {
                         memoryTransaction.AddPendingBudget(new PendingBudget.Set(budget, BudgetSetResult.Created));
@@ -653,6 +658,7 @@ public sealed partial class InMemoryJobStore(
             ApplyWorkflowLocked(workflow, now);
             PutStateBlobLocked(workflow.WorkflowId, address, state.ToArray());
             IndexRunLocked(workflow.WorkflowId, rows);
+            StartRunSummaryLocked(summary, now);
             CreateRunBudgetsLocked(owned);
             return ValueTask.FromResult(WorkflowEnqueueResult.Ok);
         }
@@ -691,11 +697,12 @@ public sealed partial class InMemoryJobStore(
         }
     }
 
-    private void RemoveRunIndexLocked(Guid workflowId)
+    private List<RunAttribute> RemoveRunIndexLocked(Guid workflowId)
     {
+        List<RunAttribute> released = [];
         if (!_runAttributes.Remove(workflowId, out var attributes))
         {
-            return;
+            return released;
         }
         foreach (var attribute in attributes)
         {
@@ -704,8 +711,10 @@ public sealed partial class InMemoryJobStore(
             if (runs.Count == 0)
             {
                 _runIndex.Remove((attribute.Key, attribute.Value));
+                released.Add(attribute);
             }
         }
+        return released;
     }
 
     // ── Workflows (ADR 0023) ─────────────────────────────────────────────────────
@@ -2086,8 +2095,9 @@ public sealed partial class InMemoryJobStore(
                     _workflowEdges.Remove(wf);
                     _cancelledWorkflows.Remove(wf);
                     _stateBlobs.Remove(wf);
-                    RemoveRunIndexLocked(wf);
+                    var released = RemoveRunIndexLocked(wf);
                     RemoveInboxLocked(wf, runs);
+                    RemoveRunSummariesLocked(released);
                     RemoveBudgetsLocked(wf);
                     RemoveContinuationLocked(wf);
                 }

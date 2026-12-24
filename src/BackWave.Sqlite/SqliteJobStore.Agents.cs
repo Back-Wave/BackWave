@@ -75,8 +75,7 @@ public sealed partial class SqliteJobStore
         }
         catch
         {
-            await callerTransaction.RollbackAsync(Savepoint, CancellationToken.None).ConfigureAwait(false);
-            await callerTransaction.ReleaseAsync(Savepoint, CancellationToken.None).ConfigureAwait(false);
+            await RollBackToAsync(callerTransaction, Savepoint).ConfigureAwait(false);
             throw;
         }
         if (!written.Wrote)
@@ -88,6 +87,21 @@ public sealed partial class SqliteJobStore
     }
 
     private static bool EngineEndedTheTransaction(SqliteConnection connection) => raw.sqlite3_get_autocommit(connection.Handle) != 0;
+
+    // A ROLLBACK TO that fails leaves the transaction open with the writes made after the savepoint, so the whole
+    // transaction is rolled back, as Postgres aborts one, and a commit cannot keep half a write.
+    private static async ValueTask RollBackToAsync(SqliteTransaction transaction, string savepoint)
+    {
+        try
+        {
+            await transaction.RollbackAsync(savepoint, CancellationToken.None).ConfigureAwait(false);
+            await transaction.ReleaseAsync(savepoint, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (SqliteException)
+        {
+            await transaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
+        }
+    }
 
     private async ValueTask<T> InWriteTransactionAsync<T>(
         DbTransaction? transaction,
@@ -204,6 +218,14 @@ public sealed partial class SqliteJobStore
                   AND NOT EXISTS (SELECT 1 FROM backwave_agent_signals s
                                   WHERE s.run_id = backwave_agent_taken_keys.run_id
                                     AND s.workflow_id NOT IN (SELECT value FROM json_each($empty)));
+                DELETE FROM backwave_agent_runs
+                WHERE run_id IN (
+                        SELECT a.value FROM backwave_agent_run_attributes a
+                        WHERE a.workflow_id IN (SELECT value FROM json_each($empty))
+                          AND a.key = '{RunAttribute.RunKey}' AND a.value GLOB '{CanonicalLowercaseUuidGlob}')
+                  AND NOT EXISTS (SELECT 1 FROM backwave_agent_run_attributes a
+                                  WHERE a.key = '{RunAttribute.RunKey}' AND a.value = backwave_agent_runs.run_id
+                                    AND a.workflow_id NOT IN (SELECT value FROM json_each($empty)));
                 DELETE FROM backwave_workflows WHERE workflow_id IN (SELECT value FROM json_each($empty))
                 """,
                 connection, transaction);

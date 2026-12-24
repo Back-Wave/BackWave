@@ -68,6 +68,8 @@ internal sealed class DeterministicPump(
     // the store persists it only on a Success outcome (a superseded or failed Attempt discards it).
     private readonly Dictionary<(Guid JobId, int Attempt), ReadOnlyMemory<byte>> _bufferedOutput = [];
 
+    private readonly Dictionary<(Guid JobId, int Attempt), Action> _outcomeHooks = [];
+
     public bool HasWorkInFlight => _inFlight.Count > 0;
 
     // Polls for due work at `now` and drains everything that can finish.
@@ -139,6 +141,10 @@ internal sealed class DeterministicPump(
                 if (flight.Context.BufferedOutput is { } bufferedOutput)
                 {
                     _bufferedOutput[(flight.Job.JobId, flight.Job.Attempt)] = bufferedOutput;
+                }
+                if (flight.Context.OnOutcomeApplied is { } hook)
+                {
+                    _outcomeHooks[(flight.Job.JobId, flight.Job.Attempt)] = hook;
                 }
                 // The execution edge already classified this Attempt (RunHandlerAsync) and the telemetry
                 // it emitted rode that same verdict, so the outcome event and the metrics can never
@@ -300,11 +306,13 @@ internal sealed class DeterministicPump(
                 // and runtime Tag delta keyed by (JobId, Attempt), then apply the whole batch in one fenced
                 // store write. The Driver decides whether each applied outcome warrants a re-poll.
                 var reports = new List<OutcomeReport>(batch.Outcomes.Count);
+                var hooks = new Action?[batch.Outcomes.Count];
                 foreach (var outcome in batch.Outcomes)
                 {
                     _failureDetail.Remove((outcome.JobId, outcome.Attempt), out var rowDetail);
                     _bufferedTags.Remove((outcome.JobId, outcome.Attempt), out var rowTags);
                     var rowHasOutput = _bufferedOutput.Remove((outcome.JobId, outcome.Attempt), out var rowOutput);
+                    _outcomeHooks.Remove((outcome.JobId, outcome.Attempt), out hooks[reports.Count]);
                     reports.Add(new OutcomeReport(outcome.JobId, outcome.WorkerId, outcome.Attempt, outcome.Outcome)
                     {
                         FailureDetail = outcome.Outcome is JobOutcome.Failure ? rowDetail : null,
@@ -331,6 +339,15 @@ internal sealed class DeterministicPump(
                 }
                 finally
                 {
+                    // An apply that throws may still have committed, so each row calls its callback, as the Worker
+                    // Group does.
+                    if (answers is null)
+                    {
+                        foreach (var hook in hooks)
+                        {
+                            CallIgnoringExceptions(hook);
+                        }
+                    }
                     // Settle each held-open process span from the store's answer: a Failure lands
                     // retry-scheduled or dead-lettered as the Driver computed its next-due time, unless a
                     // pending cancel ended it Cancelled, then the span stops. A row the store's fence refused
@@ -355,6 +372,13 @@ internal sealed class DeterministicPump(
                             BackWaveDiagnostics.CompleteProcess(span.Span, settled.Outcome, span.WireName, span.Queue);
                             LogSettlement(settled, span.WireName, span.Queue);
                         }
+                    }
+                }
+                for (var i = 0; i < answers.Count; i++)
+                {
+                    if (answers[i].Result is not OutcomeResult.StaleLease)
+                    {
+                        CallIgnoringExceptions(hooks[i]);
                     }
                 }
                 events.Enqueue(new NodeEvent.OutcomeBatchReported(answers, now));
@@ -438,6 +462,17 @@ internal sealed class DeterministicPump(
         finally
         {
             Activity.Current = previous;
+        }
+    }
+
+    private static void CallIgnoringExceptions(Action? hook)
+    {
+        try
+        {
+            hook?.Invoke();
+        }
+        catch (Exception)
+        {
         }
     }
 

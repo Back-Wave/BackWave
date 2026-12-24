@@ -508,6 +508,18 @@ public sealed class FaultableStore(IJobStore inner) : IJobStore, IWakeUpHintSour
     /// </summary>
     public int RowsSettledBeforeRejection => Volatile.Read(ref _rowsSettledBeforeRejection);
 
+    /// <summary>
+    /// When set, the next batched outcome report is applied and then throws a transient fault, as a connection that
+    /// drops after its commit does.
+    /// </summary>
+    public bool CommitNextOutcomesThenThrow
+    {
+        get => Volatile.Read(ref _commitNextOutcomesThenThrow) == 1;
+        set => Volatile.Write(ref _commitNextOutcomesThenThrow, value ? 1 : 0);
+    }
+
+    private int _commitNextOutcomesThenThrow;
+
     public ValueTask<IReadOnlyList<OutcomeReportResult>> ReportOutcomesAsync(
         IReadOnlyList<OutcomeReport> batch, DateTimeOffset now, CancellationToken cancellationToken = default)
     {
@@ -533,11 +545,22 @@ public sealed class FaultableStore(IJobStore inner) : IJobStore, IWakeUpHintSour
         {
             return ApplyRowByRowAsync(batch, now, rowCap, cancellationToken);
         }
+        if (Interlocked.Exchange(ref _commitNextOutcomesThenThrow, 0) == 1)
+        {
+            return CommitThenThrowAsync(batch, now, cancellationToken);
+        }
         if (DropOutcomeResults is null && !FenceOutOutcomes)
         {
             return inner.ReportOutcomesAsync(batch, now, cancellationToken);
         }
         return MalformOutcomesAsync(batch, now, cancellationToken);
+    }
+
+    private async ValueTask<IReadOnlyList<OutcomeReportResult>> CommitThenThrowAsync(
+        IReadOnlyList<OutcomeReport> batch, DateTimeOffset now, CancellationToken cancellationToken)
+    {
+        await inner.ReportOutcomesAsync(batch, now, cancellationToken).ConfigureAwait(false);
+        throw new TransientStoreException();
     }
 
     private async ValueTask<IReadOnlyList<OutcomeReportResult>> HoldThenReportOutcomesAsync(

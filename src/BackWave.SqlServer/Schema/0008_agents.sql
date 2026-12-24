@@ -57,6 +57,74 @@ IF OBJECT_ID(N'backwave.agent_run_continuations', N'U') IS NULL
         continued_in uniqueidentifier NOT NULL
     );
 
+-- A filtered index cannot compare two columns, so dirty is the persisted test the dirty list seeks.
+IF OBJECT_ID(N'backwave.agent_runs', N'U') IS NULL
+    CREATE TABLE backwave.agent_runs (
+        run_id          uniqueidentifier NOT NULL PRIMARY KEY,
+        segment_id      uniqueidentifier NOT NULL,
+        agent           nvarchar(450) COLLATE Latin1_General_100_BIN2 NOT NULL,
+        version         int NOT NULL,
+        principal       nvarchar(max) NULL,
+        subject         nvarchar(max) NULL,
+        parent_run_id   uniqueidentifier NULL,
+        status          int NOT NULL,
+        wait_reason     int NULL,
+        waiting_since   bigint NULL,
+        attention       bit NOT NULL,
+        failure_reason  nvarchar(max) NULL,
+        node_executions int NOT NULL,
+        started_at      bigint NOT NULL,
+        ended_at        bigint NULL,
+        dirty_version   bigint NOT NULL,
+        clean_version   bigint NOT NULL,
+        refreshed_at    bigint NOT NULL,
+        stale_from      bigint NULL,
+        walk_from       uniqueidentifier NULL,
+        dirty           AS CAST(CASE WHEN dirty_version > clean_version THEN 1 ELSE 0 END AS bit) PERSISTED NOT NULL
+    );
+
+-- The nonclustered keys end in the clustered run_id, so the dirty index reads in refresh order and the live index in
+-- stale order, each then in run id order.
+IF NOT EXISTS (SELECT 1 FROM sys.indexes
+               WHERE name = N'ix_agent_runs_started' AND object_id = OBJECT_ID(N'backwave.agent_runs'))
+    CREATE INDEX ix_agent_runs_started ON backwave.agent_runs (started_at DESC, run_id DESC);
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes
+               WHERE name = N'ix_agent_runs_status' AND object_id = OBJECT_ID(N'backwave.agent_runs'))
+    CREATE INDEX ix_agent_runs_status ON backwave.agent_runs (status, started_at DESC, run_id DESC);
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes
+               WHERE name = N'ix_agent_runs_agent' AND object_id = OBJECT_ID(N'backwave.agent_runs'))
+    CREATE INDEX ix_agent_runs_agent ON backwave.agent_runs (agent, started_at DESC, run_id DESC);
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes
+               WHERE name = N'ix_agent_runs_wait' AND object_id = OBJECT_ID(N'backwave.agent_runs'))
+    CREATE INDEX ix_agent_runs_wait ON backwave.agent_runs (wait_reason, started_at DESC, run_id DESC)
+        WHERE wait_reason IS NOT NULL;
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes
+               WHERE name = N'ix_agent_runs_attention' AND object_id = OBJECT_ID(N'backwave.agent_runs'))
+    CREATE INDEX ix_agent_runs_attention ON backwave.agent_runs (started_at DESC, run_id DESC) WHERE attention = 1;
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes
+               WHERE name = N'ix_agent_runs_parent' AND object_id = OBJECT_ID(N'backwave.agent_runs'))
+    CREATE INDEX ix_agent_runs_parent ON backwave.agent_runs (parent_run_id, started_at DESC, run_id DESC)
+        WHERE parent_run_id IS NOT NULL;
+
+-- A count with attributes probes the summary row of each attribute row's segment.
+IF NOT EXISTS (SELECT 1 FROM sys.indexes
+               WHERE name = N'ix_agent_runs_segment' AND object_id = OBJECT_ID(N'backwave.agent_runs'))
+    CREATE INDEX ix_agent_runs_segment ON backwave.agent_runs (segment_id);
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes
+               WHERE name = N'ix_agent_runs_dirty' AND object_id = OBJECT_ID(N'backwave.agent_runs'))
+    CREATE INDEX ix_agent_runs_dirty ON backwave.agent_runs (dirty, refreshed_at);
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes
+               WHERE name = N'ix_agent_runs_live' AND object_id = OBJECT_ID(N'backwave.agent_runs'))
+    CREATE INDEX ix_agent_runs_live ON backwave.agent_runs (dirty, stale_from)
+        WHERE ended_at IS NULL AND stale_from IS NOT NULL;
+
 -- Every post, decision, hold, denial, continuation, and run-scoped budget set of a run takes its inbox row first
 -- and holds it to the commit, so none of them locks the workflows row that an append locks.
 -- A take counts in takes, so it writes the row: an exclusive lock to the commit, and under SNAPSHOT an update

@@ -54,6 +54,7 @@ public static class OracleTestDatabase
             DELETE FROM backwave.state_blobs;
             DELETE FROM backwave.agent_run_attributes;
             DELETE FROM backwave.agent_run_continuations;
+            DELETE FROM backwave.agent_runs;
             DELETE FROM backwave.agent_signals;
             DELETE FROM backwave.agent_holds;
             DELETE FROM backwave.agent_timeouts;

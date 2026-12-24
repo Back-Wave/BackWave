@@ -46,6 +46,7 @@ public sealed class PostgresAgentsSchemaTests
         Assert.Contains("table agent_budgets", expected);
         Assert.Contains("table agent_budget_reservations", expected);
         Assert.Contains("table agent_budget_reservation_lines", expected);
+        Assert.Contains("table agent_runs", expected);
         Assert.Contains("function agent_audit_register", expected);
         Assert.Contains("function agent_audit_epoch_free", expected);
         Assert.Contains("trigger agent_audit_register on agent_audit", expected);

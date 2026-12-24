@@ -157,8 +157,9 @@ public abstract partial class ConformanceSuite
     /// <summary>
     /// Certifies that the lookup pages through 10,000 runs of one key and value in the store's own total order
     /// on the workflow id, which need not be <see cref="Guid.CompareTo(Guid)"/>: the walk returns every run
-    /// once and none of another value's runs, a page never holds its <c>after</c> id, a page after any id
-    /// starts at the id that followed it in the walk, and the page after the last id is empty.
+    /// once and none of another value's runs, a page never holds its <c>after</c> id, every page before the
+    /// last is full, a page after any id starts at the id that followed it in the walk, and the page after the
+    /// last id is empty.
     /// </summary>
     [Fact]
     public async Task Clause_5_16_RunIndex_TheLookupPagesTenThousandRuns_WithNoDuplicateAndNoGap()
@@ -184,17 +185,20 @@ public abstract partial class ConformanceSuite
         var pageSize = store.Bounds.MaxMonitorPageSize;
 
         var found = new List<Guid>();
+        var pages = new List<int>();
         Guid? after = null;
         while (await index.FindRunsAsync("tenant", "acme", after, pageSize) is { Count: > 0 } page)
         {
             Assert.True(page.Count <= pageSize, $"A page holds {page.Count} ids, more than the limit {pageSize}.");
             Assert.True(after is null || !page.Contains(after.Value), $"The page after {after} holds {after} itself.");
             found.AddRange(page);
+            pages.Add(page.Count);
             Assert.True(found.Count <= acme.Count, $"The walk returned {found.Count} ids for {acme.Count} indexed runs.");
             after = page[^1];
         }
         Assert.Equal(found.Count, found.Distinct().Count());
         Assert.True(acme.SetEquals(found), "The walk did not return exactly the runs indexed under tenant=acme.");
+        Assert.All(pages.SkipLast(1), count => Assert.Equal(pageSize, count));
 
         Assert.Equal([found[5_000]], await index.FindRunsAsync("tenant", "acme", found[4_999], 1));
         Assert.Empty(await index.FindRunsAsync("tenant", "acme", found[^1], pageSize));
@@ -378,5 +382,33 @@ public abstract partial class ConformanceSuite
 
         Assert.Empty(await index.GetRunAttributesAsync(runId));
         Assert.Equal([("tenant", "acme")], (await index.GetRunAttributesAsync(other)).Select(row => (row.Key, row.Value)));
+    }
+
+    /// <summary>
+    /// Certifies that a run start with a summary row on a store that keeps no run summaries throws a
+    /// <see cref="NotSupportedException"/> and writes no workflow, no state blob, and no index row; a store that keeps
+    /// run summaries writes the run and its row.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_16_RunIndex_AStartWithASummary_ThrowsNotSupported_WhenTheStoreKeepsNoRunSummaries()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesRunIndex(store, out var index, out var blobs))
+        {
+            return;
+        }
+        var runId = Guid.NewGuid();
+        var summary = new RunSummaryValues { RunId = runId, Segment = runId, Agent = "triage", Version = 1, Status = 0, StartedAt = T0 };
+        async Task<WorkflowEnqueueResult> StartAsync() => await index.StartRunAsync(
+            Workflow(runId, [WorkflowMember(dueTime: T0.AddDays(1))]), T0, BlobAddress(33), BlobContent(10), [new("tenant", "summary")], summary: summary);
+
+        if (store is IAgentRunSummaryStore summaries)
+        {
+            Assert.Equal(WorkflowEnqueueResult.Ok, await StartAsync());
+            Assert.Equal(runId, Assert.Single(await summaries.ListRunSummariesAsync(new() { Limit = 10 })).Summary.RunId);
+            return;
+        }
+        await Assert.ThrowsAsync<NotSupportedException>(StartAsync);
+        await AssertNoRunAsync(store, index, blobs, runId, BlobAddress(33), "summary");
     }
 }

@@ -64,6 +64,8 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
 
         var rawSeed = AgentSlot.RawSeed(context.Payload!.Value);
         var seed = JsonSerializer.Deserialize(rawSeed, AgentJson.Default.AgentSeed)!;
+        context.OnOutcomeApplied = () => catalog.Marks.MarkIfRoom(seed.RunId);
+        MarkRunWhoseDelayOrDeadlineMayHavePassed(seed.RunId);
         var agent = catalog.Find(seed.Definition);
         var tags = AgentRuns.Tags(seed);
 
@@ -141,10 +143,10 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
         {
             var dueAt = parentOutput switch
             {
-                SlotOutput.Held held => held.Deadline ?? DateTimeOffset.MaxValue,
+                SlotOutput.Held held => held.Deadline ?? AgentRuns.NeverDue,
                 SlotOutput.AwaitingApproval asked => asked.Deadline,
                 SlotOutput.Released released => released.Until,
-                SlotOutput.Paused => DateTimeOffset.MaxValue,
+                SlotOutput.Paused => AgentRuns.NeverDue,
                 _ => (DateTimeOffset?)null,
             };
             controls = await AgentControlSnapshot.For((IAgentControlStore)store).ReadAsync(clock, fresh: dueAt > clock.GetUtcNow(), cancellationToken)
@@ -328,7 +330,7 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
                             SlotId = context.JobId,
                             WaitKey = wait.WaitKey,
                             Successor = AgentRuns.Successor(
-                                context.JobId, rawSeed, catalog.Queue, tags, drainsAfter ? decidedAt : wait.Deadline ?? DateTimeOffset.MaxValue),
+                                context.JobId, rawSeed, catalog.Queue, tags, drainsAfter ? decidedAt : wait.Deadline ?? AgentRuns.NeverDue),
                             Deadline = wait.Deadline,
                         },
                         decidedAt, cancellationToken);
@@ -363,11 +365,13 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
             WorkflowId = workflowId,
             SlotId = context.JobId,
             Attempt = context.Attempt,
-            Successor = AgentRuns.Successor(context.JobId, rawSeed, catalog.Queue, tags, DateTimeOffset.MaxValue, slot.Branch),
+            Successor = AgentRuns.Successor(context.JobId, rawSeed, catalog.Queue, tags, AgentRuns.NeverDue, slot.Branch),
             Reason = reason,
             ControlId = controlId,
         };
     }
+
+    private void MarkRunWhoseDelayOrDeadlineMayHavePassed(Guid runId) => catalog.Marks.MarkIfRoom(runId);
 
     /// <summary>
     /// Ends the slot when <paramref name="decided"/> stops it from doing its work. A hold for a control, now
@@ -604,7 +608,7 @@ internal sealed partial class AgentSlotRunner(AgentCatalog catalog, ILogger<Agen
         }
     }
 
-    private static SlotOutput? OutputOf(ReadOnlyMemory<byte>? bytes)
+    internal static SlotOutput? OutputOf(ReadOnlyMemory<byte>? bytes)
         => bytes is { Length: > 0 } read ? JsonSerializer.Deserialize(read.Span, AgentJson.Default.SlotOutput) : null;
 
     /// <summary>

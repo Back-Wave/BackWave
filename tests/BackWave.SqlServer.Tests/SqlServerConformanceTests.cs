@@ -33,7 +33,8 @@ public sealed class SqlServerConformanceTests(ITestOutputHelper output) : Confor
         | ConformanceCapabilities.GovernanceAudit
         | ConformanceCapabilities.AgentControls
         | ConformanceCapabilities.Budgets
-        | ConformanceCapabilities.RunContinuation;
+        | ConformanceCapabilities.RunContinuation
+        | ConformanceCapabilities.RunSummary;
 
     protected override async ValueTask<IJobStore> CreateStoreAsync(JobHistoryPolicy historyPolicy)
         => await SqlServerTestDatabase.CreateFreshStoreAsync(historyPolicy);

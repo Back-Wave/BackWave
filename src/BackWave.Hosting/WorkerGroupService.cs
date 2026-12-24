@@ -105,6 +105,8 @@ internal sealed class WorkerGroupService(
     // </summary>
     private readonly ConcurrentDictionary<(Guid JobId, int Attempt), ReadOnlyMemory<byte>> _bufferedOutput = new();
 
+    private readonly ConcurrentDictionary<(Guid JobId, int Attempt), Action> _outcomeHooks = new();
+
     // <summary>
     // The pending settlement of each in-flight Attempt's process telemetry, keyed by (JobId, Attempt)
     // like the buffers above: its held-open process span (possibly null - the dead-letter METRIC is
@@ -1170,11 +1172,13 @@ internal sealed class WorkerGroupService(
         // the execution stashed nothing. Read by the settlement below and by the fence check.
         var pendingSpans =
             new (Activity? Span, string WireName, string Queue, DateTimeOffset? LeaseExpiry)?[batch.Outcomes.Count];
+        var hooks = new Action?[batch.Outcomes.Count];
         foreach (var outcome in batch.Outcomes)
         {
             _failureDetail.TryRemove((outcome.JobId, outcome.Attempt), out var rowDetail);
             _bufferedTags.TryRemove((outcome.JobId, outcome.Attempt), out var rowTags);
             var rowHasOutput = _bufferedOutput.TryRemove((outcome.JobId, outcome.Attempt), out var rowOutput);
+            _outcomeHooks.TryRemove((outcome.JobId, outcome.Attempt), out hooks[reports.Count]);
             if (_pendingProcessOutcomes.TryRemove((outcome.JobId, outcome.Attempt), out var span))
             {
                 // Indexed by reports.Count, which is this row's position the instant before it is
@@ -1211,6 +1215,14 @@ internal sealed class WorkerGroupService(
         }
         finally
         {
+            // An apply that throws may still have committed, so each row calls its callback. An extra call is harmless.
+            if (batchResults is null)
+            {
+                foreach (var hook in hooks)
+                {
+                    CallIgnoringExceptions(hook);
+                }
+            }
             // Settle the held-open process spans from the row as APPLIED, not as the handler left
             // it. ApplyOutcomesAsync rewrites a row whose Job Output the store rejected into a
             // terminal Failure, and a span closed on the original Success would record a
@@ -1247,6 +1259,12 @@ internal sealed class WorkerGroupService(
         for (var i = 0; i < batchResults.Count; i++)
         {
             var rowResult = batchResults[i];
+            // A row fenced by design may have been applied by the rejected pass, so it calls its callback
+            // too. An extra call is harmless.
+            if (rowResult.Result is not OutcomeResult.StaleLease || fencedByDesign[i])
+            {
+                CallIgnoringExceptions(hooks[i]);
+            }
             if (rowResult.Result is OutcomeResult.StaleLease)
             {
                 // The store's identity fence refused this write. Two ordinary races end here and
@@ -1583,6 +1601,10 @@ internal sealed class WorkerGroupService(
                             {
                                 _bufferedOutput[(job.JobId, job.Attempt)] = bufferedOutput;
                             }
+                            if (context.OnOutcomeApplied is { } hook)
+                            {
+                                _outcomeHooks[(job.JobId, job.Attempt)] = hook;
+                            }
                             // Hold the process span open, keyed like the buffers above, so ReportOutcome can
                             // land its retry-scheduled / dead-lettered event before the span stops, and carry the
                             // Wire Name and Queue alongside so the dead-letter counter can tag the destination at
@@ -1634,6 +1656,17 @@ internal sealed class WorkerGroupService(
     // handler-raised cancellation included, since that is a failure like any other.
     private static string FailureDetail(Exception exception) =>
         $"{exception.GetType().FullName}: {exception.Message}\n{exception.StackTrace}";
+
+    private static void CallIgnoringExceptions(Action? hook)
+    {
+        try
+        {
+            hook?.Invoke();
+        }
+        catch (Exception)
+        {
+        }
+    }
 
     // Logs a settled outcome under a re-opened job scope (the execution scope closed when the handler
     // returned, and the outcome settles later on the event loop): a Failure with a next-due time is a

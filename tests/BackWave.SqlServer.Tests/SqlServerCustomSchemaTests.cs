@@ -619,8 +619,8 @@ public sealed class SqlServerCustomSchemaTests
         var expected = await ObjectsAsync("backwave");
         string[] agents =
         [
-            "USER_TABLE state_blobs", "USER_TABLE agent_run_attributes", "USER_TABLE agent_run_continuations", "USER_TABLE agent_inboxes",
-            "USER_TABLE agent_signals", "USER_TABLE agent_holds", "USER_TABLE agent_timeouts", "USER_TABLE agent_taken_keys",
+            "USER_TABLE state_blobs", "USER_TABLE agent_run_attributes", "USER_TABLE agent_run_continuations", "USER_TABLE agent_runs",
+            "USER_TABLE agent_inboxes", "USER_TABLE agent_signals", "USER_TABLE agent_holds", "USER_TABLE agent_timeouts", "USER_TABLE agent_taken_keys",
             "USER_TABLE agent_controls", "USER_TABLE agent_control_epoch", "USER_TABLE agent_audit", "USER_TABLE agent_audit_run_attributes",
             "USER_TABLE agent_audit_approvals", "USER_TABLE agent_audit_holds", "USER_TABLE agent_audit_exporters",
             "USER_TABLE agent_audit_horizon", "USER_TABLE agent_budgets", "USER_TABLE agent_budget_reservations",

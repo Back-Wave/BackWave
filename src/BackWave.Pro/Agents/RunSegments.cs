@@ -46,15 +46,20 @@ internal static class RunSegments
     public static async ValueTask<IReadOnlyList<Guid>> OfAsync(IJobStore store, Guid runId, CancellationToken cancellationToken)
     {
         var index = store as IRunIndexStore ?? throw AgentCatalog.MissingCapability(store);
+        // The store clamps a page to its MaxMonitorPageSize, and a page shorter than the clamped size is the last.
+        var pageSize = Math.Min(PageSize, store.Bounds.MaxMonitorPageSize);
         var kept = new List<Guid>();
         Guid? after = null;
-        while (await index.FindRunsAsync(ReservedKeys.Run, runId.ToString("D"), after, PageSize, cancellationToken).ConfigureAwait(false)
-               is { Count: > 0 } page)
+        while (true)
         {
+            var page = await index.FindRunsAsync(ReservedKeys.Run, runId.ToString("D"), after, pageSize, cancellationToken).ConfigureAwait(false);
             kept.AddRange(page);
+            if (page.Count < pageSize)
+            {
+                return kept.Count == 0 ? [runId] : Order(runId, kept);
+            }
             after = page[^1];
         }
-        return kept.Count == 0 ? [runId] : Order(runId, kept);
     }
 
     /// <summary>True when the run index finds a segment of run <paramref name="runId"/>, also when the purge deleted its first.</summary>
@@ -90,32 +95,78 @@ internal static class RunSegments
                 kept.Add(read);
             }
         }
-        return kept is [var first, ..]
-            ? new RunGraph(first.Seed, first.RootId, kept, kept.SelectMany(read => read.Slots).ToDictionary(slot => slot.Job.JobId))
-            : null;
+        return Graph(kept);
     }
 
     public static async ValueTask<SegmentSlots?> ReadSegmentAsync(IJobStore store, Guid segment, CancellationToken cancellationToken)
     {
-        var blobs = store as IStateBlobStore ?? throw AgentCatalog.MissingCapability(store);
         if (await store.GetWorkflowAsync(segment, cancellationToken).ConfigureAwait(false) is not { } graph
             || AgentRuns.Root(graph) is not var (root, seed))
         {
             return null;
         }
-        var members = graph.Members.Where(m => m.WireName == AgentSlot.WireName).OrderBy(m => m.Sequence).ToList();
-        var outputs = await AgentSlotRunner.ReadOutputsAsync(store, members, cancellationToken).ConfigureAwait(false);
+        var outputs = await AgentSlotRunner.ReadOutputsAsync(store, graph.Members.Where(m => m.WireName == AgentSlot.WireName), cancellationToken)
+            .ConfigureAwait(false);
+        var slots = await SlotsAsync(store, segment, seed, graph.Members, member => outputs.GetValueOrDefault(member.JobId), cancellationToken)
+            .ConfigureAwait(false);
+        return new SegmentSlots(segment, root.JobId, seed, slots);
+    }
+
+    public static async ValueTask<RunGraph?> FromMembersAsync(
+        IJobStore store, Guid runId, IReadOnlyList<RunMember> members, CancellationToken cancellationToken)
+    {
+        var bySegment = members.Where(member => member.Job.WorkflowId is not null).GroupBy(member => member.Job.WorkflowId!.Value)
+            .ToDictionary(group => group.Key, group => group.ToList());
+        var kept = new List<SegmentSlots>(bySegment.Count);
+        foreach (var segment in Order(runId, bySegment.Keys))
+        {
+            var ofSegment = bySegment[segment];
+            var jobs = ofSegment.Select(member => member.Job).ToList();
+            if (AgentRuns.Root(jobs, ofSegment.Where(member => member.HasParent).Select(member => member.Job.JobId).ToHashSet()) is not var (root, seed))
+            {
+                continue;
+            }
+            var outputs = ofSegment.ToDictionary(member => member.Job.JobId, member => member.Output);
+            var slots = await SlotsAsync(store, segment, seed, jobs, member => AgentSlotRunner.OutputOf(outputs[member.JobId]), cancellationToken)
+                .ConfigureAwait(false);
+            kept.Add(new SegmentSlots(segment, root.JobId, seed, slots));
+        }
+        return Graph(kept);
+    }
+
+    public static async ValueTask<RunSlot> SlotOfAsync(IJobStore store, MemberRead member, CancellationToken cancellationToken)
+    {
+        var payload = JsonSerializer.Deserialize(member.Job.Payload.Span, AgentJson.Default.AgentSlot)!;
+        var continued = payload.Continues is { } address
+            ? await AgentSlotRunner.ReadOutputAtAsync(
+                    store as IStateBlobStore ?? throw AgentCatalog.MissingCapability(store),
+                    JsonSerializer.Deserialize(AgentSlot.RawSeed(member.Job.Payload), AgentJson.Default.AgentSeed)!, member.Job.WorkflowId!.Value, address,
+                    cancellationToken)
+                .ConfigureAwait(false)
+            : null;
+        return new RunSlot(member.Job, payload, AgentSlotRunner.OutputOf(member.Output), continued);
+    }
+
+    private static RunGraph? Graph(List<SegmentSlots> kept)
+        => kept is [var first, ..]
+            ? new RunGraph(first.Seed, first.RootId, kept, kept.SelectMany(read => read.Slots).ToDictionary(slot => slot.Job.JobId))
+            : null;
+
+    private static async ValueTask<IReadOnlyList<RunSlot>> SlotsAsync(
+        IJobStore store, Guid segment, AgentSeed seed, IReadOnlyList<JobRecord> members, Func<JobRecord, SlotOutput?> outputOf,
+        CancellationToken cancellationToken)
+    {
+        var blobs = store as IStateBlobStore ?? throw AgentCatalog.MissingCapability(store);
         var slots = new List<RunSlot>(members.Count);
-        foreach (var member in members)
+        foreach (var member in members.Where(m => m.WireName == AgentSlot.WireName).OrderBy(m => m.Sequence))
         {
             var payload = JsonSerializer.Deserialize(member.Payload.Span, AgentJson.Default.AgentSlot)!;
-            var output = outputs.GetValueOrDefault(member.JobId);
             var continued = payload.Continues is { } address
                 ? await AgentSlotRunner.ReadOutputAtAsync(blobs, seed, segment, address, cancellationToken).ConfigureAwait(false)
                 : null;
-            slots.Add(new RunSlot(member, payload, output, continued));
+            slots.Add(new RunSlot(member, payload, outputOf(member), continued));
         }
-        return new SegmentSlots(segment, root.JobId, seed, slots);
+        return slots;
     }
 }
 

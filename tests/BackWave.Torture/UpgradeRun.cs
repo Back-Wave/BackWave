@@ -127,6 +127,7 @@ internal static class UpgradeRun
             Console.WriteLine($"upgrade: v{priorVersion} rows per table after the migration: {Rows(migrated)}");
             tableViolations = UpgradeTableAudit.Check(priorVersion, before, migrated, fresh);
         }
+        var backfillViolations = await populator.CheckBackfilledAgentRunAsync(store.CreateStore(), cancellationToken);
 
         // Give the in-flight fixtures a legal birth history now that the transition log exists — so the
         // store's own subsequent transitions read as a legal life to the transition-log oracle.
@@ -197,7 +198,7 @@ internal static class UpgradeRun
                 $"would have fail-stopped: {violation.Message}"));
         }
         Checks.DegradedTriggers(journal.Entries, postDrain);
-        var violations = new List<TortureViolation>(tableViolations);
+        var violations = new List<TortureViolation>([.. tableViolations, .. backfillViolations]);
         violations.AddRange(drainViolations.Snapshot());
         violations.AddRange(postDrain.Snapshot());
 

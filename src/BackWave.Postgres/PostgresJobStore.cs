@@ -3488,6 +3488,12 @@ public sealed partial class PostgresJobStore : IJobStore, IWakeUpHintSource, IAs
                   AND NOT EXISTS (SELECT 1 FROM backwave.agent_run_attributes a
                                   WHERE a.key = '{RunAttribute.RunKey}' AND a.value = t.run_id::text AND a.workflow_id <> ALL(@ids))
                   AND NOT EXISTS (SELECT 1 FROM backwave.agent_signals s WHERE s.run_id = t.run_id AND s.workflow_id <> ALL(@ids));
+                DELETE FROM backwave.agent_runs r
+                WHERE r.run_id IN (
+                        SELECT a.value::uuid FROM backwave.agent_run_attributes a
+                        WHERE a.workflow_id = ANY(@ids) AND a.key = '{RunAttribute.RunKey}' AND a.value ~ '{RunIdPattern}')
+                  AND NOT EXISTS (SELECT 1 FROM backwave.agent_run_attributes a
+                                  WHERE a.key = '{RunAttribute.RunKey}' AND a.value = r.run_id::text AND a.workflow_id <> ALL(@ids));
                 DELETE FROM backwave.workflows WHERE workflow_id = ANY(@ids)
                 """,
                 connection, transaction);

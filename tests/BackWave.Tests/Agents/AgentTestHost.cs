@@ -4,6 +4,8 @@ using BackWave.Pro.Agents;
 using BackWave.Storage;
 using BackWave.Testing;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace BackWave.Tests.Agents;
 
@@ -11,6 +13,12 @@ namespace BackWave.Tests.Agents;
 internal sealed class AgentTestHost
 {
     public static readonly TimeSpan LeaseDuration = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// How long a test lets pass between two refresher passes, so the second may read again a run the first
+    /// refreshed: longer than <see cref="AgentRunSummaryRefresher.MinRefreshInterval"/>.
+    /// </summary>
+    public static readonly TimeSpan RefreshGap = AgentRunSummaryRefresher.MinRefreshInterval + TimeSpan.FromSeconds(1);
 
     public AgentTestHost(
         IAgentEntropy? entropy = null, int maxAttempts = 3, StoreBounds? bounds = null,
@@ -139,6 +147,7 @@ internal sealed class AgentTestHost
 
             void Configure<TAgent>(AgentOptions options) => agentOptions?.Invoke(typeof(TAgent), options);
         });
+        services.RemoveAll<HarnessPass>();
         Services = services.BuildServiceProvider();
         Registry = new JobRegistry(Services.GetServices<JobRegistration>());
         Harness = harness = new BackWaveHarness(Registry, Services, new BackWaveHarnessOptions
@@ -185,6 +194,19 @@ internal sealed class AgentTestHost
     public AgentOperator Operator => new BackWaveOperator(Harness.Store, Harness.Client.Clock).Agents(Services);
 
     public AgentMonitor Monitor => Harness.Monitor.Agents(Services);
+
+    /// <summary>A monitor of this host's runs that reads them through <paramref name="store"/>.</summary>
+    public AgentMonitor MonitorOver(IJobStore store) => new(store, Services.GetRequiredService<AgentCatalog>(), Harness.Client.Clock);
+
+    public AgentRunSummaryRefresher Refresher => _refresher ??= RefresherOver(Harness.Store);
+
+    /// <summary>A refresher of this host's runs that reads and writes them through <paramref name="store"/>.</summary>
+    public AgentRunSummaryRefresher RefresherOver(IJobStore store)
+        => new(store, Services.GetRequiredService<AgentCatalog>(), Harness.Client.Clock, NullLogger.Instance);
+
+    private AgentRunSummaryRefresher? _refresher;
+
+    public ValueTask RefreshAsync() => Refresher.PassAsync(CancellationToken.None);
 
     /// <summary>Every gate of the agent controls allows every request.</summary>
     public static void AllowEverything(AgentControlGates gates)

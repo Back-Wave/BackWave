@@ -81,6 +81,8 @@ public sealed class JobContext
 
     internal bool UnderTestHarness { get; init; }
 
+    internal Action? OnOutcomeApplied { get; set; }
+
     private JobTags _bufferedTags = JobTags.Empty;
 
     /// <summary>

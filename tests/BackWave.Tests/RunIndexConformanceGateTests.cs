@@ -22,6 +22,7 @@ public sealed class RunIndexConformanceGateTests
         IndexesARejectedStart,
         KeepsRowsAfterPurge,
         RepeatsTheCursorRow,
+        EndsAPageEarly,
         MatchesCaseInsensitively,
         AcceptsAPageSizeOfZero,
         IgnoresThePageCap,
@@ -29,6 +30,7 @@ public sealed class RunIndexConformanceGateTests
         RacesConcurrentStarts,
         IgnoresTheCallersTransaction,
         ReadsNoRowsById,
+        IgnoresTheSummary,
     }
 
     private static readonly Dictionary<string, Func<ConformanceSuite, Task>> Clauses = new()
@@ -43,6 +45,7 @@ public sealed class RunIndexConformanceGateTests
         ["caller transaction"] = s => s.Clause_5_16_RunIndex_ARunStartCommitsAndRollsBackWithTheCallersTransaction(),
         ["concurrent starts"] = s => s.Clause_5_16_RunIndex_ConcurrentStartsOfOneRun_WriteItOnce(),
         ["rows by id"] = s => s.Clause_5_16_RunIndex_AWorkflowsRows_ReadBackByItsId(),
+        ["summary"] = s => s.Clause_5_16_RunIndex_AStartWithASummary_ThrowsNotSupported_WhenTheStoreKeepsNoRunSummaries(),
     };
 
     public static TheoryData<Fault, string> PlantedFaults => new()
@@ -51,6 +54,7 @@ public sealed class RunIndexConformanceGateTests
         { Fault.IndexesARejectedStart, "rejected start" },
         { Fault.KeepsRowsAfterPurge, "deleted with workflow" },
         { Fault.RepeatsTheCursorRow, "pages" },
+        { Fault.EndsAPageEarly, "pages" },
         { Fault.MatchesCaseInsensitively, "exact match" },
         { Fault.AcceptsAPageSizeOfZero, "page size" },
         { Fault.IgnoresThePageCap, "page size" },
@@ -58,6 +62,7 @@ public sealed class RunIndexConformanceGateTests
         { Fault.IgnoresTheCallersTransaction, "caller transaction" },
         { Fault.RacesConcurrentStarts, "concurrent starts" },
         { Fault.ReadsNoRowsById, "rows by id" },
+        { Fault.IgnoresTheSummary, "summary" },
     };
 
     public static TheoryData<string> EveryClause => [.. Clauses.Keys];
@@ -176,12 +181,16 @@ public sealed class RunIndexConformanceGateTests
 
         public async ValueTask<WorkflowEnqueueResult> StartRunAsync(
             WorkflowDefinition workflow, DateTimeOffset now, ReadOnlyMemory<byte> stateAddress, ReadOnlyMemory<byte> state,
-            IReadOnlyCollection<RunAttribute> attributes, IReadOnlyCollection<NewBudget>? budgets = null, DbTransaction? transaction = null,
-            CancellationToken cancellationToken = default)
+            IReadOnlyCollection<RunAttribute> attributes, IReadOnlyCollection<NewBudget>? budgets = null, RunSummaryValues? summary = null,
+            DbTransaction? transaction = null, CancellationToken cancellationToken = default)
         {
             if (armed && fault != Fault.TearsAFaultedStart)
             {
                 throw new FaultInjectedException("run-start");
+            }
+            if (summary is not null && fault != Fault.IgnoresTheSummary)
+            {
+                throw new NotSupportedException("This store keeps no run summaries.");
             }
             switch (fault)
             {
@@ -225,7 +234,7 @@ public sealed class RunIndexConformanceGateTests
                     return await memory.StartRunAsync(workflow, now, stateAddress, state, attributes, cancellationToken: cancellationToken);
             }
 
-            var result = await memory.StartRunAsync(workflow, now, stateAddress, state, attributes, budgets, transaction, cancellationToken);
+            var result = await memory.StartRunAsync(workflow, now, stateAddress, state, attributes, budgets, null, transaction, cancellationToken);
             if (fault == Fault.KeepsRowsAfterPurge && result == WorkflowEnqueueResult.Ok)
             {
                 Shadow(workflow.WorkflowId, attributes);
@@ -259,6 +268,10 @@ public sealed class RunIndexConformanceGateTests
                 value = value.ToLowerInvariant();
             }
             var page = await memory.FindRunsAsync(key, value, after, limit, cancellationToken);
+            if (fault == Fault.EndsAPageEarly && page.Count > 1)
+            {
+                return [.. page.SkipLast(1)];
+            }
             if (fault == Fault.RepeatsTheCursorRow && after is { } cursor)
             {
                 return [cursor, .. page.Take(limit - 1)];

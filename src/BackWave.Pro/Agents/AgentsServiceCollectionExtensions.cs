@@ -21,14 +21,16 @@ public static class AgentsServiceCollectionExtensions
     /// that tells a run how a child run it waits on ended, an hourly cleanup of the
     /// controls of runs that are gone, of the governance records past their retention, and of the budget
     /// reservations of attempts that ended without settling, which it charges at their bound, the pump that sends
-    /// governance records to each audit exporter, <see cref="IAgentClient"/>, <see cref="AgentOperator"/>, and
+    /// governance records to each audit exporter, a refresher that every 2 seconds brings the run summaries that
+    /// <see cref="AgentMonitor.ListRunsAsync"/> lists in step with the runs, <see cref="IAgentClient"/>, <see cref="AgentOperator"/>, and
     /// <see cref="AgentMonitor"/>, whose calls and reads each gate of <see cref="AgentsBuilder.Controls"/> denies
     /// until you set it. Call it once, next to <c>AddBackWave</c>, which needs no <c>UseJobs</c> or
     /// <c>UseRegistry</c> when the host runs only agents. A
     /// host that runs only agents and shares a store with another app must put the agents on their own queue
     /// (<c>Queue = "agents"</c>) and serve only that queue: a worker group that claims another app's job types
     /// quarantines them as Unroutable. The host fails to start when the configured store does not keep state
-    /// blobs, index runs, keep a signal inbox, keep controls, keep a governance audit trail, and keep budgets, or when an agent
+    /// blobs, index runs, keep a signal inbox, keep controls, keep a governance audit trail, keep budgets, continue runs, and
+    /// keep run summaries, or when an agent
     /// name, the deployment, or an audit exporter id is longer than the store's
     /// <see cref="StoreBounds.MaxGovernanceTextLength"/>.
     /// </summary>
@@ -102,6 +104,14 @@ public static class AgentsServiceCollectionExtensions
         services.AddSingleton(sp => sp.GetRequiredService<Operations.BackWaveOperator>().Agents(sp));
         services.AddSingleton(sp => sp.GetRequiredService<Monitor.BackWaveMonitor>().Agents(sp));
         services.AddSingleton<IHostedService, AgentsStartupCheck>();
+        services.AddSingleton(sp => new AgentRunSummaryRefresher(
+            sp.GetRequiredService<IJobStore>(), catalog, sp.GetService<TimeProvider>() ?? TimeProvider.System,
+            sp.GetService<ILogger<AgentRunSummaryRefresher>>() ?? NullLogger<AgentRunSummaryRefresher>.Instance));
+        services.AddSingleton<IHostedService>(sp => new AgentRunSummaryService(
+            sp.GetRequiredService<AgentRunSummaryRefresher>(),
+            sp.GetService<ILogger<AgentRunSummaryService>>() ?? NullLogger<AgentRunSummaryService>.Instance));
+        services.AddSingleton(sp => new HarnessPass((store, clock) => new AgentRunSummaryRefresher(
+            store, catalog, clock, sp.GetService<ILogger<AgentRunSummaryRefresher>>() ?? NullLogger<AgentRunSummaryRefresher>.Instance).PassAsync));
         services.AddSingleton<IHostedService>(sp => new AgentCleanup(
             sp.GetRequiredService<IJobStore>(), catalog.GovernanceAuditRetention, sp.GetService<TimeProvider>() ?? TimeProvider.System,
             sp.GetService<ILogger<AgentCleanup>>() ?? NullLogger<AgentCleanup>.Instance));
@@ -459,13 +469,18 @@ internal sealed class AgentsStartupCheck(IJobStore store, AgentCatalog catalog) 
 
 /// <summary>
 /// Once an hour, deletes the run and execution controls whose run is gone and the governance records past
-/// <see cref="AgentsBuilder.GovernanceAuditRetention"/> that no hold keeps, and records OutcomeUnknown for every
-/// dispatched effect whose execution ended before it recorded the outcome. Control rows and audit records
-/// outlive their runs. A store error is logged, and the next hour tries again.
+/// <see cref="AgentsBuilder.GovernanceAuditRetention"/> that no hold keeps, records OutcomeUnknown for every
+/// dispatched effect whose execution ended before it recorded the outcome, and reconciles the run summaries with the
+/// runs that a node of an earlier version started, changed, or deleted without them, or whose marks a host lost when
+/// it stopped. Control rows and audit records outlive their runs. A store error is logged, and the next hour tries
+/// again.
 /// </summary>
 internal sealed class AgentCleanup(IJobStore store, TimeSpan? auditRetention, TimeProvider clock, ILogger<AgentCleanup> logger) : BackgroundService
 {
     public static readonly TimeSpan Interval = TimeSpan.FromHours(1);
+
+    /// <summary>The most run summary rows one reconcile call deletes, the most it adds, and the most it marks.</summary>
+    public const int ReconcilePage = 500;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -477,6 +492,11 @@ internal sealed class AgentCleanup(IJobStore store, TimeSpan? auditRetention, Ti
                 if (store is IAgentControlStore controls)
                 {
                     await RunAsync(() => controls.DeleteOrphanedControlsAsync(stoppingToken), AgentLog.ControlCleanupFailed, stoppingToken).ConfigureAwait(false);
+                }
+                if (store is IAgentRunSummaryStore summaries)
+                {
+                    await RunAsync(() => ReconcileRunSummariesAsync(summaries, clock, stoppingToken), AgentLog.RunSummaryReconcileFailed, stoppingToken)
+                        .ConfigureAwait(false);
                 }
                 if (store is IGovernanceAuditStore)
                 {
@@ -500,6 +520,20 @@ internal sealed class AgentCleanup(IJobStore store, TimeSpan? auditRetention, Ti
         {
             // Runs to completion, so a host that disposes without a stop does not log it as a failure.
         }
+    }
+
+    internal static async ValueTask<int> ReconcileRunSummariesAsync(IAgentRunSummaryStore summaries, TimeProvider clock, CancellationToken cancellationToken)
+    {
+        var endedBefore = clock.GetUtcNow();
+        var changed = 0;
+        RunSummaryReconcileResult page;
+        do
+        {
+            page = await summaries.ReconcileRunSummariesAsync(ReconcilePage, endedBefore, cancellationToken).ConfigureAwait(false);
+            changed += page.Deleted + page.Added + page.Marked;
+        }
+        while (page.Deleted == ReconcilePage || page.Added == ReconcilePage || page.Marked == ReconcilePage);
+        return changed;
     }
 
     private async Task RunAsync(Func<ValueTask<int>> step, Action<ILogger, Exception> logFailure, CancellationToken stoppingToken)

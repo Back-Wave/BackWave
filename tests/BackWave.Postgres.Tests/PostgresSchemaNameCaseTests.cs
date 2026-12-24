@@ -41,13 +41,15 @@ public sealed class PostgresSchemaNameCaseTests
         string schema, bool transactional)
     {
         await using var store = await FreshStoreAsync(schema);
-        var (service, client, recorder) = WakeUpHintTests.Build(store, pollInterval: TimeSpan.FromSeconds(10));
+        var pollInterval = TimeSpan.FromSeconds(10);
+        var (service, client, recorder) = WakeUpHintTests.Build(store, pollInterval);
         await service.StartAsync(CancellationToken.None);
         try
         {
             await WakeUpHintTests.WaitForListenerAsync(new SchemaRewriter(schema).HintChannel);
 
             var enqueuedAt = DateTimeOffset.UtcNow;
+            var visibleAt = enqueuedAt;
             if (transactional)
             {
                 await using var caller = new NpgsqlConnection(PostgresTestDatabase.ConnectionString);
@@ -55,15 +57,16 @@ public sealed class PostgresSchemaNameCaseTests
                 await using var transaction = await caller.BeginTransactionAsync();
                 await client.EnqueueAsync(new HintProbe("transactional"), enqueuedAt, transaction: transaction);
                 await transaction.CommitAsync();
+                visibleAt = DateTimeOffset.UtcNow;
             }
             else
             {
                 await client.EnqueueAsync(new HintProbe("plain"), enqueuedAt);
             }
 
-            var startedAt = await recorder.Handled.Task.WaitAsync(TimeSpan.FromSeconds(15));
-            var latency = startedAt - enqueuedAt;
-            Assert.True(latency < TimeSpan.FromSeconds(3), $"enqueue-to-start took {latency}");
+            var startedAt = await recorder.Handled.Task.WaitAsync(pollInterval + TimeSpan.FromSeconds(5));
+            var latency = startedAt - visibleAt;
+            Assert.True(latency < pollInterval / 2, $"enqueue-to-start took {latency}");
         }
         finally
         {

@@ -180,7 +180,7 @@ internal sealed partial class AgentSlotRunner
                         WorkflowId = slot.WorkflowId,
                         SlotId = context.JobId,
                         Attempt = context.Attempt,
-                        Successor = AgentRuns.Successor(context.JobId, slot.RawSeed, catalog.Queue, slot.Tags, DateTimeOffset.MaxValue),
+                        Successor = AgentRuns.Successor(context.JobId, slot.RawSeed, catalog.Queue, slot.Tags, AgentRuns.NeverDue),
                         Reason = verdict.ReasonCode == BudgetRules.ExhaustedCode ? HoldReason.BudgetExhausted : HoldReason.Paused,
                         ControlId = verdict.HoldControl!.Value,
                     },
