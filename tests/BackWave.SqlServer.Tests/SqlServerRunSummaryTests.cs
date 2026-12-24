@@ -114,8 +114,9 @@ public sealed class SqlServerRunSummaryTests(ITestOutputHelper output)
     [Fact]
     public async Task AParentAndTenantCount_ReadsTheChildren_NotTheTenant()
     {
-        var store = await SqlServerTestDatabase.CreateFreshStoreAsync();
-        var parent = await SeedTenantWithChildrenAsync();
+        var database = await SqlServerTestDatabase.CreateFreshDatabaseAsync("backwave_test_plans");
+        var store = new SqlServerJobStore(new SqlServerStoreOptions { ConnectionString = database });
+        var parent = await SeedTenantWithChildrenAsync(database);
         RunSummaryFilter children = new() { ParentRunId = parent, Attributes = [new("tenant", "beta")] };
         (string Shape, (string Sql, SqlParameter[] Parameters) Statement, long Limit)[] shapes =
         [
@@ -128,7 +129,7 @@ public sealed class SqlServerRunSummaryTests(ITestOutputHelper output)
         Assert.Equal(TenantChildren, (await store.CountRunSummaryGroupsAsync(children, 100_001)).Sum(group => group.Count));
         foreach (var (shape, statement, limit) in shapes)
         {
-            var plan = await ActualPlanAsync(statement.Sql, statement.Parameters, limit);
+            var plan = await ActualPlanAsync(database, statement.Sql, statement.Parameters, limit);
             output.WriteLine($"-- {shape}{Environment.NewLine}{plan}{Environment.NewLine}");
             var read = RowsRead(plan);
             Assert.True(
@@ -141,10 +142,11 @@ public sealed class SqlServerRunSummaryTests(ITestOutputHelper output)
 
     private const int AllChildren = 14;
 
-    private static async Task<Guid> SeedTenantWithChildrenAsync()
+    private static async Task<Guid> SeedTenantWithChildrenAsync(string database)
     {
         var parent = Guid.NewGuid();
-        await using var connection = await SqlServerTestDatabase.OpenAsync();
+        await using var connection = new SqlConnection(database);
+        await connection.OpenAsync();
         await using var seed = new SqlCommand(
             $"""
              CREATE TABLE #runs (i int NOT NULL PRIMARY KEY, id uniqueidentifier NOT NULL);
@@ -177,9 +179,10 @@ public sealed class SqlServerRunSummaryTests(ITestOutputHelper output)
         return parent;
     }
 
-    private static async Task<XDocument> ActualPlanAsync(string sql, SqlParameter[] parameters, long limit)
+    private static async Task<XDocument> ActualPlanAsync(string database, string sql, SqlParameter[] parameters, long limit)
     {
-        await using var connection = await SqlServerTestDatabase.OpenAsync();
+        await using var connection = new SqlConnection(database);
+        await connection.OpenAsync();
         await using (var on = new SqlCommand("SET STATISTICS XML ON", connection))
         {
             await on.ExecuteNonQueryAsync();

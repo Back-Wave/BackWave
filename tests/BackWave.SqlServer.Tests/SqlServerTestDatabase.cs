@@ -88,6 +88,35 @@ public static class SqlServerTestDatabase
          DELETE FROM {schema}.pumps; DELETE FROM {schema}.purge_walks;
          """;
 
+    /// <summary>
+    /// Creates and migrates <paramref name="database"/> on the test server if it is missing and empties it. A test
+    /// that seeds a large table works there, so its rows, statistics and cached plans never reach the other tests.
+    /// </summary>
+    public static async Task<string> CreateFreshDatabaseAsync(string database)
+    {
+        var connectionString = new SqlConnectionStringBuilder(ConnectionString) { InitialCatalog = database }.ConnectionString;
+        await Gate.WaitAsync();
+        try
+        {
+            await using (var master = new SqlConnection(MasterConnectionString))
+            {
+                await master.OpenAsync();
+                await using var create = new SqlCommand($"IF DB_ID('{database}') IS NULL CREATE DATABASE [{database}]", master);
+                await create.ExecuteNonQueryAsync();
+            }
+            await SqlServerMigrator.MigrateAsync(connectionString);
+            await using var connection = new SqlConnection(connectionString);
+            await connection.OpenAsync();
+            await using var wipe = new SqlCommand(Wipe("backwave"), connection) { CommandTimeout = 300 };
+            await wipe.ExecuteNonQueryAsync();
+        }
+        finally
+        {
+            Gate.Release();
+        }
+        return connectionString;
+    }
+
     public static async Task<SqlConnection> OpenAsync()
     {
         var connection = new SqlConnection(ConnectionString);
