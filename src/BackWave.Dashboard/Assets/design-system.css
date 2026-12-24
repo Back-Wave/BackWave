@@ -406,7 +406,7 @@ hr.sketch-rule, .sketch-rule {
 .bw-field { display: flex; flex-direction: column; gap: var(--space-2); }
 .bw-field > label { font: var(--type-label); color: var(--text-heading); }
 .bw-field > .bw-field__hint { font-size: var(--text-xs); color: var(--text-secondary); }
-.bw-field > .bw-field__error { font-size: var(--text-xs); color: var(--pen-red); }
+.bw-field > .bw-field__error { font-size: var(--text-xs); color: var(--pen-red-ink); }
 
 .bw-input {
   font: var(--type-body);
@@ -419,7 +419,7 @@ hr.sketch-rule, .sketch-rule {
   width: 100%;
   transition: box-shadow var(--duration-fast) var(--ease-settle);
 }
-.bw-input::placeholder { color: var(--text-muted); }
+.bw-input::placeholder { color: var(--text-secondary); }
 .bw-input:disabled { background: var(--surface-sunken); opacity: 0.6; }
 .bw-input--error { border-color: var(--pen-red); }
 textarea.bw-input { height: auto; padding: var(--space-2) var(--space-3); resize: vertical; }
@@ -636,8 +636,8 @@ textarea.bw-input { height: auto; padding: var(--space-2) var(--space-3); resize
 .bw-stat__label { font: var(--type-annotation); letter-spacing: var(--tracking-label); text-transform: uppercase; color: var(--text-secondary); white-space: nowrap; }
 .bw-stat__value { font: var(--type-figure); color: var(--text-heading); }
 .bw-stat__delta { font: var(--weight-medium) var(--text-xs)/1.2 var(--font-mono); display: inline-flex; align-items: center; gap: 4px; }
-.bw-stat__delta--up { color: var(--pen-green); }
-.bw-stat__delta--down { color: var(--pen-red); }
+.bw-stat__delta--up { color: var(--pen-green-ink); }
+.bw-stat__delta--down { color: var(--pen-red-ink); }
 
 /* ---------- Tabs ---------- */
 .bw-tabs { display: flex; gap: var(--space-5); border-bottom: var(--stroke-hair) solid var(--line-soft); }
@@ -690,7 +690,7 @@ textarea.bw-input { height: auto; padding: var(--space-2) var(--space-3); resize
   color: var(--text-heading);
 }
 .bw-sidenav__item svg { color: var(--ink-700); flex: none; }
-.bw-sidenav__spacer { font: var(--type-annotation); letter-spacing: var(--tracking-label); text-transform: uppercase; color: var(--text-muted); padding: var(--space-4) var(--space-3) var(--space-1); }
+.bw-sidenav__spacer { font: var(--type-annotation); letter-spacing: var(--tracking-label); text-transform: uppercase; color: var(--text-secondary); padding: var(--space-4) var(--space-3) var(--space-1); }
 
 /* ---------- Progress ---------- */
 .bw-progress {
@@ -809,7 +809,7 @@ html, body { height: 100%; }
    past its card. The min-width keeps a squeezed table from folding the id into a column of a few characters. */
 .ptable td.wrap-anywhere { overflow-wrap: anywhere; min-width: 32ch; }
 .ptable td.wrap-anywhere--narrow { min-width: 20ch; }
-.ptable__cron-raw { color: var(--text-muted); font: var(--type-annotation); margin-top: 2px; }
+.ptable__cron-raw { color: var(--text-secondary); font: var(--type-annotation); margin-top: 2px; }
 .ptable td .ptable__cron-raw { white-space: nowrap; }
 .ptable th {
   font: var(--type-annotation);
@@ -979,7 +979,7 @@ code, .mono { font-family: var(--font-mono); }
   font: var(--weight-medium) var(--text-2xs)/1.2 var(--font-mono);
   text-transform: uppercase;
   letter-spacing: 0.06em;
-  color: var(--text-muted);
+  color: var(--text-secondary);
 }
 /* Inside the bar the copy button sits in flow, not floated over the <pre>. */
 .bw-fence__bar .bw-copy { position: static; opacity: 1; }
@@ -1034,7 +1034,7 @@ code, .mono { font-family: var(--font-mono); }
 .bw-gnode__meta { font: var(--weight-medium) var(--text-xs)/1.2 var(--font-mono); color: var(--text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .bw-gnode__open {
   position: absolute; top: 6px; right: 6px; z-index: 2;
-  display: inline-flex; color: var(--text-muted);
+  display: inline-flex; color: var(--text-secondary);
   opacity: 0; transition: opacity var(--duration-fast) var(--ease-settle);
 }
 .bw-gnode:hover .bw-gnode__open { opacity: 1; }
