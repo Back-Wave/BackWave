@@ -1,6 +1,9 @@
 namespace BackWave.Pro.Dashboard;
 
-internal readonly record struct TimeSpanOf(DateTimeOffset From, DateTimeOffset To);
+internal readonly record struct TimeSpanOf(DateTimeOffset From, DateTimeOffset To)
+{
+    public long Ticks => (To - From).Ticks;
+}
 
 internal sealed record TimeBreak(DateTimeOffset From, DateTimeOffset To, double X, double Width)
 {
@@ -19,12 +22,13 @@ internal sealed class AgentTimeScale
 
     private readonly double _perTick;
 
-    private AgentTimeScale(DateTimeOffset start, DateTimeOffset end, IReadOnlyList<TimeBreak> breaks, double perTick)
+    private AgentTimeScale(DateTimeOffset start, DateTimeOffset end, IReadOnlyList<TimeBreak> breaks, double perTick, double endX)
     {
         Start = start;
         End = end;
         Breaks = breaks;
         _perTick = perTick;
+        EndX = endX;
     }
 
     public DateTimeOffset Start { get; }
@@ -33,77 +37,81 @@ internal sealed class AgentTimeScale
 
     public IReadOnlyList<TimeBreak> Breaks { get; }
 
+    public double EndX { get; }
+
     public bool Dense => Breaks.Count * BreakWidth > MaxBreakShare;
 
-    public static AgentTimeScale Of(DateTimeOffset start, DateTimeOffset end, IEnumerable<TimeSpanOf> busy, bool compress, bool openEnd = false)
+    public static AgentTimeScale Of(
+        DateTimeOffset start, DateTimeOffset end, IEnumerable<TimeSpanOf> busy, bool compress, bool openEnd = false, IEnumerable<TimeSpanOf>? drawn = null)
     {
         end = end < start ? start : end;
         var total = (end - start).Ticks;
-        var (gaps, stretches) = compress ? Cut(start, end, busy, openEnd) : ([], []);
+        var busySpans = Clip(busy, start, end);
+        var drawnSpans = drawn is null ? busySpans : Clip(drawn, start, end);
+        var gaps = compress ? Cut(start, end, busySpans, drawnSpans, openEnd) : [];
         if (total == 0)
         {
-            return new AgentTimeScale(start, end, [], 0);
+            return new AgentTimeScale(start, end, [], 0, 0);
         }
         if (gaps.Count == 0)
         {
-            return new AgentTimeScale(start, end, [], 100d / total);
+            return new AgentTimeScale(start, end, [], 100d / total, 100);
         }
-        var live = total - gaps.Sum(g => (g.To - g.From).Ticks);
-        var widths = live == 0 ? [.. gaps.Select(_ => 100d / gaps.Count)] : BreakWidths(gaps, stretches, live);
-        var perTick = live == 0 ? 0 : (100 - widths.Sum()) / live;
+        var live = total - gaps.Sum(g => g.Ticks);
+        var open = openEnd && gaps[^1].To == end;
+        var (targets, reserve) = live == 0
+            ? ([.. gaps.Select(_ => 1d)], open ? 1d : 0)
+            : Targets(gaps, InLiveTime(drawnSpans, gaps), live, open);
+        var perTick = 100 / (live + (open ? targets.SkipLast(1).Sum() + reserve : targets.Sum()));
         var breaks = new List<TimeBreak>(gaps.Count);
         var x = 0d;
         var cursor = start;
         for (var i = 0; i < gaps.Count; i++)
         {
             x += (gaps[i].From - cursor).Ticks * perTick;
-            breaks.Add(new TimeBreak(gaps[i].From, gaps[i].To, x, widths[i]) { Open = openEnd && gaps[i].To == end });
-            x += widths[i];
+            breaks.Add(new TimeBreak(gaps[i].From, gaps[i].To, x, targets[i] * perTick) { Open = openEnd && gaps[i].To == end });
+            x += targets[i] * perTick;
             cursor = gaps[i].To;
         }
-        return new AgentTimeScale(start, end, breaks, perTick);
+        return new AgentTimeScale(start, end, breaks, perTick, open ? Math.Min(100, x) : 100);
     }
 
-    private static double[] BreakWidths(List<TimeSpanOf> gaps, List<long> stretches, long live)
+    private static (double[] Targets, double Reserve) Targets(List<TimeSpanOf> gaps, List<long> stretches, long live, bool open)
     {
-        var ticks = gaps.Select(g => (g.To - g.From).Ticks).ToArray();
-        var longest = LongestStretchNoLongerThanEach(ticks, stretches);
-        return WidthsAtLeastTheFloor([.. ticks.Select((t, i) => Math.Sqrt(t * longest[i]))], live, Math.Min(BreakWidth, MaxBreakShare / gaps.Count));
+        var shorter = gaps.Select(g => (double)LongestUpTo(stretches, g.Ticks)).ToArray();
+        var ideals = gaps.Select((g, i) => Math.Sqrt(g.Ticks * (shorter[i] > 0 ? shorter[i] : g.Ticks))).ToArray();
+        var floors = gaps.Select((g, i) => shorter[i] > 0 || stretches.Count == 0 ? shorter[i] : g.Ticks).ToArray();
+        var longest = stretches.Count > 0 ? stretches[^1] : 0d;
+        var closed = open ? gaps.Count - 1 : gaps.Count;
+        var budget = live * MaxBreakShare / (100 - MaxBreakShare);
+        var level = Level(Total, budget, ideals.Take(closed).Append(budget).Append(longest).Max());
+        double[] targets = [.. gaps.Select((_, i) => Math.Min(ideals[i], Math.Max(floors[i], level)))];
+        return (targets, open ? Math.Max(longest, level) : 0);
+
+        double Total(double at) => Enumerable.Range(0, closed).Sum(i => Math.Min(ideals[i], Math.Max(floors[i], at))) + (open ? Math.Max(longest, at) : 0);
     }
 
-    private static double[] LongestStretchNoLongerThanEach(long[] gaps, List<long> stretches)
+    private static double Level(Func<double, double> total, double budget, double high)
     {
-        stretches.Sort();
-        var targets = new double[gaps.Length];
-        var longest = 0L;
-        foreach (var i in Enumerable.Range(0, gaps.Length).OrderBy(i => gaps[i]))
+        if (total(0) >= budget)
         {
-            longest = Math.Max(longest, LongestUpTo(stretches, gaps[i]));
-            targets[i] = longest;
+            return 0;
         }
-        return targets;
+        if (total(double.PositiveInfinity) <= budget)
+        {
+            return double.PositiveInfinity;
+        }
+        var low = 0d;
+        for (var step = 0; step < 100; step++)
+        {
+            var middle = (low + high) / 2;
+            (low, high) = total(middle) <= budget ? (middle, high) : (low, middle);
+        }
+        return low;
     }
 
-    private static double[] WidthsAtLeastTheFloor(double[] targets, long live, double floor)
-    {
-        var floored = new bool[targets.Length];
-        var (flooredCount, scaled) = (0, targets.Sum());
-        while (true)
-        {
-            var rate = (100 - floor * flooredCount) / (live + scaled);
-            var under = Enumerable.Range(0, targets.Length).Where(i => !floored[i] && targets[i] * rate < floor).ToList();
-            if (under.Count == 0)
-            {
-                return [.. targets.Select((t, i) => floored[i] ? floor : t * rate)];
-            }
-            foreach (var i in under)
-            {
-                floored[i] = true;
-                flooredCount++;
-                scaled -= targets[i];
-            }
-        }
-    }
+    private static List<long> InLiveTime(List<TimeSpanOf> drawn, List<TimeSpanOf> gaps)
+        => [.. drawn.Where(s => s.Ticks > 0 && gaps.All(g => s.To <= g.From || s.From >= g.To)).Select(s => s.Ticks).Order()];
 
     private static long LongestUpTo(List<long> sorted, long limit)
     {
@@ -120,7 +128,7 @@ internal sealed class AgentTimeScale
         }
         if (at >= End)
         {
-            return End == Start ? 0 : 100;
+            return EndX;
         }
         var x = 0d;
         var cursor = Start;
@@ -142,16 +150,13 @@ internal sealed class AgentTimeScale
 
     public double Width(DateTimeOffset from, DateTimeOffset to) => Math.Max(0, X(to) - X(from));
 
-    private static (List<TimeSpanOf> Gaps, List<long> Stretches) Cut(DateTimeOffset start, DateTimeOffset end, IEnumerable<TimeSpanOf> busy, bool openEnd)
+    private static List<TimeSpanOf> Clip(IEnumerable<TimeSpanOf> spans, DateTimeOffset start, DateTimeOffset end)
+        => [.. spans.Select(b => new TimeSpanOf(Max(b.From, start), Min(b.To, end))).Where(b => b.From <= b.To).OrderBy(b => b.From)];
+
+    private static List<TimeSpanOf> Cut(DateTimeOffset start, DateTimeOffset end, List<TimeSpanOf> busy, List<TimeSpanOf> drawn, bool openEnd)
     {
-        var clipped = busy
-            .Select(b => new TimeSpanOf(Max(b.From, start), Min(b.To, end)))
-            .Where(b => b.From <= b.To)
-            .OrderBy(b => b.From)
-            .ToList();
-        var stretches = clipped.Select(b => (b.To - b.From).Ticks).ToList();
         var merged = new List<TimeSpanOf>();
-        foreach (var span in clipped)
+        foreach (var span in busy)
         {
             if (merged.Count > 0 && span.From <= merged[^1].To)
             {
@@ -166,18 +171,25 @@ internal sealed class AgentTimeScale
         var cursor = start;
         foreach (var span in merged.Append(new TimeSpanOf(end, end)))
         {
-            var idle = span.From - cursor;
-            if (idle > (openEnd && span.From == end ? OpenIdleGap : IdleGap))
+            if (span.From - cursor > Threshold(span.From))
             {
-                gaps.Add(new TimeSpanOf(cursor, span.From));
-            }
-            else if (idle > TimeSpan.Zero)
-            {
-                stretches.Add(idle.Ticks);
+                gaps.AddRange(SplitAtDrawnEdges(new TimeSpanOf(cursor, span.From), drawn).Where(piece => piece.To - piece.From > Threshold(piece.To)));
             }
             cursor = Max(cursor, span.To);
         }
-        return (gaps, stretches);
+        return gaps;
+
+        TimeSpan Threshold(DateTimeOffset at) => openEnd && at == end ? OpenIdleGap : IdleGap;
+    }
+
+    private static IEnumerable<TimeSpanOf> SplitAtDrawnEdges(TimeSpanOf idle, List<TimeSpanOf> drawn)
+    {
+        var from = idle.From;
+        foreach (var edge in drawn.SelectMany(d => (DateTimeOffset[])[d.From, d.To]).Where(t => t > idle.From && t < idle.To).Distinct().Order().Append(idle.To))
+        {
+            yield return new TimeSpanOf(from, edge);
+            from = edge;
+        }
     }
 
     private static DateTimeOffset Max(DateTimeOffset a, DateTimeOffset b) => a > b ? a : b;

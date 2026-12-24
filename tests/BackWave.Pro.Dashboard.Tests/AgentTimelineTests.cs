@@ -91,7 +91,7 @@ public sealed class AgentTimelineTests
     }
 
     [Fact]
-    public void ADelayThatAHoldFollows_SharesTheHoldsBreak_AndHasNoRoomPastTheHoldsStart()
+    public void ADelayThatAHoldFollows_GetsABreakOfItsOwn_NoWiderThanTheLongerHold_AndHasNoRoomPastIt()
     {
         var chain = new SlotChain();
         var until = chain.Clock.AddSeconds(40);
@@ -103,13 +103,17 @@ public sealed class AgentTimelineTests
         chain.Node("Check", new Decide.Complete());
         var view = Build(Fixtures.Run(chain, AgentRunStatus.Completed), chain.Slots, chain.Clock);
 
-        var gap = Assert.Single(view.Scale.Breaks);
+        Assert.Equal(2, view.Scale.Breaks.Count);
+        var (delayGap, holdGap) = (view.Scale.Breaks[0], view.Scale.Breaks[1]);
         var delay = WaitMark(view, "delay");
         var hold = WaitMark(view, "held");
-        Assert.Equal(hold.Left, delay.Left + delay.Room, 6);
-        Assert.True(delay.Width < hold.Width);
+        Assert.Equal(delayGap.X, delay.Left, 6);
+        Assert.Equal(delayGap.Width, delay.Width, 6);
+        Assert.Equal(holdGap.X, hold.Left, 6);
+        Assert.Equal(holdGap.X + holdGap.Width, hold.Left + hold.Width, 6);
+        Assert.True(delay.Width <= hold.Width);
+        Assert.Equal(delay.Width, delay.Room, 6);
         Assert.Equal(hold.Width, hold.Room, 6);
-        Assert.InRange(hold.Left + hold.Room, gap.X, gap.X + gap.Width + 1e-6);
     }
 
     [Fact]
