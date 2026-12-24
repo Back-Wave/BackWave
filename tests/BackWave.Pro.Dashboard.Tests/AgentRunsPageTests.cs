@@ -89,9 +89,8 @@ public sealed partial class AgentRunsPageTests
         Assert.Matches("data-label=\"started\"><span data-bw-text>(just now|[0-9]+[smh] ago)</span></td>", Row(all, runs.Paused));
         var held = Row(all, runs.Budget);
         Assert.Contains("<span class=\"ag-why ag-why--red\">Budget exhausted</span>", held);
-        Assert.Contains("ag-meter__fill--red", held);
-        Assert.Contains("<span class=\"mono ag-is-red\">", held);
-        Assert.Contains("needs up to", held);
+        Assert.DoesNotContain("ag-mini-meter", held);
+        Assert.Contains("title=\"A budget holds this run. Its run page shows which budget, and what the next effect needs.\">-</span>", held);
 
         Assert.Equal(Ids(runs.Failed), Ids([.. RowIds(await host.TextAsync($"{Runs}?tab=failed"))]));
         Assert.Equal(Ids(runs.Completed), Ids([.. RowIds(await host.TextAsync($"{Runs}?tab=completed"))]));

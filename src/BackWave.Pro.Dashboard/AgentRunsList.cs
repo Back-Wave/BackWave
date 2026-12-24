@@ -244,6 +244,8 @@ internal abstract record RunSpend
 
     public sealed record Denied(string Why) : RunSpend;
 
+    public sealed record HeldByUnnamedBudget : RunSpend;
+
     public sealed record Shown(Meter Meter) : RunSpend;
 }
 
@@ -315,12 +317,12 @@ internal static class AgentRunsRows
 
     public static string? Took(AgentRunSummary run) => run.EndedAt is { } ended ? $"took {Duration(ended - run.StartedAt)}" : null;
 
-    public static RunSpend Spend(Guid runId, BudgetHold? hold, IEnumerable<AgentBudgetView> budgets)
+    public static RunSpend Spend(Guid runId, IEnumerable<AgentBudgetView> budgets)
     {
-        var meters = budgets.Where(b => b.Limit is not null).Select(b => BudgetMeter(b, runId, hold)).ToList();
+        var meters = budgets.Where(b => b.Limit is not null).Select(b => BudgetMeter(b, runId)).ToList();
         return meters.Count == 0
             ? RunSpend.None
-            : new RunSpend.Shown(meters.OrderByDescending(m => m.Holds is not null).ThenByDescending(m => m.Over).ThenByDescending(m => m.Percent ?? 0).First());
+            : new RunSpend.Shown(meters.OrderByDescending(m => m.Over).ThenByDescending(m => m.Percent ?? 0).First());
     }
 
     public static AgentRunFilter? HeldBy(AgentControl control)

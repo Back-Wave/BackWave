@@ -4,6 +4,7 @@ using System.Net;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 using BackWave.Core;
 using BackWave.Dashboard;
 using BackWave.Hosting;
@@ -65,6 +66,67 @@ public sealed class AgentRunPagePerfTests(ITestOutputHelper output)
 
     [PerfFact]
     public Task RunPage_OnTheControlsTabOfAQuarantined1000StepRun_LoadsWithinTwiceGetRunAsync_AndUnder500Ms() => OnStoreAsync(Quarantined);
+
+    [PerfFact]
+    public async Task RunsList_WithFiftyBudgetHeldRows_IssuesAsManyStoreCommandsAsWithOne()
+    {
+        const int heldRows = 50;
+        const string list = "/backwave/agents/runs?tab=attention";
+        var postgres = Environment.GetEnvironmentVariable(PerfFactAttribute.PostgresVariable);
+        if (string.IsNullOrEmpty(postgres))
+        {
+            output.WriteLine($"This test counts Npgsql commands, so it needs {PerfFactAttribute.PostgresVariable}.");
+            return;
+        }
+        var fresh = FreshPostgres(postgres)!.Value;
+        try
+        {
+            await using var host = await PageHost.StartAsync(new PageHostOptions { Store = fresh.Store, PreserveExecutionContext = true });
+            Task Render() => host.TextAsync(list);
+
+            await HoldOnARunBudgetAsync(host);
+            await ListsHeldRowsAsync(host, list, 1);
+            var one = await CountReadsAsync(Render);
+            for (var started = 1; started < heldRows; started += 10)
+            {
+                await Task.WhenAll(Enumerable.Range(0, Math.Min(10, heldRows - started)).Select(_ => HoldOnARunBudgetAsync(host)));
+            }
+            await ListsHeldRowsAsync(host, list, heldRows);
+
+            output.WriteLine($"runs list perf: {heldRows} budget-held rows on {list} store=Postgres (schema {fresh.Schema})");
+            output.WriteLine($"build={BuildConfiguration} os={RuntimeInformation.OSDescription} cores={Environment.ProcessorCount} load={LoadAverage()}");
+            output.WriteLine($"GET runs list: {Stats.Of(await TimeAsync(Render))}");
+            var fifty = await CountReadsAsync(Render);
+            output.WriteLine($"store commands per render: 1 held row {one}; {heldRows} held rows {fifty}");
+            output.WriteLine($"load after: {LoadAverage()}");
+            Assert.Equal((one.Min, one.Max), (fifty.Min, fifty.Max));
+        }
+        finally
+        {
+            await DropAsync(fresh);
+        }
+    }
+
+    private static async Task HoldOnARunBudgetAsync(PageHost host)
+    {
+        var run = await host.StartAsync<PageRefundAgent>(ScopeAttributes.From([new("tenant", "acme")]));
+        var hash = (await host.UntilAsync(run, r => r.Wait?.Reason == AgentWaitReason.Approval)).Wait!.Approval!.ActionHash;
+        await host.Operator.SetBudgetAsync(new AgentBudgetRequest
+        {
+            Scope = AgentBudgetScope.Run(run), Unit = PageRefundAgent.Unit, Mode = BudgetMode.Hard, Limit = 10_000, Actor = "dana",
+        });
+        await host.Agents.ApproveAsync(run, hash, "bob");
+        await host.UntilAsync(run, r => r.Wait?.Reason == AgentWaitReason.BudgetExhausted);
+    }
+
+    private static async Task ListsHeldRowsAsync(PageHost host, string list, int rows)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        while (Regex.Count(await host.TextAsync(list), ">Budget exhausted</span>") != rows)
+        {
+            await Task.Delay(200, timeout.Token);
+        }
+    }
 
     private async Task OnStoreAsync(Scenario scenario)
     {
@@ -177,9 +239,12 @@ public sealed class AgentRunPagePerfTests(ITestOutputHelper output)
     private static async Task<ReadCount> CountReadsAsync(Func<Task> tick)
     {
         var commands = new ConcurrentDictionary<string, List<TimeSpan>>();
+        // Read the tick source before the listener exists: a first read inside ShouldListenTo creates the source too late
+        // for this listener to hear it.
+        var ticks = Ticks;
         using var listener = new ActivityListener
         {
-            ShouldListenTo = source => source.Name == "Npgsql" || source == Ticks,
+            ShouldListenTo = source => source.Name == "Npgsql" || source == ticks,
             Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
             ActivityStopped = activity =>
             {
@@ -188,7 +253,7 @@ public sealed class AgentRunPagePerfTests(ITestOutputHelper output)
                 {
                     root = parent;
                 }
-                if (activity.Source.Name == "Npgsql" && root.Source == Ticks)
+                if (activity.Source.Name == "Npgsql" && root.Source == ticks)
                 {
                     var times = commands.GetOrAdd(root.Id!, _ => []);
                     lock (times)
@@ -204,7 +269,7 @@ public sealed class AgentRunPagePerfTests(ITestOutputHelper output)
         {
             string rootId;
             var clock = Stopwatch.StartNew();
-            using (var root = Ticks.StartActivity("tick")!)
+            using (var root = ticks.StartActivity("tick")!)
             {
                 rootId = root.Id!;
                 await tick();
