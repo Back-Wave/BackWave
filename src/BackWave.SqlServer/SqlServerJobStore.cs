@@ -3648,10 +3648,10 @@ public sealed partial class SqlServerJobStore(SqlServerStoreOptions options) : I
             },
             cancellationToken).ConfigureAwait(false);
 
+        await PruneEmptyWorkflowsAsync(connection, touched, purgedOutsideWorkflows, cancellationToken).ConfigureAwait(false);
         await TryMovePurgeWalkAsync(
             connection, stateClass, walk, walk.Next(terminalBefore, movingEnd, batchFilled: purged >= max), cancellationToken)
             .ConfigureAwait(false);
-        await PruneEmptyWorkflowsAsync(connection, touched, purgedOutsideWorkflows, cancellationToken).ConfigureAwait(false);
         return purged;
     }
 

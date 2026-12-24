@@ -2542,10 +2542,10 @@ public sealed partial class SqliteJobStore : IJobStore, IWakeUpHintSource, IStor
                     }
                 }
             }
+            await PruneEmptyWorkflowsAsync(connection, touched, purgedOutsideWorkflows, cancellationToken).ConfigureAwait(false);
             await TryMovePurgeWalkAsync(
                 connection, stateClass, walk, walk.Next(terminalBefore, movingEnd, batchFilled: purged >= max), cancellationToken)
                 .ConfigureAwait(false);
-            await PruneEmptyWorkflowsAsync(connection, touched, purgedOutsideWorkflows, cancellationToken).ConfigureAwait(false);
             return purged;
         }
     }

@@ -474,6 +474,29 @@ public sealed class OracleWorkflowPruneTests
         await AssertKeptAsync(store, [.. blocked, .. late]);
     }
 
+    [Fact]
+    public async Task A_walk_whose_lead_stopped_sweeping_goes_on_with_the_cutoff_of_the_group_left()
+    {
+        var store = await OracleTestDatabase.CreateFreshStoreAsync();
+        var blocked = await RunningWorkflowsAsync(store, "lead-early", 10, T0, new JobOutcome.Success());
+        var late = await RunningWorkflowsAsync(store, "lead-late", 2, T0.AddHours(2), new JobOutcome.Success());
+        var beyond = await RunningWorkflowsAsync(store, "lead-beyond", 4, T0.AddHours(10), new JobOutcome.Success());
+        var process = Capped();
+        for (var call = 0; call < 7; call++)
+        {
+            await process.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0.AddHours(20), 32);
+        }
+        var due = await StandaloneAsync(store, "lead-due", T0.AddHours(1), new JobOutcome.Success());
+
+        for (var call = 0; call < PurgeWalk.StalledCallsBeforeTakeover + 7; call++)
+        {
+            await process.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0.AddHours(3), 32);
+        }
+
+        Assert.Null(await store.GetJobAsync(due));
+        await AssertKeptAsync(store, [.. blocked, .. late, .. beyond]);
+    }
+
     [Theory]
     [InlineData(OracleJobStore.BudgetOwnersWindowSql, "IX_BW_AGENT_BUDGETS_WORKFLOW")]
     [InlineData(OracleJobStore.ReservationOwnersWindowSql, "IX_BW_AGENT_BUDGET_RESERVATIONS_WORKFLOW")]

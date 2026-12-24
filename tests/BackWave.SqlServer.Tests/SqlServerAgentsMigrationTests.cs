@@ -49,11 +49,11 @@ public sealed class SqlServerAgentsMigrationTests : IAsyncLifetime
     public async Task TheV8Script_NeverStampsALaterVersionBackDown()
     {
         await SqlServerMigrator.MigrateAsync(SqlServerTestDatabase.ConnectionString, Schema);
-        await ExecuteAsync($"UPDATE {Schema}.schema_version SET version = 9");
+        await ExecuteAsync($"UPDATE {Schema}.schema_version SET version = {SqlServerMigrator.ExpectedSchemaVersion + 1}");
 
         await ApplyScriptAsync("0008_agents.sql");
 
-        Assert.Equal(9, await ScalarAsync($"SELECT version FROM {Schema}.schema_version"));
+        Assert.Equal(SqlServerMigrator.ExpectedSchemaVersion + 1, await ScalarAsync($"SELECT version FROM {Schema}.schema_version"));
     }
 
     [Fact]

@@ -3768,10 +3768,10 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         }
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
 
+        await PruneEmptyWorkflowsAsync(connection, touched, purgedOutsideWorkflows, cancellationToken).ConfigureAwait(false);
         await TryMovePurgeWalkAsync(
             connection, stateClass, walk, walk.Next(terminalBefore, movingEnd, batchFilled: purged >= max), cancellationToken)
             .ConfigureAwait(false);
-        await PruneEmptyWorkflowsAsync(connection, touched, purgedOutsideWorkflows, cancellationToken).ConfigureAwait(false);
         return purged;
     }
 
