@@ -49,7 +49,32 @@ public sealed record StoreBounds
     /// </summary>
     public int MaxMonitorPageSize { get; init; } = 200;
 
-    /// <summary>The most jobs a single purge call removes; later calls take the rest. A larger request is clamped down to this. The call's cleanup deletes at most this many emptied workflow rows, and a tenth more (at least one) for rows that earlier calls left empty. The SQL Server store uses at most 1,000 and the Oracle store at most 500, whatever this value.</summary>
+    /// <summary>
+    /// The batch of each retention purge: the most jobs one <see cref="IJobStore.PurgeTerminalAsync"/> call removes, the
+    /// most reservations one <see cref="IBudgetStore.ReclaimAsync"/> call reclaims, and the most records
+    /// one <see cref="IGovernanceAuditStore.PurgeGovernanceRecordsAsync"/> call deletes. A larger request is clamped down
+    /// to this, and later calls take the rest. Defaults to 500.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// A job purge call on the SQL stores reads at most this many jobs past the cutoff for each terminal state in each of
+    /// two windows: the jobs that ended last before the cutoff, and a window that moves on from call to call and starts
+    /// over after the last one. It also reads every member of each workflow that has a job in those windows. So the
+    /// call's cost does not grow with the number of jobs in the store, only with this value and the size of those
+    /// workflows. A due job that neither window holds goes once the moving window reaches it. Each call that deletes
+    /// fewer jobs than it may moves that window on by one batch, so the job goes within the number of jobs past the
+    /// cutoff divided by the batch the store uses, plus two, such calls of its class, if no more jobs pass the cutoff
+    /// meanwhile. The window's position is kept in memory by each store instance, so a restart starts it over. Only a
+    /// call whose cutoff is the latest that the store instance has seen for the class starts the window over, so the
+    /// bound counts only those calls: with worker groups that keep a class for different periods, the calls of the
+    /// group with the shortest period. The call's cleanup deletes at most this many emptied workflow rows, and a
+    /// tenth more (at least one) for rows that earlier calls left empty.
+    /// </para>
+    /// <para>
+    /// The SQL Server store uses at most 1,000 and the Oracle store at most 500 for the job purge and its cleanup,
+    /// whatever this value. The reclaim and the governance purge take this value as it is on every store.
+    /// </para>
+    /// </remarks>
     public int MaxPurgeBatch { get; init; } = 500;
 
     /// <summary>

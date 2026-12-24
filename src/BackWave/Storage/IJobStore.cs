@@ -775,7 +775,12 @@ public interface IJobStore
     /// Deletes at most <paramref name="maxJobs"/> jobs in the given terminal state class whose
     /// terminal instant is at or before <paramref name="terminalBefore"/>. The retention clock is
     /// always the terminal instant, never enqueue time. The call is bounded so a single sweep can
-    /// never become a storm; the caller schedules repeated sweeps until a pass purges nothing.
+    /// never become a storm. A call that deletes as many jobs as it may (<paramref name="maxJobs"/>, or
+    /// less where the store caps its batch) may leave more eligible jobs, so a caller that drains a
+    /// backlog calls again.
+    /// An implementation may also bound what one call reads, so that its cost does not grow with the
+    /// store. It must never delete a job that is not eligible, and later calls to the same store
+    /// instance must reach every eligible job that a call passes over.
     /// A workflow's members are retained as a unit: none is eligible until every member is terminal,
     /// the clock starts at that drain instant, and the whole workflow takes the class of its worst
     /// member (dead-lettered-or-quarantined when any member is, succeeded-or-cancelled otherwise),
@@ -785,7 +790,7 @@ public interface IJobStore
     /// <param name="terminalBefore">Only jobs that became terminal at or before this instant are eligible to purge.</param>
     /// <param name="maxJobs">The maximum number of jobs to delete in this call, bounding the sweep.</param>
     /// <param name="cancellationToken">Cancels the operation.</param>
-    /// <returns>The number of jobs deleted in this call; zero means the pass found nothing eligible and sweeping can stop.</returns>
+    /// <returns>The number of jobs deleted in this call; zero means the call found nothing eligible in what it read, and sweeping can stop until the next scheduled sweep.</returns>
     ValueTask<int> PurgeTerminalAsync(
         TerminalStateClass stateClass, DateTimeOffset terminalBefore, int maxJobs,
         CancellationToken cancellationToken = default);
