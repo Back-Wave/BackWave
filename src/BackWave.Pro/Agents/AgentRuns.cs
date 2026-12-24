@@ -282,7 +282,7 @@ internal static class AgentRuns
             node,
             [.. f.Branches.Select(b => new BranchRoute(b.Name, b.Node, StateAddress.Of(runKey, b.State)))],
             new Route(f.Then, StateAddress.Of(runKey, f.ThenState), f.ThenCursor)),
-        NodeStep.Delay d => new SlotOutput.Delayed(node, DueTime(d.Until), new Route(d.Next, StateAddress.Of(runKey, d.State), d.Cursor)),
+        NodeStep.Delay d => new SlotOutput.Delayed(node, DueTime(d.Until), new Route(d.Next, StateAddress.Of(runKey, d.State), d.Cursor)) { For = d.For },
         NodeStep.Suspend w => new SlotOutput.Suspended(node, w.WaitKey, w.Deadline, new Route(node, StateAddress.Of(runKey, w.State), w.Cursor)),
         NodeStep.Effect e => new SlotOutput.Proposed(node, e.Name, e.Parameters, new Route(e.Then, StateAddress.Of(runKey, e.State), e.Cursor)),
         NodeStep.StartChild c => new SlotOutput.Spawning(
