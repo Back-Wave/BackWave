@@ -3,7 +3,7 @@
 <div class="bw-card">
     <div class="bw-card__header">
         <span class="bw-card__title">Governance audit</span>
-        <span class="bw-card__aside">@(Audit.Denied ? $"{AuditView.Gate} denies" : $"ListGovernanceRecordsAsync · {AuditView.Gate}")</span>
+        <span class="bw-card__aside">@(Audit.Denied ? $"{AuditView.Gate} denies" : "oldest first")</span>
     </div>
     @if (Audit.Denied)
     {

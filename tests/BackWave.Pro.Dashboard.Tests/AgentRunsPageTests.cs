@@ -383,7 +383,7 @@ public sealed partial class AgentRunsPageTests
         var (firstLifts, firstViewRuns) = (lifts, viewRuns);
         var card = ControlsCardOf(html);
         Assert.Equal(12, ControlRow().Matches(card).Count);
-        Assert.Equal("302", Regex.Match(card, "ListControlsAsync · ([0-9,]+) active").Groups[1].Value);
+        Assert.Equal("302", Regex.Match(card, ">([0-9,]+) active<").Groups[1].Value);
         Assert.Contains(">acme hotfix<", card);
         Assert.Contains(">global review<", card);
         Assert.True(card.IndexOf("global review", StringComparison.Ordinal) < card.IndexOf("stale cancel", StringComparison.Ordinal),

@@ -183,7 +183,7 @@
             <div class="bw-card ag-runs-controls">
                 <div class="bw-card__header">
                     <span class="bw-card__title">Active controls</span>
-                    <span class="bw-card__aside">@(controls.Shown ? $"ListControlsAsync · {controls.Lines.Count + controls.More} active" : $"{controls.Gate} denies")</span>
+                    <span class="bw-card__aside">@(controls.Shown ? $"{controls.Lines.Count + controls.More} active" : $"{controls.Gate} denies")</span>
                 </div>
                 @if (!controls.Shown)
                 {
