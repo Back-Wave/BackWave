@@ -1,0 +1,146 @@
+name: Oracle 19c
+
+# Image: container-registry.oracle.com/database/adb-free, the Autonomous Database Free container. Its
+# tags without a -23ai/-26ai suffix ship Oracle Database 19c Enterprise Edition (19.33 in 26.11.3.1).
+# It pulls with no registry login, under the Oracle Free Use Terms and Conditions. The enterprise 19c
+# image needs a registry login and a license acceptance, so it is not used here.
+#
+# The image allows no SYS login once the database is open, so the tests reach it as ADMIN, which holds
+# CREATE USER, DROP USER, and DBMS_ALERT and the V$ statistics views with the grant option, so ADMIN
+# fills the SYSTEM and SYSDBA DSNs. The PDB keeps settings that ADMIN cannot change: the OLTP lockdown
+# profile, MAX_STRING_SIZE=EXTENDED, and a mandatory password profile, so the store and schema users
+# get passwords that pass it.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/oracle-19c.yml
+
+concurrency:
+  group: oracle-19c-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ADB_IMAGE: container-registry.oracle.com/database/adb-free:26.11.3.1
+  ADB_ADMIN_PASSWORD: Backwave_19c_ci1
+  STORE_PASSWORD: Bw_Store_19c_1
+  SCHEMA_PASSWORD: Bw_Schema_19c_1
+  # The container's plain TCP listener is 1521 (1522 is TCPS).
+  HOST_PORT: 15219
+
+jobs:
+  oracle-19c:
+    name: Oracle store + Agents tests on Oracle 19c
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/share/swift
+          sudo docker image prune -af > /dev/null
+          df -h /
+
+      - name: Start Oracle 19c (detached; boot overlaps with build)
+        run: |
+          for attempt in 1 2 3; do
+            docker pull -q "$ADB_IMAGE" && break
+            [ "$attempt" = 3 ] && exit 1
+            sleep $((attempt * 20))
+          done
+          docker run -d --name adb19 \
+            -p "127.0.0.1:${HOST_PORT}:1521" \
+            -e WORKLOAD_TYPE=ATP \
+            -e START_ORDS=false \
+            -e ADMIN_PASSWORD="$ADB_ADMIN_PASSWORD" \
+            -e WALLET_PASSWORD="$ADB_ADMIN_PASSWORD" \
+            --cap-add SYS_ADMIN --device /dev/fuse \
+            "$ADB_IMAGE"
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            10.0.x
+            11.0.x
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/Directory.Packages.props', '**/*.csproj') }}
+          restore-keys: nuget-${{ runner.os }}-
+      - name: Build the Oracle tests
+        run: dotnet build tests/BackWave.Oracle.Tests -c Release
+
+      # The health check passes once the services register, before the PDB is plugged in. The
+      # entrypoint writes MYATP.plugged when the PDB is ready.
+      - name: Wait for the database
+        run: |
+          for i in $(seq 1 80); do
+            if [ "$(docker inspect -f '{{.State.Running}}' adb19)" != true ]; then
+              docker logs adb19 2>&1 | tail -100
+              exit 1
+            fi
+            docker exec adb19 test -f /u01/container_state/MYATP.plugged && exit 0
+            sleep 15
+          done
+          docker logs adb19 2>&1 | tail -100
+          exit 1
+
+      - name: Set up the PDB and point the tests at it
+        run: |
+          set -euo pipefail
+          svc=$(docker exec adb19 lsnrctl status | grep -ioE 'service "[^"]*myatp_tp\.[^"]*"' | head -1 | cut -d'"' -f2 || true)
+          echo "Service: $svc"
+          [ -n "$svc" ]
+          docker exec -i adb19 sqlplus -s -L "admin/${ADB_ADMIN_PASSWORD}@//127.0.0.1:1521/${svc}" <<SQL
+          whenever sqlerror exit failure
+          set echo on linesize 250 pagesize 100
+          column banner_full format a100
+          column name format a30
+          column value format a40
+          select banner_full from v\$version;
+          select name, value from v\$parameter
+           where name in ('pdb_lockdown', 'mandatory_user_profile', 'compatible', 'max_string_size',
+                          'optimizer_features_enable', 'sessions');
+          create user backwave identified by "${STORE_PASSWORD}" default tablespace data quota unlimited on data;
+          grant connect, resource, create view, create materialized view, create synonym to backwave;
+          exit
+          SQL
+          for login in "backwave/${STORE_PASSWORD}" "admin/${ADB_ADMIN_PASSWORD}"; do
+            docker exec -i adb19 sqlplus -s -L "${login}@//127.0.0.1:1521/${svc}" <<'SQL'
+          set heading off feedback off
+          whenever sqlerror exit failure
+          select user || ' in ' || sys_context('userenv', 'con_name') from dual;
+          exit
+          SQL
+          done
+          dsn="Data Source=127.0.0.1:${HOST_PORT}/${svc};"
+          echo "BACKWAVE_ORACLE_DSN=User Id=backwave;Password=${STORE_PASSWORD};${dsn}" >> "$GITHUB_ENV"
+          echo "BACKWAVE_ORACLE_SCHEMA_PASSWORD=${SCHEMA_PASSWORD}" >> "$GITHUB_ENV"
+          echo "BACKWAVE_ORACLE_SYSTEM_DSN=User Id=admin;Password=${ADB_ADMIN_PASSWORD};${dsn}" >> "$GITHUB_ENV"
+          echo "BACKWAVE_ORACLE_SYS_DSN=User Id=admin;Password=${ADB_ADMIN_PASSWORD};${dsn}" >> "$GITHUB_ENV"
+
+      # Two tests are left out because this image ends a session differently: a plain ALTER SYSTEM
+      # KILL SESSION closes its socket here (the client reads ORA-12537), where Oracle Free keeps the
+      # socket open and raises ORA-00028 on the next call. Both tests depend on that open socket.
+      - name: Test (Oracle store suite, Agents tests included)
+        run: |
+          filter="Category!=Soak"
+          filter+="&FullyQualifiedName!=BackWave.Oracle.Tests.OracleCallerTransactionTests.AWriteWhoseSessionIsKilledPartway_ThrowsTheKill_AsATransientFault"
+          filter+="&FullyQualifiedName!=BackWave.Oracle.Tests.OracleOutageRecoveryTests.A_worker_group_claims_and_runs_jobs_again_after_its_pooled_sessions_are_killed"
+          dotnet test tests/BackWave.Oracle.Tests --no-build -c Release --filter "$filter" \
+            --logger "trx;LogFileName=oracle-19c.trx" --logger "console;verbosity=normal" \
+            --results-directory "${{ runner.temp }}/oracle-19c-results"
+
+      - name: Database log on failure
+        if: failure()
+        run: docker logs adb19 2>&1 | grep -v '^ *inflating' | tail -150
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: oracle-19c-results
+          path: ${{ runner.temp }}/oracle-19c-results
+          if-no-files-found: ignore
