@@ -49,7 +49,7 @@ public sealed record StoreBounds
     /// </summary>
     public int MaxMonitorPageSize { get; init; } = 200;
 
-    /// <summary>The most jobs a single purge call removes, and the most emptied workflow rows its cleanup deletes; later calls take the rest. A larger request is clamped down to this.</summary>
+    /// <summary>The most jobs a single purge call removes; later calls take the rest. A larger request is clamped down to this. The call's cleanup deletes at most this many emptied workflow rows, and a tenth more for rows that earlier calls left empty.</summary>
     public int MaxPurgeBatch { get; init; } = 500;
 
     /// <summary>

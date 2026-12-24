@@ -3527,7 +3527,8 @@ public sealed partial class SqlServerJobStore(SqlServerStoreOptions options) : I
                 WHERE workflow_id IS NOT NULL
                 GROUP BY workflow_id
             )
-            DELETE purge FROM backwave.jobs purge WITH (FORCESEEK)
+            DELETE purge OUTPUT deleted.workflow_id
+            FROM backwave.jobs purge WITH (FORCESEEK)
             WHERE purge.job_id IN (
                 SELECT TOP (@max) j.job_id
                 FROM backwave.jobs j WITH (UPDLOCK, READPAST, ROWLOCK)
@@ -3546,11 +3547,24 @@ public sealed partial class SqlServerJobStore(SqlServerStoreOptions options) : I
         command.Parameters.AddWithValue("dead", stateClass == TerminalStateClass.DeadLetteredOrQuarantined ? 1 : 0);
         command.Parameters.AddWithValue("before", terminalBefore);
         command.Parameters.AddWithValue("max", Math.Min(maxJobs, options.Bounds.MaxPurgeBatch));
-        var purged = await RetryOnDeadlockAsync(
-            async () => await command.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false),
+        var (purged, touched) = await RetryOnDeadlockAsync(
+            async () =>
+            {
+                var (count, workflows) = (0, new HashSet<Guid>());
+                await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+                while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    count++;
+                    if (!reader.IsDBNull(0))
+                    {
+                        workflows.Add(reader.GetGuid(0));
+                    }
+                }
+                return (count, workflows);
+            },
             cancellationToken).ConfigureAwait(false);
 
-        await PruneEmptyWorkflowsAsync(connection, cancellationToken).ConfigureAwait(false);
+        await PruneEmptyWorkflowsAsync(connection, touched, cancellationToken).ConfigureAwait(false);
         return purged;
     }
 
@@ -3563,8 +3577,16 @@ public sealed partial class SqlServerJobStore(SqlServerStoreOptions options) : I
     // from before the lock wait and deletes a row an append just committed a job into. The candidates
     // are read without a lock and then locked by key seek: an XLOCK on the scan that filters them is
     // held to commit on every row it reads, so it would block appends and cancels on every live
-    // workflow for the whole batch. Each sweep takes at most MaxPurgeBatch rows, and later sweeps take
-    // the rest of a backlog. A replay opens a new transaction and picks its candidates again.
+    // workflow for the whole batch. A replay opens a new transaction and picks its candidates again.
+    //
+    // A call reads a bounded set of rows whatever the size of the store. It checks the workflows its purge touched,
+    // and a window of the next workflows rows in key order. The window finds a row that an earlier call left empty: a
+    // crash between the purge and this transaction, a row the lock skipped, or a run whose inbox row another
+    // transaction held. The window takes what the touched workflows leave of the batch, but never less than a tenth of
+    // it, so it moves on while every purge is full, and it starts over at the first key once it reads the last row.
+    // So a call deletes at most a batch of empty rows and a tenth more. A second window of the same size finds the
+    // inbox rows of runs that have no workflow at all. The windows read their keys WITH (READUNCOMMITTED), so they wait on no lock, and the locks below
+    // check each row again.
     //
     // A run's first take inserts its inbox row in the post's own transaction, so the test for a run with no inbox
     // row reads agent_inboxes WITH (READUNCOMMITTED): a row that an open inbox op inserted keeps the segment too.
@@ -3572,14 +3594,24 @@ public sealed partial class SqlServerJobStore(SqlServerStoreOptions options) : I
     // The cascade of a workflows row delete takes key-range locks, so it also locks the next key past the segment's
     // child rows and waits for another run's uncommitted row there. When that wait closes a deadlock cycle with a
     // session at the default deadlock priority, the sweep's LOW priority makes it the victim, and it replays.
-    private async Task PruneEmptyWorkflowsAsync(SqlConnection connection, CancellationToken cancellationToken)
-        => await RetryOnDeadlockAsync(
+    private async Task PruneEmptyWorkflowsAsync(
+        SqlConnection connection, IReadOnlyCollection<Guid> touched, CancellationToken cancellationToken)
+    {
+        // Each id list is one parameter per id. The touched workflows and the two windows come to at most two batches,
+        // so a batch of half MaxIdsPerCommand keeps them under it. A workflow the purge touched past the batch waits for
+        // the window.
+        var batch = Math.Min(options.Bounds.MaxPurgeBatch, MaxIdsPerCommand / 2);
+        var from = _pruneFrom;
+        await RetryOnDeadlockAsync(
             async () =>
             {
                 await using var transaction = (SqlTransaction)await connection
                     .BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-                var (inboxes, empty) = await LockEmptyWorkflowsAsync(connection, transaction, cancellationToken)
-                    .ConfigureAwait(false);
+                List<Guid> touchedFirst = [.. touched.Take(batch)];
+                var (candidates, orphanInboxes) = await ReadPruneWindowsAsync(
+                    connection, transaction, from, touchedFirst, batch, cancellationToken).ConfigureAwait(false);
+                var (inboxes, empty) = await LockEmptyWorkflowsAsync(
+                    connection, transaction, candidates, orphanInboxes, cancellationToken).ConfigureAwait(false);
                 var orphaned = await FindOrphanedBudgetOwnersAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
                 if (empty.Count + orphaned.Count > 0)
                 {
@@ -3593,6 +3625,61 @@ public sealed partial class SqlServerJobStore(SqlServerStoreOptions options) : I
                 return true;
             },
             cancellationToken).ConfigureAwait(false);
+    }
+
+    // The keys the prune sweep's next windows start from, as one immutable reference, so a concurrent call never
+    // reads a torn pair. A lost update between two calls only moves a window again or once less.
+    private PruneWindow _pruneFrom = PruneWindow.Start;
+
+    private sealed record PruneWindow(Guid Workflows, Guid Inboxes)
+    {
+        public static readonly PruneWindow Start = new(Guid.Empty, Guid.Empty);
+
+        // What the touched workflows leave of the batch, and at least a tenth of it.
+        public static int Size(int batch, int touched) => Math.Max(batch - touched, Math.Max(1, batch / 10));
+
+        // The first size keys of a read of at most size + 1 keys, and the key the next window starts from: the key
+        // after them, or the first key of the table when the read reached its end.
+        public static (List<Guid> Window, Guid Next) Take(List<Guid> keys, int size) =>
+            keys.Count > size ? (keys[..size], keys[size]) : (keys, Guid.Empty);
+    }
+
+    // Reads the workflows window and the inbox window from the given keys, and moves the next call's windows on.
+    // Returns the workflows to check, the touched ones first, and the inbox rows to check for a run with no workflow.
+    private async ValueTask<(List<Guid> Candidates, List<Guid> OrphanInboxes)> ReadPruneWindowsAsync(
+        SqlConnection connection, SqlTransaction transaction, PruneWindow from, List<Guid> touched, int batch,
+        CancellationToken cancellationToken)
+    {
+        var windowSize = PruneWindow.Size(batch, touched.Count);
+        await using var command = Cmd(
+            """
+            SELECT TOP (@windowSize + 1) w.workflow_id FROM backwave.workflows w WITH (READUNCOMMITTED)
+            WHERE w.workflow_id >= @workflowsFrom ORDER BY w.workflow_id;
+            SELECT TOP (@windowSize + 1) i.run_id FROM backwave.agent_inboxes i WITH (READUNCOMMITTED)
+            WHERE i.run_id >= @inboxesFrom ORDER BY i.run_id;
+            """,
+            connection, transaction);
+        command.Parameters.AddWithValue("windowSize", windowSize);
+        command.Parameters.AddWithValue("workflowsFrom", from.Workflows);
+        command.Parameters.AddWithValue("inboxesFrom", from.Inboxes);
+        var (workflowKeys, inboxKeys) = (new List<Guid>(), new List<Guid>());
+        await using (var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false))
+        {
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
+            {
+                workflowKeys.Add(reader.GetGuid(0));
+            }
+            await reader.NextResultCancellableAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
+            {
+                inboxKeys.Add(reader.GetGuid(0));
+            }
+        }
+        var (workflows, nextWorkflow) = PruneWindow.Take(workflowKeys, windowSize);
+        var (orphanInboxes, nextInbox) = PruneWindow.Take(inboxKeys, windowSize);
+        _pruneFrom = new PruneWindow(nextWorkflow, nextInbox);
+        return ([.. touched.Union(workflows)], orphanInboxes);
+    }
 
     private const string TakenOrNoInbox =
         "e.run_id IN (SELECT run_id FROM @inboxes) " +
@@ -3603,31 +3690,34 @@ public sealed partial class SqlServerJobStore(SqlServerStoreOptions options) : I
     // waiting on its signal insert, which deadlocks once the post's transaction appends to the segment. The check
     // after the locks is a new statement, whose read sees every append and every inbox row committed before it.
     private async ValueTask<(List<Guid> Inboxes, List<Guid> Empty)> LockEmptyWorkflowsAsync(
-        SqlConnection connection, SqlTransaction transaction, CancellationToken cancellationToken)
+        SqlConnection connection, SqlTransaction transaction, List<Guid> candidates, List<Guid> orphanInboxes,
+        CancellationToken cancellationToken)
     {
+        var candidateIds = candidates.Count == 0 ? "NULL" : ParameterList("c", candidates.Count);
+        var orphanIds = orphanInboxes.Count == 0 ? "NULL" : ParameterList("o", orphanInboxes.Count);
         await using var command = Cmd(
             $"""
             SET DEADLOCK_PRIORITY LOW;
+            DECLARE @empty TABLE (workflow_id uniqueidentifier PRIMARY KEY, run_id uniqueidentifier NOT NULL);
+            INSERT INTO @empty (workflow_id, run_id)
+            SELECT w.workflow_id, {RunOf("w.workflow_id")} FROM backwave.workflows w
+            WHERE w.workflow_id IN ({candidateIds})
+              AND NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id);
             DECLARE @runs TABLE (run_id uniqueidentifier PRIMARY KEY);
             INSERT INTO @runs (run_id)
-            SELECT TOP (@maxRuns) c.run_id FROM backwave.agent_inboxes c
-            WHERE EXISTS (SELECT 1 FROM backwave.workflows w
-                          WHERE w.workflow_id = c.run_id
-                            AND NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id))
-               OR EXISTS (SELECT 1 FROM backwave.agent_run_attributes a
-                          WHERE a.run_id = c.run_id
-                            AND NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = a.workflow_id))
-               OR (NOT EXISTS (SELECT 1 FROM backwave.workflows w WHERE w.workflow_id = c.run_id)
-                   AND NOT EXISTS (SELECT 1 FROM backwave.agent_run_attributes a WHERE a.run_id = c.run_id));
+            SELECT run_id FROM @empty
+            UNION
+            SELECT c.run_id FROM backwave.agent_inboxes c
+            WHERE c.run_id IN ({orphanIds})
+              AND NOT EXISTS (SELECT 1 FROM backwave.workflows w WHERE w.workflow_id = c.run_id)
+              AND NOT EXISTS (SELECT 1 FROM backwave.agent_run_attributes a WHERE a.run_id = c.run_id);
             DECLARE @inboxes TABLE (run_id uniqueidentifier PRIMARY KEY);
             INSERT INTO @inboxes (run_id)
             SELECT i.run_id FROM @runs r
             JOIN backwave.agent_inboxes i WITH (UPDLOCK, ROWLOCK, READPAST, FORCESEEK) ON i.run_id = r.run_id;
             DECLARE @candidates TABLE (workflow_id uniqueidentifier PRIMARY KEY);
             INSERT INTO @candidates (workflow_id)
-            SELECT TOP (@max) e.workflow_id FROM (
-                SELECT w.workflow_id, {RunOf("w.workflow_id")} AS run_id FROM backwave.workflows w
-                WHERE NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id)) e
+            SELECT e.workflow_id FROM @empty e
             WHERE {TakenOrNoInbox};
             DECLARE @locked TABLE (workflow_id uniqueidentifier PRIMARY KEY);
             INSERT INTO @locked (workflow_id)
@@ -3640,8 +3730,8 @@ public sealed partial class SqlServerJobStore(SqlServerStoreOptions options) : I
             WHERE {TakenOrNoInbox};
             """,
             connection, transaction);
-        command.Parameters.AddWithValue("maxRuns", Math.Min(options.Bounds.MaxPurgeBatch, MaxIdsPerCommand));
-        command.Parameters.AddWithValue("max", options.Bounds.MaxPurgeBatch);
+        AddIdList(command, "c", candidates);
+        AddIdList(command, "o", orphanInboxes);
         var (inboxes, empty) = (new List<Guid>(), new List<Guid>());
         await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
         while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))

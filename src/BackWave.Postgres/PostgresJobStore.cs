@@ -71,6 +71,10 @@ public sealed partial class PostgresJobStore : IJobStore, IWakeUpHintSource, IAs
     private long _queueConfigGeneration;
     private readonly ConcurrentDictionary<string, QueueConfigStamp> _unlimitedQueues = new();
 
+    // The keys the prune sweep's next windows start from, as one immutable reference, so a concurrent call never
+    // reads a torn pair. A lost update between two calls only moves a window again or once less.
+    private PruneWindow _pruneFrom = PruneWindow.Start;
+
     // One immutable stamp per cached Queue, read as a single atomic reference (never a torn multi-field
     // struct read): the config generation observed before the read, and the tick the stamp was taken.
     private sealed record QueueConfigStamp(long Generation, long Ticks);
@@ -3298,6 +3302,7 @@ public sealed partial class PostgresJobStore : IJobStore, IWakeUpHintSource, IAs
                 LIMIT @max
                 FOR UPDATE OF j SKIP LOCKED
             )
+            RETURNING workflow_id
             """,
             connection);
         command.Parameters.AddWithValue("states", stateClass == TerminalStateClass.SucceededOrCancelled
@@ -3306,9 +3311,21 @@ public sealed partial class PostgresJobStore : IJobStore, IWakeUpHintSource, IAs
         command.Parameters.AddWithValue("dead", stateClass == TerminalStateClass.DeadLetteredOrQuarantined);
         command.Parameters.AddWithValue("before", terminalBefore.ToUniversalTime());
         command.Parameters.AddWithValue("max", Math.Min(maxJobs, _options.Bounds.MaxPurgeBatch));
-        var purged = await command.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
+        var purged = 0;
+        var touched = new HashSet<Guid>();
+        await using (var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false))
+        {
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                purged++;
+                if (!reader.IsDBNull(0))
+                {
+                    touched.Add(reader.GetGuid(0));
+                }
+            }
+        }
 
-        await PruneEmptyWorkflowsAsync(connection, cancellationToken).ConfigureAwait(false);
+        await PruneEmptyWorkflowsAsync(connection, touched, cancellationToken).ConfigureAwait(false);
         return purged;
     }
 
@@ -3317,8 +3334,15 @@ public sealed partial class PostgresJobStore : IJobStore, IWakeUpHintSource, IAs
     // FOR SHARE on its workflow row until it commits, so the lock skips a row an append is filling, and a
     // later append waits for this one and then finds no row. The job check runs as its own statement after
     // the lock, so its snapshot sees every append that committed before it. In one DELETE, the check uses
-    // the snapshot from before the lock wait and deletes a row an append just committed a job into. Each
-    // sweep takes at most MaxPurgeBatch rows, and later sweeps take the rest of a backlog.
+    // the snapshot from before the lock wait and deletes a row an append just committed a job into.
+    //
+    // A call reads a bounded set of rows whatever the size of the store. It checks the workflows its purge touched,
+    // and a window of the next workflows rows in key order. The window finds a row that an earlier call left empty: a
+    // crash between the purge and this transaction, a row the lock skipped, or a run whose inbox row another transaction held. The window takes what
+    // the touched workflows leave of MaxPurgeBatch, but never less than a tenth of it, so it moves on while every
+    // purge is full, and it starts over at the first key once it reads the last row. So a call deletes at most
+    // MaxPurgeBatch empty rows and a tenth more. A second window of the same size finds the inbox rows of runs that have no
+    // workflow at all.
     //
     // An agent run's inbox row comes first, as in every inbox op. It takes the inbox rows of the runs that have an
     // empty workflow or no workflow at all, skips a workflow whose run's inbox row another transaction holds, and
@@ -3329,57 +3353,86 @@ public sealed partial class PostgresJobStore : IJobStore, IWakeUpHintSource, IAs
     // run's taken keys. So the sweep also purges the budgets and reservations of segments whose workflows row is gone
     // and that hold a run budget or a closed reservation, as it does for the segments it deletes, and deletes the taken
     // keys with the inbox row of a run that has nothing left.
-    private async Task PruneEmptyWorkflowsAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
+    private async Task PruneEmptyWorkflowsAsync(
+        NpgsqlConnection connection, IReadOnlyCollection<Guid> touched, CancellationToken cancellationToken)
     {
+        var max = _options.Bounds.MaxPurgeBatch;
+        var from = _pruneFrom;
+        var windowSize = PruneWindow.Size(max, touched.Count);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        Guid[] workflowKeys, inboxKeys;
+        await using (var window = Cmd(
+            """
+            SELECT ARRAY(SELECT w.workflow_id FROM backwave.workflows w
+                         WHERE w.workflow_id >= @workflowsFrom ORDER BY w.workflow_id LIMIT @windowSize + 1),
+                   ARRAY(SELECT i.run_id FROM backwave.agent_inboxes i
+                         WHERE i.run_id >= @inboxesFrom ORDER BY i.run_id LIMIT @windowSize + 1)
+            """,
+            connection, transaction))
+        {
+            window.Parameters.AddWithValue("workflowsFrom", from.Workflows);
+            window.Parameters.AddWithValue("windowSize", windowSize);
+            window.Parameters.AddWithValue("inboxesFrom", from.Inboxes);
+            await using var reader = await window.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+            await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+            workflowKeys = reader.GetFieldValue<Guid[]>(0);
+            inboxKeys = reader.GetFieldValue<Guid[]>(1);
+        }
+        var (workflows, nextWorkflow) = PruneWindow.Take(workflowKeys, windowSize);
+        var (orphanInboxes, nextInbox) = PruneWindow.Take(inboxKeys, windowSize);
+        _pruneFrom = new PruneWindow(nextWorkflow, nextInbox);
+        Guid[] candidates = [.. touched.Union(workflows)];
+
         var inboxes = new List<Guid>();
         await using (var lockInboxes = Cmd(
             $"""
             SELECT i.run_id FROM backwave.agent_inboxes i
-            WHERE EXISTS (SELECT 1 FROM backwave.workflows w
-                          WHERE w.workflow_id = i.run_id
-                            AND NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id))
-               OR EXISTS (SELECT 1 FROM backwave.agent_run_attributes a
-                          WHERE a.key = '{RunAttribute.RunKey}' AND a.value = i.run_id::text
-                            AND NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = a.workflow_id))
-               OR NOT EXISTS (SELECT 1 FROM backwave.workflows w WHERE w.workflow_id = i.run_id)
+            WHERE i.run_id IN (
+                SELECT {RunOf("w.workflow_id")} FROM backwave.workflows w
+                WHERE w.workflow_id = ANY(@candidates)
+                  AND NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id)
+                UNION ALL
+                SELECT o.run_id FROM unnest(@orphanInboxes::uuid[]) AS o(run_id)
+                WHERE NOT EXISTS (SELECT 1 FROM backwave.workflows w WHERE w.workflow_id = o.run_id)
                   AND NOT EXISTS (SELECT 1 FROM backwave.agent_run_attributes a
-                                  WHERE a.key = '{RunAttribute.RunKey}' AND a.value = i.run_id::text)
-            LIMIT @max
+                                  WHERE a.key = '{RunAttribute.RunKey}' AND a.value = o.run_id::text))
             FOR NO KEY UPDATE SKIP LOCKED
             """,
             connection, transaction))
         {
-            lockInboxes.Parameters.AddWithValue("max", _options.Bounds.MaxPurgeBatch);
+            lockInboxes.Parameters.AddWithValue("candidates", candidates);
+            lockInboxes.Parameters.AddWithValue("orphanInboxes", orphanInboxes);
             await using var reader = await lockInboxes.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
                 inboxes.Add(reader.GetGuid(0));
             }
         }
-        var candidates = new List<Guid>();
+        var locked = new List<Guid>();
         await using (var lockEmpty = Cmd(
             $"""
-            SELECT w.workflow_id FROM backwave.workflows w
+            WITH empty AS MATERIALIZED (
+                SELECT c.workflow_id FROM unnest(@candidates::uuid[]) AS c(workflow_id)
+                WHERE NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = c.workflow_id))
+            SELECT w.workflow_id FROM empty e
+            JOIN backwave.workflows w ON w.workflow_id = e.workflow_id
             CROSS JOIN LATERAL (SELECT {RunOf("w.workflow_id")} AS run_id) r
-            WHERE NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = w.workflow_id)
-              AND (r.run_id = ANY(@inboxes)
-                   OR NOT EXISTS (SELECT 1 FROM backwave.agent_inboxes i WHERE i.run_id = r.run_id))
-            LIMIT @max
+            WHERE r.run_id = ANY(@inboxes)
+               OR NOT EXISTS (SELECT 1 FROM backwave.agent_inboxes i WHERE i.run_id = r.run_id)
             FOR UPDATE OF w SKIP LOCKED
             """,
             connection, transaction))
         {
+            lockEmpty.Parameters.AddWithValue("candidates", candidates);
             lockEmpty.Parameters.AddWithValue("inboxes", inboxes.ToArray());
-            lockEmpty.Parameters.AddWithValue("max", _options.Bounds.MaxPurgeBatch);
             await using var reader = await lockEmpty.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
-                candidates.Add(reader.GetGuid(0));
+                locked.Add(reader.GetGuid(0));
             }
         }
         var empty = new List<Guid>();
-        if (candidates.Count > 0)
+        if (locked.Count > 0)
         {
             await using var check = Cmd(
                 """
@@ -3387,7 +3440,7 @@ public sealed partial class PostgresJobStore : IJobStore, IWakeUpHintSource, IAs
                 WHERE NOT EXISTS (SELECT 1 FROM backwave.jobs j WHERE j.workflow_id = c.workflow_id)
                 """,
                 connection, transaction);
-            check.Parameters.AddWithValue("ids", candidates.ToArray());
+            check.Parameters.AddWithValue("ids", locked.ToArray());
             await using var reader = await check.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
@@ -3463,6 +3516,19 @@ public sealed partial class PostgresJobStore : IJobStore, IWakeUpHintSource, IAs
         }
         await FailpointAsync("workflow-prune", cancellationToken).ConfigureAwait(false);
         await transaction.CommitCountedAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private sealed record PruneWindow(Guid Workflows, Guid Inboxes)
+    {
+        public static readonly PruneWindow Start = new(Guid.Empty, Guid.Empty);
+
+        // What the touched workflows leave of the batch, and at least a tenth of it.
+        public static int Size(int batch, int touched) => Math.Max(batch - touched, Math.Max(1, batch / 10));
+
+        // The first size keys of a read of at most size + 1 keys, and the key the next window starts from: the key
+        // after them, or the first key of the table when the read reached its end.
+        public static (Guid[] Window, Guid Next) Take(Guid[] keys, int size) =>
+            keys.Length > size ? (keys[..size], keys[size]) : (keys, Guid.Empty);
     }
 
     // ── §5.13 Observer-delivery capability (ADR 0017) ────────────────────────────
