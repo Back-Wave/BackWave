@@ -10,6 +10,26 @@ public sealed partial class AgentRunChildRunsTests
 
     private static readonly ScopeAttributes Globex = ScopeAttributes.From([new("tenant", "globex")]);
 
+    private const string Sel = "59b5b634-ffad-4e3a-878c-f7272a888c5c";
+
+    private const string Cursor = "638700000000000000_0123456789abcdef0123456789abcdef";
+
+    private static readonly Guid RunId = Guid.Parse("7f3c2a91-0000-4000-8000-000000000001");
+
+    [Theory]
+    [InlineData("tab=children")]
+    [InlineData("tab=children&sel=" + Sel + "&after=" + Cursor)]
+    public void TheChildRunsQuery_RoundTrips(string query)
+        => Assert.Equal($"/backwave/agents/runs/{RunId:D}?{query}", AgentRunPageTimelineTests.Parse(query).Href("/backwave", RunId));
+
+    [Theory]
+    [InlineData("tab=children&sel=" + Sel + "&after=" + Cursor + "&system=1&steps=all&compress=0&itab=out", "tab=children&sel=" + Sel + "&after=" + Cursor)]
+    [InlineData("tab=children&after=7", "tab=children")]
+    [InlineData("tab=audit&after=" + Cursor, "tab=audit")]
+    [InlineData("sel=" + Sel + "&after=" + Cursor, "sel=" + Sel)]
+    public void TheChildRunsCursor_IsKeptOnlyOnTheChildRunsTab_WithTheSelection(string query, string kept)
+        => Assert.Equal($"/backwave/agents/runs/{RunId:D}?{kept}", AgentRunPageTimelineTests.Parse(query).Href("/backwave", RunId));
+
     [Fact]
     public async Task TheChildRunsTab_ListsTheDirectChild_WithItsStatusAndALinkToItsPage_AndNoGrandchild()
     {
