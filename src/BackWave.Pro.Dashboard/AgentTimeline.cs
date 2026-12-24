@@ -456,12 +456,7 @@ internal static class AgentTimeline
             {
                 foreach (var attempt in tries)
                 {
-                    var tone = attempt.Outcome switch
-                    {
-                        AttemptOutcome.Succeeded => "green",
-                        AttemptOutcome.Running => "wave",
-                        _ => "red",
-                    };
+                    var tone = attempt.Outcome == AttemptOutcome.Succeeded ? AgentRunMarkup.Look(slot).Tone : AgentRunMarkup.Tone(attempt.Outcome);
                     marks.Add(new TimeMark(
                         MarkKind.Run, attempt.Started, Later(attempt.Started, attempt.Ended ?? _open), tone, Open: attempt.Ended is null && !_ended));
                 }

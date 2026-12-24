@@ -1,5 +1,6 @@
 using System.Text.RegularExpressions;
 using BackWave.Pro.Agents;
+using BackWave.Storage;
 using BackWave.Storage.InMemory;
 
 namespace BackWave.Pro.Dashboard.Tests;
@@ -75,6 +76,34 @@ public sealed partial class AgentRunPageShapeTests
         Assert.Equal([("Ask", "Suspend for signal go, no timeout"), ("Ask", $"Refused: {reason}")], Steps(page));
         Assert.Contains("<b>Ask</b> did not run: the agent on the host that took this step has no node by that name.", page);
         Assert.DoesNotContain("decided to fail the run", page);
+    }
+
+    [Fact]
+    public async Task ANodeThatRanWhileACancelLanded_SaysItRanAndItsResultWasNotKept_AndEveryViewShowsItCancelled()
+    {
+        await using var host = await PageHost.StartAsync(new PageHostOptions());
+        var run = await host.StartAsync<PageStubbornAgent>(Acme);
+        await PageStubbornAgent.Of(PageStubbornAgent.Entered, run).Task.WaitAsync(TimeSpan.FromSeconds(30));
+        await host.Operator.ApplyControlAsync(new AgentControlRequest
+        {
+            Verb = ControlVerb.Cancel, Scope = AgentControlScope.Run(run), Actor = "dana", Reason = "wrong ticket",
+        });
+        await PageStubbornAgent.Of(PageStubbornAgent.Stopped, run).Task.WaitAsync(TimeSpan.FromSeconds(30));
+        PageStubbornAgent.Of(PageStubbornAgent.Gates, run).SetResult();
+        Assert.Equal(AgentRunStatus.Cancelled, (await host.DoneAsync(run)).Status);
+        var work = await host.SlotAsync(run, s => s.Node == "Work");
+        Assert.True(work.Decision is AgentSlotDecision.End { NodeRan: true }, $"{work.Decision}");
+
+        var page = await host.TextAsync($"{Page(run)}?sel={work.ExecutionId:D}");
+        var timeline = await host.TextAsync($"{Page(run)}?tab=timeline&sel={work.ExecutionId:D}");
+
+        const string NotKept = "the node ran, but the run was cancelled, so its result was not kept";
+        Assert.Equal([("Work", "ran, but the run was cancelled, so its result was not kept")], Steps(page));
+        Assert.Contains($"No state change: {NotKept}.", page);
+        Assert.Contains($"No state out: {NotKept}.", await host.TextAsync($"{Page(run)}?sel={work.ExecutionId:D}&itab=out"));
+        Assert.DoesNotContain("committed no state", page);
+        Assert.Contains("<a title=\"Work\" class=\"ag-g-node ag-g-node--navy ", page);
+        Assert.Matches("<span class=\"ag-tone-dot ag-tone-dot--navy\"></span>\\s*<a class=\"ag-tl-sel\"[^>]*><b>Work</b>", timeline);
     }
 
     [GeneratedRegex("""<span class="ag-st__name"><b>([^<]+)</b></span>\s*<span class="ag-st__dec"[^>]*>(.*?)</span>\s*<span class="ag-st__took""", RegexOptions.Singleline)]

@@ -302,6 +302,35 @@ public sealed class AgentTimelineTests
         Assert.Equal((took, took), (row.Took, AgentSlotText.Took(open, run, now)));
     }
 
+    [Theory]
+    [InlineData("completed", "green")]
+    [InlineData("cancelled at append", "navy")]
+    [InlineData("cancelled during a retry", "navy")]
+    public void TheLastAttemptOfARetriedSlot_TakesTheToneTheStepShows(string ending, string tone)
+    {
+        var chain = new SlotChain();
+        var (decision, status, outcome) = ending switch
+        {
+            "completed" => ((Decide?)new Decide.Complete(), Status.Committed, AttemptOutcome.Succeeded),
+            "cancelled at append" => (new Decide.End(AgentRunStatus.Cancelled, ["The run was cancelled."]) { NodeRan = true }, Status.Committed, AttemptOutcome.Succeeded),
+            _ => (null, Status.Cancelled, AttemptOutcome.Cancelled),
+        };
+        var slot = chain.Node("Match", decision, status, attempts: 2, seconds: 10);
+        var started = slot.StartedAt!.Value;
+        var attempts = new Dictionary<Guid, IReadOnlyList<AttemptRow>>
+        {
+            [slot.ExecutionId] =
+            [
+                new AttemptRow(1, AttemptOutcome.Failed, started, started.AddSeconds(2), "boom"),
+                new AttemptRow(2, outcome, started.AddSeconds(6), slot.EndedAt, null),
+            ],
+        };
+        var view = Build(Fixtures.Run(chain, tone == "green" ? AgentRunStatus.Completed : AgentRunStatus.Cancelled), chain.Slots, chain.Clock, attempts: attempts);
+
+        var line = Lines(view).Single();
+        Assert.Equal((tone, tone), (line.Tone, line.Marks.Last(m => m.Kind == MarkKind.Run).Tone));
+    }
+
     [Fact]
     public void ASlotWithMoreThanOneAttempt_DrawsABarPerAttempt()
     {
