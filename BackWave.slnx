@@ -46,6 +46,7 @@
     <Project Path="tests/BackWave.Pro.Dashboard.Tests/BackWave.Pro.Dashboard.Tests.csproj" />
     <Project Path="tests/BackWave.Pro.Mcp.Tests/BackWave.Pro.Mcp.Tests.csproj" />
     <Project Path="tests/BackWave.Pro.Tests/BackWave.Pro.Tests.csproj" />
+    <Project Path="tests/BackWave.Sample.Api.Tests/BackWave.Sample.Api.Tests.csproj" />
     <Project Path="tests/BackWave.SchemaGate.Tests/BackWave.SchemaGate.Tests.csproj" />
     <Project Path="tests/BackWave.Simulation/BackWave.Simulation.csproj" />
     <Project Path="tests/BackWave.SourceGenerators.Tests/BackWave.SourceGenerators.Tests.csproj" />

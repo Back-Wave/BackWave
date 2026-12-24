@@ -72,7 +72,7 @@ under $1M revenue - see [License](#license)).
 | `BackWave.Testing` | Drive job behavior over virtual time with no infrastructure. |
 | `BackWave.OpenTelemetry` | Traces, metrics, and logs over OpenTelemetry `messaging.*` / `db.*` conventions. |
 | `BackWave.Conformance` | The Storage Contract test suite, for validating a custom adapter. |
-| `BackWave.Pro` | Pro features (Workflows). Commercial. |
+| `BackWave.Pro` | Pro features (Workflows, Agents). Commercial. |
 | `BackWave.Pro.Dashboard` · `BackWave.Pro.Mcp` | Pro dashboard surfaces and the Model Context Protocol server. Commercial. |
 
 ## License

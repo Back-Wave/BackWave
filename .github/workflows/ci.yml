@@ -100,6 +100,7 @@ jobs:
             tests/BackWave.Agents.Simulation \
             tests/BackWave.Pro.Dashboard.Tests \
             tests/BackWave.Pro.Mcp.Tests \
+            tests/BackWave.Sample.Api.Tests \
             tests/BackWave.Torture.Tests \
             tests/BackWave.Benchmarks.Tests; do
             dotnet test "$proj" --no-build -c Release --filter "Category!=Soak" || rc=1

@@ -23,7 +23,7 @@ The sample runs five BackWave Agents on the `agents` queue: `research`, `brief`,
 - `GET /agents/runs/{runId}/slots?segment=&after=&limit=` lists the slots of a segment. `GET /agents/runs/{runId}/slots/{executionId}/states` reads one slot's states.
 - `GET /agents/runs/{runId}/budgets` reads a run's budgets. `GET /agents/definitions/{agent}` reads a definition.
 - `POST /agents/runs/{runId}/approve?actionHash=&approver=`, `POST /agents/runs/{runId}/reject?actionHash=&approver=&reason=`, and `POST /agents/runs/{runId}/scope?approved=&by=` answer a run.
-- `POST /agents/runs/{runId}/controls/{verb}`, `POST /agents/tenants/{tenant}/controls/{verb}`, and `POST /agents/executions/{executionId}/controls/{verb}` apply a control. `GET /agents/controls` lists them, and `POST /agents/controls/{controlId}/end` ends one.
+- `POST /agents/runs/{runId}/controls/{verb}`, `POST /agents/tenants/{tenant}/controls/{verb}`, and `POST /agents/executions/{executionId}/controls/{verb}?runId=` apply a control. An execution with no job yet, such as a fan-out branch or join that the run lists in `pending`, needs `runId`. `GET /agents/controls` lists them, and `POST /agents/controls/{controlId}/end` ends one.
 - `POST /agents/runs/{runId}/rerun` and `POST /agents/executions/{executionId}/rerun` rerun nodes.
 - `GET /agents/audit?runId=&after=&limit=` reads the audit trail.
 - Swagger at `/swagger` lists every route under the `Agents` tag.

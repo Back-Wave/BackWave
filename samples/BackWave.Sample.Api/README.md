@@ -338,7 +338,9 @@ All `/agents` endpoints:
 - `POST /agents/runs/{runId}/controls/{verb}`, `POST /agents/tenants/{tenant}/controls/{verb}`, and
   `POST /agents/executions/{executionId}/controls/{verb}` apply a control (`?reason=`, and
   `?capability=` for a Revoke). For a run that waits, `.wait.executionId` of the run is the execution
-  that waits, and a control on it acts on the wait. `GET /agents/controls` lists the active ones.
+  that waits, and a control on it acts on the wait. An execution that has no job yet, such as a fan-out
+  branch or join that `.pending` lists, also needs `?runId=` with its run. `GET /agents/controls` lists
+  the active ones.
 - `POST /agents/controls/{controlId}/end` ends a control: it lifts a Disable, a Drain, or a Cancel,
   and releases a Quarantine. A Revoke never ends.
 - `POST /agents/runs/{runId}/rerun` reruns every in-flight node of a run, and
