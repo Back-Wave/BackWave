@@ -77,6 +77,8 @@ internal abstract record TimelineRow
 
         public IReadOnlyList<TimelineMark> Marks { get; init; } = [];
 
+        public IEnumerable<TimelineMark> MarksWaitsUnderneath => Marks.OrderBy(m => m.Kind != MarkKind.Wait);
+
         public string Title { get; init; } = "";
 
         public bool NoTiming { get; init; }
