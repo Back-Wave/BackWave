@@ -11,7 +11,23 @@ public sealed record OracleStoreOptions
 {
     /// <summary>
     /// The ODP.NET connection string the adapter uses for every database operation. Required. Point it
-    /// at the database that holds (or will hold) the BackWave schema.
+    /// at the database that holds (or will hold) the BackWave schema. The store opens every connection from
+    /// this string unchanged, so an app that uses the same string shares one ODP.NET pool with the store, and
+    /// the pool settings in it, such as <c>Max Pool Size</c>, cap the sessions of both together. The store
+    /// compares and sorts text in binary whatever <c>NLS_COMP</c> and <c>NLS_SORT</c> a session has, apart from
+    /// the prefix match of a tag suggestion under <c>NLS_COMP = LINGUISTIC</c>, and it never changes a session's
+    /// NLS settings or isolation level. A pooled session keeps an isolation level that your app set with
+    /// <c>ALTER SESSION SET ISOLATION_LEVEL</c>, and the store's transactions on that session then run at that
+    /// level. Reset it to <c>READ COMMITTED</c> before you close such a connection, or give the store a string
+    /// of its own, which gets a pool of its own. A transactional enqueue runs on your connection, at that
+    /// session's isolation level. Inside an ambient <see cref="System.Transactions.TransactionScope"/>, unless
+    /// this string sets <c>Enlist</c> to <c>false</c> or <c>dynamic</c>, the store's connection joins the
+    /// transaction and, when your app uses the same string, shares your app's session in the scope. In the
+    /// scope, a store call throws <see cref="NotSupportedException"/> (ORA-50130) while your app holds a
+    /// connection open, and a call that begins a transaction of its own, such as an enqueue, throws
+    /// <see cref="InvalidOperationException"/> (ORA-50006). Make those calls after you close your connection,
+    /// outside the scope, or inside a <c>TransactionScope</c> created with
+    /// <see cref="System.Transactions.TransactionScopeOption.Suppress"/>.
     /// </summary>
     public required string ConnectionString { get; init; }
 

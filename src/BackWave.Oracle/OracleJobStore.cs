@@ -18,6 +18,50 @@ namespace BackWave.Oracle;
 /// database safely, and each multi-step state change runs in a single transaction, so a crash partway
 /// through never leaves a half-applied result. The database schema must already exist - apply it as
 /// part of your deployment, or set the options to create it on first use.
+/// <para>
+/// The store opens each connection from its connection string unchanged, so when your app uses the same string,
+/// the app and the store share one ODP.NET connection pool, and <c>Max Pool Size</c> caps the sessions of both
+/// together. Every string comparison and every sort of text in the store's SQL is binary whatever
+/// <c>NLS_COMP</c> and <c>NLS_SORT</c> the session has, so the store returns the same results on a session that
+/// your app set to <c>NLS_COMP = LINGUISTIC</c>, or on one with a linguistic <c>NLS_SORT</c> such as
+/// <c>GERMAN</c>, which ODP.NET sets on every session of a pool created while the current .NET culture is
+/// German. One exception: under <c>NLS_COMP = LINGUISTIC</c>, the prefix match of
+/// <see cref="SuggestTagsAsync"/> can leave out a value whose prefix the session's <c>NLS_SORT</c> reads as
+/// different letters. The store never changes the NLS settings or the isolation level of a session. These
+/// limits remain:
+/// <list type="bullet">
+/// <item>A pooled Oracle session keeps every <c>ALTER SESSION</c> its last user ran, and ODP.NET resets nothing
+///   when a session goes back to the pool. If your app runs <c>ALTER SESSION SET ISOLATION_LEVEL = SERIALIZABLE</c>
+///   on a connection from the pool it shares with the store and then closes it, the store's transactions on that
+///   session run at SERIALIZABLE, and a claim can fail with ORA-08177 when another session changes a job while
+///   the claim waits. Do not leave that setting on a shared pooled session: run
+///   <c>ALTER SESSION SET ISOLATION_LEVEL = READ COMMITTED</c> before you close the connection, or start the
+///   transaction with <c>BeginTransaction(IsolationLevel.Serializable)</c>, whose level ODP.NET resets when the
+///   transaction ends. Or give the store a connection string of its own, such as one with another
+///   <c>Max Pool Size</c>: ODP.NET keys a pool on the exact string, so the store then has a pool of its own, and
+///   the database holds the sessions of both pools.</item>
+/// <item>A call that takes your <see cref="System.Data.Common.DbTransaction"/>, such as a transactional
+///   enqueue, runs on your connection, at the isolation level that session has.</item>
+/// <item>Inside an ambient <see cref="System.Transactions.TransactionScope"/>, with <c>Enlist</c> at its default
+///   of <c>true</c>, the store's connection joins the ambient transaction. ODP.NET gives each connection from one
+///   pool that enlists in a transaction the same session, so when your app uses the same connection string, your
+///   app and the store share one session in the scope. The store's statements there run at the isolation level
+///   of that transaction or session, and a statement that the store runs outside a transaction of its own, such
+///   as <see cref="MarkWorkflowCancelledAsync"/> or <see cref="WritePumpStatusesAsync"/>, commits or rolls back
+///   with the scope.</item>
+/// <item>Inside such a scope, a store call fails with <see cref="NotSupportedException"/> (ORA-50130) while your
+///   app holds a connection open in the scope, or after your app opened one from another connection string,
+///   because the store's session is then a second session in the transaction and needs a distributed
+///   transaction, which ODP.NET supports only on Windows, and there only when
+///   <c>TransactionManager.ImplicitDistributedTransactions</c> is <see langword="true"/>. A store call that
+///   begins a transaction of its own, such as an enqueue, fails with
+///   <see cref="InvalidOperationException"/> (ORA-50006), because the session is already in the ambient
+///   transaction. Make those calls after you close your connection or outside the scope, or inside a
+///   <c>TransactionScope</c> created with <see cref="System.Transactions.TransactionScopeOption.Suppress"/>.
+///   With <c>Enlist=false</c> or <c>Enlist=dynamic</c> in the connection string, the store's connection does not
+///   join the scope, and neither call fails.</item>
+/// </list>
+/// </para>
 /// </summary>
 /// <param name="options">
 /// Connection string and behavior settings for the store. The connection string is required; the
