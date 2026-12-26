@@ -28,7 +28,7 @@ public sealed partial class OracleJobStore : IBudgetStore
     private const string LockBudgetRows =
         """
         FOR i IN 1 .. :keyCount LOOP
-            FOR budget IN (SELECT 1 FROM backwave.agent_budgets WHERE budget_key = :keys(i) FOR UPDATE) LOOP
+            FOR budget IN (SELECT 1 FROM backwave.agent_budgets WHERE NLSSORT(budget_key, 'NLS_SORT=BINARY') = NLSSORT(:keys(i), 'NLS_SORT=BINARY') FOR UPDATE) LOOP
                 NULL;
             END LOOP;
         END LOOP;
@@ -56,9 +56,9 @@ public sealed partial class OracleJobStore : IBudgetStore
         SELECT b.budget_key, b.budget_mode, b.unit, b.limit_value, b.consumed, b.workflow_id,
                LEAST(NVL((SELECT SUM(r.bound) FROM backwave.agent_budget_reservation_lines l
                           JOIN backwave.agent_budget_reservations r ON r.reservation_id = l.reservation_id
-                          WHERE l.budget_key = b.budget_key AND l.reservation_state = 0), 0), 9223372036854775807)
+                          WHERE NLSSORT(l.budget_key, 'NLS_SORT=BINARY') = NLSSORT(b.budget_key, 'NLS_SORT=BINARY') AND l.reservation_state = 0), 0), 9223372036854775807)
         FROM backwave.agent_budgets b
-        WHERE b.budget_key IN ({keys})
+        WHERE NLSSORT(b.budget_key, 'NLS_SORT=BINARY') IN ({keys})
         """;
 
     /// <inheritdoc/>
@@ -131,7 +131,7 @@ public sealed partial class OracleJobStore : IBudgetStore
                 FOR i IN 1 .. :keyCount LOOP
                     FOR try_no IN 1 .. {InsertOrLockTries} LOOP
                         BEGIN
-                            SELECT 1 INTO present FROM backwave.agent_budgets WHERE budget_key = :keys(i) FOR UPDATE;
+                            SELECT 1 INTO present FROM backwave.agent_budgets WHERE NLSSORT(budget_key, 'NLS_SORT=BINARY') = NLSSORT(:keys(i), 'NLS_SORT=BINARY') FOR UPDATE;
                             EXIT;
                         EXCEPTION
                             WHEN NO_DATA_FOUND THEN
@@ -381,8 +381,8 @@ public sealed partial class OracleJobStore : IBudgetStore
                 UPDATE backwave.agent_budgets
                 SET consumed = LEAST(consumed + :charge, 9223372036854775807)
                 WHERE :charge <> 0 AND consumed <> 9223372036854775807
-                  AND budget_key IN (
-                      SELECT budget_key FROM backwave.agent_budget_reservation_lines WHERE reservation_id = :reservationId);
+                  AND NLSSORT(budget_key, 'NLS_SORT=BINARY') IN (
+                      SELECT NLSSORT(budget_key, 'NLS_SORT=BINARY') FROM backwave.agent_budget_reservation_lines WHERE reservation_id = :reservationId);
                 UPDATE backwave.agent_budget_reservations SET reservation_state = :state WHERE reservation_id = :reservationId;
                 UPDATE backwave.agent_budget_reservation_lines SET reservation_state = :state WHERE reservation_id = :reservationId;
             END;
@@ -468,7 +468,7 @@ public sealed partial class OracleJobStore : IBudgetStore
                 :created := 0;
                 FOR try_no IN 1 .. {InsertOrLockTries} LOOP
                     BEGIN
-                        SELECT 1 INTO present FROM backwave.agent_budgets WHERE budget_key = :key FOR UPDATE;
+                        SELECT 1 INTO present FROM backwave.agent_budgets WHERE NLSSORT(budget_key, 'NLS_SORT=BINARY') = NLSSORT(:key, 'NLS_SORT=BINARY') FOR UPDATE;
                         EXIT;
                     EXCEPTION
                         WHEN NO_DATA_FOUND THEN
@@ -484,7 +484,7 @@ public sealed partial class OracleJobStore : IBudgetStore
                     END;
                 END LOOP;
                 SELECT budget_mode, unit, limit_value, workflow_id INTO :storedMode, :storedUnit, :storedLimit, :storedOwner
-                FROM backwave.agent_budgets WHERE budget_key = :key;
+                FROM backwave.agent_budgets WHERE NLSSORT(budget_key, 'NLS_SORT=BINARY') = NLSSORT(:key, 'NLS_SORT=BINARY');
             END;
             """,
             connection, transaction))
@@ -509,7 +509,7 @@ public sealed partial class OracleJobStore : IBudgetStore
         if (result == BudgetSetResult.Changed)
         {
             await using var change = Cmd(
-                "UPDATE backwave.agent_budgets SET budget_mode = :newMode, limit_value = :newLimit WHERE budget_key = :key", connection, transaction);
+                "UPDATE backwave.agent_budgets SET budget_mode = :newMode, limit_value = :newLimit WHERE NLSSORT(budget_key, 'NLS_SORT=BINARY') = NLSSORT(:key, 'NLS_SORT=BINARY')", connection, transaction);
             change.Parameters.Add(Int("newMode", (int)budget.Mode));
             change.Parameters.Add(LongN("newLimit", budget.Limit));
             change.Parameters.Add(Str("key", budget.BudgetKey));
@@ -540,7 +540,7 @@ public sealed partial class OracleJobStore : IBudgetStore
                     EXCEPTION
                         WHEN DUP_VAL_ON_INDEX THEN
                             UPDATE backwave.agent_budgets SET budget_mode = :modes(i), limit_value = :limits(i)
-                            WHERE budget_key = :keys(i) AND workflow_id = :workflowId AND unit = :units(i);
+                            WHERE NLSSORT(budget_key, 'NLS_SORT=BINARY') = NLSSORT(:keys(i), 'NLS_SORT=BINARY') AND workflow_id = :workflowId AND NLSSORT(unit, 'NLS_SORT=BINARY') = NLSSORT(:units(i), 'NLS_SORT=BINARY');
                     END;
                 END LOOP;
             END;
@@ -582,7 +582,7 @@ public sealed partial class OracleJobStore : IBudgetStore
         var rows = new List<BudgetRow>();
         foreach (var slice in keys.Chunk(MaxInListIds))
         {
-            await using var command = Cmd(BudgetRows(ParameterList("k", slice.Length)), connection, transaction);
+            await using var command = Cmd(BudgetRows(BinaryParameterList("k", slice.Length)), connection, transaction);
             for (var i = 0; i < slice.Length; i++)
             {
                 command.Parameters.Add(Str($"k{i}", slice[i]));
@@ -622,7 +622,7 @@ public sealed partial class OracleJobStore : IBudgetStore
             await using var read = Cmd(
                 $"""
                 SELECT budget_key FROM backwave.agent_budgets WHERE workflow_id IN ({ids})
-                UNION
+                UNION ALL
                 SELECT l.budget_key FROM backwave.agent_budget_reservation_lines l
                 JOIN backwave.agent_budget_reservations r ON r.reservation_id = l.reservation_id
                 WHERE r.workflow_id IN ({ids}) AND r.reservation_state = 0
@@ -656,11 +656,11 @@ public sealed partial class OracleJobStore : IBudgetStore
                         b.consumed + (SELECT NVL(SUM(r.bound), 0)
                                       FROM backwave.agent_budget_reservation_lines l
                                       JOIN backwave.agent_budget_reservations r ON r.reservation_id = l.reservation_id
-                                      WHERE l.budget_key = b.budget_key AND r.workflow_id IN ({ids}) AND r.reservation_state = 0),
+                                      WHERE NLSSORT(l.budget_key, 'NLS_SORT=BINARY') = NLSSORT(b.budget_key, 'NLS_SORT=BINARY') AND r.workflow_id IN ({ids}) AND r.reservation_state = 0),
                         9223372036854775807)
                     WHERE b.consumed <> 9223372036854775807
-                      AND b.budget_key IN (
-                          SELECT l.budget_key FROM backwave.agent_budget_reservation_lines l
+                      AND NLSSORT(b.budget_key, 'NLS_SORT=BINARY') IN (
+                          SELECT NLSSORT(l.budget_key, 'NLS_SORT=BINARY') FROM backwave.agent_budget_reservation_lines l
                           JOIN backwave.agent_budget_reservations r ON r.reservation_id = l.reservation_id
                           WHERE r.workflow_id IN ({ids}) AND r.reservation_state = 0 AND r.bound > 0);
                     DELETE FROM backwave.agent_budgets WHERE workflow_id IN ({ids});

@@ -135,7 +135,7 @@ public sealed partial class OracleJobStore : IRunIndexStore
         await using var command = Cmd(
             $"""
              SELECT workflow_id FROM backwave.agent_run_attributes
-             WHERE key = :key AND value = :value{(after is null ? "" : " AND workflow_id > :after")}
+             WHERE NLSSORT(key, 'NLS_SORT=BINARY') = NLSSORT(:key, 'NLS_SORT=BINARY') AND NLSSORT(value, 'NLS_SORT=BINARY') = NLSSORT(:value, 'NLS_SORT=BINARY'){(after is null ? "" : " AND workflow_id > :after")}
              ORDER BY workflow_id
              FETCH FIRST :take ROWS ONLY
              """,

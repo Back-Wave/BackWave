@@ -342,7 +342,7 @@ public sealed partial class OracleJobStore : IGovernanceAuditStore
                     FOR try_no IN 1 .. {InsertOrLockTries} LOOP
                         BEGIN
                             SELECT 1 INTO present FROM backwave.agent_audit_run_attributes
-                            WHERE run_id = :runIds(i) AND key = :keys(i) AND value = :vals(i)
+                            WHERE run_id = :runIds(i) AND NLSSORT(key, 'NLS_SORT=BINARY') = NLSSORT(:keys(i), 'NLS_SORT=BINARY') AND NLSSORT(value, 'NLS_SORT=BINARY') = NLSSORT(:vals(i), 'NLS_SORT=BINARY')
                             FOR UPDATE;
                             EXIT;
                         EXCEPTION
@@ -397,7 +397,7 @@ public sealed partial class OracleJobStore : IGovernanceAuditStore
         foreach (var (attribute, i) in query.Attributes.Select((a, i) => (a, i)))
         {
             filters.Add(
-                $"EXISTS (SELECT 1 FROM backwave.agent_audit_run_attributes r WHERE r.run_id = a.run_id AND r.key = :key{i} AND r.value = :value{i})");
+                $"EXISTS (SELECT 1 FROM backwave.agent_audit_run_attributes r WHERE r.run_id = a.run_id AND NLSSORT(r.key, 'NLS_SORT=BINARY') = NLSSORT(:key{i}, 'NLS_SORT=BINARY') AND NLSSORT(r.value, 'NLS_SORT=BINARY') = NLSSORT(:value{i}, 'NLS_SORT=BINARY'))");
             parameters.Add(Str($"key{i}", attribute.Key));
             parameters.Add(Str($"value{i}", attribute.Value));
         }
