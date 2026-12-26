@@ -881,7 +881,8 @@ html, body { height: 100%; }
 .ptable tbody tr:last-child td { border-bottom: none; }
 /* A property table is not in a scroll area, so a long unbroken value (a wire name, a tag) wraps. */
 .ptable--plain td { overflow-wrap: anywhere; }
-.ptable--plain th { border-bottom: var(--stroke-hair) solid var(--line-faint); white-space: nowrap; }
+/* width: 1% shrinks the label column to its longest label, so each value sits beside its label. */
+.ptable--plain th { border-bottom: var(--stroke-hair) solid var(--line-faint); white-space: nowrap; width: 1%; }
 .ptable--plain tbody tr:last-child th { border-bottom: none; }
 .ptable__empty { text-align: center; color: var(--text-secondary); padding: var(--space-6) !important; }
 .avatar-stack { display: inline-flex; }
@@ -959,7 +960,7 @@ html, body { height: 100%; }
     border-bottom: none;
     text-align: left;
   }
-  .ptable--plain th { padding-bottom: 0; }
+  .ptable--plain th { padding-bottom: 0; width: auto; }
   .ptable--plain td { padding-top: 2px; }
 }
 
