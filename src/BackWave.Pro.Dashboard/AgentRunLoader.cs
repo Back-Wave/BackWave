@@ -148,7 +148,7 @@ internal static class AgentRunLoader
                 }
             }
 
-            var budgetHold = budgets is null ? null : _monitor.BudgetHoldOf(_read);
+            var budgetHold = budgets is null ? null : _read.BudgetHold;
             var meters = (budgets ?? []).Where(b => _reach.Covers(b.Scope)).Select(b => AgentRunText.BudgetMeter(b, RunId, budgetHold)).ToList();
             if (AgentRunText.NodeExecutionsMeter(_run) is { } nodes)
             {

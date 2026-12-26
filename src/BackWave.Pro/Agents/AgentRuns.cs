@@ -668,6 +668,11 @@ internal static class AgentRuns
             _ => (AgentRunStatus.Running, null, null),
         };
         var waitingSince = wait is not null && current.Payload.Parent is { } putInWait && slots.TryGetValue(putInWait, out var from) ? from.Job.TerminalAt : null;
+        // A branch node cannot propose an effect, so a budget never holds a branch: only the main line has a budget hold.
+        var budgetHeldAt = wait?.Reason == AgentWaitReason.BudgetExhausted && current.Continued is null && current.Payload.Parent is { } pausedAt
+            && slots.TryGetValue(pausedAt, out var heldSlot)
+            ? heldSlot
+            : null;
         if (status == AgentRunStatus.Running && branchHold is { } heldBranch)
         {
             (status, wait, waitingSince) = (AgentRunStatus.Waiting, HeldBy(heldBranch), branchHeldSince);
@@ -688,6 +693,7 @@ internal static class AgentRuns
             Tip = current.Job,
             ResumeAt = resumeAt,
             EndsBeforeAPurgedSegment = endsBeforeAPurgedSegment,
+            BudgetHeldAt = budgetHeldAt,
         };
 
         void Record(RunSlot slot, AgentNodeExecution execution)
@@ -803,4 +809,7 @@ internal sealed record RunProjection(
     public required Guid ResumeAt { get; init; }
 
     public bool EndsBeforeAPurgedSegment { get; init; }
+
+    /// <summary>The slot whose governed step a budget holds the run at, while the run waits for a budget; else null.</summary>
+    public RunSlot? BudgetHeldAt { get; init; }
 }
