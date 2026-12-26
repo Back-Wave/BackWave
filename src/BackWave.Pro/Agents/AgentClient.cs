@@ -592,11 +592,11 @@ internal sealed class AgentClient(
     internal static async ValueTask<AgentRun> ProjectAsync(
         IJobStore store, TimeProvider clock, AgentCatalog catalog, Guid runId, RunGraph run, CancellationToken cancellationToken)
     {
-        var (projected, state, _) = await ProjectWithoutStateAsync(store, clock, catalog, runId, run, cancellationToken).ConfigureAwait(false);
+        var (projected, state, _, _) = await ProjectWithoutStateAsync(store, clock, catalog, runId, run, cancellationToken).ConfigureAwait(false);
         return projected with { State = await StateAsync(store, run.Seed, run.Current, state, cancellationToken).ConfigureAwait(false) };
     }
 
-    internal static async ValueTask<(AgentRun Run, StateAddress State, Guid StateSlot)> ProjectWithoutStateAsync(
+    internal static async ValueTask<(AgentRun Run, StateAddress State, Guid StateSlot, BudgetHold? BudgetHold)> ProjectWithoutStateAsync(
         IJobStore store, TimeProvider clock, AgentCatalog catalog, Guid runId, RunGraph run, CancellationToken cancellationToken)
     {
         var seed = run.Seed;
@@ -609,6 +609,9 @@ internal sealed class AgentClient(
         var units = catalog.Governance.Units.Union(agent.RunBudgets.Select(b => b.Unit), StringComparer.Ordinal).ToList();
         var spent = await ((IBudgetStore)store).GetBudgetsAsync([.. units.Select(unit => BudgetRules.RunKey(runId, unit))], cancellationToken)
             .ConfigureAwait(false);
+        var budgetHold = projection.BudgetHeldAt is { } held
+            ? BudgetRules.HoldOf(catalog, seed, held, held.Payload.Parent is { } heldAfter ? run.Slots.GetValueOrDefault(heldAfter) : null)
+            : null;
         return (new AgentRun
         {
             RunId = runId,
@@ -630,7 +633,7 @@ internal sealed class AgentClient(
             Deployment = seed.Deployment,
             ParentRunId = seed.Chain is [.., var parent] ? parent.RunId : null,
             MaxNodeExecutions = agent.Limits.MaxNodeExecutions,
-        }, projection.State, projection.StateSlot);
+        }, projection.State, projection.StateSlot, budgetHold);
     }
 
     internal static async ValueTask<JsonElement> StateAsync(IJobStore store, AgentSeed seed, Guid segment, StateAddress address, CancellationToken cancellationToken)

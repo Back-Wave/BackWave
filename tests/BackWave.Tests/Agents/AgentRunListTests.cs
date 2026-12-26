@@ -187,6 +187,114 @@ public sealed class AgentRunListTests
         Assert.Equal((live.Totals.NodeExecutions, (DateTimeOffset?)null), (row.NodeExecutions, row.EndedAt));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ARunABudgetHolds_ListsTheBudgetThatHoldsIt_AsItsRunPageReadsIt_AndARefreshAfterItEndsClearsIt(bool readBefore)
+    {
+        var host = new AgentTestHost(gates: AllowAll, governance: ApprovedSpending, agentOptions: SmallRefundBudget);
+        var runId = await host.Agents.StartAsync<RefundAgent, RefundState>(new RefundState("order-8", 40m));
+        if (readBefore)
+        {
+            await host.RefreshAsync();
+            Assert.Null((await RowAsync(host, runId)).BudgetHold);
+        }
+        await host.DrainAsync();
+        await host.RefreshAsync();
+
+        var row = await RowAsync(host, runId);
+        var read = Assert.IsType<AgentRunRead.Projected>(await host.Monitor.ReadRunAsync(runId, CancellationToken.None));
+        Assert.Equal(AgentWaitReason.BudgetExhausted, row.Wait!.Reason);
+        Assert.Equal(new BudgetHold("payments.refund", AgentBudgetScope.Run(runId), Cents, 4_000), row.BudgetHold);
+        Assert.Equal(read.BudgetHold, row.BudgetHold);
+        var stored = (await StoredAsync(host, runId)).BudgetHold!;
+        Assert.Equal((runId.ToString("D"), row.Wait.Since), (stored.ScopeValue, (DateTimeOffset?)stored.Since));
+
+        await host.Operator.SetBudgetAsync(new AgentBudgetRequest
+        {
+            Scope = AgentBudgetScope.Run(runId), Unit = Cents, Mode = BudgetMode.Hard, Limit = 5_000, Actor = "alice",
+        });
+        await host.DrainAsync();
+        await host.RefreshAsync();
+
+        Assert.Equal((AgentRunStatus.Completed, (BudgetHold?)null), ((await RowAsync(host, runId)).Status, (await RowAsync(host, runId)).BudgetHold));
+        Assert.Null((await StoredAsync(host, runId)).BudgetHold);
+    }
+
+    [Fact]
+    public async Task AStoredHold_ListsOnlyWhileTheRowWaitsOnABudget_SinceTheTimeTheHoldWasRead()
+    {
+        var host = new AgentTestHost(gates: AllowAll, governance: ApprovedSpending, agentOptions: SmallRefundBudget);
+        var runId = await host.Agents.StartAsync<RefundAgent, RefundState>(new RefundState("order-8", 40m));
+        await host.DrainAsync();
+        await host.RefreshAsync();
+        var stored = await StoredAsync(host, runId);
+        var row = new RunSummaryRow(stored, host.Harness.Now);
+
+        Assert.NotNull(AgentRunSummaries.View(row).BudgetHold);
+        Assert.Null(AgentRunSummaries.View(row with { Summary = stored with { WaitingSince = stored.WaitingSince!.Value.AddTicks(1) } }).BudgetHold);
+        Assert.Null(AgentRunSummaries.View(row with { Summary = stored with { WaitReason = (int)AgentWaitReason.Approval } }).BudgetHold);
+        Assert.Null(AgentRunSummaries.View(row with { Summary = stored with { Status = (int)AgentRunStatus.Completed, WaitReason = null, WaitingSince = null } }).BudgetHold);
+    }
+
+    [Fact]
+    public async Task ARowABudgetHeldBeforeTheHoldColumns_NamesItsBudget_AfterTheFirstPassOfAHost()
+    {
+        var host = new AgentTestHost(gates: AllowAll, governance: ApprovedSpending, agentOptions: SmallRefundBudget);
+        var runId = await host.Agents.StartAsync<RefundAgent, RefundState>(new RefundState("order-8", 40m));
+        await host.DrainAsync();
+        await host.RefreshAsync();
+        var store = host.Harness.Store;
+        await store.MarkRunsDirtyAsync([runId]);
+        await host.Harness.AdvanceAsync(AgentTestHost.RefreshGap);
+        var claimed = Assert.Single(await store.ClaimDirtyRunSummariesAsync(
+            new DirtyRunSummaryQuery { RefreshedBefore = host.Harness.Now, StaleBefore = host.Harness.Now }, host.Harness.Now));
+        Assert.Equal([true], await store.WriteRunSummariesAsync(
+            [new RunSummaryWrite((await StoredAsync(host, runId)) with { BudgetHold = null }, claimed.Version, null, claimed.WalkFrom)], host.Harness.Now));
+        await host.Harness.AdvanceAsync(AgentTestHost.RefreshGap);
+        Assert.Null((await RowAsync(host, runId)).BudgetHold);
+
+        await host.RefresherOver(store).PassAsync(CancellationToken.None);
+
+        Assert.Equal(new BudgetHold("payments.refund", AgentBudgetScope.Run(runId), Cents, 4_000), (await RowAsync(host, runId)).BudgetHold);
+    }
+
+    [Fact]
+    public async Task ARowThatNamesTheBudgetHoldingIt_IsNotReread_OnTheFirstPassOfAHost()
+    {
+        var host = new AgentTestHost(gates: AllowAll, governance: ApprovedSpending, agentOptions: SmallRefundBudget);
+        var runId = await host.Agents.StartAsync<RefundAgent, RefundState>(new RefundState("order-8", 40m));
+        await host.DrainAsync();
+        await host.RefreshAsync();
+        var store = host.Harness.Store;
+        var refreshedAt = (await StoredRowAsync(host, runId)).RefreshedAt;
+        Assert.NotNull((await RowAsync(host, runId)).BudgetHold);
+        await host.Harness.AdvanceAsync(AgentTestHost.RefreshGap);
+
+        await host.RefresherOver(store).PassAsync(CancellationToken.None);
+
+        Assert.Equal(refreshedAt, (await StoredRowAsync(host, runId)).RefreshedAt);
+    }
+
+    [Theory]
+    [InlineData(40, true)]
+    [InlineData(39, false)]
+    public void AHold_FitsTheStore_OnlyWhenEachTextIsWithinTheGovernanceTextBound(int maxText, bool fits)
+    {
+        var hold = new RunSummaryBudgetHold
+        {
+            Effect = "payments.refund", ScopeKey = "tenant", ScopeValue = new string('a', 40), Unit = Cents, Bound = 1, Since = DateTimeOffset.UnixEpoch,
+        };
+
+        Assert.Equal(fits, AgentRunSummaries.Fits(hold, new StoreBounds { MaxGovernanceTextLength = maxText }));
+    }
+
+    private static async Task<RunSummaryValues> StoredAsync(AgentTestHost host, Guid runId)
+        => (await StoredRowAsync(host, runId)).Summary;
+
+    private static async Task<RunSummaryRow> StoredRowAsync(AgentTestHost host, Guid runId)
+        => Assert.Single(await host.Harness.Store.ListRunSummariesAsync(new RunSummaryQuery { Limit = 200 }), r => r.Summary.RunId == runId);
+
     [Fact]
     public async Task AWaitingRun_HasWaitedSinceTheSlotThatPutItInItsWaitCommitted()
     {

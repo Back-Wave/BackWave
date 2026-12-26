@@ -89,8 +89,11 @@ public sealed partial class AgentRunsPageTests
         Assert.Matches("data-label=\"started\"><span data-bw-text>(just now|[0-9]+[smh] ago)</span></td>", Row(all, runs.Paused));
         var held = Row(all, runs.Budget);
         Assert.Contains("<span class=\"ag-why ag-why--red\">Budget exhausted</span>", held);
-        Assert.DoesNotContain("ag-mini-meter", held);
-        Assert.Contains("title=\"A budget holds this run. Open the run page for its budgets.\">-</span>", held);
+        var callout = CalloutTitle().Match(await host.TextAsync($"{Runs}/{runs.Budget:D}")).Groups[1].Value;
+        Assert.Equal("Budget exhausted: the run's usd-cents budget has 10,000 left; page.refund needs up to 48,000", callout);
+        Assert.Contains($"<span class=\"ag-mini-meter\" title=\"{callout}\">", held);
+        Assert.Contains("<span class=\"ag-meter__fill ag-meter__fill--red\" style=\"width:0%\"></span>", held);
+        Assert.Contains("<div class=\"ag-why__sub\" data-bw-text>this run · page.refund needs up to 48,000</div>", held);
 
         Assert.Equal(Ids(runs.Failed), Ids([.. RowIds(await host.TextAsync($"{Runs}?tab=failed"))]));
         Assert.Equal(Ids(runs.Completed), Ids([.. RowIds(await host.TextAsync($"{Runs}?tab=completed"))]));
@@ -636,6 +639,9 @@ public sealed partial class AgentRunsPageTests
 
     [GeneratedRegex("<i class=\"ag-glyph__c ag-glyph__c--([a-z]+)\"></i>")]
     private static partial Regex GlyphCell();
+
+    [GeneratedRegex("<p class=\"ag-callout__title\">([^<]+)</p>")]
+    private static partial Regex CalloutTitle();
 
     [GeneratedRegex("<td data-label=\"verb\">")]
     private static partial Regex ControlRow();

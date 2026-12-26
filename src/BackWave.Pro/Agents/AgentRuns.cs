@@ -668,6 +668,10 @@ internal static class AgentRuns
             _ => (AgentRunStatus.Running, null, null),
         };
         var waitingSince = wait is not null && current.Payload.Parent is { } putInWait && slots.TryGetValue(putInWait, out var from) ? from.Job.TerminalAt : null;
+        var budgetHeldAt = wait?.Reason == AgentWaitReason.BudgetExhausted && current.Continued is null && current.Payload.Parent is { } pausedAt
+            && slots.TryGetValue(pausedAt, out var heldSlot)
+            ? heldSlot
+            : null;
         if (status == AgentRunStatus.Running && branchHold is { } heldBranch)
         {
             (status, wait, waitingSince) = (AgentRunStatus.Waiting, HeldBy(heldBranch), branchHeldSince);
@@ -688,6 +692,7 @@ internal static class AgentRuns
             Tip = current.Job,
             ResumeAt = resumeAt,
             EndsBeforeAPurgedSegment = endsBeforeAPurgedSegment,
+            BudgetHeldAt = budgetHeldAt,
         };
 
         void Record(RunSlot slot, AgentNodeExecution execution)
@@ -803,4 +808,6 @@ internal sealed record RunProjection(
     public required Guid ResumeAt { get; init; }
 
     public bool EndsBeforeAPurgedSegment { get; init; }
+
+    public RunSlot? BudgetHeldAt { get; init; }
 }

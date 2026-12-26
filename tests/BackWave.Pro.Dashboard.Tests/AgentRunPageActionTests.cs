@@ -695,6 +695,43 @@ public sealed class AgentRunPageActionTests
     }
 
     [Fact]
+    public async Task TheRunsListRowOfABudgetHeldRun_DrawsTheMeterAndCalloutOfItsRunPage_OrSaysWhyNot_ForEachView()
+    {
+        foreach (var (view, gates, title, meter) in new (AgentViewAccess, Action<AgentControlGates>?, string?, bool)[]
+        {
+            (AgentViewAccess.Everything, null, null, true),
+            (AgentViewAccess.Only(Acme), null, $"The budget global ({PageRefundAgent.Unit}) holds this run. It also counts runs outside your view, so its amounts are hidden.", false),
+            (AgentViewAccess.Everything, g => g.AuthorizeViewRuns = (request, _) => ValueTask.FromResult(request is not AgentOperatorRequest.ViewBudgets),
+                "AuthorizeViewRuns denies you this run's budgets.", false),
+        })
+        {
+            await using var host = await BudgetHeldAsync(view, gates);
+            var run = await host.StartAsync<PageRefundAgent>(Acme);
+            await HeldByTheBudgetAsync(host, run);
+            var row = await HeldRowAsync(host, run);
+
+            var callout = Regex.Match(await host.TextAsync(Page(run)), "<p class=\"ag-callout__title\">([^<]+)</p>").Groups[1].Value;
+            Assert.Equal(meter, row.Contains("ag-mini-meter", StringComparison.Ordinal));
+            Assert.Contains(meter ? $"title=\"{callout}\"" : $"title=\"{title}\">-</span>", row);
+            Assert.Equal(meter, row.Contains("<div class=\"ag-why__sub\" data-bw-text>global · page.refund needs up to 48,000</div>", StringComparison.Ordinal));
+        }
+    }
+
+    private static async Task<string> HeldRowAsync(PageHost host, Guid run)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        while (true)
+        {
+            var row = Regex.Match(await host.TextAsync("/backwave/agents/runs?tab=attention"), $"<tr data-run=\"{run:D}\">.*?</tr>", RegexOptions.Singleline).Value;
+            if (row.Contains(">Budget exhausted</span>", StringComparison.Ordinal))
+            {
+                return row;
+            }
+            await Task.Delay(100, timeout.Token);
+        }
+    }
+
+    [Fact]
     public async Task AControlDialog_PreviewsTheRequestItApplies_InsideItsForm_WithoutAFieldOfItsOwn()
     {
         await using var host = await PageHost.StartAsync(new PageHostOptions());

@@ -9,6 +9,53 @@ public sealed class SqliteRunSummaryTests
     private static readonly DateTimeOffset T0 = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
 
     [Fact]
+    public async Task AWriteOfTheReleaseBeforeTheBudgetHoldColumns_StillWrites_AndLeavesTheHoldItDoesNotName()
+    {
+        await using var temp = TempSqliteStore.Create();
+        await SqliteMigrator.MigrateAsync($"Data Source={temp.Path}");
+        await using var connection = new SqliteConnection($"Data Source={temp.Path}");
+        await connection.OpenAsync();
+        var run = Guid.NewGuid();
+        await using (var transaction = connection.BeginTransaction())
+        {
+            Assert.Equal(WorkflowEnqueueResult.Ok, await StartAsync(temp.Store, run, transaction));
+            transaction.Commit();
+        }
+        await temp.Store.MarkRunsDirtyAsync([run]);
+        var held = new RunSummaryValues
+        {
+            RunId = run, Segment = run, Agent = "triage", Version = 1, Status = 2, WaitReason = 5, WaitingSince = T0.AddSeconds(5), Attention = true,
+            NodeExecutions = 1, StartedAt = T0,
+            BudgetHold = new RunSummaryBudgetHold
+            {
+                Effect = "payments.refund", ScopeKey = "$run", ScopeValue = run.ToString("D"), Unit = "cents", Bound = 4_000, Since = T0.AddSeconds(5),
+            },
+        };
+        var dirty = Assert.Single(await temp.Store.ClaimDirtyRunSummariesAsync(
+            new() { RefreshedBefore = DateTimeOffset.MaxValue, StaleBefore = DateTimeOffset.MinValue }, T0.AddSeconds(6)));
+        Assert.Equal([true], await temp.Store.WriteRunSummariesAsync([new RunSummaryWrite(held, dirty.Version, null, null)], T0.AddSeconds(6)));
+
+        await using (var update = connection.CreateCommand())
+        {
+            update.CommandText =
+                """
+                UPDATE backwave_agent_runs SET
+                    segment_id = segment_id, agent = 'triage', version = 1, principal = NULL, subject = NULL,
+                    parent_run_id = NULL, status = 2, wait_reason = 1, waiting_since = $waitingSince,
+                    attention = 1, failure_reason = NULL, node_executions = 2,
+                    started_at = started_at, ended_at = NULL, clean_version = dirty_version, refreshed_at = $now,
+                    stale_from = NULL, walk_from = NULL
+                """;
+            update.Parameters.AddWithValue("$waitingSince", T0.AddSeconds(9).UtcTicks);
+            update.Parameters.AddWithValue("$now", T0.AddSeconds(10).UtcTicks);
+            Assert.Equal(1, await update.ExecuteNonQueryAsync());
+        }
+
+        var row = Assert.Single(await temp.Store.ListRunSummariesAsync(new RunSummaryQuery()));
+        Assert.Equal(held with { WaitReason = 1, WaitingSince = T0.AddSeconds(9), NodeExecutions = 2 }, row.Summary);
+    }
+
+    [Fact]
     public async Task ARunStartInTheCallersTransaction_ThatRollsBackOrFaults_LeavesNoRow_AndTheCallersOtherWritesCommit()
     {
         await using var temp = TempSqliteStore.Create();

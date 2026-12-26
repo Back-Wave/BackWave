@@ -7,7 +7,8 @@ public sealed partial class OracleJobStore : IAgentRunSummaryStore
 {
     private const string RunSummaryColumns =
         "s.run_id, s.segment_id, s.agent, s.version, s.principal, s.subject, s.parent_run_id, s.status, s.wait_reason, " +
-        "s.waiting_since, s.attention, s.failure_reason, s.node_executions, s.started_at, s.ended_at, s.refreshed_at";
+        "s.waiting_since, s.attention, s.failure_reason, s.node_executions, s.started_at, s.ended_at, s.refreshed_at, " +
+        "s.budget_hold_effect, s.budget_hold_scope_key, s.budget_hold_scope_value, s.budget_hold_unit, s.budget_hold_bound, s.budget_hold_since";
 
     // The keys of the two expression indexes, NULL on every row outside the group, so each index holds only its group.
     private const string DirtyRefreshedAt = "CASE WHEN s.dirty_version > s.clean_version THEN s.refreshed_at END";
@@ -46,7 +47,9 @@ public sealed partial class OracleJobStore : IAgentRunSummaryStore
                 parent_run_id = :parent, status = :status, wait_reason = :waitReason, waiting_since = :waitingSince,
                 attention = :attention, failure_reason = :failureReason, node_executions = :nodeExecutions,
                 started_at = :startedAt, ended_at = :endedAt, clean_version = :readVersion, refreshed_at = :now,
-                stale_from = :staleFrom, walk_from = :walkFrom
+                stale_from = :staleFrom, walk_from = :walkFrom, budget_hold_effect = :holdEffect, budget_hold_scope_key = :holdScopeKey,
+                budget_hold_scope_value = :holdScopeValue, budget_hold_unit = :holdUnit, budget_hold_bound = :holdBound,
+                budget_hold_since = :holdSince
             WHERE run_id = :runId AND (dirty_version = :readVersion OR clean_version < :readVersion) AND :readVersion <= dirty_version
             """,
             connection);
@@ -55,6 +58,14 @@ public sealed partial class OracleJobStore : IAgentRunSummaryStore
         command.Parameters.Add(Long("now", now.UtcTicks));
         command.Parameters.Add(LongN("staleFrom", RunSummaryArguments.StaleFrom(write.DueAt, now)?.UtcTicks));
         command.Parameters.Add(RawN("walkFrom", write.WalkFrom));
+        // A hold's texts are never empty, so they are stored as they are.
+        var hold = write.Summary.BudgetHold;
+        command.Parameters.Add(StrN("holdEffect", hold?.Effect));
+        command.Parameters.Add(StrN("holdScopeKey", hold?.ScopeKey));
+        command.Parameters.Add(StrN("holdScopeValue", hold?.ScopeValue));
+        command.Parameters.Add(StrN("holdUnit", hold?.Unit));
+        command.Parameters.Add(LongN("holdBound", hold?.Bound));
+        command.Parameters.Add(LongN("holdSince", hold?.Since.UtcTicks));
         return await command.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false) == 1;
     }
 
@@ -507,6 +518,17 @@ public sealed partial class OracleJobStore : IAgentRunSummaryStore
             NodeExecutions = reader.GetInt32(12),
             StartedAt = Instant(reader.GetInt64(13)),
             EndedAt = reader.IsDBNull(14) ? null : Instant(reader.GetInt64(14)),
+            BudgetHold = reader.IsDBNull(16)
+                ? null
+                : new()
+                {
+                    Effect = reader.GetString(16),
+                    ScopeKey = reader.GetString(17),
+                    ScopeValue = reader.GetString(18),
+                    Unit = reader.GetString(19),
+                    Bound = reader.IsDBNull(20) ? null : reader.GetInt64(20),
+                    Since = Instant(reader.GetInt64(21)),
+                },
         },
         Instant(reader.GetInt64(15)));
 }

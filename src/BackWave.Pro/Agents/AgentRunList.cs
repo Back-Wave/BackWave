@@ -180,4 +180,6 @@ public sealed record AgentRunSummary
     /// can be older than this time.
     /// </summary>
     public required DateTimeOffset RefreshedAt { get; init; }
+
+    internal BudgetHold? BudgetHold { get; init; }
 }

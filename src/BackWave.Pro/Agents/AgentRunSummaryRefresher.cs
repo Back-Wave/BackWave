@@ -302,6 +302,9 @@ internal sealed class AgentRunSummaryRefresher(IJobStore store, AgentCatalog cat
             walk.Outcome = WalkOutcome.NeedsFullRead;
             return;
         }
+        var hold = projection.BudgetHeldAt is { } held
+            ? BudgetRules.HoldOf(catalog, seed, held, held.Continued is null && held.Payload.Parent is { } parentId && view.TryGetValue(parentId, out var parent) ? parent : null)
+            : null;
         if (view.Missed.Count > 0)
         {
             return;
@@ -311,8 +314,15 @@ internal sealed class AgentRunSummaryRefresher(IJobStore store, AgentCatalog cat
             walk.Outcome = WalkOutcome.NeedsFullRead;
             return;
         }
+        var summary = AgentRunSummaries.Of(seed, projection.Tip.WorkflowId!.Value, projection, hold);
+        // A scope attribute value may be longer than a store's governance text bound: the row then names no budget
+        // rather than failing its refresh.
+        if (summary.BudgetHold is { } named && !AgentRunSummaries.Fits(named, store.Bounds))
+        {
+            summary = summary with { BudgetHold = null };
+        }
         var write = new RunSummaryWrite(
-            AgentRunSummaries.Of(seed, projection.Tip.WorkflowId!.Value, projection), walk.Row.Version,
+            summary, walk.Row.Version,
             AgentRunSummaries.DueAt(view.Touched, projection), projection.ResumeAt);
         write.Summary.Validate(store.Bounds);
         walk.Read(projection, write);
@@ -399,6 +409,11 @@ internal sealed class AgentRunSummaryRefresher(IJobStore store, AgentCatalog cat
             await MarkListedAsync(new RunSummaryFilter { Status = (int)AgentRunStatus.Waiting, WaitReason = (int)held }, _ => true, mark, cancellationToken)
                 .ConfigureAwait(false);
         }
+        await MarkListedAsync(
+                new RunSummaryFilter { Status = (int)AgentRunStatus.Waiting, WaitReason = (int)AgentWaitReason.BudgetExhausted },
+                row => row.BudgetHold is not { } hold || hold.Since != row.WaitingSince,
+                mark, cancellationToken)
+            .ConfigureAwait(false);
     }
 
     private async ValueTask MarkHeldScopeAsync(ControlRow control, Mark mark, CancellationToken cancellationToken)

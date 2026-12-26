@@ -71,6 +71,8 @@ public sealed record AgentBudgetScope
     /// <summary>The value, or null for one budget per value of <see cref="Key"/>.</summary>
     public string? Value { get; }
 
+    internal static AgentBudgetScope Stored(string key, string value) => new(key, value);
+
     /// <summary>The run <paramref name="runId"/> alone: its own budget. Only <see cref="AgentOperator.SetBudgetAsync"/> takes it.</summary>
     /// <param name="runId">The run.</param>
     /// <returns>The scope.</returns>
@@ -166,6 +168,9 @@ internal sealed record RunBudget(string Unit, BudgetMode Mode, long Limit);
 internal sealed record ScopedBudget(AgentBudgetScope Scope, string Unit, BudgetMode Mode, long Limit);
 
 internal sealed record BudgetLine(AgentBudgetScope Scope, NewBudget Terms);
+
+/// <summary>The governed step a budget holds a run at: effect <paramref name="Effect"/> asks the budget of <paramref name="Scope"/> in <paramref name="Unit"/> to reserve <paramref name="Bound"/>, null when its parameters no longer parse.</summary>
+internal sealed record BudgetHold(string Effect, AgentBudgetScope Scope, string Unit, long? Bound);
 
 /// <summary>What one dispatch of an effect may spend, and what it did, in one unit.</summary>
 internal sealed record EffectSpend(string Unit, Func<object, long?> Bound, Func<object, long?> Actual)
@@ -294,6 +299,21 @@ internal static class BudgetRules
                 .OrderBy(line => line.Scope.Key switch { ReservedKeys.Definition => 0, ReservedKeys.All => 2, _ => 1 })
                 .ThenBy(line => line.Scope.Key, StringComparer.Ordinal),
         ];
+    }
+
+    public static BudgetHold? HoldOf(AgentCatalog catalog, AgentSeed seed, RunSlot held, RunSlot? parent)
+    {
+        var agent = catalog.Find(seed.Definition);
+        if (held.Output is not SlotOutput.Paused { Reason: HoldReason.BudgetExhausted } paused
+            || AgentSlots.WorkOf(held, parent, null, seed, agent.Definition.StartNode) is not SlotWork.Govern govern
+            || catalog.Governance.Find(govern.Effect) is not { Spend: { } spend } registration)
+        {
+            return null;
+        }
+        var line = Draws(seed, held.Job.WorkflowId!.Value, spend.Unit, agent.RunBudgets, catalog.Governance.Budgets, [.. seed.Chain.Select(above => above.RunId)])
+            .FirstOrDefault(line => HoldId(line.Terms.BudgetKey) == paused.ControlId);
+        var bound = registration.Parse(govern.Parameters, agent) is EffectParse.Parsed parsed ? spend.BoundOf(parsed.Effect).Bound : null;
+        return line is null ? null : new BudgetHold(govern.Effect, line.Scope, spend.Unit, bound);
     }
 
     /// <summary>

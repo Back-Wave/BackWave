@@ -306,33 +306,6 @@ public sealed class AgentMonitor
         return await BudgetsAsync(current.Seed, current.Segment, cancellationToken).ConfigureAwait(false);
     }
 
-    /// <summary>
-    /// The governed step a budget holds <paramref name="read"/>'s run at: its effect, the budget that holds it, and the
-    /// bound the effect asks that budget to reserve. Null when no budget holds the run. Ask
-    /// <see cref="ReadRunBudgetsAsync"/> first: this read names a budget and an amount, under the same gate.
-    /// </summary>
-    internal BudgetHold? BudgetHoldOf(AgentRunRead.Projected read)
-    {
-        if (read.Run.Wait?.Reason != AgentWaitReason.BudgetExhausted)
-        {
-            return null;
-        }
-        var (kept, held) = read.Graph.Kept.SelectMany(segment => segment.Slots.Select(slot => (segment, slot)))
-            .LastOrDefault(pair => pair.slot.Output is SlotOutput.Paused { Reason: HoldReason.BudgetExhausted });
-        var parent = held?.Payload.Parent is { } parentId ? read.Graph.Slots.GetValueOrDefault(parentId) : null;
-        if (held is not { Output: SlotOutput.Paused paused }
-            || AgentSlots.WorkOf(held, parent, null, kept.Seed, StartNodeOf(kept.Seed)) is not SlotWork.Govern govern
-            || _catalog.Governance.Find(govern.Effect) is not { Spend: { } spend } registration)
-        {
-            return null;
-        }
-        var agent = _catalog.Find(kept.Seed.Definition);
-        var line = BudgetRules.Draws(kept.Seed, kept.Segment, spend.Unit, agent.RunBudgets, _catalog.Governance.Budgets, [.. kept.Seed.Chain.Select(above => above.RunId)])
-            .FirstOrDefault(line => BudgetRules.HoldId(line.Terms.BudgetKey) == paused.ControlId);
-        var bound = registration.Parse(govern.Parameters, agent) is EffectParse.Parsed parsed ? spend.BoundOf(parsed.Effect).Bound : null;
-        return line is null ? null : new BudgetHold(govern.Effect, line.Scope, spend.Unit, bound);
-    }
-
     private async ValueTask<IReadOnlyList<AgentBudgetView>> BudgetsAsync(AgentSeed seed, Guid segment, CancellationToken cancellationToken)
     {
         var agent = _catalog.Find(seed.Definition);
@@ -442,9 +415,9 @@ public sealed class AgentMonitor
         {
             return new AgentRunRead.Unregistered(runId, graph.Seed.Definition, ScopeAttributes.FromSeed(graph.Seed.Attributes));
         }
-        var (run, state, stateSlot) = await AgentClient.ProjectWithoutStateAsync(_store, _clock, _catalog, runId, graph, cancellationToken)
+        var (run, state, stateSlot, budgetHold) = await AgentClient.ProjectWithoutStateAsync(_store, _clock, _catalog, runId, graph, cancellationToken)
             .ConfigureAwait(false);
-        return new AgentRunRead.Projected(run, [.. graph.Kept.SelectMany(SlotsOf)], graph, state, stateSlot);
+        return new AgentRunRead.Projected(run, [.. graph.Kept.SelectMany(SlotsOf)], graph, state, stateSlot, budgetHold);
     }
 
     internal async ValueTask<JsonElement> ReadRunStateAsync(AgentRunRead.Projected read, CancellationToken cancellationToken)
@@ -580,12 +553,10 @@ public sealed class AgentMonitor
             await AgentSlotRunner.ReadOutputAsync(_store, job, cancellationToken).ConfigureAwait(false));
 }
 
-/// <summary>The governed step a budget holds a run at: effect <paramref name="Effect"/> asks the budget of <paramref name="Scope"/> in <paramref name="Unit"/> to reserve <paramref name="Bound"/>, null when its parameters no longer parse.</summary>
-internal sealed record BudgetHold(string Effect, AgentBudgetScope Scope, string Unit, long? Bound);
-
 internal abstract record AgentRunRead(Guid RunId, string Agent, ScopeAttributes Attributes)
 {
-    internal sealed record Projected(AgentRun Run, IReadOnlyList<AgentSlotView> Slots, RunGraph Graph, StateAddress State, Guid StateSlot)
+    internal sealed record Projected(
+        AgentRun Run, IReadOnlyList<AgentSlotView> Slots, RunGraph Graph, StateAddress State, Guid StateSlot, BudgetHold? BudgetHold)
         : AgentRunRead(Run.RunId, Run.Agent, Run.Attributes);
 
     internal sealed record Unregistered(Guid RunId, string Agent, ScopeAttributes Attributes) : AgentRunRead(RunId, Agent, Attributes);

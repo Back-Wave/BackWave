@@ -160,6 +160,12 @@ public sealed class RunSummaryConformanceGateTests
         ParentGroupCountMatchesTheFirstSegment,
         ParentCountLimitsBeforeTheAttributeFilter,
         ParentGroupCountLimitsBeforeTheAttributeFilter,
+        StartAcceptsABudgetHold,
+        DropsAHoldValue,
+        KeepsAnOldHoldValue,
+        KeepsTheHoldOfAWriteWithoutOne,
+        FiltersOutHeldRows,
+        CountsHeldRowsApart,
     }
 
     private static readonly Dictionary<string, Func<ConformanceSuite, Task>> Clauses = new()
@@ -203,6 +209,7 @@ public sealed class RunSummaryConformanceGateTests
         ["write cap"] = s => s.Clause_5_22_RunSummary_AWrite_TakesUpToTheCap_AndRejectsMore(),
         ["members by id"] = s => s.Clause_5_22_RunSummary_AReadOfMembersByJobId_ReturnsEachWorkflowMemberItNamesOnce(),
         ["members by id cap"] = s => s.Clause_5_22_RunSummary_AReadOfMembersByJobId_TakesUpToTheCap_AndRejectsMoreOrNull(),
+        ["budget hold"] = s => s.Clause_5_22_RunSummary_AWriteStoresItsBudgetHoldAsGiven_AndAWriteWithoutOneClearsIt(),
     };
 
     public static TheoryData<Fault, string> PlantedFaults => new()
@@ -364,7 +371,23 @@ public sealed class RunSummaryConformanceGateTests
         { Fault.ParentGroupCountMatchesTheFirstSegment, "parent and attribute" },
         { Fault.ParentCountLimitsBeforeTheAttributeFilter, "parent and attribute" },
         { Fault.ParentGroupCountLimitsBeforeTheAttributeFilter, "parent and attribute" },
+        { Fault.StartAcceptsABudgetHold, "wrong summary" },
+        { Fault.KeepsTheHoldOfAWriteWithoutOne, "budget hold" },
+        { Fault.FiltersOutHeldRows, "budget hold" },
+        { Fault.CountsHeldRowsApart, "budget hold" },
     };
+
+    public static TheoryData<string> EveryValueOfAHold => [.. typeof(RunSummaryBudgetHold).GetProperties().Select(value => value.Name)];
+
+    [Theory]
+    [MemberData(nameof(EveryValueOfAHold))]
+    public async Task AWriteThatDropsOneValueOfAHold_TurnsTheBudgetHoldClauseRed(string value)
+        => await Assert.ThrowsAnyAsync<XunitException>(() => Clauses["budget hold"](new PlantedSuite(Fault.DropsAHoldValue, faultedValue: value)));
+
+    [Theory]
+    [MemberData(nameof(EveryValueOfAHold))]
+    public async Task AWriteThatKeepsOneValueOfTheOldHold_TurnsTheBudgetHoldClauseRed(string value)
+        => await Assert.ThrowsAnyAsync<XunitException>(() => Clauses["budget hold"](new PlantedSuite(Fault.KeepsAnOldHoldValue, faultedValue: value)));
 
     public static TheoryData<string> EveryClause => [.. Clauses.Keys];
 
@@ -389,10 +412,12 @@ public sealed class RunSummaryConformanceGateTests
         await Assert.ThrowsAnyAsync<XunitException>(() => Clauses["write"](suite));
     }
 
-    // A start that drops its segment or agent throws, and the start values clause starts no run with an end time.
     public static TheoryData<string> EveryValueAStartDrops
         => [.. typeof(RunSummaryValues).GetProperties().Select(value => value.Name)
-            .Except([nameof(RunSummaryValues.RunId), nameof(RunSummaryValues.Segment), nameof(RunSummaryValues.Agent), nameof(RunSummaryValues.EndedAt)])];
+            .Except([
+                nameof(RunSummaryValues.RunId), nameof(RunSummaryValues.Segment), nameof(RunSummaryValues.Agent), nameof(RunSummaryValues.EndedAt),
+                nameof(RunSummaryValues.BudgetHold),
+            ])];
 
     [Theory]
     [MemberData(nameof(EveryValueAStartDrops))]
@@ -593,6 +618,8 @@ public sealed class RunSummaryConformanceGateTests
                     return restarted;
                 case Fault.ReplacesAnUnpairedSurrogate when summary is not null:
                     return await Start(WithEachText(summary, ThroughUtf8), transaction);
+                case Fault.StartAcceptsABudgetHold when summary is { BudgetHold: not null }:
+                    return await Start(summary with { BudgetHold = null }, transaction);
                 case Fault.StartWritesTheRowClean when summary is not null:
                     var clean = await Start(summary, transaction);
                     if (clean == WorkflowEnqueueResult.Ok)
@@ -707,6 +734,13 @@ public sealed class RunSummaryConformanceGateTests
             {
                 summary = WithTheValueOf(summary, before.Summary, faultedValue!);
             }
+            summary = (fault, summary.BudgetHold, before?.Summary.BudgetHold) switch
+            {
+                (Fault.DropsAHoldValue, { } hold, _) => summary with { BudgetHold = Dropped(hold, faultedValue!) },
+                (Fault.KeepsAnOldHoldValue, { } hold, { } older) => summary with { BudgetHold = WithTheHoldValueOf(hold, older, faultedValue!) },
+                (Fault.KeepsTheHoldOfAWriteWithoutOne, null, { } older) => summary with { BudgetHold = older },
+                _ => summary,
+            };
             summary = fault switch
             {
                 Fault.WriteCutsTheLongestText => WithEachText(summary, text => text?.Length == memory.Bounds.MaxGovernanceTextLength ? text[..^1] : text),
@@ -929,8 +963,25 @@ public sealed class RunSummaryConformanceGateTests
             nameof(RunSummaryValues.NodeExecutions) => summary with { NodeExecutions = source.NodeExecutions },
             nameof(RunSummaryValues.StartedAt) => summary with { StartedAt = source.StartedAt },
             nameof(RunSummaryValues.EndedAt) => summary with { EndedAt = source.EndedAt },
+            nameof(RunSummaryValues.BudgetHold) => summary with { BudgetHold = source.BudgetHold },
             _ => throw new ArgumentOutOfRangeException(nameof(value), value, "Add a case that takes this summary value from the source."),
         };
+
+        private static RunSummaryBudgetHold WithTheHoldValueOf(RunSummaryBudgetHold hold, RunSummaryBudgetHold source, string value) => value switch
+        {
+            nameof(RunSummaryBudgetHold.Effect) => hold with { Effect = source.Effect },
+            nameof(RunSummaryBudgetHold.ScopeKey) => hold with { ScopeKey = source.ScopeKey },
+            nameof(RunSummaryBudgetHold.ScopeValue) => hold with { ScopeValue = source.ScopeValue },
+            nameof(RunSummaryBudgetHold.Unit) => hold with { Unit = source.Unit },
+            nameof(RunSummaryBudgetHold.Bound) => hold with { Bound = source.Bound },
+            nameof(RunSummaryBudgetHold.Since) => hold with { Since = source.Since },
+            _ => throw new ArgumentOutOfRangeException(nameof(value), value, "Add a case that takes this hold value from the source."),
+        };
+
+        private static RunSummaryBudgetHold? Dropped(RunSummaryBudgetHold hold, string value)
+            => value == nameof(RunSummaryBudgetHold.Effect)
+                ? null
+                : WithTheHoldValueOf(hold, new() { Effect = "-", ScopeKey = "-", ScopeValue = "-", Unit = "-", Bound = null, Since = DateTimeOffset.MinValue }, value);
 
         private static RunSummaryValues WithEachText(RunSummaryValues summary, Func<string?, string?> change) => summary with
         {
@@ -1222,6 +1273,8 @@ public sealed class RunSummaryConformanceGateTests
                     return await ListInProcessAsync(
                         query, filter with { Attributes = [] },
                         async row => filter.Attributes.All((await memory.GetRunAttributesAsync(row.RunId, cancellationToken)).Contains), cancellationToken);
+                case Fault.FiltersOutHeldRows when filter.Status is not null:
+                    return await ListInProcessAsync(query, filter, row => new(row.BudgetHold is not { Bound: not null }), cancellationToken);
             }
             if (sqlServerOrder || (Shadow.Count > 0 && IsEveryRow(filter)))
             {
@@ -1309,6 +1362,8 @@ public sealed class RunSummaryConformanceGateTests
                 Fault.GroupCountMergesAttention => Merge(groups, group => group with { Attention = false }),
                 Fault.GroupCountMergesTheStatuses => Merge(groups, group => group with { Status = 0 }),
                 Fault.GroupCountReturnsAZeroGroupWhenNothingMatches when groups.Count == 0 => [new RunSummaryGroupCount(0, null, false, 0)],
+                Fault.CountsHeldRowsApart => [.. GroupsOf((await CandidatesAsync(filter, cancellationToken)).Select(row => row.Summary)
+                    .Select(row => row.BudgetHold is null ? row : row with { WaitReason = row.WaitReason + 100 }))],
                 _ => groups,
             };
 
