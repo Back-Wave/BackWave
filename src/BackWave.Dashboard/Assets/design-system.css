@@ -527,6 +527,31 @@ textarea.bw-input { height: auto; padding: var(--space-2) var(--space-3); resize
   .bw-card__aside { white-space: normal; }
 }
 
+/* ---------- Scroll cue ---------- */
+@property --bw-cue-start { syntax: "<length>"; inherits: false; initial-value: 0px; }
+@property --bw-cue-end { syntax: "<length>"; inherits: false; initial-value: 0px; }
+@keyframes bw-scroll-cue {
+  0% { --bw-cue-start: 0px; --bw-cue-end: 40px; }
+  10%, 90% { --bw-cue-start: 40px; --bw-cue-end: 40px; }
+  100% { --bw-cue-start: 40px; --bw-cue-end: 0px; }
+}
+/* Touch screens only: their scrollbars overlay the content and hide when idle. A mask also covers
+   a scroller's scrollbars, so on a desktop it would fade them. The two solid layers keep the
+   border and padding opaque. */
+@supports (animation-timeline: scroll()) {
+  @media (hover: none) and (pointer: coarse) {
+    .bw-scroll-cue {
+      animation: bw-scroll-cue linear both;
+      animation-duration: auto;
+      animation-timeline: scroll(self inline);
+      mask-image: linear-gradient(to right, transparent, #000 var(--bw-cue-start), #000 calc(100% - var(--bw-cue-end)), transparent), linear-gradient(#000 0 0), linear-gradient(#000 0 0);
+      mask-origin: content-box, content-box, border-box;
+      mask-clip: content-box, content-box, border-box;
+      mask-composite: add, exclude;
+    }
+  }
+}
+
 /* ---------- Badge ---------- */
 .bw-badge {
   display: inline-flex;
@@ -640,7 +665,7 @@ textarea.bw-input { height: auto; padding: var(--space-2) var(--space-3); resize
 .bw-stat__delta--down { color: var(--pen-red-ink); }
 
 /* ---------- Tabs ---------- */
-.bw-tabs { display: flex; gap: var(--space-5); border-bottom: var(--stroke-hair) solid var(--line-soft); }
+.bw-tabs { display: flex; flex-wrap: wrap; gap: 0 var(--space-5); border-bottom: var(--stroke-hair) solid var(--line-soft); }
 .bw-tab {
   appearance: none;
   background: none;
@@ -780,7 +805,8 @@ html, body { height: 100%; }
 
 /* ---- Screen scaffolding ---- */
 .screen { display: flex; flex-direction: column; gap: var(--space-5); }
-.screen__head { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-4); }
+.screen__head { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: var(--space-4); }
+.screen__head > :first-child { flex: 1 1 12rem; }
 .stats-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: var(--space-4); }
 .stat-card { padding: var(--space-4); }
 /* minmax(0, 1fr): a card never grows past its column; a wider table scrolls inside it. */

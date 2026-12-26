@@ -56,7 +56,7 @@
                                     <span>@AgentRunMarkup.Branch</span><b>fan-out ×@fan.Lanes.Count</b>
                                     <span class="ag-muted" data-bw-text>parallel · @AgentSlotText.Wall(fan, Page.Now) wall · join at @fan.Join</span>
                                 </div>
-                                <div class="ag-fan__lanes" style="grid-template-columns:repeat(@Math.Max(1, fan.Lanes.Count),minmax(0,1fr))">
+                                <div class="ag-fan__lanes" style="--lanes:@Math.Max(1, fan.Lanes.Count)">
                                     @for (var l = 0; l < fan.Lanes.Count; l++)
                                     {
                                         var lane = fan.Lanes[l];
