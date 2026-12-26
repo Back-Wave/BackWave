@@ -372,7 +372,7 @@ public class DashboardTests
             var results = await LiveScriptHarness.RunAsync(await http.GetStringAsync("/backwave/failures"));
 
             Assert.Equal(
-                ["plain", "focusedLink", "field", "fieldCue", "popover", "popoverCue", "selection", "selectionCue", "kept", "prependedRow", "pauseBecameResume", "ambiguous"],
+                ["plain", "focusedLink", "field", "fieldCue", "popover", "popoverCue", "selection", "selectionCue", "kept", "prependedRow", "pauseBecameResume", "ambiguous", "swapEventBeforeRestore"],
                 results.Where(r => r.Value.GetBoolean()).Select(r => r.Key));
         }
     }
@@ -410,6 +410,7 @@ public class DashboardTests
                 Assert.Contains("class=\"shell\"", html);                     // shared shell
                 Assert.Contains($"data-screen-label=\"{screen}\"", html);     // the screen component
                 Assert.Contains("--wave-500", html);                          // inlined design tokens
+                Assert.Contains("setAttribute('data-bw-cards'", html);
                 if (live)
                 {
                     Assert.Contains("new EventSource", html);                 // live views ship the SSE client
