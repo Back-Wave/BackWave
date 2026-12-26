@@ -539,23 +539,27 @@ textarea.bw-input { height: auto; padding: var(--space-2) var(--space-3); resize
 /* ---------- Scroll cue ---------- */
 @property --bw-cue-start { syntax: "<length>"; inherits: false; initial-value: 0px; }
 @property --bw-cue-end { syntax: "<length>"; inherits: false; initial-value: 0px; }
-@keyframes bw-scroll-cue {
-  0% { --bw-cue-start: 0px; --bw-cue-end: 40px; }
-  10%, 90% { --bw-cue-start: 40px; --bw-cue-end: 40px; }
-  100% { --bw-cue-start: 40px; --bw-cue-end: 0px; }
-}
+@keyframes bw-scroll-cue-start { from { --bw-cue-start: 0px; } to { --bw-cue-start: var(--bw-cue-fade); } }
+@keyframes bw-scroll-cue-end { from { --bw-cue-end: var(--bw-cue-fade); } to { --bw-cue-end: 0px; } }
 /* An overlay scrollbar fades with the content near that edge. The two solid layers keep the border,
    the padding and a classic scrollbar, which sits outside the content box, opaque. */
 @supports (animation-timeline: scroll()) {
   .bw-scroll-cue, .ptable-scroll {
-    animation: bw-scroll-cue linear both;
+    --bw-cue-fade: 40px;
+    --bw-cue-overflow-ignored: 4px;
+    animation: bw-scroll-cue-start linear both, bw-scroll-cue-end linear both;
     animation-duration: auto;
     animation-timeline: scroll(self inline);
+    animation-range:
+      var(--bw-cue-overflow-ignored) calc(var(--bw-cue-overflow-ignored) + var(--bw-cue-fade)),
+      calc(100% - var(--bw-cue-overflow-ignored) - var(--bw-cue-fade)) calc(100% - var(--bw-cue-overflow-ignored));
     mask-image: linear-gradient(to right, transparent, #000 var(--bw-cue-start), #000 calc(100% - var(--bw-cue-end)), transparent), linear-gradient(#000 0 0), linear-gradient(#000 0 0);
     mask-origin: content-box, content-box, border-box;
     mask-clip: content-box, content-box, border-box;
     mask-composite: add, exclude;
   }
+  /* A mask clips everything painted outside the border box, focus rings included. */
+  :is(.bw-scroll-cue, .ptable-scroll):is(:focus-visible, :has(:focus-visible)) { mask-image: none; }
 }
 
 /* ---------- Badge ---------- */
@@ -851,6 +855,7 @@ html, body { height: 100%; }
    past its card. The min-width keeps a squeezed table from folding the id into a column of a few characters. */
 .ptable td.wrap-anywhere { overflow-wrap: anywhere; min-width: 32ch; }
 .ptable td.wrap-anywhere--narrow { min-width: 20ch; }
+.ptable td.wrap-anywhere--no-min { min-width: 0; }
 .ptable__cron-raw { color: var(--text-secondary); font: var(--type-annotation); margin-top: 2px; }
 .ptable td .ptable__cron-raw { white-space: nowrap; }
 .ptable th {
