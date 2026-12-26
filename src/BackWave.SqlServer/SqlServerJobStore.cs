@@ -65,10 +65,10 @@ namespace BackWave.SqlServer;
 /// <see cref="ClaimDirtyRunSummariesAsync"/>, <see cref="WritePumpStatusesAsync"/>, and
 /// <see cref="PurgeTerminalAsync"/>, fails with <see cref="SqlException"/> 650. The first store call that reaches the
 /// database also checks the schema version and, with <see cref="SqlServerStoreOptions.AutoMigrate"/> on, migrates the
-/// schema first. None of these statements sets an isolation level. With no ambient System.Transactions transaction,
-/// the version check and each migration statement outside the coordinated migration's transaction, which is every
-/// statement when <see cref="SqlServerStoreOptions.CoordinateMigration"/> is off, run at the level that the connection
-/// kept.
+/// schema first. The version check and the migration statements set no isolation level. With no ambient
+/// System.Transactions transaction, the version check and each migration statement outside the coordinated
+/// migration's transaction, which is every statement when <see cref="SqlServerStoreOptions.CoordinateMigration"/> is
+/// off, run at the level that the connection kept.
 /// </para>
 /// <para>
 /// This store sends no wake-up hint. A signal post that wakes a waiting agent slot makes the slot's successor due
