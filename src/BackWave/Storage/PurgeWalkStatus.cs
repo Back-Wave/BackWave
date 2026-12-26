@@ -45,7 +45,9 @@ public sealed record PurgeWalkStatus
     /// reader's cutoff (<paramref name="now"/> minus <paramref name="retention"/>) minus
     /// <see cref="WrappedCutoff"/>, and never less than zero. With one retention for the whole cluster this is
     /// the time since the last wrap. Several retentions share one walk, and the shortest leads it, so measure
-    /// with the shortest retention you run for the class.
+    /// with the shortest retention you run for the class. The node whose purge call recorded
+    /// <see cref="WrappedCutoff"/> took it from its own clock, so when that clock runs ahead of the reader's, the
+    /// result reads lower than the true time since the wrap by the same amount, down to zero.
     /// </summary>
     /// <param name="now">The reader's current instant.</param>
     /// <param name="retention">How long the reader keeps jobs of this class, such as <c>RetentionPolicy.KeepSucceeded</c>.</param>
