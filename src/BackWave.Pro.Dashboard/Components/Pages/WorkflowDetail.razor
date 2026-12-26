@@ -87,7 +87,7 @@
                 var layout = WorkflowGraphLayout.Compute(Workflow);
                 var wfBase = $"{BasePath}/workflows/{Workflow.WorkflowId}";
                 <div class="bw-graph" data-graph>
-                    <div class="bw-graph__pane" data-graph-pane>
+                    <div class="bw-graph__pane bw-scroll-cue" data-graph-pane>
                         <div class="bw-graph__canvas" data-graph-canvas
                              data-w="@Px(layout.Width)" data-h="@Px(layout.Height)"
                              style="width:@(Px(layout.Width))px;height:@(Px(layout.Height))px;">

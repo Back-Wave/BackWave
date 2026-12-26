@@ -152,7 +152,7 @@ public sealed partial class PenTintContrastTests
     public void RunPageText_ReadsAtLeast4_5To1_OnTheSurfaceItSitsOn_InBothThemes(string selector, string surface)
     {
         var css = Comment().Replace(DesignSystem.Css, "");
-        var rule = Assert.Single(Rule().Matches(css), m => m.Groups[1].Value.Trim() == selector).Groups[2].Value;
+        var rule = Assert.Single(Rule().Matches(css), m => m.Groups[1].Value.Trim() == selector && SetsInk(m.Groups[2].Value)).Groups[2].Value;
         var ink = Ink().Match(rule) is { Success: true } paint ? paint.Groups[1].Value : TextColor().Match(rule).Groups[1].Value;
         var (light, dark) = Themes(css);
 
@@ -162,6 +162,8 @@ public sealed partial class PenTintContrastTests
             .Select(r => $"{r.Theme} {r.Ratio.ToString("0.00", CultureInfo.InvariantCulture)}:1");
         Assert.Empty(ratios);
     }
+
+    private static bool SetsInk(string body) => Ink().IsMatch(body) || TextColor().IsMatch(body);
 
     private static string SourceDirectory()
     {

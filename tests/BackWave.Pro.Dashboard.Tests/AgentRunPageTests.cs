@@ -103,7 +103,7 @@ public sealed partial class AgentRunPageTests
         await host.DoneAsync(run);
 
         var html = await host.TextAsync(Page(run));
-        var frame = OuterDiv(html, "<div class=\"ag-g-wrap\">");
+        var frame = OuterDiv(html, "<div class=\"ag-g-wrap bw-scroll-cue\">");
         Assert.Contains("ag-g-node", frame);
         Assert.DoesNotContain("not visited:", frame);
         var list = html.IndexOf("<p class=\"ag-g-hidden annotation\">not visited: <span>Escalate</span></p>", StringComparison.Ordinal);
