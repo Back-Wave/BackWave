@@ -314,8 +314,15 @@ internal sealed class AgentRunSummaryRefresher(IJobStore store, AgentCatalog cat
             walk.Outcome = WalkOutcome.NeedsFullRead;
             return;
         }
+        var summary = AgentRunSummaries.Of(seed, projection.Tip.WorkflowId!.Value, projection, hold);
+        // A scope attribute value may be longer than a store's governance text bound: the row then names no budget
+        // rather than failing its refresh.
+        if (summary.BudgetHold is { } named && !AgentRunSummaries.Fits(named, store.Bounds))
+        {
+            summary = summary with { BudgetHold = null };
+        }
         var write = new RunSummaryWrite(
-            AgentRunSummaries.Of(seed, projection.Tip.WorkflowId!.Value, projection, hold), walk.Row.Version,
+            summary, walk.Row.Version,
             AgentRunSummaries.DueAt(view.Touched, projection), projection.ResumeAt);
         write.Summary.Validate(store.Bounds);
         walk.Read(projection, write);

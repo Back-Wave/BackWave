@@ -237,6 +237,19 @@ public sealed class AgentRunListTests
         Assert.Null(AgentRunSummaries.View(row with { Summary = stored with { Status = (int)AgentRunStatus.Completed, WaitReason = null, WaitingSince = null } }).BudgetHold);
     }
 
+    [Theory]
+    [InlineData(40, true)]
+    [InlineData(39, false)]
+    public void AHold_FitsTheStore_OnlyWhenEachTextIsWithinTheGovernanceTextBound(int maxText, bool fits)
+    {
+        var hold = new RunSummaryBudgetHold
+        {
+            Effect = "payments.refund", ScopeKey = "tenant", ScopeValue = new string('a', 40), Unit = Cents, Bound = 1, Since = DateTimeOffset.UnixEpoch,
+        };
+
+        Assert.Equal(fits, AgentRunSummaries.Fits(hold, new StoreBounds { MaxGovernanceTextLength = maxText }));
+    }
+
     private static async Task<RunSummaryValues> StoredAsync(AgentTestHost host, Guid runId)
         => Assert.Single(await host.Harness.Store.ListRunSummariesAsync(new RunSummaryQuery { Limit = 200 }), r => r.Summary.RunId == runId).Summary;
 

@@ -35,6 +35,9 @@ internal static class AgentRunSummaries
             : null,
     };
 
+    public static bool Fits(RunSummaryBudgetHold hold, StoreBounds bounds)
+        => new[] { hold.Effect, hold.ScopeKey, hold.ScopeValue, hold.Unit }.All(text => text.Length <= bounds.MaxGovernanceTextLength);
+
     public static DateTimeOffset? DueAt(IEnumerable<RunSlot> touched, RunProjection projection)
         => projection.EndedAt is not null
             ? null
