@@ -85,21 +85,21 @@ internal static class PostgresRoundTrips
         this NpgsqlCommand command, CancellationToken cancellationToken)
     {
         CountCommand();
-        return command.ExecuteNonQueryAsync(cancellationToken);
+        return PostgresIsolation.AtReadCommitted(command).ExecuteNonQueryAsync(cancellationToken);
     }
 
     internal static Task<NpgsqlDataReader> ExecuteReaderCountedAsync(
         this NpgsqlCommand command, CancellationToken cancellationToken)
     {
         CountCommand();
-        return command.ExecuteReaderAsync(cancellationToken);
+        return PostgresIsolation.AtReadCommitted(command).ExecuteReaderAsync(cancellationToken);
     }
 
     internal static Task<object?> ExecuteScalarCountedAsync(
         this NpgsqlCommand command, CancellationToken cancellationToken)
     {
         CountCommand();
-        return command.ExecuteScalarAsync(cancellationToken);
+        return PostgresIsolation.AtReadCommitted(command).ExecuteScalarAsync(cancellationToken);
     }
 
     internal static Task CommitCountedAsync(

@@ -164,7 +164,7 @@ public sealed class PostgresConformanceTests(ITestOutputHelper output) : Conform
             _callerConnections.Add(connection);
         }
         connection.Open();
-        return connection.BeginTransaction();
+        return PostgresTestDatabase.BeginRepeatableReadPastItsFirstSnapshot(connection);
     }
 
     public void Dispose()

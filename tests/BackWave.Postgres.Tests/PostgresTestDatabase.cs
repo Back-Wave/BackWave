@@ -75,6 +75,16 @@ public static class PostgresTestDatabase
         });
     }
 
+    public static NpgsqlTransaction BeginRepeatableReadPastItsFirstSnapshot(NpgsqlConnection connection)
+    {
+        var transaction = connection.BeginTransaction(System.Data.IsolationLevel.RepeatableRead);
+        using (var read = new NpgsqlCommand("SELECT 1", connection, transaction))
+        {
+            read.ExecuteScalar();
+        }
+        return transaction;
+    }
+
     /// <summary>
     /// Waits until a backend whose application name is <paramref name="applicationName"/> waits on a
     /// lock (on <paramref name="waitEvent"/>, when given). Fails the test after five seconds.

@@ -29,4 +29,21 @@ public sealed class PostgresAmbientTransactionTests
 
         Assert.Null(await store.GetJobAsync(job.JobId));
     }
+
+    [Fact]
+    public async Task An_operation_that_begins_its_own_transaction_throws_inside_an_ambient_transaction_scope()
+    {
+        await using var store = await PostgresTestDatabase.CreateFreshStoreAsync();
+        var job = new NewJob(Guid.NewGuid(), "ambient", "{}"u8.ToArray(), "ambient", T0);
+        Assert.Equal(EnqueueResult.Ok, await store.EnqueueAsync(job, T0));
+
+        using (new TransactionScope(TransactionScopeAsyncFlowOption.Enabled))
+        {
+            var thrown = await Assert.ThrowsAsync<InvalidOperationException>(
+                async () => await store.CancelJobAsync(job.JobId, "ambient", T0));
+            Assert.Contains("A transaction is already in progress", thrown.Message, StringComparison.Ordinal);
+        }
+
+        Assert.Equal(JobState.Scheduled, (await store.GetJobAsync(job.JobId))!.State);
+    }
 }

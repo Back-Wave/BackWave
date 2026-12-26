@@ -16,6 +16,27 @@ namespace BackWave.Postgres;
 /// so crash-mid-write exposes nothing partial. Time is always an input — the database
 /// clock is never consulted for semantics.
 /// </summary>
+/// <remarks>
+/// <para>
+/// A statement that the store runs outside a transaction runs at READ COMMITTED whatever
+/// <c>default_transaction_isolation</c> is in effect, whether the server configuration, the role, the database, or the
+/// connection string's <c>Options</c> sets it. This includes the schema version check, and each migration statement
+/// when <see cref="PostgresStoreOptions.CoordinateMigration"/> is off. A transaction that the store begins, such as
+/// the coordinated migration's transaction, runs at READ COMMITTED. In your <see cref="NpgsqlTransaction"/>, the store
+/// runs at your isolation level and does not change it.
+/// </para>
+/// <para>
+/// While an ambient System.Transactions transaction is active, the store does not change the isolation level of any
+/// statement. <see cref="EnqueueAsync"/> with no transaction throws <see cref="InvalidOperationException"/> before it
+/// opens a connection. The store's connection enlists in the ambient transaction by default. Then a store operation
+/// that begins its own transaction throws <see cref="InvalidOperationException"/> with a message that starts "A
+/// transaction is already in progress", and a statement that the store runs outside a transaction runs at the ambient transaction's
+/// level. A TransactionScope created with no level is SERIALIZABLE. With <c>Enlist=false</c> in the connection
+/// string, such a statement runs at <c>default_transaction_isolation</c>. Under such a scope at REPEATABLE READ or
+/// SERIALIZABLE, a claim that meets a job another worker claimed at the same time can fail with
+/// <see cref="PostgresException"/> 40001.
+/// </para>
+/// </remarks>
 // The claim's row-level SKIP LOCKED needs no lock table. The one exception is a per-Queue advisory
 // lock (pg_advisory_xact_lock) taken by the claim's config-read path and the operator config setters:
 // a row lock on a not-yet-existent queue_limits row locks nothing, so it cannot serialize a claim

@@ -156,7 +156,7 @@ public static class PostgresMigrator
             // uncounted round trip: migration runs once at startup, on its own connection, before any
             // store operation exists to charge it to. Its cost is a fixed price for provisioning the
             // schema rather than a per-operation cost, which is the only thing the budgets watch.
-            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            await PostgresIsolation.AtReadCommitted(command).ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -185,7 +185,7 @@ public static class PostgresMigrator
             // uncounted round trip: the schema-current probe runs only inside MigrateAsync, on the
             // migrator's own connection and inside the migration transaction. No operation is measured
             // through it.
-            if (await probe.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not true)
+            if (await PostgresIsolation.AtReadCommitted(probe).ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not true)
             {
                 return 0;
             }
@@ -195,7 +195,7 @@ public static class PostgresMigrator
             rewriter.Rewrite("SELECT version FROM backwave.schema_version LIMIT 1"), connection, transaction);
         // uncounted round trip: the second half of the same deployed-version probe, on the migrator's
         // own connection inside the migration transaction.
-        return await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is int deployed ? deployed : 0;
+        return await PostgresIsolation.AtReadCommitted(command).ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is int deployed ? deployed : 0;
     }
 
     /// <summary>
@@ -254,7 +254,7 @@ public static class PostgresMigrator
         {
             // uncounted round trip: the schema-version check is the one-time startup probe the budgets
             // already exclude by name, on a connection of its own that no operation is measured through.
-            version = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+            version = await PostgresIsolation.AtReadCommitted(command).ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
         }
         catch (PostgresException exception) when (exception.SqlState == PostgresErrorCodes.UndefinedTable)
         {
