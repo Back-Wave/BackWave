@@ -156,7 +156,7 @@ code.ag-block { display: block; margin-top: 6px; padding: 6px 8px; font-size: va
 .ag-timing > div { padding: 8px 10px; display: flex; flex-direction: column; gap: 3px; border-right: 1px solid var(--line-soft); min-width: 0; }
 .ag-timing > div:last-child { border-right: none; }
 .ag-timing b { font: 500 var(--text-xs)/1.2 var(--font-mono); white-space: nowrap; }
-.ag-insp__hold { display: flex; gap: 8px; align-items: flex-start; padding: 8px 10px; border: 1.5px dashed var(--pen-red); border-radius: var(--radius-sketch-sm); background: var(--pen-red-tint); color: var(--pen-red-ink); font-size: var(--text-xs); }
+.ag-insp__hold { display: flex; gap: 8px; align-items: flex-start; padding: 8px 10px; border: 1.5px dashed var(--pen-red); border-radius: var(--radius-sketch-sm); background: var(--pen-red-tint); color: var(--pen-red-ink); font-size: var(--text-xs); overflow-wrap: anywhere; }
 .ag-insp__hold span { color: var(--text-body); }
 .ag-insp__hold svg { flex: none; margin-top: 1px; }
 .ag-insp__block { display: flex; flex-direction: column; gap: 6px; }
@@ -239,7 +239,7 @@ pre.ag-code.ag-small { font-size: 11px; max-height: 180px; }
 .ag-lane__fill--wave { background: var(--wave-500); }
 .ag-lane__fill--amber { background: var(--pen-amber); }
 .ag-lane__fill--navy { background: var(--ink-700); }
-.ag-wait-row { display: flex; align-items: center; gap: 10px; padding: 6px 8px 6px 14px; font-size: var(--text-xs); color: var(--pen-amber-ink); }
+.ag-wait-row { display: flex; align-items: center; gap: 10px; padding: 6px 8px 6px 14px; font-size: var(--text-xs); color: var(--pen-amber-ink); overflow-wrap: anywhere; }
 .ag-wait-row span:last-child { display: inline-flex; align-items: center; gap: 6px; }
 .ag-wait-row b { color: var(--text-heading); }
 .ag-wait-row__line { width: 14px; height: 30px; border-left: 2px dashed var(--pen-amber); margin-left: 5px; z-index: 1; background: var(--surface-card); }
@@ -363,7 +363,7 @@ a.ag-g-node:focus-visible, a.ag-g-gate:focus-visible, a.ag-st:focus-visible, a.a
 .ag-tl-wait--red { --wait-ink: var(--pen-red); background-color: var(--pen-red-tint); background-image: var(--hatch-red); }
 .ag-tl-wait.ag-tl-bar--open { border-right: 0; box-shadow: inset 1.5px 0 var(--wait-ink), inset 0 1.5px var(--wait-ink), inset 0 -1.5px var(--wait-ink); }
 .ag-tl-wait.ag-tl-bar--open::after { content: ""; position: absolute; top: 0; bottom: 0; right: 0; border-right: 2px dashed var(--wait-ink); }
-.ag-tl-span { position: absolute; top: 50%; height: 6px; margin-top: -3px; min-width: 2px; border-radius: 3px; background: var(--ink-150); }
+.ag-tl-span { position: absolute; left: min(var(--l), 100% - 2px); top: 50%; height: 6px; margin-top: -3px; min-width: 2px; border-radius: 3px; background: var(--ink-150); }
 .ag-tl-span--root { background: var(--line-soft); }
 [data-theme="dark"] .ag-tl-span:not(.ag-tl-span--root) { background: var(--ink-300); }
 .ag-tl-tick { position: absolute; top: 50%; width: 3px; height: 16px; margin: -8px 0 0 -1.5px; border-radius: 2px; background: var(--ink-500); }
