@@ -35,7 +35,9 @@ public sealed record PostgresStoreOptions
     /// <summary>
     /// When <see langword="true"/> (the default), auto-migration is coordinated across a cold-booting
     /// fleet: exactly one Node applies the schema at a time while the rest block, re-check, and no-op,
-    /// and the migration runs atomically (all-or-nothing) under a transaction-scoped database lock.
+    /// under a transaction-scoped database lock. Each schema script runs in its own transaction, so each
+    /// script is atomic (all-or-nothing), and a migration that stops part way resumes from the last script it
+    /// committed.
     /// This makes a fleet that boots with <see cref="AutoMigrate"/> on safe under true concurrency —
     /// without it, several Nodes race to apply the schema and a genuine first-boot race can throw a
     /// duplicate-type error even though the scripts use <c>IF NOT EXISTS</c>. Turning it off is a

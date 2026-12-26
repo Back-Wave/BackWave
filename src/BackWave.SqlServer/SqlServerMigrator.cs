@@ -19,8 +19,8 @@ public static class SqlServerMigrator
     public const int ExpectedSchemaVersion = 11;
 
     /// <summary>
-    /// Runs every schema script in version order, bringing the database up to the version this
-    /// adapter requires. Idempotent — safe to run against an already-current database. Migration is
+    /// Runs, in version order, each schema script newer than the version the database is stamped at,
+    /// bringing the database up to the version this adapter requires. Idempotent — safe to run against an already-current database. Migration is
     /// coordinated across a cold-booting fleet: exactly one caller applies the schema while the rest
     /// block, re-check, and no-op. The scripts the database lacks each run in their own transaction, so
     /// each script is atomic (all-or-nothing) and holds its locks only until it commits, and a migration
@@ -37,8 +37,8 @@ public static class SqlServerMigrator
         => MigrateAsync(connectionString, SchemaRewriter.DefaultSchema, coordinate: true, cancellationToken);
 
     /// <summary>
-    /// Runs every schema script in version order under a custom schema, bringing the database up to
-    /// the version this adapter requires. Use this when the store is configured with a non-default
+    /// Runs, in version order, each schema script newer than the version the database is stamped at,
+    /// under a custom schema, bringing the database up to the version this adapter requires. Use this when the store is configured with a non-default
     /// schema name so the out-of-band migration provisions the same schema the store expects.
     /// Idempotent — safe to run against an already-current database.
     /// </summary>
