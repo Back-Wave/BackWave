@@ -833,7 +833,6 @@ html, body { height: 100%; }
 .stat-card { padding: var(--space-4); }
 /* minmax(0, 1fr): a card never grows past its column; a wider table scrolls inside it. */
 .dash-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-4); align-items: stretch; }
-/* A table in a half-width card wraps a header before it scrolls. */
 .dash-grid .ptable:not(.ptable--plain) th { white-space: normal; }
 @container content (max-width: 640px) {
   .stats-row { grid-template-columns: 1fr; }
@@ -855,18 +854,13 @@ html, body { height: 100%; }
 .ptable-scroll { overflow-x: auto; }
 .ptable { width: 100%; border-collapse: collapse; }
 .ptable td.nowrap, .ptable th.nowrap { white-space: nowrap; }
-/* A cell of long unbroken text (a worker group, a dotted fault type) may break anywhere. The min-width keeps
-   a squeezed table from folding it into a column of a few characters. */
 .ptable td.wrap-anywhere { overflow-wrap: anywhere; min-width: 20ch; }
 .ptable td.wrap-anywhere--no-min { min-width: 0; }
-/* A data-table header stays on one line; card mode hides the header row and shows each cell's label. */
 .ptable:not(.ptable--plain) th { white-space: nowrap; }
-/* A short table time (see the TimeValue component) never breaks; its full value is in its title. */
 .bw-time { white-space: nowrap; }
-/* A worker id shows its host, group and first 8 hex digits. The other 24 stay in the DOM for copy and
-   find-in-page, in a tail that paints nothing. Chrome leaves the text of a zero-width box out of a copy,
-   so the tail is 1px wide and gives the pixel back with a negative margin. The ellipsis is generated
-   content, so copy skips it and its empty alternative text keeps screen readers from speaking it. */
+/* Chrome leaves the text of a zero-width box out of a copy, so the tail is 1px wide and gives the pixel
+   back with a negative margin. The ellipsis is generated content, so copy skips it and its empty
+   alternative text keeps screen readers from speaking it. */
 .bw-wid { overflow-wrap: anywhere; }
 .bw-wid__tail { display: inline-block; width: 1px; margin-right: -1px; overflow: hidden; clip-path: inset(50%); vertical-align: bottom; white-space: nowrap; }
 .bw-wid:has(> .bw-wid__tail)::after { content: "\2026" / ""; }

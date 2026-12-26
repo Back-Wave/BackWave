@@ -5,30 +5,23 @@ using Microsoft.Extensions.DependencyInjection;
 
 namespace BackWave.Dashboard.Tests;
 
-/// <summary>A clock that always reads one instant, so a rendered table time is deterministic.</summary>
 internal sealed class FixedTimeProvider(DateTimeOffset now) : TimeProvider
 {
     public override DateTimeOffset GetUtcNow() => now;
 }
 
-/// <summary>The short table forms of an instant and a worker id, and the time component's empty cell.</summary>
 public class TableValueTests
 {
     private static DateTimeOffset At(string iso) => DateTimeOffset.Parse(iso, System.Globalization.CultureInfo.InvariantCulture);
 
     [Theory]
-    // Same UTC date: the time only.
     [InlineData("2026-12-26T12:53:00Z", "2026-12-26T18:00:00Z", "12:53:00Z")]
     [InlineData("2026-12-26T00:00:00Z", "2026-12-26T23:59:59Z", "00:00:00Z")]
-    // Another date in the same UTC year: month, day and minutes.
     [InlineData("2026-12-27T02:00:00Z", "2026-12-26T12:00:00Z", "Dec 27 02:00Z")]
     [InlineData("2026-01-03T09:05:41Z", "2026-12-26T12:00:00Z", "Jan 3 09:05Z")]
-    // Another year: the year too.
     [InlineData("2025-12-27T02:00:00Z", "2026-12-26T12:00:00Z", "Dec 27 2025 02:00Z")]
-    // The year boundary, both ways.
     [InlineData("2027-01-01T00:30:00Z", "2026-12-31T23:59:00Z", "Jan 1 2027 00:30Z")]
     [InlineData("2026-12-31T23:50:00Z", "2027-01-01T00:10:00Z", "Dec 31 2026 23:50Z")]
-    // Offsets whose local date differs from the UTC date: both sides are read in UTC.
     [InlineData("2026-12-26T23:30:00-05:00", "2026-12-27T06:00:00+02:00", "04:30:00Z")]
     [InlineData("2026-12-27T01:00:00+03:00", "2026-12-27T08:00:00Z", "Dec 26 22:00Z")]
     [InlineData("2026-12-26T20:00:00Z", "2026-12-27T01:00:00+09:00", "20:00:00Z")]

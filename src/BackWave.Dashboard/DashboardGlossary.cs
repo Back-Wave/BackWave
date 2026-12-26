@@ -51,17 +51,7 @@ internal static class DashboardGlossary
     /// <summary>The mark a data-table cell shows when it has no value.</summary>
     public const string EmptyCell = "\u2014";
 
-    /// <summary>
-    /// The short form of <paramref name="instant"/> for a data-table cell, read against the render
-    /// instant <paramref name="now"/>. Both are taken in UTC. An instant on the same UTC date as
-    /// <paramref name="now"/> shows only its time ("12:53:00Z"); another date in the same UTC year
-    /// drops the seconds and adds the month and day ("Dec 27 02:00Z"); another year adds the year
-    /// ("Dec 27 2025 02:00Z"). Month names are invariant English. The full value stays available
-    /// through <see cref="Instant"/>.
-    /// </summary>
-    /// <param name="instant">The instant to show.</param>
-    /// <param name="now">The render instant that decides how much of the date the short form needs.</param>
-    /// <returns>The short UTC text of <paramref name="instant"/>, always ending in "Z".</returns>
+    /// <summary>The short UTC form for a table cell: the time alone on the UTC date of <paramref name="now"/>, else month, day and minutes, and the year when it differs.</summary>
     public static string CompactInstant(DateTimeOffset instant, DateTimeOffset now)
     {
         var at = instant.UtcDateTime;
@@ -76,14 +66,7 @@ internal static class DashboardGlossary
     private const int WorkerIdShownHex = 8;
     private static readonly SearchValues<char> LowerHex = SearchValues.Create("0123456789abcdef");
 
-    /// <summary>
-    /// Splits a worker id of the form <c>{host}:{group}:{32 lowercase hex digits}</c> into the part a
-    /// table shows (everything up to and including the first 8 hex digits) and the part it hides (the
-    /// other 24 hex digits). An id that does not end in a colon and 32 lowercase hex digits is shown
-    /// whole, with an empty hidden part.
-    /// </summary>
-    /// <param name="id">The worker id, as a worker stamps it on a Lease or a Pump status.</param>
-    /// <returns>The shown part and the hidden part; together they are exactly <paramref name="id"/>.</returns>
+    /// <summary>Splits <c>{host}:{group}:{32 lowercase hex}</c> after the 8th hex digit; any other id is shown whole.</summary>
     public static (string Shown, string Hidden) SplitWorkerId(string id)
     {
         var hexStart = id.Length - WorkerIdHexLength;

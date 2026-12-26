@@ -89,7 +89,6 @@ public class DashboardTests
             builder.Services.AddSingleton(retention);
         }
 
-        // A fixed clock makes the short table times (which read the render instant) deterministic.
         if (clock is not null)
         {
             builder.Services.AddSingleton(clock);

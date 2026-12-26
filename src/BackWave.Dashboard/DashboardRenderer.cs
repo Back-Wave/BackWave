@@ -110,10 +110,5 @@ internal sealed record DashboardHiddenNav(IReadOnlySet<string> Keys)
     public static DashboardHiddenNav None { get; } = new(new HashSet<string>());
 }
 
-/// <summary>
-/// The one instant a render reads as "now", cascaded to every component of a page or live fragment
-/// so that every short time on it is judged against the same moment. It comes from the host's
-/// <see cref="TimeProvider"/> when one is registered, and from the system clock otherwise.
-/// </summary>
-/// <param name="Now">The render instant.</param>
+/// <summary>The one "now" a render judges every short time against.</summary>
 internal sealed record DashboardRenderClock(DateTimeOffset Now);
