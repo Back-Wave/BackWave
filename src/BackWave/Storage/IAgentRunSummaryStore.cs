@@ -433,8 +433,8 @@ public sealed record RunSummaryValues
 /// <summary>
 /// The budget that held a run, as the refresher read the run: the governed effect that waits, the budget it waits for,
 /// and the amount the effect asks that budget to reserve. It names the budget, not its numbers: a reader reads the
-/// budget's limit and spend from <see cref="IBudgetStore"/> by the key that <see cref="ScopeKey"/>,
-/// <see cref="ScopeValue"/>, and <see cref="Unit"/> make. <see cref="RunSummaryValues.Validate"/> checks each text
+/// budget's limit and spend from <see cref="IBudgetStore"/> by the budget key
+/// <c>{ScopeKey}={ScopeValue}/{Unit}</c>, for example <c>tenant=acme/usd</c>. <see cref="RunSummaryValues.Validate"/> checks each text
 /// against the store's bounds.
 /// </summary>
 public sealed record RunSummaryBudgetHold

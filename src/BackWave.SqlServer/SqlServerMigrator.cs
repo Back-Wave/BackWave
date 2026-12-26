@@ -31,7 +31,7 @@ public static class SqlServerMigrator
     /// </summary>
     /// <param name="connectionString">The ADO.NET connection string for the target database.</param>
     /// <param name="cancellationToken">Token to cancel the migration.</param>
-    /// <returns>A task that completes once every script has run.</returns>
+    /// <returns>A task that completes once every script the database lacked has run.</returns>
     /// <exception cref="OperationCanceledException">The token was cancelled.</exception>
     public static Task MigrateAsync(string connectionString, CancellationToken cancellationToken = default)
         => MigrateAsync(connectionString, SchemaRewriter.DefaultSchema, coordinate: true, cancellationToken);
@@ -61,7 +61,10 @@ public static class SqlServerMigrator
     /// before the rest).
     /// </param>
     /// <param name="cancellationToken">Token to cancel the migration.</param>
-    /// <returns>A task that completes once every script has run.</returns>
+    /// <returns>
+    /// A task that completes once the scripts have run: with <paramref name="coordinate"/> on, each script the database
+    /// lacked; with it off, every script.
+    /// </returns>
     /// <exception cref="ArgumentException"><paramref name="schemaName"/> is not a valid identifier.</exception>
     /// <exception cref="OperationCanceledException">The token was cancelled.</exception>
     public static async Task MigrateAsync(
