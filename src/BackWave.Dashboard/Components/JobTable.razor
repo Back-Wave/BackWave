@@ -22,8 +22,8 @@ else
                 }
                 else
                 {
-                    <th>Due Time</th>
-                    <th>Terminal At</th>
+                    <th>Due</th>
+                    <th>Ended</th>
                 }
                 @if (ShowTags)
                 {
@@ -52,20 +52,20 @@ else
                     <td class="num" data-label="Attempt">@job.Attempt</td>
                     @if (ShowRetryCause)
                     {
-                        <td class="mono" data-label="Next Attempt">@DashboardGlossary.Instant(job.DueTime)</td>
+                        <td class="mono" data-label="Next Attempt">@TableValue.Time(job.DueTime)</td>
                         <td class="nowrap" data-label="Retry Cause">@(job.RetryCause is { } retryCause ? DashboardGlossary.RetryCauseName(retryCause) : "-")</td>
                     }
                     else
                     {
-                        <td class="mono" data-label="Due Time">@DashboardGlossary.Instant(job.DueTime)</td>
-                        <td class="mono" data-label="Terminal At">@(job.TerminalAt is { } terminalAt ? DashboardGlossary.Instant(terminalAt) : "—")</td>
+                        <td class="mono" data-label="Due Time">@TableValue.Time(job.DueTime)</td>
+                        <td class="mono" data-label="Terminal At">@TableValue.Time(job.TerminalAt)</td>
                     }
                     @if (TagHref is { } tagHref)
                     {
                         @* Tag pills (ADR 0022, issue 0113): an empty tag set renders NOTHING — no empty
                            container, just a dash placeholder so the column stays aligned. Each pill is a
                            click-to-filter link that ANDs its predicate onto the active filter. *@
-                        <td data-label="Tags">
+                        <td class="@(job.Tags.Any(tag => DashboardGlossary.TagLabel(tag).Length > 20) ? "wrap-anywhere" : null)" data-label="Tags">
                             @if (job.Tags.Count == 0)
                             {
                                 <span class="bw-tags__empty">—</span>

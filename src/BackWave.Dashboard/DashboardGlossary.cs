@@ -1,3 +1,5 @@
+using System.Buffers;
+using System.Globalization;
 using BackWave.Storage;
 
 namespace BackWave.Dashboard;
@@ -45,6 +47,39 @@ internal static class DashboardGlossary
 
     /// <summary>UTC, sortable, second precision — the dashboard's one time format.</summary>
     public static string Instant(DateTimeOffset instant) => instant.ToUniversalTime().ToString("u");
+
+    public static string FullInstant(DateTimeOffset instant)
+        => instant.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss.FFFFFFF'Z'", CultureInfo.InvariantCulture);
+
+    /// <summary>The mark a data-table cell shows when it has no value.</summary>
+    public const string EmptyCell = "\u2014";
+
+    /// <summary>The short UTC form for a table cell: the time alone on the UTC date of <paramref name="now"/>, else month, day and minutes, and the year when it differs.</summary>
+    public static string CompactInstant(DateTimeOffset instant, DateTimeOffset now)
+    {
+        var at = instant.UtcDateTime;
+        var today = now.UtcDateTime;
+        var format = at.Date == today.Date ? "HH:mm:ss'Z'"
+            : at.Year == today.Year ? "MMM d HH:mm'Z'"
+            : "MMM d yyyy HH:mm'Z'";
+        return at.ToString(format, CultureInfo.InvariantCulture);
+    }
+
+    private const int WorkerIdHexLength = 32;
+    private const int WorkerIdShownHex = 8;
+    private static readonly SearchValues<char> LowerHex = SearchValues.Create("0123456789abcdef");
+
+    /// <summary>Splits <c>{host}:{group}:{32 lowercase hex}</c> after the 8th hex digit; any other id is shown whole.</summary>
+    public static (string Shown, string Hidden) SplitWorkerId(string id)
+    {
+        var hexStart = id.Length - WorkerIdHexLength;
+        if (hexStart < 1 || id[hexStart - 1] != ':' || id.AsSpan(hexStart).ContainsAnyExcept(LowerHex))
+        {
+            return (id, "");
+        }
+        var cut = hexStart + WorkerIdShownHex;
+        return (id[..cut], id[cut..]);
+    }
 
     /// <summary>
     /// A short human-readable gloss of a canonical 6-field cron expression (seconds first) — e.g.

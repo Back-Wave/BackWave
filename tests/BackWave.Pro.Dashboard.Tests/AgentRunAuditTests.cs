@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
 using BackWave.Pro.Agents;
@@ -38,6 +39,21 @@ public sealed partial class AgentRunAuditTests
         Assert.Equal(ids.Distinct(), ids);
         Assert.Contains("is allowed with the approval of", WebUtilityDecode(html));
         Assert.DoesNotContain("Detail hidden", html);
+    }
+
+    [Fact]
+    public async Task EachRecordedTime_CarriesTheRecordsFullTime_FractionsIncluded_InItsTitleAndAccessibleName()
+    {
+        await using var host = await PageHost.StartAsync(new PageHostOptions());
+        var run = await ApprovedAsync(host, "bob");
+        var records = await host.Operator.ListGovernanceRecordsAsync(new AgentGovernanceQuery { RunId = run, Limit = 500 });
+
+        var html = await host.TextAsync($"{Page(run)}?tab=audit");
+
+        var expected = records.Select(r => r.RecordedAt.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss.FFFFFFF'Z'", CultureInfo.InvariantCulture)).ToList();
+        Assert.Contains(expected, full => full.Contains('.', StringComparison.Ordinal));
+        Assert.Equal(expected, RecordedTimes().Matches(html).Select(m => m.Groups[1].Value));
+        Assert.All(RecordedTimes().Matches(html), m => Assert.Equal(m.Groups[1].Value, m.Groups[2].Value));
     }
 
     [Fact]
@@ -291,6 +307,9 @@ public sealed partial class AgentRunAuditTests
     private static string WebUtilityDecode(string html) => System.Net.WebUtility.HtmlDecode(html);
 
     private static string Page(Guid runId) => $"/backwave/agents/runs/{runId:D}";
+
+    [GeneratedRegex("data-label=\"recorded\"><time class=\"bw-time\" datetime=\"[^\"]*\" title=\"([^\"]*)\" aria-label=\"([^\"]*)\">")]
+    private static partial Regex RecordedTimes();
 
     [GeneratedRegex("""data-label="approver"><span class="[^"]*\bag-audit__name\b[^"]*"[^>]*>([^<]*)</span>""")]
     private static partial Regex Approvers();

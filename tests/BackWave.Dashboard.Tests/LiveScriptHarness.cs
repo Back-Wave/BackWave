@@ -68,7 +68,7 @@ internal static partial class LiveScriptHarness
 
         function page(children) {
           const listeners = {};
-          const doc = { activeElement: null, addEventListener(name, fn) { (listeners[name] = listeners[name] || []).push(fn); } };
+          const doc = { activeElement: null, addEventListener(name, fn) { (listeners[name] = listeners[name] || []).push(fn); }, dispatchEvent(e) { (listeners[e.type] || []).forEach(fn => fn(e)); } };
           const region = {
             children: [], swaps: 0,
             set innerHTML(value) { this.swaps++; this.children = JSON.parse(value).map(s => element(s, doc)); },
@@ -93,6 +93,7 @@ internal static partial class LiveScriptHarness
           window.document = doc;
           window.URL = URL;
           window.setTimeout = setTimeout;
+          window.Event = function (type) { this.type = type; };
           vm.runInNewContext(source, window);
           return {
             region, doc, cue,
@@ -166,6 +167,13 @@ internal static partial class LiveScriptHarness
           p.doc.activeElement = p.region.children[1];
           p.push([copy, copy]);
           results.ambiguous = p.region.swaps === 1 && !p.region.children.includes(p.doc.activeElement);
+
+          p = page([{ tag: 'details', summary: 'why', class: 'ag-explain' }]);
+          p.region.children[0].open = true;
+          let atSwap = null;
+          p.doc.addEventListener('bw:live-swap', () => { atSwap = { swaps: p.region.swaps, open: !!p.region.children[0].open }; });
+          p.push([{ tag: 'details', summary: 'why', class: 'ag-explain' }]);
+          results.swapEventBeforeRestore = atSwap !== null && atSwap.swaps === 1 && !atSwap.open && p.region.children[0].open;
 
           process.stdout.write(JSON.stringify(results));
         })().catch(err => { console.error(err); process.exit(1); });

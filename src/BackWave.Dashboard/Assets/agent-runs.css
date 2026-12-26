@@ -1,5 +1,4 @@
 
-.shell__content:has(.ag-run) { max-width: 1480px; }
 .ag-run { display: flex; flex-direction: column; gap: var(--space-4); min-width: 0; }
 .ag-run .bw-btn { white-space: nowrap; }
 .ag-run a.bw-btn { text-decoration: none; }
