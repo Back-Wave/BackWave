@@ -65,7 +65,7 @@ else
                         @* Tag pills (ADR 0022, issue 0113): an empty tag set renders NOTHING — no empty
                            container, just a dash placeholder so the column stays aligned. Each pill is a
                            click-to-filter link that ANDs its predicate onto the active filter. *@
-                        <td data-label="Tags">
+                        <td class="@(job.Tags.Any(tag => DashboardGlossary.TagLabel(tag).Length > 20) ? "wrap-anywhere" : null)" data-label="Tags">
                             @if (job.Tags.Count == 0)
                             {
                                 <span class="bw-tags__empty">—</span>
