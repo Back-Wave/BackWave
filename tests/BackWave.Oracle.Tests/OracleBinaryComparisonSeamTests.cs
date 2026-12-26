@@ -12,9 +12,10 @@ namespace BackWave.Oracle.Tests;
 ///
 /// The NLS-independent form is NLSSORT(x, 'NLS_SORT=BINARY') on both sides. The optimizer turns an equality,
 /// an IN list, a range or a join of that form back into a binary comparison of the columns, so the index
-/// access stays as it is. DISTINCT, a GROUP BY, a UNION and MIN or MAX of a text column follow NLS_SORT too, so a
-/// statement that dedupes text groups on the binary key and reads MIN of each group, whose values are all the
-/// same bytes.
+/// access stays as it is. An equality may also put COLLATE BINARY on its bind, as in
+/// <c>queue = :queue COLLATE BINARY</c>: the explicit collation wins over NLS_COMP. DISTINCT, a GROUP BY, a
+/// UNION and MIN or MAX of a text column follow NLS_SORT too, so a statement that dedupes text groups on the
+/// binary key and reads MIN of each group, whose values are all the same bytes.
 /// </summary>
 public sealed class OracleBinaryComparisonSeamTests
 {
@@ -26,6 +27,9 @@ public sealed class OracleBinaryComparisonSeamTests
 
     private static readonly Regex BinaryKey = new(
         @"NLSSORT\s*\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*?,\s*'NLS_SORT=BINARY'\s*\)", Options);
+
+    private static readonly Regex CollatedEquality = new(
+        @"(?:\w+\.)?\w+\s*=\s*:\w+\s+COLLATE\s+BINARY\b", Options);
 
     private static readonly Regex SetList = new(
         @"(?<!SESSION\s+)\bSET\b(.*?)(?=\bWHERE\b|\bRETURNING\b|\bWHEN\b|;|$)", Options | RegexOptions.Singleline);
@@ -99,6 +103,7 @@ public sealed class OracleBinaryComparisonSeamTests
             "SELECT MIN(value), count(DISTINCT job_id) FROM backwave.job_tags GROUP BY NLSSORT(value, 'NLS_SORT=BINARY')",
             "SELECT 1 FROM backwave.agent_run_attributes WHERE NLSSORT(value, 'NLS_SORT=BINARY') = NLSSORT(:value{SQL}, 'NLS_SORT=BINARY')",
             "s.agent",
+            "SELECT 1 FROM backwave.jobs j WHERE (:queue IS NULL OR j.queue = :queue COLLATE BINARY_CI)",
         };
         var binary = new[]
         {
@@ -113,6 +118,7 @@ public sealed class OracleBinaryComparisonSeamTests
             "SELECT budget_key FROM backwave.agent_budgets UNION ALL SELECT l.budget_key FROM backwave.agent_budget_reservation_lines l",
             "SELECT job_id FROM backwave.jobs UNION SELECT job_id FROM backwave.job_tags",
             "SELECT 1 FROM backwave.agent_run_attributes WHERE NLSSORT(key, 'NLS_SORT=BINARY') = NLSSORT(:key{X}, 'NLS_SORT=BINARY')",
+            "SELECT 1 FROM backwave.jobs j WHERE (:queue IS NULL OR j.queue = :queue COLLATE BINARY)",
         };
 
         Assert.All(plain, sql => Assert.NotEmpty(FindingsIn(sql)));
@@ -205,6 +211,7 @@ public sealed class OracleBinaryComparisonSeamTests
     {
         var sql = Regex.Replace(text, "--[^\n]*", string.Empty);
         sql = BinaryKey.Replace(sql, "NLSSORT_BINARY");
+        sql = CollatedEquality.Replace(sql, "NLSSORT_BINARY = NLSSORT_BINARY");
         return SetList.Replace(sql, m => "SET " + new string(' ', m.Groups[1].Length));
     }
 

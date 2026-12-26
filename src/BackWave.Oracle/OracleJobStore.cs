@@ -4687,10 +4687,12 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
 
         var states = request.States.Select(s => (int)s).ToArray();
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        var subscription = SubscriptionFilterOnJobsAliasJ(request.WireName, request.Queue, out var subscriptionParameters);
         // Subscription-aware backlog: matching transitions the durable cursor has not advanced past. The
         // cursor is -1 when the observer has never delivered, so every matching row counts. The cur CTE
-        // needs a FROM dual for the scalar-subquery projection.
+        // needs a FROM dual for the scalar-subquery projection. The cursor is unknown when the plan is made,
+        // so the catch-all filters stay: 23ai splits them into a queue-index branch, which a split text
+        // loses to a scan of every transition after a cursor far behind. COLLATE BINARY keeps the
+        // comparison binary under any NLS_COMP without blocking that split, which NLSSORT does.
         await using var command = Cmd(
             $"""
             WITH cur AS (
@@ -4704,12 +4706,14 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
                 JOIN backwave.jobs j ON j.job_id = t.job_id
                 WHERE t.position > (SELECT pos FROM cur)
                   AND t.state IN ({StatesInClause(states)})
-                  {subscription}
+                  AND (:wire IS NULL OR j.wire_name = :wire COLLATE BINARY)
+                  AND (:queue IS NULL OR j.queue = :queue COLLATE BINARY)
             ) agg
             """,
             connection);
         command.Parameters.Add(Str("id", request.ObserverId));
-        command.Parameters.AddRange(subscriptionParameters);
+        command.Parameters.Add(StrN("wire", request.WireName));
+        command.Parameters.Add(StrN("queue", request.Queue));
 
         await using var reader = (OracleDataReader)await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
         if (!await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
