@@ -17,7 +17,7 @@ internal static class AgentRunSummaries
         StartedAt = seed.StartedAt,
     };
 
-    public static RunSummaryValues Of(AgentSeed seed, Guid segment, RunProjection projection) => Started(seed) with
+    public static RunSummaryValues Of(AgentSeed seed, Guid segment, RunProjection projection, BudgetHold? hold) => Started(seed) with
     {
         Segment = segment,
         Status = (int)projection.Status,
@@ -27,6 +27,12 @@ internal static class AgentRunSummaries
         FailureReason = Cut(Storable(projection.FailureReason)),
         NodeExecutions = projection.Nodes,
         EndedAt = projection.EndedAt,
+        BudgetHold = projection is { Status: AgentRunStatus.Waiting, Wait.Reason: AgentWaitReason.BudgetExhausted, WaitingSince: { } since } && hold is not null
+            ? new RunSummaryBudgetHold
+            {
+                Effect = hold.Effect, ScopeKey = hold.Scope.Key, ScopeValue = hold.Scope.Value!, Unit = hold.Unit, Bound = hold.Bound, Since = since,
+            }
+            : null,
     };
 
     public static DateTimeOffset? DueAt(IEnumerable<RunSlot> touched, RunProjection projection)
@@ -85,8 +91,16 @@ internal static class AgentRunSummaries
             StartedAt = summary.StartedAt,
             EndedAt = summary.EndedAt,
             RefreshedAt = row.RefreshedAt,
+            BudgetHold = HoldOf(summary),
         };
     }
+
+    // A node of an earlier version writes a row and leaves its hold as it was, so a hold read with another wait than
+    // the row's is one that a later write did not clear.
+    private static BudgetHold? HoldOf(RunSummaryValues summary)
+        => summary is { WaitReason: (int)AgentWaitReason.BudgetExhausted, WaitingSince: { } since, BudgetHold: { } hold } && hold.Since == since
+            ? new BudgetHold(hold.Effect, AgentBudgetScope.Stored(hold.ScopeKey, hold.ScopeValue), hold.Unit, hold.Bound)
+            : null;
 
     private static Guid? ParentOf(AgentSeed seed) => seed.Chain is [.., var parent] ? parent.RunId : null;
 
