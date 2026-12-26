@@ -906,6 +906,11 @@ html, body { height: 100%; }
 @container content (max-width: 1040px) {
   .ptable-scroll:has(> .ptable > thead > tr > th:nth-child(10)) { container: card-mode / inline-size; }
 }
+/* The steps set the first paint and the no-script layout, so they must agree with the measured switch on
+   stock data: an 11-column table with one-line headers needs about 1130px. */
+@container content (max-width: 1140px) {
+  .ptable-scroll:has(> .ptable > thead > tr > th:nth-child(11)) { container: card-mode / inline-size; }
+}
 .ptable-scroll[data-bw-cards] { container: card-mode / inline-size; }
 @container card-mode (min-width: 0px) {
   .ptable:not(.ptable--plain) thead { display: none; }
