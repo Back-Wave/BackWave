@@ -15,10 +15,15 @@ public sealed record SqliteStoreOptions
     /// The SQLite connection string, for example <c>Data Source=app.db</c>. The path you choose is
     /// what selects co-resident vs dedicated: a co-resident deployment points this at your
     /// application's own database file (so transactional enqueue commits a job atomically with your
-    /// own writes); a dedicated deployment gives BackWave its own file. There is no default — you
+    /// own writes); a dedicated deployment gives BackWave its own file. There is no default. You
     /// must supply this. The store rewrites the string to force the pragmas it depends on for
     /// correctness (foreign-key enforcement, connection pooling, and a default command timeout
-    /// derived from <see cref="BusyTimeout"/>), so those are never left to chance.
+    /// derived from <see cref="BusyTimeout"/>), so those are never left to chance. The rewritten string
+    /// also gives the store a connection pool of its own, so connection-level PRAGMAs your app sets on the
+    /// connections it opens never reach the connections the store opens. Settings that SQLite keeps in
+    /// the database file, such as <c>journal_mode</c>, <c>page_size</c>, <c>auto_vacuum</c> and
+    /// <c>user_version</c>, apply to the store too. A transactional enqueue still runs on your
+    /// connection, with its PRAGMAs.
     /// </summary>
     public required string ConnectionString { get; init; }
 
