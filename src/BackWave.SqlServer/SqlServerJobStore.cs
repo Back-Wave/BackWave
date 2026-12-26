@@ -51,11 +51,24 @@ namespace BackWave.SqlServer;
 /// </para>
 /// <para>
 /// A pooled connection keeps the last isolation level set on it, for example by a SERIALIZABLE transaction that your
-/// app ran on the same connection string. A statement that the store runs outside a transaction runs at READ
-/// COMMITTED whatever level the connection kept. A transaction that the store begins runs at READ COMMITTED, the level
-/// that SqlClient uses for a transaction begun with no level, so the connection goes back to the pool at READ
-/// COMMITTED. In your transaction, the store runs at your isolation level and does not change it. While an ambient
-/// System.Transactions transaction is active, the store does not change the isolation level of any statement.
+/// app ran on the same connection string. With no ambient System.Transactions transaction, a statement of a store
+/// operation that runs outside a transaction, other than the schema check and migration statements described below,
+/// runs at READ COMMITTED whatever level the connection kept, and a transaction that the store begins runs at READ
+/// COMMITTED, the level that SqlClient uses for a transaction begun with no level, so the connection goes back to the
+/// pool at READ COMMITTED. In your transaction, the store runs at your isolation level and does not change it. While
+/// an ambient System.Transactions transaction flows into a store call, as it does from a TransactionScope created
+/// with <see cref="System.Transactions.TransactionScopeAsyncFlowOption.Enabled"/>, the store does not set READ
+/// COMMITTED on a statement that it runs outside a transaction. That statement runs at the level that its connection
+/// has: the level that the ambient transaction gives a connection that enlists in it, as a connection does by
+/// default, or, with <c>Enlist=false</c> in the connection string, the level that the pooled connection kept. Where
+/// that level is SERIALIZABLE, such a statement that skips locked rows, as in
+/// <see cref="ClaimDirtyRunSummariesAsync"/>, <see cref="WritePumpStatusesAsync"/>, and
+/// <see cref="PurgeTerminalAsync"/>, fails with <see cref="SqlException"/> 650. The first store call that reaches the
+/// database also checks the schema version and, with <see cref="SqlServerStoreOptions.AutoMigrate"/> on, migrates the
+/// schema first. The version check and the migration statements set no isolation level. With no ambient
+/// System.Transactions transaction, the version check and each migration statement outside the coordinated
+/// migration's transaction, which is every statement when <see cref="SqlServerStoreOptions.CoordinateMigration"/> is
+/// off, run at the level that the connection kept.
 /// </para>
 /// <para>
 /// This store sends no wake-up hint. A signal post that wakes a waiting agent slot makes the slot's successor due
