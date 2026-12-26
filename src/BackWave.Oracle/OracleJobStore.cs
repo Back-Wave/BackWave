@@ -4689,10 +4689,9 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         // Subscription-aware backlog: matching transitions the durable cursor has not advanced past. The
         // cursor is -1 when the observer has never delivered, so every matching row counts. The cur CTE
-        // needs a FROM dual for the scalar-subquery projection. The cursor is unknown when the plan is made,
-        // so the catch-all filters stay: 23ai splits them into a queue-index branch, which a split text
-        // loses to a scan of every transition after a cursor far behind. COLLATE BINARY keeps the
-        // comparison binary under any NLS_COMP without blocking that split, which NLSSORT does.
+        // needs a FROM dual for the scalar-subquery projection. COLLATE BINARY on the bind outranks the
+        // column's USING_NLS_COMP, so the match stays binary under any NLS_COMP. Unlike NLSSORT on both
+        // sides, it keeps main's plan, in which 23ai OR-expands the catch-all onto IX_BW_JOBS_LEASED_QUEUE.
         await using var command = Cmd(
             $"""
             WITH cur AS (

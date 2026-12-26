@@ -13,9 +13,10 @@ namespace BackWave.Oracle.Tests;
 /// The NLS-independent form is NLSSORT(x, 'NLS_SORT=BINARY') on both sides. The optimizer turns an equality,
 /// an IN list, a range or a join of that form back into a binary comparison of the columns, so the index
 /// access stays as it is. An equality may also put COLLATE BINARY on its bind, as in
-/// <c>queue = :queue COLLATE BINARY</c>: the explicit collation wins over NLS_COMP. DISTINCT, a GROUP BY, a
-/// UNION and MIN or MAX of a text column follow NLS_SORT too, so a statement that dedupes text groups on the
-/// binary key and reads MIN of each group, whose values are all the same bytes.
+/// <c>queue = :queue COLLATE BINARY</c>: the explicit collation outranks the column's USING_NLS_COMP, so
+/// NLS_COMP never applies. DISTINCT, a GROUP BY, a UNION and MIN or MAX of a text column follow NLS_SORT too,
+/// so a statement that dedupes text must group on the binary key and read MIN of each group, whose values are
+/// all the same bytes.
 /// </summary>
 public sealed class OracleBinaryComparisonSeamTests
 {

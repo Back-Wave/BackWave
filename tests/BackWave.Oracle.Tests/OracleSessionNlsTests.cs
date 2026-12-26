@@ -125,18 +125,18 @@ public sealed class OracleSessionNlsTests : IDisposable
         Assert.True(before is "LINGUISTIC/BINARY_CI" or "BINARY/GERMAN", $"Precondition: the app's session has {before}.");
         Assert.Equal("BINARY/BINARY", await AppNlsAsync(binaryString));
 
-        ObserverLagRequest[] requests =
+        (ObserverLagRequest Request, int Pending)[] cases =
         [
-            new("lag-nls", Enum.GetValues<JobState>(), upperWire, null),
-            new("lag-nls", Enum.GetValues<JobState>(), lowerWire, null),
-            new("lag-nls", Enum.GetValues<JobState>(), null, upper),
-            new("lag-nls", Enum.GetValues<JobState>(), null, lower),
-            new("lag-nls", Enum.GetValues<JobState>(), upperWire, upper),
+            (new("lag-nls", Enum.GetValues<JobState>(), upperWire, null), 1),
+            (new("lag-nls", Enum.GetValues<JobState>(), lowerWire, null), 2),
+            (new("lag-nls", Enum.GetValues<JobState>(), null, upper), 1),
+            (new("lag-nls", Enum.GetValues<JobState>(), null, lower), 2),
+            (new("lag-nls", Enum.GetValues<JobState>(), upperWire, upper), 1),
         ];
-        foreach (var request in requests)
+        foreach (var (request, pending) in cases)
         {
             var expected = await binary.GetObserverLagAsync(request);
-            Assert.True(expected.Pending > 0, $"Precondition: {request.WireName ?? request.Queue} has a backlog.");
+            Assert.Equal(pending, expected.Pending);
             Assert.Equal(expected, await store.GetObserverLagAsync(request));
         }
         Assert.Equal(before, await AppNlsAsync(appString));
