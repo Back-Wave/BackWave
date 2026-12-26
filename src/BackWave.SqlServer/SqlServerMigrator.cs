@@ -22,7 +22,9 @@ public static class SqlServerMigrator
     /// Runs every schema script in version order, bringing the database up to the version this
     /// adapter requires. Idempotent — safe to run against an already-current database. Migration is
     /// coordinated across a cold-booting fleet: exactly one caller applies the schema while the rest
-    /// block, re-check, and no-op, and the whole migration is atomic (all-or-nothing). Transient
+    /// block, re-check, and no-op. The scripts the database lacks each run in their own transaction, so
+    /// each script is atomic (all-or-nothing) and holds its locks only until it commits, and a migration
+    /// that stops part way resumes from the last script it committed. Transient
     /// connection faults from a fleet cold-boot (a connection-handshake storm against a cold pool) are
     /// retried internally with a bounded backoff, so a booting node survives them without the caller
     /// retrying; a fault that persists past those attempts propagates.
@@ -49,7 +51,9 @@ public static class SqlServerMigrator
     /// <param name="coordinate">
     /// When <see langword="true"/> (the default), the migration runs under a transaction-scoped
     /// database lock so that when a whole fleet cold-boots at once, exactly one caller applies the
-    /// schema and the rest block, re-check, and no-op — the migration is also atomic (all-or-nothing).
+    /// schema and the rest block, re-check, and no-op. Each script the database lacks runs in its own
+    /// transaction, so each script is atomic (all-or-nothing) and a stopped migration resumes from the last
+    /// script it committed.
     /// Setting it to <see langword="false"/> is a footgun: it restores the unguarded first-migration
     /// race (concurrent first-boot migrators can throw a duplicate-object error) and is safe only when
     /// the deployment already serializes migration itself (a single migration job, or one Node booting
@@ -143,36 +147,46 @@ public static class SqlServerMigrator
         // Exactly one Node migrates at a time. sp_getapplock with LockOwner='Transaction' is
         // transaction-scoped, so it auto-releases on commit/rollback/disconnect — no leak even if a
         // migrator crashes mid-run — and, with the default -1 timeout, blocks every waiter (honoring
-        // the token via ExecuteNonQueryAsync, no artificial @LockTimeout) until it frees. Running the
-        // whole migration in this one transaction also makes it atomic. The resource is namespaced
-        // away from the per-queue config lock and schema-suffixed so independent schemas sharing one
-        // database don't false-contend; @schema is validated to a strict identifier by SchemaRewriter,
-        // so composing it into the resource literal is safe.
+        // the token via ExecuteNonQueryAsync, no artificial @LockTimeout) until it frees. The
+        // resource is namespaced away from the per-queue config lock and schema-suffixed so
+        // independent schemas sharing one database don't false-contend; @schema is validated to a
+        // strict identifier by SchemaRewriter, so composing it into the resource literal is safe.
+        //
+        // Each script the database lacks runs in a transaction of its own, under the lock. A script that
+        // waits for a table then holds no lock from an earlier script, which is what keeps two scripts that
+        // each change a table live nodes write from deadlocking with those nodes. Script N stamps version
+        // N, so every commit leaves a version that names exactly the scripts applied.
         //
         // NOTE: a transaction-scoped lock structurally forbids non-transactional DDL. The day a
         // migration wants an online index rebuild, that becomes a per-script property (that script opts
         // into a session-scoped lock), decided when it is written — revisit per ADR 0046.
-        await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-        await using (var lockCommand = new SqlCommand(
-            "DECLARE @resource nvarchar(255) = N'BackWave:migration:' + @schema; " +
-            "EXEC sp_getapplock @Resource = @resource, @LockMode = 'Exclusive', @LockOwner = 'Transaction';",
-            connection, transaction))
+        var scripts = Scripts();
+        for (var step = 0; step < scripts.Length; step++)
         {
-            lockCommand.Parameters.AddWithValue("schema", schemaName);
-            // uncounted round trip: migration coordination runs once at startup, on its own connection,
-            // before any store operation exists to charge it to. Its cost is a fixed price for
-            // provisioning the schema rather than a per-operation cost, which is all the budgets watch.
-            await lockCommand.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-        }
+            await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+            await using (var lockCommand = new SqlCommand(
+                "DECLARE @resource nvarchar(255) = N'BackWave:migration:' + @schema; " +
+                "EXEC sp_getapplock @Resource = @resource, @LockMode = 'Exclusive', @LockOwner = 'Transaction';",
+                connection, transaction))
+            {
+                lockCommand.Parameters.AddWithValue("schema", schemaName);
+                // uncounted round trip: migration coordination runs at startup, on its own connection,
+                // before any store operation exists to charge it to. Its cost is a fixed price for
+                // provisioning the schema rather than a per-operation cost, which is all the budgets watch.
+                await lockCommand.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
 
-        // Double-checked locking: re-verify inside the lock so a waiter that queued behind the actual
-        // migrator finds the schema current and no-ops instead of re-running the scripts.
-        if (!await IsSchemaCurrentAsync(connection, transaction, rewriter, cancellationToken).ConfigureAwait(false))
-        {
-            await ApplyScriptsAsync(connection, transaction, rewriter, cancellationToken).ConfigureAwait(false);
+            // Double-checked locking: re-read inside the lock so a waiter that queued behind the actual
+            // migrator finds the scripts it applied and no-ops instead of re-running them.
+            var deployed = await ReadDeployedVersionAsync(connection, transaction, rewriter, cancellationToken).ConfigureAwait(false);
+            if (deployed >= ExpectedSchemaVersion)
+            {
+                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+                return;
+            }
+            await ApplyScriptAsync(connection, transaction, rewriter, scripts[deployed], cancellationToken).ConfigureAwait(false);
+            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         }
-
-        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
     }
 
     // Transient SQL faults a cold-booting fleet can hit that the bounded retry should ride out rather
@@ -188,30 +202,36 @@ public static class SqlServerMigrator
     private static bool IsTransient(SqlException exception) => exception.Number is
         18456 or -2 or 53 or 121 or 233 or 10053 or 10054 or 40197 or 40501 or 40613 or 4060;
 
-    // Runs every embedded schema script in version order on the given connection, optionally inside a
-    // transaction. Shared by the coordinated (in-transaction) and opt-out (autocommit) paths. Each
-    // script is a single batch — the SqlServer schema has no GO separators — so one ExecuteNonQuery
-    // per script is correct.
+    // Runs every embedded schema script in version order, in autocommit: the opt-out path, which the
+    // caller serializes. Each script is a single batch (the SqlServer schema has no GO separators), so
+    // one ExecuteNonQuery per script is correct.
     private static async Task ApplyScriptsAsync(
         SqlConnection connection, SqlTransaction? transaction, SchemaRewriter rewriter,
         CancellationToken cancellationToken)
     {
-        var assembly = typeof(SqlServerMigrator).Assembly;
-        var scripts = assembly.GetManifestResourceNames()
-            .Where(name => name.EndsWith(".sql", StringComparison.Ordinal))
-            .OrderBy(name => name, StringComparer.Ordinal);
-
-        foreach (var script in scripts)
+        foreach (var script in Scripts())
         {
-            using var stream = assembly.GetManifestResourceStream(script)!;
-            using var reader = new StreamReader(stream);
-            var sql = await reader.ReadToEndAsync(cancellationToken).ConfigureAwait(false);
-
-            await using var command = new SqlCommand(rewriter.Rewrite(sql), connection, transaction);
-            // uncounted round trip: applying a schema script is startup provisioning, not store work.
-            // It runs at most once per process on a connection no operation is ever measured through.
-            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            await ApplyScriptAsync(connection, transaction, rewriter, script, cancellationToken).ConfigureAwait(false);
         }
+    }
+
+    // The embedded schema scripts in version order: index N holds the script that stamps version N + 1.
+    private static string[] Scripts() => [.. typeof(SqlServerMigrator).Assembly.GetManifestResourceNames()
+        .Where(name => name.EndsWith(".sql", StringComparison.Ordinal))
+        .OrderBy(name => name, StringComparer.Ordinal)];
+
+    private static async Task ApplyScriptAsync(
+        SqlConnection connection, SqlTransaction? transaction, SchemaRewriter rewriter, string script,
+        CancellationToken cancellationToken)
+    {
+        using var stream = typeof(SqlServerMigrator).Assembly.GetManifestResourceStream(script)!;
+        using var reader = new StreamReader(stream);
+        var sql = await reader.ReadToEndAsync(cancellationToken).ConfigureAwait(false);
+
+        await using var command = new SqlCommand(rewriter.Rewrite(sql), connection, transaction);
+        // uncounted round trip: applying a schema script is startup provisioning, not store work.
+        // It runs at most once per process on a connection no operation is ever measured through.
+        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
     // Enables read-committed snapshot isolation on the target database if it is not already on. RCSI is
@@ -304,6 +324,13 @@ public static class SqlServerMigrator
     private static async Task<bool> IsSchemaCurrentAsync(
         SqlConnection connection, SqlTransaction? transaction, SchemaRewriter rewriter,
         CancellationToken cancellationToken)
+        => await ReadDeployedVersionAsync(connection, transaction, rewriter, cancellationToken).ConfigureAwait(false)
+            >= ExpectedSchemaVersion;
+
+    // The version the schema is stamped at, or 0 when it has no schema_version table or row.
+    private static async Task<int> ReadDeployedVersionAsync(
+        SqlConnection connection, SqlTransaction? transaction, SchemaRewriter rewriter,
+        CancellationToken cancellationToken)
     {
         await using var command = new SqlCommand(
             rewriter.Rewrite(
@@ -313,7 +340,7 @@ public static class SqlServerMigrator
         // uncounted round trip: the schema-version probe is the one-time startup check the budgets
         // exclude by name, on a connection of its own that no operation is measured through.
         var version = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
-        return version is int deployed && deployed >= ExpectedSchemaVersion;
+        return version is int deployed ? deployed : 0;
     }
 
     /// <summary>
