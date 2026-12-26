@@ -48,6 +48,9 @@ internal static class DashboardGlossary
     /// <summary>UTC, sortable, second precision — the dashboard's one time format.</summary>
     public static string Instant(DateTimeOffset instant) => instant.ToUniversalTime().ToString("u");
 
+    public static string FullInstant(DateTimeOffset instant)
+        => instant.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss.FFFFFFF'Z'", CultureInfo.InvariantCulture);
+
     /// <summary>The mark a data-table cell shows when it has no value.</summary>
     public const string EmptyCell = "\u2014";
 

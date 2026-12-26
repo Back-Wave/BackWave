@@ -29,6 +29,14 @@ public class TableValueTests
         => Assert.Equal(expected, DashboardGlossary.CompactInstant(At(instant), At(now)));
 
     [Theory]
+    [InlineData("2026-12-26T12:53:00Z", "2026-12-26 12:53:00Z")]
+    [InlineData("2026-12-26T12:53:00.5Z", "2026-12-26 12:53:00.5Z")]
+    [InlineData("2026-12-26T12:53:00.1234567Z", "2026-12-26 12:53:00.1234567Z")]
+    [InlineData("2026-12-26T12:53:00.1200000+02:00", "2026-12-26 10:53:00.12Z")]
+    public void FullInstant_is_the_UTC_second_with_every_fraction_digit_the_value_has(string instant, string expected)
+        => Assert.Equal(expected, DashboardGlossary.FullInstant(At(instant)));
+
+    [Theory]
     [InlineData("node-a:default:0123456789abcdef0123456789abcdef", "node-a:default:01234567", "89abcdef0123456789abcdef")]
     [InlineData("ip-10-0-12-34.eu-west-1.compute.internal:billing-priority-workers:fedcba9876543210fedcba9876543210",
         "ip-10-0-12-34.eu-west-1.compute.internal:billing-priority-workers:fedcba98", "76543210fedcba9876543210")]
@@ -64,6 +72,15 @@ public class TableValueTests
         var html = await RenderTimeAsync(At("2026-12-25T07:15:09+01:00"));
         Assert.Equal(
             "<time class=\"bw-time\" datetime=\"2026-12-25T06:15:09Z\" title=\"2026-12-25 06:15:09Z\" aria-label=\"2026-12-25 06:15:09Z\">Dec 25 06:15Z</time>",
+            html.Trim());
+    }
+
+    [Fact]
+    public async Task TimeValue_with_fractions_keeps_all_of_them_in_its_title_and_accessible_name()
+    {
+        var html = await RenderTimeAsync(At("2026-12-26T09:41:07.1234567Z"));
+        Assert.Equal(
+            "<time class=\"bw-time\" datetime=\"2026-12-26T09:41:07.123Z\" title=\"2026-12-26 09:41:07.1234567Z\" aria-label=\"2026-12-26 09:41:07.1234567Z\">09:41:07Z</time>",
             html.Trim());
     }
 
