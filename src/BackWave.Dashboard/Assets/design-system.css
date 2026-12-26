@@ -833,6 +833,8 @@ html, body { height: 100%; }
 .stat-card { padding: var(--space-4); }
 /* minmax(0, 1fr): a card never grows past its column; a wider table scrolls inside it. */
 .dash-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-4); align-items: stretch; }
+/* A table in a half-width card wraps a header before it scrolls. */
+.dash-grid .ptable:not(.ptable--plain) th { white-space: normal; }
 @container content (max-width: 640px) {
   .stats-row { grid-template-columns: 1fr; }
 }
@@ -857,6 +859,8 @@ html, body { height: 100%; }
    a squeezed table from folding it into a column of a few characters. */
 .ptable td.wrap-anywhere { overflow-wrap: anywhere; min-width: 20ch; }
 .ptable td.wrap-anywhere--no-min { min-width: 0; }
+/* A data-table header stays on one line; card mode hides the header row and shows each cell's label. */
+.ptable:not(.ptable--plain) th { white-space: nowrap; }
 /* A short table time (see the TimeValue component) never breaks; its full value is in its title. */
 .bw-time { white-space: nowrap; }
 /* A worker id shows its host, group and first 8 hex digits. The other 24 stay in the DOM for copy and
