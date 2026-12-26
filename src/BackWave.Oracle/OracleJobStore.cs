@@ -4251,6 +4251,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         // Matching rows after the cursor, in Position order, not yet resolved. The head-of-line block (a
         // Pending row still in its backoff window) is detected in the loop below, not in SQL.
         var candidates = new List<ObserverClaimedDelivery>();
+        var subscription = SubscriptionFilterOnJobsAliasJ(request.WireName, request.Queue, out var subscriptionParameters);
         await using (var scan = Cmd(
             $"""
             SELECT t.position, t.job_id, t.ordinal, j.wire_name, j.queue, t.state, t.attempt,
@@ -4260,8 +4261,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
             LEFT JOIN backwave.observer_deliveries d ON NLSSORT(d.observer_id, 'NLS_SORT=BINARY') = NLSSORT(:id, 'NLS_SORT=BINARY') AND d.position = t.position
             WHERE t.position > :cursor
               AND t.state IN ({StatesInClause(states)})
-              AND (:wire IS NULL OR NLSSORT(j.wire_name, 'NLS_SORT=BINARY') = NLSSORT(:wire, 'NLS_SORT=BINARY'))
-              AND (:queue IS NULL OR NLSSORT(j.queue, 'NLS_SORT=BINARY') = NLSSORT(:queue, 'NLS_SORT=BINARY'))
+              {subscription}
               AND (d.resolution IS NULL OR d.resolution = 0)
             ORDER BY t.position
             FETCH FIRST :take ROWS ONLY
@@ -4270,8 +4270,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         {
             scan.Parameters.Add(Str("id", request.ObserverId));
             scan.Parameters.Add(Long("cursor", cursor));
-            scan.Parameters.Add(StrN("wire", request.WireName));
-            scan.Parameters.Add(StrN("queue", request.Queue));
+            scan.Parameters.AddRange(subscriptionParameters);
             scan.Parameters.Add(Int("take", Math.Max(0, request.MaxRows)));
             await using var reader = await ExecuteLobReaderAsync(scan, options.Bounds.MaxFailureDetailBytes, LobFetchWindowRows, cancellationToken).ConfigureAwait(false);
             while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
@@ -4456,6 +4455,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
 
         // The first matching row after the cursor still unresolved - the cursor cannot pass it.
         long? block;
+        var subscription = SubscriptionFilterOnJobsAliasJ(wireName, queue, out var subscriptionParameters);
         await using (var blockCommand = Cmd(
             $"""
             SELECT MIN(t.position)
@@ -4464,8 +4464,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
             LEFT JOIN backwave.observer_deliveries d ON NLSSORT(d.observer_id, 'NLS_SORT=BINARY') = NLSSORT(:id, 'NLS_SORT=BINARY') AND d.position = t.position
             WHERE t.position > :cursor AND t.position <= :horizon
               AND t.state IN ({StatesInClause(states)})
-              AND (:wire IS NULL OR NLSSORT(j.wire_name, 'NLS_SORT=BINARY') = NLSSORT(:wire, 'NLS_SORT=BINARY'))
-              AND (:queue IS NULL OR NLSSORT(j.queue, 'NLS_SORT=BINARY') = NLSSORT(:queue, 'NLS_SORT=BINARY'))
+              {subscription}
               AND (d.resolution IS NULL OR d.resolution = 0)
             """,
             connection, transaction))
@@ -4473,8 +4472,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
             blockCommand.Parameters.Add(Str("id", observerId));
             blockCommand.Parameters.Add(Long("cursor", cursor));
             blockCommand.Parameters.Add(Long("horizon", horizon));
-            blockCommand.Parameters.Add(StrN("wire", wireName));
-            blockCommand.Parameters.Add(StrN("queue", queue));
+            blockCommand.Parameters.AddRange(subscriptionParameters);
             var result = await blockCommand.ExecuteScalarCountedAsync(cancellationToken).ConfigureAwait(false);
             block = result is null or DBNull ? null : Convert.ToInt64(result);
         }
@@ -4641,6 +4639,26 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
     /// <summary>Renders a JobState int list as a SQL IN body; an empty subscription matches nothing.</summary>
     private static string StatesInClause(int[] states) => states.Length == 0 ? "NULL" : string.Join(',', states);
 
+    // The catch-all (:x IS NULL OR NLSSORT(col) = NLSSORT(:x)) form keeps the 23ai optimizer from seeking
+    // IX_BW_JOBS_LEASED_QUEUE. Oracle binds '' as NULL, so an empty filter matches every row.
+    private static string SubscriptionFilterOnJobsAliasJ(string? wireName, string? queue, out OracleParameter[] parameters)
+    {
+        var conditions = new List<string>();
+        var bound = new List<OracleParameter>();
+        if (!string.IsNullOrEmpty(wireName))
+        {
+            conditions.Add("AND NLSSORT(j.wire_name, 'NLS_SORT=BINARY') = NLSSORT(:wire, 'NLS_SORT=BINARY')");
+            bound.Add(Str("wire", wireName));
+        }
+        if (!string.IsNullOrEmpty(queue))
+        {
+            conditions.Add("AND NLSSORT(j.queue, 'NLS_SORT=BINARY') = NLSSORT(:queue, 'NLS_SORT=BINARY')");
+            bound.Add(Str("queue", queue));
+        }
+        parameters = [.. bound];
+        return string.Join(' ', conditions);
+    }
+
     private static int[] ParseStates(string states) => states.Length == 0
         ? []
         : states.Split(',').Select(int.Parse).ToArray();
@@ -4666,6 +4684,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
 
         var states = request.States.Select(s => (int)s).ToArray();
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        var subscription = SubscriptionFilterOnJobsAliasJ(request.WireName, request.Queue, out var subscriptionParameters);
         // Subscription-aware backlog: matching transitions the durable cursor has not advanced past. The
         // cursor is -1 when the observer has never delivered, so every matching row counts. The cur CTE
         // needs a FROM dual for the scalar-subquery projection.
@@ -4682,14 +4701,12 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
                 JOIN backwave.jobs j ON j.job_id = t.job_id
                 WHERE t.position > (SELECT pos FROM cur)
                   AND t.state IN ({StatesInClause(states)})
-                  AND (:wire IS NULL OR NLSSORT(j.wire_name, 'NLS_SORT=BINARY') = NLSSORT(:wire, 'NLS_SORT=BINARY'))
-                  AND (:queue IS NULL OR NLSSORT(j.queue, 'NLS_SORT=BINARY') = NLSSORT(:queue, 'NLS_SORT=BINARY'))
+                  {subscription}
             ) agg
             """,
             connection);
         command.Parameters.Add(Str("id", request.ObserverId));
-        command.Parameters.Add(StrN("wire", request.WireName));
-        command.Parameters.Add(StrN("queue", request.Queue));
+        command.Parameters.AddRange(subscriptionParameters);
 
         await using var reader = (OracleDataReader)await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
         if (!await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
