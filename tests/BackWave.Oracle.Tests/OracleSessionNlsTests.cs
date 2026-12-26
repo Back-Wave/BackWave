@@ -105,6 +105,43 @@ public sealed class OracleSessionNlsTests : IDisposable
             (await store.SuggestTagsAsync(new TagSuggestQuery { Key = upperKey })).Select(s => s.Value));
     }
 
+    [Theory]
+    [MemberData(nameof(AppSessionSettings))]
+    public async Task TheObserverLag_CountsOnlyTheExactWireAndQueue_OnTheAppsSession(string settings)
+    {
+        await OracleTestDatabase.CreateFreshStoreAsync();
+        var appString = NewPoolString(maxPoolSize: 1);
+        await GiveTheAppPoolAsync(appString, settings);
+        var store = new OracleJobStore(new OracleStoreOptions { ConnectionString = appString });
+        var binaryString = NewPoolString(maxPoolSize: 1);
+        var binary = new OracleJobStore(new OracleStoreOptions { ConnectionString = binaryString });
+        var suffix = Guid.NewGuid().ToString("N");
+        var (upper, lower) = ($"Orders-{suffix}", $"orders-{suffix}");
+        var (upperWire, lowerWire) = ($"Wire-{suffix}", $"wire-{suffix}");
+        Assert.Equal(EnqueueResult.Ok, await store.EnqueueAsync(Job(upper) with { WireName = upperWire }, T0));
+        Assert.Equal(EnqueueResult.Ok, await store.EnqueueAsync(Job(lower) with { WireName = lowerWire }, T0));
+        Assert.Equal(EnqueueResult.Ok, await store.EnqueueAsync(Job(lower) with { WireName = lowerWire }, T0.AddMinutes(1)));
+        var before = await AppNlsAsync(appString);
+        Assert.True(before is "LINGUISTIC/BINARY_CI" or "BINARY/GERMAN", $"Precondition: the app's session has {before}.");
+        Assert.Equal("BINARY/BINARY", await AppNlsAsync(binaryString));
+
+        ObserverLagRequest[] requests =
+        [
+            new("lag-nls", Enum.GetValues<JobState>(), upperWire, null),
+            new("lag-nls", Enum.GetValues<JobState>(), lowerWire, null),
+            new("lag-nls", Enum.GetValues<JobState>(), null, upper),
+            new("lag-nls", Enum.GetValues<JobState>(), null, lower),
+            new("lag-nls", Enum.GetValues<JobState>(), upperWire, upper),
+        ];
+        foreach (var request in requests)
+        {
+            var expected = await binary.GetObserverLagAsync(request);
+            Assert.True(expected.Pending > 0, $"Precondition: {request.WireName ?? request.Queue} has a backlog.");
+            Assert.Equal(expected, await store.GetObserverLagAsync(request));
+        }
+        Assert.Equal(before, await AppNlsAsync(appString));
+    }
+
     public void Dispose()
     {
         foreach (var pool in _pools)
