@@ -237,6 +237,28 @@ public sealed class AgentRunListTests
         Assert.Null(AgentRunSummaries.View(row with { Summary = stored with { Status = (int)AgentRunStatus.Completed, WaitReason = null, WaitingSince = null } }).BudgetHold);
     }
 
+    [Fact]
+    public async Task ARowABudgetHeldBeforeTheHoldColumns_NamesItsBudget_AfterTheFirstPassOfAHost()
+    {
+        var host = new AgentTestHost(gates: AllowAll, governance: ApprovedSpending, agentOptions: SmallRefundBudget);
+        var runId = await host.Agents.StartAsync<RefundAgent, RefundState>(new RefundState("order-8", 40m));
+        await host.DrainAsync();
+        await host.RefreshAsync();
+        var store = host.Harness.Store;
+        await store.MarkRunsDirtyAsync([runId]);
+        await host.Harness.AdvanceAsync(AgentTestHost.RefreshGap);
+        var claimed = Assert.Single(await store.ClaimDirtyRunSummariesAsync(
+            new DirtyRunSummaryQuery { RefreshedBefore = host.Harness.Now, StaleBefore = host.Harness.Now }, host.Harness.Now));
+        Assert.Equal([true], await store.WriteRunSummariesAsync(
+            [new RunSummaryWrite((await StoredAsync(host, runId)) with { BudgetHold = null }, claimed.Version, null, claimed.WalkFrom)], host.Harness.Now));
+        await host.Harness.AdvanceAsync(AgentTestHost.RefreshGap);
+        Assert.Null((await RowAsync(host, runId)).BudgetHold);
+
+        await host.RefresherOver(store).PassAsync(CancellationToken.None);
+
+        Assert.Equal(new BudgetHold("payments.refund", AgentBudgetScope.Run(runId), Cents, 4_000), (await RowAsync(host, runId)).BudgetHold);
+    }
+
     [Theory]
     [InlineData(40, true)]
     [InlineData(39, false)]

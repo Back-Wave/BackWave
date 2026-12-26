@@ -404,7 +404,7 @@ internal sealed class AgentRunSummaryRefresher(IJobStore store, AgentCatalog cat
 
     private async ValueTask MarkEveryRunListedHeldAsync(Mark mark, CancellationToken cancellationToken)
     {
-        foreach (var held in new[] { AgentWaitReason.Paused, AgentWaitReason.Quarantined })
+        foreach (var held in new[] { AgentWaitReason.Paused, AgentWaitReason.Quarantined, AgentWaitReason.BudgetExhausted })
         {
             await MarkListedAsync(new RunSummaryFilter { Status = (int)AgentRunStatus.Waiting, WaitReason = (int)held }, _ => true, mark, cancellationToken)
                 .ConfigureAwait(false);
