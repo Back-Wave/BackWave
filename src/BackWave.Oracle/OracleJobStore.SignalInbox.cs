@@ -181,7 +181,7 @@ public sealed partial class OracleJobStore : ISignalInboxStore
         command.Parameters.Add(Long("now", now.UtcTicks));
         command.Parameters.Add(Int("cap", options.Bounds.MaxPendingSignalsPerRun));
         await using var reader = (OracleDataReader)await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        if (!await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
         {
             return null;
         }
@@ -232,7 +232,7 @@ public sealed partial class OracleJobStore : ISignalInboxStore
             find.Parameters.Add(Str("waitKey", waitKey));
             find.Parameters.Add(Tstz("now", now));
             await using var reader = (OracleDataReader)await find.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 waiting.Add(ReadGuid(reader, 0));
             }
@@ -414,7 +414,7 @@ public sealed partial class OracleJobStore : ISignalInboxStore
         read.Parameters.Add(Long("sequence", ((OracleDecimal)claimed.Value).ToInt64()));
         await using var reader = await ExecuteLobReaderAsync(read, options.Bounds.MaxSignalPayloadBytes, SingleRow, cancellationToken)
             .ConfigureAwait(false);
-        await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+        await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false);
         return ReadSignal(reader);
     }
 
@@ -552,7 +552,7 @@ public sealed partial class OracleJobStore : ISignalInboxStore
         command.Parameters.Add(Raw("slotId", slotId));
         await using var reader = await ExecuteLobReaderAsync(command, options.Bounds.MaxSignalPayloadBytes, SingleRow, cancellationToken)
             .ConfigureAwait(false);
-        await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+        await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false);
         var lease = reader.IsDBNull(3)
             ? null
             : new SlotLease(
@@ -633,7 +633,7 @@ public sealed partial class OracleJobStore : ISignalInboxStore
             read.Parameters.Add(Raw("signalId", signalId));
             read.Parameters.Add(Raw("slotId", slotId));
             await using var reader = (OracleDataReader)await read.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+            await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false);
             facts = new DenyFacts(
                 reader.IsDBNull(0) ? null : reader.GetInt64(0),
                 reader.IsDBNull(1) ? null : ReadGuid(reader, 1),
@@ -741,7 +741,7 @@ public sealed partial class OracleJobStore : ISignalInboxStore
         command.Parameters.Add(Int("take", take));
         var holds = new List<RunHold>();
         await using var reader = (OracleDataReader)await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
         {
             holds.Add(ReadHold(reader));
         }
@@ -771,7 +771,7 @@ public sealed partial class OracleJobStore : ISignalInboxStore
         command.Parameters.Add(Raw("workflowId", workflowId));
         var holds = new List<RunHold>();
         await using var reader = (OracleDataReader)await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
         {
             holds.Add(ReadHold(reader));
         }
@@ -783,7 +783,7 @@ public sealed partial class OracleJobStore : ISignalInboxStore
         var signals = new List<InboxSignal>();
         await using var reader = await ExecuteLobReaderAsync(command, options.Bounds.MaxSignalPayloadBytes, LobFetchWindowRows, cancellationToken)
             .ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
         {
             signals.Add(ReadSignal(reader));
         }

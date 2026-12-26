@@ -284,7 +284,7 @@ public sealed partial class OracleJobStore : IBudgetStore
             scan.Parameters.Add(Tstz("leaseNow", now));
             scan.Parameters.Add(Int("max", Math.Min(limit, options.Bounds.MaxPurgeBatch)));
             await using var reader = (OracleDataReader)await scan.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 dead.Add(ReadGuid(reader, 0));
             }
@@ -333,7 +333,7 @@ public sealed partial class OracleJobStore : IBudgetStore
         {
             read.Parameters.Add(Raw("reservationId", reservationId));
             await using var reader = (OracleDataReader)await read.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 keys.Add(reader.GetString(0));
             }
@@ -588,7 +588,7 @@ public sealed partial class OracleJobStore : IBudgetStore
                 command.Parameters.Add(Str($"k{i}", slice[i]));
             }
             await using var reader = (OracleDataReader)await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 rows.Add(new BudgetRow
                 {
@@ -630,7 +630,7 @@ public sealed partial class OracleJobStore : IBudgetStore
                 connection, transaction);
             AddIdList(read, "w", slice);
             await using var reader = (OracleDataReader)await read.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 keys.Add(reader.GetString(0));
             }

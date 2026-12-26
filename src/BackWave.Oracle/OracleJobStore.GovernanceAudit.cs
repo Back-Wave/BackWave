@@ -565,7 +565,7 @@ public sealed partial class OracleJobStore : IGovernanceAuditStore
         command.Parameters.Add(Raw("holdId", holdId));
         await using var reader = await ExecuteLobReaderAsync(command, options.Bounds.MaxGovernanceDetailBytes, SingleRow, cancellationToken)
             .ConfigureAwait(false);
-        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        if (!await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
         {
             return null;
         }
@@ -591,7 +591,7 @@ public sealed partial class OracleJobStore : IGovernanceAuditStore
         await using (var reader = await ExecuteLobReaderAsync(
             command, options.Bounds.MaxGovernanceDetailBytes, LobFetchWindowRows, cancellationToken).ConfigureAwait(false))
         {
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 rows.Add(ReadRecordRow(reader));
             }
@@ -621,7 +621,7 @@ public sealed partial class OracleJobStore : IGovernanceAuditStore
                 connection, transaction);
             AddIdList(read, "r", slice);
             await using var reader = await read.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 attributes.Add((ReadGuid(reader, 0), reader.GetString(1), reader.GetString(2)));
             }

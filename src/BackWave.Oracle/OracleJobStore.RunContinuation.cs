@@ -133,7 +133,7 @@ public sealed partial class OracleJobStore : IRunContinuationStore
         {
             read.Parameters.Add(Raw("fromId", from));
             await using var reader = (OracleDataReader)await read.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 budgets.Add(reader.GetString(0));
             }
@@ -175,7 +175,7 @@ public sealed partial class OracleJobStore : IRunContinuationStore
         read.Parameters.Add(Raw("fromId", continuation.From));
         read.Parameters.Add(Str("run", continuation.RunId.ToString("D")));
         await using var reader = (OracleDataReader)await read.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-        await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+        await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false);
         return (reader.GetInt32(0) > 0, reader.GetInt32(1) > 0);
     }
 
@@ -192,7 +192,7 @@ public sealed partial class OracleJobStore : IRunContinuationStore
             read.Parameters.Add(Raw("fromId", from));
             AddAddresses(read, slice);
             await using var reader = (OracleDataReader)await read.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 held.Add(Convert.ToHexString((byte[])reader.GetValue(0)));
             }

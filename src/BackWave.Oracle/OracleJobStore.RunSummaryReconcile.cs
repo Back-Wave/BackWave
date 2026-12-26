@@ -60,7 +60,7 @@ public sealed partial class OracleJobStore
         var changed = new List<Guid>();
         await using (var reader = await find.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false))
         {
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 changed.Add(ReadGuid(reader, 0));
             }

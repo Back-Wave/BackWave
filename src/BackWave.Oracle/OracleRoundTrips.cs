@@ -126,11 +126,14 @@ internal static class OracleRoundTrips
         return Cancellable(command.ExecuteScalarAsync(cancellationToken), cancellationToken);
     }
 
+    internal static Task<bool> ReadCancellableAsync(this OracleDataReader reader, CancellationToken cancellationToken)
+        => Cancellable(reader.ReadAsync(cancellationToken), cancellationToken);
+
     // ODP.NET raises OperationCanceledException only when ORA-01013 heads the error stack. When the server
     // reads the cancel inside recursive SQL, such as the dictionary reads behind a statement of a PL/SQL block,
     // ORA-00604 heads the stack with the ORA-01013 below it, and ODP.NET puts the whole stack in one error
     // whose Number is 604.
-    private static async Task<T> Cancellable<T>(Task<T> call, CancellationToken cancellationToken)
+    internal static async Task<T> Cancellable<T>(Task<T> call, CancellationToken cancellationToken)
     {
         try
         {

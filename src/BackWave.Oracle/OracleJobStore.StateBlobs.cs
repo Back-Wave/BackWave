@@ -81,7 +81,7 @@ public sealed partial class OracleJobStore : IStateBlobStore
         command.Parameters.Add(Address("address", address));
         await using var reader = await ExecuteLobReaderAsync(command, StateBlobPrefetchBytes, SingleRow, cancellationToken)
             .ConfigureAwait(false);
-        return await reader.ReadAsync(cancellationToken).ConfigureAwait(false)
+        return await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false)
             ? (ReadOnlyMemory<byte>?)ReadBytes(reader, 0)
             : null;
     }

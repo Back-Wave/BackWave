@@ -435,7 +435,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
                     "SELECT state FROM backwave.jobs WHERE job_id = :id FOR UPDATE", connection, transaction);
                 parent.Parameters.Add(Raw("id", parentId));
                 await using var reader = (OracleDataReader)await parent.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-                if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                if (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
                 {
                     states[parentId] = (JobState)reader.GetInt32(0);
                 }
@@ -645,7 +645,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
                 {
                     limit.Parameters.Add(Str("queue", queue));
                     await using var reader = await limit.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-                    if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                    if (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
                     {
                         configured = reader.IsDBNull(0) ? null : reader.GetInt32(0);
                         paused = reader.GetInt32(1) != 0;
@@ -709,7 +709,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
                 // does not need more fetch trips than the byte cap on one window makes necessary.
                 var claimWindowRows = Math.Max(take, LobFetchWindowRows);
                 await using var reader = await ExecuteLobReaderAsync(claim, options.Bounds.MaxPayloadBytes, claimWindowRows, cancellationToken).ConfigureAwait(false);
-                while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
                 {
                     var job = ReadJob(reader);
                     // Oracle has no multi-row RETURNING, so the claim reads the row BEFORE it leases it and
@@ -822,7 +822,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
             cmd.Parameters.Add(Str($"q{i}", request.Queues[i]));
         }
         await using var reader = (OracleDataReader)await cmd.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        if (!await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
         {
             return null; // nothing scheduled in any served, non-paused queue
         }
@@ -917,7 +917,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         applock.Parameters.Add(Str("queue", queue));
         await using var reader = await applock.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
         var anchored = false;
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
         {
             anchored = true;
         }
@@ -1186,7 +1186,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
             fence.Parameters.Add(Tstz("now", now));
             await using var reader = (OracleDataReader)await fence
                 .ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 live[ReadGuid(reader, 0)] = (
                     reader.IsDBNull(1) ? null : reader.GetString(1), reader.GetInt32(2), reader.GetInt32(3) != 0);
@@ -1346,7 +1346,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
             {
                 AddIdList(withChildren, "p", terminalIds);
                 await using var reader = (OracleDataReader)await withChildren.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-                while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
                 {
                     parents.Add(ReadGuid(reader, 0));
                 }
@@ -1419,7 +1419,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
             {
                 edges.Parameters.Add(Raw("parent", currentParent));
                 await using var reader = (OracleDataReader)await edges.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-                while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
                 {
                     children.Add(ReadGuid(reader, 0));
                 }
@@ -1444,7 +1444,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
                 {
                     child.Parameters.Add(Raw("id", childId));
                     await using var reader = await child.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-                    if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                    if (!await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
                     {
                         throw Invariant.Halt(
                             InvariantTrigger.DanglingGatingEdge,
@@ -1556,7 +1556,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
             select.Parameters.Add(Str("worker", workerId));
             select.Parameters.Add(Tstz("now", now));
             await using var reader = (OracleDataReader)await select.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 renewed[ReadGuid(reader, 0)] = reader.GetInt32(1) != 0;
             }
@@ -1641,7 +1641,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
                 select.Parameters.Add(Str($"q{i}", queues[i]));
             }
             await using var reader = (OracleDataReader)await select.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 expired.Add((ReadGuid(reader, 0), reader.GetInt32(1), reader.GetInt32(2) != 0));
             }
@@ -1752,7 +1752,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
                 withChildren.Parameters.Add(Clob("payload", JsonSerializer.Serialize(
                     ended.Select(e => new IdRow(Convert.ToHexString(e.JobId.ToByteArray()))))));
                 await using var reader = (OracleDataReader)await withChildren.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-                while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
                 {
                     parents.Add(ReadGuid(reader, 0));
                 }
@@ -1811,7 +1811,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         {
             select.Parameters.Add(Str("owner", workerId));
             await using var reader = (OracleDataReader)await select.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 held.Add((ReadGuid(reader, 0), reader.GetInt32(1), reader.GetInt32(2) != 0));
             }
@@ -1928,7 +1928,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
                 withChildren.Parameters.Add(Clob("payload", JsonSerializer.Serialize(
                     endedIds.Select(id => new IdRow(Convert.ToHexString(id.ToByteArray()))))));
                 await using var reader = (OracleDataReader)await withChildren.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-                while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
                 {
                     parents.Add(ReadGuid(reader, 0));
                 }
@@ -1971,7 +1971,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         {
             current.Parameters.Add(Raw("id", jobId));
             await using var reader = await current.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            if (!await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 return CancelResult.NotCancellable;
             }
@@ -2178,7 +2178,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         {
             select.Parameters.Add(Str("id", scheduleId));
             await using var reader = await ExecuteLobReaderAsync(select, options.Bounds.MaxPayloadBytes, SingleRow, cancellationToken).ConfigureAwait(false);
-            if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            if (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 schedule = (reader.GetString(0), ReadBytes(reader, 1), reader.GetString(2));
             }
@@ -2233,7 +2233,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
 
         var records = new List<OperatorAuditRecord>();
         await using var reader = (OracleDataReader)await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
         {
             var action = (OperatorAction)reader.GetInt32(1);
             records.Add(new OperatorAuditRecord(reader.GetString(0), action, reader.GetString(2), ReadTstz(reader, 3))
@@ -2558,7 +2558,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
 
         var snapshots = new List<ScheduleSnapshot>();
         await using var reader = await ExecuteLobReaderAsync(command, UncappedTextPrefetchBytes, LobFetchWindowRows, cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
         {
             snapshots.Add(new ScheduleSnapshot(
                 new ScheduleRecord
@@ -2617,7 +2617,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
             {
                 select.Parameters.Add(Str("id", decision.ScheduleId));
                 await using var reader = await ExecuteLobReaderAsync(select, options.Bounds.MaxPayloadBytes, SingleRow, cancellationToken).ConfigureAwait(false);
-                if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                if (!await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
                 {
                     throw Invariant.Halt(
                         InvariantTrigger.GuaranteedRowAbsent,
@@ -2727,7 +2727,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         JobRecord? record;
         await using (var reader = await ExecuteLobReaderAsync(command, options.Bounds.MaxPayloadBytes, SingleRow, cancellationToken).ConfigureAwait(false))
         {
-            record = await reader.ReadAsync(cancellationToken).ConfigureAwait(false) ? ReadJob(reader) : null;
+            record = await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false) ? ReadJob(reader) : null;
         }
         if (record is null)
         {
@@ -2748,7 +2748,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         await using var command = Cmd("SELECT output FROM backwave.jobs WHERE job_id = :id", connection);
         command.Parameters.Add(Raw("id", jobId));
         await using var reader = await ExecuteLobReaderAsync(command, options.Bounds.MaxOutputBytes, SingleRow, cancellationToken).ConfigureAwait(false);
-        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false) || reader.IsDBNull(0))
+        if (!await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false) || reader.IsDBNull(0))
         {
             return null;
         }
@@ -2774,7 +2774,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
 
         var transitions = new List<JobTransition>();
         await using var reader = await ExecuteLobReaderAsync(command, options.Bounds.MaxFailureDetailBytes, LobFetchWindowRows, cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
         {
             transitions.Add(new JobTransition(
                 reader.GetInt64(0),
@@ -2815,7 +2815,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         var jobs = new List<JobRecord>();
         await using (var reader = await ExecuteLobReaderAsync(command, options.Bounds.MaxPayloadBytes, LobFetchWindowRows, cancellationToken).ConfigureAwait(false))
         {
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 jobs.Add(ReadJob(reader));
             }
@@ -2835,7 +2835,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
 
         var counts = new List<QueueStateCount>();
         await using var reader = (OracleDataReader)await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
         {
             counts.Add(new QueueStateCount(
                 reader.GetString(0), ReadState(reader, 1), reader.GetInt32(2)));
@@ -2941,7 +2941,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
 
         var facets = new List<TagFacet>();
         await using var reader = (OracleDataReader)await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
         {
             facets.Add(new TagFacet(DecodeTag(reader.GetString(0)), reader.GetInt32(1)));
         }
@@ -2989,7 +2989,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
                 + "FETCH FIRST :limit ROWS ONLY");
 
             await using var reader = (OracleDataReader)await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 suggestions.Add(new TagSuggestion(query.Key, DecodeTag(reader.GetString(0))));
             }
@@ -3026,7 +3026,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
             + "FETCH FIRST :limit ROWS ONLY");
 
         await using var stageOneReader = (OracleDataReader)await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-        while (await stageOneReader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        while (await stageOneReader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
         {
             var name = DecodeTag(stageOneReader.GetString(1));
             suggestions.Add(stageOneReader.GetInt32(0) == 0
@@ -3055,7 +3055,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
 
         var settings = new List<QueueSettings>();
         await using var reader = (OracleDataReader)await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
         {
             settings.Add(new QueueSettings(
                 reader.GetString(0), reader.GetInt32(1) != 0, reader.IsDBNull(2) ? null : reader.GetInt32(2)));
@@ -3310,7 +3310,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
             AddIdList(command, "p", slice);
             command.Parameters.Add(Raw("id", workflowId));
             await using var reader = (OracleDataReader)await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 members.Add(ReadGuid(reader, 0));
             }
@@ -3384,7 +3384,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
             "SELECT workflow_id, state FROM backwave.jobs WHERE workflow_id IS NOT NULL", connection))
         {
             await using var reader = (OracleDataReader)await members.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 var wf = ReadGuid(reader, 0);
                 (statesByWorkflow.TryGetValue(wf, out var list) ? list : statesByWorkflow[wf] = [])
@@ -3398,7 +3398,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
             "ORDER BY created_at, workflow_id", connection))
         {
             await using var reader = await ExecuteLobReaderAsync(workflows, UncappedTextPrefetchBytes, LobFetchWindowRows, cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 var workflowId = ReadGuid(reader, 0);
                 var states = statesByWorkflow.GetValueOrDefault(workflowId) ?? [];
@@ -3444,7 +3444,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
                 $"SELECT workflow_id, name, created_at, restarted_from FROM backwave.workflows {where}{order} FETCH FIRST :take ROWS ONLY");
             workflows.Parameters.Add(Int("take", query.ClampedMaxResults(options.Bounds)));
             await using var reader = await ExecuteLobReaderAsync(workflows, UncappedTextPrefetchBytes, LobFetchWindowRows, cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 page.Add((
                     ReadGuid(reader, 0),
@@ -3461,7 +3461,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
                 $"SELECT workflow_id, state FROM backwave.jobs WHERE workflow_id IN ({ParameterList("w", slice.Length)})", connection);
             AddIdList(members, "w", slice);
             await using var reader = (OracleDataReader)await members.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 var wf = ReadGuid(reader, 0);
                 (statesByWorkflow.TryGetValue(wf, out var list) ? list : statesByWorkflow[wf] = [])
@@ -3501,7 +3501,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         {
             row.Parameters.Add(Raw("id", workflowId));
             await using var reader = await ExecuteLobReaderAsync(row, UncappedTextPrefetchBytes, SingleRow, cancellationToken).ConfigureAwait(false);
-            if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            if (!await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 return null;
             }
@@ -3518,7 +3518,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         {
             memberRows.Parameters.Add(Raw("id", workflowId));
             await using var reader = await ExecuteLobReaderAsync(memberRows, options.Bounds.MaxPayloadBytes, LobFetchWindowRows, cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 members.Add(ReadJob(reader));
             }
@@ -3532,7 +3532,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         {
             edgeRows.Parameters.Add(Raw("id", workflowId));
             await using var reader = (OracleDataReader)await edgeRows.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 edges.Add(new WorkflowEdge(ReadGuid(reader, 0), ReadGuid(reader, 1)));
             }
@@ -3565,7 +3565,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         {
             parents.Parameters.Add(Raw("id", jobId));
             await using var reader = (OracleDataReader)await parents.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 gatingParents.Add(ReadGuid(reader, 0));
             }
@@ -3577,7 +3577,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         {
             childRows.Parameters.Add(Raw("id", jobId));
             await using var reader = (OracleDataReader)await childRows.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 children.Add(ReadGuid(reader, 0));
             }
@@ -3650,7 +3650,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
             readMovingEnd.Parameters.Add(Long("fromSequence", from.Sequence));
             readMovingEnd.Parameters.Add(Int("window", window));
             await using var reader = (OracleDataReader)await readMovingEnd.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            if (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 movingEnd = new PurgeWindow(ReadTstz(reader, 0), reader.GetInt64(1));
             }
@@ -3748,7 +3748,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         using var refCursor = (OracleRefCursor)cursor.Value;
         await using (var reader = refCursor.GetDataReader())
         {
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 purged++;
                 if (!reader.IsDBNull(0))
@@ -3761,7 +3761,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         using var standaloneRefCursor = (OracleRefCursor)standaloneCursor.Value;
         await using (var reader = standaloneRefCursor.GetDataReader())
         {
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 purgedOutsideWorkflows.Add(ReadGuid(reader, 0));
             }
@@ -3783,7 +3783,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
             connection);
         command.Parameters.Add(Int("class", (int)stateClass));
         await using var reader = (OracleDataReader)await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        if (!await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
         {
             return PurgeWalk.Initial;
         }
@@ -3910,7 +3910,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
             AddIdList(lockInboxes, "c", candidates);
             AddIdList(lockInboxes, "o", orphanInboxes);
             await using var reader = (OracleDataReader)await lockInboxes.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 inboxes.Add(ReadGuid(reader, 0));
             }
@@ -3935,7 +3935,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
             AddIdList(lockEmpty, "c", candidates);
             AddIdList(lockEmpty, "run", inboxes);
             await using var reader = (OracleDataReader)await lockEmpty.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 locked.Add(ReadGuid(reader, 0));
             }
@@ -3956,7 +3956,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
             AddIdList(check, "w", slice);
             AddIdList(check, "run", inboxes);
             await using var reader = (OracleDataReader)await check.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 empty.Add(ReadGuid(reader, 0));
             }
@@ -3981,7 +3981,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
                 connection, transaction);
             AddIdList(findOrphaned, "b", slice);
             await using var reader = (OracleDataReader)await findOrphaned.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 orphaned.Add(ReadGuid(reader, 0));
             }
@@ -4080,7 +4080,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         command.Parameters.Add(Raw("keyFrom", keyFrom));
         command.Parameters.Add(Int("keyCount", keyCount));
         await using var reader = (OracleDataReader)await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
         {
             keys.Add(ReadGuid(reader, 0));
         }
@@ -4135,7 +4135,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         {
             locked.Parameters.Add(Str("id", request.ObserverId));
             await using var reader = (OracleDataReader)await locked.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            if (!await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 // Degrade, not Halt. The only caller of this path is the observer dispatch pump, which is
                 // fail-soft on purpose: it catches every exception without reading a trigger, logs it, and
@@ -4205,7 +4205,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
             scan.Parameters.Add(StrN("queue", request.Queue));
             scan.Parameters.Add(Int("take", Math.Max(0, request.MaxRows)));
             await using var reader = await ExecuteLobReaderAsync(scan, options.Bounds.MaxFailureDetailBytes, LobFetchWindowRows, cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 var nextAttemptAt = reader.IsDBNull(10) ? (DateTimeOffset?)null : ReadTstz(reader, 10);
                 // Head-of-line: a row still in its backoff window holds the cursor - claim nothing past it,
@@ -4296,7 +4296,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         {
             locked.Parameters.Add(Str("id", report.ObserverId));
             await using var reader = (OracleDataReader)await locked.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            found = await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+            found = await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false);
             if (found)
             {
                 cursor = reader.GetInt64(0);
@@ -4623,7 +4623,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         command.Parameters.Add(StrN("queue", request.Queue));
 
         await using var reader = (OracleDataReader)await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        if (!await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
         {
             // Degrade, not Halt. This is a Monitor read, reached from the dashboard and the MCP tools
             // rather than from any pump, so a throw here fail-stops nothing and surfaces as a failed
@@ -4655,7 +4655,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
 
         var records = new List<ObserverDeadLetterRecord>();
         await using var reader = (OracleDataReader)await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
         {
             records.Add(new ObserverDeadLetterRecord(
                 reader.GetInt64(0), ReadGuid(reader, 1), reader.GetInt64(2), ReadState(reader, 3),
@@ -4762,7 +4762,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
 
         var statuses = new List<PumpStatus>();
         await using var reader = (OracleDataReader)await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
         {
             var state = (PumpState)reader.GetInt32(2);
             statuses.Add(new PumpStatus
@@ -4951,7 +4951,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
                 connection);
             AddIdList(command, "id", slice);
             await using var reader = (OracleDataReader)await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 var jobId = ReadGuid(reader, 0);
                 var key = DecodeTag(reader.GetString(1));
@@ -5137,7 +5137,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
             // uncounted round trip: the pump owns this session for the process lifetime and registers on
             // it once, on its own task. It is nobody's operation, so counting it would charge whichever
             // operation happened to be in flight for a statement it never asked for.
-            await command.ExecuteNonQueryAsync(token).ConfigureAwait(false);
+            await OracleRoundTrips.Cancellable(command.ExecuteNonQueryAsync(token), token).ConfigureAwait(false);
         }
 
         private async Task<(int Status, string Message)> WaitOneAsync(
@@ -5161,7 +5161,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
             // uncounted round trip: this statement parks on DBMS_ALERT.WAITONE for the whole wait window
             // rather than making a trip and returning. It is a blocked session, not a cost any operation
             // pays, and it belongs to the pump's task rather than to any operation being measured.
-            await command.ExecuteNonQueryAsync(token).ConfigureAwait(false);
+            await OracleRoundTrips.Cancellable(command.ExecuteNonQueryAsync(token), token).ConfigureAwait(false);
 
             var statusCode = ((OracleDecimal)status.Value).ToInt32();
             var payload = message.Value is OracleString text && !text.IsNull ? text.Value : string.Empty;

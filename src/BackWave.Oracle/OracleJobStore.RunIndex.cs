@@ -149,7 +149,7 @@ public sealed partial class OracleJobStore : IRunIndexStore
         command.Parameters.Add(Int("take", take));
         var runs = new List<Guid>();
         await using var reader = (OracleDataReader)await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
         {
             runs.Add(ReadGuid(reader, 0));
         }
@@ -166,7 +166,7 @@ public sealed partial class OracleJobStore : IRunIndexStore
         command.Parameters.Add(Raw("workflowId", workflowId));
         var rows = new List<RunAttribute>();
         await using var reader = (OracleDataReader)await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
         {
             rows.Add(new RunAttribute(reader.GetString(0), reader.GetString(1)));
         }

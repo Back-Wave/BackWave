@@ -93,7 +93,7 @@ public sealed partial class OracleJobStore : IAgentRunSummaryStore
         await using var reader = await ExecuteLobReaderAsync(
             command, Math.Max(options.Bounds.MaxPayloadBytes, options.Bounds.MaxOutputBytes), LobFetchWindowRows, cancellationToken)
             .ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
         {
             var job = ReadJob(reader);
             members.Add(new RunMember(
@@ -132,7 +132,7 @@ public sealed partial class OracleJobStore : IAgentRunSummaryStore
         await using var reader = await ExecuteLobReaderAsync(
             command, Math.Max(options.Bounds.MaxPayloadBytes, options.Bounds.MaxOutputBytes), LobFetchWindowRows, cancellationToken)
             .ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
         {
             var job = ReadJob(reader);
             members.Add(new MemberRead(
@@ -274,7 +274,7 @@ public sealed partial class OracleJobStore : IAgentRunSummaryStore
         }
         var rows = new List<DirtyRunSummary>();
         await using var reader = (OracleDataReader)await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
         {
             rows.Add(new DirtyRunSummary(ReadGuid(reader, 0), reader.GetString(1), reader.GetInt64(2), reader.IsDBNull(3) ? null : ReadGuid(reader, 3)));
         }
@@ -311,7 +311,7 @@ public sealed partial class OracleJobStore : IAgentRunSummaryStore
         }
         var rows = new List<RunSummaryRow>();
         await using var reader = (OracleDataReader)await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
         {
             rows.Add(ReadRunSummaryRow(reader));
         }
@@ -346,7 +346,7 @@ public sealed partial class OracleJobStore : IAgentRunSummaryStore
         command.Parameters.Add(Long("limit", limit));
         var groups = new List<RunSummaryGroupCount>();
         await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
         {
             groups.Add(new(
                 reader.GetInt32(0), reader.IsDBNull(1) ? null : reader.GetInt32(1), reader.GetInt32(2) == 1, Convert.ToInt64(reader.GetValue(3))));

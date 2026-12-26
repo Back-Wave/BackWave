@@ -25,7 +25,7 @@ public sealed partial class OracleJobStore : IJobOutputBatchStore
             AddIdList(command, "j", slice);
 
             await using var reader = await ExecuteLobReaderAsync(command, Bounds.MaxOutputBytes, LobFetchWindowRows, cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 outputs[ReadGuid(reader, 0)] = ReadBytes(reader, 1);
             }
