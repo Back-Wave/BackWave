@@ -858,12 +858,15 @@ html, body { height: 100%; }
 .ptable td.wrap-anywhere--no-min { min-width: 0; }
 .ptable:not(.ptable--plain) th { white-space: nowrap; }
 .bw-time { white-space: nowrap; }
-/* Chrome leaves the text of a zero-width box out of a copy, so the tail is 1px wide and gives the pixel
-   back with a negative margin. The ellipsis is generated content, so copy skips it and its empty
-   alternative text keeps screen readers from speaking it. */
-.bw-wid { overflow-wrap: anywhere; }
-.bw-wid__tail { display: inline-block; width: 1px; margin-right: -1px; overflow: hidden; clip-path: inset(50%); vertical-align: bottom; white-space: nowrap; }
-.bw-wid:has(> .bw-wid__tail)::after { content: "\2026"; content: "\2026" / ""; }
+/* As 0px text after the ellipsis, the hidden digits stay in a copy, and a drag that ends past the ellipsis
+   lands after them (Firefox maps a point past a wider, clipped text box into its text). The registered
+   length resolves 1em on .bw-wid, so the ellipsis keeps the cell's size inside the 0px span. The ellipsis
+   is generated content, so copy skips it and its empty alternative text keeps screen readers from
+   speaking it. */
+@property --bw-wid-font-size { syntax: "<length>"; inherits: true; initial-value: 0px; }
+.bw-wid { overflow-wrap: anywhere; --bw-wid-font-size: 1em; }
+.bw-wid__tail { font-size: 0; white-space: nowrap; }
+.bw-wid__tail::before { content: "\2026"; content: "\2026" / ""; font-size: var(--bw-wid-font-size); }
 .ptable__cron-raw { color: var(--text-secondary); font: var(--type-annotation); margin-top: 2px; }
 .ptable td .ptable__cron-raw { white-space: nowrap; }
 .ptable th {
