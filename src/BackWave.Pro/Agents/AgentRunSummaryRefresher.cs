@@ -303,7 +303,7 @@ internal sealed class AgentRunSummaryRefresher(IJobStore store, AgentCatalog cat
             return;
         }
         var hold = projection.BudgetHeldAt is { } held
-            ? BudgetRules.HoldOf(catalog, seed, held, held.Payload.Parent is { } parentId && view.TryGetValue(parentId, out var parent) ? parent : null)
+            ? BudgetRules.HoldOf(catalog, seed, held, held.Continued is null && held.Payload.Parent is { } parentId && view.TryGetValue(parentId, out var parent) ? parent : null)
             : null;
         if (view.Missed.Count > 0)
         {
@@ -404,11 +404,16 @@ internal sealed class AgentRunSummaryRefresher(IJobStore store, AgentCatalog cat
 
     private async ValueTask MarkEveryRunListedHeldAsync(Mark mark, CancellationToken cancellationToken)
     {
-        foreach (var held in new[] { AgentWaitReason.Paused, AgentWaitReason.Quarantined, AgentWaitReason.BudgetExhausted })
+        foreach (var held in new[] { AgentWaitReason.Paused, AgentWaitReason.Quarantined })
         {
             await MarkListedAsync(new RunSummaryFilter { Status = (int)AgentRunStatus.Waiting, WaitReason = (int)held }, _ => true, mark, cancellationToken)
                 .ConfigureAwait(false);
         }
+        await MarkListedAsync(
+                new RunSummaryFilter { Status = (int)AgentRunStatus.Waiting, WaitReason = (int)AgentWaitReason.BudgetExhausted },
+                row => row.BudgetHold is not { } hold || hold.Since != row.WaitingSince,
+                mark, cancellationToken)
+            .ConfigureAwait(false);
     }
 
     private async ValueTask MarkHeldScopeAsync(ControlRow control, Mark mark, CancellationToken cancellationToken)

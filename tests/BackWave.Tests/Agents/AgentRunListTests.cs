@@ -259,6 +259,23 @@ public sealed class AgentRunListTests
         Assert.Equal(new BudgetHold("payments.refund", AgentBudgetScope.Run(runId), Cents, 4_000), (await RowAsync(host, runId)).BudgetHold);
     }
 
+    [Fact]
+    public async Task ARowThatNamesTheBudgetHoldingIt_IsNotReread_OnTheFirstPassOfAHost()
+    {
+        var host = new AgentTestHost(gates: AllowAll, governance: ApprovedSpending, agentOptions: SmallRefundBudget);
+        var runId = await host.Agents.StartAsync<RefundAgent, RefundState>(new RefundState("order-8", 40m));
+        await host.DrainAsync();
+        await host.RefreshAsync();
+        var store = host.Harness.Store;
+        var refreshedAt = (await StoredRowAsync(host, runId)).RefreshedAt;
+        Assert.NotNull((await RowAsync(host, runId)).BudgetHold);
+        await host.Harness.AdvanceAsync(AgentTestHost.RefreshGap);
+
+        await host.RefresherOver(store).PassAsync(CancellationToken.None);
+
+        Assert.Equal(refreshedAt, (await StoredRowAsync(host, runId)).RefreshedAt);
+    }
+
     [Theory]
     [InlineData(40, true)]
     [InlineData(39, false)]
@@ -273,7 +290,10 @@ public sealed class AgentRunListTests
     }
 
     private static async Task<RunSummaryValues> StoredAsync(AgentTestHost host, Guid runId)
-        => Assert.Single(await host.Harness.Store.ListRunSummariesAsync(new RunSummaryQuery { Limit = 200 }), r => r.Summary.RunId == runId).Summary;
+        => (await StoredRowAsync(host, runId)).Summary;
+
+    private static async Task<RunSummaryRow> StoredRowAsync(AgentTestHost host, Guid runId)
+        => Assert.Single(await host.Harness.Store.ListRunSummariesAsync(new RunSummaryQuery { Limit = 200 }), r => r.Summary.RunId == runId);
 
     [Fact]
     public async Task AWaitingRun_HasWaitedSinceTheSlotThatPutItInItsWaitCommitted()
