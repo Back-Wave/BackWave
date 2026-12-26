@@ -3402,25 +3402,41 @@ public sealed partial class PostgresJobStore : IJobStore, IWakeUpHintSource, IAs
         return purged;
     }
 
-    private async Task<PurgeWalk> ReadPurgeWalkAsync(
+    /// <inheritdoc/>
+    public async ValueTask<IReadOnlyList<PurgeWalkStatus>> ListPurgeWalksAsync(CancellationToken cancellationToken = default)
+    {
+        await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
+        await using var connection = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var command = Cmd(
+            "SELECT state_class, terminal_at, sequence, latest_cutoff, stalls, wrapped_cutoff FROM backwave.purge_walks",
+            connection);
+        await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+        var walks = new List<PurgeWalkStatus>();
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            walks.Add(ReadPurgeWalk(reader, 1).ToStatus((TerminalStateClass)reader.GetInt32(0)));
+        }
+        return walks;
+    }
+
+    internal async Task<PurgeWalk> ReadPurgeWalkAsync(
         NpgsqlConnection connection, TerminalStateClass stateClass, CancellationToken cancellationToken)
     {
         await using var command = Cmd(
-            "SELECT terminal_at, sequence, latest_cutoff, stalls FROM backwave.purge_walks WHERE state_class = @class",
+            "SELECT terminal_at, sequence, latest_cutoff, stalls, wrapped_cutoff FROM backwave.purge_walks WHERE state_class = @class",
             connection);
         command.Parameters.AddWithValue("class", (int)stateClass);
         await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-        {
-            return PurgeWalk.Initial;
-        }
-        return new PurgeWalk(
-            new PurgeWindow(reader.GetFieldValue<DateTimeOffset>(0), reader.GetInt64(1)),
-            reader.GetFieldValue<DateTimeOffset>(2),
-            reader.GetInt32(3));
+        return await reader.ReadAsync(cancellationToken).ConfigureAwait(false) ? ReadPurgeWalk(reader, 0) : PurgeWalk.Initial;
     }
 
-    private async Task TryMovePurgeWalkAsync(
+    private static PurgeWalk ReadPurgeWalk(NpgsqlDataReader reader, int first) => new(
+        new PurgeWindow(reader.GetFieldValue<DateTimeOffset>(first), reader.GetInt64(first + 1)),
+        reader.GetFieldValue<DateTimeOffset>(first + 2),
+        reader.GetInt32(first + 3),
+        reader.IsDBNull(first + 4) ? null : reader.GetFieldValue<DateTimeOffset>(first + 4));
+
+    internal async Task TryMovePurgeWalkAsync(
         NpgsqlConnection connection, TerminalStateClass stateClass, PurgeWalk read, PurgeWalk next,
         CancellationToken cancellationToken)
     {
@@ -3430,13 +3446,14 @@ public sealed partial class PostgresJobStore : IJobStore, IWakeUpHintSource, IAs
         }
         await using var command = Cmd(
             """
-            INSERT INTO backwave.purge_walks AS w (state_class, terminal_at, sequence, latest_cutoff, stalls)
-            VALUES (@class, @toAt, @toSequence, @toLatest, @toStalls)
+            INSERT INTO backwave.purge_walks AS w (state_class, terminal_at, sequence, latest_cutoff, stalls, wrapped_cutoff)
+            VALUES (@class, @toAt, @toSequence, @toLatest, @toStalls, @toWrapped)
             ON CONFLICT (state_class) DO UPDATE
             SET terminal_at = EXCLUDED.terminal_at, sequence = EXCLUDED.sequence,
-                latest_cutoff = EXCLUDED.latest_cutoff, stalls = EXCLUDED.stalls
+                latest_cutoff = EXCLUDED.latest_cutoff, stalls = EXCLUDED.stalls, wrapped_cutoff = EXCLUDED.wrapped_cutoff
             WHERE w.terminal_at = @fromAt AND w.sequence = @fromSequence
               AND w.latest_cutoff = @fromLatest AND w.stalls = @fromStalls
+              AND w.wrapped_cutoff IS NOT DISTINCT FROM @fromWrapped
             """,
             connection);
         command.Parameters.AddWithValue("class", (int)stateClass);
@@ -3448,6 +3465,8 @@ public sealed partial class PostgresJobStore : IJobStore, IWakeUpHintSource, IAs
         command.Parameters.AddWithValue("toSequence", next.From.Sequence);
         command.Parameters.AddWithValue("toLatest", next.LatestCutoff.ToUniversalTime());
         command.Parameters.AddWithValue("toStalls", next.Stalls);
+        command.Parameters.AddWithValue("fromWrapped", (object?)read.WrappedCutoff?.ToUniversalTime() ?? DBNull.Value);
+        command.Parameters.AddWithValue("toWrapped", (object?)next.WrappedCutoff?.ToUniversalTime() ?? DBNull.Value);
         await command.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
     }
 

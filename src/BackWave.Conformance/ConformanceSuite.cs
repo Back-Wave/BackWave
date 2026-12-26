@@ -3013,6 +3013,58 @@ public abstract partial class ConformanceSuite
         Assert.Equal(0, await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0, maxJobs: 2));
     }
 
+    /// <summary>
+    /// Certifies that the purge walk records the cutoff of each call that wraps it: a call that reaches the end of
+    /// its class without filling its batch. A call that fills its batch, or whose cutoff is earlier than the
+    /// walk's, keeps the last wrap, and each terminal state class keeps its own walk.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_11_PurgeWalk_RecordsTheCutoffOfEachWrap()
+    {
+        var store = await CreateStoreAsync();
+
+        Assert.Equal(0, await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0, maxJobs: 32));
+        var first = (await store.ListPurgeWalksAsync()).SingleOrDefault(
+            w => w.StateClass == TerminalStateClass.SucceededOrCancelled);
+        if (!Provided(ConformanceCapabilities.PurgeWalks, first, nameof(IJobStore.ListPurgeWalksAsync)))
+        {
+            return;
+        }
+        Assert.Equal(T0, first.WrappedCutoff);
+        Assert.Null(first.Position);
+        Assert.DoesNotContain(
+            await store.ListPurgeWalksAsync(), w => w.StateClass == TerminalStateClass.DeadLetteredOrQuarantined);
+
+        await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0.AddHours(1), maxJobs: 32);
+        Assert.Equal(T0.AddHours(1), (await WalkAsync()).WrappedCutoff);
+
+        await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0.AddMinutes(30), maxJobs: 32);
+        Assert.Equal(T0.AddHours(1), (await WalkAsync()).WrappedCutoff);
+
+        for (var i = 0; i < 3; i++)
+        {
+            await store.EnqueueAsync(Job(), now: T0);
+        }
+        foreach (var job in await ClaimAsync(store, T0, maxJobs: 3))
+        {
+            await store.ReportOutcomeAsync(job.JobId, "w1", job.Attempt, new JobOutcome.Success(), T0);
+        }
+        Assert.Equal(1, await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0.AddHours(2), maxJobs: 1));
+        Assert.Equal(T0.AddHours(1), (await WalkAsync()).WrappedCutoff);
+
+        Assert.Equal(2, await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0.AddHours(3), maxJobs: 32));
+        Assert.Equal(T0.AddHours(3), (await WalkAsync()).WrappedCutoff);
+
+        await store.PurgeTerminalAsync(TerminalStateClass.DeadLetteredOrQuarantined, T0.AddDays(-1), maxJobs: 32);
+        var dead = Assert.Single(
+            await store.ListPurgeWalksAsync(), w => w.StateClass == TerminalStateClass.DeadLetteredOrQuarantined);
+        Assert.Equal(T0.AddDays(-1), dead.WrappedCutoff);
+        Assert.Equal(T0.AddHours(3), (await WalkAsync()).WrappedCutoff);
+
+        async Task<PurgeWalkStatus> WalkAsync() => Assert.Single(
+            await store.ListPurgeWalksAsync(), w => w.StateClass == TerminalStateClass.SucceededOrCancelled);
+    }
+
     // ── §4 Crash-mid-write atomicity (all-or-nothing under interruption) ─────────
 
     /// <summary>

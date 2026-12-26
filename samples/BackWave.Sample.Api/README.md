@@ -483,6 +483,15 @@ info: BackWave.Sqlite[1302]
 The store readies once per process, so this is one event per start whenever `AutoMigrate` is on - not
 one per schema change. An already-migrated database still logs it; the migration itself is idempotent.
 
+**Watch the retention purge walk** on the dashboard's Pumps page (`/backwave/pumps`) and on the
+`backwave.retention.purge_walk.since_wrap` gauge. Two settings shorten it for a demo: `BackWave:KeepSucceeded` (how
+long the Worker Groups keep Succeeded and Cancelled jobs, default 24 hours) and `BackWave:MaxPurgeBatch` (how many
+jobs past the cutoff one purge call reads per window, default 500):
+
+```bash
+dotnet run -- --BackWave:Store=Sqlite --BackWave:KeepSucceeded=00:00:30 --BackWave:MaxPurgeBatch=2
+```
+
 **See it in the .NET Aspire dashboard** (traces/metrics/logs UI, still no infra beyond one container):
 
 ```bash

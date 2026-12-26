@@ -55,7 +55,8 @@ public class DashboardTests
         BackWaveDashboardOptions? options = null, JobRegistry? registry = null,
         JobHistoryPolicy historyPolicy = JobHistoryPolicy.TransitionsAndFailureDetail,
         IReadOnlyList<ObserverRegistration>? observers = null,
-        bool metrics = false)
+        bool metrics = false,
+        PurgeRetention? retention = null)
     {
         // The store records under the same policy the Monitor reports, so the dashboard's read of
         // the policy matches the rows actually present (issue 0060).
@@ -80,6 +81,11 @@ public class DashboardTests
         if (metrics)
         {
             builder.Services.AddBackWaveDashboardMetrics();
+        }
+
+        if (retention is not null)
+        {
+            builder.Services.AddSingleton(retention);
         }
 
         var app = builder.Build();
@@ -1426,7 +1432,7 @@ public class DashboardTests
             Assert.Contains("bw-sidenav__item--active", html);
             Assert.Contains("No Pump has reported.", html);
             Assert.Contains("Nodes that run an older BackWave version write no status", html);
-            Assert.DoesNotContain("<table class=\"ptable\">", html);
+            Assert.DoesNotContain("<table class=\"ptable\">", html[..html.IndexOf("data-section=\"purge-walks\"", StringComparison.Ordinal)]);
         }
     }
 
@@ -1542,6 +1548,58 @@ public class DashboardTests
             var row = PumpRow(html, "node-a:default:1");
             AssertBadge(row, "navy", "Stopped");
             Assert.Contains("data-label=\"Fault\">BackWave.<wbr>InvariantViolationException (ClaimedJobTerminal)</td>", row);
+        }
+    }
+
+    private static string WalkRow(string html, string className)
+    {
+        var section = html[html.IndexOf("data-section=\"purge-walks\"", StringComparison.Ordinal)..];
+        var row = Regex.Match(section, $"<tr>(?:(?!</tr>).)*>{Regex.Escape(className)}<(?:(?!</tr>).)*</tr>", RegexOptions.Singleline);
+        Assert.True(row.Success, $"no purge walk row for {className}");
+        return row.Value;
+    }
+
+    [Fact]
+    public async Task Pumps_PurgeWalk_ReadsBehind_AfterATenthOfTheRetention_AndWrapping_OnceTheWalkWraps()
+    {
+        var keep = TimeSpan.FromHours(1);
+        var (app, store, http) = await StartAsync(retention: new PurgeRetention(keep, TimeSpan.FromDays(14)));
+        await using (app)
+        {
+            await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, DateTimeOffset.UtcNow - keep - TimeSpan.FromMinutes(10), 32);
+
+            var html = await http.GetStringAsync("/backwave/pumps");
+
+            var succeeded = WalkRow(html, "Succeeded or cancelled");
+            AssertBadge(succeeded, "red", "Behind");
+            Assert.Matches(@"data-label=""Since last wrap"">\s*<div>10m 0\ds</div>\s*<div[^>]*>behind after 6m 00s</div>", succeeded);
+            Assert.Contains("start of a lap", succeeded);
+            Assert.Contains("data-label=\"Retention here\">1h 00m</td>", succeeded);
+            AssertBadge(WalkRow(html, "Dead-lettered or quarantined"), "navy", "Not measured yet");
+            Assert.Contains("behind after a tenth of the retention, at least 1 minute", html);
+
+            await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, DateTimeOffset.UtcNow - keep, 32);
+
+            succeeded = WalkRow(await http.GetStringAsync("/backwave/pumps"), "Succeeded or cancelled");
+            AssertBadge(succeeded, "green", "Wrapping");
+            Assert.Matches(@"data-label=""Since last wrap"">\s*<div>\ds</div>", succeeded);
+        }
+    }
+
+    [Fact]
+    public async Task Pumps_PurgeWalk_WithNoRetentionInThisProcess_SaysItIsNotPurgedHere()
+    {
+        var (app, store, http) = await StartAsync();
+        await using (app)
+        {
+            await store.PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, DateTimeOffset.UtcNow - TimeSpan.FromDays(3), 32);
+
+            var html = await http.GetStringAsync("/backwave/pumps");
+
+            var succeeded = WalkRow(html, "Succeeded or cancelled");
+            AssertBadge(succeeded, "navy", "Not purged here");
+            Assert.Matches(@"data-label=""Since last wrap"">\s*<div>-</div>", succeeded);
+            Assert.Contains("data-label=\"Retention here\">none</td>", succeeded);
         }
     }
 

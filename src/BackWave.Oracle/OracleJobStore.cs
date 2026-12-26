@@ -3775,22 +3775,41 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         return purged;
     }
 
-    private async Task<PurgeWalk> ReadPurgeWalkAsync(
+    /// <inheritdoc/>
+    public async ValueTask<IReadOnlyList<PurgeWalkStatus>> ListPurgeWalksAsync(CancellationToken cancellationToken = default)
+    {
+        await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
+        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        await using var command = Cmd(
+            "SELECT state_class, terminal_at, sequence, latest_cutoff, stalls, wrapped_cutoff FROM backwave.purge_walks",
+            connection);
+        await using var reader = (OracleDataReader)await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
+        var walks = new List<PurgeWalkStatus>();
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            walks.Add(ReadPurgeWalk(reader, 1).ToStatus((TerminalStateClass)reader.GetInt32(0)));
+        }
+        return walks;
+    }
+
+    internal async Task<PurgeWalk> ReadPurgeWalkAsync(
         OracleConnection connection, TerminalStateClass stateClass, CancellationToken cancellationToken)
     {
         await using var command = Cmd(
-            "SELECT terminal_at, sequence, latest_cutoff, stalls FROM backwave.purge_walks WHERE state_class = :class",
+            "SELECT terminal_at, sequence, latest_cutoff, stalls, wrapped_cutoff FROM backwave.purge_walks WHERE state_class = :class",
             connection);
         command.Parameters.Add(Int("class", (int)stateClass));
         await using var reader = (OracleDataReader)await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-        {
-            return PurgeWalk.Initial;
-        }
-        return new PurgeWalk(new PurgeWindow(ReadTstz(reader, 0), reader.GetInt64(1)), ReadTstz(reader, 2), reader.GetInt32(3));
+        return await reader.ReadAsync(cancellationToken).ConfigureAwait(false) ? ReadPurgeWalk(reader, 0) : PurgeWalk.Initial;
     }
 
-    private async Task TryMovePurgeWalkAsync(
+    private static PurgeWalk ReadPurgeWalk(OracleDataReader reader, int first) => new(
+        new PurgeWindow(ReadTstz(reader, first), reader.GetInt64(first + 1)),
+        ReadTstz(reader, first + 2),
+        reader.GetInt32(first + 3),
+        reader.IsDBNull(first + 4) ? null : ReadTstz(reader, first + 4));
+
+    internal async Task TryMovePurgeWalkAsync(
         OracleConnection connection, TerminalStateClass stateClass, PurgeWalk read, PurgeWalk next,
         CancellationToken cancellationToken)
     {
@@ -3803,11 +3822,13 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
             MERGE INTO backwave.purge_walks w
             USING (SELECT :class AS state_class FROM dual) c ON (w.state_class = c.state_class)
             WHEN MATCHED THEN UPDATE
-                SET w.terminal_at = :toAt, w.sequence = :toSequence, w.latest_cutoff = :toLatest, w.stalls = :toStalls
+                SET w.terminal_at = :toAt, w.sequence = :toSequence, w.latest_cutoff = :toLatest, w.stalls = :toStalls,
+                    w.wrapped_cutoff = :toWrapped
                 WHERE w.terminal_at = :fromAt AND w.sequence = :fromSequence
                   AND w.latest_cutoff = :fromLatest AND w.stalls = :fromStalls
-            WHEN NOT MATCHED THEN INSERT (state_class, terminal_at, sequence, latest_cutoff, stalls)
-                VALUES (:class, :toAt, :toSequence, :toLatest, :toStalls)
+                  AND (w.wrapped_cutoff = :fromWrapped OR (w.wrapped_cutoff IS NULL AND :fromWrapped IS NULL))
+            WHEN NOT MATCHED THEN INSERT (state_class, terminal_at, sequence, latest_cutoff, stalls, wrapped_cutoff)
+                VALUES (:class, :toAt, :toSequence, :toLatest, :toStalls, :toWrapped)
             """,
             connection);
         command.Parameters.Add(Int("class", (int)stateClass));
@@ -3819,6 +3840,8 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         command.Parameters.Add(Long("toSequence", next.From.Sequence));
         command.Parameters.Add(Tstz("toLatest", next.LatestCutoff));
         command.Parameters.Add(Int("toStalls", next.Stalls));
+        command.Parameters.Add(TstzN("fromWrapped", read.WrappedCutoff));
+        command.Parameters.Add(TstzN("toWrapped", next.WrappedCutoff));
         try
         {
             await command.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);

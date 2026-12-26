@@ -897,4 +897,7 @@ public sealed class FaultableStore(IJobStore inner) : IJobStore, IWakeUpHintSour
 
     public ValueTask<IReadOnlyList<PumpStatus>> ListPumpStatusesAsync(CancellationToken cancellationToken = default)
         => inner.ListPumpStatusesAsync(cancellationToken);
+
+    public ValueTask<IReadOnlyList<PurgeWalkStatus>> ListPurgeWalksAsync(CancellationToken cancellationToken = default)
+        => inner.ListPurgeWalksAsync(cancellationToken);
 }

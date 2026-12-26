@@ -4,33 +4,28 @@ using Microsoft.Extensions.Hosting;
 
 namespace BackWave.Hosting;
 
-/// <summary>
-/// Feeds the <c>backwave.queue.depth</c> gauge: one registration per host (not per Worker
-/// Group — groups sharing the store must not double-count), refreshing a cached snapshot
-/// on a fixed cadence. Metrics are never load-bearing: a failed refresh keeps the last
-/// snapshot and never halts anything.
-/// </summary>
-internal sealed class BackWaveMetricsService(IJobStore store) : BackgroundService
+internal sealed class BackWaveMetricsService(IJobStore store, PurgeRetention retention, TimeProvider clock) : BackgroundService
 {
-    /// <summary>Named bound: one depths query per host per interval, whether or not anyone exports.</summary>
     private static readonly TimeSpan RefreshInterval = TimeSpan.FromSeconds(30);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         IReadOnlyList<QueueStateCount> depths = [];
+        IReadOnlyList<PurgeWalkStatus> walks = [];
         using var registration = BackWaveDiagnostics.RegisterQueueDepthSource(() => depths);
+        using var walkRegistration = BackWaveDiagnostics.RegisterPurgeWalkSource(
+            () => retention.SinceWrap(walks, clock.GetUtcNow()));
         using var timer = new PeriodicTimer(RefreshInterval);
         try
         {
             do
             {
-                try
+                depths = await RefreshOrKeepAsync(token => store.CountJobsAsync(token), depths, stoppingToken)
+                    .ConfigureAwait(false);
+                if (!retention.IsEmpty)
                 {
-                    depths = await store.CountJobsAsync(stoppingToken).ConfigureAwait(false);
-                }
-                catch (Exception) when (!stoppingToken.IsCancellationRequested)
-                {
-                    // Keep the previous snapshot; the next tick retries.
+                    walks = await RefreshOrKeepAsync(token => store.ListPurgeWalksAsync(token), walks, stoppingToken)
+                        .ConfigureAwait(false);
                 }
             }
             while (await timer.WaitForNextTickAsync(stoppingToken).ConfigureAwait(false));
@@ -39,6 +34,19 @@ internal sealed class BackWaveMetricsService(IJobStore store) : BackgroundServic
         {
             // Runs to completion, so a host that disposes without a stop does not log it as a failure. Some
             // stores report a count the stop cut short as a provider error, not as a cancellation.
+        }
+    }
+
+    private static async Task<T> RefreshOrKeepAsync<T>(
+        Func<CancellationToken, ValueTask<T>> read, T last, CancellationToken stoppingToken)
+    {
+        try
+        {
+            return await read(stoppingToken).ConfigureAwait(false);
+        }
+        catch (Exception) when (!stoppingToken.IsCancellationRequested)
+        {
+            return last;
         }
     }
 }

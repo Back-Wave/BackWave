@@ -33,6 +33,11 @@ var store = StoreKind.FromConfiguration(builder.Configuration);
 var unclassifiedStoreFaults = builder.Configuration.GetValue(
     "BackWave:UnclassifiedStoreFaults", UnclassifiedStoreFaultAction.Halt);
 
+var retention = new RetentionPolicy
+{
+    KeepSucceeded = builder.Configuration.GetValue("BackWave:KeepSucceeded", RetentionPolicy.Default.KeepSucceeded),
+};
+
 // ── BackWave wiring — exactly how a consumer wires it up ─────────────────────
 // Process-wide state the jobs share: a singleton injected into the scoped SampleJobs (its
 // cluster-wide concurrency high-water mark must outlive any one Attempt). SampleJobs itself —
@@ -60,6 +65,7 @@ builder.Services.AddBackWave(backwave =>
     {
         Name = "strict-priority",
         UnclassifiedStoreFaults = unclassifiedStoreFaults,
+        Retention = retention,
         Policy = new DispatchPolicy.Strict(["critical", "bulk", "limited"]),
         PollInterval = TimeSpan.FromMilliseconds(250),
         RetryPolicy = new RetryPolicy { MaxAttempts = 5, Backoff = _ => TimeSpan.FromMilliseconds(500) },
@@ -71,6 +77,7 @@ builder.Services.AddBackWave(backwave =>
     {
         Name = "weighted-fair",
         UnclassifiedStoreFaults = unclassifiedStoreFaults,
+        Retention = retention,
         Policy = new DispatchPolicy.Weighted([("high", 6), ("low", 1)]),
         PollInterval = TimeSpan.FromMilliseconds(250),
         RetryPolicy = new RetryPolicy { MaxAttempts = 3, Backoff = _ => TimeSpan.FromMilliseconds(500) },
@@ -81,6 +88,7 @@ builder.Services.AddBackWave(backwave =>
     {
         Name = "agents",
         UnclassifiedStoreFaults = unclassifiedStoreFaults,
+        Retention = retention,
         Policy = new DispatchPolicy.Strict([SampleAgents.Queue]),
         PollInterval = TimeSpan.FromMilliseconds(250),
     });
