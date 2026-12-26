@@ -8,8 +8,9 @@ namespace BackWave.Postgres;
 // ends at one Sync, and a SET of transaction_isolation as its first statement sets the level of the rest of the
 // command, so the pin costs no round trip and does not outlive the command. SET TRANSACTION ISOLATION LEVEL would do
 // the same but warns 25P01 on every call outside an explicit transaction. In a caller's NpgsqlTransaction or an
-// ambient System.Transactions scope, the SET would fail with 25001 after its first statement, or silently change
-// its level before one.
+// ambient System.Transactions scope at READ COMMITTED the SET would change nothing, but at REPEATABLE READ or
+// SERIALIZABLE it would fail with 25001 after the transaction's first query, or silently drop the level to READ
+// COMMITTED before one.
 internal static class PostgresIsolation
 {
     private const string ReadCommitted = "SET transaction_isolation = 'read committed'; ";

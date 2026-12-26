@@ -156,7 +156,7 @@ public static class PostgresMigrator
             // uncounted round trip: migration runs once at startup, on its own connection, before any
             // store operation exists to charge it to. Its cost is a fixed price for provisioning the
             // schema rather than a per-operation cost, which is the only thing the budgets watch.
-            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            await PostgresIsolation.AtReadCommitted(command).ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
     }
 
