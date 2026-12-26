@@ -199,7 +199,34 @@ public sealed partial class AgentRunPageTimelineTests
         Assert.DoesNotContain("class=\"ag-tl-bar ag-tl-bar--", html);
     }
 
+    [Fact]
+    public async Task ARunBarAtItsMinimumWidth_ShowsOverTheWaitItTouches_AndStaysInsideItsTrack()
+    {
+        await using var host = await PageHost.StartAsync(new PageHostOptions());
+        var run = await host.StartAsync<PageFanAgent>(Acme);
+        await host.DoneAsync(run);
+
+        var html = await host.TextAsync($"{Page(run)}?tab=timeline");
+        var tracks = Tracks().Matches(html).Select(m => m.Groups[1].Value).ToList();
+        var mixed = tracks.Where(t => t.Contains("ag-tl-wait") && t.Contains("class=\"ag-tl-bar ag-tl-bar--")).ToList();
+        Assert.NotEmpty(mixed);
+        foreach (var track in mixed)
+        {
+            Assert.True(track.LastIndexOf("ag-tl-wait", StringComparison.Ordinal) < track.IndexOf("class=\"ag-tl-bar ag-tl-bar--", StringComparison.Ordinal), track);
+        }
+        foreach (var mark in RunAndQueueMarks().Matches(string.Concat(tracks)).Select(m => m.Value))
+        {
+            Assert.Contains("style=\"--l:", mark);
+        }
+    }
+
     private static Guid Inspected(string html) => Guid.Parse(InspectedExecution().Match(html).Groups[1].Value);
+
+    [GeneratedRegex("<span class=\"ag-tl-track\">(.*?)</span>\\s*</div>", RegexOptions.Singleline)]
+    private static partial Regex Tracks();
+
+    [GeneratedRegex("<span class=\"ag-tl-(?:q|bar ag-tl-bar--)[^>]*>")]
+    private static partial Regex RunAndQueueMarks();
 
     [GeneratedRegex("<span class=\"mono ag-id\" title=\"([0-9a-f-]{36})\">exec ")]
     private static partial Regex InspectedExecution();

@@ -520,11 +520,11 @@ textarea.bw-input { height: auto; padding: var(--space-2) var(--space-3); resize
 .bw-card__header { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-3); margin-bottom: var(--space-4); }
 .bw-card__title { font: var(--type-card-title); color: var(--text-heading); white-space: nowrap; }
 .bw-card__aside { font: var(--type-annotation); letter-spacing: var(--tracking-label); text-transform: uppercase; color: var(--text-secondary); white-space: nowrap; }
-/* Below the ADR 0044 narrow width the header's two nowrap spans no longer fit side by side, so the
-   annotation drops under the title and left-aligns (and may wrap) instead of overflowing the card. */
+/* At a narrow width the header's two spans no longer fit side by side, so the annotation drops under
+   the title and left-aligns, and both may wrap instead of overflowing the card. */
 @container content (max-width: 560px) {
   .bw-card__header { flex-direction: column; align-items: flex-start; gap: var(--space-1); }
-  .bw-card__aside { white-space: normal; }
+  .bw-card__title, .bw-card__aside { white-space: normal; }
 }
 
 /* ---------- Scroll cue ---------- */
