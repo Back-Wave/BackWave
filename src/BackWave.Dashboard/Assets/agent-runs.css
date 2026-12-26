@@ -145,13 +145,13 @@ code.ag-block { display: block; margin-top: 6px; padding: 6px 8px; font-size: va
 
 .ag-insp { display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; }
 .ag-insp--empty { color: var(--text-secondary); font-size: var(--text-sm); gap: 8px; }
-.ag-insp__head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.ag-insp__head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; }
 .ag-insp__title { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .ag-insp__title h3 { font: var(--type-card-title); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .ag-insp__title .ag-chip { flex: none; }
 .ag-insp__sub { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .ag-insp__sub .ag-id { font-size: var(--text-2xs); color: var(--text-secondary); overflow-wrap: anywhere; }
-.ag-pager { display: flex; align-items: center; gap: 2px; flex: none; }
+.ag-pager { display: flex; align-items: center; gap: 2px; flex: none; margin-left: auto; }
 .ag-timing { display: grid; grid-template-columns: repeat(4, 1fr); border: 1px solid var(--line-soft); border-radius: var(--radius-sketch-sm); background: var(--surface-sunken); }
 .ag-timing > div { padding: 8px 10px; display: flex; flex-direction: column; gap: 3px; border-right: 1px solid var(--line-soft); min-width: 0; }
 .ag-timing > div:last-child { border-right: none; }
@@ -391,10 +391,10 @@ a.ag-stat:focus-visible { outline: 2.5px solid var(--wave-500); outline-offset: 
 @container content (max-width: 560px) {
   .ag-runs-tabs { grid-template-columns: repeat(2, max-content); }
 }
-.ag-runs-filter { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-left: auto; }
+.ag-runs-filter { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-left: auto; min-width: 0; }
 .ag-runs-agent { width: 170px; }
 .ag-runs-agent select { height: var(--control-sm); font-size: var(--text-xs); }
-.ag-runs-attr { height: var(--control-sm); font-size: var(--text-xs); width: 220px; }
+.ag-runs-attr { height: var(--control-sm); font-size: var(--text-xs); width: 220px; max-width: 100%; }
 .ag-runs-note { display: flex; gap: 8px; align-items: center; margin-bottom: var(--space-3); padding: var(--space-2) var(--space-3); border: 1px dashed var(--line-strong); border-radius: var(--radius-sketch-sm); font-size: var(--text-sm); color: var(--text-secondary); }
 .ag-runs-note svg { flex: none; }
 .ag-runs-bad { border-style: solid; border-color: var(--pen-amber); background: var(--pen-amber-tint); color: var(--text-body); }

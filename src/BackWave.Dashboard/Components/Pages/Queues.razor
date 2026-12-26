@@ -23,7 +23,7 @@
                         <tr>
                             <th>Queue</th>
                             <th>State</th>
-                            <th>In-use / cap</th>
+                            <th class="nowrap">In-use / cap</th>
                             <th class="num">Depth</th>
                             @if (Actions.CanPauseQueue)
                             {
@@ -35,7 +35,7 @@
                         @foreach (var row in Rows)
                         {
                             <tr>
-                                <td data-label="Queue">
+                                <td class="wrap-anywhere wrap-anywhere--no-min" data-label="Queue">
                                     <a class="mono" href="@($"{BasePath}/jobs?queue={Uri.EscapeDataString(row.Queue)}")">@row.Queue</a>
                                 </td>
                                 <td data-label="State">
@@ -48,7 +48,7 @@
                                         <span class="bw-badge bw-badge--green"><span class="bw-badge__dot"></span>Claiming</span>
                                     }
                                 </td>
-                                <td class="mono" data-label="In-use / cap">@row.InUse / @(row.ConcurrencyLimit?.ToString() ?? "∞")</td>
+                                <td class="mono nowrap" data-label="In-use / cap">@row.InUse / @(row.ConcurrencyLimit?.ToString() ?? "∞")</td>
                                 <td class="num" data-label="Depth">@row.Depth</td>
                                 @if (Actions.CanPauseQueue)
                                 {

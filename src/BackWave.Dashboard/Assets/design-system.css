@@ -176,7 +176,9 @@
   --radius-sketch-sm: 0.4rem 0.55rem 0.45rem 0.6rem / 0.55rem 0.45rem 0.6rem 0.4rem;
   --radius-sketch-md: 0.65rem 0.9rem 0.7rem 1rem / 0.9rem 0.7rem 1rem 0.65rem;
   --radius-sketch-lg: 1rem 1.4rem 1.1rem 1.5rem / 1.4rem 1.1rem 1.5rem 1rem;
-  --radius-pill: 2rem 1.8rem 2rem 1.7rem / 1.8rem 2rem 1.7rem 2rem;
+  --radius-pill-1: 2; --radius-pill-2: 1.8; --radius-pill-3: 1.7;   /* rem, also read by .bw-tag */
+  --radius-pill: calc(var(--radius-pill-1) * 1rem) calc(var(--radius-pill-2) * 1rem) calc(var(--radius-pill-1) * 1rem) calc(var(--radius-pill-3) * 1rem) /
+    calc(var(--radius-pill-2) * 1rem) calc(var(--radius-pill-1) * 1rem) calc(var(--radius-pill-3) * 1rem) calc(var(--radius-pill-1) * 1rem);
   --radius-blob: 49% 51% 52% 48% / 52% 48% 51% 49%;   /* avatars, dots */
 
   /* --- Pen weights --- */
@@ -537,26 +539,29 @@ textarea.bw-input { height: auto; padding: var(--space-2) var(--space-3); resize
 /* ---------- Scroll cue ---------- */
 @property --bw-cue-start { syntax: "<length>"; inherits: false; initial-value: 0px; }
 @property --bw-cue-end { syntax: "<length>"; inherits: false; initial-value: 0px; }
-@keyframes bw-scroll-cue {
-  0% { --bw-cue-start: 0px; --bw-cue-end: 40px; }
-  10%, 90% { --bw-cue-start: 40px; --bw-cue-end: 40px; }
-  100% { --bw-cue-start: 40px; --bw-cue-end: 0px; }
-}
-/* Touch screens only: their scrollbars overlay the content and hide when idle. A mask also covers
-   a scroller's scrollbars, so on a desktop it would fade them. The two solid layers keep the
-   border and padding opaque. */
+@property --bw-cue-hold { syntax: "<length>"; inherits: false; initial-value: 0px; }
+/* Firefox keeps --bw-cue-start at its last value when the overflow goes away, but drops --bw-cue-hold
+   to 0, so the min() below clears the start fade. Its range ends 1px past the end so it never sticks there. */
+@keyframes bw-scroll-cue-hold { from, to { --bw-cue-hold: 40px; } }
+/* Each edge fades by the width hidden past it less 4px, at most 40px. Firefox steps a var() in a keyframe
+   instead of blending it, so the keyframes hold 40px and the ranges below hold 4px and 4px + 40px. */
+@keyframes bw-scroll-cue-start { from { --bw-cue-start: 0px; } to { --bw-cue-start: 40px; } }
+@keyframes bw-scroll-cue-end { from { --bw-cue-end: 40px; } to { --bw-cue-end: 0px; } }
+/* An overlay scrollbar fades with the content near that edge. The two solid layers keep the border,
+   the padding and a classic scrollbar, which sits outside the content box, opaque. */
 @supports (animation-timeline: scroll()) {
-  @media (hover: none) and (pointer: coarse) {
-    .bw-scroll-cue, .ptable-scroll {
-      animation: bw-scroll-cue linear both;
-      animation-duration: auto;
-      animation-timeline: scroll(self inline);
-      mask-image: linear-gradient(to right, transparent, #000 var(--bw-cue-start), #000 calc(100% - var(--bw-cue-end)), transparent), linear-gradient(#000 0 0), linear-gradient(#000 0 0);
-      mask-origin: content-box, content-box, border-box;
-      mask-clip: content-box, content-box, border-box;
-      mask-composite: add, exclude;
-    }
+  .bw-scroll-cue, .ptable-scroll {
+    animation: bw-scroll-cue-start linear both, bw-scroll-cue-end linear both, bw-scroll-cue-hold linear both;
+    animation-duration: auto;
+    animation-timeline: scroll(self inline);
+    animation-range: 4px 44px, calc(100% - 44px) calc(100% - 4px), 0% calc(100% + 1px);
+    mask-image: linear-gradient(to right, transparent, #000 min(var(--bw-cue-start), var(--bw-cue-hold)), #000 calc(100% - var(--bw-cue-end)), transparent), linear-gradient(#000 0 0), linear-gradient(#000 0 0);
+    mask-origin: content-box, content-box, border-box;
+    mask-clip: content-box, content-box, border-box;
+    mask-composite: add, exclude;
   }
+  /* A mask clips everything painted outside the border box, focus rings included. */
+  :is(.bw-scroll-cue, .ptable-scroll):is(:focus-visible, :has(:focus-visible)) { mask-image: none; }
 }
 
 /* ---------- Badge ---------- */
@@ -597,10 +602,18 @@ textarea.bw-input { height: auto; padding: var(--space-2) var(--space-3); resize
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  font: var(--weight-medium) var(--text-xs)/1 var(--font-sans);
+  /* The corners are --radius-pill scaled to the height of a one-line tag, as the browser draws
+     them there: its longest side, --radius-pill-1 + --radius-pill-2, sets the scale. A wrapped tag
+     keeps those corners, so its first and last lines clear the curve. */
+  --bw-tag-lh: calc(1em + 6px);
+  --bw-tag-h: calc(var(--bw-tag-lh) + 2px);
+  --bw-tag-k: calc(var(--bw-tag-h) / (var(--radius-pill-1) + var(--radius-pill-2)));
+  font: var(--weight-medium) var(--text-xs)/var(--bw-tag-lh) var(--font-sans);
   border: 1px solid var(--line-strong);
-  border-radius: var(--radius-pill);
-  padding: 3px 9px;
+  border-radius:
+    calc(var(--bw-tag-k) * var(--radius-pill-1)) calc(var(--bw-tag-k) * var(--radius-pill-2)) calc(var(--bw-tag-k) * var(--radius-pill-1)) calc(var(--bw-tag-k) * var(--radius-pill-3)) /
+    calc(var(--bw-tag-k) * var(--radius-pill-2)) calc(var(--bw-tag-k) * var(--radius-pill-1)) calc(var(--bw-tag-k) * var(--radius-pill-3)) calc(var(--bw-tag-k) * var(--radius-pill-1));
+  padding: 0 9px;
   background: var(--surface-card);
   color: var(--text-body);
   text-decoration: none;
@@ -614,7 +627,9 @@ textarea.bw-input { height: auto; padding: var(--space-2) var(--space-3); resize
   color: var(--text-body);
   background: var(--surface-card);
 }
+.bw-tag:has(> .bw-tag__count) { --bw-tag-h: calc(var(--bw-tag-lh) + 4px); }
 .bw-tag__count {
+  margin-block: 3px;
   font: var(--weight-medium) var(--text-xs)/1 var(--font-sans);
   color: var(--text-secondary);
   background: var(--surface-sunken);
@@ -842,6 +857,7 @@ html, body { height: 100%; }
    past its card. The min-width keeps a squeezed table from folding the id into a column of a few characters. */
 .ptable td.wrap-anywhere { overflow-wrap: anywhere; min-width: 32ch; }
 .ptable td.wrap-anywhere--narrow { min-width: 20ch; }
+.ptable td.wrap-anywhere--no-min { min-width: 0; }
 .ptable__cron-raw { color: var(--text-secondary); font: var(--type-annotation); margin-top: 2px; }
 .ptable td .ptable__cron-raw { white-space: nowrap; }
 .ptable th {
@@ -859,7 +875,7 @@ html, body { height: 100%; }
 .ptable tbody tr:last-child td { border-bottom: none; }
 /* A property table is not in a scroll area, so a long unbroken value (a wire name, a tag) wraps. */
 .ptable--plain td { overflow-wrap: anywhere; }
-.ptable--plain th { border-bottom: var(--stroke-hair) solid var(--line-faint); }
+.ptable--plain th { border-bottom: var(--stroke-hair) solid var(--line-faint); white-space: nowrap; }
 .ptable--plain tbody tr:last-child th { border-bottom: none; }
 .ptable__empty { text-align: center; color: var(--text-secondary); padding: var(--space-6) !important; }
 .avatar-stack { display: inline-flex; }
