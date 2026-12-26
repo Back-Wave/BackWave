@@ -173,7 +173,7 @@ public abstract partial class ConformanceSuite
     /// Certifies that a start whose summary names another run or another segment, or is not valid, throws an
     /// <see cref="ArgumentException"/> and writes nothing: no workflow and no row. A summary is not valid when a text is
     /// too long or holds the NUL character or an unpaired UTF-16 surrogate, high or low, when the agent is empty, or
-    /// when the node executions are negative.
+    /// when the node executions are negative. A start's summary has no budget hold, so one with a hold throws too.
     /// </summary>
     [Fact]
     public async Task Clause_5_22_RunSummary_AStartWhoseSummaryNamesAnotherRunOrIsNotValid_ThrowsAndWritesNothing()
@@ -201,6 +201,7 @@ public abstract partial class ConformanceSuite
             runId => StartSummary(runId) with { Principal = "\uDE00alice" },
             runId => StartSummary(runId) with { Subject = "tick\uD83Det" },
             runId => StartSummary(runId) with { FailureReason = "bo\uDE00om" },
+            runId => StartSummary(runId) with { BudgetHold = ValidHold() },
         ];
 
         foreach (var summary in wrong)
@@ -367,6 +368,10 @@ public abstract partial class ConformanceSuite
             NodeExecutions = 2,
             StartedAt = T0.AddSeconds(1),
             EndedAt = T0.AddSeconds(50),
+            BudgetHold = new()
+            {
+                Effect = "payments.refund", ScopeKey = "tenant", ScopeValue = "acme", Unit = "usd-cents", Bound = 60_000, Since = T0.AddSeconds(40),
+            },
         };
         foreach (var value in typeof(RunSummaryValues).GetProperties().Where(candidate => candidate.Name != nameof(RunSummaryValues.RunId)))
         {

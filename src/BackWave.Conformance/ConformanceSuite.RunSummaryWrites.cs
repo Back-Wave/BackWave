@@ -21,6 +21,11 @@ public abstract partial class ConformanceSuite
         NodeExecutions = 10 + position,
         StartedAt = T0.AddSeconds(-10 - position),
         EndedAt = endedAt,
+        BudgetHold = new()
+        {
+            Effect = $"effect-{position}", ScopeKey = $"key-{position}", ScopeValue = $"value-{position}", Unit = $"unit-{position}",
+            Bound = 10 + position, Since = T0.AddSeconds(10 + position),
+        },
     };
 
     /// <summary>
@@ -196,6 +201,10 @@ public abstract partial class ConformanceSuite
             StartSummary(Guid.NewGuid(), agent: ""),
             StartSummary(Guid.NewGuid()) with { Subject = "tick\uD83Det" },
             StartSummary(Guid.NewGuid()) with { Principal = "\uDE00alice" },
+            StartSummary(Guid.NewGuid()) with { BudgetHold = ValidHold() with { Effect = "" } },
+            StartSummary(Guid.NewGuid()) with { BudgetHold = ValidHold() with { ScopeValue = new string('v', store.Bounds.MaxGovernanceTextLength + 1) } },
+            StartSummary(Guid.NewGuid()) with { BudgetHold = ValidHold() with { Unit = "usd\0cents" } },
+            StartSummary(Guid.NewGuid()) with { BudgetHold = ValidHold() with { ScopeKey = "ten\uD83Dant" } },
         ];
         foreach (var summary in notValid)
         {
@@ -254,5 +263,84 @@ public abstract partial class ConformanceSuite
             "A write of exactly the cap did not store each of its writes.");
         Assert.Empty(await summaries.ClaimDirtyRunSummariesAsync(
             new() { Agents = ["full"], RefreshedBefore = DateTimeOffset.MaxValue, StaleBefore = DateTimeOffset.MinValue, Limit = cap }, T0.AddMinutes(3)));
+    }
+
+    private static RunSummaryBudgetHold ValidHold() => new()
+    {
+        Effect = "payments.refund", ScopeKey = "$run", ScopeValue = Guid.Empty.ToString("D"), Unit = "usd-cents", Bound = 60_000, Since = T0,
+    };
+
+    /// <summary>
+    /// Certifies that a write stores the budget hold of its summary as given and that a later write replaces or clears
+    /// it. One write of three runs holds a hold with a bound, the longest texts, and non-ASCII text; a hold with no
+    /// bound; and no hold. Each row then lists its own write's hold, each value of it, the wait time of the hold to the
+    /// tick. The hold changes no filter and no count: a filter by status and wait reason lists the three rows, and the
+    /// grouped count counts them as one group. A later write of each run replaces the first hold with one whose every
+    /// value differs, gives the run with no bound a bound, and clears the hold of the third run with a write that has
+    /// none, so its row lists no hold.
+    /// </summary>
+    [Fact]
+    public async Task Clause_5_22_RunSummary_AWriteStoresItsBudgetHoldAsGiven_AndAWriteWithoutOneClearsIt()
+    {
+        var store = await CreateStoreAsync();
+        if (!ProvidesRunSummary(store, out var summaries, out var index))
+        {
+            return;
+        }
+        var (bounded, unbounded, cleared) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+        foreach (var runId in new[] { bounded, unbounded, cleared })
+        {
+            await StartSummarizedRunAsync(index, StartSummary(runId));
+        }
+        var max = store.Bounds.MaxGovernanceTextLength;
+        RunSummaryValues Held(Guid runId, RunSummaryBudgetHold? hold)
+            => StartSummary(runId) with { Status = 2, WaitReason = 6, WaitingSince = hold?.Since ?? T0.AddSeconds(5), Attention = true, BudgetHold = hold };
+        var first = new RunSummaryBudgetHold
+        {
+            Effect = new string('e', max), ScopeKey = "tenánt", ScopeValue = "acme ✓ 😀", Unit = new string('u', max), Bound = long.MaxValue,
+            Since = T0.AddTicks(12_345_678),
+        };
+        var noBound = ValidHold() with { ScopeKey = "$all", ScopeValue = "*", Bound = null, Since = T0.AddTicks(-7) };
+        RunSummaryWrite[] writes =
+        [
+            new(Held(bounded, first), 1, DueAt: null, WalkFrom: null),
+            new(Held(unbounded, noBound), 1, DueAt: null, WalkFrom: null),
+            new(Held(cleared, ValidHold() with { Since = T0.AddSeconds(3) }), 1, DueAt: null, WalkFrom: null),
+        ];
+
+        Assert.Equal([true, true, true], await summaries.WriteRunSummariesAsync(writes, T0.AddMinutes(1)));
+
+        var rows = (await AllRunSummariesAsync(store, summaries)).ToDictionary(row => row.Summary.RunId, row => row.Summary);
+        foreach (var write in writes)
+        {
+            Assert.Equal(write.Summary.BudgetHold, rows[write.Summary.RunId].BudgetHold);
+            Assert.Equal(write.Summary, rows[write.Summary.RunId]);
+        }
+        Assert.True(
+            new HashSet<Guid> { bounded, unbounded, cleared }.SetEquals(await RunIdsAsync(store, summaries, new() { Status = 2, WaitReason = 6 })),
+            "A filter by status and wait reason did not list exactly the three rows with and without a budget hold.");
+        Assert.Equal([new RunSummaryGroupCount(2, 6, true, 3)], await summaries.CountRunSummaryGroupsAsync(new() { Attention = true }, 10));
+        Assert.Equal(3, await summaries.CountRunSummariesAsync(new() { Status = 2, WaitReason = 6, Attention = true }, 10));
+
+        await summaries.MarkRunsDirtyAsync([bounded, unbounded, cleared]);
+        var second = new RunSummaryBudgetHold
+        {
+            Effect = "payments.charge", ScopeKey = "$definition", ScopeValue = "triage", Unit = "tokens", Bound = 0, Since = T0.AddTicks(87_654_321),
+        };
+        RunSummaryWrite[] later =
+        [
+            new(Held(bounded, second), 2, DueAt: null, WalkFrom: null),
+            new(Held(unbounded, noBound with { Bound = 48_000 }), 2, DueAt: null, WalkFrom: null),
+            new(Held(cleared, hold: null), 2, DueAt: null, WalkFrom: null),
+        ];
+
+        Assert.Equal([true, true, true], await summaries.WriteRunSummariesAsync(later, T0.AddMinutes(2)));
+
+        var reread = (await AllRunSummariesAsync(store, summaries)).ToDictionary(row => row.Summary.RunId, row => row.Summary);
+        foreach (var write in later)
+        {
+            Assert.Equal(write.Summary.BudgetHold, reread[write.Summary.RunId].BudgetHold);
+            Assert.Equal(write.Summary, reread[write.Summary.RunId]);
+        }
     }
 }

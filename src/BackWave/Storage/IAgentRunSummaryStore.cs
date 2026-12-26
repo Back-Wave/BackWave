@@ -355,15 +355,24 @@ public sealed record RunSummaryValues
     /// <summary>When the run ended, or null while it goes on. A row with no end is live.</summary>
     public DateTimeOffset? EndedAt { get; init; }
 
+    /// <summary>
+    /// The budget that held the run when the refresher read it, or null when no budget held it or the refresher could
+    /// not name the budget. The store keeps it as given, each value of it, and a write with a null hold clears the
+    /// hold the row had. No filter or count reads it.
+    /// </summary>
+    public RunSummaryBudgetHold? BudgetHold { get; init; }
+
     /// <summary>Checks the values a store keeps against the store's bounds.</summary>
     /// <param name="bounds">The store's bounds.</param>
     /// <exception cref="ArgumentNullException"><paramref name="bounds"/> is null.</exception>
     /// <exception cref="ArgumentException">
     /// <see cref="Agent"/> is empty or longer than <see cref="StoreBounds.MaxGovernanceTextLength"/>,
     /// <see cref="Principal"/> or <see cref="Subject"/> is longer than it, <see cref="FailureReason"/> is longer than
-    /// <see cref="MaxFailureReasonLength"/>, <see cref="NodeExecutions"/> is negative, or a text value holds the NUL
-    /// character U+0000, which some databases cannot store in text, or an unpaired UTF-16 surrogate (a high surrogate
-    /// that no low surrogate follows, or a low surrogate that no high surrogate comes before), which has no UTF-8 form.
+    /// <see cref="MaxFailureReasonLength"/>, <see cref="NodeExecutions"/> is negative, a text of
+    /// <see cref="BudgetHold"/> is null, empty, or longer than <see cref="StoreBounds.MaxGovernanceTextLength"/>, or a
+    /// text value holds the NUL character U+0000, which some databases cannot store in text, or an unpaired UTF-16
+    /// surrogate (a high surrogate that no low surrogate follows, or a low surrogate that no high surrogate comes
+    /// before), which has no UTF-8 form.
     /// </exception>
     public void Validate(StoreBounds bounds)
     {
@@ -392,6 +401,18 @@ public sealed record RunSummaryValues
         {
             throw new ArgumentException($"A run summary's node executions must not be negative; got {NodeExecutions}.", nameof(NodeExecutions));
         }
+        if (BudgetHold is { } hold)
+        {
+            foreach (var (name, text) in new[] { ("effect", hold.Effect), ("scope key", hold.ScopeKey), ("scope value", hold.ScopeValue), ("unit", hold.Unit) })
+            {
+                if (string.IsNullOrEmpty(text) || text.Length > max || !IsStorable(text))
+                {
+                    throw new ArgumentException(
+                        $"A run summary's budget hold {name} must be 1 to {max} characters with no NUL character or unpaired UTF-16 surrogate; got {text?.Length ?? 0} characters.",
+                        nameof(BudgetHold));
+                }
+            }
+        }
     }
 
     private static bool IsStorable(string? text)
@@ -407,6 +428,43 @@ public sealed record RunSummaryValues
         }
         return true;
     }
+}
+
+/// <summary>
+/// The budget that held a run, as the refresher read the run: the governed effect that waits, the budget it waits for,
+/// and the amount the effect asks that budget to reserve. It names the budget, not its numbers: a reader reads the
+/// budget's limit and spend from <see cref="IBudgetStore"/> by the key that <see cref="ScopeKey"/>,
+/// <see cref="ScopeValue"/>, and <see cref="Unit"/> make. <see cref="RunSummaryValues.Validate"/> checks each text
+/// against the store's bounds.
+/// </summary>
+public sealed record RunSummaryBudgetHold
+{
+    /// <summary>The name of the effect that waits for the budget. 1 to <see cref="StoreBounds.MaxGovernanceTextLength"/> characters.</summary>
+    public required string Effect { get; init; }
+
+    /// <summary>
+    /// The key of the budget's scope: a scope attribute key, or a reserved key that starts with <c>$</c>, for example
+    /// <c>$run</c> or <c>$all</c>. 1 to <see cref="StoreBounds.MaxGovernanceTextLength"/> characters.
+    /// </summary>
+    public required string ScopeKey { get; init; }
+
+    /// <summary>
+    /// The value of the budget's scope, for example a run id or a scope attribute value; <c>*</c> for the global
+    /// budget. 1 to <see cref="StoreBounds.MaxGovernanceTextLength"/> characters.
+    /// </summary>
+    public required string ScopeValue { get; init; }
+
+    /// <summary>What the budget counts. 1 to <see cref="StoreBounds.MaxGovernanceTextLength"/> characters.</summary>
+    public required string Unit { get; init; }
+
+    /// <summary>The most the effect asks the budget to reserve, or null when the effect's parameters no longer parse.</summary>
+    public long? Bound { get; init; }
+
+    /// <summary>
+    /// The <see cref="RunSummaryValues.WaitingSince"/> of the wait the refresher read this hold with. A reader that
+    /// finds another wait time on the row reads a hold that a later write did not replace, and ignores it.
+    /// </summary>
+    public required DateTimeOffset Since { get; init; }
 }
 
 /// <summary>One row as <see cref="IAgentRunSummaryStore.ListRunSummariesAsync"/> reads it: its values and when they were read.</summary>
@@ -584,6 +642,10 @@ internal static class RunSummaryArguments
             throw new ArgumentException(
                 $"The summary of run {workflowId} names run {summary.RunId} and segment {summary.Segment}; a start's summary names the started workflow as both.",
                 nameof(summary));
+        }
+        if (summary.BudgetHold is not null)
+        {
+            throw new ArgumentException($"The summary of run {workflowId} has a budget hold; a start's summary has none.", nameof(summary));
         }
         summary.Validate(bounds);
     }

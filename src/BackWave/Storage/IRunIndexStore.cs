@@ -64,7 +64,8 @@ public interface IRunIndexStore
     /// <paramref name="workflow"/> is an append, <paramref name="stateAddress"/> is not 32 bytes,
     /// <paramref name="attributes"/> holds a null, a budget's terms are not valid (see <see cref="NewBudget"/>),
     /// a budget names another workflow, two budgets have one key, <paramref name="summary"/> names another run or
-    /// segment or is not valid (see <see cref="RunSummaryValues.Validate"/>), or <paramref name="transaction"/> is not a
+    /// segment, has a <see cref="RunSummaryValues.BudgetHold"/>, or is not valid (see
+    /// <see cref="RunSummaryValues.Validate"/>), or <paramref name="transaction"/> is not a
     /// transaction of this store. Nothing is written.
     /// </exception>
     /// <exception cref="NotSupportedException">
