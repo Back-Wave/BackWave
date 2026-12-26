@@ -12,7 +12,7 @@ namespace BackWave.Postgres;
 /// opt-in auto-migrate. The schema scripts are versioned and idempotent, so re-running
 /// <see cref="MigrateAsync(NpgsqlDataSource, CancellationToken)"/> against an up-to-date database is a
 /// no-op. When a whole fleet cold-boots with auto-migrate on, migration is coordinated so exactly one
-/// Node applies the schema at a time — the rest block, re-check, and no-op.
+/// Node applies a script at a time - the rest block, re-check, and skip the scripts already applied.
 /// </summary>
 public static class PostgresMigrator
 {
@@ -36,7 +36,8 @@ public static class PostgresMigrator
     /// schema 5 (BackWave 1.9) or later each script changes at most one table a node of the previous release
     /// writes, so the migration can run during a rolling deploy while those nodes keep working. From an older
     /// schema it can deadlock with live nodes: stop them before you migrate. Migration is coordinated across
-    /// a cold-booting fleet: exactly one caller applies a script while the rest block, re-check, and no-op.
+    /// a cold-booting fleet: exactly one caller applies a script while the rest block, re-check, and skip the scripts
+    /// already applied.
     /// Each script is atomic (all-or-nothing) and stamps its own version, so a migration that stops part
     /// way leaves the database at the last script it committed, and the next run goes on from there.
     /// </summary>
@@ -63,8 +64,8 @@ public static class PostgresMigrator
     /// </param>
     /// <param name="coordinate">
     /// When <see langword="true"/> (the default), the migration runs under a transaction-scoped
-    /// database lock so that when a whole fleet cold-boots at once, exactly one caller applies the
-    /// schema and the rest block, re-check, and no-op. Each script runs in its own transaction, so each
+    /// database lock so that when a whole fleet cold-boots at once, exactly one caller applies each
+    /// script while the rest block, re-check, and skip the scripts already applied. Each script runs in its own transaction, so each
     /// script is atomic (all-or-nothing) and a stopped migration resumes from the last script it committed.
     /// Setting it to <see langword="false"/> is a footgun: it restores the unguarded first-migration
     /// race (concurrent first-boot migrators can throw a duplicate-type error) and is safe only when

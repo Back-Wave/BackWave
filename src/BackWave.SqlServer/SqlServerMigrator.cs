@@ -10,8 +10,8 @@ namespace BackWave.SqlServer;
 /// scripts. The scripts are idempotent, so running them more than once is safe. This is the same
 /// work the adapter does when auto-migration is enabled; call it directly from a deployment pipeline
 /// when you prefer to control schema changes yourself. When a whole fleet cold-boots with
-/// auto-migrate on, migration is coordinated so exactly one Node applies the schema at a time — the
-/// rest block, re-check the version, and no-op.
+/// auto-migrate on, migration is coordinated so exactly one Node applies a script at a time - the
+/// rest block, re-check the version, and skip the scripts already applied.
 /// </summary>
 public static class SqlServerMigrator
 {
@@ -20,9 +20,9 @@ public static class SqlServerMigrator
 
     /// <summary>
     /// Runs, in version order, each schema script newer than the version the database is stamped at,
-    /// bringing the database up to the version this adapter requires. Idempotent — safe to run against an already-current database. Migration is
-    /// coordinated across a cold-booting fleet: exactly one caller applies the schema while the rest
-    /// block, re-check, and no-op. The scripts the database lacks each run in their own transaction, so
+    /// bringing the database up to the version this adapter requires. Idempotent - safe to run against an
+    /// already-current database. Migration is coordinated across a cold-booting fleet: exactly one caller
+    /// applies a script while the rest block, re-check, and skip the scripts already applied. The scripts the database lacks each run in their own transaction, so
     /// each script is atomic (all-or-nothing) and holds its locks only until it commits, and a migration
     /// that stops part way resumes from the last script it committed. Transient
     /// connection faults from a fleet cold-boot (a connection-handshake storm against a cold pool) are
@@ -38,7 +38,8 @@ public static class SqlServerMigrator
 
     /// <summary>
     /// Runs, in version order, each schema script newer than the version the database is stamped at,
-    /// under a custom schema, bringing the database up to the version this adapter requires. Use this when the store is configured with a non-default
+    /// under a custom schema, bringing the database up to the version this adapter requires. With
+    /// <c>coordinate</c> set to <see langword="false"/> it runs every script instead. Use this when the store is configured with a non-default
     /// schema name so the out-of-band migration provisions the same schema the store expects.
     /// Idempotent — safe to run against an already-current database.
     /// </summary>
@@ -50,8 +51,8 @@ public static class SqlServerMigrator
     /// </param>
     /// <param name="coordinate">
     /// When <see langword="true"/> (the default), the migration runs under a transaction-scoped
-    /// database lock so that when a whole fleet cold-boots at once, exactly one caller applies the
-    /// schema and the rest block, re-check, and no-op. Each script the database lacks runs in its own
+    /// database lock so that when a whole fleet cold-boots at once, exactly one caller applies each
+    /// script while the rest block, re-check, and skip the scripts already applied. Each script the database lacks runs in its own
     /// transaction, so each script is atomic (all-or-nothing) and a stopped migration resumes from the last
     /// script it committed.
     /// Setting it to <see langword="false"/> is a footgun: it restores the unguarded first-migration
