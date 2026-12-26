@@ -17,6 +17,15 @@ namespace BackWave.Sqlite.Internal;
 /// </summary>
 internal static class SqliteConnectionStringNormalizer
 {
+    // Microsoft.Data.Sqlite keys a pool on the exact connection string text and resets nothing when a
+    // connection goes back to it, so a pooled connection keeps the PRAGMAs, TEMP objects and attached
+    // databases its last user left. A SqliteConnectionStringBuilder with the store's three settings
+    // emits the same text as the builder below, whatever order the app sets them in. A builder never
+    // emits a keyword twice, so the repeated Pooling=True gives the store a pool key
+    // that no builder output and no plausible hand-written string matches. The builder reads the
+    // repeat as the same setting. Issue 0435.
+    private const string OwnPoolKeySuffix = ";Pooling=True";
+
     /// <summary>
     /// Returns the caller's connection string with the correctness pragmas forced on. A
     /// <paramref name="busyTimeout"/> below one second is clamped up to one second (the minimum a
@@ -31,6 +40,6 @@ internal static class SqliteConnectionStringNormalizer
             DefaultTimeout = Math.Max(1, (int)Math.Ceiling(busyTimeout.TotalSeconds)),
         };
 
-        return builder.ConnectionString;
+        return builder.ConnectionString + OwnPoolKeySuffix;
     }
 }

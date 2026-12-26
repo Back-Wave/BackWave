@@ -18,7 +18,10 @@ public sealed record SqliteStoreOptions
     /// own writes); a dedicated deployment gives BackWave its own file. There is no default — you
     /// must supply this. The store rewrites the string to force the pragmas it depends on for
     /// correctness (foreign-key enforcement, connection pooling, and a default command timeout
-    /// derived from <see cref="BusyTimeout"/>), so those are never left to chance.
+    /// derived from <see cref="BusyTimeout"/>), so those are never left to chance. The rewritten string
+    /// also gives the store a connection pool of its own, so PRAGMAs your app sets on the connections it
+    /// opens never reach the connections the store opens. A transactional enqueue still runs on your
+    /// connection, with its PRAGMAs.
     /// </summary>
     public required string ConnectionString { get; init; }
 

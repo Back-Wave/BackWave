@@ -33,6 +33,17 @@ namespace BackWave.Sqlite;
 ///   transaction, so transactional enqueue is unavailable in that shape.</item>
 /// </list>
 /// </para>
+/// <para>
+/// The store opens its own connections from a connection pool that only BackWave SQLite stores use.
+/// A pooled SQLite connection keeps the PRAGMAs, TEMP tables and attached databases its last user
+/// left, so this keeps what your app sets on its own connections (for example
+/// <c>PRAGMA query_only=1</c>) away from the store, even when your connection string has the same settings as the store's. Two limits remain. A
+/// call that takes your <see cref="DbTransaction"/>, such as a transactional enqueue, runs on your
+/// connection with the PRAGMAs that connection has, so <c>query_only=1</c> there makes it fail. And
+/// settings that SQLite keeps in the database file, such as <c>journal_mode</c>, apply to the store too:
+/// the store needs the file in WAL mode, so do not switch it to another journal mode while the store
+/// uses it.
+/// </para>
 /// </summary>
 /// <example>
 /// <code>
