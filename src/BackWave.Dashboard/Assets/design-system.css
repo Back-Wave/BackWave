@@ -789,7 +789,7 @@ html, body { height: 100%; }
 .shell__live-held[hidden] { display: none; }
 .shell__content {
   padding: var(--space-6);
-  max-width: 1100px;
+  max-width: 1480px;
   width: 100%;
   margin: 0 auto;
   /* The content frame is a query container: table card-flips and grid collapses key off its
