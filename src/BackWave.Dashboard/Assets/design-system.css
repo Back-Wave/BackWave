@@ -834,7 +834,8 @@ html, body { height: 100%; }
   .ptable-scroll { container: card-mode / inline-size; }
 }
 @container content (max-width: 800px) {
-  .ptable-scroll:has(> .ptable > thead > tr > th:nth-child(6)) { container: card-mode / inline-size; }
+  .ptable-scroll:has(> .ptable > thead > tr > th:nth-child(6)),
+  .ptable-scroll--cards-at-800 { container: card-mode / inline-size; }
 }
 @container content (max-width: 920px) {
   .ptable-scroll:has(> .ptable > thead > tr > th:nth-child(7)) { container: card-mode / inline-size; }
@@ -881,6 +882,7 @@ html, body { height: 100%; }
   .ptable:not(.ptable--plain) td:first-child::before { display: none; }
   /* Numeric cells right-align in table mode; in card mode they read left like every value. */
   .ptable:not(.ptable--plain) td.num { text-align: left; }
+  .ptable:not(.ptable--plain) td.wrap-anywhere { min-width: 0; }
 }
 
 /* ---- Property-table narrow stack (ADR 0044, .ptable--plain) ----
