@@ -4249,9 +4249,10 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         }
 
         // Matching rows after the cursor, in Position order, not yet resolved. The head-of-line block (a
-        // Pending row still in its backoff window) is detected in the loop below, not in SQL.
+        // Pending row still in its backoff window) is detected in the loop below, not in SQL. The scan keeps the
+        // catch-all filters: split per filter, the texts with no filter or only a wire filter walk the position
+        // index on 23ai, about 30 times the reads of the shared plan.
         var candidates = new List<ObserverClaimedDelivery>();
-        var subscription = SubscriptionFilterOnJobsAliasJ(request.WireName, request.Queue, out var subscriptionParameters);
         await using (var scan = Cmd(
             $"""
             SELECT t.position, t.job_id, t.ordinal, j.wire_name, j.queue, t.state, t.attempt,
@@ -4261,7 +4262,8 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
             LEFT JOIN backwave.observer_deliveries d ON NLSSORT(d.observer_id, 'NLS_SORT=BINARY') = NLSSORT(:id, 'NLS_SORT=BINARY') AND d.position = t.position
             WHERE t.position > :cursor
               AND t.state IN ({StatesInClause(states)})
-              {subscription}
+              AND (:wire IS NULL OR NLSSORT(j.wire_name, 'NLS_SORT=BINARY') = NLSSORT(:wire, 'NLS_SORT=BINARY'))
+              AND (:queue IS NULL OR NLSSORT(j.queue, 'NLS_SORT=BINARY') = NLSSORT(:queue, 'NLS_SORT=BINARY'))
               AND (d.resolution IS NULL OR d.resolution = 0)
             ORDER BY t.position
             FETCH FIRST :take ROWS ONLY
@@ -4270,7 +4272,8 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         {
             scan.Parameters.Add(Str("id", request.ObserverId));
             scan.Parameters.Add(Long("cursor", cursor));
-            scan.Parameters.AddRange(subscriptionParameters);
+            scan.Parameters.Add(StrN("wire", request.WireName));
+            scan.Parameters.Add(StrN("queue", request.Queue));
             scan.Parameters.Add(Int("take", Math.Max(0, request.MaxRows)));
             await using var reader = await ExecuteLobReaderAsync(scan, options.Bounds.MaxFailureDetailBytes, LobFetchWindowRows, cancellationToken).ConfigureAwait(false);
             while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
