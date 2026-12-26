@@ -125,11 +125,14 @@ jobs:
       # Two tests are left out because this image ends a session differently: a plain ALTER SYSTEM
       # KILL SESSION closes its socket here (the client reads ORA-12537), where Oracle Free keeps the
       # socket open and raises ORA-00028 on the next call. Both tests depend on that open socket.
+      # A third is left out because the image's lockdown profile refuses ALTER SYSTEM FLUSH SHARED_POOL
+      # (ORA-01031), and that test needs the flush to make the server read a cancel inside recursive SQL.
       - name: Test (Oracle store suite, Agents tests included)
         run: |
           filter="Category!=Soak"
           filter+="&FullyQualifiedName!=BackWave.Oracle.Tests.OracleCallerTransactionTests.AWriteWhoseSessionIsKilledPartway_ThrowsTheKill_AsATransientFault"
           filter+="&FullyQualifiedName!=BackWave.Oracle.Tests.OracleOutageRecoveryTests.A_worker_group_claims_and_runs_jobs_again_after_its_pooled_sessions_are_killed"
+          filter+="&FullyQualifiedName!=BackWave.Oracle.Tests.OracleCancelledCallTests.A_purge_whose_cancel_the_server_reads_inside_recursive_SQL_throws_OperationCanceledException"
           dotnet test tests/BackWave.Oracle.Tests --no-build -c Release --filter "$filter" \
             --logger "trx;LogFileName=oracle-19c.trx" --logger "console;verbosity=normal" \
             --results-directory "${{ runner.temp }}/oracle-19c-results"
