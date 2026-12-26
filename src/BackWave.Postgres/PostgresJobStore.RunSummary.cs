@@ -8,7 +8,9 @@ public sealed partial class PostgresJobStore : IAgentRunSummaryStore
     private const string SummaryColumns =
         """
         s.run_id, s.segment_id, s.agent, s.version, s.principal, s.subject, s.parent_run_id, s.status, s.wait_reason,
-        s.waiting_since, s.attention, s.failure_reason, s.node_executions, s.started_at, s.ended_at, s.refreshed_at
+        s.waiting_since, s.attention, s.failure_reason, s.node_executions, s.started_at, s.ended_at, s.refreshed_at,
+        s.budget_hold_effect, s.budget_hold_scope_key, s.budget_hold_scope_value, s.budget_hold_unit, s.budget_hold_bound,
+        s.budget_hold_since
         """;
 
     /// <inheritdoc/>
@@ -28,17 +30,19 @@ public sealed partial class PostgresJobStore : IAgentRunSummaryStore
                 SELECT * FROM unnest(
                     @runIds, @segments, @agents, @agentVersions, @principals, @subjects, @parentRunIds, @statuses, @waitReasons,
                     @waitingSinces, @attentions, @failureReasons, @nodeExecutions, @startedAts, @endedAts, @versions, @staleFroms,
-                    @walkFroms)
+                    @walkFroms, @holdEffects, @holdScopeKeys, @holdScopeValues, @holdUnits, @holdBounds, @holdSinces)
                 AS w(run_id, segment_id, agent, agent_version, principal, subject, parent_run_id, status, wait_reason,
                      waiting_since, attention, failure_reason, node_executions, started_at, ended_at, version, stale_from,
-                     walk_from)),
+                     walk_from, hold_effect, hold_scope_key, hold_scope_value, hold_unit, hold_bound, hold_since)),
             {LockedInRunIdOrder("@runIds")}
             UPDATE backwave.agent_runs s SET
                 segment_id = w.segment_id, agent = w.agent, version = w.agent_version, principal = w.principal, subject = w.subject,
                 parent_run_id = w.parent_run_id, status = w.status, wait_reason = w.wait_reason, waiting_since = w.waiting_since,
                 attention = w.attention, failure_reason = w.failure_reason, node_executions = w.node_executions,
                 started_at = w.started_at, ended_at = w.ended_at, clean_version = w.version, refreshed_at = @now,
-                stale_from = w.stale_from, walk_from = w.walk_from
+                stale_from = w.stale_from, walk_from = w.walk_from, budget_hold_effect = w.hold_effect,
+                budget_hold_scope_key = w.hold_scope_key, budget_hold_scope_value = w.hold_scope_value, budget_hold_unit = w.hold_unit,
+                budget_hold_bound = w.hold_bound, budget_hold_since = w.hold_since
             FROM w JOIN locked l ON l.run_id = w.run_id
             WHERE s.run_id = w.run_id AND (s.dirty_version = w.version OR s.clean_version < w.version) AND w.version <= s.dirty_version
             RETURNING s.run_id
@@ -64,6 +68,13 @@ public sealed partial class PostgresJobStore : IAgentRunSummaryStore
         command.Parameters.AddWithValue("versions", writes.Select(write => write.Version).ToArray());
         command.Parameters.AddWithValue("staleFroms", writes.Select(write => RunSummaryArguments.StaleFrom(write.DueAt, now)?.UtcTicks).ToArray());
         command.Parameters.AddWithValue("walkFroms", writes.Select(write => write.WalkFrom).ToArray());
+        var holds = summaries.Select(summary => summary.BudgetHold).ToArray();
+        command.Parameters.AddWithValue("holdEffects", NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Text, holds.Select(hold => hold?.Effect).ToArray());
+        command.Parameters.AddWithValue("holdScopeKeys", NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Text, holds.Select(hold => hold?.ScopeKey).ToArray());
+        command.Parameters.AddWithValue("holdScopeValues", NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Text, holds.Select(hold => hold?.ScopeValue).ToArray());
+        command.Parameters.AddWithValue("holdUnits", NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Text, holds.Select(hold => hold?.Unit).ToArray());
+        command.Parameters.AddWithValue("holdBounds", holds.Select(hold => hold?.Bound).ToArray());
+        command.Parameters.AddWithValue("holdSinces", holds.Select(hold => hold?.Since.UtcTicks).ToArray());
         command.Parameters.AddWithValue("now", now.UtcTicks);
         var accepted = new HashSet<Guid>();
         await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
@@ -403,7 +414,9 @@ public sealed partial class PostgresJobStore : IAgentRunSummaryStore
                 status = EXCLUDED.status, wait_reason = EXCLUDED.wait_reason, waiting_since = EXCLUDED.waiting_since,
                 attention = EXCLUDED.attention, failure_reason = EXCLUDED.failure_reason,
                 node_executions = EXCLUDED.node_executions, started_at = EXCLUDED.started_at, ended_at = EXCLUDED.ended_at,
-                dirty_version = 1, clean_version = 0, refreshed_at = EXCLUDED.refreshed_at, walk_from = NULL
+                dirty_version = 1, clean_version = 0, refreshed_at = EXCLUDED.refreshed_at, walk_from = NULL,
+                budget_hold_effect = NULL, budget_hold_scope_key = NULL, budget_hold_scope_value = NULL, budget_hold_unit = NULL,
+                budget_hold_bound = NULL, budget_hold_since = NULL
             """,
             connection, transaction);
         AddSummaryParameters(command, summary);
@@ -490,6 +503,17 @@ public sealed partial class PostgresJobStore : IAgentRunSummaryStore
             NodeExecutions = reader.GetInt32(12),
             StartedAt = Instant(reader.GetInt64(13)),
             EndedAt = reader.IsDBNull(14) ? null : Instant(reader.GetInt64(14)),
+            BudgetHold = reader.IsDBNull(16)
+                ? null
+                : new()
+                {
+                    Effect = reader.GetString(16),
+                    ScopeKey = reader.GetString(17),
+                    ScopeValue = reader.GetString(18),
+                    Unit = reader.GetString(19),
+                    Bound = reader.IsDBNull(20) ? null : reader.GetInt64(20),
+                    Since = Instant(reader.GetInt64(21)),
+                },
         },
         Instant(reader.GetInt64(15)));
 }

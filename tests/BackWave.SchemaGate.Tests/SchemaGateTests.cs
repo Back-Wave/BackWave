@@ -121,12 +121,17 @@ public sealed partial class SchemaGateTests
         Assert.Contains("CREATE TABLE IF NOT EXISTS backwave_purge_walks", purgeWalks.Sql, StringComparison.Ordinal);
         Assert.Contains("UPDATE backwave_schema_version SET version = 8 WHERE version < 8;", purgeWalks.Sql, StringComparison.Ordinal);
 
-        var purgeWalkWrap = scripts[^1];
+        var purgeWalkWrap = scripts[8];
         Assert.EndsWith("0009_purge_walk_wrap.sql", purgeWalkWrap.ResourceName, StringComparison.Ordinal);
         Assert.Contains("ADD COLUMN wrapped_cutoff INTEGER NULL", purgeWalkWrap.Sql, StringComparison.Ordinal);
+        Assert.Contains("UPDATE backwave_schema_version SET version = 9 WHERE version < 9;", purgeWalkWrap.Sql, StringComparison.Ordinal);
+
+        var budgetHold = scripts[^1];
+        Assert.EndsWith("0010_run_summary_budget_hold.sql", budgetHold.ResourceName, StringComparison.Ordinal);
+        Assert.Contains("ADD COLUMN budget_hold_effect TEXT NULL", budgetHold.Sql, StringComparison.Ordinal);
         Assert.Contains(
             $"UPDATE backwave_schema_version SET version = {SqliteMigrator.ExpectedSchemaVersion} WHERE version < {SqliteMigrator.ExpectedSchemaVersion};",
-            purgeWalkWrap.Sql, StringComparison.Ordinal);
+            budgetHold.Sql, StringComparison.Ordinal);
     }
 
     // ---- Sabotage self-tests: prove the gate turns RED on a synthetic non-additive migration. ----

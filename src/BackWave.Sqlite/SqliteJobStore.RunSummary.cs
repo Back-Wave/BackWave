@@ -10,7 +10,9 @@ public sealed partial class SqliteJobStore : IAgentRunSummaryStore
     private const string SummaryColumns =
         """
         s.run_id, s.segment_id, s.agent, s.version, s.principal, s.subject, s.parent_run_id, s.status, s.wait_reason,
-        s.waiting_since, s.attention, s.failure_reason, s.node_executions, s.started_at, s.ended_at, s.refreshed_at
+        s.waiting_since, s.attention, s.failure_reason, s.node_executions, s.started_at, s.ended_at, s.refreshed_at,
+        s.budget_hold_effect, s.budget_hold_scope_key, s.budget_hold_scope_value, s.budget_hold_unit, s.budget_hold_bound,
+        s.budget_hold_since
         """;
 
     /// <inheritdoc/>
@@ -37,11 +39,14 @@ public sealed partial class SqliteJobStore : IAgentRunSummaryStore
                             parent_run_id = $parentRunId, status = $status, wait_reason = $waitReason, waiting_since = $waitingSince,
                             attention = $attention, failure_reason = $failureReason, node_executions = $nodeExecutions,
                             started_at = $startedAt, ended_at = $endedAt, clean_version = $version, refreshed_at = $now,
-                            stale_from = $staleFrom, walk_from = $walkFrom
+                            stale_from = $staleFrom, walk_from = $walkFrom, budget_hold_effect = $holdEffect,
+                            budget_hold_scope_key = $holdScopeKey, budget_hold_scope_value = $holdScopeValue, budget_hold_unit = $holdUnit,
+                            budget_hold_bound = $holdBound, budget_hold_since = $holdSince
                         WHERE run_id = $runId AND (dirty_version = $version OR clean_version < $version) AND $version <= dirty_version
                         """,
                         connection, transaction);
                     AddSummaryParameters(command, write.Summary);
+                    AddHoldParameters(command, write.Summary.BudgetHold);
                     command.Parameters.AddWithValue("$version", write.Version);
                     command.Parameters.AddWithValue("$now", SqliteValueCodec.ToTicks(now));
                     command.Parameters.AddWithValue(
@@ -356,6 +361,16 @@ public sealed partial class SqliteJobStore : IAgentRunSummaryStore
         command.Parameters.AddWithValue("$endedAt", summary.EndedAt is { } endedAt ? SqliteValueCodec.ToTicks(endedAt) : DBNull.Value);
     }
 
+    private static void AddHoldParameters(SqliteCommand command, RunSummaryBudgetHold? hold)
+    {
+        command.Parameters.AddWithValue("$holdEffect", (object?)hold?.Effect ?? DBNull.Value);
+        command.Parameters.AddWithValue("$holdScopeKey", (object?)hold?.ScopeKey ?? DBNull.Value);
+        command.Parameters.AddWithValue("$holdScopeValue", (object?)hold?.ScopeValue ?? DBNull.Value);
+        command.Parameters.AddWithValue("$holdUnit", (object?)hold?.Unit ?? DBNull.Value);
+        command.Parameters.AddWithValue("$holdBound", (object?)hold?.Bound ?? DBNull.Value);
+        command.Parameters.AddWithValue("$holdSince", hold is { } held ? SqliteValueCodec.ToTicks(held.Since) : DBNull.Value);
+    }
+
     // One condition per set filter value, so the planner sees only the columns the filter names and picks the index
     // that leads with them.
     private static List<string> FilterConditions(RunSummaryFilter filter, List<SqliteParameter> parameters)
@@ -416,6 +431,17 @@ public sealed partial class SqliteJobStore : IAgentRunSummaryStore
             NodeExecutions = reader.GetInt32(12),
             StartedAt = SqliteValueCodec.FromTicks(reader.GetInt64(13)),
             EndedAt = reader.IsDBNull(14) ? null : SqliteValueCodec.FromTicks(reader.GetInt64(14)),
+            BudgetHold = reader.IsDBNull(16)
+                ? null
+                : new()
+                {
+                    Effect = reader.GetString(16),
+                    ScopeKey = reader.GetString(17),
+                    ScopeValue = reader.GetString(18),
+                    Unit = reader.GetString(19),
+                    Bound = reader.IsDBNull(20) ? null : reader.GetInt64(20),
+                    Since = SqliteValueCodec.FromTicks(reader.GetInt64(21)),
+                },
         },
         SqliteValueCodec.FromTicks(reader.GetInt64(15)));
 }

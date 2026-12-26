@@ -11,6 +11,51 @@ public sealed class PostgresRunSummaryTests(ITestOutputHelper output)
 {
     private static readonly DateTimeOffset T0 = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
 
+    // A node of the release before this schema writes a summary with no budget hold columns in its statement. It keeps
+    // working on this schema, and it leaves the hold a later node wrote as it was.
+    [Fact]
+    public async Task AWriteOfTheReleaseBeforeTheBudgetHoldColumns_StillWrites_AndLeavesTheHoldItDoesNotName()
+    {
+        const string Schema = "bw_run_summary_hold_upgrade";
+        await using var dataSource = NpgsqlDataSource.Create(PostgresTestDatabase.ConnectionString);
+        await ExecuteAsync(dataSource, $"DROP SCHEMA IF EXISTS {Schema} CASCADE");
+        await PostgresMigrator.MigrateAsync(dataSource, Schema);
+        await using var store = new PostgresJobStore(new PostgresStoreOptions { ConnectionString = PostgresTestDatabase.ConnectionString, SchemaName = Schema });
+        var (run, segment) = (Guid.NewGuid(), Guid.NewGuid());
+        await ExecuteAsync(
+            dataSource,
+            $"""
+            INSERT INTO {Schema}.agent_runs (run_id, segment_id, agent, version, status, attention, node_executions, started_at, dirty_version, clean_version, refreshed_at)
+            VALUES ('{run}', '{segment}', 'refunder', 1, 0, 0, 0, {T0.UtcTicks}, 1, 0, 0)
+            """);
+        var hold = new RunSummaryBudgetHold
+        {
+            Effect = "payments.refund", ScopeKey = "$run", ScopeValue = run.ToString("D"), Unit = "cents", Bound = 4_000, Since = T0.AddSeconds(5),
+        };
+        var held = new RunSummaryValues
+        {
+            RunId = run, Segment = segment, Agent = "refunder", Version = 1, Status = 2, WaitReason = 5, WaitingSince = T0.AddSeconds(5), Attention = true,
+            NodeExecutions = 1, StartedAt = T0, BudgetHold = hold,
+        };
+        Assert.Equal([true], await store.WriteRunSummariesAsync([new RunSummaryWrite(held, 1, null, null)], T0.AddSeconds(6)));
+
+        // The SET list of the release before, which names no budget hold column.
+        await ExecuteAsync(
+            dataSource,
+            $"""
+            UPDATE {Schema}.agent_runs s SET
+                segment_id = '{segment}', agent = 'refunder', version = 1, principal = NULL, subject = NULL,
+                parent_run_id = NULL, status = 2, wait_reason = 1, waiting_since = {T0.AddSeconds(9).UtcTicks},
+                attention = 1, failure_reason = NULL, node_executions = 2,
+                started_at = {T0.UtcTicks}, ended_at = NULL, clean_version = 2, refreshed_at = {T0.AddSeconds(10).UtcTicks},
+                stale_from = NULL, walk_from = NULL
+            WHERE s.run_id = '{run}'
+            """);
+
+        var row = Assert.Single(await store.ListRunSummariesAsync(new RunSummaryQuery { Filter = new() { Agent = "refunder" } }));
+        Assert.Equal(held with { WaitReason = 1, WaitingSince = T0.AddSeconds(9), NodeExecutions = 2 }, row.Summary);
+    }
+
     [Fact]
     public async Task TheV9Migration_BackfillsOneDirtyRowPerExistingRun_FromItsNewestNamedSegment_AndARerunBackfillsNothing()
     {

@@ -10,7 +10,8 @@ public sealed partial class SqlServerJobStore : IAgentRunSummaryStore
 {
     private const string RunSummaryColumns =
         "s.run_id, s.segment_id, s.agent, s.version, s.principal, s.subject, s.parent_run_id, s.status, s.wait_reason, " +
-        "s.waiting_since, s.attention, s.failure_reason, s.node_executions, s.started_at, s.ended_at, s.refreshed_at";
+        "s.waiting_since, s.attention, s.failure_reason, s.node_executions, s.started_at, s.ended_at, s.refreshed_at, " +
+        "s.budget_hold_effect, s.budget_hold_scope_key, s.budget_hold_scope_value, s.budget_hold_unit, s.budget_hold_bound, s.budget_hold_since";
 
     // Under READ_COMMITTED_SNAPSHOT a DELETE reads its own table with locks but every other table as it was when the
     // statement began, so a delete that waited for the row of a run that was starting would miss the run's new index
@@ -40,7 +41,9 @@ public sealed partial class SqlServerJobStore : IAgentRunSummaryStore
                  parent_run_id = w.parent_run_id, status = w.status, wait_reason = w.wait_reason, waiting_since = w.waiting_since,
                  attention = w.attention, failure_reason = w.failure_reason, node_executions = w.node_executions,
                  started_at = w.started_at, ended_at = w.ended_at, clean_version = w.read_version, refreshed_at = @now,
-                 stale_from = w.stale_from, walk_from = w.walk_from
+                 stale_from = w.stale_from, walk_from = w.walk_from, budget_hold_effect = w.hold_effect,
+                 budget_hold_scope_key = w.hold_scope_key, budget_hold_scope_value = w.hold_scope_value, budget_hold_unit = w.hold_unit,
+                 budget_hold_bound = w.hold_bound, budget_hold_since = w.hold_since
              OUTPUT inserted.run_id
              FROM OPENJSON(@writes) WITH (
                  run_id uniqueidentifier '$.runId', segment_id uniqueidentifier '$.segment', agent nvarchar({GovernanceTextColumnLength}) '$.agent',
@@ -48,7 +51,10 @@ public sealed partial class SqlServerJobStore : IAgentRunSummaryStore
                  parent_run_id uniqueidentifier '$.parentRunId', status int '$.status', wait_reason int '$.waitReason',
                  waiting_since bigint '$.waitingSince', attention bit '$.attention', failure_reason nvarchar(max) '$.failureReason',
                  node_executions int '$.nodeExecutions', started_at bigint '$.startedAt', ended_at bigint '$.endedAt',
-                 read_version bigint '$.readVersion', stale_from bigint '$.staleFrom', walk_from uniqueidentifier '$.walkFrom') w
+                 read_version bigint '$.readVersion', stale_from bigint '$.staleFrom', walk_from uniqueidentifier '$.walkFrom',
+                 hold_effect nvarchar(max) '$.holdEffect', hold_scope_key nvarchar(max) '$.holdScopeKey',
+                 hold_scope_value nvarchar(max) '$.holdScopeValue', hold_unit nvarchar(max) '$.holdUnit', hold_bound bigint '$.holdBound',
+                 hold_since bigint '$.holdSince') w
              INNER LOOP JOIN backwave.agent_runs s ON s.run_id = w.run_id
              WHERE (s.dirty_version = w.read_version OR s.clean_version < w.read_version) AND w.read_version <= s.dirty_version
              """,
@@ -97,6 +103,15 @@ public sealed partial class SqlServerJobStore : IAgentRunSummaryStore
                 if (write.WalkFrom is { } walkFrom)
                 {
                     json.WriteString("walkFrom", walkFrom);
+                }
+                if (summary.BudgetHold is { } hold)
+                {
+                    json.WriteString("holdEffect", hold.Effect);
+                    json.WriteString("holdScopeKey", hold.ScopeKey);
+                    json.WriteString("holdScopeValue", hold.ScopeValue);
+                    json.WriteString("holdUnit", hold.Unit);
+                    WriteNumberOrNull(json, "holdBound", hold.Bound);
+                    json.WriteNumber("holdSince", hold.Since.UtcTicks);
                 }
                 json.WriteEndObject();
             }
@@ -545,6 +560,17 @@ public sealed partial class SqlServerJobStore : IAgentRunSummaryStore
             NodeExecutions = reader.GetInt32(12),
             StartedAt = Instant(reader.GetInt64(13)),
             EndedAt = reader.IsDBNull(14) ? null : Instant(reader.GetInt64(14)),
+            BudgetHold = reader.IsDBNull(16)
+                ? null
+                : new()
+                {
+                    Effect = reader.GetString(16),
+                    ScopeKey = reader.GetString(17),
+                    ScopeValue = reader.GetString(18),
+                    Unit = reader.GetString(19),
+                    Bound = reader.IsDBNull(20) ? null : reader.GetInt64(20),
+                    Since = Instant(reader.GetInt64(21)),
+                },
         },
         Instant(reader.GetInt64(15)));
 }
