@@ -39,7 +39,7 @@
                         @foreach (var schedule in Items)
                         {
                             <tr>
-                                <td class="nowrap" data-label="Schedule">
+                                <td class="@(schedule.ScheduleId.Length > 22 ? "wrap-id" : "nowrap")" data-label="Schedule">
                                     <a class="mono" href="@($"{BasePath}/schedules/{Uri.EscapeDataString(schedule.ScheduleId)}")">@schedule.ScheduleId</a>
                                 </td>
                                 <td data-label="Cron">

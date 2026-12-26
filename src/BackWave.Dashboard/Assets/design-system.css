@@ -856,6 +856,8 @@ html, body { height: 100%; }
 .ptable td.nowrap, .ptable th.nowrap { white-space: nowrap; }
 .ptable td.wrap-anywhere { overflow-wrap: anywhere; min-width: 20ch; }
 .ptable td.wrap-anywhere--no-min { min-width: 0; }
+.ptable td.wrap-id { overflow-wrap: anywhere; }
+.ptable td.wrap-id > a { display: inline-block; min-width: 22ch; }
 .ptable:not(.ptable--plain) th { white-space: nowrap; }
 .bw-time { white-space: nowrap; }
 /* As 0px text after the ellipsis, the hidden digits stay in a copy, and a drag that ends past the ellipsis
