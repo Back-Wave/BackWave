@@ -202,6 +202,8 @@ public sealed class AgentTimelineOrderingTests
         Assert.Contains("min-width: var(--tl-min);", Rule(css, "ag-tl-q"));
         Assert.Contains("min-width: var(--tl-min);", Rule(css, "ag-tl-bar"));
         Assert.Contains("width: max(var(--w), var(--tl-min));", Rule(css, "ag-tl-wait"));
+        Assert.Contains("left: min(var(--l), 100% - var(--tl-min));", Rule(css, "ag-tl-q"));
+        Assert.Contains("left: min(var(--l), 100% - var(--tl-min));", Rule(css, "ag-tl-bar"));
 
         static string Rule(string css, string name) => System.Text.RegularExpressions.Regex.Match(css, $@"(?m)^\.{name} \{{([^}}]*)\}}").Groups[1].Value;
     }
