@@ -539,6 +539,10 @@ textarea.bw-input { height: auto; padding: var(--space-2) var(--space-3); resize
 /* ---------- Scroll cue ---------- */
 @property --bw-cue-start { syntax: "<length>"; inherits: false; initial-value: 0px; }
 @property --bw-cue-end { syntax: "<length>"; inherits: false; initial-value: 0px; }
+@property --bw-cue-hold { syntax: "<length>"; inherits: false; initial-value: 0px; }
+/* Firefox keeps --bw-cue-start at its last value when the overflow goes away, but drops --bw-cue-hold
+   to 0, so the min() below clears the start fade. Its range ends 1px past the end so it never sticks there. */
+@keyframes bw-scroll-cue-hold { from, to { --bw-cue-hold: 40px; } }
 /* Each edge fades by the width hidden past it less 4px, at most 40px. Firefox steps a var() in a keyframe
    instead of blending it, so the keyframes hold 40px and the ranges below hold 4px and 4px + 40px. */
 @keyframes bw-scroll-cue-start { from { --bw-cue-start: 0px; } to { --bw-cue-start: 40px; } }
@@ -547,11 +551,11 @@ textarea.bw-input { height: auto; padding: var(--space-2) var(--space-3); resize
    the padding and a classic scrollbar, which sits outside the content box, opaque. */
 @supports (animation-timeline: scroll()) {
   .bw-scroll-cue, .ptable-scroll {
-    animation: bw-scroll-cue-start linear both, bw-scroll-cue-end linear both;
+    animation: bw-scroll-cue-start linear both, bw-scroll-cue-end linear both, bw-scroll-cue-hold linear both;
     animation-duration: auto;
     animation-timeline: scroll(self inline);
-    animation-range: 4px 44px, calc(100% - 44px) calc(100% - 4px);
-    mask-image: linear-gradient(to right, transparent, #000 var(--bw-cue-start), #000 calc(100% - var(--bw-cue-end)), transparent), linear-gradient(#000 0 0), linear-gradient(#000 0 0);
+    animation-range: 4px 44px, calc(100% - 44px) calc(100% - 4px), 0% calc(100% + 1px);
+    mask-image: linear-gradient(to right, transparent, #000 min(var(--bw-cue-start), var(--bw-cue-hold)), #000 calc(100% - var(--bw-cue-end)), transparent), linear-gradient(#000 0 0), linear-gradient(#000 0 0);
     mask-origin: content-box, content-box, border-box;
     mask-clip: content-box, content-box, border-box;
     mask-composite: add, exclude;
