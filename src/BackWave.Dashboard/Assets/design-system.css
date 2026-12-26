@@ -540,7 +540,7 @@ textarea.bw-input { height: auto; padding: var(--space-2) var(--space-3); resize
 @property --bw-cue-start { syntax: "<length>"; inherits: false; initial-value: 0px; }
 @property --bw-cue-end { syntax: "<length>"; inherits: false; initial-value: 0px; }
 /* Each edge fades by the width hidden past it less 4px, at most 40px. Firefox steps a var() in a keyframe
-   instead of blending it, so the 40px is written out here and in the ranges below. */
+   instead of blending it, so the keyframes hold 40px and the ranges below hold 4px and 4px + 40px. */
 @keyframes bw-scroll-cue-start { from { --bw-cue-start: 0px; } to { --bw-cue-start: 40px; } }
 @keyframes bw-scroll-cue-end { from { --bw-cue-end: 40px; } to { --bw-cue-end: 0px; } }
 /* An overlay scrollbar fades with the content near that edge. The two solid layers keep the border,
