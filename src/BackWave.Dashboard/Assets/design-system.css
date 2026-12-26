@@ -863,7 +863,7 @@ html, body { height: 100%; }
    alternative text keeps screen readers from speaking it. */
 .bw-wid { overflow-wrap: anywhere; }
 .bw-wid__tail { display: inline-block; width: 1px; margin-right: -1px; overflow: hidden; clip-path: inset(50%); vertical-align: bottom; white-space: nowrap; }
-.bw-wid:has(> .bw-wid__tail)::after { content: "\2026" / ""; }
+.bw-wid:has(> .bw-wid__tail)::after { content: "\2026"; content: "\2026" / ""; }
 .ptable__cron-raw { color: var(--text-secondary); font: var(--type-annotation); margin-top: 2px; }
 .ptable td .ptable__cron-raw { white-space: nowrap; }
 .ptable th {
