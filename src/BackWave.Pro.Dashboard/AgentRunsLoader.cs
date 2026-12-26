@@ -65,7 +65,7 @@ internal static class AgentRunsLoader
 
         var now = (services.GetService<TimeProvider>() ?? TimeProvider.System).GetUtcNow();
         var catalog = services.GetRequiredService<AgentCatalog>();
-        var spends = await SpendsAsync(services, catalog, @operator, page.Runs, ct).ConfigureAwait(false);
+        var spends = await SpendsAsync(services, catalog, @operator, AgentViewReach.Of(access), page.Runs, ct).ConfigureAwait(false);
         var buttons = new AgentRunButtons(http, agents, @operator, context.Options.ResolveActor(http), $"{context.BasePath}/agents");
         var model = new AgentRunsPageModel.Shown(context.BasePath)
         {
@@ -110,11 +110,15 @@ internal static class AgentRunsLoader
         return AgentRunsCounts.WithExact(counts, attention, failed, waits);
     }
 
+    // One read of every budget the page draws, however many rows a budget holds: each held row's holding budget, by the
+    // key its summary names, and each other row's own budgets.
     private static async Task<Dictionary<Guid, RunSpend>> SpendsAsync(
-        IServiceProvider services, AgentCatalog catalog, AgentOperator @operator, IReadOnlyList<AgentRunSummary> runs, CancellationToken ct)
+        IServiceProvider services, AgentCatalog catalog, AgentOperator @operator, AgentViewReach reach, IReadOnlyList<AgentRunSummary> runs,
+        CancellationToken ct)
     {
         var spends = new Dictionary<Guid, RunSpend>();
         var keys = new Dictionary<string, (Guid RunId, string Unit)>(StringComparer.Ordinal);
+        var held = new List<(AgentRunSummary Run, string? Key)>();
         foreach (var run in runs)
         {
             var (gate, set, allows) = await @operator.AskAsync(new AgentOperatorRequest.ViewBudgets(run.RunId), ct).ConfigureAwait(false);
@@ -125,7 +129,7 @@ internal static class AgentRunsLoader
             }
             if (run.Wait?.Reason == AgentWaitReason.BudgetExhausted)
             {
-                spends[run.RunId] = new RunSpend.HeldByUnnamedBudget();
+                held.Add((run, AgentRunsRows.HoldKey(run, reach)));
                 continue;
             }
             spends[run.RunId] = RunSpend.None;
@@ -135,11 +139,15 @@ internal static class AgentRunsLoader
                 keys[BudgetRules.RunKey(run.RunId, unit)] = (run.RunId, unit);
             }
         }
-        if (keys.Count == 0)
+        string[] read = [.. keys.Keys.Union(held.Select(run => run.Key).OfType<string>(), StringComparer.Ordinal)];
+        IReadOnlyList<BudgetRow> rows = read.Length == 0
+            ? []
+            : await ((IBudgetStore)services.GetRequiredService<IJobStore>()).GetBudgetsAsync(read, ct).ConfigureAwait(false);
+        var byKey = rows.ToDictionary(row => row.BudgetKey, StringComparer.Ordinal);
+        foreach (var (run, key) in held)
         {
-            return spends;
+            spends[run.RunId] = AgentRunsRows.Held(run, reach, key is null ? null : byKey.GetValueOrDefault(key));
         }
-        var rows = await ((IBudgetStore)services.GetRequiredService<IJobStore>()).GetBudgetsAsync(keys.Keys, ct).ConfigureAwait(false);
         foreach (var byRun in rows.Where(r => keys.ContainsKey(r.BudgetKey)).GroupBy(r => keys[r.BudgetKey].RunId))
         {
             spends[byRun.Key] = AgentRunsRows.Spend(byRun.Key, byRun.Select(row => new AgentBudgetView

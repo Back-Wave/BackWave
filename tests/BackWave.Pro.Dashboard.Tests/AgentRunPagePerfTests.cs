@@ -122,10 +122,14 @@ public sealed class AgentRunPagePerfTests(ITestOutputHelper output)
     private static async Task ListsHeldRowsAsync(PageHost host, string list, int rows)
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
-        while (Regex.Count(await host.TextAsync(list), ">Budget exhausted</span>") != rows)
+        string html;
+        while (Regex.Count(html = await host.TextAsync(list), ">Budget exhausted</span>") != rows)
         {
             await Task.Delay(200, timeout.Token);
         }
+        // The summary write that records the wait also records the budget that holds it, so each held row
+        // draws that budget's meter.
+        Assert.Equal(rows, Regex.Count(html, "<span class=\"ag-mini-meter\" title=\"Budget exhausted: the run's usd-cents budget has 10,000 left; page.refund needs up to 48,000\">"));
     }
 
     private async Task OnStoreAsync(Scenario scenario)

@@ -244,9 +244,13 @@ internal abstract record RunSpend
 
     public sealed record Denied(string Why) : RunSpend;
 
-    public sealed record HeldByUnnamedBudget : RunSpend;
+    /// <summary>A budget holds the run, and the row names no budget, for the reason <paramref name="Why"/>.</summary>
+    public sealed record HeldByUnnamedBudget(string Why) : RunSpend;
 
     public sealed record Shown(Meter Meter) : RunSpend;
+
+    /// <summary>The budget that holds the run, as the run page draws it, and the run page's callout text.</summary>
+    public sealed record Held(Meter Meter, string Title) : RunSpend;
 }
 
 internal sealed record RunGlyph(bool More, int Cells, string Tone, string Label);
@@ -324,6 +328,44 @@ internal static class AgentRunsRows
             ? RunSpend.None
             : new RunSpend.Shown(meters.OrderByDescending(m => m.Over).ThenByDescending(m => m.Percent ?? 0).First());
     }
+
+    public const string HoldNotReadYet = "A budget holds this run, and this list has not read which one yet. Open the run page for its budgets.";
+
+    /// <summary>
+    /// The key of the budget that holds <paramref name="run"/>, when the list read which one and
+    /// <paramref name="reach"/> lets the viewer see its amounts, as the run page lets them; else null.
+    /// </summary>
+    public static string? HoldKey(AgentRunSummary run, AgentViewReach reach)
+        => run.BudgetHold is { } hold && Reaches(reach, run, hold) ? BudgetRules.Key(hold.Scope.Key, hold.Scope.Value!, hold.Unit) : null;
+
+    /// <summary>
+    /// What the run budget cell of budget-held <paramref name="run"/> shows: the holding budget's meter and the run
+    /// page's callout text when the list read the hold and <paramref name="row"/>, the budget that
+    /// <see cref="HoldKey"/> names; else a dash and why.
+    /// </summary>
+    public static RunSpend Held(AgentRunSummary run, AgentViewReach reach, BudgetRow? row)
+    {
+        if (run.BudgetHold is not { } hold)
+        {
+            return new RunSpend.HeldByUnnamedBudget(HoldNotReadYet);
+        }
+        var label = $"{AgentRunText.BudgetLabel(hold.Scope, run.RunId)} ({hold.Unit})";
+        if (!Reaches(reach, run, hold))
+        {
+            return new RunSpend.HeldByUnnamedBudget($"The budget {label} holds this run. It also counts runs outside your view, so its amounts are hidden.");
+        }
+        if (row is null)
+        {
+            return new RunSpend.HeldByUnnamedBudget($"The budget {label} holds this run. No spend has created it yet, so it has no meter.");
+        }
+        var budget = new AgentBudgetView
+        {
+            Scope = hold.Scope, Unit = row.Unit, Mode = row.Mode, Limit = row.Limit, Consumed = row.Consumed, Reserved = row.Reserved,
+        };
+        return new RunSpend.Held(AgentRunText.BudgetMeter(budget, run.RunId, hold), AgentRunText.BudgetHoldTitle(hold, budget, run.RunId));
+    }
+
+    private static bool Reaches(AgentViewReach reach, AgentRunSummary run, BudgetHold hold) => new AgentRunReach(reach, run.RunId, new HashSet<Guid>()).Covers(hold.Scope);
 
     public static AgentRunFilter? HeldBy(AgentControl control)
     {
