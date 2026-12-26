@@ -35,12 +35,8 @@ jobs:
           restore-keys: nuget-${{ runner.os }}-
       - name: Start Postgres, SQL Server and Oracle (detached; boot overlaps with build)
         run: |
-          for attempt in 1 2 3; do
-            docker compose pull -q postgres sqlserver oracle && break
-            [ "$attempt" = 3 ] && exit 1
-            sleep $((attempt * 20))
-          done
-          docker compose up -d postgres sqlserver oracle
+          .github/scripts/pull-compose-images.sh postgres sqlserver oracle
+          docker compose up -d --pull never postgres sqlserver oracle
       - name: Restore
         run: dotnet restore
       - name: Build

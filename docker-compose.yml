@@ -1,4 +1,5 @@
-# Images come from registries without Docker Hub's anonymous pull limit, which fails CI with a 429.
+# Primary images come from registries without Docker Hub's anonymous pull limit, which fails CI with
+# a 429. Docker Hub is only the last fallback in x-image-mirrors.
 services:
   postgres:
     image: public.ecr.aws/docker/library/postgres:17-alpine
@@ -45,3 +46,13 @@ services:
       interval: 5s
       timeout: 5s
       retries: 60
+
+# Read only by .github/scripts/pull-compose-images.sh, which tries these in order when a registry
+# refuses a pull. Each mirror serves the same tag with the same index digest. docker compose ignores it.
+x-image-mirrors:
+  postgres:
+    - mirror.gcr.io/library/postgres:17-alpine
+    - docker.io/library/postgres:17-alpine
+  oracle:
+    - mirror.gcr.io/gvenzl/oracle-free:23-slim
+    - docker.io/gvenzl/oracle-free:23-slim
