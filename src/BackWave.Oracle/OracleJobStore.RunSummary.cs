@@ -394,7 +394,7 @@ public sealed partial class OracleJobStore : IAgentRunSummaryStore
             $"""
              SELECT m.* FROM backwave.agent_run_attributes d
              CROSS APPLY (SELECT {columns} FROM backwave.agent_runs s WHERE s.segment_id = d.workflow_id AND {probe} FETCH FIRST 1 ROWS ONLY) m
-             WHERE d.key = :dk AND d.value = :dv
+             WHERE NLSSORT(d.key, 'NLS_SORT=BINARY') = NLSSORT(:dk, 'NLS_SORT=BINARY') AND NLSSORT(d.value, 'NLS_SORT=BINARY') = NLSSORT(:dv, 'NLS_SORT=BINARY')
              FETCH FIRST :limit ROWS ONLY
              """,
             [.. probeParameters, Str("dk", driver.Key), Str("dv", driver.Value)]);
@@ -445,12 +445,12 @@ public sealed partial class OracleJobStore : IAgentRunSummaryStore
 
     private static bool FitsTheAgentColumn(string agent) => agent.Length <= GovernanceTextColumnLength;
 
-    private static string AgentIn(int count) => InList("s.agent", "a", count);
+    private static string AgentIn(int count) => InList("NLSSORT(s.agent, 'NLS_SORT=BINARY')", "a", count, binaryText: true);
 
-    private static string InList(string column, string prefix, int count)
+    private static string InList(string column, string prefix, int count, bool binaryText = false)
         => "(" + string.Join(
             " OR ",
-            Enumerable.Range(0, count).Chunk(MaxInListIds).Select(chunk => $"{column} IN ({string.Join(", ", chunk.Select(i => $":{prefix}{i}"))})")) + ")";
+            Enumerable.Range(0, count).Chunk(MaxInListIds).Select(chunk => $"{column} IN ({string.Join(", ", chunk.Select(i => binaryText ? $"NLSSORT(:{prefix}{i}, 'NLS_SORT=BINARY')" : $":{prefix}{i}"))})")) + ")";
 
     private static (string Where, OracleParameter[] Parameters) RunSummaryWhere(RunSummaryFilter filter)
     {
@@ -464,7 +464,7 @@ public sealed partial class OracleJobStore : IAgentRunSummaryStore
             }
             else
             {
-                clauses.Add("s.agent = :agent");
+                clauses.Add("NLSSORT(s.agent, 'NLS_SORT=BINARY') = NLSSORT(:agent, 'NLS_SORT=BINARY')");
                 parameters.Add(Str("agent", agent));
             }
         }
@@ -492,7 +492,7 @@ public sealed partial class OracleJobStore : IAgentRunSummaryStore
         for (var i = 0; i < filter.Attributes.Count; i++)
         {
             clauses.Add(
-                $"EXISTS ({probe} 1 FROM backwave.agent_run_attributes a WHERE a.key = :k{i} AND a.value = :v{i} " +
+                $"EXISTS ({probe} 1 FROM backwave.agent_run_attributes a WHERE NLSSORT(a.key, 'NLS_SORT=BINARY') = NLSSORT(:k{i}, 'NLS_SORT=BINARY') AND NLSSORT(a.value, 'NLS_SORT=BINARY') = NLSSORT(:v{i}, 'NLS_SORT=BINARY') " +
                 "AND a.workflow_id = s.segment_id)");
             parameters.Add(Str($"k{i}", filter.Attributes[i].Key));
             parameters.Add(Str($"v{i}", filter.Attributes[i].Value));

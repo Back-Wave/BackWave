@@ -134,10 +134,10 @@ public sealed partial class OracleJobStore
                   SELECT 1 FROM backwave.agent_audit_holds h
                   WHERE (h.released_at IS NULL OR h.released_at >= :cutoff)
                     AND (h.hold_id = k.related_id
-                         OR (h.scope_kind = 1 AND h.scope_key = k.capability)
+                         OR (h.scope_kind = 1 AND NLSSORT(h.scope_key, 'NLS_SORT=BINARY') = NLSSORT(k.capability, 'NLS_SORT=BINARY'))
                          OR (h.scope_kind = 0 AND EXISTS (
                              SELECT 1 FROM backwave.agent_audit_run_attributes r
-                             WHERE r.run_id = k.run_id AND r.key = h.scope_key AND r.value = h.scope_value))))
+                             WHERE r.run_id = k.run_id AND NLSSORT(r.key, 'NLS_SORT=BINARY') = NLSSORT(h.scope_key, 'NLS_SORT=BINARY') AND NLSSORT(r.value, 'NLS_SORT=BINARY') = NLSSORT(h.scope_value, 'NLS_SORT=BINARY')))))
            OR (k.kind IN (1, 4) AND (
                   EXISTS (
                       SELECT 1 FROM backwave.agent_run_attributes x
@@ -201,7 +201,7 @@ public sealed partial class OracleJobStore
         FOR i IN 1 .. :count LOOP
             BEGIN
                 SELECT 1 INTO present FROM backwave.agent_audit_run_attributes
-                WHERE run_id = :runIds(i) AND key = :keys(i) AND value = :vals(i)
+                WHERE run_id = :runIds(i) AND NLSSORT(key, 'NLS_SORT=BINARY') = NLSSORT(:keys(i), 'NLS_SORT=BINARY') AND NLSSORT(value, 'NLS_SORT=BINARY') = NLSSORT(:vals(i), 'NLS_SORT=BINARY')
                 FOR UPDATE;
             EXCEPTION
                 WHEN NO_DATA_FOUND THEN
@@ -302,7 +302,7 @@ public sealed partial class OracleJobStore
                 FOR try_no IN 1 .. {InsertOrLockTries} LOOP
                     BEGIN
                         SELECT cursor_pos, lease_owner, lease_expiry INTO :cursorPos, :owner, :expiry
-                        FROM backwave.agent_audit_exporters WHERE exporter_id = :exporterId
+                        FROM backwave.agent_audit_exporters WHERE NLSSORT(exporter_id, 'NLS_SORT=BINARY') = NLSSORT(:exporterId, 'NLS_SORT=BINARY')
                         FOR UPDATE;
                         :registered := 0;
                         EXIT;
@@ -341,7 +341,7 @@ public sealed partial class OracleJobStore
                 return new GovernanceExportClaim(false, exporter.Cursor, []);
             }
             await using var renew = Cmd(
-                "UPDATE backwave.agent_audit_exporters SET lease_owner = :workerId, lease_expiry = :leaseExpiry WHERE exporter_id = :exporterId",
+                "UPDATE backwave.agent_audit_exporters SET lease_owner = :workerId, lease_expiry = :leaseExpiry WHERE NLSSORT(exporter_id, 'NLS_SORT=BINARY') = NLSSORT(:exporterId, 'NLS_SORT=BINARY')",
                 connection, transaction);
             renew.Parameters.Add(Str("workerId", request.WorkerId));
             renew.Parameters.Add(Long("leaseExpiry", (request.Now + request.Lease).UtcTicks));
@@ -382,7 +382,7 @@ public sealed partial class OracleJobStore
         await using var transaction = await BeginAsync(connection, cancellationToken).ConfigureAwait(false);
         GovernanceExporterRow? exporter = null;
         await using (var read = Cmd(
-            $"SELECT {ExporterColumns} FROM backwave.agent_audit_exporters WHERE exporter_id = :exporterId FOR UPDATE",
+            $"SELECT {ExporterColumns} FROM backwave.agent_audit_exporters WHERE NLSSORT(exporter_id, 'NLS_SORT=BINARY') = NLSSORT(:exporterId, 'NLS_SORT=BINARY') FOR UPDATE",
             connection, transaction))
         {
             read.Parameters.Add(Str("exporterId", exporterId));
@@ -396,7 +396,7 @@ public sealed partial class OracleJobStore
         if (result == GovernanceExportReportResult.Applied && exportedThrough > exporter!.Cursor)
         {
             await using var move = Cmd(
-                "UPDATE backwave.agent_audit_exporters SET cursor_pos = :cursorPos WHERE exporter_id = :exporterId", connection, transaction);
+                "UPDATE backwave.agent_audit_exporters SET cursor_pos = :cursorPos WHERE NLSSORT(exporter_id, 'NLS_SORT=BINARY') = NLSSORT(:exporterId, 'NLS_SORT=BINARY')", connection, transaction);
             move.Parameters.Add(Long("cursorPos", exportedThrough));
             move.Parameters.Add(Str("exporterId", exporterId));
             await move.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
@@ -428,7 +428,7 @@ public sealed partial class OracleJobStore
         ArgumentNullException.ThrowIfNull(exporterId);
         await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        await using var command = Cmd("DELETE FROM backwave.agent_audit_exporters WHERE exporter_id = :exporterId", connection);
+        await using var command = Cmd("DELETE FROM backwave.agent_audit_exporters WHERE NLSSORT(exporter_id, 'NLS_SORT=BINARY') = NLSSORT(:exporterId, 'NLS_SORT=BINARY')", connection);
         command.Parameters.Add(Str("exporterId", exporterId));
         return await command.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false) == 1;
     }

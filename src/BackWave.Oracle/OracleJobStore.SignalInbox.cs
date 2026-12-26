@@ -27,8 +27,8 @@ public sealed partial class OracleJobStore : ISignalInboxStore
     // store parses the run id when it writes the row, so the query never converts text to RAW.
     private static string RunOf(string workflowId) =>
         $"""
-        NVL((SELECT MIN(a.run_id) KEEP (DENSE_RANK FIRST ORDER BY a.value) FROM backwave.agent_run_attributes a
-             WHERE a.workflow_id = {workflowId} AND a.key = '{RunAttribute.RunKey}' AND a.run_id IS NOT NULL), {workflowId})
+        NVL((SELECT MIN(a.run_id) KEEP (DENSE_RANK FIRST ORDER BY NLSSORT(a.value, 'NLS_SORT=BINARY')) FROM backwave.agent_run_attributes a
+             WHERE a.workflow_id = {workflowId} AND NLSSORT(a.key, 'NLS_SORT=BINARY') = NLSSORT('{RunAttribute.RunKey}', 'NLS_SORT=BINARY') AND a.run_id IS NOT NULL), {workflowId})
         """;
 
     // The run's current segment from a workflow on: the end of its chain of continuations. A segment continues
@@ -54,7 +54,7 @@ public sealed partial class OracleJobStore : ISignalInboxStore
     private static string TakeInbox(string run) =>
         $"""
         DECLARE
-            target RAW(16);
+            inbox_id RAW(16);
             held RAW(16);
             PROCEDURE create_inbox(id RAW) IS
                 PRAGMA AUTONOMOUS_TRANSACTION;
@@ -66,19 +66,19 @@ public sealed partial class OracleJobStore : ISignalInboxStore
                     ROLLBACK;
             END;
         BEGIN
-            SELECT {run} INTO target FROM dual;
+            SELECT {run} INTO inbox_id FROM dual;
             FOR attempt IN 1 .. {InsertOrLockTries} LOOP
                 BEGIN
-                    SELECT run_id INTO held FROM backwave.agent_inboxes WHERE run_id = target FOR UPDATE;
-                    :taken := target;
+                    SELECT run_id INTO held FROM backwave.agent_inboxes WHERE run_id = inbox_id FOR UPDATE;
+                    :taken := inbox_id;
                     RETURN;
                 EXCEPTION
                     WHEN NO_DATA_FOUND THEN
-                        create_inbox(target);
+                        create_inbox(inbox_id);
                 END;
             END LOOP;
             RAISE_APPLICATION_ERROR(-20017,
-                'The inbox row of run ' || RAWTOHEX(target) || ' cannot be locked. A signal inbox call needs a READ COMMITTED transaction.');
+                'The inbox row of run ' || RAWTOHEX(inbox_id) || ' cannot be locked. A signal inbox call needs a READ COMMITTED transaction.');
         END;
         """;
 
@@ -170,8 +170,8 @@ public sealed partial class OracleJobStore : ISignalInboxStore
                    (SELECT COUNT(*) FROM backwave.agent_signals p
                     WHERE p.run_id = :runId AND p.consumed_by IS NULL AND {PendingAt("p.expires_at")} AND ROWNUM <= :cap)
             FROM backwave.workflows w
-            LEFT JOIN backwave.agent_signals s ON s.run_id = :runId AND s.dedupe_key = :dedupeKey
-            LEFT JOIN backwave.agent_taken_keys t ON t.run_id = :runId AND t.dedupe_key = :dedupeKey
+            LEFT JOIN backwave.agent_signals s ON s.run_id = :runId AND NLSSORT(s.dedupe_key, 'NLS_SORT=BINARY') = NLSSORT(:dedupeKey, 'NLS_SORT=BINARY')
+            LEFT JOIN backwave.agent_taken_keys t ON t.run_id = :runId AND NLSSORT(t.dedupe_key, 'NLS_SORT=BINARY') = NLSSORT(:dedupeKey, 'NLS_SORT=BINARY')
             WHERE w.workflow_id = {CurrentSegment(":workflowId")}
             """,
             connection, transaction);
@@ -223,7 +223,7 @@ public sealed partial class OracleJobStore : ISignalInboxStore
             """
             SELECT j.job_id FROM backwave.agent_holds h
             JOIN backwave.jobs j ON j.job_id = h.successor_job_id
-            WHERE h.workflow_id = :workflowId AND h.reason = 0 AND h.wait_key = :waitKey
+            WHERE h.workflow_id = :workflowId AND h.reason = 0 AND NLSSORT(h.wait_key, 'NLS_SORT=BINARY') = NLSSORT(:waitKey, 'NLS_SORT=BINARY')
               AND j.state IN (0, 1) AND j.due_time > :now
             """,
             connection, transaction))
@@ -279,7 +279,7 @@ public sealed partial class OracleJobStore : ISignalInboxStore
         await using var command = Cmd(
             $"""
             BEGIN
-                {(replace ? "DELETE FROM backwave.agent_signals WHERE run_id = :runId AND dedupe_key = :dedupeKey;" : "NULL;")}
+                {(replace ? "DELETE FROM backwave.agent_signals WHERE run_id = :runId AND NLSSORT(dedupe_key, 'NLS_SORT=BINARY') = NLSSORT(:dedupeKey, 'NLS_SORT=BINARY');" : "NULL;")}
                 INSERT INTO backwave.agent_signals
                     (workflow_id, run_id, signal_id, wait_key, dedupe_key, payload_hash, payload, sender, received_at, expires_at)
                 VALUES (:workflowId, :runId, :signalId, :waitKey, :dedupeKey, :hash, :payload, :sender, :receivedAt, :expiresAt);
@@ -375,7 +375,7 @@ public sealed partial class OracleJobStore : ISignalInboxStore
                 WHERE workflow_id = :workflowId AND consumed_by IS NULL AND {PendingAt("expires_at")}
                   AND sequence = (
                       SELECT MIN(p.sequence) FROM backwave.agent_signals p
-                      WHERE p.workflow_id = :workflowId AND p.wait_key = :waitKey AND p.consumed_by IS NULL
+                      WHERE p.workflow_id = :workflowId AND NLSSORT(p.wait_key, 'NLS_SORT=BINARY') = NLSSORT(:waitKey, 'NLS_SORT=BINARY') AND p.consumed_by IS NULL
                         AND (:deadline IS NULL OR p.received_at <= :deadline) AND {PendingAt("p.expires_at")})
                 RETURNING sequence INTO claimed_sequence;
                 IF SQL%ROWCOUNT = 0 THEN
@@ -385,7 +385,7 @@ public sealed partial class OracleJobStore : ISignalInboxStore
                 MERGE INTO backwave.agent_taken_keys t
                 USING (SELECT run_id, dedupe_key, wait_key, payload_hash FROM backwave.agent_signals
                        WHERE workflow_id = :workflowId AND sequence = claimed_sequence) s
-                ON (t.run_id = s.run_id AND t.dedupe_key = s.dedupe_key)
+                ON (t.run_id = s.run_id AND NLSSORT(t.dedupe_key, 'NLS_SORT=BINARY') = NLSSORT(s.dedupe_key, 'NLS_SORT=BINARY'))
                 WHEN MATCHED THEN UPDATE SET t.wait_key = s.wait_key, t.payload_hash = s.payload_hash
                 WHEN NOT MATCHED THEN INSERT (run_id, dedupe_key, wait_key, payload_hash)
                     VALUES (s.run_id, s.dedupe_key, s.wait_key, s.payload_hash);
@@ -689,7 +689,7 @@ public sealed partial class OracleJobStore : ISignalInboxStore
             $"""
             UPDATE backwave.agent_signals SET expires_at = :now
             WHERE run_id = :runId AND consumed_by IS NULL AND {PendingAt("expires_at")}
-              AND wait_key = :waitKey AND sequence <= :through
+              AND NLSSORT(wait_key, 'NLS_SORT=BINARY') = NLSSORT(:waitKey, 'NLS_SORT=BINARY') AND sequence <= :through
             """,
             connection, transaction);
         command.Parameters.Add(Long("now", now.UtcTicks));
@@ -707,7 +707,7 @@ public sealed partial class OracleJobStore : ISignalInboxStore
         await EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         await using var command = Cmd(
-            $"SELECT {SignalColumns} FROM backwave.agent_signals s WHERE s.run_id = :runId AND s.wait_key = :waitKey ORDER BY s.sequence",
+            $"SELECT {SignalColumns} FROM backwave.agent_signals s WHERE s.run_id = :runId AND NLSSORT(s.wait_key, 'NLS_SORT=BINARY') = NLSSORT(:waitKey, 'NLS_SORT=BINARY') ORDER BY s.sequence",
             connection);
         command.Parameters.Add(Raw("runId", runId));
         command.Parameters.Add(Str("waitKey", waitKey));

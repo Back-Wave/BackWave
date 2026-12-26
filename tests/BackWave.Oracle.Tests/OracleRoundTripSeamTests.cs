@@ -112,7 +112,7 @@ public sealed class OracleRoundTripSeamTests
 
     // Every .cs the adapter compiles, build output excluded: obj/ holds generated copies of these same
     // files, which would report each hit twice under a path nobody edits.
-    private static IEnumerable<string> AdapterSources()
+    internal static IEnumerable<string> AdapterSources()
     {
         var adapter = AdapterDirectory();
         Assert.True(
@@ -184,7 +184,7 @@ public sealed class OracleRoundTripSeamTests
         return false;
     }
 
-    private static bool IsComment(string line)
+    internal static bool IsComment(string line)
     {
         var text = line.TrimStart();
         return text.StartsWith("//", StringComparison.Ordinal)

@@ -167,7 +167,7 @@ public sealed partial class OracleJobStore : IRunContinuationStore
         await using var read = Cmd(
             $"""
             SELECT (SELECT COUNT(*) FROM backwave.agent_run_attributes a
-                    WHERE a.workflow_id = :fromId AND a.key = '{RunAttribute.RunKey}' AND a.value = :run),
+                    WHERE a.workflow_id = :fromId AND NLSSORT(a.key, 'NLS_SORT=BINARY') = NLSSORT('{RunAttribute.RunKey}', 'NLS_SORT=BINARY') AND NLSSORT(a.value, 'NLS_SORT=BINARY') = NLSSORT(:run, 'NLS_SORT=BINARY')),
                    (SELECT COUNT(*) FROM backwave.agent_run_continuations c WHERE c.workflow_id = :fromId)
             FROM dual
             """,
