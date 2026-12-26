@@ -119,15 +119,21 @@ public sealed class OracleTransientFaultTests(Xunit.Abstractions.ITestOutputHelp
 
     // Two migrators that create the same index at the same time can deadlock in the library cache. Oracle
     // rolls back one statement with ORA-04020, and the measured 16-node storm hit it about 1 run in 3. A
-    // row deadlock (ORA-00060) gets the same retry. A real schema fault such as ORA-00942 still stops the
-    // migration.
+    // row deadlock (ORA-00060) gets the same retry. A listener with no free handler (ORA-12516, ORA-12519) and a
+    // session or process limit (ORA-00018, ORA-00020, ORA-02391) clear when other sessions end. A real schema
+    // fault such as ORA-00942 still stops the migration.
     [Theory]
     [InlineData(4020, true)]
     [InlineData(60, true)]
     [InlineData(12545, true)]
+    [InlineData(12516, true)]
+    [InlineData(12519, true)]
+    [InlineData(18, true)]
+    [InlineData(20, true)]
+    [InlineData(2391, true)]
     [InlineData(942, false)]
     [InlineData(1031, false)]
-    public void The_migrator_retries_deadlocks_and_connectivity_faults_only(int number, bool retries)
+    public void The_migrator_retries_deadlocks_connectivity_faults_and_session_limits_only(int number, bool retries)
         => Assert.Equal(retries, OracleMigrator.IsTransient(number));
 
     // The store migrates on first use with a 5 s retry budget, and one DDL lock wait can last 30 s, so a

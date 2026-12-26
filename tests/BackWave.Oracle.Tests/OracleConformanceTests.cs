@@ -8,8 +8,10 @@ namespace BackWave.Oracle.Tests;
 
 /// <summary>The Conformance Suite against real Oracle (spec §10).</summary>
 [Collection("oracle")]
-public sealed class OracleConformanceTests(ITestOutputHelper output) : ConformanceSuite(output)
+public sealed class OracleConformanceTests(ITestOutputHelper output) : ConformanceSuite(output), IAsyncLifetime
 {
+    private readonly List<OracleConnection> _callerConnections = [];
+
     // Every optional capability: the store computes NextDue, hands leases back, names its observer
     // refusals, and applies a batch inside one Oracle transaction (a per-row fenced UPDATE loop, committed
     // once); the hooks below provide the rest.
@@ -149,8 +151,19 @@ public sealed class OracleConformanceTests(ITestOutputHelper output) : Conforman
         // The caller's own ADO.NET transaction on the caller's own connection - exactly the shape
         // application code uses for Transactional Enqueue.
         var connection = new OracleConnection(OracleTestDatabase.ConnectionString);
+        _callerConnections.Add(connection);
         connection.Open();
         return connection.BeginTransaction();
+    }
+
+    public Task InitializeAsync() => Task.CompletedTask;
+
+    public async Task DisposeAsync()
+    {
+        foreach (var connection in _callerConnections)
+        {
+            await connection.DisposeAsync();
+        }
     }
 
     // Oracle folds an empty string to NULL, but key/value are NOT NULL PK columns, so an empty Tag key or

@@ -20,17 +20,15 @@ public static class OracleMigrator
     /// <summary>The schema version this build of the adapter requires the database to be at.</summary>
     public const int ExpectedSchemaVersion = 10;
 
-    // Transient faults a cold-booting fleet can hit that the bounded retry should ride out rather than
-    // surface: the shared listener/handshake-storm and connection-lost connectivity set, and a deadlock.
-    // The scripts are idempotent, so a new attempt converges.
     internal static bool IsTransient(int number)
-        => OracleFaultCodes.IsConnectivityFault(number) || OracleFaultCodes.IsDeadlock(number);
+        => OracleFaultCodes.IsConnectivityFault(number) || OracleFaultCodes.IsSessionLimit(number)
+           || OracleFaultCodes.IsDeadlock(number);
 
     /// <summary>
     /// Runs every schema script in version order, bringing the database up to the version this adapter
-    /// requires. Idempotent - safe to run against an already-current database. Transient connection faults
-    /// and deadlocks (ORA-00060, ORA-04020) from a fleet cold-boot are retried internally with a bounded
-    /// backoff; a fault that persists past those attempts propagates.
+    /// requires. Idempotent - safe to run against an already-current database. Transient connection faults,
+    /// session and process limits at logon (ORA-00018, ORA-00020, ORA-02391), and deadlocks (ORA-00060,
+    /// ORA-04020) from a fleet cold-boot are retried internally with a bounded backoff; a fault that persists past those attempts propagates.
     /// </summary>
     /// <param name="connectionString">The ODP.NET connection string for the target database.</param>
     /// <param name="cancellationToken">Token to cancel the migration.</param>
@@ -53,7 +51,8 @@ public static class OracleMigrator
     /// </param>
     /// <param name="coordinate">
     /// When <see langword="true"/> (the default), a cold-booting fleet rides out the transient connection
-    /// faults of a first-boot handshake storm and the deadlocks (ORA-00060, ORA-04020) of nodes that create
+    /// faults of a first-boot handshake storm, the session and process limits at logon (ORA-00018,
+    /// ORA-00020, ORA-02391), and the deadlocks (ORA-00060, ORA-04020) of nodes that create
     /// the same object at once, with a bounded retry. The Oracle schema script is idempotent, so no
     /// migration-wide lock is taken either way. Setting it to <see langword="false"/> runs the script once
     /// with no retry; it is safe when the deployment already serializes migration itself.

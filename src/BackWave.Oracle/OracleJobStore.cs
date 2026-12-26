@@ -18,6 +18,50 @@ namespace BackWave.Oracle;
 /// database safely, and each multi-step state change runs in a single transaction, so a crash partway
 /// through never leaves a half-applied result. The database schema must already exist - apply it as
 /// part of your deployment, or set the options to create it on first use.
+/// <para>
+/// The store opens each connection from its connection string unchanged, so when your app uses the same string,
+/// the app and the store share one ODP.NET connection pool, and <c>Max Pool Size</c> caps the sessions of both
+/// together. Every string comparison and every sort of text in the store's SQL is binary whatever
+/// <c>NLS_COMP</c> and <c>NLS_SORT</c> the session has, so the store returns the same results on a session that
+/// your app set to <c>NLS_COMP = LINGUISTIC</c>, or on one with a linguistic <c>NLS_SORT</c> such as
+/// <c>GERMAN</c>, which ODP.NET sets on every session of a pool created while the current .NET culture is
+/// German. One exception: under <c>NLS_COMP = LINGUISTIC</c>, the prefix match of
+/// <see cref="SuggestTagsAsync"/> can leave out a value whose prefix the session's <c>NLS_SORT</c> reads as
+/// different letters. The store never changes the NLS settings or the isolation level of a session. These
+/// limits remain:
+/// <list type="bullet">
+/// <item>A pooled Oracle session keeps every <c>ALTER SESSION</c> its last user ran, and ODP.NET resets nothing
+///   when a session goes back to the pool. If your app runs <c>ALTER SESSION SET ISOLATION_LEVEL = SERIALIZABLE</c>
+///   on a connection from the pool it shares with the store and then closes it, the store's transactions on that
+///   session run at SERIALIZABLE, and a claim can fail with ORA-08177 when another session changes a job while
+///   the claim waits. Do not leave that setting on a shared pooled session: run
+///   <c>ALTER SESSION SET ISOLATION_LEVEL = READ COMMITTED</c> before you close the connection, or start the
+///   transaction with <c>BeginTransaction(IsolationLevel.Serializable)</c>, whose level ODP.NET resets when the
+///   transaction ends. Or give the store a connection string of its own, such as one with another
+///   <c>Max Pool Size</c>: ODP.NET keys a pool on the exact string, so the store then has a pool of its own, and
+///   the database holds the sessions of both pools.</item>
+/// <item>A call that takes your <see cref="System.Data.Common.DbTransaction"/>, such as a transactional
+///   enqueue, runs on your connection, at the isolation level that session has.</item>
+/// <item>Inside an ambient <see cref="System.Transactions.TransactionScope"/>, with <c>Enlist</c> at its default
+///   of <c>true</c>, the store's connection joins the ambient transaction. ODP.NET gives each connection from one
+///   pool that enlists in a transaction the same session, so when your app uses the same connection string, your
+///   app and the store share one session in the scope. The store's statements there run at the isolation level
+///   of that transaction or session, and a statement that the store runs outside a transaction of its own, such
+///   as <see cref="MarkWorkflowCancelledAsync"/> or <see cref="WritePumpStatusesAsync"/>, commits or rolls back
+///   with the scope.</item>
+/// <item>Inside such a scope, a store call fails with <see cref="NotSupportedException"/> (ORA-50130) while your
+///   app holds a connection open in the scope, or after your app opened one from another connection string,
+///   because the store's session is then a second session in the transaction and needs a distributed
+///   transaction, which ODP.NET supports only on Windows, and there only when
+///   <c>TransactionManager.ImplicitDistributedTransactions</c> is <see langword="true"/>. A store call that
+///   begins a transaction of its own, such as an enqueue, fails with
+///   <see cref="InvalidOperationException"/> (ORA-50006), because the session is already in the ambient
+///   transaction. Make those calls after you close your connection or outside the scope, or inside a
+///   <c>TransactionScope</c> created with <see cref="System.Transactions.TransactionScopeOption.Suppress"/>.
+///   With <c>Enlist=false</c> or <c>Enlist=dynamic</c> in the connection string, the store's connection does not
+///   join the scope, and neither call fails.</item>
+/// </list>
+/// </para>
 /// </summary>
 /// <param name="options">
 /// Connection string and behavior settings for the store. The connection string is required; the
@@ -341,14 +385,11 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
     // SchemaName through the same rewrite choke point every query goes through (identity by default).
     private string JobsCollection => _schema.Rewrite("backwave.jobs");
 
-    // Classifies a store fault for the backwave.store.faults metric tag, mirroring the host's own
-    // transient/terminal split: a bare TimeoutException plus the shared connectivity/timeout set and the
-    // deadlock victims (ORA-00060, ORA-04020) are the whole transient set. Emit-only - the host still makes
-    // the real retry/fail-stop decision from the rethrown exception.
     private static bool IsTransientStoreFault(Exception exception)
         => exception is TimeoutException
            || (exception is OracleException o
-               && (OracleFaultCodes.IsConnectivityFault(o.Number) || OracleFaultCodes.IsDeadlock(o.Number)));
+               && (OracleFaultCodes.IsConnectivityFault(o.Number) || OracleFaultCodes.IsSessionLimit(o.Number)
+                   || OracleFaultCodes.IsDeadlock(o.Number)));
 
     /// <inheritdoc/>
     public bool IsTransientFault(Exception exception) => IsTransientStoreFault(exception);
@@ -640,7 +681,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
                 // is detected when we go to publish the stamp below.
                 var generation = Interlocked.Read(ref _queueConfigGeneration);
                 await using (var limit = Cmd(
-                    "SELECT max_concurrent, paused FROM backwave.queue_limits WHERE queue = :queue FOR UPDATE",
+                    "SELECT max_concurrent, paused FROM backwave.queue_limits WHERE NLSSORT(queue, 'NLS_SORT=BINARY') = NLSSORT(:queue, 'NLS_SORT=BINARY') FOR UPDATE",
                     connection, transaction))
                 {
                     limit.Parameters.Add(Str("queue", queue));
@@ -661,7 +702,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
             if (configured is { } limitValue)
             {
                 await using var leased = Cmd(
-                    "SELECT count(*) FROM backwave.jobs WHERE queue = :queue AND state = 2",
+                    "SELECT count(*) FROM backwave.jobs WHERE NLSSORT(queue, 'NLS_SORT=BINARY') = NLSSORT(:queue, 'NLS_SORT=BINARY') AND state = 2",
                     connection, transaction);
                 leased.Parameters.Add(Str("queue", queue));
                 var leasedCount = await leased.ExecuteScalarCountedAsync(cancellationToken).ConfigureAwait(false);
@@ -693,7 +734,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
                 WHERE state = {(int)JobState.Scheduled} AND due_time <= :now AND job_id IN (
                     SELECT job_id FROM (
                         SELECT job_id FROM backwave.jobs
-                        WHERE queue = :queue AND state = 0 AND due_time <= :now
+                        WHERE NLSSORT(queue, 'NLS_SORT=BINARY') = NLSSORT(:queue, 'NLS_SORT=BINARY') AND state = 0 AND due_time <= :now
                         ORDER BY due_time, sequence
                     ) WHERE ROWNUM <= :take
                 )
@@ -806,13 +847,13 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         {
             return null;
         }
-        var queueParams = string.Join(", ", request.Queues.Select((_, i) => $":q{i}"));
+        var queueParams = BinaryParameterList("q", request.Queues.Count);
         await using var cmd = Cmd(
             $"""
             SELECT j.due_time
             FROM backwave.jobs j
-            LEFT JOIN backwave.queue_limits ql ON ql.queue = j.queue
-            WHERE j.state = 0 AND j.queue IN ({queueParams}) AND NVL(ql.paused, 0) = 0
+            LEFT JOIN backwave.queue_limits ql ON NLSSORT(ql.queue, 'NLS_SORT=BINARY') = NLSSORT(j.queue, 'NLS_SORT=BINARY')
+            WHERE j.state = 0 AND NLSSORT(j.queue, 'NLS_SORT=BINARY') IN ({queueParams}) AND NVL(ql.paused, 0) = 0
             ORDER BY j.due_time
             FETCH FIRST 1 ROW ONLY
             """,
@@ -897,7 +938,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
             """
             INSERT INTO backwave.queue_locks (queue)
             SELECT :queue FROM dual
-            WHERE NOT EXISTS (SELECT 1 FROM backwave.queue_locks WHERE queue = :queue)
+            WHERE NOT EXISTS (SELECT 1 FROM backwave.queue_locks WHERE NLSSORT(queue, 'NLS_SORT=BINARY') = NLSSORT(:queue, 'NLS_SORT=BINARY'))
             """,
             connection, transaction))
         {
@@ -913,7 +954,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         }
 
         await using var applock = Cmd(
-            "SELECT queue FROM backwave.queue_locks WHERE queue = :queue FOR UPDATE", connection, transaction);
+            "SELECT queue FROM backwave.queue_locks WHERE NLSSORT(queue, 'NLS_SORT=BINARY') = NLSSORT(:queue, 'NLS_SORT=BINARY') FOR UPDATE", connection, transaction);
         applock.Parameters.Add(Str("queue", queue));
         await using var reader = await applock.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
         var anchored = false;
@@ -1038,7 +1079,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         await using var update = Cmd(
             $"""
             UPDATE backwave.jobs SET {sql}
-            WHERE job_id = :id AND state = 2 AND lease_owner = :worker AND attempt = :attempt
+            WHERE job_id = :id AND state = 2 AND NLSSORT(lease_owner, 'NLS_SORT=BINARY') = NLSSORT(:worker, 'NLS_SORT=BINARY') AND attempt = :attempt
               AND lease_expiry > :now{(written is null ? string.Empty : "\nRETURNING state INTO :written")}
             """,
             connection, transaction);
@@ -1257,7 +1298,8 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
                     j.due_time = COALESCE(d.due, j.due_time),
                     j.cancel_requested = 0,
                     j.retry_cause = CASE WHEN d.state = 0 THEN 1 ELSE j.retry_cause END
-                WHERE j.state = 2 AND j.lease_owner = d.worker AND j.attempt = d.attempt
+                WHERE j.state = 2 AND NLSSORT(j.lease_owner, 'NLS_SORT=BINARY') = NLSSORT(d.worker, 'NLS_SORT=BINARY')
+                  AND j.attempt = d.attempt
                   AND j.lease_expiry > :now
                 """,
                 connection, transaction);
@@ -1548,7 +1590,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
                 $"""
                 SELECT job_id, cancel_requested FROM backwave.jobs
                 WHERE job_id IN ({ParameterList("p", slice.Length)})
-                  AND state = 2 AND lease_owner = :worker AND lease_expiry > :now
+                  AND state = 2 AND NLSSORT(lease_owner, 'NLS_SORT=BINARY') = NLSSORT(:worker, 'NLS_SORT=BINARY') AND lease_expiry > :now
                 FOR UPDATE
                 """,
                 connection, transaction);
@@ -1617,7 +1659,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         // ROWNUM together with FOR UPDATE at one query level, so the top-N candidate set is bounded in an
         // inner subquery and locked in the outer select. The outer WHERE repeats the lease predicates so
         // that SKIP LOCKED skips a row whose state or lease_expiry changed after the statement snapshot.
-        var queueParams = string.Join(", ", queues.Select((_, i) => $":q{i}"));
+        var queueParams = BinaryParameterList("q", queues.Count);
         var expired = new List<(Guid JobId, int Attempt, bool CancelRequested)>();
         await using (var select = Cmd(
             $"""
@@ -1625,7 +1667,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
             WHERE state = {(int)JobState.Leased} AND lease_expiry <= :now AND job_id IN (
                 SELECT job_id FROM (
                     SELECT job_id FROM backwave.jobs
-                    WHERE state = 2 AND lease_expiry <= :now AND queue IN ({queueParams})
+                    WHERE state = 2 AND lease_expiry <= :now AND NLSSORT(queue, 'NLS_SORT=BINARY') IN ({queueParams})
                     ORDER BY lease_expiry
                 ) WHERE ROWNUM <= :max
             )
@@ -1803,7 +1845,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         await using (var select = Cmd(
             $"""
             SELECT job_id, attempt, cancel_requested FROM backwave.jobs
-            WHERE state = {(int)JobState.Leased} AND lease_owner = :owner
+            WHERE state = {(int)JobState.Leased} AND NLSSORT(lease_owner, 'NLS_SORT=BINARY') = NLSSORT(:owner, 'NLS_SORT=BINARY')
             ORDER BY job_id
             FOR UPDATE
             """,
@@ -2148,7 +2190,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         await using (var upsert = Cmd(
             """
             MERGE INTO backwave.queue_limits t
-            USING (SELECT :queue AS queue FROM dual) s ON (t.queue = s.queue)
+            USING (SELECT :queue AS queue FROM dual) s ON (NLSSORT(t.queue, 'NLS_SORT=BINARY') = NLSSORT(s.queue, 'NLS_SORT=BINARY'))
             WHEN MATCHED THEN UPDATE SET paused = :paused
             WHEN NOT MATCHED THEN INSERT (queue, paused) VALUES (:queue, :paused)
             """,
@@ -2174,7 +2216,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
 
         (string WireName, byte[] Payload, string Queue)? schedule = null;
         await using (var select = Cmd(
-            "SELECT wire_name, payload, queue FROM backwave.schedules WHERE schedule_id = :id", connection, transaction))
+            "SELECT wire_name, payload, queue FROM backwave.schedules WHERE NLSSORT(schedule_id, 'NLS_SORT=BINARY') = NLSSORT(:id, 'NLS_SORT=BINARY')", connection, transaction))
         {
             select.Parameters.Add(Str("id", scheduleId));
             await using var reader = await ExecuteLobReaderAsync(select, options.Bounds.MaxPayloadBytes, SingleRow, cancellationToken).ConfigureAwait(false);
@@ -2227,7 +2269,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
 
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         await using var command = Cmd(
-            "SELECT actor, action, target, recorded_at, detail FROM backwave.operator_audit WHERE target = :target ORDER BY sequence",
+            "SELECT actor, action, target, recorded_at, detail FROM backwave.operator_audit WHERE NLSSORT(target, 'NLS_SORT=BINARY') = NLSSORT(:target, 'NLS_SORT=BINARY') ORDER BY sequence",
             connection);
         command.Parameters.Add(Str("target", target));
 
@@ -2486,7 +2528,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         await using var command = Cmd(
             """
             MERGE INTO backwave.schedules t
-            USING (SELECT :id AS schedule_id FROM dual) s ON (t.schedule_id = s.schedule_id)
+            USING (SELECT :id AS schedule_id FROM dual) s ON (NLSSORT(t.schedule_id, 'NLS_SORT=BINARY') = NLSSORT(s.schedule_id, 'NLS_SORT=BINARY'))
             WHEN MATCHED THEN UPDATE
                 SET cron = :cron, wire_name = :wire, payload = :payload, queue = :queue,
                     time_zone_id = :zone, catch_up = :catchUp, no_overlap = :noOverlap
@@ -2529,7 +2571,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         await using var transaction = await BeginAsync(connection, cancellationToken).ConfigureAwait(false);
         await using var command = Cmd(
-            "DELETE FROM backwave.schedules WHERE schedule_id = :id", connection, transaction);
+            "DELETE FROM backwave.schedules WHERE NLSSORT(schedule_id, 'NLS_SORT=BINARY') = NLSSORT(:id, 'NLS_SORT=BINARY')", connection, transaction);
         command.Parameters.Add(Str("id", scheduleId));
         await command.ExecuteNonQueryCountedAsync(cancellationToken).ConfigureAwait(false);
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
@@ -2550,9 +2592,9 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
             SELECT s.schedule_id, s.cron, s.wire_name, s.queue, s.cursor,
                    s.time_zone_id, s.catch_up, s.no_overlap, s.skipped_ticks,
                    NVL((SELECT 1 FROM backwave.jobs j
-                        WHERE j.schedule_id = s.schedule_id AND j.state IN (0, 1, 2) AND ROWNUM = 1), 0) AS has_live
+                        WHERE NLSSORT(j.schedule_id, 'NLS_SORT=BINARY') = NLSSORT(s.schedule_id, 'NLS_SORT=BINARY') AND j.state IN (0, 1, 2) AND ROWNUM = 1), 0) AS has_live
             FROM backwave.schedules s
-            ORDER BY s.schedule_id
+            ORDER BY NLSSORT(s.schedule_id, 'NLS_SORT=BINARY')
             """,
             connection);
 
@@ -2596,7 +2638,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
             // row this transaction now owns.
             int fenced;
             await using (var fence = Cmd(
-                "UPDATE backwave.schedules SET cursor = :newCursor WHERE schedule_id = :id AND cursor = :expected",
+                "UPDATE backwave.schedules SET cursor = :newCursor WHERE NLSSORT(schedule_id, 'NLS_SORT=BINARY') = NLSSORT(:id, 'NLS_SORT=BINARY') AND cursor = :expected",
                 connection, transaction))
             {
                 fence.Parameters.Add(Str("id", decision.ScheduleId));
@@ -2612,7 +2654,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
 
             (string WireName, byte[] Payload, string Queue, string SkippedTicks) schedule;
             await using (var select = Cmd(
-                "SELECT wire_name, payload, queue, skipped_ticks FROM backwave.schedules WHERE schedule_id = :id",
+                "SELECT wire_name, payload, queue, skipped_ticks FROM backwave.schedules WHERE NLSSORT(schedule_id, 'NLS_SORT=BINARY') = NLSSORT(:id, 'NLS_SORT=BINARY')",
                 connection, transaction))
             {
                 select.Parameters.Add(Str("id", decision.ScheduleId));
@@ -2633,7 +2675,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
                     .TakeLast(options.Bounds.MaxRecordedSkippedTicks)
                     .ToList();
                 await using var record = Cmd(
-                    "UPDATE backwave.schedules SET skipped_ticks = :ticks WHERE schedule_id = :id",
+                    "UPDATE backwave.schedules SET skipped_ticks = :ticks WHERE NLSSORT(schedule_id, 'NLS_SORT=BINARY') = NLSSORT(:id, 'NLS_SORT=BINARY')",
                     connection, transaction);
                 record.Parameters.Add(Str("id", decision.ScheduleId));
                 record.Parameters.Add(Clob("ticks", RenderSkippedTicks(combined)));
@@ -2699,7 +2741,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         await using (var command = Cmd(
             """
             MERGE INTO backwave.queue_limits t
-            USING (SELECT :queue AS queue FROM dual) s ON (t.queue = s.queue)
+            USING (SELECT :queue AS queue FROM dual) s ON (NLSSORT(t.queue, 'NLS_SORT=BINARY') = NLSSORT(s.queue, 'NLS_SORT=BINARY'))
             WHEN MATCHED THEN UPDATE SET max_concurrent = :limit
             WHEN NOT MATCHED THEN INSERT (queue, max_concurrent) VALUES (:queue, :limit)
             """,
@@ -2830,7 +2872,8 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
 
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         await using var command = Cmd(
-            "SELECT queue, state, count(*) FROM backwave.jobs GROUP BY queue, state ORDER BY queue, state",
+            "SELECT MIN(queue), state, count(*) FROM backwave.jobs GROUP BY NLSSORT(queue, 'NLS_SORT=BINARY'), state "
+            + "ORDER BY NLSSORT(queue, 'NLS_SORT=BINARY'), state",
             connection);
 
         var counts = new List<QueueStateCount>();
@@ -2871,17 +2914,17 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         }
         if (query.Queue is { } queue)
         {
-            conditions.Add("queue = :queue");
+            conditions.Add("NLSSORT(queue, 'NLS_SORT=BINARY') = NLSSORT(:queue, 'NLS_SORT=BINARY')");
             command.Parameters.Add(Str("queue", queue));
         }
         if (query.WireName is { } wire)
         {
-            conditions.Add("wire_name = :wire");
+            conditions.Add("NLSSORT(wire_name, 'NLS_SORT=BINARY') = NLSSORT(:wire, 'NLS_SORT=BINARY')");
             command.Parameters.Add(Str("wire", wire));
         }
         if (query.ScheduleId is { } scheduleId)
         {
-            conditions.Add("schedule_id = :scheduleId");
+            conditions.Add("NLSSORT(schedule_id, 'NLS_SORT=BINARY') = NLSSORT(:scheduleId, 'NLS_SORT=BINARY')");
             command.Parameters.Add(Str("scheduleId", scheduleId));
         }
         if (query.Retrying)
@@ -2897,14 +2940,14 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
                 var valueParam = $"tagValue{i}";
                 conditions.Add(
                     $"EXISTS (SELECT 1 FROM backwave.job_tags t WHERE t.job_id = jobs.job_id "
-                    + $"AND t.key = :{keyParam} AND t.value = :{valueParam})");
+                    + $"AND NLSSORT(t.key, 'NLS_SORT=BINARY') = NLSSORT(:{keyParam}, 'NLS_SORT=BINARY') AND NLSSORT(t.value, 'NLS_SORT=BINARY') = NLSSORT(:{valueParam}, 'NLS_SORT=BINARY'))");
                 command.Parameters.Add(Str(keyParam, EncodeTag(predicate.Key)));
                 command.Parameters.Add(Str(valueParam, EncodeTag(value)));
             }
             else
             {
                 conditions.Add(
-                    $"EXISTS (SELECT 1 FROM backwave.job_tags t WHERE t.job_id = jobs.job_id AND t.key = :{keyParam})");
+                    $"EXISTS (SELECT 1 FROM backwave.job_tags t WHERE t.job_id = jobs.job_id AND NLSSORT(t.key, 'NLS_SORT=BINARY') = NLSSORT(:{keyParam}, 'NLS_SORT=BINARY'))");
                 command.Parameters.Add(Str(keyParam, EncodeTag(predicate.Key)));
             }
         }
@@ -2921,11 +2964,9 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         command.Parameters.Add(Str("key", EncodeTag(key)));
         command.Parameters.Add(Int("max", Math.Max(0, maxResults)));
 
-        // COUNT(DISTINCT job_id) is distinct-JOB counting, so a job carrying the same Tag once is never
-        // double-counted; a multi-value key counts the job under each value. A baseQuery scopes the
-        // population FIRST with the same predicates ListJobs uses, as an IN (<scoped job ids>) subquery.
-        // ORDER BY count DESC, then value under NLSSORT BINARY - the byte-ordinal tiebreak that keeps the
-        // FETCH FIRST cap picking the same buckets as the reference store, independent of session NLS.
+        // COUNT(*) counts distinct jobs: the primary key (job_id, key, value) holds a job's Tag once, and a group
+        // holds the rows of one binary value. COUNT(DISTINCT job_id) over a group on NLSSORT returned one group for
+        // prod and Prod on Oracle 23ai, under every NLS setting.
         var scope = string.Empty;
         if (baseQuery is not null)
         {
@@ -2935,8 +2976,9 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
             scope = $"AND job_id IN (SELECT job_id FROM backwave.jobs {where})";
         }
         command.CommandText = _schema.Rewrite(
-            $"SELECT value, count(DISTINCT job_id) FROM backwave.job_tags WHERE key = :key {scope} "
-            + "GROUP BY value ORDER BY count(DISTINCT job_id) DESC, NLSSORT(value, 'NLS_SORT=BINARY') "
+            $"SELECT MIN(value), COUNT(*) FROM backwave.job_tags WHERE NLSSORT(key, 'NLS_SORT=BINARY') = NLSSORT(:key, 'NLS_SORT=BINARY') {scope} "
+            + "GROUP BY NLSSORT(value, 'NLS_SORT=BINARY') "
+            + "ORDER BY COUNT(*) DESC, NLSSORT(value, 'NLS_SORT=BINARY') "
             + "FETCH FIRST :max ROWS ONLY");
 
         var facets = new List<TagFacet>();
@@ -2947,6 +2989,13 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         }
         return facets;
     }
+
+    // The LIKE seeks the folded index, but LIKE follows NLS_COMP and has no NLSSORT form. The binary check drops
+    // the rows a linguistic LIKE matches beyond the prefix. An empty prefix, which Oracle binds as NULL, matches
+    // every row.
+    private static string FoldedPrefixMatch(string foldedColumn)
+        => $"{foldedColumn} LIKE LOWER(:prefix) || '%' ESCAPE '\\' AND (:rawPrefix IS NULL OR "
+            + $"NLSSORT(SUBSTR({foldedColumn}, 1, LENGTH(LOWER(:rawPrefix))), 'NLS_SORT=BINARY') = NLSSORT(LOWER(:rawPrefix), 'NLS_SORT=BINARY'))";
 
     /// <inheritdoc/>
     public async ValueTask<IReadOnlyList<TagSuggestion>> SuggestTagsAsync(
@@ -2959,32 +3008,31 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         await using var command = new OracleCommand { Connection = connection, BindByName = true };
         command.Parameters.Add(Int("limit", limit));
-        // The prefix is escaped for LIKE (\, %, _) and folded by LOWER(). The persisted key_lower/
-        // value_lower virtual columns (and their index) materialize the fold. Oracle's default binary
-        // NLS_COMP makes DISTINCT/=/LIKE case-sensitive, and NLSSORT BINARY makes the ordering byte-
-        // ordinal, so the ASCII-CI + lexicographic promises hold identically to the reference store.
         // Oracle has no row-value comparison, so each keyset > is expanded to the lead-strict-or-equal-
         // then-next form. LOWER('') is NULL and NULL || '%' is '%', so an empty prefix matches all.
         command.Parameters.Add(Str("prefix", EscapeLike(query.Prefix)));
+        command.Parameters.Add(Str("rawPrefix", query.Prefix));
 
         var suggestions = new List<TagSuggestion>();
         if (query.Key is not null)
         {
-            // Stage two: distinct values under one key (key="" => Labels via the CHR(1) sentinel), keyset-
-            // paged by value.
+            // Under NLS_COMP = LINGUISTIC a DISTINCT or a GROUP BY of the column merges values
+            // that NLS_SORT ranks equal, so each subquery groups on the binary key and reads MIN of the group,
+            // whose values are all the same bytes.
             command.Parameters.Add(Str("key", EncodeTag(query.Key)));
             var cursor = string.Empty;
             if (query.After is { } after)
             {
                 command.Parameters.Add(Str("av", after.Value));
-                cursor = "AND (value_lower > LOWER(:av) "
-                    + "OR (value_lower = LOWER(:av) AND value > :av)) ";
+                cursor = "AND (NLSSORT(value_lower, 'NLS_SORT=BINARY') > NLSSORT(LOWER(:av), 'NLS_SORT=BINARY') "
+                    + "OR (NLSSORT(value_lower, 'NLS_SORT=BINARY') = NLSSORT(LOWER(:av), 'NLS_SORT=BINARY') AND NLSSORT(value, 'NLS_SORT=BINARY') > NLSSORT(:av, 'NLS_SORT=BINARY'))) ";
             }
             command.CommandText = _schema.Rewrite(
                 "SELECT value FROM ("
-                + "SELECT DISTINCT value, value_lower FROM backwave.job_tags "
-                + "WHERE key = :key AND value_lower LIKE LOWER(:prefix) || '%' ESCAPE '\\' "
+                + "SELECT MIN(value) AS value, MIN(value_lower) AS value_lower FROM backwave.job_tags "
+                + $"WHERE NLSSORT(key, 'NLS_SORT=BINARY') = NLSSORT(:key, 'NLS_SORT=BINARY') AND {FoldedPrefixMatch("value_lower")} "
                 + cursor
+                + "GROUP BY NLSSORT(value, 'NLS_SORT=BINARY'), NLSSORT(value_lower, 'NLS_SORT=BINARY')"
                 + ") ORDER BY NLSSORT(value_lower, 'NLS_SORT=BINARY'), NLSSORT(value, 'NLS_SORT=BINARY') "
                 + "FETCH FIRST :limit ROWS ONLY");
 
@@ -2996,10 +3044,6 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
             return suggestions;
         }
 
-        // Stage one: Labels (section 0) then keys (section 1), one keyset order across both blocks. The
-        // fold-prefix predicate is pushed INTO each DISTINCT subquery on the persisted key_lower/value_lower
-        // columns, so each branch is a bounded range seek. Labels are the CHR(1)-keyed rows; keys are all
-        // others.
         var stageOneCursor = string.Empty;
         if (query.After is { } cursorItem)
         {
@@ -3015,11 +3059,13 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         command.Parameters.Add(Str("emptyKey", EncodeTag(string.Empty)));
         command.CommandText = _schema.Rewrite(
             "WITH tokens AS ("
-            + "SELECT 0 AS section, name FROM (SELECT DISTINCT value AS name FROM backwave.job_tags "
-            + "WHERE key = :emptyKey AND value_lower LIKE LOWER(:prefix) || '%' ESCAPE '\\') "
+            + "SELECT 0 AS section, name FROM (SELECT MIN(value) AS name FROM backwave.job_tags "
+            + $"WHERE NLSSORT(key, 'NLS_SORT=BINARY') = NLSSORT(:emptyKey, 'NLS_SORT=BINARY') AND {FoldedPrefixMatch("value_lower")} "
+            + "GROUP BY NLSSORT(value, 'NLS_SORT=BINARY')) "
             + "UNION ALL "
-            + "SELECT 1 AS section, name FROM (SELECT DISTINCT key AS name FROM backwave.job_tags "
-            + "WHERE key <> :emptyKey AND key_lower LIKE LOWER(:prefix) || '%' ESCAPE '\\')) "
+            + "SELECT 1 AS section, name FROM (SELECT MIN(key) AS name FROM backwave.job_tags "
+            + $"WHERE NLSSORT(key, 'NLS_SORT=BINARY') <> NLSSORT(:emptyKey, 'NLS_SORT=BINARY') AND {FoldedPrefixMatch("key_lower")} "
+            + "GROUP BY NLSSORT(key, 'NLS_SORT=BINARY'))) "
             + "SELECT section, name FROM tokens "
             + stageOneCursor
             + "ORDER BY section, NLSSORT(LOWER(name), 'NLS_SORT=BINARY'), NLSSORT(name, 'NLS_SORT=BINARY') "
@@ -3051,7 +3097,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         // reads, so the operational settings read is a single scan of it.
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         await using var command = Cmd(
-            "SELECT queue, paused, max_concurrent FROM backwave.queue_limits ORDER BY queue", connection);
+            "SELECT queue, paused, max_concurrent FROM backwave.queue_limits ORDER BY NLSSORT(queue, 'NLS_SORT=BINARY')", connection);
 
         var settings = new List<QueueSettings>();
         await using var reader = (OracleDataReader)await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
@@ -4131,7 +4177,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         // leaderless - concurrent claimers of one Observer serialize on FOR UPDATE, not a leader election.
         await using (var ensure = Cmd(
             "INSERT INTO backwave.observers (observer_id) SELECT :id FROM dual " +
-            "WHERE NOT EXISTS (SELECT 1 FROM backwave.observers WHERE observer_id = :id)",
+            "WHERE NOT EXISTS (SELECT 1 FROM backwave.observers WHERE NLSSORT(observer_id, 'NLS_SORT=BINARY') = NLSSORT(:id, 'NLS_SORT=BINARY'))",
             connection, transaction))
         {
             ensure.Parameters.Add(Str("id", request.ObserverId));
@@ -4152,8 +4198,8 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         bool resolvedAboveCursor;
         await using (var locked = Cmd(
             "SELECT cursor_pos, lease_owner, lease_expiry, CASE WHEN EXISTS (SELECT 1 FROM backwave.observer_deliveries d " +
-            "WHERE d.observer_id = :id AND d.resolution <> 0) THEN 1 ELSE 0 END " +
-            "FROM backwave.observers WHERE observer_id = :id FOR UPDATE",
+            "WHERE NLSSORT(d.observer_id, 'NLS_SORT=BINARY') = NLSSORT(:id, 'NLS_SORT=BINARY') AND d.resolution <> 0) THEN 1 ELSE 0 END " +
+            "FROM backwave.observers WHERE NLSSORT(observer_id, 'NLS_SORT=BINARY') = NLSSORT(:id, 'NLS_SORT=BINARY') FOR UPDATE",
             connection, transaction))
         {
             locked.Parameters.Add(Str("id", request.ObserverId));
@@ -4183,7 +4229,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         var states = request.States.Select(s => (int)s).ToArray();
         await using (var sub = Cmd(
             "UPDATE backwave.observers SET sub_states = :states, sub_wire_name = :wire, sub_queue = :queue " +
-            "WHERE observer_id = :id",
+            "WHERE NLSSORT(observer_id, 'NLS_SORT=BINARY') = NLSSORT(:id, 'NLS_SORT=BINARY')",
             connection, transaction))
         {
             sub.Parameters.Add(Str("id", request.ObserverId));
@@ -4203,7 +4249,9 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         }
 
         // Matching rows after the cursor, in Position order, not yet resolved. The head-of-line block (a
-        // Pending row still in its backoff window) is detected in the loop below, not in SQL.
+        // Pending row still in its backoff window) is detected in the loop below, not in SQL. The scan keeps the
+        // catch-all filters: split per filter, the texts with no filter or only a wire filter walk the position
+        // index on 23ai, about 30 times the reads of the shared plan.
         var candidates = new List<ObserverClaimedDelivery>();
         await using (var scan = Cmd(
             $"""
@@ -4211,11 +4259,11 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
                    t.recorded_at, t.failure_detail, d.delivery_attempt, d.next_attempt_at
             FROM backwave.job_transitions t
             JOIN backwave.jobs j ON j.job_id = t.job_id
-            LEFT JOIN backwave.observer_deliveries d ON d.observer_id = :id AND d.position = t.position
+            LEFT JOIN backwave.observer_deliveries d ON NLSSORT(d.observer_id, 'NLS_SORT=BINARY') = NLSSORT(:id, 'NLS_SORT=BINARY') AND d.position = t.position
             WHERE t.position > :cursor
               AND t.state IN ({StatesInClause(states)})
-              AND (:wire IS NULL OR j.wire_name = :wire)
-              AND (:queue IS NULL OR j.queue = :queue)
+              AND (:wire IS NULL OR NLSSORT(j.wire_name, 'NLS_SORT=BINARY') = NLSSORT(:wire, 'NLS_SORT=BINARY'))
+              AND (:queue IS NULL OR NLSSORT(j.queue, 'NLS_SORT=BINARY') = NLSSORT(:queue, 'NLS_SORT=BINARY'))
               AND (d.resolution IS NULL OR d.resolution = 0)
             ORDER BY t.position
             FETCH FIRST :take ROWS ONLY
@@ -4265,7 +4313,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
                 """
                 MERGE INTO backwave.observer_deliveries t
                 USING (SELECT :id AS observer_id, :pos AS position FROM dual) s
-                ON (t.observer_id = s.observer_id AND t.position = s.position)
+                ON (NLSSORT(t.observer_id, 'NLS_SORT=BINARY') = NLSSORT(s.observer_id, 'NLS_SORT=BINARY') AND t.position = s.position)
                 WHEN MATCHED THEN UPDATE SET delivery_attempt = :attempt, resolution = 0, next_attempt_at = NULL
                 WHEN NOT MATCHED THEN INSERT (observer_id, position, delivery_attempt, resolution, next_attempt_at)
                     VALUES (:id, :pos, :attempt, 0, NULL)
@@ -4278,7 +4326,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         }
 
         await using (var lease = Cmd(
-            "UPDATE backwave.observers SET lease_owner = :worker, lease_expiry = :expiry WHERE observer_id = :id",
+            "UPDATE backwave.observers SET lease_owner = :worker, lease_expiry = :expiry WHERE NLSSORT(observer_id, 'NLS_SORT=BINARY') = NLSSORT(:id, 'NLS_SORT=BINARY')",
             connection, transaction))
         {
             lease.Parameters.Add(Str("id", request.ObserverId));
@@ -4314,7 +4362,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         bool found;
         await using (var locked = Cmd(
             "SELECT cursor_pos, lease_owner, lease_expiry, sub_states, sub_wire_name, sub_queue " +
-            "FROM backwave.observers WHERE observer_id = :id FOR UPDATE",
+            "FROM backwave.observers WHERE NLSSORT(observer_id, 'NLS_SORT=BINARY') = NLSSORT(:id, 'NLS_SORT=BINARY') FOR UPDATE",
             connection, transaction))
         {
             locked.Parameters.Add(Str("id", report.ObserverId));
@@ -4373,7 +4421,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
             };
             await using var resolve = Cmd(
                 "UPDATE backwave.observer_deliveries SET resolution = :resolution, next_attempt_at = :next " +
-                "WHERE observer_id = :id AND position = :pos",
+                "WHERE NLSSORT(observer_id, 'NLS_SORT=BINARY') = NLSSORT(:id, 'NLS_SORT=BINARY') AND position = :pos",
                 connection, transaction);
             resolve.Parameters.Add(Str("id", report.ObserverId));
             resolve.Parameters.Add(Long("pos", outcome.Position));
@@ -4410,16 +4458,16 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
 
         // The first matching row after the cursor still unresolved - the cursor cannot pass it.
         long? block;
+        var subscription = SubscriptionFilterOnJobsAliasJ(wireName, queue, out var subscriptionParameters);
         await using (var blockCommand = Cmd(
             $"""
             SELECT MIN(t.position)
             FROM backwave.job_transitions t
             JOIN backwave.jobs j ON j.job_id = t.job_id
-            LEFT JOIN backwave.observer_deliveries d ON d.observer_id = :id AND d.position = t.position
+            LEFT JOIN backwave.observer_deliveries d ON NLSSORT(d.observer_id, 'NLS_SORT=BINARY') = NLSSORT(:id, 'NLS_SORT=BINARY') AND d.position = t.position
             WHERE t.position > :cursor AND t.position <= :horizon
               AND t.state IN ({StatesInClause(states)})
-              AND (:wire IS NULL OR j.wire_name = :wire)
-              AND (:queue IS NULL OR j.queue = :queue)
+              {subscription}
               AND (d.resolution IS NULL OR d.resolution = 0)
             """,
             connection, transaction))
@@ -4427,8 +4475,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
             blockCommand.Parameters.Add(Str("id", observerId));
             blockCommand.Parameters.Add(Long("cursor", cursor));
             blockCommand.Parameters.Add(Long("horizon", horizon));
-            blockCommand.Parameters.Add(StrN("wire", wireName));
-            blockCommand.Parameters.Add(StrN("queue", queue));
+            blockCommand.Parameters.AddRange(subscriptionParameters);
             var result = await blockCommand.ExecuteScalarCountedAsync(cancellationToken).ConfigureAwait(false);
             block = result is null or DBNull ? null : Convert.ToInt64(result);
         }
@@ -4468,10 +4515,10 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
                 (observer_id, position, job_id, ordinal, state, attempt, delivery_attempts, dead_lettered_at)
             SELECT :id, t.position, t.job_id, t.ordinal, t.state, t.attempt, d.delivery_attempt, :now
             FROM backwave.job_transitions t
-            JOIN backwave.observer_deliveries d ON d.observer_id = :id AND d.position = t.position
+            JOIN backwave.observer_deliveries d ON NLSSORT(d.observer_id, 'NLS_SORT=BINARY') = NLSSORT(:id, 'NLS_SORT=BINARY') AND d.position = t.position
             WHERE t.position > :cursor AND t.position <= :target AND d.resolution = 2
               AND NOT EXISTS (
-                  SELECT 1 FROM backwave.observer_dead_letters x WHERE x.observer_id = :id AND x.position = t.position)
+                  SELECT 1 FROM backwave.observer_dead_letters x WHERE NLSSORT(x.observer_id, 'NLS_SORT=BINARY') = NLSSORT(:id, 'NLS_SORT=BINARY') AND x.position = t.position)
             """,
             connection, transaction))
         {
@@ -4484,7 +4531,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
 
         // The swept rows are all resolved now - drop their in-flight bookkeeping.
         await using (var sweep = Cmd(
-            "DELETE FROM backwave.observer_deliveries WHERE observer_id = :id AND position <= :target",
+            "DELETE FROM backwave.observer_deliveries WHERE NLSSORT(observer_id, 'NLS_SORT=BINARY') = NLSSORT(:id, 'NLS_SORT=BINARY') AND position <= :target",
             connection, transaction))
         {
             sweep.Parameters.Add(Str("id", observerId));
@@ -4493,7 +4540,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         }
 
         await using (var move = Cmd(
-            "UPDATE backwave.observers SET cursor_pos = :target WHERE observer_id = :id",
+            "UPDATE backwave.observers SET cursor_pos = :target WHERE NLSSORT(observer_id, 'NLS_SORT=BINARY') = NLSSORT(:id, 'NLS_SORT=BINARY')",
             connection, transaction))
         {
             move.Parameters.Add(Str("id", observerId));
@@ -4595,6 +4642,26 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
     /// <summary>Renders a JobState int list as a SQL IN body; an empty subscription matches nothing.</summary>
     private static string StatesInClause(int[] states) => states.Length == 0 ? "NULL" : string.Join(',', states);
 
+    // The catch-all (:x IS NULL OR NLSSORT(col) = NLSSORT(:x)) form keeps the 23ai optimizer from seeking
+    // IX_BW_JOBS_LEASED_QUEUE. Oracle binds '' as NULL, so an empty filter matches every row.
+    private static string SubscriptionFilterOnJobsAliasJ(string? wireName, string? queue, out OracleParameter[] parameters)
+    {
+        var conditions = new List<string>();
+        var bound = new List<OracleParameter>();
+        if (!string.IsNullOrEmpty(wireName))
+        {
+            conditions.Add("AND NLSSORT(j.wire_name, 'NLS_SORT=BINARY') = NLSSORT(:wire, 'NLS_SORT=BINARY')");
+            bound.Add(Str("wire", wireName));
+        }
+        if (!string.IsNullOrEmpty(queue))
+        {
+            conditions.Add("AND NLSSORT(j.queue, 'NLS_SORT=BINARY') = NLSSORT(:queue, 'NLS_SORT=BINARY')");
+            bound.Add(Str("queue", queue));
+        }
+        parameters = [.. bound];
+        return string.Join(' ', conditions);
+    }
+
     private static int[] ParseStates(string states) => states.Length == 0
         ? []
         : states.Split(',').Select(int.Parse).ToArray();
@@ -4606,7 +4673,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
 
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         await using var command = Cmd(
-            "SELECT cursor_pos FROM backwave.observers WHERE observer_id = :id", connection);
+            "SELECT cursor_pos FROM backwave.observers WHERE NLSSORT(observer_id, 'NLS_SORT=BINARY') = NLSSORT(:id, 'NLS_SORT=BINARY')", connection);
         command.Parameters.Add(Str("id", observerId));
         var result = await command.ExecuteScalarCountedAsync(cancellationToken).ConfigureAwait(false);
         return result is null or DBNull ? -1L : Convert.ToInt64(result);
@@ -4622,11 +4689,13 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         // Subscription-aware backlog: matching transitions the durable cursor has not advanced past. The
         // cursor is -1 when the observer has never delivered, so every matching row counts. The cur CTE
-        // needs a FROM dual for the scalar-subquery projection.
+        // needs a FROM dual for the scalar-subquery projection. COLLATE BINARY on the bind outranks the
+        // column's USING_NLS_COMP, so the match stays binary under any NLS_COMP. Unlike NLSSORT on both
+        // sides, it keeps main's plan, in which 23ai OR-expands the catch-all onto IX_BW_JOBS_LEASED_QUEUE.
         await using var command = Cmd(
             $"""
             WITH cur AS (
-                SELECT NVL((SELECT cursor_pos FROM backwave.observers WHERE observer_id = :id), -1) AS pos FROM dual
+                SELECT NVL((SELECT cursor_pos FROM backwave.observers WHERE NLSSORT(observer_id, 'NLS_SORT=BINARY') = NLSSORT(:id, 'NLS_SORT=BINARY')), -1) AS pos FROM dual
             )
             SELECT c.pos, agg.cnt, agg.oldest
             FROM cur c
@@ -4636,8 +4705,8 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
                 JOIN backwave.jobs j ON j.job_id = t.job_id
                 WHERE t.position > (SELECT pos FROM cur)
                   AND t.state IN ({StatesInClause(states)})
-                  AND (:wire IS NULL OR j.wire_name = :wire)
-                  AND (:queue IS NULL OR j.queue = :queue)
+                  AND (:wire IS NULL OR j.wire_name = :wire COLLATE BINARY)
+                  AND (:queue IS NULL OR j.queue = :queue COLLATE BINARY)
             ) agg
             """,
             connection);
@@ -4671,7 +4740,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
         await using var command = Cmd(
             """
             SELECT position, job_id, ordinal, state, attempt, delivery_attempts, dead_lettered_at
-            FROM backwave.observer_dead_letters WHERE observer_id = :id ORDER BY position
+            FROM backwave.observer_dead_letters WHERE NLSSORT(observer_id, 'NLS_SORT=BINARY') = NLSSORT(:id, 'NLS_SORT=BINARY') ORDER BY position
             """,
             connection);
         command.Parameters.Add(Str("id", observerId));
@@ -4704,7 +4773,7 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
             await using var upsert = Cmd(
                 """
                 MERGE INTO backwave.pumps p
-                USING (SELECT :worker_id AS worker_id FROM dual) s ON (p.worker_id = s.worker_id)
+                USING (SELECT :worker_id AS worker_id FROM dual) s ON (NLSSORT(p.worker_id, 'NLS_SORT=BINARY') = NLSSORT(s.worker_id, 'NLS_SORT=BINARY'))
                 WHEN MATCHED THEN UPDATE SET
                     p.worker_group = :worker_group,
                     p.state = :state,
@@ -4938,7 +5007,8 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
                      tag_value VARCHAR2(1024) PATH '$.Value')) d
             WHERE NOT EXISTS (
                 SELECT 1 FROM backwave.job_tags t
-                WHERE t.job_id = HEXTORAW(d.job_hex) AND t.key = d.tag_key AND t.value = d.tag_value)
+                WHERE t.job_id = HEXTORAW(d.job_hex) AND NLSSORT(t.key, 'NLS_SORT=BINARY') = NLSSORT(d.tag_key, 'NLS_SORT=BINARY')
+                  AND NLSSORT(t.value, 'NLS_SORT=BINARY') = NLSSORT(d.tag_value, 'NLS_SORT=BINARY'))
             """,
             connection, transaction);
         insert.Parameters.Add(Clob("payload", JsonSerializer.Serialize(payloadRows)));
@@ -5021,6 +5091,9 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
     // ":p0, :p1, ..." - ODP.NET has no array parameters; AddIdList rejects a list past MaxInListIds.
     private static string ParameterList(string prefix, int count)
         => string.Join(", ", Enumerable.Range(0, count).Select(i => $":{prefix}{i}"));
+
+    private static string BinaryParameterList(string prefix, int count)
+        => string.Join(", ", Enumerable.Range(0, count).Select(i => $"NLSSORT(:{prefix}{i}, 'NLS_SORT=BINARY')"));
 
     private static void AddIdList(OracleCommand command, string prefix, IReadOnlyList<Guid> ids)
     {
