@@ -789,7 +789,7 @@ html, body { height: 100%; }
 .shell__live-held[hidden] { display: none; }
 .shell__content {
   padding: var(--space-6);
-  max-width: 1100px;
+  max-width: 1480px;
   width: 100%;
   margin: 0 auto;
   /* The content frame is a query container: table card-flips and grid collapses key off its
@@ -833,6 +833,7 @@ html, body { height: 100%; }
 .stat-card { padding: var(--space-4); }
 /* minmax(0, 1fr): a card never grows past its column; a wider table scrolls inside it. */
 .dash-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-4); align-items: stretch; }
+.dash-grid .ptable:not(.ptable--plain) th { white-space: normal; }
 @container content (max-width: 640px) {
   .stats-row { grid-template-columns: 1fr; }
 }
@@ -853,11 +854,21 @@ html, body { height: 100%; }
 .ptable-scroll { overflow-x: auto; }
 .ptable { width: 100%; border-collapse: collapse; }
 .ptable td.nowrap, .ptable th.nowrap { white-space: nowrap; }
-/* A worker id ends in a 32-character hex run with no break point; unbroken, it alone pushes a table
-   past its card. The min-width keeps a squeezed table from folding the id into a column of a few characters. */
-.ptable td.wrap-anywhere { overflow-wrap: anywhere; min-width: 32ch; }
-.ptable td.wrap-anywhere--narrow { min-width: 20ch; }
+.ptable td.wrap-anywhere { overflow-wrap: anywhere; min-width: 20ch; }
 .ptable td.wrap-anywhere--no-min { min-width: 0; }
+.ptable td.wrap-id { overflow-wrap: anywhere; }
+.ptable td.wrap-id > a { display: inline-block; min-width: 22ch; }
+.ptable:not(.ptable--plain) th { white-space: nowrap; }
+.bw-time { white-space: nowrap; }
+/* As 0px text after the ellipsis, the hidden digits stay in a copy, and a drag that ends past the ellipsis
+   lands after them (Firefox maps a point past a wider, clipped text box into its text). The registered
+   length resolves 1em on .bw-wid, so the ellipsis keeps the cell's size inside the 0px span. The ellipsis
+   is generated content, so copy skips it and its empty alternative text keeps screen readers from
+   speaking it. */
+@property --bw-wid-font-size { syntax: "<length>"; inherits: true; initial-value: 0px; }
+.bw-wid { overflow-wrap: anywhere; --bw-wid-font-size: 1em; }
+.bw-wid__tail { font-size: 0; white-space: nowrap; }
+.bw-wid__tail::before { content: "\2026"; content: "\2026" / ""; font-size: var(--bw-wid-font-size); }
 .ptable__cron-raw { color: var(--text-secondary); font: var(--type-annotation); margin-top: 2px; }
 .ptable td .ptable__cron-raw { white-space: nowrap; }
 .ptable th {
@@ -875,7 +886,8 @@ html, body { height: 100%; }
 .ptable tbody tr:last-child td { border-bottom: none; }
 /* A property table is not in a scroll area, so a long unbroken value (a wire name, a tag) wraps. */
 .ptable--plain td { overflow-wrap: anywhere; }
-.ptable--plain th { border-bottom: var(--stroke-hair) solid var(--line-faint); white-space: nowrap; }
+/* width: 1% shrinks the label column to its longest label, so each value sits beside its label. */
+.ptable--plain th { border-bottom: var(--stroke-hair) solid var(--line-faint); white-space: nowrap; width: 1%; }
 .ptable--plain tbody tr:last-child th { border-bottom: none; }
 .ptable__empty { text-align: center; color: var(--text-secondary); padding: var(--space-6) !important; }
 .avatar-stack { display: inline-flex; }
@@ -894,6 +906,7 @@ html, body { height: 100%; }
 @container content (max-width: 1040px) {
   .ptable-scroll:has(> .ptable > thead > tr > th:nth-child(10)) { container: card-mode / inline-size; }
 }
+.ptable-scroll[data-bw-cards] { container: card-mode / inline-size; }
 @container card-mode (min-width: 0px) {
   .ptable:not(.ptable--plain) thead { display: none; }
   .ptable:not(.ptable--plain),
@@ -953,7 +966,7 @@ html, body { height: 100%; }
     border-bottom: none;
     text-align: left;
   }
-  .ptable--plain th { padding-bottom: 0; }
+  .ptable--plain th { padding-bottom: 0; width: auto; }
   .ptable--plain td { padding-top: 2px; }
 }
 

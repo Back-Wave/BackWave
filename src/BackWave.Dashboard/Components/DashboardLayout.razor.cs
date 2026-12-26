@@ -93,6 +93,36 @@ public partial class DashboardLayout
         </script>
         """;
 
+    private const string TableFitScript =
+        """
+        <script>
+        (function () {
+            var content = document.querySelector('.shell__content');
+            function cardsChanged(area) {
+                var was = area.hasAttribute('data-bw-cards');
+                area.removeAttribute('data-bw-cards');
+                var cards = area.scrollWidth > area.clientWidth;
+                if (cards) area.setAttribute('data-bw-cards', '');
+                return cards !== was;
+            }
+            function fitUntilStable() {
+                var x = window.scrollX, y = window.scrollY;
+                for (var pass = 0; pass < 3; pass++) {
+                    var changed = false;
+                    content.querySelectorAll('.ptable-scroll').forEach(function (area) { if (cardsChanged(area)) changed = true; });
+                    if (!changed) break;
+                }
+                if (window.scrollX !== x || window.scrollY !== y) window.scrollTo(x, y);
+            }
+            fitUntilStable();
+            window.addEventListener('resize', fitUntilStable);
+            document.addEventListener('bw:live-swap', fitUntilStable);
+            new MutationObserver(fitUntilStable).observe(content,
+                { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['open'] });
+        })();
+        </script>
+        """;
+
     // Wires the topbar toggle: flip data-theme on <html> and persist the choice. The SSE client
     // only swaps #bw-live, so the theme set here survives live updates; full navigations re-apply
     // it via ThemeBootScript before paint.
@@ -448,6 +478,7 @@ public partial class DashboardLayout
                     var state = capture(region);
                     region.innerHTML = pending;
                     pending = null;
+                    document.dispatchEvent(new Event('bw:live-swap'));
                     restore(region, state);
                     if (window.scrollX !== x || window.scrollY !== y) window.scrollTo(x, y);
                 }

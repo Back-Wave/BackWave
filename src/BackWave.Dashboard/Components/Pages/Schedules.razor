@@ -27,8 +27,8 @@
                             <th>Catch-Up</th>
                             <th>No-Overlap</th>
                             <th>Next due</th>
-                            <th>Live instance</th>
-                            <th class="num">Skipped ticks</th>
+                            <th>Live</th>
+                            <th class="num">Skipped</th>
                             @if (Actions.CanTriggerSchedule)
                             {
                                 <th>Actions</th>
@@ -39,7 +39,7 @@
                         @foreach (var schedule in Items)
                         {
                             <tr>
-                                <td data-label="Schedule">
+                                <td class="@(schedule.ScheduleId.Length > 22 ? "wrap-id" : "nowrap")" data-label="Schedule">
                                     <a class="mono" href="@($"{BasePath}/schedules/{Uri.EscapeDataString(schedule.ScheduleId)}")">@schedule.ScheduleId</a>
                                 </td>
                                 <td data-label="Cron">
@@ -58,7 +58,7 @@
                                 <td data-label="Zone">@(schedule.TimeZoneId ?? "UTC")</td>
                                 <td data-label="Catch-Up">@schedule.CatchUp</td>
                                 <td data-label="No-Overlap">@(schedule.NoOverlap ? "yes" : "no")</td>
-                                <td class="mono" data-label="Next due">@(schedule.NextDue is { } next ? DashboardGlossary.Instant(next) : "—")</td>
+                                <td class="mono" data-label="Next due">@TableValue.Time(schedule.NextDue)</td>
                                 <td data-label="Live instance">@(schedule.HasLiveInstance ? "yes" : "no")</td>
                                 <td class="num" data-label="Skipped ticks">@schedule.SkippedTicks.Count</td>
                                 @if (Actions.CanTriggerSchedule)
