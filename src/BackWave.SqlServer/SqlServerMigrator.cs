@@ -326,14 +326,15 @@ public static class SqlServerMigrator
         => await ReadDeployedVersionAsync(connection, transaction, rewriter, cancellationToken).ConfigureAwait(false)
             >= ExpectedSchemaVersion;
 
-    // Inside a migration transaction the read takes schema_version's update lock and holds it to commit, so the
-    // script's closing stamp never waits for schema_version while the script holds a schema lock on a table that
-    // live nodes write. Under read-committed snapshot a plain read takes no lock.
+    // Inside a migration transaction the read takes an update lock on schema_version's row and holds it to commit,
+    // so the script's closing stamp never waits for schema_version while the script holds a schema lock on a table
+    // that live nodes write. Under read-committed snapshot a plain read takes only a schema-stability lock. ROWLOCK
+    // keeps the lock at row level: on this unindexed table a table-level update lock would be taken as X.
     private static async Task<int> ReadDeployedVersionAsync(
         SqlConnection connection, SqlTransaction? transaction, SchemaRewriter rewriter,
         CancellationToken cancellationToken)
     {
-        var hint = transaction is null ? "" : " WITH (UPDLOCK, HOLDLOCK)";
+        var hint = transaction is null ? "" : " WITH (UPDLOCK, ROWLOCK)";
         await using var command = new SqlCommand(
             rewriter.Rewrite(
                 "IF OBJECT_ID('backwave.schema_version', 'U') IS NULL SELECT CAST(NULL AS int); " +
