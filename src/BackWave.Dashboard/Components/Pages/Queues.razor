@@ -23,7 +23,7 @@
                         <tr>
                             <th>Queue</th>
                             <th>State</th>
-                            <th>In-use / cap</th>
+                            <th class="nowrap">In-use / cap</th>
                             <th class="num">Depth</th>
                             @if (Actions.CanPauseQueue)
                             {
@@ -48,7 +48,7 @@
                                         <span class="bw-badge bw-badge--green"><span class="bw-badge__dot"></span>Claiming</span>
                                     }
                                 </td>
-                                <td class="mono" data-label="In-use / cap">@row.InUse / @(row.ConcurrencyLimit?.ToString() ?? "∞")</td>
+                                <td class="mono nowrap" data-label="In-use / cap">@row.InUse / @(row.ConcurrencyLimit?.ToString() ?? "∞")</td>
                                 <td class="num" data-label="Depth">@row.Depth</td>
                                 @if (Actions.CanPauseQueue)
                                 {
