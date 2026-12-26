@@ -13,6 +13,9 @@ namespace BackWave.Oracle;
 // This is instrumentation, not a feature: it is internal, reached only through [InternalsVisibleTo], and
 // it is inert unless a test is observing. Every hook reads one volatile int and returns, so an
 // unobserved process allocates nothing, executes no extra statement, and touches no AsyncLocal.
+//
+// The execution entry points also own one behavior: Cancellable, below, raises a cancel the server read
+// inside recursive SQL as OperationCanceledException.
 internal static class OracleRoundTrips
 {
     // How many scopes are live anywhere in the process. Checked FIRST by every hook, before the

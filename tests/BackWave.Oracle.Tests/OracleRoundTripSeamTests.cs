@@ -25,7 +25,7 @@ public sealed class OracleRoundTripSeamTests
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     private static readonly Regex DriverCall = new(
-        @"\.(ExecuteNonQueryAsync|ExecuteReaderAsync|ExecuteScalarAsync|ReadAsync)\s*\(",
+        @"\.(ExecuteNonQueryAsync|ExecuteReaderAsync|ExecuteScalarAsync|ReadAsync|NextResultAsync|GetFieldValueAsync|IsDBNullAsync)\s*\(",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     private const string CancelTranslation = "Cancellable(";
