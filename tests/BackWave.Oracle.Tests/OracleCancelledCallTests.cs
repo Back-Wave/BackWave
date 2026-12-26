@@ -60,29 +60,39 @@ public sealed class OracleCancelledCallTests
         await using var locker = new OracleConnection(OracleTestDatabase.ConnectionString);
         await locker.OpenAsync();
         await using var lockHeld = locker.BeginTransaction();
-        await using (var lockJobs = new OracleCommand("LOCK TABLE backwave.jobs IN EXCLUSIVE MODE", locker))
-        {
-            await lockJobs.ExecuteNonQueryAsync();
-        }
+        await RunAsync(locker, "LOCK TABLE backwave.jobs IN EXCLUSIVE MODE");
         using var spans = new StoreSpanRecorder();
         using var cancel = new CancellationTokenSource();
 
         var call = Call(store, "purge terminal", cancel.Token);
-        await WaitUntilBlockedAsync(locker);
-        cancel.Cancel();
-        await Task.Delay(TimeSpan.FromSeconds(1));
-        await using (var system = new OracleConnection(OracleTestDatabase.SystemConnectionString))
+        await CancelInsideRecursiveSqlAsync(locker, lockHeld, cancel);
+
+        AssertCancelReadInsideRecursiveSql(await Assert.ThrowsAnyAsync<OperationCanceledException>(() => call).WaitAsync(Timeout));
+        Assert.DoesNotContain(spans.Stopped, span => span.Status == ActivityStatusCode.Error);
+    }
+
+    [Fact]
+    // The flush makes the server read this cancel inside recursive SQL in almost every run, not every run, so the
+    // assert asks only for the cancel.
+    public async Task A_first_use_migration_cancelled_while_it_waits_on_the_server_throws_OperationCanceledException()
+    {
+        await OracleTestDatabase.CreateFreshStoreAsync();
+        var store = new OracleJobStore(new OracleStoreOptions
         {
-            await system.OpenAsync();
-            await using var flush = new OracleCommand("ALTER SYSTEM FLUSH SHARED_POOL", system);
-            await flush.ExecuteNonQueryAsync();
-        }
-        await lockHeld.RollbackAsync();
+            ConnectionString = OracleTestDatabase.ConnectionString,
+            AutoMigrate = true,
+        });
+        await using var locker = new OracleConnection(OracleTestDatabase.ConnectionString);
+        await locker.OpenAsync();
+        await using var lockHeld = locker.BeginTransaction();
+        await RunAsync(locker, "LOCK TABLE backwave.schema_version IN EXCLUSIVE MODE");
+        using var cancel = new CancellationTokenSource();
+
+        var call = Call(store, "purge terminal", cancel.Token);
+        await CancelInsideRecursiveSqlAsync(locker, lockHeld, cancel);
 
         var exception = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => call).WaitAsync(Timeout);
-        Assert.Contains("ORA-00604:", Assert.IsType<OracleException>(exception.InnerException).Message);
-        Assert.Contains("ORA-01013:", exception.InnerException.Message);
-        Assert.DoesNotContain(spans.Stopped, span => span.Status == ActivityStatusCode.Error);
+        Assert.Contains("ORA-01013:", Assert.IsType<OracleException>(exception.InnerException).Message);
     }
 
     private static Task Call(OracleJobStore store, string operation, CancellationToken cancellationToken) => operation switch
@@ -95,6 +105,33 @@ public sealed class OracleCancelledCallTests
         "claim" => store.ClaimAsync(new ClaimRequest("w", ["default"], 1, Lease, Now), cancellationToken).AsTask(),
         _ => throw new ArgumentOutOfRangeException(nameof(operation), operation, null),
     };
+
+    private static async Task CancelInsideRecursiveSqlAsync(
+        OracleConnection locker, OracleTransaction lockHeld, CancellationTokenSource cancel)
+    {
+        await WaitUntilBlockedAsync(locker);
+        cancel.Cancel();
+        await Task.Delay(TimeSpan.FromSeconds(1));
+        await using (var system = new OracleConnection(OracleTestDatabase.SystemConnectionString))
+        {
+            await system.OpenAsync();
+            await RunAsync(system, "ALTER SYSTEM FLUSH SHARED_POOL");
+        }
+        await lockHeld.RollbackAsync();
+    }
+
+    private static void AssertCancelReadInsideRecursiveSql(OperationCanceledException exception)
+    {
+        var inner = Assert.IsType<OracleException>(exception.InnerException);
+        Assert.Contains("ORA-00604:", inner.Message);
+        Assert.Contains("ORA-01013:", inner.Message);
+    }
+
+    private static async Task RunAsync(OracleConnection connection, string sql)
+    {
+        await using var command = new OracleCommand(sql, connection);
+        await command.ExecuteNonQueryAsync();
+    }
 
     private static async Task WaitUntilBlockedAsync(OracleConnection locker)
     {
