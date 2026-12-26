@@ -16,6 +16,17 @@ namespace BackWave.Postgres;
 /// so crash-mid-write exposes nothing partial. Time is always an input — the database
 /// clock is never consulted for semantics.
 /// </summary>
+/// <remarks>
+/// A statement that the store runs outside a transaction runs at READ COMMITTED whatever
+/// <c>default_transaction_isolation</c> the role, the database, or the connection string's <c>Options</c> sets. A
+/// transaction that the store begins runs at READ COMMITTED. In your <see cref="NpgsqlTransaction"/>, the store runs
+/// at your isolation level and does not change it. While an ambient System.Transactions transaction is active, the
+/// store does not change the isolation level of any statement. Such a statement runs at the ambient transaction's
+/// level when its connection enlists, as it does by default, and a TransactionScope created with no level is
+/// SERIALIZABLE. With <c>Enlist=false</c> in the connection string, it runs at <c>default_transaction_isolation</c>.
+/// Under such a scope at REPEATABLE READ or SERIALIZABLE, a claim that meets a job another worker claimed at the same
+/// time can fail with <see cref="PostgresException"/> 40001.
+/// </remarks>
 // The claim's row-level SKIP LOCKED needs no lock table. The one exception is a per-Queue advisory
 // lock (pg_advisory_xact_lock) taken by the claim's config-read path and the operator config setters:
 // a row lock on a not-yet-existent queue_limits row locks nothing, so it cannot serialize a claim
