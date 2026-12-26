@@ -135,7 +135,7 @@ public static class OracleMigrator
         {
             wait.CommandText = "ALTER SESSION SET ddl_lock_timeout = 30";
             // uncounted round trip: part of the one-time migration, like the scripts below.
-            await wait.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            await OracleRoundTrips.Cancellable(wait.ExecuteNonQueryAsync(cancellationToken), cancellationToken).ConfigureAwait(false);
         }
 
         var assembly = typeof(OracleMigrator).Assembly;
@@ -154,7 +154,7 @@ public static class OracleMigrator
             // uncounted round trip: migration runs once at startup, on its own connection, before any
             // store operation exists to charge it to. Its cost is a fixed price for provisioning the
             // schema rather than a per-operation cost, which is the only thing the budgets watch.
-            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            await OracleRoundTrips.Cancellable(command.ExecuteNonQueryAsync(cancellationToken), cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -212,7 +212,7 @@ public static class OracleMigrator
         {
             // uncounted round trip: the schema-version check is the one-time startup probe the budgets
             // already exclude by name, on a connection of its own that no operation is measured through.
-            version = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+            version = await OracleRoundTrips.Cancellable(command.ExecuteScalarAsync(cancellationToken), cancellationToken).ConfigureAwait(false);
         }
         catch (OracleException exception) when (exception.Number == 942) // table or view does not exist
         {

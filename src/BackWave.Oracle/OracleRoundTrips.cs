@@ -13,6 +13,9 @@ namespace BackWave.Oracle;
 // This is instrumentation, not a feature: it is internal, reached only through [InternalsVisibleTo], and
 // it is inert unless a test is observing. Every hook reads one volatile int and returns, so an
 // unobserved process allocates nothing, executes no extra statement, and touches no AsyncLocal.
+//
+// The execution entry points also own one behavior: Cancellable, below, raises a cancel the server read
+// inside recursive SQL as OperationCanceledException.
 internal static class OracleRoundTrips
 {
     // How many scopes are live anywhere in the process. Checked FIRST by every hook, before the
@@ -109,21 +112,41 @@ internal static class OracleRoundTrips
         this OracleCommand command, CancellationToken cancellationToken)
     {
         CountStatement();
-        return command.ExecuteNonQueryAsync(cancellationToken);
+        return Cancellable(command.ExecuteNonQueryAsync(cancellationToken), cancellationToken);
     }
 
     internal static Task<OracleDataReader> ExecuteReaderCountedAsync(
         this OracleCommand command, CancellationToken cancellationToken)
     {
         CountStatement();
-        return command.ExecuteReaderAsync(cancellationToken);
+        return Cancellable(command.ExecuteReaderAsync(cancellationToken), cancellationToken);
     }
 
     internal static Task<object?> ExecuteScalarCountedAsync(
         this OracleCommand command, CancellationToken cancellationToken)
     {
         CountStatement();
-        return command.ExecuteScalarAsync(cancellationToken);
+        return Cancellable(command.ExecuteScalarAsync(cancellationToken), cancellationToken);
+    }
+
+    internal static Task<bool> ReadCancellableAsync(this OracleDataReader reader, CancellationToken cancellationToken)
+        => Cancellable(reader.ReadAsync(cancellationToken), cancellationToken);
+
+    // ODP.NET raises OperationCanceledException only when ORA-01013 heads the error stack. When the server
+    // reads the cancel inside recursive SQL, such as the dictionary reads behind a statement of a PL/SQL block,
+    // ORA-00604 heads the stack with the ORA-01013 below it, and ODP.NET puts the whole stack in one error
+    // whose Number is 604.
+    internal static async Task<T> Cancellable<T>(Task<T> call, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await call.ConfigureAwait(false);
+        }
+        catch (OracleException exception) when (
+            cancellationToken.IsCancellationRequested && exception.Message.Contains("ORA-01013:", StringComparison.Ordinal))
+        {
+            throw new OperationCanceledException(exception.Message, exception, cancellationToken);
+        }
     }
 }
 

@@ -24,6 +24,12 @@ public sealed class OracleRoundTripSeamTests
         @"\.(ExecuteNonQueryAsync|ExecuteReaderAsync|ExecuteScalarAsync)\s*\(",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
+    private static readonly Regex DriverCall = new(
+        @"\.(ExecuteNonQueryAsync|ExecuteReaderAsync|ExecuteScalarAsync|ReadAsync|NextResultAsync|GetFieldValueAsync|IsDBNullAsync)\s*\(",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    private const string CancelTranslation = "Cancellable(";
+
     // The only way past this gate, and deliberately a per-call-site one: a statement that belongs to no
     // store operation cannot land in any operation's budget, but that has to be argued for one call at a
     // time. A file-wide or project-wide opt-out would grow to cover the next call added beside it.
@@ -68,6 +74,39 @@ public sealed class OracleRoundTripSeamTests
              instead. If the statement genuinely belongs to no store operation - it runs on its own
              session, outside every operation the budgets measure - put a comment directly above the
              call that starts with "{ExemptionMarker}" and says why.
+             """);
+    }
+
+    [Fact]
+    public void EveryAdapterDriverCallTranslatesACancel()
+    {
+        var offenders = new List<string>();
+
+        foreach (var file in AdapterSources())
+        {
+            var lines = File.ReadAllLines(file);
+            for (var line = 0; line < lines.Length; line++)
+            {
+                if (IsComment(lines[line]) || !DriverCall.IsMatch(lines[line])
+                    || lines[line].Contains(CancelTranslation, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                offenders.Add($"  {Path.GetFileName(file)}({line + 1}): {lines[line].Trim()}");
+            }
+        }
+
+        Assert.True(
+            offenders.Count == 0,
+            $"""
+             {offenders.Count} Oracle driver call(s) skip the cancel translation, so a cancel the server reads
+             inside recursive SQL escapes them as OracleException ORA-00604, not OperationCanceledException:
+
+             {string.Join(Environment.NewLine, offenders)}
+
+             Use a counted wrapper or ReadCancellableAsync from OracleRoundTrips. For an uncounted statement,
+             write OracleRoundTrips.Cancellable(command.ExecuteNonQueryAsync(token), token) on one line.
              """);
     }
 

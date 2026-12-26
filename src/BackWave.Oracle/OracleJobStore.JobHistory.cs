@@ -32,7 +32,7 @@ public sealed partial class OracleJobStore : IJobHistoryBatchStore
             AddIdList(command, "j", slice);
 
             await using var reader = await ExecuteLobReaderAsync(command, Bounds.MaxFailureDetailBytes, LobFetchWindowRows, cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 var jobId = ReadGuid(reader, 0);
                 if (!histories.TryGetValue(jobId, out var history))

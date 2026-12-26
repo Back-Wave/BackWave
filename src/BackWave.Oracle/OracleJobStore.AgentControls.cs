@@ -237,7 +237,7 @@ public sealed partial class OracleJobStore : IAgentControlStore
         var active = new List<ControlRow>();
         await using var reader = await ExecuteLobReaderAsync(command, options.Bounds.MaxGovernanceDetailBytes, LobFetchWindowRows, cancellationToken)
             .ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
         {
             epoch = reader.GetInt64(0);
             if (!reader.IsDBNull(1))
@@ -337,7 +337,7 @@ public sealed partial class OracleJobStore : IAgentControlStore
         command.Parameters.Add(Raw("controlId", controlId));
         await using var reader = await ExecuteLobReaderAsync(command, options.Bounds.MaxGovernanceDetailBytes, SingleRow, cancellationToken)
             .ConfigureAwait(false);
-        return await reader.ReadAsync(cancellationToken).ConfigureAwait(false) ? ReadControl(reader, first: 0) : null;
+        return await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false) ? ReadControl(reader, first: 0) : null;
     }
 
     private static ControlRow ReadControl(OracleDataReader reader, int first) => new()

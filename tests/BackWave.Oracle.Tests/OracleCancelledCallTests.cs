@@ -9,8 +9,8 @@ namespace BackWave.Oracle.Tests;
 /// <summary>
 /// A host stop cancels the store calls in flight. Every caller reads OperationCanceledException as the stop
 /// and anything else as a store fault, so a call cancelled mid-execute must surface as the former and must
-/// not mark its span as an error. ODP.NET raises it itself, with ORA-01013 as the inner exception, but only
-/// once the server stops waiting: a cancel does not cut a lock wait short.
+/// not mark its span as an error. The inner exception is the driver's, with ORA-01013 in its error stack. The
+/// server reads the cancel only once it stops waiting: a cancel does not cut a lock wait short.
 /// </summary>
 [Collection("oracle")]
 public sealed class OracleCancelledCallTests
@@ -45,8 +45,54 @@ public sealed class OracleCancelledCallTests
         await lockHeld.RollbackAsync();
 
         var exception = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => call).WaitAsync(Timeout);
-        Assert.Equal(1013, Assert.IsType<OracleException>(exception.InnerException).Number);
+        Assert.Contains("ORA-01013:", Assert.IsType<OracleException>(exception.InnerException).Message);
         Assert.DoesNotContain(spans.Stopped, span => span.Status == ActivityStatusCode.Error);
+    }
+
+    // The server reads a cancel at its next check once the lock wait ends. With the shared pool flushed, that
+    // check falls in the recursive SQL that reloads the dictionary for the purge's DELETE, so the error stack
+    // is ORA-00604 with the ORA-01013 below it.
+    [Fact]
+    public async Task A_purge_whose_cancel_the_server_reads_inside_recursive_SQL_throws_OperationCanceledException()
+    {
+        var store = await OracleTestDatabase.CreateFreshStoreAsync();
+        await store.EnqueueAsync(new NewJob(Guid.NewGuid(), "t", "{}"u8.ToArray(), "default", Now), Now);
+        await using var locker = new OracleConnection(OracleTestDatabase.ConnectionString);
+        await locker.OpenAsync();
+        await using var lockHeld = locker.BeginTransaction();
+        await RunAsync(locker, "LOCK TABLE backwave.jobs IN EXCLUSIVE MODE");
+        using var spans = new StoreSpanRecorder();
+        using var cancel = new CancellationTokenSource();
+
+        var call = Call(store, "purge terminal", cancel.Token);
+        await CancelInsideRecursiveSqlAsync(locker, lockHeld, cancel);
+
+        AssertCancelReadInsideRecursiveSql(await Assert.ThrowsAnyAsync<OperationCanceledException>(() => call).WaitAsync(Timeout));
+        Assert.DoesNotContain(spans.Stopped, span => span.Status == ActivityStatusCode.Error);
+    }
+
+    [Fact]
+    // The flush makes the server read this cancel inside recursive SQL in almost every run, not every run, so the
+    // assert asks only for the cancel.
+    public async Task A_first_use_migration_cancelled_while_it_waits_on_the_server_throws_OperationCanceledException()
+    {
+        await OracleTestDatabase.CreateFreshStoreAsync();
+        var store = new OracleJobStore(new OracleStoreOptions
+        {
+            ConnectionString = OracleTestDatabase.ConnectionString,
+            AutoMigrate = true,
+        });
+        await using var locker = new OracleConnection(OracleTestDatabase.ConnectionString);
+        await locker.OpenAsync();
+        await using var lockHeld = locker.BeginTransaction();
+        await RunAsync(locker, "LOCK TABLE backwave.schema_version IN EXCLUSIVE MODE");
+        using var cancel = new CancellationTokenSource();
+
+        var call = Call(store, "purge terminal", cancel.Token);
+        await CancelInsideRecursiveSqlAsync(locker, lockHeld, cancel);
+
+        var exception = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => call).WaitAsync(Timeout);
+        Assert.Contains("ORA-01013:", Assert.IsType<OracleException>(exception.InnerException).Message);
     }
 
     private static Task Call(OracleJobStore store, string operation, CancellationToken cancellationToken) => operation switch
@@ -59,6 +105,33 @@ public sealed class OracleCancelledCallTests
         "claim" => store.ClaimAsync(new ClaimRequest("w", ["default"], 1, Lease, Now), cancellationToken).AsTask(),
         _ => throw new ArgumentOutOfRangeException(nameof(operation), operation, null),
     };
+
+    private static async Task CancelInsideRecursiveSqlAsync(
+        OracleConnection locker, OracleTransaction lockHeld, CancellationTokenSource cancel)
+    {
+        await WaitUntilBlockedAsync(locker);
+        cancel.Cancel();
+        await Task.Delay(TimeSpan.FromSeconds(1));
+        await using (var system = new OracleConnection(OracleTestDatabase.SystemConnectionString))
+        {
+            await system.OpenAsync();
+            await RunAsync(system, "ALTER SYSTEM FLUSH SHARED_POOL");
+        }
+        await lockHeld.RollbackAsync();
+    }
+
+    private static void AssertCancelReadInsideRecursiveSql(OperationCanceledException exception)
+    {
+        var inner = Assert.IsType<OracleException>(exception.InnerException);
+        Assert.Contains("ORA-00604:", inner.Message);
+        Assert.Contains("ORA-01013:", inner.Message);
+    }
+
+    private static async Task RunAsync(OracleConnection connection, string sql)
+    {
+        await using var command = new OracleCommand(sql, connection);
+        await command.ExecuteNonQueryAsync();
+    }
 
     private static async Task WaitUntilBlockedAsync(OracleConnection locker)
     {

@@ -40,7 +40,7 @@ public sealed partial class OracleJobStore
             take.Parameters.Add(Long("cutoff", cutoff.UtcTicks));
             take.Parameters.Add(Int("batch", Math.Min(maxRecords, options.Bounds.MaxPurgeBatch)));
             await using var reader = await take.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 window.Add(reader.GetInt64(0));
                 if (!reader.IsDBNull(1))
@@ -241,7 +241,7 @@ public sealed partial class OracleJobStore
                 read.Parameters.Add(Long($"s{i}", slice[i]));
             }
             await using var reader = await read.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 fences.Add((reader.GetInt64(0), ReadGuid(reader, 1)));
             }
@@ -261,7 +261,7 @@ public sealed partial class OracleJobStore
                 connection, transaction);
             AddIdList(lockRows, "w", slice);
             await using var reader = await lockRows.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 locked.Add(ReadGuid(reader, 0));
             }
@@ -387,7 +387,7 @@ public sealed partial class OracleJobStore
         {
             read.Parameters.Add(Str("exporterId", exporterId));
             await using var reader = await read.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-            if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            if (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
             {
                 exporter = ReadExporter(reader);
             }
@@ -413,7 +413,7 @@ public sealed partial class OracleJobStore
         await using var command = Cmd($"SELECT {ExporterColumns} FROM backwave.agent_audit_exporters", connection);
         var exporters = new List<GovernanceExporterRow>();
         await using var reader = await command.ExecuteReaderCountedAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        while (await reader.ReadCancellableAsync(cancellationToken).ConfigureAwait(false))
         {
             exporters.Add(ReadExporter(reader));
         }
