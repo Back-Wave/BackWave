@@ -73,21 +73,21 @@ internal static class SqlServerRoundTrips
         this SqlCommand command, CancellationToken cancellationToken)
     {
         CountStatement();
-        return CancellableAsync(command.ExecuteNonQueryAsync(cancellationToken), cancellationToken);
+        return CancellableAsync(SqlServerIsolation.AtReadCommitted(command).ExecuteNonQueryAsync(cancellationToken), cancellationToken);
     }
 
     internal static Task<SqlDataReader> ExecuteReaderCountedAsync(
         this SqlCommand command, CancellationToken cancellationToken)
     {
         CountStatement();
-        return CancellableAsync(command.ExecuteReaderAsync(cancellationToken), cancellationToken);
+        return CancellableAsync(SqlServerIsolation.AtReadCommitted(command).ExecuteReaderAsync(cancellationToken), cancellationToken);
     }
 
     internal static Task<object?> ExecuteScalarCountedAsync(
         this SqlCommand command, CancellationToken cancellationToken)
     {
         CountStatement();
-        return CancellableAsync(command.ExecuteScalarAsync(cancellationToken), cancellationToken);
+        return CancellableAsync(SqlServerIsolation.AtReadCommitted(command).ExecuteScalarAsync(cancellationToken), cancellationToken);
     }
 
     // The adapter's row reads. A multi-statement batch runs its later statements while the reader waits for
