@@ -33,7 +33,7 @@
                         var record = row.Row.Record;
                         <tr>
                             <td class="mono" data-label="seq">@row.Row.Sequence</td>
-                            <td class="mono nowrap" data-label="recorded"><TimeValue At="row.Row.RecordedAt" /></td>
+                            <td class="mono nowrap" data-label="recorded">@TableValue.Time(row.Row.RecordedAt)</td>
                             <td data-label="kind"><span class="bw-badge bw-badge--@row.Tone">@record.Kind</span></td>
                             <td data-label="actor">@Name(record.Actor)<div class="annotation">@AgentAuditText.ActorKind(record.ActorKind)</div></td>
                             <td data-label="approver">@Name(record.Approver)</td>

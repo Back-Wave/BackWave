@@ -156,7 +156,7 @@
                 @foreach (var entry in History.Reverse())
                 {
                     <tr>
-                        <td class="mono nowrap" data-label="When"><TimeValue At="entry.Timestamp" /></td>
+                        <td class="mono nowrap" data-label="When">@TableValue.Time(entry.Timestamp)</td>
                         <td data-label="State">
                             <span class="bw-badge bw-badge--@DashboardGlossary.Tone(entry.State)">
                                 <span class="bw-badge__dot"></span>@DashboardGlossary.StateName(entry.State)

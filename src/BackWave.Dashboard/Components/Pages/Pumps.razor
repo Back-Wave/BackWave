@@ -38,7 +38,7 @@
                             <tr>
                                 <td class="mono wrap-anywhere" data-label="Pump">
                                     <div>@pump.WorkerGroup</div>
-                                    <div style="color:var(--text-secondary);"><WorkerIdValue Id="@pump.WorkerId" /></div>
+                                    <div style="color:var(--text-secondary);">@TableValue.WorkerId(pump.WorkerId)</div>
                                 </td>
                                 <td data-label="State">
                                     <span class="bw-badge bw-badge--@tone"><span class="bw-badge__dot"></span>@label</span>
@@ -49,7 +49,7 @@
                                 </td>
                                 <td class="mono wrap-anywhere" data-label="Fault">@BreakAfterDots(Fault(pump))</td>
                                 <td class="mono nowrap" data-label="Last report">
-                                    <div><TimeValue At="pump.ReportedAt" /></div>
+                                    <div>@TableValue.Time(pump.ReportedAt)</div>
                                     <div style="color:var(--text-secondary);">@Age(pump.ReportedAt)</div>
                                 </td>
                             </tr>
@@ -99,7 +99,7 @@
                             <td class="mono nowrap" data-label="Lap reached">
                                 @if (walk?.Position is { } at)
                                 {
-                                    <div><TimeValue At="at" /></div>
+                                    <div>@TableValue.Time(at)</div>
                                 }
                                 else
                                 {
@@ -107,7 +107,7 @@
                                 }
                                 @if (retention is { } cut)
                                 {
-                                    <div style="color:var(--text-secondary);">cutoff <TimeValue At="Now - cut" /></div>
+                                    <div style="color:var(--text-secondary);">cutoff @TableValue.Time(Now - cut)</div>
                                 }
                             </td>
                             <td class="mono nowrap" data-label="Retention here">@(retention is { } kept ? Span(kept) : "none")</td>

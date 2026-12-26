@@ -58,7 +58,7 @@
                                 <td data-label="Zone">@(schedule.TimeZoneId ?? "UTC")</td>
                                 <td data-label="Catch-Up">@schedule.CatchUp</td>
                                 <td data-label="No-Overlap">@(schedule.NoOverlap ? "yes" : "no")</td>
-                                <td class="mono" data-label="Next due"><TimeValue At="schedule.NextDue" /></td>
+                                <td class="mono" data-label="Next due">@TableValue.Time(schedule.NextDue)</td>
                                 <td data-label="Live instance">@(schedule.HasLiveInstance ? "yes" : "no")</td>
                                 <td class="num" data-label="Skipped ticks">@schedule.SkippedTicks.Count</td>
                                 @if (Actions.CanTriggerSchedule)
