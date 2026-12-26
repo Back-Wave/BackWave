@@ -109,21 +109,38 @@ internal static class OracleRoundTrips
         this OracleCommand command, CancellationToken cancellationToken)
     {
         CountStatement();
-        return command.ExecuteNonQueryAsync(cancellationToken);
+        return Cancellable(command.ExecuteNonQueryAsync(cancellationToken), cancellationToken);
     }
 
     internal static Task<OracleDataReader> ExecuteReaderCountedAsync(
         this OracleCommand command, CancellationToken cancellationToken)
     {
         CountStatement();
-        return command.ExecuteReaderAsync(cancellationToken);
+        return Cancellable(command.ExecuteReaderAsync(cancellationToken), cancellationToken);
     }
 
     internal static Task<object?> ExecuteScalarCountedAsync(
         this OracleCommand command, CancellationToken cancellationToken)
     {
         CountStatement();
-        return command.ExecuteScalarAsync(cancellationToken);
+        return Cancellable(command.ExecuteScalarAsync(cancellationToken), cancellationToken);
+    }
+
+    // ODP.NET raises OperationCanceledException only when ORA-01013 heads the error stack. When the server
+    // reads the cancel inside recursive SQL, such as the dictionary reads behind a statement of a PL/SQL block,
+    // ORA-00604 heads the stack with the ORA-01013 below it, and ODP.NET puts the whole stack in one error
+    // whose Number is 604.
+    private static async Task<T> Cancellable<T>(Task<T> call, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await call.ConfigureAwait(false);
+        }
+        catch (OracleException exception) when (
+            cancellationToken.IsCancellationRequested && exception.Message.Contains("ORA-01013:", StringComparison.Ordinal))
+        {
+            throw new OperationCanceledException(exception.Message, exception, cancellationToken);
+        }
     }
 }
 
