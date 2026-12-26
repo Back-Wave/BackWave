@@ -134,6 +134,34 @@ public sealed class PostgresDefaultIsolationTests
         Assert.NotNull(await store.GetJobAsync(job.JobId));
     }
 
+    [Fact]
+    public async Task A_governance_hold_placed_and_released_in_a_repeatable_read_transaction_keeps_its_level()
+    {
+        await using var store = await PostgresTestDatabase.CreateFreshStoreAsync();
+        var hold = new GovernanceHold
+        {
+            HoldId = Guid.NewGuid(),
+            Scope = new GovernanceHoldScope.Runs(new RunAttribute("tenant", $"acme-{Guid.NewGuid():N}")),
+            Actor = "alice",
+            Reason = "investigation",
+        };
+        await using var caller = new NpgsqlConnection(PostgresTestDatabase.ConnectionString);
+        await caller.OpenAsync();
+        await using var transaction = PostgresTestDatabase.BeginRepeatableReadPastItsFirstSnapshot(caller);
+
+        Assert.Equal(GovernanceHoldPlaceResult.Placed, await store.PlaceGovernanceHoldAsync(hold, T0, transaction));
+        Assert.Equal(
+            GovernanceHoldReleaseResult.Released,
+            await store.ReleaseGovernanceHoldAsync(hold.HoldId, "bob", T0.AddDays(1), transaction));
+
+        await using (var level = new NpgsqlCommand("SHOW transaction_isolation", caller, transaction))
+        {
+            Assert.Equal("repeatable read", await level.ExecuteScalarAsync());
+        }
+        await transaction.CommitAsync();
+        Assert.Equal("bob", (await store.GetGovernanceHoldAsync(hold.HoldId))!.ReleasedBy);
+    }
+
     private static string OptionsConnectionString(string level) => new NpgsqlConnectionStringBuilder(PostgresTestDatabase.ConnectionString)
     {
         Options = $"-c default_transaction_isolation={level.Replace(" ", "\\ ", StringComparison.Ordinal)}",
