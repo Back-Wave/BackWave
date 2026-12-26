@@ -1,4 +1,4 @@
--- The budget that holds a run, as the run summary refresher read it. SQLite has no ADD COLUMN IF NOT EXISTS, so the
+-- SQLite has no ADD COLUMN IF NOT EXISTS, so the
 -- migrator drops each ADD whose column is already there.
 ALTER TABLE backwave_agent_runs ADD COLUMN budget_hold_effect TEXT NULL;
 ALTER TABLE backwave_agent_runs ADD COLUMN budget_hold_scope_key TEXT NULL;

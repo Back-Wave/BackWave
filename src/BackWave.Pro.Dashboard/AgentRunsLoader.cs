@@ -110,8 +110,6 @@ internal static class AgentRunsLoader
         return AgentRunsCounts.WithExact(counts, attention, failed, waits);
     }
 
-    // One read of every budget the page draws, however many rows a budget holds: each held row's holding budget, by the
-    // key its summary names, and each other row's own budgets.
     private static async Task<Dictionary<Guid, RunSpend>> SpendsAsync(
         IServiceProvider services, AgentCatalog catalog, AgentOperator @operator, AgentViewReach reach, IReadOnlyList<AgentRunSummary> runs,
         CancellationToken ct)

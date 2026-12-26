@@ -104,8 +104,7 @@ public static class PostgresMigrator
         //
         // Each script runs in a transaction of its own, under the lock. A script that waits for a table
         // then holds no lock from an earlier script, which is what keeps two scripts that each change a
-        // table live nodes write from deadlocking with those nodes. Script N stamps version N, so every
-        // commit leaves a version that names exactly the scripts applied.
+        // table live nodes write from deadlocking with those nodes.
         //
         // NOTE (ADR 0046): a transaction-scoped lock structurally forbids non-transactional DDL. The
         // day a migration wants CREATE INDEX CONCURRENTLY or an online rebuild, that becomes a
@@ -125,8 +124,6 @@ public static class PostgresMigrator
                 await lockCommand.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
             }
 
-            // Double-checked locking: re-read inside the lock so a waiter that queued behind the actual
-            // migrator finds the scripts it applied and no-ops instead of re-running them.
             var deployed = await ReadDeployedVersionAsync(connection, transaction, rewriter, cancellationToken).ConfigureAwait(false);
             if (deployed >= ExpectedSchemaVersion)
             {
@@ -141,12 +138,9 @@ public static class PostgresMigrator
         }
     }
 
-    // Runs the embedded schema scripts after the deployed version, in version order, in autocommit: the
-    // opt-out path, which the caller serializes. Script N stamps version N, which the schema gate tests
-    // pin, so the first `deployed` scripts are applied already. Running one again changes no object but
-    // still takes its locks: CREATE INDEX IF NOT EXISTS takes a ShareLock and ALTER TABLE ... IF NOT EXISTS
-    // an AccessExclusiveLock. On a table that live nodes read and then write, that pair deadlocks with
-    // them during a rolling deploy.
+    // Running an applied script again changes no object but still takes its locks: CREATE INDEX IF NOT
+    // EXISTS takes a ShareLock and ALTER TABLE ... IF NOT EXISTS an AccessExclusiveLock. On a table that
+    // live nodes read and then write, that pair deadlocks with them during a rolling deploy.
     private static async Task ApplyScriptsAsync(
         NpgsqlConnection connection, NpgsqlTransaction? transaction, SchemaRewriter rewriter, int deployed,
         CancellationToken cancellationToken)
@@ -157,7 +151,6 @@ public static class PostgresMigrator
         }
     }
 
-    // The embedded schema scripts in version order: index N holds the script that stamps version N + 1.
     private static string[] Scripts() => [.. typeof(PostgresMigrator).Assembly.GetManifestResourceNames()
         .Where(name => name.EndsWith(".sql", StringComparison.Ordinal))
         .OrderBy(name => name, StringComparer.Ordinal)];

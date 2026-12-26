@@ -412,8 +412,6 @@ public sealed class RunSummaryConformanceGateTests
         await Assert.ThrowsAnyAsync<XunitException>(() => Clauses["write"](suite));
     }
 
-    // A start that drops its segment or agent throws, the start values clause starts no run with an end time, and a
-    // start's summary has no budget hold.
     public static TheoryData<string> EveryValueAStartDrops
         => [.. typeof(RunSummaryValues).GetProperties().Select(value => value.Name)
             .Except([
@@ -980,8 +978,6 @@ public sealed class RunSummaryConformanceGateTests
             _ => throw new ArgumentOutOfRangeException(nameof(value), value, "Add a case that takes this hold value from the source."),
         };
 
-        // A store that drops a column reads it back as NULL: no hold for the effect, which says whether the row has one,
-        // and a stand-in text, no bound, or the earliest instant for the others.
         private static RunSummaryBudgetHold? Dropped(RunSummaryBudgetHold hold, string value)
             => value == nameof(RunSummaryBudgetHold.Effect)
                 ? null

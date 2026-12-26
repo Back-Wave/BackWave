@@ -154,8 +154,7 @@ public static class SqlServerMigrator
         //
         // Each script the database lacks runs in a transaction of its own, under the lock. A script that
         // waits for a table then holds no lock from an earlier script, which is what keeps two scripts that
-        // each change a table live nodes write from deadlocking with those nodes. Script N stamps version
-        // N, so every commit leaves a version that names exactly the scripts applied.
+        // each change a table live nodes write from deadlocking with those nodes.
         //
         // NOTE: a transaction-scoped lock structurally forbids non-transactional DDL. The day a
         // migration wants an online index rebuild, that becomes a per-script property (that script opts
@@ -176,8 +175,6 @@ public static class SqlServerMigrator
                 await lockCommand.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
             }
 
-            // Double-checked locking: re-read inside the lock so a waiter that queued behind the actual
-            // migrator finds the scripts it applied and no-ops instead of re-running them.
             var deployed = await ReadDeployedVersionAsync(connection, transaction, rewriter, cancellationToken).ConfigureAwait(false);
             if (deployed >= ExpectedSchemaVersion)
             {
@@ -202,8 +199,7 @@ public static class SqlServerMigrator
     private static bool IsTransient(SqlException exception) => exception.Number is
         18456 or -2 or 53 or 121 or 233 or 10053 or 10054 or 40197 or 40501 or 40613 or 4060;
 
-    // Runs every embedded schema script in version order, in autocommit: the opt-out path, which the
-    // caller serializes. Each script is a single batch (the SqlServer schema has no GO separators), so
+    // Each script is a single batch (the SqlServer schema has no GO separators), so
     // one ExecuteNonQuery per script is correct.
     private static async Task ApplyScriptsAsync(
         SqlConnection connection, SqlTransaction? transaction, SchemaRewriter rewriter,
@@ -215,7 +211,6 @@ public static class SqlServerMigrator
         }
     }
 
-    // The embedded schema scripts in version order: index N holds the script that stamps version N + 1.
     private static string[] Scripts() => [.. typeof(SqlServerMigrator).Assembly.GetManifestResourceNames()
         .Where(name => name.EndsWith(".sql", StringComparison.Ordinal))
         .OrderBy(name => name, StringComparer.Ordinal)];
@@ -327,7 +322,6 @@ public static class SqlServerMigrator
         => await ReadDeployedVersionAsync(connection, transaction, rewriter, cancellationToken).ConfigureAwait(false)
             >= ExpectedSchemaVersion;
 
-    // The version the schema is stamped at, or 0 when it has no schema_version table or row.
     private static async Task<int> ReadDeployedVersionAsync(
         SqlConnection connection, SqlTransaction? transaction, SchemaRewriter rewriter,
         CancellationToken cancellationToken)

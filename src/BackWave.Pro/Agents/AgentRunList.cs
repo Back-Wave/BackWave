@@ -181,6 +181,5 @@ public sealed record AgentRunSummary
     /// </summary>
     public required DateTimeOffset RefreshedAt { get; init; }
 
-    /// <summary>The governed step a budget held the run at when the refresher read it, or null.</summary>
     internal BudgetHold? BudgetHold { get; init; }
 }

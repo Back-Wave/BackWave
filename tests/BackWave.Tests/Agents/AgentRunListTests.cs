@@ -232,7 +232,6 @@ public sealed class AgentRunListTests
         var row = new RunSummaryRow(stored, host.Harness.Now);
 
         Assert.NotNull(AgentRunSummaries.View(row).BudgetHold);
-        // A node of the release before writes a later wait and leaves the hold columns as they were.
         Assert.Null(AgentRunSummaries.View(row with { Summary = stored with { WaitingSince = stored.WaitingSince!.Value.AddTicks(1) } }).BudgetHold);
         Assert.Null(AgentRunSummaries.View(row with { Summary = stored with { WaitReason = (int)AgentWaitReason.Approval } }).BudgetHold);
         Assert.Null(AgentRunSummaries.View(row with { Summary = stored with { Status = (int)AgentRunStatus.Completed, WaitReason = null, WaitingSince = null } }).BudgetHold);

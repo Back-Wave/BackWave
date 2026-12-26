@@ -1,5 +1,4 @@
--- The budget that holds a run, as the run summary refresher read it. The texts are sized like the row's other
--- governance text. Nullable with no default, so each ADD is a dictionary-only change that rewrites no rows. Each
+-- Nullable with no default, so each ADD is a dictionary-only change that rewrites no rows. Each
 -- column has its own ADD, so a run that stopped part way adds the columns it did not add.
 
 DECLARE

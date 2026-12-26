@@ -71,7 +71,6 @@ public sealed record AgentBudgetScope
     /// <summary>The value, or null for one budget per value of <see cref="Key"/>.</summary>
     public string? Value { get; }
 
-    // A scope as a run summary stored it, from a budget line, so it is checked already.
     internal static AgentBudgetScope Stored(string key, string value) => new(key, value);
 
     /// <summary>The run <paramref name="runId"/> alone: its own budget. Only <see cref="AgentOperator.SetBudgetAsync"/> takes it.</summary>
@@ -302,13 +301,6 @@ internal static class BudgetRules
         ];
     }
 
-    /// <summary>
-    /// The governed step that slot <paramref name="held"/>, whose parent is <paramref name="parent"/>, waits at for a
-    /// budget, in a run of <paramref name="seed"/>: its effect, the budget whose hold it committed, and the bound the
-    /// effect asks that budget to reserve. Null when the slot committed no budget hold, its step is not a governed one
-    /// whose effect spends, or no budget the run draws on has the hold's id. The run page and the run summary both read
-    /// a hold here, so the two always name the same budget.
-    /// </summary>
     public static BudgetHold? HoldOf(AgentCatalog catalog, AgentSeed seed, RunSlot held, RunSlot? parent)
     {
         var agent = catalog.Find(seed.Definition);

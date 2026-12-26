@@ -95,8 +95,6 @@ internal static class AgentRunSummaries
         };
     }
 
-    // A node of an earlier version writes a row and leaves its hold as it was, so a hold read with another wait than
-    // the row's is one that a later write did not clear.
     private static BudgetHold? HoldOf(RunSummaryValues summary)
         => summary is { WaitReason: (int)AgentWaitReason.BudgetExhausted, WaitingSince: { } since, BudgetHold: { } hold } && hold.Since == since
             ? new BudgetHold(hold.Effect, AgentBudgetScope.Stored(hold.ScopeKey, hold.ScopeValue), hold.Unit, hold.Bound)

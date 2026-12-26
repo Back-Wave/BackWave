@@ -11,8 +11,6 @@ public sealed class PostgresRunSummaryTests(ITestOutputHelper output)
 {
     private static readonly DateTimeOffset T0 = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
 
-    // A node of the release before this schema writes a summary with no budget hold columns in its statement. It keeps
-    // working on this schema, and it leaves the hold a later node wrote as it was.
     [Fact]
     public async Task AWriteOfTheReleaseBeforeTheBudgetHoldColumns_StillWrites_AndLeavesTheHoldItDoesNotName()
     {
@@ -39,7 +37,6 @@ public sealed class PostgresRunSummaryTests(ITestOutputHelper output)
         };
         Assert.Equal([true], await store.WriteRunSummariesAsync([new RunSummaryWrite(held, 1, null, null)], T0.AddSeconds(6)));
 
-        // The SET list of the release before, which names no budget hold column.
         await ExecuteAsync(
             dataSource,
             $"""

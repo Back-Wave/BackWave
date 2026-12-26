@@ -302,8 +302,6 @@ internal sealed class AgentRunSummaryRefresher(IJobStore store, AgentCatalog cat
             walk.Outcome = WalkOutcome.NeedsFullRead;
             return;
         }
-        // The held slot's parent can come before the slot the walk started from, so a walk that has not read it yet
-        // misses it here and reads it in its next round.
         var hold = projection.BudgetHeldAt is { } held
             ? BudgetRules.HoldOf(catalog, seed, held, held.Payload.Parent is { } parentId && view.TryGetValue(parentId, out var parent) ? parent : null)
             : null;

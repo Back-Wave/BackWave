@@ -555,11 +555,6 @@ public sealed class AgentMonitor
 
 internal abstract record AgentRunRead(Guid RunId, string Agent, ScopeAttributes Attributes)
 {
-    /// <summary>
-    /// A run read by a host that registers its agent. <paramref name="BudgetHold"/> is the governed step a budget holds
-    /// the run at while it waits for a budget, else null: it names a budget and an amount, so show it only to a caller
-    /// that <see cref="AgentMonitor.ReadRunBudgetsAsync"/> lets read the run's budgets.
-    /// </summary>
     internal sealed record Projected(
         AgentRun Run, IReadOnlyList<AgentSlotView> Slots, RunGraph Graph, StateAddress State, Guid StateSlot, BudgetHold? BudgetHold)
         : AgentRunRead(Run.RunId, Run.Agent, Run.Attributes);
