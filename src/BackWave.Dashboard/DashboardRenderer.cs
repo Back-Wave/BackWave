@@ -40,13 +40,21 @@ internal static class DashboardRenderer
         var loggerFactory = services.GetRequiredService<ILoggerFactory>();
 
         var hidden = document ? await HiddenNavAsync(context).ConfigureAwait(false) : DashboardHiddenNav.None;
+        var clock = new DashboardRenderClock((services.GetService<TimeProvider>() ?? TimeProvider.System).GetUtcNow());
         RenderFragment page = builder =>
         {
-            builder.OpenComponent(0, componentType);
-            foreach (var (name, value) in parameters)
+            builder.OpenComponent<CascadingValue<DashboardRenderClock>>(0);
+            builder.AddComponentParameter(1, nameof(CascadingValue<DashboardRenderClock>.Value), clock);
+            builder.AddComponentParameter(2, nameof(CascadingValue<DashboardRenderClock>.IsFixed), true);
+            builder.AddComponentParameter(3, nameof(CascadingValue<DashboardRenderClock>.ChildContent), (RenderFragment)(inner =>
             {
-                builder.AddComponentParameter(1, name, value);
-            }
+                inner.OpenComponent(0, componentType);
+                foreach (var (name, value) in parameters)
+                {
+                    inner.AddComponentParameter(1, name, value);
+                }
+                inner.CloseComponent();
+            }));
             builder.CloseComponent();
         };
 
@@ -101,3 +109,11 @@ internal sealed record DashboardHiddenNav(IReadOnlySet<string> Keys)
 {
     public static DashboardHiddenNav None { get; } = new(new HashSet<string>());
 }
+
+/// <summary>
+/// The one instant a render reads as "now", cascaded to every component of a page or live fragment
+/// so that every short time on it is judged against the same moment. It comes from the host's
+/// <see cref="TimeProvider"/> when one is registered, and from the system clock otherwise.
+/// </summary>
+/// <param name="Now">The render instant.</param>
+internal sealed record DashboardRenderClock(DateTimeOffset Now);

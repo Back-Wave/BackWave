@@ -858,6 +858,15 @@ html, body { height: 100%; }
 .ptable td.wrap-anywhere { overflow-wrap: anywhere; min-width: 32ch; }
 .ptable td.wrap-anywhere--narrow { min-width: 20ch; }
 .ptable td.wrap-anywhere--no-min { min-width: 0; }
+/* A short table time (see the TimeValue component) never breaks; its full value is in its title. */
+.bw-time { white-space: nowrap; }
+/* A worker id shows its host, group and first 8 hex digits. The other 24 stay in the DOM for copy and
+   find-in-page, in a tail that paints nothing. Chrome leaves the text of a zero-width box out of a copy,
+   so the tail is 1px wide and gives the pixel back with a negative margin. The ellipsis is generated
+   content, so copy skips it and its empty alternative text keeps screen readers from speaking it. */
+.bw-wid { overflow-wrap: anywhere; }
+.bw-wid__tail { display: inline-block; width: 1px; margin-right: -1px; overflow: hidden; clip-path: inset(50%); vertical-align: bottom; white-space: nowrap; }
+.bw-wid:has(> .bw-wid__tail)::after { content: "\2026" / ""; }
 .ptable__cron-raw { color: var(--text-secondary); font: var(--type-annotation); margin-top: 2px; }
 .ptable td .ptable__cron-raw { white-space: nowrap; }
 .ptable th {

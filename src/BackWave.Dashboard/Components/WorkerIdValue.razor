@@ -1,0 +1,24 @@
+@* A worker id in a data table. The whole id stays in the DOM, so copy and find-in-page get all of
+   it; the 24-digit hex tail sits in a span that paints nothing, and CSS draws an ellipsis that copy
+   skips. Kept on one line: whitespace here would become part of the copied text. *@
+@if (Id is { } id)
+{
+    var (shown, hidden) = DashboardGlossary.SplitWorkerId(id);
+    if (hidden.Length == 0)
+    {
+        <span class="bw-wid" title="@id">@shown</span>
+    }
+    else
+    {
+        <span class="bw-wid" title="@id">@shown<span class="bw-wid__tail">@hidden</span></span>
+    }
+}
+else
+{
+    @DashboardGlossary.EmptyCell
+}
+
+@code {
+    /// <summary>The worker id to show, or null for an empty cell.</summary>
+    [Parameter] public string? Id { get; set; }
+}
