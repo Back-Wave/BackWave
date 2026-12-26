@@ -341,14 +341,11 @@ public sealed partial class OracleJobStore(OracleStoreOptions options) : IJobSto
     // SchemaName through the same rewrite choke point every query goes through (identity by default).
     private string JobsCollection => _schema.Rewrite("backwave.jobs");
 
-    // Classifies a store fault for the backwave.store.faults metric tag, mirroring the host's own
-    // transient/terminal split: a bare TimeoutException plus the shared connectivity/timeout set and the
-    // deadlock victims (ORA-00060, ORA-04020) are the whole transient set. Emit-only - the host still makes
-    // the real retry/fail-stop decision from the rethrown exception.
     private static bool IsTransientStoreFault(Exception exception)
         => exception is TimeoutException
            || (exception is OracleException o
-               && (OracleFaultCodes.IsConnectivityFault(o.Number) || OracleFaultCodes.IsDeadlock(o.Number)));
+               && (OracleFaultCodes.IsConnectivityFault(o.Number) || OracleFaultCodes.IsSessionLimit(o.Number)
+                   || OracleFaultCodes.IsDeadlock(o.Number)));
 
     /// <inheritdoc/>
     public bool IsTransientFault(Exception exception) => IsTransientStoreFault(exception);
