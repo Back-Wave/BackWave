@@ -853,10 +853,9 @@ html, body { height: 100%; }
 .ptable-scroll { overflow-x: auto; }
 .ptable { width: 100%; border-collapse: collapse; }
 .ptable td.nowrap, .ptable th.nowrap { white-space: nowrap; }
-/* A worker id ends in a 32-character hex run with no break point; unbroken, it alone pushes a table
-   past its card. The min-width keeps a squeezed table from folding the id into a column of a few characters. */
-.ptable td.wrap-anywhere { overflow-wrap: anywhere; min-width: 32ch; }
-.ptable td.wrap-anywhere--narrow { min-width: 20ch; }
+/* A cell of long unbroken text (a worker group, a dotted fault type) may break anywhere. The min-width keeps
+   a squeezed table from folding it into a column of a few characters. */
+.ptable td.wrap-anywhere { overflow-wrap: anywhere; min-width: 20ch; }
 .ptable td.wrap-anywhere--no-min { min-width: 0; }
 /* A short table time (see the TimeValue component) never breaks; its full value is in its title. */
 .bw-time { white-space: nowrap; }

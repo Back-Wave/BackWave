@@ -166,7 +166,7 @@
                             </td>
                             <td class="num" data-label="Job Attempt">@record.Attempt</td>
                             <td class="num" data-label="Delivery attempts">@record.DeliveryAttempts</td>
-                            <td class="mono nowrap" data-label="Dead-lettered at">@DashboardGlossary.Instant(record.DeadLetteredAt)</td>
+                            <td class="mono nowrap" data-label="Dead-lettered at"><TimeValue At="record.DeadLetteredAt" /></td>
                         </tr>
                     }
                 </tbody>

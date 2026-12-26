@@ -56,7 +56,8 @@ public class DashboardTests
         JobHistoryPolicy historyPolicy = JobHistoryPolicy.TransitionsAndFailureDetail,
         IReadOnlyList<ObserverRegistration>? observers = null,
         bool metrics = false,
-        PurgeRetention? retention = null)
+        PurgeRetention? retention = null,
+        TimeProvider? clock = null)
     {
         // The store records under the same policy the Monitor reports, so the dashboard's read of
         // the policy matches the rows actually present (issue 0060).
@@ -86,6 +87,12 @@ public class DashboardTests
         if (retention is not null)
         {
             builder.Services.AddSingleton(retention);
+        }
+
+        // A fixed clock makes the short table times (which read the render instant) deterministic.
+        if (clock is not null)
+        {
+            builder.Services.AddSingleton(clock);
         }
 
         var app = builder.Build();
@@ -1391,6 +1398,42 @@ public class DashboardTests
         }
     }
 
+    [Fact]
+    public async Task ExecutingNow_ShortensTheLeaseOwner_OnlyVisually_SoItsTextIsTheWholeWorkerId()
+    {
+        const string workerId = "node-a:billing:0123456789abcdef0123456789abcdef";
+        var (app, store, http) = await StartAsync();
+        await using (app)
+        {
+            await store.EnqueueAsync(Job(queue: "billing"), now: T0);
+            await store.ClaimAsync(new ClaimRequest(workerId, ["billing"], 32, Lease, T0));
+
+            var html = await http.GetStringAsync("/backwave/executing");
+
+            var cell = Regex.Match(html, @"data-label=""Lease owner"">(.*?)</td>", RegexOptions.Singleline);
+            Assert.True(cell.Success, "no Lease owner cell");
+            Assert.Equal(workerId, Regex.Replace(cell.Groups[1].Value, "<[^>]*>", ""));
+            Assert.Contains($"<span class=\"bw-wid\" title=\"{workerId}\">node-a:billing:01234567<span class=\"bw-wid__tail\">89abcdef0123456789abcdef</span></span>", cell.Value);
+        }
+    }
+
+    [Fact]
+    public async Task ExecutingNow_ShowsALeaseExpiryToday_AsItsTime_WithTheFullValueInItsAttributes()
+    {
+        var (app, store, http) = await StartAsync(clock: new FixedTimeProvider(T0.AddHours(9)));
+        await using (app)
+        {
+            await store.EnqueueAsync(Job(queue: "billing"), now: T0);
+            await store.ClaimAsync(new ClaimRequest("worker-7", ["billing"], 32, Lease, T0));
+
+            var html = await http.GetStringAsync("/backwave/executing");
+
+            Assert.Contains(
+                "data-label=\"Lease expires\"><time class=\"bw-time\" datetime=\"2026-01-01T00:01:00Z\" title=\"2026-01-01 00:01:00Z\" aria-label=\"2026-01-01 00:01:00Z\">00:01:00Z</time></td>",
+                html);
+        }
+    }
+
     private static readonly TimeSpan PumpReportInterval = TimeSpan.FromSeconds(30);
 
     private static PumpStatus Pump(
@@ -1452,7 +1495,7 @@ public class DashboardTests
             var html = await http.GetStringAsync("/backwave/pumps");
 
             var halted = PumpRow(html, "node-a:billing:1");
-            Assert.Matches(@"data-label=""Pump"">\s*<div>billing</div>\s*<div[^>]*>node-a:billing:1</div>", halted);
+            Assert.Matches(@"data-label=""Pump"">\s*<div>billing</div>\s*<div[^>]*><span class=""bw-wid"" title=""node-a:billing:1"">node-a:billing:1</span></div>", halted);
             Assert.Contains("data-label=\"Fault\">BackWave.<wbr>InvariantViolationException (ClaimedJobTerminal)</td>", halted);
             Assert.Contains(DashboardGlossary.Instant(reportedAt), halted);
             Assert.Matches("<td class=\"[^\"]*\\bnowrap\\b[^\"]*\" data-label=\"Last report\">", halted);

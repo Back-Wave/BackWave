@@ -158,7 +158,7 @@
                                         }
                                     }
                                 </td>
-                                <td class="num">@Clock(attempt.Started)</td>
+                                <td class="num"><TimeValue At="attempt.Started" /></td>
                                 <td class="num">@(attempt.Ended is { } ended ? Duration(ended - attempt.Started) : "…")</td>
                             </tr>
                         }
