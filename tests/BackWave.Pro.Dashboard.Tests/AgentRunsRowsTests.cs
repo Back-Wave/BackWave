@@ -114,7 +114,7 @@ public sealed class AgentRunsRowsTests
         var run = HeldRun(Guid.NewGuid(), scope: null);
 
         Assert.Null(AgentRunsRows.HoldKey(run, Everything));
-        Assert.Equal(new RunSpend.HeldByUnnamedBudget(AgentRunsRows.HoldNotReadYet), AgentRunsRows.Held(run, Everything, row: null));
+        Assert.Equal(new RunSpend.HeldByUnnamedBudget(AgentRunsRows.HoldUnnamed), AgentRunsRows.Held(run, Everything, row: null));
     }
 
     [Fact]

@@ -327,7 +327,7 @@ internal static class AgentRunsRows
             : new RunSpend.Shown(meters.OrderByDescending(m => m.Over).ThenByDescending(m => m.Percent ?? 0).First());
     }
 
-    public const string HoldNotReadYet = "A budget holds this run, and this list has not read which one yet. Open the run page for its budgets.";
+    public const string HoldUnnamed = "A budget holds this run, and this list cannot name it. Open the run page for its budgets.";
 
     public static string? HoldKey(AgentRunSummary run, AgentViewReach reach)
         => run.BudgetHold is { } hold && Reaches(reach, run, hold) ? BudgetRules.Key(hold.Scope.Key, hold.Scope.Value!, hold.Unit) : null;
@@ -336,7 +336,7 @@ internal static class AgentRunsRows
     {
         if (run.BudgetHold is not { } hold)
         {
-            return new RunSpend.HeldByUnnamedBudget(HoldNotReadYet);
+            return new RunSpend.HeldByUnnamedBudget(HoldUnnamed);
         }
         var label = $"{AgentRunText.BudgetLabel(hold.Scope, run.RunId)} ({hold.Unit})";
         if (!Reaches(reach, run, hold))
