@@ -590,12 +590,16 @@ public sealed class SqlServerConcurrentMaintenanceTests
             Members = [new NewJob(live, "t", "{}"u8.ToArray(), "live", T0)],
         }, T0);
 
+        // Each side gets a pool of its own, named by ApplicationName, so the watcher can tell the two sessions
+        // apart by program_name.
+        var appendingSession = $"append-{Guid.NewGuid():N}";
+        var sweepingSession = $"sweep-{Guid.NewGuid():N}";
         var memberInserts = 0;
         var parked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var appending = new SqlServerJobStore(new SqlServerStoreOptions
         {
-            ConnectionString = SqlServerTestDatabase.ConnectionString,
+            ConnectionString = Named(appendingSession),
             FaultHook = (name, _) =>
             {
                 if (name != "enqueue" || ++memberInserts != 2)
@@ -620,11 +624,12 @@ public sealed class SqlServerConcurrentMaintenanceTests
         }, T0).AsTask());
         await parked.Task.WaitAsync(TimeSpan.FromSeconds(30));
 
-        var sweep = Task.Run(() => store
+        var sweeping = new SqlServerJobStore(new SqlServerStoreOptions { ConnectionString = Named(sweepingSession) });
+        var sweep = Task.Run(() => sweeping
             .PurgeTerminalAsync(TerminalStateClass.SucceededOrCancelled, T0 + TimeSpan.FromSeconds(1), 32).AsTask());
         try
         {
-            await WaitUntilADeleteIsBlocked();
+            await WaitUntilTheSweepWaitsOnTheAppendsTransition(sweepingSession, appendingSession, sweep);
         }
         finally
         {
@@ -663,23 +668,50 @@ public sealed class SqlServerConcurrentMaintenanceTests
 
     // ── harness ─────────────────────────────────────────────────────────────────
 
-    private static async Task WaitUntilADeleteIsBlocked()
+    private static string Named(string session) =>
+        new SqlConnectionStringBuilder(SqlServerTestDatabase.ConnectionString) { ApplicationName = session }.ConnectionString;
+
+    private static async Task WaitUntilTheSweepWaitsOnTheAppendsTransition(string sweeping, string appending, Task sweep)
     {
         await using var watcher = new SqlConnection(SqlServerTestDatabase.ConnectionString);
         await watcher.OpenAsync();
+        await using var wait = new SqlCommand(
+            """
+            SELECT blocker.program_name, l.resource_type,
+                   OBJECT_SCHEMA_NAME(p.object_id) + '.' + OBJECT_NAME(p.object_id), r.wait_type, r.wait_resource
+            FROM sys.dm_exec_requests r
+            JOIN sys.dm_exec_sessions waiter ON waiter.session_id = r.session_id
+            LEFT JOIN sys.dm_exec_sessions blocker ON blocker.session_id = r.blocking_session_id
+            LEFT JOIN sys.dm_tran_locks l
+                ON l.request_session_id = r.session_id AND l.request_status = 'WAIT' AND l.resource_database_id = DB_ID()
+            LEFT JOIN sys.partitions p ON p.hobt_id = l.resource_associated_entity_id
+            WHERE waiter.program_name = @sweeping AND r.blocking_session_id <> 0
+            """,
+            watcher);
+        wait.Parameters.AddWithValue("sweeping", sweeping);
+        var last = "the sweep's session never waited on a lock";
         var deadline = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(30);
-        while (DateTimeOffset.UtcNow < deadline)
+        while (DateTimeOffset.UtcNow < deadline && !sweep.IsCompleted)
         {
-            var blocked = (int)(await Scalar(watcher, null,
-                "SELECT count(*) FROM sys.dm_exec_requests " +
-                "WHERE blocking_session_id <> 0 AND command = 'DELETE' AND database_id = DB_ID()"))!;
-            if (blocked > 0)
+            await using (var reader = await wait.ExecuteReaderAsync())
             {
-                return;
+                if (await reader.ReadAsync())
+                {
+                    string? Column(int i) => reader.IsDBNull(i) ? null : reader.GetValue(i).ToString();
+                    if (Column(0) == appending && Column(1) == "KEY" && Column(2) == "backwave.job_transitions")
+                    {
+                        return;
+                    }
+                    last = $"the sweep's session waited on {Column(1)} {Column(2)}, wait_type {Column(3)}, "
+                           + $"wait_resource {Column(4)}, held by {(Column(0) == appending ? "the append" : Column(0))}";
+                }
             }
             await Task.Delay(25);
         }
-        Assert.Fail("The sweep's DELETE never blocked on the parked append, so the deadlock cycle was never set up.");
+        var outcome = sweep.IsCompleted ? $"finished ({sweep.Exception?.GetBaseException().Message ?? "ok"})" : "did not block";
+        Assert.Fail(
+            $"The sweep {outcome} before it waited on the append's transition in job_transitions, so the deadlock "
+            + $"cycle was never set up. Last seen: {last}.");
     }
 
     // One statement on the rival session. The Task comes back so a caller can issue a statement WITHOUT
