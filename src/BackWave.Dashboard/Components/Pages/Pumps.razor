@@ -59,6 +59,63 @@
                 </div>
             }
         </div>
+
+        <div class="bw-card" data-section="purge-walks">
+            <div class="bw-card__header">
+                <span class="bw-card__title">Retention purge walk</span>
+                <span class="bw-card__aside">behind after a tenth of the retention, at least 1 minute</span>
+            </div>
+            <div class="ptable-scroll">
+            <table class="ptable">
+                <thead>
+                    <tr>
+                        <th>Class</th>
+                        <th>State</th>
+                        <th>Since last wrap</th>
+                        <th>Lap reached</th>
+                        <th>Retention here</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    @foreach (var stateClass in Enum.GetValues<TerminalStateClass>())
+                    {
+                        var walk = Walks.FirstOrDefault(w => w.StateClass == stateClass);
+                        var retention = Retention.TryGetValue(stateClass, out var keep) ? keep : (TimeSpan?)null;
+                        var (tone, label) = WalkBadge(walk, retention);
+                        <tr>
+                            <td data-label="Class">@ClassName(stateClass)</td>
+                            <td data-label="State"><span class="bw-badge bw-badge--@tone"><span class="bw-badge__dot"></span>@label</span></td>
+                            <td class="mono nowrap" data-label="Since last wrap">
+                                @if (retention is { } r && walk?.SinceWrapAt(Now, r) is { } since)
+                                {
+                                    <div>@Span(since)</div>
+                                    <div style="color:var(--text-secondary);">behind after @Span(PurgeWalkStatus.BehindThreshold(r))</div>
+                                }
+                                else
+                                {
+                                    <div>-</div>
+                                }
+                            </td>
+                            <td class="mono nowrap" data-label="Lap reached">
+                                <div>@(walk is null ? "-" : walk.Position is { } at ? DashboardGlossary.Instant(at) : "start of a lap")</div>
+                                @if (retention is { } cut)
+                                {
+                                    <div style="color:var(--text-secondary);">cutoff @DashboardGlossary.Instant(Now - cut)</div>
+                                }
+                            </td>
+                            <td class="mono nowrap" data-label="Retention here">@(retention is { } kept ? Span(kept) : "none")</td>
+                        </tr>
+                    }
+                </tbody>
+            </table>
+            </div>
+            <p style="color:var(--text-secondary);margin-top:var(--space-3);">
+                Each purge call reads the newest jobs past the cutoff and one window of a walk that moves on from call to
+                call and wraps at the end of the class. A due job that only the walk reaches, such as the rest of a run
+                that ended behind runs that never end, waits until the walk passes it. Behind means such a job can stay
+                more than a tenth of its retention past its window.
+            </p>
+        </div>
     </div>
 </DashboardLayout>
 
@@ -70,6 +127,12 @@
 
     /// <summary>The render instant the Stale and Stopped verdicts and the age are measured against (passed in so the view stays pure).</summary>
     [Parameter, EditorRequired] public DateTimeOffset Now { get; set; }
+
+    /// <summary>The retention purge walk of each terminal state class the store has walked.</summary>
+    [Parameter] public IReadOnlyList<PurgeWalkStatus> Walks { get; set; } = [];
+
+    /// <summary>The shortest retention per terminal state class among this process's Worker Groups; a class with none is missing.</summary>
+    [Parameter] public IReadOnlyDictionary<TerminalStateClass, TimeSpan> Retention { get; set; } = new Dictionary<TerminalStateClass, TimeSpan>();
 
     /// <summary>Render only the live region (SSE fragment) rather than the full document.</summary>
     [Parameter] public bool ContentOnly { get; set; }
@@ -96,6 +159,29 @@
             _ => ("navy", pump.State.ToString()),
         };
     }
+
+    private (string Tone, string Label) WalkBadge(PurgeWalkStatus? walk, TimeSpan? retention) => (walk, retention) switch
+    {
+        (_, null) => ("navy", "Not purged here"),
+        (null or { WrappedCutoff: null }, _) => ("navy", "Not measured yet"),
+        ({ } w, { } r) when w.IsBehindAt(Now, r) => ("red", "Behind"),
+        _ => ("green", "Wrapping"),
+    };
+
+    private static string ClassName(TerminalStateClass stateClass) => stateClass switch
+    {
+        TerminalStateClass.SucceededOrCancelled => "Succeeded or cancelled",
+        TerminalStateClass.DeadLetteredOrQuarantined => "Dead-lettered or quarantined",
+        _ => stateClass.ToString(),
+    };
+
+    private static string Span(TimeSpan span) => span switch
+    {
+        { TotalDays: >= 1 } => $"{(int)span.TotalDays}d {span.Hours}h",
+        { TotalHours: >= 1 } => $"{(int)span.TotalHours}h {span.Minutes:D2}m",
+        { TotalMinutes: >= 1 } => $"{(int)span.TotalMinutes}m {span.Seconds:D2}s",
+        _ => $"{span.Seconds}s",
+    };
 
     private static string Fault(PumpStatus pump) => (pump.FaultType, pump.Trigger) switch
     {

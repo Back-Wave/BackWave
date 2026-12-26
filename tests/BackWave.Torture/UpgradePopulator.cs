@@ -71,6 +71,8 @@ internal sealed class UpgradePopulator(IUpgradeStore store, KeySpace keys)
 
     private RunSummaryValues? _agentRun;
 
+    private DateTimeOffset? _purgeWalkPosition;
+
     public async Task PopulateAsync(int priorVersion, Journal journal, CancellationToken cancellationToken)
     {
         var now = DateTimeOffset.UtcNow;
@@ -233,6 +235,16 @@ internal sealed class UpgradePopulator(IUpgradeStore store, KeySpace keys)
             await InsertTerminalHistoryAsync(priorVersion, m1, finalState: 3, attempts: 1, now, cancellationToken);
         }
 
+        if (Has(priorVersion, FixtureFeature.PurgeWalks))
+        {
+            var position = new DateTimeOffset(now.UtcTicks - now.UtcTicks % TimeSpan.TicksPerSecond, TimeSpan.Zero).AddHours(-2);
+            await store.ExecuteAsync(
+                $"INSERT INTO backwave.purge_walks (state_class, terminal_at, {store.Quote("sequence")}, latest_cutoff, stalls) " +
+                "VALUES (@p0, @p1, @p2, @p3, @p4)",
+                [(int)TerminalStateClass.SucceededOrCancelled, position, 7L, position.AddHours(1), 3], cancellationToken);
+            _purgeWalkPosition = position;
+        }
+
         if (Has(priorVersion, FixtureFeature.AgentTables))
         {
             await InsertAgentTableRowsAsync(FixtureGuid(20), now, cancellationToken);
@@ -290,6 +302,30 @@ internal sealed class UpgradePopulator(IUpgradeStore store, KeySpace keys)
                 $"The migration backfilled [{string.Join("; ", rows.Select(r => $"{r.Summary} refreshed {r.RefreshedAt:O}"))}] "
                 + $"claimed as [{string.Join("; ", claimed)}] for the agent run fixture; expected {expected} refreshed "
                 + $"{DateTimeOffset.MinValue:O}, dirty at version 1 with no walk start."),
+        ];
+    }
+
+    /// <summary>
+    /// Reads back the purge walk fixture: the migration keeps its position and adds no wrap, so the walk reads as not
+    /// measured until an upgraded node leads it. Empty when the prior version got no purge walk fixture.
+    /// </summary>
+    public async Task<IReadOnlyList<TortureViolation>> CheckPurgeWalkAsync(IJobStore current, CancellationToken cancellationToken)
+    {
+        if (_purgeWalkPosition is not { } position)
+        {
+            return [];
+        }
+        var walks = await current.ListPurgeWalksAsync(cancellationToken);
+        if (walks is [{ StateClass: TerminalStateClass.SucceededOrCancelled, WrappedCutoff: null } walk] && walk.Position == position)
+        {
+            return [];
+        }
+        return
+        [
+            new TortureViolation(
+                "UpgradePurgeWalk",
+                $"The migration left [{string.Join("; ", walks)}] for the purge walk fixture; expected one "
+                + $"{TerminalStateClass.SucceededOrCancelled} walk at {position:O} with no wrap."),
         ];
     }
 
@@ -453,4 +489,5 @@ internal enum FixtureFeature
     PumpStatus,
     AgentRun,
     AgentTables,
+    PurgeWalks,
 }

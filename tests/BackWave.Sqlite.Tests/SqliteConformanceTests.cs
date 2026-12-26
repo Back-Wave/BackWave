@@ -36,6 +36,7 @@ public sealed class SqliteConformanceTests(ITestOutputHelper output) : Conforman
         | ConformanceCapabilities.FaultInjection
         | ConformanceCapabilities.OutOfBandStateWrite
         | ConformanceCapabilities.PumpStatuses
+        | ConformanceCapabilities.PurgeWalks
         | ConformanceCapabilities.StateBlobs
         | ConformanceCapabilities.RunIndex
         | ConformanceCapabilities.SignalInbox

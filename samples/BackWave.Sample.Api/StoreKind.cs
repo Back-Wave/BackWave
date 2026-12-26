@@ -85,13 +85,18 @@ internal abstract class StoreKind
 
     public override string ToString() => Name;
 
+    private static StoreBounds Bounds(IConfiguration configuration) => StoreBounds.Default with
+    {
+        MaxPurgeBatch = configuration.GetValue("BackWave:MaxPurgeBatch", StoreBounds.Default.MaxPurgeBatch),
+    };
+
     private sealed class InMemoryStore : StoreKind
     {
         public override string Name => "InMemory";
         public override bool SupportsTransactionalEnqueue => false;
         // No schema and no migration, so no LoggerFactory to hand it.
         public override IJobStore CreateStore(IConfiguration configuration, ILoggerFactory loggerFactory)
-            => new InMemoryJobStore();
+            => new InMemoryJobStore(Bounds(configuration));
     }
 
     private abstract class RelationalStore : StoreKind
@@ -119,6 +124,7 @@ internal abstract class StoreKind
                 ConnectionString = ConnectionString(configuration),
                 AutoMigrate = true, // embedded Schema/*.sql self-applies on startup
                 LoggerFactory = loggerFactory, // opts in to the migration log; null (the default) is silent
+                Bounds = Bounds(configuration),
             });
 
         public override void AddDbContext(IServiceCollection services, IConfiguration configuration)
@@ -145,6 +151,7 @@ internal abstract class StoreKind
                 ConnectionString = ConnectionString(configuration),
                 AutoMigrate = true,
                 LoggerFactory = loggerFactory, // opts in to the migration log; null (the default) is silent
+                Bounds = Bounds(configuration),
             });
 
         public override void AddDbContext(IServiceCollection services, IConfiguration configuration)
@@ -176,6 +183,7 @@ internal abstract class StoreKind
                 ConnectionString = configuration["BackWave:Oracle:ConnectionString"] ?? DefaultConnectionString,
                 AutoMigrate = true,
                 LoggerFactory = loggerFactory, // opts in to the migration log; null (the default) is silent
+                Bounds = Bounds(configuration),
             });
 
         public override void AddAdapterTracing(TracerProviderBuilder tracing) => tracing.AddBackWaveOracleInstrumentation();
@@ -204,6 +212,7 @@ internal abstract class StoreKind
                 ConnectionString = $"Data Source={BackWaveDataSource(configuration)}",
                 AutoMigrate = true, // embedded Schema/0001_initial.sql self-applies on startup
                 LoggerFactory = loggerFactory, // opts in to the migration log; null (the default) is silent
+                Bounds = Bounds(configuration),
             });
 
         public override void AddDbContext(IServiceCollection services, IConfiguration configuration)

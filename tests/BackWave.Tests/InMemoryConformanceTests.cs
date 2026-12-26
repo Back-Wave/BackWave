@@ -14,6 +14,7 @@ public sealed class InMemoryConformanceTests(ITestOutputHelper output) : Conform
         | ConformanceCapabilities.LeaseRelinquish
         | ConformanceCapabilities.ObserverReportOutcomes
         | ConformanceCapabilities.PumpStatuses
+        | ConformanceCapabilities.PurgeWalks
         | ConformanceCapabilities.StateBlobs
         | ConformanceCapabilities.RunIndex
         | ConformanceCapabilities.SignalInbox

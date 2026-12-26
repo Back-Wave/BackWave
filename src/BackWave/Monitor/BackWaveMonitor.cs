@@ -411,6 +411,38 @@ public sealed class BackWaveMonitor(
             .ThenBy(s => s.WorkerId, StringComparer.Ordinal)];
     }
 
+    /// <summary>
+    /// Where the retention purge walk of each terminal state class stands, as the store last recorded it. Judge
+    /// each walk against your own clock and retention with <see cref="PurgeWalkStatus.SinceWrapAt"/> and
+    /// <see cref="PurgeWalkStatus.IsBehindAt"/>. A walk that stays behind means a due job that only the walk can
+    /// reach may stay past its retention window.
+    /// <para>
+    /// A class is missing until a purge call walks it, and a store that keeps no walk lists none. While no wrap is
+    /// recorded, the time since the wrap counts from the first purge call that leads the walk, so a walk that was
+    /// already stuck before that call reads as behind only once that time passes the threshold.
+    /// </para>
+    /// </summary>
+    /// <param name="cancellationToken">Cancels the read.</param>
+    /// <returns>The walks in <see cref="TerminalStateClass"/> order; empty when no purge call has run.</returns>
+    /// <example>
+    /// <code>
+    /// var now = DateTimeOffset.UtcNow;
+    /// var retention = RetentionPolicy.Default;
+    /// foreach (var walk in await monitor.ListPurgeWalksAsync())
+    /// {
+    ///     var keep = walk.StateClass == TerminalStateClass.SucceededOrCancelled
+    ///         ? retention.KeepSucceeded
+    ///         : retention.KeepDeadLettered;
+    ///     Console.WriteLine($"{walk.StateClass}: {walk.SinceWrapAt(now, keep)} since the last wrap, behind: {walk.IsBehindAt(now, keep)}");
+    /// }
+    /// </code>
+    /// </example>
+    public async ValueTask<IReadOnlyList<PurgeWalkStatus>> ListPurgeWalksAsync(CancellationToken cancellationToken = default)
+    {
+        var walks = await store.ListPurgeWalksAsync(cancellationToken).ConfigureAwait(false);
+        return [.. walks.OrderBy(w => w.StateClass)];
+    }
+
     // The workflow read surface (ListWorkflowsAsync/GetWorkflowAsync + the WorkflowView projection)
     // is a Pro feature and lives in the BackWave.Pro package as extension methods on this type; the
     // free Monitor exposes no workflow surface. Those extensions read through Store below and project

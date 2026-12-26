@@ -72,6 +72,7 @@ public sealed partial class InMemoryJobStore(
     private readonly Dictionary<string, ObserverState> _observers = new(StringComparer.Ordinal);
 
     private readonly Dictionary<string, PumpStatus> _pumpStatuses = new(StringComparer.Ordinal);
+    private readonly Dictionary<TerminalStateClass, PurgeWalk> _purgeWalks = [];
 
     /// <inheritdoc/>
     public bool SupportsTransactionalEnqueue => true;
@@ -1975,6 +1976,16 @@ public sealed partial class InMemoryJobStore(
         }
     }
 
+    /// <inheritdoc/>
+    public ValueTask<IReadOnlyList<PurgeWalkStatus>> ListPurgeWalksAsync(CancellationToken cancellationToken = default)
+    {
+        lock (_gate)
+        {
+            return ValueTask.FromResult<IReadOnlyList<PurgeWalkStatus>>(
+                [.. _purgeWalks.Select(walk => walk.Value.ToStatus(walk.Key))]);
+        }
+    }
+
     /// <summary>
     /// Sweeps the cursor forward over the contiguous prefix of resolved (Delivered or DeadLettered)
     /// matching rows — and over every non-matching row, which needs no delivery — stopping at the
@@ -2061,12 +2072,18 @@ public sealed partial class InMemoryJobStore(
             // Non-workflow jobs keep today's per-job rule. Drain reads WorkflowId at retention time
             // only, never the scheduling hot path.
             var drainByWorkflow = WorkflowDrainInstantsLocked();
+            var max = Math.Min(maxJobs, _bounds.MaxPurgeBatch);
             var purgeable = _jobs.Values
                 .Where(j => InClass(j, stateClass, drainByWorkflow) && RetentionEligible(j, terminalBefore, drainByWorkflow))
                 .OrderBy(j => j.TerminalAt)
                 .ThenBy(j => j.Sequence)
-                .Take(Math.Min(maxJobs, _bounds.MaxPurgeBatch))
+                .Take(max)
                 .ToList();
+            if (max >= 1)
+            {
+                _purgeWalks[stateClass] = _purgeWalks.GetValueOrDefault(stateClass, PurgeWalk.Initial)
+                    .Next(terminalBefore, movingEnd: null, batchFilled: purgeable.Count >= max);
+            }
             var touchedWorkflows = new HashSet<Guid>();
             foreach (var job in purgeable)
             {

@@ -276,4 +276,13 @@ public enum ConformanceCapabilities
     /// interface leaves it undeclared, and the clauses are skipped.
     /// </summary>
     RunSummary = 1 << 21,
+
+    /// <summary>
+    /// The store overrides <see cref="IJobStore.ListPurgeWalksAsync"/>. Declaring it proves a purge call that
+    /// reaches the end of its class without filling its batch records its cutoff as the walk's wrap, that a call
+    /// that fills its batch keeps the last wrap, that a single call with an earlier cutoff than the walk's keeps
+    /// it too, and that each class has its own walk; without it the clauses certify only that the default lists
+    /// nothing.
+    /// </summary>
+    PurgeWalks = 1 << 22,
 }

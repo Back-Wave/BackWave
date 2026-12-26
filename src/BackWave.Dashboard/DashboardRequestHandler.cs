@@ -80,7 +80,8 @@ internal static class DashboardRequestHandler
                 break;
 
             case ["pumps"]:
-                await ServeLiveAsync(context, PumpsView(monitor, basePath), options.LiveRefreshInterval).ConfigureAwait(false);
+                var retention = context.RequestServices.GetService<PurgeRetention>() ?? PurgeRetention.None;
+                await ServeLiveAsync(context, PumpsView(monitor, basePath, retention), options.LiveRefreshInterval).ConfigureAwait(false);
                 break;
 
             case ["jobs"]:
@@ -425,12 +426,14 @@ internal static class DashboardRequestHandler
             ["Now"] = DateTimeOffset.UtcNow,
         });
 
-    private static LiveView PumpsView(BackWaveMonitor monitor, string basePath) => new(
+    private static LiveView PumpsView(BackWaveMonitor monitor, string basePath, PurgeRetention retention) => new(
         typeof(Pumps),
         async () => new Dictionary<string, object?>
         {
             ["BasePath"] = basePath,
             ["Items"] = await monitor.ListPumpStatusesAsync().ConfigureAwait(false),
+            ["Walks"] = await monitor.ListPurgeWalksAsync().ConfigureAwait(false),
+            ["Retention"] = retention.ByClass(),
             ["Now"] = DateTimeOffset.UtcNow,
         });
 
