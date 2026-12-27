@@ -10,10 +10,10 @@ namespace BackWave.Oracle;
 /// Creates and upgrades the BackWave Oracle schema by running the adapter's versioned schema scripts.
 /// The scripts are idempotent, so running them more than once is safe. This is the same work the adapter
 /// does when auto-migration is enabled; call it directly from a deployment pipeline when you prefer to
-/// control schema changes yourself. When a whole fleet cold-boots with auto-migrate on, no migration-wide
-/// lock is needed: every object is created through a guarded block that swallows the duplicate-object
-/// races, Oracle serializes DDL on each object inside the database, and the version row is seeded under a
-/// brief lock on its own table, so concurrent migrators converge on the same schema.
+/// control schema changes yourself. When a whole fleet cold-boots with auto-migrate on, one node at a time
+/// runs the scripts: each migration first takes a lock on the <c>migration_lock</c> table, which it creates
+/// in the schema when it is missing, and the other nodes wait for that lock with no time limit. A migration
+/// uses two sessions, one that holds the lock and one that runs the scripts.
 /// </summary>
 public static class OracleMigrator
 {
@@ -56,9 +56,8 @@ public static class OracleMigrator
     /// When <see langword="true"/> (the default), a cold-booting fleet rides out the transient connection
     /// faults of a first-boot handshake storm, the session and process limits at logon (ORA-00018,
     /// ORA-00020, ORA-02391), and the deadlocks (ORA-00060, ORA-04020) of nodes that create
-    /// the same object at once, with a bounded retry. The Oracle schema script is idempotent, so no
-    /// migration-wide lock is taken either way. Setting it to <see langword="false"/> runs the script once
-    /// with no retry; it is safe when the deployment already serializes migration itself.
+    /// the same object at once, with a bounded retry. Setting it to <see langword="false"/> runs the scripts
+    /// once with no retry. Either way, one migration at a time runs the scripts in a schema.
     /// </param>
     /// <param name="cancellationToken">Token to cancel the migration.</param>
     /// <returns>A task that completes once every script has run.</returns>
@@ -84,16 +83,15 @@ public static class OracleMigrator
 
         if (!coordinate)
         {
-            // Opt-out path: documented as caller-serialized, so a fault here is a real failure to surface -
-            // no transient retry, unlike the coordinated path below.
+            // Opt-out path: a fault here is a real failure to surface - no transient retry, unlike the
+            // coordinated path below.
             await ApplyScriptsAsync(connectionString, rewriter, cancellationToken).ConfigureAwait(false);
             return;
         }
 
         // Cold-boot resilience. When a whole fleet cold-boots at once, a booting node can hit TRANSIENT
-        // listener/handshake faults it did nothing to cause. The schema script is idempotent and
-        // concurrency-safe by construction (guarded DDL + DDL serialized on each object by Oracle), so
-        // re-running it converges; ride out a bounded number of transient faults instead of crashing
+        // listener/handshake faults it did nothing to cause. The schema scripts are idempotent, so
+        // re-running them converges; ride out a bounded number of transient faults instead of crashing
         // startup. A retry budget bounds the retry by time as well, because a host that does not answer
         // costs a full connect timeout on each attempt. On exhaustion the last fault propagates (fail-stop
         // preserved).
@@ -120,17 +118,54 @@ public static class OracleMigrator
         return attempt < maxAttempts && (retryBudget is not { } budget || elapsed < budget);
     }
 
+    // Lets one migrator at a time run the scripts. Nodes that create indexes on one table at once can deadlock
+    // on Oracle's library cache, which ddl_lock_timeout does not bound and which Oracle 19c does not always
+    // break. Every DDL statement commits, so the session that runs the scripts cannot hold a lock across
+    // them: a second session holds this one until its transaction ends. It cannot be on schema_version,
+    // which the scripts lock and write. DBMS_LOCK would need a grant that the schema user does not have.
+    private const string TakeTurn =
+        """
+        DECLARE
+            missing EXCEPTION;
+            PRAGMA EXCEPTION_INIT(missing, -942);
+            name_in_use EXCEPTION;
+            PRAGMA EXCEPTION_INIT(name_in_use, -955);
+        BEGIN
+            BEGIN
+                EXECUTE IMMEDIATE 'LOCK TABLE backwave.migration_lock IN EXCLUSIVE MODE';
+            EXCEPTION
+                WHEN missing THEN
+                    BEGIN
+                        EXECUTE IMMEDIATE 'CREATE TABLE backwave.migration_lock (unused NUMBER(1) NULL)';
+                    EXCEPTION
+                        WHEN name_in_use THEN NULL;
+                    END;
+                    EXECUTE IMMEDIATE 'LOCK TABLE backwave.migration_lock IN EXCLUSIVE MODE';
+            END;
+        END;
+        """;
+
     // Runs every embedded schema script in version order. Each script is a single anonymous PL/SQL block
     // (guarded object-by-object), so one ExecuteNonQuery per script is correct and Oracle's implicit DDL
     // commit needs no explicit transaction.
     private static async Task ApplyScriptsAsync(
         string connectionString, SchemaRewriter rewriter, CancellationToken cancellationToken)
     {
-        // A later script alters a table that other nodes can still be creating indexes and constraints on
-        // during a cold boot, or that live workers write to during an upgrade. DDL therefore waits for the
-        // table lock instead of failing at once with ORA-00054. The session does not go back to the pool,
-        // so the wait never reaches a store connection.
+        // Neither session goes back to the pool, so the lock and the DDL wait never reach a store connection.
         var unpooled = new OracleConnectionStringBuilder(connectionString) { Pooling = false };
+        await using var turn = new OracleConnection(unpooled.ConnectionString);
+        await turn.OpenAsync(cancellationToken).ConfigureAwait(false);
+        await using var turnTransaction = turn.BeginTransaction();
+        await using (var take = turn.CreateCommand())
+        {
+            take.CommandText = rewriter.Rewrite(TakeTurn);
+            // uncounted round trip: part of the one-time migration, like the scripts below.
+            await OracleRoundTrips.Cancellable(take.ExecuteNonQueryAsync(cancellationToken), cancellationToken).ConfigureAwait(false);
+        }
+
+        // A later script alters a table that live workers write to during an upgrade, or that a node of an
+        // older release, which does not take the lock above, still runs DDL on. DDL therefore waits for the
+        // table lock instead of failing at once with ORA-00054.
         await using var connection = new OracleConnection(unpooled.ConnectionString);
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
         await using (var wait = connection.CreateCommand())

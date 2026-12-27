@@ -13,11 +13,9 @@ namespace BackWave.Oracle.Tests;
 /// backwave schema the other tests own.
 ///
 /// Note on the negative control: the Postgres and SQL Server suites also run a coordinate:false control
-/// that reproduces the first-boot DDL race their coordination lock exists to serialize away. Oracle takes
-/// no such lock - the schema script is idempotent and concurrency-safe by construction (guarded object DDL,
-/// Oracle serializing DDL on each object inside the database, and the version seed under a lock on its own
-/// table). There is no migration-wide race to reproduce, so instead of a control that could never fire, the
-/// storm test asserts the Oracle-true outcome: even with coordinate:false the first-boot storm converges.
+/// that reproduces the first-boot DDL race their coordination lock exists to serialize away. The Oracle
+/// migrator takes its lock with coordinate:false too, so the storm test asserts that the first-boot storm
+/// converges there as well.
 /// </summary>
 [Collection("oracle")]
 public sealed class OracleCoordinatedMigrationTests : IAsyncLifetime
@@ -160,10 +158,8 @@ public sealed class OracleCoordinatedMigrationTests : IAsyncLifetime
         Assert.Equal(0, Convert.ToInt32(await pumps.ExecuteScalarAsync()));
     }
 
-    // Oracle-true analog of the siblings' negative control. Oracle takes no coordination lock, so the
-    // coordinate:false path is not a race waiting to happen - the guarded DDL is concurrency-safe on its
-    // own. This proves it: the same first-boot storm with coordinate:false still converges with no error
-    // and exactly one schema_version row.
+    // Oracle analog of the siblings' negative control: the migrator takes its lock with coordinate:false too,
+    // so the same first-boot storm converges with no error and exactly one schema_version row.
     [Fact]
     public async Task UncoordinatedFirstBootStorm_StillConverges_OnOracle()
     {

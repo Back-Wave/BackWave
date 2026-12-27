@@ -44,13 +44,9 @@ public sealed record OracleStoreOptions
     /// <summary>
     /// When <see langword="true"/> (the default), a cold-booting fleet survives the transient connection
     /// faults of a first-boot handshake storm: the migration retries with a bounded backoff instead of
-    /// crashing startup. On Oracle the schema script is idempotent and concurrency-safe on its own - every
-    /// object is created through a guarded block that swallows the duplicate-object and duplicate-key
-    /// races, and Oracle serializes DDL on each object inside the database - so several nodes can apply it
-    /// at once without a database lock. Setting this to <see langword="false"/> runs the script once with
-    /// no transient retry; it is safe when the deployment already serializes migration itself (a single
-    /// migration job, or one node booting before the rest). Either way the migration never lowers the
-    /// deployed version. Applies only when <see cref="AutoMigrate"/> is on; has no effect otherwise.
+    /// crashing startup. Setting this to <see langword="false"/> runs the scripts once with no transient
+    /// retry. Either way, one node at a time runs the scripts while the others wait for a database lock,
+    /// and the migration never lowers the deployed version. Applies only when <see cref="AutoMigrate"/> is on; has no effect otherwise.
     /// </summary>
     public bool CoordinateMigration { get; init; } = true;
 
