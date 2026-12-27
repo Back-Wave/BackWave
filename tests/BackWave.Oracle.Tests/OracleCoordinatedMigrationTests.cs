@@ -127,8 +127,8 @@ public sealed class OracleCoordinatedMigrationTests : IAsyncLifetime
         await OracleTestDatabase.ResetUserAsync(Schema);
         await OracleMigrator.MigrateAsync(MigrationConnectionString, Schema);
 
-        // Every Node in this storm should re-run the idempotent, guarded scripts and no-op - no error, no
-        // second schema_version row.
+        // Every Node in this storm should find the schema current and return - no error, no second
+        // schema_version row.
         var outcomes = await StormAsync(coordinate: true);
 
         Assert.All(outcomes, outcome => Assert.Null(outcome));
@@ -201,14 +201,16 @@ public sealed class OracleCoordinatedMigrationTests : IAsyncLifetime
 
     // The rows that race leaves behind, v1 and v2, fail every later stamp. A database an earlier build left
     // that way converges on the next boot.
-    [Fact]
-    public async Task MigratingOverTheSecondRowThatRaceLeft_KeepsOnlyTheNewestRow()
+    [Theory]
+    [InlineData(2)]
+    [InlineData(OracleMigrator.ExpectedSchemaVersion)]
+    public async Task MigratingOverTheSecondRowThatRaceLeft_KeepsOnlyTheNewestRow(int newest)
     {
         await OracleTestDatabase.ResetUserAsync(Schema);
         await OracleMigrator.MigrateAsync(MigrationConnectionString, Schema);
         await using var connection = new OracleConnection(MigrationConnectionString);
         await connection.OpenAsync();
-        await ExecuteAsync(connection, null, $"UPDATE {Schema}.schema_version SET version = 2");
+        await ExecuteAsync(connection, null, $"UPDATE {Schema}.schema_version SET version = {newest}");
         await ExecuteAsync(connection, null, $"INSERT INTO {Schema}.schema_version (version) VALUES (1)");
 
         await OracleMigrator.MigrateAsync(MigrationConnectionString, Schema);

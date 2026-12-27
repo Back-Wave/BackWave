@@ -26,23 +26,23 @@ public static class OracleMigrator
            || OracleFaultCodes.IsDeadlock(number);
 
     /// <summary>
-    /// Runs every schema script in version order, bringing the database up to the version this adapter
-    /// requires. Idempotent - safe to run against an already-current database. Each script after the first
-    /// returns at once when the database is stamped at its version or past it, so the run never lowers the
-    /// stamped version, for example on a database a newer release stamped during a rolling deploy. Transient connection faults,
+    /// Runs the schema scripts in version order when the schema is missing or older, bringing the database
+    /// up to the version this adapter requires. Idempotent - a database at that version or past it is left as
+    /// it is, so the run never lowers the stamped version, for example on a database a newer release stamped
+    /// during a rolling deploy. Transient connection faults,
     /// session and process limits at logon (ORA-00018, ORA-00020, ORA-02391), and deadlocks (ORA-00060,
     /// ORA-04020) from a fleet cold-boot are retried internally with a bounded backoff; a fault that persists past those attempts propagates.
     /// </summary>
     /// <param name="connectionString">The ODP.NET connection string for the target database.</param>
     /// <param name="cancellationToken">Token to cancel the migration.</param>
-    /// <returns>A task that completes once every script has run.</returns>
+    /// <returns>A task that completes once the schema is at this adapter's version or past it.</returns>
     /// <exception cref="OperationCanceledException">The token was cancelled.</exception>
     public static Task MigrateAsync(string connectionString, CancellationToken cancellationToken = default)
         => MigrateAsync(connectionString, SchemaRewriter.DefaultSchema, coordinate: true, cancellationToken);
 
     /// <summary>
-    /// Runs every schema script in version order under a custom schema, bringing the database up to the
-    /// version this adapter requires. Use this when the store is configured with a non-default schema name
+    /// Runs the schema scripts in version order under a custom schema when that schema is missing or older,
+    /// bringing the database up to the version this adapter requires. Use this when the store is configured with a non-default schema name
     /// so the out-of-band migration provisions the same schema the store expects. Idempotent - safe to run
     /// against an already-current database. It never lowers the stamped version, with
     /// <paramref name="coordinate"/> on or off.
@@ -61,7 +61,7 @@ public static class OracleMigrator
     /// once with no retry. The lock that lets one migration at a time run the scripts applies either way.
     /// </param>
     /// <param name="cancellationToken">Token to cancel the migration.</param>
-    /// <returns>A task that completes once every script has run.</returns>
+    /// <returns>A task that completes once the schema is at this adapter's version or past it.</returns>
     /// <exception cref="ArgumentException"><paramref name="schemaName"/> is not a valid identifier.</exception>
     /// <exception cref="OperationCanceledException">The token was cancelled.</exception>
     public static Task MigrateAsync(
@@ -168,11 +168,12 @@ public static class OracleMigrator
     }
 
     // True when the database is stamped at this adapter's version or past it, so no script has work to do.
+    // MIN, because a second, older row is work for the first script.
     private static async Task<bool> IsCurrentAsync(
         OracleConnection connection, SchemaRewriter rewriter, CancellationToken cancellationToken)
     {
         await using var command = connection.CreateCommand();
-        command.CommandText = rewriter.Rewrite("SELECT MAX(version) FROM backwave.schema_version");
+        command.CommandText = rewriter.Rewrite("SELECT MIN(version) FROM backwave.schema_version");
         try
         {
             // uncounted round trip: part of the one-time migration, like the scripts below.
