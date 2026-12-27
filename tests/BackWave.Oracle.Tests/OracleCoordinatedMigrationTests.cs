@@ -242,6 +242,36 @@ public sealed class OracleCoordinatedMigrationTests : IAsyncLifetime
         Assert.Equal(OracleMigrator.ExpectedSchemaVersion, await DeployedVersionAsync());
     }
 
+    // Two Nodes that run DDL on one table at once can deadlock on Oracle's library cache, and Oracle 19c does
+    // not always break that deadlock: the boot then hangs. An open write holds one migrator inside its
+    // ALTER TABLE (a TX wait), and the other must wait for its turn (a TM wait) and run no DDL of its own.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ASecondMigrator_WaitsItsTurn_WhileTheFirstRunsDdl(bool coordinate)
+    {
+        await OracleTestDatabase.ResetUserAsync(Schema);
+        await OracleMigrator.MigrateAsync(MigrationConnectionString, Schema);
+        await using var liveNode = new OracleConnection(MigrationConnectionString);
+        await liveNode.OpenAsync();
+        await ExecuteAsync(liveNode, null, $"ALTER TABLE {Schema}.purge_walks DROP (wrapped_cutoff)");
+        await ExecuteAsync(liveNode, null, $"UPDATE {Schema}.schema_version SET version = 8");
+        await using var openWrite = liveNode.BeginTransaction();
+        await ExecuteAsync(liveNode, openWrite,
+            $"INSERT INTO {Schema}.purge_walks (state_class, terminal_at, sequence, latest_cutoff, stalls) " +
+            "VALUES (3, SYSTIMESTAMP, 1, SYSTIMESTAMP, 0)");
+
+        var migrations = Enumerable.Range(0, 2)
+            .Select(_ => Task.Run(() => OracleMigrator.MigrateAsync(MigrationConnectionString, Schema, coordinate)))
+            .ToArray();
+        await WaitUntilAMigratorWaitsOnALockAsync("enq: TX%");
+        await WaitUntilAMigratorWaitsOnALockAsync("enq: TM%");
+        await openWrite.RollbackAsync();
+        await Task.WhenAll(migrations);
+
+        Assert.Equal(OracleMigrator.ExpectedSchemaVersion, await DeployedVersionAsync());
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -278,20 +308,20 @@ public sealed class OracleCoordinatedMigrationTests : IAsyncLifetime
     // Polls until a session of the storm user is waiting on a row or table lock now, so the step after it
     // runs while the migrator is blocked. v$session keeps a session's last event after the wait ends, so
     // the poll also requires state WAITING. Fails the test after 30 seconds.
-    private static async Task WaitUntilAMigratorWaitsOnALockAsync()
+    private static async Task WaitUntilAMigratorWaitsOnALockAsync(string eventPattern = "enq: T%")
     {
         await using var admin = new OracleConnection(OracleTestDatabase.SystemConnectionString);
         await admin.OpenAsync();
         await using var waiting = admin.CreateCommand();
         waiting.CommandText =
             $"SELECT count(*) FROM v$session WHERE username = '{Schema.ToUpperInvariant()}' " +
-            "AND state = 'WAITING' AND event LIKE 'enq: T%'";
+            $"AND state = 'WAITING' AND event LIKE '{eventPattern}'";
         var deadline = DateTime.UtcNow.AddSeconds(30);
         while (Convert.ToInt32(await waiting.ExecuteScalarAsync()) == 0)
         {
             if (DateTime.UtcNow >= deadline)
             {
-                Assert.Fail("No migrator session waited on a lock within 30 seconds.");
+                Assert.Fail($"No migrator session waited on '{eventPattern}' within 30 seconds.");
             }
             await Task.Delay(50);
         }
