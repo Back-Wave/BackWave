@@ -1,4 +1,6 @@
 -- BackWave schema v1 (Postgres dialect). Idempotent: safe to run on every deploy.
+-- An index is created only when the catalog lacks it: CREATE INDEX locks the table before it tests IF NOT EXISTS,
+-- so a run on a schema that already has the index would wait for live nodes.
 -- This file is the canonical schema artifact — a versioned, DBA-reviewable script;
 -- auto-migrate executes exactly this script, nothing else.
 
@@ -43,29 +45,65 @@ CREATE TABLE IF NOT EXISTS backwave.jobs (
 );
 
 -- The claim path: due Scheduled jobs per queue, oldest due first.
-CREATE INDEX IF NOT EXISTS ix_backwave_jobs_claim
-    ON backwave.jobs (queue, due_time, sequence) WHERE state = 0;
+DO $$
+BEGIN
+    IF to_regclass('backwave.ix_backwave_jobs_claim') IS NULL THEN
+        CREATE INDEX IF NOT EXISTS ix_backwave_jobs_claim
+            ON backwave.jobs (queue, due_time, sequence) WHERE state = 0;
+    END IF;
+END
+$$;
 
 -- The expiry sweep: live Leases per queue by expiry — also the I3 slot count per queue, so keying
 -- (queue, lease_expiry) lets that count seek instead of scanning every live Lease cluster-wide.
-CREATE INDEX IF NOT EXISTS ix_backwave_jobs_leased_queue
-    ON backwave.jobs (queue, lease_expiry) WHERE state = 2;
+DO $$
+BEGIN
+    IF to_regclass('backwave.ix_backwave_jobs_leased_queue') IS NULL THEN
+        CREATE INDEX IF NOT EXISTS ix_backwave_jobs_leased_queue
+            ON backwave.jobs (queue, lease_expiry) WHERE state = 2;
+    END IF;
+END
+$$;
 
-CREATE INDEX IF NOT EXISTS ix_backwave_jobs_schedule
-    ON backwave.jobs (schedule_id) WHERE schedule_id IS NOT NULL;
+DO $$
+BEGIN
+    IF to_regclass('backwave.ix_backwave_jobs_schedule') IS NULL THEN
+        CREATE INDEX IF NOT EXISTS ix_backwave_jobs_schedule
+            ON backwave.jobs (schedule_id) WHERE schedule_id IS NOT NULL;
+    END IF;
+END
+$$;
 
 -- The retention sweep: terminal jobs by class and terminal instant. Swept every poll, so it must
 -- never scan the live table.
-CREATE INDEX IF NOT EXISTS ix_backwave_jobs_terminal
-    ON backwave.jobs (state, terminal_at, sequence) WHERE terminal_at IS NOT NULL;
+DO $$
+BEGIN
+    IF to_regclass('backwave.ix_backwave_jobs_terminal') IS NULL THEN
+        CREATE INDEX IF NOT EXISTS ix_backwave_jobs_terminal
+            ON backwave.jobs (state, terminal_at, sequence) WHERE terminal_at IS NOT NULL;
+    END IF;
+END
+$$;
 
 -- Monitor list pagination orders by the sequence key, so pages seek instead of sorting the whole table.
-CREATE INDEX IF NOT EXISTS ix_backwave_jobs_sequence
-    ON backwave.jobs (sequence);
+DO $$
+BEGIN
+    IF to_regclass('backwave.ix_backwave_jobs_sequence') IS NULL THEN
+        CREATE INDEX IF NOT EXISTS ix_backwave_jobs_sequence
+            ON backwave.jobs (sequence);
+    END IF;
+END
+$$;
 
 -- The per-Workflow member scan (graph read, status projection, drain check).
-CREATE INDEX IF NOT EXISTS ix_backwave_jobs_workflow
-    ON backwave.jobs (workflow_id) WHERE workflow_id IS NOT NULL;
+DO $$
+BEGIN
+    IF to_regclass('backwave.ix_backwave_jobs_workflow') IS NULL THEN
+        CREATE INDEX IF NOT EXISTS ix_backwave_jobs_workflow
+            ON backwave.jobs (workflow_id) WHERE workflow_id IS NOT NULL;
+    END IF;
+END
+$$;
 
 -- The Continuation latch edges: each row resolves exactly once (invariant I2).
 CREATE TABLE IF NOT EXISTS backwave.job_parents (
@@ -74,8 +112,14 @@ CREATE TABLE IF NOT EXISTS backwave.job_parents (
     PRIMARY KEY (parent_id, child_id)
 );
 
-CREATE INDEX IF NOT EXISTS ix_backwave_job_parents_child
-    ON backwave.job_parents (child_id);
+DO $$
+BEGIN
+    IF to_regclass('backwave.ix_backwave_job_parents_child') IS NULL THEN
+        CREATE INDEX IF NOT EXISTS ix_backwave_job_parents_child
+            ON backwave.job_parents (child_id);
+    END IF;
+END
+$$;
 
 CREATE TABLE IF NOT EXISTS backwave.schedules (
     schedule_id   text PRIMARY KEY,
@@ -109,8 +153,14 @@ CREATE TABLE IF NOT EXISTS backwave.operator_audit (
 );
 
 -- Audit reads are by target, oldest first.
-CREATE INDEX IF NOT EXISTS ix_backwave_operator_audit_target
-    ON backwave.operator_audit (target, sequence);
+DO $$
+BEGIN
+    IF to_regclass('backwave.ix_backwave_operator_audit_target') IS NULL THEN
+        CREATE INDEX IF NOT EXISTS ix_backwave_operator_audit_target
+            ON backwave.operator_audit (target, sequence);
+    END IF;
+END
+$$;
 
 -- The Transition Log: an append-only, per-job history of state changes the Monitor surfaces as a
 -- timeline. Every state-changing op appends one row in the SAME transaction as the change. Bounded per
@@ -131,8 +181,14 @@ CREATE TABLE IF NOT EXISTS backwave.job_transitions (
 );
 
 -- The claim/report walk scans `position > cursor` across all jobs, in Position order.
-CREATE INDEX IF NOT EXISTS ix_backwave_job_transitions_position
-    ON backwave.job_transitions (position);
+DO $$
+BEGIN
+    IF to_regclass('backwave.ix_backwave_job_transitions_position') IS NULL THEN
+        CREATE INDEX IF NOT EXISTS ix_backwave_job_transitions_position
+            ON backwave.job_transitions (position);
+    END IF;
+END
+$$;
 
 -- One row per registered Observer: its durable cursor, claim Lease, and the subscription filter.
 -- cursor_pos: global Position up to and including which every matching row is delivered-or-dead-lettered;
@@ -188,14 +244,26 @@ CREATE TABLE IF NOT EXISTS backwave.job_tags (
 );
 
 -- The unscoped facet/filter read groups by dimension.
-CREATE INDEX IF NOT EXISTS ix_backwave_job_tags_key_value
-    ON backwave.job_tags (key, value);
+DO $$
+BEGIN
+    IF to_regclass('backwave.ix_backwave_job_tags_key_value') IS NULL THEN
+        CREATE INDEX IF NOT EXISTS ix_backwave_job_tags_key_value
+            ON backwave.job_tags (key, value);
+    END IF;
+END
+$$;
 
 -- Tag Suggest: case-insensitive prefix completion. An expression index on the ASCII-folded (key, value)
 -- under the "C" collation serves the suggest's `lower(...) COLLATE "C" LIKE 'prefix%'` range scans in
 -- byte-ordinal order.
-CREATE INDEX IF NOT EXISTS ix_backwave_job_tags_lower_key_value
-    ON backwave.job_tags (lower(key) COLLATE "C", lower(value) COLLATE "C");
+DO $$
+BEGIN
+    IF to_regclass('backwave.ix_backwave_job_tags_lower_key_value') IS NULL THEN
+        CREATE INDEX IF NOT EXISTS ix_backwave_job_tags_lower_key_value
+            ON backwave.job_tags (lower(key) COLLATE "C", lower(value) COLLATE "C");
+    END IF;
+END
+$$;
 
 -- The Workflows row: identity + config. A Workflow's status is always a PROJECTION of member states,
 -- never stored. retention is the policy enum (0 = UnitUntilDrained). restarted_from is the lineage

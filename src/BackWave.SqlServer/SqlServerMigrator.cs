@@ -21,8 +21,9 @@ public static class SqlServerMigrator
     /// <summary>
     /// Runs, in version order, each schema script newer than the version the database is stamped at,
     /// bringing the database up to the version this adapter requires. Idempotent - safe to run against an
-    /// already-current database. Migration is coordinated across a cold-booting fleet: exactly one caller
-    /// applies a script while the rest block, re-check, and skip the scripts already applied. The scripts the database lacks each run in their own transaction, so
+    /// already-current database. It never lowers the stamped version: a database stamped at this version or
+    /// past it, for example by a newer release during a rolling deploy, is left as it is. Migration is
+    /// coordinated across a cold-booting fleet: exactly one caller applies a script while the rest block, re-check, and skip the scripts already applied. The scripts the database lacks each run in their own transaction, so
     /// each script is atomic (all-or-nothing) and holds its locks only until it commits, and a migration
     /// that stops part way resumes from the last script it committed. Transient
     /// connection faults from a fleet cold-boot (a connection-handshake storm against a cold pool) are
@@ -38,10 +39,11 @@ public static class SqlServerMigrator
 
     /// <summary>
     /// Runs, in version order, each schema script newer than the version the database is stamped at,
-    /// under a custom schema, bringing the database up to the version this adapter requires. With
-    /// <c>coordinate</c> set to <see langword="false"/> it runs every script instead. Use this when the store is configured with a non-default
-    /// schema name so the out-of-band migration provisions the same schema the store expects.
-    /// Idempotent — safe to run against an already-current database.
+    /// under a custom schema, bringing the database up to the version this adapter requires. Use this when the
+    /// store is configured with a non-default schema name so the out-of-band migration provisions the same
+    /// schema the store expects. Idempotent — safe to run against an already-current database. It never
+    /// lowers the stamped version: a database stamped at this version or past it, for example by a newer
+    /// release during a rolling deploy, is left as it is.
     /// </summary>
     /// <param name="connectionString">The ADO.NET connection string for the target database.</param>
     /// <param name="schemaName">
@@ -55,16 +57,13 @@ public static class SqlServerMigrator
     /// script while the rest block, re-check, and skip the scripts already applied. Each script the database lacks runs in its own
     /// transaction, so each script is atomic (all-or-nothing) and a stopped migration resumes from the last
     /// script it committed.
-    /// Setting it to <see langword="false"/> is a footgun: it restores the unguarded first-migration
-    /// race (concurrent first-boot migrators can throw a duplicate-object error) and is safe only when
-    /// the deployment already serializes migration itself (a single migration job, or one Node booting
-    /// before the rest).
+    /// Setting it to <see langword="false"/> runs the same scripts with no lock and no transient retry. It is a
+    /// footgun: it restores the unguarded first-migration race (concurrent first-boot migrators can throw a
+    /// duplicate-object error) and is safe only when the deployment already serializes migration itself (a
+    /// single migration job, or one Node booting before the rest).
     /// </param>
     /// <param name="cancellationToken">Token to cancel the migration.</param>
-    /// <returns>
-    /// A task that completes once the scripts have run: with <paramref name="coordinate"/> on, each script the database
-    /// lacked; with it off, every script.
-    /// </returns>
+    /// <returns>A task that completes once every script the database lacked has run.</returns>
     /// <exception cref="ArgumentException"><paramref name="schemaName"/> is not a valid identifier.</exception>
     /// <exception cref="OperationCanceledException">The token was cancelled.</exception>
     public static async Task MigrateAsync(
@@ -79,7 +78,8 @@ public static class SqlServerMigrator
             // surface — no transient retry, unlike the coordinated path below.
             await using var opt = new SqlConnection(connectionString);
             await opt.OpenAsync(cancellationToken).ConfigureAwait(false);
-            await ApplyScriptsAsync(opt, transaction: null, rewriter, cancellationToken).ConfigureAwait(false);
+            var deployed = await ReadDeployedVersionAsync(opt, transaction: null, rewriter, cancellationToken).ConfigureAwait(false);
+            await ApplyScriptsAsync(opt, transaction: null, rewriter, deployed, cancellationToken).ConfigureAwait(false);
             return;
         }
 
@@ -206,10 +206,10 @@ public static class SqlServerMigrator
     // Each script is a single batch (the SqlServer schema has no GO separators), so
     // one ExecuteNonQuery per script is correct.
     private static async Task ApplyScriptsAsync(
-        SqlConnection connection, SqlTransaction? transaction, SchemaRewriter rewriter,
+        SqlConnection connection, SqlTransaction? transaction, SchemaRewriter rewriter, int deployed,
         CancellationToken cancellationToken)
     {
-        foreach (var script in Scripts())
+        foreach (var script in Scripts().Skip(deployed))
         {
             await ApplyScriptAsync(connection, transaction, rewriter, script, cancellationToken).ConfigureAwait(false);
         }

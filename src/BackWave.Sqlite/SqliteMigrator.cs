@@ -31,23 +31,25 @@ public static partial class SqliteMigrator
     private const int MigrationBusyTimeoutMs = 30_000;
 
     /// <summary>
-    /// Runs every schema script in version order against the database file, bringing it up to the
-    /// version this adapter requires. Enables write-ahead logging on the file as part of the run.
-    /// Idempotent — safe to run against an already-current database, so "run it on every deploy" is
-    /// a legitimate strategy.
+    /// Runs, in version order, each schema script newer than the version the database file is stamped at,
+    /// bringing it up to the version this adapter requires. Enables write-ahead logging on the file as part
+    /// of the run. Idempotent — safe to run against an already-current database, so "run it on every
+    /// deploy" is a legitimate strategy. It never lowers the stamped version: a file stamped at this version
+    /// or past it, for example by a newer release, is left as it is.
     /// </summary>
     /// <param name="connectionString">The <c>Microsoft.Data.Sqlite</c> connection string for the target database file.</param>
     /// <param name="cancellationToken">Token to cancel the migration.</param>
-    /// <returns>A task that completes once every script has run.</returns>
+    /// <returns>A task that completes once every script the file lacked has run.</returns>
     /// <exception cref="OperationCanceledException">The token was cancelled.</exception>
     public static Task MigrateAsync(string connectionString, CancellationToken cancellationToken = default)
         => MigrateAsync(connectionString, SchemaRewriter.DefaultPrefix, coordinate: true, cancellationToken);
 
     /// <summary>
-    /// Runs every schema script in version order under a custom table prefix, bringing the database
-    /// file up to the version this adapter requires. Use this when the store is configured with a
-    /// non-default table prefix so the out-of-band migration provisions the same table names the store
-    /// expects. Enables write-ahead logging and is idempotent, exactly like the default-prefix overload.
+    /// Runs, in version order, each schema script newer than the version the database file is stamped at,
+    /// under a custom table prefix, bringing the file up to the version this adapter requires. Use this when
+    /// the store is configured with a non-default table prefix so the out-of-band migration provisions the
+    /// same table names the store expects. Enables write-ahead logging, is idempotent, and never lowers the
+    /// stamped version, exactly like the default-prefix overload, with <paramref name="coordinate"/> on or off.
     /// </summary>
     /// <param name="connectionString">The <c>Microsoft.Data.Sqlite</c> connection string for the target database file.</param>
     /// <param name="tablePrefix">
@@ -66,7 +68,7 @@ public static partial class SqliteMigrator
     /// migration itself.
     /// </param>
     /// <param name="cancellationToken">Token to cancel the migration.</param>
-    /// <returns>A task that completes once every script has run.</returns>
+    /// <returns>A task that completes once every script the file lacked has run.</returns>
     /// <exception cref="ArgumentException"><paramref name="tablePrefix"/> is not a valid identifier root.</exception>
     /// <exception cref="OperationCanceledException">The token was cancelled.</exception>
     public static async Task MigrateAsync(

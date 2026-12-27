@@ -12,4 +12,4 @@ IF COL_LENGTH('backwave.workflows', 'cancelled_at') IS NULL
     ALTER TABLE backwave.workflows ADD cancelled_at datetimeoffset(7) NULL;
 
 -- v1 seeds the row with an INSERT guarded by WHERE NOT EXISTS, so every later version stamps by UPDATE.
-UPDATE backwave.schema_version SET version = 7;
+UPDATE backwave.schema_version SET version = 7 WHERE version < 7;

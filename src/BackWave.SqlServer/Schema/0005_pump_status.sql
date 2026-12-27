@@ -33,4 +33,4 @@ IF NOT EXISTS (SELECT 1 FROM sys.indexes
     CREATE INDEX ix_backwave_pumps_reported_at ON backwave.pumps (reported_at);
 
 -- v1 seeds the row with an INSERT guarded by WHERE NOT EXISTS, so every later version stamps by UPDATE.
-UPDATE backwave.schema_version SET version = 5;
+UPDATE backwave.schema_version SET version = 5 WHERE version < 5;

@@ -14,4 +14,4 @@ CREATE TABLE IF NOT EXISTS backwave.purge_walks (
 );
 
 -- v1 seeds the row with an INSERT guarded by WHERE NOT EXISTS, so every later version stamps by UPDATE.
-UPDATE backwave.schema_version SET version = 10;
+UPDATE backwave.schema_version SET version = 10 WHERE version < 10;

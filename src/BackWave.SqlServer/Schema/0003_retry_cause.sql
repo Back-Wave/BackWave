@@ -22,4 +22,4 @@ IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'ix_backwave_jobs_retrying
         ON backwave.jobs (sequence) WHERE state = 0 AND retry_cause IS NOT NULL');
 
 -- v1 seeds the row with an INSERT guarded by WHERE NOT EXISTS, so every later version stamps by UPDATE.
-UPDATE backwave.schema_version SET version = 3;
+UPDATE backwave.schema_version SET version = 3 WHERE version < 3;

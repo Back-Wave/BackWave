@@ -242,6 +242,31 @@ public sealed class OracleCoordinatedMigrationTests : IAsyncLifetime
         Assert.Equal(OracleMigrator.ExpectedSchemaVersion, await DeployedVersionAsync());
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AMigrationOnANewerSchema_NeverWritesALowerVersion(bool coordinate)
+    {
+        await OracleTestDatabase.ResetUserAsync(Schema);
+        await OracleMigrator.MigrateAsync(MigrationConnectionString, Schema);
+        await using var connection = new OracleConnection(MigrationConnectionString);
+        await connection.OpenAsync();
+        await ExecuteAsync(connection, null, $"UPDATE {Schema}.schema_version SET version = {OracleMigrator.ExpectedSchemaVersion + 1}");
+        await ExecuteAsync(connection, null,
+            $"""
+            CREATE TRIGGER {Schema}.refuse_lower_stamp BEFORE UPDATE ON {Schema}.schema_version FOR EACH ROW
+            WHEN (NEW.version < OLD.version)
+            BEGIN
+                RAISE_APPLICATION_ERROR(-20440, 'schema version set back');
+            END;
+            """);
+
+        await OracleMigrator.MigrateAsync(MigrationConnectionString, Schema, coordinate);
+
+        Assert.Equal(1, await SchemaVersionRowCountAsync());
+        Assert.Equal(OracleMigrator.ExpectedSchemaVersion + 1, await DeployedVersionAsync());
+    }
+
     private static async Task ExecuteAsync(OracleConnection connection, OracleTransaction? transaction, string sql)
     {
         await using var command = connection.CreateCommand();

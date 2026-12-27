@@ -67,6 +67,19 @@ public sealed partial class SchemaGateTests
         Assert.Equal(ExpectedVersion(adapter), scripts.Count);
     }
 
+    [Theory]
+    [MemberData(nameof(Adapters))]
+    public void EveryStamp_OnlyRaisesTheVersion(string adapter, Assembly adapterAssembly)
+    {
+        var unguarded = SchemaScripts.Load(adapterAssembly).Skip(1)
+            .SelectMany(script => Stamp().Matches(script.Sql)
+                .Where(stamp => stamp.Groups["guard"].Value != stamp.Groups["version"].Value)
+                .Select(stamp => $"{adapter} {script.ResourceName}: {stamp.Value}"))
+            .ToList();
+
+        Assert.True(unguarded.Count == 0, $"Unguarded stamps:{Environment.NewLine}{string.Join(Environment.NewLine, unguarded)}");
+    }
+
     private static int ExpectedVersion(string adapter) => adapter switch
     {
         "Postgres" => PostgresMigrator.ExpectedSchemaVersion,
@@ -80,6 +93,9 @@ public sealed partial class SchemaGateTests
 
     [GeneratedRegex(@"SET version = (\d+)", RegexOptions.IgnoreCase)]
     private static partial Regex StampedVersion();
+
+    [GeneratedRegex(@"SET version = (?<version>\d+)(?:\s+WHERE version < (?<guard>\d+))?", RegexOptions.IgnoreCase)]
+    private static partial Regex Stamp();
 
     [Fact]
     public void Sqlite_ShipsOneIncrementalStepPerVersion_InVersionOrder()
@@ -99,17 +115,17 @@ public sealed partial class SchemaGateTests
         var auditDetail = scripts[3];
         Assert.EndsWith("0004_audit_detail.sql", auditDetail.ResourceName, StringComparison.Ordinal);
         Assert.Contains("ADD COLUMN detail TEXT NULL", auditDetail.Sql, StringComparison.Ordinal);
-        Assert.Contains("UPDATE backwave_schema_version SET version = 4;", auditDetail.Sql, StringComparison.Ordinal);
+        Assert.Contains("UPDATE backwave_schema_version SET version = 4 WHERE version < 4;", auditDetail.Sql, StringComparison.Ordinal);
 
         var pumpStatus = scripts[4];
         Assert.EndsWith("0005_pump_status.sql", pumpStatus.ResourceName, StringComparison.Ordinal);
         Assert.Contains("CREATE TABLE IF NOT EXISTS backwave_pumps", pumpStatus.Sql, StringComparison.Ordinal);
-        Assert.Contains("UPDATE backwave_schema_version SET version = 5;", pumpStatus.Sql, StringComparison.Ordinal);
+        Assert.Contains("UPDATE backwave_schema_version SET version = 5 WHERE version < 5;", pumpStatus.Sql, StringComparison.Ordinal);
 
         var workflowCancel = scripts[5];
         Assert.EndsWith("0006_workflow_cancel.sql", workflowCancel.ResourceName, StringComparison.Ordinal);
         Assert.Contains("ADD COLUMN cancelled_at INTEGER NULL", workflowCancel.Sql, StringComparison.Ordinal);
-        Assert.Contains("UPDATE backwave_schema_version SET version = 6;", workflowCancel.Sql, StringComparison.Ordinal);
+        Assert.Contains("UPDATE backwave_schema_version SET version = 6 WHERE version < 6;", workflowCancel.Sql, StringComparison.Ordinal);
 
         var agents = scripts[6];
         Assert.EndsWith("0007_agents.sql", agents.ResourceName, StringComparison.Ordinal);

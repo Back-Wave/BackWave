@@ -19,4 +19,4 @@ SELECT COALESCE(MAX(position), 0) FROM backwave_job_transitions
 WHERE NOT EXISTS (SELECT 1 FROM backwave_transition_position);
 
 -- v1 seeds the row with an INSERT guarded by WHERE NOT EXISTS, so every later version stamps by UPDATE.
-UPDATE backwave_schema_version SET version = 2;
+UPDATE backwave_schema_version SET version = 2 WHERE version < 2;

@@ -43,7 +43,8 @@ public sealed record PostgresStoreOptions
     /// duplicate-type error even though the scripts use <c>IF NOT EXISTS</c>. Turning it off is a
     /// footgun: it restores that race and is safe only when your deployment already serializes
     /// migration itself (for example a dedicated migration step, or a single Node that boots before the
-    /// rest). Applies only when <see cref="AutoMigrate"/> is on; has no effect otherwise.
+    /// rest). Either way the migration runs only the scripts newer than the deployed version and never
+    /// lowers it. Applies only when <see cref="AutoMigrate"/> is on; has no effect otherwise.
     /// </summary>
     public bool CoordinateMigration { get; init; } = true;
 
