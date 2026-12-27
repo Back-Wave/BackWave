@@ -67,6 +67,22 @@ public sealed partial class SchemaGateTests
         Assert.Equal(ExpectedVersion(adapter), scripts.Count);
     }
 
+    // The migrator skips each script at or below the stamped version, but a node of an older release, or a run by
+    // hand, can still run a script on a schema stamped past it. Every stamp then has to leave a later version in
+    // place: SET version = N WHERE version < N.
+    [Theory]
+    [MemberData(nameof(Adapters))]
+    public void EveryStamp_OnlyRaisesTheVersion(string adapter, Assembly adapterAssembly)
+    {
+        var unguarded = SchemaScripts.Load(adapterAssembly).Skip(1)
+            .SelectMany(script => Stamp().Matches(script.Sql)
+                .Where(stamp => stamp.Groups["guard"].Value != stamp.Groups["version"].Value)
+                .Select(stamp => $"{adapter} {script.ResourceName}: {stamp.Value}"))
+            .ToList();
+
+        Assert.True(unguarded.Count == 0, $"Unguarded stamps:{Environment.NewLine}{string.Join(Environment.NewLine, unguarded)}");
+    }
+
     private static int ExpectedVersion(string adapter) => adapter switch
     {
         "Postgres" => PostgresMigrator.ExpectedSchemaVersion,
@@ -80,6 +96,9 @@ public sealed partial class SchemaGateTests
 
     [GeneratedRegex(@"SET version = (\d+)", RegexOptions.IgnoreCase)]
     private static partial Regex StampedVersion();
+
+    [GeneratedRegex(@"SET version = (?<version>\d+)(?:\s+WHERE version < (?<guard>\d+))?", RegexOptions.IgnoreCase)]
+    private static partial Regex Stamp();
 
     [Fact]
     public void Sqlite_ShipsOneIncrementalStepPerVersion_InVersionOrder()
