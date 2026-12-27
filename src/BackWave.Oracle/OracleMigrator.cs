@@ -10,10 +10,11 @@ namespace BackWave.Oracle;
 /// Creates and upgrades the BackWave Oracle schema by running the adapter's versioned schema scripts.
 /// The scripts are idempotent, so running them more than once is safe. This is the same work the adapter
 /// does when auto-migration is enabled; call it directly from a deployment pipeline when you prefer to
-/// control schema changes yourself. When a whole fleet cold-boots with auto-migrate on, no migration-wide
-/// lock is needed: every object is created through a guarded block that swallows the duplicate-object
-/// races, Oracle serializes DDL on each object inside the database, and the version row is seeded under a
-/// brief lock on its own table, so concurrent migrators converge on the same schema.
+/// control schema changes yourself. A migration returns at once when the database is already at this
+/// adapter's version or past it. Otherwise it takes a lock on the <c>migration_lock</c> table, which it
+/// creates in the schema when it is missing, so one node at a time runs the scripts. The other nodes wait
+/// with no time limit until the lock is free or their token is cancelled. Nodes on a release before 1.11.1
+/// do not take this lock. A migration uses two sessions, one that holds the lock and one that runs the scripts.
 /// </summary>
 public static class OracleMigrator
 {
@@ -25,23 +26,23 @@ public static class OracleMigrator
            || OracleFaultCodes.IsDeadlock(number);
 
     /// <summary>
-    /// Runs every schema script in version order, bringing the database up to the version this adapter
-    /// requires. Idempotent - safe to run against an already-current database. Each script after the first
-    /// returns at once when the database is stamped at its version or past it, so the run never lowers the
-    /// stamped version, for example on a database a newer release stamped during a rolling deploy. Transient connection faults,
+    /// Runs the schema scripts in version order when the schema is missing or older, bringing the database
+    /// up to the version this adapter requires. Idempotent - a database at that version or past it is left as
+    /// it is, so the run never lowers the stamped version, for example on a database a newer release stamped
+    /// during a rolling deploy. Transient connection faults,
     /// session and process limits at logon (ORA-00018, ORA-00020, ORA-02391), and deadlocks (ORA-00060,
     /// ORA-04020) from a fleet cold-boot are retried internally with a bounded backoff; a fault that persists past those attempts propagates.
     /// </summary>
     /// <param name="connectionString">The ODP.NET connection string for the target database.</param>
     /// <param name="cancellationToken">Token to cancel the migration.</param>
-    /// <returns>A task that completes once every script has run.</returns>
+    /// <returns>A task that completes once the schema is at this adapter's version or past it.</returns>
     /// <exception cref="OperationCanceledException">The token was cancelled.</exception>
     public static Task MigrateAsync(string connectionString, CancellationToken cancellationToken = default)
         => MigrateAsync(connectionString, SchemaRewriter.DefaultSchema, coordinate: true, cancellationToken);
 
     /// <summary>
-    /// Runs every schema script in version order under a custom schema, bringing the database up to the
-    /// version this adapter requires. Use this when the store is configured with a non-default schema name
+    /// Runs the schema scripts in version order under a custom schema when that schema is missing or older,
+    /// bringing the database up to the version this adapter requires. Use this when the store is configured with a non-default schema name
     /// so the out-of-band migration provisions the same schema the store expects. Idempotent - safe to run
     /// against an already-current database. It never lowers the stamped version, with
     /// <paramref name="coordinate"/> on or off.
@@ -56,12 +57,11 @@ public static class OracleMigrator
     /// When <see langword="true"/> (the default), a cold-booting fleet rides out the transient connection
     /// faults of a first-boot handshake storm, the session and process limits at logon (ORA-00018,
     /// ORA-00020, ORA-02391), and the deadlocks (ORA-00060, ORA-04020) of nodes that create
-    /// the same object at once, with a bounded retry. The Oracle schema script is idempotent, so no
-    /// migration-wide lock is taken either way. Setting it to <see langword="false"/> runs the script once
-    /// with no retry; it is safe when the deployment already serializes migration itself.
+    /// the same object at once, with a bounded retry. Setting it to <see langword="false"/> runs the scripts
+    /// once with no retry. The lock that lets one migration at a time run the scripts applies either way.
     /// </param>
     /// <param name="cancellationToken">Token to cancel the migration.</param>
-    /// <returns>A task that completes once every script has run.</returns>
+    /// <returns>A task that completes once the schema is at this adapter's version or past it.</returns>
     /// <exception cref="ArgumentException"><paramref name="schemaName"/> is not a valid identifier.</exception>
     /// <exception cref="OperationCanceledException">The token was cancelled.</exception>
     public static Task MigrateAsync(
@@ -84,16 +84,15 @@ public static class OracleMigrator
 
         if (!coordinate)
         {
-            // Opt-out path: documented as caller-serialized, so a fault here is a real failure to surface -
-            // no transient retry, unlike the coordinated path below.
+            // Opt-out path: a fault here is a real failure to surface - no transient retry, unlike the
+            // coordinated path below.
             await ApplyScriptsAsync(connectionString, rewriter, cancellationToken).ConfigureAwait(false);
             return;
         }
 
         // Cold-boot resilience. When a whole fleet cold-boots at once, a booting node can hit TRANSIENT
-        // listener/handshake faults it did nothing to cause. The schema script is idempotent and
-        // concurrency-safe by construction (guarded DDL + DDL serialized on each object by Oracle), so
-        // re-running it converges; ride out a bounded number of transient faults instead of crashing
+        // listener/handshake faults it did nothing to cause. The schema scripts are idempotent, so
+        // re-running them converges; ride out a bounded number of transient faults instead of crashing
         // startup. A retry budget bounds the retry by time as well, because a host that does not answer
         // costs a full connect timeout on each attempt. On exhaustion the last fault propagates (fail-stop
         // preserved).
@@ -120,17 +119,99 @@ public static class OracleMigrator
         return attempt < maxAttempts && (retryBudget is not { } budget || elapsed < budget);
     }
 
+    // Lets one migrator at a time run the scripts. Nodes that create indexes on one table at once can deadlock
+    // on Oracle's library cache, which ddl_lock_timeout does not bound and which Oracle 19c does not always
+    // break. Every DDL statement commits, so the session that runs the scripts cannot hold a lock across
+    // them: a second session holds this one until its transaction ends. It cannot be on schema_version,
+    // which the scripts lock and write. DBMS_LOCK would need a grant that the schema user does not have.
+    private const string TakeTurn =
+        """
+        DECLARE
+            missing EXCEPTION;
+            PRAGMA EXCEPTION_INIT(missing, -942);
+            name_in_use EXCEPTION;
+            PRAGMA EXCEPTION_INIT(name_in_use, -955);
+        BEGIN
+            BEGIN
+                EXECUTE IMMEDIATE 'LOCK TABLE backwave.migration_lock IN EXCLUSIVE MODE WAIT 1';
+            EXCEPTION
+                WHEN missing THEN
+                    BEGIN
+                        EXECUTE IMMEDIATE 'CREATE TABLE backwave.migration_lock (unused NUMBER(1) NULL)';
+                    EXCEPTION
+                        WHEN name_in_use THEN NULL;
+                    END;
+                    EXECUTE IMMEDIATE 'LOCK TABLE backwave.migration_lock IN EXCLUSIVE MODE WAIT 1';
+            END;
+        END;
+        """;
+
+    // Waits for the lock in steps of one second, because ODP.NET does not cut a lock wait short on a cancel.
+    private static async Task TakeTurnAsync(
+        OracleConnection connection, SchemaRewriter rewriter, CancellationToken cancellationToken)
+    {
+        await using var take = connection.CreateCommand();
+        take.CommandText = rewriter.Rewrite(TakeTurn);
+        while (true)
+        {
+            try
+            {
+                // uncounted round trip: part of the one-time migration, like the scripts below.
+                await OracleRoundTrips.Cancellable(take.ExecuteNonQueryAsync(cancellationToken), cancellationToken).ConfigureAwait(false);
+                return;
+            }
+            catch (OracleException exception) when (exception.Number == 54) // the lock is still held
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+        }
+    }
+
+    // True when the database is stamped at this adapter's version or past it, so no script has work to do.
+    // MIN, because a second, older row is work for the first script.
+    private static async Task<bool> IsCurrentAsync(
+        OracleConnection connection, SchemaRewriter rewriter, CancellationToken cancellationToken)
+    {
+        await using var command = connection.CreateCommand();
+        command.CommandText = rewriter.Rewrite("SELECT MIN(version) FROM backwave.schema_version");
+        try
+        {
+            // uncounted round trip: part of the one-time migration, like the scripts below.
+            var version = await OracleRoundTrips.Cancellable(command.ExecuteScalarAsync(cancellationToken), cancellationToken).ConfigureAwait(false);
+            return version is not (null or DBNull) && Convert.ToInt32(version) >= ExpectedSchemaVersion;
+        }
+        catch (OracleException exception) when (exception.Number == 942) // no schema yet
+        {
+            return false;
+        }
+    }
+
     // Runs every embedded schema script in version order. Each script is a single anonymous PL/SQL block
     // (guarded object-by-object), so one ExecuteNonQuery per script is correct and Oracle's implicit DDL
     // commit needs no explicit transaction.
     private static async Task ApplyScriptsAsync(
         string connectionString, SchemaRewriter rewriter, CancellationToken cancellationToken)
     {
-        // A later script alters a table that other nodes can still be creating indexes and constraints on
-        // during a cold boot, or that live workers write to during an upgrade. DDL therefore waits for the
-        // table lock instead of failing at once with ORA-00054. The session does not go back to the pool,
-        // so the wait never reaches a store connection.
-        var unpooled = new OracleConnectionStringBuilder(connectionString) { Pooling = false };
+        // Neither session goes back to the pool, so the lock and the DDL wait never reach a store connection.
+        // Neither joins the caller's TransactionScope, which would refuse the lock's own transaction.
+        var unpooled = new OracleConnectionStringBuilder(connectionString) { Pooling = false, Enlist = "false" };
+        await using var turn = new OracleConnection(unpooled.ConnectionString);
+        await turn.OpenAsync(cancellationToken).ConfigureAwait(false);
+        if (await IsCurrentAsync(turn, rewriter, cancellationToken).ConfigureAwait(false))
+        {
+            return;
+        }
+        await using var turnTransaction = turn.BeginTransaction();
+        await TakeTurnAsync(turn, rewriter, cancellationToken).ConfigureAwait(false);
+        // Another node can have migrated during the wait.
+        if (await IsCurrentAsync(turn, rewriter, cancellationToken).ConfigureAwait(false))
+        {
+            return;
+        }
+
+        // A later script alters a table that live workers write to during an upgrade, or that a node of an
+        // older release, which does not take the lock above, still runs DDL on. DDL therefore waits for the
+        // table lock instead of failing at once with ORA-00054.
         await using var connection = new OracleConnection(unpooled.ConnectionString);
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
         await using (var wait = connection.CreateCommand())

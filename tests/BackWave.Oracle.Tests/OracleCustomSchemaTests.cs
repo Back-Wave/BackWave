@@ -448,6 +448,7 @@ public sealed class OracleCustomSchemaTests : IAsyncLifetime
 
     // The names Oracle generates (the constraint and LOB indexes, the LOB segments, the identity sequences) differ
     // from schema to schema, so they are left out.
+    // The migration lock's table is left out too: a schema that an older build migrated to this version lacks it.
     private static async Task<SortedSet<string>> ObjectsAsync(string connectionString)
     {
         await using var connection = new OracleConnection(connectionString);
@@ -457,6 +458,7 @@ public sealed class OracleCustomSchemaTests : IAsyncLifetime
             """
             SELECT object_type || ' ' || object_name || ' ' || status FROM user_objects
             WHERE object_name NOT LIKE 'SYS\_%' ESCAPE '\' AND object_name NOT LIKE 'ISEQ$$\_%' ESCAPE '\'
+              AND object_name <> 'MIGRATION_LOCK'
             """;
         var objects = new SortedSet<string>(StringComparer.Ordinal);
         await using var reader = await command.ExecuteReaderAsync();

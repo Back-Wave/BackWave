@@ -1,3 +1,4 @@
+using System.Transactions;
 using Oracle.ManagedDataAccess.Client;
 
 namespace BackWave.Oracle.Tests;
@@ -13,11 +14,9 @@ namespace BackWave.Oracle.Tests;
 /// backwave schema the other tests own.
 ///
 /// Note on the negative control: the Postgres and SQL Server suites also run a coordinate:false control
-/// that reproduces the first-boot DDL race their coordination lock exists to serialize away. Oracle takes
-/// no such lock - the schema script is idempotent and concurrency-safe by construction (guarded object DDL,
-/// Oracle serializing DDL on each object inside the database, and the version seed under a lock on its own
-/// table). There is no migration-wide race to reproduce, so instead of a control that could never fire, the
-/// storm test asserts the Oracle-true outcome: even with coordinate:false the first-boot storm converges.
+/// that reproduces the first-boot DDL race their coordination lock exists to serialize away. The Oracle
+/// migrator takes its lock with coordinate:false too, so the storm test asserts that the first-boot storm
+/// converges there as well.
 /// </summary>
 [Collection("oracle")]
 public sealed class OracleCoordinatedMigrationTests : IAsyncLifetime
@@ -128,8 +127,8 @@ public sealed class OracleCoordinatedMigrationTests : IAsyncLifetime
         await OracleTestDatabase.ResetUserAsync(Schema);
         await OracleMigrator.MigrateAsync(MigrationConnectionString, Schema);
 
-        // Every Node in this storm should re-run the idempotent, guarded scripts and no-op - no error, no
-        // second schema_version row.
+        // Every Node in this storm should find the schema current and return - no error, no second
+        // schema_version row.
         var outcomes = await StormAsync(coordinate: true);
 
         Assert.All(outcomes, outcome => Assert.Null(outcome));
@@ -160,10 +159,8 @@ public sealed class OracleCoordinatedMigrationTests : IAsyncLifetime
         Assert.Equal(0, Convert.ToInt32(await pumps.ExecuteScalarAsync()));
     }
 
-    // Oracle-true analog of the siblings' negative control. Oracle takes no coordination lock, so the
-    // coordinate:false path is not a race waiting to happen - the guarded DDL is concurrency-safe on its
-    // own. This proves it: the same first-boot storm with coordinate:false still converges with no error
-    // and exactly one schema_version row.
+    // Oracle analog of the siblings' negative control: the migrator takes its lock with coordinate:false too,
+    // so the same first-boot storm converges with no error and exactly one schema_version row.
     [Fact]
     public async Task UncoordinatedFirstBootStorm_StillConverges_OnOracle()
     {
@@ -204,14 +201,16 @@ public sealed class OracleCoordinatedMigrationTests : IAsyncLifetime
 
     // The rows that race leaves behind, v1 and v2, fail every later stamp. A database an earlier build left
     // that way converges on the next boot.
-    [Fact]
-    public async Task MigratingOverTheSecondRowThatRaceLeft_KeepsOnlyTheNewestRow()
+    [Theory]
+    [InlineData(2)]
+    [InlineData(OracleMigrator.ExpectedSchemaVersion)]
+    public async Task MigratingOverTheSecondRowThatRaceLeft_KeepsOnlyTheNewestRow(int newest)
     {
         await OracleTestDatabase.ResetUserAsync(Schema);
         await OracleMigrator.MigrateAsync(MigrationConnectionString, Schema);
         await using var connection = new OracleConnection(MigrationConnectionString);
         await connection.OpenAsync();
-        await ExecuteAsync(connection, null, $"UPDATE {Schema}.schema_version SET version = 2");
+        await ExecuteAsync(connection, null, $"UPDATE {Schema}.schema_version SET version = {newest}");
         await ExecuteAsync(connection, null, $"INSERT INTO {Schema}.schema_version (version) VALUES (1)");
 
         await OracleMigrator.MigrateAsync(MigrationConnectionString, Schema);
@@ -229,6 +228,7 @@ public sealed class OracleCoordinatedMigrationTests : IAsyncLifetime
         await OracleMigrator.MigrateAsync(MigrationConnectionString, Schema);
         await using var operatorSession = new OracleConnection(MigrationConnectionString);
         await operatorSession.OpenAsync();
+        await ExecuteAsync(operatorSession, null, $"UPDATE {Schema}.schema_version SET version = 9");
         await using var openWrite = operatorSession.BeginTransaction();
         await ExecuteAsync(operatorSession, openWrite, $"UPDATE {Schema}.schema_version SET version = version");
 
@@ -239,6 +239,82 @@ public sealed class OracleCoordinatedMigrationTests : IAsyncLifetime
         Assert.Contains($"{Schema}.schema_version", failure.Message, StringComparison.Ordinal);
         await openWrite.RollbackAsync();
         await OracleMigrator.MigrateAsync(MigrationConnectionString, Schema);
+        Assert.Equal(OracleMigrator.ExpectedSchemaVersion, await DeployedVersionAsync());
+    }
+
+    // Two Nodes that run DDL on one table at once can deadlock on Oracle's library cache, and Oracle 19c does
+    // not always break that deadlock: the boot then hangs. An open write holds one migrator inside its
+    // ALTER TABLE (a TX wait), and the other must wait for its turn (a TM wait) and run no DDL of its own.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ASecondMigrator_WaitsItsTurn_WhileTheFirstRunsDdl(bool coordinate)
+    {
+        await OracleTestDatabase.ResetUserAsync(Schema);
+        await OracleMigrator.MigrateAsync(MigrationConnectionString, Schema);
+        await using var liveNode = new OracleConnection(MigrationConnectionString);
+        await liveNode.OpenAsync();
+        await ExecuteAsync(liveNode, null, $"ALTER TABLE {Schema}.purge_walks DROP (wrapped_cutoff)");
+        await ExecuteAsync(liveNode, null, $"UPDATE {Schema}.schema_version SET version = 8");
+        await using var openWrite = liveNode.BeginTransaction();
+        await ExecuteAsync(liveNode, openWrite,
+            $"INSERT INTO {Schema}.purge_walks (state_class, terminal_at, sequence, latest_cutoff, stalls) " +
+            "VALUES (3, SYSTIMESTAMP, 1, SYSTIMESTAMP, 0)");
+
+        var migrations = Enumerable.Range(0, 2)
+            .Select(_ => Task.Run(() => OracleMigrator.MigrateAsync(MigrationConnectionString, Schema, coordinate)))
+            .ToArray();
+        await WaitUntilAMigratorWaitsOnALockAsync("enq: TX%");
+        await WaitUntilAMigratorWaitsOnALockAsync("enq: TM%");
+        await openWrite.RollbackAsync();
+        await Task.WhenAll(migrations);
+
+        Assert.Equal(OracleMigrator.ExpectedSchemaVersion, await DeployedVersionAsync());
+    }
+
+    // ODP.NET does not cut a lock wait short on a cancel, so a host stop must not depend on the lock's holder.
+    [Fact]
+    public async Task AMigratorThatWaitsItsTurn_StopsOnACancel_WhileTheLockStaysHeld()
+    {
+        await OracleTestDatabase.ResetUserAsync(Schema);
+        await OracleMigrator.MigrateAsync(MigrationConnectionString, Schema);
+        await using var holder = new OracleConnection(MigrationConnectionString);
+        await holder.OpenAsync();
+        await ExecuteAsync(holder, null, $"UPDATE {Schema}.schema_version SET version = 9");
+        await using var held = holder.BeginTransaction();
+        await ExecuteAsync(holder, held, $"LOCK TABLE {Schema}.migration_lock IN EXCLUSIVE MODE");
+        using var cancel = new CancellationTokenSource();
+
+        var migration = Task.Run(() => OracleMigrator.MigrateAsync(MigrationConnectionString, Schema, cancellationToken: cancel.Token));
+        await WaitUntilAMigratorWaitsOnALockAsync("enq: TM%");
+        await cancel.CancelAsync();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => migration.WaitAsync(TimeSpan.FromSeconds(15)));
+    }
+
+    [Fact]
+    public async Task ANodeOnACurrentSchema_DoesNotWaitForTheMigrationLock()
+    {
+        await OracleTestDatabase.ResetUserAsync(Schema);
+        await OracleMigrator.MigrateAsync(MigrationConnectionString, Schema);
+        await using var holder = new OracleConnection(MigrationConnectionString);
+        await holder.OpenAsync();
+        await using var held = holder.BeginTransaction();
+        await ExecuteAsync(holder, held, $"LOCK TABLE {Schema}.migration_lock IN EXCLUSIVE MODE");
+
+        await OracleMigrator.MigrateAsync(MigrationConnectionString, Schema).WaitAsync(TimeSpan.FromSeconds(15));
+    }
+
+    [Fact]
+    public async Task MigratingInsideATransactionScope_CreatesTheSchema()
+    {
+        await OracleTestDatabase.ResetUserAsync(Schema);
+
+        using (new TransactionScope(TransactionScopeAsyncFlowOption.Enabled))
+        {
+            await OracleMigrator.MigrateAsync(MigrationConnectionString, Schema);
+        }
+
         Assert.Equal(OracleMigrator.ExpectedSchemaVersion, await DeployedVersionAsync());
     }
 
@@ -278,20 +354,20 @@ public sealed class OracleCoordinatedMigrationTests : IAsyncLifetime
     // Polls until a session of the storm user is waiting on a row or table lock now, so the step after it
     // runs while the migrator is blocked. v$session keeps a session's last event after the wait ends, so
     // the poll also requires state WAITING. Fails the test after 30 seconds.
-    private static async Task WaitUntilAMigratorWaitsOnALockAsync()
+    private static async Task WaitUntilAMigratorWaitsOnALockAsync(string eventPattern = "enq: T%")
     {
         await using var admin = new OracleConnection(OracleTestDatabase.SystemConnectionString);
         await admin.OpenAsync();
         await using var waiting = admin.CreateCommand();
         waiting.CommandText =
             $"SELECT count(*) FROM v$session WHERE username = '{Schema.ToUpperInvariant()}' " +
-            "AND state = 'WAITING' AND event LIKE 'enq: T%'";
+            $"AND state = 'WAITING' AND event LIKE '{eventPattern}'";
         var deadline = DateTime.UtcNow.AddSeconds(30);
         while (Convert.ToInt32(await waiting.ExecuteScalarAsync()) == 0)
         {
             if (DateTime.UtcNow >= deadline)
             {
-                Assert.Fail("No migrator session waited on a lock within 30 seconds.");
+                Assert.Fail($"No migrator session waited on '{eventPattern}' within 30 seconds.");
             }
             await Task.Delay(50);
         }

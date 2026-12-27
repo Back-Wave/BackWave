@@ -6,9 +6,9 @@
 -- objects are created in order (the sequence a column default reads must exist before the table). Oracle
 -- has no CREATE ... IF NOT EXISTS below 23ai and the 19c floor forbids it, so each object is created
 -- through the local ddl() procedure, which swallows the "already there" errors (ORA-00955 name in use,
--- ORA-01430 column exists, and the constraint-exists codes). This makes the script idempotent AND
--- concurrency-safe: when a fleet cold-boots, Oracle serializes DDL on each object inside the database, so
--- the loser of every race gets ORA-00955 and no-ops. The version seed alone takes a table lock (see below).
+-- ORA-01430 column exists, and the constraint-exists codes). This makes the script idempotent. Do not run
+-- it from two sessions at once: on 19c, sessions that create indexes on one table together can deadlock in
+-- the library cache with no error. The migrator holds a lock on backwave.migration_lock around the scripts.
 --
 -- Oracle notes that shape the mapping:
 --   * READ COMMITTED already gives non-blocking MVCC reads (readers never block writers), so no database
@@ -26,7 +26,7 @@
 
 DECLARE
     -- Runs one DDL statement and ignores the "object already exists" family, so re-running the
-    -- script - or two fleet nodes running it at once - converges instead of failing.
+    -- script converges instead of failing.
     PROCEDURE ddl(statement IN VARCHAR2) IS
     BEGIN
         EXECUTE IMMEDIATE statement;
