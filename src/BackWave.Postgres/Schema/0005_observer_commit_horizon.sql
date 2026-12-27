@@ -55,4 +55,5 @@ END
 $$;
 
 -- v1 seeds the row with an INSERT guarded by WHERE NOT EXISTS, so every later version stamps by UPDATE.
-UPDATE backwave.schema_version SET version = 5;
+-- The WHERE leaves a later version in place when this script runs on a schema stamped past it.
+UPDATE backwave.schema_version SET version = 5 WHERE version < 5;

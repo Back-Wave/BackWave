@@ -18,4 +18,5 @@ SELECT 1, 0, NULL, 0
 WHERE NOT EXISTS (SELECT 1 FROM backwave.observer_log_horizon WITH (UPDLOCK, HOLDLOCK));
 
 -- v1 seeds the row with an INSERT guarded by WHERE NOT EXISTS, so every later version stamps by UPDATE.
-UPDATE backwave.schema_version SET version = 6;
+-- The WHERE leaves a later version in place when this script runs on a schema stamped past it.
+UPDATE backwave.schema_version SET version = 6 WHERE version < 6;

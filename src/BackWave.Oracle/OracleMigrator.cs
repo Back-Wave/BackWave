@@ -26,7 +26,9 @@ public static class OracleMigrator
 
     /// <summary>
     /// Runs every schema script in version order, bringing the database up to the version this adapter
-    /// requires. Idempotent - safe to run against an already-current database. Transient connection faults,
+    /// requires. Idempotent - safe to run against an already-current database. Each script after the first
+    /// returns at once when the database is stamped at its version or past it, so the run never lowers the
+    /// stamped version, for example on a database a newer release stamped during a rolling deploy. Transient connection faults,
     /// session and process limits at logon (ORA-00018, ORA-00020, ORA-02391), and deadlocks (ORA-00060,
     /// ORA-04020) from a fleet cold-boot are retried internally with a bounded backoff; a fault that persists past those attempts propagates.
     /// </summary>
@@ -41,7 +43,8 @@ public static class OracleMigrator
     /// Runs every schema script in version order under a custom schema, bringing the database up to the
     /// version this adapter requires. Use this when the store is configured with a non-default schema name
     /// so the out-of-band migration provisions the same schema the store expects. Idempotent - safe to run
-    /// against an already-current database.
+    /// against an already-current database. It never lowers the stamped version, with
+    /// <paramref name="coordinate"/> on or off.
     /// </summary>
     /// <param name="connectionString">The ODP.NET connection string for the target database.</param>
     /// <param name="schemaName">

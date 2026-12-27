@@ -31,10 +31,13 @@ public static class PostgresMigrator
     /// <summary>
     /// Applies, in version order, each schema script newer than the version the database is stamped at,
     /// creating or upgrading the job-store tables. Idempotent: safe to run on every deploy and harmless
-    /// against an already-current database. It runs only the scripts the database lacks, each in its own
-    /// transaction, so a script locks only the tables it changes and lets them go when it commits. From
-    /// schema 5 (BackWave 1.9) or later each script changes at most one table a node of the previous release
-    /// writes, so the migration can run during a rolling deploy while those nodes keep working. From an older
+    /// against an already-current database. It never lowers the stamped version: a database stamped at this
+    /// version or past it, for example by a newer release during a rolling deploy, is left as it is. It runs
+    /// only the scripts the database lacks, each in its own transaction, so a script locks only the tables it
+    /// changes and lets them go when it commits. A script that runs again on tables that already have its
+    /// columns and indexes, for example after a node of a release before 1.11.1 stamped the version back,
+    /// changes nothing and takes no lock that a live node waits for. From schema 5 (BackWave 1.9) or later
+    /// each script changes at most one table a node of the previous release writes, so the migration can run during a rolling deploy while those nodes keep working. From an older
     /// schema it can deadlock with live nodes: stop them before you migrate. Migration is coordinated across
     /// a cold-booting fleet: exactly one caller applies a script while the rest block, re-check, and skip the scripts
     /// already applied.
@@ -53,8 +56,9 @@ public static class PostgresMigrator
     /// under a custom schema, creating or upgrading the job-store tables. Use this when the store is
     /// configured with a non-default schema name so the out-of-band migration provisions the same schema
     /// the store expects. Idempotent: safe to run on every deploy and harmless against an already-current
-    /// database. From schema 5 (BackWave 1.9) or later it can run while nodes of the previous release keep
-    /// working. From an older schema, stop the nodes before you migrate.
+    /// database. It never lowers the stamped version, with <paramref name="coordinate"/> on or off. From
+    /// schema 5 (BackWave 1.9) or later it can run while nodes of the previous release keep working. From an
+    /// older schema, stop the nodes before you migrate.
     /// </summary>
     /// <param name="dataSource">An open data source for the target database. Not disposed here.</param>
     /// <param name="schemaName">
@@ -67,10 +71,10 @@ public static class PostgresMigrator
     /// database lock so that when a whole fleet cold-boots at once, exactly one caller applies each
     /// script while the rest block, re-check, and skip the scripts already applied. Each script runs in its own transaction, so each
     /// script is atomic (all-or-nothing) and a stopped migration resumes from the last script it committed.
-    /// Setting it to <see langword="false"/> is a footgun: it restores the unguarded first-migration
-    /// race (concurrent first-boot migrators can throw a duplicate-type error) and is safe only when
-    /// the deployment already serializes migration itself (a single migration job, or one Node booting
-    /// before the rest).
+    /// Setting it to <see langword="false"/> runs the same scripts with no lock. It is a footgun: it restores
+    /// the unguarded first-migration race (concurrent first-boot migrators can throw a duplicate-type error)
+    /// and is safe only when the deployment already serializes migration itself (a single migration job, or
+    /// one Node booting before the rest).
     /// </param>
     /// <param name="cancellationToken">Cancels the migration.</param>
     /// <returns>A task that completes once every script the database lacked has run.</returns>
@@ -139,9 +143,11 @@ public static class PostgresMigrator
         }
     }
 
-    // Running an applied script again changes no object but still takes its locks: CREATE INDEX IF NOT
-    // EXISTS takes a ShareLock and ALTER TABLE ... IF NOT EXISTS an AccessExclusiveLock. On a table that
-    // live nodes read and then write, that pair deadlocks with them during a rolling deploy.
+    // Skips the scripts at or below the deployed version, so a database a newer release stamped is never
+    // stamped back down. CREATE INDEX IF NOT EXISTS takes a ShareLock and ALTER TABLE ... IF NOT EXISTS an
+    // AccessExclusiveLock before they test IF NOT EXISTS, and on a table that live nodes read and then write
+    // that pair deadlocks with them. So each script checks the catalog first, and a script that runs again
+    // after an older node stamped the version back takes neither lock.
     private static async Task ApplyScriptsAsync(
         NpgsqlConnection connection, NpgsqlTransaction? transaction, SchemaRewriter rewriter, int deployed,
         CancellationToken cancellationToken)

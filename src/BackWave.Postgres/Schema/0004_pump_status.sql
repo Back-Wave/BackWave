@@ -1,4 +1,6 @@
 -- BackWave schema v4 (Postgres dialect). Idempotent: safe to run on every deploy.
+-- An index is created only when the catalog lacks it: CREATE INDEX locks the table before it tests IF NOT EXISTS,
+-- so a run on a schema that already has the index would wait for live nodes.
 -- v3 -> v4: keep what each Pump's own process last wrote about it, so an operator can see every Pump.
 
 -- One row per Pump, written only by the process that minted its worker id. Observational only: no
@@ -24,7 +26,14 @@ CREATE TABLE IF NOT EXISTS backwave.pumps (
 );
 
 -- Every write reaps the oldest rows past a cutoff, so the reap seeks instead of scanning every Pump.
-CREATE INDEX IF NOT EXISTS ix_backwave_pumps_reported_at ON backwave.pumps (reported_at);
+DO $$
+BEGIN
+    IF to_regclass('backwave.ix_backwave_pumps_reported_at') IS NULL THEN
+        CREATE INDEX IF NOT EXISTS ix_backwave_pumps_reported_at ON backwave.pumps (reported_at);
+    END IF;
+END
+$$;
 
 -- v1 seeds the row with an INSERT guarded by WHERE NOT EXISTS, so every later version stamps by UPDATE.
-UPDATE backwave.schema_version SET version = 4;
+-- The WHERE leaves a later version in place when this script runs on a schema stamped past it.
+UPDATE backwave.schema_version SET version = 4 WHERE version < 4;

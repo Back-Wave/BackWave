@@ -17,4 +17,5 @@ IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'ix_backwave_jobs_lease_ow
         ON backwave.jobs (lease_owner) INCLUDE (attempt) WHERE state = 2;
 
 -- v1 seeds the row with an INSERT guarded by WHERE NOT EXISTS, so every later version stamps by UPDATE.
-UPDATE backwave.schema_version SET version = 2;
+-- The WHERE leaves a later version in place when this script runs on a schema stamped past it.
+UPDATE backwave.schema_version SET version = 2 WHERE version < 2;

@@ -49,8 +49,8 @@ public sealed record OracleStoreOptions
     /// races, and Oracle serializes DDL on each object inside the database - so several nodes can apply it
     /// at once without a database lock. Setting this to <see langword="false"/> runs the script once with
     /// no transient retry; it is safe when the deployment already serializes migration itself (a single
-    /// migration job, or one node booting before the rest). Applies only when <see cref="AutoMigrate"/> is
-    /// on; has no effect otherwise.
+    /// migration job, or one node booting before the rest). Either way the migration never lowers the
+    /// deployed version. Applies only when <see cref="AutoMigrate"/> is on; has no effect otherwise.
     /// </summary>
     public bool CoordinateMigration { get; init; } = true;
 

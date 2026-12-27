@@ -83,7 +83,8 @@ public sealed record SqliteStoreOptions
     /// per-host (across processes sharing the file), and this option exists mainly for API symmetry with
     /// the client-server adapters. It applies only when <see cref="AutoMigrate"/> is on. Setting it to
     /// <c>false</c> runs the scripts without an explicit transaction and is safe only when your
-    /// deployment already serializes migration itself.
+    /// deployment already serializes migration itself. Either way the migration runs only the scripts newer
+    /// than the version the file is stamped at and never lowers it.
     /// </summary>
     public bool CoordinateMigration { get; init; } = true;
 

@@ -19,4 +19,5 @@ CREATE INDEX IF NOT EXISTS ix_backwave_jobs_retrying
     ON backwave_jobs (sequence) WHERE state = 0 AND retry_cause IS NOT NULL;
 
 -- v1 seeds the row with an INSERT guarded by WHERE NOT EXISTS, so every later version stamps by UPDATE.
-UPDATE backwave_schema_version SET version = 3;
+-- The WHERE leaves a later version in place when this script runs on a schema stamped past it.
+UPDATE backwave_schema_version SET version = 3 WHERE version < 3;

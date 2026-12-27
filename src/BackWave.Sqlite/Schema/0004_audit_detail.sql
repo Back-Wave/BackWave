@@ -12,4 +12,5 @@
 ALTER TABLE backwave_operator_audit ADD COLUMN detail TEXT NULL;
 
 -- v1 seeds the row with an INSERT guarded by WHERE NOT EXISTS, so every later version stamps by UPDATE.
-UPDATE backwave_schema_version SET version = 4;
+-- The WHERE leaves a later version in place when this script runs on a schema stamped past it.
+UPDATE backwave_schema_version SET version = 4 WHERE version < 4;
